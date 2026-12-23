@@ -41,10 +41,27 @@ track.set_material_field("Ku1", fm.fields.sampled(
 
 
 def render(name: str, *, length_nm: int, cell_nm: float, current: float,
-           field: float, end_ns: int, song: bool, pinning: float = 0.0, probe: bool = False) -> str:
+           field: float, end_ns: int, song: bool, pinning: float = 0.0,
+           probe: bool = False, relax_steps: int = 100000, bb: bool = False,
+           free_stride_ns: int = 5) -> str:
     """Keep the original stages and physics; freeze all switches for provenance."""
     template = (HERE / "skyrmion_fege.py").read_text(encoding="utf-8")
     body = template[template.index("# %% Geometry and material"):]
+    if free_stride_ns != 5:
+        if (end_ns - 5) % free_stride_ns or body.count("def sample_dynamics(stage):") != 1:
+            raise ValueError("Check free-stage cadence and endpoint")
+        body = body.replace("def sample_dynamics(stage):",
+                            "def sample_dynamics(stage, period=SAMPLE_PERIOD):")
+        body = body.replace("t_sampl=SAMPLE_PERIOD", "t_sampl=period")
+        body = body.replace("every=SAMPLE_PERIOD", "every=period")
+        body = body.replace('stage_id="free"))', f'stage_id="free"), period={free_stride_ns}e-9)')
+    if bb:
+        body = body.replace('algorithm="llg_overdamped", dt=0.5 * DT_MAX,',
+                            'algorithm="projected_gradient_bb",')
+    if relax_steps != 100000:
+        if body.count("max_steps=100000") != 1:
+            raise ValueError("Check the relaxation stage in the template")
+        body = body.replace("max_steps=100000", f"max_steps={relax_steps}")
     if probe:
         body = body.replace("drive for 5 ns", "drive for 10 fs")
     if song:
@@ -83,11 +100,16 @@ SONG = dict(length_nm=200, cell_nm=2, current=8.69e10, field=0.234, end_ns=15, s
 CASES = {
     "song57": dict(SONG, current=5.7e10),
     "song70": dict(SONG, current=7e10),
-    "pinned2": dict(SONG, pinning=2e5, end_ns=245),
+    "pinnedZero": dict(SONG, current=0.0, pinning=2e5, bb=True),
+    "pinnedBB": dict(SONG, pinning=2e5, end_ns=245, bb=True, free_stride_ns=15),
+    "pinned2": dict(SONG, pinning=2e5, end_ns=245, relax_steps=500000),
     # Two 10 fs steps for an independent pointwise LLG check, torque on then off.
     "rhs2": dict(length_nm=200, cell_nm=2, current=8.69e10, field=0.234, end_ns=0, song=True, probe=True),
     "pin20": dict(**PILOT, pinning=2e4),
+    "s8a": dict(PILOT, pinning=2e4, current=9.5e9, end_ns=150),
+    "s8b": dict(PILOT, pinning=2e4, current=3.8e10, end_ns=150),
     "pin200": dict(**PILOT, pinning=2e5),
+    "pin200relaxed": dict(**PILOT, pinning=2e5, relax_steps=500000),
     "song5": dict(PILOT, song=True),
     "mesh25": dict(length_nm=200, cell_nm=2.5, current=8.69e10, field=0.234, end_ns=15, song=False),
     "song2": SONG,

@@ -7,14 +7,15 @@ Coordinates are in metres, B in tesla. Fullmag's recorded E includes the whole g
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import zarr
 
-from analyze_skyrmion_fege import _energies, _stages
-from prepare_fege_validation import CASES, defect_indices
+from analyze_skyrmion_fege import _energies, _stages, analyze
+from prepare_fege_validation import CASES, defect_indices, render
 
 MS, A, D = 384e3, 3.25e-12, 0.583e-3
 ALPHA, BETA = 0.0167, 0.1336
@@ -132,12 +133,46 @@ def audit(root: Path, field: float, *, pinning=0.0, probe=False):
     return results
 
 
+def export_run(root, folder, results):
+    """Rebuild the per-run evidence and Analysis JSON in a new comparison folder."""
+    key = root.stem
+    spec = CASES[key]
+    script = root.with_suffix(".py")
+    source = script.read_bytes()
+    if source != render(key, **spec).encode():
+        raise ValueError(f"{script} differs from the frozen input")
+    owner = _stages(root)["pulse"].parents[2]
+    data = json.loads((owner / "fullmag-run.json").read_text())
+    entry = dict(run_id=owner.parent.name, script_sha256=hashlib.sha256(source).hexdigest(),
+                 requested=data["requested"], resolved=data["resolved"], inputs=spec, fields=results,
+                 relaxation_pass=bool(results[0]["max_torque_T"] <= 1e-5))
+    folder.mkdir(parents=True, exist_ok=True)
+    index = folder / "validation.json"
+    runs = json.loads(index.read_text()) if index.exists() else {}
+    if key in runs:
+        raise FileExistsError(f"Already recorded {key} in {index}")
+    if not spec.get("probe"):
+        report = analyze(root, unwrap_x=spec["length_nm"] == 200)
+        encoded = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
+        with (folder / f"{key}.skyrmion.json").open("xb") as stream:
+            stream.write(encoded)
+        entry["report_sha256"] = hashlib.sha256(encoded).hexdigest()
+    runs[key] = entry
+    index.write_text(json.dumps(runs, indent=2, sort_keys=True, allow_nan=False) + "\n")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("result", type=Path)
+    parser.add_argument("--export", type=Path, help="record a generated case in a comparison folder")
     args = parser.parse_args()
     key = args.result.stem
     specs = {**CASES, "exp2": {"field": 0.234}, "recovery5": {"field": 0.150}}
     spec = specs[key]
-    print(json.dumps(audit(args.result, spec["field"], pinning=spec.get("pinning", 0.0),
-                           probe=spec.get("probe", False)), indent=2, allow_nan=False))
+    rows = audit(args.result, spec["field"], pinning=spec.get("pinning", 0.0),
+                 probe=spec.get("probe", False))
+    if args.export:
+        if key not in CASES:
+            parser.error("--export requires an input from prepare_fege_validation.py")
+        export_run(args.result, args.export, rows)
+    print(json.dumps(rows, indent=2, allow_nan=False))

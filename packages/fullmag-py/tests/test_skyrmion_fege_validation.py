@@ -33,6 +33,11 @@ def test_frozen_inputs_and_reproducible_controls(key, tmp_path):
     else:
         assert drive.default_until_seconds == 5e-9
         assert free.default_until_seconds * 1e9 == pytest.approx(spec["end_ns"] - 5)
+    if spec.get("bb"):
+        assert relax.problem.to_ir(include_geometry_assets=False)["study"]["algorithm"] == "projected_gradient_bb"
+        assert drive.autosave.to_ir()["fields"][0]["every_seconds"] == 5e-9
+        free_every = free.autosave.to_ir()["fields"][0]["every_seconds"]
+        assert free_every * 1e9 == pytest.approx(spec.get("free_stride_ns", 5))
     if "pinning" in spec:
         # Field assets are loaded only in the full execution document.
         execution = loaded.to_ir(

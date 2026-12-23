@@ -27,7 +27,7 @@ def test_recovery_prediction_never_reads_the_late_displacements():
 
 
 def test_offset_fit_excludes_the_high_current_data_and_the_other_panel():
-    data = MODEL["read"](DATA, "song-fig2.json")
+    data = MODEL["read"](DATA, "song-figures.json")
     result = MODEL["compare_flow"](data, 0.81)
     assert result["calibration_count"] == 31
     assert result["test_count"] == 7

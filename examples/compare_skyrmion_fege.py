@@ -75,7 +75,7 @@ def projected_distance(rows, period_nm=200):
 
 def comparison(folder):
     validation = read(folder, "validation.json")
-    data = read(folder, "song-fig2.json")
+    data = read(folder, "song-figures.json")
     predictions = {}
     for key, check in (("exp2", "long2"), ("recovery5", "recovery5"),
                        ("recovery_high5", "recovery_high5")):
@@ -90,7 +90,23 @@ def comparison(folder):
     estimates = np.array([projected_distance(validation[key]["fields"]) / 5
                           for key in ("song57", "song70", "song2")])
     mobility = (current @ estimates) / (current @ current)
+    time, ref = np.asarray(data["fig3c_time_ns_d_nm"]).T
+    errors = {}
+    for key in ("recovery5", "pin20", "pin200relaxed"):
+        t, d, _ = trace(folder, key)
+        delta = np.interp(time, t, d) - ref
+        errors[key] = dict(rmse_nm=np.mean(delta**2)**0.5,
+                           mae_nm=np.mean(abs(delta)), error_125_nm=delta[-1])
+    extra = {}
+    for key in ("s8a", "s8b"):
+        time, ref = np.asarray(data[key + "_time_ns_d_nm"]).T
+        t, d, _ = trace(folder, key)
+        delta = np.interp(time, t, d) - ref
+        extra[key] = dict(rmse_nm=np.mean(delta**2)**0.5,
+                          mae_nm=np.mean(abs(delta)), error_150_nm=delta[-1])
     return {
+        "fig3c": errors,
+        "figS8": extra,
         "recovery": predictions,
         "clean_J_and_projected_v": np.column_stack((current, estimates)).tolist(),
         "flow": compare_flow(data, mobility),
