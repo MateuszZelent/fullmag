@@ -75,7 +75,7 @@ class GatePlanTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(ci_required.select_gates([path], rules)["testlab"])
 
-    def test_extended_bootstrap_is_limited_to_workflow_wiring_changes(self):
+    def test_extended_bootstrap_runs_for_workflow_wiring_and_fem_solver_changes(self):
         for path in (
             ".github/workflows/ci-required.yml",
             "scripts/ci/ci_required.py",
@@ -85,10 +85,22 @@ class GatePlanTests(unittest.TestCase):
             ".github/workflows/eigensolve-api-source-contracts.yml",
             ".github/workflows/eigensolve-authoring-policy-contracts.yml",
             ".github/workflows/eigensolve-spectrum-scope-contracts.yml",
+            "backends/fem/solver.cpp",
+            "backends/fem/cpu/frequency_domain/modal/floquet_modal_solver.cpp",
+            "crates/fullmag-runner/src/fem/eigen_path.rs",
+            "crates/fullmag-runner/src/eigen/artifacts.rs",
+            "crates/fullmag-runner/src/native_fem/mod.rs",
+            "crates/fullmag-plan/src/fem.rs",
+            "crates/fullmag-plan/src/fem/eigen.rs",
         ):
             with self.subTest(path=path):
                 self.assertTrue(ci_required.bootstrap_qualification_required([path]))
-        for path in (".github/workflows/documentation.yml", "backends/fem/solver.cpp", "public_docs/site/index.md"):
+        for path in (
+            ".github/workflows/documentation.yml",
+            "public_docs/site/index.md",
+            "apps/control-room/src/app/page.tsx",
+            "crates/fullmag-engine/src/fdm/cpu/fft.rs",
+        ):
             with self.subTest(path=path):
                 self.assertFalse(ci_required.bootstrap_qualification_required([path]))
         self.assertFalse(ci_required.bootstrap_qualification_required([]))

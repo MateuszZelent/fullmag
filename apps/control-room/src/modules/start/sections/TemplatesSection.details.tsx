@@ -15,9 +15,9 @@ import { createScriptFromTemplate, templateCreateState, type ScriptSaver } from 
 import { buildTemplateProjectSource, projectCreateState, type ProjectCreator } from "../model/scriptProject";
 import { startScreenStore } from "../model/startScreenState";
 import {
-  CPU_REFERENCE_THREADS, estimateFor, templateScript, templateScriptFileName, type StudyTemplate,
+  CPU_REFERENCE_THREADS, estimateFor, templateScript, templateScriptFileName, templateVariant, type StudyTemplate,
 } from "../model/templates";
-import type { ComputeProbeState } from "../model/types";
+import type { ComputeProbeState, SolverKind } from "../model/types";
 import { CreateProjectAction } from "../ui/CreateProjectAction";
 import { guideRoute } from "./DocsSection.model";
 import { LibraryHeader, LibraryIconButton, StudyModel, StudyScript } from "./LibraryStudy";
@@ -90,27 +90,30 @@ function referenceDuration(minutes: number) {
 }
 
 export function StudyDetails({
-  study, saved, compute, scriptSaver = null, projectCreator = null, onBack,
+  study, saved, compute, scriptSaver = null, projectCreator = null, initialSolver, onBack,
 }: TemplatesSectionProps & {
   readonly study: StudyTemplate;
   readonly saved: boolean;
+  readonly initialSolver?: SolverKind;
   readonly onBack: () => void;
 }) {
+  const [solver, setSolver] = useState<SolverKind>(initialSolver ?? study.solver);
   const [view, setView] = useState<"overview" | "python">("overview");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const script = templateScript(study);
-  const fileName = templateScriptFileName(study);
-  const create = templateCreateState(study, scriptSaver);
-  const source = buildTemplateProjectSource(study);
+  const variant = templateVariant(study, solver);
+  const script = templateScript(study, solver);
+  const fileName = templateScriptFileName(study, solver);
+  const create = templateCreateState(study, scriptSaver, solver);
+  const source = buildTemplateProjectSource(study, solver);
   const project = projectCreateState(source, projectCreator);
-  const estimate = estimateFor(study, compute);
+  const estimate = estimateFor(study, compute, solver);
 
   async function createScript() {
     setFailure(null);
     setBusy(true);
     try {
-      setFailure(await createScriptFromTemplate(study, scriptSaver));
+      setFailure(await createScriptFromTemplate(study, scriptSaver, solver));
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));
     } finally {
@@ -135,20 +138,42 @@ export function StudyDetails({
           <Download aria-hidden="true" data-icon="inline-start" size={16} />Save .py
         </Button>
         <CreateProjectAction
+          compute={compute}
           creator={projectCreator}
           disabled={busy}
+          initialSolver={solver}
           label="Use template"
           source={source}
+          template={study}
         />
       </LibraryHeader>
       <div className="fm-library-detail">
         <section aria-label="Study setup" className="fm-library-panel fm-library-insight">
-          <StudyModel className="fm-library-model--large" showSolver study={study} />
+          <StudyModel className="fm-library-model--large" showSolver solver={solver} study={study} />
           <FavoriteStudy saved={saved} study={study} />
           <div className="fm-library-stack fm-library-pad">
             <h2>Study setup</h2>
+            <div className="fm-library-solver-row">
+              <span className="fm-library-hint">Discretization</span>
+              <SegmentedControl
+                aria-label="Study discretization"
+                onValueChange={(nextSolver) => {
+                  setSolver(nextSolver);
+                  startScreenStore.setSelectedTemplate(study.id, nextSolver);
+                }}
+                options={[
+                  { label: "FDM", value: "FDM" },
+                  { label: "FEM", value: "FEM" },
+                ]}
+                value={solver}
+              />
+              <p className="fm-library-hint">
+                {variant.note}
+                {solver === study.solver ? " (Recommended)" : ""}
+              </p>
+            </div>
             <dl className="fm-library-facts">
-              {study.model.map(({ label, value }) => (
+              {variant.model.map(({ label, value }) => (
                 <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
               ))}
               {script?.includes('study.device("auto", precision="double")') && (
@@ -160,9 +185,9 @@ export function StudyDetails({
             </dl>
             <h3 className="fm-library-rule">Reference estimates</h3>
             <dl className="fm-library-facts">
-              <div><dt>RTX 4090</dt><dd>{referenceDuration(study.estimate.gpuMinutes)}</dd></div>
-              <div><dt>GPU memory</dt><dd>{study.estimate.vramGb} GB</dd></div>
-              <div><dt>CPU · {CPU_REFERENCE_THREADS} threads</dt><dd>{referenceDuration(study.estimate.cpuMinutes)}</dd></div>
+              <div><dt>RTX 4090</dt><dd>{referenceDuration(variant.estimate.gpuMinutes)}</dd></div>
+              <div><dt>GPU memory</dt><dd>{variant.estimate.vramGb} GB</dd></div>
+              <div><dt>CPU · {CPU_REFERENCE_THREADS} threads</dt><dd>{referenceDuration(variant.estimate.cpuMinutes)}</dd></div>
             </dl>
             <div className="fm-library-hint">
               {estimate.basis !== "reference" && <strong>{estimate.text} · </strong>}{estimate.note}
@@ -191,7 +216,7 @@ export function StudyDetails({
               <Copy aria-hidden="true" data-icon="inline-start" size={15} />Copy script
             </Button>
           </div>
-          {view === "python" ? <StudyScript full study={study} /> : (
+          {view === "python" ? <StudyScript full solver={solver} study={study} /> : (
             <div className="fm-library-stack fm-library-pad">
               <h2>About this study</h2>
               <p>{study.description}</p>
@@ -200,8 +225,8 @@ export function StudyDetails({
               </div>
               {script && (
                 <>
-                  <h3>Python preview</h3>
-                  <StudyScript study={study} />
+                  <h3>Python preview ({solver})</h3>
+                  <StudyScript solver={solver} study={study} />
                 </>
               )}
               <div className="fm-library-row">
@@ -218,7 +243,7 @@ export function StudyDetails({
           )}
           <div className="fm-library-pad fm-library-stack fm-library-rule">
             <p className="fm-library-hint">
-              {project.available ? "Use template creates a project after you authorize Python execution." : project.reason}
+              {project.available ? "Use template lets you choose FDM or FEM, project folder and file locations before authorizing Python execution." : project.reason}
               {script && <> Save a copy of <code>{fileName}</code> to edit it without running it.</>}
             </p>
             <div className="fm-library-row">

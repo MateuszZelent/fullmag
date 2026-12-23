@@ -3294,15 +3294,33 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
     check(cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0,
           "managed mixed-P1 GPU Poisson contract requires a CUDA device");
 
-    constexpr std::array<int, 2> realizations = {
-        FULLMAG_FEM_DEMAG_AIRBOX_ROBIN,
-        FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET};
+    // Every vertex of the unrefined fixture lies on the outer boundary, so its
+    // homogeneous Dirichlet problem has no free DOF and a zero RHS. HYPRE PCG
+    // returns x=0 for a zero RHS without setting its converged flag, and the
+    // validator must then certify independently (one fence). Two refinements
+    // create interior DOFs and exercise a real Dirichlet Krylov solve.
+    struct FixtureCase {
+        int realization;
+        int refinements;
+        bool zero_rhs;
+    };
+    constexpr std::array<FixtureCase, 3> cases = {{
+        {FULLMAG_FEM_DEMAG_AIRBOX_ROBIN, 0, false},
+        {FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET, 2, false},
+        {FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET, 0, true}}};
+    const auto make_fixture_mesh = [](const FixtureCase &fixture) {
+        mfem::Mesh mesh = mixed_prism_pyramid_tet_poisson_mesh();
+        for (int level = 0; level < fixture.refinements; ++level) {
+            mesh.UniformRefinement();
+        }
+        return mesh;
+    };
     struct CpuOracle {
         std::vector<double> magnetization;
         std::vector<double> field;
         double energy = 0.0;
     };
-    std::array<CpuOracle, realizations.size()> cpu_oracles;
+    std::array<CpuOracle, cases.size()> cpu_oracles;
     {
         fullmag::fem::Context uninitialized_context;
         uninitialized_context.poisson_demag.gpu_demag_mode =
@@ -3317,13 +3335,13 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
     }
     // Finish and destroy every CPU workspace before configuring MFEM's
     // process-wide CUDA backend, as the production MFEM entry point does.
-    for (size_t index = 0; index < realizations.size(); ++index) {
-        mfem::Mesh mesh = mixed_prism_pyramid_tet_poisson_mesh();
+    for (size_t index = 0; index < cases.size(); ++index) {
+        mfem::Mesh mesh = make_fixture_mesh(cases[index]);
         mfem::H1_FECollection fixture_fec(1, 3);
         mfem::FiniteElementSpace fixture_fes(&mesh, &fixture_fec);
         fullmag::fem::Context ctx;
-        mixed_poisson_context(ctx, mesh, fixture_fes, {1u, 0u, 0u});
-        ctx.demag.realization = realizations[index];
+        mixed_poisson_context(ctx, mesh, fixture_fes, element_mask_for_attribute(mesh, 7));
+        ctx.demag.realization = cases[index].realization;
         auto &oracle = cpu_oracles[index];
         oracle.magnetization = smooth_magnetization(mesh, 0.2);
         std::string error;
@@ -3333,6 +3351,8 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
                   ctx, oracle.magnetization, oracle.field, oracle.energy,
                   false, nullptr, error),
               error, "mixed CUDA/Hypre CPU oracle solve");
+        check(cases[index].zero_rhs ? oracle.energy == 0.0 : oracle.energy > 0.0,
+              "mixed CUDA/Hypre fixture must be nontrivial unless it is the zero-RHS case");
         fullmag::fem::context_destroy_poisson(ctx);
     }
     int selected_device = 0;
@@ -3342,13 +3362,13 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
                  static_cast<int>(HYPRE_GetError()), selected_device);
     // Device must outlive both GPU cases, including all MFEM/Hypre objects.
     mfem::Device cuda_device("cuda", selected_device);
-    for (size_t index = 0; index < realizations.size(); ++index) {
-    mfem::Mesh mesh = mixed_prism_pyramid_tet_poisson_mesh();
+    for (size_t index = 0; index < cases.size(); ++index) {
+    mfem::Mesh mesh = make_fixture_mesh(cases[index]);
     mfem::H1_FECollection fixture_fec(1, 3);
     mfem::FiniteElementSpace fixture_fes(&mesh, &fixture_fec);
     fullmag::fem::Context ctx;
-    mixed_poisson_context(ctx, mesh, fixture_fes, {1u, 0u, 0u});
-    ctx.demag.realization = realizations[index];
+    mixed_poisson_context(ctx, mesh, fixture_fes, element_mask_for_attribute(mesh, 7));
+    ctx.demag.realization = cases[index].realization;
     const std::vector<double> m_xyz = smooth_magnetization(mesh, 0.2);
     const auto &oracle = cpu_oracles[index];
     check(m_xyz == oracle.magnetization,
@@ -3396,7 +3416,7 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
     ctx.poisson_demag.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON;
     ctx.poisson_demag.gpu_solver_strategy = fullmag::fem::GpuDemagSolverStrategy::CgAmg;
     std::fprintf(stderr, "mixed CUDA/Hypre before device policy: hypre_error=%d bc=%d\n",
-                 static_cast<int>(HYPRE_GetError()), realizations[index]);
+                 static_cast<int>(HYPRE_GetError()), cases[index].realization);
     const bool gpu_initialized = fullmag::fem::gpu_demag_poisson_initialize(ctx, error);
     if (!gpu_initialized) {
         const auto policy = fullmag::fem::configure_hypre_cuda_device_policy();
@@ -3513,7 +3533,8 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
               gpu_workspace->warm_start_count == 1u,
           "mixed-P1 GPU Poisson build/upload/setup/fresh/warm counters must each be one");
     // Hot-stage RK Krylov solve on already-converged potential: zero host
-    // control fences and 0-iteration Euclidean two-norm warm-start short-circuit.
+    // control fences when HYPRE reports convergence. The zero-RHS case has no
+    // such report and must fail closed into exactly one certification fence.
     {
         fullmag::fem::GpuDemagApplyRequest rk_req{};
         rk_req.reset_initial_solution = false;
@@ -3535,17 +3556,22 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
         check(cudaDeviceSynchronize() == cudaSuccess,
               "mixed-P1 IntermediateRkStage sync");
         const auto rk_after = fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        const uint64_t expected_fences = cases[index].zero_rhs ? 1u : 0u;
         check(rk_after.hot_loop_control_scalar_host_sync_count -
                       rk_before.hot_loop_control_scalar_host_sync_count ==
-                  0u &&
+                  expected_fences &&
                   rk_after.hot_loop_control_scalar_d2h_bytes -
                       rk_before.hot_loop_control_scalar_d2h_bytes ==
-                      0u,
-              "mixed-P1 converged IntermediateRkStage Krylov solve must execute zero control fences");
+                      expected_fences * 2u * sizeof(double),
+              cases[index].zero_rhs
+                  ? "mixed-P1 zero-RHS IntermediateRkStage solve must certify with exactly one control fence"
+                  : "mixed-P1 converged IntermediateRkStage Krylov solve must execute zero control fences");
         std::fprintf(
             stderr,
-            "mixed_p1_gpu_warm_start_iters: bc=%d warm=%d residual=%.17g\n",
+            "mixed_p1_gpu_warm_start_iters: bc=%d zero_rhs=%d dofs=%u warm=%d residual=%.17g\n",
             ctx.demag.realization,
+            cases[index].zero_rhs ? 1 : 0,
+            ctx.mesh.n_nodes,
             ctx.poisson_demag.last_iterations,
             ctx.poisson_demag.last_residual);
         check(ctx.poisson_demag.last_iterations <= 1,

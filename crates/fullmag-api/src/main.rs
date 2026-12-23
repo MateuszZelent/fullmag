@@ -8120,6 +8120,7 @@ pub(crate) async fn clear_current_live_session_non_gpu_resources(state: &AppStat
         .store(0, Ordering::Relaxed);
     *state.current_live_preparation_receipt.write().await = None;
     *state.last_synced_canonical_script.write().await = None;
+    *state.session_thumbnail.write().await = None;
 }
 
 #[allow(dead_code)]

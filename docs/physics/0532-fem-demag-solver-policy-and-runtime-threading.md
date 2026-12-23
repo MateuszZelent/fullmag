@@ -484,6 +484,22 @@ the packed-field GPU runtime check. The mixed-P1 audit requires exactly four
 scalar readbacks (32 bytes) across two solves and excludes full-vector hot-loop
 transfers.
 
+Hot RK stages (`IntermediateRkStage`) later stopped repeating this check when
+the Krylov solver reports convergence with an in-tolerance Euclidean residual
+and no absolute tolerance is set. Every other report still fails closed into the
+independent certificate. A zero right-hand side is one such case: HYPRE 3.1 PCG
+returns the exact solution `x = 0` without setting its converged flag, so the
+stage performs one certification fence, and the certificate accepts it because
+`||Ax-b||2 = 0`. This costs one host synchronization and does not change the
+field.
+
+The mixed-P1 regression covers both outcomes. Every vertex of its unrefined
+eight-node fixture lies on the outer boundary, so the homogeneous Dirichlet
+problem on it has no free unknown and a zero right-hand side. That fixture is
+kept as the explicit zero-RHS case with exactly one fence. Dirichlet CPU/GPU
+parity and the zero-fence requirement use the fixture after two uniform
+refinements, which has interior unknowns and a nonzero demagnetizing energy.
+
 This native proof is scoped to source snapshot
 `53ca91e871dea24376153412b2dbe7c8b7e70647e20cc71db5887893c45cc8ea`,
 FEM library `62a74c4969ac6d6e0971e9d4eacd3c4c7ab4e146e8c48aaa2d5cedb1e5778f59`,
@@ -1145,7 +1161,7 @@ managed-runtime qualification.
 | Requested runner threads | `crates/fullmag-runner/src/lib.rs` | `requested_cpu_threads` | Reads the typed compute-resource request or legacy runtime metadata. | CPU runtime selection | Source-visible; runner thread tests cover precedence. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/crates/fullmag-runner/src/lib.rs#L6716) |
 | Runtime thread summary | `crates/fullmag-runner/src/artifacts.rs` | `runtime_threading_summary` | Publishes requested/resolved counts and leaves native OpenMP fields unavailable until observed. | CPU runtime provenance | Source-visible. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/crates/fullmag-runner/src/artifacts.rs#L472) |
 | Observed native thread provenance | `crates/fullmag-runner/src/artifacts.rs` | `provenance_with_runtime_threading` | Enriches provenance from native FEM step statistics when present. | FEM CPU/GPU runtime metadata | Source-visible; values remain unavailable if the native lane does not report them. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/crates/fullmag-runner/src/artifacts.rs#L1008) |
-| Policy script export | `packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_physics.py` | `_export_fem_demag_solver_policy` | Exports the authored policy for script round-trip. | FEM authoring round-trip | Source-visible; export/re-import does not execute a solver. | [source](https://github.com/MateuszZelent/fullmag/blob/2b76e6f99222bd62b0e3c75829cb46192dfecd66/packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_physics.py#L480) |
+| Policy script export | `packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_physics.py` | `_export_fem_demag_solver_policy` | Exports the authored policy for script round-trip. | FEM authoring round-trip | Source-visible; export/re-import does not execute a solver. | [source](https://github.com/MateuszZelent/fullmag/blob/e8dd8b6f542031207d2e8bfdecb3b5c20831c881/packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_physics.py#L480) |
 | Policy acceptance regression | `packages/fullmag-py/tests/test_standard_problem_4_fem.py` | `test_sp4_requests_qualified_demag_linear_solver_policy` | Checks the SP4 policy request in the authored script. | FEM API | Existing repository test; not run as part of this documentation change. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/packages/fullmag-py/tests/test_standard_problem_4_fem.py#L10) |
 | Native CPU thread contract | `backends/fem/tests/cpu_threads_contract.cpp` | `main` | Covers external allocation versus mesh limits, the reported limiting reason, manual counts, and GPU host initialization. | FEM CPU | Regression source added; managed native test not yet run. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/backends/fem/tests/cpu_threads_contract.cpp#L315) |
 | Shared validation rule | `backends/fem/core/demag_linear_solve_validation.cpp` | `validate_demag_linear_solve_result` | Accepts finite in-tolerance residuals within the iteration cap when the solver or an independent certificate establishes convergence. | FEM CPU/GPU | Existing shared contract; the device-HYPRE corrupted-potential regression passed managed RED/GREEN with the correction described in section 5.1. | [source](https://github.com/MateuszZelent/fullmag/blob/51466dfe5d97738859ed8db47fe0c1293845bd30/backends/fem/core/demag_linear_solve_validation.cpp#L9) |

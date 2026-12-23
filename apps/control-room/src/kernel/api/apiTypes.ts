@@ -92,6 +92,10 @@ export type SessionSummaryResource =
     session_epoch?: number | string | null;
     session_scope?: string | null;
   };
+export type SessionThumbnailUploadRequest =
+  components["schemas"]["SessionThumbnailUploadRequest"];
+export type SessionThumbnailUploadResponse =
+  components["schemas"]["SessionThumbnailUploadResponse"];
 export type SessionListResource = Omit<
   components["schemas"]["SessionListResource"],
   "sessions"
@@ -1684,6 +1688,12 @@ export type BinaryResourceResult<TData, TMetadata = unknown> =
     };
 
 export interface RequestOptions {
+  /**
+   * Optional explicit session ID override for `/v2/sessions/current/...` paths
+   * so atomic multi-session activation can populate a new slot before switching
+   * the global active session in the UI.
+   */
+  sessionId?: string;
   /**
    * Canonical session, scientific epoch and request_scope_epoch identity used for
    * coalescing and the x-fullmag-session-scope HTTP precondition header.

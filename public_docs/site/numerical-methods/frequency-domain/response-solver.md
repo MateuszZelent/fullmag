@@ -226,7 +226,9 @@ for divergence-free modes) via Blue/LAPACK scaled multi-block reductions in one 
     `periodic_airbox_k0` sweeps; it fails closed on CPU, on nonzero-$\mathbf k$ Floquet boundaries,
     on Fredkin–Koehler FEM/BEM demag, or when the post-analysis VRAM estimate exceeds budget.
   - `"gpu_operator_host_krylov"` requires GPU; `"schur_reduced"` requires `periodic_airbox_k0` or
-    `floquet_airbox`; `"dense_reference"` requires non-periodic CPU validation.
+    `floquet_airbox`.
+  - Explicit selection of `"dense_reference"` is always rejected: the runner has no dense assembly
+    of the linearized LLG operator.
   - Explicit selection of `"cpu_sparse_direct"`, `"full_coupled_field_split"`, `"modal_reduced"`, or
     `"gpu_device_krylov"` fails closed until runtime qualification for those routes is enabled.
 

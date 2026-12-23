@@ -1064,9 +1064,9 @@ def _voxelize_imported_geometry(
         )
 
     dx, dy, dz = cell_size
-    if not np.isclose(dx, dy) or not np.isclose(dx, dz):
-        raise NotImplementedError(
-            "initial STL voxelization scaffold supports only isotropic cell size"
+    if dx <= 0.0 or dy <= 0.0 or dz <= 0.0:
+        raise ValueError(
+            f"STL voxelization cell_size entries must be strictly positive, got {cell_size}"
         )
 
     try:
@@ -1091,19 +1091,39 @@ def _voxelize_imported_geometry(
             return _voxelize_stl_without_trimesh(path, (dx, dy, dz), scale=scale)
 
     mesh = trimesh.load_mesh(path, force="mesh")
-    if not np.allclose(scale_xyz, 1.0):
+    isotropic = bool(
+        np.isclose(dx, dy, rtol=1e-9, atol=0.0) and np.isclose(dx, dz, rtol=1e-9, atol=0.0)
+    )
+    if isotropic:
+        if not np.allclose(scale_xyz, 1.0):
+            mesh = mesh.copy()
+            scale_transform = np.eye(4, dtype=np.float64)
+            scale_transform[0, 0] = scale_xyz[0]
+            scale_transform[1, 1] = scale_xyz[1]
+            scale_transform[2, 2] = scale_xyz[2]
+            mesh.apply_transform(scale_transform)
+        voxel_grid = mesh.voxelized(dx).fill()
+        translation = np.asarray(voxel_grid.transform[:3, 3], dtype=np.float64)
+    else:
+        # Map physical STL coordinates into dimensionless unit-voxel space
+        # (u, v, w) = (x*sx/dx, y*sy/dy, z*sz/dz), voxelize at pitch=1.0,
+        # and scale the voxel origin back by (dx, dy, dz).
         mesh = mesh.copy()
-        scale_transform = np.eye(4, dtype=np.float64)
-        scale_transform[0, 0] = scale_xyz[0]
-        scale_transform[1, 1] = scale_xyz[1]
-        scale_transform[2, 2] = scale_xyz[2]
-        mesh.apply_transform(scale_transform)
-    voxel_grid = mesh.voxelized(dx).fill()
+        aniso_transform = np.eye(4, dtype=np.float64)
+        aniso_transform[0, 0] = scale_xyz[0] / dx
+        aniso_transform[1, 1] = scale_xyz[1] / dy
+        aniso_transform[2, 2] = scale_xyz[2] / dz
+        mesh.apply_transform(aniso_transform)
+        voxel_grid = mesh.voxelized(1.0).fill()
+        unit_translation = np.asarray(voxel_grid.transform[:3, 3], dtype=np.float64)
+        translation = np.asarray(
+            [unit_translation[0] * dx, unit_translation[1] * dy, unit_translation[2] * dz],
+            dtype=np.float64,
+        )
     matrix = np.asarray(voxel_grid.matrix, dtype=np.bool_)
     # trimesh exposes dense voxel grids in (x, y, z) order, while the rest of
     # Fullmag uses canonical (z, y, x) masks so flattening stays x-fastest.
     matrix = np.transpose(matrix, (2, 1, 0))
-    translation = np.asarray(voxel_grid.transform[:3, 3], dtype=np.float64)
 
     return VoxelMaskData(
         mask=matrix,

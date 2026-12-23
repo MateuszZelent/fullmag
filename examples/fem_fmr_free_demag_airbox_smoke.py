@@ -1,8 +1,9 @@
 """FEM free-boundary FMR/eigenmodes smoke with demag airbox.
 
 This example computes ordinary free-boundary modal FMR modes for a small
-Permalloy film. It relaxes the equilibrium state first, then assembles the FEM
-linearized-LLG eigenproblem with demag enabled through a Poisson-Robin airbox.
+Permalloy film. It relaxes the equilibrium state first, then solves the native
+gyrotropic linearized-LLG eigenproblem for the modes nearest a target frequency,
+with static and dynamic demag on a Poisson-Robin airbox.
 
 Usage:
     just fem-fmr-free-demag-airbox-example
@@ -23,11 +24,13 @@ import fullmag as fm
 
 N_MODES = 8
 APPLIED_B_T = (0.05, 0.0, 0.0)
+TARGET_FREQUENCY_HZ = 5.0e9
 
 
 study = fm.study("fem_fmr_free_demag_airbox_smoke")
 study.engine("fem")
 study.device("cpu", precision="double")
+study.mode("strict")
 study.universe(
     mode="auto",
     size=(180e-9, 180e-9, 90e-9),
@@ -61,10 +64,14 @@ study.stages.add_relax(
 )
 study.stages.add_eigenmodes(
     count=N_MODES,
-    target="lowest",
+    target="nearest",
+    target_frequency=TARGET_FREQUENCY_HZ,
+    operator="full_2x2",
     include_demag=True,
     equilibrium_source="relax",
     normalization="unit_l2",
     damping_policy="ignore",
+    k_vector=(0.0, 0.0, 0.0),
     bc="free",
+    magnetostatic_bc="open_airbox_k0",
 )

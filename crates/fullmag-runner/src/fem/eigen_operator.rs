@@ -1175,7 +1175,7 @@ fn dmi_element_2x2_block(
     block
 }
 
-fn has_any_dmi(plan: &FemEigenPlanIR) -> bool {
+pub(super) fn has_any_dmi(plan: &FemEigenPlanIR) -> bool {
     plan.interfacial_dmi.is_some_and(|v| v != 0.0)
         || plan.bulk_dmi.is_some_and(|v| v != 0.0)
         || plan.material.interfacial_dmi.is_some_and(|v| v != 0.0)

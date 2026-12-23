@@ -1,3 +1,4 @@
+import { rewriteSessionScopedApiPath } from "./apiRuntimeTarget";
 import { openApiV2Path } from "./generated/openapi-v2-paths";
 
 export const API_CONTRACT_VERSION_HEADER = "x-api-contract-version";
@@ -174,6 +175,22 @@ export const SESSION_CURRENT_PATH = openApiV2Path(
 export const SESSION_STATUS_PATH = openApiV2Path(
   "/v2/sessions/current/status",
 );
+
+export const SESSION_THUMBNAIL_PATH = openApiV2Path(
+  "/v2/sessions/current/thumbnail",
+);
+
+/** Revision-stamped thumbnail URL for a live session, scoped to `{session_id}`. */
+export function sessionThumbnailUrl(
+  baseUrl: string,
+  sessionId: string,
+  revision?: string | null,
+): string {
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const path = rewriteSessionScopedApiPath(SESSION_THUMBNAIL_PATH, sessionId);
+  const base = `${normalizedBase}${path}`;
+  return revision ? `${base}?v=${encodeURIComponent(revision)}` : base;
+}
 
 export const SESSION_GPU_RESERVATION_PATH = openApiV2Path(
   "/v2/sessions/current/gpu-reservation",
@@ -1095,12 +1112,24 @@ export const ANALYSIS_POSTPROCESSING_DEFINITIONS_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/postprocessing/definitions",
 );
 
+export const ANALYSIS_TRAJECTORY_LIST_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/postprocessing/trajectories/list",
+);
+
 export const ANALYSIS_TRAJECTORY_INSPECT_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/postprocessing/trajectories/inspect",
 );
 
 export const ANALYSIS_TRAJECTORY_RUN_PATH = openApiV2Path(
   "/v2/sessions/current/analysis/postprocessing/trajectories/run",
+);
+
+export const ANALYSIS_TRAJECTORY_SCAN_FOLDER_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/postprocessing/trajectories/scan-folder",
+);
+
+export const ANALYSIS_TRAJECTORY_FRAME_PATH = openApiV2Path(
+  "/v2/sessions/current/analysis/postprocessing/trajectories/frame",
 );
 
 export const ANALYSIS_POSTPROCESSING_DEFINITION_PATH = openApiV2Path(
@@ -1461,15 +1490,25 @@ export const PROJECT_STUDY_RESULT_TOPOLOGY_PATH = `${PROJECT_STUDY_RESULT_STATE_
 export const PROJECT_STUDY_RESULT_SUPPORT_PATH = `${PROJECT_STUDY_RESULT_STATE_PATH}/support` as const;
 export const PROJECT_STUDY_RESULT_SCALARS_PATH = `${PROJECT_STUDY_RESULT_STATE_PATH}/scalars` as const;
 
-// Sessionless Analyze Studio data-plane, workspace directory browsing, and sidecar persistence routes
-// (registered in crates/fullmag-api and awaiting managed OpenAPI export).
-export const WORKSPACE_BROWSE_PATH = "/v2/workspace/browse";
+// Sessionless Analyze Studio data-plane, workspace directory browsing, and sidecar persistence routes.
+export const WORKSPACE_BROWSE_PATH = openApiV2Path(
+  "/v2/workspace/browse",
+);
 export const ANALYSIS_SESSIONLESS_TRAJECTORIES_BASE_PATH = "/v2/analysis/postprocessing/trajectories";
+export const ANALYSIS_SESSIONLESS_TRAJECTORY_LIST_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/trajectories/list",
+);
 export const ANALYSIS_SESSIONLESS_TRAJECTORY_INSPECT_PATH = openApiV2Path(
   "/v2/analysis/postprocessing/trajectories/inspect",
 );
 export const ANALYSIS_SESSIONLESS_TRAJECTORY_RUN_PATH = openApiV2Path(
   "/v2/analysis/postprocessing/trajectories/run",
+);
+export const ANALYSIS_SESSIONLESS_TRAJECTORY_SCAN_FOLDER_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/trajectories/scan-folder",
+);
+export const ANALYSIS_SESSIONLESS_TRAJECTORY_FRAME_PATH = openApiV2Path(
+  "/v2/analysis/postprocessing/trajectories/frame",
 );
 export const ANALYSIS_FEM_TRAJECTORY_MODE_PATH = openApiV2Path(
   "/v2/analysis/postprocessing/trajectories/fem-mode",
@@ -1481,7 +1520,9 @@ export const ANALYSIS_RUN_RECOVER_MODAL_PUBLICATION_PATH = openApiV2Path(
 export const ANALYSIS_RUN_HYSTERESIS_SUPERVISOR_LOG_PATH = openApiV2Path(
   "/v2/analysis/runs/{run_id}/hysteresis/{stage_id}/supervisor-log",
 );
-export const ANALYSIS_SIDECAR_PERSISTENCE_PATH = "/v2/analysis/persistence/sidecar";
+export const ANALYSIS_SIDECAR_PERSISTENCE_PATH = openApiV2Path(
+  "/v2/analysis/persistence/sidecar",
+);
 
 export const PROJECT_SOLUTION_SET_DISCOVERY_PATH = openApiV2Path(
   "/v2/persistence/projects/{project_id}/runs/{run_id}/solution-sets",

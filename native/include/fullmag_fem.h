@@ -4376,6 +4376,11 @@ typedef struct fullmag_fem_frequency_domain_linearization_physics_v1 {
     uint32_t struct_size;   /* sizeof(fullmag_fem_frequency_domain_linearization_physics_v1) == 104 */
     uint32_t flags;         /* Reserved, must be 0. */
     uint32_t reserved;      /* Reserved, must be 0. */
+    /* Per-node exchange dual-to-field conversion factor:
+     *   inv_w[u] = |C(u)| / (sum_{v in C(u)} mu_0 * M_{s,v} * V_v)   [m/(A*J)]
+     * where C(u) is the periodic equivalence class of node u (|C(u)| == 1 for interior/open nodes).
+     * Combined with the native periodic seam average (1 / |C(u)|) * sum_{v in C(u)} inv_w[v] * r_v,
+     * this divides the summed class dual residual by the exact total class magnetic moment M_C. */
     const double *exchange_inv_mu0_ms_volume;        /* nullable; len == node_count [m/(A*J)] */
     uint64_t exchange_inv_mu0_ms_volume_len;
     const double *static_h_eff_parallel_a_per_m;     /* nullable; len == node_count [A/m] */

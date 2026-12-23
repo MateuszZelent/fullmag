@@ -2780,14 +2780,30 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     const DrivenResponseP1CpuRows *p1_rows = nullptr
 ) {
     if (request == nullptr || out_result == nullptr) {
+        if (out_result != nullptr) {
+            *out_result = {};
+        }
         fullmag_fem_set_global_error(
             "fullmag_fem_frequency_domain_solve_driven_response requires non-null request and out_result");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    *out_result = {};
 
+    try {
     namespace fd = fullmag::fem::frequency_domain;
+    const bool has_extended_abi_options =
+        artifact_identity != nullptr ||
+        direct_options != nullptr ||
+        linearization_physics != nullptr;
+    if (has_extended_abi_options &&
+        (request->abi_version == 0 ||
+         request->struct_size != sizeof(fullmag_fem_frequency_domain_driven_response_request))) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_frequency_domain_solve_driven_response extended ABI entry points require explicit request abi_version and full struct_size");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
     const bool strict_request_contract =
-        request->abi_version != 0 || request->struct_size != 0;
+        has_extended_abi_options || request->abi_version != 0 || request->struct_size != 0;
     if (request->abi_version != 0 &&
         request->abi_version != 9u &&
         request->abi_version != FULLMAG_FEM_FREQUENCY_DOMAIN_V16_ABI_VERSION &&
@@ -2955,6 +2971,18 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
             linearization_physics->observable_node_volumes_m3;
         native_linearization_physics.observable_node_volumes_m3_len =
             linearization_physics->observable_node_volumes_m3_len;
+        if (linearization_physics->excitation_kind != nullptr) {
+            constexpr std::size_t kMaxExcitationKindBytes = 128u;
+            const void *nul = std::memchr(
+                linearization_physics->excitation_kind,
+                '\0',
+                kMaxExcitationKindBytes);
+            if (nul == nullptr) {
+                fullmag_fem_set_global_error(
+                    "fullmag_fem_frequency_domain_solve_driven_response_v15 received unterminated or overlong excitation_kind");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+        }
         native_linearization_physics.excitation_kind =
             linearization_physics->excitation_kind;
         native_request.linearization_physics = &native_linearization_physics;
@@ -3149,6 +3177,12 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         request->periodic_airbox_magnetostatic_periodic_node_pair_count;
     if (request->periodic_airbox_magnetostatic_periodic_node_pair_count > 0 &&
         request->periodic_airbox_magnetostatic_periodic_node_pairs != nullptr) {
+        if (request->periodic_airbox_magnetostatic_periodic_node_pair_count >
+            std::numeric_limits<std::size_t>::max() / 2u) {
+            fullmag_fem_set_global_error(
+                "periodic_airbox_magnetostatic_periodic_node_pair_count overflows size_t");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
         frequency_domain_periodic_airbox_magnetostatic_periodic_node_pairs.reserve(
             static_cast<std::size_t>(
                 request->periodic_airbox_magnetostatic_periodic_node_pair_count * 2));
@@ -3327,6 +3361,12 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
             request->mfem_static_periodic_node_pair_count;
         if (request->mfem_static_periodic_node_pair_count > 0 &&
             request->mfem_static_periodic_node_pairs != nullptr) {
+            if (request->mfem_static_periodic_node_pair_count >
+                std::numeric_limits<std::size_t>::max() / 2u) {
+                fullmag_fem_set_global_error(
+                    "mfem_static_periodic_node_pair_count overflows size_t");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
             frequency_domain_static_periodic_node_pairs.reserve(
                 static_cast<std::size_t>(
                     request->mfem_static_periodic_node_pair_count * 2));
@@ -3471,6 +3511,21 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     fd::release_driven_frequency_response_result(&native_result);
     fullmag_fem_clear_global_error();
     return FULLMAG_FEM_OK;
+    } catch (const std::bad_alloc &) {
+        fullmag_fem_frequency_domain_solve_result_release(out_result);
+        fullmag_fem_set_global_error(
+            "out of memory in fullmag_fem_frequency_domain_solve_driven_response");
+        return FULLMAG_FEM_ERR_INTERNAL;
+    } catch (const std::exception &ex) {
+        fullmag_fem_frequency_domain_solve_result_release(out_result);
+        fullmag_fem_set_global_error(ex.what());
+        return FULLMAG_FEM_ERR_INTERNAL;
+    } catch (...) {
+        fullmag_fem_frequency_domain_solve_result_release(out_result);
+        fullmag_fem_set_global_error(
+            "unhandled C++ exception in fullmag_fem_frequency_domain_solve_driven_response");
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
 }
 
 int fullmag_fem_frequency_domain_solve_driven_response_with_identity_v1(
@@ -3479,6 +3534,9 @@ int fullmag_fem_frequency_domain_solve_driven_response_with_identity_v1(
     fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
     fullmag_fem_frequency_domain_solve_result *out_result)
 {
+    if (out_result != nullptr) {
+        *out_result = {};
+    }
     if (fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
         return FULLMAG_FEM_ERR_INVALID;
     }
@@ -3493,6 +3551,9 @@ int fullmag_fem_frequency_domain_solve_driven_response_v14(
     const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
     fullmag_fem_frequency_domain_solve_result *out_result)
 {
+    if (out_result != nullptr) {
+        *out_result = {};
+    }
     if (identity != nullptr &&
         fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
         return FULLMAG_FEM_ERR_INVALID;
@@ -3513,6 +3574,9 @@ int fullmag_fem_frequency_domain_solve_driven_response_v15(
     const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics,
     fullmag_fem_frequency_domain_solve_result *out_result)
 {
+    if (out_result != nullptr) {
+        *out_result = {};
+    }
     if (identity != nullptr &&
         fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
         return FULLMAG_FEM_ERR_INVALID;

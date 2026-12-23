@@ -249,6 +249,12 @@ fn build_session_and_model_core_routes(
             get(handlers::sessions::get_status),
         )
         .route(
+            "/v2/sessions/current/thumbnail",
+            get(handlers::sessions::thumbnail::get_thumbnail)
+                .put(handlers::sessions::thumbnail::put_thumbnail)
+                .layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
             "/v2/sessions/current/files",
             get(handlers::sessions::files::list_session_files)
                 .delete(handlers::sessions::files::delete_session_file),
@@ -2245,6 +2251,8 @@ async fn list_sessions(
                 session_scope_for_live_snapshot(&state.request_scope_instance_id, epoch, snapshot);
             let is_current = current_id.as_deref() == Some(session_id.as_str())
                 || (current_id.is_none() && Arc::ptr_eq(&ctx, &state.bound_session));
+            let (has_thumbnail, thumbnail_revision) =
+                handlers::sessions::thumbnail::summarize_session_thumbnail(&ctx, snapshot).await;
             seen_ids.insert(snapshot.session.session_id.clone());
             sessions.push(crate::schemas::sessions::SessionSummaryResource {
                 session_id: snapshot.session.session_id.clone(),
@@ -2253,6 +2261,8 @@ async fn list_sessions(
                 current: is_current,
                 session_epoch: Some(epoch),
                 session_scope: Some(session_scope),
+                has_thumbnail,
+                thumbnail_revision,
             });
         }
     }
@@ -2271,6 +2281,12 @@ async fn list_sessions(
                 );
                 let is_current = current_id.is_none()
                     || current_id.as_deref() == Some(snapshot.session.session_id.as_str());
+                let (has_thumbnail, thumbnail_revision) =
+                    handlers::sessions::thumbnail::summarize_session_thumbnail(
+                        &state.bound_session,
+                        snapshot,
+                    )
+                    .await;
                 sessions.push(crate::schemas::sessions::SessionSummaryResource {
                     session_id: snapshot.session.session_id.clone(),
                     name: snapshot.session.problem_name.clone(),
@@ -2278,6 +2294,8 @@ async fn list_sessions(
                     current: is_current,
                     session_epoch: Some(epoch),
                     session_scope: Some(session_scope),
+                    has_thumbnail,
+                    thumbnail_revision,
                 });
             }
         }

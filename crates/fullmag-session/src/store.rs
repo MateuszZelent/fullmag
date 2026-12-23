@@ -16,7 +16,7 @@
 //! └── recovery/        // crash recovery snapshots
 //! ```
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1004,7 +1004,7 @@ impl SessionStore {
     /// key for another payload fails closed.  The application/coordinator
     /// remains responsible for creating the run manifest and scheduling work.
     pub fn commit_run_intent(&self, intent: &FmsRunIntent) -> Result<RunIntentCommitDisposition> {
-        self.commit_run_intent_with_optional_backlog_limit(intent, None)
+        self.commit_run_intent_with_optional_backlog_limit(intent, None, false)
     }
 
     /// Publish an accepted Submit intent while enforcing a durable bound on
@@ -1015,13 +1015,38 @@ impl SessionStore {
         intent: &FmsRunIntent,
         limit: std::num::NonZeroUsize,
     ) -> Result<RunIntentCommitDisposition> {
-        self.commit_run_intent_with_optional_backlog_limit(intent, Some(limit))
+        self.commit_run_intent_with_optional_backlog_limit(intent, Some(limit), false)
+    }
+
+    /// Store the exact immutable input batch and publish its RunIntent under
+    /// the same writer. The batch verifies every object, so publication can
+    /// use that proof without reading the data back under the lease.
+    pub fn commit_run_intent_with_payloads(
+        &self,
+        intent: &FmsRunIntent,
+        payloads: &[&[u8]],
+        backlog_limit: Option<std::num::NonZeroUsize>,
+    ) -> Result<RunIntentCommitDisposition> {
+        intent.validate()?;
+        let _lease = self.write_transaction()?;
+        let expected = intent.definition_object_ref.iter()
+            .chain(&intent.study_object_ref)
+            .chain(&intent.study_catalog_object_ref)
+            .chain(intent.asset_object_refs.values())
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        let stored = self.cas.put_batch_for_run_intent(payloads)?;
+        if stored.iter().map(String::as_str).collect::<BTreeSet<_>>() != expected {
+            anyhow::bail!("stored batch does not match the run intent object references");
+        }
+        self.commit_run_intent_with_optional_backlog_limit(intent, backlog_limit, true)
     }
 
     fn commit_run_intent_with_optional_backlog_limit(
         &self,
         intent: &FmsRunIntent,
         limit: Option<std::num::NonZeroUsize>,
+        batch_verified: bool,
     ) -> Result<RunIntentCommitDisposition> {
         intent.validate()?;
         let json = serde_json::to_vec_pretty(intent)?;
@@ -1029,25 +1054,27 @@ impl SessionStore {
             anyhow::bail!("run intent exceeds metadata budget");
         }
         let _lease = self.write_transaction()?;
-        if let Some(object_ref) = intent.definition_object_ref.as_deref() {
-            self.cas
-                .get(object_ref)?
-                .with_context(|| format!("run definition object `{object_ref}` is missing"))?;
-        }
-        if let Some(object_ref) = intent.study_object_ref.as_deref() {
-            self.cas
-                .get(object_ref)?
-                .with_context(|| format!("run study object `{object_ref}` is missing"))?;
-        }
-        if let Some(object_ref) = intent.study_catalog_object_ref.as_deref() {
-            self.cas
-                .get(object_ref)?
-                .with_context(|| format!("run study catalog object `{object_ref}` is missing"))?;
-        }
-        for object_ref in intent.asset_object_refs.values() {
-            self.cas
-                .get(object_ref)?
-                .with_context(|| format!("run asset object `{object_ref}` is missing"))?;
+        if !batch_verified {
+            if let Some(object_ref) = intent.definition_object_ref.as_deref() {
+                self.cas
+                    .verified_length(object_ref)?
+                    .with_context(|| format!("run definition object `{object_ref}` is missing"))?;
+            }
+            if let Some(object_ref) = intent.study_object_ref.as_deref() {
+                self.cas
+                    .verified_length(object_ref)?
+                    .with_context(|| format!("run study object `{object_ref}` is missing"))?;
+            }
+            if let Some(object_ref) = intent.study_catalog_object_ref.as_deref() {
+                self.cas
+                    .verified_length(object_ref)?
+                    .with_context(|| format!("run study catalog object `{object_ref}` is missing"))?;
+            }
+            for object_ref in intent.asset_object_refs.values() {
+                self.cas
+                    .verified_length(object_ref)?
+                    .with_context(|| format!("run asset object `{object_ref}` is missing"))?;
+            }
         }
         if let Some(existing) = self.find_run_intent_unlocked(&intent.idempotency_key)? {
             if existing.payload_sha256 == intent.payload_sha256
@@ -8468,6 +8495,40 @@ mod tests {
             .insert("asset-1".into(), "d".repeat(64));
         assert!(store.commit_run_intent(&missing_asset).is_err());
         assert!(store.read_run_intent("run-7").unwrap().is_none());
+    }
+
+    #[test]
+    fn run_intent_batch_requires_exact_objects_and_preserves_idempotent_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(temp.path()).unwrap();
+        let bytes = b"packed runtime";
+        let hash = crate::cas::hex_sha256(bytes);
+        let mut intent = FmsRunIntent::new(
+            "run-packed",
+            "submit-packed",
+            serde_json::json!({
+                "run_id": "run-packed",
+                "immutable_assets": [{"asset_id": "runtime", "content_sha256": hash}]
+            }),
+        );
+        intent.asset_object_refs.insert("runtime".into(), hash.clone());
+        assert!(store.commit_run_intent_with_payloads(&intent, &[b"wrong"], None).is_err());
+        assert!(store.read_run_intent("run-packed").unwrap().is_none());
+        crate::durability::fail_publication_after(1);
+        assert!(store.commit_run_intent_with_payloads(&intent, &[bytes], None).is_err());
+        assert!(store.read_run_intent("run-packed").unwrap().is_none());
+        assert_eq!(store.cas().get(&hash).unwrap().as_deref(), Some(bytes.as_slice()));
+        assert!(store.cas().pinned_refs().unwrap().is_empty());
+        assert_eq!(
+            store.commit_run_intent_with_payloads(&intent, &[bytes], None).unwrap(),
+            RunIntentCommitDisposition::Accepted,
+        );
+        assert_eq!(
+            store.commit_run_intent_with_payloads(&intent, &[bytes], None).unwrap(),
+            RunIntentCommitDisposition::Replayed { run_id: "run-packed".into() },
+        );
+        std::fs::write(temp.path().join("objects/sha256").join(hash), b"corrupt bytes!").unwrap();
+        assert!(store.commit_run_intent_with_payloads(&intent, &[bytes], None).is_err());
     }
 
     #[test]

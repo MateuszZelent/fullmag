@@ -1735,8 +1735,36 @@ pub(crate) fn resolve_with_registry_for_plan(
                     ),
                 }
             }
-            BackendPlanIR::FemFrequencyResponse(_) => {
-                resolve_fem_engine_with_registry(problem, registry, explicit_selection, None, false)
+            BackendPlanIR::FemFrequencyResponse(response) => {
+                let mut resolved = resolve_fem_engine_with_registry(
+                    problem,
+                    registry,
+                    explicit_selection,
+                    None,
+                    false,
+                )?;
+                if response.requested_device == fullmag_ir::ExecutionDevice::Auto
+                    && matches!(resolved.engine, DispatchEngine::Fem(FemEngine::NativeGpu))
+                {
+                    if let Some(reason) = crate::frequency_response::production_gpu_frequency_response_rejection_reason(response) {
+                        resolved.engine = DispatchEngine::Fem(FemEngine::CpuNative);
+                        resolved.resolved_device = "cpu".to_string();
+                        resolved.runtime_family = None;
+                        resolved.worker = None;
+                        if resolved.fallback.is_none() {
+                            resolved.fallback = Some(crate::types::ResolvedFallback {
+                                occurred: true,
+                                original_engine: "fem_frequency_response_production_gpu".to_string(),
+                                fallback_engine: "fem_frequency_response_production_cpu".to_string(),
+                                reason: reason.to_string(),
+                                message: format!(
+                                    "Auto FEM frequency response fell back from GPU to CPU: {reason}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                Ok(resolved)
             }
             BackendPlanIR::FemWaveguideOrbit(_) => {
                 resolve_fem_nonlinear_orbit_runtime(problem, Some(registry))
@@ -1848,8 +1876,26 @@ pub(crate) fn resolve_with_registry_for_plan(
             BackendPlanIR::FemWaveguideOrbit(_) => {
                 resolve_fem_nonlinear_orbit_runtime(problem, None)
             }
-            BackendPlanIR::FemFrequencyResponse(_) => {
-                let resolution = resolve_fem_engine_with_trail(problem)?;
+            BackendPlanIR::FemFrequencyResponse(response) => {
+                let mut resolution = resolve_fem_engine_with_trail(problem)?;
+                if response.requested_device == fullmag_ir::ExecutionDevice::Auto
+                    && resolution.engine == FemEngine::NativeGpu
+                {
+                    if let Some(reason) = crate::frequency_response::production_gpu_frequency_response_rejection_reason(response) {
+                        resolution.engine = FemEngine::CpuNative;
+                        if resolution.fallback.is_none() {
+                            resolution.fallback = Some(crate::types::ResolvedFallback {
+                                occurred: true,
+                                original_engine: "fem_frequency_response_production_gpu".to_string(),
+                                fallback_engine: "fem_frequency_response_production_cpu".to_string(),
+                                reason: reason.to_string(),
+                                message: format!(
+                                    "Auto FEM frequency response fell back from GPU to CPU: {reason}"
+                                ),
+                            });
+                        }
+                    }
+                }
                 Ok(DispatchEngineResolution {
                     engine: DispatchEngine::Fem(resolution.engine),
                     fallback: resolution.fallback,

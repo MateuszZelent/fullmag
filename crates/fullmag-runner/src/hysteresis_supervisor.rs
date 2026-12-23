@@ -95,6 +95,17 @@ pub struct HysteresisSupervisorEventMetrics {
     pub delta_e_struct_rel: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_torque: Option<f64>,
+    /// Smallest eigenvalue of the tangent-space energy Hessian, in field units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_min_apm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_residual_apm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_tolerance_apm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hessian_applications: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_verdict: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -140,6 +151,10 @@ pub struct HysteresisSupervisorSummary {
     pub thermal_kick_qualified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_kick_unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub stability_test_qualified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability_test_unavailable_reason: Option<String>,
     pub preflight_symmetry_risk: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preflight_realism_applied: Vec<String>,
@@ -149,7 +164,14 @@ pub struct HysteresisSupervisorSummary {
     pub solver_escalations: u64,
     pub saddle_probes: u64,
     pub saddle_escapes: u64,
+    /// States whose stability test gave the minimum verdict. Nothing else certifies.
     pub minima_certified: u64,
+    #[serde(default)]
+    pub stability_tests: u64,
+    #[serde(default)]
+    pub saddles_detected: u64,
+    #[serde(default)]
+    pub stability_undetermined: u64,
     pub thermal_kicks: u64,
     pub advisories: u64,
     pub estimated_points_saved: i64,
@@ -173,6 +195,8 @@ impl HysteresisSupervisorSummary {
             energy_lyapunov_disabled_reason: planned.energy_lyapunov_disabled_reason.clone(),
             thermal_kick_qualified: planned.thermal_kick_qualified,
             thermal_kick_unavailable_reason: planned.thermal_kick_unavailable_reason.clone(),
+            stability_test_qualified: planned.stability_test_qualified,
+            stability_test_unavailable_reason: planned.stability_test_unavailable_reason.clone(),
             preflight_symmetry_risk: planned.preflight_symmetry_risk,
             preflight_realism_applied: planned.preflight_realism_applied.clone(),
             rollbacks: 0,
@@ -182,6 +206,9 @@ impl HysteresisSupervisorSummary {
             saddle_probes: 0,
             saddle_escapes: 0,
             minima_certified: 0,
+            stability_tests: 0,
+            saddles_detected: 0,
+            stability_undetermined: 0,
             thermal_kicks: 0,
             advisories: 0,
             estimated_points_saved: 0,
@@ -253,6 +280,9 @@ impl HysteresisSupervisorRecorder {
         prior.summary.thermal_kick_qualified = new_planned.thermal_kick_qualified;
         prior.summary.thermal_kick_unavailable_reason =
             new_planned.thermal_kick_unavailable_reason.clone();
+        prior.summary.stability_test_qualified = new_planned.stability_test_qualified;
+        prior.summary.stability_test_unavailable_reason =
+            new_planned.stability_test_unavailable_reason.clone();
         prior.summary.preflight_symmetry_risk = new_planned.preflight_symmetry_risk;
         for applied in &new_planned.preflight_realism_applied {
             if !prior
@@ -1479,7 +1509,14 @@ pub fn is_hard_axis_unloading_saddle_locked(
     }
 }
 
-/// Variational acceptance threshold for Mode 1 T=0 saddle escape probes.
+/// Acceptance threshold after the stability test proved that a lower state exists:
+/// a strict decrease above summation roundoff.
+#[inline]
+pub fn proven_saddle_accept_drop_j(base: &PointEnergySnapshot, total_moment_am2: f64) -> f64 {
+    1.0e-12 * characteristic_energy_scale_j(base, total_moment_am2)
+}
+
+/// Variational acceptance threshold for the search kick on lanes without a stability test.
 #[inline]
 pub fn variational_accept_drop_j(
     base: &PointEnergySnapshot,
@@ -2023,6 +2060,8 @@ mod tests {
             budget: fullmag_ir::SupervisorBudgetIR::default(),
             thermal_kick_qualified: true,
             thermal_kick_unavailable_reason: None,
+            stability_test_qualified: true,
+            stability_test_unavailable_reason: None,
             energy_lyapunov_enabled: true,
             energy_lyapunov_disabled_reason: None,
             suppress_auto_posthoc_refinement: true,

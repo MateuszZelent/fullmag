@@ -23,6 +23,7 @@ impl utoipa::OpenApi for ApiDoc {
         doc.merge(ApiDocPart12::openapi());
         doc.merge(ApiDocStudySweeps::openapi());
         doc.merge(ApiDocParametricCube::openapi());
+        doc.merge(ApiDocSessionlessAnalysis::openapi());
         doc.merge(crate::router_v2::handlers::platform::microlab::RunnerApi::openapi());
         doc
     }
@@ -51,6 +52,8 @@ impl utoipa::OpenApi for ApiDoc {
         crate::router_v2::handlers::platform::realtime::ws_current_live,
         crate::router_v2::handlers::sessions::create,
         crate::router_v2::handlers::sessions::status::get_status,
+        crate::router_v2::handlers::sessions::thumbnail::get_thumbnail,
+        crate::router_v2::handlers::sessions::thumbnail::put_thumbnail,
         crate::router_v2::handlers::sessions::files::list_session_files,
         crate::router_v2::handlers::sessions::files::upload_session_files,
         crate::router_v2::handlers::sessions::files::mkdir_session_files,
@@ -287,6 +290,8 @@ struct ApiDocPart1;
         crate::schemas::sessions::CreateSessionResponse,
         crate::schemas::sessions::SessionListResource,
         crate::schemas::sessions::SessionSummaryResource,
+        crate::schemas::sessions::SessionThumbnailUploadRequest,
+        crate::schemas::sessions::SessionThumbnailUploadResponse,
         crate::router_v2::handlers::sessions::preview::CreateSessionPreviewRequest,
         crate::schemas::sessions::ScratchSceneSchemaVersion,
         crate::schemas::sessions::ScratchSceneDocumentResource,
@@ -1757,6 +1762,35 @@ struct ApiDocStudySweeps;
 )]
 struct ApiDocParametricCube;
 
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::router_v2::handlers::workspace_items::browse_directory,
+        crate::router_v2::handlers::analysis::sessionless_data::get_analysis_sidecar,
+        crate::router_v2::handlers::analysis::sessionless_data::put_analysis_sidecar,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::list_postprocessing_trajectories,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::scan_postprocessing_folder,
+        crate::router_v2::handlers::analysis::trajectory_postprocessing::get_postprocessing_trajectory_frame,
+    ),
+    components(schemas(
+        crate::schemas::analysis_sessionless::WorkspaceBrowseEntryKind,
+        crate::schemas::analysis_sessionless::WorkspaceBrowseEntry,
+        crate::schemas::analysis_sessionless::WorkspaceBrowseResponse,
+        crate::schemas::analysis_sessionless::SavedAnalysisRecordDto,
+        crate::schemas::analysis_sessionless::AnalysisSidecarDocument,
+        crate::schemas::trajectory_postprocessing::TrajectoryFileSummary,
+        crate::schemas::trajectory_postprocessing::TrajectoryListResponse,
+        crate::schemas::trajectory_postprocessing::TrajectoryFrameRequest,
+        crate::schemas::trajectory_postprocessing::TrajectoryFrameResponse,
+        crate::schemas::trajectory_postprocessing::TrajectoryFolderScanRequest,
+        crate::schemas::trajectory_postprocessing::FolderScanMemberKind,
+        crate::schemas::trajectory_postprocessing::FolderScanMember,
+        crate::schemas::trajectory_postprocessing::DetectedSweepParameter,
+        crate::schemas::trajectory_postprocessing::TrajectoryFolderScanResponse,
+    ))
+)]
+struct ApiDocSessionlessAnalysis;
+
 pub fn openapi_json() -> Value {
     std::thread::Builder::new()
         .name("fullmag-openapi-schema".to_string())
@@ -1778,6 +1812,31 @@ fn openapi_json_on_large_stack() -> Value {
                 operation["post"]["operationId"] =
                     json!(format!("{action}_sessionless_postprocessing_trajectory"));
                 paths.insert(format!("/v2/analysis/postprocessing/trajectories/{action}"), operation);
+            }
+        }
+        if let Some(mut operation) = paths
+            .get("/v2/sessions/current/analysis/postprocessing/trajectories/list")
+            .cloned()
+        {
+            operation["get"]["operationId"] =
+                json!("list_sessionless_postprocessing_trajectories");
+            paths.insert(
+                "/v2/analysis/postprocessing/trajectories/list".to_string(),
+                operation,
+            );
+        }
+        for (action, session_op_id) in [
+            ("scan-folder", "scan_session_postprocessing_folder"),
+            ("frame", "get_session_postprocessing_trajectory_frame"),
+        ] {
+            let sessionless_path =
+                format!("/v2/analysis/postprocessing/trajectories/{action}");
+            if let Some(mut operation) = paths.get(&sessionless_path).cloned() {
+                operation["post"]["operationId"] = json!(session_op_id);
+                paths.insert(
+                    format!("/v2/sessions/current/analysis/postprocessing/trajectories/{action}"),
+                    operation,
+                );
             }
         }
     }
@@ -3194,6 +3253,34 @@ mod tests {
             "ModeFieldOmittedByRetentionError",
             "StaleEigenModeMeshError",
             "ParametricCubeModeFieldConflictError",
+        ] {
+            assert!(
+                schemas[schema_name].is_object(),
+                "schema {schema_name} must be exported"
+            );
+        }
+    }
+
+    #[test]
+    fn openapi_exposes_sessionless_browse_sidecar_and_trajectory_routes() {
+        let doc = openapi_json();
+        assert!(doc["paths"]["/v2/workspace/browse"]["get"].is_object());
+        assert!(doc["paths"]["/v2/analysis/persistence/sidecar"]["get"].is_object());
+        assert!(doc["paths"]["/v2/analysis/persistence/sidecar"]["put"].is_object());
+        assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/list"]["get"].is_object());
+        assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/scan-folder"]["post"].is_object());
+        assert!(doc["paths"]["/v2/analysis/postprocessing/trajectories/frame"]["post"].is_object());
+        assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/list"]["get"].is_object());
+        assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/scan-folder"]["post"].is_object());
+        assert!(doc["paths"]["/v2/sessions/current/analysis/postprocessing/trajectories/frame"]["post"].is_object());
+
+        let schemas = &doc["components"]["schemas"];
+        for schema_name in [
+            "WorkspaceBrowseResponse",
+            "AnalysisSidecarDocument",
+            "TrajectoryListResponse",
+            "TrajectoryFolderScanResponse",
+            "TrajectoryFrameResponse",
         ] {
             assert!(
                 schemas[schema_name].is_object(),

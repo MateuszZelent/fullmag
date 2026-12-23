@@ -260,7 +260,7 @@ def test_required_contexts_and_proof_output_are_fail_closed() -> None:
         "automatic-results", "qualification-results"
     }
     assert extended["if"] == (
-        "${{ always() && (inputs.qualification || (github.event_name == 'workflow_dispatch' "
+        "${{ always() && (inputs.qualification || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' "
         "&& inputs.contract_scope == 'full')) }}"
     )
     assert 'all(.[]; .result == "success")' in extended["steps"][0]["run"]

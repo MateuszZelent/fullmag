@@ -14529,8 +14529,8 @@
           ],
           "choices_ref": "SUPPORTED_EIGEN_DAMPING_POLICIES",
           "control": "select",
-          "default": "ignore",
-          "default_repr": "'ignore'",
+          "default": "include",
+          "default_repr": "'include'",
           "kind": "positional_or_keyword",
           "meaning": "Damping treatment in the linearized operator",
           "name": "damping_policy",
@@ -36663,8 +36663,8 @@
           ],
           "choices_ref": "SUPPORTED_EIGEN_DAMPING_POLICIES",
           "control": "select",
-          "default": "ignore",
-          "default_repr": "'ignore'",
+          "default": "include",
+          "default_repr": "'include'",
           "kind": "keyword_only",
           "meaning": "Treatment of Gilbert damping in eigenmode/spectral calculation.",
           "name": "damping_policy",
@@ -36922,8 +36922,8 @@
           ],
           "choices_ref": "SUPPORTED_EIGEN_DAMPING_POLICIES",
           "control": "select",
-          "default": "ignore",
-          "default_repr": "'ignore'",
+          "default": "include",
+          "default_repr": "'include'",
           "kind": "keyword_only",
           "meaning": "Treatment of Gilbert damping in eigenmode/spectral calculation.",
           "name": "damping_policy",
@@ -52091,6 +52091,15 @@
           "unit": "Hz"
         },
         {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
           "annotation": "tuple[float, float, float] | None",
           "control": "vec3",
           "default_repr": "None",
@@ -52196,8 +52205,8 @@
           ],
           "choices_ref": "SUPPORTED_EIGEN_DAMPING_POLICIES",
           "control": "select",
-          "default": "ignore",
-          "default_repr": "'ignore'",
+          "default": "include",
+          "default_repr": "'include'",
           "kind": "keyword_only",
           "meaning": "Treatment of Gilbert damping in eigenmode/spectral calculation.",
           "name": "damping_policy",
@@ -55732,7 +55741,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3738",
+      "description": "Promoted choices from fullmag/model/study.py:3780",
       "id": "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES",
       "labels": {
         "per_variant": "Per Variant",
@@ -55744,7 +55753,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3737",
+      "description": "Promoted choices from fullmag/model/study.py:3779",
       "id": "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES",
       "labels": {
         "physics_and_probe": "Physics And Probe",
@@ -55984,7 +55993,7 @@
       ]
     },
     "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:3850",
+      "description": "Promoted choices from fullmag/model/study.py:3892",
       "id": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
       "labels": {
         "cone": "Cone",
@@ -56082,7 +56091,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3836",
+      "description": "Promoted choices from fullmag/model/study.py:3878",
       "id": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56226,7 +56235,7 @@
       ]
     },
     "SUPPORTED_MODAL_STORAGE_PROFILES": {
-      "description": "Promoted choices from fullmag/model/outputs.py:743",
+      "description": "Promoted choices from fullmag/model/outputs.py:741",
       "id": "SUPPORTED_MODAL_STORAGE_PROFILES",
       "labels": {
         "qualification": "Qualification",
@@ -56240,7 +56249,7 @@
       ]
     },
     "SUPPORTED_NUCLEATION_SPOT_PARAMETERS": {
-      "description": "Promoted choices from fullmag/model/study.py:3857",
+      "description": "Promoted choices from fullmag/model/study.py:3899",
       "id": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56434,7 +56443,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_REALISM_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3844",
+      "description": "Promoted choices from fullmag/model/study.py:3886",
       "id": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -56450,7 +56459,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_TOOL_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3843",
+      "description": "Promoted choices from fullmag/model/study.py:3885",
       "id": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -56931,6 +56940,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "9627806ffbd8b46cd718fecb003f56de1ed84d8277e94601d72bc3458a3dc756",
+  "schema_sha256": "3cc3b1c8dc22e0d19fad5c8ff863f022279e72129dceda1d0c665d614793b491",
   "schema_version": "dsl_schema.v1"
 }

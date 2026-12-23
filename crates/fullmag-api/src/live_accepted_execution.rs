@@ -3399,6 +3399,15 @@ fn prepare_live_accepted_with_session_dir(
                 .chain(config.stages.iter_mut().map(|stage| &mut stage.ir)),
             &applied_resolution,
         );
+        let mut capture = capture;
+        fullmag_application::script_source_capture::pack_runtime_files(
+            &mut capture.manifest,
+            &mut capture.files,
+        )
+        .map_err(|error| ApiError::unprocessable_with_code(
+            "accepted_script_runtime_bundle_failed",
+            format!("cannot package the captured Python runtime: {error:#}"),
+        ))?;
         let compiled = fullmag_application::compile_accepted_closed_loop_pipeline(
             config, study.study_id.clone(), effective_scene.revision, defaults.execution_profile.clone(), layers,
             capture.manifest.clone(),
@@ -3590,14 +3599,22 @@ fn prepare_live_accepted_with_session_dir(
                 "gpu" => Some("gpu"),
                 _ => None,
             };
-            crate::accepted_fem_frequency_response_worker::validate_native_runtime(
-                problem,
-                execution_plan,
-                expected_native_device,
-            )
-            .map_err(|error| unsupported(error.to_string()))?;
+            let resolved_fr_device =
+                crate::accepted_fem_frequency_response_worker::validate_native_runtime(
+                    problem,
+                    execution_plan,
+                    expected_native_device,
+                )
+                .map_err(|error| unsupported(error.to_string()))?;
             let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
                 .ok_or_else(|| ApiError::internal("missing response step for output binding"))?;
+            if plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
+                && step.inputs.is_empty()
+            {
+                return Err(unsupported(
+                    "accepted driven response with equilibrium='relax' requires a preceding Relax step input in the Study".into(),
+                ));
+            }
             if !matches!(step.acceptance, fullmag_authoring::StudyAcceptancePolicy::Any)
                 || initial_state.is_some()
                 || solver_profile.is_some()
@@ -3608,33 +3625,47 @@ fn prepare_live_accepted_with_session_dir(
                     "accepted driven response requires Any acceptance and its captured equilibrium M0 (provided or from a preceding Relax stage), without a time-domain initial-state selector, solver profile, CUDA trace or seed".into(),
                 ));
             }
-            // A linked static predecessor has not run yet. Estimate its full
-            // coefficient footprint on a private copy. Never insert estimates
-            // into the accepted plan or relax the worker's M0 validation.
-            let mut sizing_plan;
-            let plan_for_budget = if plan.fe_order == 2
+            // Size a private preflight plan for a predecessor that has not run.
+            // Neither placeholder values nor the provided marker reach the accepted plan.
+            let awaiting_relaxation =
+                plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+            let expand_p2 = plan.fe_order == 2
                 && plan.equilibrium_magnetization.len() == plan.mesh.nodes.len()
-                && step.inputs.iter().any(|input| input.required && matches!(
-                    &input.source, fullmag_authoring::StudyInputSource::StepOutput { port, .. }
-                        if port == "final_state"
-                ))
-            {
-                let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
-                    .map_err(|e| unsupported(e.message))?;
-                sizing_plan = plan.clone();
-                sizing_plan.equilibrium_magnetization = space.expand_initial(&plan.equilibrium_magnetization)
-                    .map_err(|e| unsupported(e.message))?;
-                &sizing_plan
+                && step.inputs.iter().any(|input| {
+                    input.required && matches!(
+                        &input.source,
+                        fullmag_authoring::StudyInputSource::StepOutput { port, .. }
+                            if port == "final_state"
+                    )
+                });
+            let preflight_plan = if awaiting_relaxation || expand_p2 {
+                let mut sizing_plan = plan.clone();
+                if awaiting_relaxation {
+                    sizing_plan.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+                }
+                if expand_p2 {
+                    let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
+                        .map_err(|error| unsupported(error.message))?;
+                    sizing_plan.equilibrium_magnetization =
+                        space.expand_initial(&plan.equilibrium_magnetization)
+                            .map_err(|error| unsupported(error.message))?;
+                }
+                std::borrow::Cow::Owned(sizing_plan)
             } else {
-                plan
+                std::borrow::Cow::Borrowed(plan)
             };
-            let estimate = fullmag_runner::preflight_frequency_response_artifact_resources(plan_for_budget, Default::default())
+            let estimate = fullmag_runner::preflight_frequency_response_artifact_resources(
+                &preflight_plan, Default::default(),
+            )
                 .map_err(|error| unsupported(error.to_string()))?;
             let count = plan.frequencies_hz.values_hz.len();
             spectral_outputs_derived |= step.outputs.is_empty();
             bind_live_frequency_response_outputs(step, count)
                 .map_err(|error| unsupported(error.to_string()))?;
             let budget = run_budget.as_mut().ok_or_else(|| ApiError::internal("missing response resource budget"))?;
+            if resolved_fr_device == "gpu" {
+                budget.gpu_memory_bytes = budget.gpu_memory_bytes.max(1);
+            }
             let multiply = |value: u64, factor| value.checked_mul(factor)
                 .ok_or_else(|| unsupported("frequency response reserve overflow".into()));
             budget.memory_bytes = budget.memory_bytes.max(multiply(estimate.peak_working_bytes_upper_bound, 2)?)
@@ -3844,7 +3875,7 @@ fn prepare_live_accepted_with_session_dir(
     for (asset_id, path) in &asset_paths {
         let asset = definition.assets.iter().find(|asset| asset.path() == path)
             .ok_or_else(|| ApiError::internal(format!("prepared immutable asset `{asset_id}` is missing")))?;
-        asset_payloads.insert(asset_id.clone(), asset.bytes().to_vec());
+        asset_payloads.insert(asset_id.clone(), asset.shared_bytes());
     }
     report_progress(
         "Validating and encoding durable inputs",
@@ -7423,6 +7454,15 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
 
     #[test]
     fn single_capture_multi_stage_compute_runs_python_once_and_tracks_runtime_dependencies() {
+        let runtime = crate::build_api_runtime().expect("build production API runtime");
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(check_single_capture_multi_stage_compute)
+                .await
+                .expect("run Solve on a production API blocking thread");
+        });
+    }
+
+    fn check_single_capture_multi_stage_compute() {
         let repo_root = crate::script::repo_root();
         let temp = tempfile::tempdir().expect("create temp workspace");
         let script_dir = temp.path().join("scripts");
@@ -7559,29 +7599,37 @@ study.stages.add_run(until=1e-12)
                 ["execution_source"],
             "s2_applied"
         );
-        // Immutable single-capture pipeline-source.json must record observed_reads for
-        // helper_a.py, helper_b.py, and params.json!
-        let has_capture_manifest = intent
-            .asset_object_refs
-            .iter()
-            .filter(|(asset_id, _)| !asset_id.starts_with("script-file-"))
-            .filter_map(|(_, cas_ref)| store.cas().get(cas_ref).ok().flatten())
-            .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .any(|doc| {
-                doc.get("capture")
-                    .and_then(|capture| capture.get("observed_reads"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|reads| {
-                        let strs: Vec<&str> = reads.iter().filter_map(Value::as_str).collect();
-                        strs.iter().any(|p| p.ends_with("helper_a.py"))
-                            && strs.iter().any(|p| p.ends_with("helper_b.py"))
-                            && strs.iter().any(|p| p.ends_with("params.json"))
-                    })
-            });
-        assert!(
-            has_capture_manifest,
-            "committed single-capture pipeline-source.json must record capture.observed_reads for helper_a.py, helper_b.py, params.json"
-        );
+        let source_ref = &intent.asset_object_refs[fullmag_application::SCRIPT_PIPELINE_SOURCE_ASSET_ID];
+        let source: Value = serde_json::from_slice(&store.cas().get(source_ref).unwrap().unwrap()).unwrap();
+        let capture = &source["capture"];
+        assert_eq!(capture["schema_version"], "fullmag.script-source-capture.v2");
+        let records = capture["records"].as_array().unwrap();
+        let bundles = capture["runtime_bundles"].as_array().unwrap();
+        let reads = capture["observed_reads"].as_array().unwrap();
+        for dependency in ["helper_a.py", "helper_b.py", "params.json"] {
+            assert!(reads.iter().any(|path| path.as_str().unwrap().ends_with(dependency)));
+        }
+        let runtime_count = records.iter().filter(|file| file["role"] == "runtime").count();
+        assert!(!bundles.is_empty() && bundles.len() < runtime_count);
+        for record in records {
+            let id = record["asset_id"].as_str().unwrap();
+            assert_eq!(intent.asset_object_refs.contains_key(id), record["role"] == "source");
+        }
+        for bundle in bundles {
+            assert_eq!(
+                intent.asset_object_refs[bundle["asset_id"].as_str().unwrap()],
+                bundle["sha256"].as_str().unwrap(),
+            );
+        }
+        let specification: fullmag_application::RunSpecification =
+            serde_json::from_value(intent.specification.clone()).unwrap();
+        let run_id = fullmag_application::RunId::parse(&accepted.run_id).unwrap();
+        fullmag_runtime_control::load_accepted_study_snapshot(
+            &store,
+            &run_id,
+            &specification.snapshot.project_id,
+        )
+        .expect("accepted runtime must hydrate and verify the packed source capture");
 
         // Mutating `params.json` -> 409 script_dependency_drift.
         std::fs::write(&params_json, br#"{"alpha": 0.099}"#).unwrap();

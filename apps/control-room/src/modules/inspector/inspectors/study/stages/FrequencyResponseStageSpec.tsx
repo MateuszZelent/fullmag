@@ -31,6 +31,7 @@ import {
 } from "../../../panels/frequencyDomainInspectorModel";
 import type { StudyStageModel } from "../../../panels/StudyInspectorPanelModel";
 import {
+  isFloquetSpinWaveBc,
   isPeriodicSpinWaveBc,
   readStageTextureAssignments,
   validateStudyStageDraft,
@@ -456,7 +457,6 @@ function FrequencyResponseStageInspectorPanelView({
               structural: true,
               options: [
                 { value: "fmr_response", label: "Driven FMR Sweep" },
-                { value: "response_map", label: "Driven k-Space Map" },
               ],
             },
             {
@@ -705,49 +705,14 @@ function FrequencyResponseStageInspectorPanelView({
             },
             {
               key: "kVectorRadPerM",
-              label: "Reference wavevector k",
+              label: "Bloch wavevector k",
               symbol: "k",
               type: "vector3",
               units: WAVEVECTOR_UNITS_SI,
               defaultDisplayUnit: "rad/µm",
-              showWhen: (d) => d.calculationMode === "response_map",
-            },
-            {
-              key: "kGridCountX",
-              label: "Wavevector grid points",
-              symbol: (
-                <>
-                  N<sub>kx</sub>
-                </>
-              ),
-              type: "number",
-              integer: true,
-              min: 2,
-              max: 4096,
-              showWhen: (d) => d.calculationMode === "response_map",
-            },
-            {
-              key: "kGridMaxRadPerM",
-              label: "Max wavevector k_max",
-              symbol: (
-                <>
-                  k<sub>max</sub>
-                </>
-              ),
-              type: "quantity",
-              units: WAVEVECTOR_UNITS_SI,
-              defaultDisplayUnit: "rad/µm",
-              min: 0,
-              minExclusive: true,
-              showWhen: (d) => d.calculationMode === "response_map",
-            },
-            {
-              key: "kSamplingJson",
-              label: "k-sampling grid JSON",
-              type: "expression",
-              multiline: true,
-              placeholder: '{"kind":"grid","nx":64,"k_max_rad_per_m":25000000}',
-              showWhen: (d) => d.calculationMode === "response_map",
+              showWhen: (d) =>
+                d.lateralBc === "floquet" ||
+                (d.lateralBc === "custom" && isFloquetSpinWaveBc(d.customBcText)),
             },
           ],
         },
@@ -764,14 +729,10 @@ function FrequencyResponseStageInspectorPanelView({
               type: "select",
               options: [
                 { value: "auto", label: "Auto (capability-resolved)" },
-                { value: "dense_reference", label: "Dense direct reference (CPU)" },
-                { value: "cpu_sparse_direct", label: "CPU Sparse LU direct" },
                 { value: "gpu_sparse_direct", label: "GPU Sparse Direct (cuDSS)" },
-                { value: "full_coupled_field_split", label: "Field-split block preconditioner" },
                 { value: "schur_reduced", label: "Schur-complement reduced" },
-                { value: "modal_reduced", label: "Modal subspace projection" },
                 { value: "gpu_operator_host_krylov", label: "GPU operator + host GMRES" },
-                { value: "gpu_device_krylov", label: "Full GPU device GMRES" },
+                { value: "dense_reference", label: "Dense reference (unavailable)" },
               ],
             },
             {

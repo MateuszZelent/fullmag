@@ -1424,6 +1424,18 @@ def authoring_doc_from_loaded_problem(
     )
 
 
+def build_shape_from_scene_object(
+    raw_object: Mapping[str, object],
+    *,
+    source_root: Any,
+) -> object:
+    """Build an in-memory geometry shape from a normalized ``SceneDocument`` object entry."""
+    from pathlib import Path
+    from fullmag.runtime.script_builder.direct_problem import _build_shape
+
+    return _build_shape(raw_object, source_root=Path(source_root))
+
+
 __all__ = [
     "AuthoringDoc",
     "INTERACTION_ORDER",
@@ -1431,6 +1443,7 @@ __all__ = [
     "authoring_doc_from_builder_draft",
     "authoring_doc_from_loaded_problem",
     "authoring_doc_from_scene_document",
+    "build_shape_from_scene_object",
     "canonical_material_constitutive_hint",
     "decode_conservative_current_source",
     "decode_external_lead_preparation",

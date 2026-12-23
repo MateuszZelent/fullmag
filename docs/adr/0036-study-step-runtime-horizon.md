@@ -382,6 +382,27 @@ częściowego Submit ani zwalniania niepotwierdzonego ownera. Ta zmiana budżetu
 operacyjnego nie pomija sprawdzeń, nie zwiększa limitów bajtów/plików i nie
 zmienia kwalifikacji naukowej ani istniejących manifestów. Rzeczywisty API
 musi zostać przebudowany i osobno zweryfikowany po zmianie źródeł.
+#### Zapis środowiska Pythona w pakietach
+
+Ścieżka `Solve` publikuje nowy manifest
+`fullmag.script-source-capture.v2`. Skrypt wejściowy i jego lokalne zależności
+zachowują własne obiekty. Pliki środowiska są przypisane do deterministycznych
+pakietów rozdzielonych według katalogów CPython, Fullmag i NumPy. Pakiet
+zawiera kolejne surowe bajty plików w kolejności ścieżek. Docelowy rozmiar
+to 8 MiB. Pojedynczy większy plik zachowuje limit 32 MiB i własny pakiet.
+Niezmieniona zawartość wskazuje ten sam obiekt w magazynie CAS.
+
+Manifest nadal zawiera ścieżkę, rozmiar i skrót każdego pliku. Czytnik
+sprawdza dokładne pokrycie środowiska przez pakiety oraz weryfikuje bajty
+pakietu i wszystkich jego plików. Potwierdzenie Solve następuje po trwałym
+zapisie pakietów i intencji biegu w jednym ogrodzonym zapisie. Weryfikacja
+plików przed wykonaniem skryptu i ponownie przed publikacją używa bufora
+strumieniowego. Przygotowanie biegu współdzieli bufory wejść.
+
+Nowy czytnik nadal odczytuje manifest `v1` z osobnymi obiektami. Istniejące
+biegi zachowują własny format i pełną treść. Backend sprzed obsługi `v2`
+nie może odczytywać biegów zapisanych w nowym formacie.
+
 Limity: source 8 MiB, runtime 128 MiB, plik 32 MiB, 8192 rekordow;
 16 MiB dotyczy metadanych pipeline. Profil id/version jest wiazany raz,
 a materialized identity pozostaje w `study_problem_catalog.v3`.

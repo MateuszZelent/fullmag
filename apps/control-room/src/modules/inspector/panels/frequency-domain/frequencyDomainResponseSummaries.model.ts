@@ -63,32 +63,63 @@ export function buildFrequencyResponseSolverDiagnosticsSummary(
   >[],
 ): FrequencyResponseSolverDiagnosticsSummary {
   const diag = record(diagnosticsPayload);
-  const solverAlgorithm =
+  const baseSolverAlgorithm =
     stringValue(diag?.resolved_solver_method) ??
+    stringValue(diag?.direct_solver_package) ??
     stringValue(diag?.solver_algorithm) ??
     stringValue(diag?.solver_method) ??
     stringValue(diag?.linear_solver) ??
     "not reported";
+  const directPackage = stringValue(diag?.direct_solver_package);
+  const solverAlgorithm =
+    directPackage &&
+    baseSolverAlgorithm !== "not reported" &&
+    !baseSolverAlgorithm.toLowerCase().includes(directPackage.toLowerCase())
+      ? `${baseSolverAlgorithm} (${directPackage})`
+      : baseSolverAlgorithm;
+
+  const rawFallbackReason =
+    stringValue(diag?.fallback_reason) ??
+    stringValue(diag?.solver_fallback_reason);
+  const meaningfulFallbackReason =
+    rawFallbackReason === "gpu_direct_policy_auto_selected_cudss"
+      ? null
+      : rawFallbackReason;
+  const fallbackFlag =
+    typeof diag?.fallback_used === "boolean"
+      ? diag.fallback_used
+      : typeof diag?.validation_fallback_used === "boolean"
+        ? diag.validation_fallback_used
+        : null;
 
   let fallbackStatus = "not reported";
-  if (typeof diag?.fallback_used === "boolean") {
-    if (diag.fallback_used) {
-      const reason = stringValue(diag.fallback_reason);
-      fallbackStatus = reason ? `fallback used (${reason})` : "fallback used";
-    } else {
-      fallbackStatus = "none";
-    }
-  } else if (stringValue(diag?.fallback_reason)) {
-    fallbackStatus = `fallback used (${stringValue(diag?.fallback_reason)})`;
+  if (meaningfulFallbackReason) {
+    fallbackStatus = `fallback used (${meaningfulFallbackReason})`;
+  } else if (fallbackFlag === true) {
+    fallbackStatus = "fallback used";
+  } else if (fallbackFlag === false) {
+    fallbackStatus = "none";
   }
 
   let convergedCount: number | null = null;
   let totalCount: number | null = null;
-  const diagConverged = finiteNumber(diag?.converged_point_count ?? diag?.converged_count);
-  const diagTotal = finiteNumber(diag?.total_point_count ?? diag?.frequency_point_count);
+  const diagConverged = finiteNumber(
+    diag?.converged_point_count ??
+      diag?.converged_count ??
+      (diag?.complete === true ? diag?.completed_frequency_point_count : undefined),
+  );
+  const diagCompleted = finiteNumber(diag?.completed_frequency_point_count);
+  const diagTotal = finiteNumber(
+    diag?.total_point_count ??
+      diag?.requested_frequency_point_count ??
+      diag?.frequency_point_count,
+  );
   const diagUnconverged = finiteNumber(diag?.unconverged_point_count ?? diag?.unconverged_count);
   if (diagConverged != null && diagTotal != null && diagTotal >= 0) {
     convergedCount = Math.round(diagConverged);
+    totalCount = Math.round(diagTotal);
+  } else if (diagCompleted != null && diagTotal != null && diagTotal >= 0) {
+    convergedCount = Math.round(diagCompleted);
     totalCount = Math.round(diagTotal);
   } else if (diagUnconverged != null && points.length > 0) {
     totalCount = points.length;
@@ -110,10 +141,15 @@ export function buildFrequencyResponseSolverDiagnosticsSummary(
         : `${convergedCount}/${totalCount} converged`;
   } else if (typeof diag?.converged === "boolean") {
     convergenceStatus = diag.converged ? "converged" : "unconverged";
+  } else if (typeof diag?.complete === "boolean") {
+    convergenceStatus = diag.complete ? "converged" : "incomplete";
   }
 
   let maxRel = nonnegativeFiniteNumber(
-    diag?.max_relative_residual_l2_norm ?? diag?.max_relative_residual,
+    diag?.max_relative_residual_l2_norm ??
+      diag?.max_magnetic_relative_residual_l2 ??
+      diag?.relative_residual_l2_norm ??
+      diag?.max_relative_residual,
   );
   for (const pt of points) {
     const rel =

@@ -392,6 +392,8 @@ import {
   SESSION_EVENTS_COMMUNICATION_POLICY_PATH,
   SESSION_GPU_RESERVATION_PATH,
   SESSION_STATUS_PATH,
+  SESSION_THUMBNAIL_PATH,
+  sessionThumbnailUrl,
   SIMULATION_COMMAND_DETAIL_PATH,
   SIMULATION_COMMAND_FAILURE_PATH,
   SIMULATION_COMMANDS_PATH,
@@ -751,6 +753,8 @@ import type {
   SessionExportRequest,
   SessionExportResponse,
   SessionListResource,
+  SessionThumbnailUploadRequest,
+  SessionThumbnailUploadResponse,
   SessionImportCommitRequest,
   SessionImportCommitResponse,
   SessionImportInspectRequest,
@@ -1956,6 +1960,17 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     },
     list: (options?: RequestOptions) =>
       this.requestJson<SessionListResource>(SESSIONS_PATH, options),
+    thumbnailUrl: (sessionId: string, revision?: string | null) =>
+      sessionThumbnailUrl(this.baseUrl, sessionId, revision),
+    uploadThumbnail: (
+      payload: SessionThumbnailUploadRequest,
+      options?: RequestOptions,
+    ) =>
+      this.putJson<SessionThumbnailUploadResponse, SessionThumbnailUploadRequest>(
+        SESSION_THUMBNAIL_PATH,
+        payload,
+        options,
+      ),
     create: async (input: CreateSessionRequest, options?: RequestOptions) => {
       // Match API precedence: when `create_new_slot: true` is requested (even alongside
       // a contradictory `replace_current: true`), no predecessor session is replaced or retired.
@@ -6876,8 +6891,8 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     return this.expectedApiInstance;
   }
 
-  private rewritePath(path: string): string {
-    return rewriteSessionScopedApiPath(path, this.activeSessionId);
+  private rewritePath(path: string, sessionIdOverride?: string | null): string {
+    return rewriteSessionScopedApiPath(path, sessionIdOverride ?? this.activeSessionId);
   }
 
   private requireApiInstanceCurrent(): void {
@@ -6892,7 +6907,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T> {
-    const result = await this.transport.GET(this.rewritePath(path) as never, {
+    const result = await this.transport.GET(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -6907,7 +6922,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T | null> {
-    const result = await this.transport.GET(this.rewritePath(path) as never, {
+    const result = await this.transport.GET(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -6927,7 +6942,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<PendingJsonResourceResult<T>> {
-    const result = await this.transport.GET(this.rewritePath(path) as never, {
+    const result = await this.transport.GET(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -6992,7 +7007,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.POST(this.rewritePath(path) as never, {
+    const result = await this.transport.POST(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -7037,7 +7052,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -7060,7 +7075,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.PATCH(this.rewritePath(path) as never, {
+    const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),
@@ -7087,7 +7102,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.PUT(this.rewritePath(path) as never, {
+    const result = await this.transport.PUT(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: { ...sessionScopeHeaders(options), ...additionalHeaders },
@@ -7108,7 +7123,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       path,
       params,
     });
-    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path, options.sessionId) as never, {
       cache: "no-store",
       headers: sessionScopeHeaders(options),
       params,
@@ -7130,7 +7145,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
-    const result = await this.transport.DELETE(this.rewritePath(path) as never, {
+    const result = await this.transport.DELETE(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
       headers: sessionScopeHeaders(options),

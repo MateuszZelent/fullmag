@@ -65,7 +65,7 @@ The stiffness matrix $\mathsf K$ and the gyrotropic and damping matrix $\mathsf 
 | --- | --- | --- |
 | `frequencies_hz=[1e9, 2e9, ...]` | Solves the independent linear system $\mathsf{A}(2\pi f_j)\widehat{\mathbf{q}} = \widehat{\mathbf{b}}$ at each positive frequency $f_j > 0$. | Does not run a time-domain transient simulation or nonlinear harmonic-balance expansion. |
 | `equilibrium_source="relax"` | Relaxes the initial state to an accepted equilibrium $\mathbf{m}_0$ before linearizing the operator. | Does not linearize around an unrelaxed transient state unless `equilibrium_source="provided"` is explicitly chosen. |
-| `solver_policy=FrequencyResponseSolverPolicy(...)` | Supplies requested solver method (`auto`, `gpu_sparse_direct`, `gpu_operator_host_krylov`, `schur_reduced`, `dense_reference`, etc.), preconditioner, relative tolerance, and Krylov iteration limits. | Does not bypass planner capability checks, VRAM preflight, or true-residual verification. |
+| `solver_policy=FrequencyResponseSolverPolicy(...)` | Supplies requested solver method (`auto`, `gpu_sparse_direct`, `gpu_operator_host_krylov`, `schur_reduced`, etc.), preconditioner, relative tolerance, and Krylov iteration limits. | Does not bypass planner capability checks, VRAM preflight, or true-residual verification. |
 
 (python-api-studies-frequency-response-python-api)=
 ## 5. Python API and complete parameter reference
@@ -211,7 +211,7 @@ DG0 exchange would be lost at a conformal interface.
 
 | Solver | Device | Status | Notes |
 | --- | --- | --- | --- |
-| FEM | CPU | `implemented` | Executes `production_cpu_host_gmres`, `schur_reduced`, or `dense_reference` with true unpreconditioned residual verification. |
+| FEM | CPU | `implemented` | Executes `production_cpu_host_gmres` or `schur_reduced` with true unpreconditioned residual verification. `dense_reference` is rejected because no dense LLG assembly exists. |
 | FEM | GPU | `implemented` | Supports factor-once 2×2 block-prescaled Ruiz-equilibrated `gpu_sparse_direct` (`cuDSS`) and `gpu_operator_host_krylov` with VRAM preflight and unscaled residual certification; see {ref}`numerical-methods-performance-fem-spectral-multiphysics`. |
 | FDM | CPU | `unsupported` | Native FDM frequency-response execution is rejected by the planner. |
 | FDM | GPU | `unsupported` | Native FDM GPU frequency-response execution is rejected by the planner. |

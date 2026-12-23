@@ -402,7 +402,7 @@ pub(crate) fn commit_prepared_run_intent_with_backlog_limit(
 
 enum CommitAssetPayloads<'a> {
     Borrowed(&'a BTreeMap<String, Vec<u8>>),
-    Owned(BTreeMap<String, Vec<u8>>),
+    Owned(BTreeMap<String, std::sync::Arc<Vec<u8>>>),
 }
 
 struct ValidatedRunIntentInputs<'a> {
@@ -416,10 +416,12 @@ struct ValidatedRunIntentInputs<'a> {
 }
 
 impl CommitAssetPayloads<'_> {
-    fn as_map(&self) -> &BTreeMap<String, Vec<u8>> {
+    fn as_refs(&self) -> BTreeMap<&str, &[u8]> {
         match self {
-            Self::Borrowed(payloads) => payloads,
-            Self::Owned(payloads) => payloads,
+            Self::Borrowed(payloads) => payloads.iter()
+                .map(|(id, bytes)| (id.as_str(), bytes.as_slice())).collect(),
+            Self::Owned(payloads) => payloads.iter()
+                .map(|(id, bytes)| (id.as_str(), bytes.as_slice())).collect(),
         }
     }
 }
@@ -433,9 +435,6 @@ pub(crate) struct PreparedRunIntentCommit<'a> {
     durable_intent: FmsRunIntent,
     run_id: RunId,
     payload_fingerprint: String,
-    definition_sha256: String,
-    study_sha256: String,
-    catalog_sha256: String,
     definition_bytes: Vec<u8>,
     study_bytes: Vec<u8>,
     catalog_bytes: Vec<u8>,
@@ -450,7 +449,7 @@ pub(crate) struct PreparedRunIntentCommit<'a> {
 /// immutable inputs to the canonical Study bytes, plan, and catalog bytes.
 pub(crate) fn prepare_owned_run_intent_commit_from_materialization(
     materialization: fullmag_application::PreparedRunIntentMaterialization<'_>,
-    asset_payloads: BTreeMap<String, Vec<u8>>,
+    asset_payloads: BTreeMap<String, std::sync::Arc<Vec<u8>>>,
 ) -> Result<PreparedRunIntentCommit<'static>> {
     let (intent, definition, study, catalog, execution_plan, study_bytes, catalog_bytes) =
         materialization.into_parts();
@@ -595,13 +594,13 @@ fn prepare_validated_run_intent_commit<'i, 'a>(
         bail!("run study catalog digest does not match immutable planner inputs");
     }
 
-    let asset_payload_map = asset_payloads.as_map();
+    let asset_payload_map = asset_payloads.as_refs();
     if asset_payload_map.len() != intent.specification.immutable_assets.len() {
         bail!("run asset payload count does not match immutable asset references");
     }
     for asset in &intent.specification.immutable_assets {
         let payload = asset_payload_map
-            .get(&asset.asset_id)
+            .get(asset.asset_id.as_str())
             .with_context(|| format!("missing immutable asset `{}`", asset.asset_id))?;
         if fullmag_session::hex_sha256(payload) != asset.content_sha256 {
             bail!(
@@ -628,19 +627,20 @@ fn prepare_validated_run_intent_commit<'i, 'a>(
                     .find(|asset| asset.content_sha256 == hash)
                     .context("captured source ref missing")?;
                 let bytes = asset_payload_map
-                    .get(&reference.asset_id)
+                    .get(reference.asset_id.as_str())
                     .context("captured source bytes missing")?;
                 if bytes.len() as u64 > maximum {
                     bail!("captured source byte bound differs from Submit bytes");
                 }
-                Ok(bytes.clone())
+                Ok(*bytes)
             },
         )?;
     }
 
+    drop(asset_payload_map);
     let payload_fingerprint = intent.payload_fingerprint()?;
     let specification = serde_json::to_value(&intent.specification)?;
-    let durable_intent = FmsRunIntent::new(
+    let mut durable_intent = FmsRunIntent::new(
         intent.specification.run_id.as_str(),
         &intent.idempotency_key,
         specification,
@@ -648,6 +648,12 @@ fn prepare_validated_run_intent_commit<'i, 'a>(
     if durable_intent.payload_sha256 != payload_fingerprint {
         bail!("application and durable run specification fingerprints differ");
     }
+    durable_intent.definition_object_ref = Some(definition_sha256);
+    durable_intent.study_object_ref = Some(study_sha256);
+    durable_intent.study_catalog_object_ref = Some(catalog_sha256);
+    durable_intent.asset_object_refs = intent.specification.immutable_assets.iter()
+        .map(|asset| (asset.asset_id.clone(), asset.content_sha256.clone()))
+        .collect();
     durable_intent
         .validate()
         .context("validate durable run intent envelope")?;
@@ -656,9 +662,6 @@ fn prepare_validated_run_intent_commit<'i, 'a>(
         durable_intent,
         run_id: intent.specification.run_id,
         payload_fingerprint,
-        definition_sha256,
-        study_sha256,
-        catalog_sha256,
         definition_bytes,
         study_bytes,
         catalog_bytes,
@@ -703,36 +706,19 @@ fn commit_prepared_run_intent_with_optional_backlog_limit(
     // retry can duplicate or reorder a partially committed submission.
     let _publication_lease =
         fullmag_runtime_control::retry_store_writer_busy(|| store.write_transaction())?;
-    let definition_object_ref = store.store_blob(&prepared.definition_bytes)?;
-    if definition_object_ref != prepared.definition_sha256 {
-        bail!("stored definition object differs from run snapshot digest");
-    }
-    let study_object_ref = store.store_blob(&prepared.study_bytes)?;
-    if study_object_ref != prepared.study_sha256 {
-        bail!("stored study object differs from run plan digest");
-    }
-    let study_catalog_object_ref = store.store_blob(&prepared.catalog_bytes)?;
-    if study_catalog_object_ref != prepared.catalog_sha256 {
-        bail!("stored study catalog differs from run catalog digest");
-    }
-    let mut asset_object_refs = BTreeMap::new();
-    for (asset_id, payload) in prepared.asset_payloads.as_map() {
-        asset_object_refs.insert(asset_id.clone(), store.store_blob(payload)?);
-    }
+    let payloads = prepared.asset_payloads.as_refs();
+    let mut blobs = Vec::with_capacity(payloads.len() + 3);
+    blobs.push(prepared.definition_bytes.as_slice());
+    blobs.push(prepared.study_bytes.as_slice());
+    blobs.push(prepared.catalog_bytes.as_slice());
+    blobs.extend(payloads.values().copied());
     let payload_fingerprint = prepared.payload_fingerprint.as_str();
     let mut durable = prepared.durable_intent.clone();
     durable.accepted_at = Utc::now();
-    durable.definition_object_ref = Some(definition_object_ref.clone());
-    durable.study_object_ref = Some(study_object_ref.clone());
-    durable.study_catalog_object_ref = Some(study_catalog_object_ref.clone());
-    durable.asset_object_refs = asset_object_refs.clone();
     if durable.payload_sha256 != payload_fingerprint {
         bail!("application and durable run specification fingerprints differ");
     }
-    let disposition = match backlog_limit {
-        Some(limit) => store.commit_run_intent_with_backlog_limit(&durable, limit)?,
-        None => store.commit_run_intent(&durable)?,
-    };
+    let disposition = store.commit_run_intent_with_payloads(&durable, &blobs, backlog_limit)?;
     let (disposition, run_id) = match disposition {
         RunIntentCommitDisposition::Accepted => (
             SubmitDisposition::Accepted,
@@ -742,18 +728,16 @@ fn commit_prepared_run_intent_with_optional_backlog_limit(
             let original = store
                 .read_run_intent(&run_id)?
                 .context("replayed run intent is missing")?;
-            if original.definition_object_ref.as_deref() != Some(definition_object_ref.as_str()) {
+            if original.definition_object_ref != durable.definition_object_ref {
                 bail!("replayed run definition object differs from submitted snapshot");
             }
-            if original.study_object_ref.as_deref() != Some(study_object_ref.as_str()) {
+            if original.study_object_ref != durable.study_object_ref {
                 bail!("replayed run study object differs from submitted plan");
             }
-            if original.study_catalog_object_ref.as_deref()
-                != Some(study_catalog_object_ref.as_str())
-            {
+            if original.study_catalog_object_ref != durable.study_catalog_object_ref {
                 bail!("replayed run study catalog differs from submitted planner inputs");
             }
-            if original.asset_object_refs != asset_object_refs {
+            if original.asset_object_refs != durable.asset_object_refs {
                 bail!("replayed run assets differ from submitted immutable payloads");
             }
             let original_specification: RunSpecification =

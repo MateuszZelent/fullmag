@@ -152,6 +152,7 @@ import { RemoteAuthGate } from "./runtime/RemoteAuthGate";
 import { createServerFileBrowserBridge } from "./runtime/serverFileBrowserBridge";
 import { ServerFileBrowserHost } from "@/shared/files/ServerFileBrowserHost";
 import { RunOutcomeConnector } from "./persistence/RunOutcomeConnector";
+import { SessionThumbnailConnector } from "./persistence/SessionThumbnailConnector";
 import {
   extractSceneRevisionFromResources,
   installFullmagTestHooksIfEnabled,
@@ -784,6 +785,7 @@ function AvailableSessionRuntimeConnectors({ kernel, collection }: {
       <VisualizationRegistrySyncConnector kernel={kernel} />
       <CameraRegistrySyncConnector kernel={kernel} sessionScopeKey={scopeKey!} />
       <RunOutcomeConnector kernel={kernel} sessionIdentity={confirmedIdentity} />
+      <SessionThumbnailConnector kernel={kernel} sessionIdentity={confirmedIdentity} />
     </>
   );
 }
