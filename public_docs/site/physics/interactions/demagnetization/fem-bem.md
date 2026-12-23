@@ -202,6 +202,12 @@ $w = u_2 - g$, where $g$ equals $g_2$ on $\Gamma_m$ and zero at interior nodes. 
 is $-Kg$ in the interior and zero on the boundary, and $g$ is added after the solve. `rtol` then
 bounds the residual relative to the interior load for HYPRE Krylov and for `cuDSS`.
 
+A residual bound is not a bound on the field error at every node. The runner compares the accepted
+and recomputed fields node by node, within $10^{-8}\max|H|$. On fine meshes the HYPRE Krylov path can
+fail that comparison at the default `rtol=1e-8` with the error
+`native_linearization_recompute_h_demag0_mismatch`. Use `rtol=1e-9` with `gpu_strategy="cg_amg"`; the
+default `cuDSS` path does not need it.
+
 (demag-bem-python-api)=
 ## 5. Python API and complete solver parameters
 

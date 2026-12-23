@@ -551,7 +551,18 @@ kompilacji ani dowód, że istnieje funkcja build, nie jest takim przejściem.
   solver (norma euklidesowa, próg $0.1\,\varepsilon_{\mathrm{rtol}}$);
   niezależne $\lVert b-Ax\rVert_2$ jest liczone przy odświeżaniu obserwabli,
   w oracle walidacji i pod `FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1`. GPU nie
-  ma restartów z bieżącego przybliżenia, które stosuje CPU.
+  ma restartów z bieżącego przybliżenia, które stosuje CPU;
+- granica rezyduum w normie euklidesowej nie ogranicza błędu pola w każdym
+  węźle. Runner porównuje pole przyjęte z polem przeliczonym punktowo, z granicą
+  $10^{-8}\max|H|$, taką samą jak domyślne $\varepsilon_{\mathrm{rtol}}$.
+  W torze GPU z HYPRE Krylov każde przeliczenie wykonuje co najmniej jedną
+  iterację od poprzedniego rozwiązania, więc dwa poprawne wyniki mogą się różnić
+  bardziej. Dla jednorodnie namagnesowanej kuli przy
+  $\varepsilon_{\mathrm{rtol}}=10^{-8}$ przebieg jest przyjmowany przy
+  $h = 5$ i $4{,}2$ nm, a odrzucany przy $h = 3{,}3$ i $2{,}5$ nm (różnica
+  1,6 i 1,4 razy ponad granicę), choć oba rezydua są poniżej $10^{-9}$. Przy
+  $\varepsilon_{\mathrm{rtol}}=10^{-9}$ oba przebiegi są przyjmowane. CPU
+  i domyślny na GPU cuDSS przechodzą przy $10^{-8}$.
 
 Odroczone są: analityczny error bound i adaptacja hierarchii, FMM,
 automatyczny wybór rzędu, większa macierz filmu oraz pełna kwalifikacja filmu
