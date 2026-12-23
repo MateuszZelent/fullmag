@@ -6228,7 +6228,7 @@ fn mesh_build_stage_status(
     if failed && stage_rank == current_rank {
         return "warning";
     }
-    if stage_rank < current_rank {
+    if stage_rank < current_rank || (stage_id == "ready" && active_phase == Some("ready")) {
         return "done";
     }
     if stage_rank == current_rank {
@@ -19654,6 +19654,23 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn mesh_build_pipeline_has_no_active_phase_after_publication() {
+        let phases = mesh_build_pipeline_status_json(
+            Some("ready"),
+            false,
+            None,
+            Some(100),
+            Some("mesh ready"),
+            None,
+            &[],
+            None,
+        );
+        let phases = phases.as_array().expect("pipeline status should be an array");
+        assert_eq!(phases.last().expect("terminal phase")["id"], "ready");
+        assert!(phases.iter().all(|phase| phase["status"] == "done"));
     }
 
     #[test]

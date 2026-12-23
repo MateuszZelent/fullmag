@@ -305,6 +305,31 @@ describe("geometry lifecycle command contributions", () => {
     expect(selection.get().ref).not.toEqual(first);
   });
 
+  it("allows CAD Edge preview with authored FEM before the solver lane is resolved", async () => {
+    const registry = registryWithLifecycleCommands();
+    const selection = new SelectionController(new EventBus<KernelEventMap>());
+    const status = sessionStatus("fem")[SESSION_STATUS_RESOURCE_KEY];
+    const lane = status.capabilities.active_lane;
+    const context: CommandContext = {
+      selection,
+      source: "test",
+      resourceData: {
+        [SESSION_STATUS_RESOURCE_KEY]: {
+          ...status,
+          capabilities: { active_lane: { ...lane, resolved: null, operations: {
+            ...lane.operations,
+            shared_mesh_build: { ...lane.operations.shared_mesh_build, state: "stale" },
+          } } },
+        },
+        [MODEL_SCENE_PATH]: { objects: [{ id: "box", role: "magnet" }] },
+      },
+    };
+    expect(registry.isEnabled("mesh.edge", context)).toBe(true);
+    expect(await registry.execute("mesh.edge", context)).toMatchObject({ status: "completed" });
+    expect(selection.get()).toMatchObject({ kind: "object.mesh", objectId: "box" });
+    expect(registry.isEnabled("mesh.build-shared-domain", context)).toBe(false);
+  });
+
   it("submits selected-object mesh builds through the command registry", async () => {
     const registry = registryWithLifecycleCommands();
     const bus = new EventBus<KernelEventMap>();

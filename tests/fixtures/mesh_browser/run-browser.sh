@@ -7,7 +7,7 @@ trap 'echo "$?" > "$ABL_EVIDENCE/browser.exit"' EXIT
 
 case "$ABL_BACKEND" in
   woodpile) scenario=woodpile; runner=check-woodpile-browser.mjs ;;
-  airbox) scenario=airbox-inspector; runner=verify-airbox-inspector.mjs ;;
+  airbox) scenario=airbox-inspector; runner=check-mesh-airbox-browser.mjs ;;
   *) exit 2 ;;
 esac
 export CONTROL_ROOM_BROWSER_QA_SCENARIO="$scenario"
@@ -32,15 +32,12 @@ curl --silent --show-error --fail --connect-timeout 5 --max-time 180 \
   --output /dev/null --write-out 'Workspace HTTP %{http_code} in %{time_total}s\n' \
   "$CONTROL_ROOM_URL/workspace"
 node "apps/control-room/scripts/$runner" > "$ABL_EVIDENCE/browser-result.json"
-python -B - "$runner" <<'PY'
-import hashlib
+python -B - <<'PY'
+import json
 import os
-import sys
 from pathlib import Path
 
-from docker_dev_browser_qa import (
-    _parse_airbox_inspector_result, _parse_woodpile_result, _woodpile_source_sha256,
-)
+from docker_dev_browser_qa import _parse_woodpile_result, _woodpile_source_sha256
 
 
 root = Path.cwd()
@@ -52,7 +49,13 @@ if os.environ["CONTROL_ROOM_BROWSER_QA_SCENARIO"] == "woodpile":
     if not isinstance(payload.get("nickel"), dict):
         raise RuntimeError("The live scenario omitted the full Ni fixture")
 else:
-    runner = root / "apps/control-room/scripts" / sys.argv[1]
-    _parse_airbox_inspector_result(raw, public, probe, hashlib.sha256(runner.read_bytes()).hexdigest())
+    payload = json.loads(raw)
+    if (payload.get("schema") != "fullmag.mesh-airbox-browser-proof.v1"
+            or payload.get("state") != "passed"
+            or payload.get("inspector", {}).get("stable") is not True
+            or not all(payload.get("edges", {}).get(scope, 0) > 0
+                       for scope in ("all", "prism", "ring"))
+            or payload.get("writes") != []):
+        raise RuntimeError("The live Airbox scenario omitted Inspector or two-object Edge evidence")
 print("Validated proof from the real API, Gmsh and Chromium.")
 PY

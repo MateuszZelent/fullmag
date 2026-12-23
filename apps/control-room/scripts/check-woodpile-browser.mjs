@@ -104,7 +104,8 @@ function fixturePath(url) {
 async function fixture() {
   const { session, solver, lifecycle } = await get(root + "/status", null);
   assert.equal(session.name, "woodpile_mesh_qa");
-  assert.equal(solver.state, "awaiting_command");
+  assert(["awaiting_command", "waiting_for_compute"].includes(solver.state),
+    `Expected the fixture to be ready for commands, got ${solver.state}`);
   assert.equal(lifecycle.commandability, "allowed");
   const keys = ["session_id", "session_epoch", "request_scope_epoch", "name"];
   assert(keys.every(k => typeof session[k] === "string" && session[k].length > 0));

@@ -318,10 +318,16 @@ function meshCommandLane(context: CommandContext): MeshCommandLane {
   return resolveMeshCommandLane(resolveSessionAuthoringDiscretization(payload));
 }
 
-function femMeshCommandDisabledReason(context: CommandContext): string | null {
+function femMeshLaneDisabledReason(context: CommandContext): string | null {
   const lane = meshCommandLane(context);
   if (lane === "fdm") return FDM_MESH_COMMAND_NOT_APPLICABLE_REASON;
   if (lane === "unknown") return UNKNOWN_MESH_COMMAND_LANE_REASON;
+  return null;
+}
+
+function femMeshCommandDisabledReason(context: CommandContext): string | null {
+  const laneReason = femMeshLaneDisabledReason(context);
+  if (laneReason) return laneReason;
   const status = resourceData(context, SESSION_STATUS_RESOURCE_KEY) as LiveStatusResource | null;
   const operation = resolveActiveLaneOperation(status?.capabilities?.active_lane ?? null, "shared_mesh_build");
   return operation.enabled ? null : operation.reason;
@@ -3304,10 +3310,11 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
     category: "Mesh",
     group: "mesh",
     scope: "workspace",
-    isEnabled: context => femMeshCommandDisabledReason(context) === null,
-    disabledReason: femMeshCommandDisabledReason,
+    isEnabled: context => femMeshLaneDisabledReason(context) === null,
+    disabledReason: femMeshLaneDisabledReason,
     run: async context => {
-      const blocked = femMeshCommandDisabledReason(context);
+      // Selecting CAD entities needs the authored scene, independent of solver readiness.
+      const blocked = femMeshLaneDisabledReason(context);
       if (blocked) return { status: "failed", message: blocked };
       const scene = resourceData(context, MODEL_SCENE_PATH) ??
         await context.api?.model.scene(sessionRequestOptions(context));
