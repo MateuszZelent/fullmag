@@ -52,7 +52,8 @@ def _energies(stage: Path, times: np.ndarray) -> list[float | None]:
     return result
 
 
-def analyze(root: Path, layer: int | None = None) -> SkyrmionReport:
+def analyze(root: Path, layer: int | None = None, *, unwrap_x: bool = False) -> SkyrmionReport:
+    """Optionally follow one down core moving less than half a period per saved frame."""
     stages = _stages(root)
     grids = []
     fields = []
@@ -92,6 +93,8 @@ def analyze(root: Path, layer: int | None = None) -> SkyrmionReport:
     if not 0 <= layer < nz:
         raise ValueError(f"Expected layer in [0, {nz})")
 
+    shifts = []
+
     def frames():
         origin = fields[0][2][0]
         if not np.isclose(fields[0][2][-1] - origin, 5e-9, rtol=1e-6, atol=1e-18):
@@ -116,21 +119,48 @@ def analyze(root: Path, layer: int | None = None) -> SkyrmionReport:
                     if switch is None or not np.allclose(plane, switch, rtol=0, atol=1e-6):
                         raise ValueError("Inconsistent magnetization at switch-off")
                     continue
-                # A finite-window moment cannot locate a down core split across x.
-                if np.any(plane[:, (0, -1), 2] < 0):
+                # Place the cut opposite the down core. Repeat column zero to
+                # integrate exactly one copy of every periodic plaquette.
+                if unwrap_x:
+                    shift = nx // 2 - int(np.argmin(plane[..., 2]) % nx)
+                    plane = np.roll(plane, shift, axis=1)
+                    shifts.append(shift)
+                    plane = np.concatenate((plane, plane[:, :1]), axis=1)
+                if np.any(plane[:, (0, -2 if unwrap_x else -1), 2] < 0):
                     raise ValueError(f"Reversed magnetization at the periodic seam at {elapsed} s")
                 yield SkyrmionFrame(elapsed, plane, energy)
 
-    return track_skyrmion(frames(), cell_size_m=spacing[:2], layer=layer, source=root.name)
+    report = track_skyrmion(frames(), cell_size_m=spacing[:2], layer=layer, source=root.name)
+    if unwrap_x:
+        period = nx * spacing[0]
+        previous = None
+        for row, shift in zip(report["samples"], shifts, strict=True):
+            if row["x_m"] is None:
+                raise ValueError(f"Cannot unwrap an unresolved core at {row['time_s']} s")
+            x = (row["x_m"] - shift * spacing[0]) % period
+            if previous is not None:
+                old_x, old_time = previous
+                delta = (x - old_x + period / 2) % period - period / 2
+                if np.isclose(abs(delta), period / 2, rtol=1e-8, atol=0):
+                    raise ValueError("Ambiguous displacement of half a period")
+                x = old_x + delta
+                row["vx_m_s"] = delta / (row["time_s"] - old_time)
+            row["x_m"] = x
+            previous = (x, row["time_s"])
+    return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("result", type=Path)
     parser.add_argument("--layer", type=int, help="zero-based z index (default: middle plane)")
+    parser.add_argument("--unwrap-x", action="store_true",
+                        help="periodic x, one down core, travel < half a period per saved frame")
     args = parser.parse_args()
-    report = analyze(args.result, args.layer)
+    report = analyze(args.result, args.layer, unwrap_x=args.unwrap_x)
     suffix = "" if args.layer is None else f".layer-{args.layer}"
+    if args.unwrap_x:
+        suffix += ".unwrapped"
     output = args.result.with_suffix(f"{suffix}.skyrmion.json")
     output.write_text(json.dumps(report, allow_nan=False, indent=2) + "\n", encoding="utf-8")
     print(output)
