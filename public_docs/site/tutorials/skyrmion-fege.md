@@ -16,9 +16,17 @@ two parts of its path. A second run with zero current measures how much the
 initial state drifts on its own. You can also extend the waiting time to
 120 ns to see how much of the motion the short run misses.
 
-{download}`Fullmag study <../../../examples/skyrmion_fege.py>` ·
-{download}`Zarr analysis script <../../../examples/analyze_skyrmion_fege.py>` ·
-{download}`Figure script <../../../examples/plot_skyrmion_fege.py>`
+## Download the study
+
+{download}`Open the FeGe pilot project (.fms, no results) <../_static/tutorials/skyrmion-fege/fege-pulse.fms>`
+
+{download}`Download all three Python files (.zip) <../_static/tutorials/skyrmion-fege/fege-python.zip>`
+
+| File | When to use it |
+|---|---|
+| {download}`skyrmion_fege.py <../../../examples/skyrmion_fege.py>` | Configure the track, relax the skyrmion and apply the pulse. |
+| {download}`analyze_skyrmion_fege.py <../../../examples/analyze_skyrmion_fege.py>` | Convert a completed Zarr run to a report for Analyze Studio. |
+| {download}`plot_skyrmion_fege.py <../../../examples/plot_skyrmion_fege.py>` | Regenerate the figures. Keep the analysis script beside this file. |
 
 ```{figure} ../_static/tutorials/skyrmion-fege/snapshots.png
 :alt: The core moves left from x = 500 nm to 463.7 nm during the pulse and then to 431.8 nm.
@@ -32,6 +40,88 @@ the signed centre at each time. The length and width use the same scale.
 To explore the data before running a simulation, download the
 {download}`151-frame report <../_static/tutorials/skyrmion-fege/fig3_5.skyrmion.json>`
 and open it in **Analyze Studio → Skyrmion report → Open report**.
+
+## Open the project in Control Room
+
+1. Download `fege-pulse.fms` and `skyrmion_fege.py` above.
+   It contains the 150 mT pilot, its six stages and the original Python
+   source. It contains no results. For an immediate look at the motion,
+   use the 151-frame report above.
+2. On **Home**, select **Import → Choose file**. Pick the downloaded
+   `.fms` file from your computer.
+
+![Import on the Home screen with the Choose file button](../_static/tutorials/skyrmion-fege/import.png)
+
+3. Check that the manifest is `manifest/project.json` and **Saved run
+   manifests** is **0**. Select **Open project**. This opens a document.
+   If the status says **Project (Read-only)**, the solver has no live model yet.
+
+![Review of the FeGe project with zero saved runs](../_static/tutorials/skyrmion-fege/project.png)
+
+To inspect the source first, import `skyrmion_fege.py` instead. Review the
+code and select **Create project…** to make your own copy. Only confirm
+execution of scripts you trust. **Open model preview…** has no solver.
+
+![The Python source review and project creation actions](../_static/tutorials/skyrmion-fege/python.png)
+
+### Load the model into a live session
+
+1. Select **New session → Local simulation**. Choose **FDM**, give the
+   simulation a new name and check the output location. If another simulation
+   is open, choose **Open as new concurrent session** to keep it. Select
+   **Create simulation**. The initial CPU selection is a preparation default.
+
+![Local simulation setup with the FDM selection and output location](../_static/tutorials/skyrmion-fege/new-session.png)
+
+2. Select **Code** in the centre pane. In this **new, empty** session,
+   replace the starter text with the full contents of `skyrmion_fege.py`.
+   Select **Apply to Scene** or press **Ctrl+Enter**. Wait for **In sync**.
+   The project name alone does not tell you what the solver will run.
+
+![Code editor with the FeGe input and Apply to Scene](../_static/tutorials/skyrmion-fege/editor.png)
+
+3. Open **Study**. Under **Objects** look for the box named **track**.
+   Expand **Stages**. The three **Set Spin Torque** actions disable the
+   current for relaxation, enable it for the pulse and disable it for recovery.
+   If the tree shows zero stages, return to **Code** before proceeding.
+
+![The pulse stage Run 4 lasts 5 ns](../_static/tutorials/skyrmion-fege/pulse.png)
+
+4. Select **Run 4** and **Run 6** in turn. Check the durations of 5 ns and
+   10 ns. The last stage starts from the end of the pulse. Keep the magnetic
+   field on.
+
+![Run 6 follows the last torque switch and lasts 10 ns](../_static/tutorials/skyrmion-fege/free.png)
+
+5. Under **Study → Execution** check **GPU (CUDA)**, **FP64 (Double)** and
+   **Strict**. Apply any changes. With a compatible GPU available, use
+   **Compute** (F5). Check the resolved device and advancing solver time.
+   **Waiting for compute** with zero steps is not a completed run.
+
+![Execution Inspector with FDM, GPU (CUDA), FP64 and Strict selected](../_static/tutorials/skyrmion-fege/execution.png)
+
+### Check the run before opening the results
+
+Wait for the relaxation, pulse and recovery to finish. The solver executes
+three physical stages. The three torque switches change the model between
+them. A short wait during preparation is normal. Once the solver starts,
+watch the simulation clock and the step counter in **Telemetry**. The pilot
+ends at **15 ns** and the total energy is about **−9.29522 × 10⁻¹⁶ J**.
+
+![GPU calculation with the pulse in progress and a stage resource warning](../_static/tutorials/skyrmion-fege/progress.png)
+
+During this run, **Resource load failed** appeared while the viewer was
+waiting for the current stage. Check **Telemetry** before starting another
+run. Here the clock continued to advance, the status bar showed **FDM GPU
+f64** and the run completed. If the clock stays at zero, inspect **Logs**
+and **Problems** before retrying.
+
+![Completed FeGe simulation with the final clock and energy in Telemetry](../_static/tutorials/skyrmion-fege/finished.png)
+
+The accepted run used FDM CUDA with double precision. We compared its 151
+samples with the downloadable pilot report. The times, positions, charge
+and energy agreed at every saved sample. If you have completed this run,
+skip the terminal launch and go to {ref}`the analysis <fege-analysis>`.
 
 ## Choose a measurement
 
@@ -127,11 +217,29 @@ The pilot saves a field every 0.1 ns. The 2 nm mesh saves one every
 0.5 ns to limit storage. Compare positions at matching times. The coarser
 sampling can miss a short velocity peak.
 
+(fege-analysis)=
 ## 3. Turn magnetization frames into a trajectory
 
 Run the analysis in a Python environment with this checkout's
 `fullmag-py` dependencies, including NumPy and Zarr. Wait for both dynamic
 stages to finish.
+
+For **Control Room**, use the result directory of this run. The default
+Docker session wrote `/state/runs/projects/scene_document.zarr` inside the
+backend. In WSL, the host path for a managed development worktree follows
+`<storage>/runtimes/<worktree-id>/docker-volume-dev/<instance>/runs/projects/scene_document.zarr`.
+Use the worktree and instance that own the active backend. With several runs
+in that folder, pass just the matching `run-live-…` subdirectory. It must
+contain both the pulse and recovery. Do not select only one stage's
+`main.zarr`. For example, with a copy of the single-run folder in the
+repository root, use
+
+```bash
+PYTHONPATH=packages/fullmag-py/src python3 examples/analyze_skyrmion_fege.py scene_document.zarr
+```
+
+Open the resulting `scene_document.skyrmion.json` in Analyze Studio.
+For **the terminal example** in section 2 the command is
 
 ```bash
 PYTHONPATH=packages/fullmag-py/src python3 examples/analyze_skyrmion_fege.py examples/fege_pulse/pulse.zarr
@@ -159,19 +267,46 @@ In Control Room, select **Analyze Studio → Skyrmion report → Open report**
 and choose the JSON file. The report opens locally. The underlying Zarr
 fields stay on disk.
 
-1. Check **Charge** first. A down core in an up background has $Q$ near
-   $-1$ with these axes. A free edge can shift the value away from an
-   integer. A resolved $|Q|<0.5$ or a sign reversal ends tracking.
-2. Select **x–y trajectory** and **Displacement**. Read both coordinates
-   at 5 ns and at the end. **Position** measures distances from the lower
-   grid corner. Subtract the initial point before comparing different runs.
-3. In **Velocity**, each point uses the actual interval between adjacent
-   valid samples. A missing position breaks the curve. Inspect the sample
-   table to distinguish an invalid vector from a poorly resolved wall.
-4. In **Energy**, compare the whole track's magnetic energy at the same
-   times. Current can do work during the pulse. After switch-off, damping
-   should lower the energy towards a plateau. Missing values are gaps.
-   Joule heating is outside this observable.
+![Choose Skyrmion report under Open a source and click Open report](../_static/tutorials/skyrmion-fege/analysis.png)
+
+With the downloadable pilot report, expect **151 samples**, **layer 15**
+and **0 tracking gaps**. Select the tabs above the chart to change the
+observable. Expand **Sample data table** for individual values.
+
+**Charge.** A down core in an up background has $Q$ near $-1$ with
+these axes. A free edge can shift the value away from an integer. A resolved
+$|Q|<0.5$ or a sign reversal ends tracking.
+
+![Charge over the pulse and recovery in Analyze Studio](../_static/tutorials/skyrmion-fege/charge.png)
+
+**x–y trajectory.** Follow the turn as the current stops. The core continues
+to move left while returning towards the centre of the track.
+
+![The path of the core in the middle layer](../_static/tutorials/skyrmion-fege/trajectory.png)
+
+**Position.** Coordinates start at the lower grid corner. At 5 ns the core
+is at approximately (463.70, 46.51) nm. At 15 ns it is at (431.77, 47.12) nm.
+
+![Two coordinates versus time](../_static/tutorials/skyrmion-fege/position.png)
+
+**Displacement.** Subtracting the initial position gives a negative change
+in x. The distance along electron flow is positive, 36.30 nm at switch-off
+and 68.23 nm at the last sample.
+
+![Displacement relative to the relaxed state](../_static/tutorials/skyrmion-fege/displacement.png)
+
+**Velocity.** Each point uses the actual interval between adjacent valid
+samples. A missing position breaks the curve. Inspect the sample table to
+distinguish an invalid vector from a poorly resolved wall.
+
+![Velocity components during the pulse and recovery](../_static/tutorials/skyrmion-fege/velocity.png)
+
+**Energy.** Compare the whole track's magnetic energy at the same times.
+Current can do work during the pulse. After switch-off, damping should lower
+the energy towards a plateau. Missing values are gaps. Joule heating is
+outside this observable.
+
+![Total magnetic energy recorded during both stages](../_static/tutorials/skyrmion-fege/energy.png)
 
 ```{raw} html
 <section id="fege-frames" class="fm-doc-fig" aria-label="Inspect the simulated skyrmion" hidden>

@@ -2525,6 +2525,29 @@ impl StagedAppliedScriptCaptureDir {
     }
 }
 
+// The Python helper sees an immutable copy. Its directory disappears before
+// the worker runs, so only that exact source anchor must be translated back.
+fn restore_applied_storage_root(
+    problem: &mut fullmag_ir::ProblemIR,
+    staged: &Path,
+    source_root: &Path,
+) {
+    let restore = |value: &mut Value| {
+        if value.as_str().map(Path::new) == Some(staged) {
+            *value = Value::String(source_root.to_string_lossy().into_owned());
+        }
+    };
+    let metadata = &mut problem.problem_meta.runtime_metadata;
+    if let Some(value) = metadata.get_mut("output_storage_source_dir") {
+        restore(value);
+    }
+    if let Some(value) = metadata.get_mut("model_builder").and_then(|builder| {
+        builder.pointer_mut("/problem/runtime/output_storage_source_dir")
+    }) {
+        restore(value);
+    }
+}
+
 fn build_applied_script_provenance_value(resolution: &AppliedScriptResolution) -> Option<Value> {
     match resolution {
         AppliedScriptResolution::None => None,
@@ -2969,6 +2992,7 @@ fn prepare_live_accepted_with_session_dir(
             .map_err(|error| ApiError::unprocessable(format!("captured scene invalid: {error}")))?;
         fullmag_authoring::normalize_scene_document_magnetization_assets(&mut captured_scene);
         let config = if let AppliedScriptResolution::ExecuteDirectly {
+            logical_script_path,
             applied,
             asset_root: applied_asset_root,
             ..
@@ -3008,8 +3032,20 @@ fn prepare_live_accepted_with_session_dir(
             }
             let problems = std::iter::once(&mut config.ir)
                 .chain(config.stages.iter_mut().map(|stage| &mut stage.ir));
+            let staged = staged_applied_capture.as_ref().ok_or_else(|| {
+                ApiError::internal("applied script capture lost its source directory")
+            })?;
+            let source_root = logical_script_path.parent()
+                .filter(|root| root.is_absolute())
+                .or(effective_asset_root)
+                .unwrap_or(workspace_root);
+            // The optional Docker binding can return without consuming its inputs.
+            for problem in problems {
+                restore_applied_storage_root(problem, &staged.directory, source_root);
+            }
             apply_live_output_storage_binding(
-                problems,
+                std::iter::once(&mut config.ir)
+                    .chain(config.stages.iter_mut().map(|stage| &mut stage.ir)),
                 &effective_scene,
                 source_script_path.as_deref(),
             )?;
@@ -6664,6 +6700,30 @@ mod applied_script_compute {
             generated_scene_sha256: None,
         };
         (scene, snapshot)
+    }
+
+    #[test]
+    fn applied_storage_survives_capture_cleanup_and_preserves_explicit_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let capture = tempfile::tempdir_in(root.path()).unwrap();
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        let metadata = &mut problem.problem_meta.runtime_metadata;
+        metadata.insert("output_storage_source_dir".into(), serde_json::json!(capture.path()));
+        metadata.insert("model_builder".into(), serde_json::json!({
+            "problem": {"runtime": {"output_storage_source_dir": capture.path()}}
+        }));
+        super::restore_applied_storage_root(&mut problem, capture.path(), root.path());
+        capture.close().unwrap();
+        let metadata = &problem.problem_meta.runtime_metadata;
+        let source = std::path::Path::new(metadata["output_storage_source_dir"].as_str().unwrap());
+        assert_eq!(source, root.path());
+        assert!(source.is_dir());
+        assert_eq!(metadata["model_builder"]["problem"]["runtime"]["output_storage_source_dir"],
+                   metadata["output_storage_source_dir"]);
+        let other = tempfile::tempdir().unwrap();
+        super::restore_applied_storage_root(&mut problem, other.path(), other.path());
+        assert_eq!(problem.problem_meta.runtime_metadata["output_storage_source_dir"],
+                   serde_json::json!(root.path()));
     }
 
     #[test]
