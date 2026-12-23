@@ -81,3 +81,15 @@ def test_public_reports_match_inputs_and_manifest():
     # The published direct observation is still transient.
     t, d, _ = MODEL["trace"](DATA, "prepared2")
     assert (d[-1] - np.interp(t[-1] - 60, t, d)) / d[-1] > 0.05
+
+
+def test_downloads_match_the_current_examples_and_reports(tmp_path):
+    packaging = runpy.run_path(str(ROOT / "scripts" / "analysis" / "package_fege_tutorial.py"))
+    packaging["build"](tmp_path)
+    for name in ("fege-python.zip", "fege-validation.zip"):
+        from zipfile import ZipFile
+
+        with ZipFile(DATA / name) as public, ZipFile(tmp_path / name) as rebuilt:
+            assert public.namelist() == rebuilt.namelist()
+            for item in public.namelist():
+                assert public.read(item) == rebuilt.read(item)

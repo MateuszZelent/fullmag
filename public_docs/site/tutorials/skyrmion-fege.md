@@ -16,6 +16,9 @@ two parts of its path. A second run with zero current measures how much the
 initial state drifts on its own. You can also extend the waiting time to
 120 ns to see how much of the motion the short run misses.
 
+For the longer runs and the comparisons with Fig. 2, Fig. 3c and Fig. S8,
+go to {ref}`the validation study <fege-validation>`.
+
 ## Download the study
 
 {download}`Open the FeGe pilot project (.fms, no results) <../_static/tutorials/skyrmion-fege/fege-pulse.fms>`
@@ -489,6 +492,7 @@ with that point. To measure a comparable slope, fit several current densities in
 the flow regime at the experimental field, check convergence in space and
 time and repeat over pinning configurations.
 
+(fege-validation)=
 ## 5. Compare Fullmag with the simulations and the experiment
 
 Song et al. used [MicroMagnetic.jl](https://arxiv.org/abs/2406.16064) for
@@ -679,6 +683,16 @@ the preceding drift interval. The manifest also retains two diagnostic
 runs, `pin200` and `pinned2`, which missed the relaxation tolerance.
 
 ### Reproduce the comparison
+
+{download}`Download the Python files and reports (.zip) <../_static/tutorials/skyrmion-fege/fege-validation.zip>`.
+Extract the archive into a new directory. You can compare the saved
+runs without a GPU. Run the following in that directory with NumPy and
+Matplotlib installed.
+
+```bash
+python3 compare_skyrmion_fege.py reports
+python3 plot_fege_validation.py reports .
+```
 
 {download}`Input generator <../../../examples/prepare_fege_validation.py>` ·
 {download}`Field checks <../../../examples/verify_fege_fields.py>` ·
