@@ -637,10 +637,10 @@
               "mode": "manual",
               "padding_factor": 3.0,
               "boundary": "poisson_robin",
-              "hmax_nm": 3.0,
-              "hmin_nm": 3.0,
+              "hmax_nm": 9.0,
+              "hmin_nm": 2.5,
               "growth_rate": 1.35,
-              "optimize": "Netgen"
+              "optimize": "Gmsh"
             },
             "integrator": "rk45"
           }
@@ -662,10 +662,10 @@
               "mode": "manual",
               "padding_factor": 3.0,
               "boundary": "poisson_robin",
-              "hmax_nm": 3.0,
-              "hmin_nm": 3.0,
+              "hmax_nm": 9.0,
+              "hmin_nm": 2.5,
               "growth_rate": 1.35,
-              "optimize": "Netgen"
+              "optimize": "Gmsh"
             },
             "integrator": "rk45"
           }
@@ -976,13 +976,13 @@
             "execution_mode": "strict",
             "fem_demag": "poisson_robin",
             "fem_airbox": {
-              "mode": "auto",
+              "mode": "manual",
               "padding_factor": 3.0,
               "boundary": "poisson_robin",
-              "hmax_nm": 15.0,
-              "hmin_nm": 3.0,
+              "hmax_nm": 50.0,
+              "hmin_nm": 3.5,
               "growth_rate": 1.35,
-              "optimize": "Netgen"
+              "optimize": "None"
             },
             "integrator": "rk45"
           }
@@ -1001,13 +1001,13 @@
             "execution_mode": "strict",
             "fem_demag": "poisson_robin",
             "fem_airbox": {
-              "mode": "auto",
+              "mode": "manual",
               "padding_factor": 3.0,
               "boundary": "poisson_robin",
-              "hmax_nm": 15.0,
-              "hmin_nm": 3.0,
+              "hmax_nm": 50.0,
+              "hmin_nm": 3.5,
               "growth_rate": 1.35,
-              "optimize": "Netgen"
+              "optimize": "None"
             },
             "integrator": "rk45"
           }

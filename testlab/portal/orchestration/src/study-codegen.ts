@@ -4542,7 +4542,8 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
       bodyHmaxM =
         sweepMeshH !== null && sweepMeshH > 0
           ? sweepMeshH
-          : isSpatialSweep
+          : // An explicit body size bounds the magnet. The air size must not coarsen it.
+            isSpatialSweep || airbox?.hmin_nm != null
             ? coupled.hBodyM
             : airboxHmaxM;
       bodyHminM = Math.min(coupled.hBodyM, bodyHmaxM);
