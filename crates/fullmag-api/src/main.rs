@@ -96,6 +96,8 @@ mod accepted_field_materialization_worker;
 mod live_accepted_continuation;
 mod live_stage_initial_state;
 mod live_accepted_execution;
+mod live_output_storage;
+mod run_result_preview;
 mod live_retirement;
 mod live_accepted_projection;
 mod modal_cas_source;
@@ -8120,6 +8122,7 @@ pub(crate) async fn clear_current_live_session_non_gpu_resources(state: &AppStat
     *state.current_live_preparation_receipt.write().await = None;
     *state.last_synced_canonical_script.write().await = None;
     *state.session_thumbnail.write().await = None;
+    *state.finished_run_preview.write().await = None;
 }
 
 #[allow(dead_code)]

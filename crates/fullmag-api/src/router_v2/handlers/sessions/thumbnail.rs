@@ -96,7 +96,14 @@ pub async fn get_thumbnail(
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let thumbnail = current_thumbnail(&state).await?;
+    Ok(build_png_response(thumbnail, if_none_match.as_deref()))
+}
 
+/// The client capture for the current geometry, or a server render of it.
+pub(crate) async fn current_thumbnail(
+    state: &AppState,
+) -> Result<StoredSessionThumbnail, ApiError> {
     let (geom_rev, snapshot_for_render) = {
         let guard = state.current_live_state.read().await;
         let snapshot = guard
@@ -119,8 +126,7 @@ pub async fn get_thumbnail(
                     (SessionThumbnailOrigin::ServerGeometry, None) => false,
                 };
                 if current_match {
-                    let cached = entry.clone();
-                    return Ok(build_png_response(cached, if_none_match.as_deref()));
+                    return Ok(entry.clone());
                 }
             }
         }
@@ -168,7 +174,7 @@ pub async fn get_thumbnail(
         }
     };
 
-    Ok(build_png_response(chosen, if_none_match.as_deref()))
+    Ok(chosen)
 }
 
 #[utoipa::path(
@@ -226,6 +232,7 @@ pub async fn put_thumbnail(
         geometry_revision: geom_rev,
     };
     let thumbnail_revision = stored_entry.revision_tag();
+    crate::run_result_preview::update_from_viewport(&state, &stored_entry).await;
     *state.session_thumbnail.write().await = Some(stored_entry);
 
     Ok(Json(SessionThumbnailUploadResponse {
