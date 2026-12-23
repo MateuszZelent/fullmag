@@ -41,9 +41,10 @@ def test_frozen_inputs_and_reproducible_controls(key, tmp_path):
         )
         asset, = execution["material_field_assets"]
         assert asset["unit"] == "J/m^3" and asset["parameter"] == "ku1"
-        assert len(asset["values"]) == 120_000
-        assert asset["values"].count(-spec["pinning"]) == 1000
-        assert asset["values"].count(0.0) == 119000
+        size, count = (120000, 1000) if spec["cell_nm"] == 5 else (375000, 200)
+        assert len(asset["values"]) == size
+        assert asset["values"].count(-spec["pinning"]) == count
+        assert asset["values"].count(0.0) == size - count
         assert ir["materials"][0]["anisotropy_axis"] == [0, 0, 1]
     else:
         assert not ir.get("material_parameter_fields")

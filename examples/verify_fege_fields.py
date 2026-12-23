@@ -50,9 +50,9 @@ def bonds(m, h, field, pinning=0.0):
     zeeman = -MS * field * h**3 * m[2].sum()
     anisotropy = 0.0
     if pinning:
-        if m.shape != (3, 30, 20, 200):
-            raise ValueError("Wrong pilot grid for pinning")
-        indices = defect_indices()
+        if m.shape not in ((3, 30, 20, 200), (3, 75, 50, 100)):
+            raise ValueError("Wrong grid for pinning")
+        indices = defect_indices(round(h * 1e9))
         mz = m[2].ravel()[indices]
         anisotropy = pinning * h**3 * (mz @ mz)
         effective[2].flat[indices] -= 2 * pinning / MS * mz

@@ -9,28 +9,29 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
-def defect_indices() -> list[int]:
-    """Hard-core rejection sampling on the 200 x 20 x 30 pilot lattice."""
+def defect_indices(cell_nm=5) -> list[int]:
+    """Hard-core rejection sampling with minimum spacing 15 nm."""
+    nx, ny, nz, count = {5: (200, 20, 30, 1000), 2: (100, 50, 75, 200)}[cell_nm]
     rng = random.Random(2024)
     sites = []
     for _ in range(100_000):
-        x, y, z = rng.randrange(200), rng.randrange(20), rng.randrange(30)
-        if all(min(abs(x - a), 200 - abs(x - a))**2 + (y - b)**2 + (z - c)**2 >= 9
+        x, y, z = rng.randrange(nx), rng.randrange(ny), rng.randrange(nz)
+        if all(min(abs(x - a), nx - abs(x - a))**2 + (y - b)**2 + (z - c)**2 >= (15 / cell_nm)**2
                for a, b, c in sites):
             sites.append((x, y, z))
-            if len(sites) == 1000:
-                return sorted((c * 20 + b) * 200 + a for a, b, c in sites)
+            if len(sites) == count:
+                return sorted((c * ny + b) * nx + a for a, b, c in sites)
     raise RuntimeError("Could not place all defects")
 
 
-def disorder(strength: float) -> str:
+def disorder(strength: float, cell_nm: float) -> str:
     # Freeze the exact sample in the input, independent of the runtime RNG.
     return f"""
 # The paper adds +K*mz**2. Fullmag uses -Ku1*mz**2.
 track.Ku1 = 0.0
 track.anisU = (0.0, 0.0, 1.0)
-pinning = [0.0] * 120000
-for site in {defect_indices()}:
+pinning = [0.0] * {120000 if cell_nm == 5 else 375000}
+for site in {defect_indices(cell_nm)}:
     pinning[site] = {-strength!r}
 track.set_material_field("Ku1", fm.fields.sampled(
     asset_id="fege_pins", component_count=1, location="cell",
@@ -53,9 +54,9 @@ def render(name: str, *, length_nm: int, cell_nm: float, current: float,
     if pinning:
         if body.count("# Positive bulk") != 1:
             raise ValueError("Check the geometry block in the template")
-        if length_nm != 1000 or cell_nm != 5:
-            raise ValueError("The fixed map requires the 5 nm pilot geometry")
-        body = body.replace("# Positive bulk", disorder(pinning) + "\n# Positive bulk")
+        if (length_nm, cell_nm) not in ((1000, 5), (200, 2)):
+            raise ValueError("Unknown lattice for the fixed map")
+        body = body.replace("# Positive bulk", disorder(pinning, cell_nm) + "\n# Positive bulk")
     # Match Supplementary Note I, Eq. 2 with g=2 when requested.
     degree = 0.7 * (1 + 0.1336**2) if song else 0.7
     if body.count("degree=0.7,") != 1:
@@ -78,14 +79,18 @@ DT_MAX = {0.04 * cell_nm**2:.8g}e-12
 
 
 PILOT = dict(length_nm=1000, cell_nm=5, current=5.7e10, field=0.150, end_ns=125, song=False)
+SONG = dict(length_nm=200, cell_nm=2, current=8.69e10, field=0.234, end_ns=15, song=True)
 CASES = {
+    "song57": dict(SONG, current=5.7e10),
+    "song70": dict(SONG, current=7e10),
+    "pinned2": dict(SONG, pinning=2e5, end_ns=245),
     # Two 10 fs steps for an independent pointwise LLG check, torque on then off.
     "rhs2": dict(length_nm=200, cell_nm=2, current=8.69e10, field=0.234, end_ns=0, song=True, probe=True),
     "pin20": dict(**PILOT, pinning=2e4),
     "pin200": dict(**PILOT, pinning=2e5),
     "song5": dict(PILOT, song=True),
     "mesh25": dict(length_nm=200, cell_nm=2.5, current=8.69e10, field=0.234, end_ns=15, song=False),
-    "song2": dict(length_nm=200, cell_nm=2, current=8.69e10, field=0.234, end_ns=15, song=True),
+    "song2": SONG,
     # Preserve the original torque convention for the length and time tests.
     "long2": dict(length_nm=200, cell_nm=2, current=8.69e10, field=0.234, end_ns=125, song=False),
 }
