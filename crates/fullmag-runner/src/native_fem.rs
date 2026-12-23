@@ -13058,6 +13058,7 @@ impl PersistentNativeFemSession {
             crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex_and_options(
                 &mut backend,
                 engine,
+                plan,
                 &runtime_plan,
                 &fem_mesh_generation_id,
                 node_count,
