@@ -114,10 +114,16 @@ async function check() {
   const owner = node("model:object:" + owners[0]);
   await owner.locator(".fm-explorer-tree-row__label").click();
   await page.locator(".fm-ribbon__tab").filter({ hasText: /^Mesh$/i }).click();
-  const catalogResponse = page.waitForResponse(response =>
-    new URL(response.url()).pathname.endsWith(catalogPath) && response.request().method() === "GET" && response.ok());
-  await page.locator(".fm-ribbon").getByRole("button", { name: "Edge", exact: true }).click();
-  const response = await catalogResponse;
+  const edge = page.locator(".fm-ribbon").getByRole("button", { name: "Edge", exact: true });
+  assert(await edge.isEnabled(), "Mesh Edge disabled: " + await edge.getAttribute("title"));
+  const [response] = await Promise.all([
+    page.waitForResponse(response =>
+      new URL(response.url()).pathname.endsWith(catalogPath) && response.request().method() === "GET",
+      { timeout: 75_000 }),
+    edge.click(),
+  ]);
+  result.catalog_status = response.status();
+  if (!response.ok()) throw new Error("CAD catalog HTTP " + response.status() + ": " + (await response.text()).slice(0, 1000));
   assert.equal(response.headers()["content-type"], "application/vnd.fullmag.cad-entities.v1");
   const bytes = await response.body();
   assert.equal(bytes.toString("ascii", 0, 4), "FMCE");
@@ -129,6 +135,7 @@ async function check() {
   assert(byOwner.every(ids => ids.length > 0));
   assert(byOwner[1].some(id => !byOwner[0].includes(id)));
   const cad = page.locator('[data-slot="cad-selection"]');
+  await cad.getByText(new RegExp("Policy owner.*" + owners[0])).waitFor();
   const modes = [["All Edges", "all", edges.map(edge => edge.id).sort()], ["Object Edges", "object", byOwner[0]]];
   for (const [label, mode, ids] of modes) {
     await cad.getByRole("combobox", { name: "Selection mode", exact: true }).click();

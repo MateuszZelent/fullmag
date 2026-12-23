@@ -413,7 +413,7 @@ async function run() {
   phase = "airbox";
   const airbox = page.locator('.fm-explorer [role="treeitem"][data-node-id="model:airbox"]');
   await page.locator('[role="treeitem"][data-node-id="model:object:woodpile-coupon"]').waitFor();
-  await airbox.press("Enter");
+  await airbox.locator(".fm-explorer-tree-row__label").click();
   await page.locator('[data-node-id="model:airbox"][aria-selected="true"]').waitFor();
   const airPanel = page.locator('.fm-inspector[data-inspector-owner="airbox-overview"], .fm-inspector[data-inspector-owner="airbox.root"]');
   await airPanel.getByRole("navigation", { name: "Inspector breadcrumb" }).getByText("Airbox", { exact: true }).waitFor();
