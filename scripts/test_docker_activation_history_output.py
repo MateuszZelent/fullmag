@@ -234,7 +234,13 @@ class PreservedRunOutputTests(unittest.TestCase):
         for index, row in enumerate(rows):
             self.assertEqual((table / f"{index}.0").read_bytes(), struct.pack("<2d", *row))
 
-    def test_resolves_interleaved_fields_by_quantity_local_row(self):
+    def test_resolves_fields_stored_as_several_rows_per_chunk(self):
+        self.test_resolves_interleaved_fields_by_quantity_local_row(field_chunk_rows=2)
+        (self.stage / "fields/m/1.0").unlink()
+        with self.assertRaises(HistoryError):
+            validate_preserved_run(self.zarr, self.run_id)
+
+    def test_resolves_interleaved_fields_by_quantity_local_row(self, field_chunk_rows=1):
         field_values = {"m": [10.0, 11.0, 12.0], "H_eff": [20.0, 21.0]}
         self.manifest["field_quantities"] = ["H_eff", "m"]
         self.manifest["field_sample_count"] = sum(map(len, field_values.values()))
@@ -250,15 +256,18 @@ class PreservedRunOutputTests(unittest.TestCase):
         for quantity, values in field_values.items():
             array = fields / quantity
             write_json(array / ".zarray", {
-                "zarr_format": 2, "shape": [len(values), 1], "chunks": [1, 1],
+                "zarr_format": 2, "shape": [len(values), 1],
+                "chunks": [field_chunk_rows, 1],
                 "dtype": "<f8", "compressor": None, "fill_value": None,
                 "order": "C", "filters": None, "dimension_separator": ".",
             })
             write_json(array / ".zattrs", {
                 "quantity": quantity, "dimension_order": ["sample", "value"],
             })
-            for sample, value in enumerate(values):
-                (array / f"{sample}.0").write_bytes(struct.pack("<d", value))
+            for chunk, start in enumerate(range(0, len(values), field_chunk_rows)):
+                rows = values[start:start + field_chunk_rows]
+                rows += [0.0] * (field_chunk_rows - len(rows))
+                (array / f"{chunk}.0").write_bytes(struct.pack(f"<{len(rows)}d", *rows))
 
         entries = [{
             "target_sample_index": 0,
