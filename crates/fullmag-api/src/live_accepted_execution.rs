@@ -4940,6 +4940,24 @@ mod tests {
                 ).unwrap();
                 assert!(provided_p1.steps[1].inputs.is_empty());
                 assert!(provided_p1.steps[1].completion_dependencies.is_empty());
+                let mut relaxed_p1 = study.clone();
+                let provided = inputs[1].problem.clone();
+                let fullmag_ir::StudyIR::FrequencyResponse { equilibrium, .. } =
+                    &mut inputs[1].problem.study else { unreachable!() };
+                *equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+                fullmag_application::bind_scene_study_physical_state_flow(
+                    &mut relaxed_p1, None, &inputs,
+                ).unwrap();
+                inputs[1].problem = provided;
+                let relax_id = &relaxed_p1.steps[0].step_id;
+                let response = &relaxed_p1.steps[1];
+                assert_eq!(response.completion_dependencies.as_slice(), [relax_id.clone()]);
+                assert!(matches!(
+                    response.inputs.as_slice(),
+                    [port] if port.required && matches!(&port.source,
+                        StudyInputSource::StepOutput { step_id, port, .. }
+                            if step_id == relax_id && port == "final_state")
+                ));
             }
         }
         let mut standalone = study.clone();
