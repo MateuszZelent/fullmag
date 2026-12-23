@@ -3668,8 +3668,12 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_only_materialization_skips_implicit_project_autosave() {
+    fn checkpoint_only_materialization_skips_project_autosave() {
         let mut ir = sample_problem_ir();
+        ir.study.sampling_mut().outputs = vec![OutputIR::Field {
+            name: "m".to_string(),
+            every_seconds: 1e-13,
+        }];
         ir.problem_meta.runtime_metadata.insert(
             "output_storage".to_string(),
             serde_json::to_value(fullmag_ir::OutputStorageIR::default()).unwrap(),
