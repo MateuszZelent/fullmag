@@ -18448,20 +18448,48 @@ fn fdm_cuda_pbc_dmi_plans() {
 }
 
 #[test]
-fn fdm_bulk_dmi_rejects_open_boundaries_until_natural_boundary_is_qualified() {
+fn fdm_bulk_dmi_free_faces_require_uniform_positive_exchange_in_double() {
     let mut ir = ProblemIR::bootstrap_example();
-    ir.energy_terms.push(EnergyTermIR::BulkDmi { d: 1.0e-3 });
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+    ir.energy_terms.push(EnergyTermIR::BulkDmi { d: 5.83e-4 });
+    plan(&ir).expect("open cuboid has a natural boundary on every face");
 
-    let error = plan(&ir)
-        .expect_err("open-boundary BulkDmi must not plan without its natural boundary condition");
-    assert!(
-        error.reasons.iter().any(|reason| {
-            reason.contains("BulkDmi")
-                && reason.contains("natural exchange+DMI free-surface boundary condition")
-        }),
-        "unexpected planner errors: {:?}",
-        error.reasons
+    ir.pbc = Some(FdmPeriodicityIR {
+        axes: [AxisBoundary::Periodic, AxisBoundary::Open, AxisBoundary::Open],
+        demag: FdmDemagPeriodicityIR::Open,
+        image_counts: None,
+    });
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "cuda", "device_index": 0}),
     );
+    let BackendPlanIR::Fdm(track) = plan(&ir).expect("FP64 track").backend_plan else {
+        panic!("expected FDM");
+    };
+    assert_eq!(track.periodicity, ir.pbc);
+    assert_eq!(track.bulk_dmi, Some(5.83e-4));
+
+    let mut without_exchange = ir.clone();
+    // The bootstrap fixture requests H_ex and E_ex, which require Exchange.
+    if let fullmag_ir::StudyIR::TimeEvolution { sampling, .. } = &mut without_exchange.study {
+        sampling.outputs.clear();
+    }
+    without_exchange.energy_terms = vec![EnergyTermIR::Zeeman { b: [0.0, 0.0, 0.15] }];
+    plan(&without_exchange).expect("the Zeeman-only control must plan");
+    without_exchange.energy_terms.push(EnergyTermIR::BulkDmi { d: 5.83e-4 });
+    let mut zero_exchange = ir.clone();
+    zero_exchange.materials[0].exchange_stiffness = 0.0;
+    let mut single = ir;
+    single.backend_policy.execution_precision = ExecutionPrecision::Single;
+    single.pbc = None;
+    for invalid in [without_exchange, zero_exchange, single] {
+        let error = plan(&invalid).expect_err("unqualified free surface");
+        assert!(
+            error.reasons.iter().any(|reason| reason.contains("BulkDmi")),
+            "unexpected errors: {:?}",
+            error.reasons
+        );
+    }
 }
 
 #[test]

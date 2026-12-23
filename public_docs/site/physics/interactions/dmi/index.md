@@ -124,7 +124,7 @@ must be used to avoid spurious Weingarten anisotropy), see {doc}`/physics/curvil
 :name: fig-dmi-three-variants-chirality
 :figclass: fm-physics-figure
 
-Moriya symmetry vectors, energy/field conventions, and numerically evaluated chiral spin textures across Fullmag's three non-aliasing DMI variants (Dzyaloshinsky 1958; Moriya 1960; Fert, Cros & Sampaio 2013; Rohart & Thiaville 2013; Göbel et al. 2019).
+The bulk-DMI panel's 3D PBC label records the earlier FDM planner scope. Moriya symmetry vectors, energy/field conventions, and numerically evaluated chiral spin textures across Fullmag's three non-aliasing DMI variants (Dzyaloshinsky 1958; Moriya 1960; Fert, Cros & Sampaio 2013; Rohart & Thiaville 2013; Göbel et al. 2019).
 ```
 
 (physics-dmi-symbols-and-si-units)=
@@ -159,8 +159,9 @@ FP32); for tilted or spatially varying curvilinear normals (`fm.fields.surface_n
 `fm.fields.vector_function`, `fm.fields.sampled`), FDM executes the conservative FP64 Bond-Moriya
 operator (rejecting FP32 fail-closed with `spatial_material_requires_fp64`), while FEM executes
 quadrature-assembled skew-symmetric CSR across `tet4`, `prism6`, `pyramid5`, `hex8`, and `mixed`
-meshes. Bulk-DMI FDM support remains subject to the planner's all-axis periodicity and topology
-restrictions. Spatial coefficient fields (`Dind_field`, `Dbulk_field`) must match the realized FEM
+meshes. Bulk DMI with open FDM faces requires FP64, positive uniform isotropic
+exchange, one fully magnetic grid and no subcell correction. Multilayer FDM
+rejects Bulk DMI. The figure's 3D PBC label records the earlier planner scope. Spatial coefficient fields (`Dind_field`, `Dbulk_field`) must match the realized FEM
 mesh. See {doc}`/physics/curvilinear-geometries` for the full curvilinear formulation and benchmarks.
 
 (physics-dmi-discrete-realization)=
@@ -168,8 +169,8 @@ mesh. See {doc}`/physics/curvilinear-geometries` for the full curvilinear formul
 
 | Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Exact boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | explicit/material coefficient + `interface_normal_field` | reference executable (`fields/dmi.rs`, $+\hat{\mathbf z}$ stencil and conservative Bond-Moriya + T0+ cut-cell) | bounded stencil & curvilinear arc BVP tests | supports $+\hat{\mathbf z}$, arbitrary uniform, and curvilinear normal fields; bulk DMI requires 3D PBC |
-| FDM | GPU | same canonical intent | implemented FP64/FP32 $+\hat{\mathbf z}$ fused kernels + FP64 CUDA Bond-Moriya (`dmi_bond_moriya.cuh`) | RTX 4080 SUPER verified for FP64 Bond-Moriya (`0` memcheck errors); FP32 curvilinear fails closed | FP32 restricted to $+\hat{\mathbf z}$; bulk DMI requires 3D PBC; multilayer rejects bulk DMI |
+| FDM | CPU | explicit/material coefficient + `interface_normal_field` | reference executable (`fields/dmi.rs`, $+\hat{\mathbf z}$ stencil and conservative Bond-Moriya + T0+ cut-cell) | bounded stencil & curvilinear arc BVP tests | supports $+\hat{\mathbf z}$, arbitrary uniform, and curvilinear normal fields; bulk DMI admits qualified FP64 open faces |
+| FDM | GPU | same canonical intent | implemented FP64/FP32 $+\hat{\mathbf z}$ fused kernels + FP64 CUDA Bond-Moriya (`dmi_bond_moriya.cuh`) | RTX 4080 SUPER verified for FP64 Bond-Moriya (`0` memcheck errors); FP32 curvilinear fails closed | FP32 restricted to $+\hat{\mathbf z}$; bulk DMI open faces require FP64 and the single-grid restrictions; multilayer rejects bulk DMI |
 | FEM | CPU | scalar/spatial material routes + `dmi_normal_field` | implemented MFEM weak residual + quadrature CSR (`order=2` `tet4`, `order=3` `prism6`/`pyramid5`/`hex8`) | weak-form, 964-node `prism6` spherical shell, and arc BVP convergence tests | arbitrary uniform and curvilinear normal fields; open and periodic boundaries |
 | FEM | GPU | same resolved FEM IR | unified preassembled skew-symmetric CSR GPU DMI (`dmi_csr_*`) including curvilinear $\mathbf d_e(q)$ + `cub::BlockReduce` / `energy_out=nullptr` RK gating | RTX 4080 SUPER qualified (`h_rel <= 1.12e-15`, `E_rel <= 4.76e-14`; curvilinear CPU↔GPU parity `< 1e-12`, 0 memcheck errors) | strict device-resident FP64; no silent CPU fallback |
 
@@ -213,7 +214,7 @@ for explicit term registration and `ProblemIR` serialization:
 |---|---|---|---|---|---|---|---|
 | `InterfacialDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite; signed | scalar interfacial DMI coefficient | FDM/FEM CPU/GPU | `energy_terms[].D` |
 | `InterfacialDMI.interface_normal` | `Sequence[float] \| None` | `None` | $1$ | length 3; finite; FEM non-zero; FDM canonical +z only | interface-symmetry normal | FDM +z; FEM arbitrary non-zero | `energy_terms[].interface_normal` |
-| `BulkDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite; signed | scalar isotropic bulk DMI coefficient | FDM 3D PBC / FEM CPU/GPU | `energy_terms[].D` |
+| `BulkDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite; signed | scalar isotropic bulk DMI coefficient | FDM single-grid PBC or qualified FP64 open faces / FEM CPU/GPU | `energy_terms[].D` |
 | `RotatedInterfacialDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite; signed | rotated interfacial (Göbel) DMI coefficient | FDM/FEM CPU/GPU | `energy_terms[].D` |
 | `Material.Dind` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | finite when supplied | material-owned scalar interfacial DMI coefficient | FEM CPU/GPU | `materials[].interfacial_dmi` |
 | `Material.Dbulk` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | finite when supplied | material-owned scalar bulk DMI coefficient | FEM CPU/GPU; FDM planner-dependent | `materials[].bulk_dmi` |
