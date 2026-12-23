@@ -25,6 +25,29 @@
 namespace fullmag::fem {
 
 #if FULLMAG_HAS_MFEM_STACK
+namespace {
+
+// Same margin as the CPU Poisson and GPU FEM/BEM solvers: the Krylov method
+// stops below the tolerance that the true residual is certified against.
+constexpr double kCertificationSolverToleranceFactor = 0.1;
+
+// A Krylov method stops on its recursive residual, which can drift from b - A x.
+// A restart from the current iterate recomputes the true residual.
+constexpr int kMaxResidualReplacementRestarts = 2;
+
+double euclidean_residual(
+    const mfem::SparseMatrix &op,
+    const mfem::Vector &solution,
+    const mfem::Vector &rhs)
+{
+    mfem::Vector residual(rhs.Size());
+    op.Mult(solution, residual);
+    residual -= rhs;
+    return residual.Norml2();
+}
+
+} // namespace
+
 #ifdef MFEM_USE_MPI
 struct FemBemHypreCache {
     std::unique_ptr<mfem::HypreParMatrix> A_par;
@@ -92,45 +115,58 @@ bool solve_demag_fem_bem_serial_system(
             ? ctx.demag.solver.absolute_tolerance
             : 0.0;
 
-    bool solver_reported_converged = false;
-    const char *solver_kind = "fem_bem_serial/unknown";
-    if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES) {
-        mfem::DSmoother preconditioner(op);
-        mfem::GMRESSolver solver;
-        solver.SetRelTol(rel_tol);
-        solver.SetAbsTol(abs_tol);
-        solver.SetMaxIter(max_iterations);
-        solver.SetKDim(50);
-        solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
-        solver.SetPreconditioner(preconditioner);
-        solver.SetOperator(op);
-        solver.Mult(rhs, candidate);
-        iterations = solver.GetNumIterations();
-        solver_reported_converged = solver.GetConverged();
-        solver_kind = "fem_bem_serial/gmres";
-    } else {
-        mfem::GSSmoother preconditioner(op);
-        mfem::CGSolver solver;
-        solver.SetRelTol(rel_tol);
-        solver.SetAbsTol(abs_tol);
-        solver.SetMaxIter(max_iterations);
-        solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
-        solver.SetPreconditioner(preconditioner);
-        solver.SetOperator(op);
-        solver.Mult(rhs, candidate);
-        iterations = solver.GetNumIterations();
-        solver_reported_converged = solver.GetConverged();
-        solver_kind = "fem_bem_serial/cg";
-    }
-
-    mfem::Vector check(rhs.Size());
-    op.Mult(candidate, check);
-    check -= rhs;
-    const double absolute_residual = check.Norml2();
+    const double solver_tol = kCertificationSolverToleranceFactor * rel_tol;
     const double rhs_norm = rhs.Norml2();
-    const double relative_residual = rhs_norm > 0.0
-        ? absolute_residual / rhs_norm
-        : absolute_residual;
+    bool solver_reported_converged = false;
+    double absolute_residual = 0.0;
+    double relative_residual = 0.0;
+    const char *solver_kind = "fem_bem_serial/unknown";
+    // MFEM Krylov solvers stop relative to the preconditioned initial residual,
+    // so the true residual ||b - A x||_2 / ||b||_2 decides about a restart.
+    for (int attempt = 0; attempt <= kMaxResidualReplacementRestarts; ++attempt) {
+        const int remaining_iterations = max_iterations - iterations;
+        int attempt_iterations = 0;
+        if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES) {
+            mfem::DSmoother preconditioner(op);
+            mfem::GMRESSolver solver;
+            solver.SetRelTol(solver_tol);
+            solver.SetAbsTol(abs_tol);
+            solver.SetMaxIter(remaining_iterations);
+            solver.SetKDim(50);
+            solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
+            solver.SetPreconditioner(preconditioner);
+            solver.SetOperator(op);
+            solver.Mult(rhs, candidate);
+            attempt_iterations = solver.GetNumIterations();
+            solver_reported_converged = solver.GetConverged();
+            solver_kind = "fem_bem_serial/gmres";
+        } else {
+            mfem::GSSmoother preconditioner(op);
+            mfem::CGSolver solver;
+            solver.SetRelTol(solver_tol);
+            solver.SetAbsTol(abs_tol);
+            solver.SetMaxIter(remaining_iterations);
+            solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
+            solver.SetPreconditioner(preconditioner);
+            solver.SetOperator(op);
+            solver.Mult(rhs, candidate);
+            attempt_iterations = solver.GetNumIterations();
+            solver_reported_converged = solver.GetConverged();
+            solver_kind = "fem_bem_serial/cg";
+        }
+        iterations += attempt_iterations;
+        absolute_residual = euclidean_residual(op, candidate, rhs);
+        relative_residual = rhs_norm > 0.0
+            ? absolute_residual / rhs_norm
+            : absolute_residual;
+        if (!solver_reported_converged ||
+            !std::isfinite(relative_residual) ||
+            relative_residual <= rel_tol ||
+            attempt_iterations == 0 ||
+            iterations >= max_iterations) {
+            break;
+        }
+    }
     residual = relative_residual;
     if (!std::isfinite(candidate.Norml2())) {
         DemagLinearSolveResult nonfinite_result;
@@ -151,6 +187,7 @@ bool solve_demag_fem_bem_serial_system(
     DemagLinearSolveResult result;
     result.solver_kind = solver_kind;
     result.solver_reported_converged = solver_reported_converged;
+    result.residual_independently_certified = std::isfinite(absolute_residual);
     result.iterations = iterations;
     result.relative_residual = relative_residual;
     result.has_absolute_residual = true;
@@ -243,7 +280,8 @@ bool solve_demag_fem_bem_sparse_system(
         if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES) {
             auto gmres = std::make_unique<mfem::HypreGMRES>(fullmag_serial_comm());
             gmres->iterative_mode = true;
-            gmres->SetTol(ctx.demag.solver.relative_tolerance);
+            gmres->SetTol(
+                kCertificationSolverToleranceFactor * ctx.demag.solver.relative_tolerance);
             if (ctx.demag.solver.has_absolute_tolerance &&
                 ctx.demag.solver.absolute_tolerance > 0.0) {
                 gmres->SetAbsTol(ctx.demag.solver.absolute_tolerance);
@@ -257,7 +295,8 @@ bool solve_demag_fem_bem_sparse_system(
         } else {
             auto pcg = std::make_unique<mfem::HyprePCG>(fullmag_serial_comm());
             pcg->iterative_mode = true;
-            pcg->SetTol(ctx.demag.solver.relative_tolerance);
+            pcg->SetTol(
+                kCertificationSolverToleranceFactor * ctx.demag.solver.relative_tolerance);
             if (ctx.demag.solver.has_absolute_tolerance &&
                 ctx.demag.solver.absolute_tolerance > 0.0) {
                 pcg->SetAbsTol(ctx.demag.solver.absolute_tolerance);
@@ -266,6 +305,13 @@ bool solve_demag_fem_bem_sparse_system(
             pcg->SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
             pcg->SetOperator(*cache->A_par);
             pcg->SetPreconditioner(*cache->preconditioner);
+            // By default HYPRE PCG stops on <C r, r> / <C b, b> with the
+            // preconditioner C. The result is certified in the Euclidean norm,
+            // so the solver has to stop in that norm as well.
+            if (HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(*pcg), 1) != 0) {
+                error = "HYPRE_PCGSetTwoNorm failed for the CPU FEM/BEM demag PCG solver";
+                return false;
+            }
             cache->solver = std::move(pcg);
         }
         cache->setup_done = true;
@@ -281,49 +327,60 @@ bool solve_demag_fem_bem_sparse_system(
         x_host[i] = initial_solution_host[i];
     }
 
-    // Solve with cached setup.
-    cache->solver->Mult(*cache->b_par, *cache->x_par);
-    mfem::real_t final_residual = 0.0;
+    const int max_iterations = static_cast<int>(ctx.demag.solver.max_iterations);
+    const double rhs_norm = rhs.Norml2();
+    mfem::Vector candidate(rhs.Size());
+    double absolute_residual = 0.0;
+    double relative_residual = 0.0;
     bool solver_reported_converged = false;
     const char *solver_kind = "fem_bem_hypre/unknown";
-    if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES) {
-        auto *gmres = static_cast<mfem::HypreGMRES *>(cache->solver.get());
-        gmres->GetNumIterations(iterations);
-        gmres->GetFinalResidualNorm(final_residual);
+    for (int attempt = 0; attempt <= kMaxResidualReplacementRestarts; ++attempt) {
+        // The solver is cached, so the iteration budget is set on every attempt.
+        const int remaining_iterations = max_iterations - iterations;
+        int attempt_iterations = 0;
         HYPRE_Int converged = 0;
-        HYPRE_GMRESGetConverged(static_cast<HYPRE_Solver>(*gmres), &converged);
+        if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES) {
+            auto *gmres = static_cast<mfem::HypreGMRES *>(cache->solver.get());
+            gmres->SetMaxIter(remaining_iterations);
+            gmres->Mult(*cache->b_par, *cache->x_par);
+            gmres->GetNumIterations(attempt_iterations);
+            HYPRE_GMRESGetConverged(static_cast<HYPRE_Solver>(*gmres), &converged);
+            solver_kind = "fem_bem_hypre/gmres";
+        } else {
+            auto *pcg = static_cast<mfem::HyprePCG *>(cache->solver.get());
+            pcg->SetMaxIter(remaining_iterations);
+            pcg->Mult(*cache->b_par, *cache->x_par);
+            pcg->GetNumIterations(attempt_iterations);
+            HYPRE_PCGGetConverged(static_cast<HYPRE_Solver>(*pcg), &converged);
+            solver_kind = "fem_bem_hypre/cg";
+        }
         solver_reported_converged = converged != 0;
-        solver_kind = "fem_bem_hypre/gmres";
-    } else {
-        auto *pcg = static_cast<mfem::HyprePCG *>(cache->solver.get());
-        pcg->GetNumIterations(iterations);
-        pcg->GetFinalResidualNorm(final_residual);
-        HYPRE_Int converged = 0;
-        HYPRE_PCGGetConverged(static_cast<HYPRE_Solver>(*pcg), &converged);
-        solver_reported_converged = converged != 0;
-        solver_kind = "fem_bem_hypre/cg";
-    }
+        iterations += attempt_iterations;
 
-    // Validate a host candidate before publishing it to the caller.
-    const double *solved_host = audited_host_read(*cache->x_par);
-    mfem::Vector candidate(rhs.Size());
-    double *candidate_host = audited_host_write(candidate);
-    for (int i = 0; i < rhs.Size(); ++i) {
-        candidate_host[i] = solved_host[i];
+        // Certify a host candidate before publishing it to the caller.
+        const double *solved_host = audited_host_read(*cache->x_par);
+        double *candidate_host = audited_host_write(candidate);
+        for (int i = 0; i < rhs.Size(); ++i) {
+            candidate_host[i] = solved_host[i];
+        }
+        absolute_residual = euclidean_residual(op, candidate, rhs);
+        relative_residual = rhs_norm > 0.0
+            ? absolute_residual / rhs_norm
+            : absolute_residual;
+        if (!solver_reported_converged ||
+            !std::isfinite(relative_residual) ||
+            relative_residual <= ctx.demag.solver.relative_tolerance ||
+            attempt_iterations == 0 ||
+            iterations >= max_iterations) {
+            break;
+        }
     }
-    mfem::Vector check(rhs.Size());
-    op.Mult(candidate, check);
-    check -= rhs;
-    const double absolute_residual = check.Norml2();
-    const double rhs_norm = rhs.Norml2();
-    const double relative_residual = rhs_norm > 0.0
-        ? absolute_residual / rhs_norm
-        : absolute_residual;
     residual = relative_residual;
 
     DemagLinearSolveResult result;
     result.solver_kind = solver_kind;
     result.solver_reported_converged = solver_reported_converged;
+    result.residual_independently_certified = std::isfinite(absolute_residual);
     result.iterations = iterations;
     result.relative_residual = relative_residual;
     result.has_absolute_residual = true;

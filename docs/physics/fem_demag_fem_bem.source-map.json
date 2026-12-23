@@ -61,7 +61,17 @@
     {
       "id": "eq-fem-bem-residual-cert",
       "symbols": ["K_fk", "u1", "u2", "eps_tol"],
-      "sources": ["gpu-fem-bem-solve", "gpu-fem-bem-cert", "gpu-fem-bem-norm-pair"]
+      "sources": ["cpu-linear-solve", "gpu-fem-bem-solve", "gpu-fem-bem-cert", "gpu-fem-bem-norm-pair"]
+    },
+    {
+      "id": "eq-fem-bem-cpu-stopping-norm",
+      "symbols": ["lin_cpu", "eps_tol"],
+      "sources": ["cpu-linear-solve"]
+    },
+    {
+      "id": "eq-fem-bem-cpu-lift",
+      "symbols": ["K_fk", "u2", "lift"],
+      "sources": ["boundary-values"]
     }
   ],
   "symbols": [
@@ -156,6 +166,18 @@
       "si_unit": "\\mathrm{B}"
     },
     {
+      "id": "lift",
+      "latex": "w, g",
+      "meaning": "niewiadoma układu $u_2$ po odjęciu liftu oraz lift wartości brzegowych",
+      "si_unit": "\\mathrm A"
+    },
+    {
+      "id": "lin_cpu",
+      "latex": "C, r, b",
+      "meaning": "(tylko 8.4) preconditioner, rezyduum i prawa strona układu liniowego",
+      "si_unit": "zależne od układu"
+    },
+    {
       "id": "eps_tol",
       "latex": "\\varepsilon_{\\mathrm{rtol}}, \\varepsilon_{\\mathrm{solver}}",
       "meaning": "żądana tolerancja certyfikacji rezyduum oraz wewnętrzny próg solvera Krylowa ($0.1\\,\\varepsilon_{\\mathrm{rtol}}$)",
@@ -204,6 +226,18 @@
       "path": "backends/fem/cpu/mfem/interactions/demag_fem_bem_rhs.cpp",
       "symbol": "prepare_demag_fem_bem_neumann_rhs",
       "responsibility": "Kopiowanie RHS i zerowanie wszystkich gauge DOF."
+    },
+    {
+      "id": "cpu-linear-solve",
+      "path": "backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp",
+      "symbol": "solve_demag_fem_bem_sparse_system",
+      "responsibility": "HYPRE PCG/GMRES CPU, norma euklidesowa stopu, restarty i niezależna certyfikacja rezyduum."
+    },
+    {
+      "id": "boundary-values",
+      "path": "backends/fem/cpu/mfem/interactions/demag_fem_bem_boundary_values.cpp",
+      "symbol": "prepare_demag_fem_bem_dirichlet_rhs",
+      "responsibility": "Lift wartości brzegowych i prawa strona układu u2."
     },
     {
       "id": "potential",

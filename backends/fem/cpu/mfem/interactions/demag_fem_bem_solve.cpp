@@ -122,6 +122,11 @@ bool context_compute_demag_fem_bem(
             workspace->last_u2_iterations,
             workspace->last_u2_residual,
             workspace->u2_hypre_cache,
+            error) ||
+        !apply_demag_fem_bem_dirichlet_values(
+            workspace->boundary_tdofs_by_row,
+            *workspace->boundary_values_global,
+            *workspace->u2,
             error)) {
         return false;
     }

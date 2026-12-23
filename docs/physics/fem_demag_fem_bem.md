@@ -126,6 +126,8 @@ udawać P2 przez ciche obniżenie rzędu.
 | $\hat{M}_{\mathrm{peak},1}, \hat{M}_{\mathrm{peak},2}$ | szczytowe oszacowanie VRAM analizy `cuDSS` dla układów $u_1$ i $u_2$ | $\mathrm{B}$ |
 | $\hat{M}_{\mathrm{stable},1}$ | stały koszt VRAM czynnika `cuDSS` układu $u_1$ po faktoryzacji | $\mathrm{B}$ |
 | $B$ | efektywny budżet VRAM dostępny dla pary czynników `cuDSS` | $\mathrm{B}$ |
+| $w, g$ | niewiadoma układu $u_2$ po odjęciu liftu oraz lift wartości brzegowych | $\mathrm A$ |
+| $C, r, b$ | (tylko 8.4) preconditioner, rezyduum i prawa strona układu liniowego | zależne od układu |
 | $\varepsilon_{\mathrm{rtol}}, \varepsilon_{\mathrm{solver}}$ | żądana tolerancja certyfikacji rezyduum oraz wewnętrzny próg solvera Krylowa ($0.1\,\varepsilon_{\mathrm{rtol}}$) | $1$ |
 
 W kodzie długości są przechowywane w metrach. Nie wolno zastępować
@@ -294,7 +296,52 @@ estymatą diagnostyczną, nie analityczną gwarancją błędu; przekroczenie
 tolerancji kończy budowę błędem. Budżety pamięci, liczby bloków i wpisów są
 sprawdzane przed alokacją.
 
-### 8.4. Operator device-resident GPU
+### 8.4. Solve CPU: norma stopu i skala rezyduum
+
+Oba układy CPU rozwiązuje HYPRE PCG z preconditionerem $C$ (BoomerAMG).
+Domyślnie HYPRE PCG kończy iteracje w normie ważonej preconditionerem, a wynik
+jest certyfikowany w normie euklidesowej:
+
+```{math}
+:label: eq-fem-bem-cpu-stopping-norm
+\frac{\langle C r, r\rangle}{\langle C b, b\rangle}\le\varepsilon_{\mathrm{solver}}^2
+\quad\not\Rightarrow\quad
+\frac{\lVert r\rVert_2}{\lVert b\rVert_2}\le\varepsilon_{\mathrm{rtol}},
+\qquad r=b-Ax.
+```
+
+Stosunek obu miar zależy od widma $C$ i $b$, a nie od żądanej tolerancji.
+Dlatego samo zaostrzenie $\varepsilon_{\mathrm{rtol}}$ nie usuwa odrzucenia:
+próg solvera i próg certyfikacji maleją razem. Solver CPU ustawia więc
+`HYPRE_PCGSetTwoNorm(1)` i stosuje $\varepsilon_{\mathrm{solver}}$ z
+równania {eq}`eq-fem-bem-residual-cert`, tak jak CPU Poisson i GPU FK. Po
+każdym solve liczone jest niezależnie $\lVert b-Ax\rVert_2$. Jeżeli solver
+zgłosił zbieżność, a prawdziwe rezyduum przekracza
+$\varepsilon_{\mathrm{rtol}}$, następują najwyżej dwa restarty z bieżącego
+przybliżenia, w ramach tego samego budżetu iteracji. Kryterium akceptacji się
+nie zmienia.
+
+Układ $u_2$ jest rozwiązywany w postaci z liftem $g$, gdzie $g=u_2$ na
+$\Gamma$ i $g=0$ w węzłach wewnętrznych:
+
+```{math}
+:label: eq-fem-bem-cpu-lift
+K_{\mathrm{dirichlet}}\,w=b_w,
+\qquad
+b_w=\begin{cases}-(Kg)_i & i\notin\Gamma\\ 0 & i\in\Gamma\end{cases},
+\qquad
+u_2=w+g.
+```
+
+Po `EliminateRowCol` (`DIAG_ONE`) wiersze brzegowe mają na diagonali $1$, a
+wpisy wewnętrzne sztywności skalują się jak długość elementu w metrach
+(około $10^{-8}$). Wpisanie wartości brzegowych do prawej strony zdominowałoby
+$\lVert b\rVert_2$ potencjałem na $\Gamma$, więc $u_2$ bez rozwiązanego
+wnętrza mogłoby przejść certyfikację w normie euklidesowej. W postaci z liftem
+rezyduum odnosi się wyłącznie do obciążenia wnętrza. Oba zapisy mają to samo
+rozwiązanie dokładne.
+
+### 8.5. Operator device-resident GPU
 
 `GpuDemagFemBemWorkspace` spłaszcza te same deterministyczne bloki near/far
 oraz fingerprint CPU do buforów CUDA. Setup wykonuje jeden upload operatora;
@@ -394,8 +441,9 @@ obliczeniowych; przeciwny stan oznacza `NOT VERIFIED`.
 | oracle dense i operator hierarchiczny | backends/fem/cpu/mfem/interactions/demag_fem_bem_operator.hpp/.cpp | DenseDemagBemOperator oraz HierarchicalDemagBemOperator::build, apply |
 | RHS Neumanna | backends/fem/cpu/mfem/interactions/demag_fem_bem_rhs.hpp/.cpp | prepare_demag_fem_bem_neumann_rhs |
 | workspace i gauge | backends/fem/cpu/mfem/interactions/demag_fem_bem_workspace.hpp/.cpp | DemagFemBemWorkspace, initialize_demag_fem_bem_workspace |
+| solve liniowy i certyfikacja CPU | backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.hpp/.cpp | solve_demag_fem_bem_sparse_system |
 | solve | backends/fem/cpu/mfem/interactions/demag_fem_bem_solve.hpp/.cpp | context_compute_demag_fem_bem |
-| wartości brzegowe | backends/fem/cpu/mfem/interactions/demag_fem_bem_boundary_values.* | boundary transfer |
+| wartości brzegowe | backends/fem/cpu/mfem/interactions/demag_fem_bem_boundary_values.* | prepare_demag_fem_bem_dirichlet_rhs, apply_demag_fem_bem_dirichlet_values |
 | potencjał | backends/fem/cpu/mfem/interactions/demag_fem_bem_potential.* | potential combine |
 | odzysk pola i energia | backends/fem/cpu/mfem/interactions/demag_poisson_recovery.*, demag_fem_bem_energy.* | H_demag, E_d |
 | operator GPU i Hypre | backends/fem/gpu/cuda/demag_fem_bem/fem_bem.* | GpuDemagFemBemWorkspace, device FK apply |
@@ -468,7 +516,10 @@ kompilacji ani dowód, że istnieje funkcja build, nie jest takim przejściem.
 - mieszany Poisson P1 pozostaje wspieranym kontraktem topology-specific, a
   niezależny profil P2 wymaga all-tet; nie wolno mieszać tych statusów;
 - brak aktualnego artefaktu lub nieudany runtime oznacza NOT VERIFIED, nie
-  „prawdopodobnie poprawne”.
+  „prawdopodobnie poprawne”;
+- tor GPU nadal wpisuje potencjały brzegowe do prawej strony $u_2$, więc jego
+  względne rezyduum $u_2$ jest odniesione głównie do wartości na $\Gamma$;
+  dotyczy to wariantu HYPRE Krylov, a nie bezpośredniej faktoryzacji cuDSS.
 
 Odroczone są: analityczny error bound i adaptacja hierarchii, FMM,
 automatyczny wybór rzędu, większa macierz filmu oraz pełna kwalifikacja filmu
@@ -497,6 +548,8 @@ na managed CPU i GPU.
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_operator.hpp/.cpp | class DenseDemagBemOperator, HierarchicalDemagBemOperator | dense oracle, hierarchia H2 i limit budżetu |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_workspace.cpp | initialize_demag_fem_bem_workspace | przestrzeń P1 i wielokrotny gauge |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_rhs.cpp | prepare_demag_fem_bem_neumann_rhs | zerowanie gauge w RHS |
+| backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp | solve_demag_fem_bem_sparse_system | solve CPU, norma stopu, restarty i certyfikacja rezyduum |
+| backends/fem/cpu/mfem/interactions/demag_fem_bem_boundary_values.cpp | prepare_demag_fem_bem_dirichlet_rhs | lift wartości brzegowych i RHS $u_2$ |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_potential.cpp | combine_demag_fem_bem_total_potential | suma potencjałów u1 i u2 |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_energy.cpp | demag_fem_bem_energy_from_field | energia demagnetyzacji |
 | backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp | gpu_demag_fem_bem_initialize | inicjalizacja GPU FK, `HypreStreamInterop`, `validation_scratch` i atomowy preflight pary `cuDSS` |
