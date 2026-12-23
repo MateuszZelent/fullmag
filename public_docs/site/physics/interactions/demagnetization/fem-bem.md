@@ -190,19 +190,17 @@ The two sparse solves are not interchangeable:
 | Stage | Problem | Boundary data | Numerical consequence |
 |---|---|---|---|
 | $u_1$ | Interior Poisson/Neumann problem | Magnetic RHS plus one gauge pin per connected component | Constant nullspace removed via symmetric `EliminateRowCol` (`DIAG_ONE`), yielding strictly SPD $K_{\mathrm{neumann}}$. |
-| $u_2$ | Interior harmonic/Dirichlet problem | BEM trace $g_2 = \mathcal B\gamma u_1$ | Boundary values injected via `EliminateRowCol` (`DIAG_ONE`), yielding strictly SPD $K_{\mathrm{dirichlet}}$. |
+| $u_2$ | Interior harmonic/Dirichlet problem | BEM trace $g_2 = \mathcal B\gamma u_1$ | Boundary rows eliminated via `EliminateRowCol` (`DIAG_ONE`) and boundary values added as a lift after the solve, yielding strictly SPD $K_{\mathrm{dirichlet}}$. |
 
-### Krylov `DIAG_ONE` elimination scaling nuance
+### Boundary lift and the $u_2$ residual
 
-Because `EliminateRowCol` inserts `1.0` on boundary diagonal rows of $K_{\mathrm{dirichlet}}$
-while interior stiffness entries scale with element size $K_{\mathrm{int}} \sim h$ (e.g.
-$h \approx 8 \times 10^{-9}\,\mathrm{m}$, a $\sim 1/h \approx 10^8$ scale jump), the global norm
-$\lVert b_2 \rVert_2$ is dominated by boundary entries $b_\Gamma$. Under iterative Krylov solvers
-(`cg_amg` with `AMG` or `JACOBI`), a loose global stopping threshold `rtol=1e-8` can therefore
-leave $O(10^{-4})$ relative error in interior rows of $u_2$; tightening Krylov to `rtol=1e-12`
-eliminates this error (`max |Δm| = 3.36e-9`). By contrast, `cuDSS` direct Cholesky (`gpu_strategy="auto"`
-or `"cudss"`) is completely insensitive to the `DIAG_ONE` scale jump and reaches machine-precision
-parity (`max |Δm| = 4.88e-14`) even at `rtol=1e-8`.
+`EliminateRowCol` inserts `1.0` on the boundary diagonal of $K_{\mathrm{dirichlet}}$, while
+interior stiffness entries scale with the element size in metres (about $10^{-8}$). If the
+boundary potentials were part of the right-hand side, they would dominate its Euclidean norm, and
+a solver could pass the residual check with an unsolved interior. Both lanes therefore solve for
+$w = u_2 - g$, where $g$ equals $g_2$ on $\Gamma_m$ and zero at interior nodes. The right-hand side
+is $-Kg$ in the interior and zero on the boundary, and $g$ is added after the solve. `rtol` then
+bounds the residual relative to the interior load for HYPRE Krylov and for `cuDSS`.
 
 (demag-bem-python-api)=
 ## 5. Python API and complete solver parameters
@@ -281,7 +279,7 @@ study.stages.add_relax(
 | `FEM.demag_solver_policy` | `FemLinearSolverPolicy \| None` | `None` | $1$ | Policy fields are validated individually. | Linear-solver policy for the $u_1$ and $u_2$ sparse solves. | FEM CPU and FEM GPU. | `backend_policy.discretization_hints.fem.demag_solver_policy` |
 | `FemLinearSolverPolicy.solver` | `Literal["CG", "GMRES"]` | `"CG"` | $1$ | Must be `CG` or `GMRES`. | Krylov solver used for each sparse FEM solve on CPU and GPU HYPRE fallback. | FEM CPU and FEM GPU. | `demag_solver_policy.solver` |
 | `FemLinearSolverPolicy.preconditioner` | `Literal["AMG", "JACOBI", "NONE"]` | `"AMG"` | $1$ | Must be `AMG`, `JACOBI`, or `NONE`. | Preconditioner for each sparse solve (`AMG` default with GPU `coarse_relax_type=18`; `JACOBI` supported for time-domain Krylov). | FEM CPU and FEM GPU. | `demag_solver_policy.preconditioner` |
-| `FemLinearSolverPolicy.rtol` | `float` | `1e-8` | $1$ | Finite and strictly positive. | Relative Euclidean certification tolerance applied to both $u_1$ and $u_2$ solves (use `<= 1e-12` for Krylov under `DIAG_ONE` scaling). | FEM CPU and FEM GPU. | `demag_solver_policy.rtol` |
+| `FemLinearSolverPolicy.rtol` | `float` | `1e-8` | $1$ | Finite and strictly positive. | Relative Euclidean certification tolerance applied to both $u_1$ and $u_2$ solves ($u_2$ relative to its interior load). | FEM CPU and FEM GPU. | `demag_solver_policy.rtol` |
 | `FemLinearSolverPolicy.atol` | `float \| None` | `None` | $1$ | When supplied, finite and strictly positive. | Optional absolute stopping tolerance for each sparse solve. | FEM CPU and FEM GPU. | `demag_solver_policy.atol` |
 | `FemLinearSolverPolicy.max_iterations` | `int` | `500` | $1$ | Integer greater than or equal to $1$. | Maximum iterations for each sparse solve; telemetry reports $u_1$ and $u_2$ separately. | FEM CPU and FEM GPU. | `demag_solver_policy.max_iterations` |
 | `FemLinearSolverPolicy.print_level` | `int` | `0` | $1$ | Integer greater than or equal to $0$. | Solver diagnostic verbosity. | FEM CPU and FEM GPU. | `demag_solver_policy.print_level` |
@@ -358,8 +356,8 @@ $U, V$ factors, and `d_boundary_tdofs` map once to device memory (fixing a prior
    device BoomerAMG with `coarse_relax_type=18` on both $u_1$ and $u_2$ (with `0.1 * rtol` inner
    Krylov certification margin; `CG/JACOBI` is also supported).
 3. In the hot loop (`compute_device_demag_fem_bem_for_device_stage`), `u1` solve, device near/far
-   BEM apply (`fullmag_cuda_fem_bem_apply`), Dirichlet RHS build, `u2` solve, potential addition,
-   field recovery, and energy reduction stay strictly on device via `HypreStreamInterop` event
+   BEM apply (`fullmag_cuda_fem_bem_apply`), lifted Dirichlet RHS build, `u2` solve, addition of
+   $u_1$, $w$ and the boundary lift, field recovery, and energy reduction stay strictly on device via `HypreStreamInterop` event
    fences, with shared multi-block CUB residual certification (`certify_gpu_hypre_demag_residual`:
    2 barriers / `32 B` total for $u_1$ and $u_2$).
 
@@ -402,6 +400,9 @@ boundary nodes, Heun, 50 timed steps, FP64):
 | GPU `cg_amg` + `AMG` (`rtol=1e-12`) | `132.421` | Krylov `DIAG_ONE` check | `80.00` (`20.00`) | `3.78e-17` | `18` | `3.36e-09` | `1.26e-10` | `3.01e-08` |
 | **GPU `auto` (`cudss_direct`, `rtol=1e-8`)** | **`2.202`** | **34.6× vs AMG / 19.5× vs JACOBI / 5.4× vs CPU** | **`4.00` (`1.00`)** | **`1.10e-23`** | **`-1`** | **`4.88e-14`** | **`1.54e-14`** | **`2.27e-13`** |
 
+The `cg_amg` rows predate the boundary lift in $u_2$: at `rtol=1e-8` the residual norm was then
+dominated by the boundary rows, which explains their larger field difference.
+
 Additionally, `compute-sanitizer --tool memcheck` on `fem_demag_fem_bem_gpu_contract` completed
 with **0 errors**, confirming the `d_boundary_tdofs` upload and device-resident near/far apply.
 
@@ -418,9 +419,6 @@ with **0 errors**, confirming the `d_boundary_tdofs` upload and device-resident 
 - Fredkin–Koehler is currently scoped to closed body-only `tet4` P1 meshes; `prism6`, `pyramid5`,
   P2 potentials, and periodic domains fail closed.
 - Generic `model="bem"` and `model="fmm"` remain unimplemented vocabulary and fail closed.
-- Under `hypre_krylov` (`cg_amg`), the `DIAG_ONE` elimination scaling on $K_{\mathrm{dirichlet}}$
-  requires tighter `rtol` (such as `1e-12`) to suppress interior $u_2$ error when `cuDSS` is not
-  selected.
 - While GPU FEM/BEM is verified on RTX 4080 SUPER for small/medium body-only fixtures, large
   thin-film production validation remains tracked separately from open-airbox `pure_prism_p2`.
 
