@@ -569,29 +569,48 @@ async function run() {
   phase = "rebuild";
   const commandURL = url => fixturePath(url) === root + "/simulation/commands";
   const submissions = [];
+  let rejectBuild;
+  const buildRejected = new Promise((_, reject) => { rejectBuild = reject; });
   const interceptBuild = async route => {
-    const request = route.request();
-    if (request.method() !== "POST" || request.postDataJSON().kind !== "mesh_build") return route.continue();
-    const key = request.headers()["idempotency-key"];
-    assert(key && key === request.postDataJSON().client_intent_id);
-    const response = await route.fetch({ maxRetries: 0, timeout: Math.min(180_000, budget()) });
-    assert(response.ok());
-    const ack = await response.json();
-    assert(ack.accepted && ack.command_id);
-    submissions.push({ key, body: sha(request.postDataBuffer()), id: ack.command_id });
-    // Lose both acknowledgements, including the transport's one exact replay.
-    // The command observer must recover the single accepted operation by intent.
-    assert(submissions.length <= 2);
-    if (submissions.length === 2) assert.deepEqual(submissions[0], submissions[1]);
-    return route.abort("failed");
+    try {
+      const request = route.request();
+      if (request.method() !== "POST") return await route.continue();
+      const body = request.postDataJSON();
+      if (body.kind !== "mesh_build") return await route.continue();
+      const key = request.headers()["idempotency-key"];
+      assert(key && key === body.client_intent_id);
+      const response = await route.fetch({ maxRetries: 0, timeout: Math.min(180_000, budget()) });
+      if (!response.ok()) {
+        const detail = (await response.text()).slice(0, 1000);
+        result.build_rejection = { status: response.status(), detail, target: body.mesh_target,
+          precondition: body.precondition, accepted_submissions: submissions.length };
+        await route.fulfill({ response });
+        rejectBuild(new Error("Mesh Build HTTP " + response.status() + ": " + detail));
+        return;
+      }
+      const ack = await response.json();
+      assert(ack.accepted && ack.command_id);
+      submissions.push({ key, body: sha(request.postDataBuffer()), id: ack.command_id });
+      // Lose both acknowledgements, including the transport's one exact replay.
+      // The command observer must recover the single accepted operation by intent.
+      assert(submissions.length <= 2);
+      if (submissions.length === 2) assert.deepEqual(submissions[0], submissions[1]);
+      await route.abort("failed");
+    } catch (error) {
+      rejectBuild(error);
+      await route.abort("failed").catch(() => undefined);
+    }
   };
   await page.route(commandURL, interceptBuild);
   await build.click();
-  const [detailResponse] = await Promise.all([
-    page.waitForResponse(r => submissions.length === 2 && r.request().method() === "GET" && r.ok()
-      && decodeURIComponent(fixturePath(new URL(r.url()))) === root + "/simulation/commands/" + submissions[0].id,
-    { timeout: Math.min(210_000, budget()) }),
-    button(dialog, "Accept & Build").click(),
+  const [detailResponse] = await Promise.race([
+    Promise.all([
+      page.waitForResponse(r => submissions.length === 2 && r.request().method() === "GET" && r.ok()
+        && decodeURIComponent(fixturePath(new URL(r.url()))) === root + "/simulation/commands/" + submissions[0].id,
+      { timeout: Math.min(210_000, budget()) }),
+      button(dialog, "Accept & Build").click(),
+    ]),
+    buildRejected,
   ]);
   const detail = await detailResponse.json();
   assert.equal(detail.command_id, submissions[0].id);
@@ -888,7 +907,7 @@ try {
     marker: window.__FULLMAG_READ_VIEWPORT_3D_CROSSING__?.("L0:R1/L1:R1"),
     controls: [...document.querySelectorAll("[data-slot=local-mesh-rules] input")].map(e => e.getAttribute("aria-label")).slice(0, 14),
   })).catch(() => null);
-  if (page && result.session && phase === "cancel") {
+  if (page && result.session && ["cancel", "rebuild"].includes(phase)) {
     const [status, queue] = await Promise.all([
       get(root + "/status").catch(() => null),
       get(root + "/simulation/commands").catch(() => null),
