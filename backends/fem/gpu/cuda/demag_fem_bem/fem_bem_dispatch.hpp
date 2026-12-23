@@ -22,6 +22,9 @@ bool gpu_demag_fem_bem_ready(const Context &ctx);
 uint64_t gpu_demag_fem_bem_device_bytes(const Context &ctx);
 const char *gpu_demag_fem_bem_operator_mode(const Context &ctx);
 
+// accept_converged_initial_guess keeps the stored HYPRE solution when its
+// residual for the current m already meets the solver tolerance. It costs one
+// matvec and one norm readback per solve, so only state refreshes request it.
 bool compute_device_demag_fem_bem_for_device_stage(
     Context &ctx,
     const FemGpuComponentField &m,
@@ -32,7 +35,8 @@ bool compute_device_demag_fem_bem_for_device_stage(
     bool has_stage_time,
     double stage_time_s,
     double step_dt_s,
-    std::string &reason);
+    std::string &reason,
+    bool accept_converged_initial_guess = false);
 
 inline bool compute_device_demag_fem_bem_for_device_stage(
     Context &ctx,
@@ -40,7 +44,8 @@ inline bool compute_device_demag_fem_bem_for_device_stage(
     void *raw_stream,
     bool reset_initial_solution,
     bool field_and_recovered_energy,
-    std::string &reason)
+    std::string &reason,
+    bool accept_converged_initial_guess = false)
 {
     // Matches GpuDemagSolvePurpose::ObservableRefresh (static_asserted in fem_bem.cpp).
     constexpr uint32_t kObservableRefreshPurpose = 4u;
@@ -54,7 +59,8 @@ inline bool compute_device_demag_fem_bem_for_device_stage(
         false,
         0.0,
         0.0,
-        reason);
+        reason,
+        accept_converged_initial_guess);
 }
 
 bool gpu_demag_fem_bem_predictor_commit_accepted(
