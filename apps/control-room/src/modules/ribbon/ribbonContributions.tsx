@@ -90,7 +90,10 @@ import type { CommandRegistry } from "@/kernel/commands/CommandRegistry";
 import type { CommandContext, CommandContribution } from "@/kernel/commands/commandTypes";
 import type { CommandFeedbackNotice } from "@/kernel/commands/CommandFeedbackController";
 import { SESSION_STATUS_RESOURCE_KEY } from "@/kernel/resources/useSessionStatus";
-import { resolveSessionDiscretization } from "@/kernel/resources/sessionDiscretization";
+import {
+  resolveSessionAuthoringDiscretization,
+  resolveSessionDiscretization,
+} from "@/kernel/resources/sessionDiscretization";
 import {
   resolveActiveLaneOperation,
   type ActiveLaneCapabilitySnapshot,
@@ -1942,13 +1945,22 @@ function meshLastGoodProvenance(context: RibbonBuildContext): {
   };
 }
 
-function buildNonFemMeshTabContent(
+function buildUnresolvedOrFdmMeshTabContent(
   content: RibbonTabContent,
-  discretization: string | null,
+  discretization: RibbonDiscretization,
+  allowCadSelection: boolean,
 ): RibbonTabContent {
   const overviewLabel = "Open mesh overview";
   const viewGroup = content.groups.find((group) => group.id === "mesh-view");
   if (!viewGroup) return { ...content, groups: [] };
+
+  const cadSizeGroup = allowCadSelection
+    ? content.groups.find((group) => group.id === "size")
+    : undefined;
+  const cadSelectionGroups = cadSizeGroup ? [{
+    ...cadSizeGroup,
+    actions: cadSizeGroup.actions.filter((action) => action.id === "mesh.edge"),
+  }] : [];
 
   const buildGroup = content.groups.find((group) => group.id === "build");
   const buildGridAction = buildGroup?.actions.find(
@@ -1969,6 +1981,7 @@ function buildNonFemMeshTabContent(
     ...content,
     groups: [
       ...fdmBuildGroups,
+      ...cadSelectionGroups,
       {
         ...viewGroup,
         title: "Mesh",
@@ -2006,7 +2019,12 @@ function buildMeshTabContent(
 ): RibbonTabContent {
   const discretization = ribbonDiscretization(context);
   if (discretization !== "fem") {
-    return buildNonFemMeshTabContent(content, discretization);
+    // Edge previews the authored CAD before the planner resolves a solver lane.
+    return buildUnresolvedOrFdmMeshTabContent(
+      content,
+      discretization,
+      resolveSessionAuthoringDiscretization(context.sessionStatus) === "fem",
+    );
   }
 
   const status = meshBuildStatus(context);

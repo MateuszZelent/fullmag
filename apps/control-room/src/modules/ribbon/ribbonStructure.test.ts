@@ -4473,20 +4473,33 @@ describe("ribbon structure", () => {
     ).toEqual(["mesh.open-overview"]);
   });
 
-  it.each(["fem", "fdm"] as const)("does not infer mesh actions from a retained %s domain with an unavailable planner lane", (discretization) => {
+  it.each(["fem", "fdm"] as const)("offers geometry-only CAD selection only for authored %s while the planner is unresolved", (discretization) => {
     const activeLane = ribbonActiveLane(discretization);
+    const visualization = new ObjectVisualizationController();
     const context = {
+      commands: createControlRoomCommandRegistry(),
+      selection: selectedMeshObject(),
       sessionStatus: {
         capabilities: { active_lane: { ...activeLane, resolved: null } },
-        domain: { discretization },
-        resources: { field_revision: 0, fields_revision: 0 },
+        domain: { discretization: "fem" as const },
+        resources: { field_revision: 0, fields_revision: 0, scene_revision: 1 },
       },
-    } as never;
+      visualization,
+      visualizationSnapshot: visualization.getSnapshot(),
+    };
     const geometry = buildRibbonTabContent("geometry", context);
     expect(geometry?.groups.find((group) => group.id === "builder-lifecycle")?.actions
       .some((action) => action.id === "mesh.build-selected")).not.toBe(true);
     const mesh = buildRibbonTabContent("mesh", context);
-    expect(mesh?.groups.map((group) => group.id)).toEqual(["mesh-view"]);
+    expect(mesh?.groups.some((group) => group.id === "build")).toBe(false);
+    const cadActions = mesh?.groups.find((group) => group.id === "size")?.actions;
+    if (discretization === "fem") {
+      expect(cadActions).toEqual([
+        expect.objectContaining({ id: "mesh.edge", label: "Edge", disabled: false }),
+      ]);
+    } else {
+      expect(cadActions).toBeUndefined();
+    }
   });
 
   it("exposes FEM meshing before the initial FDM domain is replaced", () => {

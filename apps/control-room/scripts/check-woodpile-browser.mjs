@@ -909,11 +909,20 @@ try {
     tabs: [...document.querySelectorAll(".fm-ribbon__tab")].map(e => e.innerText).slice(0, 15),
     activeRibbon: document.querySelector('.fm-ribbon__tab[aria-selected="true"]')?.innerText,
     activeViewport: document.querySelector(".fm-viewport-tabs")?.getAttribute("data-active-module-id"),
+    ribbonActions: [...document.querySelectorAll(".fm-ribbon [data-ribbon-action-id]")].map(e => e.dataset.ribbonActionId),
     ribbonExpanded: document.querySelector(".fm-ribbon")?.getAttribute("data-expanded"),
     selection: document.querySelector("[data-slot=mesh-3d-selection]")?.innerText.slice(0, 300),
     marker: window.__FULLMAG_READ_VIEWPORT_3D_CROSSING__?.("L0:R1/L1:R1"),
     controls: [...document.querySelectorAll("[data-slot=local-mesh-rules] input")].map(e => e.getAttribute("aria-label")).slice(0, 14),
   })).catch(() => null);
+  if (page && result.session && phase === "Mesh Edge catalog") {
+    const status = await get(root + "/status").catch(() => null);
+    result.edge_catalog_status = {
+      authored: status?.capabilities?.active_lane?.authored?.discretization ?? null,
+      resolved: status?.capabilities?.active_lane?.resolved?.discretization ?? null,
+      domain: status?.domain?.discretization ?? null,
+    };
+  }
   if (page && result.session && ["cancel", "rebuild"].includes(phase)) {
     const [status, queue] = await Promise.all([
       get(root + "/status").catch(() => null),
