@@ -7372,6 +7372,15 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
 
     #[test]
     fn single_capture_multi_stage_compute_runs_python_once_and_tracks_runtime_dependencies() {
+        let runtime = crate::build_api_runtime().expect("build production API runtime");
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(check_single_capture_multi_stage_compute)
+                .await
+                .expect("run Solve on a production API blocking thread");
+        });
+    }
+
+    fn check_single_capture_multi_stage_compute() {
         let repo_root = crate::script::repo_root();
         let temp = tempfile::tempdir().expect("create temp workspace");
         let script_dir = temp.path().join("scripts");
