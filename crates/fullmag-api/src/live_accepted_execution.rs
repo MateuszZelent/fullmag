@@ -3400,13 +3400,13 @@ fn prepare_live_accepted_with_session_dir(
             &applied_resolution,
         );
         let mut capture = capture;
-        fullmag_application::script_source_capture::pack_runtime_files(
+        fullmag_application::script_source_capture::retain_authored_sources(
             &mut capture.manifest,
             &mut capture.files,
         )
         .map_err(|error| ApiError::unprocessable_with_code(
-            "accepted_script_runtime_bundle_failed",
-            format!("cannot package the captured Python runtime: {error:#}"),
+            "accepted_script_source_retention_failed",
+            format!("cannot retain the captured script sources: {error:#}"),
         ))?;
         let compiled = fullmag_application::compile_accepted_closed_loop_pipeline(
             config, study.study_id.clone(), effective_scene.revision, defaults.execution_profile.clone(), layers,
@@ -7520,24 +7520,22 @@ study.stages.add_run(until=1e-12)
         let source_ref = &intent.asset_object_refs[fullmag_application::SCRIPT_PIPELINE_SOURCE_ASSET_ID];
         let source: Value = serde_json::from_slice(&store.cas().get(source_ref).unwrap().unwrap()).unwrap();
         let capture = &source["capture"];
-        assert_eq!(capture["schema_version"], "fullmag.script-source-capture.v2");
+        assert_eq!(capture["schema_version"], "fullmag.script-source-capture.v3");
         let records = capture["records"].as_array().unwrap();
-        let bundles = capture["runtime_bundles"].as_array().unwrap();
         let reads = capture["observed_reads"].as_array().unwrap();
         for dependency in ["helper_a.py", "helper_b.py", "params.json"] {
             assert!(reads.iter().any(|path| path.as_str().unwrap().ends_with(dependency)));
         }
-        let runtime_count = records.iter().filter(|file| file["role"] == "runtime").count();
-        assert!(!bundles.is_empty() && bundles.len() < runtime_count);
+        assert!(capture["runtime"]["python_version"].is_string());
+        assert_eq!(
+            intent.asset_object_refs.keys().filter(|id| id.starts_with("script-file-")).count(),
+            records.len(),
+            "a run must not store the system Python runtime"
+        );
         for record in records {
             let id = record["asset_id"].as_str().unwrap();
-            assert_eq!(intent.asset_object_refs.contains_key(id), record["role"] == "source");
-        }
-        for bundle in bundles {
-            assert_eq!(
-                intent.asset_object_refs[bundle["asset_id"].as_str().unwrap()],
-                bundle["sha256"].as_str().unwrap(),
-            );
+            assert_eq!(record["role"], "source");
+            assert_eq!(intent.asset_object_refs[id], record["sha256"].as_str().unwrap());
         }
         let specification: fullmag_application::RunSpecification =
             serde_json::from_value(intent.specification.clone()).unwrap();
@@ -7547,7 +7545,7 @@ study.stages.add_run(until=1e-12)
             &run_id,
             &specification.snapshot.project_id,
         )
-        .expect("accepted runtime must hydrate and verify the packed source capture");
+        .expect("accepted runtime must hydrate and verify the source capture");
 
         // Mutating `params.json` -> 409 script_dependency_drift.
         std::fs::write(&params_json, br#"{"alpha": 0.099}"#).unwrap();
