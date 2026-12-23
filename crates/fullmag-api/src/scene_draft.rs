@@ -294,12 +294,18 @@ async fn load(
         ..DraftTracker::new(session_id)
     };
     let context = crate::capture_current_live_request_context(state).await?;
-    crate::commit_current_live_replaced_scene_document_for_context(
-        state,
-        &context,
-        draft.scene_document,
-    )
-    .await?;
+    let mut scene = draft.scene_document;
+    // The draft counts revisions of its closed session, the commit those of
+    // this one.
+    scene.revision = state
+        .current_live_state
+        .read()
+        .await
+        .as_ref()
+        .and_then(|snapshot| snapshot.scene_document.as_ref())
+        .map_or(0, |empty| empty.revision);
+    crate::commit_current_live_replaced_scene_document_for_context(state, &context, scene)
+        .await?;
     // No saved digest: the scene stays unsaved until a save says otherwise.
     *state.scene_draft.lock().await = DraftTracker {
         draft_id: draft.draft_id,
