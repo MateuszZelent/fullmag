@@ -408,6 +408,45 @@ elementu), to $b_w\equiv 0$ i $w=0$ jest rozwiązaniem dokładnym. Solve $u_2$
 jest wtedy pomijany z zerową liczbą iteracji, ponieważ HYPRE PCG kończy pracę
 dla zerowej prawej strony bez ustawienia flagi zbieżności.
 
+#### Odświeżenie pola w niezmienionym stanie (HYPRE Krylov)
+
+Runner odświeża pola w przyjętym stanie końcowym i porównuje je węzeł po węźle z
+polami przyjętymi. Magnetyzacja jest wtedy ta sama, więc bufory $u_1$ i $w$ są
+już rozwiązaniem. HYPRE PCG nie sprawdza jednak rezyduum przybliżenia
+początkowego: test stopu następuje dopiero po pierwszej iteracji. Każde
+odświeżenie przesuwało więc poprawne rozwiązanie o jedną iterację, a otrzymana
+różnica pola mogła przekroczyć granicę porównania.
+
+Odświeżenie migawki (`gpu_rk_snapshot_current_state`) przekazuje dlatego do
+solvera zgodę na przyjęcie przybliżenia początkowego $x_0$. Solver liczy na
+urządzeniu niezależne rezyduum dla prawej strony złożonej od nowa z bieżącego
+$\mathbf m$ i pomija iteracje, jeżeli
+
+```{math}
+:label: eq-fem-bem-refresh-accept
+\lVert b\rVert_2 > 0
+\quad\text{i}\quad
+\lVert K x_0 - b\rVert_2 \le
+\max\!\bigl(\varepsilon_{\mathrm{solver}}\lVert b\rVert_2,\; \varepsilon_{\mathrm{atol}}\bigr),
+\qquad
+\varepsilon_{\mathrm{solver}} = 0.1\,\varepsilon_{\mathrm{rtol}}.
+```
+
+Jest to kryterium stopu samego PCG, ostrzejsze niż certyfikacja
+{eq}`eq-fem-bem-residual-cert`. Progi rezyduum i granica porównania w runnerze
+się nie zmieniają. Obowiązują też następujące reguły:
+
+- Jeżeli warunek nie jest spełniony, na przykład po zmianie $\mathbf m$, solve
+  przebiega jak dotąd i jest certyfikowany po zakończeniu.
+- Pominięty solve zgłasza zero iteracji i niezależnie policzone rezyduum. Prawa
+  strona, operator BEM i odzyskanie pola są wykonywane zawsze.
+- Etapy RK i minimalizatory nie przekazują tej zgody, więc hot loop nie dostaje
+  dodatkowego mnożenia ani odczytu skalarów. Przyjęte odświeżenie wykonuje jedno
+  mnożenie macierzy i jeden odczyt pary norm na układ, czyli tyle samo barier
+  certyfikacji co wcześniej, bez iteracji PCG.
+- Zgoda jest ignorowana dla `cuDSS`, dla startu od zera i wewnątrz aktywnej
+  próby recepty wykonania, ponieważ recepta wymaga wykonanego preconditionera.
+
 #### Atomowy preflight VRAM pary `(u1, u2)`, `HypreStreamInterop` i certyfikacja `ScaledNormPair`
 
 Ponieważ recepta wykonania (`execution_receipt.cpp::linear_solve_bits_are_consistent`)
@@ -547,22 +586,19 @@ kompilacji ani dowód, że istnieje funkcja build, nie jest takim przejściem.
   niezależny profil P2 wymaga all-tet; nie wolno mieszać tych statusów;
 - brak aktualnego artefaktu lub nieudany runtime oznacza NOT VERIFIED, nie
   „prawdopodobnie poprawne”;
-- w etapach RK tor GPU z HYPRE Krylov przyjmuje rezyduum zgłoszone przez
-  solver (norma euklidesowa, próg $0.1\,\varepsilon_{\mathrm{rtol}}$);
-  niezależne $\lVert b-Ax\rVert_2$ jest liczone przy odświeżaniu obserwabli,
-  w oracle walidacji i pod `FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1`. GPU nie
-  ma restartów z bieżącego przybliżenia, które stosuje CPU;
+- dla celu solve „etap RK” tor GPU z HYPRE Krylov przyjmuje rezyduum zgłoszone
+  przez solver (norma euklidesowa, próg $0.1\,\varepsilon_{\mathrm{rtol}}$), a
+  niezależne $\lVert b-Ax\rVert_2$ liczy przy odświeżaniu obserwabli, w oracle
+  walidacji i pod `FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1`. Dyspozytor RK
+  (`rk_demag_dispatch.cu`) nie przekazuje jednak celu solve do tego toru: każdy
+  etap jest traktowany jak odświeżenie obserwabli, więc jest certyfikowany
+  niezależnie, a predyktor ciepłego startu nie działa. GPU nie ma restartów z
+  bieżącego przybliżenia, które stosuje CPU;
 - granica rezyduum w normie euklidesowej nie ogranicza błędu pola w każdym
-  węźle. Runner porównuje pole przyjęte z polem przeliczonym punktowo, z granicą
-  $10^{-8}\max|H|$, taką samą jak domyślne $\varepsilon_{\mathrm{rtol}}$.
-  W torze GPU z HYPRE Krylov każde przeliczenie wykonuje co najmniej jedną
-  iterację od poprzedniego rozwiązania, więc dwa poprawne wyniki mogą się różnić
-  bardziej. Dla jednorodnie namagnesowanej kuli przy
-  $\varepsilon_{\mathrm{rtol}}=10^{-8}$ przebieg jest przyjmowany przy
-  $h = 5$ i $4{,}2$ nm, a odrzucany przy $h = 3{,}3$ i $2{,}5$ nm (różnica
-  1,6 i 1,4 razy ponad granicę), choć oba rezydua są poniżej $10^{-9}$. Przy
-  $\varepsilon_{\mathrm{rtol}}=10^{-9}$ oba przebiegi są przyjmowane. CPU
-  i domyślny na GPU cuDSS przechodzą przy $10^{-8}$.
+  węźle. Zgodność pola przyjętego z odświeżonym ({eq}`eq-fem-bem-refresh-accept`)
+  dowodzi powtarzalności obliczenia w tym samym stanie, a nie dokładności
+  punktowej. Dokładność względem CPU i cuDSS wymaga osobnego porównania, a dla
+  wyższej dokładności punktowej należy zmniejszyć $\varepsilon_{\mathrm{rtol}}$.
 
 Odroczone są: analityczny error bound i adaptacja hierarchii, FMM,
 automatyczny wybór rzędu, większa macierz filmu oraz pełna kwalifikacja filmu
@@ -600,6 +636,8 @@ na managed CPU i GPU.
 | backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp | gpu_demag_fem_bem_initialize | inicjalizacja GPU FK, `HypreStreamInterop`, `validation_scratch` i atomowy preflight pary `cuDSS` |
 | backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp | configure_amg | konfiguracja i weryfikacja `HYPRE_BoomerAMGSetCycleRelaxType(amgraw, 18, 3)` dla $u_1$ i $u_2$ |
 | backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp | solve_linear_system | mostek `HypreStreamInterop`, `solve_demag_cudss_direct` na `hypre_stream`, wspólna certyfikacja i warunkowe bity recepty |
+| backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp | demag_initial_guess_is_converged | kryterium przyjęcia przybliżenia początkowego przy odświeżaniu niezmienionego stanu |
+| backends/fem/gpu/cuda/integrators/rk/rk_snapshot.cu | gpu_rk_snapshot_current_state | odświeżenie pól w bieżącym stanie ze zgodą na przyjęcie zbieżnego przybliżenia |
 | backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp | compute_device_demag_fem_bem_for_device_stage | pełny krok device-resident FK ($u_1 \to \text{BEM} \to u_2 \to \mathbf H_\mathrm{demag}, E_\mathrm d$) bez nadmiarowego bitu `PRECONDITIONER` |
 | backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.hpp | try_initialize_fem_bem_cudss_pair | atomowy dwuczynnikowy preflight VRAM pary `(u1, u2)` dla macierzy SPD |
 | backends/fem/gpu/cuda/demag_poisson/hypre_residual_certification.cpp | certify_gpu_hypre_demag_residual | wspólna certyfikacja rezyduum $Ax-b$ na `hypre_stream` z zachowaniem sticky błędów HYPRE |
