@@ -5722,6 +5722,8 @@ async fn apply_projection(
     let previous_fields_await_run =
         crate::router_v2::handlers::data::quantities::accepted_fields_require_terminal_run(&next);
     let terminal = matches!(projection.status, "completed" | "failed" | "cancelled");
+    let run_just_finished = terminal
+        && next.run.as_ref().is_some_and(|run| run.status != projection.status);
     let mut changed = profile_changed;
 
     // These cancellations were validated against every unclaimed task in
@@ -6235,6 +6237,9 @@ async fn apply_projection(
     drop(transition);
     if let Some(previous) = previous {
         let _ = tokio::task::spawn_blocking(move || drop(previous));
+    }
+    if run_just_finished {
+        crate::run_result_preview::spawn(state, context.run_id.clone());
     }
     if terminal && projection.latest_state.as_ref().is_some_and(|output| output.accepted_state_ref.is_some()) {
         // Terminal CAS adoption has its own documented transition-fence

@@ -483,6 +483,7 @@ async fn submit_live_command_with_optional_transition<'a>(
     let api_instance_id = state.request_scope_instance_id.clone();
     let backlog_limit = state.submit_backlog_limit;
     let captured_context = context.clone();
+    let data_root_policy = Arc::clone(&state.data_root_policy);
     let preparation_command = command.clone();
     let command_for_admission = preparation_command.clone();
     let scene_for_fence = scene.clone();
@@ -515,6 +516,7 @@ async fn submit_live_command_with_optional_transition<'a>(
             } else {
                 None
             };
+            let output_defaults = crate::live_output_storage::defaults(&data_root_policy)?;
             prepare_live_accepted_with_session_dir(
                 &repo_root,
                 &workspace_root,
@@ -526,6 +528,7 @@ async fn submit_live_command_with_optional_transition<'a>(
                 &captured_context,
                 &scene,
                 source_script_path,
+                Some(&output_defaults),
                 LiveAcceptedSubmission::Command {
                     command: preparation_command,
                     request_idempotency_key,
@@ -1346,7 +1349,9 @@ async fn prepare_live_study_with_source_paths(
         Some(&context.session_id),
     )
     .await;
+    let data_root_policy = Arc::clone(&state.data_root_policy);
     let prepared = tokio::task::spawn_blocking(move || {
+        let output_defaults = crate::live_output_storage::defaults(&data_root_policy)?;
         prepare_live_accepted_with_session_dir(
             &repo_root,
             &workspace_root,
@@ -1358,6 +1363,7 @@ async fn prepare_live_study_with_source_paths(
             &captured_context,
             &scene,
             source_script_path,
+            Some(&output_defaults),
             LiveAcceptedSubmission::Startup {
                 request_id,
                 source_sha256,
@@ -2607,6 +2613,7 @@ fn prepare_live_accepted(
         context,
         scene,
         source_script_path,
+        None,
         submission,
         progress_sender,
         solver_profile,
@@ -2628,6 +2635,7 @@ fn prepare_live_accepted_with_session_dir(
     context: &CurrentLiveRequestContext,
     scene: &fullmag_authoring::SceneDocument,
     source_script_path: Option<PathBuf>,
+    output_defaults: Option<&crate::schemas::output_storage::OutputStorageDefaultsRequest>,
     submission: LiveAcceptedSubmission,
     progress_sender: Option<tokio::sync::mpsc::Sender<crate::script::PythonHelperProgress>>,
     solver_profile: Option<serde_json::Value>,
@@ -3155,6 +3163,14 @@ fn prepare_live_accepted_with_session_dir(
         &effective_scene,
         source_script_path.as_deref(),
     )?;
+    if let Some(defaults) = output_defaults {
+        crate::live_output_storage::bind_default(
+            inputs.iter_mut().map(|input| &mut input.problem),
+            defaults,
+            source_script_path.as_deref(),
+            &effective_scene.scene.name,
+        )?;
+    }
     for input in &mut inputs {
         input.problem.problem_meta.runtime_metadata.insert(
             "gpu_reservation_owner_id".to_string(),
@@ -3375,6 +3391,15 @@ fn prepare_live_accepted_with_session_dir(
                 repo_root, workspace_root, asset_root, &effective_scene, &prepared_request, &bound.problem,
             )?
         };
+        if let Some(defaults) = output_defaults {
+            crate::live_output_storage::bind_default(
+                std::iter::once(&mut config.ir)
+                    .chain(config.stages.iter_mut().map(|stage| &mut stage.ir)),
+                defaults,
+                source_script_path.as_deref(),
+                &effective_scene.scene.name,
+            )?;
+        }
         for problem in std::iter::once(&mut config.ir)
             .chain(config.stages.iter_mut().map(|stage| &mut stage.ir))
         {

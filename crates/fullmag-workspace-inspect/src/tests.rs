@@ -762,6 +762,19 @@ fn an_api_project_run_without_a_known_path_links_by_project_id_only() {
     assert_eq!(source.project_id.as_deref(), Some("pid-api"));
 }
 
+#[test]
+fn an_accepted_run_folder_is_named_after_its_results_container() {
+    for (path, name) in [
+        ("disk.zarr/run-1/step-a-attempt-2", "disk"),
+        ("disk.results/run-1/step-a-attempt-2", "disk"),
+        ("results/run-1/step-a-attempt-2", "step-a-attempt-2"),
+        ("disk.zarr/run-1/notes", "notes"),
+        ("plain.zarr", "plain"),
+    ] {
+        assert_eq!(describe(Path::new(path), ItemKind::Result).name, name, "{path}");
+    }
+}
+
 // ── frame index ────────────────────────────────────────────────────────────
 
 fn frames_doc(stage: Option<&str>, steps: &[(u64, f64)]) -> String {
