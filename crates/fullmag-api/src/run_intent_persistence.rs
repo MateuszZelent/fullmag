@@ -915,10 +915,12 @@ pub(crate) fn commit_archived_batch_intent(
     if study_catalog_object_ref != request.template.study_catalog_sha256 {
         bail!("stored batch catalog differs from template catalog digest");
     }
-    let mut asset_object_refs = BTreeMap::new();
-    for (asset_id, payload) in &asset_payloads {
-        asset_object_refs.insert(asset_id.clone(), store.store_blob(payload)?);
-    }
+    let payloads: Vec<&[u8]> = asset_payloads.values().map(|bytes| bytes.as_slice()).collect();
+    let asset_object_refs: BTreeMap<_, _> = asset_payloads
+        .keys()
+        .cloned()
+        .zip(store.cas().put_batch(&payloads)?)
+        .collect();
     let manifest_bytes = serde_json::to_vec(&manifest)?;
     let manifest_object_ref = store.store_blob(&manifest_bytes)?;
     let mut snapshot = serde_json::json!({

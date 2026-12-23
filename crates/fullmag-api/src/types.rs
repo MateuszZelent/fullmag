@@ -306,6 +306,9 @@ pub(crate) struct LiveSessionContext {
     /// Cached 3D preview thumbnail (client WebGL capture or server-rendered geometry).
     pub session_thumbnail:
         Arc<RwLock<Option<crate::router_v2::handlers::sessions::thumbnail::StoredSessionThumbnail>>>,
+    /// Last run that finished in this session, so that a later viewport capture
+    /// of the same geometry can still become the preview of its results.
+    pub finished_run_preview: Arc<RwLock<Option<crate::run_result_preview::FinishedRun>>>,
 }
 
 impl LiveSessionContext {
@@ -389,6 +392,7 @@ impl LiveSessionContext {
             active_geometry_mesh_builds: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_files_revision: Arc::new(AtomicU64::new(0)),
             session_thumbnail: Arc::new(RwLock::new(None)),
+            finished_run_preview: Arc::new(RwLock::new(None)),
         }
     }
 

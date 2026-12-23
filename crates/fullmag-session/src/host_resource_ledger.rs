@@ -4167,7 +4167,7 @@ impl HostResourceLedger {
         reject_link(&destination)?;
         match atomic_write(&destination, bytes) {
             // Unix already synced the file and its renamed directory entry.
-            // Preserve the post-rename file flush without a directory barrier.
+            // Other platforms still confirm the renamed file explicitly.
             Ok(()) if cfg!(unix) => {}
             Ok(()) => confirm_publication(&destination)?,
             Err(write_error) => match read_bounded_regular_file(

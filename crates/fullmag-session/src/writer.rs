@@ -673,6 +673,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nested_leases_publish_the_owner_only_at_the_outer_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let writer = Writer::new(directory.path().to_owned());
+        let owner_path = directory.path().join(OWNER_RECORD_PATH);
+        let outer = writer.acquire().unwrap();
+        let published = std::fs::read(&owner_path).unwrap();
+        let record: OwnerRecord = serde_json::from_slice(&published).unwrap();
+        assert!(!record.released);
+        let mut inner = writer.acquire().unwrap();
+        assert_eq!(std::fs::read(&owner_path).unwrap(), published);
+        assert!(!inner.finish().unwrap(), "a nested release must not end the lease");
+        assert_eq!(std::fs::read(&owner_path).unwrap(), published);
+        drop(outer);
+        let released: OwnerRecord =
+            serde_json::from_slice(&std::fs::read(&owner_path).unwrap()).unwrap();
+        assert!(released.released);
+        assert_eq!(released.token, record.token);
+        assert!(released.heartbeat_at >= record.heartbeat_at);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn final_lease_unlocks_while_a_duplicated_descriptor_stays_open() {

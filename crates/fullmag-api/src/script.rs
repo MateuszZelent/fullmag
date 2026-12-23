@@ -2143,8 +2143,8 @@ async fn sync_current_live_script_with_request_inner(
         )
     };
 
-    eprintln!(
-        "[fullmag-api] RX <- frontend script sync {}",
+    tracing::debug!(
+        "RX <- frontend script sync {}",
         script_path.display()
     );
     let scene_revision = scene_document.as_ref().map(|document| document.revision);
@@ -2652,8 +2652,8 @@ async fn sync_current_live_script_with_request_inner(
         )
         .await;
     }
-    eprintln!(
-        "[fullmag-api] TX -> frontend script sync ok {}",
+    tracing::debug!(
+        "TX -> frontend script sync ok {}",
         response.script_path
     );
     Ok(response)

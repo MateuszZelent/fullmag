@@ -79,6 +79,8 @@ _MAX_RETAINED_CONTAINER_IDS = 16
 _MAX_RETAINED_CONTAINER_LIST_BYTES = 16 * 1024
 OPERATOR_PROBE_ENVIRONMENT_SCHEMA = "fullmag.operator-probe-environment.v1"
 RUN_PERFORMANCE_STEP_CSV_ENV = "FULLMAG_RUN_PERFORMANCE_STEP_CSV"
+RUST_LOG_ENV = "RUST_LOG"
+OPTIONAL_OPERATOR_ENVIRONMENT = (RUN_PERFORMANCE_STEP_CSV_ENV, RUST_LOG_ENV)
 OPERATOR_PROBE_ENVIRONMENT_DEFAULTS = {
     "FULLMAG_MIXED_P1_DEVICE": "gpu",
     "FULLMAG_ARTIFACT_FIELD_STORAGE": "single",
@@ -87,6 +89,7 @@ OPERATOR_PROBE_ENVIRONMENT_ALLOWED = {
     "FULLMAG_MIXED_P1_DEVICE": frozenset({"cpu", "gpu"}),
     "FULLMAG_ARTIFACT_FIELD_STORAGE": frozenset({"single", "json", "zarr"}),
     RUN_PERFORMANCE_STEP_CSV_ENV: frozenset({"0", "1"}),
+    RUST_LOG_ENV: frozenset({"error", "warn", "info", "debug", "trace"}),
 }
 
 
@@ -1083,9 +1086,10 @@ def compose_spec(image, state, port, host_certificate=None, *, repo=None, inputs
     configured = json.loads(docker("compose", "--project-name", project,
                                    "--project-directory", str(repo), *definitions,
                                    "config", "--format", "json", environment=environment))
-    if operator_probe_values is not None and RUN_PERFORMANCE_STEP_CSV_ENV in operator_probe_values:
-        backend_environment = configured["services"]["backend"].setdefault("environment", {})
-        backend_environment[RUN_PERFORMANCE_STEP_CSV_ENV] = operator_probe_values[RUN_PERFORMANCE_STEP_CSV_ENV]
+    for name in OPTIONAL_OPERATOR_ENVIRONMENT:
+        if operator_probe_values is not None and name in operator_probe_values:
+            backend_environment = configured["services"]["backend"].setdefault("environment", {})
+            backend_environment[name] = operator_probe_values[name]
     if previous_config_sha256 is not None:
         backend = configured.get("services", {}).get("backend")
         if not isinstance(backend, dict):

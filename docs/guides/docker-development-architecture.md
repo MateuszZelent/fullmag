@@ -243,6 +243,12 @@ Szczegóły i pozostałe ograniczenia retencji opisuje
 [cykl danych](docker-build-storage-lifecycle.md#4-co-sprzątamy-automatycznie-a-co-pozostaje).
 Limity logów nie są quota dla cache, wolumenów ani BuildKit.
 
+Poziom logów backendu ustawia `RUST_LOG` podane przy starcie grupy, na przykład
+`RUST_LOG=debug just docker-dev "$PWD"`. Launcher przyjmuje tylko `error`,
+`warn`, `info`, `debug` i `trace`; domyślny poziom to `info`. Powtórzone
+ostrzeżenia projekcji API wypisuje najwyżej raz na 5 minut dla każdej fazy
+i podaje liczbę pominiętych w polu `suppressed`.
+
 Każdy start weryfikuje aktualne zamontowane źródła i pakiet. Zgodny pakiet
 pozwala przejść do API bez kompilacji; po zmianie wejść build może wymagać pełnej
 kompilacji, której private compiler outputs podlegają ADR 0076. Użytkownik nie

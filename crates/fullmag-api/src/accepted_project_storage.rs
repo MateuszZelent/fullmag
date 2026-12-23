@@ -8,7 +8,9 @@ use fullmag_session::SessionStore;
 use fullmag_workspace_inspect::manifest::{
     collect_outputs, write_run_manifest, RunManifest, RunSource,
 };
+use fullmag_workspace::{Actor, ItemKind, Workspace};
 use fullmag_workspace_inspect::read_layout;
+use fullmag_workspace_inspect::scanner::{describe, store_observed};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,28 @@ pub(crate) struct AcceptedProjectStorage {
     finalized: bool,
     manifest: RunManifest,
     outcome: Option<(&'static str, Option<String>)>,
+    /// The user's `workspace.db`, where the finished folder is registered.
+    workspace_db: Option<PathBuf>,
+}
+
+/// Unit tests never touch the database of the user who runs them.
+fn user_workspace_db() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    fullmag_workspace::default_database_path()
+        .map_err(|error| tracing::warn!("cannot resolve the user workspace database: {error}"))
+        .ok()
+}
+
+/// Add the results folder to the user's history, exactly as a scan would.
+fn register_result(database: &Path, dir: &Path) -> Result<()> {
+    let (workspace, _) = Workspace::open(database)?;
+    if workspace.read_only_reason().is_some() {
+        bail!("the workspace database belongs to a newer Fullmag and is read-only");
+    }
+    store_observed(&workspace, &describe(dir, ItemKind::Result), Actor::Web, false)?;
+    Ok(())
 }
 
 /// `fullmag-run.json` of an accepted project run, as known when its results
@@ -235,6 +259,7 @@ impl AcceptedProjectStorage {
             finalized: false,
             manifest,
             outcome: None,
+            workspace_db: user_workspace_db(),
         };
         storage.write_manifest();
         Ok(Some(storage))
@@ -262,6 +287,13 @@ impl AcceptedProjectStorage {
         self.manifest.stages = read_layout(&dir).stages;
         self.manifest.outputs = collect_outputs(&dir);
         self.write_manifest();
+        // The history entry follows the manifest it is read from. It is best
+        // effort: the results are already saved and the outcome is decided.
+        if let Some(database) = &self.workspace_db {
+            if let Err(error) = register_result(database, &dir) {
+                tracing::warn!("could not add {} to the run history: {error}", dir.display());
+            }
+        }
     }
 
     pub(crate) fn data_root(&self) -> &Path {
@@ -420,6 +452,7 @@ mod tests {
             finalized: false,
             manifest: manifest(),
             outcome: None,
+            workspace_db: Some(root.join("user/workspace.db")),
         };
         storage.write_manifest();
         (storage, leaf)
@@ -529,6 +562,49 @@ mod tests {
             .join("run-test")
             .join(RUN_MANIFEST_NAME)
             .exists());
+    }
+
+    fn registered(root: &Path) -> Vec<fullmag_workspace::Item> {
+        let (workspace, _) = Workspace::open(root.join("user/workspace.db")).unwrap();
+        workspace
+            .list(&fullmag_workspace::Query {
+                kind: Some(ItemKind::Result),
+                ..Default::default()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_finished_run_is_registered_once_in_the_user_workspace() {
+        for (success, status) in [(true, "completed"), (false, "failed")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut storage, leaf) = reserve(dir.path());
+            let attempt = dir.path().join("attempt");
+            fs::create_dir(&attempt).unwrap();
+            storage.finish(success, &attempt).unwrap();
+            storage.finish(success, &attempt).unwrap();
+            let items = registered(dir.path());
+            assert_eq!(items.len(), 1);
+            assert_eq!(
+                fs::canonicalize(&items[0].path).unwrap(),
+                fs::canonicalize(&leaf).unwrap()
+            );
+            assert_eq!(items[0].meta["status"], status);
+            assert_eq!(items[0].meta["run_id"], "run-test-2");
+            assert_eq!(items[0].meta["source"]["project_id"], "project-0123456789abcdef");
+        }
+    }
+
+    #[test]
+    fn an_unusable_history_never_changes_the_run_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut storage, leaf) = reserve(dir.path());
+        let attempt = dir.path().join("attempt");
+        fs::create_dir(&attempt).unwrap();
+        // A file where the database folder should be.
+        fs::write(dir.path().join("user"), b"").unwrap();
+        storage.finish(true, &attempt).unwrap();
+        assert_eq!(read_run_manifest(&leaf).unwrap().unwrap().status, "completed");
     }
 
     const RUN_MANIFEST_NAME: &str = fullmag_workspace_inspect::manifest::RUN_MANIFEST_FILE;

@@ -312,6 +312,49 @@ impl FemRelaxationProducerProvenance {
     }
 }
 
+/// Topology identity certified for a relaxation: the authored mesh, not the
+/// marker projection executed by the native backend.
+///
+/// Runtime normalization may merge authored region markers into a magnetic
+/// mask. That projection is not reproducible from the executed plan, so every
+/// consumer binds the authored topology. The executed mesh must still be the
+/// authored mesh: only a per-marker relabelling is accepted here.
+#[cfg_attr(not(feature = "fem-native"), allow(dead_code))]
+pub(crate) fn certified_source_mesh_topology_sha256(
+    source_plan: &fullmag_ir::FemPlanIR,
+    executed_plan: &fullmag_ir::FemPlanIR,
+) -> Result<String, RunError> {
+    let reject = |reason: &str| RunError {
+        message: format!("native_linearization_executed_mesh_mismatch: {reason}"),
+    };
+    let source = &source_plan.mesh;
+    let executed = &executed_plan.mesh;
+    if source.nodes != executed.nodes
+        || source.cells != executed.cells
+        || source.facets != executed.facets
+        || source.boundary_markers != executed.boundary_markers
+        || source.periodic_boundary_pairs != executed.periodic_boundary_pairs
+        || source.periodic_node_pairs != executed.periodic_node_pairs
+    {
+        return Err(reject("executed topology differs from the source plan"));
+    }
+    // Meshes without authored markers may receive inferred runtime markers.
+    if !source.element_markers.is_empty() {
+        if source.element_markers.len() != executed.element_markers.len() {
+            return Err(reject("element marker count differs from the source plan"));
+        }
+        let mut projection = std::collections::BTreeMap::new();
+        for (authored, realized) in source.element_markers.iter().zip(&executed.element_markers) {
+            if projection.insert(*authored, *realized).is_some_and(|previous| previous != *realized) {
+                return Err(reject("executed markers split an authored region"));
+            }
+        }
+    }
+    Ok(crate::types::fem_mesh_topology_fingerprint(
+        &crate::types::FemMeshPayload::from(source_plan),
+    ))
+}
+
 fn validate_producer_build_identity(
     identity: &FemRelaxationProducerBuildIdentity,
 ) -> Result<(), RunError> {

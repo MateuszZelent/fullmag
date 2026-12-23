@@ -53,6 +53,8 @@ RUNTIME_IMAGE_CONTEXT_SCHEMA = "fullmag.direct-compose.runtime-image-context.v1"
 BACKEND_START_INPUTS_SCHEMA = "fullmag.direct-compose.backend-start-inputs.v1"
 OPERATOR_PROBE_ENVIRONMENT_SCHEMA = "fullmag.operator-probe-environment.v1"
 RUN_PERFORMANCE_STEP_CSV_ENV = "FULLMAG_RUN_PERFORMANCE_STEP_CSV"
+RUST_LOG_ENV = "RUST_LOG"
+OPTIONAL_OPERATOR_ENVIRONMENT = (RUN_PERFORMANCE_STEP_CSV_ENV, RUST_LOG_ENV)
 OPERATOR_PROBE_ENVIRONMENT_DEFAULTS = {
     "FULLMAG_MIXED_P1_DEVICE": "gpu",
     "FULLMAG_ARTIFACT_FIELD_STORAGE": "single",
@@ -61,6 +63,7 @@ OPERATOR_PROBE_ENVIRONMENT_ALLOWED = {
     "FULLMAG_MIXED_P1_DEVICE": frozenset({"cpu", "gpu"}),
     "FULLMAG_ARTIFACT_FIELD_STORAGE": frozenset({"single", "json", "zarr"}),
     RUN_PERFORMANCE_STEP_CSV_ENV: frozenset({"0", "1"}),
+    RUST_LOG_ENV: frozenset({"error", "warn", "info", "debug", "trace"}),
 }
 BASE_CONTEXT_FILES = (
     ("Dockerfile.dev", "docker/all-in-one/Dockerfile.dev"),
@@ -166,9 +169,9 @@ def _operator_probe_environment_from_host() -> dict[str, str]:
 
     values = {name: os.environ.get(name, default)
               for name, default in OPERATOR_PROBE_ENVIRONMENT_DEFAULTS.items()}
-    step_csv = os.environ.get(RUN_PERFORMANCE_STEP_CSV_ENV)
-    if step_csv is not None:
-        values[RUN_PERFORMANCE_STEP_CSV_ENV] = step_csv
+    for name in OPTIONAL_OPERATOR_ENVIRONMENT:
+        if name in os.environ:
+            values[name] = os.environ[name]
     return _normalize_operator_probe_environment(values)
 
 

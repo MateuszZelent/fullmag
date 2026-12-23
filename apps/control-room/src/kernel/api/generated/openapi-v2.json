@@ -66834,7 +66834,7 @@
               },
               {
                 "$ref": "#/components/schemas/WorkspaceThumbnailOrigin",
-                "description": "Whose image the thumbnail is; absent without one. A result folder only\never shows `source_project`: the stored preview of the project its run\nmanifest names (a project preview, not a render of the result)."
+                "description": "Whose image the thumbnail is; absent without one. A result folder shows\n`item`, the session preview stored when its run finished, or else\n`source_project`, the stored preview of the project its run manifest names."
               }
             ]
           },

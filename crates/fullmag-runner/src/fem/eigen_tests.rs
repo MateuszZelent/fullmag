@@ -14246,3 +14246,94 @@ fn visualization_profile_omits_coefficients_and_qualification_or_legacy_export_e
     );
 }
 
+/// One relaxed magnet with two authored regions, and the binary-marker plan
+/// that the native backend executes for it.
+fn two_region_relax_plans(
+    markers: [u32; 2],
+    declare_region_materials: bool,
+) -> (fullmag_ir::FemPlanIR, fullmag_ir::FemPlanIR) {
+    let mut source = relax_source_plan_from_eigen(&minimal_native_modal_plan());
+    source.mesh.nodes.push([0.0, 0.0, -1.0]);
+    source.mesh.set_tet4_cells(vec![[0, 1, 2, 3], [0, 2, 1, 4]]);
+    source.mesh.element_markers = markers.to_vec();
+    source.initial_magnetization.push([1.0, 0.0, 0.0]);
+    if declare_region_materials {
+        source.region_materials = markers
+            .iter()
+            .map(|marker| fullmag_ir::FemRegionMaterialIR {
+                object_id: format!("body-{marker}"),
+                material: source.material.clone(),
+                element_marker: *marker,
+            })
+            .collect();
+    } else {
+        source.object_segments = vec![fullmag_ir::FemObjectSegmentIR {
+            object_id: "rod".to_string(),
+            geometry_id: Some("rod_geom".to_string()),
+            node_start: 0,
+            node_count: 5,
+            element_start: 0,
+            element_count: 2,
+            boundary_face_start: 0,
+            boundary_face_count: 0,
+        }];
+    }
+    let executed = crate::dispatch::normalized_fem_plan_for_runtime(&source)
+        .expect("two magnetic regions normalize to one magnetic mask");
+    assert_eq!(executed.mesh.element_markers, vec![1, 1]);
+    (source, executed)
+}
+
+#[test]
+fn two_region_relaxation_certificate_binds_the_authored_mesh_topology() {
+    for (markers, declare_region_materials) in [([1, 2], false), ([7, 9], true)] {
+        let (source, executed) = two_region_relax_plans(markers, declare_region_materials);
+        let authored = crate::types::fem_mesh_topology_fingerprint(
+            &crate::types::FemMeshPayload::from(&source),
+        );
+        // Hashing the executed plan loses the region identity. This was the
+        // certificate/provenance mismatch.
+        assert_ne!(
+            crate::types::fem_mesh_topology_fingerprint(&crate::types::FemMeshPayload::from(
+                &executed
+            )),
+            authored
+        );
+        assert_eq!(
+            certified_source_mesh_topology_sha256(&source, &executed).unwrap(),
+            authored
+        );
+    }
+}
+
+#[test]
+fn relaxation_certificate_rejects_an_executed_mesh_other_than_the_source() {
+    let (source, executed) = two_region_relax_plans([1, 2], false);
+    let error = |executed: &fullmag_ir::FemPlanIR| {
+        certified_source_mesh_topology_sha256(&source, executed)
+            .expect_err("a different executed mesh must not be certified")
+            .message
+    };
+
+    let mut moved = executed.clone();
+    moved.mesh.nodes[4][2] = -2.0;
+    assert!(error(&moved).contains("executed topology differs"));
+
+    let mut rewired = executed.clone();
+    rewired.mesh.set_tet4_cells(vec![[0, 1, 2, 3], [0, 1, 2, 4]]);
+    assert!(error(&rewired).contains("executed topology differs"));
+
+    let mut truncated = executed.clone();
+    truncated.mesh.element_markers.pop();
+    assert!(error(&truncated).contains("marker count differs"));
+
+    // Both cells belong to one authored region, so they need one executed marker.
+    let mut uniform = source.clone();
+    uniform.mesh.element_markers = vec![1, 1];
+    let mut split = executed;
+    split.mesh.element_markers = vec![1, 0];
+    assert!(certified_source_mesh_topology_sha256(&uniform, &split)
+        .expect_err("one authored region must keep one executed marker")
+        .message
+        .contains("split an authored region"));
+}

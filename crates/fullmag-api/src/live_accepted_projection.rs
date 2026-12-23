@@ -25,6 +25,44 @@ const LIVE_PUBLICATION_FENCE_WAIT: Duration = Duration::from_secs(3);
 /// durable outputs, which on a multi-million-cell grid kept a core busy and
 /// the API's memory high for as long as the deferral lasted.
 const MAX_DEFERRAL_BACKOFF: Duration = Duration::from_secs(30);
+/// One slow run used to repeat the same few warnings every poll, all night.
+const REPEATED_WARNING_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Admits one warning per key and interval and counts the suppressed repeats.
+#[derive(Default)]
+struct WarningThrottle {
+    admitted: std::collections::BTreeMap<String, (Instant, u64)>,
+}
+
+impl WarningThrottle {
+    /// `Some(suppressed)` admits a warning and reports how many repeats of it
+    /// were withheld since the previous one; `None` withholds this one.
+    fn admit(&mut self, key: &str, now: Instant) -> Option<u64> {
+        if let Some((last, suppressed)) = self.admitted.get_mut(key) {
+            if now.saturating_duration_since(*last) < REPEATED_WARNING_INTERVAL {
+                *suppressed = suppressed.saturating_add(1);
+                return None;
+            }
+        }
+        let suppressed = self.admitted.remove(key).map_or(0, |(_, count)| count);
+        // Keys may contain error text; keep only those still being withheld.
+        self.admitted.retain(|_, (last, _)| {
+            now.saturating_duration_since(*last) < REPEATED_WARNING_INTERVAL
+        });
+        self.admitted.insert(key.to_owned(), (now, 0));
+        Some(suppressed)
+    }
+}
+
+/// Shared by every projector: the phases describe one store, not one session.
+fn admit_phase_warning(key: &str) -> Option<u64> {
+    static THROTTLE: OnceLock<std::sync::Mutex<WarningThrottle>> = OnceLock::new();
+    THROTTLE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .admit(key, Instant::now())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RetryProjectionWake {
@@ -127,7 +165,12 @@ pub(crate) fn observe_projection_phase<T>(
         let result = tokio::select! {
             result = &mut operation => result,
             _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                tracing::warn!(phase, "accepted projection phase still pending after one second");
+                match admit_phase_warning(&format!("pending:{phase}")) {
+                    Some(suppressed) => tracing::warn!(phase, suppressed,
+                        "accepted projection phase still pending after one second"),
+                    None => tracing::debug!(phase,
+                        "accepted projection phase still pending after one second"),
+                }
                 operation.await
             }
         };
@@ -151,8 +194,13 @@ impl Drop for ProjectionPhaseTimer {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
         if elapsed >= Duration::from_secs(1) {
-            tracing::warn!(phase = self.phase, elapsed_ms = elapsed.as_millis() as u64,
-                "accepted projection phase finished slowly");
+            let elapsed_ms = elapsed.as_millis() as u64;
+            match admit_phase_warning(&format!("slow:{}", self.phase)) {
+                Some(suppressed) => tracing::warn!(phase = self.phase, elapsed_ms, suppressed,
+                    "accepted projection phase finished slowly"),
+                None => tracing::debug!(phase = self.phase, elapsed_ms,
+                    "accepted projection phase finished slowly"),
+            }
         }
     }
 }
@@ -679,6 +727,9 @@ async fn run_projector_loop(
     // The poll repeats every interval; report each distinct deferral once.
     let mut last_deferral: Option<String> = None;
     let mut repeated_deferrals: u32 = 0;
+    // A success between two deferrals resets `last_deferral`, so alternating
+    // contention also needs a bound that survives it.
+    let mut deferral_warnings = WarningThrottle::default();
     let wake_registration = wake_registration;
     loop {
         if let Some(rx) = cancel_rx.as_mut() {
@@ -753,11 +804,19 @@ async fn run_projector_loop(
             Err(error) => {
                 let detail = error.to_string();
                 if last_deferral.as_deref() != Some(detail.as_str()) {
-                    tracing::warn!(
-                        code = ?error.code,
-                        error = %error,
-                        "accepted live read-model projection deferred"
-                    );
+                    match deferral_warnings.admit(&detail, Instant::now()) {
+                        Some(suppressed) => tracing::warn!(
+                            code = ?error.code,
+                            error = %error,
+                            suppressed,
+                            "accepted live read-model projection deferred"
+                        ),
+                        None => tracing::debug!(
+                            code = ?error.code,
+                            error = %error,
+                            "accepted live read-model projection deferred"
+                        ),
+                    }
                     last_deferral = Some(detail);
                     repeated_deferrals = 0;
                 } else {
@@ -5945,6 +6004,8 @@ async fn apply_projection(
     let previous_fields_await_run =
         crate::router_v2::handlers::data::quantities::accepted_fields_require_terminal_run(&next);
     let terminal = matches!(projection.status, "completed" | "failed" | "cancelled");
+    let run_just_finished = terminal
+        && next.run.as_ref().is_some_and(|run| run.status != projection.status);
     let mut changed = profile_changed;
 
     // These cancellations were validated against every unclaimed task in
@@ -6486,6 +6547,9 @@ async fn apply_projection(
     if let Some(previous) = previous {
         let _ = tokio::task::spawn_blocking(move || drop(previous));
     }
+    if run_just_finished {
+        crate::run_result_preview::spawn(state, context.run_id.clone());
+    }
     if terminal && projection.latest_state.as_ref().is_some_and(|output| output.accepted_state_ref.is_some()) {
         // Terminal CAS adoption has its own documented transition-fence
         // requirement. Reacquire only around its exact final-state check and
@@ -6932,6 +6996,21 @@ mod tests {
         assert_eq!(snapshot.mesh_workspace, predecessor_workspace);
         state.cancel_session_projector(&session_id);
         drop(registration);
+    }
+
+    #[test]
+    fn warning_throttle_admits_each_key_once_per_interval_and_counts_repeats() {
+        let start = Instant::now();
+        let mut throttle = WarningThrottle::default();
+        assert_eq!(throttle.admit("poll", start), Some(0));
+        assert_eq!(throttle.admit("poll", start + Duration::from_secs(1)), None);
+        assert_eq!(throttle.admit("poll", start + Duration::from_secs(2)), None);
+        // Another key is never hidden by the first one.
+        assert_eq!(throttle.admit("durable_load", start + Duration::from_secs(2)), Some(0));
+        assert_eq!(throttle.admit("poll", start + REPEATED_WARNING_INTERVAL), Some(2));
+        // Expired keys are dropped, so distinct error texts cannot accumulate.
+        assert_eq!(throttle.admit("other", start + REPEATED_WARNING_INTERVAL * 3), Some(0));
+        assert_eq!(throttle.admitted.len(), 1);
     }
 
     #[test]
