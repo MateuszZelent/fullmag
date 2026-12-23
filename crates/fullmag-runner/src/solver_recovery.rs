@@ -344,6 +344,12 @@ impl StepRecovery {
         })
     }
 
+    /// Replace the default checkpoint interval; zero saves every accepted step.
+    pub fn with_checkpoint_interval(mut self, interval: Duration) -> Self {
+        self.cadence = CheckpointCadence::new(interval);
+        self
+    }
+
     pub(crate) fn for_lane(
         &self,
         lane: &str,
