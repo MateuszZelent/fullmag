@@ -3093,17 +3093,6 @@ pub(crate) fn plan_fdm(
                 .to_string(),
         );
     }
-    let bulk_dmi_is_fully_periodic = problem.pbc.as_ref().is_some_and(|pbc| {
-        pbc.axes
-            .iter()
-            .all(|axis| matches!(axis, AxisBoundary::Periodic))
-    });
-    if has_bulk_dmi && !bulk_dmi_is_fully_periodic {
-        errors.push(
-            "BulkDmi requires a natural exchange+DMI free-surface boundary condition; the current executable FDM lanes do not implement it. Use periodic axes on all three dimensions or remove BulkDmi."
-                .to_string(),
-        );
-    }
     if let Some(pbc) = problem.pbc.as_ref() {
         if let Err(reason) = pbc.resolve_demag_boundary(enable_demag) {
             errors.push(reason);
@@ -4379,6 +4368,32 @@ pub(crate) fn plan_fdm(
         projection_policy
     };
     let vdw_exchange_active = exchange_stiffness_perp.is_some() || a_perp_field_opt.is_some();
+    // The free-face bulk curl and exchange use the same missing bonds
+    // (physics note 0710, FDM free faces). Check the resolved material and mask.
+    if has_bulk_dmi && has_open_magnetic_boundary {
+        let uniform_exchange = enable_exchange
+            && material.exchange_stiffness.is_finite()
+            && material.exchange_stiffness > 0.0
+            && aex_field_opt.is_none()
+            && exchange_face_x_plus.is_none()
+            && !vdw_exchange_active;
+        let full_grid = !allow_zero_ms
+            && active_mask
+                .as_ref()
+                .is_none_or(|mask| mask.iter().all(|&active| active))
+            && boundary_correction.is_none_or(|mode| mode == "none");
+        if !uniform_exchange
+            || !full_grid
+            || problem.backend_policy.execution_precision != ExecutionPrecision::Double
+        {
+            return Err(PlanError {
+                reasons: vec![
+                    "BulkDmi with free faces requires double precision, positive uniform isotropic Exchange and a fully magnetic single grid without subcell correction"
+                        .to_string(),
+                ],
+            });
+        }
+    }
     if (vdw_exchange_active || allow_zero_ms || dind_cell_values_opt.is_some())
         && problem.backend_policy.execution_precision != ExecutionPrecision::Double
     {

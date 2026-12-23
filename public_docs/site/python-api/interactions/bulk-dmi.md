@@ -45,8 +45,8 @@ The bulk DMI energy density is $w_{\mathrm{Dbulk}}=D\,\mathbf{m}\cdot(\nabla\tim
 
 | Python name | Type | Default | SI unit | Validation | Meaning | FEM/FDM CPU/GPU support | ProblemIR destination |
 |---|---|---|---|---|---|---|---|
-| `fm.BulkDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite scalar via `require_finite`; sign preserved | bulk DMI constant | FEM/FDM CPU/GPU: IR and chiral exchange/DMI kernels | `D` |
-| `MagnetHandle.Dbulk` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | finite scalar when set; `None` deactivates material bulk DMI | per-magnet bulk DMI constant in stage-first scripts | FEM/FDM CPU/GPU: lowers onto `materials[].dmi_bulk` | `materials[].dmi_bulk` |
+| `fm.BulkDMI.D` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | finite scalar via `require_finite`; sign preserved | bulk DMI constant | FEM/FDM CPU/GPU: IR and chiral exchange/DMI kernels | `energy_terms[].D` |
+| `MagnetHandle.Dbulk` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | finite scalar when set; `None` deactivates material bulk DMI | per-magnet bulk DMI constant in stage-first scripts | FEM/FDM CPU/GPU: lowers onto `materials[].bulk_dmi` | `materials[].bulk_dmi` |
 
 ### Stage-first example
 
@@ -93,8 +93,8 @@ The Python contract supplies the signed bulk-DMI constant and canonical `Problem
 
 | Solver | Device | Bulk DMI realization | Performance reference |
 |---|---|---|---|
-| `FDM` | `CPU` | Chiral finite-difference bulk-DMI stencil + open boundary condition | {ref}`numerical-methods-performance-fdm-core` |
-| `FDM` | `GPU` | CUDA chiral finite-difference bulk-DMI kernel | {ref}`numerical-methods-performance-fdm-core` |
+| `FDM` | `CPU` | Centered bulk-DMI curl with exchange-coupled open-face correction; open faces require FP64, positive uniform isotropic exchange, a fully magnetic single grid and no subcell correction | {ref}`numerical-methods-performance-fdm-core` |
+| `FDM` | `GPU` | CUDA bulk curl and open-face correction; the same FP64 single-grid restrictions apply. Device parity requires separate evidence | {ref}`numerical-methods-performance-fdm-core` |
 | `FEM` | `CPU` | Nodal/weak-form CSR assembly with chiral boundary variation | {doc}`../../physics/interactions/dmi/bulk` |
 | `FEM` | `GPU` | Unified preassembled CSR GPU DMI kernel (PR `#577`) | {ref}`numerical-methods-performance-fem-gpu-kernels` |
 

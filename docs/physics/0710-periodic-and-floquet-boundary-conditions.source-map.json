@@ -77,6 +77,26 @@
         "source-class-csr",
         "source-demag-recovery-cpu"
       ]
+    },
+    {
+      "id": "fdm-bulk-free-surface",
+      "symbols": [
+        "bulk_A",
+        "bulk_D",
+        "face_n",
+        "face_m",
+        "face_h",
+        "face_derivative",
+        "face_delta",
+        "mu0",
+        "M_s"
+      ],
+      "sources": [
+        "bulk-cpu",
+        "bulk-cuda",
+        "bulk-plan",
+        "bulk-test"
+      ]
     }
   ],
   "symbols": [
@@ -163,6 +183,48 @@
       "latex": "$\\mathbf H_{\\mathrm{d},i}$",
       "meaning": "recovered nodal demag field",
       "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "bulk_A",
+      "latex": "$A$",
+      "meaning": "exchange stiffness",
+      "si_unit": "$\\mathrm{J/m}$"
+    },
+    {
+      "id": "bulk_D",
+      "latex": "$D$",
+      "meaning": "bulk DMI constant",
+      "si_unit": "$\\mathrm{J/m^2}$"
+    },
+    {
+      "id": "face_n",
+      "latex": "$\\mathbf n$",
+      "meaning": "outward face normal",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "face_m",
+      "latex": "$\\mathbf m$",
+      "meaning": "unit magnetization",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "face_h",
+      "latex": "$h$",
+      "meaning": "normal cell spacing",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "face_derivative",
+      "latex": "$\\partial_{\\mathbf n}$",
+      "meaning": "outward derivative",
+      "si_unit": "$\\mathrm{m^{-1}}$"
+    },
+    {
+      "id": "face_delta",
+      "latex": "$\\Delta\\mathbf H$",
+      "meaning": "missing-bond field correction",
+      "si_unit": "$\\mathrm{A/m}$"
     }
   ],
   "sources": [
@@ -243,6 +305,30 @@
       "path": "backends/fem/cpu/mfem/interactions/demag_poisson_recovery.cpp",
       "symbol": "recover_demag_poisson_field",
       "responsibility": "Reduce the demag recovery gradient and weight per static periodic class on FEM CPU."
+    },
+    {
+      "id": "bulk-cpu",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs",
+      "symbol": "bulk_dmi_boundary_correction",
+      "responsibility": "Correct the clamped CPU curl at free faces."
+    },
+    {
+      "id": "bulk-cuda",
+      "path": "backends/fdm/gpu/cuda/interactions/dmi_boundary.cuh",
+      "symbol": "add_bulk_dmi_boundary_correction",
+      "responsibility": "Apply the CUDA free-face correction."
+    },
+    {
+      "id": "bulk-plan",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "plan_fdm",
+      "responsibility": "Check precision, geometry and exchange on open axes."
+    },
+    {
+      "id": "bulk-test",
+      "path": "crates/fullmag-engine/src/lib.rs",
+      "symbol": "fdm_dmi_face_energy_matches_field_directional_derivative_on_open_and_mask_boundaries",
+      "responsibility": "Check the energy derivative with an x-periodic seam."
     }
   ],
   "public_api": {
