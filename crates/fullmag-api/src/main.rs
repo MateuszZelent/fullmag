@@ -6279,7 +6279,12 @@ async fn serve_api() {
         return;
     }
 
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    tracing_subscriber::fmt()
+        .with_env_filter(log_filter(
+            std::env::var("RUST_LOG").ok().as_deref(),
+            feature_flags::env_flag("FULLMAG_VERBOSE_API_SYNC_LOGS"),
+        ))
+        .init();
 
     let bootstrap_started = std::time::Instant::now();
     let port: u16 = std::env::var("FULLMAG_API_PORT")
@@ -8999,42 +9004,46 @@ where
     if previous_snapshot.is_none() {
         live_command_journal::fail_unacknowledged_after_restart(state, &next).await?;
     }
-    let (preview_source_step, preview_vector_len, preview_vector_avg) =
-        preview_debug_metrics(next.preview.as_ref());
-    let live_mag_len = next
-        .live_state
-        .as_ref()
-        .and_then(|state| state.latest_step.magnetization.as_ref())
-        .map(|values| values.len())
-        .unwrap_or(0);
-    let live_mag_avg = next
-        .live_state
-        .as_ref()
-        .and_then(|state| state.latest_step.magnetization.as_ref())
-        .and_then(|values| average_vector_components(values, 3));
-    eprintln!(
-        "[fullmag-api] sync -> live {} version={} session={} run={} step={} scalar_rows={} live_mag_len={} live_mag_avg={} preview={} preview_step={} preview_vec_len={} preview_vec_avg={} fields={} realtime_subscribers={}",
-        kind.label(),
-        current_state_version,
-        next.session.session_id,
-        next.run
+    // These averages read every vector, so build them only for a reader.
+    if tracing::enabled!(target: LIVE_SYNC_LOG_TARGET, tracing::Level::DEBUG) {
+        let (preview_source_step, preview_vector_len, preview_vector_avg) =
+            preview_debug_metrics(next.preview.as_ref());
+        let live_mag_len = next
+            .live_state
             .as_ref()
-            .map(|run| run.run_id.as_str())
-            .unwrap_or("-"),
-        next.live_state
+            .and_then(|state| state.latest_step.magnetization.as_ref())
+            .map(|values| values.len())
+            .unwrap_or(0);
+        let live_mag_avg = next
+            .live_state
             .as_ref()
-            .map(|state| state.latest_step.step)
-            .unwrap_or(0),
-        next.scalar_rows.len(),
-        live_mag_len,
-        format_debug_vector_average(live_mag_avg),
-        next.preview.is_some(),
-        preview_source_step,
-        preview_vector_len,
-        format_debug_vector_average(preview_vector_avg),
-        next.latest_fields.len(),
-        state.current_live_realtime_events.receiver_count(),
-    );
+            .and_then(|state| state.latest_step.magnetization.as_ref())
+            .and_then(|values| average_vector_components(values, 3));
+        tracing::debug!(
+            target: LIVE_SYNC_LOG_TARGET,
+            "sync -> live {} version={} session={} run={} step={} scalar_rows={} live_mag_len={} live_mag_avg={} preview={} preview_step={} preview_vec_len={} preview_vec_avg={} fields={} realtime_subscribers={}",
+            kind.label(),
+            current_state_version,
+            next.session.session_id,
+            next.run
+                .as_ref()
+                .map(|run| run.run_id.as_str())
+                .unwrap_or("-"),
+            next.live_state
+                .as_ref()
+                .map(|state| state.latest_step.step)
+                .unwrap_or(0),
+            next.scalar_rows.len(),
+            live_mag_len,
+            format_debug_vector_average(live_mag_avg),
+            next.preview.is_some(),
+            preview_source_step,
+            preview_vector_len,
+            format_debug_vector_average(preview_vector_avg),
+            next.latest_fields.len(),
+            state.current_live_realtime_events.receiver_count(),
+        );
+    }
     let realtime_state =
         current_live_realtime_state_from_snapshot(&state, &next, display_selection.revision).await;
     let frame_changes = current_live_frame_changes(
@@ -10472,13 +10481,6 @@ async fn commit_current_live_scene_document_with_context(
         .iter()
         .filter(|asset| asset.kind == "preset_texture")
         .count();
-    eprintln!(
-        "[fullmag-api] RX <- frontend scene rev={} objects={} magnetization_assets={} preset_texture_assets={}",
-        scene_document.revision,
-        scene_document.objects.len(),
-        scene_document.magnetization_assets.len(),
-        preset_texture_count
-    );
     info!(
         target: "fullmag_api::scene_sync",
         direction = "rx",
@@ -10486,6 +10488,7 @@ async fn commit_current_live_scene_document_with_context(
         version = %scene_document.version,
         objects = scene_document.objects.len(),
         magnetization_assets = scene_document.magnetization_assets.len(),
+        preset_texture_assets = preset_texture_count,
         summary = %scene_magnetization_summary(&scene_document),
         "frontend scene update received"
     );
@@ -10825,21 +10828,13 @@ async fn commit_current_live_scene_document_with_context(
                 .await;
         publish_current_live_realtime_batch_changed(state, &realtime_state, false, 0).await?;
     }
-    eprintln!(
-        "[fullmag-api] TX -> frontend scene rev={} preset_texture_assets={} status=committed",
-        scene_document.revision,
-        scene_document
-            .magnetization_assets
-            .iter()
-            .filter(|asset| asset.kind == "preset_texture")
-            .count()
-    );
     for line in &preset_texture_change_logs {
-        eprintln!("[fullmag-api][mag-texture] {}", line);
+        info!(target: "fullmag_api::mag_texture", "{line}");
     }
     if let Some(stats) = live_rebuild_stats {
-        eprintln!(
-            "[fullmag-api][mag-texture] LIVE_REBUILD mesh_nodes={} magnetic_nodes={} rewritten_nodes={} rewritten_objects={} skipped_objects={} warnings={}",
+        info!(
+            target: "fullmag_api::mag_texture",
+            "LIVE_REBUILD mesh_nodes={} magnetic_nodes={} rewritten_nodes={} rewritten_objects={} skipped_objects={} warnings={}",
             stats.mesh_nodes,
             stats.magnetic_nodes,
             stats.rewritten_nodes,
@@ -10848,7 +10843,7 @@ async fn commit_current_live_scene_document_with_context(
             stats.warnings.len()
         );
         for warning in stats.warnings {
-            eprintln!("[fullmag-api][mag-texture] LIVE_REBUILD_WARN {}", warning);
+            tracing::warn!(target: "fullmag_api::mag_texture", "LIVE_REBUILD_WARN {warning}");
         }
     }
     info!(
@@ -11876,6 +11871,46 @@ async fn list_physics_docs(
     }
     docs.sort();
     Ok(Json(docs))
+}
+
+/// Per-publication live sync trace; off unless a filter or the switch asks.
+const LIVE_SYNC_LOG_TARGET: &str = "fullmag_api::live_sync";
+
+/// `RUST_LOG` decides the level. A missing, blank or malformed value keeps
+/// `info` so a typo cannot silence errors.
+fn log_filter(rust_log: Option<&str>, verbose_live_sync: bool) -> tracing_subscriber::EnvFilter {
+    let base = rust_log
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| tracing_subscriber::EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
+    if verbose_live_sync {
+        base.add_directive(
+            format!("{LIVE_SYNC_LOG_TARGET}=debug").parse().expect("static log directive is valid"),
+        )
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::{log_filter, LIVE_SYNC_LOG_TARGET};
+
+    #[test]
+    fn rust_log_sets_the_level_and_unusable_values_keep_info() {
+        assert_eq!(log_filter(Some("warn"), false).to_string(), "warn");
+        for unusable in [None, Some(""), Some("  "), Some("fullmag_api=loudest")] {
+            assert_eq!(log_filter(unusable, false).to_string(), "info", "{unusable:?}");
+        }
+    }
+
+    #[test]
+    fn verbose_switch_enables_only_the_live_sync_target() {
+        let filter = log_filter(None, true).to_string();
+        assert!(filter.contains(&format!("{LIVE_SYNC_LOG_TARGET}=debug")), "{filter}");
+        assert!(filter.contains("info"), "{filter}");
+    }
 }
 
 fn average_vector_components(values: &[f64], n_comp: usize) -> Option<[f64; 3]> {

@@ -4058,7 +4058,8 @@ impl HostResourceLedger {
         let destination = checked_path(&self.root, HOST_COMPUTE_NODE_SNAPSHOT_FILE)?;
         reject_link(&destination)?;
         match atomic_write(&destination, bytes) {
-            Ok(()) => confirm_publication(&destination)?,
+            // `atomic_write` already synced the file and its directory.
+            Ok(()) => {}
             Err(write_error) => match read_bounded_regular_file(
                 &self.root,
                 HOST_COMPUTE_NODE_SNAPSHOT_FILE,
@@ -6303,7 +6304,8 @@ pub(crate) fn publish_immutable_exact(
     }
 
     match atomic_write(&destination, bytes) {
-        Ok(()) => confirm_publication(&destination),
+        // `atomic_write` already synced the file and its directory.
+        Ok(()) => Ok(()),
         Err(write_error) => match read_bounded_regular_file(root, relative, maximum) {
             Ok(published) if published == bytes => confirm_publication(&destination),
             _ => Err(write_error),
