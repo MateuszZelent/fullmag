@@ -4682,12 +4682,12 @@ function transformCanonicalStudyScript(baseStudyPy: string, spec: SolverExecutio
 
       // Coupled outer airbox scaling R_air(s_k) = R_air,0 * s_k^beta and h_air(s_k) = h_air,0 / s_k
       // without the legacy 30 nm / 0.25 * min(airboxDims) floor.
-      const padScaleRatio = basePad > 0 ? pad / basePad : 1.0;
       const airboxDims: [number, number, number] | null = geomDims
         ? [
             geomDims[0] * pad,
             geomDims[1] * pad,
-            Math.max(geomDims[2] * basePad, Math.min(geomDims[0], geomDims[1])) * padScaleRatio,
+            // The stray field of a film extends over its width, not over its thickness.
+            Math.max(geomDims[2], Math.min(geomDims[0], geomDims[1])) * pad,
           ]
         : null;
       const uniHmaxM = Math.max(coupled ? coupled.hAirM : airboxHmaxM, bodyHmaxM);

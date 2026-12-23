@@ -222,6 +222,8 @@ Granice, seria zagęszczeń i dopuszczalne różnice między metodami są częś
 - W wariancie FEM z ręcznym airboxem `hmin_nm` ogranicza element w magnesie, a `hmax_nm` w powietrzu.
   Element magnesu powinien być krótszy od długości wymiany. Tryb `auto` nie używa `padding_factor`.
   Automatyczne powietrze było w sześcianie za małe i zaniżało energię rozmagnesowania o 12%.
+  Wymiar w osi z to `padding_factor` razy większa z wartości: grubość i mniejszy wymiar boczny.
+  W SP4 zbyt niski airbox opóźniał przełączenie o 6,5 ps.
 
 [Testy mutacyjne](../scripts/test_fullmagvalid_mutations.py) rozwiązują każdy przypadek niezależnym
 kodem NumPy: raz poprawnie i kilka razy z celowym błędem fizycznym. Granice z katalogu muszą przyjąć

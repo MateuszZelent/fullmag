@@ -210,7 +210,7 @@ test("analyzeMx3Source detects mid-stage m reset and alpha mutation and emits FE
     fem_demag: "poisson_robin",
     fem_airbox: { mode: "manual", padding_factor: 4, boundary: "poisson_robin", hmax_nm: 6, hmin_nm: 2, growth_rate: 1.3 },
   });
-  assert.match(symFem, /size=\(4(?:\.0+)?e-7, 2(?:\.0+)?e-7, 5(?:\.0+)?e-8\)/);
+  assert.match(symFem, /size=\(4(?:\.0+)?e-7, 2(?:\.0+)?e-7, 2(?:\.0+)?e-7\)/);
   assert.doesNotMatch(symFem, /3\.0 \* L/);
 
   const plan = renderVariantPlan({

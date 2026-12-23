@@ -981,14 +981,15 @@
             "fem_demag": "poisson_robin",
             "fem_airbox": {
               "mode": "manual",
-              "padding_factor": 3.0,
+              "padding_factor": 4.0,
               "boundary": "poisson_robin",
               "hmax_nm": 50.0,
-              "hmin_nm": 3.5,
+              "hmin_nm": 2.5,
               "growth_rate": 1.35,
               "optimize": "None"
             },
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         },
         {
@@ -1006,14 +1007,15 @@
             "fem_demag": "poisson_robin",
             "fem_airbox": {
               "mode": "manual",
-              "padding_factor": 3.0,
+              "padding_factor": 4.0,
               "boundary": "poisson_robin",
               "hmax_nm": 50.0,
-              "hmin_nm": 3.5,
+              "hmin_nm": 2.5,
               "growth_rate": 1.35,
               "optimize": "None"
             },
-            "integrator": "rk45"
+            "integrator": "rk45",
+            "relaxation": "projected_gradient_bb"
           }
         }
       ],
