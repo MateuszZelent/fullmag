@@ -155,6 +155,29 @@ fields stay on disk.
    should lower the energy towards a plateau. Missing values are gaps.
    Joule heating is outside this observable.
 
+```{raw} html
+<section id="fege-frames" class="fm-doc-fig" aria-label="Inspect the simulated skyrmion" hidden>
+  <div class="fm-doc-fig__header">
+    <strong class="fm-doc-fig__title">Middle layer · 150 mT</strong>
+    <span class="fm-doc-fig__badge" data-stage></span>
+  </div>
+  <canvas width="70" height="20" style="display:block;width:100%;image-rendering:pixelated"
+    role="img" aria-label="Out-of-plane magnetization from 300 to 650 nm. Orange marks the down core on a blue background."></canvas>
+  <div class="fm-doc-fig__controls">
+    <label class="fm-doc-fig__slider-group" style="flex:1 1 14rem">
+      Time <input id="fege-time" type="range" min="0" step="1" style="flex:1">
+    </label>
+    <div class="fm-doc-fig__toolbar">
+      <button class="fm-doc-fig__btn" type="button">0 ns</button>
+      <button class="fm-doc-fig__btn" type="button">5 ns</button>
+      <button class="fm-doc-fig__btn" type="button">15 ns</button>
+    </div>
+  </div>
+  <output class="fm-doc-fig__footer" for="fege-time" aria-label="Time, displacement, charge and energy change"></output>
+</section>
+<script defer src="../_static/tutorials/skyrmion-fege/frames.js"></script>
+```
+
 ### What the tracker measures
 
 The function `fullmag.analysis.track_skyrmion` splits each cell-centre
@@ -190,15 +213,15 @@ One nanometre per nanosecond equals one metre per second.
 ```{figure} ../_static/tutorials/skyrmion-fege/motion.png
 :alt: The core keeps travelling after switch-off, the transverse shift relaxes, charge stays near minus one and energy decreases.
 
-The blue interval is the 5 ns pulse at 57 GA/m². All curves use the same
+The blue interval is the 5 ns pulse at 57 GA/m². Energy changes are in zeptojoules (1 zJ = $10^{-21}$ J). All curves use the same
 saved times. The charge axis magnifies fluctuations of a few parts per million.
 ```
 
-| Elapsed time | $x$ (nm) | $y$ (nm) | $E-E(0)$ (aJ) |
+| Elapsed time | $x$ (nm) | $y$ (nm) | $E-E(0)$ (zJ) |
 |---:|---:|---:|---:|
 | 0 ns | 500.00 | 50.00 | 0 |
-| 5 ns | 463.70 | 46.51 | +0.02451 |
-| 15 ns | 431.77 | 47.12 | +0.01666 |
+| 5 ns | 463.70 | 46.51 | +24.51 |
+| 15 ns | 431.77 | 47.12 | +16.66 |
 
 **At switch-off** the simulated shift along the track is 36.3 nm,
 about 9% below the 40 nm in Fig. 3c. The transverse excursion is
