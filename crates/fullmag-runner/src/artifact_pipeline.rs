@@ -4218,8 +4218,19 @@ mod tests {
                         panic!("expected accepted step")
                     };
                     steps.push(k);
-                    let bytes = fs::read(root.join(format!("{}.0", row.payload_ref))).unwrap();
-                    let values: Vec<_> = bytes
+                    // The reference names a row; one chunk file holds several rows.
+                    let (array, sample) = row.payload_ref.rsplit_once('/').unwrap();
+                    let sample: usize = sample.parse().unwrap();
+                    let meta: serde_json::Value = serde_json::from_slice(
+                        &fs::read(root.join(array).join(".zarray")).unwrap(),
+                    )
+                    .unwrap();
+                    let [rows, width] =
+                        serde_json::from_value::<[usize; 2]>(meta["chunks"].clone()).unwrap();
+                    let bytes =
+                        fs::read(root.join(array).join(format!("{}.0", sample / rows))).unwrap();
+                    let row_bytes = width * 8;
+                    let values: Vec<_> = bytes[sample % rows * row_bytes..][..row_bytes]
                         .chunks_exact(8)
                         .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
                         .collect();
