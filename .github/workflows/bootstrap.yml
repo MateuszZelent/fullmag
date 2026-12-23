@@ -66,6 +66,11 @@ jobs:
           g++ -std=c++17 -UNDEBUG -Ibackends/fdm/include -Inative/include backends/fdm/tests/magnetic_overlap_quadrature.cpp -o "$RUNNER_TEMP/fullmag-fdm-magnetic-overlap"
           "$RUNNER_TEMP/fullmag-fdm-magnetic-overlap"
 
+      - name: Check FEM GPU periodic exchange reduction at a two-material interface
+        run: |
+          g++ -std=c++17 -UNDEBUG -Ibackends/fem -Ibackends/fem/include -Inative/include backends/fem/tests/exchange_operator_contract.cpp backends/fem/gpu/cuda/exchange/exchange_operator.cpp -o "$RUNNER_TEMP/fullmag-fem-exchange-operator"
+          "$RUNNER_TEMP/fullmag-fem-exchange-operator"
+
       - name: Compile and run dependency-free native modal ABI contract
         run: python -B scripts/ci/run_modal_cabi_contract.py
 

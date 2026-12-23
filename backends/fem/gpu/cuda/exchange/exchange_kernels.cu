@@ -527,11 +527,10 @@ __global__ void periodic_reduced_exchange_kernel(
     const uint32_t *__restrict__ reduced_row_offsets,
     const uint32_t *__restrict__ reduced_col_indices,
     const double *__restrict__ reduced_values,
-    const double *__restrict__ reduced_mass,
+    const double *__restrict__ reduced_moment,
     const double *__restrict__ mx,
     const double *__restrict__ my,
     const double *__restrict__ mz,
-    const double *__restrict__ ms,
     const uint32_t *__restrict__ periodic_representative_nodes,
     double *__restrict__ reduced_hx,
     double *__restrict__ reduced_hy,
@@ -544,9 +543,10 @@ __global__ void periodic_reduced_exchange_kernel(
         return;
     }
     const uint32_t representative = periodic_representative_nodes[reduced];
-    const double ms_i = ms[representative];
-    const double mass = reduced_mass[reduced];
-    if (ms_i <= 0.0 || mass <= 0.0) {
+    // Divide by the class moment. ms[representative] * class_volume is wrong at
+    // a material interface, where the nodes of one class differ in effective Ms.
+    const double moment = reduced_moment[reduced];
+    if (moment <= 0.0) {
         reduced_hx[reduced] = 0.0;
         reduced_hy[reduced] = 0.0;
         reduced_hz[reduced] = 0.0;
@@ -555,7 +555,7 @@ __global__ void periodic_reduced_exchange_kernel(
     const double mrx = mx[representative];
     const double mry = my[representative];
     const double mrz = mz[representative];
-    const double scale = -(2.0 / (kMu0 * ms_i)) / mass;
+    const double scale = -(2.0 / kMu0) / moment;
     if constexpr (Compensated) {
         gpu_relax_dd::Value kx{0.0, 0.0};
         gpu_relax_dd::Value ky{0.0, 0.0};
@@ -741,11 +741,10 @@ void fullmag_cuda_periodic_reduced_exchange_xyz(
     const uint32_t *reduced_row_offsets,
     const uint32_t *reduced_col_indices,
     const double *reduced_values,
-    const double *reduced_mass,
+    const double *reduced_moment,
     const double *mx,
     const double *my,
     const double *mz,
-    const double *ms,
     const uint32_t *periodic_reduced_node,
     const uint32_t *periodic_representative_nodes,
     const uint8_t *magnetic_node_mask,
@@ -769,11 +768,10 @@ void fullmag_cuda_periodic_reduced_exchange_xyz(
             reduced_row_offsets,
             reduced_col_indices,
             reduced_values,
-            reduced_mass,
+            reduced_moment,
             mx,
             my,
             mz,
-            ms,
             periodic_representative_nodes,
             reduced_hx,
             reduced_hy,
@@ -784,11 +782,10 @@ void fullmag_cuda_periodic_reduced_exchange_xyz(
             reduced_row_offsets,
             reduced_col_indices,
             reduced_values,
-            reduced_mass,
+            reduced_moment,
             mx,
             my,
             mz,
-            ms,
             periodic_representative_nodes,
             reduced_hx,
             reduced_hy,

@@ -78,7 +78,7 @@ bool gpu_rk_compute_legacy_sparse_exchange(
             gpu.legacy_exchange.periodic_reduced_row_offsets == nullptr ||
             gpu.legacy_exchange.periodic_reduced_col_indices == nullptr ||
             gpu.legacy_exchange.periodic_reduced_values == nullptr ||
-            gpu.legacy_exchange.periodic_reduced_mass == nullptr ||
+            gpu.legacy_exchange.periodic_reduced_moment == nullptr ||
             gpu.legacy_exchange.periodic_reduced_hx == nullptr ||
             gpu.legacy_exchange.periodic_reduced_hy == nullptr ||
             gpu.legacy_exchange.periodic_reduced_hz == nullptr) {
@@ -98,9 +98,8 @@ bool gpu_rk_compute_legacy_sparse_exchange(
             gpu.legacy_exchange.periodic_reduced_row_offsets,
             gpu.legacy_exchange.periodic_reduced_col_indices,
             gpu.legacy_exchange.periodic_reduced_values,
-            gpu.legacy_exchange.periodic_reduced_mass,
+            gpu.legacy_exchange.periodic_reduced_moment,
             m.x, m.y, m.z,
-            gpu.materials.ms,
             gpu.mesh_regions.periodic_reduced_node,
             gpu.mesh_regions.periodic_reduced_representative_nodes,
             gpu.mesh_regions.magnetic_node_mask,

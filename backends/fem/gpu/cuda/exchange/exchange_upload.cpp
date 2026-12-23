@@ -49,7 +49,7 @@ void gpu_exchange_reset_legacy_sparse(
     gpu_device_free_u32(legacy_exchange.periodic_reduced_row_offsets);
     gpu_device_free_u32(legacy_exchange.periodic_reduced_col_indices);
     gpu_device_free_double(legacy_exchange.periodic_reduced_values);
-    gpu_device_free_double(legacy_exchange.periodic_reduced_mass);
+    gpu_device_free_double(legacy_exchange.periodic_reduced_moment);
     gpu_device_free_double(legacy_exchange.periodic_reduced_hx);
     gpu_device_free_double(legacy_exchange.periodic_reduced_hy);
     gpu_device_free_double(legacy_exchange.periodic_reduced_hz);
@@ -74,7 +74,7 @@ void gpu_exchange_reset_legacy_sparse(
     legacy_exchange.periodic_reduced_row_offsets = nullptr;
     legacy_exchange.periodic_reduced_col_indices = nullptr;
     legacy_exchange.periodic_reduced_values = nullptr;
-    legacy_exchange.periodic_reduced_mass = nullptr;
+    legacy_exchange.periodic_reduced_moment = nullptr;
     legacy_exchange.periodic_reduced_hx = nullptr;
     legacy_exchange.periodic_reduced_hy = nullptr;
     legacy_exchange.periodic_reduced_hz = nullptr;
@@ -104,7 +104,9 @@ bool gpu_exchange_upload_legacy_sparse(
     uint64_t periodic_reduced_node_len,
     const uint32_t *periodic_representative_nodes,
     uint64_t periodic_representative_nodes_len,
-    uint64_t periodic_reduced_node_count)
+    uint64_t periodic_reduced_node_count,
+    const double *lumped_moment,
+    uint64_t lumped_moment_len)
 {
     if (!lifecycle.allocated) {
         return true;
@@ -145,6 +147,10 @@ bool gpu_exchange_upload_legacy_sparse(
             error = "GPU periodic reduced exchange maps are incomplete";
             return false;
         }
+        if (lumped_moment == nullptr || lumped_moment_len != rows) {
+            error = "GPU periodic reduced exchange requires the lumped magnetic moment";
+            return false;
+        }
         const std::vector<uint32_t> reduced_node(
             periodic_reduced_node,
             periodic_reduced_node + rows);
@@ -165,12 +171,16 @@ bool gpu_exchange_upload_legacy_sparse(
         const std::vector<double> host_lumped_mass(
             lumped_mass,
             lumped_mass + lumped_mass_len);
+        const std::vector<double> host_lumped_moment(
+            lumped_moment,
+            lumped_moment + lumped_moment_len);
         if (!build_gpu_exchange_periodic_reduced_csr(
                 static_cast<uint32_t>(rows),
                 host_row_offsets,
                 host_col_indices,
                 host_values,
                 host_lumped_mass,
+                host_lumped_moment,
                 reduced_node,
                 representative_nodes,
                 static_cast<uint32_t>(periodic_reduced_node_count),
@@ -211,23 +221,23 @@ bool gpu_exchange_upload_legacy_sparse(
                 exchange_device_bytes,
                 error) ||
             !gpu_device_allocate_double(
-                legacy_exchange.periodic_reduced_mass,
-                periodic_reduced.reduced_mass.size(),
+                legacy_exchange.periodic_reduced_moment,
+                periodic_reduced.reduced_moment.size(),
                 exchange_device_bytes,
                 error) ||
             !gpu_device_allocate_double(
                 legacy_exchange.periodic_reduced_hx,
-                periodic_reduced.reduced_mass.size(),
+                periodic_reduced.reduced_moment.size(),
                 exchange_device_bytes,
                 error) ||
             !gpu_device_allocate_double(
                 legacy_exchange.periodic_reduced_hy,
-                periodic_reduced.reduced_mass.size(),
+                periodic_reduced.reduced_moment.size(),
                 exchange_device_bytes,
                 error) ||
             !gpu_device_allocate_double(
                 legacy_exchange.periodic_reduced_hz,
-                periodic_reduced.reduced_mass.size(),
+                periodic_reduced.reduced_moment.size(),
                 exchange_device_bytes,
                 error)) {
             gpu_exchange_reset_legacy_sparse(lifecycle, legacy_exchange, mesh_metrics);
@@ -301,11 +311,11 @@ bool gpu_exchange_upload_legacy_sparse(
                "cudaMemcpy FemGpuState periodic reduced values host->device",
                error)) ||
           !cuda_ok(cudaMemcpy(
-                  legacy_exchange.periodic_reduced_mass,
-                  periodic_reduced.reduced_mass.data(),
-                  periodic_reduced.reduced_mass.size() * sizeof(double),
+                  legacy_exchange.periodic_reduced_moment,
+                  periodic_reduced.reduced_moment.data(),
+                  periodic_reduced.reduced_moment.size() * sizeof(double),
                   cudaMemcpyHostToDevice),
-              "cudaMemcpy FemGpuState periodic reduced mass host->device",
+              "cudaMemcpy FemGpuState periodic reduced moment host->device",
               error)))) {
         gpu_exchange_reset_legacy_sparse(lifecycle, legacy_exchange, mesh_metrics);
         return false;
@@ -335,7 +345,7 @@ bool gpu_exchange_upload_legacy_sparse(
                 ? static_cast<uint64_t>(periodic_reduced.row_offsets.size() * sizeof(uint32_t) +
                     periodic_reduced.col_indices.size() * sizeof(uint32_t) +
                     periodic_reduced.values.size() * sizeof(double) +
-                    periodic_reduced.reduced_mass.size() * sizeof(double))
+                    periodic_reduced.reduced_moment.size() * sizeof(double))
                 : 0ull));
     return true;
 #else

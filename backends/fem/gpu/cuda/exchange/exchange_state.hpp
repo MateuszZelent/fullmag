@@ -31,7 +31,9 @@ struct LegacyGpuExchangeDeviceState {
     uint32_t *periodic_reduced_row_offsets = nullptr;
     uint32_t *periodic_reduced_col_indices = nullptr;
     double *periodic_reduced_values = nullptr;
-    double *periodic_reduced_mass = nullptr;
+    // Class sums of the lumped magnetic moment [A m^2], not of the volume: a
+    // class at a material interface mixes nodes with different effective Ms.
+    double *periodic_reduced_moment = nullptr;
     double *periodic_reduced_hx = nullptr;
     double *periodic_reduced_hy = nullptr;
     double *periodic_reduced_hz = nullptr;

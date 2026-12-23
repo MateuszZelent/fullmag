@@ -626,6 +626,42 @@ system and dividing its solution nodewise by `Ms_i` is not equivalent when
 `Ms` varies spatially. The lumped path may use the corresponding diagonal
 approximation `M_lumped,ii * Ms_i`.
 
+#### Lumped moment of a periodic node class
+
+For element-wise `Ms` the lumped diagonal is the magnetic moment of the node:
+
+```text
+W_i = sum_(e contains i) Ms_e integral_e phi_i dV        [A m^2]
+H_ex,i = -2 (K_A m)_i / (mu0 W_i)                        [A/m]
+```
+
+`W_i / M_lumped,i` is the volume-weighted mean of `Ms` around the node. It
+equals the material `Ms` away from an interface and depends on the shape of the
+adjacent elements on it. With periodic boundary conditions all nodes of a class
+`c` carry one degree of freedom, so the residual and the moment are both summed:
+
+```text
+H_ex,c = -2 sum_(i in c) (K_A m)_i / (mu0 W_c),   W_c = sum_(i in c) W_i
+```
+
+This scaling satisfies `delta E_ex = -mu0 sum_c W_c H_ex,c . delta m_c`.
+`Ms` of one representative node times the class volume replaces `W_c` only if
+all nodes of the class have the same `W_i / M_lumped,i`. A tetrahedral split
+breaks that at a two-material interface. In the six-tetrahedra rod of section
+4.5 the four interface nodes have 1100, 1000, 1000 and 900 kA/m, while the class
+mean is 1000 kA/m. The representative form makes the interface field 1/1.1 of
+its correct value at every resolution. The energy of a given `m` is unaffected,
+because it does not contain `Ms`, but the trajectory loses second-order
+convergence.
+
+CPU and CUDA both divide by `W_c`. The CUDA upload reduces `W_i` to
+`periodic_reduced_moment` and fails when the moment is missing, negative or not
+finite; `periodic_reduced_exchange_kernel` does not read nodal `Ms`. For nodal
+or uniform `Ms` both lanes use `W_i = Ms_r M_lumped,i` with the class
+representative `r`. Regression tests: `exchange_operator_contract.cpp` (class
+moment, also run in CI) and `periodic_two_material_interface_matches_cpu_on_cuda`
+in `exchange_contract.cpp` (node-by-node CUDA against CPU).
+
 Projection mode:
 
 - does not split geometry,
@@ -1902,6 +1938,8 @@ must include:
 | FEM observables | `backends/fem/core/fem_element_quadrature_material.cpp` | `ms_weighted_aos3_average_reduction_for_element_set` | Exact P1/DG0 moment reduction over the selected active elements, independent of shared interface nodes. |
 | FEM object ownership | `crates/fullmag-runner/src/native_fem/object_average.rs` | `object_element_indices` | Resolve object element selectors before native marker normalization. |
 | FEM mass policy import | `backends/fem/cpu/mfem/interactions/exchange.cpp` | `initialize_exchange_plan_fields` | Preserve requested consistent-mass policy independently of MFEM availability; no operator or stepping capability is added. |
+| FEM class moment | `backends/fem/gpu/cuda/exchange/exchange_operator.cpp` | `build_gpu_exchange_periodic_reduced_csr` | Sums the exchange stiffness and the lumped magnetic moment over periodic node classes. |
+| FEM CUDA periodic exchange | `backends/fem/gpu/cuda/exchange/exchange_kernels.cu` | `periodic_reduced_exchange_kernel` | Divides the class residual by the class moment in A m^2. |
 | FEM shared-node regression fixture | `backends/fem/tests/element_dg0_workflow_contract.cpp` | `make_dg0_shared_node_plan` | Analytical ABI regression with unequal volumes: selected elements give 0.5; the induced node set gives 9/14. The initial-state average contract runs separately from MFEM dynamics in CI. |
 | FEM Ms regressions | `crates/fullmag-plan/src/tests.rs` | `fem_spin_transport_ms_realization_admits_only_the_scalar_torque_coefficient` | Planner rejection table for transport with spatial `Ms`. |
 | CPU observation FFT | `crates/fullmag-engine/src/fdm/shared/problem.rs` | `observable_demag_field_with_workspace` | Full-domain stray field with reusable observation scratch and spectra. |

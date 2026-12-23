@@ -1,6 +1,8 @@
 #include "gpu/cuda/exchange/exchange_operator.hpp"
 
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,7 @@ int main()
         {0u, 2u, 1u, 3u, 2u, 0u, 3u, 1u},
         {1.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0},
         {1.0, 2.0, 3.0, 4.0},
+        {10.0, 20.0, 60.0, 80.0},
         {0u, 0u, 1u, 1u},
         {0u, 2u},
         2u,
@@ -41,6 +44,7 @@ int main()
     check(reduced.col_indices == std::vector<uint32_t>({1u, 0u}));
     check(reduced.values == std::vector<double>({4.0, 12.0}));
     check(reduced.reduced_mass == std::vector<double>({3.0, 7.0}));
+    check(reduced.reduced_moment == std::vector<double>({30.0, 140.0}));
     check(reduced.digest != 0);
     check(!build_gpu_exchange_periodic_reduced_csr(
         4,
@@ -48,11 +52,40 @@ int main()
         {0u, 2u, 1u, 3u, 2u, 0u, 3u, 1u},
         {1.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0},
         {1.0, 2.0, 3.0, 4.0},
+        {10.0, 20.0, 60.0, 80.0},
         {0u, 0u, 1u, 1u},
         {1u, 1u},
         2u,
         reduced,
         error));
+    // Class at a two-material interface. Its nodes see different shares of the
+    // two materials, so their effective Ms differ (1100 and 900 for the shares
+    // below) while the class average is 1000. H_ex must use the class moment;
+    // Ms of the representative node times the class volume is 10 % too large.
+    {
+        const std::vector<double> volume{8.0, 8.0};
+        const std::vector<double> moment{2.0 * 800.0 + 6.0 * 1200.0,
+                                         6.0 * 800.0 + 2.0 * 1200.0};
+        check(build_gpu_exchange_periodic_reduced_csr(
+            2, {0u, 1u, 2u}, {1u, 0u}, {0.0, 0.0}, volume, moment,
+            {0u, 0u}, {0u}, 1u, reduced, error));
+        check(reduced.reduced_moment == std::vector<double>({16000.0}));
+        check(reduced.reduced_moment[0] / reduced.reduced_mass[0] == 1000.0);
+        check(moment[0] / volume[0] == 1100.0);
+        const uint64_t digest = reduced.digest;
+        check(build_gpu_exchange_periodic_reduced_csr(
+            2, {0u, 1u, 2u}, {1u, 0u}, {0.0, 0.0}, volume, {8000.0, 9000.0},
+            {0u, 0u}, {0u}, 1u, reduced, error));
+        check(reduced.digest != digest);
+        // Missing, negative and non-finite moments fail closed.
+        for (const std::vector<double> &invalid : {
+                 std::vector<double>{8000.0}, std::vector<double>{8000.0, -1.0},
+                 std::vector<double>{8000.0, std::numeric_limits<double>::quiet_NaN()}}) {
+            check(!build_gpu_exchange_periodic_reduced_csr(
+                2, {0u, 1u, 2u}, {1u, 0u}, {0.0, 0.0}, volume, invalid,
+                {0u, 0u}, {0u}, 1u, reduced, error));
+        }
+    }
     // Air-only class of a shared-domain mesh: zero mass and zero stiffness.
     check(build_gpu_exchange_periodic_reduced_csr(
         3,
@@ -60,6 +93,7 @@ int main()
         {1u, 0u, 2u},
         {2.0, 2.0, 0.0},
         {1.0, 1.0, 0.0},
+        {5.0, 5.0, 0.0},
         {0u, 0u, 1u},
         {0u, 2u},
         2u,
@@ -73,6 +107,7 @@ int main()
         {1u, 0u, 0u},
         {2.0, 2.0, 5.0},
         {1.0, 1.0, 0.0},
+        {5.0, 5.0, 0.0},
         {0u, 0u, 1u},
         {0u, 2u},
         2u,

@@ -737,8 +737,8 @@ void test_exchange_fast_vs_compensated_parity(cudaStream_t stream)
     row_offsets[static_cast<size_t>(rows)] = static_cast<uint32_t>(col_indices.size());
 
     std::vector<double> ms(rows, 800.0e3);
-    std::vector<double> mass(rows, 2.7e-26);
     std::vector<double> inv_mass(rows, 1.0 / 2.7e-26);
+    std::vector<double> moment(rows, 800.0e3 * 2.7e-26);
     std::vector<uint8_t> mask(rows, 1u);
     mask[0] = 0u;
 
@@ -787,7 +787,7 @@ void test_exchange_fast_vs_compensated_parity(cudaStream_t stream)
     uint32_t *d_row_offsets = nullptr, *d_col_indices = nullptr;
     uint32_t *d_red_offsets = nullptr, *d_red_cols = nullptr, *d_id_map = nullptr;
     double *d_values = nullptr, *d_red_values = nullptr;
-    double *d_ms = nullptr, *d_mass = nullptr, *d_inv_mass = nullptr, *d_row_scale = nullptr;
+    double *d_ms = nullptr, *d_moment = nullptr, *d_inv_mass = nullptr, *d_row_scale = nullptr;
     uint8_t *d_mask = nullptr;
     FemGpuComponentField d_m{}, d_h_dd{}, d_h_fast{}, d_red_h{};
 
@@ -799,7 +799,7 @@ void test_exchange_fast_vs_compensated_parity(cudaStream_t stream)
     check(gpu_device_allocate_double(d_values, values.size(), bytes, error), error.c_str());
     check(gpu_device_allocate_double(d_red_values, red_values.size(), bytes, error), error.c_str());
     check(gpu_device_allocate_double(d_ms, rows, bytes, error), error.c_str());
-    check(gpu_device_allocate_double(d_mass, rows, bytes, error), error.c_str());
+    check(gpu_device_allocate_double(d_moment, rows, bytes, error), error.c_str());
     check(gpu_device_allocate_double(d_inv_mass, rows, bytes, error), error.c_str());
     check(gpu_device_allocate_double(d_row_scale, rows, bytes, error), error.c_str());
     check(gpu_device_allocate_u8(d_mask, rows, bytes, error), error.c_str());
@@ -816,7 +816,7 @@ void test_exchange_fast_vs_compensated_parity(cudaStream_t stream)
     upload_vec(d_values, values, "ex values");
     upload_vec(d_red_values, red_values, "ex red_values");
     upload_vec(d_ms, ms, "ex ms");
-    upload_vec(d_mass, mass, "ex mass");
+    upload_vec(d_moment, moment, "ex moment");
     upload_vec(d_inv_mass, inv_mass, "ex inv_mass");
     upload_vec(d_mask, mask, "ex mask");
     fullmag_cuda_prepare_exchange_row_scale(d_ms, d_row_scale, rows, stream);
@@ -843,8 +843,8 @@ void test_exchange_fast_vs_compensated_parity(cudaStream_t stream)
         check(v == 0.0, "uniform m must produce exact 0.0 in fast FP64 FMA scalar exchange");
     }
     fullmag_cuda_periodic_reduced_exchange_xyz(
-        d_red_offsets, d_red_cols, d_red_values, d_mass,
-        d_m.x, d_m.y, d_m.z, d_ms, d_id_map, d_id_map, d_mask,
+        d_red_offsets, d_red_cols, d_red_values, d_moment,
+        d_m.x, d_m.y, d_m.z, d_id_map, d_id_map, d_mask,
         d_red_h.x, d_red_h.y, d_red_h.z,
         d_h_fast.x, d_h_fast.y, d_h_fast.z, rows, rows, stream, false);
     cuda_check(cudaStreamSynchronize(stream), "sync uniform fast periodic exchange");
@@ -904,13 +904,13 @@ void test_exchange_fast_vs_compensated_parity(cudaStream_t stream)
     check_parity("legacy_sparse_exchange scalar fast vs DD parity <= 1e-13");
 
     fullmag_cuda_periodic_reduced_exchange_xyz(
-        d_red_offsets, d_red_cols, d_red_values, d_mass,
-        d_m.x, d_m.y, d_m.z, d_ms, d_id_map, d_id_map, d_mask,
+        d_red_offsets, d_red_cols, d_red_values, d_moment,
+        d_m.x, d_m.y, d_m.z, d_id_map, d_id_map, d_mask,
         d_red_h.x, d_red_h.y, d_red_h.z,
         d_h_dd.x, d_h_dd.y, d_h_dd.z, rows, rows, stream, true);
     fullmag_cuda_periodic_reduced_exchange_xyz(
-        d_red_offsets, d_red_cols, d_red_values, d_mass,
-        d_m.x, d_m.y, d_m.z, d_ms, d_id_map, d_id_map, d_mask,
+        d_red_offsets, d_red_cols, d_red_values, d_moment,
+        d_m.x, d_m.y, d_m.z, d_id_map, d_id_map, d_mask,
         d_red_h.x, d_red_h.y, d_red_h.z,
         d_h_fast.x, d_h_fast.y, d_h_fast.z, rows, rows, stream, false);
     check_parity("periodic_reduced_exchange_xyz fast vs DD parity <= 1e-13");
@@ -923,7 +923,7 @@ void test_exchange_fast_vs_compensated_parity(cudaStream_t stream)
     gpu_device_free_double(d_values);
     gpu_device_free_double(d_red_values);
     gpu_device_free_double(d_ms);
-    gpu_device_free_double(d_mass);
+    gpu_device_free_double(d_moment);
     gpu_device_free_double(d_inv_mass);
     gpu_device_free_double(d_row_scale);
     gpu_device_free_u8(d_mask);
