@@ -396,8 +396,14 @@ For the whole shell, the squared integral reached 80.8% of the nearest
 [archived result](https://zenodo.org/records/18552513) at 0.793880 T.
 For the ends it reached 43.6%. This single point leaves the spectrum
 and the phase progression in [Figure 5](https://pmc.ncbi.nlm.nih.gov/articles/PMC12862454/#smll71873-fig-0005)
-unverified. The animation uses 0.77347 T. Prepare a separate
-equilibrium at that field before comparing the four ends.
+unverified. The GIF label gives 0.77347 T at 45° and 14.26 GHz.
+The archived COMSOL solution group gives 615,507.381865 A/m
+(approximately 0.7734693876 T) and the study specifies 14.263 GHz.
+Prepare a separate equilibrium at this field. Use the complex response
+at 14.263 GHz for the cap comparison and preserve the same phase
+reference across all four caps. The COMSOL dynamic potential uses
+**Magnetic Insulation**. A Fullmag run using Poisson–Dirichlet is a
+comparison with a different boundary condition. [Model and GIF archive](https://zenodo.org/records/18552513)
 
 ## Source-code index
 

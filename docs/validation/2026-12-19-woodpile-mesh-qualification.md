@@ -328,9 +328,19 @@ zespolonego sygnału w każdej serii. Po przeliczeniu drugiej kolumny
 z A/m na µ₀H maksima próbek danych autorów wynoszą odpowiednio
 0,284 i 0,365 T dla FINAL oraz 0,284 i 0,324 T dla CAPS. Są to maksima
 próbek całego zakresu, bez interpolacji i bez identyfikacji konkretnego
-modu. W MPH lista częstotliwości zawiera 14,263 GHz. R3 bada inny układ
-przy 14,26 GHz. R1–R3 pozostają rekonstrukcją parametryczną, a zgodność
-widm z pracą nie została potwierdzona.
+modu. Pomiary rekonstrukcji parametrycznej przy 14,26 GHz i 0,794 T
+opisują osobny punkt. Dla GIF-a `14GHz_45deg_077T.gif` ścieżka w MPH
+prowadzi od wykresu `pg26` przez zbiór `dset9` i rozwiązanie `sol8` do
+studium `std5`. Indeks pola 34 odpowiada 615 507,3818650905 A/m,
+czyli 0,7734693876390623 T po przeliczeniu stałą Fullmaga. Indeks
+kąta 10 odpowiada 45°. Studium ustawia 14,263 GHz, a podpis GIF-a
+podaje 14,26 GHz. [Model MPH, tabele i GIF](https://zenodo.org/records/18552513)
+
+Dla tego punktu sprawdzono ProblemIR prób P1 i P2 na zaimportowanej
+siatce MPH. Wejścia zawierają pełną wartość pola i obie częstotliwości.
+Model autora stosuje warunek Magnetic Insulation dla potencjału
+dynamicznego. Próby Fullmaga są skonfigurowane z Poissonem–Dirichletem.
+Odtworzenia fazy i zgodności widm z pracą jeszcze nie potwierdzono.
 
 ### Model parametryczny o 28 prętach
 

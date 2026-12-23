@@ -43,7 +43,8 @@ draft. **Revert** discards all unsaved changes in this panel.
 |---|---|---|
 | **Box**, **Sphere**, **Cylinder** | A known volume around a notch, pore or group of defects | Center and full box dimensions, or radius and, for a cylinder, axis and height |
 | **Point** | An isolated tip or a defect located in the viewport | Center and the radius of the neighbourhood |
-| **Edge** | A strip along a straight edge | Start, end and radius around the segment |
+| **Edge** | A strip along a straight segment | Start, end and radius around the segment |
+| **CAD selection** | A body, face, curve or vertex from the current CAD geometry | Entity level, selection, size limits and transition |
 | **Surface patch** | A small part of a face | Center, normal, radius and optional thickness |
 | **Object** | A different target throughout one body | The object that owns the rule |
 | **Region** | A saved portion of one object | An enabled box, sphere or cylinder region on the owner |
@@ -82,6 +83,25 @@ wins where rules overlap. The overlap warning covers matching targets and
 boxes or spheres in the same frame. Other intersections can appear during
 the build. The cursor readout describes requested sizes. The
 {doc}`measurement table <quality-and-reports>` shows the resulting edges.
+
+## Refine CAD entities
+
+Choose **Mesh → Edge** to show CAD curves across the scene in the 3D
+viewport. Use the Inspector to select one or more curves, check the
+selected count and preview the refinement zone before applying. For a
+bore or fillet, choose **Manual** and pick the relevant curves. For a
+joint after a Boolean operation, use **Intersection Edges** and exclude
+arcs outside the joint you want to resolve. The searchable list also
+includes obscured curves.
+
+Choose **Boundary** for a whole face, **Vertex** for a CAD corner and
+**Domain** for a solid volume. Changing level clears your manual lists.
+Use **Min size**, **Max size**, **Thickness** and **Transition** to
+control the local spacing. With **Both**, the rule covers material and
+adjacent air along a shared interface. Check applied, skipped and
+measured entities in {doc}`Realized Size Fields <quality-and-reports>`
+after the build. See {doc}`the Woodpile joint procedure <woodpile>` for
+a measured example.
 
 ## Refine interfaces and gaps
 
