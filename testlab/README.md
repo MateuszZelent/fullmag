@@ -128,7 +128,7 @@ Portal dostępny jest pod jednym wewnętrznym adresem:
 
 Automatyczna translacja tego przypadku wymaga jednorodnego materiału w prostopadłościanie bez warunków okresowych, stałej siatki i jawnie ustawianych jednorodnych stanów magnetyzacji. Używaj różnych etykiet `expect` dla składowych `B_demag.Average()[0]`, `[1]` i `[2]`.
 
-Katalog Git ma osobny test relaksacji sześcianu 20³ o identyfikatorze `mx3-demagcube-flower-state`. Przy pierwszym przejęciu importowanego badania przez katalog Hub sprawdza pakiet i porównuje źródło MuMax3 z ostatnią zapisaną wersją. Przy błędzie `CATALOG_IMPORT_CONFLICT` nadaj innemu badaniu odrębny identyfikator albo wyeksportuj do Git aktualną wersję właściwego badania.
+Katalog Git ma osobny test relaksacji sześcianu 20³ o krawędzi 30 nm i identyfikatorze `mx3-demagcube-flower-state`. Przy tej krawędzi stan kwiatowy jest jedynym stanem równowagi. Przy dawnych 100 nm wynik zależał od stanu początkowego. Przy pierwszym przejęciu importowanego badania przez katalog Hub sprawdza pakiet i porównuje źródło MuMax3 z ostatnią zapisaną wersją. Przy błędzie `CATALOG_IMPORT_CONFLICT` nadaj innemu badaniu odrębny identyfikator albo wyeksportuj do Git aktualną wersję właściwego badania.
 
 Jeśli wcześniejszy katalog przypisał test 20³ do szkicu `mx3-demagcube` 2³, synchronizacja przywraca szkic po sprawdzeniu obu opublikowanych pakietów, źródła importu i planu siedmiu wariantów testu 20³. Zachowuje wszystkie wersje i zapisuje zdarzenie `scenario.catalog_import_restored` w tej samej transakcji. W razie wcześniejszej decyzji operatora, harmonogramu lub wykonania przypisanej wersji katalogowej Hub pozostawia przypisanie bez zmian. Aby wrócić do własnego skryptu, otwórz wersję sprzed wpisu katalogowego i zapisz jej tłumaczenie jako nową wersję.
 
@@ -198,8 +198,40 @@ oraz funkcja `Relax` w `external_solvers/3/engine/relax.go`.
 Fullmag zachowuje własne `add_relax(tolT=1e-6)` i limit 100 000 kroków.
 Porównanie obejmuje stan S, przebiegi średnich składowych magnetyzacji
 w czasie 1 ns po włączeniu pola oraz pierwsze przejście średniej składowej
-x przez zero. Tolerancja czasu przełączenia wynosi 25 ps. Wydłużenie
+x przez zero. Czas przełączenia może różnić się o 1,5 ps na FDM i 2,5 ps na FEM.
+Dawna granica 25 ps przyjmowała błąd $\gamma$ o 5%. Wydłużenie
 limitu wykonania nie zmienia tych kryteriów ani czasu fizycznego.
+
+## Granice zaliczenia badań fizycznych
+
+Granice, seria zagęszczeń i dopuszczalne różnice między metodami są częścią `scenario.yaml`.
+
+- `discretization_limits` podaje osobne wartości dla `fdm` albo `fem`. Wartości podstawowe są
+  najostrzejsze i obowiązują zawsze, gdy metoda nie jest znana. Pole dopuszcza tylko te
+  granice, które asercja już ma.
+- `default_sweep` określa punkty zagęszczenia od najrzadszego do najgęstszego. Kampania bez
+  podanej serii wykonuje te punkty. Seria podana przez operatora ma pierwszeństwo.
+  Bramka wydania wymaga zaliczenia najgęstszego zadeklarowanego punktu.
+- Katalog musi mieć te same granice co `scenario.yaml`. Rozbieżność zatrzymuje wczytanie katalogu
+  z kodem `CATALOG_MANIFEST_ASSERTION_DRIFT`.
+- Dla energii w dżulach używaj `norm: linf`. Norma `rel` porównuje błąd z większą z wartości:
+  energii odniesienia i skali $\mu_0M_s^2V$. Dla małych energii 2% oznaczało przez to kilkanaście procent.
+
+- Sześcian porównuje tylko stan równowagi. Warianty FEM i FDM CPU minimalizują w nim energię metodą
+  `projected_gradient_bb`, a warianty FDM GPU używają tłumionego LLG. Minimalizacja w FP32 zatrzymuje się na zaokrągleniach energii.
+- W wariancie FEM z ręcznym airboxem `hmin_nm` ogranicza element w magnesie, a `hmax_nm` w powietrzu.
+  Element magnesu powinien być krótszy od długości wymiany. Tryb `auto` nie używa `padding_factor`.
+  Automatyczne powietrze było w sześcianie za małe i zaniżało energię rozmagnesowania o 12%.
+  Wymiar w osi z to `padding_factor` razy większa z wartości: grubość i mniejszy wymiar boczny.
+  W SP4 zbyt niski airbox opóźniał przełączenie o 6,5 ps.
+
+[Testy mutacyjne](../scripts/test_fullmagvalid_mutations.py) rozwiązują każdy przypadek niezależnym
+kodem NumPy: raz poprawnie i kilka razy z celowym błędem fizycznym. Granice z katalogu muszą przyjąć
+rozwiązanie poprawne i odrzucić każde błędne. Przy zmianie granicy uruchom:
+
+```bash
+PYTHONPATH=packages/fullmag-py/src python -B -m unittest discover -s scripts -p test_fullmagvalid_mutations.py -v
+```
 
 ## Odbiór przypadku anisenergy
 
@@ -239,7 +271,7 @@ Test `scripts/test_fullmagvalid_anisenergy.py` sprawdza `study.to_ir` dla obu et
 | Wejście skalarne lub wektorowe DSL | Wartość w SI | ProblemIR |
 |---|---|---|
 | film.Ms | $10^6\,\mathrm{A\,m^{-1}}$ | materials[].saturation_magnetisation |
-| film.Aex | $10^{-11}\,\mathrm{J\,m^{-1}}$ | materials[].exchange_stiffness |
+| film.Aex | $10^{-20}\,\mathrm{J\,m^{-1}}$, praktycznie zero | materials[].exchange_stiffness |
 | film.Ku1, film.anisU | $10^6\,\mathrm{J\,m^{-3}}$, $(0,0,1)$, jednostka $1$ | materials[].uniaxial_anisotropy, anisotropy_axis |
 | film.alpha | kolejno $1$ i $0$, jednostka $1$ | materials[].damping |
 | film.m | oba przypisania przez fm.texture.uniform, kierunek $(1,0,0.1)$ normalizowany do długości $1$ przed integracją | magnets[].initial_magnetization |
@@ -281,8 +313,18 @@ Przyjęty margines wynosi 64 odstępy od jedności do następnej liczby w danej 
 pomnożone przez większą z energii bezwzględnych pierwszego etapu i skalę anizotropii
 $3.84\times10^{-18}\,\mathrm{J}$ (stała anizotropii razy objętość).
 Margines chroni przed dzieleniem przez resztę numeryczną przy niemal stałej energii.
-O zaliczeniu decyduje osobna asercja `abs(dE0/dE1) <= 1e-6` (jednostka $1$).
-Wierność wejść, błąd fazy i zbieżność czasowa to odrębne wyniki.
+Asercja `abs(dE0/dE1) <= 1e-6` (jednostka $1$) sprawdza samo zachowanie energii. Spełnia ją
+także solver ze złym polem anizotropii, złą $\gamma$ albo odwróconą precesją. Dlatego oba etapy
+porównujemy dodatkowo z rozwiązaniem ścisłym jednorodnego LLG
+([observables.py](adapters/fullmag-scenarios/anisenergy-parity-convergence/observables.py)):
+największy błąd składowej magnetyzacji nie może przekroczyć $10^{-3}$, a `dE1` musi równać się
+$-K_{u1}V(1-m_{z0}^2)$ z dokładnością $10^{-4}$.
+Zbieżność czasowa to odrębny wynik.
+
+Sztywność wymiany jest celowo znikoma. Stan jednorodny nie ma energii wymiany, więc rozwiązanie
+ścisłe od niej nie zależy. Przy $10\,\mathrm{pJ/m}$ jednorodna precesja wokół osi łatwej jest
+jednak niestabilna dla fal o $Ak^2<K_{u1}$. W filmie o długości 32 nm taka fala się mieści, a szum
+zaokrągleń na nieregularnej siatce FEM narastał do pełnej amplitudy w około 200 ps.
 
 Kandydatami są FDM CPU FP64, FDM GPU FP64 i FP32 oraz FEM CPU i GPU FP64.
 Każdy wariant wymaga potwierdzenia przez planner i własnego wyniku z urządzeniem,

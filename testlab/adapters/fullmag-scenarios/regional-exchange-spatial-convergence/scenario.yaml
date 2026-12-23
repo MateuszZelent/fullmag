@@ -1,33 +1,90 @@
 schema_version: testlab/v1
 scenario_id: regional-exchange-spatial-convergence
-title: "Regional Exchange Spatial Convergence (FDM and lumped-moment FEM against continuum decay)"
-goal: "Measure continuum pure-damping exchange decay in a two-region rod. The base case at NX=32 requires energy, field and amplitude relative errors <= 0.03, 0.05 and 0.01. Use separate NX=8/16/32 runs to examine refinement per lane. The public P1 FEM uses lumped-moment mass, while the historical native FEM CPU benchmark uses consistent mass."
+title: Regional Exchange Spatial Convergence (interface-loaded two-material eigenmode)
+goal: "Measure the decay of the slowest exchange eigenmode in a rod of two materials with different A and Ms. The mode drives a large exchange flux through the interface. At NX=32 the energy, torque field and amplitude errors must stay within 0.4%, 0.2% and 0.3% of the continuum solution, with second-order convergence over NX=8/16/32."
 mode: solver_headless
 entrypoint: scenario.py
 target: fullmag-solver
 profile: fullmag-solver-gpu
 timeout_s: 900
 inputs: []
+default_sweep: {"param_name":"nx","param_unit":"cells","points":[{"label":"8","value":8},{"label":"16","value":16},{"label":"32","value":32}]}
 steps:
   - step_id: solve
-    action: "Run 100 physical RK4 steps at 10 fs and record energy, field and fitted amplitude errors. Apply finest tolerances only to NX=32. A single resolution measures pointwise errors."
+    action: "Run 7000 physical RK4 steps at 25 fs (one decay time) and record energy, tangential field and fitted amplitude errors for each NX. Limits apply at the finest NX; the amplitude error must also converge."
 assertions:
   - assertion_id: solver_ok
     step_id: solve
     kind: solver.completed
-    description: "Solver variant completes without silent GPU or precision fallback."
+    description: Solver variant completes without silent GPU or precision fallback.
   - assertion_id: magnetization_norm_gate
     step_id: solve
     kind: numeric.close
     actual:
       artifact: observables.json
-      field: norm_error
+      field: norm_error_over_limit
     reference:
-      field: norm_error
+      field: norm_error_over_limit
       source: regional-exchange-analytical
     expected_value: 0
     norm: abs
     unit: "1"
-    atol: 1e-10
+    atol: 1
     rtol: 0
-    description: "Maximum defect of the unit magnetization norm over magnetic DOFs at the final physical time."
+    description: "Largest unit-norm defect divided by its precision budget (1e-10 for FP64, 1e-6 for FP32)."
+  - assertion_id: energy_continuum_finest
+    step_id: solve
+    kind: numeric.close
+    actual:
+      artifact: observables.json
+      field: energy_relative
+    reference:
+      field: energy_relative
+      source: regional-exchange-analytical
+    expected_value: 0
+    norm: abs
+    apply_on_sweep: finest_only
+    unit: "1"
+    atol: 0.004
+    rtol: 0
+    description: Exchange energy after one decay time against the continuum eigenmode.
+  - assertion_id: field_continuum_finest
+    step_id: solve
+    kind: numeric.close
+    actual:
+      artifact: observables.json
+      field: field_relative_l2
+    reference:
+      field: field_relative_l2
+      source: regional-exchange-analytical
+    expected_value: 0
+    norm: abs
+    apply_on_sweep: finest_only
+    unit: "1"
+    atol: 0.002
+    rtol: 0
+    description: Relative L2 error of the torque-producing exchange field in both materials.
+  - assertion_id: amplitude_continuum_finest
+    step_id: solve
+    kind: numeric.close
+    actual:
+      artifact: observables.json
+      field: amplitude_relative
+    reference:
+      field: amplitude_relative
+      source: regional-exchange-analytical
+    expected_value: 0
+    norm: abs
+    apply_on_sweep: finest_only
+    unit: "1"
+    atol: 0.003
+    rtol: 0
+    description: "Moment-weighted eigenmode amplitude, which measures the decay rate."
+  - assertion_id: amplitude_spatial_convergence
+    step_id: solve
+    kind: convergence.order
+    metric: amplitude_relative
+    min_order_p: 1.8
+    min_r2: 0.98
+    require_monotonic_tail: true
+    description: Amplitude error decreases with second order over the declared resolutions.

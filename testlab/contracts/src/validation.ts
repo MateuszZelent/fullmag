@@ -1,3 +1,4 @@
+import { validateAssertionLimitOverrides, validateManifestSweep } from "./assertion-limits.js";
 import YAML from "yaml";
 
 import {
@@ -3812,6 +3813,23 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
     });
   }
 
+  // Limits are validated against the already normalized base values of each assertion.
+  if (Array.isArray(input.assertions)) {
+    input.assertions.forEach((raw: unknown, idx) => {
+      if (!isPlainObject(raw) || raw.discretization_limits === undefined) return;
+      const pos = normalizedAssertions.findIndex((a) => a.assertion_id === raw.assertion_id);
+      if (pos < 0) return;
+      const target = normalizedAssertions[pos]!;
+      const limits = validateAssertionLimitOverrides(
+        raw.discretization_limits, target, `assertions[${idx}].discretization_limits`, errors,
+      );
+      if (limits) {
+        normalizedAssertions[pos] = { ...target, discretization_limits: limits } as ScenarioAssertion;
+      }
+    });
+  }
+  const defaultSweep = validateManifestSweep(input.default_sweep, errors);
+
   // Cross-mode assertion requirements from Section 4 of the TestLab v3.2 / v4 specification.
   if (mode && (normalizedAssertions.length > 0 || hasNonEmptyUiStages)) {
     const hasUiAssertion = normalizedAssertions.some(
@@ -3916,6 +3934,7 @@ export function validateScenarioDraftInput(input: ScenarioDraftInput): DraftVali
       ? { visual_hygiene: uiStagesValidation.visual_hygiene }
       : {}),
     inputs: normalizedInputs,
+    ...(defaultSweep ? { default_sweep: defaultSweep } : {}),
     steps: normalizedSteps,
     assertions: normalizedAssertions,
     ...(uiStagesValidation?.ui_stages !== undefined
@@ -3985,6 +4004,9 @@ function rawRecordToDraftInput(parsedRaw: Record<string, unknown>): ScenarioDraf
       : {}),
     ...(parsedRaw.inputs !== undefined
       ? { inputs: parsedRaw.inputs as ScenarioDraftInput["inputs"] }
+      : {}),
+    ...(parsedRaw.default_sweep !== undefined
+      ? { default_sweep: parsedRaw.default_sweep as ScenarioDraftInput["default_sweep"] }
       : {}),
     ...(parsedRaw.steps !== undefined
       ? { steps: parsedRaw.steps as ScenarioDraftInput["steps"] }

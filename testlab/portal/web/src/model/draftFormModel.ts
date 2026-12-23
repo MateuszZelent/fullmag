@@ -3,6 +3,7 @@ import type {
   NumericCloseAssertion,
   ParityCloseAssertion,
   EnvironmentRecord,
+  ManifestSweep,
   ScenarioAssertion,
   ScenarioDraftInput,
   ScenarioInputRef,
@@ -90,7 +91,7 @@ export interface DraftFormState {
       | "ui_stages"
       | "ui_guardian_policy"
     >
-  >;
+  > & { readonly default_sweep?: ManifestSweep };
 }
 
 export function createDefaultAssertionRow(
@@ -377,6 +378,7 @@ export function formStateFromVersion(
     ...(version.fidelity_diagnostics !== undefined
       ? { fidelity_diagnostics: version.fidelity_diagnostics }
       : {}),
+    ...(version.manifest?.default_sweep ? { default_sweep: version.manifest.default_sweep } : {}),
     ...(webglProfile != null ? { webgl_profile: webglProfile } : {}),
     ...(uiSeed != null ? { ui_seed: uiSeed } : {}),
     ...(uiStages != null ? { ui_stages: uiStages } : {}),
@@ -460,6 +462,9 @@ export function buildDraftPayloadFromForm(state: DraftFormState): ScenarioDraftI
       ...(original?.norm ? { norm: original.norm } : {}),
       ...(original?.tolerance_profile ? { tolerance_profile: original.tolerance_profile } : {}),
       ...(original?.apply_on_sweep ? { apply_on_sweep: original.apply_on_sweep } : {}),
+      ...(original?.discretization_limits
+        ? { discretization_limits: original.discretization_limits }
+        : {}),
       ...(original?.source_line != null ? { source_line: original.source_line } : {}),
     };
     switch (row.kind) {

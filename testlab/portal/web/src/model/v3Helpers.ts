@@ -8,6 +8,7 @@ import type {
   FidelityStatusKind,
   Mx3ExpectExpression,
   Mx3TranslateResponse,
+  ConvergenceOrderAssertion,
   NumericCloseAssertion,
   ParityCloseAssertion,
   PhysicsVerdictKind,
@@ -196,8 +197,14 @@ export function readWizardPreset(source: string, id: string) {
   const study = catalog.scenarios.find(s => s.scenario_id === id);
   if (!study?.default_variants?.length) throw new Error(`Brak wariantów szablonu ${id} w katalogu.`);
   const criteria: WizardCriterionDraft[] = [];
+  // Rules the criteria table cannot edit. The wizard saves them unchanged.
+  const fixedAssertions: ConvergenceOrderAssertion[] = [];
   for (const rule of study.assertions) {
     if (rule.kind === "solver.completed") continue;
+    if (rule.kind === "convergence.order") {
+      fixedAssertions.push(rule);
+      continue;
+    }
     if (rule.kind !== "numeric.close" || !Number.isFinite(rule.expected_value) ||
         rule.actual.artifact !== "observables.json") {
       throw new Error(`Nieobsługiwane kryterium szablonu ${id} w katalogu.`);
@@ -206,9 +213,14 @@ export function readWizardPreset(source: string, id: string) {
       id: rule.assertion_id, metricKey: rule.actual.field, expectedValue: String(rule.expected_value),
       atol: String(rule.atol), rtol: String(rule.rtol), unit: rule.unit, description: rule.description,
       sourceLine: rule.source_line,
+      catalogRule: {
+        ...(rule.norm ? { norm: rule.norm } : {}),
+        ...(rule.apply_on_sweep ? { apply_on_sweep: rule.apply_on_sweep } : {}),
+        ...(rule.discretization_limits ? { discretization_limits: rule.discretization_limits } : {}),
+      },
     });
   }
-  return { variants: [...study.default_variants], criteria };
+  return { variants: [...study.default_variants], criteria, fixedAssertions };
 }
 
 function solverVariantSignature(v: StudyVariantConfigRecord): string {
@@ -1060,6 +1072,8 @@ export interface WizardCriterionDraft {
   readonly sourceLine?: number | null;
   readonly sourceLabel?: string | null;
   readonly description?: string | null;
+  /** Rule settings that come from the catalog and are not edited in the table. */
+  readonly catalogRule?: Pick<NumericCloseAssertion, "norm" | "apply_on_sweep" | "discretization_limits">;
 }
 
 function allocateUniqueId(base: string, used: Set<string>, line?: number | null, idx?: number): string {
@@ -1257,6 +1271,7 @@ export function buildAssertionsFromWizardCriteria(
       atol: Number(row.atol),
       rtol: Number(row.rtol),
       unit: row.unit.trim(),
+      ...row.catalogRule,
       ...(row.sourceLine != null ? { source_line: row.sourceLine } : {}),
       description: row.description?.trim() || `Oczekiwana wartość ${field} = ${row.expectedValue}`,
     };

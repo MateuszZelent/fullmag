@@ -211,9 +211,9 @@ export async function verifyWorkspace(page, origin, show) {
   await inspector.click();
   const panel = page.getByTestId("right-inspector-panel");
   await expect(panel).toBeVisible();
-  await expect(panel.locator(".tl-fact-tile").filter({ hasText: "Kryteria" })).toHaveText("Kryteria2");
+  await expect(panel.locator(".tl-fact-tile").filter({ hasText: "Kryteria" })).toHaveText("Kryteria5");
   await expect(panel.getByTestId("right-inspector-context-card")).toContainText("Ukończenie obliczeń1");
-  await expect(panel.getByTestId("right-inspector-context-card")).toContainText("Kryteria liczbowe1");
+  await expect(panel.getByTestId("right-inspector-context-card")).toContainText("Kryteria liczbowe4");
   await expect(panel.locator(".tl-inspector-identity")).toContainText("Aktywna");
   await show(page, "inspector-" + width);
   if (await page.getByRole("dialog").count()) {
