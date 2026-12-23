@@ -10700,6 +10700,37 @@ mod tests {
         assert_eq!(fallback.fallback_engine, "fem_cpu_native");
     }
 
+    /// Applies the plan constraints to a native GPU resolution with
+    /// `FULLMAG_FEM_GPU_MIN_NODES` pinned to the plan's node count, so the
+    /// small-mesh policy admits the plan whatever value parallel tests set.
+    fn constrain_native_gpu_plan_at_min_nodes(
+        plan: &FemPlanIR,
+        forced_gpu: bool,
+    ) -> Result<FemPlanEngineResolution, RunError> {
+        let _guard = env_lock().lock().expect("env mutex");
+        let previous_threshold = std::env::var_os("FULLMAG_FEM_GPU_MIN_NODES");
+        let threshold = plan.mesh.nodes.len().to_string();
+        unsafe {
+            std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", threshold);
+        }
+        let resolution = apply_fem_gpu_plan_constraints(
+            plan,
+            EngineResolution {
+                engine: FemEngine::NativeGpu,
+                fallback: None,
+            },
+            forced_gpu,
+            None,
+        );
+        unsafe {
+            match previous_threshold {
+                Some(value) => std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", value),
+                None => std::env::remove_var("FULLMAG_FEM_GPU_MIN_NODES"),
+            }
+        }
+        resolution
+    }
+
     #[test]
     fn auto_fem_stt_only_plan_falls_back_to_cpu_with_gpu_rk_reason() {
         let resolution = apply_fem_gpu_plan_constraints(
@@ -10721,14 +10752,9 @@ mod tests {
 
     #[test]
     fn auto_fem_canonical_slonczewski_v2_remains_gpu_eligible() {
-        let resolution = apply_fem_gpu_plan_constraints(
+        let resolution = constrain_native_gpu_plan_at_min_nodes(
             &canonical_stt_fem_plan("slonczewski.fullmag.v2"),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
             false,
-            None,
         )
         .expect("canonical Slonczewski v2 should reach native GPU runtime prerequisites");
 
@@ -10739,14 +10765,9 @@ mod tests {
     #[test]
     fn auto_fem_canonical_zhang_li_remains_gpu_eligible() {
         for formula_version in ["zhang_li.fullmag.v1", "zhang_li.fullmag.v2"] {
-            let resolution = apply_fem_gpu_plan_constraints(
+            let resolution = constrain_native_gpu_plan_at_min_nodes(
                 &canonical_stt_fem_plan(formula_version),
-                EngineResolution {
-                    engine: FemEngine::NativeGpu,
-                    fallback: None,
-                },
                 false,
-                None,
             )
             .expect("auto FEM must keep canonical Zhang-Li on the native GPU lane");
 
@@ -10815,16 +10836,8 @@ mod tests {
 
     #[test]
     fn auto_fem_oersted_only_plan_admits_gpu_rk() {
-        let resolution = apply_fem_gpu_plan_constraints(
-            &oersted_only_fem_plan(),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("Oersted-only GPU plan with disabled exchange is now device-resident GPU-RK eligible");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&oersted_only_fem_plan(), false)
+            .expect("Oersted-only GPU plan with disabled exchange is now device-resident GPU-RK eligible");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -10910,16 +10923,8 @@ mod tests {
 
     #[test]
     fn strict_fem_oersted_only_gpu_plan_admits_gpu_rk() {
-        let resolution = apply_fem_gpu_plan_constraints(
-            &oersted_only_fem_plan(),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            true,
-            None,
-        )
-        .expect("strict Oersted-only GPU plan with disabled exchange is device-resident GPU-RK eligible");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&oersted_only_fem_plan(), true)
+            .expect("strict Oersted-only GPU plan with disabled exchange is device-resident GPU-RK eligible");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -11218,16 +11223,8 @@ mod tests {
         let mut plan = tiny_fem_plan();
         plan.relaxation = Some(relaxation_control(RelaxationAlgorithmIR::LlgOverdamped));
 
-        let resolution = apply_fem_gpu_plan_constraints(
-            &plan,
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("LLG overdamped is supported on native FEM GPU");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&plan, false)
+            .expect("LLG overdamped is supported on native FEM GPU");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -11241,16 +11238,8 @@ mod tests {
             RelaxationAlgorithmIR::ProjectedGradientBb,
         ));
 
-        let resolution = apply_fem_gpu_plan_constraints(
-            &plan,
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("projected-gradient BB is supported on native FEM GPU");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&plan, false)
+            .expect("projected-gradient BB is supported on native FEM GPU");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -11262,16 +11251,8 @@ mod tests {
         let mut plan = tiny_fem_plan();
         plan.relaxation = Some(relaxation_control(RelaxationAlgorithmIR::NonlinearCg));
 
-        let resolution = apply_fem_gpu_plan_constraints(
-            &plan,
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("nonlinear-CG is supported on native FEM GPU");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&plan, false)
+            .expect("nonlinear-CG is supported on native FEM GPU");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
