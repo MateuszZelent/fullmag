@@ -3202,7 +3202,8 @@ fn writer_loop(
                         writer.update_provenance(&field_context, &provenance)?;
                     }
                     if let Some(runtime) = stage_autosave.as_mut() {
-                        runtime.flush_field_metadata_pending()?;
+                        // Final metadata follows the last sample.
+                        runtime.flush_final_fields()?;
                         runtime.update_provenance(&artifact_provenance)?;
                     }
                     Ok(())
