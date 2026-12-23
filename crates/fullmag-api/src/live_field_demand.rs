@@ -55,15 +55,11 @@ fn note_live_field_request_in(
 }
 
 /// Displayed quantities first, then recently read ones; canonical, deduplicated.
-/// An empty display demand means no client expressed one: publish nothing and
-/// keep the full live catalog.
+/// An empty demand clears earlier requests and leaves only live magnetization.
 fn current_live_demand(
     display: &[String],
     recent_requests: &Mutex<BTreeMap<String, Instant>>,
-) -> Option<Vec<String>> {
-    if display.is_empty() {
-        return None;
-    }
+) -> Vec<String> {
     let mut demand: Vec<String> = Vec::new();
     let mut push = |quantity: String| {
         if !demand.contains(&quantity) {
@@ -81,7 +77,16 @@ fn current_live_demand(
             }
         }
     }
-    Some(demand)
+    demand
+}
+
+fn display_quantities(display: &crate::CurrentDisplaySelection) -> &[String] {
+    if display.observation_quantities.is_empty() {
+        // Older saved display settings only pin the global selection.
+        std::slice::from_ref(&display.selection.quantity)
+    } else {
+        &display.observation_quantities
+    }
 }
 
 /// Publish the current demand for `run_id` when it differs from the last one
@@ -92,15 +97,11 @@ pub(crate) async fn publish_live_demand(
     run_id: &str,
     last_published: &mut Option<(String, Vec<String>)>,
 ) {
-    let display = state
-        .current_display_selection
-        .read()
-        .await
-        .observation_quantities
-        .clone();
-    let Some(demand) = current_live_demand(&display, &state.recent_field_requests) else {
-        return;
+    let display = {
+        let display = state.current_display_selection.read().await;
+        display_quantities(&display).to_vec()
     };
+    let demand = current_live_demand(&display, &state.recent_field_requests);
     if last_published
         .as_ref()
         .is_some_and(|(published_run, published)| published_run == run_id && *published == demand)
@@ -127,9 +128,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_display_demand_keeps_the_full_catalog() {
+    fn empty_display_demand_keeps_recent_api_requests_until_they_expire() {
         let recent = Mutex::new(BTreeMap::new());
-        assert_eq!(current_live_demand(&[], &recent), None);
+        assert!(current_live_demand(&[], &recent).is_empty());
+        note_live_field_request_in(&recent, "H_demag");
+        assert_eq!(current_live_demand(&[], &recent), ["H_demag".to_string()]);
+        *recent.lock().unwrap().get_mut("H_demag").unwrap() =
+            Instant::now() - RECENT_FIELD_REQUEST_WINDOW - Duration::from_secs(1);
+        assert!(current_live_demand(&[], &recent).is_empty());
+
+        let mut legacy_display = crate::CurrentDisplaySelection::default();
+        legacy_display.selection.quantity = "H_eff".to_string();
+        assert_eq!(
+            current_live_demand(display_quantities(&legacy_display), &recent),
+            ["H_eff".to_string()]
+        );
     }
 
     #[test]
@@ -142,8 +155,7 @@ mod tests {
                 "spin_current_tensor".to_string(),
             ],
             &recent,
-        )
-        .unwrap();
+        );
         assert!(demand.contains(&"m".to_string()));
         assert!(demand.contains(&"spin_current_tensor".to_string()));
         assert!(!demand.contains(&"E_total".to_string()));

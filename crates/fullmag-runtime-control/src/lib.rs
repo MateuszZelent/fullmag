@@ -296,9 +296,13 @@ fn commit_transition_with_catalog_revision_and_snapshot(
     {
         entry.created_at = prior.created_at;
     }
-    let disposition = store.commit_coordinator_journal_entry(&entry)?;
-    let (catalog, projected_task) =
-        reconcile_coordinator_catalog_locked(store, &transition.checkpoint.claim)?;
+    let (disposition, history) = store.commit_coordinator_journal_entry_with_history(&entry)?;
+    let claim = &transition.checkpoint.claim;
+    let recovered = match history {
+        Some(entries) => recover_coordinator_with_journal(store, claim, || Ok(entries))?,
+        None => recover_coordinator_locked(store, claim)?,
+    };
+    let (catalog, projected_task) = project_coordinator_catalog_locked(store, claim, recovered)?;
     drop(_writer);
     solution_set::reconcile_study_solution(store, &transition.checkpoint.claim, &projected_task)?;
     Ok((disposition, catalog.revision))
@@ -416,7 +420,8 @@ pub fn reconcile_coordinator_catalog(
 ) -> Result<fullmag_session::FmsRunCatalog> {
     let (catalog, projected_task) = {
         let _transaction = store.write_transaction()?;
-        reconcile_coordinator_catalog_locked(store, claim)?
+        let recovered = recover_coordinator_locked(store, claim)?;
+        project_coordinator_catalog_locked(store, claim, recovered)?
     };
     solution_set::reconcile_study_solution(store, claim, &projected_task)?;
     Ok(catalog)
@@ -425,15 +430,15 @@ pub fn reconcile_coordinator_catalog(
 /// Project only the mutable coordinator/catalog state under the caller's
 /// writer. Portable result reconciliation must run after the outer writer
 /// has been released, including when this follows a journal publication.
-fn reconcile_coordinator_catalog_locked(
+fn project_coordinator_catalog_locked(
     store: &SessionStore,
     claim: &fullmag_application::TaskClaim,
+    recovered: RecoveredCoordinator,
 ) -> Result<(fullmag_session::FmsRunCatalog, fullmag_application::TaskRecord)> {
     use fullmag_application::{ObservationState as Observation, TaskLifecycle as Lifecycle};
     use fullmag_session::{
         FmsObservationState as StoredObservation, FmsTaskLifecycle as StoredLifecycle,
     };
-    let recovered = recover_coordinator_locked(store, claim)?;
     let recovered_task = recovered.coordinator.task().clone();
     if recovered_task.lifecycle == fullmag_application::TaskLifecycle::Succeeded {
         study::validate_study_task_completion(store, claim)?;

@@ -3361,6 +3361,21 @@ impl SessionStore {
         &self,
         entry: &FmsCoordinatorJournalEntry,
     ) -> Result<CoordinatorJournalCommitDisposition> {
+        self.commit_coordinator_journal_entry_with_history(entry)
+            .map(|(disposition, _)| disposition)
+    }
+
+    /// Return the verified history used to append a fresh entry, including
+    /// the new durable record. A caller projecting it must hold the same
+    /// store writer across both operations. Replay still confirms the entry's
+    /// publication and lets the caller load the latest history for recovery.
+    pub fn commit_coordinator_journal_entry_with_history(
+        &self,
+        entry: &FmsCoordinatorJournalEntry,
+    ) -> Result<(
+        CoordinatorJournalCommitDisposition,
+        Option<Vec<FmsCoordinatorJournalEntry>>,
+    )> {
         entry.validate()?;
         let _lease = self.write_transaction()?;
         let catalog = self
@@ -3388,7 +3403,7 @@ impl SessionStore {
             }
             if existing == *entry {
                 confirm_publication(&path)?;
-                return Ok(CoordinatorJournalCommitDisposition::Replayed);
+                return Ok((CoordinatorJournalCommitDisposition::Replayed, None));
             }
             anyhow::bail!(
                 "coordinator journal entry `{}` conflicts with the durable payload",
@@ -3415,7 +3430,9 @@ impl SessionStore {
 
         let mut command_watermark = 0_u64;
         let mut event_watermark = 0_u64;
-        for existing in self.read_coordinator_journal(&entry.run_id)? {
+        let mut history = self.read_coordinator_journal(&entry.run_id)?;
+        let mut stream_terminal = false;
+        for existing in &history {
             if existing.task_id != entry.task_id
                 || existing.attempt_id != entry.attempt_id
                 || existing.ownership_epoch != entry.ownership_epoch
@@ -3424,6 +3441,9 @@ impl SessionStore {
             }
             if existing.lease_token != entry.lease_token {
                 anyhow::bail!("coordinator journal lease token changed within one task attempt");
+            }
+            if existing.direction == entry.direction {
+                stream_terminal |= existing.terminal;
             }
             match existing.direction {
                 FmsCoordinatorJournalDirection::Command => {
@@ -3459,73 +3479,17 @@ impl SessionStore {
             );
         }
 
-        let stream_root = checked_path(
-            &self.root,
-            &format!(
-                "runs/{}/coordinator_journal/{}",
-                entry.run_id,
-                entry.direction.as_str()
-            ),
-        )?;
-        let mut last_sequence = 0_u64;
-        let mut terminal = false;
-        if stream_root.exists() {
-            if !stream_root.is_dir() {
-                anyhow::bail!("coordinator journal stream is not a directory");
-            }
-            for journal_entry in fs::read_dir(&stream_root)? {
-                let journal_entry = journal_entry?;
-                reject_link(&journal_entry.path())?;
-                if !journal_entry.file_type()?.is_file() {
-                    anyhow::bail!("coordinator journal entry is not a file");
-                }
-                let file_name = journal_entry.file_name().to_string_lossy().into_owned();
-                let Some(existing_id) = file_name.strip_suffix(".json") else {
-                    anyhow::bail!("coordinator journal entry must be JSON");
-                };
-                validate_store_id(existing_id)?;
-                let data = fs::read(journal_entry.path())?;
-                let existing: FmsCoordinatorJournalEntry = serde_json::from_slice(&data)?;
-                existing.validate()?;
-                if existing.run_id != entry.run_id
-                    || existing.direction != entry.direction
-                    || existing.entry_id != existing_id
-                {
-                    anyhow::bail!("coordinator journal path identity mismatch");
-                }
-                // Sequence and terminal fences belong to one task attempt,
-                // not all tasks and historical attempts in the run directory.
-                if existing.task_id != entry.task_id
-                    || existing.attempt_id != entry.attempt_id
-                    || existing.ownership_epoch != entry.ownership_epoch
-                {
-                    continue;
-                }
-                if existing.lease_token != entry.lease_token {
-                    anyhow::bail!(
-                        "coordinator journal lease token changed within one task attempt"
-                    );
-                }
-                if existing.sequence == entry.sequence {
-                    anyhow::bail!(
-                        "coordinator journal sequence {} conflicts with an existing entry",
-                        entry.sequence
-                    );
-                }
-                last_sequence = last_sequence.max(existing.sequence);
-                terminal |= existing.terminal;
-            }
-        }
-        if terminal {
+        if stream_terminal {
             anyhow::bail!("coordinator journal stream is already terminal");
         }
-        let expected = last_sequence
-            .checked_add(1)
-            .context("coordinator journal sequence exhausted")?;
-        if entry.sequence != expected {
+        let expected_sequence = match entry.direction {
+            FmsCoordinatorJournalDirection::Command => expected.0,
+            FmsCoordinatorJournalDirection::Event => expected.1,
+        };
+        if entry.sequence != expected_sequence {
             anyhow::bail!(
                 "coordinator journal sequence must advance contiguously (expected {}, received {})",
-                expected,
+                expected_sequence,
                 entry.sequence
             );
         }
@@ -3535,11 +3499,16 @@ impl SessionStore {
             entry.direction.as_str(),
             entry.entry_id
         );
-        atomic_write(
-            &create_parent(&self.root, &relative)?,
-            &serde_json::to_vec_pretty(entry)?,
-        )?;
-        Ok(CoordinatorJournalCommitDisposition::Accepted)
+        let bytes = serde_json::to_vec_pretty(entry)?;
+        if bytes.len() as u64 > crate::archive_document::MAX_CONTROL_DOCUMENT_BYTES {
+            anyhow::bail!("coordinator journal entry exceeds the control document size limit");
+        }
+        // Project the same bounded representation that cold recovery reads.
+        let persisted_entry: FmsCoordinatorJournalEntry = serde_json::from_slice(&bytes)?;
+        persisted_entry.validate()?;
+        atomic_write(&create_parent(&self.root, &relative)?, &bytes)?;
+        history.push(persisted_entry);
+        Ok((CoordinatorJournalCommitDisposition::Accepted, Some(history)))
     }
 
     /// Read one durable coordinator journal entry by its stream identity.
@@ -10818,8 +10787,8 @@ mod tests {
         let uncertain = store.commit_coordinator_journal_entry(&entry).unwrap_err();
         assert!(uncertain.is::<crate::PublicationUncertain>());
         assert_eq!(
-            store.commit_coordinator_journal_entry(&entry).unwrap(),
-            CoordinatorJournalCommitDisposition::Replayed
+            store.commit_coordinator_journal_entry_with_history(&entry).unwrap(),
+            (CoordinatorJournalCommitDisposition::Replayed, None)
         );
 
         let terminal_payload = serde_json::json!({
@@ -10834,7 +10803,22 @@ mod tests {
             payload: terminal_payload,
             ..entry.clone()
         };
-        store.commit_coordinator_journal_entry(&terminal).unwrap();
+        let mut oversized = terminal.clone();
+        oversized.payload["status"] = serde_json::Value::String(
+            "x".repeat(crate::archive_document::MAX_CONTROL_DOCUMENT_BYTES as usize),
+        );
+        oversized.payload_sha256 = canonical_json_sha256(&oversized.payload);
+        let error = store.commit_coordinator_journal_entry(&oversized).unwrap_err();
+        assert!(error.to_string().contains("control document size limit"));
+        assert!(!store.coordinator_journal_path(&oversized).unwrap().exists());
+
+        let transaction = store.write_transaction().unwrap();
+        let (disposition, history) = store
+            .commit_coordinator_journal_entry_with_history(&terminal)
+            .unwrap();
+        assert_eq!(disposition, CoordinatorJournalCommitDisposition::Accepted);
+        assert_eq!(history.unwrap(), vec![entry.clone(), terminal.clone()]);
+        drop(transaction);
 
         let after_terminal_payload = serde_json::json!({
             "status": "late",
