@@ -69,7 +69,9 @@ class StudyVariantTests(unittest.TestCase):
 
     def test_regional_fdm_grid_and_initial_samples(self):
         jobs = [job for job in self.rod if job["spec"]["discretization"] == "fdm"]
-        self.assertEqual(len(jobs), 9)
+        # Single precision CUDA is disabled here: Fullmag rejects it with periodic axes.
+        self.assertEqual({job["spec"]["variant_id"] for job in jobs}, {"fdm-cpu-fp64", "fdm-gpu-fp64"})
+        self.assertEqual(len(jobs), 6)
         for job in jobs:
             with self.subTest(variant=job["label"]):
                 scope, (ir,) = _capture(job, self.root)
