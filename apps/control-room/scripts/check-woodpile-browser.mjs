@@ -661,14 +661,19 @@ async function run() {
   page.on("request", request => {
     if (request.method() === "PUT" && fixturePath(new URL(request.url())) === policy) edgeWrites++;
   });
-  await page.locator(".fm-ribbon__tab").filter({ hasText: /^Mesh$/i }).click();
+  const meshTab = page.getByRole("tablist", { name: "Ribbon tabs" }).getByRole("tab", { name: "Mesh", exact: true });
   const edgeCommand = page.locator(".fm-ribbon").getByRole("button", { name: "Edge", exact: true });
   const switchTo = async id => {
     await page.locator('[data-viewport-tab-id="' + id + '"]').click();
     await page.locator('.fm-viewport-tabs[data-active-module-id="' + id + '"]').waitFor();
   };
+  const openEdgeCommand = async () => {
+    await meshTab.click();
+    await page.locator('#fm-ribbon-tab-mesh[aria-selected="true"]').waitFor();
+    await edgeCommand.click();
+  };
   await switchTo("live-charts");
-  await edgeCommand.click();
+  await openEdgeCommand();
   await page.locator('.fm-viewport-tabs[data-active-module-id="viewport-3d"]').waitFor();
   const cad = fields.locator('[data-slot="cad-selection"]');
   const legend = page.locator('[data-slot="cad-preview"]');
@@ -851,8 +856,7 @@ async function run() {
   if (await dialog.isVisible()) await button(dialog, "Close").click();
   await page.reload({ waitUntil: "domcontentloaded", timeout: budget() });
   await openMesh();
-  await page.locator(".fm-ribbon__tab").filter({ hasText: /^Mesh$/i }).click();
-  await edgeCommand.click();
+  await openEdgeCommand();
   phase = "Mesh Edge session reload";
   const restored = await ready(1);
   assert.deepEqual(restored.selected, [first.id]);
@@ -903,6 +907,9 @@ try {
     owners: [...document.querySelectorAll("[data-inspector-owner]")].map(e => e.dataset.inspectorOwner).slice(0, 4),
     panel: document.querySelector(".fm-inspector")?.innerText.slice(0, 600),
     tabs: [...document.querySelectorAll(".fm-ribbon__tab")].map(e => e.innerText).slice(0, 15),
+    activeRibbon: document.querySelector('.fm-ribbon__tab[aria-selected="true"]')?.innerText,
+    activeViewport: document.querySelector(".fm-viewport-tabs")?.getAttribute("data-active-module-id"),
+    ribbonExpanded: document.querySelector(".fm-ribbon")?.getAttribute("data-expanded"),
     selection: document.querySelector("[data-slot=mesh-3d-selection]")?.innerText.slice(0, 300),
     marker: window.__FULLMAG_READ_VIEWPORT_3D_CROSSING__?.("L0:R1/L1:R1"),
     controls: [...document.querySelectorAll("[data-slot=local-mesh-rules] input")].map(e => e.getAttribute("aria-label")).slice(0, 14),
