@@ -1062,7 +1062,8 @@ export function SpatialModeViewerPane({
   // When OS `(prefers-reduced-motion: reduce)` is active, an explicit user click
   // on Play still runs on demand at a gentler angular cadence.
   useEffect(() => {
-    if (!isPlaying || isSavedRealField) return;
+    if (!isPlaying) return;
+    if (isSavedRealField) return;
 
     const reducedMotion =
       typeof window !== "undefined" &&
