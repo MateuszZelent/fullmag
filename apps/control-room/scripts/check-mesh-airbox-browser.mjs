@@ -89,7 +89,10 @@ async function check() {
   result.phase = "Airbox Inspector";
   for (const id of ["model:airbox", "model:airbox:mesh"]) {
     const row = node(id);
-    if (await row.getAttribute("aria-expanded") === "false") await row.press("ArrowRight");
+    if (await row.getAttribute("aria-expanded") === "false") {
+      await row.locator(".fm-explorer-tree-row__branch").click();
+    }
+    await tree.locator('[role="treeitem"][data-node-id="' + id + '"][aria-expanded="true"]').waitFor();
   }
   const gates = node("model:airbox:mesh:quality-gates");
   await gates.locator(".fm-explorer-tree-row__label").click();

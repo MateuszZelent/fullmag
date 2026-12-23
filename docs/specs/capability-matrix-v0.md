@@ -236,7 +236,7 @@ remains a separate `not_asserted` value because operation availability alone
 is not scientific or production qualification. Interaction operations map the
 canonical interaction catalog plus explicit STT/SOT/thermal execution gates;
 study operations distinguish time-domain, eigenmode, frequency-response, and
-FFT availability. A missing planner snapshot makes all entries `stale`.
+FFT availability. Without a planner snapshot, solver operations are `stale`.
 
 ## Field-guided conforming Tet4 preparation
 
@@ -250,6 +250,10 @@ FFT availability. A missing planner snapshot makes all entries `stale`.
 
 The opt-in policy covers airbox extent, local air sizing and magnetic-body
 sizing. [Scientific contract](../physics/fem-field-guided-meshing.md)
+
+A connected FEM session can rebuild its shared-domain mesh before solver
+resolution when the current published mesh matches a completed build receipt.
+Solver execution capabilities still require the resolved planner lane.
 
 ## Mixed-P1 shared-domain target vocabulary
 
