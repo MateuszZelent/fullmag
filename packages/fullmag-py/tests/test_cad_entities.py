@@ -37,6 +37,42 @@ def woodpile(spacing=15e-9):
 
 
 class CadSelections(unittest.TestCase):
+    def test_smooth_join_between_distinct_faces_is_available_without_a_periodic_seam(self):
+        from unittest.mock import Mock
+        from fullmag.meshing._cad_entities import collect_entities, select_entities
+
+        gmsh = Mock()
+        model = gmsh.model
+        boundary = {
+            (3, 5): [(2, 4), (2, 6)],
+            (2, 4): [(1, 1), (1, 2), (1, 2)],
+            (2, 6): [(1, 1)],
+            (1, 1): [],
+            (1, 2): [],
+        }
+        model.getBoundary.side_effect = lambda entities, **kwargs: boundary[entities[0]]
+        model.getType.return_value = "Line"
+        model.occ.getMass.return_value = .04
+        model.occ.getCenterOfMass.return_value = [0.] * 3
+        model.getBoundingBox.return_value = [-.02] * 3 + [.02] * 3
+        model.getParametrizationBounds.return_value = ([-.02], [.02])
+        model.getValue.side_effect = lambda dim, tag, z: np.column_stack(
+            (np.full_like(z, .02 * tag), np.zeros_like(z), z)).ravel()
+        model.getNormal.return_value = [0., 1., 0.] * 3
+
+        body = fm.Box(40e-9, 40e-9, 40e-9, name="body")
+        rows = collect_entities(gmsh, [body], {"body": [5]}, [], {}, {}, 1e6, {}, [])
+        edges = {row["_tag"]: row for row in rows if row["level"] == "edge"}
+        join, seam = edges[1], edges[2]
+        self.assertEqual(join["_surfaces"], [4, 6])
+        self.assertEqual(join["angle_deg"], 0.)
+        self.assertFalse(join["seam"])
+        self.assertEqual(seam["_surfaces"], [4])
+        self.assertTrue(seam["seam"])
+        for mode in ("all", "object"):
+            selected = select_entities(rows, "body", rule(mode=mode)["target"])
+            self.assertEqual([edge["id"] for edge in selected], [join["id"]])
+
     def test_manual_edge_follows_its_owner_when_another_edge_moves_into_its_old_place(self):
         from unittest.mock import Mock
         from fullmag.meshing._cad_entities import collect_entities, select_entities
@@ -653,6 +689,23 @@ body.mesh.local_rule(**{rule(mode="sharp")!r})
 @unittest.skipUnless(importlib.util.find_spec("gmsh") or os.getenv("FULLMAG_RUN_GMSH_TESTS"),
                      "Gmsh unavailable")
 class CadOcc(unittest.TestCase):
+    def test_smooth_capsule_joins_are_in_all_edges_of_the_real_occ_catalog(self):
+        from fullmag.meshing._cad_entities import build_cad_catalog, select_entities
+
+        rod = fm.Woodpile(name="rod", layers=1, rods_per_layer=1, length=160e-9,
+                          radius=25e-9, half_height=10e-9, pitch=70e-9)
+        rows = build_cad_catalog(payload(rod))["entities"]
+        join_ids = set()
+        for end in (-55e-9, 55e-9):
+            joins = [row for row in rows if row["level"] == "edge"
+                     and np.allclose(np.array(row["points"])[:, 0], end, rtol=0., atol=1e-13)]
+            self.assertTrue(joins, f"missing cap join at {end}")
+            self.assertTrue(all(not row["seam"] and not row["intersection"] for row in joins))
+            join_ids.update(row["id"] for row in joins)
+        for mode in ("all", "object"):
+            selected = select_entities(rows, "rod", rule(mode=mode)["target"])
+            self.assertTrue(join_ids.issubset({row["id"] for row in selected}))
+
     def test_occ_manual_edge_and_exclusion_follow_a_rigid_box_placement(self):
         from fullmag.meshing._cad_entities import build_cad_catalog, select_entities
 

@@ -22,6 +22,7 @@ _LEVELS = ("vertex", "edge", "boundary", "domain")
 _MODES = {"all", "object", "manual", "sharp", "intersection", "material"}
 _MAX_ENTITIES = 40_000
 _MAX_POINTS = 2_000_000
+_MIN_INTERSECTION_ANGLE_DEG = 1e-4
 
 
 def requires_cad(workflow):
@@ -424,8 +425,10 @@ def collect_entities(gmsh, geometries, volumes, air, object_ids, materials, scal
                     continue
                 points = _edge_samples(model, tag, 33) / scale
                 angle = _dihedral(model, surfaces, points * scale)
-                seam = angle is None or angle <= 1e-4
-                if not seam:
+                # A seam stays on one face. A tangential join between
+                # distinct faces remains a geometric edge for sizing.
+                seam = len(surfaces) < 2
+                if angle is not None and angle > _MIN_INTERSECTION_ANGLE_DEG:
                     crossing = len(names) > 1 or len(surfaces) > 2
                     for name in names:
                         if name in woodpiles:
@@ -455,7 +458,8 @@ def collect_entities(gmsh, geometries, volumes, air, object_ids, materials, scal
             signatures[key].append(row)
     for name, body in by_name.items():
         candidates = [r for r in rows if r["level"] == "edge" and name in r["_names"]
-                      and not r["seam"] and not r["intersection"]]
+                      and not r["intersection"] and r["angle_deg"] is not None
+                      and r["angle_deg"] > _MIN_INTERSECTION_ANGLE_DEG]
         if candidates:
             _mark_boolean_edges(gmsh, body, candidates, scale)
     for key, duplicates in signatures.items():

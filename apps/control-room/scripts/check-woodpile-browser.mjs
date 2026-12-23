@@ -722,12 +722,17 @@ async function run() {
   await cad.getByText(/^0 selected · [1-9]\d* available$/).waitFor({ timeout: Math.min(90_000, budget()) });
   const start = await ready(0);
   assert.equal(start.revision, (await get(root + "/model/scene")).revision);
-  // The six rods form nine crossings of four arcs each. The 54 remaining
-  // CAD edges are periodic seams, available only for explicit manual picks.
+  // Each of the nine crossings contributes four arcs. The capsule
+  // joins also participate in All Edges, even where their normals agree.
+  const intersectionCount = 36;
   phase = "Mesh Edge object and angle filters";
   await choose("Selection mode", "All Edges");
-  const automatic = (await ready(36, "all")).selected.sort();
-  const all = automatic.length;
+  await page.waitForFunction(count => {
+    const current = window.__FULLMAG_READ_VIEWPORT_3D_CAD__?.();
+    return current?.mode === "all" && current.selected.length > count && current.zones > 0;
+  }, intersectionCount, { polling: 100, timeout: Math.min(60_000, budget()) });
+  const all = (await readCad()).selected.length;
+  const automatic = (await ready(all, "all")).selected.sort();
   assert.equal(new Set(automatic).size, all);
   assert(automatic.every(id => /^cad-edge-[0-9a-f]{32}$/.test(id)));
   await choose("Selection mode", "Object Edges");
@@ -744,23 +749,23 @@ async function run() {
     return ready(expected, "sharp");
   };
   const high = await sharp(179, 0);
-  const low = await sharp(160, all);
-  assert.deepEqual(low.selected.sort(), automatic);
-  await sharp(defaultAngle, all);
+  const low = await sharp(160, intersectionCount);
+  assert(low.selected.every(id => automatic.includes(id)));
+  await sharp(defaultAngle, intersectionCount);
   // One uniform material has no internal interface with another material.
   phase = "Mesh Edge single material";
   await choose("Selection mode", "Material Boundary Edges");
   const interfaces = await ready(0, "material");
   phase = "Mesh Edge intersection preview";
   await choose("Selection mode", "Intersection Edges");
-  const intersections = await ready(all, "intersection");
-  assert.deepEqual(intersections.selected.sort(), automatic);
+  const intersections = await ready(intersectionCount, "intersection");
+  assert.deepEqual(intersections.selected.sort(), low.selected.sort());
   await button(cad, "Clear selection").click();
   phase = "Mesh Edge canvas multiselect";
   const { points } = await ready(0);
   const first = points.find(p => intersections.selected.includes(p.id));
   assert(first, "no pickable intersection on the canvas");
-  const second = points.find(p => p.id !== first.id && automatic.includes(p.id));
+  const second = points.find(p => p.id !== first.id && intersections.selected.includes(p.id));
   assert(first && second);
   const pointer = {};
   await pick(first, [first.id], pointer);

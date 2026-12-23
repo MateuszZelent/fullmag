@@ -94,6 +94,10 @@ joint after a Boolean operation, use **Intersection Edges** and exclude
 arcs outside the joint you want to resolve. The searchable list also
 includes obscured curves.
 
+**All Edges** and **Object Edges** include joins between distinct CAD
+faces, even where the faces meet tangentially. Use **Manual** to pick a
+parameter seam on a single periodic face.
+
 Choose **Boundary** for a whole face, **Vertex** for a CAD corner and
 **Domain** for a solid volume. Changing level clears your manual lists.
 Use **Min size**, **Max size**, **Thickness** and **Transition** to
