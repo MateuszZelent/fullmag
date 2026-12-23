@@ -20,12 +20,14 @@ import { minimumSizeConflict } from "@/shared/domain/mesh/localRulePreview";
 import { CadReferencePreview } from "./CadRuleEditor";
 import { LocalRuleEditor } from "./LocalRuleEditor";
 import { ImportedStlSummary } from "./ImportedStlSummary";
-import type { JsonObject, MeshObjectConfigResource } from "@/kernel/api/apiTypes";
+import type { CommandQueueStatusResource, JsonObject, MeshObjectConfigResource } from "@/kernel/api/apiTypes";
+import { SIMULATION_COMMANDS_PATH } from "@/kernel/api/apiPaths";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
 import * as geometryLifecycleResources from "@/kernel/resources/geometryLifecycleResources";
 import * as meshPolicyResourceCache from "@/kernel/resources/meshPolicyResourceCache";
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
+import * as studyRuntimeResources from "@/kernel/resources/studyRuntimeResources";
 import * as sessionStatusHooks from "@/kernel/resources/useSessionStatus";
 import {
   normalizeMeshBuildHistory,
@@ -102,6 +104,9 @@ const useSafeMeshCapabilitiesResource =
   safeModField(geometryLifecycleResources, "useMeshCapabilitiesResource") ??
   ((_opts?: { enabled?: boolean }) =>
     emptyResource<{ mesh_capabilities?: Record<string, unknown> }>());
+const useSafeCommandQueueResource =
+  safeModField(studyRuntimeResources, "useCommandQueueResource") ??
+  ((_opts?: { enabled?: boolean }) => emptyResource<CommandQueueStatusResource>());
 const useSafeMeshBuildHistoryResource =
   safeModField(geometryLifecycleResources, "useMeshBuildHistoryResource") ??
   ((_opts?: { enabled?: boolean }) =>
@@ -568,6 +573,10 @@ export function ObjectMeshInspectorSpecPanel({
   }, [buildHistoryRes.data, objectId]);
 
   const sessionStatusData = sessionStatusHooks.useSessionStatusSelector((s) => s.data);
+  const buildOperation = sessionStatusData?.capabilities?.active_lane?.operations.shared_mesh_build;
+  const commandQueue = useSafeCommandQueueResource({
+    enabled: femMode && buildOperation?.state === "stale",
+  });
   const fieldReportText = sizeFieldRes.status === "loading" ? "Loading report…"
     : sizeFieldRes.status !== "ready" || ("refreshError" in sizeFieldRes && sizeFieldRes.refreshError)
       ? "Report unavailable"
@@ -593,11 +602,12 @@ export function ObjectMeshInspectorSpecPanel({
           ...(scene.data
             ? { [geometryLifecycleResources.SCENE_RESOURCE_KEY]: scene.data }
             : {}),
+          [SIMULATION_COMMANDS_PATH]: commandQueue.data,
         },
         sessionScopeKey: sessionScopeKey ?? null,
         sourceDetail: "object.mesh",
       }),
-    [kernel, scene.data, sessionScopeKey, sessionStatusData],
+    [commandQueue.data, kernel, scene.data, sessionScopeKey, sessionStatusData],
   );
 
   const persistObjectPolicy = useCallback(

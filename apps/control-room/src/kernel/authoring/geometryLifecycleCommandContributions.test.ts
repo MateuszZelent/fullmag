@@ -330,6 +330,45 @@ describe("geometry lifecycle command contributions", () => {
     expect(registry.isEnabled("mesh.build-shared-domain", context)).toBe(false);
   });
 
+  it("uses actual FEM mesh command readiness while the solver lane is unresolved", () => {
+    const registry = registryWithLifecycleCommands();
+    const status = sessionStatus("fem")[SESSION_STATUS_RESOURCE_KEY];
+    const lane = status.capabilities.active_lane;
+    const context: CommandContext = {
+      source: "test",
+      resourceData: {
+        [SESSION_STATUS_RESOURCE_KEY]: {
+          ...status,
+          capabilities: {
+            active_lane: {
+              ...lane,
+              resolved: null,
+              operations: {
+                ...lane.operations,
+                shared_mesh_build: { ...lane.operations.shared_mesh_build, state: "stale" },
+              },
+            },
+          },
+        },
+      },
+    };
+    const withQueue = (enabled: boolean, canAccept = true): CommandContext => ({
+      ...context,
+      resourceData: {
+        ...context.resourceData,
+        [SIMULATION_COMMANDS_PATH]: {
+          can_accept_commands: canAccept,
+          runtime_controls: [{ kind: "mesh_build", enabled, reason: enabled ? null : "Build in progress." }],
+        },
+      },
+    });
+    const id = "mesh.build-shared-domain";
+    expect(registry.isEnabled(id, context)).toBe(false);
+    expect(registry.isEnabled(id, withQueue(true))).toBe(true);
+    expect(registry.isEnabled(id, withQueue(false))).toBe(false);
+    expect(registry.isEnabled(id, withQueue(true, false))).toBe(false);
+  });
+
   it("submits selected-object mesh builds through the command registry", async () => {
     const registry = registryWithLifecycleCommands();
     const bus = new EventBus<KernelEventMap>();

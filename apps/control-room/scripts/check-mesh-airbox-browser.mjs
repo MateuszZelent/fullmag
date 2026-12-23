@@ -114,16 +114,21 @@ async function check() {
   await page.screenshot({ path: join(evidence, "airbox-quality.jpg"), type: "jpeg", quality: 70 });
 
   result.phase = "Mesh Edge across CAD objects";
-  const owner = node("model:object:" + owners[0]);
-  await owner.locator(".fm-explorer-tree-row__label").click();
-  await page.locator(".fm-ribbon__tab").filter({ hasText: /^Mesh$/i }).click();
-  const edge = page.locator(".fm-ribbon").getByRole("button", { name: "Edge", exact: true });
-  assert(await edge.isEnabled(), "Mesh Edge disabled: " + await edge.getAttribute("title"));
+  const ownerId = "model:object:" + owners[0];
+  const owner = node(ownerId);
+  if (await owner.getAttribute("aria-expanded") === "false") {
+    await owner.locator(".fm-explorer-tree-row__branch").click();
+  }
+  await node(ownerId + ":mesh").locator(".fm-explorer-tree-row__label").click();
+  await inspector.getByText("Refinement & Fields", { exact: true }).first().click();
+  const rules = inspector.locator('[data-slot="local-mesh-rules"]');
+  await rules.getByRole("button", { name: "Add rule", exact: true }).click();
+  await rules.getByRole("combobox", { name: "Target", exact: true }).click();
   const [response] = await Promise.all([
     page.waitForResponse(response =>
       new URL(response.url()).pathname.endsWith(catalogPath) && response.request().method() === "GET",
       { timeout: 75_000 }),
-    edge.click(),
+    page.getByRole("option", { name: "CAD selection", exact: true }).click(),
   ]);
   result.catalog_status = response.status();
   if (!response.ok()) throw new Error("CAD catalog HTTP " + response.status() + ": " + (await response.text()).slice(0, 1000));

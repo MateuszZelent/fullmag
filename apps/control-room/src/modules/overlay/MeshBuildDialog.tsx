@@ -22,7 +22,7 @@ import {
   useMeshSummaryResource,
 } from "@/kernel/resources/geometryLifecycleResources";
 import { useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
-import { resolveActiveLaneOperation, resolveFdmGridBuildOperation } from "@/kernel/resources/useActiveLaneCapabilities";
+import { resolveFdmGridBuildOperation, resolveFemMeshBuildOperation } from "@/kernel/resources/useActiveLaneCapabilities";
 import { useCommandQueueResource } from "@/kernel/resources/studyRuntimeResources";
 import { resolveSessionAuthoringDiscretization } from "@/kernel/resources/sessionDiscretization";
 import type { JsonObject } from "@/kernel/api/apiTypes";
@@ -125,20 +125,18 @@ export function MeshBuildDialog({ kernel }: { kernel: KernelApi }) {
   const lane = resolveMeshBuildDialogLane(
     resolveSessionAuthoringDiscretization(runtimeStatus),
   );
-  const buildOperation = resolveActiveLaneOperation(
-    runtimeStatus?.capabilities.active_lane ?? null,
-    "shared_mesh_build",
-  );
   const activeLane = runtimeStatus?.capabilities.active_lane ?? null;
   const isFdmGridBuildRequest =
     lane === "fdm" &&
     (state.request?.commandId === "grid.build-fdm" ||
       state.acceptedCommandId === "grid.build-fdm");
   const refreshingFdmPlan = isFdmGridBuildRequest && activeLane?.operations.grid_build?.state === "stale";
+  const refreshingFemPlan = lane === "fem" && activeLane?.operations.shared_mesh_build?.state === "stale";
   const commandQueue = useCommandQueueResource({
-    enabled: state.open && state.phase === "pre-build" && refreshingFdmPlan,
+    enabled: state.open && state.phase === "pre-build" && (refreshingFdmPlan || refreshingFemPlan),
   });
   const fdmGridBuildOperation = resolveFdmGridBuildOperation(activeLane, commandQueue.data);
+  const buildOperation = resolveFemMeshBuildOperation(activeLane, commandQueue.data);
   const explicitFemLane = shouldLoadMeshBuildDialogFemResources(
     state.open,
     lane,

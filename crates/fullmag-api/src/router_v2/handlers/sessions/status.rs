@@ -415,12 +415,6 @@ pub(crate) fn build_live_status(
         region_initial_state_revision: snapshot.region_realization_revisions.initial_state,
     };
 
-    let mut active_lane = active_lane_capability_snapshot(snapshot, is_fem);
-    publish_shared_mesh_build_capability(
-        snapshot,
-        lifecycle.commandability == SessionCommandability::Allowed,
-        &mut active_lane,
-    );
     let capabilities = CapabilityMap {
         structured_grid: !is_fem,
         explicit_topology: is_fem,
@@ -441,7 +435,7 @@ pub(crate) fn build_live_status(
             "zarr".to_string(),
             "h5".to_string(),
         ],
-        active_lane,
+        active_lane: active_lane_capability_snapshot(snapshot, is_fem),
         transport_authoring: Some(crate::router_v2::handlers::transport_authoring_policy::transport_authoring_capabilities()),
         mtj_authoring: Some(crate::router_v2::handlers::mtj_authoring_policy::mtj_authoring_capabilities()),
         script_authoring: Some(crate::router_v2::handlers::model::script_authoring::script_authoring_capabilities()),
@@ -762,58 +756,6 @@ pub(crate) const ACTIVE_LANE_OPERATION_IDS: [&str; 36] = [
     "study.frequency_response",
     "study.fft",
 ];
-
-fn publish_shared_mesh_build_capability(
-    snapshot: &SessionStateResponse,
-    commandable: bool,
-    lane: &mut ActiveLaneCapabilitySnapshot,
-) {
-    use fullmag_session::mesh_operation::{mesh_command_outcome, MeshCommandStatus};
-
-    let Some(availability) = lane.operations.get_mut("shared_mesh_build") else {
-        return;
-    };
-    if !commandable
-        || lane.authored.discretization != "fem"
-        || availability.state != ActiveLaneCapabilityState::Stale
-    {
-        return;
-    }
-    let Some(workspace) = snapshot.mesh_workspace.as_deref() else {
-        return;
-    };
-    let Some(summary) = workspace.get("last_build_summary") else {
-        return;
-    };
-    let Some(generation) = snapshot
-        .fem_mesh
-        .as_deref()
-        .and_then(|mesh| mesh.generation_id.as_deref())
-    else {
-        return;
-    };
-    let Some(receipt) = summary["command_id"]
-        .as_str()
-        .and_then(|id| mesh_command_outcome(workspace, id))
-    else {
-        return;
-    };
-    let shared_domain = summary["mesh_target"] == "study_domain"
-        || summary["shared_domain_build_mode"].as_str().is_some();
-    if shared_domain
-        && summary["status"] == "completed"
-        && summary["build_id"].as_str() == Some(receipt.build_id.as_str())
-        && summary["mesh_generation_id"].as_str() == Some(generation)
-        && receipt.status == MeshCommandStatus::Completed
-        && receipt.mesh_generation_id.as_deref() == Some(generation)
-    {
-        *availability = operation(
-            ActiveLaneCapabilityState::Supported,
-            "The live FEM session can rebuild its published shared-domain mesh before solver resolution.",
-            ["discretization:fem", "mesh:completed_shared_domain_build"],
-        );
-    }
-}
 
 pub(crate) fn active_lane_capability_snapshot(
     snapshot: &SessionStateResponse,
@@ -1910,71 +1852,6 @@ mod tests {
         CurrentDisplaySelection, CurrentWorkspaceLayout, CurrentWorkspaceRibbon,
         CurrentWorkspaceSelection, DisplayPresentationState, SessionStateResponse,
     };
-
-    #[test]
-    fn completed_shared_mesh_build_is_available_without_resolving_the_solver() {
-        use super::{active_lane_capability_snapshot, publish_shared_mesh_build_capability};
-        use crate::schemas::status::ActiveLaneCapabilityState::{Stale, Supported};
-
-        let request =
-            serde_json::from_value(serde_json::json!({"session_id": "mesh-only"})).unwrap();
-        let mut snapshot = crate::session::default_current_live_state(&request);
-        snapshot.session.requested_backend = "fem".into();
-        let mut mesh = fullmag_ir::MeshIR::default();
-        mesh.mesh_name = "study_domain".into();
-        mesh.nodes = vec![
-            [0.0, 0.0, 0.0],
-            [1e-9, 0.0, 0.0],
-            [0.0, 1e-9, 0.0],
-            [0.0, 0.0, 1e-9],
-        ];
-        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
-        mesh.element_markers = vec![1];
-        let payload =
-            fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(&mesh, &[], &[], None);
-        let generation = payload
-            .generation_id
-            .clone()
-            .expect("published mesh generation");
-        snapshot.fem_mesh = Some(payload.into());
-        let workspace = serde_json::json!({
-            "last_build_summary": {
-                "command_id": "cmd", "build_id": "mesh:cmd", "mesh_target": "study_domain",
-                "status": "completed", "mesh_generation_id": generation,
-            },
-            "command_outcomes": [{
-                "command_id": "cmd", "build_id": "mesh:cmd", "state_policy": "reinitialize_from_model",
-                "status": "completed", "completed_at_unix_ms": 1, "mesh_generation_id": generation,
-            }],
-        });
-        snapshot.mesh_workspace = Some(workspace.clone().into());
-
-        let mut lane = active_lane_capability_snapshot(&snapshot, true);
-        assert!(lane.resolved.is_none());
-        assert_eq!(lane.operations["shared_mesh_build"].state, Stale);
-        publish_shared_mesh_build_capability(&snapshot, false, &mut lane);
-        assert_eq!(lane.operations["shared_mesh_build"].state, Stale);
-        publish_shared_mesh_build_capability(&snapshot, true, &mut lane);
-        assert_eq!(lane.operations["shared_mesh_build"].state, Supported);
-        assert_eq!(lane.operations["study.relaxation"].state, Stale);
-        assert!(lane.resolved.is_none());
-
-        let mut object_target = workspace.clone();
-        object_target["last_build_summary"]["mesh_target"] = serde_json::json!("object_mesh:body");
-        object_target["last_build_summary"]["shared_domain_build_mode"] =
-            serde_json::json!("generated_shared_domain_mesh");
-        snapshot.mesh_workspace = Some(object_target.into());
-        let mut lane = active_lane_capability_snapshot(&snapshot, true);
-        publish_shared_mesh_build_capability(&snapshot, true, &mut lane);
-        assert_eq!(lane.operations["shared_mesh_build"].state, Supported);
-
-        let mut wrong_generation = workspace;
-        wrong_generation["command_outcomes"][0]["mesh_generation_id"] = serde_json::json!("old");
-        snapshot.mesh_workspace = Some(wrong_generation.into());
-        let mut lane = active_lane_capability_snapshot(&snapshot, true);
-        publish_shared_mesh_build_capability(&snapshot, true, &mut lane);
-        assert_eq!(lane.operations["shared_mesh_build"].state, Stale);
-    }
 
     fn scalar_row(step: u64, time: f64) -> crate::types::ScalarRow {
         serde_json::from_value(serde_json::json!({

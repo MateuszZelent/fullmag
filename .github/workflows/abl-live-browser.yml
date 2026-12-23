@@ -81,8 +81,7 @@ jobs:
           cargo test --locked -p fullmag-cli --bin fullmag remeshed_problem_snapshot_applies_scene_patch_to_solver_stage
           cargo test --locked -p fullmag-cli --bin fullmag interactive_compute_reuses_materialized_execution_plan_snapshot
           cargo test --locked -p fullmag-cli --bin fullmag mesh_build_pipeline_has_no_active_phase_after_publication
-          cargo test --locked -p fullmag-api --bin fullmag-api completed_shared_mesh_build_is_available_without_resolving_the_solver
-          pnpm --dir apps/control-room exec vitest run src/kernel/authoring/geometryLifecycleCommandContributions.test.ts -t 'before the solver lane is resolved'
+          pnpm --dir apps/control-room exec vitest run src/kernel/authoring/geometryLifecycleCommandContributions.test.ts -t 'before the solver lane is resolved|actual FEM mesh command readiness'
       - name: Verify prepared FDM material publication
         if: matrix.backend == 'fdm'
         run: |

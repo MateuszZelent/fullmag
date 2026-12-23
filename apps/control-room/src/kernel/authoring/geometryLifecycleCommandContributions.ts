@@ -104,8 +104,8 @@ import { studyComputeDraftBlockedReason } from "./studyComputeDraftGuard";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
 import { matchesQualityRefinementGeneration } from "@/shared/domain/mesh/meshQualityRefinement";
 import {
-  resolveActiveLaneOperation,
   resolveFdmGridBuildOperation,
+  resolveFemMeshBuildOperation,
 } from "../resources/useActiveLaneCapabilities";
 import { resolveSessionAuthoringDiscretization } from "../resources/sessionDiscretization";
 
@@ -329,7 +329,8 @@ function femMeshCommandDisabledReason(context: CommandContext): string | null {
   const laneReason = femMeshLaneDisabledReason(context);
   if (laneReason) return laneReason;
   const status = resourceData(context, SESSION_STATUS_RESOURCE_KEY) as LiveStatusResource | null;
-  const operation = resolveActiveLaneOperation(status?.capabilities?.active_lane ?? null, "shared_mesh_build");
+  const queue = resourceData(context, SIMULATION_COMMANDS_PATH) as CommandQueueStatusResource | null;
+  const operation = resolveFemMeshBuildOperation(status?.capabilities?.active_lane ?? null, queue);
   return operation.enabled ? null : operation.reason;
 }
 

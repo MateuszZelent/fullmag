@@ -888,6 +888,18 @@ try {
     marker: window.__FULLMAG_READ_VIEWPORT_3D_CROSSING__?.("L0:R1/L1:R1"),
     controls: [...document.querySelectorAll("[data-slot=local-mesh-rules] input")].map(e => e.getAttribute("aria-label")).slice(0, 14),
   })).catch(() => null);
+  if (page && result.session && phase === "cancel") {
+    const [status, queue] = await Promise.all([
+      get(root + "/status").catch(() => null),
+      get(root + "/simulation/commands").catch(() => null),
+    ]);
+    result.build_readiness = {
+      commandability: status?.lifecycle?.commandability,
+      planner: status?.capabilities?.active_lane?.operations?.shared_mesh_build,
+      can_accept_commands: queue?.can_accept_commands,
+      control: queue?.runtime_controls?.find(row => row.kind === "mesh_build"),
+    };
+  }
   result.failure_detail = { reason: result.failure.slice(0, 490), errors: result.errors.slice(0, 3), catalogRequests };
   process.exitCode = 1;
 } finally {

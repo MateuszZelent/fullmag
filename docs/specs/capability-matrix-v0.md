@@ -251,8 +251,8 @@ FFT availability. Without a planner snapshot, solver operations are `stale`.
 The opt-in policy covers airbox extent, local air sizing and magnetic-body
 sizing. [Scientific contract](../physics/fem-field-guided-meshing.md)
 
-A connected FEM session can rebuild its shared-domain mesh before solver
-resolution when the current published mesh matches a completed build receipt.
+A connected FEM session can build its shared-domain mesh before solver
+resolution when the current session exposes an enabled `mesh_build` control.
 Solver execution capabilities still require the resolved planner lane.
 
 ## Mixed-P1 shared-domain target vocabulary
