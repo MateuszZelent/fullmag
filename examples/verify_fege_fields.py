@@ -1,0 +1,143 @@
+"""Independent field, energy and LLG checks for the fixed FeGe validation inputs.
+
+Run with a completed, dense, single-grid CUDA result on an x-periodic track.
+Coordinates are in metres, B in tesla. Fullmag's recorded E includes the whole grid.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import zarr
+
+from analyze_skyrmion_fege import _energies, _stages
+from prepare_fege_validation import CASES, defect_indices
+
+MS, A, D = 384e3, 3.25e-12, 0.583e-3
+ALPHA, BETA = 0.0167, 0.1336
+
+
+def bonds(m, h, field, pinning=0.0):
+    """Sum each bond once and differentiate with respect to both spins."""
+    exchange, dmi = 0.0, 0.0
+    effective = np.zeros_like(m)
+    effective[2] = field
+    for i in range(3):
+        j, k = (i + 1) % 3, (i + 2) % 3
+        axis = 3 - i  # (component, z, y, x)
+        other = np.roll(m, -1, axis=axis)
+        if i:
+            right = [slice(None)] * 4
+            right[axis] = -1
+            other[tuple(right)] = m[tuple(right)]
+        dm = other - m
+        exchange += A * h * np.sum(dm**2)
+        dmi -= D * h**2 * np.sum(m[j] * other[k] - m[k] * other[j])
+        effective += 2*A / (MS*h**2) * (dm - np.roll(dm, 1, axis=axis))
+        for t, r, sign in ((j, k, 1), (k, j, -1)):
+            plus = other[r].copy()
+            minus = np.roll(m[r], 1, axis=axis - 1)
+            if i:
+                edge = [slice(None)] * 3
+                edge[axis - 1] = -1
+                plus[tuple(edge)] = 0
+                edge[axis - 1] = 0
+                minus[tuple(edge)] = 0
+            effective[t] += sign * D / (MS*h) * (plus - minus)
+    zeeman = -MS * field * h**3 * m[2].sum()
+    anisotropy = 0.0
+    if pinning:
+        if m.shape != (3, 30, 20, 200):
+            raise ValueError("Wrong pilot grid for pinning")
+        indices = defect_indices()
+        mz = m[2].ravel()[indices]
+        anisotropy = pinning * h**3 * (mz @ mz)
+        effective[2].flat[indices] -= 2 * pinning / MS * mz
+    return exchange + dmi + zeeman + anisotropy, effective
+
+
+def gilbert(m, effective, h, current):
+    """Solve the implicit Gilbert equation, with the Song Eq. 2 spin velocity."""
+    # For electron drift -u along x the transport term is +u d_x m.
+    drift = 0.7 * 9.2740091523e-24 / (1.60217646e-19 * MS) * current
+    advect = drift * (np.roll(m, -1, 3) - np.roll(m, 1, 3)) / (2 * h)
+    advect -= m * np.sum(m * advect, axis=0)
+    rhs = -221100 / (4e-7 * np.pi) * np.cross(m, effective, axis=0)
+    rhs += advect - BETA * np.cross(m, advect, axis=0)
+    return (rhs + ALPHA * np.cross(m, rhs, axis=0)) / (1 + ALPHA**2)
+
+
+def shape(m, h):
+    """Volume-weighted core position and Thiele integrals, independent of solid angles."""
+    nx = m.shape[-1]
+    weight = np.maximum(0, -m[2])
+    if not np.all(weight.sum((1, 2)) > 0):
+        raise ValueError("Missing reversed core")
+    u = np.exp(2j * np.pi * (np.arange(nx) + 0.5) / nx)
+    centre = np.angle(weight.sum((0, 1)) @ u) / (2*np.pi) % 1
+    dx = (np.roll(m, -1, 3) - np.roll(m, 1, 3)) / 2
+    dy = np.gradient(m, axis=2)
+    gyro = (m * np.cross(dx, dy, axis=0)).sum()
+    dissipation = (dx**2).sum()
+    return {
+        "core_x_mod_nm": centre * nx * h * 1e9,
+        "core_y_nm": weight.sum((0, 2)) @ (np.arange(m.shape[2]) + 0.5) / weight.sum() * h * 1e9,
+        "G_over_alpha_Dxx": abs(gyro) / (ALPHA * dissipation),
+    }
+
+
+def audit(root: Path, field: float, *, pinning=0.0, probe=False):
+    stages = _stages(root)
+    results = []
+    for name in ("pulse", "free"):
+        stage = stages[name]
+        owner = stage.parents[2]
+        manifest = json.loads((owner / "fullmag-run.json").read_text())
+        resolved = manifest["resolved"]
+        if manifest["status"] != "completed" or any(
+            resolved.get(k) != v for k, v in
+            dict(backend="fdm", device="gpu", precision="double", mode="strict").items()
+        ):
+            raise ValueError("Expected complete, strict FDM GPU FP64 execution")
+        layout = json.loads((owner / "solver/m_final.json").read_text())["layout"]
+        nx, ny, nz = layout["grid_cells"]
+        h, hy, hz = layout["cell_size"]
+        array = zarr.open_array(str(stage / "fields/m"), mode="r")
+        if (h != hy or h != hz or layout["active_cell_count"] != nx*ny*nz or
+                array.attrs["storage_layout"] != "soa_component_major"):
+            raise ValueError("Expected a dense cubic-cell grid in SoA layout")
+        times = np.asarray(array.attrs["time_s"])
+        energies = _energies(stage, times)
+        for i in ([0, -1] if name == "pulse" or probe else [-1]):
+            m = array[i].reshape(3, nz, ny, nx)
+            energy, effective = bonds(m, h, field, pinning)
+            torque = np.linalg.norm(np.cross(m, effective, axis=0), axis=0)
+            row = dict(stage=name, sample=i, energy_error_J=energy - energies[i],
+                       max_torque_T=torque.max(), **shape(m, h))
+            if probe and i == 0:
+                dt = times[-1] - times[0]
+                if not np.isclose(dt, 1e-14, rtol=1e-6, atol=1e-22):
+                    raise ValueError("Expected the two-step 10 fs probe")
+                end = array[-1].reshape(m.shape)
+                midpoint = (m + end) / 2
+                midpoint /= np.linalg.norm(midpoint, axis=0)
+                _, b_mid = bonds(midpoint, h, field)
+                expected = gilbert(midpoint, b_mid, h, 8.69e10 if name == "pulse" else 0)
+                actual = (end - m) / dt
+                row["rhs_relative_L2"] = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
+            results.append(row)
+    return results
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("result", type=Path)
+    args = parser.parse_args()
+    key = args.result.stem
+    specs = {**CASES, "exp2": {"field": 0.234}, "recovery5": {"field": 0.150}}
+    spec = specs[key]
+    print(json.dumps(audit(args.result, spec["field"], pinning=spec.get("pinning", 0.0),
+                           probe=spec.get("probe", False)), indent=2, allow_nan=False))
