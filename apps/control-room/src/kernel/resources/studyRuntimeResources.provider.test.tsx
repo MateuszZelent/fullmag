@@ -579,6 +579,8 @@ describe("production runtime command resource provider", () => {
       },
     );
     const bus = new EventBus<KernelEventMap>();
+    const onFailure = vi.fn();
+    const unsubscribe = bus.on("resource:load-failed", onFailure);
     const resources = new ResourceInvalidationController(bus);
     const kernel = {
       api: {
@@ -678,7 +680,9 @@ describe("production runtime command resource provider", () => {
         expect(container.textContent).toBe("run-b|run-b");
       });
       expect(stageExecutionLoad).toHaveBeenCalledTimes(3);
+      expect(onFailure).not.toHaveBeenCalled();
     } finally {
+      unsubscribe();
       await act(async () => root.unmount());
       dom.restore();
     }
