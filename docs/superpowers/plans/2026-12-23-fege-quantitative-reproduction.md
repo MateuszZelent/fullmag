@@ -11,3 +11,7 @@
 5. Udostępnić powtarzalne porównanie, testy i wnioski. Zachować wejścia, Zarr i dowody na WSL. Sprawdzić dokumentację, PR, wymagane kontrole, publikację i retencję własnego środowiska. W razie braku danych wskazać niewyznaczalne parametry i nie przedstawiać kalibracji jako niezależnej reprodukcji.
 
 ## Dziennik
+
+- `cbb7dd5d9a3b59fbeb9cc67e93ed251520b3b2e9` zapisał plan. Zweryfikowano odsyłacze i stan indeksu. Kontrola energii w sześciu klatkach dwóch historycznych serii dała różnicę ≤ 6 × 10⁻³¹ J.
+- Kontrola czasu przy 234 mT, 86,9 GA/m² i 2 nm zachowuje pierwotne degree = 0,7. Skrócenie okresu z 1 µm do 200 nm ogranicza koszt. Porównać wspólny odcinek 0–15 ns i rozwinąć współrzędną na szwie. Regresja danych 5–15 ns z 1 µm przewiduje 182,39 nm po 125 ns i asymptotę 346,53 nm. Odłożony test nowego GPU sprawdza pierwszą z tych wartości. Druga pozostaje szacunkiem do ustabilizowania ogona.
+- Rys. 2a odczytano z 17 pozycji, rys. 2b z widocznych znaczników. Plan porównania po obejrzeniu wykresu ma charakter retrospektywny. Do kalibracji jednego wyrazu wolnego użyć 55 ≤ J < 78 GA/m², do oceny J ≥ 80 GA/m². Nie przypisywać tej poprawki jednoznacznie defektom. Dodatkowe kontrole pinningu na siatce 5 nm i przy 150 mT użyją jednej mapy z 1000 jednowęzłowych defektów rozdzielonych o ≥15 nm, seed 2024, K = 20 lub 200 kJ/m³. Porównać oba warianty do czystego toru z takim samym operatorem i polem. Liczba i rozmiar defektów to założenia do badania wrażliwości.

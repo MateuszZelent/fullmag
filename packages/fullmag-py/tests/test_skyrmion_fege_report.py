@@ -92,3 +92,24 @@ def test_report_rejects_missing_switch_off_frame(tmp_path):
     write_stage(tmp_path, "free", [6e-9, 15e-9], [6e-9, 15e-9])
     with pytest.raises(ValueError, match="switch-off"):
         analyze(tmp_path)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_unwrap_recovers_multiple_seam_crossings_and_velocity(tmp_path, direction):
+    analyze = runpy.run_path(str(SCRIPT))["analyze"]
+    y, x = np.indices((32, 48)) + 0.5
+    phi = np.arctan2(y - 16, x - 24)
+    theta = np.pi * np.maximum(0, 1 - np.hypot(y - 16, x - 24) / 10)
+    m = np.stack((np.sin(theta)*np.cos(phi), np.sin(theta)*np.sin(phi), np.cos(theta)), -1)
+    for name, steps in [("pulse", range(2)), ("free", range(1, 13))]:
+        times = [n * 5e-9 for n in steps]
+        path = write_stage(tmp_path, name, times, times)
+        field = zarr.open_array(str(path / "fields/m"), mode="r+")
+        field.resize((len(times), m.size))
+        field.attrs["grid_cells"] = [48, 32, 1]
+        field[:] = np.array([np.roll(m, direction * n * 9, axis=1).ravel() for n in steps])
+    rows = analyze(tmp_path, unwrap_x=True)["samples"]
+    assert np.allclose([p["x_m"] * 1e9 for p in rows], 120 + direction * 45 * np.arange(13))
+    assert np.allclose([p["q"] for p in rows], -1)
+    assert rows[0]["vx_m_s"] is None
+    assert np.allclose([p["vx_m_s"] for p in rows[1:]], direction * 9)
