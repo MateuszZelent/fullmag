@@ -314,7 +314,7 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                         scratch_root=forbidden,
                     )
 
-            # Verify dry-run uses group discovery cleanly without calling docker exec.
+            # Dry-run verifies group and loader preflights without starting MPI.
             fake_pins = types.SimpleNamespace(
                 attempt="b" * 32,
                 config_sha256="c" * 64,
@@ -323,7 +323,9 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                 backend_container_id="a" * 64,
                 frontend_container_id="d" * 64,
             )
-            with mock.patch.object(module, "discover_backend_pins", return_value=fake_pins):
+            with (mock.patch.object(module, "discover_backend_pins", return_value=fake_pins),
+                  mock.patch.object(module, "cpu_cuda_compatibility_path",
+                                    return_value="/system/lib:/usr/local/cuda/compat")):
                 plan = module.run_mpi_script(
                     repo_root=source_root,
                     np=2,
@@ -337,11 +339,20 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
             self.assertEqual(plan["backend_container_id"], "a" * 64)
             self.assertEqual(plan["container_script"], "/opt/fullmag/source/examples/demo_mpi.py")
             self.assertTrue(plan["scratch_root"].startswith("/tmp/fullmag-mpi-"))
+            self.assertIn("LD_LIBRARY_PATH=/system/lib:/usr/local/cuda/compat", plan["command"])
+            with mock.patch.object(module.subprocess, "run") as probe:
+                probe.return_value = types.SimpleNamespace(returncode=0, stdout="")
+                self.assertIsNone(module.cpu_cuda_compatibility_path("a" * 64))
+                self.assertIn("test -f /usr/local/cuda/compat/libcuda.so.1", probe.call_args.args[0][-1])
+                probe.return_value = types.SimpleNamespace(returncode=1, stdout="")
+                with self.assertRaisesRegex(module.DiscoveryError, "CPU CUDA compatibility library"):
+                    module.cpu_cuda_compatibility_path("a" * 64)
 
             user_data = Path(tmp) / "user-data"
             user_data.mkdir()
             with (mock.patch.object(module, "discover_backend_pins", return_value=fake_pins),
                   mock.patch.object(module, "resolve_container_cli_binary", return_value=module.CONTAINER_CLI_BINARY),
+                  mock.patch.object(module, "cpu_cuda_compatibility_path", return_value=None),
                   mock.patch.object(module, "_session_root", return_value=user_data),
                   mock.patch.object(module, "_verified_package", return_value={"attempt": "e" * 32}) as verify,
                   mock.patch.object(module.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as run):
@@ -361,6 +372,7 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                 self.assertIs(record["runtime_verified_after"], True)
                 self.assertEqual(verify.call_count, 2)
                 self.assertTrue(record["nonlinear_cuda_trace"])
+                self.assertFalse(any(arg.startswith("LD_LIBRARY_PATH=") for arg in record["command"]))
                 with self.assertRaises(FileExistsError):
                     module.run_mpi_script(**case)
                 self.assertEqual(run.call_count, 1)
