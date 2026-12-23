@@ -294,9 +294,16 @@ mod tests {
         stl.id = "reference-stl".into();
         stl.name = "Reference STL".into();
         stl.geometry.geometry_kind = "ImportedGeometry".into();
-        // Cataloging CAD edges must not try to open this optional tessellation.
+        // Cataloging CAD edges must not try to snapshot even a pinned STL.
+        let missing = state.current_workspace_root.join("not-downloaded-reference.stl");
+        assert!(!missing.exists());
         stl.geometry.geometry_params = json!({
-            "source": "not-downloaded-reference.stl", "scale": 1.0, "volume":"surface",
+            "source": missing, "scale": 1.0, "volume": "surface",
+        });
+        stl.geometry.source_asset = Some(fullmag_authoring::SceneImportedGeometryAssetRef {
+            asset_id: "reference-stl".into(),
+            content_sha256: "a".repeat(64),
+            archive_path: "project/assets/reference.stl".into(),
         });
         scene.objects.extend([support, stl]);
         assert_eq!(crate::live_geometry_mesh_build::geometry_only_mesh_payload(&scene).unwrap(), original);
