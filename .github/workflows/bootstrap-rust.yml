@@ -68,6 +68,12 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::coordinator_journal_is_contiguous_idempotent_and_terminal_fenced -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib tests::accepted_task_stop_is_durable_idempotent_and_terminal_after_stopped_event -- --exact
 
+      - name: Verify live spatial fields are captured on demand
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api accepted_live_demand::tests::worker_demand_defaults_to_m_and_can_clear_requested_fields -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_field_demand::tests::empty_display_demand_keeps_recent_api_requests_until_they_expire -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::fields::tests::requested_supported_field_waits_for_live_capture_even_when_not_selected -- --exact
+
       - name: Test FDM Bloch slab operators and spectrum
         run: |
           failed=0

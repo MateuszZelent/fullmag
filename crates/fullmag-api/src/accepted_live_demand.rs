@@ -6,9 +6,9 @@
 //! and the accepted worker installs it in the runner, whose live capture then
 //! copies `m` plus those quantities instead of the whole active catalog.
 //!
-//! The file is advisory and bounded. A missing, oversized or foreign file keeps
-//! the full active catalog, so an older API or a run without a Control Room
-//! client behaves exactly as before. Terminal bundles never consult it.
+//! The file is advisory and bounded. Until a valid demand is available, the
+//! accepted worker captures only live magnetization. Terminal bundles never
+//! consult it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,7 +92,7 @@ pub(crate) struct AcceptedLiveDemandReader {
     run_dir: Option<PathBuf>,
     run_id: String,
     last_check: Option<Instant>,
-    installed: Option<Vec<String>>,
+    installed: Vec<String>,
 }
 
 impl AcceptedLiveDemandReader {
@@ -111,11 +111,10 @@ impl AcceptedLiveDemandReader {
             run_dir,
             run_id: run_id.to_owned(),
             last_check: None,
-            installed: None,
+            installed: Vec::new(),
         };
-        // Always install this task's state, also clearing a demand left by an
-        // earlier task of the same worker process.
-        fullmag_runner::set_live_quantity_demand(None);
+        // Replace any earlier task's demand before the first live capture.
+        fullmag_runner::set_live_quantity_demand(Some(Vec::new()));
         reader.refresh();
         reader
     }
@@ -129,14 +128,18 @@ impl AcceptedLiveDemandReader {
             return;
         }
         self.last_check = Some(now);
-        let demand = self
-            .run_dir
-            .as_deref()
-            .and_then(|dir| read_accepted_live_demand(dir, &self.run_id));
+        let demand = self.requested_quantities();
         if demand != self.installed {
-            fullmag_runner::set_live_quantity_demand(demand.clone());
+            fullmag_runner::set_live_quantity_demand(Some(demand.clone()));
             self.installed = demand;
         }
+    }
+
+    fn requested_quantities(&self) -> Vec<String> {
+        self.run_dir
+            .as_deref()
+            .and_then(|dir| read_accepted_live_demand(dir, &self.run_id))
+            .unwrap_or_default()
     }
 
     pub(crate) fn finish(self) {
@@ -147,6 +150,27 @@ impl AcceptedLiveDemandReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_demand_defaults_to_m_and_can_clear_requested_fields() {
+        let store = tempfile::tempdir().unwrap();
+        let run_dir = store.path().join("runs/run-a");
+        fs::create_dir_all(&run_dir).unwrap();
+        let reader = AcceptedLiveDemandReader {
+            run_dir: Some(run_dir),
+            run_id: "run-a".into(),
+            last_check: None,
+            installed: Vec::new(),
+        };
+        assert!(reader.requested_quantities().is_empty());
+
+        let requested = vec!["H_demag".to_string()];
+        assert!(write_accepted_live_demand(store.path(), "run-a", &requested).unwrap());
+        assert_eq!(reader.requested_quantities(), requested);
+
+        assert!(write_accepted_live_demand(store.path(), "run-a", &[]).unwrap());
+        assert!(reader.requested_quantities().is_empty());
+    }
 
     #[test]
     fn demand_round_trips_only_for_its_own_run() {
