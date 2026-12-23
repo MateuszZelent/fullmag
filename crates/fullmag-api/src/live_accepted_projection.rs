@@ -423,6 +423,7 @@ impl CompletedModalEigenProjection {
 
 #[derive(Debug, Clone)]
 struct DurableProjection {
+    requested_device: String,
     run_catalog_revision: u64,
     artifact_catalog_revision: Option<u64>,
     terminal_without_outputs: bool,
@@ -2007,6 +2008,7 @@ fn load_durable_projection_with_journal_and_revision(
         .and_then(|modal| modal.recovery_solution_set_id.clone())
         .or(current_recovery_id);
     Ok(Some(DurableProjection {
+        requested_device: specification.requested_execution.device.clone(),
         solver_profile,
         run_catalog_revision: run_catalog.revision,
         artifact_catalog_revision,
@@ -5784,6 +5786,12 @@ async fn apply_projection(
     let run_just_finished = terminal
         && next.run.as_ref().is_some_and(|run| run.status != projection.status);
     let mut changed = profile_changed;
+    // A blank session can start on CPU and accept a GPU study later. Keep
+    // the original request (including auto) separate from the worker lane.
+    if next.session.requested_device != projection.requested_device {
+        next.session.requested_device.clone_from(&projection.requested_device);
+        changed = true;
+    }
 
     // These cancellations were validated against every unclaimed task in
     // this run's durable catalog. Missing journal details alone prove nothing.
