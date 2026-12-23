@@ -306,6 +306,8 @@ pub(crate) struct LiveSessionContext {
     /// Cached 3D preview thumbnail (client WebGL capture or server-rendered geometry).
     pub session_thumbnail:
         Arc<RwLock<Option<crate::router_v2::handlers::sessions::thumbnail::StoredSessionThumbnail>>>,
+    /// Link between the live scene and its unsaved-edits row in `workspace.db`.
+    pub scene_draft: Arc<Mutex<crate::scene_draft::DraftTracker>>,
 }
 
 impl LiveSessionContext {
@@ -389,6 +391,7 @@ impl LiveSessionContext {
             active_geometry_mesh_builds: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_files_revision: Arc::new(AtomicU64::new(0)),
             session_thumbnail: Arc::new(RwLock::new(None)),
+            scene_draft: Arc::new(Mutex::new(Default::default())),
         }
     }
 

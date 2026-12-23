@@ -144,7 +144,8 @@ pub async fn save_project_server(
             .unwrap_or(&[]),
     );
 
-    tokio::task::spawn_blocking(move || {
+    let submitted_scene = request.scene_document.clone();
+    let saved = tokio::task::spawn_blocking(move || {
         save_project_server_blocking(
             request,
             &policy,
@@ -155,7 +156,14 @@ pub async fn save_project_server(
         )
     })
     .await
-    .map_err(|error| ApiError::internal(format!("save project task failed: {error}")))?
+    .map_err(|error| ApiError::internal(format!("save project task failed: {error}")))??;
+    if let Some(scene) = submitted_scene {
+        let scene = Value::Object(scene.into_iter().collect());
+        if let Ok(scene) = serde_json::from_value::<SceneDocument>(scene) {
+            crate::scene_draft::mark_saved(&state, &scene).await;
+        }
+    }
+    Ok(saved)
 }
 
 fn parse_save_inputs(
