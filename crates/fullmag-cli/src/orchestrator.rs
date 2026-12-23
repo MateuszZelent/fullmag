@@ -11020,11 +11020,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         .ir
         .backend_policy
         .execution_precision;
-    let mut interactive_template_ir = stages
-        .last()
-        .expect("stages should be non-empty after validation")
-        .ir
-        .clone();
     let script_requested_interactive = stages
         .last()
         .and_then(|stage| {
@@ -12194,9 +12189,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             .ir
                             .plan_for(args.backend.map(BackendTarget::from))
                             .map_err(join_errors)?;
-                        if stages.len() == 1 {
-                            interactive_template_ir = stages[0].ir.clone();
-                        }
                         if let Some(source_scene_revision) = bound_frozen_spins_scene_revision {
                             frozen_spins_applied_scene_revision = Some(source_scene_revision);
                             live_workspace.push_log(
@@ -12325,6 +12317,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 || auto_oscillator_floquet_source_index(&stages, index)?.is_some())
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut interactive_template_ir = stages
+        .last()
+        .expect("stages should be non-empty after validation")
+        .ir
+        .clone();
     for (stage_index, ((mut stage, materialized_execution_plan), reuses_source_carrier)) in stages
         .into_iter()
         .zip(stage_execution_plans.into_iter())
@@ -19496,6 +19493,16 @@ mod tests {
                     "Some(&mut interactive_runtime_host)"
                 ),
             "post-script interactive remesh must update the base problem used by later run/relax commands"
+        );
+        let (_, after_waiting_remesh) = source
+            .split_once("WaitForSolveCommandAction::Remesh => {")
+            .expect("wait_for_solve must handle remeshing");
+        let (before_script_execution, _) = after_waiting_remesh
+            .split_once("for (stage_index, ((mut stage, materialized_execution_plan)")
+            .expect("scripted stages must execute after wait_for_solve");
+        assert!(
+            before_script_execution.contains("let mut interactive_template_ir = stages\n        .last()"),
+            "the interactive base must retain the final stage's committed remesh and report"
         );
         let remesh_source = include_str!("orchestrator/manual_remesh.rs");
         assert!(
