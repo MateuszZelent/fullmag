@@ -248,7 +248,7 @@ fn prepare_script_output_storage(
         settings.temp_dir = Some(directory.0.join("tmp").to_string_lossy().into_owned());
         eprintln!(
             "- results: not saved, because the script requests no output \
-             (add study.save(...), study.tablesave(...) or --output-dir)"
+             (add study.save(...), study.tableautosave(...) or --output-dir)"
         );
         Some(directory)
     } else {
@@ -8335,7 +8335,7 @@ fn announce_session_start(_session_id: &str, script_path: &Path, backend: &str, 
     }
 }
 
-fn print_script_summary(summary: &ScriptRunSummary) {
+fn print_script_summary(summary: &ScriptRunSummary, results_saved: bool) {
     println!("fullmag workspace summary");
     println!("- workspace_id: {}", summary.session_id);
     println!("- run_id: {}", summary.run_id);
@@ -8381,8 +8381,10 @@ fn print_script_summary(summary: &ScriptRunSummary) {
             f_hz / 1e9
         );
     }
-    println!("- artifact_dir: {}", summary.artifact_dir);
-    println!("- workspace_dir: {}", summary.workspace_dir);
+    if results_saved {
+        println!("- artifact_dir: {}", summary.artifact_dir);
+        println!("- workspace_dir: {}", summary.workspace_dir);
+    }
 }
 
 fn script_ui_summary(launched: bool, session_id: &str) -> String {
@@ -16143,7 +16145,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
-        print_script_summary(&summary);
+        print_script_summary(&summary, storage_lease.unsaved.is_none());
         println!("{}", script_ui_summary(launch_control_room, &summary.session_id));
     }
     storage_lease.finish(true)?;

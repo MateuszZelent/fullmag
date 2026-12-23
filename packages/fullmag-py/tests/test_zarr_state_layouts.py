@@ -362,8 +362,8 @@ def test_fullmag_stage_autosave_store_loads_its_last_state(
     attrs = {"quantity": "m", "component_count": 3, "component_order": "xyz", "storage_layout": storage}
     path = tmp_path / f"results{suffix}"
     if suffix == ".zarr":
-        root = zarr.open_group(str(path), mode="w")
-        array = root.create_dataset(name, data=rows, chunks=(2, 12))
+        root = _open_mumax3_group(path, mode="w")
+        array = _create_array(root, name, data=rows, chunks=(2, 12))
         layout = {"backend": "fdm", "grid_cells": [2, 2, 1], "cell_size": [1e-9, 2e-9, 3e-9]}
         array.attrs.update(
             {**attrs, "dimension_order": ["sample", "value"], "provenance": {"layout": layout}}

@@ -4771,6 +4771,7 @@ mod tests {
             FieldArtifactStorage::Zarr,
             None,
             ScalarsCsvSchema::default(),
+            BTreeSet::new(),
         )
         .expect("drain field snapshots");
 
