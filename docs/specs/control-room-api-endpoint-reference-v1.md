@@ -2308,7 +2308,7 @@ counters are numbers, Windows paths never carry the `\\?\` prefix.
 |---|---|
 | `GET /v2/workspace/items?kind=all\|project\|script\|result&sort=last_used\|name\|modified\|use_count&search=&limit=&include_missing=` | list; `all` is every kind; limit 1 to 1000 (default 200); pinned first |
 | `GET /v2/workspace/items/{id}` | item plus the facts read from its file now |
-| `GET /v2/workspace/items/{id}/thumbnail` | `image/png`, `ETag`, `304` on `If-None-Match`, `404` without a preview. A project serves its stored preview; a result serves the stored preview of the project named in its run manifest (`thumbnail_origin: source_project`), never a render of the result |
+| `GET /v2/workspace/items/{id}/thumbnail` | `image/png`, `ETag`, `304` on `If-None-Match`, `404` without a preview. A project serves its stored preview; a result serves the session preview stored when its run finished (`thumbnail_origin: item`), or else the stored preview of the project named in its run manifest (`source_project`); this route never renders one |
 | `GET /v2/workspace/items/{id}/archive` | result folders only: the folder as a streamed zip (`application/zip`, `Content-Disposition: attachment`, binary, no `Content-Length`). 400 not a result, 404 unknown/forgotten/missing, 409 `workspace_archive_link` (symlink, junction or non-UTF-8 name inside), 413 `workspace_archive_too_large` (over 2 GiB or 60 000 files); refusals come before the first byte, a failure mid-stream aborts the connection |
 | `POST /v2/workspace/items/{id}/pin` `{pinned}` | returns the item |
 | `POST /v2/workspace/items/{id}/forget` | `{id, forgotten: true}`; the file is untouched |

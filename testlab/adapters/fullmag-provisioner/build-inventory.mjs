@@ -12,9 +12,13 @@
  * - Uses official `backend_shared_store.Store.collect` (under `.gc.lock`, preserving active
  *   hardlinks) + `scripts/worktree_lifecycle.py trim-cache --apply` + fail-closed unused
  *   `fullmag/fullmag-worktree-valid-slot-*` image tag removal (`--no-trunc` full IDs).
+ * - Helper containers (`docker run --rm`) carry a unique name and an ownership label. `--rm` never
+ *   removes a container that was created but not started, and those block `just worktree-close`,
+ *   so a failed or timed-out client always triggers removal of exactly its own container.
  */
 
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { defaultDiskProbe } from "./slot-pool.mjs";
@@ -34,6 +38,7 @@ export function defaultBuildExecCommand(bin, args = [], opts = {}) {
         env: opts.env ? { ...process.env, ...opts.env } : process.env,
         encoding: "utf8",
         timeout: timeoutMs,
+        killSignal: opts.killSignal ?? "SIGTERM",
         maxBuffer: 16 * 1024 * 1024,
       },
       (error, stdout, stderr) => {
@@ -205,6 +210,247 @@ const COLLECT_SHARED_STORE_PY = [
   "    sys.exit(75)",
 ].join("\n");
 
+export const HELPER_LABEL = "com.fullmag.valid-provisioner.helper";
+/** Client timeouts back off from 2 to 30 minutes so a loaded daemon is not hit every tick. */
+export const SCAN_BACKOFF_BASE_MS = 120_000;
+export const SCAN_BACKOFF_MAX_MS = 1_800_000;
+const HELPER_AGE_MARGIN_MS = 60_000;
+const SWEEP_BUDGET_MS = 30_000;
+const HELPER_REMOVE_DELAYS_MS = [0, 2_000, 5_000];
+const HELPER_PYTHON = "/usr/local/bin/python3";
+const HELPER_USER = "65532:65532";
+const EXIT_TIMED_OUT = 124;
+
+const HELPERS = {
+  "inventory-scan": {
+    script: SCAN_ARTIFACTS_PY,
+    timeoutMs: 30_000,
+    readonly: true,
+    // Read-only, so a container that did start can be killed safely.
+    forceRemove: true,
+  },
+  "store-collect": {
+    script: COLLECT_SHARED_STORE_PY,
+    timeoutMs: 900_000,
+    readonly: false,
+    // Killing a running eviction would strand payload in staging/. Without --force the daemon
+    // refuses to remove a running container; it then finishes and `--rm` removes it.
+    forceRemove: false,
+  },
+};
+
+/**
+ * Removes exactly the named helper container. After a client timeout the daemon may still be
+ * creating it, so "No such container" is retried; `sweepNeverStartedHelpers` covers later arrivals.
+ */
+async function removeHelperContainer({ name, force, timedOut, execCommand, sleep }) {
+  let failure = null;
+  for (const delayMs of HELPER_REMOVE_DELAYS_MS) {
+    if (delayMs > 0) await sleep(delayMs);
+    const res = await execCommand("docker", ["rm", ...(force ? ["--force"] : []), name], {
+      timeoutMs: 15_000,
+    });
+    // `docker rm --force` exits 0 for a missing container too; only the echoed name proves removal.
+    if (res.exitCode === 0 && String(res.stdout).trim() === name) return;
+    const detail = String(res.stderr || res.stdout || "").trim();
+    if (/already in progress|container is running/i.test(detail)) return;
+    const missing = res.exitCode === 0 || /No such container/i.test(detail);
+    if (missing && !timedOut) return;
+    failure = missing ? null : detail;
+  }
+  if (failure !== null) {
+    console.warn(
+      JSON.stringify({
+        event: "testlab.fullmag_provisioner.helper_container_removal_failed",
+        container: name,
+        error: failure.slice(0, 400),
+      }),
+    );
+  }
+}
+
+/** Runs one hardened, networkless helper container and never leaves it behind. */
+async function runHelperContainer({
+  role,
+  packagesVolume,
+  image,
+  scriptArgs = [],
+  cwd,
+  execCommand,
+  sleep = defaultSleep,
+}) {
+  const { script, timeoutMs, readonly, forceRemove } = HELPERS[role];
+  const name = `fullmagvalid-${role}-${randomUUID()}`;
+  let exitCode = null;
+  try {
+    const res = await execCommand(
+      "docker",
+      [
+        "run",
+        "--rm",
+        "--name",
+        name,
+        "--label",
+        `${HELPER_LABEL}=${role}`,
+        "--user",
+        HELPER_USER,
+        "--network",
+        "none",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--pids-limit",
+        "64",
+        "--memory",
+        "256m",
+        "-e",
+        "NVIDIA_VISIBLE_DEVICES=void",
+        "--mount",
+        `type=volume,src=${packagesVolume},dst=/opt/fullmag/shared-backend${readonly ? ",readonly" : ""},volume-nocopy`,
+        "--entrypoint",
+        HELPER_PYTHON,
+        image,
+        "-B",
+        "-c",
+        script,
+        ...scriptArgs,
+      ],
+      // The Docker client forwards SIGTERM to the container and may keep waiting; SIGKILL ends it.
+      { cwd, timeoutMs, killSignal: "SIGKILL" },
+    );
+    exitCode = res.exitCode;
+    return res;
+  } finally {
+    if (exitCode !== 0) {
+      await removeHelperContainer({
+        name,
+        force: forceRemove,
+        timedOut: exitCode === EXIT_TIMED_OUT,
+        execCommand,
+        sleep,
+      });
+    }
+  }
+}
+
+/**
+ * True only for this provisioner's own helper that never started and whose client must be dead.
+ * Helpers from releases without the label are recognized by their exact embedded script.
+ */
+function isAbandonedHelper(doc, packagesVolume, nowMs) {
+  const config = doc?.Config;
+  const state = doc?.State;
+  if (!config || !state || !Array.isArray(config.Cmd) || !Array.isArray(doc.Mounts)) return false;
+  const label = config.Labels?.[HELPER_LABEL];
+  const helper =
+    label === undefined
+      ? Object.values(HELPERS).find((h) => h.script === config.Cmd[2])
+      : Object.hasOwn(HELPERS, label)
+        ? HELPERS[label]
+        : undefined;
+  return (
+    helper !== undefined &&
+    state.Status === "created" &&
+    String(state.StartedAt).startsWith("0001-01-01T00:00:00") &&
+    doc.HostConfig?.AutoRemove === true &&
+    config.User === HELPER_USER &&
+    config.Entrypoint?.length === 1 &&
+    config.Entrypoint[0] === HELPER_PYTHON &&
+    config.Cmd[0] === "-B" &&
+    config.Cmd[1] === "-c" &&
+    doc.Mounts.length === 1 &&
+    doc.Mounts[0].Type === "volume" &&
+    doc.Mounts[0].Name === packagesVolume &&
+    nowMs - Date.parse(doc.Created) > helper.timeoutMs + HELPER_AGE_MARGIN_MS
+  );
+}
+
+/**
+ * Removes own never-started helpers left by a previous process or created after a client timeout.
+ * A loaded daemon may need longer than `HELPER_REMOVE_DELAYS_MS` to create them, so callers repeat it.
+ */
+export async function sweepNeverStartedHelpers({
+  packagesVolume,
+  execCommand = defaultBuildExecCommand,
+  now = () => Date.now(),
+}) {
+  const psRes = await execCommand(
+    "docker",
+    [
+      "ps",
+      "--all",
+      "--no-trunc",
+      "--filter",
+      "status=created",
+      "--filter",
+      `volume=${packagesVolume}`,
+      "--format",
+      "{{.ID}}",
+    ],
+    { timeoutMs: 10_000 },
+  );
+  const ids = psRes.exitCode === 0 ? psRes.stdout.split(/\s+/).filter((id) => SHA256_RE.test(id)) : [];
+  const deadline = now() + SWEEP_BUDGET_MS;
+  const removed = [];
+  // One container per call: a single stuck container must not block the others on a loaded daemon.
+  for (const id of ids) {
+    if (now() > deadline) break;
+    const inspRes = await execCommand("docker", ["container", "inspect", id], { timeoutMs: 5_000 });
+    let doc = null;
+    try {
+      doc = JSON.parse(inspRes.stdout)[0];
+    } catch {
+      continue;
+    }
+    if (doc?.Id !== id || !isAbandonedHelper(doc, packagesVolume, now())) continue;
+    // No --force: the daemon refuses if the container started after the inspection.
+    const rmRes = await execCommand("docker", ["rm", id], { timeoutMs: 15_000 });
+    if (rmRes.exitCode === 0) removed.push(id);
+  }
+  if (removed.length > 0) {
+    console.log(
+      JSON.stringify({
+        event: "testlab.fullmag_provisioner.helper_containers_swept",
+        containers: removed.map((id) => id.slice(0, 12)),
+      }),
+    );
+  }
+  return removed;
+}
+
+/** Scan state shared by every inventory scan of one provisioner process. */
+export function createInventoryScanState() {
+  return { queue: Promise.resolve(), timeouts: 0, retryAt: 0, packages: [] };
+}
+
+/** Runs scan helpers one at a time; returns null while backing off after a client timeout. */
+function runScanHelper({ scanState, now, ...helper }) {
+  const run = scanState.queue.then(async () => {
+    if (now() < scanState.retryAt) return null;
+    const res = await runHelperContainer({ role: "inventory-scan", ...helper });
+    if (res.exitCode === EXIT_TIMED_OUT) {
+      const backoffMs = Math.min(SCAN_BACKOFF_BASE_MS * 2 ** scanState.timeouts, SCAN_BACKOFF_MAX_MS);
+      scanState.timeouts += 1;
+      scanState.retryAt = now() + backoffMs;
+      console.warn(
+        JSON.stringify({
+          event: "testlab.fullmag_provisioner.inventory_scan_timeout",
+          consecutive_timeouts: scanState.timeouts,
+          backoff_ms: backoffMs,
+        }),
+      );
+    } else {
+      scanState.timeouts = 0;
+      scanState.retryAt = 0;
+    }
+    return res;
+  });
+  scanState.queue = run.catch(() => {});
+  return run;
+}
+
 export function resolveMaxBuiltVersions(raw) {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_MAX_BUILT_VERSIONS;
@@ -217,10 +463,10 @@ export function resolveMaxBuiltBytes(raw) {
   return Math.trunc(parsed);
 }
 
+// Ref'd on purpose: the startup scan awaits this before any other timer keeps the process alive.
 function defaultSleep(ms) {
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 
@@ -435,6 +681,8 @@ export async function scanBuiltPackages({
   gitMetaCache = new Map(),
   lastCleanup = null,
   storageContext = null,
+  scanState = createInventoryScanState(),
+  sleep = defaultSleep,
   now = () => Date.now(),
 }) {
   const ctx = storageContext ?? (await resolveSharedStorageContext({ mainRepo, execCommand }));
@@ -459,6 +707,7 @@ export async function scanBuiltPackages({
 
   let rawPackages = [];
   if (packagesVolumeValid) {
+    await sweepNeverStartedHelpers({ packagesVolume: ctx.volumes.packages, execCommand, now });
     let scanRes = null;
     const runningSlotBackend = await findRunningValidSlotBackendContainer({ slots, execCommand });
     if (runningSlotBackend) {
@@ -470,37 +719,17 @@ export async function scanBuiltPackages({
     } else {
       const devImage = await findLocalDevBackendImage({ execCommand });
       if (devImage) {
-        scanRes = await execCommand(
-          "docker",
-          [
-            "run",
-            "--rm",
-            "--user",
-            "65532:65532",
-            "--network",
-            "none",
-            "--read-only",
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges:true",
-            "--pids-limit",
-            "64",
-            "--memory",
-            "256m",
-            "-e",
-            "NVIDIA_VISIBLE_DEVICES=void",
-            "--mount",
-            `type=volume,src=${ctx.volumes.packages},dst=/opt/fullmag/shared-backend,readonly,volume-nocopy`,
-            "--entrypoint",
-            "/usr/local/bin/python3",
-            devImage,
-            "-B",
-            "-c",
-            SCAN_ARTIFACTS_PY,
-          ],
-          { cwd: mainRepo, timeoutMs: 30_000 },
-        );
+        scanRes = await runScanHelper({
+          scanState,
+          now,
+          packagesVolume: ctx.volumes.packages,
+          image: devImage,
+          cwd: mainRepo,
+          execCommand,
+          sleep,
+        });
+        // A timed-out or deferred scan says nothing about the store: keep the last known list.
+        if (scanRes?.exitCode !== 0) rawPackages = scanState.packages;
       }
     }
 
@@ -508,6 +737,7 @@ export async function scanBuiltPackages({
       const parsed = parseLastJsonLine(scanRes.stdout);
       if (parsed && Array.isArray(parsed.packages)) {
         rawPackages = parsed.packages;
+        scanState.packages = rawPackages;
       }
     }
   }
@@ -638,6 +868,7 @@ export async function runPostBuildCleanup({
   diskProbe = null,
   gitMetaCache = new Map(),
   storageContext = null,
+  scanState = createInventoryScanState(),
   sleep = defaultSleep,
   retryDelaysMs = [10_000, 10_000],
   now = () => Date.now(),
@@ -702,39 +933,15 @@ export async function runPostBuildCleanup({
         const attempts = 1 + (Array.isArray(retryDelaysMs) ? retryDelaysMs.length : 0);
         for (let i = 0; i < attempts; i += 1) {
           const collectRes = devImage
-            ? await execCommand(
-                "docker",
-                [
-                  "run",
-                  "--rm",
-                  "--user",
-                  "65532:65532",
-                  "--network",
-                  "none",
-                  "--read-only",
-                  "--cap-drop",
-                  "ALL",
-                  "--security-opt",
-                  "no-new-privileges:true",
-                  "--pids-limit",
-                  "64",
-                  "--memory",
-                  "256m",
-                  "-e",
-                  "NVIDIA_VISIBLE_DEVICES=void",
-                  "--mount",
-                  `type=volume,src=${ctx.volumes.packages},dst=/opt/fullmag/shared-backend,volume-nocopy`,
-                  "--entrypoint",
-                  "/usr/local/bin/python3",
-                  devImage,
-                  "-B",
-                  "-c",
-                  COLLECT_SHARED_STORE_PY,
-                  String(safeMaxVersions),
-                  String(safeMaxBytes),
-                ],
-                { cwd: mainRepo, timeoutMs: 900_000 },
-              )
+            ? await runHelperContainer({
+                role: "store-collect",
+                packagesVolume: ctx.volumes.packages,
+                image: devImage,
+                scriptArgs: [String(safeMaxVersions), String(safeMaxBytes)],
+                cwd: mainRepo,
+                execCommand,
+                sleep,
+              })
             : await execCommand(
                 "docker",
                 [
@@ -766,6 +973,9 @@ export async function runPostBuildCleanup({
               for (const key of parsed.evicted) {
                 if (typeof key === "string" && key.trim()) evictedPackageKeys.push(key.trim());
               }
+              scanState.packages = scanState.packages.filter(
+                (item) => !evictedPackageKeys.includes(item?.package_key),
+              );
             }
             stepsSucceeded += 1;
             break;
@@ -890,6 +1100,8 @@ export async function runPostBuildCleanup({
         gitMetaCache,
         lastCleanup: null,
         storageContext: ctx,
+        scanState,
+        sleep,
         now,
       })
     : null;

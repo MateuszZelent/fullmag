@@ -68,6 +68,14 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::coordinator_journal_is_contiguous_idempotent_and_terminal_fenced -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib tests::accepted_task_stop_is_durable_idempotent_and_terminal_after_stopped_event -- --exact
 
+      - name: Verify writer lease publication and bounded API logging
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib writer::tests::nested_leases_publish_the_owner_only_at_the_outer_boundary -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib writer::tests::explicit_writer_finish_reports_failed_durable_publication -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api log_filter_tests::rust_log_sets_the_level_and_unusable_values_keep_info -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api log_filter_tests::verbose_switch_enables_only_the_live_sync_target -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::warning_throttle_admits_each_key_once_per_interval_and_counts_repeats -- --exact
+
       - name: Verify live spatial fields are captured on demand
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api accepted_live_demand::tests::worker_demand_defaults_to_m_and_can_clear_requested_fields -- --exact
@@ -398,6 +406,10 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_project_storage::tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api scene_draft_tests:: --no-fail-fast
           cargo test --locked -p fullmag-workspace --lib kv_round_trips_and_clear_history_keeps_items
+          cargo test --locked -p fullmag-api --bin fullmag-api live_output_storage_tests:: --no-fail-fast
+          cargo test --locked -p fullmag-api --bin fullmag-api run_result_preview_tests:: --no-fail-fast
+          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::thumbnail::tests:: --no-fail-fast
+          cargo test --locked -p fullmag-workspace-inspect --lib an_accepted_run_folder_is_named_after_its_results_container
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_study_worker::accepted_live_field_cadence_tests:: --no-fail-fast
           cargo test -p fullmag-plan --lib preparation::tests::fdm_
           cargo test -p fullmag-api --bin fullmag-api docker_startup::tests
@@ -432,7 +444,7 @@ jobs:
           cargo test --locked -p fullmag-runner --lib run_performance
           cargo test --locked -p fullmag-runner --lib performance_observes_each_numerical_settle_but_not_hysteresis_progress
           PYTHONPATH=scripts python3 -B -m unittest test_report_run_performance
-          PYTHONPATH=scripts python3 -B -m unittest test_docker_volume_receipts.VolumeReceiptTests.test_step_csv_opt_in_reaches_only_the_backend_and_is_pinned
+          PYTHONPATH=scripts python3 -B -m unittest test_docker_volume_receipts.VolumeReceiptTests.test_optional_controls_reach_only_the_backend_and_are_pinned
           cargo test -p fullmag-api --bin fullmag-api accepted_fem_study_worker::source_contract_tests
           cargo test -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_study_worker::source_contract_tests
           cargo test -p fullmag-api --bin fullmag-api live_scene_preparation::tests
@@ -748,6 +760,7 @@ jobs:
           cargo test -p fullmag-plan fem_eigen_floquet_dynamic_demag_requires_explicit_airbox_cpu_path --lib
           cargo test -p fullmag-runner shared_domain_modal_scope_rejects_uncertified_local_tangent_terms --lib
           cargo test -p fullmag-runner material_identity_tests --lib
+          cargo test -p fullmag-runner relaxation_certificate_ --lib
           cargo test -p fullmag-runner shared_domain_payload_omits_zero_anisotropy_after_certified_linearization --lib
 
       - name: Run scene periodic boundary intent contracts

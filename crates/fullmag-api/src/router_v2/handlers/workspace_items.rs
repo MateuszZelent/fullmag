@@ -853,9 +853,9 @@ fn live_status(item: &Item) -> ItemStatus {
 /// Which items have a preview image, and where a result folder gets one.
 ///
 /// A project owns its stored preview (`project/preview/thumb.png`). A result
-/// folder has no image of its own: it shows the stored preview of the project
-/// named in its run manifest, and only that; a script run or a folder without
-/// a manifest has none, and nothing is rendered in its place.
+/// of a run that finished in this API owns the session preview stored then.
+/// Any other result shows the stored preview of the project named in its run
+/// manifest, and only that; without one it has none and nothing is rendered.
 pub(crate) struct Thumbnails {
     own: HashSet<i64>,
     /// Stored preview owner by stable project id.

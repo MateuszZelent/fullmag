@@ -38,6 +38,24 @@ po ACK. Błąd późniejszego zapisu defaults/archiwum nie uruchamia ponownego t
 Zastąpienie aktywnej symulacji albo dirty dokumentu wymaga jawnego zaznaczenia potwierdzenia.
 Natywny wybór katalogu jest osobnym adapterem desktopu; przeglądarka wpisuje ścieżkę hosta.
 
+### Run z UI bez podanego katalogu i historia wyników
+
+Pojedynczy Solve i batch stosują tę samą regułę. Gdy projekt nie ma `OutputStorage` albo
+`output_dir`, API przed przyjęciem runu wpisuje do `ProblemIR` ścieżkę
+`<output_parent>/<nazwa>.zarr` (`.results` dla HDF5). Nazwą jest basename skryptu, a bez
+skryptu nazwa sceny. Ścieżka względna bez katalogu źródłowego jest liczona od `output_parent`.
+Worker i odzyskiwanie czytają ścieżkę z przyjętego wejścia, więc późniejsza zmiana defaults
+jej nie przesuwa. Wyniki nowych runów nie trafiają do magazynu sesji. Fallback
+`<store>/project-results` pozostaje wyłącznie dla runów przyjętych wcześniej. Etap z zapisem
+`txt` bez polityki projektu zachowuje dotychczasową trasę, bo katalog wyników nie ma tego formatu.
+Gdy bazy użytkownika nie da się odczytać, używany jest wbudowany `output_parent` z ostrzeżeniem w logu.
+
+Po zapisaniu końcowego `fullmag-run.json` worker dopisuje katalog do `workspace.db` jako
+`result`, także dla runu nieudanego lub anulowanego. API dodaje miniaturę: zrzut widoku 3D
+z przeglądarki albo render geometrii. Późniejszy zrzut zastępuje ją tylko dla tego samego runu
+i niezmienionej geometrii. Oba zapisy są pomocnicze: ich błąd trafia do logu i nie zmienia
+statusu runu ani opublikowanych danych.
+
 Dokument projektu `.fms` zachowuje scenę, skrypt i politykę, a nie zastępuje katalogu
 wyników. Nowy dokument jest przygotowywany w pamięci po utworzeniu sesji; jego trwały Save
 pozostaje osobną czynnością użytkownika.
