@@ -259,6 +259,7 @@ int run_projected_gradient_bb_step(
         previous_h_demag = ctx.demag.h_xyz;
         previous_h_eff = ctx.effective_field.h_xyz;
     }
+    const auto chord = cpu_minimizer_chord(ctx, previous_m);
     std::vector<double> previous_gradient;
     double g_norm_sq = 0.0;
     bool current_gradient_valid = false;
@@ -361,7 +362,8 @@ int run_projected_gradient_bb_step(
                 previous_m,
                 descent_direction,
                 trial_step,
-                trial_m);
+                trial_m,
+                chord.unit_sphere());
             if (ctx.frozen_spins.enabled()) {
                 ctx.frozen_spins.project_onto_reference(trial_m);
             }
@@ -417,7 +419,8 @@ int run_projected_gradient_bb_step(
                     last_direct_difference,
                     accepted_direct_difference,
                     last_armijo_increment_rhs_j,
-                    error);
+                    error,
+                    chord);
                 refined_evaluation = refined_evaluation ||
                     ctx.demag.call_count != demag_calls_before_armijo;
             }

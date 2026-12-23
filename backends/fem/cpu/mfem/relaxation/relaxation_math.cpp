@@ -1,6 +1,7 @@
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
 #include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "fem_common.hpp"
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
@@ -78,6 +79,32 @@ bool all_finite(const std::vector<double> &values)
         values.begin(),
         values.end(),
         [](double value) { return std::isfinite(value); });
+}
+
+// Request the Poisson residual norm only for line-search snapshots.
+class ScopedPoissonErrorNorm {
+public:
+    explicit ScopedPoissonErrorNorm(Context &ctx)
+        : requested_(ctx.poisson_demag.residual_dual_norm_requested), previous_(requested_)
+    {
+        requested_ = true;
+    }
+
+    ~ScopedPoissonErrorNorm() { requested_ = previous_; }
+
+    ScopedPoissonErrorNorm(const ScopedPoissonErrorNorm &) = delete;
+    ScopedPoissonErrorNorm &operator=(const ScopedPoissonErrorNorm &) = delete;
+
+private:
+    bool &requested_;
+    bool previous_;
+};
+
+// The operator admits a bound, but the current field was solved without it.
+bool poisson_error_norm_missing(const Context &ctx)
+{
+    return ctx.demag.enabled && !ctx.poisson_demag.error_inverse_diagonal.empty() &&
+        !demag_poisson_error_norm_available(ctx);
 }
 
 int set_relaxation_magnetization_state(
@@ -1251,10 +1278,11 @@ std::vector<double> retracted_step(
     const Context &ctx,
     const std::vector<double> &m_xyz,
     const std::vector<double> &direction_xyz,
-    double step_size)
+    double step_size,
+    bool preserve_rounded_base)
 {
     std::vector<double> trial;
-    retracted_step_into(ctx, m_xyz, direction_xyz, step_size, trial);
+    retracted_step_into(ctx, m_xyz, direction_xyz, step_size, trial, preserve_rounded_base);
     return trial;
 }
 
@@ -1263,7 +1291,8 @@ void retracted_step_into(
     const std::vector<double> &m_xyz,
     const std::vector<double> &direction_xyz,
     double step_size,
-    std::vector<double> &trial_xyz)
+    std::vector<double> &trial_xyz,
+    bool preserve_rounded_base)
 {
     if (m_xyz.size() != direction_xyz.size() || m_xyz.size() % 3u != 0u) {
         trial_xyz.assign(
@@ -1282,6 +1311,12 @@ void retracted_step_into(
         const double x = m_xyz[base + 0] + step_size * direction_xyz[base + 0];
         const double y = m_xyz[base + 1] + step_size * direction_xyz[base + 1];
         const double z = m_xyz[base + 2] + step_size * direction_xyz[base + 2];
+        // A rounded zero update is the identity on this control. Normalizing
+        // it again can create a spurious chord even when the step is zero.
+        if (preserve_rounded_base && x == m_xyz[base] && y == m_xyz[base + 1] &&
+            z == m_xyz[base + 2]) {
+            continue;
+        }
         const double norm = std::sqrt(x * x + y * y + z * z);
         if (!std::isfinite(norm) || norm <= 0.0) {
             const double invalid = std::numeric_limits<double>::quiet_NaN();
@@ -1360,6 +1395,7 @@ int upload_and_snapshot(
     }
     stats.relaxation_state_upload_wall_time_ns += state_upload_wall_time_ns;
     reset_demag_poisson_hypre_initial_guess(ctx);
+    const ScopedPoissonErrorNorm error_norm(ctx);
     if (!context_snapshot_stats_mfem(ctx, stats, error)) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
@@ -1394,6 +1430,7 @@ int fresh_line_search_snapshot(
 {
 #if FULLMAG_HAS_MFEM_STACK
     reset_demag_poisson_hypre_initial_guess(ctx);
+    const ScopedPoissonErrorNorm error_norm(ctx);
     if (!context_snapshot_stats_mfem(ctx, stats, error)) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
@@ -1505,7 +1542,7 @@ bool take_pgbb_accepted_stats(Context &ctx, fullmag_fem_step_stats &stats)
     PoissonOperatorDependencyKey poisson_key{};
     OperatorDependencyKey exchange_key{};
     std::array<uint64_t, 32> scalars{};
-    if (!valid || !ctx.relaxation.cached_current_stats_valid ||
+    if (!valid || !ctx.relaxation.cached_current_stats_valid || poisson_error_norm_missing(ctx) ||
         !pgbb_accepted_guard_inputs(ctx, poisson_key, exchange_key, scalars) ||
         poisson_key != guard.poisson_key || exchange_key != guard.exchange_key ||
         scalars != guard.scalars ||

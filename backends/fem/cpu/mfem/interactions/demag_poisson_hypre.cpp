@@ -8,6 +8,7 @@
 #include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
 #include "core/demag_linear_solve_validation.hpp"
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
 #include "cpu/mfem/runtime/mpi_init.hpp"
@@ -254,6 +255,7 @@ bool solve_demag_poisson_hypre(
     ctx.poisson_demag.last_setup_wall_time_ns = 0;
     ctx.poisson_demag.last_solver_apply_wall_time_ns = 0;
     ctx.poisson_demag.last_solver_setup_reused = ctx.poisson_demag.solver_setup;
+    ctx.poisson_demag.last_residual_dual_norm = std::numeric_limits<double>::quiet_NaN();
     auto *A_bc = static_cast<mfem::SparseMatrix *>(ctx.poisson_demag.poisson_bc_op);
     if (A_bc == nullptr) {
         error = "Poisson BC-eliminated operator is null during Hypre solve";
@@ -418,6 +420,7 @@ bool solve_demag_poisson_hypre(
         ctx.poisson_demag.cached_hypre_preconditioner = staged_preconditioner;
         ctx.poisson_demag.cached_hypre_solver = staged_solver;
         ctx.poisson_demag.solver_setup = true;
+        build_demag_poisson_error_weights(ctx);
         ctx.poisson_demag.setup_count += 1;
         ctx.poisson_demag.setup_count_current_step += 1;
         ctx.poisson_demag.last_setup_wall_time_ns = elapsed_ns(setup_wall_start);
@@ -616,7 +619,12 @@ bool solve_demag_poisson_hypre(
             ? absolute_residual
             : result.relative_residual * rhs_norm)
         : 0.0;
-    result.relative_tolerance = rel_tol;
+    // With a residual norm in the acceptance bound, a tighter solve is best
+    // effort: its actual error is charged and the configured tolerance still
+    // rejects the solve. Without that norm the requested target is mandatory.
+    result.relative_tolerance = ctx.poisson_demag.residual_dual_norm_requested &&
+            !ctx.poisson_demag.error_inverse_diagonal.empty()
+        ? configured : rel_tol;
     result.has_absolute_tolerance = ctx.demag.solver.has_absolute_tolerance != 0;
     result.absolute_tolerance = ctx.demag.solver.absolute_tolerance;
     result.max_iterations = ctx.demag.solver.max_iterations;
@@ -631,6 +639,10 @@ bool solve_demag_poisson_hypre(
     trace_hypre_error("essential values finalization");
     solved_solution = &x_par;
     poisson_hypre_workspace->x_par_contains_solution = true;
+    if (ctx.poisson_demag.residual_dual_norm_requested) {
+        ctx.poisson_demag.last_residual_dual_norm = demag_poisson_error_norm(
+            ctx, audited_host_read(rhs_bc), audited_host_read(x_par));
+    }
 
     return true;
 #else

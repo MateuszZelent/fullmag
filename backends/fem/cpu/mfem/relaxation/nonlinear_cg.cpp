@@ -110,6 +110,7 @@ bool retry_nonlinear_cg_line_search_with_restart(
     const std::vector<double> &previous_m,
     const std::vector<double> &previous_h_demag,
     const std::vector<double> &previous_h_eff,
+    const CpuArmijoChordModel &chord,
     const std::vector<double> &previous_gradient,
     const std::vector<double> &previous_preconditioned_gradient,
     const fullmag_fem_step_stats &current_stats,
@@ -151,7 +152,9 @@ bool retry_nonlinear_cg_line_search_with_restart(
         while (true) {
             {
                 ScopedPhaseTimer timer(&profile_stats.relaxation_retraction_wall_time_ns);
-                trial_m = relaxation::retracted_step(ctx, previous_m, direction, trial_step);
+                trial_m = relaxation::retracted_step(
+                    ctx, previous_m, direction, trial_step,
+                    chord.unit_sphere());
             }
             if (track_representable_trial(
                     ctx,
@@ -201,7 +204,8 @@ bool retry_nonlinear_cg_line_search_with_restart(
                     armijo_state.last_difference,
                     armijo_state.accepted_difference,
                     armijo_state.last_increment_rhs_j,
-                    error);
+                    error,
+                    chord);
             }
             if (!error.empty() || ctx.interrupt.step_interrupted) {
                 const bool interrupted = ctx.interrupt.step_interrupted;
@@ -238,6 +242,7 @@ bool retry_nonlinear_cg_line_search_with_raw_gradient_restart(
     const std::vector<double> &previous_m,
     const std::vector<double> &previous_h_demag,
     const std::vector<double> &previous_h_eff,
+    const CpuArmijoChordModel &chord,
     const std::vector<double> &previous_gradient,
     const fullmag_fem_step_stats &current_stats,
     std::vector<double> &direction,
@@ -278,7 +283,9 @@ bool retry_nonlinear_cg_line_search_with_raw_gradient_restart(
     while (true) {
         {
             ScopedPhaseTimer timer(&profile_stats.relaxation_retraction_wall_time_ns);
-            trial_m = relaxation::retracted_step(ctx, previous_m, direction, trial_step);
+            trial_m = relaxation::retracted_step(
+                ctx, previous_m, direction, trial_step,
+                chord.unit_sphere());
         }
         if (track_representable_trial(
                 ctx,
@@ -328,7 +335,8 @@ bool retry_nonlinear_cg_line_search_with_raw_gradient_restart(
                 armijo_state.last_difference,
                 armijo_state.accepted_difference,
                 armijo_state.last_increment_rhs_j,
-                error);
+                error,
+                chord);
         }
         if (!error.empty() || ctx.interrupt.step_interrupted) {
             const bool interrupted = ctx.interrupt.step_interrupted;
@@ -475,6 +483,7 @@ int run_nonlinear_cg_step(
         previous_h_demag = ctx.demag.h_xyz;
         previous_h_eff = ctx.effective_field.h_xyz;
     }
+    const auto chord = cpu_minimizer_chord(ctx, previous_m);
     std::vector<double> previous_gradient;
     double g_norm_sq = 0.0;
     bool current_gradient_valid = false;
@@ -555,7 +564,9 @@ int run_nonlinear_cg_step(
     while (true) {
         {
             ScopedPhaseTimer timer(&profile_stats.relaxation_retraction_wall_time_ns);
-            trial_m = relaxation::retracted_step(ctx, previous_m, direction, trial_step);
+            trial_m = relaxation::retracted_step(
+                ctx, previous_m, direction, trial_step,
+                chord.unit_sphere());
         }
         if (track_representable_trial(
                 ctx,
@@ -604,7 +615,8 @@ int run_nonlinear_cg_step(
                 armijo_state.last_difference,
                 armijo_state.accepted_difference,
                 armijo_state.last_increment_rhs_j,
-                error);
+                error,
+                chord);
         }
         if (!error.empty() || ctx.interrupt.step_interrupted) {
             const bool interrupted = ctx.interrupt.step_interrupted;
@@ -638,6 +650,7 @@ int run_nonlinear_cg_step(
                 previous_m,
                 previous_h_demag,
                 previous_h_eff,
+                chord,
                 previous_gradient,
                 previous_preconditioned_gradient,
                 current_stats,
@@ -661,6 +674,7 @@ int run_nonlinear_cg_step(
                 previous_m,
                 previous_h_demag,
                 previous_h_eff,
+                chord,
                 previous_gradient,
                 current_stats,
                 direction,

@@ -8,6 +8,13 @@ import sys
 import tempfile
 
 
+def build_jobs(environment):
+    """Scale native compilation to the container budget, at about 3 GiB per CUDA job."""
+    cpus = int(environment.get("FULLMAG_DOCKER_CPU_MILLIS", "0")) // 1000
+    memory_gib = int(environment.get("FULLMAG_DOCKER_MEMORY_BYTES", "0")) // 1024 ** 3
+    return max(2, min(cpus, memory_gib // 3))
+
+
 def main(snapshot, arch):
     source = Path("/opt/fullmag/source")
     temporary = Path("/build/verification/authoring-contracts/tmp")
@@ -20,7 +27,7 @@ def main(snapshot, arch):
                "fem_mesh_space_preparation_contract", "fem_plan_fields_contract",
                "fem_contract_validation", "fem_relaxation_operator_contract",
                "fem_stage_completion_contract", "fem_rk_explicit_contract",
-               "fem_ni_prism_pgbb_contract")
+               "fem_pgbb_sphere_chord_contract", "fem_ni_prism_pgbb_contract")
     with tempfile.TemporaryDirectory(dir=temporary, prefix="relaxation-") as name:
         build = Path(name)
         directory = build / "backends/fem"
@@ -36,7 +43,8 @@ def main(snapshot, arch):
             "-DFULLMAG_CUDSS_ROOT=" + os.environ.get("FULLMAG_CUDSS_ROOT", ""),
             "-DMKLROOT=" + os.environ.get("MKLROOT", ""),
         ], check=True)
-        subprocess.run(["cmake", "--build", name, "--parallel", "2", "--target", *targets], check=True)
+        subprocess.run(["cmake", "--build", name, "--parallel", str(build_jobs(os.environ)),
+                        "--target", *targets], check=True)
         environment = dict(os.environ, LD_LIBRARY_PATH=str(directory) + ":" + os.environ["LD_LIBRARY_PATH"])
         for artifact in ("libfullmag_fem.so", *targets):
             with (directory / artifact).open("rb") as stream:

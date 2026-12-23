@@ -120,6 +120,7 @@ set(FEM_SOURCES
     cpu/mfem/interactions/demag_poisson_cache.cpp
     cpu/mfem/interactions/demag_poisson_dependency.cpp
     cpu/mfem/interactions/demag_poisson_energy.cpp
+    cpu/mfem/interactions/demag_poisson_error_bound.cpp
     cpu/mfem/interactions/demag_poisson_field.cpp
     cpu/mfem/interactions/demag_poisson_hypre.cpp
     cpu/mfem/interactions/demag_poisson_lifecycle.cpp
@@ -1538,6 +1539,10 @@ add_fem_source_facade_contract(
 )
 if(FULLMAG_USE_MFEM_STACK)
     add_fem_source_facade_contract(
+        fem_pgbb_sphere_chord_contract
+        tests/pgbb_sphere_chord_contract.cpp
+    )
+    add_fem_source_facade_contract(
         fem_ni_prism_pgbb_contract
         tests/ni_prism_pgbb_contract.cpp
     )
@@ -1551,18 +1556,21 @@ if(FULLMAG_USE_MFEM_STACK)
         FULLMAG_NI_PRISM_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/ni_prism_r47.txt"
     )
     if(TARGET MFEM::mfem)
+        target_link_libraries(fem_pgbb_sphere_chord_contract PRIVATE MFEM::mfem)
         target_link_libraries(fem_ni_prism_pgbb_contract PRIVATE MFEM::mfem)
         target_link_libraries(fem_relaxation_energy_derivative_contract PRIVATE MFEM::mfem)
         target_link_libraries(fem_relaxation_operator_contract PRIVATE MFEM::mfem)
     else()
         target_link_libraries(fem_relaxation_energy_derivative_contract PRIVATE mfem)
         target_link_libraries(fem_relaxation_operator_contract PRIVATE mfem)
+        target_link_libraries(fem_pgbb_sphere_chord_contract PRIVATE mfem)
         target_link_libraries(fem_ni_prism_pgbb_contract PRIVATE mfem)
     endif()
 endif()
 if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA)
     target_link_libraries(fem_relaxation_energy_derivative_contract PRIVATE CUDA::cudart)
     target_link_libraries(fem_relaxation_operator_contract PRIVATE CUDA::cudart)
+    target_link_libraries(fem_pgbb_sphere_chord_contract PRIVATE CUDA::cudart)
     target_link_libraries(fem_ni_prism_pgbb_contract PRIVATE CUDA::cudart)
 endif()
 add_fem_source_facade_contract(

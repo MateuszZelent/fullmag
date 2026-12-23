@@ -12,6 +12,7 @@
 #include "cpu/mfem/interactions/exchange_energy_difference.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/relaxation/compensated_increment.hpp"
 #include "cpu/mfem/runtime/interrupt.hpp"
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
@@ -80,7 +81,8 @@ relaxation::EnergyDifference exchange_energy_difference(
     const std::vector<double> &base_m_xyz,
     const std::vector<double> &trial_m_xyz,
     bool allow_interrupt,
-    std::string &error)
+    std::string &error,
+    bool compensated)
 {
     error.clear();
     if (base_m_xyz.empty() || base_m_xyz.size() % 3u != 0u ||
@@ -129,6 +131,31 @@ relaxation::EnergyDifference exchange_energy_difference(
     applied.UseDevice(use_device);
 
     relaxation::EnergyDifference result;
+    relaxation::CompensatedIncrement work;
+    relaxation::CompensatedIncrement row_error;
+    const int *offsets = nullptr;
+    const int *columns = nullptr;
+    const double *values = nullptr;
+    if (compensated) {
+        const auto &matrix = exchange_form->SpMat();
+        if (!matrix.Finalized()) {
+            error = "CPU/MFEM exchange row arithmetic requires the finalized stiffness CSR";
+            return invalid_exchange_difference();
+        }
+        offsets = matrix.HostReadI();
+        if (offsets == nullptr) {
+            error = "CPU/MFEM exchange row offsets unavailable";
+            return invalid_exchange_difference();
+        }
+        if (offsets[node_count] > 0) {
+            columns = matrix.HostReadJ();
+            values = matrix.HostReadData();
+            if (columns == nullptr || values == nullptr) {
+                error = "CPU/MFEM exchange row operands unavailable";
+                return invalid_exchange_difference();
+            }
+        }
+    }
     for (std::size_t component = 0; component < 3u; ++component) {
         double *difference_host = audited_host_write(difference);
         double *sum_host = audited_host_write(sum);
@@ -149,6 +176,30 @@ relaxation::EnergyDifference exchange_energy_difference(
             error = "CPU/MFEM polarized exchange difference interrupted";
             return invalid_exchange_difference();
         }
+        if (compensated) {
+            const auto *s = audited_host_read(difference);
+            const auto *ksum = audited_host_read(applied);
+            for (int i = 0; i < node_count; ++i) {
+                const double term = s[i] * ksum[i];
+                work.add(term);
+                result.absolute_term_sum_joules += std::abs(term);
+                if (s[i] == 0.0) {
+                    continue;
+                }
+                // Bound the products inside the row. Using only |K(m+t)|
+                // misses their cancellation near a spatially uniform state.
+                double scale = 0.0;
+                for (int p = offsets[i]; p < offsets[i + 1]; ++p) {
+                    const auto j = 3u * static_cast<std::size_t>(columns[p]) + component;
+                    scale += std::abs(values[p]) *
+                        (std::abs(base_m_xyz[j]) + std::abs(trial_m_xyz[j]));
+                }
+                const auto entries = static_cast<std::size_t>(offsets[i + 1] - offsets[i]);
+                row_error.add(relaxation::reduction_roundoff_bound(2u * entries + 4u) *
+                    std::abs(s[i]) * scale);
+            }
+            continue;
+        }
         const auto component_difference =
             polarized_exchange_difference_from_applied_sum(
                 audited_host_read(difference),
@@ -164,9 +215,15 @@ relaxation::EnergyDifference exchange_energy_difference(
         result.absolute_term_sum_joules +=
             component_difference.absolute_term_sum_joules;
     }
-    result.roundoff_bound_joules =
-        relaxation::reduction_roundoff_bound(3u * static_cast<size_t>(ctx.mesh.magnetization_dof_count())) *
-        result.absolute_term_sum_joules;
+    if (compensated) {
+        result.delta_joules = work.value();
+        result.roundoff_bound_joules = work.roundoff() +
+            row_error.value() + row_error.roundoff();
+    } else {
+        result.roundoff_bound_joules =
+            relaxation::reduction_roundoff_bound(3u * static_cast<size_t>(ctx.mesh.magnetization_dof_count())) *
+            result.absolute_term_sum_joules;
+    }
     if (!std::isfinite(result.delta_joules) ||
         !std::isfinite(result.absolute_term_sum_joules) ||
         !std::isfinite(result.roundoff_bound_joules)) {
@@ -176,6 +233,7 @@ relaxation::EnergyDifference exchange_energy_difference(
     return result;
 #else
     (void)allow_interrupt;
+    (void)compensated;
     error = "CPU/MFEM polarized exchange difference requires FULLMAG_USE_MFEM_STACK=ON";
     return invalid_exchange_difference();
 #endif

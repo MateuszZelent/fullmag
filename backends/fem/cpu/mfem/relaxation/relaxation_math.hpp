@@ -144,14 +144,16 @@ std::vector<double> retracted_step(
     const Context &ctx,
     const std::vector<double> &m_xyz,
     const std::vector<double> &direction_xyz,
-    double step_size);
+    double step_size,
+    bool preserve_rounded_base = false);
 
 void retracted_step_into(
     const Context &ctx,
     const std::vector<double> &m_xyz,
     const std::vector<double> &direction_xyz,
     double step_size,
-    std::vector<double> &trial_xyz);
+    std::vector<double> &trial_xyz,
+    bool preserve_rounded_base = false);
 
 int ensure_cpu_mfem_relaxation_lane(
     Context &ctx,
