@@ -6,6 +6,7 @@ import { lazy, Suspense, useId, useRef, useState, type FormEvent } from "react";
 import { ANALYZE_VIEWPORT_MODULE_ID, type AnalysisSource } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
+import { readReport } from "@/kernel/persistence/skyrmionWorkspace";
 import { homeView } from "@/kernel/layout/homeView";
 import type { KernelApi } from "@/kernel/types";
 import type { TrajectoryFormat } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
@@ -156,7 +157,10 @@ export function OpenSavedRunForm({
 }: OpenSavedRunFormProps) {
   const id = useId();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [selectedMode, setMode] = useState<SourceMode>("path");
+  const sessionId = kernel.api?.getActiveSessionId?.() ?? null;
+  const [selectedMode, setMode] = useState<SourceMode>(() =>
+    sessionId && readReport(sessionId)?.open ? "skyrmion" : "path",
+  );
   const mode = selectedMode === "id" && !kernel.savedRun ? "path" : selectedMode;
   const [path, setPath] = useState("");
   const [project, setProject] = useState("");
@@ -270,7 +274,17 @@ export function OpenSavedRunForm({
         </div>
         {mode === "skyrmion" ? (
           <Suspense fallback={<p role="status">Loading Skyrmion report viewer…</p>}>
-            <SkyrmionReportPanel defaultOpen />
+            <SkyrmionReportPanel defaultOpen key={sessionId} sessionId={sessionId} />
+            {sessionId && (
+              <div className="flex flex-wrap gap-fm-2">
+                <Button type="button" onClick={() => void kernel.commands.execute("study.export-state", createCommandContext("menu", kernel))}>
+                  Save Workspace with Results…
+                </Button>
+                <Button type="button" onClick={() => void kernel.commands.execute("study.export-without-results", createCommandContext("menu", kernel))}>
+                  Save without Results…
+                </Button>
+              </div>
+            )}
           </Suspense>
         ) : (
           <>

@@ -1,8 +1,9 @@
 "use client";
 
 import { ChevronRight, Orbit, Upload, X } from "lucide-react";
-import { useCallback, useMemo, useRef, useState, type ChangeEvent, type JSX } from "react";
+import { useCallback, useSyncExternalStore, useMemo, useRef, useState, type ChangeEvent, type JSX } from "react";
 
+import { REPORT_PAGE_SIZE, readReport, subscribeReport, writeReport, type ReportState } from "@/kernel/persistence/skyrmionWorkspace";
 import { ScientificEChart, type ResolvedChartThemePalette } from "@/shared/charts/ScientificEChart";
 import { Button } from "@/shared/ui/Button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui/Tabs";
@@ -90,15 +91,16 @@ function SkyrmionPlot({
   );
 }
 
-function SkyrmionSampleTable({ report }: { readonly report: SkyrmionReport }): JSX.Element {
-  const [page, setPage] = useState(0);
-  const pageSize = 50;
+type ViewProps = { report: SkyrmionReport; state: ReportState; update: (changes: Partial<ReportState>) => void };
+function SkyrmionSampleTable({ report, state, update }: ViewProps): JSX.Element {
+  const { page } = state;
+  const pageSize = REPORT_PAGE_SIZE;
   const pageCount = Math.ceil(report.samples.length / pageSize);
   const reference = useMemo(() => skyrmionReference(report), [report]);
   const first = page * pageSize;
   const samples = report.samples.slice(first, first + pageSize);
   return (
-    <details className="rounded-fm-field border border-fm-subtle bg-fm-field">
+    <details open={state.expanded} onToggle={event => update({ expanded: event.currentTarget.open })} className="rounded-fm-field border border-fm-subtle bg-fm-field">
       <summary className="cursor-pointer rounded-fm-field px-fm-3 py-fm-2 text-fm-xs font-semibold text-fm-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-fm-accent">
         Sample data table ({report.samples.length.toLocaleString("en-US")})
       </summary>
@@ -167,10 +169,10 @@ function SkyrmionSampleTable({ report }: { readonly report: SkyrmionReport }): J
               Samples {first + 1}–{Math.min(first + pageSize, report.samples.length)} of {report.samples.length.toLocaleString("en-US")}
             </span>
             <div className="flex gap-fm-1">
-              <Button disabled={page === 0} onClick={() => setPage((p) => Math.max(0, p - 1))} size="sm" type="button" variant="secondary">
+              <Button disabled={page === 0} onClick={() => update({ page: Math.max(0, page - 1) })} size="sm" type="button" variant="secondary">
                 Previous
               </Button>
-              <Button disabled={page + 1 >= pageCount} onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))} size="sm" type="button" variant="secondary">
+              <Button disabled={page + 1 >= pageCount} onClick={() => update({ page: Math.min(pageCount - 1, page + 1) })} size="sm" type="button" variant="secondary">
                 Next
               </Button>
             </div>
@@ -184,8 +186,8 @@ function SkyrmionSampleTable({ report }: { readonly report: SkyrmionReport }): J
   );
 }
 
-function SkyrmionReportView({ report }: { readonly report: SkyrmionReport }): JSX.Element {
-  const [view, setView] = useState<SkyrmionView>("charge");
+function SkyrmionReportView({ report, state, update }: ViewProps): JSX.Element {
+  const { view } = state;
   const gapCount = useMemo(
     () => report.samples.reduce((count, sample) => count + (hasSkyrmionPosition(sample) ? 0 : 1), 0),
     [report],
@@ -215,7 +217,7 @@ function SkyrmionReportView({ report }: { readonly report: SkyrmionReport }): JS
         </p>
       ) : null}
       <Tabs value={view} onValueChange={(next) => {
-        if (SKYRMION_VIEWS.some((item) => item.id === next)) setView(next as SkyrmionView);
+        if (SKYRMION_VIEWS.some((item) => item.id === next)) update({ view: next as SkyrmionView });
       }}>
         <TabsList aria-label="Skyrmion plot" className="flex-wrap">
           {SKYRMION_VIEWS.map((item) => (
@@ -228,16 +230,21 @@ function SkyrmionReportView({ report }: { readonly report: SkyrmionReport }): JS
           </TabsContent>
         ))}
       </Tabs>
-      <SkyrmionSampleTable report={report} />
+      <SkyrmionSampleTable state={state} update={update} report={report} />
     </div>
   );
 }
 
-export function SkyrmionReportPanel({ defaultOpen = false }: { readonly defaultOpen?: boolean } = {}): JSX.Element {
-  const [open, setOpen] = useState(defaultOpen);
+export function SkyrmionReportPanel({ defaultOpen = false, sessionId }: { readonly defaultOpen?: boolean; sessionId?: string | null } = {}): JSX.Element {
+  const [local, setLocal] = useState<ReportState>({ open: defaultOpen, loaded: null, view: "charge", expanded: false, page: 0 });
+  const state = useSyncExternalStore(subscribeReport, () => sessionId ? readReport(sessionId) ?? local : local, () => local);
+  const { open, loaded } = state;
+  function update(changes: Partial<ReportState>) {
+    if (sessionId) writeReport(sessionId, { ...(readReport(sessionId) ?? local), ...changes });
+    else setLocal(previous => ({ ...previous, ...changes }));
+  }
   const fileInput = useRef<HTMLInputElement | null>(null);
   const requestId = useRef(0);
-  const [loaded, setLoaded] = useState<{ report: SkyrmionReport; filename: string; id: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reading, setReading] = useState(false);
 
@@ -255,7 +262,7 @@ export function SkyrmionReportPanel({ defaultOpen = false }: { readonly defaultO
     setReading(true);
     try {
       const report = parseSkyrmionReport(await file.text());
-      if (id === requestId.current) setLoaded({ report, filename: file.name, id });
+      if (id === requestId.current) update({ loaded: { report, filename: file.name, id }, page: 0 });
     } catch (cause) {
       if (id === requestId.current) {
         const message = cause instanceof Error ? cause.message : "The report could not be read.";
@@ -270,7 +277,7 @@ export function SkyrmionReportPanel({ defaultOpen = false }: { readonly defaultO
     <details
       className="group min-w-0 rounded-fm-section border border-fm-border bg-fm-panel"
       data-slot="skyrmion-report-panel"
-      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onToggle={(event) => update({ open: event.currentTarget.open })}
       open={open}
     >
       <summary className="flex cursor-pointer list-none items-center gap-fm-2 rounded-fm-section px-fm-4 py-fm-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-fm-accent [&::-webkit-details-marker]:hidden">
@@ -299,7 +306,7 @@ export function SkyrmionReportPanel({ defaultOpen = false }: { readonly defaultO
             <Button
               onClick={() => {
                 requestId.current += 1;
-                setLoaded(null);
+                update({ loaded: null, page: 0 });
                 setError(null);
                 setReading(false);
               }}
@@ -321,11 +328,11 @@ export function SkyrmionReportPanel({ defaultOpen = false }: { readonly defaultO
         {loaded ? (
           <>
             <p className="break-all text-fm-xs text-fm-secondary" role="status">{loaded.filename}</p>
-            <SkyrmionReportView key={loaded.id} report={loaded.report} />
+            <SkyrmionReportView state={state} update={update} key={loaded.id} report={loaded.report} />
           </>
         ) : !reading ? (
           <p className="text-fm-xs text-fm-muted">
-            Open a fullmag.skyrmion.v1 JSON file from the analysis script. The file stays in this browser.
+            Open a fullmag.skyrmion.v1 JSON file from the analysis script. Full workspace archives include the report data.
           </p>
         ) : null}
       </div>

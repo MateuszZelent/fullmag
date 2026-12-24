@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from "../api/apiTypes";
 import type { CommandContext } from "../commands/commandTypes";
+import { homeView } from "../layout/homeView";
 import { isAnalyzeViewportModule } from "../layout/LayoutController";
 import {
   DEFAULT_LAYOUT,
@@ -68,6 +69,7 @@ export function exportControlRoomUiState(
   context: Pick<CommandContext, "layout">,
 ): JsonObject {
   return {
+    ...(homeView.isOpen() && homeView.getSection() === "analyze" ? { analyze_home: true } : {}),
     kernel_layout: context.layout
       ? layoutStateToJson(context.layout.get())
       : null,
@@ -90,6 +92,7 @@ export function applyControlRoomUiState(
     context.layout.replace(layoutState);
   }
 
+  if (state.analyze_home === true) homeView.open("analyze");
   const workspaceLayout = asRecord(state.workspace_layout);
   if (workspaceLayout) {
     writeWorkspaceLayoutSnapshot(workspaceLayout);

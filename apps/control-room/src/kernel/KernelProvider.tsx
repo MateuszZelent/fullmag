@@ -141,6 +141,8 @@ import { AuthoringHistoryController } from "./authoring/AuthoringHistoryControll
 import { ObjectEditSessionController } from "./authoring/object-edit/ObjectEditSessionController";
 import type { GeometryObjectDraft } from "./authoring/object-edit/objectEditTypes";
 import { PendingFormRegistry } from "./authoring/PendingFormRegistry";
+import { exportControlRoomUiState } from "./persistence/controlRoomUiState";
+import { exportReport } from "./persistence/skyrmionWorkspace";
 import { ProjectDocumentController } from "./persistence/ProjectDocumentController";
 import {
   DEFAULT_SERVER_RUNTIME_CONTEXT,
@@ -228,6 +230,10 @@ function createKernel(connection?: KernelConnectionConfig): KernelApi {
   const savedResultsPlayback = new SavedResultsPlaybackController();
   const savedRun = new SavedRunController();
   const projectDocument = new ProjectDocumentController(api, {
+    captureWorkspace: () => ({
+      ...exportControlRoomUiState({ layout }),
+      ...exportReport(api.getActiveSessionId(), true),
+    }),
     canUseLocalDesktopFs: () =>
       canUseLocalDesktopFs(runtimeContext.getSnapshot()),
   });
