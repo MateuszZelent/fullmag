@@ -3795,7 +3795,7 @@ export const STUDY_RUNTIME_COMMANDS: CommandContribution[] = [
         };
       }
       restoreReport(response.session_id, response.ui_state);
-      applyControlRoomUiState(context, response.ui_state);
+      applyControlRoomUiState(context, response.ui_state, response.session_id);
       invalidateImportedSessionResources(context, response.session_id);
 
       return {

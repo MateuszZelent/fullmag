@@ -394,7 +394,7 @@ export async function openAndActivateAuthoringProject(
       const ui = (opened.authoring_scene_document?.editor as JsonObject | undefined)?.workspace_ui;
       if (ui) {
         restoreReport((publication as ActivatedSessionPublication).sessionId, ui);
-        applyControlRoomUiState(context, ui);
+        applyControlRoomUiState(context, ui, (publication as ActivatedSessionPublication).sessionId);
       }
     }
     return opened;
@@ -456,7 +456,7 @@ export async function openAndActivateServerProject(
       const ui = (opened.authoring_scene_document?.editor as JsonObject | undefined)?.workspace_ui;
       if (ui) {
         restoreReport((publication as ActivatedSessionPublication).sessionId, ui);
-        applyControlRoomUiState(context, ui);
+        applyControlRoomUiState(context, ui, (publication as ActivatedSessionPublication).sessionId);
       }
     }
     return opened;

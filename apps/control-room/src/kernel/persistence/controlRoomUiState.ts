@@ -81,6 +81,7 @@ export function exportControlRoomUiState(
 export function applyControlRoomUiState(
   context: Pick<CommandContext, "layout">,
   uiState: unknown,
+  sessionId?: string,
 ): void {
   const state = asRecord(uiState);
   if (!state) return;
@@ -92,7 +93,7 @@ export function applyControlRoomUiState(
     context.layout.replace(layoutState);
   }
 
-  if (state.analyze_home === true) homeView.open("analyze");
+  if (state.analyze_home === true && sessionId) homeView.restoreAnalysis(sessionId);
   const workspaceLayout = asRecord(state.workspace_layout);
   if (workspaceLayout) {
     writeWorkspaceLayoutSnapshot(workspaceLayout);
