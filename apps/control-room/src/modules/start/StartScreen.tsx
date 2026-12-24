@@ -370,6 +370,7 @@ export function StartScreen({ kernel }: ModuleProps) {
 
   const openFile = async (
     file: File,
+    sessionArchive = false,
   ): Promise<
     | string
     | null
@@ -379,6 +380,14 @@ export function StartScreen({ kernel }: ModuleProps) {
         readonly serverPath: string | null;
       }
   > => {
+    if (sessionArchive && typeof kernel.api.persistence.imports.uploadArchive === "function") {
+      const staged = await kernel.api.persistence.imports.uploadArchive(file).promise;
+      return {
+        message: "Review the saved session before opening it for viewing.",
+        stagedImportToken: staged.staged_import_token,
+        serverPath: null,
+      };
+    }
     if (
       runtimeContext.capabilities.server_project_io &&
       kernel.projectDocument &&
