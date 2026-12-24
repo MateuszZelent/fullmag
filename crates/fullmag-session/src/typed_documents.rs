@@ -32,6 +32,7 @@ const SNAPSHOT_KEYS: &[&str] = &[
     "capabilities",
     "metadata",
     "mesh_workspace",
+    "mesh_plan_from_metadata",
     "stage_execution",
     "scene_document",
     "scalar_rows",
@@ -1139,6 +1140,45 @@ fn inspect_live_snapshot_object_refs(value: &Value) -> Result<Vec<String>, Strin
         return Err(format!("missing top-level key `{key}`"));
     }
     let mut scan_value = value.clone();
+    // install_verified_output_m stores a typed state identity next to the
+    // actual CAS edge, state_object_ref. Only classify this exact field.
+    if let Some(identity) = value.pointer("/latest_fields/m/accepted_state_ref")
+        .filter(|identity| identity.is_object())
+    {
+        let state: fullmag_quantities::AcceptedStateRef = serde_json::from_value(identity.clone())
+            .map_err(|error| format!("invalid magnetization state identity: {error}"))?;
+        state.validate().map_err(|error| error.to_string())?;
+        let owner = value.pointer("/run/run_id").or_else(|| value.pointer("/session/run_id"));
+        if owner.and_then(Value::as_str) != Some(state.id.run_id.as_str())
+            || value.pointer("/latest_fields/m/source_step").and_then(Value::as_u64)
+                != Some(state.id.accepted_step)
+            || !value.pointer("/latest_fields/m/state_object_ref").and_then(Value::as_str)
+                .is_some_and(is_object_ref)
+        {
+            return Err("unbound magnetization state identity".into());
+        }
+        // Reject hidden CAS paths even inside otherwise valid identity strings.
+        scan_inline(identity, false)?;
+        scan_value["latest_fields"]["m"]["accepted_state_ref"] = Value::Null;
+        // Derived fields carry the same identity inside their provenance.
+        // Leave both object hashes visible to the normal reachability walk.
+        let fields = scan_value["latest_fields"].as_object_mut().unwrap();
+        for field in fields.values_mut() {
+            if field.pointer("/provenance/source").and_then(Value::as_str)
+                != Some("accepted_quantity_bundle.v1")
+            {
+                continue;
+            }
+            if field.pointer("/provenance/accepted_state_ref") != Some(identity)
+                || field.pointer("/provenance/state_object_ref")
+                    != value.pointer("/latest_fields/m/state_object_ref")
+                || field.get("source_step").and_then(Value::as_u64) != Some(state.id.accepted_step)
+            {
+                return Err("unbound derived field identity".into());
+            }
+            field["provenance"]["accepted_state_ref"] = Value::Null;
+        }
+    }
     exempt_declared_scene_asset_references(&mut scan_value)?;
     for (key, scene) in [("scene_document", true), ("builder_adapter", false)] {
         if let Some(document) = scan_value.get_mut(key).filter(|value| !value.is_null()) {
@@ -1588,6 +1628,46 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn typed_magnetization_identity_keeps_the_cas_edge_and_rejects_spoofed_references() {
+        let hash = "b".repeat(64);
+        let digest = format!("sha256:{hash}");
+        let mut value = snapshot();
+        value["latest_fields"]["m"] = json!({
+            "source_step": 42, "state_object_ref": hash,
+            "accepted_state_ref": {
+                "id": { "run_id": "run-1", "stage_id": "stage-1", "accepted_step": 42,
+                    "clock_digest": digest, "state_digest": digest,
+                    "domain_digest": digest, "plan_digest": digest },
+                "generation": { "runtime_epoch": 1, "accepted_revision": 5 }
+            }
+        });
+        value["latest_fields"]["E_total"] = json!({
+            "source_step": 42,
+            "provenance": {
+                "source": "accepted_quantity_bundle.v1",
+                "state_object_ref": hash,
+                "accepted_state_ref": value["latest_fields"]["m"]["accepted_state_ref"]
+            }
+        });
+        let mut spoof = value.clone();
+        spoof["latest_fields"]["E_total"]["provenance"]["state_object_ref"] = json!("c".repeat(64));
+        assert!(inspect_live_snapshot_object_refs(&spoof).is_err());
+        assert_eq!(inspect_live_snapshot_object_refs(&value), Ok(vec![hash.clone()]));
+        for (path, replacement) in [
+            ("/source_step", json!(41)),
+            ("/state_object_ref", Value::Null),
+            ("/accepted_state_ref/id/run_id", json!("foreign")),
+            ("/accepted_state_ref/id/stage_id", json!("objects/hidden")),
+        ] {
+            let mut bad = value.clone();
+            *bad["latest_fields"]["m"].pointer_mut(path).unwrap() = replacement;
+            assert!(inspect_live_snapshot_object_refs(&bad).is_err());
+        }
+        value["latest_fields"]["m"]["accepted_state_ref"]["hidden_ref"] = json!(hash);
+        assert!(inspect_live_snapshot_object_refs(&value).is_err());
     }
 
     #[test]

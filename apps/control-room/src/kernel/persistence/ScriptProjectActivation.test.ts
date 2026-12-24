@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MODEL_READINESS_PATH, MODEL_SCENE_PATH, MODEL_SCRIPT_PATH } from "../api/apiPaths";
 import type { KernelApi } from "../types";
 import { PendingFormRegistry } from "../authoring/PendingFormRegistry";
-import { createAndActivateScriptProject, openAndActivateAuthoringProject } from "./ScriptProjectActivation";
+import { createAndActivateScriptProject, openAndActivateAuthoringProject, openAndActivateServerProject } from "./ScriptProjectActivation";
 const request = { source: { name: "antenna.py", text: "import fullmag as fm" }, consent: { executed_by_user: true } };
 function fixture(active = false) {
   let created = false;
@@ -212,6 +212,20 @@ describe("runtime-free project archive activation", () => {
     expect(JSON.stringify(f.scene)).toBe(original);
     expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ replace_current: false }));
     expect(f.commit).toHaveBeenCalledWith(expect.objectContaining({ kind: "replace_scene" }), expect.anything());
+    expect(f.controller.createFromScript).not.toHaveBeenCalled();
+  });
+
+  it("activates an uploaded archive without a server path and separates presentation from the model", async () => {
+    const f = archiveFixture();
+    Object.assign(f.scene, { editor: { selected_object_id: "track", workspace_ui: { version: 1 } } });
+    Object.assign(f.controller, { adoptServerProjectDocument: f.open });
+    const uploaded = f.opened as unknown as import("../api/apiTypes").ServerProjectDocumentResource;
+    await openAndActivateServerProject(f.kernel, { uploaded });
+    expect(f.open).toHaveBeenCalledWith(uploaded, expect.any(Function), expect.any(Object));
+    expect(f.commit).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "replace_scene",
+      scene: expect.objectContaining({ editor: { selected_object_id: "track" } }),
+    }), expect.anything());
     expect(f.controller.createFromScript).not.toHaveBeenCalled();
   });
 

@@ -94,6 +94,15 @@ describe("statusBarModel", () => {
     });
   });
 
+  it("does not mistake the preparation device for a solver fallback", () => {
+    const run = { requested_backend: "fdm", requested_device: "gpu", resolved_device: "cpu" };
+    expect(buildStatusBarEngineModel(run, "waiting_for_compute", "awaiting_user_solve"))
+      .toMatchObject({ state: "pending", tone: "neutral" });
+    expect(buildStatusBarEngineModel(run, "running")).toMatchObject({ tone: "warning" });
+    expect(buildStatusBarEngineModel({ ...run, resolved_engine_id: "fdm_cpu_reference" },
+      "waiting_for_compute", "awaiting_user_solve")).toMatchObject({ tone: "warning" });
+  });
+
   it("shows native fallback resolution instead of hiding the requested GPU miss", () => {
     const model = buildStatusBarEngineModel({
       requested_backend: "fem",

@@ -46,57 +46,39 @@ and open it in **Analyze Studio → Skyrmion report → Open report**.
 
 ## Open the project in Control Room
 
-1. Download `fege-pulse.fms` and `skyrmion_fege.py` above.
-   It contains the 150 mT pilot, its six stages and the original Python
-   source. It contains no results. For an immediate look at the motion,
-   use the 151-frame report above.
+1. Download `fege-pulse.fms`. It includes the six stages of the 150 mT
+   pilot and the original Python source. You only need the separate Python
+   download if you want to run the example from a terminal.
 2. On **Home**, select **Import → Choose file**. Pick the downloaded
    `.fms` file from your computer.
 
 ![Import on the Home screen with the Choose file button](../_static/tutorials/skyrmion-fege/import.png)
 
 3. Check that the manifest is `manifest/project.json` and **Saved run
-   manifests** is **0**. Select **Open project**. This opens a document.
-   If the status says **Project (Read-only)**, the solver has no live model yet.
+   manifests** is **0**. Select **Open project**. Wait for the model tree to
+   appear. Opening the file prepares the study without starting the solver.
+   You can now click **Compute** or check the setup first.
 
 ![Review of the FeGe project with zero saved runs](../_static/tutorials/skyrmion-fege/project.png)
 
-To inspect the source first, import `skyrmion_fege.py` instead. Review the
-code and select **Create project…** to make your own copy. Only confirm
-execution of scripts you trust. **Open model preview…** has no solver.
+![The opened FeGe project with all six stages and Compute enabled](../_static/tutorials/skyrmion-fege/ready.png)
 
-![The Python source review and project creation actions](../_static/tutorials/skyrmion-fege/python.png)
+### Check the study before computing
 
-### Load the model into a live session
-
-1. Select **New session → Local simulation**. Choose **FDM**, give the
-   simulation a new name and check the output location. If another simulation
-   is open, choose **Open as new concurrent session** to keep it. Select
-   **Create simulation**. The initial CPU selection is a preparation default.
-
-![Local simulation setup with the FDM selection and output location](../_static/tutorials/skyrmion-fege/new-session.png)
-
-2. Select **Code** in the centre pane. In this **new, empty** session,
-   replace the starter text with the full contents of `skyrmion_fege.py`.
-   Select **Apply to Scene** or press **Ctrl+Enter**. Wait for **In sync**.
-   The project name alone does not tell you what the solver will run.
-
-![Code editor with the FeGe input and Apply to Scene](../_static/tutorials/skyrmion-fege/editor.png)
-
-3. Open **Study**. Under **Objects** look for the box named **track**.
-   Expand **Stages**. The three **Set Spin Torque** actions disable the
-   current for relaxation, enable it for the pulse and disable it for recovery.
-   If the tree shows zero stages, return to **Code** before proceeding.
+1. Open **Study**. Under **Objects**, find **track**. Expand **Stages**.
+   Three **Set Spin Torque** actions disable the current for relaxation,
+   enable it for the pulse and disable it for recovery. Stop if the model
+   tree is empty or the stage sequence is different.
 
 ![The pulse stage Run 4 lasts 5 ns](../_static/tutorials/skyrmion-fege/pulse.png)
 
-4. Select **Run 4** and **Run 6** in turn. Check the durations of 5 ns and
+2. Select **Run 4** and **Run 6** in turn. Check the durations of 5 ns and
    10 ns. The last stage starts from the end of the pulse. Keep the magnetic
    field on.
 
 ![Run 6 follows the last torque switch and lasts 10 ns](../_static/tutorials/skyrmion-fege/free.png)
 
-5. Under **Study → Execution** check **GPU (CUDA)**, **FP64 (Double)** and
+3. Under **Study → Execution** check **GPU (CUDA)**, **FP64 (Double)** and
    **Strict**. Apply any changes. With a compatible GPU available, use
    **Compute** (F5). Check the resolved device and advancing solver time.
    **Waiting for compute** with zero steps is not a completed run.
@@ -111,13 +93,9 @@ them. A short wait during preparation is normal. Once the solver starts,
 watch the simulation clock and the step counter in **Telemetry**. The pilot
 ends at **15 ns** and the total energy is about **−9.29522 × 10⁻¹⁶ J**.
 
-![GPU calculation with the pulse in progress and a stage resource warning](../_static/tutorials/skyrmion-fege/progress.png)
+![GPU calculation with the pulse in progress](../_static/tutorials/skyrmion-fege/progress.png)
 
-During this run, **Resource load failed** appeared while the viewer was
-waiting for the current stage. Check **Telemetry** before starting another
-run. Here the clock continued to advance, the status bar showed **FDM GPU
-f64** and the run completed. If the clock stays at zero, inspect **Logs**
-and **Problems** before retrying.
+If the clock stays at zero, inspect **Logs** and **Problems** before retrying.
 
 ![Completed FeGe simulation with the final clock and energy in Telemetry](../_static/tutorials/skyrmion-fege/finished.png)
 
@@ -333,6 +311,46 @@ outside this observable.
 </section>
 <script defer src="../_static/tutorials/skyrmion-fege/frames.js"></script>
 ```
+
+### Save the study and reopen the analysis
+
+With the FeGe simulation still open, select **x–y trajectory**. Expand
+**Sample data table (151)** and click **Next**. The table now shows samples
+51–100. Scroll below the table to save two copies.
+
+![The sample table and both save actions in Analyze Studio](../_static/tutorials/skyrmion-fege/save.png)
+
+#### Reopen the study with results
+
+Choose **Save Workspace with Results…**. Close the simulation after the
+download finishes. On **Home → Import**, choose the saved file. Look for
+`manifest/session.json` and **1** saved run. Select **Check session archive**,
+then **Import for viewing**.
+
+![The session archive is ready to import for viewing](../_static/tutorials/skyrmion-fege/restore.png)
+
+Fullmag returns to **Analyze Studio**. Scroll down to the report. The
+**x–y trajectory** tab is selected and the table is open at samples
+51–100. You can switch plots without reopening the JSON.
+
+![Restored trajectory and second page of the sample table](../_static/tutorials/skyrmion-fege/restored-plot.png)
+
+Select the **FeGe pulse** tab to inspect the final magnetization. In
+**Telemetry**, check the time (15 ns) and total energy (−9.29522 × 10⁻¹⁶ J).
+The saved session opens for viewing. Live telemetry charts can be empty
+after import. Use the report for the time series. This operation does not
+resume the solver.
+
+![Final magnetization and energy after importing the saved session](../_static/tutorials/skyrmion-fege/after-import.png)
+
+#### Reopen the study without results
+
+Choose **Save without Results…** from the original study. In an empty
+workspace, select **Home → Import → Choose file → Open project**. This
+copy contains the editable model and remembers the report view. The
+old samples are absent. Select **FeGe pulse → Compute** and generate a
+new report from the new run. When you open that JSON, the trajectory
+view returns. For the pilot, compare all 151 samples with the first run.
 
 ### What the tracker measures
 

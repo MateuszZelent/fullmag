@@ -249,6 +249,30 @@ describe("ProjectDocumentController server-backed lifecycle", () => {
     );
   });
 
+  it("captures the current analysis at each Save and preserves existing scene selection", async () => {
+    const mock = createServerApiMock();
+    let view = "trajectory";
+    const controller = new ProjectDocumentController(mock.api, {
+      captureWorkspace: () => ({ skyrmion: { view } }),
+    });
+    await controller.openFromServerPath({ path: "/scratch/projects/spin-wave.fms" });
+    const scene = { version: "scene.v2", editor: { selected_object_id: "track" } };
+    controller.bindAuthoringSession({
+      projectId: "proj-remote-1",
+      readSceneDocument: async () => scene,
+      verifyCurrent: async () => undefined,
+    });
+    for (view of ["trajectory", "energy"]) {
+      await controller.save();
+      expect(mock.saveToServer).toHaveBeenLastCalledWith(expect.objectContaining({
+        scene_document: { version: "scene.v2", editor: {
+          selected_object_id: "track", workspace_ui: { skyrmion: { view } },
+        } },
+      }));
+    }
+    expect(scene.editor).toEqual({ selected_object_id: "track" });
+  });
+
   it("queues run outcomes while dirty and flushes via POST /v2/persistence/projects/record-outcome after server save", async () => {
     const tauriInvoke = vi.fn();
     vi.stubGlobal("window", { __TAURI__: { core: { invoke: tauriInvoke } } });
