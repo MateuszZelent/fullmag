@@ -572,6 +572,7 @@ try {
   await narrowDark.locator("#fm-intro-skip").click();
   await narrowDark.locator("#fm-intro").waitFor({ state: "detached" });
   await selectCookieChoice(narrowDark, "Reject optional");
+  await narrowDark.locator("#field").scrollIntoViewIfNeeded();
   await narrowDark.waitForFunction(() => phase > 0.1);
   assert.equal(await background(narrowDark), "rgb(13, 21, 35)");
   for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1440]) {
