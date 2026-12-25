@@ -304,4 +304,71 @@ pub fn suite(make: fn(f64, f64, f64, bool) -> ProblemIR, fem: bool, device: &str
         &mut e,
     );
     report("C04", fem, device, typed.points.len() + 1, &e);
+    remanence(make, fem, device, &source);
+}
+
+// Symmetric Py(30 nm)/Ru(0.49 nm)/Py(30 nm) in the macrospin limit.
+// This tests the measured remanence scale without fitting any new parameter.
+// Domain structure, anisotropy and demagnetization are deliberately suppressed.
+fn remanence(make: Make, fem: bool, device: &str, law: &Value) {
+    let mut p = make(0.49e-9, 30e-9, 30e-9, true);
+    p.couplings[0].parameters = table_problem(make, 0.49e-9, law).couplings[0]
+        .parameters
+        .clone();
+    for m in &mut p.materials {
+        m.saturation_magnetisation = 8e5;
+        m.exchange_stiffness = 1.3e-11;
+    }
+    for (m, y) in p.magnets.iter_mut().zip([0.6, -0.6]) {
+        m.initial_magnetization = Some(InitialMagnetizationIR::Uniform {
+            value: [0.8, y, 0.],
+        });
+    }
+    let mut p = super::prepare(p, fem, device);
+    p.study = StudyIR::Relaxation {
+        algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+        dynamics: None,
+        stop: RelaxStopIR {
+            torque_tolerance_apm: Some(0.1),
+            energy_tolerance_j: None,
+            max_steps: Some(2000),
+            max_relaxation_time_s: None,
+        },
+        sampling: SamplingIR {
+            table_autosave: None,
+            stage_autosave: None,
+            outputs: vec![],
+        },
+        mechanics: None,
+    };
+    let dir = super::Dir::new();
+    let run = fullmag_runner::run_problem(&p, 1e-9, &dir.0).unwrap();
+    assert_eq!(run.status, fullmag_runner::RunStatus::Completed);
+    for w in run.steps.windows(2) {
+        assert!(w[1].e_total <= w[0].e_total + 1e-29);
+    }
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(dir.0.join("metadata.json")).unwrap()).unwrap();
+    let prov = &meta["execution_provenance"];
+    let engine = match (fem, device) {
+        (true, "cpu") => "fem_cpu_native",
+        (true, _) => "fem_native_gpu",
+        (false, "cpu") => "cpu_reference_multilayer",
+        (false, _) => "cuda_native_multilayer_convolution",
+    };
+    assert_eq!(prov["execution_engine"], engine);
+    assert_eq!(prov["precision"], "double");
+    assert!(prov.get("resolved_fallback").is_none_or(|v| v.is_null()));
+    let m = run.final_magnetization;
+    assert_eq!(m.len(), if fem { 36 } else { 2 });
+    let count = m.len() / 2;
+    let average = |part: &[[f64; 3]]| -> [f64; 3] {
+        std::array::from_fn(|i| part.iter().map(|v| v[i]).sum::<f64>() / count as f64)
+    };
+    let (a, b) = (average(&m[..count]), average(&m[count..]));
+    let ratio = (0..3).map(|i| (a[i] + b[i]).powi(2)).sum::<f64>().sqrt() / 2.;
+    let expected = ((1.0_f64 - 377. / (2. * 513.)) / 2.).sqrt();
+    println!("C04 {device} fem={fem}: d_nm=0.49 remanence={ratio:.10} expected={expected:.10}");
+    assert!((ratio - expected).abs() < 1e-3);
+    assert!((0.55..=0.60).contains(&ratio));
 }

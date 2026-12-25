@@ -150,6 +150,16 @@ fn run_sample(
         serde_json::from_slice(&fs::read(dir.0.join("metadata.json")).expect("execution metadata"))
             .unwrap();
     let prov = &meta["execution_provenance"];
+    if let Some((j1, j2)) = expected {
+        let volume = &prov["iec_tables"][&p.couplings[0].coupling_id];
+        let t = &volume["table"];
+        assert_eq!(volume["material"], "Ru");
+        assert_eq!(t["law_sha256"].as_str().unwrap().len(), 64);
+        assert!((t["j1_j_per_m2"].as_f64().unwrap() - j1).abs() <= 1e-15);
+        assert!((t["j2_j_per_m2"].as_f64().unwrap() - j2).abs() <= 1e-15);
+    } else {
+        assert!(prov.get("iec_tables").is_none());
+    }
     let expected = match (fem, device) {
         (true, "cpu") => "fem_cpu_native",
         (true, _) => "fem_native_gpu",

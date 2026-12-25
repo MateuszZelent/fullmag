@@ -46638,7 +46638,7 @@
           "problem_ir": "parameters.j1",
           "required": false,
           "unit": "J/m^2",
-          "validation": "Finite signed coefficient"
+          "validation": "Required for constant IEC and for rkky. Omit for a table."
         },
         {
           "annotation": "float | None",
@@ -46657,9 +46657,11 @@
           "control": "expression",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Inline iec_table.v1 Ru series in m and J/m2. Requires a spacer and excludes J1 and J2.",
+          "meaning": "Thickness-dependent bilinear and biquadratic exchange",
           "name": "law",
-          "required": false
+          "problem_ir": "parameters.law",
+          "required": false,
+          "validation": "One iec_table.v1 Ru series. Excludes J1 and J2."
         },
         {
           "annotation": "object | None",
@@ -46789,7 +46791,7 @@
           "problem_ir": "parameters.j1",
           "required": true,
           "unit": "J/m^2",
-          "validation": "Finite signed coefficient"
+          "validation": "Required for constant IEC and for rkky. Omit for a table."
         },
         {
           "annotation": "str | None",
@@ -56568,6 +56570,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "c5489eb2aacd5cb9377f3f001401fbf8368b21c1d4a5410bd549158310c9f37e",
+  "schema_sha256": "da75b38216a07dc419ea9699c90f3e74e87405f1533d1e7180d6049a8261f44b",
   "schema_version": "dsl_schema.v1"
 }
