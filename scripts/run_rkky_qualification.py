@@ -189,6 +189,10 @@ def main() -> int:
         if args.suite in ("all", "plan"):
             execute("mtj planner", cargo + ["-p", "fullmag-plan", "--lib", "mtj::"])
             execute("legacy rkky", cargo + ["-p", "fullmag-plan", "--lib", "rkky_unsupported"])
+            execute("NM/FM transport marker", cargo + [
+                "-p", "fullmag-plan", "--lib",
+                "spin_transport::tests::tier2_broken_h1_resolves_cpu_gpu_auto_and_fail_closed_gates",
+            ])
             execute("IEC scene", cargo + ["-p", "fullmag-authoring", "--lib", "rkky_iec_"])
             execute("energy gradient", cargo + ["-p", "fullmag-engine", "--lib", "mtj_multilayer_energy_gradient"])
         if args.suite != "plan":

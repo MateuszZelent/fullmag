@@ -576,9 +576,6 @@ pub(crate) fn resolve_v3_pair_interface<'a>(
     let invalid = |detail: String| format!(
         "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' {detail}"
     );
-    if src_obj == dst_obj {
-        return Err(invalid(format!("cannot connect body '{src_obj}' to itself")));
-    }
     let Some(contact) = cert.body_pair_contact(src_obj, dst_obj) else {
         return Err(invalid(format!("has no certified body pair '{src_obj}'/'{dst_obj}'")));
     };
@@ -589,6 +586,30 @@ pub(crate) fn resolve_v3_pair_interface<'a>(
     }
     if !matches!(contact.contact_state.as_str(), "spacer_coupled" | "touching_split_interface") {
         return Err(invalid(format!("has unsupported contact state '{}'", contact.contact_state)));
+    }
+    let (marker, flipped) =
+        resolve_v3_paired_marker(cert, src_obj, dst_obj, src_sel, dst_sel, coupling_id)?;
+    if contact.interface_marker_name.as_deref() != Some(marker.marker_name.as_str()) {
+        return Err(invalid(format!("marker '{}' is not assigned to body pair '{src_obj}'/'{dst_obj}'", marker.marker_name)));
+    }
+    Ok((marker, flipped))
+}
+
+// A normal metal need not be a magnetic region. Its transport interface
+// has facet pairs but no magnetic body-pair record in that case.
+pub(crate) fn resolve_v3_paired_marker<'a>(
+    cert: &'a MixedLayerTopologyCertificateV3IR,
+    src_obj: &str,
+    dst_obj: &str,
+    src_sel: &str,
+    dst_sel: &str,
+    coupling_id: &str,
+) -> Result<(&'a InterfaceMarkerV3IR, bool), String> {
+    let invalid = |detail: String| format!(
+        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' {detail}"
+    );
+    if src_obj == dst_obj {
+        return Err(invalid(format!("cannot connect body '{src_obj}' to itself")));
     }
     let src = parse_pair_surface_selector(src_sel).map_err(&invalid)?;
     let dst = parse_pair_surface_selector(dst_sel).map_err(&invalid)?;
@@ -627,9 +648,6 @@ pub(crate) fn resolve_v3_pair_interface<'a>(
             _ => return Err(invalid(format!("is ambiguous across multiple v3 interface markers between '{src_obj}' and '{dst_obj}'; specify the interface marker name explicitly"))),
         }
     };
-    if contact.interface_marker_name.as_deref() != Some(marker.marker_name.as_str()) {
-        return Err(invalid(format!("marker '{}' is not assigned to body pair '{src_obj}'/'{dst_obj}'", marker.marker_name)));
-    }
     if !marker.area_m2.is_finite() || marker.area_m2 <= 0.0
         || marker.facet_pairs.is_empty()
         || marker.facet_pairs.iter().any(|pair| !pair.area_m2.is_finite() || pair.area_m2 <= 0.0)

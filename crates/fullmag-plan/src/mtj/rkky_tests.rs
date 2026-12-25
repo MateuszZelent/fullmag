@@ -99,6 +99,9 @@ fn a03_fem_checks_both_marker_selectors_and_pair_assignment() {
     assert!(resolve(cert, "bottom", "top").is_err());
     assert!(resolve(cert, "top", "top").is_err());
     assert!(resolve_v3_pair_interface(cert, "rl", "pl", "bottom", "top", "a03").is_ok());
+    let mut missing_contact = cert.clone();
+    missing_contact.body_separation_pairs.clear();
+    assert!(resolve(&missing_contact, "top", "bottom").is_err());
     let mut wrong_pair = cert.clone();
     wrong_pair.body_separation_pairs[0].interface_marker_name = Some("Gamma_other".to_string());
     assert!(resolve(&wrong_pair, "marker:Gamma_Ru", "auto_facing").is_err());

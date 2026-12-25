@@ -2152,9 +2152,15 @@ fn resolve_fem_tier2_broken_h1_spin_transport(
             .as_ref()
             .map(mixing_pair_selector)
             .unwrap_or("auto");
-        let (marker, flipped) =
+        // A v3 certificate enumerates body pairs only among magnetic regions.
+        // Preserve the full contact check when the normal side is listed there.
+        let normal_is_magnetic = cert.magnetic_regions.iter().any(|r| r.object_id == n_obj);
+        let (marker, flipped) = if normal_is_magnetic || cert.body_pair_contact(n_obj, f_obj).is_some() {
             crate::mtj::resolve_v3_pair_interface(cert, n_obj, f_obj, n_sel, f_sel, id)
-                .map_err(|err| vec![err])?;
+        } else {
+            crate::mtj::resolve_v3_paired_marker(cert, n_obj, f_obj, n_sel, f_sel, id)
+        }
+        .map_err(|err| vec![err])?;
         if marker.pairing_kind != "split_coincident_pair" {
             return Err(vec![format!(
                 "{prefix} mixing interface '{id}' requires split_coincident_pair marker, got '{}'",
