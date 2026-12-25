@@ -319,6 +319,8 @@ fn remanence(make: Make, fem: bool, device: &str, law: &Value) {
         m.saturation_magnetisation = 8e5;
         m.exchange_stiffness = 1.3e-11;
     }
+    // Rebuild the v3 certificate after changing Ms and Aex to the Py values.
+    super::super::rkky_refresh(&mut p);
     for (m, y) in p.magnets.iter_mut().zip([0.6, -0.6]) {
         m.initial_magnetization = Some(InitialMagnetizationIR::Uniform {
             value: [0.8, y, 0.],

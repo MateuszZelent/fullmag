@@ -5,7 +5,7 @@ doc_kind: reference
 audience: user
 owner: fullmag-public-docs
 last_updated: 2026-12-25
-reviewed_revision: b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3
+reviewed_revision: e36696e8125ba8fb20b9fa61de9273607ab51bd3
 ---
 
 # Inter-region couplings
@@ -183,7 +183,7 @@ The full input travels in `parameters.law` with
 `parameters.kind="interlayer_exchange_table"`. The planner records the
 bracket, weights, coefficients and SHA-256 digest in `spacer.table`.
 Missing uncertainty information gives an unknown sign classification.
-The [digitized Py/Ru/Py example](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/docs/validation/rkky/ru-py-2007.json)
+The [digitized Py/Ru/Py example](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/docs/validation/rkky/ru-py-2007.json)
 belongs to a specific film series. Select it explicitly only when appropriate.
 
 (python-api-interactions-inter-region-couplings-problem-ir)=
@@ -194,11 +194,30 @@ belongs to a specific film series. Select it explicitly only when appropriate.
 (python-api-interactions-inter-region-couplings-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
 
-The study above registers one bilinear term. The standalone registry is a separate example. Adding both terms to the same pair in a study is an error. To omit the explicit conductor, omit its geometry and all three `spacer` arguments. To set a nonzero `J2`, call `interlayer_exchange` instead and omit `execution`.
+The first study registers a single bilinear term. Its standalone registry
+is a separate example. Adding both terms to one physical pair is an error.
+For a constant law, the conductor is optional. To omit it, leave out its
+geometry and all three `spacer` arguments. To set a nonzero `J2`, call
+`interlayer_exchange` and omit `execution`.
+
+The second study uses `binding.version="table_iec.v1"` and requires an
+explicit Ru conductor. Author the knots in Python. Control Room displays
+the stack, series and number of samples and preserves the table when the
+enabled state changes. The model stores a copy of every knot. A subsequent
+change to the original Python dictionary cannot alter that model. When
+both a positive bath temperature and a series temperature are specified
+they must agree. Neither the sample label nor a thickness declaration can
+override the distance measured from the geometry.
+
+In the stage metadata, read
+`execution_provenance.iec_tables[<coupling_id>].table` to check the resolved
+values. Fields include `bracket_m`, `weights`, `j1_j_per_m2`, `j2_j_per_m2`,
+`law_sha256` and sign classifications. The digest covers the entire typed
+series. Any change to a knot or to its provenance changes the identity.
 
 The explicit alias produces `kind="interlayer_exchange"`, `j2=0` and `binding.requested_kind="rkky"` under `parameters`. The binding version is `constant_iec.v1`. The optional conductor is recorded under `binding.spacer`. The material name identifies the spacer. Supply the measured or calibrated coupling coefficients separately. An unversioned `rkky` stays in its legacy representation and cannot run as an active coupling.
 
-ProblemIR records the requested intent, including endpoint identity, coupling family, signed `J1`/`J2` constants, exchange averaging mode, and `capability_policy` in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify invalid endpoint kinds (such as non-surface endpoints for `rkky`/`interlayer_exchange`), invalid surface selectors, contradictory `exchange` mode/parameter combinations, or non-finite constants. The planner rejects unsupported combinations when a requested coupling family lacks solver support under `"require_runtime"`.
+ProblemIR records the requested intent, including endpoint identity, coupling family, signed `J1`/`J2` constants or a full Ru series, exchange averaging mode, and `capability_policy` in `ProblemIR`. The resolved execution is recorded separately. Validation errors identify invalid endpoint kinds (such as non-surface endpoints for `rkky`/`interlayer_exchange`), invalid surface selectors, contradictory `exchange` mode/parameter combinations, or non-finite constants. The planner rejects unsupported combinations when a requested coupling family lacks solver support under `"require_runtime"`.
 
 (python-api-interactions-inter-region-couplings-discrete-realization)=
 ## Discrete realization
@@ -220,7 +239,7 @@ The authoritative implementations are `packages/fullmag-py/src/fullmag/model/cou
 (python-api-interactions-inter-region-couplings-validation)=
 ## Validation
 
-Focused repository unit tests covering `fm.CouplingRegistry` lowering and round-tripping include `test_class_api_exchange_coupling_lowers_to_ir` and `test_coupling_registry_round_trips_all_families`. Live solver runtime and Control Room browser behavior require separate qualification.
+Focused repository unit tests covering `fm.CouplingRegistry` lowering and round-tripping include `test_class_api_exchange_coupling_lowers_to_ir` and `test_coupling_registry_round_trips_all_families`. The table tests cover a mutable input dictionary, rewriting a study from its scene, unit and domain rejection, and the 27-point series. See the [verification procedure](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/docs/validation/rkky/README.md) for the separate runtime checks.
 
 (python-api-interactions-inter-region-couplings-limitations)=
 ## Limitations and Control Room
@@ -255,16 +274,16 @@ See {doc}`/frontend/capability-register` and {doc}`/frontend/inspectors/physics-
 
 | Source path | Symbol | Responsibility |
 |---|---|---|
-| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/packages/fullmag-py/src/fullmag/model/couplings.py) | `class CouplingRegistry` | public coupling registry (`exchange`, `rkky`, `interlayer_exchange`) and IR lowering |
-| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/packages/fullmag-py/src/fullmag/model/couplings.py) | `class Coupling` | immutable coupling record and `to_ir()` validation |
-| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/packages/fullmag-py/src/fullmag/model/couplings.py) | `class CouplingEndpoint` | object, region, and surface endpoint selectors |
-| [`packages/fullmag-py/src/fullmag/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/packages/fullmag-py/src/fullmag/couplings.py) | `registry` | `fm.couplings` convenience namespace (`object`, `region`, `surface`, `registry`) |
-| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/packages/fullmag-py/src/fullmag/world.py) | `class StudyCouplingsHandle` | `study.couplings` chainable study registration handle |
-| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/packages/fullmag-py/src/fullmag/world.py) | `class MagnetHandle` | `magnet.surface(selector)` endpoint helper |
-| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/crates/fullmag-ir/src/model.rs) | `IecBindingIR` | Versioned request for a single surface operator and its optional spacer. |
-| [`crates/fullmag-plan/src/iec_spacer.rs`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/crates/fullmag-plan/src/iec_spacer.rs) | `resolve` | Checks the nonmagnetic object and physical gap against the facing surfaces. |
-| [`crates/fullmag-plan/src/mtj.rs`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/crates/fullmag-plan/src/mtj.rs) | `resolve_v3_pair_interface` | Validates magnetic body contacts, marker ownership and orientation. |
-| [`scripts/run_rkky_qualification.py`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/scripts/run_rkky_qualification.py) | `main` | Runs the CPU and GPU checks for constant and tabulated coupling. |
-| [`crates/fullmag-ir/src/iec_table.rs`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/crates/fullmag-ir/src/iec_table.rs) | `IecTableIR` | Validate one signed Ru series and resolve both coefficients and their bounds. |
-| [`packages/fullmag-py/src/fullmag/model/iec_table.py`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/packages/fullmag-py/src/fullmag/model/iec_table.py) | `snapshot_iec_table` | Copy and check a complete calibration in SI units. |
-| [`crates/fullmag-runner/tests/rkky_ab/table.rs`](https://github.com/MateuszZelent/fullmag/blob/b3ffc44b55df4a7ec869852cd606bf0c5ed1dce3/crates/fullmag-runner/tests/rkky_ab/table.rs) | `suite` | Compare the native energy, field and torque with an independent angular reference. |
+| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/packages/fullmag-py/src/fullmag/model/couplings.py) | `class CouplingRegistry` | public coupling registry (`exchange`, `rkky`, `interlayer_exchange`) and IR lowering |
+| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/packages/fullmag-py/src/fullmag/model/couplings.py) | `class Coupling` | immutable coupling record and `to_ir()` validation |
+| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/packages/fullmag-py/src/fullmag/model/couplings.py) | `class CouplingEndpoint` | object, region, and surface endpoint selectors |
+| [`packages/fullmag-py/src/fullmag/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/packages/fullmag-py/src/fullmag/couplings.py) | `registry` | `fm.couplings` convenience namespace (`object`, `region`, `surface`, `registry`) |
+| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/packages/fullmag-py/src/fullmag/world.py) | `class StudyCouplingsHandle` | `study.couplings` chainable study registration handle |
+| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/packages/fullmag-py/src/fullmag/world.py) | `class MagnetHandle` | `magnet.surface(selector)` endpoint helper |
+| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/crates/fullmag-ir/src/model.rs) | `IecBindingIR` | Versioned request for a single surface operator and its optional spacer. |
+| [`crates/fullmag-plan/src/iec_spacer.rs`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/crates/fullmag-plan/src/iec_spacer.rs) | `resolve` | Checks the nonmagnetic object and physical gap against the facing surfaces. |
+| [`crates/fullmag-plan/src/mtj.rs`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/crates/fullmag-plan/src/mtj.rs) | `resolve_v3_pair_interface` | Validates magnetic body contacts, marker ownership and orientation. |
+| [`scripts/run_rkky_qualification.py`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/scripts/run_rkky_qualification.py) | `main` | Runs the CPU and GPU checks for constant and tabulated coupling. |
+| [`crates/fullmag-ir/src/iec_table.rs`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/crates/fullmag-ir/src/iec_table.rs) | `IecTableIR` | Validate one signed Ru series and resolve both coefficients and their bounds. |
+| [`packages/fullmag-py/src/fullmag/model/iec_table.py`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/packages/fullmag-py/src/fullmag/model/iec_table.py) | `snapshot_iec_table` | Copy and check a complete calibration in SI units. |
+| [`crates/fullmag-runner/tests/rkky_ab/table.rs`](https://github.com/MateuszZelent/fullmag/blob/e36696e8125ba8fb20b9fa61de9273607ab51bd3/crates/fullmag-runner/tests/rkky_ab/table.rs) | `suite` | Compare the native energy, field and torque with an independent angular reference. |
