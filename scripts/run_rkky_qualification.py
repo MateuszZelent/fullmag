@@ -21,6 +21,23 @@ from run_mtj_qualification import (
     _docker_exec, _container_sha256, _parse_rust_test_summary, capture_source_identity,
 )
 
+INTEGRATION = {
+    "mtj_m2_2d2_fem_demag_sweeps": (
+        "fem_m22d2_split_interface_airbox_demag_continuity_and_conformal_parity",
+        "fem_m22d2_physical_spacer_matched_facet_pair_oersted_gap_closure",
+    ),
+    "mtj_m2_2e_fem_gpu_parity": (
+        "fem_gpu_time_evolution_linear_and_nonlinear_bdr_vcma_stt_split_demag_parity",
+    ),
+    "mtj_m3_1c_tier2_valet_fert_fem": (
+        "tier2_nm_fm_mixing_sml_end_to_end_cpu_gpu_parity_and_rk45",
+        "tier2_nm_fm_1d_z_fem_vs_fdm_reference_parity",
+    ),
+    "mtj_m3_1d_tier2_multilayer_fdm": (
+        "tier2_unequal_dz_nm_fm_mixing_sml_cpu_gpu_parity_and_zero_warm_transfers",
+        "tier2_fdm_vs_fem_cross_backend_parity_within_one_percent",
+    ),
+}
 TARGETS = ("mtj_m1_1_saf_b1", "mtj_m2_1_b1_fem_saf")
 NATIVE = ("rkky_ab_cpu_numerical_qualification", "rkky_ab_cuda_numerical_qualification")
 
@@ -32,7 +49,7 @@ def checked(*args: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, help="snapshot or clean full SHA")
-    parser.add_argument("--suite", choices=["all", "plan", "operators", "regression"], default="all")
+    parser.add_argument("--suite", choices=["all", "plan", "operators", "regression", "integration"], default="all")
     parser.add_argument("--case", help="one native test name substring, for diagnosis only")
     args = parser.parse_args()
     if args.case and args.suite != "operators":
@@ -73,23 +90,39 @@ def main() -> int:
         "FULLMAG_POSTPROCESS_LIB_DIR": CONTAINER_NATIVE_LIB_DIR,
         "FULLMAG_REQUIRE_CUDA_TESTS": "1", "CUDA_VISIBLE_DEVICES": "0",
         "CARGO_BUILD_JOBS": "12", "RUST_BACKTRACE": "0",
+        # Tiny cells dominate the SAF fixtures. Avoid nested per-step parallelism.
+        "OMP_NUM_THREADS": "1", "FULLMAG_CPU_THREADS": "1",
+        "RAYON_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
     }
     for value in inspect["Config"]["Env"]:
         if value == "FULLMAG_SHARED_CARGO_HOME=/opt/fullmag/shared-cargo":
             env["CARGO_HOME"] = "/opt/fullmag/shared-cargo"
+    package = json.loads(checked("docker", "exec", service, "cat", CONTAINER_BUILD_RECEIPT))
+    package_source = package["native_source_identity"]
+    package_sha = package_source["head_commit_full"]
+    if args.source != "snapshot":
+        if package_source["git_status_porcelain_v1"]:
+            raise RuntimeError("a clean qualification requires a clean native package")
+        # Rust targets below are compiled at the requested revision. Reuse an
+        # older native package only when the FDM and FEM sources are identical.
+        checked("git", "diff", "--exit-code", "--quiet", package_sha, "HEAD", "--", "backends")
     receipt = {
         "schema": "fullmag.rkky.development.v1", "suite": args.suite,
         "source": identity, "project": project, "backend_image": inspect["Image"], "case": args.case,
         "package_sha256": _container_sha256(service, CONTAINER_BUILD_RECEIPT),
         "gpu": checked("docker", "exec", service, "nvidia-smi", "--id=0",
                        "--query-gpu=name,driver_version", "--format=csv,noheader"),
+        "package_source_commit": package_sha,
+        "package_source_identity_sha256": package["native_source_identity_sha256"],
+        "cpu": checked("docker", "exec", service, "grep", "-m1", "model name", "/proc/cpuinfo").split(":", 1)[-1].strip(),
+        "thread_limits": {k: v for k, v in env.items() if "THREADS" in k},
         "tests": [], "passed": False,
         "libraries": {name: _container_sha256(service, f"{CONTAINER_NATIVE_LIB_DIR}/libfullmag_{name}.so")
                       for name in ("fdm", "fem")},
     }
     print(receipt["gpu"], project, flush=True)
 
-    def invoke(cmd: list[str]) -> str:
+    def invoke(cmd: list[str], *, test: bool = False) -> str:
         proc = _docker_exec(service, cmd, workdir=CONTAINER_REPO_ROOT, env=env)
         if proc.returncode:
             errors = proc.stderr
@@ -99,12 +132,14 @@ def main() -> int:
                 errors = errors[errors.index("error["):]
             raise RuntimeError(f"{' '.join(cmd)} failed ({proc.returncode})\n"
                                f"{proc.stdout[-2500:]}\n{errors[:3800]}\n{errors[-1500:]}")
+        if test and re.search(r"(?im)^\s*(skipp(?:ed|ing)\b|skip:)", proc.stderr):
+            raise RuntimeError(f"skipped required test {cmd}: {proc.stderr[-900:]}")
         return proc.stdout
 
     def execute(label: str, cmd: list[str]) -> None:
         started = time.monotonic()
         print(f"RUN {label}", flush=True)
-        output = invoke(cmd)
+        output = invoke(cmd, test=True)
         passed, failed, ignored = _parse_rust_test_summary(output)
         if passed == 0 or failed or ignored or re.search(r"\bskipping\b", output, re.I):
             raise RuntimeError(f"{label} failed, skipped or did not run\n{output[-1400:]}")
@@ -135,7 +170,7 @@ def main() -> int:
             binary = env["CARGO_TARGET_DIR"] + "/" + test
             options = ["-DFULLMAG_FEM_CUDSS_SHIFT_ENABLED=1","-DFULLMAG_FEM_WITH_SLEPC=1"] if "eigen" in test else []
             invoke(flags + options + [f"backends/fem/tests/{test}.cpp"] + libs + ["-o", binary])
-            output = invoke([binary])
+            output = invoke([binary], test=True)
             if marker not in output or "SKIP:" in output:
                 raise RuntimeError(f"unverified {test}: {output[-800:]}")
             receipt["tests"].append({
@@ -158,16 +193,25 @@ def main() -> int:
             execute("energy gradient", cargo + ["-p", "fullmag-engine", "--lib", "mtj_multilayer_energy_gradient"])
         if args.suite != "plan":
             print("Preparing native FDM and FEM tests with required CUDA", flush=True)
+            targets = () if args.suite == "integration" else TARGETS
+            if args.suite in ("integration", "all"):
+                targets += tuple(INTEGRATION)
             out = invoke(cargo + ["-p", "fullmag-runner", "--features", "cuda,fem-gpu",
                                   "--no-run", "--message-format=json-render-diagnostics"]
-                         + [arg for target in TARGETS for arg in ("--test", target)])
+                         + [arg for target in targets for arg in ("--test", target)])
             artifacts = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
-            for target in TARGETS:
+            for target in targets:
                 binary, = [r["executable"] for r in artifacts if r.get("executable")
                            and r["target"]["name"] == target]
                 receipt[target] = _container_sha256(service, binary)
                 tests = [s.removesuffix(": test") for s in invoke([binary, "--list"]).splitlines()
                          if s.endswith(": test")]
+                if target in INTEGRATION:
+                    for name in INTEGRATION[target]:
+                        if name not in tests:
+                            raise RuntimeError(f"missing integration test {target}/{name}")
+                        execute(target + "/" + name, [binary, name, "--exact", "--nocapture"])
+                    continue
                 if not set(NATIVE) <= set(tests) or not any("cuda" in t and t not in NATIVE for t in tests):
                     raise RuntimeError(f"missing CPU or GPU tests for {target}: {tests}")
                 for name in sorted(tests, key=lambda x: ("cuda" in x, x)):

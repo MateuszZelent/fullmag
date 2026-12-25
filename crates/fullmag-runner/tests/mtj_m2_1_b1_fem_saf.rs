@@ -1609,3 +1609,79 @@ fn spacer_refinement(device: &str) {
         assert!((torque / expected - 1.).abs() <= 1e-10);
     }
 }
+
+// With exchange in each slab and no demagnetisation the minimum is uniform.
+// Use all nine pairs of trace nodes in the certified one-spacer prism mesh.
+fn rkky_canted_minima(device: &str) {
+    for (j1, expected) in [(0.2e-3, 60.), (0., 90.)] {
+        for start in [0.6_f64, 2.1] {
+            let mut p = rkky_fixture(1e-9, 2e-9, 4e-9, true);
+            let (s, c) = (0.5 * start).sin_cos();
+            for (magnet, y) in p.magnets.iter_mut().zip([s, -s]) {
+                magnet.initial_magnetization = Some(InitialMagnetizationIR::Uniform {
+                    value: [c, y, 0.],
+                });
+            }
+            let CouplingParametersIR::InterlayerExchange { j1: a, j2: b, .. } =
+                &mut p.couplings[0].parameters
+            else {
+                panic!("expected interlayer exchange");
+            };
+            *a = j1;
+            *b = Some(-0.2e-3);
+            p.study = StudyIR::Relaxation {
+                algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+                dynamics: None,
+                stop: RelaxStopIR {
+                    torque_tolerance_apm: Some(0.1),
+                    energy_tolerance_j: None,
+                    max_steps: Some(2000),
+                    max_relaxation_time_s: None,
+                },
+                sampling: SamplingIR {
+                    table_autosave: None,
+                    stage_autosave: None,
+                    outputs: vec![],
+                },
+                mechanics: None,
+            };
+            let dir = TempDirGuard::new("iec-fem-angles");
+            let r = run_problem(&with_runtime_device(p, device), 1e-9, dir.path()).unwrap();
+            assert_eq!(r.status, RunStatus::Completed);
+            let meta: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.path().join("metadata.json")).unwrap()).unwrap();
+            let prov = &meta["execution_provenance"];
+            assert_eq!(
+                prov["execution_engine"],
+                if device == "cpu" { "fem_cpu_native" } else { "fem_native_gpu" }
+            );
+            assert_eq!(prov["precision"], "double");
+            assert!(prov.get("resolved_fallback").is_none_or(|v| v.is_null()));
+            for pair in r.steps.windows(2) {
+                assert!(pair[1].e_total <= pair[0].e_total + 1e-29, "energy increased");
+            }
+            let m = &r.final_magnetization;
+            assert_eq!(m.len(), 36);
+            let mut max_err = 0_f64;
+            for k in 0..9 {
+                let (u, v) = (m[9 + k], m[18 + k]);
+                let dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+                let theta = dot.clamp(-1., 1.).acos().to_degrees();
+                assert!((theta - expected).abs() < 0.1, "A08 {device} {k}: {theta} deg");
+                max_err = max_err.max((theta - expected).abs());
+            }
+            println!("A08 FEM {device}: start={start} rad expected={expected} deg max_err={max_err:e} deg");
+        }
+    }
+}
+
+#[test]
+fn rkky_ab_cpu_canted_minima() {
+    rkky_canted_minima("cpu");
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn rkky_ab_cuda_canted_minima() {
+    rkky_canted_minima("gpu");
+}

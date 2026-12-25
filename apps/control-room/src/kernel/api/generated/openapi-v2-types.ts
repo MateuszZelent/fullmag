@@ -18421,6 +18421,18 @@ export interface components {
             /** Format: double */
             susceptibility_per_mT: number;
         };
+        /** @description Explicit migration and optional physical conductor for one constant IEC. */
+        IecBindingIR: {
+            requested_kind: string;
+            spacer?: null | components["schemas"]["IecSpacerIR"];
+            version: string;
+        };
+        IecSpacerIR: {
+            material: string;
+            object_id: string;
+            /** Format: double */
+            thickness_m?: number | null;
+        };
         ImportSessionAssetRequest: {
             content_base64: string;
             file_name: string;
@@ -24776,6 +24788,7 @@ export interface components {
             /** @enum {string} */
             kind: "rkky";
         } | {
+            binding?: null | components["schemas"]["IecBindingIR"];
             /** Format: double */
             j1: number;
             /** Format: double */
