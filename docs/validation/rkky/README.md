@@ -158,7 +158,7 @@ study.couplings.interlayer_exchange(
 
 Przy skanowaniu grubości przesuń górny FM i odpowiednio zmień wysokość oraz położenie obiektu Ru. W FEM odtwórz też siatkę. Opcjonalne `spacer_thickness_m` sprawdza zgodność deklaracji z geometrią. Planer korzysta z rzeczywistej odległości między powierzchniami, a w FEM dodatkowo wymaga potwierdzonej objętości NM. Ru nie ma tu magnetyzacji ani równania LLG. Nie dodawaj jednocześnie stałych `J1`, `J2` ani drugiego sprzężenia na tej samej parze.
 
-W Control Room otwórz [przykład dynamiki](../../../examples/rkky_ru.py) z katalogu `examples` pełnej kopii repozytorium. Skrypt odczytuje tę samą tabelę JSON i wykonuje 10 ps ewolucji dwóch makrospinów przy 1 nm Ru. W drzewie modelu wybierz `Couplings → iec_ru`. Zmianę grubości wprowadzaj w zmiennej `d` na początku skryptu.
+W Control Room otwórz [przykład dynamiki](../../../examples/rkky_ru.py) z katalogu `examples` pełnej kopii repozytorium. Skrypt odczytuje tę samą tabelę JSON i wykonuje 10 ps ewolucji dwóch makrospinów przy 1 nm Ru. W drzewie modelu wybierz `Couplings → iec_ru`. Status `planner managed` oznacza, że planer rozpatruje obie powierzchnie razem. Przed uruchomieniem sprawdza ich geometrię, przekładkę i zakres tabeli. Sam status w edytorze nie potwierdza jeszcze poprawnego wykonania obliczeń. Zmianę grubości wprowadzaj w zmiennej `d` na początku skryptu.
 
 ### Jak czytać serię Py/Ru/Py
 
