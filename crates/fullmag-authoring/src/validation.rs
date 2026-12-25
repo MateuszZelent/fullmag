@@ -5599,6 +5599,44 @@ mod tests {
     }
 
     #[test]
+    fn rkky_iec_table_scene_preserves_law_and_rejects_competing_sources() {
+        let mut scene = region_owned_scene();
+        for (id, role) in [("upper", "magnet"), ("nm", "conductor")] {
+            scene.objects.push(serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "role": role, "material_ref": "mat:body",
+                "geometry": { "geometry_kind": "box", "geometry_params": {
+                    "size": [1.0e-6, 1.0e-6, 1.0e-8] } }
+            })).unwrap());
+        }
+        let ids = scene.objects.iter().map(|o| o.id.clone()).collect();
+        let mut payload = serde_json::json!([{
+            "coupling_id": "table", "kind": "interlayer_exchange",
+            "source": {"kind":"surface", "object":"body", "selector":"top"},
+            "target": {"kind":"surface", "object":"upper", "selector":"bottom"},
+            "parameters": {
+                "kind":"interlayer_exchange_table",
+                "binding":{"version":"table_iec.v1", "requested_kind":"interlayer_exchange",
+                           "spacer":{"object_id":"nm", "material":"Ru"}},
+                "law":{"version":"iec_table.v1","series_id":"test","material":"Ru",
+                       "stack":"FM/Ru/FM","source":"test","conditions":"synthetic",
+                       "thickness_unit":"m","energy_unit":"J/m2","interpolation":"linear",
+                       "points":[{"d_m":0.6e-9,"j1":-5e-4,"j2":0.0},
+                                 {"d_m":1.0e-9,"j1":5e-4,"j2":1e-4}]}
+            }
+        }]);
+        scene.couplings = serde_json::from_value(payload.clone()).unwrap();
+        validate_region_owned_scene_payloads(&scene, &ids).unwrap();
+        assert_eq!(serde_json::to_value(&scene.couplings).unwrap()[0]["parameters"],
+                   payload[0]["parameters"]);
+        payload[0]["parameters"]["binding"]["spacer"]["material"] = "Ta".into();
+        scene.couplings = serde_json::from_value(payload.clone()).unwrap();
+        assert!(validate_region_owned_scene_payloads(&scene, &ids).is_err());
+        payload[0]["parameters"]["j2"] = 0.0.into();
+        assert!(serde_json::from_value::<crate::SceneCouplingParameters>(
+            payload[0]["parameters"].clone()).is_err());
+    }
+
+    #[test]
     fn rotated_interfacial_dmi_rejects_active_object_scoped_dmi() {
         for kind in [
             crate::ScriptBuilderMagneticInteractionKind::InterfacialDmi,
@@ -6945,6 +6983,17 @@ fn validate_region_owned_scene_payloads(
             &region_owner_by_id,
             iec,
         )?;
+        let is_conductor = |id: &str| {
+            let mut candidates = scene.objects.iter().filter(|o| o.id == id);
+            matches!(candidates.next(), Some(obj) if obj.role == "conductor")
+                && candidates.next().is_none()
+        };
+        if let CouplingParametersIR::InterlayerExchangeTable { binding, law } = &coupling.parameters {
+            law.validate_binding(binding, is_conductor)
+                .map_err(|why| SceneDocumentValidationError::new(format!(
+                    "couplings[{index}].law: {why}"
+                )))?;
+        }
         if let CouplingParametersIR::InterlayerExchange { j2, binding, .. } = &coupling.parameters {
             if j2.is_some_and(|j| !j.is_finite()) {
                 return Err(SceneDocumentValidationError::new(format!(
@@ -6953,11 +7002,7 @@ fn validate_region_owned_scene_payloads(
             }
             if let Some(binding) = binding {
                 binding
-                    .validate_conductor(*j2, |id| {
-                        let mut candidates = scene.objects.iter().filter(|o| o.id == id);
-                        matches!(candidates.next(), Some(obj) if obj.role == "conductor")
-                            && candidates.next().is_none()
-                    })
+                    .validate_conductor(*j2, is_conductor)
                     .map_err(|why| SceneDocumentValidationError::new(format!(
                         "couplings[{index}].binding: {why}"
                     )))?;
@@ -7518,6 +7563,15 @@ fn validate_coupling_parameters(
                     )));
                 }
                 _ => {}
+            }
+        }
+        (CouplingKindIR::InterlayerExchange, CouplingParametersIR::InterlayerExchangeTable { .. }) => {
+            if !matches!(coupling.source, CouplingEndpointIR::Surface { .. })
+                || !matches!(coupling.target, CouplingEndpointIR::Surface { .. })
+            {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "couplings[{index}] tabulated IEC endpoints must be surfaces"
+                )));
             }
         }
         (CouplingKindIR::Rkky, CouplingParametersIR::Rkky { j1 })

@@ -1203,6 +1203,9 @@ fn estimate_hysteresis_auto_field_from_scene(
             SceneCouplingParameters::Rkky { j1 } if j1.is_finite() => {
                 max_rkky_j_per_m2 = max_rkky_j_per_m2.max(j1.abs());
             }
+            SceneCouplingParameters::InterlayerExchangeTable { ref law, .. } => {
+                max_rkky_j_per_m2 = max_rkky_j_per_m2.max(law.field_scale_bound());
+            }
             SceneCouplingParameters::InterlayerExchange { j1, j2, .. } => {
                 let total = j1.abs() + j2.unwrap_or(0.0).abs();
                 if total.is_finite() {

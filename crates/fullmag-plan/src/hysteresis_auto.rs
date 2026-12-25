@@ -435,6 +435,11 @@ pub fn extract_auto_field_model_input(problem: &ProblemIR, field_axis: [f64; 3])
             CouplingParametersIR::Rkky { j1 } if j1.is_finite() => {
                 max_rkky_j_per_m2 = max_rkky_j_per_m2.max(j1.abs());
             }
+            // Before geometry resolution, bound the whole piecewise-linear series.
+            // This estimate sizes the field sweep only, never the IEC operator.
+            CouplingParametersIR::InterlayerExchangeTable { ref law, .. } => {
+                max_rkky_j_per_m2 = max_rkky_j_per_m2.max(law.field_scale_bound());
+            }
             CouplingParametersIR::InterlayerExchange { j1, j2, .. } => {
                 let total = j1.abs() + j2.unwrap_or(0.0).abs();
                 if total.is_finite() {

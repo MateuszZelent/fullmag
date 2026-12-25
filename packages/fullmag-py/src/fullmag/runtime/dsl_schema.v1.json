@@ -46629,13 +46629,14 @@
           "validation": "resolves to typed endpoint; must be `\"surface\"` for `rkky`/`interlayer_exchange`"
         },
         {
-          "annotation": "float",
+          "annotation": "float | None",
           "control": "quantity",
+          "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "bilinear RKKY / interlayer exchange constant",
           "name": "J1",
           "problem_ir": "parameters.j1",
-          "required": true,
+          "required": false,
           "unit": "J/m^2",
           "validation": "Finite signed coefficient"
         },
@@ -46650,6 +46651,15 @@
           "required": false,
           "unit": "J/m^2",
           "validation": "Finite value when supplied"
+        },
+        {
+          "annotation": "dict[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Inline iec_table.v1 Ru series in m and J/m2. Requires a spacer and excludes J1 and J2.",
+          "name": "law",
+          "required": false
         },
         {
           "annotation": "object | None",
@@ -56558,6 +56568,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "980ff50c34da5c249d38f12e3dbf131ad9a58b426962c016933c9a82a5a865f8",
+  "schema_sha256": "c5489eb2aacd5cb9377f3f001401fbf8368b21c1d4a5410bd549158310c9f37e",
   "schema_version": "dsl_schema.v1"
 }

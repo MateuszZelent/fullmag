@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fullmag_ir::{
     BackendPlanIR, BackendTarget, BdmmInterfaceIR, BlochBasisIR, CouplingEndpointIR,
-    CouplingKindIR, CouplingParametersIR, EigenDampingPolicyIR, EigenOperatorIR,
+    CouplingKindIR, EigenDampingPolicyIR, EigenOperatorIR,
     EquilibriumSourceIR, ExecutionPlanIR, ExecutionPrecision, FdmDemagPeriodicityIR,
     FdmEigenPlanIR, FdmGridCertificateIR, FdmMaterialIR, FdmPlanIR, FdmRegionLegendEntryIR,
     GridDimensions, KSamplingIR, OutputIR, OutputPlanIR, ProblemIR, ProvenancePlanIR,
@@ -552,10 +552,7 @@ pub(crate) fn plan_fdm_bdmm(
         || problem.couplings.iter().any(|c| {
             c.enabled
                 && !(c.kind == CouplingKindIR::InterlayerExchange
-                    && matches!(
-                        c.parameters,
-                        CouplingParametersIR::InterlayerExchange { .. }
-                    )
+                    && c.parameters.is_iec()
                     && matches!((&c.source, &c.target),
                     (CouplingEndpointIR::Surface { selector: a, .. },
                      CouplingEndpointIR::Surface { selector: b, .. })

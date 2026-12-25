@@ -2570,8 +2570,12 @@ pub enum SceneCouplingEndpoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SceneCouplingParameters {
+    InterlayerExchangeTable {
+        binding: fullmag_ir::IecBindingIR,
+        law: Box<fullmag_ir::IecTableIR>,
+    },
     Exchange {
         mode: SceneExchangeCouplingMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
