@@ -420,7 +420,13 @@ fn c02_identity_survives_reload_and_invalidates_on_any_change() {
     assert_eq!(t.law_sha256.len(), 64);
     assert_eq!(t.bracket_m, [0.8e-9, 1e-9]);
     assert!((t.weights[1] - 0.125).abs() < 1e-13);
-    assert!((t.j1_j_per_m2 + 1.875e-4).abs() < 1e-18);
+    // Subtracting the two translated faces gives 0.8249999999999995 nm.
+    // Account for that roundoff on the slope, independently of the interpolator.
+    let gap_error = (t.thickness_m - 0.825e-9).abs();
+    assert!(gap_error <= 8. * f64::EPSILON * 4.125e-9);
+    let arithmetic = 8. * f64::EPSILON * 2.5e-4;
+    assert!((t.j1_j_per_m2 + 1.875e-4).abs() <= 2.5e6 * gap_error + arithmetic);
+    assert!((t.j2_j_per_m2 + 1.75e-4).abs() <= 1e6 * gap_error + arithmetic);
     let saved = serde_json::to_vec(&original).unwrap();
     let restored: ProblemIR = serde_json::from_slice(&saved).unwrap();
     assert_eq!(resolved_table(&restored), t);

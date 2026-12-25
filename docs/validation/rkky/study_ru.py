@@ -1,5 +1,6 @@
 # %% Example of loading one Ru calibration in SI. Use the adjacent JSON file.
 from pathlib import Path
+from math import pi
 import json
 
 import fullmag as fm
@@ -33,4 +34,5 @@ study.couplings.interlayer_exchange(
     lo, hi, surface_selector="auto_facing", coupling_id="iec_ru",
     spacer="ru", spacer_material="Ru", spacer_thickness_m=d, law=table,
 )
-study.stages.add_relax(algorithm="projected_gradient_bb", max_steps=2000, tolT=0.1)
+# The public tolT parameter is in teslas. The reference threshold is 0.1 A/m.
+study.stages.add_relax(algorithm="projected_gradient_bb", max_steps=2000, tolT=4e-7 * pi * 0.1)

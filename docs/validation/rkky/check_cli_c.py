@@ -63,7 +63,7 @@ def run(lane, model, steps, mesh):
                             env=env, cwd=base, text=True, capture_output=True, timeout=600)
         if cp.returncode:
             raise RuntimeError(f"{lane} {model} {steps}: {cp.stdout[-640:]} {cp.stderr[-1600:]}")
-        stage = out / "stages/stage_00_flat_run"
+        stage = out / "artifacts"
         metadata = json.loads((stage / "metadata.json").read_text())
         prov = metadata["execution_provenance"]
         assert prov["execution_engine"] == ENGINES[lane] and prov["precision"] == "double"
