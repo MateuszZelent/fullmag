@@ -47069,7 +47069,7 @@
           "problem_ir": "parameters.j1",
           "required": true,
           "unit": "J/m^2",
-          "validation": "finite float"
+          "validation": "Finite signed coefficient"
         },
         {
           "annotation": "float | None",
@@ -47081,16 +47081,52 @@
           "problem_ir": "parameters.j2",
           "required": false,
           "unit": "J/m^2",
-          "validation": "finite float when supplied"
+          "validation": "Finite value when supplied"
         },
         {
           "annotation": "object | None",
           "control": "expression",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Surface selector parameter for study.couplings.interlayer_exchange (object | None).",
+          "meaning": "Select facing surfaces with `auto_facing` or specify the surface endpoints separately",
           "name": "surface_selector",
-          "required": false
+          "problem_ir": "source.selector and target.selector",
+          "required": false,
+          "validation": "For `interlayer_exchange` with two objects"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Object ID of the nonmagnetic conductor filling the gap",
+          "name": "spacer",
+          "problem_ir": "parameters.binding.spacer.object_id",
+          "required": false,
+          "validation": "Requires `spacer_material`"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Nonmagnetic material label for the spacer",
+          "name": "spacer_material",
+          "problem_ir": "parameters.binding.spacer.material",
+          "required": false,
+          "validation": "Requires `spacer`"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Optional nominal spacer thickness in metres",
+          "name": "spacer_thickness_m",
+          "problem_ir": "parameters.binding.spacer.thickness_m",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive and consistent with the physical gap"
         },
         {
           "annotation": "str | None",
@@ -47175,7 +47211,52 @@
           "problem_ir": "parameters.j1",
           "required": true,
           "unit": "J/m^2",
-          "validation": "finite float"
+          "validation": "Finite signed coefficient"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Explicitly lower bilinear RKKY to constant IEC with J2 = 0",
+          "name": "execution",
+          "problem_ir": "parameters.binding.requested_kind",
+          "required": false,
+          "validation": "Use `\"iec_v1\"` for `rkky` only"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Object ID of the nonmagnetic conductor filling the gap",
+          "name": "spacer",
+          "problem_ir": "parameters.binding.spacer.object_id",
+          "required": false,
+          "validation": "Requires `spacer_material`"
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Nonmagnetic material label for the spacer",
+          "name": "spacer_material",
+          "problem_ir": "parameters.binding.spacer.material",
+          "required": false,
+          "validation": "Requires `spacer`"
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Optional nominal spacer thickness in metres",
+          "name": "spacer_thickness_m",
+          "problem_ir": "parameters.binding.spacer.thickness_m",
+          "required": false,
+          "unit": "m",
+          "validation": "Positive and consistent with the physical gap"
         },
         {
           "annotation": "str | None",
@@ -56940,6 +57021,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "fc6a5c71fb398bc2439393f6fc1c8d273afb2b3f76ba612b5caacf62024d8120",
+  "schema_sha256": "e3a01d31c493845a883d424e6d2cf890b70b953f9de3068b549feb990b226b5b",
   "schema_version": "dsl_schema.v1"
 }

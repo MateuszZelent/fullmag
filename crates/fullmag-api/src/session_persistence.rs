@@ -60,6 +60,8 @@ struct PersistedCurrentLiveSnapshot {
     capabilities: Option<fullmag_runner::BackendCapabilities>,
     metadata: Option<crate::shared_json::SharedJson>,
     mesh_workspace: Option<crate::shared_json::SharedJson>,
+    #[serde(default)]
+    mesh_plan_from_metadata: bool,
     stage_execution: Option<crate::types::StageExecutionState>,
     scene_document: Option<fullmag_authoring::SceneDocument>,
     scalar_rows: Vec<crate::types::ScalarRow>,
@@ -98,6 +100,18 @@ struct PersistedCurrentLiveSnapshot {
 
 impl From<&SessionStateResponse> for PersistedCurrentLiveSnapshot {
     fn from(value: &SessionStateResponse) -> Self {
+        // A voxelized execution plan can occupy several MiB. Keep a single
+        // copy only when the two independently authored views agree.
+        let mut mesh_workspace = value.mesh_workspace.clone();
+        let mut mesh_plan_from_metadata = false;
+        if let Some(plan) = value.metadata.as_ref().and_then(|m| m.get("execution_plan")) {
+            if mesh_workspace.as_ref().and_then(|m| m.get("execution_plan")) == Some(plan) {
+                if let Some(mesh) = mesh_workspace.as_deref_mut().and_then(serde_json::Value::as_object_mut) {
+                    mesh.remove("execution_plan");
+                    mesh_plan_from_metadata = true;
+                }
+            }
+        }
         Self {
             session_protocol_version: value.session_protocol_version.clone(),
             capability_profile_version: value.capability_profile_version.clone(),
@@ -107,7 +121,8 @@ impl From<&SessionStateResponse> for PersistedCurrentLiveSnapshot {
             runtime_status: value.runtime_status.clone(),
             capabilities: value.capabilities.clone(),
             metadata: value.metadata.clone(),
-            mesh_workspace: value.mesh_workspace.clone(),
+            mesh_workspace,
+            mesh_plan_from_metadata,
             stage_execution: value.stage_execution.clone(),
             scene_document: value.scene_document.clone(),
             scalar_rows: value.scalar_rows.clone(),
@@ -347,7 +362,15 @@ fn migrate_display_presentation_v6(
 }
 
 impl From<PersistedCurrentLiveSnapshot> for SessionStateResponse {
-    fn from(value: PersistedCurrentLiveSnapshot) -> Self {
+    fn from(mut value: PersistedCurrentLiveSnapshot) -> Self {
+        if value.mesh_plan_from_metadata {
+            if let (Some(mesh), Some(plan)) = (
+                value.mesh_workspace.as_deref_mut().and_then(serde_json::Value::as_object_mut),
+                value.metadata.as_ref().and_then(|m| m.get("execution_plan")),
+            ) {
+                mesh.entry("execution_plan").or_insert_with(|| plan.clone());
+            }
+        }
         let scalar_revision = value.scalar_rows.len() as u64;
         let accepted_terminal_field_generation = value.accepted_terminal_field_generation;
         let mut terminal_field_generations = value.terminal_field_generations;
@@ -1854,7 +1877,7 @@ fn historical_project_documents(snapshot: &SessionStateResponse, script: Vec<u8>
     documents.insert("ui_state.json".into(), b"{}".to_vec());
     documents.insert("scene_document.json".into(), serde_json::to_vec_pretty(&snapshot.scene_document)
         .map_err(|e| ApiError::internal(e.to_string()))?);
-    documents.insert("current_live_snapshot.json".into(), serde_json::to_vec_pretty(&persisted)
+    documents.insert("current_live_snapshot.json".into(), serde_json::to_vec(&persisted)
         .map_err(|e| ApiError::internal(e.to_string()))?);
     Ok(documents)
 }
@@ -2948,6 +2971,62 @@ fn read_bounded_generated_source(path: &Path) -> Result<Vec<u8>, ApiError> {
     Ok(bytes)
 }
 
+// The solver CAS and the local workspace CAS may have different roots.
+// Only stage data bound to this run or to a registered live field reader.
+// Never resolve arbitrary object hashes supplied by a project document.
+fn stage_workspace_fields(
+    fields: &crate::types::LatestFields,
+    capture: &AcceptedExportCapture,
+    pins: &mut fullmag_session::CasPinScope<'_>,
+) -> Result<(), ApiError> {
+    let storage_error = |error| ApiError::internal(format!("staging workspace fields: {error}"));
+    if let Some(hash) = fields.get("m").and_then(|field| field.get("state_object_ref"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let object = capture.provenance.cas_objects.iter()
+            .find(|object| object.object_ref == hash)
+            .ok_or_else(|| ApiError::conflict("final state is outside the accepted export"))?;
+        let source = capture.provenance.cas_source_path(object).map_err(storage_error)?;
+        pins.put_file(&source, hash, object.byte_count).map_err(storage_error)?;
+    }
+    for (quantity, field) in fields.entries() {
+        if field.get("accepted_binary_field").is_none() {
+            continue;
+        }
+        let reader = fields.binary_reader(quantity)
+            .ok_or_else(|| ApiError::conflict("unregistered workspace field"))?;
+        let airbox = field.get("accepted_airbox")
+            .and_then(crate::accepted_field_binary::binary_field_ref_from_metadata);
+        for reference in std::iter::once(reader.reference()).chain(airbox.as_ref()) {
+            let values = reader.read_referenced_values(reference)?;
+            for chunk in &reference.chunks {
+                let bytes: Vec<u8> = values[chunk.value_offset..chunk.value_offset + chunk.value_count]
+                    .iter().flat_map(|value| value.to_le_bytes()).collect();
+                if pins.put(&bytes).map_err(storage_error)? != chunk.object_ref {
+                    return Err(ApiError::conflict("workspace field digest mismatch"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_workspace_fields(
+    fields: &mut crate::types::LatestFields,
+    root: &std::path::Path,
+) -> Result<(), ApiError> {
+    let descriptors: Vec<_> = fields.entries()
+        .filter(|(_, field)| field.get("accepted_binary_field").is_some())
+        .map(|(name, field)| (name.clone(), crate::accepted_field_binary::binary_field_ref_from_metadata(field)))
+        .collect();
+    for (name, descriptor) in descriptors {
+        let descriptor = descriptor.ok_or_else(|| ApiError::bad_request("invalid workspace field"))?;
+        let reader = crate::accepted_field_binary::AcceptedFieldReader::new(root.to_path_buf(), descriptor)?;
+        fields.attach_binary(name, Arc::new(reader))?;
+    }
+    Ok(())
+}
+
 async fn collect_project_documents(
     state: &AppState,
     snapshot: &SessionStateResponse,
@@ -2961,6 +3040,10 @@ async fn collect_project_documents(
         // The live inventory mixes uploaded files with generated results. In
         // a compact archive, retain the authored STL closure as project assets.
         persisted.artifacts.clear();
+        persisted.latest_fields = Default::default();
+        persisted.field_publication_bundles.clear();
+        persisted.scalar_rows.clear();
+        persisted.live_state = None;
         if let Some(scene) = persisted.scene_document.as_mut() {
             let workspace = &state.current_workspace_root;
             let session_dir = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
@@ -3014,7 +3097,7 @@ async fn collect_project_documents(
     persisted.workspace_layout = state.current_workspace_layout.read().await.clone();
     docs.insert(
         "current_live_snapshot.json".into(),
-        serde_json::to_vec_pretty(&persisted).map_err(serialize_error)?,
+        serde_json::to_vec(&persisted).map_err(serialize_error)?,
     );
     docs.insert("main.py".into(), script);
     Ok(docs)
@@ -3660,6 +3743,10 @@ pub(crate) async fn export_session_with_context(
     } else {
         let mut buf = Cursor::new(Vec::new());
         if let Some(capture) = accepted_capture.as_ref() {
+            let mut field_pins = store.cas().pin_scope();
+            if export_profile.include_artifacts() {
+                stage_workspace_fields(&snapshot.latest_fields, capture, &mut field_pins)?;
+            }
             pack_fms_with_accepted_provenance(
                 &mut buf,
                 &store,
@@ -4481,6 +4568,9 @@ async fn import_session_commit_preflighted(
         }
     }
     let published_root = publish_imported_session(&state, &preflight, &persisted, &import_id)?;
+    if preflight.session.accepted_provenance_ref.is_some() {
+        restore_workspace_fields(&mut restored.latest_fields, &published_root)?;
+    }
     crate::session_files::ensure_snapshot_has_session_dir(&state.data_root_policy, &mut restored)?;
     let imported_script_path = published_root.join("project/main.py");
     let imported_synced_script = if let Some(ref doc) = restored.scene_document {

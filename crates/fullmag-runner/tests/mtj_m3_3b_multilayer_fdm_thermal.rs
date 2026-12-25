@@ -336,6 +336,7 @@ fn multilayer_thermal_base_ir(
             },
             enabled: true,
             parameters: CouplingParametersIR::InterlayerExchange {
+                binding: None,
                 j1: -0.65e-3,
                 j2: Some(-0.08e-3),
             },

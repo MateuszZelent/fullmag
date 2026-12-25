@@ -339,6 +339,7 @@ mod tests {
         let area = 25.0e-18;
 
         let iec = vec![ResolvedFdmInterlayerCouplingIR {
+            spacer: None,
             coupling_id: "iec".to_string(),
             lower_layer_index: 0,
             upper_layer_index: 1,

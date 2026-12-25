@@ -1,5 +1,7 @@
+import { applyControlRoomUiState } from "./controlRoomUiState";
+import { restoreReport } from "./skyrmionWorkspace";
 import { toast } from "@/shared/ui/toastStore";
-import type { JsonObject, OutputStorageSettings, ProjectFromScriptRequest, ProjectFromScriptResource } from "../api/apiTypes";
+import type { JsonObject, ServerProjectDocumentResource, OutputStorageSettings, ProjectFromScriptRequest, ProjectFromScriptResource } from "../api/apiTypes";
 import { MODEL_READINESS_PATH, MODEL_SCENE_PATH, MODEL_SCRIPT_PATH, SESSIONS_PATH, SESSION_CURRENT_PATH } from "../api/apiPaths";
 import { ControlRoomApiError } from "../api/ControlRoomApi";
 import { newSimulationStorage, simulationTimestamp, suggestedProjectFolder, validateStorageParent, validateStorageSeparation } from "../layout/newProblemStorage";
@@ -172,6 +174,8 @@ async function activateProjectScene(
   assertCurrent();
   if (!response.scene_document) throw new Error("The runtime did not return the imported scene. The archive is retained; no workspace was created.");
   const scene = cloneBoundedProjectJsonObject(response.scene_document);
+  const editor = scene.editor as JsonObject | undefined;
+  if (editor) delete editor.workspace_ui;
   const study = cloneBoundedProjectJsonObject(scene.study);
   if (scene.version !== "scene.v2" ||
       typeof study.requested_backend !== "string" || !["auto", "fdm", "fem", "hybrid"].includes(study.requested_backend) ||
@@ -341,7 +345,7 @@ async function activateProjectScene(
 }
 
 type ProjectActivationContext = Pick<CommandContext,
-  "api" | "pendingForms" | "resources" | "authoringHistory" | "projectDocument" | "runtimeContext">;
+  "api" | "pendingForms" | "resources" | "authoringHistory" | "projectDocument" | "runtimeContext" | "layout">;
 
 /** Only the archive owner's explicit authoring projection can create a workspace. */
 export async function openAndActivateAuthoringProject(
@@ -387,6 +391,11 @@ export async function openAndActivateAuthoringProject(
     }, { assertCurrent, finalize: () => { assertCurrent(); finalizeTransition(); } });
     if (publication && context.api && context.resources) {
       publishActivatedSession({ api: context.api, resources: context.resources }, publication);
+      const ui = (opened.authoring_scene_document?.editor as JsonObject | undefined)?.workspace_ui;
+      if (ui) {
+        restoreReport((publication as ActivatedSessionPublication).sessionId, ui);
+        applyControlRoomUiState(context, ui, (publication as ActivatedSessionPublication).sessionId);
+      }
     }
     return opened;
   } finally {
@@ -400,7 +409,7 @@ export async function openAndActivateAuthoringProject(
  */
 export async function openAndActivateServerProject(
   context: ProjectActivationContext,
-  source: ProjectServerOpenSource,
+  source: ProjectServerOpenSource | { uploaded: ServerProjectDocumentResource },
 ) {
   const controller = context.projectDocument;
   if (!controller) throw new Error("Project document lifecycle is unavailable.");
@@ -415,7 +424,10 @@ export async function openAndActivateServerProject(
   };
   let publication: ActivatedSessionPublication | null = null;
   try {
-    const opened = await controller.openFromServerPath(source, async (response, beforeSessionCreate, sessionCreateKnown) => {
+    const open = "uploaded" in source
+      ? controller.adoptServerProjectDocument.bind(controller, source.uploaded)
+      : controller.openFromServerPath.bind(controller, source);
+    const opened = await open(async (response, beforeSessionCreate, sessionCreateKnown) => {
       const { api, resources, pendingForms: registry, runtimeContext } = context;
       if (!api || !resources || !registry) throw new Error("Authoring activation services are unavailable. The archive is retained.");
       const guard = await registry.prepareTransition({ applyPendingChanges: false });
@@ -441,6 +453,11 @@ export async function openAndActivateServerProject(
     }, { assertCurrent, finalize: () => { assertCurrent(); finalizeTransition(); } });
     if (publication && context.api && context.resources) {
       publishActivatedSession({ api: context.api, resources: context.resources }, publication);
+      const ui = (opened.authoring_scene_document?.editor as JsonObject | undefined)?.workspace_ui;
+      if (ui) {
+        restoreReport((publication as ActivatedSessionPublication).sessionId, ui);
+        applyControlRoomUiState(context, ui, (publication as ActivatedSessionPublication).sessionId);
+      }
     }
     return opened;
   } finally {

@@ -1,0 +1,401 @@
+{
+  "schema": "fullmag.rkky.public-scripts.v1",
+  "package_source_commit": "cdc4b92083c44cf59ebfff5e322b372015758dbc",
+  "package_sha256": "866d8632292a638cb6f4db32697d149b07003a46d15a383473d6fdfac234eeaa",
+  "gpu": "NVIDIA GeForce RTX 4080 SUPER, 617.42",
+  "cpu": "AMD Ryzen Threadripper 3960X 24-Core Processor",
+  "configuration": {
+    "gmsh": "4.15.2",
+    "integrator": "rk4",
+    "steps": [
+      1,
+      2
+    ],
+    "dt_s": 1e-14,
+    "max_vector_delta_tolerance": 1e-08,
+    "energy_precision": "CLI printed values only",
+    "spacer_material": "Ru",
+    "spacer_thickness_m": 1e-09
+  },
+  "trajectory_tests": [
+    {
+      "lane": "fdm-cpu",
+      "engine": "cpu_reference_multilayer",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 1e-14,
+      "steps": 1,
+      "vectors": 200,
+      "initial_sha256_le_f64": "cd58ef61abe2c329e4bfc96c815842f15f2b3e927475cde25d6b25a6b4002ac4",
+      "final_sha256_le_f64": "b946409438b906dc8204878627e5434ab3448fd9140d9c01d6c53e1570b9e754",
+      "E_final_J_printed": -1.742038e-23
+    },
+    {
+      "lane": "fdm-cpu",
+      "engine": "cpu_reference_multilayer",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "vectors": 200,
+      "initial_sha256_le_f64": "cd58ef61abe2c329e4bfc96c815842f15f2b3e927475cde25d6b25a6b4002ac4",
+      "final_sha256_le_f64": "5e25e1f4a92bae2625be7d13ec046dfda352c6e834de33ec66023b71060a3e11",
+      "E_final_J_printed": -3.484075e-23
+    },
+    {
+      "lane": "fdm-gpu",
+      "engine": "cuda_native_multilayer_convolution",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 1e-14,
+      "steps": 1,
+      "vectors": 200,
+      "initial_sha256_le_f64": "cd58ef61abe2c329e4bfc96c815842f15f2b3e927475cde25d6b25a6b4002ac4",
+      "final_sha256_le_f64": "d65b6ae11d1ec50e17b86c83e59494282dd259a7cde34aadb295a17c0dd1a395",
+      "E_final_J_printed": -1.742038e-23,
+      "max_vector_delta_cpu_gpu": 5.587850095852341e-20
+    },
+    {
+      "lane": "fdm-gpu",
+      "engine": "cuda_native_multilayer_convolution",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "vectors": 200,
+      "initial_sha256_le_f64": "cd58ef61abe2c329e4bfc96c815842f15f2b3e927475cde25d6b25a6b4002ac4",
+      "final_sha256_le_f64": "25f778ee96aa8f4e10317012d2ae5fe9e4e30b61c8be3ece26e12d8ec5a6f28c",
+      "E_final_J_printed": -3.484075e-23,
+      "max_vector_delta_cpu_gpu": 1.0926396707304223e-19
+    },
+    {
+      "lane": "fem-cpu",
+      "engine": "fem_cpu_native",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 1e-14,
+      "steps": 1,
+      "vectors": 6424,
+      "initial_sha256_le_f64": "eed31c22f6d7ca51ed9da60eed903b3cde31d1f7b215e6ee8df9801fc5f3b8b8",
+      "final_sha256_le_f64": "3b561c04f675ccf78b80e4fc5b5836da7a8537838d58d5875c03f13c111c2d68",
+      "E_final_J_printed": 1.112866e-18
+    },
+    {
+      "lane": "fem-cpu",
+      "engine": "fem_cpu_native",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "vectors": 6424,
+      "initial_sha256_le_f64": "eed31c22f6d7ca51ed9da60eed903b3cde31d1f7b215e6ee8df9801fc5f3b8b8",
+      "final_sha256_le_f64": "53b63e9949cc9fd4073532a796730ad3d4f44c7e5925f48f0af72cbad66bc1e1",
+      "E_final_J_printed": 1.112663e-18
+    },
+    {
+      "lane": "fem-gpu",
+      "engine": "fem_native_gpu",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 1e-14,
+      "steps": 1,
+      "vectors": 6424,
+      "initial_sha256_le_f64": "eed31c22f6d7ca51ed9da60eed903b3cde31d1f7b215e6ee8df9801fc5f3b8b8",
+      "final_sha256_le_f64": "16e967cf3199451e0486789e023447dc3e875c29edbc2a02f3edeeba790e9882",
+      "E_final_J_printed": 1.112866e-18,
+      "max_vector_delta_cpu_gpu": 2.051878861841484e-13
+    },
+    {
+      "lane": "fem-gpu",
+      "engine": "fem_native_gpu",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "vectors": 6424,
+      "initial_sha256_le_f64": "eed31c22f6d7ca51ed9da60eed903b3cde31d1f7b215e6ee8df9801fc5f3b8b8",
+      "final_sha256_le_f64": "6716bcfbba1bfa4a1ef33e02547707a529bb7acd2e01ad2c590720b1e74b73df",
+      "E_final_J_printed": 1.112663e-18,
+      "max_vector_delta_cpu_gpu": 4.388103736020413e-13
+    }
+  ],
+  "thin_hysteresis": {
+    "thin-cpu": [
+      {
+        "B_mT": 0.0,
+        "m_parallel": 0.0,
+        "per_layer": {
+          "fm1": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "fm2": [
+            0.0,
+            -1.0,
+            0.0
+          ]
+        },
+        "stop": "Torque"
+      },
+      {
+        "B_mT": 125.0,
+        "m_parallel": 0.24999999997678052,
+        "per_layer": {
+          "fm1": [
+            0.24999999997678052,
+            0.9682458365578503,
+            0.0
+          ],
+          "fm2": [
+            0.24999999997678052,
+            -0.9682458365578503,
+            0.0
+          ]
+        },
+        "stop": "Torque"
+      },
+      {
+        "B_mT": 250.0,
+        "m_parallel": 0.4999999999730612,
+        "per_layer": {
+          "fm1": [
+            0.4999999999730614,
+            0.8660254037999933,
+            0.0
+          ],
+          "fm2": [
+            0.4999999999730614,
+            -0.8660254037999933,
+            0.0
+          ]
+        },
+        "stop": "Torque"
+      },
+      {
+        "B_mT": 375.0,
+        "m_parallel": 0.74999999938922,
+        "per_layer": {
+          "fm1": [
+            0.7499999993892245,
+            0.661437828458704,
+            0.0
+          ],
+          "fm2": [
+            0.7499999993892245,
+            -0.661437828458704,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      },
+      {
+        "B_mT": 475.0,
+        "m_parallel": 0.9494205036945417,
+        "per_layer": {
+          "fm1": [
+            0.9494205036945441,
+            0.3140074953952581,
+            0.0
+          ],
+          "fm2": [
+            0.9494205036945441,
+            -0.3140074953952581,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      },
+      {
+        "B_mT": 500.0,
+        "m_parallel": 0.9906445368731369,
+        "per_layer": {
+          "fm1": [
+            0.9906445368731369,
+            0.13646758429534347,
+            0.0
+          ],
+          "fm2": [
+            0.9906445368731369,
+            -0.13646758429534347,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      },
+      {
+        "B_mT": 525.0,
+        "m_parallel": 0.9999025098948238,
+        "per_layer": {
+          "fm1": [
+            0.9999025098948283,
+            0.013963191111661846,
+            0.0
+          ],
+          "fm2": [
+            0.9999025098948283,
+            -0.013963191111661846,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      },
+      {
+        "B_mT": 600.0,
+        "m_parallel": 0.9999999999977677,
+        "per_layer": {
+          "fm1": [
+            0.9999999999977731,
+            2.1102570599892537e-06,
+            0.0
+          ],
+          "fm2": [
+            0.9999999999977731,
+            -2.1102570599892537e-06,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      }
+    ],
+    "thin-gpu": [
+      {
+        "B_mT": 0.0,
+        "m_parallel": 0.0,
+        "per_layer": {
+          "fm1": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "fm2": [
+            0.0,
+            -1.0,
+            0.0
+          ]
+        },
+        "stop": "Torque"
+      },
+      {
+        "B_mT": 125.0,
+        "m_parallel": 0.2499999999767803,
+        "per_layer": {
+          "fm1": [
+            0.24999999997678007,
+            0.9682458365578501,
+            0.0
+          ],
+          "fm2": [
+            0.24999999997678007,
+            -0.9682458365578501,
+            0.0
+          ]
+        },
+        "stop": "Torque"
+      },
+      {
+        "B_mT": 250.0,
+        "m_parallel": 0.4999999999730612,
+        "per_layer": {
+          "fm1": [
+            0.4999999999730614,
+            0.8660254037999932,
+            0.0
+          ],
+          "fm2": [
+            0.4999999999730614,
+            -0.8660254037999932,
+            0.0
+          ]
+        },
+        "stop": "Torque"
+      },
+      {
+        "B_mT": 375.0,
+        "m_parallel": 0.74999999938922,
+        "per_layer": {
+          "fm1": [
+            0.7499999993892245,
+            0.661437828458704,
+            0.0
+          ],
+          "fm2": [
+            0.7499999993892245,
+            -0.661437828458704,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      },
+      {
+        "B_mT": 475.0,
+        "m_parallel": 0.9494205036945417,
+        "per_layer": {
+          "fm1": [
+            0.949420503694544,
+            0.31400749539525874,
+            0.0
+          ],
+          "fm2": [
+            0.949420503694544,
+            -0.31400749539525874,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      },
+      {
+        "B_mT": 500.0,
+        "m_parallel": 0.9906445368731369,
+        "per_layer": {
+          "fm1": [
+            0.9906445368731369,
+            0.13646758429534464,
+            0.0
+          ],
+          "fm2": [
+            0.9906445368731369,
+            -0.13646758429534464,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      },
+      {
+        "B_mT": 525.0,
+        "m_parallel": 0.9999025098948238,
+        "per_layer": {
+          "fm1": [
+            0.9999025098948283,
+            0.013963191111661844,
+            0.0
+          ],
+          "fm2": [
+            0.9999025098948283,
+            -0.013963191111661844,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      },
+      {
+        "B_mT": 600.0,
+        "m_parallel": 0.9999999999977677,
+        "per_layer": {
+          "fm1": [
+            0.9999999999977731,
+            2.1102570599892575e-06,
+            0.0
+          ],
+          "fm2": [
+            0.9999999999977731,
+            -2.1102570599892575e-06,
+            0.0
+          ]
+        },
+        "stop": "completed"
+      }
+    ]
+  },
+  "thin_max_abs_per_layer_mx_error_excluding_2mt": 0.000579496305456062
+}

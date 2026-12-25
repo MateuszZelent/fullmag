@@ -504,6 +504,7 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api accepted_study_worker::accepted_fdm_precision_tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_study_worker::accepted_fdm_precision_tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_project_storage::tests:: --no-fail-fast
+          cargo test --locked -p fullmag-api --bin fullmag-api scene_draft_tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api live_output_storage_tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api run_result_preview_tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::thumbnail::tests:: --no-fail-fast
@@ -650,6 +651,11 @@ jobs:
         run: |
           cargo test --locked -p fullmag-ir --lib periodic_workspace
           cargo test --locked -p fullmag-engine --lib periodic_newell_kernel_cache_tests
+
+      - name: Check single-grid bulk DMI with free faces
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::fdm_bulk_dmi_free_faces_require_uniform_positive_exchange_in_double -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-engine --lib tests::fdm_dmi_face_energy_matches_field_directional_derivative_on_open_and_mask_boundaries -- --exact
 
       - name: Run the Gruszecki Figure 2a CPU dispersion regression
         run: cargo test --locked -p fullmag-engine --test gruszecki_periodic_dispersion -- --nocapture

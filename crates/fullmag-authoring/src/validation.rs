@@ -5664,6 +5664,39 @@ mod tests {
     }
 
     #[test]
+    fn rkky_iec_preserves_face_selectors_and_requires_a_real_conductor() {
+        let mut scene = region_owned_scene();
+        for (id, role) in [("upper", "magnet"), ("nm", "conductor")] {
+            scene.objects.push(serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "role": role, "material_ref": "mat:body",
+                "geometry": { "geometry_kind": "box", "geometry_params": {
+                    "size": [1.0e-6, 1.0e-6, 1.0e-8] } }
+            })).unwrap());
+        }
+        let ids = scene.objects.iter().map(|o| o.id.clone()).collect();
+        for (spacer, j2, face, valid) in [
+            ("nm", 0.0, "marker:FM2_Base", true),
+            ("nm", 0.0, "marker:", false),
+            ("body", 0.0, "bottom", false),
+            ("missing", 0.0, "bottom", false),
+            ("nm", 1.0e-4, "bottom", false),
+        ] {
+            scene.couplings = serde_json::from_value(serde_json::json!([{
+                "coupling_id": "iec", "kind": "interlayer_exchange",
+                "source": { "kind": "surface", "object": "body", "selector": "auto_facing" },
+                "target": { "kind": "surface", "object": "upper", "selector": face },
+                "parameters": {
+                    "kind": "interlayer_exchange", "j1": -0.0005, "j2": j2,
+                    "binding": { "version": "constant_iec.v1", "requested_kind": "rkky",
+                        "spacer": { "object_id": spacer, "material": "Ru" } }
+                }
+            }])).unwrap();
+            let result = validate_region_owned_scene_payloads(&scene, &ids);
+            assert_eq!(result.is_ok(), valid, "{spacer} / {face} / {j2}: {result:?}");
+        }
+    }
+
+    #[test]
     fn rotated_interfacial_dmi_rejects_active_object_scoped_dmi() {
         for kind in [
             crate::ScriptBuilderMagneticInteractionKind::InterfacialDmi,
@@ -6995,18 +7028,39 @@ fn validate_region_owned_scene_payloads(
                 coupling.coupling_id
             )));
         }
+        let iec = matches!(coupling.kind, CouplingKindIR::InterlayerExchange);
         validate_coupling_endpoint(
             &format!("couplings[{index}].source"),
             &coupling.source,
             object_ids,
             &region_owner_by_id,
+            iec,
         )?;
         validate_coupling_endpoint(
             &format!("couplings[{index}].target"),
             &coupling.target,
             object_ids,
             &region_owner_by_id,
+            iec,
         )?;
+        if let CouplingParametersIR::InterlayerExchange { j2, binding, .. } = &coupling.parameters {
+            if j2.is_some_and(|j| !j.is_finite()) {
+                return Err(SceneDocumentValidationError::new(format!(
+                    "couplings[{index}] J2 must be finite"
+                )));
+            }
+            if let Some(binding) = binding {
+                binding
+                    .validate_conductor(*j2, |id| {
+                        let mut candidates = scene.objects.iter().filter(|o| o.id == id);
+                        matches!(candidates.next(), Some(obj) if obj.role == "conductor")
+                            && candidates.next().is_none()
+                    })
+                    .map_err(|why| SceneDocumentValidationError::new(format!(
+                        "couplings[{index}].binding: {why}"
+                    )))?;
+            }
+        }
         validate_coupling_parameters(index, &coupling)?;
     }
 
@@ -7489,6 +7543,7 @@ fn validate_coupling_endpoint(
     endpoint: &CouplingEndpointIR,
     object_ids: &BTreeSet<String>,
     region_owner_by_id: &BTreeMap<String, String>,
+    iec: bool,
 ) -> Result<(), SceneDocumentValidationError> {
     match endpoint {
         CouplingEndpointIR::Object { object } | CouplingEndpointIR::Surface { object, .. } => {
@@ -7520,7 +7575,9 @@ fn validate_coupling_endpoint(
                 "{path}.selector must not be empty"
             )));
         }
-        if !matches!(
+        let iec_face = iec && (normalized == "auto_facing"
+            || normalized.strip_prefix("marker:").is_some_and(|s| !s.trim().is_empty()));
+        if !iec_face && !matches!(
             normalized.as_str(),
             "top" | "bottom" | "left" | "right" | "front" | "back"
         ) {

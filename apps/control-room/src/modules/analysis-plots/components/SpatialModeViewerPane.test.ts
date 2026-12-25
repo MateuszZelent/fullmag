@@ -285,7 +285,7 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     expect(paneSrc).toContain("<StandalonePlanarFieldViewer");
     expect(paneSrc).toContain("<StandaloneFieldViewport3D");
     expect(paneSrc.match(/rangeOverride=\{viewerRangeProps\.rangeOverride\}/g)).toHaveLength(2);
-    expect(paneSrc).toContain("selectedMode: spatialViz.rangeMode");
+    expect(paneSrc).toContain("mode: spatialViz.rangeMode");
   });
 
   it("Review Focus #4: analyticOnlyNotice state clears activeResultFieldRef with exact non-blocking message", () => {

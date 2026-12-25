@@ -774,6 +774,79 @@ pub enum CouplingEndpointIR {
     Surface { object: String, selector: String },
 }
 
+/// Explicit migration and optional physical conductor for one constant IEC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct IecBindingIR {
+    pub version: String,
+    pub requested_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacer: Option<IecSpacerIR>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct IecSpacerIR {
+    pub object_id: String,
+    pub material: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_m: Option<f64>,
+}
+
+impl IecBindingIR {
+    pub fn validate(&self, j2: Option<f64>, objects: &[crate::PhysicsObjectIR]) -> Result<(), String> {
+        self.validate_conductor(j2, |id| {
+            let mut candidates = objects.iter().filter(|o| o.object_id == id);
+            matches!(candidates.next(), Some(obj) if obj.object_type == crate::PhysicsObjectTypeIR::Conductor)
+                && candidates.next().is_none()
+        })
+    }
+
+    pub fn validate_conductor(
+        &self,
+        j2: Option<f64>,
+        is_unique_conductor: impl FnOnce(&str) -> bool,
+    ) -> Result<(), String> {
+        if self.version != "constant_iec.v1" {
+            return Err("unsupported IEC binding version".into());
+        }
+        match self.requested_kind.as_str() {
+            "rkky" if j2 == Some(0.0) => {}
+            "interlayer_exchange" if self.spacer.is_some() => {}
+            _ => return Err("expected explicit bilinear rkky (J2=0) or IEC with a spacer".into()),
+        }
+        if let Some(spacer) = &self.spacer {
+            if spacer.material.trim().is_empty() || spacer.object_id.trim().is_empty()
+                || spacer.thickness_m.is_some_and(|d| !d.is_finite() || d <= 0.0)
+            {
+                return Err("a spacer requires an ID, material and positive finite nominal thickness".into());
+            }
+            if !is_unique_conductor(&spacer.object_id) {
+                return Err(format!("expected one nonmagnetic conductor '{}'", spacer.object_id));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A nonmagnetic volume. The enclosing operator owns the active face mask and weights.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedIecSpacerIR {
+    pub object_id: String,
+    pub geometry_id: String,
+    pub material: String,
+    pub lower_object_id: String,
+    pub upper_object_id: String,
+    pub z_bounds_m: [f64; 2],
+    pub thickness_m: f64,
+    pub active_area_m2: f64,
+    pub pair_count: usize,
+    /// FDM treats the gap analytically. FEM resolves actual nonmagnetic prisms.
+    pub prism_count: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CouplingParametersIR {
@@ -789,6 +862,8 @@ pub enum CouplingParametersIR {
     },
     InterlayerExchange {
         j1: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<IecBindingIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         j2: Option<f64>,
     },

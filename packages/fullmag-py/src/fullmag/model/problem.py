@@ -3478,6 +3478,18 @@ class Problem:
                 + ", ".join(unknown_ids)
             )
         object.__setattr__(self, "auxiliary_geometry_object_ids", auxiliary_object_ids)
+        for coupling in self.couplings:
+            binding = coupling.parameters.get("binding")
+            if not isinstance(binding, Mapping) or binding.get("spacer") is None:
+                continue
+            volume = binding["spacer"]
+            if not isinstance(volume, Mapping):
+                raise ValueError(f"{coupling.coupling_id}: invalid IEC spacer")
+            oid = volume.get("object_id")
+            matches = [role for key, role in roles.items() if auxiliary_object_ids.get(key, key) == oid]
+            if matches != ["conductor"]:
+                raise ValueError(f"{coupling.coupling_id}: expected one nonmagnetic conductor {oid!r}")
+
         geometry_keys = [geometry.geometry_name for geometry in (
             *(magnet.geometry for magnet in self.magnets), *self.auxiliary_geometries
         )]

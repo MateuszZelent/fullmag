@@ -97,6 +97,7 @@ mod accepted_field_materialization_worker;
 mod live_accepted_continuation;
 mod live_stage_initial_state;
 mod live_accepted_execution;
+mod scene_draft;
 mod live_output_storage;
 mod run_result_preview;
 mod live_retirement;
@@ -6585,8 +6586,10 @@ async fn serve_api() {
         router_v2::handlers::model::script_authoring::disk::spawn_active_script_disk_watcher(
             state.clone(),
         );
+        scene_draft::spawn_watcher(state.clone());
     };
 
+    let draft_state = (!runtime_diagnostic_only).then(|| state.clone());
     let app = build_full_api_router(
         state,
         api_auth_token,
@@ -6602,6 +6605,9 @@ async fn serve_api() {
             }
         })
         .await;
+    if let Some(state) = draft_state {
+        scene_draft::flush_all(&state).await;
+    }
     if let Some(task) = owner_control_task {
         task.abort();
         let _ = task.await;
@@ -8079,6 +8085,8 @@ pub(crate) async fn release_or_persist_session_gpu_targets(
 }
 
 pub(crate) async fn clear_current_live_session_non_gpu_resources(state: &AppState) {
+    // Every close, replacement and import passes here with the old scene.
+    scene_draft::close(state).await;
     *state.pending_gpu_reservation_reconcile.write().await = None;
     *state.active_gpu_reservation_target.write().await = None;
     *state.current_display_selection.write().await = CurrentDisplaySelection::default();

@@ -2233,6 +2233,10 @@ capture-mtj-source-identity output="artifacts/qualification/mtj/source-baseline.
 verify-mtj-clean-source:
     if command -v python3 >/dev/null 2>&1; then python3 scripts/capture_mtj_source_identity.py --repo-root . --output artifacts/qualification/mtj/source-baseline.json --require-clean; else python scripts/capture_mtj_source_identity.py --repo-root . --output artifacts/qualification/mtj/source-baseline.json --require-clean; fi
 
+# Scoped IEC A/B gates. Use snapshot for development or a clean full revision.
+verify-rkky-ab source suite="all":
+    @{{storage_python}} -B "{{repo_root}}/scripts/run_rkky_qualification.py" --source {{quote(source)}} --suite {{quote(suite)}}
+
 run-mtj-qualification backend_container frontend_container cuda_device="0":
     if command -v python3 >/dev/null 2>&1; then python3 scripts/run_mtj_qualification.py --repo-root . --backend-container "{{backend_container}}" --frontend-container "{{frontend_container}}" --cuda-device "{{cuda_device}}"; else python scripts/run_mtj_qualification.py --repo-root . --backend-container "{{backend_container}}" --frontend-container "{{frontend_container}}" --cuda-device "{{cuda_device}}"; fi
 

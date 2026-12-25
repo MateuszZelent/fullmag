@@ -7,12 +7,14 @@
     "interaction": "Dzyaloshinskii-Moriya interaction boundary conditions"
   },
   "backend_matrix": [
-    {"solver": "FDM", "device": "CPU", "status": "partial", "reason": "Canonical normal and exchange+DMI ghost boundary stencils are implemented for interfacial and rotated interfacial DMI; bulk DMI requires 3D PBC."},
-    {"solver": "FDM", "device": "GPU", "status": "partial", "reason": "CUDA DMI boundary ghost corrections are implemented for interfacial and rotated interfacial DMI; executed-device boundary parity remains evidence-gated."},
+    {"solver": "FDM", "device": "CPU", "status": "partial", "reason": "Exchange+DMI ghost corrections cover all variants; bulk open faces require FP64, positive uniform isotropic exchange and a fully magnetic single grid without subcell correction."},
+    {"solver": "FDM", "device": "GPU", "status": "partial", "reason": "CUDA DMI boundary ghost corrections cover all variants; bulk open faces require the FP64 single-grid scope. Executed-device boundary parity remains evidence-gated."},
     {"solver": "FEM", "device": "CPU", "status": "implemented", "reason": "All three natural boundary contributions arise weakly in the MFEM weak residual across tet4, prism6, and mixed meshes."},
     {"solver": "FEM", "device": "GPU", "status": "implemented", "reason": "Unified CSR GPU DMI preserves exact weak-form natural boundary terms across tet4, prism6, mixed, and 2D periodic meshes at machine precision on RTX 4080 SUPER."}
   ],
   "sources": [
+    {"id": "fdm-cpu-boundary", "path": "crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs", "symbol": "bulk_dmi_boundary_correction", "responsibility": "FDM CPU bulk-DMI missing-face field correction."},
+    {"id": "fdm-gpu-boundary", "path": "backends/fdm/gpu/cuda/interactions/dmi_boundary.cuh", "symbol": "add_bulk_dmi_boundary_correction", "responsibility": "FDM CUDA bulk-DMI missing-face field correction."},
     {"id": "interfacial-api", "path": "packages/fullmag-py/src/fullmag/model/energy.py", "symbol": "class InterfacialDMI", "responsibility": "interfacial coefficient and normal validation"},
     {"id": "bulk-api", "path": "packages/fullmag-py/src/fullmag/model/energy.py", "symbol": "class BulkDMI", "responsibility": "bulk coefficient validation and IR"},
     {"id": "rotated-api", "path": "packages/fullmag-py/src/fullmag/model/energy.py", "symbol": "class RotatedInterfacialDMI", "responsibility": "rotated interfacial coefficient validation and IR"},
@@ -38,7 +40,7 @@
   ],
   "equations": [
     {"id": "eq-idmi-bc", "symbols": ["A", "partial-n", "m", "D", "n-hat", "ns"], "sources": ["interfacial-api", "fem-interfacial", "fem-gpu-csr-op"]},
-    {"id": "eq-bdmi-bc", "symbols": ["A", "partial-n", "m", "D", "ns"], "sources": ["bulk-api", "fem-bulk", "fem-gpu-csr-op"]},
+    {"id": "eq-bdmi-bc", "symbols": ["A", "partial-n", "m", "D", "ns"], "sources": ["bulk-api", "fem-bulk", "fem-gpu-csr-op", "fdm-cpu-boundary", "fdm-gpu-boundary"]},
     {"id": "eq-rdmi-bc", "symbols": ["A", "partial-n", "m", "Drot", "nsxy", "mxyz"], "sources": ["rotated-api", "fem-rotated-weak", "fdm-gpu-rdmi-bc", "fem-gpu-csr-op"]},
     {"id": "eq-dmi-bc-length", "symbols": ["ell", "A", "D"], "sources": ["interfacial-api", "bulk-api", "rotated-api"]}
   ],
@@ -47,7 +49,7 @@
     "parameters": [
       {"python": "InterfacialDMI.D", "type": "`float`", "default": "required", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "finite", "meaning": "interfacial DMI coefficient and sign", "backend_support": "FDM/FEM subject to normal policy", "problem_ir": "`energy_terms[].D`"},
       {"python": "InterfacialDMI.interface_normal", "type": "`Sequence[float] | MaterialParameterField | None`", "default": "`None`", "si_unit": "$1$", "validation": "three finite non-zero values or 3-component vector field; FDM GPU FP32 canonical $+\\hat{\\mathbf z}$ only", "meaning": "interface-symmetry normal or curvilinear normal field", "backend_support": "FEM/FDM CPU & GPU (FP64) arbitrary/curvilinear; FDM GPU FP32 $+\\hat{\\mathbf z}$", "problem_ir": "`energy_terms[].interface_normal` / `interface_normal_field`"},
-      {"python": "BulkDMI.D", "type": "`float`", "default": "required", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "finite", "meaning": "bulk DMI coefficient and sign", "backend_support": "FDM 3D PBC / FEM CPU/GPU", "problem_ir": "`energy_terms[].D` for `bulk_dmi`"},
+      {"python": "BulkDMI.D", "type": "`float`", "default": "required", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "finite", "meaning": "bulk DMI coefficient and sign", "backend_support": "FDM qualified FP64 open faces or PBC / FEM CPU/GPU", "problem_ir": "`energy_terms[].D` for `bulk_dmi`"},
       {"python": "RotatedInterfacialDMI.D", "type": "`float`", "default": "required", "si_unit": "$\\mathrm{J\\,m^{-2}}$", "validation": "finite; requires positive exchange on open faces when non-zero", "meaning": "rotated interfacial DMI coefficient and sign", "backend_support": "FDM/FEM CPU/GPU", "problem_ir": "`energy_terms[].D` for `rotated_interfacial_dmi`"}
     ]
   }

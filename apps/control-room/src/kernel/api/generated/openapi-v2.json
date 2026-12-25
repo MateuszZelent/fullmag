@@ -23206,6 +23206,56 @@
         ],
         "type": "object"
       },
+      "IecBindingIR": {
+        "additionalProperties": false,
+        "description": "Explicit migration and optional physical conductor for one constant IEC.",
+        "properties": {
+          "requested_kind": {
+            "type": "string"
+          },
+          "spacer": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IecSpacerIR"
+              }
+            ]
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "requested_kind"
+        ],
+        "type": "object"
+      },
+      "IecSpacerIR": {
+        "additionalProperties": false,
+        "properties": {
+          "material": {
+            "type": "string"
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "thickness_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "object_id",
+          "material"
+        ],
+        "type": "object"
+      },
       "ImportSessionAssetRequest": {
         "properties": {
           "content_base64": {
@@ -47884,6 +47934,16 @@
           },
           {
             "properties": {
+              "binding": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/IecBindingIR"
+                  }
+                ]
+              },
               "j1": {
                 "format": "double",
                 "type": "number"

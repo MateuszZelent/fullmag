@@ -85,7 +85,7 @@ def build(*, engine: str = "fem", device: str = "cpu", diameter_nm: float = 300.
     study.couplings.rkky(
         free_cofeb.surface("top"),
         free_cfsb.surface("bottom"),
-        J1=1.20e-3,
+        J1=1.20e-3, execution="iec_v1",
         coupling_id="rkky_free_ta",
     )
 

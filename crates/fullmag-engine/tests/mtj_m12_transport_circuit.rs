@@ -608,6 +608,7 @@ fn interface_cpp_stt_conservation_single_gilbert_and_iec_b0_equivalence() {
     );
 
     let iec = [ResolvedFdmInterlayerCouplingIR {
+        spacer: None,
         coupling_id: "iec_ref".to_string(),
         lower_layer_index: 0,
         upper_layer_index: 1,

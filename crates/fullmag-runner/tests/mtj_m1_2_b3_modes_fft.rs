@@ -416,6 +416,7 @@ fn b3_vortex_stack_base(
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -0.70e-3,
             j2: None,
         },

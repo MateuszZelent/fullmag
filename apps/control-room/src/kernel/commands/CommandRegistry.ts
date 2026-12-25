@@ -216,7 +216,7 @@ export class CommandRegistry {
       };
     }
 
-    const sessionContext = this.captureSessionContext(commandContext);
+    const sessionContext = this.captureSessionContext(commandContext, id === "study.import-state");
     try {
       this.diagnostics?.record({
         commandId: id,
@@ -278,7 +278,7 @@ export class CommandRegistry {
     }
   }
 
-  private captureSessionContext(context: CommandContext): {
+  private captureSessionContext(context: CommandContext, allowEmptyWorkspace: boolean): {
     context: CommandContext;
     release: () => void;
   } {
@@ -287,7 +287,8 @@ export class CommandRegistry {
     const scopeKey = context.sessionScopeKey === undefined
       ? source.getScopeKey()
       : context.sessionScopeKey;
-    let current = scopeKey !== null && source.getScopeKey() === scopeKey;
+    // Import can create the first session. Still fence a null -> A -> null race.
+    let current = (scopeKey !== null || allowEmptyWorkspace) && source.getScopeKey() === scopeKey;
     const observe = () => {
       // Once obsolete, a command stays obsolete even if A -> B -> A occurs.
       current = current && source.getScopeKey() === scopeKey;

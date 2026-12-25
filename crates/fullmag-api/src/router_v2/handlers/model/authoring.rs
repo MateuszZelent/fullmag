@@ -3521,6 +3521,10 @@ pub async fn commit_authoring_transaction(
                 scene_document,
             )
             .await?;
+            // Opening a project fills a new, empty session this way.
+            if committed.revision == 1 {
+                crate::scene_draft::mark_saved(&state, &committed).await;
+            }
             ("replace_scene", committed)
         }
         transaction => {

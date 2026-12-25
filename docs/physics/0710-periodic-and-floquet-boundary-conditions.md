@@ -137,6 +137,40 @@ path supports periodic exchange/DMI wrapping and consumes the same
 truncated-image Newell spectra for periodic demag; the native backend receives
 explicit FFT dimensions because periodic axes use `N` instead of `2N`.
 
+### FDM free faces
+
+For a rectangular single-grid track, close the exchange and bulk DMI
+stencils at each free surface by omitting the missing bond. For a face
+with outward unit normal $\mathbf n$, variation of the exchange and
+$D\mathbf m\cdot(\nabla\times\mathbf m)$ energies gives
+
+```{math}
+:label: fdm-bulk-free-surface
+2A\partial_{\mathbf n}\mathbf m = D\mathbf n\times\mathbf m,
+\qquad
+\Delta\mathbf H = \frac{D}{\mu_0 M_s h}\mathbf n\times\mathbf m.
+```
+
+Here $A$ is the positive exchange stiffness in $\mathrm{J/m}$, $D$ the
+bulk coupling in $\mathrm{J/m^2}$, $\mathbf m$ unit magnetization and
+$\partial_{\mathbf n}$ the outward derivative in $\mathrm{m^{-1}}$.
+$\Delta\mathbf H$ in $\mathrm{A/m}$ cancels the centre spin substituted
+in the curl at a missing neighbour. $h$ is the normal cell spacing in
+$\mathrm m$, $M_s$ saturation magnetization in $\mathrm{A/m}$ and
+$\mu_0$ vacuum permeability in $\mathrm{H/m}$. The correction is
+orthogonal to the centre spin, so the scalar DMI energy needs no extra
+surface term. Wrapped faces have a real neighbour and no correction.
+
+For a grid with at least one open axis, the planner scope is FP64, positive uniform isotropic exchange,
+one fully magnetic grid and no subcell correction. The CPU
+`bulk_dmi_boundary_correction` in
+`crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs` and CUDA
+`add_bulk_dmi_boundary_correction` in
+`backends/fdm/gpu/cuda/interactions/dmi_boundary.cuh` implement the face
+term. Check field versus energy by directional differences and verify
+the periodic seam independently. This admission does not qualify multilayer
+FDM or alter FEM boundary assembly.
+
 ## Mesh Metadata
 
 `periodic_boundary_pairs.translation` is the authoritative source-to-destination
@@ -299,6 +333,13 @@ q_{\mathrm{dst}}=p(k)\,(T_{\mathrm{dst}}^\mathsf{T}T_{\mathrm{src}})q_{\mathrm{s
 (symbols-and-si-units)=
 | Token | Meaning | SI unit |
 |---|---|---|
+| $A$ | exchange stiffness | $\mathrm{J/m}$ |
+| $D$ | bulk DMI constant | $\mathrm{J/m^2}$ |
+| $\mathbf n$ | outward face normal | $1$ |
+| $\mathbf m$ | unit magnetization | $1$ |
+| $h$ | normal cell spacing | $\mathrm m$ |
+| $\partial_{\mathbf n}$ | outward derivative | $\mathrm{m^{-1}}$ |
+| $\Delta\mathbf H$ | missing-bond field correction | $\mathrm{A/m}$ |
 | $k$ | Bloch wave vector | $\mathrm{rad\,m^{-1}}$ |
 | $\Delta\mathbf r$ | source-to-destination translation | $\mathrm{m}$ |
 | $p$ | Floquet phase | $1$ |
@@ -380,6 +421,10 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 (source-code-index)=
 | Path | Symbol | Responsibility |
 |---|---|---|
+| `crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs` | `bulk_dmi_boundary_correction` | Correct the clamped CPU curl at free faces. |
+| `backends/fdm/gpu/cuda/interactions/dmi_boundary.cuh` | `add_bulk_dmi_boundary_correction` | Apply the CUDA free-face correction. |
+| `crates/fullmag-plan/src/fdm.rs` | `plan_fdm` | Check precision, geometry and exchange on open axes. |
+| `crates/fullmag-engine/src/lib.rs` | `fdm_dmi_face_energy_matches_field_directional_derivative_on_open_and_mask_boundaries` | Check the energy derivative with an x-periodic seam. |
 | `packages/fullmag-py/src/fullmag/model/problem.py` | `class FdmPbc` | Validate that `periodic_airbox_k0` uses one or two periodic axes and leaves an open axis. |
 | `crates/fullmag-authoring/src/validation.rs` | `validate_scene_document_with_mode` | Check the same axis constraint during scene authoring and execution admission. |
 | `packages/fullmag-py/src/fullmag/model/study.py` | `class PeriodicBC` | Validate explicit periodic pair identities. |

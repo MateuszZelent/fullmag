@@ -102,6 +102,34 @@
       "evidence_status": "implemented_ir_only"
     },
     {
+      "id": "iec-binding-v1",
+      "path": "crates/fullmag-ir/src/model.rs",
+      "symbol": "IecBindingIR",
+      "responsibility": "Validate the explicit bilinear alias and unambiguous nonmagnetic conductor.",
+      "evidence_status": "implemented_ir_only"
+    },
+    {
+      "id": "iec-spacer-volume",
+      "path": "crates/fullmag-plan/src/iec_spacer.rs",
+      "symbol": "resolve",
+      "responsibility": "Bind the physical gap, footprint, FM pair and certified FEM spacer to one operator.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "iec-ab-runtime",
+      "path": "crates/fullmag-runner/tests/rkky_ab/qualify.rs",
+      "symbol": "suite",
+      "responsibility": "Check the angular energy differences, derivatives and constant-IEC gap invariance on both devices.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "iec-ab-public",
+      "path": "packages/fullmag-py/tests/test_rkky_ab.py",
+      "symbol": "test_rkky_roundtrip",
+      "responsibility": "Preserve the unique coupling and spacer through script, builder and scene conversions.",
+      "evidence_status": "contract_test"
+    },
+    {
       "id": "plan-coupling-gate",
       "path": "crates/fullmag-plan/src/validate.rs",
       "symbol": "region_coupling_is_executable_for_backend",

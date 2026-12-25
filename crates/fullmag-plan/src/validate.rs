@@ -439,7 +439,7 @@ fn region_coupling_is_executable_for_backend(
             }
             matches!(
                 coupling.parameters,
-                CouplingParametersIR::InterlayerExchange { j1, j2 }
+                CouplingParametersIR::InterlayerExchange { j1, j2, .. }
                     if j1.is_finite() && j2.is_none_or(f64::is_finite)
             )
         }

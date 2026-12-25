@@ -153,7 +153,7 @@ try {
   await page.getByRole("link", { name: "Product tour" }).click();
   const tour = page.getByRole("dialog");
   assert.ok(await tour.isVisible());
-  assert.equal(await tour.locator("h3").innerText(), "01 Mesh the device");
+  assert.equal(await tour.locator("h3").innerText(), "01 Build the unit cell");
   assert.ok(await tour.getByRole("button", { name: "Previous" }).isDisabled());
   await tour.getByRole("button", { name: "Next" }).click();
   assert.match(await tour.locator("img").getAttribute("src"), /spectrum\.png$/);
@@ -173,13 +173,13 @@ try {
     await page.evaluate(() => document.activeElement.id),
     "tour-launch",
   );
-  await page.getByRole("button", { name: "02 Measure the response" }).click();
+  await page.getByRole("button", { name: "02 Compute the driven spectrum" }).click();
   assert.ok(await page.locator("#view-spectrum").isVisible());
   assert.equal(await page.locator("#view-mesh").isVisible(), false);
   await page
-    .getByRole("button", { name: "Enlarge view — Measure the response" })
+    .getByRole("button", { name: "Enlarge view — Compute the driven spectrum" })
     .click();
-  assert.equal(await tour.locator("h3").innerText(), "02 Measure the response");
+  assert.equal(await tour.locator("h3").innerText(), "02 Compute the driven spectrum");
   await page.keyboard.press("Escape");
   assert.equal(await tour.isVisible(), false);
 
@@ -232,9 +232,23 @@ try {
       /@misc\{fullmag/,
     );
   }
-  await page.locator("nav").getByRole("link", { name: "Technology" }).click();
+  await page.locator("nav").getByRole("link", { name: "Methods", exact: true }).click();
   await page.waitForSelector("#engines");
   assert.equal(new URL(page.url()).hash, "#engines");
+  for (const [label, target] of [["Research", "capabilities"], ["Benchmarks", "benchmarks"]]) {
+    await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: label, exact: true }).click();
+    assert.equal(new URL(page.url()).hash, `#${target}`);
+    assert.ok(await page.locator(`#${target}`).getByRole("heading", { level: 2 }).isVisible());
+  }
+  const evidencePlots = page.locator(".evidence-figure img");
+  assert.equal(await evidencePlots.count(), 6);
+  for (const plot of await evidencePlots.all()) {
+    await plot.scrollIntoViewIfNeeded();
+    await plot.evaluate((image) => image.decode());
+  }
+  const hpcProtocol = page.locator(".evidence-hpc summary");
+  await hpcProtocol.click();
+  assert.ok(await page.locator(".evidence-hpc ol").isVisible());
   assert.deepEqual(errors, []);
   const autoplay = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
@@ -247,147 +261,76 @@ try {
       introErrors.push(`${response.status()} ${response.url()}`);
   });
   await autoplay.goto(base, { waitUntil: "domcontentloaded" });
-  await autoplay.locator("#fm-intro").waitFor({ state: "visible" });
-  assert.equal(
-    await autoplay.locator("#fm-intro .fm-intro__brand span").innerText(),
-    "FullMag",
-  );
-  assert.equal(
-    await autoplay.locator("#fm-intro-title").innerText(),
-    "Finite differences or finite elements",
-  );
+  await autoplay.locator("#fm-intro").waitFor({ state: "detached" });
+  assert.equal(await autoplay.locator("#hero-title").isVisible(), true);
+  assert.equal(await autoplay.evaluate(() => document.querySelector("main").inert), false);
+  await selectCookieChoice(autoplay, "Accept all");
+  await autoplay.reload({ waitUntil: "domcontentloaded" });
+  await autoplay.locator("#fm-intro").waitFor({ state: "detached" });
+  await autoplay.waitForFunction(() => phase > 0.1);
+
+  const launch = autoplay.locator("#fm-intro-replay");
+  assert.equal((await launch.innerText()).trim(), "Intro animation");
+  await launch.click();
+  const overlay = autoplay.locator("#fm-intro");
+  await overlay.waitFor({ state: "visible" });
+  assert.deepEqual(await overlay.locator(".fm-intro__method-labels span").allTextContents(),
+    ["FDM · Cartesian grid", "FEM · Conforming mesh"]);
   await autoplay.waitForFunction(
     () => (window.__FULLMAG_SITE_INTRO__?.getState?.()?.renderedFrames ?? 0) >= 2,
   );
-  const earlyState = await autoplay.evaluate(() =>
-    window.__FULLMAG_SITE_INTRO__.getState(),
-  );
-  assert.ok(earlyState.active);
-  assert.equal(earlyState.act, "build");
-  assert.ok(earlyState.renderedFrames >= 2);
-  assert.equal(await getCookie(autoplay, introCookie), undefined, "no optional storage before consent");
-  await autoplay.waitForFunction(
-    () =>
-      document.querySelector("#fm-intro")?.dataset.act === "morph",
-    { timeout: 14000 },
-  );
-  await autoplay.waitForFunction(
-    () =>
-      document.querySelector("#fm-intro")?.dataset.act === "premiere",
-    { timeout: 14000 },
-  );
-  assert.equal(
-    await autoplay.locator(".fm-intro__premiere-eyebrow").innerText(),
-    "WE ARE PLEASED TO INTRODUCE",
-  );
-  assert.equal(
-    await autoplay.locator(".fm-intro__premiere-brand").innerText(),
-    "FullMag",
-  );
-  await autoplay.waitForFunction(
-    () =>
-      document.querySelector("#fm-intro")?.hasAttribute("data-credits-visible"),
-    { timeout: 6000 },
-  );
-  assert.ok(
-    await autoplay.evaluate(() => {
-      const logo = document.querySelector(".fm-intro__premiere-logo").getBoundingClientRect();
-      const eyebrow = document.querySelector(".fm-intro__premiere-eyebrow").getBoundingClientRect();
-      return logo.bottom <= eyebrow.top + 1;
-    }),
-    "premiere logo container must not overlap the premiere eyebrow",
-  );
-  assert.equal(
-    await autoplay.locator(".fm-intro__authors li").count(),
-    4,
-  );
-  await autoplay.locator("#fm-intro").waitFor({ state: "detached", timeout: 10000 });
+  assert.equal(await autoplay.evaluate(() => document.activeElement.id), "fm-intro-skip");
+  await autoplay.waitForFunction(() => document.querySelector("#fm-intro")?.dataset.act === "morph");
+  await autoplay.waitForFunction(() => document.querySelector("#fm-intro")?.dataset.act === "premiere");
+  assert.equal(await overlay.getByRole("img", { name: "FullMag", exact: true }).count(), 1);
+  assert.equal(await overlay.locator(".fm-intro__premiere").innerText(), "");
+  await overlay.waitFor({ state: "detached", timeout: 10000 });
   assert.equal(await getCookie(autoplay, introCookie), undefined);
-  await selectCookieChoice(autoplay, "Accept all");
-  const marker = await getCookie(autoplay, introCookie);
-  assert.equal(marker.value, "1");
-  assert.equal(marker.sameSite, "Lax");
-  assert.ok(marker.expires > Date.now() / 1000 + 86360);
-  assert.ok(marker.expires <= Date.now() / 1000 + 86401);
-  assert.equal(await autoplay.evaluate(() => localStorage.getItem("fullmag-intro-seen")), null);
-  assert.equal(
-    await autoplay.evaluate(() => document.documentElement.dataset.intro ?? null),
-    null,
-  );
+  assert.equal(await autoplay.evaluate(() => document.activeElement.id), "fm-intro-replay");
+
+  await launch.click();
+  await autoplay.keyboard.press("Escape");
+  await overlay.waitFor({ state: "detached" });
+  assert.equal(await autoplay.evaluate(() => document.activeElement.id), "fm-intro-replay");
   assert.deepEqual(introErrors, []);
 
-  // Reloading within 24 hours must go straight to the page without the intro.
-  await autoplay.reload({ waitUntil: "networkidle" });
-  assert.equal(await autoplay.locator("#fm-intro").count(), 0);
-  await autoplay.waitForFunction(() => phase > 0.1);
-  assert.equal(
-    await autoplay.locator("#motion").getAttribute("aria-label"),
-    "Pause motion",
-  );
-
-  // Explicit footer replay works on demand and can be dismissed with Escape.
-  assert.equal(
-    (await autoplay.locator("#fm-intro-replay").innerText()).trim(),
-    "Intro animation",
-  );
-  await autoplay.locator("#fm-intro-replay").scrollIntoViewIfNeeded();
-  await autoplay.locator("#fm-intro-replay").click();
-  await autoplay.locator("#fm-intro").waitFor({ state: "visible" });
-  await autoplay.waitForFunction(
-    () => (window.__FULLMAG_SITE_INTRO__?.getState?.()?.renderedFrames ?? 0) >= 1,
-  );
-  await autoplay.keyboard.press("Escape");
-  await autoplay.locator("#fm-intro").waitFor({ state: "detached" });
-  assert.equal((await getCookie(autoplay, introCookie)).expires, marker.expires, "replay does not extend the daily marker");
-  // Simulate expiration by deleting exactly the 24-hour marker, retaining consent.
-  await autoplay.context().clearCookies({ name: introCookie });
-  await autoplay.reload({ waitUntil: "domcontentloaded" });
-  await autoplay.locator("#fm-intro").waitFor({ state: "visible" });
-  await autoplay.locator("#fm-intro-skip").click();
-  await autoplay.locator("#fm-intro").waitFor({ state: "detached" });
-  assert.equal((await getCookie(autoplay, introCookie)).value, "1");
-
-  // Reduced-motion users see a static welcome and can choose to replay the animation.
+  // Reduced-motion users get the still logo only when they ask to see the intro.
   const forcedReplay = await browser.newPage({
     viewport: { width: 1280, height: 800 },
     reducedMotion: "reduce",
   });
   await forcedReplay.goto(base, { waitUntil: "domcontentloaded" });
+  await forcedReplay.locator("#fm-intro").waitFor({ state: "detached" });
+  await selectCookieChoice(forcedReplay, "Reject optional");
+  await forcedReplay.locator("#fm-intro-replay").click();
   await forcedReplay.locator("#fm-intro[data-reduced]").waitFor({ state: "visible" });
   const staticWelcome = await forcedReplay.evaluate(() => window.__FULLMAG_SITE_INTRO__.getState());
   assert.equal(staticWelcome.act, "premiere");
-  assert.equal(staticWelcome.reduced, true);
   assert.equal(staticWelcome.renderedFrames, 0);
-  assert.ok(await forcedReplay.getByRole("button", { name: "Play animation", exact: true }).isVisible());
-  await forcedReplay.locator("#fm-intro-skip").click();
-  await forcedReplay.locator("#fm-intro").waitFor({ state: "detached" });
-  await selectCookieChoice(forcedReplay, "Reject optional");
-  assert.equal((await getCookie(forcedReplay, choiceCookie)).value, "essential-only");
-  assert.equal(await getCookie(forcedReplay, introCookie), undefined);
-  await forcedReplay.reload({ waitUntil: "networkidle" });
-  assert.equal(await forcedReplay.locator("#fm-intro").count(), 0);
-  await forcedReplay.goto(base + "/?intro=1", { waitUntil: "domcontentloaded" });
-  await forcedReplay.locator("#fm-intro").waitFor({ state: "visible" });
+  await forcedReplay.getByRole("button", { name: "Play full animation", exact: true }).click();
   await forcedReplay.waitForFunction(
     () => (window.__FULLMAG_SITE_INTRO__?.getState?.()?.renderedFrames ?? 0) >= 2,
   );
-  await forcedReplay.locator("#fm-intro-skip").click();
+  await forcedReplay.keyboard.press("Escape");
   await forcedReplay.locator("#fm-intro").waitFor({ state: "detached" });
-  assert.equal(await getCookie(forcedReplay, introCookie), undefined, "manual replay does not override refusal");
+  assert.equal(await getCookie(forcedReplay, introCookie), undefined);
+  await forcedReplay.goto(base + "/?intro=1", { waitUntil: "domcontentloaded" });
+  await forcedReplay.locator("#fm-intro[data-reduced]").waitFor({ state: "visible" });
+  await forcedReplay.keyboard.press("Escape");
+  await forcedReplay.locator("#fm-intro").waitFor({ state: "detached" });
   await forcedReplay.getByRole("link", { name: "Animation preferences" }).click();
   const motionPreference = forcedReplay.locator("[data-full-motion-choice]");
   assert.ok(await motionPreference.isDisabled());
   await forcedReplay.getByRole("button", { name: "Open cookie settings" }).click();
   await selectCookieChoice(forcedReplay, "Accept all");
-  assert.equal((await getCookie(forcedReplay, choiceCookie)).value, "daily-intro");
-  assert.equal(await motionPreference.isChecked(), false);
   await motionPreference.check();
   assert.equal((await getCookie(forcedReplay, choiceCookie)).value, "daily-full");
-  await forcedReplay.context().clearCookies({ name: introCookie });
   await forcedReplay.goto(base, { waitUntil: "domcontentloaded" });
+  await forcedReplay.locator("#fm-intro").waitFor({ state: "detached" });
+  await forcedReplay.locator("#fm-intro-replay").click();
   await forcedReplay.waitForFunction(() => (window.__FULLMAG_SITE_INTRO__?.getState?.()?.renderedFrames ?? 0) >= 2);
   assert.equal(await forcedReplay.evaluate(() => window.__FULLMAG_SITE_INTRO__.getState().reduced), false);
-  await forcedReplay.locator("#fm-intro-skip").click();
+  await forcedReplay.keyboard.press("Escape");
   await forcedReplay.close();
 
   await autoplay.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
@@ -460,7 +403,7 @@ try {
       .getAttribute("aria-expanded"),
     "true",
   );
-  await mobile.getByRole("link", { name: "Technology" }).click();
+  await mobile.getByRole("link", { name: "Methods", exact: true }).click();
   assert.equal(
     await mobile
       .getByRole("button", { name: "Menu" })
@@ -480,9 +423,10 @@ try {
         () =>
           document.documentElement.scrollWidth <= innerWidth &&
           document.querySelector("table").getBoundingClientRect().right <=
-            innerWidth,
+            innerWidth &&
+          document.querySelector("#benchmarks table").getBoundingClientRect().right <= innerWidth,
       ),
-      `The page and benchmark must fit at ${width}px`,
+      `The page and both benchmark tables must fit at ${width}px`,
     );
   }
   await mobile.setViewportSize({ width: 390, height: 844 });
@@ -504,7 +448,7 @@ try {
   });
   await staticPage.goto(base);
   assert.ok(
-    await staticPage.getByRole("link", { name: "Technology" }).isVisible(),
+    await staticPage.getByRole("link", { name: "Methods", exact: true }).isVisible(),
   );
   assert.equal(
     await staticPage.getByRole("button", { name: "Menu" }).count(),
@@ -529,7 +473,7 @@ try {
     hasTouch: true,
     reducedMotion: "no-preference",
   });
-  await mobileAutoplay.goto(base, { waitUntil: "networkidle" });
+  await mobileAutoplay.goto(base + "/?intro=1", { waitUntil: "networkidle" });
   await mobileAutoplay.locator("#fm-intro").waitFor({ state: "visible" });
   assert.equal(
     await mobileAutoplay.evaluate(
@@ -631,7 +575,7 @@ try {
     isMobile: true,
     hasTouch: true,
   });
-  await narrowDark.goto(base);
+  await narrowDark.goto(base + "/?intro=1");
   await narrowDark.locator("#fm-intro").waitFor({ state: "visible" });
   assert.equal(
     await narrowDark.evaluate(
@@ -643,16 +587,19 @@ try {
   await narrowDark.locator("#fm-intro-skip").click();
   await narrowDark.locator("#fm-intro").waitFor({ state: "detached" });
   await selectCookieChoice(narrowDark, "Reject optional");
+  await narrowDark.locator("#field").scrollIntoViewIfNeeded();
   await narrowDark.waitForFunction(() => phase > 0.1);
   assert.equal(await background(narrowDark), "rgb(13, 21, 35)");
-  for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1440]) {
+  for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1261, 1440, 1451, 1601, 1920]) {
     await narrowDark.setViewportSize({ width, height: 900 });
     await assertMobileHeroControls(narrowDark);
     assert.ok(
-      await narrowDark.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-      `Theme fits at ${width}px`,
+      await narrowDark.evaluate(() => {
+        const header = document.querySelector(".fm-product-header .header-inner");
+        return document.documentElement.scrollWidth <= innerWidth &&
+          header.scrollWidth <= header.clientWidth + 1;
+      }),
+      `Page and product navigation fit at ${width}px`,
     );
   }
   await narrowDark.getByRole("link", { name: "Product tour" }).click();
@@ -671,10 +618,12 @@ try {
   await selectCookieChoice(privacy, "Accept all");
   assert.equal(await getCookie(privacy, introCookie), undefined, "consent alone doesn't mark an intro shown");
   await privacy.goto(base);
+  await privacy.locator("#fm-intro").waitFor({ state: "detached" });
+  await privacy.locator("#fm-intro-replay").click();
   await privacy.locator("#fm-intro").waitFor({ state: "visible" });
   await privacy.locator("#fm-intro-skip").click();
   await privacy.locator("#fm-intro").waitFor({ state: "detached" });
-  assert.equal((await getCookie(privacy, introCookie)).value, "1");
+  assert.equal(await getCookie(privacy, introCookie), undefined, "on-demand playback does not create a marker");
   await privacy.locator(".footer-legal").getByRole("button", { name: "Cookie settings" }).click();
   assert.ok(await privacy.getByRole("heading", { name: "Cookie settings", exact: true }).count());
   assert.ok(await privacy.getByText("Current choice: all cookies accepted.", { exact: true }).isVisible());

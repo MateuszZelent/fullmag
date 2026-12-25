@@ -20,18 +20,20 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "implemented",
-      "reason": "Chiral finite-difference bulk DMI stencil implemented on FDM CPU"
+      "reason": "Centered bulk curl and open-face correction implemented on FDM CPU; open faces require FP64 and a fully magnetic single grid with uniform positive isotropic exchange and no subcell correction"
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "implemented",
-      "reason": "CUDA chiral finite-difference bulk DMI kernel implemented on FDM GPU"
+      "reason": "CUDA bulk curl and open-face correction implemented; FP64 single-grid open-face restrictions apply, with device parity requiring separate evidence"
     }
   ],
   "equations": [],
   "symbols": [],
   "sources": [
+    {"id": "fdm-cpu-boundary", "path": "crates/fullmag-engine/src/fdm/cpu/fields/dmi.rs", "symbol": "bulk_dmi_boundary_correction", "responsibility": "FDM CPU bulk-DMI missing-face field correction."},
+    {"id": "fdm-gpu-boundary", "path": "backends/fdm/gpu/cuda/interactions/dmi_boundary.cuh", "symbol": "add_bulk_dmi_boundary_correction", "responsibility": "FDM CUDA bulk-DMI missing-face field correction."},
     {
       "id": "source_bulk_dmi",
       "path": "packages/fullmag-py/src/fullmag/model/energy.py",
@@ -65,8 +67,8 @@
         "si_unit": "$\\mathrm{J\\,m^{-2}}$",
         "validation": "finite scalar when set; `None` deactivates material bulk DMI",
         "meaning": "per-magnet bulk DMI constant in stage-first scripts",
-        "backend_support": "FEM/FDM CPU/GPU: lowers onto `materials[].dmi_bulk`",
-        "problem_ir": "materials[].dmi_bulk"
+        "backend_support": "FEM/FDM CPU/GPU: lowers onto `materials[].bulk_dmi`",
+        "problem_ir": "materials[].bulk_dmi"
       }
     ],
     "returns": "typed ProblemIR record at to_ir()"

@@ -1913,6 +1913,9 @@ pub struct SceneEditorState {
     pub active_visualization_preset_ref: Option<VisualizationPresetRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_transform_scope: Option<String>,
+    /// Portable presentation preferences. Never interpreted as solver inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_ui: Option<BTreeMap<String, Value>>,
 }
 
 impl Default for SceneEditorState {
@@ -1930,6 +1933,7 @@ impl Default for SceneEditorState {
             visualization_presets: Vec::new(),
             active_visualization_preset_ref: None,
             active_transform_scope: None,
+            workspace_ui: None,
         }
     }
 }
@@ -2598,6 +2602,8 @@ pub enum SceneCouplingParameters {
     InterlayerExchange {
         #[serde(alias = "J1")]
         j1: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<fullmag_ir::IecBindingIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         j2: Option<f64>,
     },
