@@ -49,6 +49,10 @@ pub(super) fn sample(
     } else {
         panic!("expected IEC coupling");
     }
+    run_sample(p, fem, device, None)
+}
+
+fn prepare(mut p: ProblemIR, fem: bool, device: &str) -> ProblemIR {
     p.problem_meta.runtime_metadata.insert("runtime_selection".into(), serde_json::json!({"device": device, "device_index": if device == "cuda" { Some(0) } else { None }}));
     let sampling = SamplingIR {
         table_autosave: None,
@@ -82,6 +86,50 @@ pub(super) fn sample(
             mechanics: None,
         }
     };
+    p
+}
+
+fn run_sample(
+    p: ProblemIR,
+    fem: bool,
+    device: &str,
+    expected: Option<(f64, f64)>,
+) -> fullmag_runner::StepStats {
+    let p = prepare(p, fem, device);
+    if let Some((j1, j2)) = expected {
+        let plan = fullmag_plan::plan(&p).expect("table IEC planning");
+        assert_eq!(
+            plan.common.resolved_backend,
+            if fem {
+                BackendTarget::Fem
+            } else {
+                BackendTarget::Fdm
+            }
+        );
+        let (actual1, actual2, spacer) = match &plan.backend_plan {
+            BackendPlanIR::FdmMultilayer(f) if !fem => {
+                assert_eq!(f.interlayer_couplings.len(), 1);
+                let c = &f.interlayer_couplings[0];
+                (c.j1_j_per_m2, c.j2_j_per_m2, &c.spacer)
+            }
+            BackendPlanIR::Fem(f) if fem => {
+                let couplings = &f.mtj_interfaces.as_ref().unwrap().interlayer_couplings;
+                assert_eq!(couplings.len(), 1);
+                let c = &couplings[0];
+                (c.j1_j_per_m2, c.j2_j_per_m2, &c.spacer)
+            }
+            other => panic!("unexpected backend plan: {other:?}"),
+        };
+        let table = spacer
+            .as_ref()
+            .and_then(|s| s.table.as_ref())
+            .expect("resolved table provenance");
+        assert!(!table.law_sha256.is_empty());
+        assert!(
+            (actual1 - j1).abs() <= 1e-15 && (actual2 - j2).abs() <= 1e-15,
+            "planned coefficients: {actual1:e}, {actual2:e} vs {j1:e}, {j2:e}"
+        );
+    }
     let dir = Dir::new();
     let mut initial = None;
     let r = if fem {
@@ -306,3 +354,7 @@ pub fn suite(make: impl Fn(f64, f64, f64, bool) -> ProblemIR, fem: bool, device:
         close("B06 zero torque", z.max_torque_Apm, 0.0, 1e5, 1e-10);
     }
 }
+
+#[path = "table.rs"]
+mod table;
+pub use table::suite as table_suite;

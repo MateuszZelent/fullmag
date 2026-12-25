@@ -94,3 +94,12 @@ def roundtrip(tmp_path, law):
 
 def test_scene_roundtrip(tmp_path):
     roundtrip(tmp_path, LAW)
+
+
+def test_published_ru_series_roundtrip(tmp_path):
+    path = Path(__file__).resolve().parents[3] / "docs/validation/rkky/ru-py-2007.json"
+    law = json.loads(path.read_text(encoding="utf-8"))
+    assert len(law["points"]) == 27
+    assert law["points"][2] == {"d_m": 4.9e-10, "j1": -377e-6, "j2": -513e-6, "j1_error": 69e-6}
+    assert law["points"][16]["j1"] == -113e-6
+    roundtrip(tmp_path, law)

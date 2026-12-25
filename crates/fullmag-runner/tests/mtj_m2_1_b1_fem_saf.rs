@@ -1571,6 +1571,17 @@ fn rkky_fixture(gap: f64, t1: f64, t2: f64, explicit: bool) -> ProblemIR {
 }
 
 #[test]
+fn rkky_c_cpu_table_qualification() {
+    rkky_qualify::table_suite(rkky_fixture, true, "cpu");
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn rkky_c_cuda_table_qualification() {
+    rkky_qualify::table_suite(rkky_fixture, true, "gpu");
+}
+
+#[test]
 fn rkky_ab_cpu_numerical_qualification() {
     rkky_qualify::suite(rkky_fixture, true, "cpu");
     spacer_refinement("cpu");
