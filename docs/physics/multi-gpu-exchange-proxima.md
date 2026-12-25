@@ -153,7 +153,8 @@ W każdym z dwóch prostokątnych czworościanów o równych krawędziach przy p
 
 - [MFEM](https://mfem.org/features/) obsługuje MPI i [CUDA](https://mfem.org/gpu-support/). Docelowo jedna ranga na GPU, `ParMesh`, `ParFiniteElementSpace`, jawna mapa lokalnych i globalnych true DOF, prolongacja i sumowanie wkładów współdzielonych. Nie można zamienić samego `MPI_COMM_SELF` na `MPI_COMM_WORLD` przy szeregowych zakresach wierszy.
 - [hypre BoomerAMG](https://hypre.readthedocs.io/en/latest/solvers-boomeramg.html) jest pierwszym kandydatem dla rozproszonego Poissona z airboxem Dirichleta. Wybrać warianty koarseningu, interpolacji i wygładzania działające na GPU, sprawdzić faktyczny transport MPI i prawdziwe residuum globalne. Osobno kwalifikować Robin, PBC i FEM/BEM.
-- [libCEED](https://libceed.org/en/latest/intro/) może realizować lokalne operatory bez jawnej macierzy. Podział siatki i komunikacja pozostają po stronie aplikacji i MFEM. [PETSc](https://petsc.org/release/overview/gpu_roadmap/) jest opcją dla rozproszonych wektorów i macierzy GPU w ścieżkach KSP. Wymaga odrębnego pomiaru transferów i preconditionera.
+- [libCEED](https://libceed.org/en/latest/intro/) może realizować lokalne operatory bez jawnej macierzy. Podział siatki i komunikacja pozostają po stronie aplikacji i MFEM. [PETSc](https://petsc.org/release/overview/gpu_roadmap/) jest opcją dla rozproszonych wektorów i macierzy GPU w ścieżkach KSP. Wymaga odrębnego pomiaru transferów i kosztu preconditionera.
+- Obecna ścieżka Poissona GPU w `initialize_demag_poisson_hypre_device_solver` owija pełny zakres wierszy. Również wariant PCG z grafem CUDA sprawdza, czy komunikator ma jeden proces. Przed włączeniem MPI musi powstać prawdziwa macierz równoległa i osobno zakwalifikowana ścieżka iteracji.
 - W `docker/fem-gpu/Dockerfile` baza przewiduje CUDA 12.4.1, MFEM 4.10, hypre 3.1.0, libCEED 0.12.0, Open MPI i `MFEM_USE_MPI=YES`. To deklaracje buildu. Przed biegiem sprawdzić obraz, `sm_90`, CUDA-aware MPI, widoczność urządzeń i zgodność ABI ze środowiskiem przydziału.
 
 (mg-implementation-mapping)=
@@ -179,6 +180,42 @@ W jednym przydziale na jednym węźle zebrać listę GPU, topologię `nvidia-smi
 | Integracja | To samo zadanie na 1, 2, 4 GPU i referencja CPU danego solvera | Pole, energia składników i całkowita, moment, norma, trajektoria, test pochodnej energii, zbieżność siatki i kroku, µMAG SP4 po dodaniu demag |
 | Skalowanie | Osobno problem stały i proporcjonalnie rosnący | Po rozgrzewce raportować medianę z co najmniej pięciu prób, rozrzut, czas najwolniejszej rangi, transfery, maksymalne VRAM, liczbę iteracji i identyczne kryterium stopu |
 
+### Jak zmierzyć korzyść dla FDM
+
+Pytanie użytkowe brzmi, ile czasu potrzeba do osiągnięcia tego samego czasu fizycznego z tą samą dokładnością. W [badaniu BORIS, rys. 4–5 i suplement](https://arxiv.org/pdf/2308.08447#page=13) autorzy raportują dla 4 GPU do **1,70×** dla samego demagu przy transferach FP32 i **2,80×** dla całej symulacji z RKF56 i ekstrapolacją pola demagnetyzacji przy transferach FP32. Przy zmniejszeniu precyzji transferów osiągnęli odpowiednio 2,19× i 3,14×. Powyżej pojemności jednej karty czas odniesienia ekstrapolowali. Wyniki dotyczą innego algorytmu, precyzji i sprzętu. Nie służą za prognozę FP64 dla H100 ani za zgodę na obniżenie precyzji.
+
+Zmierzyć na tym samym węźle najpierw przypadki mieszczące się na pojedynczej H100. Dla każdej siatki porównać ten sam stan wejściowy, granice, dokładność, tolerancje, integrator, okres symulacji, wersję kodu i zapis wyników. Interesuje nas cały krok razem z ewentualnymi ponowieniami. Osobno raportować inicjalizację, wykonanie do końca przedziału fizycznego oraz zapis.
+
+| Próba | Konfiguracja | Odczyt |
+|---|---|---|
+| A | Samo pole wymiany i Zeeman, ten sam integrator bez demagu | Koszt halo, redukcji i integratora |
+| B | Te same parametry z włączonym demagiem | Czas całego odcinka, liczba wywołań RHS i FFT, kroki zaakceptowane i odrzucone |
+| C | Para FFT na jednej wspólnej tablicy, bez mnożenia tensora | Koszt samych transformacji i ich komunikacji. Tylko ten pomiar czasu zawiera bieżące narzędzie |
+| D | Największy przypadek mieszczący się na 2 lub 4 GPU | Przy braku zmierzonej bazy 1 GPU podać osiągalny rozmiar i czas, bez przyspieszenia względem 1 GPU |
+
+Dla prób A i B zacząć od filmów 256², 512², 1024², 2048² i 4096² komórek, potem zweryfikować reprezentatywny model 3D. To rozmiary fizyczne. Rozmiary transformat po dopełnieniu trzeba raportować osobno. Przy tej samej pracy współczynnik przyspieszenia to mediana czasu na jednej karcie podzielona przez medianę czasu na badanej liczbie kart. Względne zużycie GPU-godzin to liczba kart podzielona przez przyspieszenie. Dla przykładowego 2× na czterech GPU czas spada o połowę, a koszt GPU-godzin rośnie dwukrotnie. Dla pojedynczego zadania wybrać najszybszy zweryfikowany wariant po uwzględnieniu rozrzutu. Dla serii niezależnych parametrów porównać także przepustowość czterech zadań po jednej karcie.
+
+### Uruchomienie prywatnej próby
+
+Z katalogu głównego repozytorium lub rozpakowanego pakietu. Wymagane są Linux, Python od 3.10, sterownik CUDA oraz dostępne biblioteki `libcuda.so.1`, `libcudart.so.12`, `libcusparse.so.12`. Pomiar FFT wymaga dodatkowo NumPy i `libcufft.so.11`. Narzędzie korzysta z istniejących bibliotek, bez kompilacji, bez Fullmag API i bez przydzielania zasobów Slurm.
+
+| Wejście | Oczekiwany wynik |
+|---|---|
+| `python3 -B -m unittest scripts.test_multigpu_exchange` | Testy CPU partycji, błędów, pochodnej i obliczania przyspieszenia |
+| `python3 -B -m tools.multigpu_exchange --gpus 1` | Jeden GPU, jedna partycja |
+| `python3 -B -m tools.multigpu_exchange --gpus 1 --local-parts 4` | Cztery logiczne części na jednej karcie, jawny tryb `local_partitions`, zero bajtów P2P |
+| `python3 -B -m tools.multigpu_exchange --gpus 4` | Cztery różne identyfikatory GPU i urządzenia PCI, kopie P2P, porównanie pól i energii. Brak kart lub wymaganej łączności kończy proces błędem |
+| `python3 -B -m tools.multigpu_exchange.fft --max-gpus 4` | Mediany dla pierwszych 1, 2 i 4 widocznych kart. Wariant z `--max-gpus 1` mierzy tylko bazę |
+| `bash tools/multigpu_exchange/proxima.sh` | W przydziale Slurm na jednym węźle, jedno zadanie widzące cztery GPU. Cztery rekordy JSON na stdout i topologia na stderr. Skrypt nie wywołuje sbatch |
+
+Liczba GPU musi należeć do zbioru 1, 2, 4. Opcja `--local-parts` przyjmuje 2 lub 4 wyłącznie dla jednej karty. Wynik wymiany podaje identyfikatory urządzeń, rozmiary bloków i halo, pary urządzeń oraz liczbę bajtów żądanych kopii P2P na pole. To licznik logiczny, bez pomiaru sprzętowego przepływu. Pierwsze uruchomienie na kilku GPU wymaga sprawdzenia śladu komunikacji. Brak obsługi układu FFT w konkretnej wersji biblioteki ma zakończyć próbę błędem.
+
+W teście C przeprowadzamy po dwie serie rozgrzewkowe i dziewięć mierzonych. Jedna próbka to pięć par D2Z i Z2D na rzeczywistej tablicy kwadratowej, w miejscu, w FP64. Czas ścienny dzielimy przez pięć. Obejmuje wywołania z Pythona i końcową synchronizację wszystkich urządzeń, z pominięciem przygotowania planu, początkowej kopii i powrotnego odczytu. Każda seria zaczyna od tych samych impulsów po obu stronach cięć i na końcu wiersza. Po normalizacji maksymalny błąd powrotu nie może przekroczyć $10^{-10}$. Parametr `--sizes` wybiera boki transformat ze zbioru 256, 512, 1024, 2048 i 4096. Rozkład widma i skalowanie samej FFT nie rozstrzygają o koszcie pełnego operatora demag.
+
+### Wynik wstępny · jedna RTX 4080 SUPER
+
+W Ubuntu2 z CUDA Runtime 12.6 i cuSPARSE 12.5.4 próba przeszła dla 1, 2 i 4 części logicznych na jednym GPU. Film 17 × 11 × 1 i dwa czworościany P1 sprawdzono w trzech stanach. Największa różnica pola względem niezależnej sumy po parach wyniosła $1{,}17\cdot10^{-9}\,\mathrm{A/m}$ lub mniej, a energii $6{,}17\cdot10^{-33}\,\mathrm J$ lub mniej. Żądanie czterech fizycznych kart zostało odrzucone. Na tej samej karcie cuFFT 11.3.0 przeszedł test powrotu na pięciu rozmiarach. Testy P2P, cuFFT Xt na wielu kartach, solver natywny i skalowanie na Proximie pozostają **NOT VERIFIED**.
+
 (mg-limitations)=
 ## 11. Granice wniosku
 
@@ -187,6 +224,8 @@ Pomiar na jednej karcie może wykryć zgubioną kolumnę, podwójne zliczenie lu
 (mg-scientific-bibliography)=
 ## 12. Literatura
 
+- Lepadatu, [Accelerating micromagnetic and atomistic simulations using multiple GPUs](https://arxiv.org/abs/2308.08447) (2023). Skalowanie mikromagnetyki i ograniczenia transferów.
+
 - Vansteenkiste i in., [The design and verification of MuMax3](https://doi.org/10.1063/1.4899186), AIP Advances 4, 107133 (2014). Dyskretyzacja FDM i walidacja.
 - Anderson i in., [MFEM: A modular finite element methods library](https://doi.org/10.1016/j.camwa.2020.06.009), Computers & Mathematics with Applications 81 (2021). Równoległe przestrzenie FEM.
 - Dokumentację producentów i PCSS podlinkowano bezpośrednio przy decyzjach w sekcjach 1, 8 i 10.
@@ -194,7 +233,7 @@ Pomiar na jednej karcie może wykryć zgubioną kolumnę, podwójne zliczenie lu
 (source-code-index)=
 ## 13. Indeks kodu i dowodów
 
-Punkty odniesienia w bazie `9e3e4c678dc12a3cb1a9d006141341008e2bd154`. Ścieżki i symbole opisują stan źródeł. Testy wykonania GPU są odrębnym dowodem.
+Dla istniejących backendów punktem odniesienia jest baza `9e3e4c678dc12a3cb1a9d006141341008e2bd154`. Ścieżki i symbole opisują stan źródeł. Testy wykonania GPU są odrębnym dowodem.
 
 | Ścieżka | Symbol | Odpowiedzialność |
 |---|---|---|
@@ -210,3 +249,15 @@ Punkty odniesienia w bazie `9e3e4c678dc12a3cb1a9d006141341008e2bd154`. Ścieżki
 | `backends/fem/cpu/mfem/runtime/mpi_init.hpp` | `fullmag_serial_comm` | Szeregowy adapter hypre |
 | `packages/fullmag-py/tests/test_compute_resources.py` | `test_compute_resources_rejects_distributed_shape_conflicts` | Test sprzecznych budżetów |
 | `docs/physics/multi-gpu-exchange-proxima.md` | `DOC-ANCHOR:mg-discrete-realization` | Projekt rozkładu wierszy i połączeń |
+| `tools/multigpu_exchange/operator_plan.py` | `film` | Połączenia filmu FDM |
+| `tools/multigpu_exchange/operator_plan.py` | `p1_pair` | Analityczne wagi pary czworościanów P1 |
+| `tools/multigpu_exchange/operator_plan.py` | `partition` | Własność wierszy i ciągłe zakresy halo |
+| `tools/multigpu_exchange/operator_plan.py` | `reference` | Niezależna suma po parach na CPU |
+| `tools/multigpu_exchange/operator_plan.py` | `check_result` | Porównanie pól i energii |
+| `tools/multigpu_exchange/cuda.py` | `class Exchange` | Wymiana buforów i cuSPARSE FP64 |
+| `tools/multigpu_exchange/fft.py` | `benchmark` | Mediany czasów i porównanie urządzeń |
+| `scripts/test_multigpu_exchange.py` | `test_p1_shared_face` | Test pola i energii przy zmianie jednego wierzchołka |
+| `scripts/test_multigpu_exchange.py` | `test_energy_directional_derivative_across_cut` | Test zgodności pochodnej energii z polem |
+| `packages/fullmag-py/tests/test_compute_resources.py` | `test_compute_resources_survives_builder_scene_ir_and_script_round_trip` | Test opisu 2 i 4 rang przez scenę oraz skrypt |
+| `backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp` | `initialize_demag_poisson_hypre_device_solver` | Pełny zakres wierszy Poissona |
+| `backends/fem/gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cpp` | `try_create_demag_hypre_pcg_graph_solver` | Warunek pojedynczej rangi dla grafu PCG |

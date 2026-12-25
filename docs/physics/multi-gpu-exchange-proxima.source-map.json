@@ -101,6 +101,78 @@
       "symbol": "DOC-ANCHOR:mg-discrete-realization",
       "responsibility": "Projekt rozkładu wierszy i połączeń",
       "evidence_status": "planned_contract"
+    },
+    {
+      "id": "fdm-fixture",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "film",
+      "responsibility": "Połączenia filmu FDM"
+    },
+    {
+      "id": "p1-fixture",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "p1_pair",
+      "responsibility": "Analityczne wagi pary czworościanów P1"
+    },
+    {
+      "id": "split",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "partition",
+      "responsibility": "Własność wierszy i ciągłe zakresy halo"
+    },
+    {
+      "id": "oracle",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "reference",
+      "responsibility": "Niezależna suma po parach na CPU"
+    },
+    {
+      "id": "energy",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "check_result",
+      "responsibility": "Porównanie pól i energii"
+    },
+    {
+      "id": "cuda",
+      "path": "tools/multigpu_exchange/cuda.py",
+      "symbol": "class Exchange",
+      "responsibility": "Wymiana buforów i cuSPARSE FP64"
+    },
+    {
+      "id": "fft-pair",
+      "path": "tools/multigpu_exchange/fft.py",
+      "symbol": "benchmark",
+      "responsibility": "Mediany czasów i porównanie urządzeń"
+    },
+    {
+      "id": "test-p1",
+      "path": "scripts/test_multigpu_exchange.py",
+      "symbol": "test_p1_shared_face",
+      "responsibility": "Test pola i energii przy zmianie jednego wierzchołka"
+    },
+    {
+      "id": "test-derivative",
+      "path": "scripts/test_multigpu_exchange.py",
+      "symbol": "test_energy_directional_derivative_across_cut",
+      "responsibility": "Test zgodności pochodnej energii z polem"
+    },
+    {
+      "id": "test-roundtrip",
+      "path": "packages/fullmag-py/tests/test_compute_resources.py",
+      "symbol": "test_compute_resources_survives_builder_scene_ir_and_script_round_trip",
+      "responsibility": "Test opisu 2 i 4 rang przez scenę oraz skrypt"
+    },
+    {
+      "id": "airbox",
+      "path": "backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp",
+      "symbol": "initialize_demag_poisson_hypre_device_solver",
+      "responsibility": "Pełny zakres wierszy Poissona"
+    },
+    {
+      "id": "graph",
+      "path": "backends/fem/gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cpp",
+      "symbol": "try_create_demag_hypre_pcg_graph_solver",
+      "responsibility": "Warunek pojedynczej rangi dla grafu PCG"
     }
   ],
   "symbols": [
@@ -213,7 +285,11 @@
       "sources": [
         "fdm",
         "fem",
-        "design"
+        "design",
+        "split",
+        "oracle",
+        "cuda",
+        "test-derivative"
       ]
     },
     {
@@ -231,7 +307,10 @@
       "sources": [
         "fdm",
         "fem",
-        "design"
+        "design",
+        "energy",
+        "oracle",
+        "test-p1"
       ]
     },
     {
@@ -246,7 +325,8 @@
       ],
       "sources": [
         "fdm",
-        "design"
+        "design",
+        "fdm-fixture"
       ]
     },
     {
@@ -260,7 +340,9 @@
       ],
       "sources": [
         "fem",
-        "design"
+        "design",
+        "p1-fixture",
+        "test-p1"
       ]
     }
   ],
