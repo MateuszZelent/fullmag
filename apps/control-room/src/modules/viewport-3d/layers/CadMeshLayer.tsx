@@ -2,7 +2,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useThree } from "@react-three/fiber";
-import { Color, DoubleSide, Matrix4, Vector3, type ColorRepresentation, type Group, type InstancedMesh } from "three";
+import { Color, DoubleSide, GreaterStencilFunc, Matrix4, ReplaceStencilOp, Vector3, type ColorRepresentation, type Group, type InstancedMesh } from "three";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import { LineSegments2 } from "three/examples/jsm/lines/LineSegments2.js";
 import { LineSegmentsGeometry } from "three/examples/jsm/lines/LineSegmentsGeometry.js";
@@ -45,6 +45,17 @@ export function CadMeshToolbar({ tool, colors }: { tool: Preview; colors: Viewpo
   </aside>;
 }
 
+// Blend each projected zone once per sample, regardless of curve subdivision.
+// The transition renders first. Only the core can then replace its stencil value.
+function zoneStencil(order: number) {
+  return {
+    stencilWrite: true,
+    stencilRef: order === 991 ? 1 : 2,
+    stencilFunc: GreaterStencilFunc,
+    stencilZPass: ReplaceStencilOp,
+  } as const;
+}
+
 function CadLines({ positions, color, width, opacity, zone = false, order }: {
   positions: Float32Array; color: ColorRepresentation; width: number; opacity: number; zone?: boolean; order: number;
 }) {
@@ -52,6 +63,7 @@ function CadLines({ positions, color, width, opacity, zone = false, order }: {
     const geometry = new LineSegmentsGeometry().setPositions(positions);
     const material = new LineMaterial({ color: new Color(color).getHex(), linewidth: width, worldUnits: zone,
       depthWrite: false, depthTest: false, transparent: true, opacity, toneMapped: false });
+    if (zone) Object.assign(material, zoneStencil(order));
     const object = new LineSegments2(geometry, material);
     object.renderOrder = order;
     object.userData.cadZone = zone;
@@ -63,8 +75,8 @@ function CadLines({ positions, color, width, opacity, zone = false, order }: {
 }
 
 const noPick = () => {};
-function VertexZones({ positions, color, radius, opacity }: {
-  positions: Float32Array; color: ColorRepresentation; radius: number; opacity: number;
+function VertexZones({ positions, color, radius, opacity, order }: {
+  positions: Float32Array; color: ColorRepresentation; radius: number; opacity: number; order: number;
 }) {
   const ref = useRef<InstancedMesh>(null);
   useLayoutEffect(() => {
@@ -78,9 +90,9 @@ function VertexZones({ positions, color, radius, opacity }: {
     mesh.computeBoundingSphere();
   }, [positions, radius]);
   return <instancedMesh raycast={noPick} ref={ref} args={[undefined, undefined, positions.length / 3]}
-    renderOrder={992} userData={{ cadZone: true }}>
+    renderOrder={order} userData={{ cadZone: true }}>
     <sphereGeometry args={[1, 12, 8]} />
-    <meshBasicMaterial transparent color={color} opacity={opacity} depthWrite={false} depthTest={false} />
+    <meshBasicMaterial {...zoneStencil(order)} transparent color={color} opacity={opacity} depthWrite={false} depthTest={false} />
   </instancedMesh>;
 }
 
@@ -101,23 +113,23 @@ function boundaryEnvelope(positions: Float32Array, distance: number) {
   return out;
 }
 
-function CadBatch({ positions, color, level, selected = false, hovered = false, radius = 0, opacity = 1 }: {
-  positions: Float32Array; color: ColorRepresentation; level: CadLevel; selected?: boolean; hovered?: boolean; radius?: number; opacity?: number;
+function CadBatch({ positions, color, level, selected = false, hovered = false, radius = 0, opacity = 1, transition = false }: {
+  positions: Float32Array; color: ColorRepresentation; level: CadLevel; selected?: boolean; hovered?: boolean; radius?: number; opacity?: number; transition?: boolean;
 }) {
   const zone = radius > 0;
   const points = useMemo(() => level === "boundary" && zone ? boundaryEnvelope(positions, radius) : positions,
     [level, positions, zone, radius]);
   if (!points.length) return null;
-  const order = zone ? 992 : hovered ? 993 : selected ? 998 : 994;
+  const order = zone ? (transition ? 991 : 992) : hovered ? 993 : selected ? 998 : 994;
   if (level === "edge") return <CadLines positions={points} color={color} width={zone ? 2 * radius : hovered ? 7 : selected ? 4 : 2}
     opacity={opacity} zone={zone} order={order} />;
-  if (level === "vertex" && zone) return <VertexZones positions={points} color={color} radius={radius} opacity={opacity} />;
+  if (level === "vertex" && zone) return <VertexZones order={order} positions={points} color={color} radius={radius} opacity={opacity} />;
   const geometry = <bufferGeometry><bufferAttribute attach="attributes-position" args={[points, 3]} /></bufferGeometry>;
   if (level === "vertex") return <points renderOrder={order} raycast={noPick}>{geometry}
     <pointsMaterial color={color} size={hovered ? 15 : selected ? 11 : 7} sizeAttenuation={false} transparent
       opacity={opacity} depthTest={false} depthWrite={false} toneMapped={false} /></points>;
   return <mesh renderOrder={order} raycast={noPick} userData={{ cadZone: zone }}>{geometry}
-    <meshBasicMaterial side={DoubleSide} color={color} transparent opacity={zone ? opacity : hovered ? .35 : selected ? .48 : .14}
+    <meshBasicMaterial {...(zone ? zoneStencil(order) : {})} side={DoubleSide} color={color} transparent opacity={zone ? opacity : hovered ? .35 : selected ? .48 : .14}
       depthWrite={false} depthTest={false} toneMapped={false} /></mesh>;
 }
 
@@ -203,7 +215,7 @@ export function CadMeshLayer({ tool, bus, colors }: { tool: Preview; bus: Bus; c
   return <group ref={group} name="CAD selection">
     {level !== "domain" && target.thickness > 0 && Number.isFinite(target.thickness) && <>
       {ramp != null && ramp > 0 && <CadBatch level={level} positions={batches.selected} color={tint.selected}
-        radius={target.thickness + ramp} opacity={.09} />}
+        transition radius={target.thickness + ramp} opacity={.09} />}
       <CadBatch level={level} positions={batches.selected} color={tint.selected} radius={target.thickness} opacity={.22} />
     </>}
     {highlight && <CadBatch level={level} positions={highlight} color={tint.hovered} hovered />}

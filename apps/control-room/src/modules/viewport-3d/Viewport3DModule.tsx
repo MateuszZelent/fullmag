@@ -219,6 +219,7 @@ declare global {
 
 const VIEWPORT_3D_CANVAS_GL_NO_ANTIALIAS = {
   alpha: false,
+  stencil: true,
   antialias: false,
   powerPreference: "high-performance" as const,
   preserveDrawingBuffer: false,
@@ -226,6 +227,7 @@ const VIEWPORT_3D_CANVAS_GL_NO_ANTIALIAS = {
 
 const VIEWPORT_3D_CANVAS_GL_ANTIALIAS = {
   alpha: false,
+  stencil: true,
   antialias: true,
   powerPreference: "high-performance" as const,
   preserveDrawingBuffer: false,
@@ -233,6 +235,7 @@ const VIEWPORT_3D_CANVAS_GL_ANTIALIAS = {
 
 const VIEWPORT_3D_CANVAS_GL_CAPTURE = {
   alpha: false,
+  stencil: true,
   antialias: true,
   powerPreference: "high-performance" as const,
   preserveDrawingBuffer: true,
@@ -240,6 +243,7 @@ const VIEWPORT_3D_CANVAS_GL_CAPTURE = {
 
 const VIEWPORT_3D_CANVAS_GL_CAPTURE_NO_ANTIALIAS = {
   alpha: false,
+  stencil: true,
   antialias: false,
   powerPreference: "high-performance" as const,
   preserveDrawingBuffer: true,

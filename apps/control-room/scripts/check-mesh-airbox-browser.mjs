@@ -154,7 +154,28 @@ async function check() {
         JSON.stringify([...state.selected].sort()) === JSON.stringify(ids);
     }, { mode, ids });
     await cad.getByText(new RegExp("^" + ids.length + " selected · [1-9]\\d* available$")).waitFor();
-    if (mode === "all") await page.screenshot({ path: join(evidence, "airbox-all-cad-edges.jpg"), type: "jpeg", quality: 70 });
+    if (mode === "all") {
+      const shot = await page.screenshot({ path: join(evidence, "airbox-all-cad-edges.jpg"), type: "jpeg", quality: 70 });
+      // For this fixed camera the selected strokes must be visible, but repeated
+      // segment endcaps must not turn the entire zone into solid selection green.
+      result.coverage = await page.evaluate(async data => {
+        const image = new Image();
+        image.src = "data:image/jpeg;base64," + data;
+        await image.decode();
+        const canvas = [...document.querySelectorAll("canvas")].find(node =>
+          node.checkVisibility() && node.clientWidth > 500 && node.getContext("webgl2"));
+        const box = canvas.getBoundingClientRect();
+        const ctx = new OffscreenCanvas(320, 260).getContext("2d");
+        ctx.drawImage(image, box.x + box.width / 2 - 160, box.y + box.height / 2 - 130, 320, 260, 0, 0, 320, 260);
+        const pixels = ctx.getImageData(0, 0, 320, 260).data;
+        let green = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i + 1] - Math.max(pixels[i], pixels[i + 2]) > 45) green++;
+        }
+        return green / (pixels.length / 4);
+      }, shot.toString("base64"));
+      assert(result.coverage > 0.001 && result.coverage < 0.15, "CAD strokes missing or zone obscures both objects");
+    }
   }
   result.edges = { all: edges.length, prism: byOwner[0].length, ring: byOwner[1].length };
   result.canvas = await page.evaluate(() => {
