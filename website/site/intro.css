@@ -794,3 +794,16 @@ html[data-intro="active"] #fm-intro[data-closing] {
   transition: none !important;
   transform: none;
 }
+
+/* Match the two labels to the left/right geometry without hiding them on phones. */
+.fm-intro__copy.fm-intro__method-labels {
+  display: grid;
+  min-height: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  justify-items: center;
+  gap: 12px;
+  max-width: 720px;
+  font-size: clamp(0.82rem, 2vw, 1rem);
+  font-weight: 650;
+  text-wrap: balance;
+}

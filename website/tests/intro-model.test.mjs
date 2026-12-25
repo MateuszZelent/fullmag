@@ -4,15 +4,12 @@ import assert from "node:assert/strict";
 import {
   INTRO_BUILD_MS,
   INTRO_CANVAS_END_MS,
-  INTRO_CREDITS,
-  INTRO_CREDITS_DELAY_MS,
   INTRO_DURATION_MS,
   INTRO_FADE_MS,
   INTRO_GEOMETRY_END,
   INTRO_MORPH_MS,
   INTRO_MORPH_START_T,
   INTRO_PREMIERE_MS,
-  INTRO_STAGES,
   introAct,
   introGeometryTime,
   introProgress,
@@ -23,105 +20,31 @@ import {
 import { hybridAssemblyPhase } from "../../apps/control-room/public/brand/hybrid-assembly-renderer.mjs";
 import { startupFrame } from "../../apps/control-room/public/brand/session-assembly.mjs";
 
-test("intro choreography spans mirrored FDM|FEM comparison, disk-to-logo morph, and premiere credits", () => {
+test("opt-in intro has a short logo-only conclusion", () => {
   assert.equal(INTRO_BUILD_MS, 6800);
   assert.equal(INTRO_MORPH_MS, 2200);
-  assert.equal(INTRO_CANVAS_END_MS, INTRO_BUILD_MS + INTRO_MORPH_MS);
-  assert.equal(INTRO_PREMIERE_MS, 4200);
+  assert.equal(INTRO_PREMIERE_MS, 1100);
   assert.equal(INTRO_FADE_MS, 800);
-  assert.equal(
-    INTRO_DURATION_MS,
-    INTRO_BUILD_MS + INTRO_MORPH_MS + INTRO_PREMIERE_MS + INTRO_FADE_MS,
-  );
-  assert.ok(INTRO_CREDITS_DELAY_MS > 0 && INTRO_CREDITS_DELAY_MS < INTRO_PREMIERE_MS);
-  assert.equal(INTRO_STAGES.length, 4);
-
-  assert.match(INTRO_STAGES[0].title, /finite differences or finite elements/i);
-  assert.match(INTRO_STAGES[1].title, /one .*environment/i);
-  assert.match(INTRO_STAGES[2].title, /multiprocessing/i);
-  assert.match(INTRO_STAGES[3].title, /compare directly/i);
-  assert.equal(INTRO_STAGES[3].highlight, true);
-
-  assert.equal(INTRO_CREDITS.eyebrow, "We are pleased to introduce");
-  assert.equal(INTRO_CREDITS.brand, "FullMag");
-  assert.deepEqual(INTRO_CREDITS.authors, [
-    "Mateusz Zelent",
-    "Mateusz Gołębiewski",
-    "Uladzislau Makartsou",
-    "Philipp Pirro",
-  ]);
-  assert.equal(INTRO_CREDITS.affiliations.length, 2);
-
-  for (let i = 1; i < INTRO_STAGES.length; i += 1) {
-    assert.ok(INTRO_STAGES[i].startMs > INTRO_STAGES[i - 1].startMs);
-    assert.ok(INTRO_STAGES[i].startMs < INTRO_BUILD_MS);
-  }
+  assert.equal(INTRO_DURATION_MS, 10900);
 });
 
-test("shouldShowIntro respects daily marker, choice and explicit replay", () => {
-  assert.deepEqual(shouldShowIntro({}), {
-    show: true,
-    forced: false,
-    reason: "first-visit",
-  });
-  assert.deepEqual(shouldShowIntro({ hash: "#top" }), {
-    show: true,
-    forced: false,
-    reason: "first-visit",
-  });
-  assert.deepEqual(shouldShowIntro({ seen: true }), {
-    show: false,
-    forced: false,
-    reason: "already-seen",
-  });
-  assert.deepEqual(shouldShowIntro({ hash: "#engines" }), {
-    show: false,
-    forced: false,
-    reason: "hash-navigation",
-  });
-  assert.deepEqual(shouldShowIntro({ reducedMotion: true }), {
-    show: true,
-    forced: false,
-    reason: "reduced-motion",
-  });
-  assert.deepEqual(shouldShowIntro({ choice: "essential-only" }), {
-    show: false,
-    forced: false,
-    reason: "preferences-disabled",
-  });
-  assert.deepEqual(shouldShowIntro({ choice: "daily-intro", seen: false }), {
-    show: true,
-    forced: false,
-    reason: "first-visit",
-  });
-  assert.deepEqual(shouldShowIntro({ choice: "daily-full", reducedMotion: true }), {
-    show: true,
-    forced: false,
-    reason: "first-visit",
-  });
-  assert.deepEqual(shouldShowIntro({ forcedColors: true }), {
-    show: false,
-    forced: false,
-    reason: "forced-colors",
-  });
-  assert.deepEqual(
-    shouldShowIntro({
-      seen: true,
-      hash: "#engines",
-      reducedMotion: true,
-      search: "?intro=1",
-    }),
-    {
-      show: true,
-      forced: true,
-      reason: "query-replay",
-    },
-  );
+test("normal entry stays on the page and explicit intro links respect accessibility", () => {
+  const manual = { show: false, forced: false, reason: "manual-only" };
+  assert.deepEqual(shouldShowIntro({}), manual);
+  assert.deepEqual(shouldShowIntro({ hash: "#top" }), manual);
+  assert.deepEqual(shouldShowIntro({ fullMotion: true }), manual);
+  assert.deepEqual(shouldShowIntro({ reducedMotion: true }), manual);
   assert.deepEqual(shouldShowIntro({ search: "?intro=0" }), {
-    show: false,
-    forced: false,
-    reason: "query-disabled",
+    show: false, forced: false, reason: "query-disabled",
   });
+  assert.deepEqual(shouldShowIntro({ search: "?intro=1" }), {
+    show: true, forced: true, reason: "query-replay",
+  });
+  assert.deepEqual(shouldShowIntro({ search: "?intro=1", reducedMotion: true }), {
+    show: true, forced: true, reason: "reduced-motion",
+  });
+  assert.equal(shouldShowIntro({ search: "?intro=1", reducedMotion: true, fullMotion: true }).reason, "query-replay");
+  assert.equal(shouldShowIntro({ search: "?intro=1", forcedColors: true, fullMotion: true }).reason, "reduced-motion");
 });
 
 test("the public intro and application startup use the same geometry timeline", () => {
