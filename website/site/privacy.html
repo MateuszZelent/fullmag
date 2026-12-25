@@ -50,7 +50,7 @@
               <dt>Voluntary correspondence</dt>
               <dd>If you send an email, the operator receives your address, the contents of your message and any details you include. These are used to answer your enquiry and, where necessary, to follow up or protect legal claims (Article 6(1)(f) GDPR). You decide whether to contact the project. Please avoid sending sensitive or unrelated information.</dd>
               <dt>Browser settings</dt>
-              <dd>Cookies and browser storage remember choices you make. The optional daily-intro preference is used only with your consent (Article 6(1)(a) GDPR where personal data are involved). Storage necessary to remember your requested theme or consent choice is described below.</dd>
+              <dd>Cookies and browser storage remember choices you make. The optional full-motion preference is used only with your consent (Article 6(1)(a) GDPR where personal data are involved). Storage necessary to remember your requested theme or consent choice is described below.</dd>
               <dt>Legal obligations</dt>
               <dd>Information may be processed or disclosed where a specific legal obligation requires it (Article 6(1)(c) GDPR).</dd>
             </dl>
@@ -89,28 +89,23 @@
               <dt><code>fullmag-color-scheme</code> and <code>theme</code> (local storage)</dt>
               <dd>Origin-local theme values used by the website and documentation. These stay until you return to the system preference or clear browser storage. They support the theme choice, including when a shared cookie cannot be used.</dd>
             </dl>
-            <h3>Optional storage</h3>
-            <dl>
-              <dt><code>fullmag-intro-day</code> (cookie)</dt>
-              <dd>Main website only, stored for up to 24 hours from the time the intro is shown or skipped. It contains a fixed marker, not a unique identifier. If you accept optional cookies, the welcome animation appears automatically no more than once in that period. If you reject optional cookies, automatic playback stops after your choice and manual replay remains available.</dd>
-            </dl>
             <h3>Infrastructure cookies</h3>
             <p>Cloudflare may set security cookies when a bot check or security challenge is needed. Their lifetimes depend on the security feature and configuration (for example, <code>__cf_bm</code> expires after 30 minutes of inactivity). See its <a href="https://developers.cloudflare.com/fundamentals/reference/policies-compliances/cloudflare-cookies/">cookie inventory</a> for purposes and durations. These are used for network and site security, where applicable.</p>
-            <p>The project uses no advertising or analytics cookies. Site cookie values are created from your choices or an intro marker and can be transmitted to the hosting infrastructure with subsequent requests. They are not shared with advertising partners by the project.</p>
+            <p>The project uses no advertising or analytics cookies. Site cookie values are created from your choices and can be transmitted to the hosting infrastructure with subsequent requests. They are not shared with advertising partners by the project.</p>
           </section>
           <section id="cookie-settings">
             <h2>7. Manage your choices</h2>
-            <p>Optional cookies are disabled until you consent. Select <strong>Accept all</strong> to allow them or <strong>Reject optional</strong> to continue with essential cookies only. You can change your decision or withdraw consent at any time using Cookie settings in the footer. Withdrawing deletes the optional cookie. All site content, documentation, downloads and manual animation replay remain available regardless of your choice.</p>
+            <p>Optional cookies are disabled until you consent. Select <strong>Accept all</strong> to allow them or <strong>Reject optional</strong> to continue with essential cookies only. You can change your decision or withdraw consent at any time using Cookie settings in the footer. Withdrawing clears your saved full-motion preference. All site content, documentation, downloads and manual animation replay remain available regardless of your choice.</p>
             <p>You can also configure your browser to block or remove cookies and local storage. Doing so may reset your theme or consent choice. If cookies are blocked, the site may be unable to remember your choices across visits.</p>
             <button type="button" class="privacy-settings-button" data-cookie-settings hidden>Open cookie settings</button>
             <div id="animation-preferences">
               <h3>Animation preferences</h3>
-              <p>Automatic playback respects your device's reduced-motion setting by default. If you accept optional cookies, you can separately choose to remember a full-motion preference.</p>
+              <p>The intro plays only on request and respects your device's reduced-motion setting by default. If you accept optional cookies, you can choose to remember a full-motion preference for manual playback.</p>
               <label class="animation-motion-choice">
                 <input type="checkbox" data-full-motion-choice disabled />
-                <span>Always play the full welcome animation, even if my device requests reduced motion.</span>
+                <span>When I play the intro, use full motion even if my device requests reduced motion.</span>
               </label>
-              <p>You can replay the full animation anytime from the <a href="./?intro=1">main website</a>.</p>
+              <p>You can replay the full animation anytime from the <a href="./?intro=1">main website</a>. Playback uses your motion setting.</p>
             </div>
           </section>
           <section id="website-terms">
