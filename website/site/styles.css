@@ -763,49 +763,76 @@ th small {
 .results p {
   font-size: 0.875rem;
 }
-.research-summary {
+.evidence-cases {
+  display: grid;
+  gap: clamp(30px, 5vw, 66px);
+  margin-top: clamp(26px, 4vw, 56px);
+}
+.evidence-case {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  align-items: start;
+  gap: clamp(18px, 3vw, 42px);
+  padding-top: clamp(20px, 4vw, 42px);
+  border-top: 1px solid var(--line);
+}
+.evidence-case--two-figures {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.evidence-case--two-figures .evidence-copy {
+  grid-column: 1 / -1;
   max-width: 76ch;
 }
-.capability-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 16px;
-  margin-top: clamp(24px, 4vw, 48px);
+.evidence-copy h3,
+.measured-case h3 {
+  font-size: clamp(1.45rem, 2.45vw, 2.25rem);
 }
-.capability-grid article,
-.benchmark-protocol,
-.benchmark-cases {
+.section .evidence-meta {
+  margin: 0 0 8px;
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: var(--blue);
+  letter-spacing: 0;
+}
+.evidence-copy .notes,
+.measured-case .notes {
+  margin-top: 16px;
+}
+.evidence-figure {
   min-width: 0;
-  padding: clamp(18px, 2.45vw, 32px);
+  padding: clamp(8px, 1.5vw, 18px);
   border: 1px solid var(--line);
-  border-radius: 16px;
+  border-radius: 14px;
+  background: var(--surface);
 }
-.capability-grid article {
+.evidence-figure a {
+  display: block;
+  border-radius: 6px;
+}
+.evidence-figure img {
+  width: 100%;
+  height: auto;
+  border-radius: inherit;
+  background: white;
+}
+.evidence-figure figcaption {
+  margin: 12px 3px 2px;
+  color: var(--text);
+  font-size: 0.875rem;
+}
+.evidence-index {
   display: flex;
-  flex-direction: column;
-  background: var(--mist);
+  flex-wrap: wrap;
+  gap: 12px 22px;
+  margin-top: clamp(26px, 4vw, 56px);
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
 }
-.capability-grid p,
-.solver-context p,
-.benchmark-baseline p {
-  font-size: 0.96rem;
-  line-height: 1.65;
-}
-.capability-grid .notes {
-  gap: 9px 18px;
-  margin-top: auto;
-  padding-top: 21px;
-}
-.solver-context {
-  max-width: 97ch;
-  margin-top: 34px;
-}
-.solver-context p {
-  margin-top: 9px;
-}
-.solver-context .notes,
-.benchmark-baseline a {
-  margin-top: 12px;
+.evidence-index a {
+  color: var(--blue);
+  font-weight: 580;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
 }
 #validation {
   border-top: 1px solid var(--line);
@@ -814,70 +841,76 @@ th small {
   background: var(--mist);
   border-block: 1px solid var(--line);
 }
-.benchmark-grid,
-.benchmark-baseline {
+.measured-grid,
+.evidence-timing {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: clamp(16px, 3vw, 36px);
   margin-top: clamp(24px, 4vw, 48px);
 }
-.benchmark-protocol,
-.benchmark-cases {
+.measured-case {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  min-width: 0;
+  padding: clamp(15px, 2.6vw, 30px);
+  border: 1px solid var(--line);
+  border-radius: 16px;
   background: var(--surface);
 }
-.benchmark-protocol ol {
-  margin: 16px 0 0;
-  padding-left: 1.25em;
+.measured-case p,
+.measured-case .notes {
+  margin: 0;
 }
-.benchmark-protocol li,
-.benchmark-cases dd {
-  color: var(--text);
+.measured-case .evidence-figure {
+  padding: 6px;
+}
+.measured-case p,
+.evidence-timing p,
+.evidence-hpc li {
   font-size: 0.96rem;
   line-height: 1.65;
 }
-.benchmark-protocol li + li,
-.benchmark-cases dt {
-  margin-top: 13px;
-}
-.benchmark-cases dt a {
-  font-weight: 620;
-  color: var(--blue);
-  text-decoration: underline;
-  text-underline-offset: 0.18em;
-}
-.benchmark-cases dd {
-  margin-top: 3px;
-}
-.benchmark-baseline {
+.evidence-timing {
   align-items: start;
-  gap: 18px clamp(24px, 6vw, 80px);
-  padding-top: 26px;
-  border-top: 1px solid var(--line);
+  padding-block: 24px;
+  border-block: 1px solid var(--line);
 }
-.benchmark-baseline p {
-  margin-top: 9px;
+.evidence-timing p {
+  margin: 9px 0 12px;
 }
-.benchmark-baseline td:last-child,
-.benchmark-baseline th:last-child {
+.evidence-timing td:last-child,
+.evidence-timing th:last-child {
   padding-right: 0;
 }
-@media (max-width: 1050px) {
-  .capability-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.evidence-hpc {
+  max-width: 82ch;
+  margin-top: 22px;
 }
-@media (max-width: 680px) {
-  .capability-grid,
-  .benchmark-grid,
-  .benchmark-baseline {
+.evidence-hpc summary {
+  font-size: 1.04rem;
+  font-weight: 630;
+  cursor: pointer;
+  padding-block: 9px;
+}
+.evidence-hpc ol {
+  margin-block: 12px;
+  padding-left: 1.4em;
+  color: var(--text);
+}
+.evidence-hpc li + li {
+  margin-top: 8px;
+}
+@media (max-width: 800px) {
+  .evidence-case,
+  .measured-grid,
+  .evidence-timing {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 370px) {
-  .benchmark-baseline table {
-    font-size: 0.88rem;
-  }
-  .benchmark-baseline thead th {
+  .evidence-timing table,
+  .evidence-timing thead th {
     font-size: 0.8rem;
   }
 }

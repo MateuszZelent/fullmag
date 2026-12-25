@@ -235,11 +235,20 @@ try {
   await page.locator("nav").getByRole("link", { name: "Technology" }).click();
   await page.waitForSelector("#engines");
   assert.equal(new URL(page.url()).hash, "#engines");
-  for (const [label, target] of [["Capabilities", "capabilities"], ["Benchmarks", "benchmarks"]]) {
+  for (const [label, target] of [["Research", "capabilities"], ["Benchmarks", "benchmarks"]]) {
     await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: label, exact: true }).click();
     assert.equal(new URL(page.url()).hash, `#${target}`);
     assert.ok(await page.locator(`#${target}`).getByRole("heading", { level: 2 }).isVisible());
   }
+  const evidencePlots = page.locator(".evidence-figure img");
+  assert.equal(await evidencePlots.count(), 6);
+  for (const plot of await evidencePlots.all()) {
+    await plot.scrollIntoViewIfNeeded();
+    await plot.evaluate((image) => image.decode());
+  }
+  const hpcProtocol = page.locator(".evidence-hpc summary");
+  await hpcProtocol.click();
+  assert.ok(await page.locator(".evidence-hpc ol").isVisible());
   assert.deepEqual(errors, []);
   const autoplay = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
