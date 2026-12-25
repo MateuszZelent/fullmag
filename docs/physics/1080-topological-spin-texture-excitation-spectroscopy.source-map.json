@@ -1,0 +1,290 @@
+{
+  "document": {
+    "path": "docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "implemented_partial",
+      "reason": "Istnieja referencyjne trajektorie FP64, extract_vortex_core_state, track_skyrmion, compute_spatial_fft_mode_map, compute_core_local_energy i ladunek Berga-Luschera (0940). Klasyfikator cylindryczny, dopasowanie Thielego, bikoherencja 3MS i eksporter PPTX sa planowanym kontraktem."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "implemented_partial",
+      "reason": "Istnieje natywna ewolucja CUDA FP64, online VortexCoreState i akcelerowany TrajectoryPipelineSpec FFT/STFT bez cichego fallbacku CPU. Klasyfikator cylindryczny, bikoherencja 3MS i eksporter PPTX sa planowanym kontraktem warstwy analysis."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented_partial",
+      "reason": "Istnieja natywne Full2x2 add_eigenmodes, add_frequency_response, HBM-S2 add_nonlinear_frequency_response i add_floquet_stability w FP64. Kwadratura pierscieniowa na siatce FMMT v2 + FMVP v5 oraz eksporter PPTX sa planowanym kontraktem."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "implemented_partial",
+      "reason": "Istnieja natywne przebiegi CUDA FP64, driven_response cuDSS (1000) oraz skonczone orbity HBM-S2 i mnozniki Floqueta (0853) w trybie strict. Klasyfikacja modow topologicznych i raport PPTX z artefaktow GPU sa planowanym kontraktem."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-1080-topological-invariants",
+      "symbols": ["Q", "Sigma", "m_0", "x", "y", "W", "Gamma", "phi_0", "dl", "P", "R_0", "gamma_hel", "varphi"],
+      "sources": ["src-skyrmion", "src-vortex", "src-api-topo", "plan-classifier"]
+    },
+    {
+      "id": "eq-1080-tangent-azimuthal-projection",
+      "symbols": ["psi_tilde", "r_vec", "e_1", "e_2", "m_tilde", "c_m", "r", "z", "varphi", "m", "m_lab_pm", "W"],
+      "sources": ["src-ts-scalar", "src-eigenmodes", "plan-classifier", "plan-spec35-viz"]
+    },
+    {
+      "id": "eq-1080-azimuthal-purity-and-rotary-sense",
+      "symbols": ["w_m", "R_min", "R_max", "c_m", "r", "k_idx", "M_max", "Pi_m", "one_st", "A_rot", "eta_core", "r_ap", "m_tilde", "Omega", "dV"],
+      "sources": ["src-spatial-fft", "src-core-energy", "src-ts-vk", "plan-classifier"]
+    },
+    {
+      "id": "eq-1080-gyroscopic-doublet-splitting",
+      "symbols": ["df_doublet", "f_plus_m", "f_minus_m", "f_G0", "kappa", "G_z", "mu_0", "M_s", "L_z", "gamma_0", "Q"],
+      "sources": ["src-ts-symp", "src-eigen-ctx", "plan-classifier", "plan-spec35-viz"]
+    },
+    {
+      "id": "eq-1080-circular-dichroism-susceptibility",
+      "symbols": ["chi_pm", "chi_pm_imag", "omega", "chi_xx", "chi_yy", "chi_xy", "chi_yx", "D_CD"],
+      "sources": ["src-freq-response", "plan-classifier", "plan-spec35-api"]
+    },
+    {
+      "id": "eq-1080-massive-thiele-dynamics",
+      "symbols": ["M_eff", "R_c", "G_vec", "u_s", "alpha", "D_tensor", "kappa_hat", "F_ext", "t", "theta_SkHE", "v_perp", "v_par"],
+      "sources": ["src-vortex-subpixel", "src-orbit-metrics", "src-skyrmion", "plan-thiele"]
+    },
+    {
+      "id": "eq-1080-nonlinear-backbone-and-hilbert",
+      "symbols": ["omega_NL", "p_pow", "omega_0", "N_nl", "s_a", "t", "s_sig", "H_hilbert", "f_inst"],
+      "sources": ["src-nl-orbit", "src-nl-frc", "src-floquet-stage", "src-floquet-crossings"]
+    },
+    {
+      "id": "eq-1080-three-magnon-bicoherence",
+      "symbols": ["f_p", "f_1", "f_2", "m_0_idx", "m_1", "m_2", "b_sq", "S_spec"],
+      "sources": ["src-suhl", "src-pp-spec", "src-pp-res", "plan-bicoherence"]
+    }
+  ],
+  "symbols": [
+    {"id": "m_0", "latex": "$\\mathbf{m}_0$", "meaning": "Statyczny znormalizowany wektor magnetyzacji równowagi", "si_unit": "$1$"},
+    {"id": "r_vec", "latex": "$\\mathbf{r}$", "meaning": "Trójwymiarowy wektor położenia", "si_unit": "$\\mathrm{m}$"},
+    {"id": "x", "latex": "$x$", "meaning": "Współrzędna kartezjańska w płaszczyźnie próbki", "si_unit": "$\\mathrm{m}$"},
+    {"id": "y", "latex": "$y$", "meaning": "Druga współrzędna kartezjańska w płaszczyźnie próbki", "si_unit": "$\\mathrm{m}$"},
+    {"id": "z", "latex": "$z$", "meaning": "Współrzędna osiowa wzdłuż grubości warstwy", "si_unit": "$\\mathrm{m}$"},
+    {"id": "r", "latex": "$r$", "meaning": "Promień biegunowy względem środka rdzenia tekstury", "si_unit": "$\\mathrm{m}$"},
+    {"id": "varphi", "latex": "$\\varphi$", "meaning": "Kąt azymutalny w układzie biegunowym tekstury", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "theta_0", "latex": "$\\theta_0$", "meaning": "Kąt polarny magnetyzacji równowagi względem osi $+z$", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "phi_0", "latex": "$\\phi_0$", "meaning": "Kąt azymutalny składowej płaszczyznowej równowagi", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "Sigma", "latex": "$\\Sigma$", "meaning": "Zorientowana płaszczyzna poprzeczna całkowania ładunku", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "Gamma", "latex": "$\\Gamma$", "meaning": "Zamknięty kontur wokół rdzenia tekstury", "si_unit": "$\\mathrm{m}$"},
+    {"id": "dl", "latex": "$\\mathrm{d}\\mathbf{l}$", "meaning": "Element długości wzdłuż konturu $\\Gamma$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "Q", "latex": "$Q$", "meaning": "Liczba skyrmionowa (ładunek topologiczny)", "si_unit": "$1$"},
+    {"id": "W", "latex": "$W$", "meaning": "Wirowość tekstury magnetycznej", "si_unit": "$1$"},
+    {"id": "P", "latex": "$P$", "meaning": "Polaryzacja rdzenia tekstury", "si_unit": "$1$"},
+    {"id": "gamma_hel", "latex": "$\\gamma_{\\mathrm{hel}}$", "meaning": "Helikalność tekstury magnetycznej", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "R_0", "latex": "$\\mathbf{R}_0$", "meaning": "Położenie statycznego środka rdzenia tekstury", "si_unit": "$\\mathrm{m}$"},
+    {"id": "e_1", "latex": "$\\mathbf{e}_1$", "meaning": "Pierwszy wektor lokalnej bazy stycznej", "si_unit": "$1$"},
+    {"id": "e_2", "latex": "$\\mathbf{e}_2$", "meaning": "Drugi wektor lokalnej bazy stycznej", "si_unit": "$1$"},
+    {"id": "m_tilde", "latex": "$\\tilde{\\mathbf{m}}$", "meaning": "Zespolona amplituda dynamicznego modu magnetyzacji", "si_unit": "$1$"},
+    {"id": "psi_tilde", "latex": "$\\tilde{\\psi}$", "meaning": "Zespolona projekcja modu na lokalną płaszczyznę styczną", "si_unit": "$1$"},
+    {"id": "c_m", "latex": "$c_m$", "meaning": "Radialna amplituda harmonicznej cylindrycznej rzędu $m$", "si_unit": "$1$"},
+    {"id": "m", "latex": "$m$", "meaning": "Lokalna azymutalna liczba kwantowa modu", "si_unit": "$1$"},
+    {"id": "k_idx", "latex": "$k$", "meaning": "Pomocniczy indeks sumowania harmonicznych azymutalnych", "si_unit": "$1$"},
+    {"id": "m_lab_pm", "latex": "$m_{\\mathrm{lab},\\pm}$", "meaning": "Azymutalna liczba kwantowa w układzie laboratoryjnym", "si_unit": "$1$"},
+    {"id": "R_min", "latex": "$R_{\\min}$", "meaning": "Wewnętrzny promień pierścienia analizy radialnej", "si_unit": "$\\mathrm{m}$"},
+    {"id": "R_max", "latex": "$R_{\\max}$", "meaning": "Zewnętrzny promień pierścienia analizy radialnej", "si_unit": "$\\mathrm{m}$"},
+    {"id": "M_max", "latex": "$M_{\\max}$", "meaning": "Maksymalny rząd rozwijanych harmonicznych azymutalnych", "si_unit": "$1$"},
+    {"id": "w_m", "latex": "$w_m$", "meaning": "Znormalizowana waga energetyczna harmonicznej $m$", "si_unit": "$1$"},
+    {"id": "Pi_m", "latex": "$\\Pi_m$", "meaning": "Czystość azymutalna modu", "si_unit": "$1$"},
+    {"id": "one_st", "latex": "$\\mathbf{1}_{\\mathrm{st}}$", "meaning": "Wskaźnik klasyfikacji fali stojącej", "si_unit": "$1$"},
+    {"id": "A_rot", "latex": "$\\mathcal{A}_{\\mathrm{rot}}$", "meaning": "Asymetria rotacyjna między harmonicznymi $+m$ i $-m$", "si_unit": "$1$"},
+    {"id": "r_ap", "latex": "$r_{\\mathrm{ap}}$", "meaning": "Promień apertury lokalizacji rdzeniowej", "si_unit": "$\\mathrm{m}$"},
+    {"id": "eta_core", "latex": "$\\eta_{\\mathrm{core}}$", "meaning": "Udział gęstości modu zlokalizowanej w rdzeniu", "si_unit": "$1$"},
+    {"id": "Omega", "latex": "$\\Omega$", "meaning": "Całkowita objętość magnetyczna próbki", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "dV", "latex": "$\\mathrm{d}V$", "meaning": "Element objętości próbki", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "df_doublet", "latex": "$\\Delta f_{n_r, m}$", "meaning": "Rozszczepienie żyroskopowe dubletu azymutalnego", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "f_plus_m", "latex": "$f_{n_r, +m}$", "meaning": "Częstotliwość modu z indeksem azymutalnym $+m$", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "f_minus_m", "latex": "$f_{n_r, -m}$", "meaning": "Częstotliwość modu z indeksem azymutalnym $-m$", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "f_G0", "latex": "$f_{G_0}$", "meaning": "Częstotliwość analityczna modu translacyjnego", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "kappa", "latex": "$\\kappa$", "meaning": "Skalarna sztywność potencjału pułapkującego", "si_unit": "$\\mathrm{N\\,m^{-1}}$"},
+    {"id": "G_z", "latex": "$G_z$", "meaning": "Składowa $z$ żyrowektora Thielego", "si_unit": "$\\mathrm{N\\,s\\,m^{-1}}$"},
+    {"id": "mu_0", "latex": "$\\mu_0$", "meaning": "Przenikalność magnetyczna próżni", "si_unit": "$\\mathrm{N\\,A^{-2}}$"},
+    {"id": "M_s", "latex": "$M_s$", "meaning": "Magnetyzacja nasycenia materiału", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "L_z", "latex": "$L_z$", "meaning": "Grubość warstwy magnetycznej", "si_unit": "$\\mathrm{m}$"},
+    {"id": "gamma_0", "latex": "$\\gamma_0$", "meaning": "Współczynnik żyromagnetyczny dla pola w $\\mathrm{A\\,m^{-1}}$", "si_unit": "$\\mathrm{m\\,A^{-1}\\,s^{-1}}$"},
+    {"id": "chi_pm", "latex": "$\\chi_{\\pm}$", "meaning": "Składowe podatności w bazie polaryzacji kołowych", "si_unit": "$1$"},
+    {"id": "chi_pm_imag", "latex": "$\\chi_{\\pm}''$", "meaning": "Absorptywna część podatności kołowej ($-\\operatorname{Im}\\chi_\\pm$ dla $\\exp(+\\mathrm{i}\\omega t)$)", "si_unit": "$1$"},
+    {"id": "chi_xx", "latex": "$\\chi_{xx}$", "meaning": "Składowa diagonalna $xx$ tensora podatności", "si_unit": "$1$"},
+    {"id": "chi_yy", "latex": "$\\chi_{yy}$", "meaning": "Składowa diagonalna $yy$ tensora podatności", "si_unit": "$1$"},
+    {"id": "chi_xy", "latex": "$\\chi_{xy}$", "meaning": "Składowa pozadiagonalna $xy$ tensora podatności", "si_unit": "$1$"},
+    {"id": "chi_yx", "latex": "$\\chi_{yx}$", "meaning": "Składowa pozadiagonalna $yx$ tensora podatności", "si_unit": "$1$"},
+    {"id": "omega", "latex": "$\\omega$", "meaning": "Częstotliwość kątowa wzbudzenia", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "D_CD", "latex": "$\\mathcal{D}_{\\mathrm{CD}}$", "meaning": "Współczynnik magnetycznego dychroizmu kołowego", "si_unit": "$1$"},
+    {"id": "M_eff", "latex": "$\\mathcal{M}$", "meaning": "Efektywna masa bezwładnościowa rdzenia", "si_unit": "$\\mathrm{kg}$"},
+    {"id": "R_c", "latex": "$\\mathbf{R}_c$", "meaning": "Chwilowe położenie rdzenia tekstury w czasie", "si_unit": "$\\mathrm{m}$"},
+    {"id": "G_vec", "latex": "$\\mathbf{G}$", "meaning": "Wektor żyroskopowy Thielego", "si_unit": "$\\mathrm{N\\,s\\,m^{-1}}$"},
+    {"id": "u_s", "latex": "$\\mathbf{u}_s$", "meaning": "Efektywna prędkość dryfu prądu spinowego", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "alpha", "latex": "$\\alpha$", "meaning": "Stała tłumienia Gilberta", "si_unit": "$1$"},
+    {"id": "D_tensor", "latex": "$\\mathcal{D}$", "meaning": "Efektywny tensor dyssypacji Thielego", "si_unit": "$\\mathrm{N\\,s\\,m^{-1}}$"},
+    {"id": "kappa_hat", "latex": "$\\hat{\\kappa}$", "meaning": "Macierz sztywności potencjału pułapkującego", "si_unit": "$\\mathrm{N\\,m^{-1}}$"},
+    {"id": "F_ext", "latex": "$\\mathbf{F}_{\\mathrm{ext}}$", "meaning": "Zewnętrzna siła uogólniona działająca na rdzeń", "si_unit": "$\\mathrm{N}$"},
+    {"id": "t", "latex": "$t$", "meaning": "Czas fizyczny symulacji", "si_unit": "$\\mathrm{s}$"},
+    {"id": "theta_SkHE", "latex": "$\\theta_{\\mathrm{SkHE}}$", "meaning": "Kąt Halla skyrmionu", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "v_perp", "latex": "$v_\\perp$", "meaning": "Składowa prędkości rdzenia prostopadła do napędu", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "v_par", "latex": "$v_\\parallel$", "meaning": "Składowa prędkości rdzenia równoległa do napędu", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "omega_NL", "latex": "$\\omega_{\\mathrm{NL}}$", "meaning": "Nieliniowa częstotliwość kątowa zależna od mocy", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "omega_0", "latex": "$\\omega_0$", "meaning": "Liniowa częstotliwość kątowa przy małej amplitudzie", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "N_nl", "latex": "$N$", "meaning": "Współczynnik nieliniowego przesunięcia częstotliwości", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "p_pow", "latex": "$p$", "meaning": "Bezwymiarowa moc precesji", "si_unit": "$1$"},
+    {"id": "s_sig", "latex": "$s$", "meaning": "Skalarny sygnał czasowy do transformacji Hilberta", "si_unit": "$1$"},
+    {"id": "s_a", "latex": "$s_a$", "meaning": "Zespolony sygnał analityczny Hilberta", "si_unit": "$1$"},
+    {"id": "H_hilbert", "latex": "$\\mathcal{H}[s]$", "meaning": "Transformata Hilberta sygnału $s$", "si_unit": "$1$"},
+    {"id": "f_inst", "latex": "$f_{\\mathrm{inst}}$", "meaning": "Chwilowa częstotliwość liniowa sygnału", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "f_p", "latex": "$f_p$", "meaning": "Częstotliwość modu macierzystego (pompy) w 3MS", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "f_1", "latex": "$f_1$", "meaning": "Częstotliwość pierwszego modu potomnego w 3MS", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "f_2", "latex": "$f_2$", "meaning": "Częstotliwość drugiego modu potomnego w 3MS", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "m_0_idx", "latex": "$m_0$", "meaning": "Liczba azymutalna modu macierzystego (pompy)", "si_unit": "$1$"},
+    {"id": "m_1", "latex": "$m_1$", "meaning": "Liczba azymutalna pierwszego modu potomnego", "si_unit": "$1$"},
+    {"id": "m_2", "latex": "$m_2$", "meaning": "Liczba azymutalna drugiego modu potomnego", "si_unit": "$1$"},
+    {"id": "S_spec", "latex": "$S$", "meaning": "Krótkoczasowe widmo Fouriera w estymatorze bikoherencji", "si_unit": "$1$"},
+    {"id": "b_sq", "latex": "$b^2$", "meaning": "Znormalizowana bikoherencja trójmagnonowa", "si_unit": "$1$"}
+  ],
+  "sources": [
+    {"id": "src-vortex", "path": "packages/fullmag-py/src/fullmag/analysis/vortex.py", "symbol": "extract_vortex_core_state", "responsibility": "Ekstrakcja (x_m, y_m, P, C, r_core) bez uprzedzenia znaku +m_z."},
+    {"id": "src-vortex-subpixel", "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py", "symbol": "track_vortex_core_subpixel", "responsibility": "Subpikselowe sledzenie rdzenia vorteksu."},
+    {"id": "src-orbit-metrics", "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py", "symbol": "compute_orbit_metrics", "responsibility": "Metryki orbity (promien, eliptycznosc, czestosc)."},
+    {"id": "src-skyrmion", "path": "packages/fullmag-py/src/fullmag/analysis/skyrmion.py", "symbol": "track_skyrmion", "responsibility": "Sledzenie skyrmionu z momentem gestosci ladunku Q."},
+    {"id": "src-spatial-fft", "path": "packages/fullmag-py/src/fullmag/analysis/spatial_fft.py", "symbol": "compute_spatial_fft_mode_map", "responsibility": "Pikselowe mapy amplitudy i fazy FFT."},
+    {"id": "src-core-energy", "path": "packages/fullmag-py/src/fullmag/analysis/spatial_fft.py", "symbol": "compute_core_local_energy", "responsibility": "Calka lokalnej energii w ruchomej aperturze rdzenia."},
+    {"id": "src-nl-orbit", "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py", "symbol": "solve_conservative_orbit", "responsibility": "Referencyjny korektor okresowych orbit nieliniowych."},
+    {"id": "src-floquet-crossings", "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py", "symbol": "floquet_stability_crossings", "responsibility": "Detekcja zmian znaku wykladnikow Floqueta."},
+    {"id": "src-suhl", "path": "packages/fullmag-py/src/fullmag/analysis/parametric_stability.py", "symbol": "suhl_pair_threshold", "responsibility": "Prog parametryczny par 3- i 4-magnonowych."},
+    {"id": "src-eigenmodes", "path": "packages/fullmag-py/src/fullmag/world.py", "symbol": "add_eigenmodes", "responsibility": "Publiczny etap liniowej analizy modalnej."},
+    {"id": "src-freq-response", "path": "packages/fullmag-py/src/fullmag/world.py", "symbol": "add_frequency_response", "responsibility": "Publiczny etap wymuszonej odpowiedzi czestotliwosciowej."},
+    {"id": "src-nl-frc", "path": "packages/fullmag-py/src/fullmag/world.py", "symbol": "add_nonlinear_frequency_response", "responsibility": "Publiczny etap Driven-FRC HBM-S2."},
+    {"id": "src-floquet-stage", "path": "packages/fullmag-py/src/fullmag/world.py", "symbol": "add_floquet_stability", "responsibility": "Publiczny etap analizy stabilnosci Floqueta."},
+    {"id": "src-api-topo", "path": "crates/fullmag-api/src/schemas/analysis_extensions.rs", "symbol": "TopologicalChargeResourceV2", "responsibility": "Schemat API v2 ladunku topologicznego 0940."},
+    {"id": "src-pp-spec", "path": "crates/fullmag-api/src/schemas/trajectory_postprocessing.rs", "symbol": "TrajectoryPipelineSpec", "responsibility": "Schemat zadania potoku postprocessingu .zarr/.h5."},
+    {"id": "src-pp-res", "path": "crates/fullmag-api/src/schemas/trajectory_postprocessing.rs", "symbol": "TrajectoryPostprocessResult", "responsibility": "Schemat wyniku widma i modow przestrzennych."},
+    {"id": "src-ts-scalar", "path": "apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts", "symbol": "function computeModeScalarField", "responsibility": "Projekcje skalarne zespolonego modu (amplituda, faza, fazor, Stokes s_3)."},
+    {"id": "src-ts-vk", "path": "apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts", "symbol": "function computeVerbaKorberEllipticity", "responsibility": "Wspolczynnik eliptycznosci Verby-Korbera E_nu."},
+    {"id": "src-ts-symp", "path": "apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts", "symbol": "function computeSymplecticInnerProduct", "responsibility": "Iloczyn symplektyczny Kreina dla modow LLG."},
+    {"id": "src-eigen-ctx", "path": "apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts", "symbol": "function resolveEigenSpectrumContext", "responsibility": "Klasyfikacja kontekstu widma wlasnego."},
+    {"id": "plan-classifier", "path": "docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md", "symbol": "DOC-ANCHOR:contract-1080-angular-harmonic-classifier", "responsibility": "Planowany kontrakt klasyfikatora harmonicznych cylindrycznych.", "evidence_status": "planned_contract"},
+    {"id": "plan-thiele", "path": "docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md", "symbol": "DOC-ANCHOR:contract-1080-thiele-inverse-fit", "responsibility": "Planowany kontrakt odwrotnego dopasowania rownania Thielego.", "evidence_status": "planned_contract"},
+    {"id": "plan-bicoherence", "path": "docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md", "symbol": "DOC-ANCHOR:contract-1080-bicoherence-3ms", "responsibility": "Planowany kontrakt estymatora bikoherencji trojmagnonowej 3MS.", "evidence_status": "planned_contract"},
+    {"id": "plan-spec35-manifest", "path": "docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md", "symbol": "DOC-ANCHOR:spec35-analyze-plugin-manifest", "responsibility": "Planowany manifest wtyczki analysis.topological-modes.", "evidence_status": "planned_contract"},
+    {"id": "plan-spec35-viz", "path": "docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md", "symbol": "DOC-ANCHOR:spec35-polar-and-multiplet-visualizations", "responsibility": "Planowana specyfikacja wizualizacji biegunowych i multipletowych.", "evidence_status": "planned_contract"},
+    {"id": "plan-spec35-api", "path": "docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md", "symbol": "DOC-ANCHOR:spec35-openapi-v2-endpoints", "responsibility": "Planowane trasy i schematy OpenAPI v2.", "evidence_status": "planned_contract"},
+    {"id": "plan-spec35-pptx", "path": "docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md", "symbol": "DOC-ANCHOR:spec35-pptx-presentation-exporter", "responsibility": "Planowany kontrakt wieloplatformowego eksportera OOXML .pptx.", "evidence_status": "planned_contract"}
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`TopologicalModeConfig.m_max`",
+        "type": "`int`",
+        "default": "`8`",
+        "si_unit": "$1$",
+        "validation": "`1 <= m_max <= 24`",
+        "meaning": "Maksymalny rząd harmonicznych azymutalnych w projekcji Fouriera",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.topological_modes.m_max`"
+      },
+      {
+        "python": "`TopologicalModeConfig.n_r`",
+        "type": "`int`",
+        "default": "`128`",
+        "si_unit": "$1$",
+        "validation": "`16 <= n_r <= 512`",
+        "meaning": "Liczba próbek radialnych na siatce biegunowej",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.topological_modes.n_r`"
+      },
+      {
+        "python": "`TopologicalModeConfig.n_phi`",
+        "type": "`int`",
+        "default": "`256`",
+        "si_unit": "$1$",
+        "validation": "`32 <= n_phi <= 1024`",
+        "meaning": "Liczba próbek azymutalnych na siatce biegunowej",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.topological_modes.n_phi`"
+      },
+      {
+        "python": "`TopologicalModeConfig.purity_threshold`",
+        "type": "`float`",
+        "default": "`0.70`",
+        "si_unit": "$1$",
+        "validation": "`0.0 <= purity_threshold <= 1.0`",
+        "meaning": "Minimalna czystość azymutalna wymagana dla klasyfikacji",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.topological_modes.purity_threshold`"
+      },
+      {
+        "python": "`TopologicalModeConfig.standing_asymmetry_threshold`",
+        "type": "`float`",
+        "default": "`0.20`",
+        "si_unit": "$1$",
+        "validation": "`0.0 <= standing_asymmetry_threshold <= 1.0`",
+        "meaning": "Próg asymetrii rotacyjnej oddzielający falę stojącą od CCW/CW",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.topological_modes.standing_asymmetry_threshold`"
+      },
+      {
+        "python": "`TopologicalModeConfig.projection`",
+        "type": "`str`",
+        "default": "`\"tangent_psi\"`",
+        "si_unit": "$1$",
+        "validation": "`\"tangent_psi\"` lub `\"mz\"`",
+        "meaning": "Wybór pola projekcji na bazę harmonicznych cylindrycznych",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.topological_modes.projection`"
+      },
+      {
+        "python": "`TopologicalModeConfig.aperture_radius_m`",
+        "type": "`float`",
+        "default": "`16.0e-9`",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "`aperture_radius_m > 0.0`",
+        "meaning": "Promień apertury lokalizacji rdzeniowej i energii rdzenia",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.topological_modes.aperture_radius_m`"
+      },
+      {
+        "python": "`ThieleFitConfig.window_samples`",
+        "type": "`int`",
+        "default": "`11`",
+        "si_unit": "$1$",
+        "validation": "Nieparzysta liczba `>= 5`",
+        "meaning": "Szerokość okna Savitzky–Golay do estymacji prędkości i przyspieszenia",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.thiele_fit.window_samples`"
+      },
+      {
+        "python": "`BicoherenceConfig.segment_samples`",
+        "type": "`int`",
+        "default": "`256`",
+        "si_unit": "$1$",
+        "validation": "`segment_samples >= 32`",
+        "meaning": "Długość segmentu Welcha dla estymatora bikoherencji 3MS",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.bicoherence_3ms.segment_samples`"
+      },
+      {
+        "python": "`PptxReportConfig.theme`",
+        "type": "`str`",
+        "default": "`\"publication_light\"`",
+        "si_unit": "$1$",
+        "validation": "`\"publication_light\"` lub `\"presentation_dark\"`",
+        "meaning": "Motyw kolorystyczny slajdów OOXML 16:9",
+        "backend_support": "Platform-neutral OOXML",
+        "problem_ir": "`postprocess_only:analysis.reports.pptx.theme`"
+      }
+    ]
+  }
+}
