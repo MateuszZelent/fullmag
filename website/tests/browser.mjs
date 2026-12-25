@@ -235,6 +235,11 @@ try {
   await page.locator("nav").getByRole("link", { name: "Technology" }).click();
   await page.waitForSelector("#engines");
   assert.equal(new URL(page.url()).hash, "#engines");
+  for (const [label, target] of [["Capabilities", "capabilities"], ["Benchmarks", "benchmarks"]]) {
+    await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: label, exact: true }).click();
+    assert.equal(new URL(page.url()).hash, `#${target}`);
+    assert.ok(await page.locator(`#${target}`).getByRole("heading", { level: 2 }).isVisible());
+  }
   assert.deepEqual(errors, []);
   const autoplay = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
@@ -480,9 +485,10 @@ try {
         () =>
           document.documentElement.scrollWidth <= innerWidth &&
           document.querySelector("table").getBoundingClientRect().right <=
-            innerWidth,
+            innerWidth &&
+          document.querySelector("#benchmarks table").getBoundingClientRect().right <= innerWidth,
       ),
-      `The page and benchmark must fit at ${width}px`,
+      `The page and both benchmark tables must fit at ${width}px`,
     );
   }
   await mobile.setViewportSize({ width: 390, height: 844 });
