@@ -590,7 +590,7 @@ try {
   await narrowDark.locator("#field").scrollIntoViewIfNeeded();
   await narrowDark.waitForFunction(() => phase > 0.1);
   assert.equal(await background(narrowDark), "rgb(13, 21, 35)");
-  for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1261, 1440, 1451]) {
+  for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1261, 1440, 1451, 1601, 1920]) {
     await narrowDark.setViewportSize({ width, height: 900 });
     await assertMobileHeroControls(narrowDark);
     assert.ok(

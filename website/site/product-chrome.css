@@ -193,7 +193,7 @@
     --product-gutter: 4vw;
   }
 }
-@media (max-width: 1450px) {
+@media (max-width: 1600px) {
   .fm-product-header .source-link span {
     display: none;
   }
