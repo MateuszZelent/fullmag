@@ -158,6 +158,8 @@ study.couplings.interlayer_exchange(
 
 Przy skanowaniu grubości przesuń górny FM i odpowiednio zmień wysokość oraz położenie obiektu Ru. W FEM odtwórz też siatkę. Opcjonalne `spacer_thickness_m` sprawdza zgodność deklaracji z geometrią. Planer korzysta z rzeczywistej odległości między powierzchniami, a w FEM dodatkowo wymaga potwierdzonej objętości NM. Ru nie ma tu magnetyzacji ani równania LLG. Nie dodawaj jednocześnie stałych `J1`, `J2` ani drugiego sprzężenia na tej samej parze.
 
+W Control Room otwórz [przykład dynamiki](../../../examples/rkky_ru.py) z katalogu `examples` pełnej kopii repozytorium. Skrypt odczytuje tę samą tabelę JSON i wykonuje 10 ps ewolucji dwóch makrospinów przy 1 nm Ru. W drzewie modelu wybierz `Couplings → iec_ru`. Zmianę grubości wprowadzaj w zmiennej `d` na początku skryptu.
+
 ### Jak czytać serię Py/Ru/Py
 
 ![Dwa zakresy grubości Ru i odczytane współczynniki J₁, J₂ wraz z granicami odczytu](ru-py-2007.png)
@@ -202,3 +204,35 @@ Dla dwóch równoważnych makrospinów bez anizotropii i pola rozmagnesowania w 
 4. W kontenerze tego samego backendu z aktualnym pakietem, z katalogu `/opt/fullmag/source`, uruchom `python3 -B docs/validation/rkky/check_cli_c.py` z `PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package`. Dla FEM wszystkie próby korzystają z jednej siatki. W osobnym katalogu można uruchomić `study_ru.py` przez CLI Fullmag z sąsiednim plikiem JSON.
 
 **Granice wydania.** C01 i C02 dotyczą stałej przestrzennie grubości. C03 wymaga osobnego rozszerzenia dla lokalnych map i dla współczynników na parę komórek lub punkt kwadratury. C04 obejmuje tu sprawdzian wewnętrzny jednej serii. Obliczanie sprzężenia ze struktury elektronowej należy do etapu D. Weryfikacja opisana tutaj nie zmienia rejestru kwalifikacji wydawniczej MTJ.
+
+### Wyniki weryfikacji etapu C
+
+Pakiet CLI, biblioteki natywne i testy pochodzą z [tej samej czystej rewizji `7aae224964579cd9486d9592ec3ee6bbfeff0aa9`](https://github.com/MateuszZelent/fullmag/commit/7aae224964579cd9486d9592ec3ee6bbfeff0aa9). Procesor AMD Ryzen Threadripper 3960X 24-Core Processor. Karta i wersja sterownika NVIDIA GeForce RTX 4080 SUPER, 617.42. Pełny przebieg obejmował **68 zaliczonych testów**, w tym regresje A/B i siedem prób integracyjnych. Wszystkie cztery ścieżki pracowały w FP64. Testy CUDA wymagały urządzenia i odrzucały przełączenie na CPU.
+
+#### Energia, pole i moment
+
+Dla każdej ścieżki sprawdzono 7 grubości syntetycznych (C01), zmianę tabeli przy ustalonej szczelinie (C02) oraz 27 grubości z publikacji i środek pierwszego przedziału (C04). Od wyniku z IEC odejmujemy energię identycznego układu bez IEC i dzielimy przez pole powierzchni. Z otrzymanej gęstości $e$ wyznaczamy $J_1=[e(180°)-e(0°)]/2$ i $J_2=e(90°)-[e(0°)+e(180°)]/2$. Przy 60° porównujemy maksimum pola i momentu z rozwiązaniem analitycznym i ze stałymi. W tym teście pojedynczy pryzmat P1 przez grubość warstwy daje węzłowi powierzchniowemu połowę masy. W tabeli korygujemy czynnik dwa wyłącznie przy porównaniu maksimum z modelem jednorodnym.
+
+| Ścieżka | Maks. błąd energii na powierzchnię [J/m²] | Maks. błąd pola [A/m] | Maks. błąd momentu [A/m] | Maks. błąd odtworzenia J₁ lub J₂ [J/m²] | Mr/Ms przy 0,49 nm |
+|---|---:|---:|---:|---:|---:|
+| FDM CPU | 2,490e-18 | 9,913e-10 | 8,586e-10 | 1,491e-18 | 0,5623849243 |
+| FDM GPU | 2,490e-18 | 9,895e-10 | 8,567e-10 | 1,491e-18 | 0,5623849243 |
+| FEM CPU | 2,500e-18 | 1,579e-09 | 8,658e-10 | 1,465e-18 | 0,5623850409 |
+| FEM GPU | 2,490e-18 | 9,968e-10 | 8,622e-10 | 1,491e-18 | 0,5623860099 |
+
+Maksima obejmują C01, C02 i numeryczną część C04. Próg znormalizowany wynosił 10⁻⁸, przy skalach 10⁻³ J/m² i 10⁶ A/m. Dopuszczalna bezwzględna różnica remanencji względem 0,5623849243 wynosiła 0,001. Przykład CLI z dwiema warstwami Py zakończył relaksację po 7 krokach. Próg 0,1 A/m odpowiada wartości `tolT = 4e-7 * pi * 0.1` w teslach w publicznym API.
+
+#### Dynamika i widma
+
+Dla szczeliny 1 nm wyznaczono niezależnie J₁ = −57,421053 µJ/m² i J₂ = −33,263158 µJ/m² z punktów 0,93 i 1,12 nm. Wykonano 12 przebiegów RK4, po jednym i dwóch krokach z tabelą oraz po dwóch krokach ze stałymi na każdej ścieżce. Krok czasu wynosił 10⁻¹⁴ s. Porównano normy różnic całych wektorów magnetyzacji, po 200 w FDM i 6424 w FEM. Największa różnica CPU/GPU wyniosła **3,439e-13**, a tabela/stałe **2,221e-16**, przy progu 10⁻⁸. Stan początkowy był identyczny w obrębie każdego porównania. Wszystkie przebiegi z tą serią zachowały ten sam skrót tabeli.
+
+| Urządzenie | FDM w fazie [GHz] | FDM w przeciwfazie [GHz] | FEM z tabelą [GHz] | FEM ze stałymi [GHz] |
+|---|---:|---:|---:|---:|
+| CPU | 8,400000000 | 4,929473698 | 1,696505146 | 1,696505145 |
+| GPU | 8,400000000 | 4,929473698 | 1,696505153 | 1,696505080 |
+
+Są to dwa różne wzorce numeryczne. W FDM użyto równych warstw 2 nm o $M_s=10^6$ A/m, pola 0,3 T, zerowego tłumienia i początkowej amplitudy 5 × 10⁻⁵. Częstotliwości z fazy po 128 krokach porównano z 28 GHz/T pomnożonymi przez $B$ lub $B+2(J_1+2J_2)/(M_s t)$. Maksymalny błąd względny wyniósł 2,769e-09 przy progu 0,005. W FEM użyto współosiowego stożka z dwiema warstwami pryzmatów w Ru, polem rozmagnesowania i wymianą z warstwą przypinającą. Po relaksacji wyszukano mod najbliższy 0,6 GHz. Różnica względna CPU/GPU z tabelą wyniosła 4,169e-09, a największa różnica tabela/stałe 4,308e-08 przy progu 10⁻⁴. Te geometrie służą sprawdzeniu przeniesienia współczynników i dynamiki. Nie są odtworzeniem próbki z publikacji.
+
+- [Macierz pomiarów](Macierz-C.csv) zawiera osobne maksima dla C01, C02 i C04.
+- [Raport testów natywnych](wyniki-c.json) zawiera kontrolę wersji, nazwy prób, czasy i obserwacje.
+- [Wyniki CLI](wyniki-c-cli.json) zawierają skróty skryptów, wektorów, informacje o wykonaniu, wyniki widm i podsumowanie sprawdzianu danych. Widma można powtórzyć przez `python3 -B docs/validation/rkky/check_spectrum_c.py` w tym samym kontenerze co `check_cli_c.py`.
