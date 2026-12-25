@@ -235,11 +235,20 @@ try {
   await page.locator("nav").getByRole("link", { name: "Methods", exact: true }).click();
   await page.waitForSelector("#engines");
   assert.equal(new URL(page.url()).hash, "#engines");
-  for (const [label, target] of [["Capabilities", "capabilities"], ["Benchmarks", "benchmarks"]]) {
+  for (const [label, target] of [["Research", "capabilities"], ["Benchmarks", "benchmarks"]]) {
     await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: label, exact: true }).click();
     assert.equal(new URL(page.url()).hash, `#${target}`);
     assert.ok(await page.locator(`#${target}`).getByRole("heading", { level: 2 }).isVisible());
   }
+  const evidencePlots = page.locator(".evidence-figure img");
+  assert.equal(await evidencePlots.count(), 6);
+  for (const plot of await evidencePlots.all()) {
+    await plot.scrollIntoViewIfNeeded();
+    await plot.evaluate((image) => image.decode());
+  }
+  const hpcProtocol = page.locator(".evidence-hpc summary");
+  await hpcProtocol.click();
+  assert.ok(await page.locator(".evidence-hpc ol").isVisible());
   assert.deepEqual(errors, []);
   const autoplay = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
@@ -581,14 +590,16 @@ try {
   await narrowDark.locator("#field").scrollIntoViewIfNeeded();
   await narrowDark.waitForFunction(() => phase > 0.1);
   assert.equal(await background(narrowDark), "rgb(13, 21, 35)");
-  for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1440]) {
+  for (const width of [320, 390, 430, 768, 1024, 1121, 1181, 1261, 1440, 1451, 1601, 1920]) {
     await narrowDark.setViewportSize({ width, height: 900 });
     await assertMobileHeroControls(narrowDark);
     assert.ok(
-      await narrowDark.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
-      `Theme fits at ${width}px`,
+      await narrowDark.evaluate(() => {
+        const header = document.querySelector(".fm-product-header .header-inner");
+        return document.documentElement.scrollWidth <= innerWidth &&
+          header.scrollWidth <= header.clientWidth + 1;
+      }),
+      `Page and product navigation fit at ${width}px`,
     );
   }
   await narrowDark.getByRole("link", { name: "Product tour" }).click();
