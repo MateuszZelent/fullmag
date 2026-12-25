@@ -155,7 +155,7 @@
               Control Room or with the Python API.
             </p>
             <div class="actions">
-              <a class="button" href="#get-started">Run the first example</a>
+              <a class="button" href="#get-started">Install FullMag</a>
               <a class="button secondary" href="#validation">See the validation data</a>
             </div>
             <div class="hero-meta">
@@ -610,6 +610,101 @@
           </div>
         </div>
       </section>
+      <section id="capabilities" class="shell section" aria-labelledby="capabilities-title">
+        <div class="eyebrow">Research capabilities</div>
+        <h2 id="capabilities-title">Eigenmodes, driven spectra and coupled dynamics</h2>
+        <p class="research-summary">
+          Start from a relaxed magnetic state and compute its natural modes, predict the response to a known excitation, or follow the dynamics in time. Keep the study in Python for batch runs or import it into Control Room to inspect the fields and mode profiles.
+        </p>
+        <div class="capability-grid">
+          <article>
+            <h3>Spin-wave eigenmodes</h3>
+            <p>
+              Find frequencies and spatial mode profiles directly from the linearized Landau–Lifshitz–Gilbert equation. This includes modes that couple weakly to a uniform microwave field. In FDM, the CPU Bloch slab solver resolves the thickness modes of films that are uniform in plane. The Bloch dynamic-matrix method (BDMM) also handles supported magnetic stripes periodic in one direction and assigns weights to their spatial harmonics.
+            </p>
+            <p>
+              Use FEM for a finite sample with curved boundaries or a patterned periodic cell. Supported FEM GPU configurations include open-airbox modes at <i>k</i> = 0 and Bloch dispersion on matched periodic faces.
+            </p>
+            <div class="notes">
+              <a class="text-link" href="https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/examples/validation/fdm_bloch_slab_eigen.py">FDM Bloch example</a>
+              <a class="text-link" href="https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/examples/validation/bdmm_stripes.py">BDMM stripe example</a>
+              <a class="text-link" href="@@DOCS_BASE@@/tutorials/eigensolve.html">FEM Eigensolve tutorial</a>
+            </div>
+          </article>
+          <article>
+            <h3>Magnetoelastic eigenmodes</h3>
+            <p>
+              Strain changes the magnetic effective field, and magnetization produces stress. Solve these perturbations together to find frequencies and quantify how much of each mode is acoustic. The double-precision FDM eigenmode solver supports laterally uniform layers on CPU and GPU. A coupled magnetic run uses a certified mechanical equilibrium alongside the magnetic one.
+            </p>
+            <p>
+              In the bulk yttrium iron garnet (YIG) reference case, the two hybrid branches split by about <strong>112.6 MHz</strong> near 5 GHz. The opposite circular shear mode remains nearly acoustic at the crossing. The reference reports separate FDM and FEM spectra and a time-domain check.
+            </p>
+            <div class="notes">
+              <a class="text-link" href="@@DOCS_BASE@@/examples/magnetoelastic/coupled-magnon-polarons/index.html">YIG spectra and verification</a>
+              <a class="text-link" href="@@DOCS_BASE@@/physics/interactions/magnetoelastic/index.html">Magnetoelastic model</a>
+            </div>
+          </article>
+          <article>
+            <h3>Microwave and acoustic response</h3>
+            <p>
+              Prescribe the amplitude, phase and frequency of a drive, then solve for the steady oscillation. The complex response gives both amplitude and phase. Use susceptibility and absorbed power to identify modes that a specific RF field excites. Selected FEM GPU cases reuse the sparse matrix structure across the sweep and use cuDSS for the complex linear solves.
+            </p>
+            <p>
+              For a YIG film bonded to gadolinium gallium garnet (GGG), the coupled frequency response follows the shear wave produced by magnetic resonance. The documented FDM and FEM benchmark locates the first shear peak at 1.1343 GHz for the stated stack.
+            </p>
+            <div class="notes">
+              <a class="text-link" href="@@DOCS_BASE@@/numerical-methods/frequency-domain/response-solver.html">Frequency-domain solver</a>
+              <a class="text-link" href="@@DOCS_BASE@@/examples/magnetoelastic/coupled-magnon-polarons/index.html">YIG/GGG resonator benchmark</a>
+            </div>
+          </article>
+          <article>
+            <h3>Nonlinear resonance and stability</h3>
+            <p>
+              At large precession angles, the frequency depends on amplitude. For supported FEM models, harmonic balance solves directly for a periodic magnetization orbit. Pseudo-arclength continuation follows an RF-driven branch around a fold, where several steady oscillations can exist at the same drive frequency.
+            </p>
+            <p>
+              Use Floquet multipliers to determine whether perturbations grow from one period to the next. The same workflow can examine free precession and, in supported models, self-sustained oscillations driven by a DC spin torque.
+            </p>
+            <div class="notes">
+              <a class="text-link" href="@@DOCS_BASE@@/python-api/studies/nonlinear-orbits.html">Periodic-orbit workflows</a>
+              <a class="text-link" href="@@DOCS_BASE@@/numerical-methods/eigensolvers/floquet-stability.html">Floquet stability</a>
+            </div>
+          </article>
+          <article>
+            <h3>Spin transport from device geometry</h3>
+            <p>
+              When a current crowds around a contact or the spin polarization varies across a multilayer, a uniform torque can miss the relevant structure. The drift–diffusion model computes charge current, spin accumulation and spin absorption at the interface from the stack and its transport parameters. The resulting spatial torque drives the magnetization. A local prescribed torque is also available for reduced models.
+            </p>
+            <div class="notes">
+              <a class="text-link" href="@@DOCS_BASE@@/physics/interactions/drift-diffusion-spin-torque/index.html">Spin Hall drift–diffusion</a>
+              <a class="text-link" href="@@DOCS_BASE@@/tutorials/vortex-mtj-inl-vpw34.html">Vortex MTJ example</a>
+            </div>
+          </article>
+          <article>
+            <h3>Curved magnetic films and shells</h3>
+            <p>
+              In a nanotube or a corrugated film, the easy axis and the interface normal can rotate across the sample. Set the surface normal from the geometry or supply a vector field. FullMag uses it to orient perpendicular anisotropy and interfacial Dzyaloshinskii–Moriya interaction locally. Compare curved and flat samples while tracking how the change in geometry affects the equilibrium and spin texture.
+            </p>
+            <div class="notes">
+              <a class="text-link" href="@@DOCS_BASE@@/physics/curvilinear-geometries.html">Curved-shell examples and limits</a>
+              <a class="text-link" href="#engines">FDM and FEM discretizations</a>
+            </div>
+          </article>
+        </div>
+        <div class="solver-context">
+          <h3>Where FullMag fits</h3>
+          <p>
+            MuMax3 is a reference for GPU finite-difference dynamics. magnum.np offers finite-difference eigenmodes, TetraX offers symmetry-adapted FEM spin-wave spectra, and MuMax+ includes magnetoelastic dynamics. FullMag uses one Python study interface for grid and mesh calculations, with CUDA finite elements for supported cases and separate stages for mode finding, driven response and nonlinear stability.
+          </p>
+          <div class="notes">
+            <a class="text-link" href="@@DOCS_BASE@@/architecture/planner-and-capabilities.html">FullMag support by study, solver and device</a>
+            <a class="text-link" href="https://mumax.ugent.be/mumax3/">MuMax3</a>
+            <a class="text-link" href="https://magnum.np.gitlab.io/magnum.np/">magnum.np</a>
+            <a class="text-link" href="https://tetrax.software/index.html">TetraX</a>
+            <a class="text-link" href="https://www.nature.com/articles/s41524-025-01893-y">MuMax+ paper</a>
+          </div>
+        </div>
+      </section>
       <section id="validation" class="shell section validation">
         <div>
           <div class="eyebrow">Validation · µMAG Standard Problem #4</div>
@@ -686,6 +781,60 @@
           </p>
         </div>
       </section>
+      <section id="benchmarks" class="benchmark-section" aria-labelledby="benchmarks-title">
+        <div class="shell section">
+          <div class="eyebrow">Performance and reproducibility</div>
+          <h2 id="benchmarks-title">Benchmark FullMag on HPC clusters</h2>
+          <p class="research-summary">
+            Run supported studies on CPU or GPU compute nodes in a high-performance computing (HPC) cluster. Compare the scientific result first, then compare the time and memory needed to obtain it. Use the same FullMag build, inputs and output settings for each repeat.
+          </p>
+          <div class="benchmark-grid">
+            <div class="benchmark-protocol">
+              <h3>Running on HPC compute nodes</h3>
+              <ol>
+                <li><strong>Request compute resources.</strong> Use the cluster scheduler to request the CPU cores, memory, GPUs and wall time your study needs. Run the same case on the same node type and allocation for all repeats.</li>
+                <li><strong>Keep comparisons matched.</strong> Within each method, fix the mesh or grid, precision, equilibrium, tolerances and outputs. Record the input checksum, FullMag revision, container image when used, actual device, CPU threads and GPU model.</li>
+                <li><strong>Time the work in stages.</strong> Record queue wait, input transfer, initialization, solve time and output separately. After one warm-up, use five repeats and report the median and range of solve time, plus peak RAM or VRAM. Check the execution manifest for the resolved device and absence of fallback on explicit GPU runs.</li>
+              </ol>
+              <div class="notes">
+                <a class="text-link" href="@@DOCS_BASE@@/python-api/runtime/runtime-selection.html">Runtime and device selection</a>
+              </div>
+            </div>
+            <div class="benchmark-cases">
+              <h3>Three reference cases</h3>
+              <dl>
+                <dt><a href="#validation">µMAG Standard Problem #4</a></dt>
+                <dd>Switch a 500 × 125 × 3 nm Permalloy strip in two applied fields. Check the magnetization traces and first zero crossing before comparing FDM or FEM time-stepping on CPU and GPU.</dd>
+                <dt><a href="@@DOCS_BASE@@/tutorials/control-room-magnonic-crystal-fmr.html">Permalloy antidot crystal</a></dt>
+                <dd>Use the 1 µm periodic cell with a 400 nm hole. At <i>k</i> = 0, compare FEM eigenfrequencies, phase-aligned mode profiles and residuals on the same mesh. Record assembly and eigensolve time separately.</dd>
+                <dt><a href="@@DOCS_BASE@@/examples/magnetoelastic/coupled-magnon-polarons/index.html">YIG magnon–polaron crossing</a></dt>
+                <dd>Recover the hybridization gap near 5 GHz and the acoustic fraction of the modes. For the coupled spectral benchmark, report the gap error and time per wave vector at the same resolution and precision.</dd>
+              </dl>
+            </div>
+          </div>
+          <div class="benchmark-baseline">
+            <div>
+              <h3>Published workstation baseline</h3>
+              <p>
+                This RTX 3080 run provides a workstation reference for the HPC benchmark. It uses 4 nm cubic FDM cells, single precision, and a fixed 34 fs time step. The two benchmark harnesses time synchronized GPU work within the process. The table measures step cost for this fixture, with job queue and I/O outside the timing window.
+              </p>
+              <a class="text-link" href="https://github.com/MateuszZelent/fullmag/tree/63a6e201ceef94d136b14bcde331691c1bfe5803/benchmarks/mumax3-fdm-fem">Raw benchmark data and hardware</a>
+            </div>
+            <div class="results">
+              <table>
+                <caption>FDM step time on RTX 3080</caption>
+                <thead>
+                  <tr><th scope="col">Grid</th><th scope="col">FullMag</th><th scope="col">MuMax3 3.10</th></tr>
+                </thead>
+                <tbody>
+                  <tr><th scope="row">512 × 512 × 1</th><td>1.07 ms</td><td>1.19 ms</td></tr>
+                  <tr><th scope="row">2048 × 2048 × 1</th><td>13.74 ms</td><td>13.98 ms</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
       <section class="code-section" id="python">
         <div class="shell section code-grid">
           <div>
@@ -757,7 +906,7 @@ study.stages.add_relax(
 )
 print(study.to_ir()[<span class="syntax-string">"study"</span>][<span class="syntax-string">"kind"</span>])</code></pre>
 
-            <div class="code-caption">FDM · CPU · double precision</div>
+            <div class="code-caption">Study definition · no solver run</div>
           </div>
         </div>
       </section>

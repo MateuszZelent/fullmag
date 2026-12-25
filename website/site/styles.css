@@ -763,6 +763,124 @@ th small {
 .results p {
   font-size: 0.875rem;
 }
+.research-summary {
+  max-width: 76ch;
+}
+.capability-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: clamp(24px, 4vw, 48px);
+}
+.capability-grid article,
+.benchmark-protocol,
+.benchmark-cases {
+  min-width: 0;
+  padding: clamp(18px, 2.45vw, 32px);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+}
+.capability-grid article {
+  display: flex;
+  flex-direction: column;
+  background: var(--mist);
+}
+.capability-grid p,
+.solver-context p,
+.benchmark-baseline p {
+  font-size: 0.96rem;
+  line-height: 1.65;
+}
+.capability-grid .notes {
+  gap: 9px 18px;
+  margin-top: auto;
+  padding-top: 21px;
+}
+.solver-context {
+  max-width: 97ch;
+  margin-top: 34px;
+}
+.solver-context p {
+  margin-top: 9px;
+}
+.solver-context .notes,
+.benchmark-baseline a {
+  margin-top: 12px;
+}
+#validation {
+  border-top: 1px solid var(--line);
+}
+.benchmark-section {
+  background: var(--mist);
+  border-block: 1px solid var(--line);
+}
+.benchmark-grid,
+.benchmark-baseline {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: clamp(24px, 4vw, 48px);
+}
+.benchmark-protocol,
+.benchmark-cases {
+  background: var(--surface);
+}
+.benchmark-protocol ol {
+  margin: 16px 0 0;
+  padding-left: 1.25em;
+}
+.benchmark-protocol li,
+.benchmark-cases dd {
+  color: var(--text);
+  font-size: 0.96rem;
+  line-height: 1.65;
+}
+.benchmark-protocol li + li,
+.benchmark-cases dt {
+  margin-top: 13px;
+}
+.benchmark-cases dt a {
+  font-weight: 620;
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+.benchmark-cases dd {
+  margin-top: 3px;
+}
+.benchmark-baseline {
+  align-items: start;
+  gap: 18px clamp(24px, 6vw, 80px);
+  padding-top: 26px;
+  border-top: 1px solid var(--line);
+}
+.benchmark-baseline p {
+  margin-top: 9px;
+}
+.benchmark-baseline td:last-child,
+.benchmark-baseline th:last-child {
+  padding-right: 0;
+}
+@media (max-width: 1050px) {
+  .capability-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 680px) {
+  .capability-grid,
+  .benchmark-grid,
+  .benchmark-baseline {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 370px) {
+  .benchmark-baseline table {
+    font-size: 0.88rem;
+  }
+  .benchmark-baseline thead th {
+    font-size: 0.8rem;
+  }
+}
 .pipeline {
   list-style: none;
   padding: 0;
