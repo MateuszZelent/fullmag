@@ -35,16 +35,17 @@ def _radius_at_z(z_m: float) -> float:
     return _R_BOT_M + (_R_TOP_M - _R_BOT_M) * (z_m / _TOTAL_H_M)
 
 
-def _configure_coaxial_cone_study(study_name: str, *, device: str = "cpu"):
+def _configure_coaxial_cone_study(study_name: str, *, device: str = "cpu", ru_layers: int = 0):
     st = fm.study(study_name)
     st.engine("fem")
     st.device(device, precision="double")
     st.mode("strict")
     st.solver(gamma=2.211e5, integrator="rk4", fix_dt=1.0e-14)
-    st.objects.mesh.defaults(hmax=_HMAX_M)
-    st.universe(mode="manual", size=_AIRBOX_SIZE_M, center=_AIRBOX_CENTER_M)
-    st.universe.mesh(hmax=_AIRBOX_HMAX_M)
+    st.objects.mesh.defaults(hmax=2e-9 if ru_layers else _HMAX_M)
+    st.universe(mode="manual", size=(94e-9, 94e-9, 94e-9) if ru_layers else _AIRBOX_SIZE_M, center=_AIRBOX_CENTER_M)
+    st.universe.mesh(hmax=8e-9 if ru_layers else _AIRBOX_HMAX_M)
 
+    radial_scale = 0.1 if ru_layers else 1.0
     layers = (
         ("pl", 0.0, 4.0e-9, 1.4e6, 2.0e-11, 0.01, fm.init.UniformMagnetization((0.0, 1.0, 0.0)), 1),
         ("rl", 5.0e-9, 9.0e-9, 1.2e6, 1.8e-11, 0.01, fm.init.UniformMagnetization((0.0, -1.0, 0.0)), 1),
@@ -62,8 +63,8 @@ def _configure_coaxial_cone_study(study_name: str, *, device: str = "cpu"):
     handles = {}
     for name, z0, z1, ms, aex, alpha, mag_init, nz in layers:
         shape = fm.shapes.cone(
-            radius_bottom=_radius_at_z(z0),
-            radius_top=_radius_at_z(z1),
+            radius_bottom=radial_scale * _radius_at_z(z0),
+            radius_top=radial_scale * _radius_at_z(z1),
             height=z1 - z0,
             axis=(0.0, 0.0, 1.0),
             center=(0.0, 0.0, 0.5 * (z0 + z1)),
@@ -84,6 +85,20 @@ def _configure_coaxial_cone_study(study_name: str, *, device: str = "cpu"):
         )
         handles[name] = handle
 
+    binding = {}
+    if ru_layers:
+        st.geometry_object(
+            fm.shapes.cone(
+                radius_bottom=radial_scale * _radius_at_z(4e-9), radius_top=radial_scale * _radius_at_z(5e-9),
+                height=1e-9, axis=(0., 0., 1.), center=(0., 0., 4.5e-9), name="ru_geometry",
+            ),
+            name="Ru", object_id="explicit_ru", geometry_name="ru_geometry", type="conductor",
+        )
+        st.objects.mesh.by_id("explicit_ru").swept(
+            elements=ru_layers, distribution="fixed", face_meshing="triangular",
+            sweep_direction="z", transition="pyramid_to_tetrahedra", exact_layers=True,
+        )
+        binding = dict(spacer="explicit_ru", spacer_material="Ru", spacer_thickness_m=1e-9)
     st.exchange()
     st.demag(realization="poisson_robin")
     st.couplings.interlayer_exchange(
@@ -93,6 +108,7 @@ def _configure_coaxial_cone_study(study_name: str, *, device: str = "cpu"):
         J2=0.0,
         surface_selector="auto_facing",
         coupling_id="saf_ru_rkky",
+        **binding,
     )
     st.add(
         fm.ExchangeBiasInterface(
@@ -358,6 +374,34 @@ class M21PublicScriptE2ETests(unittest.TestCase):
             self.assertEqual(iface.pairing_kind, "matched_facet_pair")
             self.assertGreater(iface.facet_count, 0)
             self.assertGreater(iface.max_in_plane_offset_m, 0.0)
+
+    def test_coaxial_cone_explicit_ru_spacer_roundtrip(self) -> None:
+        with TemporaryDirectory() as tmp:
+            reference = None
+            for layers in (1, 2, 4, 8):
+                path = Path(tmp) / f"physical_{layers}.fullmag-mesh"
+                for name in ("write", "read"):
+                    fm.reset()
+                    st, _ = _configure_coaxial_cone_study(name, ru_layers=layers)
+                    action = st.mesh.save_or_load(path)
+                    self.assertEqual(action.action, "saved" if name == "write" else "loaded")
+                mesh = load_mesh_artifact(path).mesh
+                cert = mesh.mixed_layer_topology_certificate
+                self.assertEqual(len(cert.magnetic_regions), 3)
+                self.assertEqual(len(cert.spacer_regions), 2)
+                ru, = [r for r in cert.spacer_regions if r.spacer_id == "explicit_ru"]
+                self.assertEqual((ru.lower_object_id, ru.upper_object_id), ("pl", "rl"))
+                self.assertEqual(ru.spacer_kind, "metallic_ohmic")
+                self.assertAlmostEqual(ru.thickness_m / 1e-9, 1.0, places=10)
+                self.assertGreater(ru.prism_element_count, 0)
+                self.assertGreater(ru.volume_m3, 0.0)
+                iface = cert.interface_marker_by_name(ru.interface_marker_name)
+                self.assertEqual(ru.prism_element_count, iface.facet_count * layers)
+                if reference is None:
+                    reference = (iface.facet_count, iface.area_m2, ru.volume_m3)
+                self.assertEqual(iface.facet_count, reference[0])
+                self.assertAlmostEqual(iface.area_m2 / reference[1], 1.0, places=10)
+                self.assertAlmostEqual(ru.volume_m3 / reference[2], 1.0, places=10)
 
     def test_coaxial_cone_rejects_local_size_field_fail_closed(self) -> None:
         st, handles = _configure_coaxial_cone_study("mtj_m21_cone_reject_size_field")

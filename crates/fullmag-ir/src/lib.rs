@@ -2111,10 +2111,17 @@ fn validate_region_owned_semantics(problem: &ProblemIR, errors: &mut Vec<String>
             (CouplingKindIR::Rkky, CouplingParametersIR::Rkky { j1 })
             | (
                 CouplingKindIR::InterlayerExchange,
-                CouplingParametersIR::InterlayerExchange { j1, j2: _ },
+                CouplingParametersIR::InterlayerExchange { j1, .. },
             ) => {
                 if !j1.is_finite() {
                     errors.push(format!("couplings[{index}] J1 must be finite"));
+                }
+                if let CouplingParametersIR::InterlayerExchange { binding: Some(binding), j2, .. } =
+                    &coupling.parameters
+                {
+                    if let Err(message) = binding.validate(*j2, &problem.physics_objects) {
+                        errors.push(format!("couplings[{index}] '{}': {message}", coupling.coupling_id));
+                    }
                 }
                 if let CouplingParametersIR::InterlayerExchange { j2: Some(j2), .. } =
                     &coupling.parameters

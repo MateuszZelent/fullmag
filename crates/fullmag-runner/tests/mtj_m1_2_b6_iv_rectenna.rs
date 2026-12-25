@@ -247,6 +247,7 @@ fn b6_mtj_stack_base(params: B6StackParams, circuit: ExternalCircuitIR) -> Probl
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -1.0e-3,
             j2: None,
         },

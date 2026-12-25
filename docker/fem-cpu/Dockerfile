@@ -301,7 +301,8 @@ RUN if [ "${FULLMAG_FEM_CPU_WITH_SLEPC}" = ON ]; then \
     fi
 
 RUN pip3 install --no-cache-dir cmake==3.30.5
-RUN pip3 install --no-cache-dir numpy gmsh meshio trimesh 'manifold3d>=3,<4' scipy h5py zarr
+# Match the Gmsh version certified for coaxial v3 spacer meshes in CI.
+RUN pip3 install --no-cache-dir numpy 'gmsh==4.15.2' meshio trimesh 'manifold3d>=3,<4' scipy h5py zarr
 RUN curl https://sh.rustup.rs -sSf | bash -s -- -y --default-toolchain stable
 RUN corepack enable && corepack prepare pnpm@10.8.1 --activate
 

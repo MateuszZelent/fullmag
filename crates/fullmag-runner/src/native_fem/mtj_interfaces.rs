@@ -793,6 +793,22 @@ pub(super) fn session_key_signature(plan: &FemPlanIR) -> u64 {
         for c in &mtj.interlayer_couplings {
             mix(&mut h, c.j1_j_per_m2.to_bits());
             mix(&mut h, c.j2_j_per_m2.to_bits());
+            for area in &c.facet_areas_m2 {
+                mix(&mut h, area.to_bits());
+            }
+            if let Some(spacer) = &c.spacer {
+                for z in spacer.z_bounds_m {
+                    mix(&mut h, z.to_bits());
+                }
+                for key in [&spacer.object_id, &spacer.geometry_id, &spacer.material,
+                            &spacer.lower_object_id, &spacer.upper_object_id] {
+                    mix(&mut h, key.len() as u64);
+                    for byte in key.bytes() {
+                        mix(&mut h, u64::from(byte));
+                    }
+                }
+                mix(&mut h, spacer.prism_count as u64);
+            }
             mix(&mut h, c.minus_facet_nodes.len() as u64);
             for &[a, b, d] in &c.minus_facet_nodes {
                 mix(&mut h, u64::from(a));
