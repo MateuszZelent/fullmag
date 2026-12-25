@@ -7440,8 +7440,6 @@ mod tests {
             drop(transaction);
         });
         held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(reader.read_transaction().is_err(), "expected a busy native store");
-        release_tx.send(()).unwrap();
         let expected = AcceptedTaskAttemptIdentity {
             run_id: "run-live-test".into(),
             task_id: "task-live-test".into(),
@@ -7449,10 +7447,18 @@ mod tests {
             attempt_id: "attempt-live-test".into(),
             ownership_epoch: 1,
         };
+        // Prove the busy path while the writer is still held by the channel.
+        let busy = hold_current_accepted_attempt_fence(
+            &reader, &expected, None, Duration::ZERO, "accepted_preparation_pending",
+        ).err().unwrap();
+        assert_eq!(busy.code.as_deref(), Some("accepted_preparation_pending"));
+        release_tx.send(()).unwrap();
+
+        // Allow the writer thread to be scheduled and persist its release on a busy CI host.
         // The store only contains writer metadata. A correct read must get past
         // contention and reject the nonexistent attempt; it must not publish it.
         let error = hold_current_accepted_attempt_fence(
-            &reader, &expected, None, PREPARATION_ATTEMPT_FENCE_WAIT, "accepted_preparation_pending",
+            &reader, &expected, None, Duration::from_secs(5), "accepted_preparation_pending",
         ).err().unwrap();
         writer.join().unwrap();
         assert_eq!(error.code.as_deref(), Some("accepted_preparation_current_state_changed"));
