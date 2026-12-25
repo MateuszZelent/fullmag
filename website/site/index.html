@@ -873,21 +873,20 @@
       <section id="benchmarks" class="benchmark-section" aria-labelledby="benchmarks-title">
         <div class="shell section">
           <div class="eyebrow">Performance and reproducibility</div>
-          <h2 id="benchmarks-title">Benchmark FullMag on PCSS</h2>
+          <h2 id="benchmarks-title">Benchmark FullMag on HPC clusters</h2>
           <p class="research-summary">
-            Run supported studies on remote CPU and GPU nodes at the Poznań Supercomputing and Networking Center (PCSS). Compare the scientific result first, then compare the time and memory needed to obtain it. Use the same FullMag build, inputs and output settings for each repeat.
+            Run supported studies on CPU or GPU compute nodes in a high-performance computing (HPC) cluster. Compare the scientific result first, then compare the time and memory needed to obtain it. Use the same FullMag build, inputs and output settings for each repeat.
           </p>
           <div class="benchmark-grid">
             <div class="benchmark-protocol">
-              <h3>Remote execution with MicroLab</h3>
+              <h3>Running on HPC compute nodes</h3>
               <ol>
-                <li><strong>Choose the allocation.</strong> In Control Room, open <b>Simulation → Compute Engine → PCSS</b>. Select a project and a CPU or GPU partition with the required resources. Use a reserved shared runner to repeat cases on the same allocation.</li>
-                <li><strong>Keep comparisons matched.</strong> Within each method, fix the mesh or grid, precision, equilibrium, tolerances and outputs. Record the input checksum, FullMag revision and container image, actual device, CPU threads, and GPU model when used.</li>
-                <li><strong>Time the work in stages.</strong> Record Slurm wait, stage-in, initialization and solve, and output separately. After one warm-up, use five repeats and report the median and range of solve time, plus peak RAM or VRAM. Check the execution manifest for the resolved device and absence of fallback on explicit GPU runs.</li>
+                <li><strong>Request compute resources.</strong> Use the cluster scheduler to request the CPU cores, memory, GPUs and wall time your study needs. Run the same case on the same node type and allocation for all repeats.</li>
+                <li><strong>Keep comparisons matched.</strong> Within each method, fix the mesh or grid, precision, equilibrium, tolerances and outputs. Record the input checksum, FullMag revision, container image when used, actual device, CPU threads and GPU model.</li>
+                <li><strong>Time the work in stages.</strong> Record queue wait, input transfer, initialization, solve time and output separately. After one warm-up, use five repeats and report the median and range of solve time, plus peak RAM or VRAM. Check the execution manifest for the resolved device and absence of fallback on explicit GPU runs.</li>
               </ol>
               <div class="notes">
-                <a class="text-link" href="https://github.com/MateuszZelent/fullmag/blob/63a6e201ceef94d136b14bcde331691c1bfe5803/docs/specs/microlab-remote-engine-v1.md">Compute Engine workflow</a>
-                <a class="text-link" href="https://www.psnc.pl/high-performance-computing-hpc/">PCSS computing service</a>
+                <a class="text-link" href="@@DOCS_BASE@@/python-api/runtime/runtime-selection.html">Runtime and device selection</a>
               </div>
             </div>
             <div class="benchmark-cases">
@@ -906,7 +905,7 @@
             <div>
               <h3>Published workstation baseline</h3>
               <p>
-                This RTX 3080 run provides a starting point for the PCSS protocol. It uses 4 nm cubic FDM cells, single precision, and a fixed 34 fs time step. The two benchmark harnesses time synchronized GPU work within the process. The table measures step cost for this fixture, with job queue and I/O outside the timing window.
+                This RTX 3080 run provides a workstation reference for the HPC benchmark. It uses 4 nm cubic FDM cells, single precision, and a fixed 34 fs time step. The two benchmark harnesses time synchronized GPU work within the process. The table measures step cost for this fixture, with job queue and I/O outside the timing window.
               </p>
               <a class="text-link" href="https://github.com/MateuszZelent/fullmag/tree/63a6e201ceef94d136b14bcde331691c1bfe5803/benchmarks/mumax3-fdm-fem">Raw benchmark data and hardware</a>
             </div>
