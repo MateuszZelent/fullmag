@@ -4445,6 +4445,7 @@ fn interlayer_exchange_unsupported_blocks_runtime_plan_with_public_kind() {
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -0.3e-3,
             j2: Some(0.0),
         },
@@ -12894,7 +12895,7 @@ fn bdmm_resolves_complete_iec_surfaces_and_decouples_unlinked_objects() {
         source: CouplingEndpointIR::Surface { object: "free".into(), selector: "top".into() },
         target: CouplingEndpointIR::Surface { object: "ref".into(), selector: "bottom".into() },
         enabled: true,
-        parameters: CouplingParametersIR::InterlayerExchange { j1: -0.65e-3, j2: Some(-0.05e-3) },
+        parameters: CouplingParametersIR::InterlayerExchange { j1: -0.65e-3, j2: Some(-0.05e-3), binding: None },
         capability_policy: CouplingCapabilityPolicyIR::RequireRuntime,
     });
     let BackendPlanIR::FdmEigen(eigen) = plan(&problem).expect("touching IEC layers should plan").backend_plan else {

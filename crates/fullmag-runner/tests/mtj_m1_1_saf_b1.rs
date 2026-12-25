@@ -192,6 +192,7 @@ fn saf_two_layer_base_problem(equal_dz: bool, with_demag: bool) -> ProblemIR {
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -0.65e-3,
             j2: None,
         },
@@ -231,6 +232,7 @@ fn with_runtime_device(mut ir: ProblemIR, device: &str) -> ProblemIR {
 
 fn add_combined_mtj_terms(ir: &mut ProblemIR) {
     ir.couplings[0].parameters = CouplingParametersIR::InterlayerExchange {
+        binding: None,
         j1: -0.65e-3,
         j2: Some(-0.08e-3),
     };
@@ -831,3 +833,68 @@ mod cuda_mtj_tests {
         );
     }
 }
+
+
+#[path = "rkky_ab/qualify.rs"]
+mod rkky_qualify;
+
+fn rkky_fixture(gap: f64, t1: f64, t2: f64, explicit: bool) -> ProblemIR {
+    let mut p = saf_two_layer_base_problem(false, false);
+    p.exchange_bias_interfaces.clear();
+    p.interfacial_anisotropies.clear();
+    p.materials[0].saturation_magnetisation = 1e6;
+    p.materials[1].saturation_magnetisation = 0.8e6;
+    p.geometry.entries = vec![
+        GeometryEntryIR::Translate {
+            name: "pl".into(),
+            base: Box::new(GeometryEntryIR::Box { name: "pl_box".into(), size: [10e-9, 10e-9, t1] }),
+            by: [0.0, 0.0, t1 * 0.5],
+        },
+        GeometryEntryIR::Translate {
+            name: "rl".into(),
+            base: Box::new(GeometryEntryIR::Box { name: "rl_box".into(), size: [10e-9, 10e-9, t2] }),
+            by: [0.0, 0.0, t1 + gap + t2 * 0.5],
+        },
+    ];
+    if explicit {
+        p.geometry.entries.push(GeometryEntryIR::Translate {
+            name: "ru_spacer".into(),
+            base: Box::new(GeometryEntryIR::Box { name: "ru_spacer_box".into(), size: [10e-9, 10e-9, gap] }),
+            by: [0.0, 0.0, t1 + gap * 0.5],
+        });
+        p.physics_objects.push(serde_json::from_value(serde_json::json!({
+            "schema_version": "physics_object.v1", "object_id": "ru_spacer",
+            "name": "Ru", "type": "conductor", "geometry_id": "ru_spacer",
+            "material_assignment_ids": []
+        })).unwrap());
+        p.couplings[0].parameters = serde_json::from_value(serde_json::json!({
+            "kind": "interlayer_exchange", "j1": -0.5e-3, "j2": 0.0,
+            "binding": {"version": "constant_iec.v1", "requested_kind": "interlayer_exchange",
+                "spacer": {"object_id": "ru_spacer", "material": "Ru", "thickness_m": gap}}
+        })).unwrap();
+    }
+    let hints = p.backend_policy.discretization_hints.as_mut().unwrap().fdm.as_mut().unwrap();
+    hints.cell = [10e-9, 10e-9, t1];
+    hints.default_cell = Some([10e-9, 10e-9, t1]);
+    hints.per_magnet = Some(std::collections::BTreeMap::from([
+        ("pl".into(), FdmGridHintsIR { cell: [10e-9, 10e-9, t1] }),
+        ("rl".into(), FdmGridHintsIR { cell: [10e-9, 10e-9, t2] }),
+    ]));
+    p
+}
+
+#[test]
+fn rkky_ab_cpu_numerical_qualification() {
+    rkky_qualify::suite(rkky_fixture, false, "cpu");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn rkky_ab_cuda_numerical_qualification() {
+    rkky_qualify::suite(rkky_fixture, false, "cuda");
+}
+
+fn rkky_refresh(_: &mut ProblemIR) {}
+
+#[path = "rkky_ab/fdm_physics.rs"]
+mod fdm_physics;

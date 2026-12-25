@@ -536,30 +536,33 @@ pub(crate) fn resolve_v3_object_id<'a>(
         .map(|region| region.object_id.as_str())
 }
 
-fn is_explicit_interface_marker_selector(selector: &str) -> bool {
-    let trimmed = selector.trim();
-    if trimmed.is_empty() {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairSurfaceSelector<'a> {
+    Auto,
+    Face(BoxFaceSelectorIR),
+    Marker(&'a str),
+}
+
+fn parse_pair_surface_selector(selector: &str) -> Result<PairSurfaceSelector<'_>, String> {
+    let selector = selector.trim();
+    let lower = selector.to_ascii_lowercase();
+    match lower.as_str() {
+        "auto" | "auto_facing" => Ok(PairSurfaceSelector::Auto),
+        "top" | "axial_cap:top" => Ok(PairSurfaceSelector::Face(BoxFaceSelectorIR::Top)),
+        "bottom" | "axial_cap:bottom" => Ok(PairSurfaceSelector::Face(BoxFaceSelectorIR::Bottom)),
+        "" | "left" | "right" | "front" | "back" | "x+" | "x-" | "y+" | "y-" | "z+" | "z-" =>
+            Err(format!("unsupported interlayer surface selector '{selector}'")),
+        _ => {
+            if let Some((prefix, name)) = selector.split_once(':') {
+                if prefix.eq_ignore_ascii_case("marker") && !name.trim().is_empty() {
+                    return Ok(PairSurfaceSelector::Marker(name.trim()));
+                }
+                return Err(format!("unsupported interlayer surface selector '{selector}'"));
+            }
+            // Older callers pass a certificate marker name without the marker: prefix.
+            Ok(PairSurfaceSelector::Marker(selector))
+        }
     }
-    !matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "auto"
-            | "auto_facing"
-            | "top"
-            | "bottom"
-            | "left"
-            | "right"
-            | "front"
-            | "back"
-            | "x+"
-            | "x-"
-            | "y+"
-            | "y-"
-            | "z+"
-            | "z-"
-            | "axial_cap:top"
-            | "axial_cap:bottom"
-    )
 }
 
 pub(crate) fn resolve_v3_pair_interface<'a>(
@@ -570,31 +573,33 @@ pub(crate) fn resolve_v3_pair_interface<'a>(
     dst_sel: &str,
     coupling_id: &str,
 ) -> Result<(&'a InterfaceMarkerV3IR, bool), String> {
+    let invalid = |detail: String| format!(
+        "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' {detail}"
+    );
     if src_obj == dst_obj {
-        return Err(format!(
-            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' cannot connect body '{src_obj}' to itself"
-        ));
+        return Err(invalid(format!("cannot connect body '{src_obj}' to itself")));
     }
-    if cert
-        .body_pair_contact(src_obj, dst_obj)
-        .is_some_and(|pair| pair.contact_state == "touching_conformal")
-    {
-        return Err(format!(
-            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' forbids touching_conformal pair '{src_obj}'/'{dst_obj}'; use a spacer_coupled or touching_split_interface pair"
-        ));
+    let Some(contact) = cert.body_pair_contact(src_obj, dst_obj) else {
+        return Err(invalid(format!("has no certified body pair '{src_obj}'/'{dst_obj}'")));
+    };
+    if contact.contact_state == "touching_conformal" {
+        return Err(invalid(format!(
+            "forbids touching_conformal pair '{src_obj}'/'{dst_obj}'; use a spacer_coupled or touching_split_interface pair"
+        )));
     }
-    let explicit_name = if is_explicit_interface_marker_selector(src_sel) {
-        Some(src_sel.trim())
-    } else if is_explicit_interface_marker_selector(dst_sel) {
-        Some(dst_sel.trim())
-    } else {
-        None
+    if !matches!(contact.contact_state.as_str(), "spacer_coupled" | "touching_split_interface") {
+        return Err(invalid(format!("has unsupported contact state '{}'", contact.contact_state)));
+    }
+    let src = parse_pair_surface_selector(src_sel).map_err(&invalid)?;
+    let dst = parse_pair_surface_selector(dst_sel).map_err(&invalid)?;
+    let explicit_name = match (src, dst) {
+        (PairSurfaceSelector::Marker(a), PairSurfaceSelector::Marker(b)) if a != b =>
+            return Err(invalid(format!("selects different interface markers '{a}' and '{b}'"))),
+        (PairSurfaceSelector::Marker(a), _) | (_, PairSurfaceSelector::Marker(a)) => Some(a),
+        _ => None,
     };
     let matches_pair = |marker: &InterfaceMarkerV3IR| -> Option<bool> {
-        if !matches!(
-            marker.pairing_kind.as_str(),
-            "matched_facet_pair" | "split_coincident_pair"
-        ) {
+        if !matches!(marker.pairing_kind.as_str(), "matched_facet_pair" | "split_coincident_pair") {
             return None;
         }
         let plus = marker.plus_object_id.as_deref()?;
@@ -606,33 +611,45 @@ pub(crate) fn resolve_v3_pair_interface<'a>(
             None
         }
     };
-    if let Some(name) = explicit_name {
-        let Some(marker) = cert.interface_marker_by_name(name) else {
-            return Err(format!(
-                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' references missing v3 interface marker '{name}'"
-            ));
-        };
-        let Some(flipped) = matches_pair(marker) else {
-            return Err(format!(
-                "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' marker '{name}' is not a paired interface connecting '{src_obj}' and '{dst_obj}'"
-            ));
-        };
-        return Ok((marker, flipped));
+    let (marker, flipped) = if let Some(name) = explicit_name {
+        let marker = cert.interface_marker_by_name(name)
+            .ok_or_else(|| invalid(format!("references missing v3 interface marker '{name}'")))?;
+        let flipped = matches_pair(marker)
+            .ok_or_else(|| invalid(format!("marker '{name}' is not a paired interface connecting '{src_obj}' and '{dst_obj}'")))?;
+        (marker, flipped)
+    } else {
+        let candidates = cert.interface_markers.iter()
+            .filter_map(|marker| matches_pair(marker).map(|flipped| (marker, flipped)))
+            .collect::<Vec<_>>();
+        match candidates.as_slice() {
+            [single] => *single,
+            [] => return Err(invalid(format!("found no paired v3 interface marker between '{src_obj}' and '{dst_obj}'"))),
+            _ => return Err(invalid(format!("is ambiguous across multiple v3 interface markers between '{src_obj}' and '{dst_obj}'; specify the interface marker name explicitly"))),
+        }
+    };
+    if contact.interface_marker_name.as_deref() != Some(marker.marker_name.as_str()) {
+        return Err(invalid(format!("marker '{}' is not assigned to body pair '{src_obj}'/'{dst_obj}'", marker.marker_name)));
     }
-    let candidates = cert
-        .interface_markers
-        .iter()
-        .filter_map(|marker| matches_pair(marker).map(|flipped| (marker, flipped)))
-        .collect::<Vec<_>>();
-    match candidates.as_slice() {
-        [single] => Ok(*single),
-        [] => Err(format!(
-            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' found no paired v3 interface marker between '{src_obj}' and '{dst_obj}'"
-        )),
-        _ => Err(format!(
-            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: FEM interlayer coupling '{coupling_id}' is ambiguous across multiple v3 interface markers between '{src_obj}' and '{dst_obj}'; specify the interface marker name explicitly"
-        )),
+    if !marker.area_m2.is_finite() || marker.area_m2 <= 0.0
+        || marker.facet_pairs.is_empty()
+        || marker.facet_pairs.iter().any(|pair| !pair.area_m2.is_finite() || pair.area_m2 <= 0.0)
+    {
+        return Err(invalid(format!("marker '{}' has zero or invalid paired area", marker.marker_name)));
     }
+    let src_z = if flipped { -marker.unit_normal[2] } else { marker.unit_normal[2] };
+    for (selector, normal_z) in [(src, src_z), (dst, -src_z)] {
+        if let PairSurfaceSelector::Face(face) = selector {
+            let matches = match face {
+                BoxFaceSelectorIR::Top => normal_z > 1.0e-12,
+                BoxFaceSelectorIR::Bottom => normal_z < -1.0e-12,
+                _ => false,
+            };
+            if !matches {
+                return Err(invalid(format!("marker '{}' does not match the requested top/bottom faces", marker.marker_name)));
+            }
+        }
+    }
+    Ok((marker, flipped))
 }
 
 fn selector_target_object(selector: &SurfaceSelectorIR) -> Vec<&str> {
@@ -1922,14 +1939,6 @@ fn resolve_z_facing_pair_cells(
     Ok((lower_cells, upper_cells, face_areas))
 }
 
-fn explicit_z_face(selector: &str) -> Option<BoxFaceSelectorIR> {
-    match selector.trim().to_ascii_lowercase().as_str() {
-        "top" | "axial_cap:top" => Some(BoxFaceSelectorIR::Top),
-        "bottom" | "axial_cap:bottom" => Some(BoxFaceSelectorIR::Bottom),
-        _ => None,
-    }
-}
-
 /// Resolve enabled Slice M1.1 MTJ interfaces onto concrete multilayer FDM cell indices and face areas.
 pub fn resolve_fdm_multilayer_mtj_interfaces(
     problem: &ProblemIR,
@@ -1937,14 +1946,14 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
 ) -> Result<ResolvedFdmMultilayerMtjInterfaces, PlanError> {
     let mut errors = Vec::new();
     let mut resolved = ResolvedFdmMultilayerMtjInterfaces::default();
-    let mut seen_iec_pairs = BTreeSet::<(u32, u32, String)>::new();
+    let mut seen_iec_pairs = BTreeMap::<(usize, usize), String>::new();
     let mut seen_eb_layers = BTreeMap::<u32, String>::new();
 
     for coupling in &problem.couplings {
         if !coupling.enabled || coupling.kind != CouplingKindIR::InterlayerExchange {
             continue;
         }
-        let CouplingParametersIR::InterlayerExchange { j1, j2 } = coupling.parameters else {
+        let CouplingParametersIR::InterlayerExchange { j1, j2, .. } = coupling.parameters else {
             continue;
         };
         let (
@@ -1992,8 +2001,29 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
             } else {
                 (dst_idx, src_idx, dst_sel, src_sel)
             };
-        let lower_face = explicit_z_face(lower_sel).unwrap_or(BoxFaceSelectorIR::Top);
-        let upper_face = explicit_z_face(upper_sel).unwrap_or(BoxFaceSelectorIR::Bottom);
+        let face = |selector: &str, expected: BoxFaceSelectorIR| -> Result<BoxFaceSelectorIR, String> {
+            match parse_pair_surface_selector(selector).map_err(|detail| format!(
+                "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: interlayer coupling '{}' {detail}",
+                coupling.coupling_id
+            ))? {
+                PairSurfaceSelector::Auto => Ok(expected),
+                PairSurfaceSelector::Face(actual) if actual == expected => Ok(actual),
+                _ => Err(format!(
+                    "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: interlayer coupling '{}' selector '{selector}' does not select the facing Z cap",
+                    coupling.coupling_id
+                )),
+            }
+        };
+        let (lower_face, upper_face) = match (
+            face(lower_sel, BoxFaceSelectorIR::Top),
+            face(upper_sel, BoxFaceSelectorIR::Bottom),
+        ) {
+            (Ok(lower), Ok(upper)) => (lower, upper),
+            (Err(err), _) | (_, Err(err)) => {
+                errors.push(err);
+                continue;
+            }
+        };
 
         match resolve_z_facing_pair_cells(
             &layers[lower_idx],
@@ -2002,15 +2032,19 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
             upper_face,
         ) {
             Ok((lower_cell_ids, upper_cell_ids, face_areas_m2)) => {
-                let pair_key = (
-                    lower_idx as u32,
-                    upper_idx as u32,
-                    MultilayerAxisIR::Z.as_str().to_string(),
-                );
-                let _ = seen_iec_pairs.insert(pair_key);
+                let pair_key = (lower_idx, upper_idx);
+                if let Some(previous) = seen_iec_pairs.get(&pair_key) {
+                    errors.push(format!(
+                        "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: duplicate interlayer coupling '{}' for layers '{}'/'{}' already coupled by '{previous}'",
+                        coupling.coupling_id, layers[lower_idx].object_id, layers[upper_idx].object_id
+                    ));
+                    continue;
+                }
+                seen_iec_pairs.insert(pair_key, coupling.coupling_id.clone());
                 resolved
                     .interlayer_couplings
                     .push(ResolvedFdmInterlayerCouplingIR {
+                        spacer: crate::iec_spacer::resolve(problem, coupling, &face_areas_m2, None)?,
                         coupling_id: coupling.coupling_id.clone(),
                         lower_layer_index: lower_idx as u32,
                         upper_layer_index: upper_idx as u32,
@@ -2613,20 +2647,6 @@ fn resolve_layer_conductivity_spm(problem: &ProblemIR, object_id: &str, magnet_n
     fallback_scalar.unwrap_or(DEFAULT_MTJ_METAL_CONDUCTIVITY_SPM)
 }
 
-trait AxisAsStr {
-    fn as_str(&self) -> &'static str;
-}
-
-impl AxisAsStr for MultilayerAxisIR {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::X => "x",
-            Self::Y => "y",
-            Self::Z => "z",
-        }
-    }
-}
-
 struct ResolvedV3SingleSurface {
     marker_name: String,
     target_object_id: String,
@@ -3163,11 +3183,12 @@ pub fn resolve_fem_mtj_interfaces(
             .map(|r| (r.object_id.as_str(), r.body_marker))
             .collect();
 
+        let mut seen_iec_markers = BTreeMap::<String, String>::new();
         for coupling in &problem.couplings {
             if !coupling.enabled || coupling.kind != CouplingKindIR::InterlayerExchange {
                 continue;
             }
-            let CouplingParametersIR::InterlayerExchange { j1, j2 } = coupling.parameters else {
+            let CouplingParametersIR::InterlayerExchange { j1, j2, .. } = coupling.parameters else {
                 continue;
             };
             let (
@@ -3206,6 +3227,14 @@ pub fn resolve_fem_mtj_interfaces(
                 &coupling.coupling_id,
             ) {
                 Ok((marker, _flipped)) => {
+                    if let Some(previous) = seen_iec_markers.get(&marker.marker_name) {
+                        errors.push(format!(
+                            "{ERR_MTJ_MIXED_CERTIFICATE_V3_REQUIRED}: duplicate interlayer coupling '{}' on marker '{}' already coupled by '{previous}'",
+                            coupling.coupling_id, marker.marker_name
+                        ));
+                        continue;
+                    }
+                    seen_iec_markers.insert(marker.marker_name.clone(), coupling.coupling_id.clone());
                     let plus_obj = match marker.plus_object_id.as_deref() {
                         Some(id) => id,
                         None => {
@@ -3244,6 +3273,7 @@ pub fn resolve_fem_mtj_interfaces(
                     resolved
                         .interlayer_couplings
                         .push(ResolvedFemInterlayerCouplingIR {
+                            spacer: crate::iec_spacer::resolve(problem, coupling, &facet_areas_m2, Some((cert, &marker.marker_name)))?,
                             coupling_id: coupling.coupling_id.clone(),
                             marker_name: marker.marker_name.clone(),
                             minus_object_id: marker.minus_object_id.clone(),
@@ -4068,7 +4098,7 @@ mod tests {
     };
     use std::collections::BTreeMap;
 
-    fn saf_two_layer_problem() -> ProblemIR {
+    pub(super) fn saf_two_layer_problem() -> ProblemIR {
         let mut ir = ProblemIR::bootstrap_example();
         ir.regions = vec![
             RegionIR {
@@ -4204,6 +4234,7 @@ mod tests {
             parameters: CouplingParametersIR::InterlayerExchange {
                 j1: -0.65e-3,
                 j2: Some(-0.05e-3),
+                binding: None,
             },
             capability_policy: CouplingCapabilityPolicyIR::RequireRuntime,
         }];
@@ -4988,7 +5019,7 @@ mod tests {
         values[lo] * (1.0 - w) + values[hi] * w
     }
 
-    fn fem_m21_v3_spacer_problem() -> ProblemIR {
+    pub(super) fn fem_m21_v3_spacer_problem() -> ProblemIR {
         let mut ir = saf_two_layer_problem();
         ir.backend_policy.requested_backend = BackendTarget::Fem;
         ir.backend_policy.execution_precision = ExecutionPrecision::Double;
@@ -7076,3 +7107,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod rkky_tests;

@@ -5533,13 +5533,24 @@ fn fdm_multilayer_projected_bb_geometry_error(plan: &FdmMultilayerPlanIR) -> Opt
                 .to_string(),
         );
     }
-    if !algorithm_ok || !plan.enable_demag || plan.mode != "three_d"
-        || plan.planner_summary.resolved_mode != "three_d"
+    // In a two-film IEC calculation the native engines evaluate the same
+    // conservative surface gradient even when there is no demag operator.
+    // Permit only a one-to-one open grid and a single resolved interface.
+    let isolated_iec = !plan.enable_demag
+        && identity
+        && plan.layers.len() == 2
+        && plan.interlayer_couplings.len() == 1
+        && !plan.periodicity.as_ref().is_some_and(|p| p.has_any_periodic())
+        && matches!(plan.mode.as_str(), "two_d_stack" | "three_d")
+        && plan.planner_summary.resolved_mode == plan.mode;
+    let coupled_3d = plan.enable_demag && plan.mode == "three_d"
+        && plan.planner_summary.resolved_mode == "three_d";
+    if !algorithm_ok || !(coupled_3d || isolated_iec)
         || plan.precision != fullmag_ir::ExecutionPrecision::Double
         || plan.frozen_spins.is_some() || !geometry || !common || !uniform_ms || !masks_ok
         || !fdm_multilayer_cuda_containment_reason_codes(plan.enable_demag, &plan.mode, &plan.layers).is_empty()
     {
-        Some("fdm_multilayer_projected_gradient_bb_contract: PG-BB requires three_d FP64 coupled demag, equal native/convolution cell sizes, identity or centered aligned native grids, uniform Ms within each object, and no frozen spins; no device/precision/LLG fallback".into())
+        Some("fdm_multilayer_projected_gradient_bb_contract: PG-BB requires FP64 with three_d coupled demag or an isolated pair on identical open IEC grids, equal native/convolution cell sizes, identity or centered aligned native grids, uniform Ms within each object, and no frozen spins; no device/precision/LLG fallback".into())
     } else { None }
 }
 

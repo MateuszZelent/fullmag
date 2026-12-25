@@ -265,6 +265,7 @@ fn b4_mtj_stack_base(
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -2.0e-3,
             j2: None,
         },
@@ -514,6 +515,7 @@ fn b4_spin_diode_oft_sweep_problem(
     ir.materials[1].uniaxial_anisotropy = Some(4.0e5);
     ir.materials[1].anisotropy_axis = Some([0.0, 1.0, 0.0]);
     ir.couplings[0].parameters = CouplingParametersIR::InterlayerExchange {
+        binding: None,
         j1: -4.0e-3,
         j2: None,
     };

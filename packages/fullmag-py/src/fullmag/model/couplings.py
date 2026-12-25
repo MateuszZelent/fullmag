@@ -137,10 +137,30 @@ class CouplingRegistry:
         target: object,
         *,
         J1: float,
+        execution: str | None = None,
+        spacer: str | None = None,
+        spacer_material: str | None = None,
+        spacer_thickness_m: float | None = None,
         coupling_id: str | None = None,
         enabled: bool = True,
         capability_policy: str = "require_runtime",
     ) -> Coupling:
+        """Opt into constant bilinear IEC explicitly. Legacy declarations stay inert."""
+        if execution == "iec_v1":
+            parameters = {
+                "kind": "interlayer_exchange",
+                "j1": require_finite(float(J1), "J1"),
+                "j2": 0.0,
+                "binding": _iec_binding("rkky", spacer, spacer_material, spacer_thickness_m),
+            }
+            return self._surface_coupling(
+                "interlayer_exchange", source, target, J1=J1, parameters=parameters,
+                coupling_id=coupling_id, enabled=enabled, capability_policy=capability_policy,
+            )
+        if execution is not None or any(
+            x is not None for x in (spacer, spacer_material, spacer_thickness_m)
+        ):
+            raise ValueError("RKKY runtime and spacers require execution='iec_v1'")
         return self._surface_coupling(
             "rkky",
             source,
@@ -159,6 +179,9 @@ class CouplingRegistry:
         J1: float,
         J2: float | None = None,
         surface_selector: object | None = None,
+        spacer: str | None = None,
+        spacer_material: str | None = None,
+        spacer_thickness_m: float | None = None,
         coupling_id: str | None = None,
         enabled: bool = True,
         capability_policy: str = "require_runtime",
@@ -169,6 +192,10 @@ class CouplingRegistry:
         }
         if J2 is not None:
             parameters["j2"] = require_finite(float(J2), "J2")
+        if any(x is not None for x in (spacer, spacer_material, spacer_thickness_m)):
+            parameters["binding"] = _iec_binding(
+                "interlayer_exchange", spacer, spacer_material, spacer_thickness_m
+            )
         resolved_source = _resolve_surface_coupling_endpoint(source, surface_selector)
         resolved_target = _resolve_surface_coupling_endpoint(target, surface_selector)
         return self._surface_coupling(
@@ -237,6 +264,24 @@ class CouplingRegistry:
         self._items = [
             coupling for coupling in self._items if not references_region(coupling)
         ]
+
+
+def _iec_binding(
+    requested_kind: str, spacer: str | None, material: str | None, thickness_m: float | None,
+) -> dict[str, object]:
+    binding: dict[str, object] = {"version": "constant_iec.v1", "requested_kind": requested_kind}
+    if spacer is None and material is None and thickness_m is None:
+        return binding
+    if not isinstance(spacer, str) or not spacer.strip() or not isinstance(material, str) or not material.strip():
+        raise ValueError("a physical IEC spacer requires spacer and spacer_material")
+    volume: dict[str, object] = {"object_id": spacer.strip(), "material": material.strip()}
+    if thickness_m is not None:
+        thickness = require_finite(float(thickness_m), "spacer_thickness_m")
+        if thickness <= 0.0:
+            raise ValueError("spacer_thickness_m must be positive")
+        volume["thickness_m"] = thickness
+    binding["spacer"] = volume
+    return binding
 
 
 def resolve_coupling_endpoint(value: object) -> CouplingEndpoint:

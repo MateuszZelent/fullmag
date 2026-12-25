@@ -3479,6 +3479,7 @@ mod mtj_eigen_extension_tests {
             .collect();
         fullmag_ir::ResolvedFemMtjInterfacesIR {
             interlayer_couplings: vec![fullmag_ir::ResolvedFemInterlayerCouplingIR {
+                spacer: None,
                 coupling_id: "rkky_ru".to_string(),
                 marker_name: "rkky_marker".to_string(),
                 minus_object_id: "pl".to_string(),

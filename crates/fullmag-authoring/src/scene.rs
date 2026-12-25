@@ -2587,6 +2587,8 @@ pub enum SceneCouplingParameters {
         #[serde(alias = "J1")]
         j1: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<fullmag_ir::IecBindingIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         j2: Option<f64>,
     },
 }

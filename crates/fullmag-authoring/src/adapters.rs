@@ -3172,8 +3172,8 @@ impl From<crate::SceneCouplingParameters> for fullmag_ir::CouplingParametersIR {
             crate::SceneCouplingParameters::Rkky { j1 } => {
                 fullmag_ir::CouplingParametersIR::Rkky { j1 }
             }
-            crate::SceneCouplingParameters::InterlayerExchange { j1, j2 } => {
-                fullmag_ir::CouplingParametersIR::InterlayerExchange { j1, j2 }
+            crate::SceneCouplingParameters::InterlayerExchange { j1, j2, binding } => {
+                fullmag_ir::CouplingParametersIR::InterlayerExchange { j1, j2, binding }
             }
         }
     }

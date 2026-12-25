@@ -124,10 +124,23 @@ fn tri_area_m2(nodes: &[[f64; 3]], tri: [u32; 3]) -> f64 {
 /// Build the exact 2x2 swept `prism6` mesh + `mixed_layer_topology_certificate.v3`
 /// matching the Benchmark B1 10 x 10 nm^2 `CoFe30 (2.0 nm) / Ru (0.825 nm) / CoFeB (2.6 nm)` SAF stack.
 fn attach_b1_swept_prism_v3_mesh(ir: &mut ProblemIR) {
+    attach_b1_swept_prism_v3_mesh_with_z(ir, [0.0, 2e-9, 2.825e-9, 5.425e-9]);
+}
+
+fn attach_b1_swept_prism_v3_mesh_with_z(ir: &mut ProblemIR, z_planes: [f64; 4]) {
+    attach_spacer_mesh(ir, z_planes, 1);
+}
+
+fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32) {
+    assert!(subdivisions > 0);
     let xy = [-5.0e-9_f64, 0.0, 5.0e-9];
-    let z_planes = [0.0_f64, 2.0e-9, 2.825e-9, 5.425e-9];
-    let mut nodes = Vec::with_capacity(4 * 9);
-    for &z in &z_planes {
+    let top = subdivisions + 1;
+    let spacer_prisms = 8 * u64::from(subdivisions);
+    let mut nodes = Vec::with_capacity((top as usize + 2) * 9);
+    let [bottom, lo, hi, end] = z_planes;
+    let interior = (1..subdivisions)
+        .map(|i| lo + (hi - lo) * f64::from(i) / f64::from(subdivisions));
+    for z in [bottom, lo].into_iter().chain(interior).chain([hi, end]) {
         for &y in &xy {
             for &x in &xy {
                 nodes.push([x, y, z]);
@@ -154,12 +167,14 @@ fn attach_b1_swept_prism_v3_mesh(ir: &mut ProblemIR) {
     let mut cell_parts = Vec::with_capacity(24);
     let mut element_markers = Vec::with_capacity(24);
 
-    let slab_specs = [
-        (0u32, 1u32, FemCellMeshPartIR::Magnetic),
-        (1u32, 0u32, FemCellMeshPartIR::TransitionAir),
-        (2u32, 2u32, FemCellMeshPartIR::Magnetic),
-    ];
-    for (slab_idx, marker, part) in slab_specs {
+    for slab_idx in 0..=top {
+        let (marker, part) = if slab_idx == 0 {
+            (1u32, FemCellMeshPartIR::Magnetic)
+        } else if slab_idx == top {
+            (2u32, FemCellMeshPartIR::Magnetic)
+        } else {
+            (0u32, FemCellMeshPartIR::TransitionAir)
+        };
         let b0 = slab_idx * 9;
         let b1 = (slab_idx + 1) * 9;
         for tri in &base_tris {
@@ -189,8 +204,8 @@ fn attach_b1_swept_prism_v3_mesh(ir: &mut ProblemIR) {
     let tri_planes = [
         (0u32, 101u32, FemFacetRoleIR::MaterialInterface),
         (1u32, 102u32, FemFacetRoleIR::MaterialInterface),
-        (2u32, 103u32, FemFacetRoleIR::MaterialInterface),
-        (3u32, 104u32, FemFacetRoleIR::MaterialInterface),
+        (top, 103u32, FemFacetRoleIR::MaterialInterface),
+        (top + 1, 104u32, FemFacetRoleIR::MaterialInterface),
     ];
     for (plane_idx, bmarker, role) in tri_planes {
         let off = plane_idx * 9;
@@ -219,7 +234,7 @@ fn attach_b1_swept_prism_v3_mesh(ir: &mut ProblemIR) {
         (6, 3),
         (3, 0),
     ];
-    for slab_idx in 0..3u32 {
+    for slab_idx in 0..=top {
         let b0 = slab_idx * 9;
         let b1 = (slab_idx + 1) * 9;
         for &(u, v) in &perim_edges {
@@ -288,11 +303,11 @@ fn attach_b1_swept_prism_v3_mesh(ir: &mut ProblemIR) {
     let sjp05 = p05_sorted(all_scaled);
 
     let nodes_pl: BTreeSet<u32> = (0..18).collect();
-    let nodes_rl: BTreeSet<u32> = (18..36).collect();
+    let nodes_rl: BTreeSet<u32> = (top * 9..top * 9 + 18).collect();
     let nod_pl = mixed_v3_node_order_digest(&nodes_pl);
     let nod_rl = mixed_v3_node_order_digest(&nodes_rl);
     let eod_pl = mixed_v3_element_order_digest(&(0..8u64).collect::<Vec<_>>());
-    let eod_rl = mixed_v3_element_order_digest(&(16..24u64).collect::<Vec<_>>());
+    let eod_rl = mixed_v3_element_order_digest(&(8 + spacer_prisms..16 + spacer_prisms).collect::<Vec<_>>());
 
     let tri_at = |ord: usize| -> [u32; 3] {
         let s = mesh.facets.item_nodes(ord).unwrap();
@@ -486,7 +501,7 @@ fn attach_b1_swept_prism_v3_mesh(ir: &mut ProblemIR) {
             upper_object_id: "rl".to_string(),
             thickness_m: z_planes[2] - z_planes[1],
             z_bounds_m: [z_planes[1], z_planes[2]],
-            prism_element_count: 8,
+            prism_element_count: spacer_prisms,
             volume_m3: v_sp,
             interface_marker_name: "Gamma_Ru".to_string(),
         }],
@@ -555,16 +570,16 @@ fn attach_b1_swept_prism_v3_mesh(ir: &mut ProblemIR) {
         strategy: MIXED_V3_STRATEGY_BODY_ONLY.to_string(),
         effective_gmsh_thread_count: 1,
         cell_family_counts_by_marker: BTreeMap::from([
-            ("0".to_string(), BTreeMap::from([("prism6".to_string(), 8)])),
+            ("0".to_string(), BTreeMap::from([("prism6".to_string(), spacer_prisms)])),
             ("1".to_string(), BTreeMap::from([("prism6".to_string(), 8)])),
             ("2".to_string(), BTreeMap::from([("prism6".to_string(), 8)])),
         ]),
         cell_family_counts_by_part: BTreeMap::from([
             ("magnetic".to_string(), BTreeMap::from([("prism6".to_string(), 16)])),
-            ("transition_air".to_string(), BTreeMap::from([("prism6".to_string(), 8)])),
+            ("transition_air".to_string(), BTreeMap::from([("prism6".to_string(), spacer_prisms)])),
         ]),
         facet_family_counts_by_role_marker: BTreeMap::from([
-            ("exterior:2".to_string(), BTreeMap::from([("quad4".to_string(), 24)])),
+            ("exterior:2".to_string(), BTreeMap::from([("quad4".to_string(), 16 + spacer_prisms)])),
             ("material_interface:101".to_string(), BTreeMap::from([("tri3".to_string(), 8)])),
             ("material_interface:102".to_string(), BTreeMap::from([("tri3".to_string(), 8)])),
             ("material_interface:103".to_string(), BTreeMap::from([("tri3".to_string(), 8)])),
@@ -742,6 +757,7 @@ fn b1_saf_two_layer_base(fem: bool, with_ipma_vcma: bool) -> ProblemIR {
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -0.65e-3,
             j2: Some(-0.05e-3),
         },
@@ -1508,5 +1524,88 @@ mod cuda_fem_b1_tests {
                 }
             }
         }
+    }
+}
+
+
+#[path = "rkky_ab/qualify.rs"]
+mod rkky_qualify;
+
+fn rkky_fixture(gap: f64, t1: f64, t2: f64, explicit: bool) -> ProblemIR {
+    let mut p = b1_saf_two_layer_base(true, false);
+    p.exchange_bias_interfaces.clear();
+    p.interfacial_anisotropies.clear();
+    p.materials[0].saturation_magnetisation = 1e6;
+    p.materials[1].saturation_magnetisation = 0.8e6;
+    p.geometry.entries = vec![
+        GeometryEntryIR::Translate {
+            name: "pl".into(),
+            base: Box::new(GeometryEntryIR::Box { name: "pl_box".into(), size: [10e-9, 10e-9, t1] }),
+            by: [0.0, 0.0, t1 * 0.5],
+        },
+        GeometryEntryIR::Translate {
+            name: "rl".into(),
+            base: Box::new(GeometryEntryIR::Box { name: "rl_box".into(), size: [10e-9, 10e-9, t2] }),
+            by: [0.0, 0.0, t1 + gap + t2 * 0.5],
+        },
+    ];
+    if explicit {
+        p.geometry.entries.push(GeometryEntryIR::Translate {
+            name: "ru_spacer".into(),
+            base: Box::new(GeometryEntryIR::Box { name: "ru_spacer_box".into(), size: [10e-9, 10e-9, gap] }),
+            by: [0.0, 0.0, t1 + gap * 0.5],
+        });
+        p.physics_objects.push(serde_json::from_value(serde_json::json!({
+            "schema_version": "physics_object.v1", "object_id": "ru_spacer",
+            "name": "Ru", "type": "conductor", "geometry_id": "ru_spacer",
+            "material_assignment_ids": []
+        })).unwrap());
+        p.couplings[0].parameters = serde_json::from_value(serde_json::json!({
+            "kind": "interlayer_exchange", "j1": -0.5e-3, "j2": 0.0,
+            "binding": {"version": "constant_iec.v1", "requested_kind": "interlayer_exchange",
+                "spacer": {"object_id": "ru_spacer", "material": "Ru", "thickness_m": gap}}
+        })).unwrap();
+    }
+    attach_b1_swept_prism_v3_mesh_with_z(&mut p, [0.0, t1, t1 + gap, t1 + gap + t2]);
+    p
+}
+
+#[test]
+fn rkky_ab_cpu_numerical_qualification() {
+    rkky_qualify::suite(rkky_fixture, true, "cpu");
+    spacer_refinement("cpu");
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn rkky_ab_cuda_numerical_qualification() {
+    rkky_qualify::suite(rkky_fixture, true, "gpu");
+    spacer_refinement("gpu");
+}
+
+fn rkky_refresh(p: &mut ProblemIR) {
+    let z = p.geometry_assets.as_ref().unwrap().fem_domain_mesh_asset.as_ref().unwrap()
+        .mesh.as_ref().unwrap().nodes.iter().map(|n| n[2]).fold(Vec::<f64>::new(), |mut v, z| {
+            if !v.contains(&z) { v.push(z); }
+            v
+        });
+    attach_b1_swept_prism_v3_mesh_with_z(p, [z[0], z[1], z[2], z[3]]);
+}
+
+fn spacer_refinement(device: &str) {
+    let a = [1., 0., 0.];
+    let b = [0.6, 0.8, 0.];
+    for n in [1, 2, 4, 8] {
+        let mut p = rkky_fixture(1e-9, 2e-9, 4e-9, true);
+        attach_spacer_mesh(&mut p, [0., 2e-9, 3e-9, 7e-9], n);
+        let sample = rkky_qualify::sample(p, true, device, a, b, -5e-4, -1e-4);
+        let density = sample.e_total / 1e-16;
+        // With one P1 prism through each FM the trace carries half its
+        // mass. Interior NM nodes never enter the magnetic mass.
+        let expected = 2. * (5e-4 + 2. * 1e-4 * b[0]) * b[1] / (4e-7 * std::f64::consts::PI * 1e6 * 2e-9);
+        let torque = sample.max_torque_Apm;
+        println!("B03 {device}: NM={n} energy={density:e} J/m2 torque={torque:e} A/m");
+        assert!((density - 3.36e-4).abs() <= 1e-13);
+        assert!((torque / expected - 1.).abs() <= 1e-10);
     }
 }
