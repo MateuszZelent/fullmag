@@ -913,7 +913,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     break
         control.write_bytes(root + '/stdout.log', b'\n'.join(value[0] for value in outputs))
         control.write_bytes(root + '/stderr.log', b'\n'.join(value[1] for value in outputs))
-        if scope in WOODPILE_TRIALS:
+        # A refused command cannot publish a report. Keep its retryable lock diagnostic.
+        command_blocked = 'blocked_command_index' in operation['receipt']
+        if not command_blocked and scope in WOODPILE_TRIALS:
             try:
                 report = _woodpile_report(scope, outputs[0][0])
                 report_path = root + '/mesh-report.json'
@@ -922,7 +924,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                 print('Mesh report: ' + report_path)
             except (BuildControlError, ValueError) as error:
                 harness_error = str(error)
-        if scope in WOODPILE_CONVERGENCE:
+        if not command_blocked and scope in WOODPILE_CONVERGENCE:
             try:
                 report = _convergence_report(scope, outputs[0][0])
                 report_path = root + '/convergence.json'
@@ -933,7 +935,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     harness_error = 'Native woodpile convergence was not demonstrated'
             except (BuildControlError, ValueError) as error:
                 harness_error = str(error)
-        if scope in WOODPILE_R3:
+        if not command_blocked and scope in WOODPILE_R3:
             try:
                 report = _r3_report(scope, outputs[0][0])
                 report_path = root + '/reconstruction.json'

@@ -33,6 +33,37 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                 self.assertFalse((root / "verification").exists())
                 self.assertNotIn("Traceback", result.stderr)
 
+    def test_woodpile_reports_keep_the_build_lock_failure_but_require_output_after_success(self):
+        import subprocess
+        import docker_authoring_contract_checks as authoring
+
+        backend = {"Image": "test", "State": {"Health": {"Status": "healthy"}, "StartedAt": "same"},
+                   "Mounts": [{"Destination": path, "Type": "volume", "Name": "control"}
+                              for path in ("/build", "/opt/fullmag/control")]}
+        for scope in ("woodpile-qualify-dense", "woodpile-convergence-cpu", "woodpile-r3-R1-rf"):
+            for blocked in (True, False):
+                with self.subTest(scope=scope, blocked=blocked):
+                    control = mock.MagicMock(project="selected", volume="control")
+                    receipt = {}
+                    control.operation.return_value.__enter__.return_value = {"root": "trial", "receipt": receipt}
+                    result = subprocess.CompletedProcess([], 75 if blocked else 0, stdout=b"",
+                                                         stderr=b"backend build lock is busy" if blocked else b"")
+                    with mock.patch.object(authoring.codegen, "_running_service", return_value=("backend", backend)), \
+                            mock.patch.object(authoring, "_source_hashes", return_value={}), \
+                            mock.patch.object(authoring, "_fdm_cuda_build", return_value={}), \
+                            mock.patch.object(authoring, "docker_capture", return_value=result):
+                        code = authoring.run(control, Path("."), {}, scope=scope)
+                    self.assertEqual(code, 75 if blocked else 1)
+                    self.assertEqual(receipt["exit_code"], code)
+                    self.assertEqual(receipt["state"], "failed-confirmed")
+                    self.assertEqual(receipt["runtime_qualification"], "NOT VERIFIED")
+                    if blocked:
+                        self.assertEqual(receipt["blocked_command_index"], 0)
+                        self.assertIn("Backend build lock busy", receipt["error"])
+                    else:
+                        self.assertNotIn("blocked_command_index", receipt)
+                        self.assertIn("report", receipt["error"].lower())
+
     def test_static_probe_cold_compile_budget_only_applies_to_its_cargo_commands(self):
         import docker_authoring_contract_checks as authoring
 

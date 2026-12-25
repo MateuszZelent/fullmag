@@ -44,6 +44,12 @@ Raport `mesh-report.json`, logi i receipt należą do prywatnego katalogu
 operacji weryfikacji. Przed zamknięciem grupy zapisz obserwacje potrzebne
 do interpretacji w raporcie zadania.
 
+Jeżeli kontroler zwróci kod 75 i zapisze `blocked_command_index` w pliku
+`receipt.json`, wskazane polecenie nie wystartowało z powodu blokady
+budowania lub konserwacji pakietów. Poczekaj na zakończenie tej operacji
+i ponów tę samą kontrolę. Brak raportu po uruchomieniu polecenia nadal
+oznacza błąd weryfikacji.
+
 | Identyfikator | Co sprawdzamy |
 | --- | --- |
 | `A`, `B`, `C1`, `C0.5` | Kupon 3 × 3, tło 5 nm. B ma jedno trafienie 2 nm, C odpowiednio 1 i 0,5 nm. Promień strefy 20 nm, przejście 10 nm. |
