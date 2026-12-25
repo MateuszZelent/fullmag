@@ -1,0 +1,589 @@
+{
+  "ir_version": "0.3.0",
+  "mtj_schema_version": "1.0.0",
+  "problem_meta": {
+    "name": "iec_thin",
+    "description": null,
+    "script_language": "python",
+    "script_source": null,
+    "script_api_version": "0.3.0",
+    "serializer_version": "0.3.0",
+    "entrypoint_kind": "direct",
+    "source_hash": null,
+    "runtime_metadata": {
+      "interactive_session_requested": false,
+      "script_api_surface": "study",
+      "runtime_selection": {
+        "backend": "fdm",
+        "device": "cpu",
+        "gpu_count": 0,
+        "device_index": null,
+        "cpu_threads": null,
+        "execution_mode": "strict",
+        "execution_precision": "double",
+        "parallel_execution": {
+          "mode": "serial",
+          "max_cpu_percent": 90.0,
+          "max_memory_percent": 80.0,
+          "memory_reserve_bytes": 1073741824,
+          "max_workers": null,
+          "threads_per_worker": 1
+        }
+      },
+      "domain_frame": {
+        "declared_universe": null,
+        "object_bounds_min": [
+          -1e-08,
+          -1e-08,
+          0.0
+        ],
+        "object_bounds_max": [
+          1e-08,
+          1e-08,
+          5e-09
+        ],
+        "mesh_bounds_min": null,
+        "mesh_bounds_max": null,
+        "effective_extent": [
+          2e-08,
+          2e-08,
+          5e-09
+        ],
+        "effective_center": [
+          0.0,
+          0.0,
+          2.5e-09
+        ],
+        "effective_source": "object_union_bounds"
+      },
+      "model_builder": {
+        "schema_version": "model_builder.v1",
+        "source_kind": "problem_model",
+        "entrypoint_kind": "direct",
+        "script_api_surface": "study",
+        "editable_via_ui": true,
+        "editable_scopes": [
+          "runtime",
+          "geometry",
+          "materials",
+          "energies",
+          "study",
+          "outputs"
+        ],
+        "canonical_script_strategy": "canonical_rewrite",
+        "problem": {
+          "name": "iec_thin",
+          "description": null,
+          "runtime": {
+            "backend": "fdm",
+            "device": "cpu",
+            "gpu_count": 0,
+            "device_index": null,
+            "cpu_threads": null,
+            "execution_mode": "strict",
+            "execution_precision": "double",
+            "parallel_execution": {
+              "mode": "serial",
+              "max_cpu_percent": 90.0,
+              "max_memory_percent": 80.0,
+              "memory_reserve_bytes": 1073741824,
+              "max_workers": null,
+              "threads_per_worker": 1
+            }
+          },
+          "universe": null,
+          "domain_frame": {
+            "declared_universe": null,
+            "object_bounds_min": [
+              -1e-08,
+              -1e-08,
+              0.0
+            ],
+            "object_bounds_max": [
+              1e-08,
+              1e-08,
+              5e-09
+            ],
+            "mesh_bounds_min": null,
+            "mesh_bounds_max": null,
+            "effective_extent": [
+              2e-08,
+              2e-08,
+              5e-09
+            ],
+            "effective_center": [
+              0.0,
+              0.0,
+              2.5e-09
+            ],
+            "effective_source": "object_union_bounds"
+          },
+          "geometry": [
+            {
+              "name": "fm1_geom",
+              "kind": "translate",
+              "base": {
+                "name": "box",
+                "kind": "box",
+                "size": [
+                  2e-08,
+                  2e-08,
+                  2e-09
+                ]
+              },
+              "by": [
+                0.0,
+                0.0,
+                1e-09
+              ]
+            },
+            {
+              "name": "fm2_geom",
+              "kind": "translate",
+              "base": {
+                "name": "box",
+                "kind": "box",
+                "size": [
+                  2e-08,
+                  2e-08,
+                  2e-09
+                ]
+              },
+              "by": [
+                0.0,
+                0.0,
+                4e-09
+              ]
+            }
+          ],
+          "regions": [
+            {
+              "name": "fm1",
+              "geometry": "fm1_geom"
+            },
+            {
+              "name": "fm2",
+              "geometry": "fm2_geom"
+            }
+          ],
+          "materials": [
+            {
+              "name": "mat_fm1",
+              "saturation_magnetisation": 1000000.0,
+              "exchange_stiffness": 1e-11,
+              "damping": 0.1,
+              "uniaxial_anisotropy": null,
+              "uniaxial_anisotropy_k2": null,
+              "anisotropy_axis": null,
+              "cubic_anisotropy_kc1": null,
+              "cubic_anisotropy_kc2": null,
+              "cubic_anisotropy_kc3": null,
+              "cubic_anisotropy_axis1": null,
+              "cubic_anisotropy_axis2": null,
+              "interfacial_dmi": null,
+              "bulk_dmi": null,
+              "ms_field": null,
+              "a_field": null,
+              "alpha_field": null,
+              "ku_field": null,
+              "ku2_field": null,
+              "kc1_field": null,
+              "kc2_field": null,
+              "kc3_field": null,
+              "dind_field": null,
+              "dbulk_field": null
+            },
+            {
+              "name": "mat_fm2",
+              "saturation_magnetisation": 1000000.0,
+              "exchange_stiffness": 1e-11,
+              "damping": 0.1,
+              "uniaxial_anisotropy": null,
+              "uniaxial_anisotropy_k2": null,
+              "anisotropy_axis": null,
+              "cubic_anisotropy_kc1": null,
+              "cubic_anisotropy_kc2": null,
+              "cubic_anisotropy_kc3": null,
+              "cubic_anisotropy_axis1": null,
+              "cubic_anisotropy_axis2": null,
+              "interfacial_dmi": null,
+              "bulk_dmi": null,
+              "ms_field": null,
+              "a_field": null,
+              "alpha_field": null,
+              "ku_field": null,
+              "ku2_field": null,
+              "kc1_field": null,
+              "kc2_field": null,
+              "kc3_field": null,
+              "dind_field": null,
+              "dbulk_field": null
+            }
+          ],
+          "magnets": [
+            {
+              "object_id": null,
+              "name": "fm1",
+              "region": "fm1",
+              "material": "mat_fm1",
+              "initial_magnetization": {
+                "kind": "uniform",
+                "value": [
+                  0.0,
+                  1.0,
+                  0.0
+                ]
+              },
+              "mesh_recipe": null,
+              "absorbing_boundary": null
+            },
+            {
+              "object_id": null,
+              "name": "fm2",
+              "region": "fm2",
+              "material": "mat_fm2",
+              "initial_magnetization": {
+                "kind": "uniform",
+                "value": [
+                  0.0,
+                  -1.0,
+                  0.0
+                ]
+              },
+              "mesh_recipe": null,
+              "absorbing_boundary": null
+            }
+          ],
+          "energy_terms": [
+            {
+              "kind": "exchange"
+            }
+          ],
+          "current_modules": [],
+          "field_drives": [],
+          "planar_monitors": [],
+          "excitation_analysis": null,
+          "study": {
+            "kind": "hysteresis",
+            "field_unit_provenance": {
+              "authored_quantity": "mu0_h",
+              "authored_unit": "mT",
+              "canonical_quantity": "h_ext",
+              "canonical_unit": "A/m",
+              "display_unit": "mT",
+              "mu0_h_per_m": 1.2566370614359173e-06
+            },
+            "measurement_axis": "field_axis",
+            "initial_protocol": "as_authored",
+            "branch_mode": "virgin_curve",
+            "sampling": {
+              "outputs": []
+            },
+            "field_values_mT": [
+              0.0,
+              125.0,
+              250.0,
+              375.0,
+              475.0,
+              500.0,
+              525.0,
+              600.0
+            ],
+            "direction": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "per_layer_magnetization": true
+          },
+          "discretization": {
+            "fdm": {
+              "cell": [
+                2e-09,
+                2e-09,
+                2e-09
+              ],
+              "default_cell": [
+                2e-09,
+                2e-09,
+                2e-09
+              ]
+            },
+            "fem": null,
+            "hybrid": null
+          },
+          "mesh_workflow": null,
+          "spin_torque": null,
+          "spin_torque_modules": [],
+          "temperature": null
+        }
+      },
+      "script_sync": {
+        "schema_version": "script_sync.v1",
+        "source_kind": "problem_model",
+        "entrypoint_kind": "direct",
+        "source_of_truth": "model_builder",
+        "rewrite_strategy": "canonical_rewrite",
+        "editable_scopes": [
+          "runtime",
+          "geometry",
+          "materials",
+          "energies",
+          "study",
+          "outputs"
+        ],
+        "phase": "round_trip_canonical_sync"
+      }
+    },
+    "backend_revision": null,
+    "seeds": []
+  },
+  "geometry": {
+    "entries": [
+      {
+        "name": "fm1_geom",
+        "kind": "translate",
+        "base": {
+          "name": "box",
+          "kind": "box",
+          "size": [
+            2e-08,
+            2e-08,
+            2e-09
+          ]
+        },
+        "by": [
+          0.0,
+          0.0,
+          1e-09
+        ]
+      },
+      {
+        "name": "fm2_geom",
+        "kind": "translate",
+        "base": {
+          "name": "box",
+          "kind": "box",
+          "size": [
+            2e-08,
+            2e-08,
+            2e-09
+          ]
+        },
+        "by": [
+          0.0,
+          0.0,
+          4e-09
+        ]
+      }
+    ]
+  },
+  "geometry_assets": null,
+  "regions": [
+    {
+      "name": "fm1",
+      "geometry": "fm1_geom"
+    },
+    {
+      "name": "fm2",
+      "geometry": "fm2_geom"
+    }
+  ],
+  "object_regions": [],
+  "materials": [
+    {
+      "name": "mat_fm1",
+      "saturation_magnetisation": 1000000.0,
+      "exchange_stiffness": 1e-11,
+      "damping": 0.1,
+      "uniaxial_anisotropy": null,
+      "uniaxial_anisotropy_k2": null,
+      "anisotropy_axis": null,
+      "cubic_anisotropy_kc1": null,
+      "cubic_anisotropy_kc2": null,
+      "cubic_anisotropy_kc3": null,
+      "cubic_anisotropy_axis1": null,
+      "cubic_anisotropy_axis2": null,
+      "interfacial_dmi": null,
+      "bulk_dmi": null,
+      "ms_field": null,
+      "a_field": null,
+      "alpha_field": null,
+      "ku_field": null,
+      "ku2_field": null,
+      "kc1_field": null,
+      "kc2_field": null,
+      "kc3_field": null,
+      "dind_field": null,
+      "dbulk_field": null
+    },
+    {
+      "name": "mat_fm2",
+      "saturation_magnetisation": 1000000.0,
+      "exchange_stiffness": 1e-11,
+      "damping": 0.1,
+      "uniaxial_anisotropy": null,
+      "uniaxial_anisotropy_k2": null,
+      "anisotropy_axis": null,
+      "cubic_anisotropy_kc1": null,
+      "cubic_anisotropy_kc2": null,
+      "cubic_anisotropy_kc3": null,
+      "cubic_anisotropy_axis1": null,
+      "cubic_anisotropy_axis2": null,
+      "interfacial_dmi": null,
+      "bulk_dmi": null,
+      "ms_field": null,
+      "a_field": null,
+      "alpha_field": null,
+      "ku_field": null,
+      "ku2_field": null,
+      "kc1_field": null,
+      "kc2_field": null,
+      "kc3_field": null,
+      "dind_field": null,
+      "dbulk_field": null
+    }
+  ],
+  "material_parameter_fields": [],
+  "couplings": [
+    {
+      "coupling_id": "iec12",
+      "kind": "interlayer_exchange",
+      "source": {
+        "kind": "surface",
+        "object": "fm1",
+        "selector": "auto_facing"
+      },
+      "target": {
+        "kind": "surface",
+        "object": "fm2",
+        "selector": "auto_facing"
+      },
+      "enabled": true,
+      "parameters": {
+        "kind": "interlayer_exchange",
+        "j1": -0.0005,
+        "j2": 0.0
+      },
+      "capability_policy": "require_runtime"
+    }
+  ],
+  "planar_monitors": [],
+  "field_drives": [],
+  "antenna_port_modes": [],
+  "antenna_field_solve_stages": [],
+  "antenna_target_projections": [],
+  "solved_antenna_drives": [],
+  "antenna_spectrum_requests": [],
+  "magnets": [
+    {
+      "object_id": null,
+      "name": "fm1",
+      "region": "fm1",
+      "material": "mat_fm1",
+      "initial_magnetization": {
+        "kind": "uniform",
+        "value": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      "mesh_recipe": null,
+      "absorbing_boundary": null
+    },
+    {
+      "object_id": null,
+      "name": "fm2",
+      "region": "fm2",
+      "material": "mat_fm2",
+      "initial_magnetization": {
+        "kind": "uniform",
+        "value": [
+          0.0,
+          -1.0,
+          0.0
+        ]
+      },
+      "mesh_recipe": null,
+      "absorbing_boundary": null
+    }
+  ],
+  "selections": [],
+  "magnetization_constraints": [],
+  "energy_terms": [
+    {
+      "kind": "exchange"
+    }
+  ],
+  "current_modules": [],
+  "spin_transport_modules": [],
+  "physics_graph": {
+    "schema_version": "physics_graph.v1",
+    "scene_revision": 0,
+    "modules": [],
+    "edges": []
+  },
+  "excitation_analysis": null,
+  "study": {
+    "kind": "hysteresis",
+    "field_unit_provenance": {
+      "authored_quantity": "mu0_h",
+      "authored_unit": "mT",
+      "canonical_quantity": "h_ext",
+      "canonical_unit": "A/m",
+      "display_unit": "mT",
+      "mu0_h_per_m": 1.2566370614359173e-06
+    },
+    "measurement_axis": "field_axis",
+    "initial_protocol": "as_authored",
+    "branch_mode": "virgin_curve",
+    "sampling": {
+      "outputs": []
+    },
+    "field_values_mT": [
+      0.0,
+      125.0,
+      250.0,
+      375.0,
+      475.0,
+      500.0,
+      525.0,
+      600.0
+    ],
+    "direction": [
+      1.0,
+      0.0,
+      0.0
+    ],
+    "per_layer_magnetization": true
+  },
+  "backend_policy": {
+    "requested_backend": "fdm",
+    "execution_precision": "double",
+    "discretization_hints": {
+      "fdm": {
+        "cell": [
+          2e-09,
+          2e-09,
+          2e-09
+        ],
+        "default_cell": [
+          2e-09,
+          2e-09,
+          2e-09
+        ]
+      },
+      "fem": null,
+      "hybrid": null
+    }
+  },
+  "validation_profile": {
+    "execution_mode": "strict"
+  },
+  "elastic_materials": [],
+  "elastic_bodies": [],
+  "magnetostriction_laws": [],
+  "mechanical_bcs": [],
+  "mechanical_loads": []
+}

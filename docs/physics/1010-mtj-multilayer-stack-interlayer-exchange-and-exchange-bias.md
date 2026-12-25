@@ -204,6 +204,22 @@ In finite-element discretization, interfacial magnetic couplings enter strictly 
 (assumptions-and-validity)=
 ## 4. Assumptions and Validity Domain
 
+**Constant IEC and a physical nonmagnetic spacer (RKKY A/B).** Both modes use
+the same signed areal constants and the energy and variational fields of §2.
+Count each physical interface once. Positive J1 favours parallel alignment.
+There is no inverse spacer-thickness factor in the IEC. Thickness is measured
+between the facing physical boundaries along z, independently of cell centres.
+In A, split coincident faces are allowed. In B, a named nonmagnetic conductor
+with relative permeability one fills a positive gap. It has no magnetic mass,
+bulk exchange, magnetization source or LLG degree of freedom. Shifted FDM
+kernels include its exact separation. FEM uses a certified volume and separate
+magnetic traces, with potential continuity across the internal boundaries.
+The binding identifies the material, without predicting its exchange constants.
+The [verification plan](../validation/Fullmag-RKKY.md) gives independent
+energy, torque, saturation and separation controls. Its audit refers to the
+pre-implementation revision. Passing a geometry check alone does not qualify
+a native solver.
+
 1. **Zero-thickness magnetic spacer approximation:** Sub-nanometer metallic spacers (`0.825 nm Ru`, `0.21 nm Ta`) and the `1.0 nm MgO` barrier are treated magnetically as zero-thickness surface couplings while their physical vertical offsets $\Delta z_{\mathrm{spacer}}$ are preserved **exactly** in magnetostatic (demagnetizing/stray-field) geometry. This eliminates $4760:1$ aspect-ratio cell explosion while retaining exact SAF dipolar stray fields onto the free layer.
 2. **Continuous vs granular exchange bias:** Level EB-1 (`static_unidirectional`) is valid at room temperature well below the IrMn blocking distribution ($T \ll T_N \approx 230^\circ\mathrm{C}$) for DC hysteresis and GHz RF dynamics. Reversible loop training, annealing relaxation, or elevated-temperature degradation require Level EB-2 (`mauri_domain_wall`) or Level EB-3 (`granular_thermal_af`).
 3. **Homogenized boundary-cell coupling vs volumetric thickness:** Equation `eq-1010-iec-field` applies **only** to the monolayer of finite-difference cells immediately adjoining $\Gamma_{12}$ (with $t_i = h_{z,i}^{\mathrm{face}}$, never the full $80\;\mathrm{nm}$ thickness of `CoFeSiB`!) and in FEM enters directly through the exact surface functional `eq-1010-fem-weak-iec`.
@@ -484,6 +500,20 @@ Lowering the magnetic stack above emits additive versioned `ProblemIR` blocks pr
 
 (round-trip-and-failure-semantics)=
 ## 7. Round-Trip and Failure Semantics
+
+An unversioned active `rkky` remains unsupported. Explicit
+`study.couplings.rkky(..., execution="iec_v1")` requests the bilinear IEC
+operator with zero J2. The canonical parameter block retains
+`binding.version = constant_iec.v1` and `binding.requested_kind = rkky`.
+For B, supply `spacer` (the stable conductor object ID), `spacer_material`
+(material identity) and optionally `spacer_thickness_m` (nominal SI thickness)
+to the versioned call or to `interlayer_exchange`. The binding's `spacer`
+stores `object_id`, `material` and optional `thickness_m`. Geometry is owned by
+`physics_objects[].geometry_id`. Resolve the lower and upper magnets by
+position and check matching extent, positive thickness, unobstructed coverage
+and the v3 certificate for FEM. Reject ambiguous identities, incompatible
+selectors and duplicate pairs. Neither omission of the binding nor loading
+an older model opts into B. No transport source is implied.
 
 - **Requested intent vs resolved execution:** Every authored `engine`, `device` (including `"auto"`), `mode`, `af_model`, and `capability_policy` is stored verbatim under `requested_intent`; planner lowering writes the concrete backend lane, mesh certificate version (`mixed_certificate_v3` or `fdm_multilayer_v2`), and formula/operator versions into `resolved_execution`. `"auto"` never vanishes from provenance, and forced GPU requests never fall back silently to CPU.
 - **Validation errors (fail-closed at Python construction and IR validation):**
