@@ -70,7 +70,7 @@ Wersjonowane `rkky` przyjmuje te same trzy argumenty przekładki. Podaj identyfi
 Przykład pełnego stosu z parametrem `ru_layers` znajduje się w [teście skryptu FEM](../../../packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py). [Testy interfejsu Python](../../../packages/fullmag-py/tests/test_rkky_ab.py) dokumentują zapis, ponowne wczytanie i nieprawidłowe deklaracje. [Procedura kwalifikacji](../../../scripts/run_rkky_qualification.py) wykonuje testy w osobnych procesach, aby zachować rozdział stanu CPU i CUDA.
 
 
-**Rewizja obliczeniowa** [`4ad65820979c8418a223ec7b5da8bcfa02b02e74`](https://github.com/MateuszZelent/fullmag/commit/4ad65820979c8418a223ec7b5da8bcfa02b02e74) · FP64 · NVIDIA GeForce RTX 4080 SUPER, 617.42 · 25.12.2026.
+**Rewizja obliczeniowa** [`5b100efbefecacd36af1b9e212c8dbb4d13ccb97`](https://github.com/MateuszZelent/fullmag/commit/5b100efbefecacd36af1b9e212c8dbb4d13ccb97) · FP64 · NVIDIA GeForce RTX 4080 SUPER, 617.42 · 25.12.2026.
 
 Weryfikacja dotyczy stałych `J1` i `J2` na jednej parze powierzchni. W etapie A operator łączy dwie warstwy ferromagnetyczne. W etapie B sprawdza dodatkowo tożsamość i rzeczywistą geometrię przewodzącej przekładki. W obu przypadkach użytkownik zadaje stałe w J/m². Sam wybór Ru nie wyznacza wartości ani znaku sprzężenia.
 
@@ -117,7 +117,7 @@ Przez `fullmag-bin --headless` uruchomiono osiem przebiegów RK4 z krokiem 10⁻
 
 Dla `study_iec.py` obie ścieżki FDM zakończyły osiem punktów pola od 0 do 600 mT bez flagi braku zbieżności. Pierwsze trzy punkty mają status `Torque`, pozostałe pięć ma status `completed`. Największy błąd bezwzględny składowej x liczony osobno dla obu FM poza pasmem ±2 mT wokół 500 mT wyniósł 0,00057950 przy limicie 0,002. Dwa testy publicznego przepływu od relaksacji do modów własnych FEM również przeszły na CPU i GPU.
 
-**Środowisko.** Procesor AMD Ryzen Threadripper 3960X 24-Core Processor. Pakiet CLI i biblioteki natywne powstały z `cdc4b92083c44cf59ebfff5e322b372015758dbc`. Testy Rust skompilowano z rewizji obliczeniowej podanej powyżej. Procedura sprawdziła brak różnic w `backends/` i odnotowała sumy bibliotek. Dla prób siatki w procesie Pythona podstawiono Gmsh 4.15.2. Domyślna wersja 5.0.0 w zastanym obrazie nie spełniała warunku generatora. Oba przepisy obrazu FEM zawierają już jawne przypięcie 4.15.2. Nie sprawdzono ponownej budowy tych obrazów od podstaw.
+**Środowisko.** Procesor AMD Ryzen Threadripper 3960X 24-Core Processor. Pakiet CLI i biblioteki natywne powstały z `cdc4b92083c44cf59ebfff5e322b372015758dbc`. Testy Rust skompilowano z rewizji obliczeniowej podanej powyżej. Procedura sprawdziła brak różnic w `backends/` i odnotowała sumy bibliotek. Dla prób siatki w procesie Pythona podstawiono Gmsh 4.15.2. Domyślna wersja 5.0.0 w zastanym obrazie nie spełniała warunku generatora. Oba przepisy obrazu FEM zawierają już jawne przypięcie 4.15.2. Następnie zbudowano zarządzany obraz narzędziowy GPU z Gmsh 4.15.2. Próby obliczeniowe powyżej wykonano na opisanym pakiecie. Nie powtarzano osobnej budowy obrazu przeznaczonego wyłącznie dla CPU.
 
 ## Dobór rozdzielczości FDM
 
@@ -135,9 +135,9 @@ Poniższy próg bezwymiarowy wyznaczono z krzywizny energii dla domeny 800 nm i 
 
 ## Odtworzenie
 
-W zarejestrowanym worktree z gotowym backendem Docker DEV z dostępem do CUDA uruchom `just verify-rkky-ab 4ad65820979c8418a223ec7b5da8bcfa02b02e74` na tej samej czystej rewizji. Dla innego commita podaj jego pełny SHA. Po wykonaniu powstanie plik `artifacts/qualification/rkky/all-*.json` z nazwami prób, czasami, wersją sterownika, tożsamością źródeł i sumami bibliotek.
+W zarejestrowanym worktree z gotowym backendem Docker DEV z dostępem do CUDA uruchom `just verify-rkky-ab 5b100efbefecacd36af1b9e212c8dbb4d13ccb97` na tej samej czystej rewizji. Dla innego commita podaj jego pełny SHA. Po wykonaniu powstanie plik `artifacts/qualification/rkky/all-*.json` z nazwami prób, czasami, wersją sterownika, tożsamością źródeł i sumami bibliotek.
 
-Pełny przebieg obejmował **59 testów**, w tym 7 prób integracyjnych. Można je powtórzyć oddzielnie przez `just verify-rkky-ab 4ad65820979c8418a223ec7b5da8bcfa02b02e74 integration`. Przypadki A09–A11 są wyspecjalizowanymi próbami FDM. W FEM wykorzystano wariację energii, porównanie histerezy z FDM, analityczne mody i regresje magnetostatyki FEM. Kwalifikacja dotyczy zakresu A/B, bez automatycznego rozszerzania na całą macierz wydawniczą MTJ.
+Pełny przebieg obejmował **60 testów**, w tym 7 prób integracyjnych. Można je powtórzyć oddzielnie przez `just verify-rkky-ab 5b100efbefecacd36af1b9e212c8dbb4d13ccb97 integration`. Przypadki A09–A11 są wyspecjalizowanymi próbami FDM. W FEM wykorzystano wariację energii, porównanie histerezy z FDM, analityczne mody i regresje magnetostatyki FEM. Kwalifikacja dotyczy zakresu A/B, bez automatycznego rozszerzania na całą macierz wydawniczą MTJ.
 
 **Zakres fizyczny.** NM ma względną przenikalność 1 i nie ma własnej magnetyzacji ani dynamiki LLG. FDM uwzględnia rzeczywistą odległość w przesuniętym jądrze magnetostatyki. FEM ma certyfikowaną objętość NM. Etapy C i D, czyli kalibracja zależności od grubości i opis elektronowy, pozostają oddzielnymi zadaniami. Nie kwalifikowano importu dowolnej siatki JSON bez certyfikatu v3. Próba takiego importu została odrzucona przez planer.
 
