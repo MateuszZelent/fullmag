@@ -20,12 +20,12 @@ import {
 import { hybridAssemblyPhase } from "../../apps/control-room/public/brand/hybrid-assembly-renderer.mjs";
 import { startupFrame } from "../../apps/control-room/public/brand/session-assembly.mjs";
 
-test("opt-in intro has a short logo-only conclusion", () => {
+test("opt-in intro keeps the original 14-second timeline with a logo-only conclusion", () => {
   assert.equal(INTRO_BUILD_MS, 6800);
   assert.equal(INTRO_MORPH_MS, 2200);
-  assert.equal(INTRO_PREMIERE_MS, 1100);
+  assert.equal(INTRO_PREMIERE_MS, 4200);
   assert.equal(INTRO_FADE_MS, 800);
-  assert.equal(INTRO_DURATION_MS, 10900);
+  assert.equal(INTRO_DURATION_MS, 14000);
 });
 
 test("normal entry stays on the page and explicit intro links respect accessibility", () => {
