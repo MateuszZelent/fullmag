@@ -192,11 +192,16 @@
   :root {
     --product-gutter: 4vw;
   }
+}
+@media (max-width: 1350px) {
   .fm-product-header .source-link span {
     display: none;
   }
   .fm-product-header .header-inner {
-    gap: 18px;
+    gap: 14px;
+  }
+  .fm-product-header #navigation {
+    gap: 12px;
   }
 }
 @media (max-width: 1120px) {
