@@ -54,7 +54,10 @@ pub struct ResolvedIecTableIR {
     pub j1_j_per_m2: f64,
     pub j2_j_per_m2: f64,
     pub thickness_uncertainty_m: Option<f64>,
-    /// None when uncertainty is missing or extends outside the calibrated domain.
+    /// Bounds cover the calibrated portion of the thickness interval.
+    /// Missing coefficient or thickness uncertainty leaves the corresponding bounds unknown.
+    #[serde(default)]
+    pub clipped_at_domain_boundary: bool,
     pub j1_bounds_j_per_m2: Option<[f64; 2]>,
     pub j2_bounds_j_per_m2: Option<[f64; 2]>,
     pub j1_sign: String,
@@ -153,8 +156,7 @@ impl IecTableIR {
         if !j1.is_finite() || !j2.is_finite() {
             return Err("nonfinite interpolated IEC coefficient".into());
         }
-        let bounds1 = self.bounds(d, |p| (p.j1, p.j1_error));
-        let bounds2 = self.bounds(d, |p| (p.j2, p.j2_error));
+        let (bounds1, bounds2, clipped) = self.uncertainty_bounds([d, d]);
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         Ok(ResolvedIecTableIR {
             version: self.version.clone(),
@@ -171,10 +173,12 @@ impl IecTableIR {
             j1_j_per_m2: j1,
             j2_j_per_m2: j2,
             thickness_uncertainty_m: self.thickness_uncertainty_m,
+            clipped_at_domain_boundary: clipped,
             j1_bounds_j_per_m2: bounds1,
             j2_bounds_j_per_m2: bounds2,
-            j1_sign: sign(bounds1).into(),
-            j2_sign: sign(bounds2).into(),
+            // The uncalibrated part cannot establish a sign.
+            j1_sign: if clipped { "unknown" } else { sign(bounds1) }.into(),
+            j2_sign: if clipped { "unknown" } else { sign(bounds2) }.into(),
         })
     }
 
@@ -196,6 +200,9 @@ impl IecTableIR {
         if !d.is_finite() || d <= 0. {
             return None;
         }
+        if d < self.points.first()?.d_m || d > self.points.last()?.d_m {
+            return None;
+        }
         let hi = self.points.partition_point(|p| p.d_m < d);
         let lo = hi.saturating_sub(1);
         for i in [lo, hi] {
@@ -212,18 +219,64 @@ impl IecTableIR {
         Some((lo, hi, (d - x) / (self.points[hi].d_m - x)))
     }
 
+    /// Conservative coefficient envelopes over a nominal thickness range.
+    /// Only the calibrated portion is evaluated, and clipping is reported.
+    /// A missing uncertainty at any required knot leaves that coefficient unknown.
+    pub fn uncertainty_bounds(
+        &self,
+        range: [f64; 2],
+    ) -> (Option<[f64; 2]>, Option<[f64; 2]>, bool) {
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else {
+            return (None, None, false);
+        };
+        let Some(delta) = self.thickness_uncertainty_m else {
+            return (None, None, false);
+        };
+        if !range.iter().all(|d| d.is_finite())
+            || range[0] > range[1]
+            || range[0] < first.d_m
+            || range[1] > last.d_m
+        {
+            return (None, None, false);
+        }
+        // The query and the two knot abscissae each carry the same
+        // independent absolute bound. At weight u, the error of the
+        // interpolated abscissa is bounded by (1-u)*delta + u*delta.
+        // Translating both knots together attains either extreme without
+        // disturbing their order. The exact relative envelope is +/- 2 delta.
+        let left = range[0] - 2. * delta;
+        let right = range[1] + 2. * delta;
+        let clipped = left < first.d_m || right > last.d_m;
+        let interval = [left.max(first.d_m), right.min(last.d_m)];
+        (
+            self.bounds(interval, |p| (p.j1, p.j1_error)),
+            self.bounds(interval, |p| (p.j2, p.j2_error)),
+            clipped,
+        )
+    }
+
     // Extrema of a piecewise-linear envelope occur at interval ends or enclosed knots.
     fn bounds(
         &self,
-        d: f64,
+        [left, right]: [f64; 2],
         get: impl Fn(&IecTablePointIR) -> (f64, Option<f64>),
     ) -> Option<[f64; 2]> {
-        let delta = self.thickness_uncertainty_m?;
-        let (left, right) = (d - delta, d + delta);
         let mut lower = f64::INFINITY;
         let mut upper = f64::NEG_INFINITY;
         let mut include = |x: f64| -> Option<()> {
-            let (lo, hi, u) = self.bracket(x)?;
+            // Do not snap interval endpoints to knots here. Even a small
+            // interval can depend on an adjacent knot with missing errors.
+            let hi = self.points.partition_point(|p| p.d_m < x);
+            let (lo, hi, u) = if self.points.get(hi)?.d_m == x {
+                (hi, hi, 0.)
+            } else {
+                let lo = hi.checked_sub(1)?;
+                (
+                    lo,
+                    hi,
+                    (x - self.points[lo].d_m) / (self.points[hi].d_m - self.points[lo].d_m),
+                )
+            };
             let (a, ea) = get(&self.points[lo]);
             let (b, eb) = get(&self.points[hi]);
             lower = lower.min(lerp(a - ea?, b - eb?, u));

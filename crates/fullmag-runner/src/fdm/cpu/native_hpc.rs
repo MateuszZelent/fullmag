@@ -41,6 +41,31 @@ use crate::types::{
     RunError, RunResult, RunStatus, StepAction, StepStats, StepUpdate,
 };
 
+/// Reject interfaces that the native mechanical multilayer path cannot apply.
+pub(crate) fn validate_native_multilayer_interfaces(plan: &FdmMultilayerPlanIR) -> Result<(), RunError> {
+    let unsupported = if !plan.interlayer_couplings.is_empty() {
+        Some("interlayer_couplings")
+    } else if !plan.exchange_bias_interfaces.is_empty() {
+        Some("exchange_bias_interfaces")
+    } else if !plan.interfacial_anisotropies.is_empty() {
+        Some("interfacial_anisotropies")
+    } else if plan.mtj_transport.is_some() {
+        Some("mtj_transport")
+    } else if plan.mtj_circuit.is_some() {
+        Some("mtj_circuit")
+    } else {
+        None
+    };
+    if let Some(feature) = unsupported {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_cpu_native_hpc_multilayer_interfaces_unsupported\"): {feature} is not wired for mechanical multilayer execution; use fdm_cpu_reference"
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
 mod native_impl {
     use super::*;
@@ -3970,6 +3995,7 @@ mod native_impl {
         )>,
         artifact_writer: Option<ArtifactPipelineSender>,
     ) -> Result<ExecutedRun, RunError> {
+        validate_native_multilayer_interfaces(plan)?;
         if live.is_some() {
             return Err(RunError {
                 message: "UnsupportedCapability(\"fdm_cpu_native_hpc_live_unsupported\"): fdm_cpu_native_hpc multilayer does not support live preview/callbacks".to_string(),

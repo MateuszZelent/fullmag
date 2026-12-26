@@ -253,6 +253,24 @@ fn physical_spacer() -> ProblemIR {
 }
 
 #[test]
+fn fdm_rejects_connected_physical_spacer_only_when_tunnel_is_active() {
+    let mut p = super::tests::mtj_m12_three_layer_problem();
+    let mut metal = physical_spacer();
+    p.couplings[0] = metal.couplings.remove(0);
+    p.physics_objects.push(metal.physics_objects.pop().unwrap());
+    p.geometry
+        .entries
+        .push(metal.geometry.entries.pop().unwrap());
+    let err = crate::plan(&p).expect_err("the charge mesh would discard a conducting Ru layer");
+    assert!(
+        err.reasons.iter().any(|r| r.contains("metallic_ohmic")),
+        "{err:?}"
+    );
+    let baseline = physical_spacer();
+    assert!(crate::plan(&baseline).is_ok());
+}
+
+#[test]
 fn b02_b03_resolved_volume_has_no_magnetic_layer_and_survives_reversal_and_translation() {
     let mut p = physical_spacer();
     for shift in [0., 41.3e-9] {
@@ -399,7 +417,7 @@ fn c01_table_knots_uncertainty_and_domain() {
     assert_eq!(v.j1_sign, "indeterminate");
     assert_eq!(v.j2_sign, "negative");
     let [a, b] = v.j1_bounds_j_per_m2.unwrap();
-    assert!((a + 26e-6).abs() < 1e-18 && (b - 26e-6).abs() < 1e-18);
+    assert!((a + 51e-6).abs() < 1e-18 && (b - 51e-6).abs() < 1e-18);
     assert_eq!(t.resolve(0.6e-9).unwrap().j1_sign, "unknown");
     for d in [0.5e-9, 1.3e-9, 1.200001e-9, f64::NAN, f64::INFINITY] {
         assert!(t.resolve(d).is_err());
@@ -739,4 +757,146 @@ fn c03_fem_integrates_xy_in_dunavant_order_and_checks_both_traces() {
     assert!(resolve(&mesh, &clipped).is_err());
     mesh.nodes[4][0] = f64::NAN;
     assert!(resolve(&mesh, &map).is_err());
+}
+
+#[test]
+fn translated_table_edges_do_not_extrapolate() {
+    use fullmag_ir::GeometryEntryIR as G;
+    for z in [41.3e-9, 100e-9, 1e-6] {
+        for d in [0.43e-9, 2.79e-9, 0.429e-9, 2.7901e-9] {
+            let mut p = tabulated_ru();
+            let CouplingParametersIR::InterlayerExchangeTable { binding, .. } =
+                &mut p.couplings[0].parameters
+            else {
+                unreachable!()
+            };
+            binding.spacer.as_mut().unwrap().thickness_m = None;
+            let G::Translate { by: lower, .. } = &mut p.geometry.entries[0] else {
+                unreachable!()
+            };
+            lower[2] = z - 1e-9;
+            let G::Translate { by: upper, .. } = &mut p.geometry.entries[1] else {
+                unreachable!()
+            };
+            upper[2] = z + d + 1.3e-9;
+            let G::Translate {
+                by: metal, base, ..
+            } = &mut p.geometry.entries[2]
+            else {
+                unreachable!()
+            };
+            metal[2] = z + d * 0.5;
+            let G::Box { size, .. } = base.as_mut() else {
+                unreachable!()
+            };
+            size[2] = d;
+            let law = table_law(&mut p);
+            for (point, knot) in law
+                .points
+                .iter_mut()
+                .zip([0.43e-9, 0.9e-9, 1.5e-9, 2.79e-9])
+            {
+                point.d_m = knot;
+            }
+            let result = crate::iec_spacer::resolve(&p, &p.couplings[0], &[1e-16], None);
+            if d == 0.43e-9 || d == 2.79e-9 {
+                let t = result.unwrap().unwrap().table.unwrap();
+                assert_eq!(t.thickness_m, d);
+                assert_eq!(t.weights, [1., 0.]);
+            } else {
+                assert!(result.is_err(), "out-of-domain thickness {d:e} at {z:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_abscissa_bounds_expose_a_possible_sign_change() {
+    let law: fullmag_ir::IecTableIR = serde_json::from_str(include_str!(
+        "../../../../docs/validation/rkky/ru-py-2007.json"
+    ))
+    .unwrap();
+    let t = law.resolve(0.445e-9).unwrap();
+    let [lo, hi] = t.j1_bounds_j_per_m2.unwrap();
+    assert!((lo + 30.5e-6).abs() < 1e-18);
+    assert!((hi - (216. + 1. / 6.) * 1e-6).abs() < 1e-18);
+    assert_eq!(t.j1_sign, "indeterminate");
+}
+
+#[test]
+fn uncertainty_clips_without_claiming_a_sign_outside_the_domain() {
+    let mut p = tabulated_ru();
+    let law = table_law(&mut p);
+    let at_edge = law.resolve(0.6e-9).unwrap();
+    assert!(at_edge.clipped_at_domain_boundary);
+    assert_eq!(at_edge.j1_sign, "unknown");
+    let [lo, hi] = at_edge.j1_bounds_j_per_m2.unwrap();
+    assert!((lo + 501e-6).abs() < 1e-18);
+    assert!((hi + 474e-6).abs() < 1e-18);
+    let at_high = law.resolve(1.2e-9).unwrap();
+    assert!(at_high.clipped_at_domain_boundary);
+    assert_eq!(at_high.j2_sign, "unknown");
+    law.points[1].j1_error = None;
+    let (j1, j2, clipped) = law.uncertainty_bounds([0.6e-9, 1.2e-9]);
+    assert!(clipped);
+    assert!(j1.is_none());
+    assert!(j2.is_some());
+    law.thickness_uncertainty_m = None;
+    assert_eq!(
+        law.uncertainty_bounds([0.6e-9, 1.2e-9]),
+        (None, None, false)
+    );
+}
+
+#[test]
+fn fdm_piecewise_overlap_averages_coefficients_and_publishes_envelope() {
+    use crate::iec_spatial::{resolve_spatial, Interface};
+    let mut p = tabulated_ru();
+    let map = fullmag_ir::IecThicknessMapIR {
+        version: "ru_thickness_map.v1".into(),
+        interpolation: "piecewise_constant".into(),
+        x_m: vec![0., 1e-9, 3e-9],
+        y_m: vec![0., 1e-9],
+        values_m: vec![vec![0.6e-9, 1e-9]],
+    };
+    let mut layers = fdm_layers();
+    for layer in &mut layers {
+        layer.native_grid = [1, 1, 1];
+        layer.native_origin = [0.5e-9, 0., 0.];
+        layer.native_cell_size = [1.5e-9, 1e-9, 1e-9];
+        layer.native_active_mask = None;
+    }
+    let law = table_law(&mut p);
+    let (meta, samples) = resolve_spatial(
+        law,
+        &map,
+        Interface::Fdm {
+            layers: [&layers[0], &layers[1]],
+            ids: [&[0], &[0]],
+        },
+    )
+    .unwrap();
+    assert_eq!(meta.sampling, "fdm_overlap_area_weighted");
+    assert_eq!(samples.len(), 1);
+    let s = samples[0];
+    assert!((s.thickness_m - (0.6e-9 / 3. + 2. * 1e-9 / 3.)).abs() < 1e-23);
+    assert!(s.j1_j_per_m2.abs() < 1e-18);
+    assert!((s.j2_j_per_m2 + 100e-6 / 3.).abs() < 1e-18);
+    assert!((s.j1_j_per_m2 - law.sample(s.thickness_m).unwrap().j1_j_per_m2).abs() > 1e-5);
+    assert_eq!(meta.j1_range_j_per_m2, [-5e-4, 2.5e-4]);
+    assert!(meta.clipped_at_domain_boundary);
+    assert!(meta.j1_bounds_j_per_m2.is_some());
+    assert!(meta.j2_bounds_j_per_m2.unwrap()[0] < -2e-4);
+    law.points[1].j1_error = None;
+    let (meta, _) = resolve_spatial(
+        law,
+        &map,
+        Interface::Fdm {
+            layers: [&layers[0], &layers[1]],
+            ids: [&[0], &[0]],
+        },
+    )
+    .unwrap();
+    assert!(meta.j1_bounds_j_per_m2.is_none());
+    assert!(meta.j2_bounds_j_per_m2.is_some());
 }
