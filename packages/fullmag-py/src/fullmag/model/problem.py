@@ -1215,6 +1215,7 @@ def build_geometry_assets_for_request(
     _automatic_mesh_inputs: dict[str, object] | None = None,
     _airbox_estimate_only: bool = False,
     _airbox_mesh_proposal: bool = False,
+    _iec_body_only: bool = False,
 ) -> dict[str, Any] | None:
     if discretization is None:
         if any(isinstance(entry, Mapping) and entry.get("source") is not None
@@ -1257,6 +1258,38 @@ def build_geometry_assets_for_request(
 
     if explicit_object_sources and (fdm_only or discretization.fem is None):
         raise ValueError("explicit owner-bound MeshData source requires FEM configuration, not FDM-only")
+
+    # A physical IEC spacer needs one shared, certified FEM domain. Preserve
+    # an explicitly authored universe and explicit mesh sources.
+    implicit_iec_universe = False
+    if (
+        requested_backend == BackendTarget.FEM and discretization.fem is not None
+        and study_universe is None and not explicit_object_sources and not _frozen_source_meshes
+        and not (mesh_workflow or {}).get("domain_mesh_source")
+    ):
+        from fullmag.meshing.asset_pipeline import _box_spacer_stack_auto_sweep
+
+        if _box_spacer_stack_auto_sweep(
+            geometries,
+            body_material_fields=body_material_fields,
+            auxiliary_geometry_roles=auxiliary_geometry_roles,
+            spacer_kinds_by_pair=spacer_kinds_by_pair,
+            mesh_workflow=mesh_workflow,
+            per_object_recipes=per_object_recipes,
+        ):
+            bounds = [geometry_bounds(geometry, source_root=source_root) for geometry in geometries]
+            if any(bound is None for bound in bounds):
+                raise ValueError("certified box spacer stack requires known geometry bounds")
+            lower = [min(bound[0][axis] for bound in bounds if bound is not None) for axis in range(3)]
+            upper = [max(bound[1][axis] for bound in bounds if bound is not None) for axis in range(3)]
+            study_universe = (
+                {"mode": "auto", "_implicit_iec_body_only": True}
+                if _iec_body_only else {
+                    "mode": "auto",
+                    "padding": [0.5 * (upper[axis] - lower[axis]) for axis in range(3)],
+                }
+            )
+            implicit_iec_universe = True
 
     asset_cache_key = _geometry_asset_cache_key(
         requested_backend=requested_backend,
@@ -1386,7 +1419,10 @@ def build_geometry_assets_for_request(
     woodpile_fem = any(contains_woodpile(item) for item in geometries)
     if woodpile_fem and (fdm_only or requested_backend == BackendTarget.HYBRID):
         raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
-    if discretization.fdm is not None and not _airbox_estimate_only and not woodpile_fem:
+    if (
+        discretization.fdm is not None and not _airbox_estimate_only
+        and not woodpile_fem and not implicit_iec_universe
+    ):
         from fullmag.model.geometry import (
             CPWAntennaLayout,
             Cylinder,
@@ -4644,6 +4680,7 @@ class Problem:
                 _automatic_mesh_inputs=automatic_inputs,
                 _airbox_estimate_only=_airbox_estimate_only,
                 _airbox_mesh_proposal=_airbox_mesh_proposal,
+                _iec_body_only=not any(isinstance(term, Demag) for term in self.energy),
             )
             if _airbox_estimate_only:
                 if not isinstance(geometry_assets, dict) or not isinstance(
@@ -5410,6 +5447,7 @@ class Problem:
                 for magnet in self.magnets
             },
             auxiliary_geometry_roles=dict(self.auxiliary_geometry_roles),
+            _iec_body_only=not any(isinstance(term, Demag) for term in self.energy),
             spacer_kinds_by_pair=spacer_kinds_by_pair,
             vcma_interface_hints=vcma_interface_hints,
             mesh_workflow=(
