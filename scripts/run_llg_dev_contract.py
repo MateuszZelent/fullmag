@@ -47,9 +47,14 @@ def main() -> None:
 
     failures = []
 
-    def run(*args: str | Path) -> bool:
+    def run(*args: str | Path, exact_replay: bool = False) -> bool:
         print("[llg-cpu-cuda]", *args, flush=True)
-        result = subprocess.run(args, check=False, env=environment)
+        # Fix the order of reductions only for the bit-exact replay suite.
+        child_env = environment
+        if exact_replay:
+            child_env = dict(environment, FULLMAG_CPU_THREADS="1", OMP_NUM_THREADS="1",
+                             OMP_DYNAMIC="FALSE", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+        result = subprocess.run(args, check=False, env=child_env)
         if result.returncode:
             failures.append(" ".join(map(str, args)))
             return False
@@ -76,7 +81,7 @@ def main() -> None:
     validated = []
     for lane in ("cpu", "gpu"):
         artifact = results / f"{lane}.json"
-        if not run(binaries / "fem_llg_time_domain_qualification", artifact, lane):
+        if not run(binaries / "fem_llg_time_domain_qualification", artifact, lane, exact_replay=True):
             continue
         if not run(sys.executable, "-B", scripts / "validate_fem_llg_time_domain_qualification.py",
                    artifact, "--device", lane):

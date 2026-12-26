@@ -15,6 +15,8 @@ import run_llg_dev_contract as driver
 ])
 def test_managed_llg_requires_all_suites_and_both_lanes(monkeypatch, tmp_path, failure):
     snapshot = "b" * 64
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.setenv("FULLMAG_CPU_THREADS", "auto")
     for family in ("fdm", "fem"):
         root = tmp_path / family
         root.mkdir()
@@ -33,11 +35,17 @@ def test_managed_llg_requires_all_suites_and_both_lanes(monkeypatch, tmp_path, f
 
     def invoke(args, *, check, env):
         test = Path(args[0]).name
-        if test == "fem_llg_time_domain_qualification":
+        if test != "fem_llg_time_domain_qualification":
+            assert env["OMP_NUM_THREADS"] == "4"
+            assert env["FULLMAG_CPU_THREADS"] == "auto"
+        else:
+            assert env["FULLMAG_CPU_THREADS"] == env["OMP_NUM_THREADS"] == "1"
+            assert env["OMP_DYNAMIC"] == "FALSE"
+            assert env["OPENBLAS_NUM_THREADS"] == env["MKL_NUM_THREADS"] == "1"
             assert env["FULLMAG_FEM_QUALIFICATION_SOURCE_SNAPSHOT_SHA256"] == snapshot
             test = args[-1]
             Path(args[-2]).write_text(json.dumps({"source_identity": {"source_snapshot_sha256": snapshot}}))
-        elif "--output" in args:
+        if "--output" in args:
             test = "parity"
             Path(args[-1]).write_text("{}")
         checked.append(test)
