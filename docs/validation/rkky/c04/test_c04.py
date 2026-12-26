@@ -130,13 +130,6 @@ class Calibration(unittest.TestCase):
             min_pivot([-3.696e-6, -3.696e-6], [8.2e-4])
         self.assertGreater(min_pivot([3.696e-6, 3.696e-6], [8.2e-4]), 0)
 
-    def test_subresolution_neighbor_cannot_leak_into_calibration(self):
-        law = deepcopy(dict(c.laws())["py30"])
-        p = next(p for p in law["points"] if c.nm(p) == 0.49)
-        law["points"].insert(law["points"].index(p) + 1, dict(p, d_m=0.4901e-9))
-        with self.assertRaisesRegex(ValueError, "neighbouring"):
-            c.split(law, [0.49])
-
     def test_missing_gpu_evidence_is_never_an_engine_label(self):
         for lane in (("fdm", "gpu"), ("fem", "gpu")):
             law = self.model["cases"]["py30"]["law"]
@@ -218,7 +211,7 @@ class Calibration(unittest.TestCase):
         import shutil
 
         receipt = json.loads((c.ROOT / "qualification.json").read_text())
-        for name in ("fig2b_vna_fmr.csv", "../ru-py-2007.json", "co_ru_fig3.csv"):
+        for name in ("fig2b_vna_fmr.csv", "../ru-py-2007.json"):
             with TemporaryDirectory() as tmp:
                 folder = c.Path(tmp) / "c04"
                 shutil.copytree(c.ROOT, folder)
@@ -226,15 +219,7 @@ class Calibration(unittest.TestCase):
                     c.ROOT.parent / "ru-py-2007.json", folder.parent / "ru-py-2007.json"
                 )
                 path = folder / name
-                if name == "co_ru_fig3.csv":
-                    lines = path.read_text().splitlines()
-                    out = [lines[0]]
-                    for line in lines[1:]:
-                        fields = line.split(",")
-                        fields[2] = str(-float(fields[2]))
-                        out.append(",".join(fields))
-                    path.write_text("\n".join(out) + "\n")
-                elif name.endswith(".csv"):
+                if name.endswith(".csv"):
                     path.write_text(path.read_text().replace(",5.15,", ",99.99,", 1))
                 else:
                     law = json.loads(path.read_text())

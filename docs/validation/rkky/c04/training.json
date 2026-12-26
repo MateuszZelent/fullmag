@@ -334,15 +334,17 @@
     }
   ],
   "numerical": {
-    "cpu_gpu_max_delta_m": 0.0001,
-    "cpu_gpu_max_relative_frequency": 1e-06,
+    "cpu_gpu_max_delta_m": 1e-05,
+    "cpu_gpu_max_relative_frequency": 1e-10,
     "depth_M_delta": 0.002,
+    "depth_max_M_delta": 0.003,
+    "depth_max_optic_delta_GHz": 0.02,
     "double_angle_error": 0.0001,
     "energy_scale_J_m2": 0.001,
     "field_scale_A_m": 1000000.0,
     "mode_relative_error": 0.0001,
-    "normalized_iec_max": 1e-08,
-    "relaxation_torque_A_m": 1.0
+    "normalized_iec_max": 1e-10,
+    "relaxation_torque_A_m": 0.25
   },
   "py": {
     "exchange_J_m": 1.3e-11,

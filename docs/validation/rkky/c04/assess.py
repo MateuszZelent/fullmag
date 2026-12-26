@@ -668,20 +668,31 @@ def score(receipt):
             if k[0] == "mode"
         )
         require(
-            dm <= NUM["cpu_gpu_max_delta_m"] and df <= NUM["cpu_gpu_max_relative_frequency"],
+            dm < NUM["cpu_gpu_max_delta_m"] and df < NUM["cpu_gpu_max_relative_frequency"],
             "CPU/GPU mismatch",
         )
         parity[solver] = dict(max_layer_vector_delta=dm, max_relative_frequency_delta=df)
     for device in ("cpu", "gpu"):
         a, b = (results[s + "-" + device] for s in ("fdm", "fem"))
+        # Both solvers were evaluated on the same ordered experimental abscissae.
+        delta_m = [abs(x["predicted"] - y["predicted"]) for x, y in zip(a["loop"], b["loop"])]
+        delta_optic = [
+            abs(x["predicted_GHz"] - y["predicted_GHz"])
+            for x, y in zip(a["modes"], b["modes"])
+            if x["mode"] == "optic"
+        ]
         parity[device] = dict(
-            mean_abs_M_delta=mean(
-                abs(x["predicted"] - y["predicted"]) for x, y in zip(a["loop"], b["loop"])
-            )
+            mean_abs_M_delta=mean(delta_m),
+            max_abs_M_delta=max(delta_m),
+            max_abs_optic_delta_GHz=max(delta_optic),
         )
         require(
-            parity[device]["mean_abs_M_delta"] <= NUM["depth_M_delta"],
+            mean(delta_m) <= NUM["depth_M_delta"] and max(delta_m) < NUM["depth_max_M_delta"],
             "resolved-depth FDM vs FEM loop mismatch",
+        )
+        require(
+            max(delta_optic) < NUM["depth_max_optic_delta_GHz"],
+            "resolved-depth FDM vs FEM optic mode mismatch",
         )
     terms = [r for group in scoring.values() for r in group["coefficients_J_m2"]]
     resolved_signs = [r for r in terms if r["sign_match"] is not None]
