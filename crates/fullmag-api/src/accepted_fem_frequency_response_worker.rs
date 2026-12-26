@@ -714,6 +714,32 @@ pub(crate) fn validate_native_output_path(root: &Path, frequency_count: usize) -
     Ok(())
 }
 
+fn validate_response_generation_path(destination: &Path, frequency_count: usize) -> Result<()> {
+    use fullmag_session::frequency_domain_artifact_generation::GENERATION_DIRECTORY;
+    // The final SHA-256 directory is longer than .stage-<pid>-<uuid>.
+    // Both contain the same deepest Zarr member as the native tree.
+    let generation = destination.join(GENERATION_DIRECTORY).join("0".repeat(64));
+    validate_native_output_path(&generation, frequency_count)
+}
+
+pub(crate) fn validate_response_output_paths(
+    native: &Path,
+    project: &Path,
+    attempt: &Path,
+    frequency_count: usize,
+) -> Result<()> {
+    validate_native_output_path(native, frequency_count)?;
+    for (root, label) in [
+        (native.join("published"), "staged"),
+        (project.join("published"), "project"),
+        (attempt.join("analysis"), "attempt"),
+    ] {
+        validate_response_generation_path(&root, frequency_count)
+            .map_err(|error| anyhow::anyhow!("invalid {label} driven-response generation path: {error}"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn execute(
     prepared: &PreparedFrequencyResponse,
     native_root: &Path,
@@ -1007,6 +1033,8 @@ pub(crate) fn restore_published_closure(
     use fullmag_runner::artifact_generation::{
         GenerationCommit, GenerationMember, PublicationOwner,
     };
+    validate_response_generation_path(destination, prepared.frequency_plan().frequencies_hz.values_hz.len())
+        .context("invalid restored driven-response generation path")?;
     validate_outputs(
         outputs,
         &prepared.bundle_identity,
@@ -1540,10 +1568,12 @@ mod tests {
     #[test]
     fn response_native_output_path_checks_bytes_and_largest_frequency_index() {
         let suffix = "response/field_payloads.zarr/frequency_0000/vector_tangent_complex/.zarray";
-        let root_length = 4095 - suffix.len() - 1;
         // Use valid directory components, including multibyte names.
-        let prefix = "/é".repeat((root_length - 2) / 3);
-        let at_limit = format!("{prefix}/{}", "x".repeat(root_length - prefix.len() - 1));
+        let root_with_len = |length: usize| {
+            let prefix = "/é".repeat((length - 2) / 3);
+            format!("{prefix}/{}", "x".repeat(length - prefix.len() - 1))
+        };
+        let at_limit = root_with_len(4095 - suffix.len() - 1);
         assert_eq!(Path::new(&at_limit).join(suffix).to_str().unwrap().len(), 4095);
         assert!(validate_native_output_path(Path::new(&at_limit), 1).is_ok());
         assert!(validate_native_output_path(Path::new(&format!("{at_limit}x")), 1).is_err());
@@ -1552,6 +1582,24 @@ mod tests {
         assert!(validate_native_output_path(Path::new("/bad\0path"), 1).is_err());
         assert!(validate_native_output_path(Path::new("relative"), 1).is_err());
         assert!(validate_native_output_path(Path::new("/short"), 0).is_err());
+
+        // The native path alone fits for all of these failures. Check each
+        // publication independently, including the project copy and replay.
+        for (slot, directory) in ["published", "published", "analysis"].into_iter().enumerate() {
+            let member = format!("{directory}/frequency_domain/generations/{}/{suffix}", "a".repeat(64));
+            let exact = root_with_len(4095 - member.len() - 1);
+            let longer = format!("{exact}x");
+            assert_eq!(Path::new(&exact).join(&member).to_str().unwrap().len(), 4095);
+            assert!(validate_native_output_path(Path::new(&longer), 1).is_ok());
+            let check = |path: &str, count| {
+                let mut roots = [Path::new("/short"); 3];
+                roots[slot] = Path::new(path);
+                validate_response_output_paths(roots[0], roots[1], roots[2], count)
+            };
+            assert!(check(&exact, 10_000).is_ok());
+            assert!(check(&exact, 10_001).is_err());
+            assert!(check(&longer, 1).is_err());
+        }
     }
 
     #[test]
