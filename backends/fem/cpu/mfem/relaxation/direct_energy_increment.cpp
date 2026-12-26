@@ -8,6 +8,7 @@
 #include "cpu/mfem/interactions/anisotropy_uniaxial.hpp"
 #include "cpu/mfem/interactions/demag_poisson_energy.hpp"
 #include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
+#include "cpu/mfem/interactions/demag_poisson_runtime.hpp"
 #include "cpu/mfem/interactions/exchange_bias.hpp"
 #include "cpu/mfem/interactions/exchange_energy_difference.hpp"
 #include "cpu/mfem/interactions/interfacial_anisotropy.hpp"
@@ -733,6 +734,7 @@ bool mapped_dg0_stationarity(
         return false;
     }
     // A previous or tangent solve must never certify the uploaded field.
+    const ScopedPoissonErrorNorm error_norm(ctx.poisson_demag);
     ctx.poisson_demag.last_residual_dual_norm = std::numeric_limits<double>::quiet_NaN();
     if (!context_refresh_exchange_field_mfem(ctx, error)) return false;
     const auto chord = cpu_minimizer_chord(ctx, m);
@@ -740,7 +742,14 @@ bool mapped_dg0_stationarity(
     const double residual = chord.base_poisson_error_norm;
     if (!chord.unit_sphere() || !std::isfinite(residual) || residual < 0. ||
         field.size() != m.size()) {
-        error = "Mapped DG0 handoff requires unit controls and a fresh certified Poisson residual";
+        std::ostringstream diagnosis;
+        diagnosis << "Mapped DG0 handoff requires unit controls and a fresh certified Poisson residual"
+                  << " (P" << ctx.base_plan.fe_order << ", unit_sphere=" << chord.unit_sphere()
+                  << ", field_values=" << field.size() << '/' << m.size()
+                  << ", bound_rows=" << ctx.poisson_demag.error_inverse_diagonal.size()
+                  << ", residual_dual_norm=" << std::setprecision(17)
+                  << published_demag_poisson_error_norm(ctx) << ')';
+        error = diagnosis.str();
         return false;
     }
     const double peak_ms = largest_magnetic_ms(ctx, moments.size());

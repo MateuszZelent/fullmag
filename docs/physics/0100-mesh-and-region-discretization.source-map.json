@@ -2970,6 +2970,20 @@
       "symbol": "cell_geometry",
       "responsibility": "Odczyt miary geometrycznej z punktów Lagrange’a",
       "backend": "Python / FEM"
+    },
+    {
+      "id": "tet10-poisson-guard",
+      "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp",
+      "symbol": "mapped_dg0_stationarity",
+      "responsibility": "Zakres pomiaru normy reszty DG0 i przywrócenie poprzedniego żądania",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-norm",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp",
+      "symbol": "solve_demag_poisson_hypre",
+      "responsibility": "Wyznaczenie normy reszty rozwiązania bieżącego zadania",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {

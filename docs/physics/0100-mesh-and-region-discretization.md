@@ -1582,6 +1582,14 @@ Dla $F_K(\xi,\eta,\zeta)=h(\xi(1+0{,}8\eta),\eta,\zeta)$ obowiązuje $V_K=h^3/5$
 | $D$ | Zbiór indeksów komórek domeny | $1$ |
 | $\widehat K$ | Czworościan odniesienia | $1$ |
 
+#### Świeżość oszacowania błędu przy przekazaniu DG0
+
+Uzupełnienie równania `mapped-dg0-static-residual` w nocie 0100. FEM CPU oblicza moment i jego górną granicę dla tego samego stanu P1 albo P2 na wspólnej geometrii Q2 z powietrzem. Przed wyznaczeniem pola unieważnia poprzednią normę reszty i na czas pomiaru żąda jej wyznaczenia przez solver Poissona. Dla $G\succeq D>0$ i $\rho=\|Q\mathbf m-G\hat\phi\|_{D^{-1}}$ w $\mathrm{A\sqrt{m}}$ obowiązuje dotychczasowe $T_\mathrm{upper}\leq0{,}003\,\mathrm{A/m}$. Nieskończone, nieokreślone lub niedostępne $\rho$ wyklucza wydanie pomiaru. Nie wolno wykorzystać wartości z wcześniejszego stanu ani z rozwiązania stycznego.
+
+Po powodzeniu i po błędzie przywracamy wcześniejsze żądanie normy. Pozostałe obliczenia nie ponoszą dodatkowego kosztu. Pomiar nie wykonuje kroku PG-BB i nie zmienia współczynników ani tolerancji. Kontrakt Python → ProblemIR → FEM CPU pozostaje bez zmian. Zmiana obejmuje wyłącznie FEM CPU.
+
+W `backends/fem/cpu/mfem/` zakres żądania wyznacza `interactions/demag_poisson_runtime.hpp` (`ScopedPoissonErrorNorm`). Pomiar `relaxation/direct_energy_increment.cpp` (`mapped_dg0_stationarity`) korzysta z mechanizmu używanego przez `relaxation/relaxation_math.cpp` (`fresh_line_search_snapshot`). Publikację normy realizuje `interactions/demag_poisson_hypre.cpp` (`solve_demag_poisson_hypre`). Test `backends/fem/tests/mesh_space_preparation_contract.cpp` (`curved_cpu_admission_contract`) wymaga dla obu rzędów zgodności pomiaru z rozwiązaniem gęstym, świeżego rozwiązania, przywrócenia żądania w obu stanach i odmowy przy utracie $D^{-1}$. Sprawdzenie operatora w zarządzanym teście natywnym pozostaje niezależne od analizy źródeł i obliczeń gęstych.
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -2487,6 +2495,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-cuda-fields | `backends/fem/gpu/cuda/exchange/mapped_exchange.cpp` | `apply` | Obliczenie pola i energii | FEM GPU | `fem_cuda_mapped_exchange_contract` |
 | tet10-report-volume | `packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py` | `_build_mesh_statistics_report` | Miary i zewnętrzne ściany po końcowej klasyfikacji | Python / FEM | `test_quadratic_measures_and_exterior_incidence` |
 | tet10-report-lookup | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh_cell_geometry.rs` | `cell_geometry` | Odczyt miary geometrycznej z punktów Lagrange’a | Python / FEM | `curved_volume_and_histogram_use_the_same_geometry` |
+| tet10-poisson-guard | `backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp` | `mapped_dg0_stationarity` | Zakres pomiaru normy reszty DG0 i przywrócenie poprzedniego żądania | FEM CPU | `curved_cpu_admission_contract` |
+| tet10-poisson-norm | `backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp` | `solve_demag_poisson_hypre` | Wyznaczenie normy reszty rozwiązania bieżącego zadania | FEM CPU | `curved_cpu_admission_contract` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |

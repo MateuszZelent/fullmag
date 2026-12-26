@@ -29,6 +29,8 @@
 #include <cstdint>
 #include <string>
 #include <iostream>
+#include <iomanip>
+#include <sstream>
 #include <limits>
 #include <vector>
 
@@ -1027,6 +1029,46 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
             a[0] = 4.e-12;
             rejected(joint, "mapped DG0 must exclude exchange from air");
             a[0] = 0.;
+            enum class Measurement { Initial, Equilibrium, Perturbed, MissingBound };
+            const auto measure = [&](fullmag_fem_backend *subject, const char *label,
+                                     Measurement expected, bool requested) {
+                if (!subject) return false;
+                auto &poisson = subject->context.poisson_demag;
+                const bool saved = poisson.residual_dual_norm_requested;
+                const auto before = poisson.operator_lifecycle.apply_count;
+                poisson.residual_dual_norm_requested = requested;
+                poisson.last_residual_dual_norm = 1.; // A finite but stale certificate.
+                double torque = -1., upper = -1.;
+                const int rc = fullmag_fem_backend_mapped_dg0_stationarity_v1(
+                    subject, &torque, &upper);
+                const bool after = poisson.residual_dual_norm_requested;
+                poisson.residual_dual_norm_requested = saved;
+                const double residual = poisson.last_residual_dual_norm;
+                const auto applies = poisson.operator_lifecycle.apply_count - before;
+                const double initial_torque = order == 1 ? 442617.3848 : 479512.76105;
+                const bool ok = after == requested && applies == 1 &&
+                    (expected == Measurement::MissingBound
+                        ? rc == FULLMAG_FEM_ERR_UNAVAILABLE && !std::isfinite(residual) &&
+                          torque == -1. && upper == -1.
+                        : rc == FULLMAG_FEM_OK && std::isfinite(residual) &&
+                          residual >= 0. && residual != 1. &&
+                          torque >= 0. && upper >= torque && std::isfinite(upper) &&
+                          (expected == Measurement::Initial ? std::abs(torque-initial_torque) < .02
+                           : expected == Measurement::Equilibrium ? upper <= .003 : torque > .003));
+                if (!ok) {
+                    const char *why = rc == FULLMAG_FEM_OK ? nullptr
+                        : fullmag_fem_backend_last_error(subject);
+                    std::ostringstream report;
+                    report << std::setprecision(17) << "DG0 P" << order << ' ' << label
+                           << " rc=" << rc << " torque_Apm=" << torque << " upper_Apm=" << upper
+                           << " residual_dual_norm=" << residual << " applies=" << applies
+                           << " request=" << requested << " restored=" << after
+                           << " step=" << subject->context.state.step_count
+                           << " error=" << (why ? why : "(none)");
+                    std::cerr << report.str() << '\n';
+                }
+                return ok;
+            };
             auto *aux = fullmag_fem_backend_create_v5(&joint, nullptr);
             if (!aux) {
                 check(false, fullmag_fem_backend_last_error(nullptr));
@@ -1075,10 +1117,11 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
                 const auto inspect = [&]() {
                     return fullmag_fem_backend_mapped_dg0_stationarity_v1(aux, &torque, &upper);
                 };
-                const double expected = order == 1 ? 442617.3848 : 479512.76105;
-                check(inspect() == FULLMAG_FEM_OK && std::abs(torque-expected) < .02 &&
-                      upper >= torque && state.state.m_xyz == initial && !state.state.step_count,
-                      "fresh DG0 torque must agree with the independent dense solve");
+                for (bool requested : {false, true}) {
+                    check(measure(aux, "initial", Measurement::Initial, requested) &&
+                          state.state.m_xyz == initial && !state.state.step_count,
+                          "fresh DG0 torque must agree with the independent dense solve");
+                }
                 fullmag_fem_step_stats stats{};
                 state.relaxation.step_size = 1.e-8;
                 check(fullmag::fem::context_snapshot_stats_mfem(state, stats, detail) &&
@@ -1109,9 +1152,14 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
                       "mapped DG0 PG-BB must prove strict descent");
                 const auto accepted = state.state.m_xyz;
                 state.poisson_demag.error_inverse_diagonal.clear();
-                check(inspect() != FULLMAG_FEM_OK && pg() != FULLMAG_FEM_OK &&
-                      state.state.step_count == 1 && state.state.m_xyz == accepted && !proof.available,
-                      "an unavailable Poisson bound forbids both handoff and a new step");
+                for (bool requested : {false, true}) {
+                    check(measure(aux, "no bound", Measurement::MissingBound, requested) &&
+                          state.state.step_count == 1 && state.state.m_xyz == accepted,
+                          "DG0 handoff must reject stale evidence and restore the request on failure");
+                }
+                check(pg() != FULLMAG_FEM_OK && state.state.step_count == 1 &&
+                      state.state.m_xyz == accepted && !proof.available,
+                      "an unavailable Poisson bound forbids a new step");
                 fullmag_fem_backend_destroy(aux);
             }
 
@@ -1151,9 +1199,8 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
             }
             local.initial_magnetization_xyz = equilibrium.data();
             local.demag_solver.relative_tolerance = 1.e-14;
-            const auto verify = [&](bool stationary) {
+            const auto verify = [&](const char *label, bool stationary) {
                 auto *candidate = fullmag_fem_backend_create_v5(&joint, nullptr);
-                double torque = 0., upper = 0.;
                 auto invalid = equilibrium;
                 invalid[12] += 1.e-10;
                 check(candidate && fullmag_fem_backend_upload_magnetization_f64(
@@ -1168,10 +1215,9 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
                           candidate, equilibrium.data(), equilibrium.size()) == FULLMAG_FEM_OK &&
                       candidate->context.state.m_xyz == equilibrium,
                       "an exact DG0 upload must preserve all control values");
-                check(candidate && fullmag_fem_backend_mapped_dg0_stationarity_v1(
-                          candidate, &torque, &upper) == FULLMAG_FEM_OK &&
-                      torque >= 0. && upper >= torque && std::isfinite(upper) &&
-                      (stationary ? upper <= .003 : torque > .003) &&
+                const auto expected = stationary ? Measurement::Equilibrium : Measurement::Perturbed;
+                check(measure(candidate, label, expected, false) &&
+                      candidate->context.state.m_xyz == equilibrium &&
                       candidate->context.state.step_count == 0,
                       "DG0 handoff requires stationarity for this field and this material");
                 if (stationary) {
@@ -1185,15 +1231,15 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
                 }
                 if (candidate) fullmag_fem_backend_destroy(candidate);
             };
-            verify(true);
+            verify("equilibrium", true);
             local.external_field_am[2] += 100.;
-            verify(false);
+            verify("Hz +100 A/m", false);
             local.external_field_am[2] -= 100.;
             a[11] *= 1.1;
-            verify(false);
+            verify("A +10%", false);
             a[11] = 7.e-12;
             ms[12] *= .9;
-            verify(false);
+            verify("Ms -10%", false);
             ms[12] = 8.e5;
             auto scaled_vertices = vertices;
             auto scaled_points = points;
@@ -1202,7 +1248,7 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
             topology.nodes_xyz = scaled_vertices.data();
             topology.geometry_points_m = scaled_points.data();
             local.hmax *= 1.01;
-            verify(false);
+            verify("geometry +1%", false);
         }
         auto *handle = fullmag_fem_backend_create_v5(&request, nullptr);
         if (!handle) {
