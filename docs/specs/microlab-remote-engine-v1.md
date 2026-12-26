@@ -68,8 +68,12 @@ lub sekwencji etapów. Obowiązuje również walidacja konkretnego modelu.
 
 ### Jeden runner dla kilku lokalnych sesji
 
-1. Wejdź w **HOME → MicroLab → Shared runners**. Wyszukaj projekt z dostępnym
-   scratch, wybierz partycję, zasoby, czas i limit bezczynności. Naciśnij
+1. Wejdź w **HOME → MicroLab → Shared runners**. Wybierz partycję, zasoby,
+   czas i limit bezczynności. Projekt PCSS jest opcjonalny. Wybierz projekt
+   z dostępnym scratch, aby wyniki sesji trafiły do niego, albo **No PCSS project**,
+   aby wyniki po zakończeniu zostały automatycznie zsynchronizowane z lokalnym
+   Fullmagiem. W obu przypadkach klient weryfikuje manifest i pliki, zapisuje
+   wyniki lokalnie i dopiero potem wysyła ACK. Naciśnij
    **Check availability**. Przy pierwszym odczycie obrazu MicroLab sprawdza
    jego sumę SHA-256. Fullmag odświeża wtedy dostępność co 10 sekund przez
    maksymalnie 15 minut. Zmiana projektu lub partycji przerywa sprawdzanie
@@ -106,7 +110,7 @@ Po wymuszonym zakończeniu zadania przez Slurm limit nie przedłuża przydziału
 Link do HOME może zawierać ustawienia sprzętowe, np.
 `/home/microlab#shared-runner?partition=proxima&cpus=24&memory=128&hours=72`.
 Fullmag sprawdza je względem katalogu partycji i zakresów formularza.
-Projekt, dostęp do konta i limit bezczynności pozostają pod kontrolą użytkownika.
+Projekt (lub jego brak), dostęp do konta i limit bezczynności pozostają pod kontrolą użytkownika.
 Otwarcie takiego linku nie wysyła rezerwacji.
 
 Wymagany jest lokalny backend linuksowy (również Docker w WSL) i MicroLab

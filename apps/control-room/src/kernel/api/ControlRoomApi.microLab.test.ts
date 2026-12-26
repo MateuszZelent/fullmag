@@ -65,6 +65,20 @@ describe("MicroLab through the Fullmag API", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(7);
   });
 
+  it("omits a personal project from readiness and sends null when reserving", async () => {
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({}, { headers: { "x-api-contract-version": "1.0.0" } }));
+    const api = new ControlRoomApi({ baseUrl: "http://localhost:3217", fetchImpl });
+    await api.microLab.runners.readiness(handle, null, "standard");
+    const body = { request_id: crypto.randomUUID(), project_id: null, partition: "standard" as const,
+      name: "Personal", num_cpus: 10, memory_gb: 24, time_limit: "00:30:00", idle_seconds: 300 };
+    await api.microLab.runners.reserve(handle, body);
+    const [[url], [, request]] = fetchImpl.mock.calls;
+    expect(new URL(String(url)).searchParams.has("project_id")).toBe(false);
+    expect(new URL(String(url)).searchParams.get("partition")).toBe("standard");
+    expect(await new Response(request?.body).json()).toEqual(body);
+  });
+
   it("blocks MicroLab operations when disabled while allowing local session cleanup", async () => {
     microLabModule.setEnabled(false);
     const fetchImpl = vi.fn(async () =>

@@ -102,7 +102,10 @@ export async function routeStudyCompute(
       }
       if (!handle || !state.auth_preflight.signed_in) return settings("Sign in to MicroLab before computing on PCSS.");
       const projectId = policy.pcss_defaults.project_id;
-      if (!projectId) return settings("Choose a MicroLab project in Compute Engine.");
+      if ((!remoteTargets.has("pcss_runner") && !projectId) ||
+          (projectId != null && (!Number.isSafeInteger(projectId) || projectId < 1))) {
+        return settings("Choose a valid MicroLab project in Compute Engine.");
+      }
       let reservationId: string | undefined;
       if (remoteTargets.has("pcss_runner") && !policy.runner_id) {
         return settings("Choose an active shared runner in Compute Engine before computing.");
@@ -139,7 +142,7 @@ export async function routeStudyCompute(
       lastIntents.set(api, intents);
       const detail = await api.createRun(handle, {
         name: "Study · revision " + revision,
-        project_id: projectId,
+        ...(projectId == null ? {} : { project_id: projectId }),
         workspace_project_id: sessionId,
         ...(reservationId ? { reservation_id: reservationId } : {}),
         current_study: { session_id: sessionId, scene_revision: revision, request_id: requestId },

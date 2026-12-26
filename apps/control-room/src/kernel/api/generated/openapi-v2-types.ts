@@ -24706,7 +24706,7 @@ export interface components {
             lanes: string[];
             partition: components["schemas"]["MicroLabRunnerPartition"];
             /** Format: int64 */
-            project_id: number;
+            project_id: number | null;
             /** Format: int32 */
             protocol: number;
             reasons: string[];
@@ -24731,7 +24731,7 @@ export interface components {
             num_cpus: number;
             partition: components["schemas"]["MicroLabRunnerPartition"];
             /** Format: int64 */
-            project_id: number;
+            project_id: number | null;
             /** Format: uuid */
             request_id: string;
             time_limit: string;
@@ -24780,7 +24780,7 @@ export interface components {
             pending_deliveries: number;
             profile: string;
             /** Format: int64 */
-            project_id: number;
+            project_id: number | null;
             queued_at: string;
             /** Format: int32 */
             ready_count: number;
@@ -38337,7 +38337,7 @@ export interface operations {
     platform_get_platform_microlab_runners_readiness: {
         parameters: {
             query: {
-                project_id: number;
+                project_id?: number;
                 partition: components["schemas"]["MicroLabRunnerPartition"];
             };
             header: {

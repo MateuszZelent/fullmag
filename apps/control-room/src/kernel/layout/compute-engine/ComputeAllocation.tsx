@@ -135,7 +135,7 @@ export function ComputeAllocation({
           {selectedRunner ? (
             <div className="fm-ce__runner-summary" role="status">
               <strong>{selectedRunner.name} · task {selectedRunner.task_id}</strong>
-              <p>Project {selectedRunner.project_id} · {runnerPartitionLabel(selectedRunner)} · {selectedRunner.configuration.num_cpus} CPU · {selectedRunner.configuration.memory_gb} GB · {selectedRunner.configuration.time_limit}</p>
+              <p>{selectedRunner.project_id == null ? "No PCSS project · results sync locally" : `Project ${selectedRunner.project_id}`} · {runnerPartitionLabel(selectedRunner)} · {selectedRunner.configuration.num_cpus} CPU · {selectedRunner.configuration.memory_gb} GB · {selectedRunner.configuration.time_limit}</p>
               <RunnerImageIdentity compact image={selectedImage} />
               <p>{runnerProgress(selectedRunner)} · {selectedRunner.ready_count} waiting · {selectedRunner.staging_count} preparing · {selectedRunner.pending_deliveries} {selectedRunner.pending_deliveries === 1 ? "result" : "results"} to collect{runnerRemainingLabel(selectedRunner.remaining_seconds) ? ` · ${runnerRemainingLabel(selectedRunner.remaining_seconds)}` : ""}</p>
               <RunnerCapabilityGroups
