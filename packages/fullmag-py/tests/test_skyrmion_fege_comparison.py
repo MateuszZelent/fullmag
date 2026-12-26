@@ -93,3 +93,86 @@ def test_downloads_match_the_current_examples_and_reports(tmp_path):
             assert public.namelist() == rebuilt.namelist()
             for item in public.namelist():
                 assert public.read(item) == rebuilt.read(item)
+
+
+def test_two_nm_inputs_and_public_reports(tmp_path, monkeypatch):
+    import hashlib
+
+    folder = DATA / "two-nm"
+    record = MODEL["read"](folder, "runs.json")
+    runs = record["runs"]
+    assert set(runs) == {"s8a", "s8b", "fig3c", "open_fdm", "open_fem"}
+    assert record["reference_sha256"] == hashlib.sha256((DATA / "song-figures.json").read_bytes()).hexdigest()
+    for name in ("open-track.csv", "periodic.csv"):
+        assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == record["csv_sha256"][name]
+    for key, run in runs.items():
+        report = (folder / f"{key}.skyrmion.json").read_bytes()
+        assert hashlib.sha256(report).hexdigest() == run["report_sha256"]
+        backend = "fem" if key == "open_fem" else "fdm"
+        assert run["resolved"] == dict(backend=backend, device="gpu", precision="double", mode="strict")
+        assert run["resolved"].items() <= run["requested"].items()
+        assert [item["stage"] for item in run["stages"]] == ["relax", "pulse", "free"]
+        assert all(item["status"] == "completed" for item in run["stages"])
+
+    monkeypatch.syspath_prepend(str(ROOT / "examples"))
+    model = runpy.run_path(str(ROOT / "examples" / "prepare_fege_2nm.py"))
+    cases = ("s8a", "s8b", "fig3c")
+    assert len({runs[k]["field_sha256"]["initial"] for k in cases}) == 1
+    assert len({runs[k]["mask_sha256"] for k in cases}) == 1
+    for key, current in zip(cases, (9.5, 38., 57.)):
+        run = runs[key]
+        fresh = model["prepare"](tmp_path, current_ga=current, seed=2954, shell=2, k=20000, shift=435)
+        original = fresh.read_bytes().replace(fresh.stem.encode(), run["name"].encode())
+        assert hashlib.sha256(original).hexdigest() == run["script_sha256"]
+
+
+def test_two_nm_distinguishes_calibration_and_open_track_errors():
+    result = MODEL["two_nm_comparison"](DATA)
+    assert result["samples"] == 83
+    assert result["mae_nm"] == pytest.approx(4.832, abs=0.001)
+    assert result["over_10_nm"] == 14
+    pair = result["open_track"]
+    assert pair["failed_times_ns"] == [12.5, 15.0]
+    assert pair["dx_gap_nm"][2] == pytest.approx(0.295, abs=0.001)
+    assert pair["dx_gap_nm"][-1] == pytest.approx(1.113, abs=0.001)
+    assert pair["max_abs_local_Q_plus_one"] < 0.001
+    assert pair["max_abs_plane_Q_plus_one"] > 0.15
+    with pytest.raises(ValueError, match="continuous"):
+        MODEL["trace"](DATA / "two-nm", "open_fem")
+
+
+def test_two_nm_comparison_rejects_nonfinite_positions_and_unpaired_clocks(tmp_path):
+    import csv
+    import shutil
+
+    folder = tmp_path / "two-nm"
+    shutil.copytree(DATA / "two-nm", folder)
+    shutil.copyfile(DATA / "song-figures.json", tmp_path / "song-figures.json")
+    path = folder / "open-track.csv"
+    with path.open(newline="") as stream:
+        samples = list(csv.DictReader(stream))
+    for key, bad in (("t_ns", "6.0"), ("x_nm", "NaN")):
+        rows = copy.deepcopy(samples)
+        rows[9][key] = bad
+        with path.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+            writer.writeheader()
+            writer.writerows(rows)
+        with pytest.raises(ValueError, match="open-track"):
+            MODEL["two_nm_comparison"](tmp_path)
+
+
+def test_periodic_table_and_download_use_the_same_two_nm_data():
+    from zipfile import ZipFile
+
+    reference = MODEL["read"](DATA, "song-figures.json")
+    table = np.loadtxt(DATA / "two-nm" / "periodic.csv", delimiter=",", skiprows=1)
+    assert len(table) == 83
+    with ZipFile(DATA / "fege-validation.zip") as archive:
+        assert "prepare_fege_2nm.py" in archive.namelist()
+        for key, current in (("s8a", 9.5), ("s8b", 38.), ("fig3c", 57.)):
+            file = f"two-nm/{key}.skyrmion.json"
+            assert archive.read("reports/" + file) == (DATA / file).read_bytes()
+            *_, times, target, delta = MODEL["two_nm_trace"](DATA, key, reference)
+            expected = np.column_stack((times, target, target + delta, delta))
+            np.testing.assert_allclose(table[table[:, 0] == current, 1:5], expected, atol=1e-8)
