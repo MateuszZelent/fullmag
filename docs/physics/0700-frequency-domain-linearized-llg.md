@@ -1111,6 +1111,12 @@ samo osiągnięcie limitu kroków nie wystarcza. Przy braku dowodu przerywamy
 przekazanie. Na geometrii kwadratowej dodatkowo obowiązuje zgodność
 modelu oraz świeży pomiar momentu w operatorze RF z progiem
 $0{,}003\,\mathrm{A/m}$, również po zatrzymaniu na plateau energii.
+Ten sam dowód zakończenia obowiązuje dla jawnego połączenia etapów P1,
+gdy plan wciąż zawiera żądanie relaksacji. Zapisany port wejściowy
+ani brak metadanych o zamianie na `provided` nie zwalniają z kontroli.
+Na liniowym P1 z jawnym połączeniem zachowujemy dostępne algorytmy
+relaksacji. W parze z automatycznym przekazaniem oraz przy zakrzywionej
+geometrii wymagany jest PG-BB.
 Te reguły dotyczą wymuszenia i nie zmieniają certyfikacji modów własnych.
 
 ### Dwa małe wzorce odpowiedzi na tej samej siatce

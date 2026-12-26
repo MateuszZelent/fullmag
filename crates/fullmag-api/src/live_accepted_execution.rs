@@ -3729,12 +3729,17 @@ fn prepare_live_accepted_with_session_dir(
                 .map_err(|error| unsupported(error.to_string()))?;
             let step = study.steps.iter_mut().find(|step| step.step_id == execution_step.step_id)
                 .ok_or_else(|| ApiError::internal("missing response step for output binding"))?;
-            if plan.equilibrium == fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-                && step.inputs.is_empty()
-            {
-                return Err(unsupported(
-                    "accepted driven response with equilibrium='relax' requires a preceding Relax step input in the Study".into(),
-                ));
+            if crate::accepted_fem_frequency_response_worker::requires_relaxation_proof(
+                problem, &plan.equilibrium,
+            ) {
+                let source = crate::accepted_fem_frequency_response_worker::relaxed_source_step(
+                    &step.inputs, step.initial_state_overlay.is_some(),
+                ).map_err(|error| unsupported(error.to_string()))?;
+                if !step.completion_dependencies.iter().any(|id| id == source) {
+                    return Err(unsupported(
+                        "accepted driven response with equilibrium='relax' requires a preceding Relax step input in the Study".into(),
+                    ));
+                }
             }
             if !matches!(step.acceptance, fullmag_authoring::StudyAcceptancePolicy::Any)
                 || initial_state.is_some()

@@ -118,9 +118,15 @@ fn validate_terminal_frequency_count(
     Ok(completed)
 }
 
-fn requires_relaxation_proof(problem: &fullmag_ir::ProblemIR) -> bool {
-    problem.problem_meta.runtime_metadata.get("frequency_response_equilibrium_request")
-        .and_then(serde_json::Value::as_str) == Some("relaxed_initial_state")
+pub(crate) fn requires_relaxation_proof(
+    problem: &fullmag_ir::ProblemIR,
+    equilibrium: &fullmag_ir::EquilibriumSourceIR,
+) -> bool {
+    use fullmag_ir::{EquilibriumSourceIR::RelaxedInitialState, StudyIR};
+    matches!(equilibrium, RelaxedInitialState)
+        || matches!(&problem.study, StudyIR::FrequencyResponse { equilibrium: RelaxedInitialState, .. })
+        || problem.problem_meta.runtime_metadata.get("frequency_response_equilibrium_request")
+            .and_then(serde_json::Value::as_str) == Some("relaxed_initial_state")
 }
 
 pub(crate) fn relaxed_source_step(
@@ -138,16 +144,19 @@ pub(crate) fn relaxed_source_step(
             data_kind: StudyPortDataKind::State,
             source: StudyInputSource::StepOutput { step_id, port, case_id },
         }] if port_id == "initial_state" && port == "final_state" && case_id == "default" => Ok(step_id),
-        _ => bail!("equilibrium_source='relax' requires one mandatory StepOutput from PG-BB final_state/default"),
+        _ => bail!("equilibrium_source='relax' requires one mandatory StepOutput from Relax final_state/default"),
     }
 }
 
-fn matching_pg_bb_plan(fem: &fullmag_ir::FemPlanIR, response_order: u32) -> bool {
+fn matching_relaxation_plan(
+    fem: &fullmag_ir::FemPlanIR, response_order: u32, require_pg_bb: bool,
+) -> bool {
     matches!(response_order, 1 | 2)
         && fem.fe_order == response_order
         && fem.mechanics.is_none()
         && fem.relaxation.as_ref().is_some_and(|control|
-            control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb)
+            (!require_pg_bb && response_order == 1)
+                || control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb)
 }
 
 fn check_relaxation_dependency(
@@ -172,16 +181,20 @@ fn check_relaxation_dependency(
     else {
         bail!("equilibrium_source='relax' requires a FEM relaxation and FEM driven response");
     };
+    // Older explicit linear P1 graphs retain the typed request. Validate
+    // their producer and completion without narrowing the relaxation method.
+    let require_pg_bb = rf.mesh.quadratic_geometry.is_some()
+        || rf.equilibrium != fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
     if !source.enabled
         || !matches!(&source.status, fullmag_plan::StudyStepLoweringStatus::Planned)
         || !matches!(&source.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
         || !source.outputs.iter().any(|p| p.port_id == "final_state" && p.data_kind == StudyPortDataKind::State)
         || plan.common.resolved_backend != BackendTarget::Fem
-        || !matching_pg_bb_plan(fem, rf.fe_order)
+        || !matching_relaxation_plan(fem, rf.fe_order, require_pg_bb)
         || rf.mechanical_plan.is_some()
-        || rf.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided
+        || !rf.supports_accepted_equilibrium()
     {
-        bail!("equilibrium_source='relax' requires a planned magnetic FEM PG-BB final_state of the same order");
+        bail!("equilibrium_source='relax' requires a matching FEM relaxation (PG-BB for mapped or converted states)");
     }
     Ok(())
 }
@@ -205,7 +218,7 @@ fn verify_relaxed_final_state(
     }
     // Both digests cover every component as little-endian f64, before magnetic compaction.
     if input.values_sha256 != equilibrium_sha256 {
-        bail!("the driven equilibrium coefficients differ from PG-BB final_state");
+        bail!("the driven equilibrium coefficients differ from Relax final_state");
     }
     let artifact = &input.artifact;
     let published = catalog.entries.iter().filter(|entry| {
@@ -225,16 +238,16 @@ fn verify_relaxed_final_state(
                 output.step_id == step_id && output.port_id == "final_state" && output.case_id == "default"
             })
     }) {
-        bail!("the accepted PG-BB attempt does not pin the consumed final_state");
+        bail!("the accepted Relax attempt does not pin the consumed final_state");
     }
     let mut manifests = published.filter(|entry| entry.artifact_type == "study_output_manifest");
-    let pin = manifests.next().context("missing PG-BB output manifest")?;
+    let pin = manifests.next().context("missing Relax output manifest")?;
     if manifests.next().is_some() || pin.object_ref.as_deref() != Some(pin.content_sha256.as_str()) {
-        bail!("ambiguous or unpinned PG-BB output manifest");
+        bail!("ambiguous or unpinned Relax output manifest");
     }
     let bytes = store.cas().get_bounded(
         &pin.content_sha256, fullmag_session::MAX_TERMINAL_CATALOG_METADATA_BYTES,
-    )?.context("PG-BB output manifest is missing from CAS")?;
+    )?.context("Relax output manifest is missing from CAS")?;
     let manifest = fullmag_runtime_control::read_study_output_manifest_projection(&bytes)?;
     if manifest.run_id != catalog.run_id || manifest.task_id != task.task_id
         || manifest.step_id != step_id || manifest.attempt_id != pin.attempt_id
@@ -246,22 +259,22 @@ fn verify_relaxed_final_state(
                 && out.codec_version == artifact.codec_version
         })
     {
-        bail!("PG-BB output manifest does not bind the exact consumed final_state");
+        bail!("Relax output manifest does not bind the exact consumed final_state");
     }
-    let source = manifest.accepted_state_ref.as_ref().context("PG-BB final_state has no accepted identity")?;
+    let source = manifest.accepted_state_ref.as_ref().context("Relax final_state has no accepted identity")?;
     let evidence = crate::accepted_field_materialization_worker::terminal_completion_for_final_state(
         store, catalog, task, step_id, source, &artifact.object_ref,
-    ).context("equilibrium_source='relax' has no unique valid completion proof for this PG-BB final_state")?;
+    ).context("equilibrium_source='relax' has no unique valid completion proof for this Relax final_state")?;
     if evidence.clock.accepted_step != input.producer_step
         || evidence.clock.time_seconds.to_bits() != input.producer_time_s.to_bits()
         || evidence.solver_dt_s.to_bits() != input.producer_solver_dt_s.to_bits()
     {
-        bail!("PG-BB completion clock differs from the consumed final_state");
+        bail!("Relax completion clock differs from the consumed final_state");
     }
     let completion = &evidence.completion;
     if !completion.qualifies_driven_equilibrium() {
         bail!(
-            "PG-BB did not converge for equilibrium_source='relax': reason={:?}, metric={:?}, value={:?}, threshold={:?}",
+            "Relax did not converge for equilibrium_source='relax': reason={:?}, metric={:?}, value={:?}, threshold={:?}",
             completion.reason, completion.metric, completion.metric_value, completion.threshold,
         );
     }
@@ -355,7 +368,10 @@ pub(crate) fn prepare(
     {
         bail!("driven response requires exactly one native H1 preparation certificate");
     }
-    let (execution_plan, relaxed_input) = if requires_relaxation_proof(&step.problem) {
+    let BackendPlanIR::FemFrequencyResponse(request) = &step.execution_plan.backend_plan else {
+        bail!("missing accepted FEM driven-response plan");
+    };
+    let (execution_plan, relaxed_input) = if requires_relaxation_proof(&step.problem, &request.equilibrium) {
         let predecessor = relaxed_source_step(
             &step.study_inputs,
             step.initial_state_overlay.is_some() || study_step.initial_state_overlay.is_some(),
@@ -364,9 +380,9 @@ pub(crate) fn prepare(
         let materialized = fullmag_runtime_control::materialize_accepted_worker_execution_plan_with_source(
             store, step,
         )?;
-        let source = materialized.state_input.context("missing materialized PG-BB final_state")?;
+        let source = materialized.state_input.context("missing materialized Relax final_state")?;
         if source.input_port != step.study_inputs[0] {
-            bail!("materialized PG-BB final_state differs from the accepted dependency");
+            bail!("materialized Relax final_state differs from the accepted dependency");
         }
         (materialized.execution_plan, Some((predecessor, source)))
     } else {
@@ -396,10 +412,10 @@ pub(crate) fn prepare(
     if let Some((predecessor, source)) = relaxed_input {
         let run_id = step.claim.run_id.as_str();
         let task_id = fullmag_session::task_id_for_study_step(run_id, predecessor)?;
-        let run = store.read_run_catalog(run_id)?.context("missing accepted PG-BB run catalog")?;
+        let run = store.read_run_catalog(run_id)?.context("missing accepted Relax run catalog")?;
         let task = run.tasks.iter().find(|t| t.task_id == task_id)
-            .context("missing PG-BB task in the accepted run")?;
-        let artifacts = store.read_artifact_catalog(run_id)?.context("missing PG-BB artifact catalog")?;
+            .context("missing Relax task in the accepted run")?;
+        let artifacts = store.read_artifact_catalog(run_id)?.context("missing Relax artifact catalog")?;
         verify_relaxed_final_state(store, task, &artifacts, predecessor, &source, &descriptor.equilibrium_sha256)?;
     }
     let plan_digest = if step.resolved_input.plan_fingerprint.starts_with("sha256:") {
@@ -1103,12 +1119,17 @@ mod tests {
     #[test]
     fn only_a_relaxed_request_requires_the_unmodified_step_output() {
         let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
-        assert!(!requires_relaxation_proof(&problem));
+        use fullmag_ir::EquilibriumSourceIR::{Provided, RelaxedInitialState};
+        assert!(!requires_relaxation_proof(&problem, &Provided));
+        // A P1 explicit graph can retain the typed request. A missing
+        // conversion marker must not let it bypass the terminal proof.
+        assert!(requires_relaxation_proof(&problem, &RelaxedInitialState));
         let key = "frequency_response_equilibrium_request";
         problem.problem_meta.runtime_metadata.insert(key.into(), serde_json::json!("provided"));
-        assert!(!requires_relaxation_proof(&problem));
+        assert!(!requires_relaxation_proof(&problem, &Provided));
+        assert!(requires_relaxation_proof(&problem, &RelaxedInitialState));
         problem.problem_meta.runtime_metadata.insert(key.into(), serde_json::json!("relaxed_initial_state"));
-        assert!(requires_relaxation_proof(&problem));
+        assert!(requires_relaxation_proof(&problem, &Provided));
 
         let port = final_state_port();
         assert_eq!(relaxed_source_step(&[port.clone()], false).unwrap(), "step");
@@ -1147,12 +1168,14 @@ mod tests {
                     max_steps: Some(100), max_relaxation_time_s: None,
                 },
             });
-            assert!(matching_pg_bb_plan(&producer, order));
-            assert!(!matching_pg_bb_plan(&producer, 3 - order));
+            assert!(matching_relaxation_plan(&producer, order, true));
+            assert!(!matching_relaxation_plan(&producer, 3 - order, true));
             producer.relaxation.as_mut().unwrap().algorithm = RelaxationAlgorithmIR::LlgOverdamped;
-            assert!(!matching_pg_bb_plan(&producer, order));
+            assert!(!matching_relaxation_plan(&producer, order, true));
+            assert_eq!(matching_relaxation_plan(&producer, order, false), order == 1);
             producer.relaxation = None;
-            assert!(!matching_pg_bb_plan(&producer, order));
+            assert!(!matching_relaxation_plan(&producer, order, true));
+            assert!(!matching_relaxation_plan(&producer, order, false));
         }
     }
 
