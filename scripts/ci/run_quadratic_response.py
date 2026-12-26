@@ -59,9 +59,16 @@ def check_auto(data):
 def check_two_level(data, *, coupled=False, ras=False):
     request = "bernstein_poisson_ras" if ras else "bernstein_poisson" if coupled else "bernstein_two_level"
     applied = request + "_right" if coupled else "bernstein_p2_p1_gs_right"
+    if not ras and any(key.startswith("bernstein_ras_") for key in data):
+        raise ValueError("Unexpected restricted Schwarz diagnostics")
     if ras and (not coupled or positive_count(data, "bernstein_ras_parts") != 1
-                or positive_count(data, "bernstein_ras_max_dofs") != 351):
-        raise ValueError("Wrong restricted Schwarz subdomain for the 63-site shell")
+                or positive_count(data, "bernstein_ras_max_dofs") != 351
+                or positive_count(data, "bernstein_ras_cached_parts") != 1
+                or type(data.get("bernstein_ras_refactor_count")) is not int
+                or data["bernstein_ras_refactor_count"] != 0
+                or not positive_count(data, "bernstein_poisson_workspace_bytes")
+                <= positive_count(data, "bernstein_ras_peak_estimate_bytes") <= (5 << 30)):
+        raise ValueError("Wrong restricted Schwarz subdomain or memory report for the 63-site shell")
     if coupled and (positive_count(data, "bernstein_poisson_free_dofs") != 225
                     or positive_count(data, "bernstein_poisson_coarse_dofs") != 16
                     or positive_count(data, "bernstein_poisson_workspace_bytes") > (5 << 30)):

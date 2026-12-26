@@ -1254,7 +1254,34 @@ fn bernstein_two_level_rejects_missing_or_inconsistent_execution_proof() {
     assert!(ras(&patch).is_err());
     patch["bernstein_ras_parts"] = 1.into();
     patch["bernstein_ras_max_dofs"] = 40.into();
+    assert!(ras(&patch).is_err());
+    patch["bernstein_ras_cached_parts"] = 1.into();
+    patch["bernstein_ras_refactor_count"] = 0.into();
+    patch["bernstein_ras_peak_estimate_bytes"] = 32768.into();
     assert!(ras(&patch).is_ok());
+    for (key, wrong) in [
+        ("bernstein_ras_cached_parts", 2u64),
+        ("bernstein_ras_refactor_count", 1),
+        ("bernstein_ras_peak_estimate_bytes", 16383),
+        ("bernstein_ras_peak_estimate_bytes", (5 << 30) + 1),
+    ] {
+        let mut bad = patch.clone();
+        bad[key] = wrong.into();
+        assert!(ras(&bad).is_err(), "{key}");
+        let mut leaked = v5.clone();
+        leaked[key] = patch[key].clone();
+        assert!(coupled(&leaked).is_err(), "{key}");
+        let mut stale = d.clone();
+        stale[key] = patch[key].clone();
+        assert!(check(&stale).is_err(), "{key}");
+    }
+    let mut streamed = patch.clone();
+    streamed["bernstein_ras_cached_parts"] = 0.into();
+    assert!(ras(&streamed).is_err());
+    streamed["bernstein_ras_refactor_count"] = 8.into();
+    assert!(ras(&streamed).is_ok());
+    streamed["bernstein_ras_refactor_count"] = 7.into();
+    assert!(ras(&streamed).is_err());
     assert!(coupled(&patch).is_err());
     patch["bernstein_ras_max_dofs"] = 41.into();
     assert!(ras(&patch).is_err());

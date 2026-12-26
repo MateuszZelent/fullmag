@@ -1923,6 +1923,16 @@ fn verify_bernstein_two_level_provenance(
     {
         return Err(invalid());
     }
+    let ras_keys = [
+        "bernstein_ras_parts",
+        "bernstein_ras_max_dofs",
+        "bernstein_ras_cached_parts",
+        "bernstein_ras_refactor_count",
+        "bernstein_ras_peak_estimate_bytes",
+    ];
+    if selection != Pc::BernsteinPoissonRas && ras_keys.iter().any(|&key| d.get(key).is_some()) {
+        return Err(invalid());
+    }
     if coupled {
         for key in ["bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
                     "bernstein_poisson_workspace_bytes"] {
@@ -1937,17 +1947,25 @@ fn verify_bernstein_two_level_provenance(
         if selection == Pc::BernsteinPoissonRas {
             let parts = d["bernstein_ras_parts"].as_u64().ok_or_else(invalid)?;
             let max_dofs = d["bernstein_ras_max_dofs"].as_u64().ok_or_else(invalid)?;
+            let cached = d["bernstein_ras_cached_parts"].as_u64().ok_or_else(invalid)?;
+            let peak = d["bernstein_ras_peak_estimate_bytes"].as_u64().ok_or_else(invalid)?;
+            let retained = d["bernstein_poisson_workspace_bytes"].as_u64().ok_or_else(invalid)?;
+            // A successful GMRES application, including a probe, visits every core once.
+            let applies = d["right_preconditioner_apply_count"].as_u64().ok_or_else(invalid)?;
+            let expected = parts.checked_sub(cached)
+                .and_then(|missing| missing.checked_mul(applies))
+                .ok_or_else(invalid)?;
             let rows = rows as u64;
             if parts < rows.div_ceil(400) || parts > rows || max_dofs < 2 * rows.div_ceil(parts)
                 || max_dofs > free.saturating_add(rows.saturating_mul(2))
+                || !(retained..=(5u64 << 30)).contains(&peak)
+                || d["bernstein_ras_refactor_count"].as_u64() != Some(expected)
             {
                 return Err(invalid());
             }
-            for key in ["bernstein_ras_parts", "bernstein_ras_max_dofs"] {
+            for key in ras_keys {
                 runtime.extra_fields.insert(key.to_owned(), d[key].clone());
             }
-        } else if d.get("bernstein_ras_parts").is_some() || d.get("bernstein_ras_max_dofs").is_some() {
-            return Err(invalid());
         }
         for key in ["bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
                     "bernstein_poisson_workspace_bytes"] {

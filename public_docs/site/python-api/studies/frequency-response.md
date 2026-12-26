@@ -185,8 +185,11 @@ Use a single uniform magnetic body on the shared quadratic mesh.
 This experimental option uses oneMKL for local solves in RAM. Each
 core contains up to 400 magnetic coefficients and has one layer of
 overlap. The correction has a 5 GiB budget including estimated factor
-storage. Missing oneMKL or an exceeded budget stops preparation. There
-is no disk-backed factorization or substitution of another method.
+storage. When only some factors fit, the solver rebuilds the others
+in RAM on every application. Check `bernstein_ras_cached_parts` and
+`bernstein_ras_refactor_count` to assess the extra work. Missing oneMKL
+or insufficient space for one local solve stops preparation. The
+physical operator and GMRES bases need additional RAM.
 See {doc}`/numerical-methods/frequency-domain/response-solver` for how
 the overlap and the returned correction are defined.
 

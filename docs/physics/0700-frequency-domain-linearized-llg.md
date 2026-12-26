@@ -1359,13 +1359,28 @@ Na każdym podobszarze rozwiązujemy główny podukład macierzy sprzężonej
 z ograniczoną prawą stroną i zerowym przedłużeniem na zewnątrz.
 Zapisujemy wyłącznie obie składowe magnetyczne rdzenia. Każda para
 trafia do korekcji dokładnie raz. Globalną resztę wyznacza pełny
-operator fizyczny. Lokalne rozkłady LU są stałe dla danego punktu
-i pozostają w RAM. Wariant wymaga CPU z oneMKL, bez obliczeń na dysku.
-Obowiązuje limit 5 GiB dla danych korekcji z uwzględnieniem oszacowań
-pamięci rozkładów. Raport obejmuje liczbę podobszarów i maksymalny
-rozmiar lokalnego układu zespolonego. Przy przekroczeniu budżetu
-przerywamy przygotowanie. Kontrola rzeczywistego zużycia pamięci
-procesu pozostaje osobną częścią pomiaru.
+operator fizyczny. Dla jednego punktu częstotliwości rozkład LU
+każdego podukładu definiuje stałą korekcję liniową. Wariant wymaga CPU
+z oneMKL, bez obliczeń na dysku. Stosujemy FP64, sekwencyjne porządkowanie
+METIS i rozwiązanie bez poprawiania iteracyjnego. Odrzucamy perturbację
+pivotów. Ponowne złożenie korzysta z tych samych wierszy i wartości.
+
+Budżet 5 GiB obejmuje macierz sprzężoną, mapy, wektory robocze i szacunki
+pamięci rozkładów. Po odjęciu niezbędnych tablic rezerwujemy połowę
+pozostałego miejsca na pojedynczy rozkład roboczy. Pozostałe miejsce
+służy do przechowywania rozkładów kolejnych podobszarów. Po analizie
+symbolicznej sprawdzamy oszacowanie pamięci przed faktoryzacją numeryczną.
+Gdy pojedyncze zadanie nie mieści się w rezerwie, przerywamy przygotowanie.
+Brakujące rozkłady odtwarzamy po jednym w RAM przy każdym zastosowaniu
+korekcji. Zmniejsza to zużycie pamięci kosztem czasu obliczeń.
+
+Raport zawiera liczbę podobszarów, największy rozmiar lokalnego układu
+zespolonego, liczbę zachowanych rozkładów (`bernstein_ras_cached_parts`),
+liczbę ponownych faktoryzacji po przygotowaniu (`bernstein_ras_refactor_count`),
+szacowany szczyt (`bernstein_ras_peak_estimate_bytes`) i pamięć utrzymywaną
+między wywołaniami (`bernstein_poisson_workspace_bytes`). Estymacja
+pomija narzut alokatora, bazy GMRES i operator fizyczny. Rzeczywisty
+szczyt pamięci procesu mierzymy osobno.
 
 #### Weryfikacja obu wariantów
 

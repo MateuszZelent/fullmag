@@ -9,6 +9,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace fullmag::fem::frequency_domain {
 namespace {
@@ -53,10 +54,18 @@ void check_graph(const std::vector<std::size_t> &ptr, const List &ids, Index n, 
 }
 
 struct Patch {
-    CpuMklPardisoSolver solver;
     List magnetic;     // source pairs in local order
     List owned;        // local pair indices to copy back
+    List rows;         // sorted fine rows needed to rebuild an uncached LU
     Index dofs = 0;
+    Size nnz = 0;
+    std::unique_ptr<CpuMklPardisoSolver> cached;
+};
+
+struct LocalFactor {
+    std::unique_ptr<CpuMklPardisoSolver> solver;
+    Size retained;
+    Size peak;
 };
 
 // One set of assembly scratch arrays shared between patches. local is
@@ -64,7 +73,8 @@ struct Patch {
 struct Assembly {
     List order, local, rows;
 
-    void collect(const Graph &b, Index first, Index last, Patch &patch, Size &left)
+    void collect(const MixedRowMatrix &a, const Graph &b, Index first, Index last,
+                 Patch &patch, Size &left)
     {
         const Index base = 2*static_cast<Index>(order.size());
         const auto add = [&](Index row) {
@@ -89,53 +99,69 @@ struct Assembly {
         std::sort(rows.begin(),rows.end());
         patch.dofs = static_cast<Index>(rows.size());
         for (Index j = 0; j < patch.dofs; ++j) local[rows[j]] = j;
-        charge(left,end/2+last-first,sizeof(Index));
+        charge(left,rows.size()+end/2+last-first,sizeof(Index));
+        patch.rows = rows;
         patch.magnetic.reserve(end/2);
         for (std::size_t j = 0; j < end; j += 2) patch.magnetic.push_back(rows[j]/2);
         patch.owned.reserve(last-first);
         for (auto j = first; j < last; ++j) patch.owned.push_back(local[2*order[j]]/2);
-    }
-
-    void factor(const MixedRowMatrix &a, Patch &patch, Size &left)
-    {
-        Size nnz = 0;
+        // The global CSR stays immutable. Count the local entries just once.
         for (const auto i : rows) {
+            const auto before = patch.nnz;
             for (auto k = a.offsets[i]; k < a.offsets[i+1]; ++k)
-                if (local[a.columns[k]] != Graph::fixed) ++nnz;
-        }
-        // Solver owns a second scaled copy of CSR and the complex RHS.
-        charge(left,rows.size()+1,sizeof(std::int64_t));
-        charge(left,nnz,sizeof(std::int64_t)+2*sizeof(double));
-        charge(left,rows.size(),2*sizeof(double));
-        Size scratch = left;
-        charge(scratch,rows.size()+1,sizeof(std::int64_t));
-        charge(scratch,nnz,sizeof(std::int64_t)+2*sizeof(double));
-        const auto limit_mib = scratch >> 20;
-        require(limit_mib,"Insufficient RAM for RAS analysis");
-        std::vector<std::int64_t> ptr(rows.size()+1), cols(nnz);
-        std::vector<double> vals(2*nnz);
-        std::size_t cursor = 0;
-        for (const auto i : rows) {
-            for (auto k = a.offsets[i]; k < a.offsets[i+1]; ++k) {
-                const auto j = local[a.columns[k]];
-                if (j == Graph::fixed) continue;
-                cols[cursor] = j;
-                vals[2*cursor] = a.values[k].real();
-                vals[2*cursor+1] = a.values[k].imag();
-                ++cursor;
-            }
-            ptr[local[i]+1] = static_cast<std::int64_t>(cursor);
+                if (local[a.columns[k]] != Graph::fixed) ++patch.nnz;
+            require(patch.nnz > before,"Empty principal row in RAS subdomain");
         }
         for (const auto i : rows) local[i] = Graph::fixed;
-        std::string reason;
-        if (!patch.solver.factorize_csr(patch.dofs,13,0,ptr,cols,vals,reason,limit_mib,
-                CpuMklPardisoSolver::FactorPolicy::FixedInCore))
-            throw std::runtime_error(reason);
-        require(!patch.solver.ooc_mode() && patch.solver.iparm(7) == 0 &&
-                patch.solver.peak_memory_kib() > 0,"Invalid RAS local factor policy");
-        charge(left,static_cast<Size>(patch.solver.peak_memory_kib()),1024);
     }
 };
+
+// Use the original constrained rows for both the initial LU and each
+// rebuild. The caller has already charged the global CSR and index map.
+LocalFactor factor(const MixedRowMatrix &a, const Patch &patch, List &local, Size limit)
+{
+    const auto &rows = patch.rows;
+    const auto nnz = patch.nnz;
+    auto left = limit;
+    charge(left,1,sizeof(CpuMklPardisoSolver));
+    // The persistent solver owns a scaled CSR copy and a complex RHS.
+    charge(left,rows.size()+1,sizeof(std::int64_t));
+    charge(left,nnz,sizeof(std::int64_t)+2*sizeof(double));
+    charge(left,rows.size(),2*sizeof(double));
+    const auto retained = limit-left;
+    // The original patch CSR coexists with the scaled copy during analysis.
+    charge(left,rows.size()+1,sizeof(std::int64_t));
+    charge(left,nnz,sizeof(std::int64_t)+2*sizeof(double));
+    const auto limit_mib = left >> 20;
+    require(limit_mib,"Insufficient RAM for one in-core RAS factor");
+    std::vector<std::int64_t> ptr(rows.size()+1), cols(nnz);
+    std::vector<double> vals(2*nnz);
+    // No throwing operations while the shared map contains local indices.
+    for (Index j = 0; j < patch.dofs; ++j) local[rows[j]] = j;
+    std::size_t cursor = 0;
+    for (const auto i : rows) {
+        for (auto k = a.offsets[i]; k < a.offsets[i+1]; ++k) {
+            const auto j = local[a.columns[k]];
+            if (j == Graph::fixed) continue;
+            cols[cursor] = j;
+            vals[2*cursor] = a.values[k].real();
+            vals[2*cursor+1] = a.values[k].imag();
+            ++cursor;
+        }
+        ptr[local[i]+1] = static_cast<std::int64_t>(cursor);
+    }
+    for (const auto i : rows) local[i] = Graph::fixed;
+    auto solver = std::make_unique<CpuMklPardisoSolver>();
+    std::string reason;
+    if (!solver->factorize_csr(patch.dofs,13,0,ptr,cols,vals,reason,limit_mib,
+            CpuMklPardisoSolver::FactorPolicy::FixedInCore))
+        throw std::runtime_error(reason);
+    require(!solver->ooc_mode() && solver->iparm(1) == 2 && solver->iparm(7) == 0 &&
+            solver->peak_memory_kib() > 0,"Invalid RAS local factor policy");
+    const auto kib = static_cast<Size>(solver->peak_memory_kib());
+    charge(left,kib,1024);
+    return {std::move(solver),retained+kib*1024,limit-left};
+}
 #endif
 } // namespace
 
@@ -144,6 +170,9 @@ struct BernsteinPoissonRas::Impl {
 #if FULLMAG_WITH_MKL
     std::vector<std::unique_ptr<Patch>> patches;
     std::vector<double> input, output;
+    MixedRowMatrix matrix;
+    List local;
+    Size factor_limit = 0;
     Cancel cancel = nullptr;
     void *user = nullptr;
     Index dim = 0;
@@ -174,13 +203,11 @@ struct BernsteinPoissonRas::Impl {
         }
         charge(left,1,sizeof(Patch));
         auto patch = std::make_unique<Patch>();
-        scratch.collect(b,first,last,*patch,left);
+        scratch.collect(a,b,first,last,*patch,left);
         if (patch->dofs > stats.max_dofs) {
             charge(left,patch->dofs-stats.max_dofs,4*sizeof(double));
             stats.max_dofs = patch->dofs;
         }
-        if (stopped()) return false;
-        scratch.factor(a,*patch,left);
         patches.push_back(std::move(patch));
         return !stopped();
     }
@@ -205,8 +232,8 @@ BernsteinRasStats BernsteinPoissonRas::stats() const noexcept
 }
 
 Status BernsteinPoissonRas::prepare(
-    const MixedRowMatrix &a, const Graph &b, Index cap, Size budget,
-    Cancel cancel, void *user, char error[128]) noexcept
+    MixedRowMatrix a, const Graph &b, Index cap, Size budget,
+    Cancel cancel, void *user, char error[128], Index max_cached_parts) noexcept
 {
     impl_.reset();
     if (cancel && cancel(user)) return fail(error,"RAS setup cancelled",Status::interrupted);
@@ -236,7 +263,6 @@ Status BernsteinPoissonRas::prepare(
         // separately so it is absent from the returned persistent estimate.
         auto left = budget;
         charge(left,n+2ull*dim,sizeof(Index));
-        const auto before = left;
         const Size upper = std::min(n,2*((n+cap-1)/cap));
         charge(left,1,sizeof(Impl));
         charge(left,upper,sizeof(std::unique_ptr<Patch>));
@@ -245,17 +271,58 @@ Status BernsteinPoissonRas::prepare(
         next->cancel = cancel;
         next->user = user;
         next->dim = dim;
-        Assembly scratch;
-        scratch.order.resize(count);
-        std::iota(scratch.order.begin(),scratch.order.end(),Index{0});
-        scratch.local.assign(dim,Graph::fixed);
-        scratch.rows.reserve(dim);
-        if (!next->split(a,b,scratch,0,count,cap,left))
-            return fail(error,"RAS setup cancelled",Status::interrupted);
-        next->stats.workspace_bytes = before-left;
-        next->stats.parts = static_cast<Index>(next->patches.size());
-        next->input.resize(2ull*next->stats.max_dofs);
+        {
+            Assembly scratch;
+            scratch.order.resize(count);
+            std::iota(scratch.order.begin(),scratch.order.end(),Index{0});
+            scratch.local.assign(dim,Graph::fixed);
+            scratch.rows.reserve(dim);
+            if (!next->split(a,b,scratch,0,count,cap,left))
+                return fail(error,"RAS setup cancelled",Status::interrupted);
+            next->local = std::move(scratch.local);
+        }
+        auto &stats = next->stats;
+        stats.parts = static_cast<Index>(next->patches.size());
+        stats.peak_estimate_bytes = budget-left;
+        left += (n+dim)*sizeof(Index); // order and rows released after partitioning
+        stats.workspace_bytes = budget-left;
+        next->input.resize(2ull*stats.max_dofs);
         next->output.resize(next->input.size());
+
+        // Reserve half the remaining budget for the transient CSR, analysis
+        // and one in-core solve. Check every patch at setup, even if the
+        // cache fills early, so an oversized patch cannot reach GMRES.
+        next->factor_limit = left/2;
+        auto cache_left = left-next->factor_limit;
+        Size rebuild_peak = 0;
+        for (auto &p : next->patches) {
+            if (next->stopped()) return fail(error,"RAS setup cancelled",Status::interrupted);
+            auto fresh = factor(a,*p,next->local,next->factor_limit);
+            stats.peak_estimate_bytes = std::max(stats.peak_estimate_bytes,
+                                                stats.workspace_bytes+fresh.peak);
+            if (stats.cached_parts < max_cached_parts && fresh.retained <= cache_left) {
+                cache_left -= fresh.retained;
+                stats.workspace_bytes += fresh.retained;
+                p->cached = std::move(fresh.solver);
+                ++stats.cached_parts;
+                stats.workspace_bytes -= p->rows.size()*sizeof(Index);
+                List{}.swap(p->rows);
+            } else {
+                rebuild_peak = std::max(rebuild_peak,fresh.peak);
+            }
+        }
+        if (next->stopped()) return fail(error,"RAS setup cancelled",Status::interrupted);
+        if (stats.cached_parts == stats.parts) {
+            stats.workspace_bytes -= next->local.size()*sizeof(Index);
+            List{}.swap(next->local);
+            // The input matrix goes out of scope with prepare().
+        } else {
+            next->matrix = std::move(a);
+            // A rebuild can coincide with more live cached factors than
+            // when the same patch was first checked during preparation.
+            stats.peak_estimate_bytes = std::max(stats.peak_estimate_bytes,
+                                                stats.workspace_bytes+rebuild_peak);
+        }
         impl_ = std::move(next);
         return Status::ok;
     } catch (const std::invalid_argument &e) {
@@ -266,7 +333,7 @@ Status BernsteinPoissonRas::prepare(
         return fail(error,"RAS preparation failed",Status::operator_error);
     }
 #else
-    (void)a; (void)b; (void)cap; (void)budget;
+    (void)a; (void)b; (void)cap; (void)budget; (void)max_cached_parts;
     return fail(error,"bernstein_poisson_ras requires Intel oneMKL, fallback=none");
 #endif
 }
@@ -294,8 +361,22 @@ Status BernsteinPoissonRas::apply(
                     input[4*k+2*j+1] = v.imag();
                 }
             }
-            if (!p->solver.solve_csr(input.data(),result.data(),reason))
+            LocalFactor fresh{};
+            auto *solver = p->cached.get();
+            if (!solver) {
+                auto &stats = impl_->stats;
+                require(stats.refactor_count < std::numeric_limits<Size>::max(),
+                        "RAS refactor count overflow");
+                fresh = factor(impl_->matrix,*p,impl_->local,impl_->factor_limit);
+                ++stats.refactor_count;
+                stats.peak_estimate_bytes = std::max(stats.peak_estimate_bytes,
+                                                    stats.workspace_bytes+fresh.peak);
+                if (impl_->stopped()) return fail(error,"RAS rebuild cancelled",Status::interrupted);
+                solver = fresh.solver.get();
+            }
+            if (!solver->solve_csr(input.data(),result.data(),reason))
                 return fail(error,reason.c_str(),Status::operator_error);
+            if (impl_->stopped()) return fail(error,"RAS solve cancelled",Status::interrupted);
             for (const auto i : p->owned) {
                 const auto k = 4ull*i;
                 for (std::size_t j = 0; j < 2; ++j) {

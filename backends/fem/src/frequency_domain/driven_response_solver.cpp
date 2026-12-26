@@ -12102,7 +12102,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT) ==
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS;
     BernsteinRasStats ras_stats;
-    char transfer_metadata[640]{};
+    char transfer_metadata[896]{};
     std::uint64_t coupled_workspace = 0;
     if (transfer) {
         const auto vertices = transfer->coarse().volume_m3.size();
@@ -12133,8 +12133,13 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         if (use_ras) {
             const auto offset = std::strlen(transfer_metadata);
             std::snprintf(transfer_metadata + offset, sizeof(transfer_metadata) - offset,
-                "\"bernstein_ras_parts\":%u,\"bernstein_ras_max_dofs\":%u,",
-                static_cast<unsigned>(ras_stats.parts), static_cast<unsigned>(ras_stats.max_dofs));
+                "\"bernstein_ras_parts\":%u,\"bernstein_ras_max_dofs\":%u,"
+                "\"bernstein_ras_cached_parts\":%u,\"bernstein_ras_refactor_count\":%llu,"
+                "\"bernstein_ras_peak_estimate_bytes\":%llu,",
+                static_cast<unsigned>(ras_stats.parts), static_cast<unsigned>(ras_stats.max_dofs),
+                static_cast<unsigned>(ras_stats.cached_parts),
+                static_cast<unsigned long long>(ras_stats.refactor_count),
+                static_cast<unsigned long long>(ras_stats.peak_estimate_bytes));
         }
     }
     if (transfer && solve_status == FrequencyDomainStatus::ok) {

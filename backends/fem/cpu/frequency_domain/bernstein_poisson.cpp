@@ -210,11 +210,19 @@ public:
             }
         });
         if (ras_stats) {
-            const auto status = ras_.prepare(matrix,b,400,remaining,problem.cancel_requested,
-                                             problem.cancel_user_data,error);
+            const auto status = ras_.prepare(std::move(matrix),b,400,remaining,
+                                             problem.cancel_requested,problem.cancel_user_data,error);
             if (status != Status::ok) return status;
             *ras_stats = ras_.stats();
-            workspace = budget-cycle_budget+ras_stats->workspace_bytes;
+            require(ras_stats->cached_parts <= ras_stats->parts &&
+                    ras_stats->workspace_bytes <= ras_stats->peak_estimate_bytes &&
+                    ras_stats->peak_estimate_bytes <= remaining,
+                    "Invalid mixed RF Schwarz memory report");
+            // Only a streamed solve keeps the assembled matrix after preparation.
+            const bool streamed = ras_stats->cached_parts < ras_stats->parts;
+            workspace = budget-(streamed ? remaining : cycle_budget)+ras_stats->workspace_bytes;
+            ras_base_ = budget-remaining;
+            ras_stats->peak_estimate_bytes += ras_base_;
             rhs_.resize(dim);
             solution_.resize(dim);
             return Status::ok;
@@ -284,6 +292,12 @@ public:
         return Status::ok;
     }
 
+    void read_ras_stats(BernsteinRasStats &stats) const noexcept
+    {
+        stats = ras_.stats();
+        stats.peak_estimate_bytes += ras_base_;
+    }
+
 private:
     // Each vertex owns a star. Magnetic edge DOFs occur in both endpoint
     // stars. Free scalar DOFs in the air receive their own scalar sweeps.
@@ -339,6 +353,7 @@ private:
     std::vector<Complex> rhs_, solution_;
     BernsteinMixedCycle cycle_;
     BernsteinPoissonRas ras_;
+    Count ras_base_ = 0;
 };
 
 FrequencyDomainStatus solve_bernstein_poisson_cpu(
@@ -364,7 +379,9 @@ FrequencyDomainStatus solve_bernstein_poisson_cpu(
         selected.apply_right_preconditioner = BernsteinRfPoisson::apply;
         selected.right_preconditioner_user_data = &context;
         selected.krylov_preconditioner_name = ras_stats ? "bernstein_poisson_ras_right" : "bernstein_poisson_right";
-        return solve_production_cpu_driven_response(selected,out_result);
+        const auto solved = solve_production_cpu_driven_response(selected,out_result);
+        if (ras_stats) context.read_ras_stats(*ras_stats);
+        return solved;
     } catch (const std::invalid_argument &ex) {
         return fail(error,ex.what());
     } catch (const std::exception &ex) {

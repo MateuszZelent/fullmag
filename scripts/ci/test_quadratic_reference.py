@@ -90,13 +90,25 @@ class QuadraticReferenceTests(unittest.TestCase):
         ras = dict(mixed, requested_solver_preconditioner="bernstein_poisson_ras",
                    resolved_solver_preconditioner="bernstein_poisson_ras_right",
                    krylov_preconditioner_kind="bernstein_poisson_ras_right",
-                   bernstein_ras_parts=1, bernstein_ras_max_dofs=351)
+                   bernstein_ras_parts=1, bernstein_ras_max_dofs=351,
+                   bernstein_ras_cached_parts=1, bernstein_ras_refactor_count=0,
+                   bernstein_ras_peak_estimate_bytes=65536)
         self.assertEqual(check_two_level(ras, coupled=True, ras=True), 7)
         for key, wrong in (("bernstein_ras_parts", True), ("bernstein_ras_max_dofs", 350),
                            ("bernstein_ras_max_dofs", 352),
+                           ("bernstein_ras_cached_parts", True), ("bernstein_ras_cached_parts", 0),
+                           ("bernstein_ras_refactor_count", False), ("bernstein_ras_refactor_count", 1),
+                           ("bernstein_ras_peak_estimate_bytes", 46079),
+                           ("bernstein_ras_peak_estimate_bytes", (5 << 30) + 1),
                            ("krylov_preconditioner_kind", "bernstein_poisson_right")):
             with self.assertRaises(ValueError):
                 check_two_level({**ras, key: wrong}, coupled=True, ras=True)
+        for key in ("bernstein_ras_cached_parts", "bernstein_ras_refactor_count",
+                    "bernstein_ras_peak_estimate_bytes"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_two_level({k: v for k, v in ras.items() if k != key}, coupled=True, ras=True)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_two_level({**mixed, key: ras[key]}, coupled=True)
         with self.assertRaises(ValueError):
             check_two_level({**mixed, "bernstein_poisson_workspace_bytes": True}, coupled=True)
         for key in ("bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",

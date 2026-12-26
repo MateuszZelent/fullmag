@@ -1055,7 +1055,10 @@ bool CpuMklPardisoSolver::factorize_csr(
 
     std::memset(pt_, 0, sizeof(pt_));
     populate_iparm_for_mode(mtype_, ooc_mode_);
-    if (fixed_linear) iparm_[7] = 0;
+    if (fixed_linear) {
+        iparm_[1] = 2; // Sequential METIS for repeatable local RAS ordering.
+        iparm_[7] = 0;
+    }
 
 #if defined(_OPENMP)
     mkl_set_num_threads_local(omp_get_max_threads());

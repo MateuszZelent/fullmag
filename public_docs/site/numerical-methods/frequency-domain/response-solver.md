@@ -357,13 +357,22 @@ adjacency. One pass of local solves returns only the magnetic components
 of each core, so every pair contributes once. GMRES recomputes the
 residual with the full physical operator.
 
-Local LU factors stay in RAM for the entire frequency point. Preparation
-requires oneMKL and a 5 GiB correction budget including estimated factor
-storage. If the library is missing or the estimate exceeds the budget,
-the request fails without a disk-backed solve or a switch to another
-preconditioner. The global solver and GMRES bases need additional RAM.
-Check the subdomain count and largest complex local system size when
-comparing runs. Full-structure performance remains unqualified.
+The 5 GiB correction budget includes the mixed matrix, working arrays
+and oneMKL factor estimates. Half of the remaining space after the arrays
+is reserved for one local solve. The other half holds reusable LU factors.
+If some factors do not fit, each application reconstructs them one at a
+time in RAM from the same matrix. This can take substantial CPU time.
+A missing library or an oversized local solve stops preparation. The
+solver never moves these factors to disk or switches the requested method.
+
+Compare `bernstein_ras_cached_parts` with `bernstein_ras_parts`.
+For a successful solve, `bernstein_ras_refactor_count` equals the number
+of uncached subdomains times `right_preconditioner_apply_count`, including
+probes. `bernstein_poisson_workspace_bytes` reports retained storage.
+`bernstein_ras_peak_estimate_bytes` includes temporary storage. The
+physical operator, GMRES bases and allocator overhead need additional
+RAM. Measure process memory separately. Full-structure performance
+remains unqualified.
 
 ### Verify the selected correction
 
