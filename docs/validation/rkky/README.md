@@ -2,7 +2,7 @@
 
 **Stan na 25 grudnia 2026 r.** Dokumentacja i wzorce dla rewizji `63a6e201ceef94d136b14bcde331691c1bfe5803`. Raport PDF można czytać samodzielnie.
 
-**Aktualny zakres.** [Stałe sprzężenie i fizyczna przekładka](#wdrożenie-a-i-b), [zależność J₁ i J₂ od grubości Ru](#etap-c-zależność-j₁-i-j₂-od-grubości-ru) oraz [lokalna mapa C03](#etap-c03-lokalna-grubość-ru) mają osobne procedury i wyniki poniżej. PDF i pierwotne wzorce opisują stan przed tymi wdrożeniami.
+**Aktualny zakres.** [Stałe sprzężenie i fizyczna przekładka](#wdrożenie-a-i-b), [zależność J₁ i J₂ od grubości Ru](#etap-c-zależność-j₁-i-j₂-od-grubości-ru), [lokalna mapa C03](#etap-c03-lokalna-grubość-ru) oraz [walidacja C04](#etap-c04-walidacja-na-odłożonych-grubościach) mają osobne procedury i wyniki poniżej. PDF i pierwotne wzorce opisują stan przed tymi wdrożeniami.
 
 ## Od czego zacząć
 
@@ -203,7 +203,7 @@ Dla dwóch równoważnych makrospinów bez anizotropii i pola rozmagnesowania w 
 3. W zarejestrowanym, czystym worktree z gotowym backendem Docker DEV oraz GPU uruchom `just verify-rkky-c "$(git rev-parse HEAD)"`. Polecenie obejmuje także regresje A/B i zapisuje raport w `artifacts/qualification/rkky/`. Wymagane jest rzeczywiste wykonanie CUDA.
 4. W kontenerze tego samego backendu z aktualnym pakietem, z katalogu `/opt/fullmag/source`, uruchom `python3 -B docs/validation/rkky/check_cli_c.py` z `PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package`. Dla FEM wszystkie próby korzystają z jednej siatki. W osobnym katalogu można uruchomić `study_ru.py` przez CLI Fullmag z sąsiednim plikiem JSON.
 
-**Granice wydania.** C01 i C02 dotyczą stałej przestrzennie grubości. C03 wprowadza współczynniki dla każdej pary komórek lub punktu kwadratury. C04 obejmuje tu sprawdzian wewnętrzny jednej serii. Obliczanie sprzężenia ze struktury elektronowej należy do etapu D. Weryfikacja opisana tutaj nie zmienia rejestru kwalifikacji wydawniczej MTJ.
+**Granice wydania.** C01 i C02 dotyczą stałej przestrzennie grubości. C03 wprowadza współczynniki dla każdej pary komórek lub punktu kwadratury. Wstępny sprawdzian C04 powyżej dotyczy jednej serii. Rozszerzenie na trzy stosy, pętlę i mody opisano w [wynikach C04](#etap-c04-walidacja-na-odłożonych-grubościach). Obliczanie sprzężenia ze struktury elektronowej należy do etapu D. Weryfikacja opisana tutaj nie zmienia rejestru kwalifikacji wydawniczej MTJ.
 
 ### Wyniki weryfikacji etapu C
 
@@ -279,7 +279,7 @@ Dla $c=\mathbf m_1\cdot\mathbf m_2$ lokalna energia powierzchniowa wynosi $e=-J_
 
 Pełne wejście jest w `parameters.binding.spacer.thickness_map` i `parameters.law`. Metadane etapu pod `execution_provenance.iec_tables[id].spatial` podają metodę, wymiary, serię, liczbę próbek i zakresy obliczonych wartości. `map_sha256` i `law_sha256` identyfikują typowane wejścia po serializacji w Rust. `samples_sha256` identyfikuje kolejne trójki liczb FP64 (d, J₁, J₂) w porządku little-endian. Kolejność zależy od par i kwadratury, więc porównujemy CPU z GPU przy tej samej dyskretyzacji. Minima i maksima próbek opisują zróżnicowanie przestrzenne. Do szacowania niepewności materiałowej potrzebne są dodatkowe dane.
 
-**Granice modelu.** Profil efektywny zmienia wyłącznie wymianę międzywarstwową. Geometria, demagnetyzacja i transport nadal korzystają z płaskiej szczeliny odniesienia. Metoda nie odtwarza ruchu granicy ani struktury elektronowej. Redukcja B-DMM zakłada jednorodność boczną i odrzuca tę mapę. Niezależna walidacja materiałowa C04 pozostaje odrębnym zadaniem.
+**Granice modelu.** Profil efektywny zmienia wyłącznie wymianę międzywarstwową. Geometria, demagnetyzacja i transport nadal korzystają z płaskiej szczeliny odniesienia. Metoda nie odtwarza ruchu granicy ani struktury elektronowej. Redukcja B-DMM zakłada jednorodność boczną i odrzuca tę mapę.
 
 ### Weryfikacja C03
 
@@ -336,3 +336,92 @@ python3 -B docs/validation/rkky/check_example_c03.py
 ```
 
 3. [Raport testów natywnych](wyniki-c03.json) zawiera pomiary `C03` z prób składowych, identyfikatory źródeł i bibliotek. [Raport CLI](wyniki-c03-cli.json) zawiera tablice `parity`, `spectrum` i obiekt `example` z wierszy `PARITY_C03`, `SPECTRUM_C03` i `EXAMPLE_C03`. Aby odtworzyć [macierz CSV](Macierz-C03.csv) z dołączonych raportów, uruchom `python3 -B docs/validation/rkky/check_c03.py`. Wykres odtwarza `PYTHONPATH=packages/fullmag-py/src python3 -B docs/validation/rkky/plot_c03.py` z NumPy i Matplotlib. W katalogu raportu polecenie `sha256sum -c SHA256SUMS.txt` sprawdza pakiet.
+
+## Etap C04. Walidacja na odłożonych grubościach
+
+**Werdykt.** Weryfikacja numeryczna przeszła dla FDM i FEM na CPU oraz GPU. Kwalifikacja materiałowa pozostaje otwarta (`not_qualified`). Granice odczytu nie wystarczają do potwierdzenia położenia zera i znaków w całym zakresie niepewności. [Macierz czterech wykonań](c04/matrix.csv) podaje błędy względem doświadczenia obok różnic CPU–GPU. [Wynik oceny](c04/results.json) zawiera przedziały, każdy punkt i powody wstrzymania kwalifikacji. [Raport wykonania](c04/qualification.json) zachowuje surowe energie, składowe wektorów i odpowiedzi na zaburzenia.
+
+### Rozdział danych
+
+C04 sprawdza istniejące prawo `iec_table.v1` z energią powierzchniową −J₁c − J₂c² dla c = m₁·m₂. [Protokół](c04/protocol.json) ustala podział, założenia i progi. Z każdej serii usuwamy **razem** oba wiersze wraz z J₁ i J₂. Interpolujemy liniowo między pozostałymi sąsiadami bez ekstrapolacji. Do [wejścia solvera](c04/training.json) wchodzą tablice kalibracyjne, zadane grubości i pola, symetrie modów i parametry modelu. Odłożone wartości sprzężeń, M i f służą do oceny. To sprawdzian wewnątrz serii, bez niezależnej partii technologicznej. Grubości dobrano na podstawie dostępności obserwacji i zmiany znaku. Test nie jest ślepy.
+
+| Stos i źródło | Kalibracja + kontrola | Odczyt i konwencja |
+|---|---|---|
+| Co(3)/Ru/Co(7), szkło i Pd, seria C, [Bloemen, 1993](https://pure.tue.nl/ws/files/2850078/399450.pdf#page=123), rys. 4.17, równ. 4.21 | 6 + 2, odłożono 0,87 i 1,02 nm | [Środki trójkątów](c04/co_bloemen.csv) ze skanu. Pominięto niejednoznaczny symbol koło 0,7 nm oraz inne serie. Rzędna to −J, energia zawiera −2Jc, stąd J₁ = 2J. J₂ = 0 jest założeniem modelu i nie jest punktowany. |
+| Co(2)/Ru/Co(2), 298 K, [Nunn i in., 2020](https://doi.org/10.1126/sciadv.abd8861), rys. 3A i 3B | 6 + 2, odłożono 0,50 i 0,60 nm | [Czysty Ru, x = 0](c04/co_ru_fig3.csv). Zmiana znaków obu współczynników z konwencji +J₁c + J₂c². Brak podanych przedziałów. Seria nie dostarcza pary rozstrzygniętych przeciwnych znaków. |
+| Py(30)/Ru/Py(30), temperatura pokojowa, [Belmeguenai i in., 2007](https://doi.org/10.1103/PhysRevB.76.104414), rys. 1b | 25 + 2, odłożono 0,49 i 1,48 nm | [Tabela C](ru-py-2007.json) zawiera współczynniki wyznaczone z dopasowania. [Pętla z rys. 1a](c04/fig1a_easy_axis.csv) i [VNA-FMR z rys. 2b](c04/fig2b_vna_fmr.csv) sprawdzają odpowiedź przy tych samych dwóch grubościach. |
+
+Grubości w nazwach stosów podano w nm. Nie przenosimy dopasowania pomiędzy stosami. Dla skanu przyjęto po ±0,05 nm i ±0,05 mJ/m² dla J₁, co odpowiada około 20 pikselom przeliczonego obrazu. Dla Py zachowano dostępne słupki z tabeli i ±0,005 nm zaokrąglenia grubości. Brak słupka oznacza brak informacji. Przedziały odczytu nie stanowią przedziałów ufności pomiaru.
+
+### Znak, amplituda i przejście przez zero
+
+[Obliczenia kontrolne](c04/calibration.py) zmieniają położenia obu węzłów i zapytania w granicach odczytu oraz skrajne wartości współczynników. Dla zera zmieniają oba końce odcinka niezależnie. Gdy możliwa jest zamiana kolejności węzłów i zapytania lub brakuje granic, przedział prognozy jest nieznany. Znak jest rozstrzygnięty tylko dla przedziału w całości po jednej stronie zera.
+
+| Stos | Ru [nm] | J₁ prognoza / odczyt [mJ/m²] | J₂ prognoza / odczyt [mJ/m²] |
+|---|---:|---:|---:|
+| Co(3, 7) | 0,87 | −0,1842 / −0,450 | — |
+| Co(3, 7) | 1,02 | +0,1386 / +0,400 | — |
+| Co(2, 2) | 0,50 | −2,280 / −1,750 | −0,056 / −0,090 |
+| Co(2, 2) | 0,60 | −1,440 / −0,550 | −0,048 / −0,070 |
+| Py(30, 30) | 0,49 | −0,283 / −0,377 | −0,450 / −0,513 |
+| Py(30, 30) | 1,48 | −0,1072 / −0,113 | −0,0228 / −0,026 |
+
+Dla **5 z 10** współczynników granice obserwacji pozwalają ocenić znak. Wszystkie pięć nominalnych prognoz ma właściwy znak. W pozostałych pięciu przypadkach brakuje granic. Pięć dostępnych par przedziałów amplitud ma część wspólną. Samo nakładanie się przedziałów nie gwarantuje dobrej amplitudy. Na przykład dla Co(2, 2) przy 0,60 nm różnica J₁ wynosi 0,890 mJ/m².
+
+W serii Co(3, 7) odcinek kalibracyjny 0,57–1,16 nm daje **d₀ = 0,95559 nm** w przedziale odłożonych punktów 0,87–1,02 nm. Obwiednia zera 0,88236–1,02882 nm wystaje poza ten przedział. Obie prognozy J₁ dla tego bloku dopuszczają oba znaki. Potrzeba dokładniejszej serii z niepewnościami grubości, J₁, J₂ i odpowiedzi dla tego samego stosu.
+
+### Pętla i mody Py/Ru/Py
+
+Dla obu warstw Py przyjęto po 30 nm, Mₛ = 800 kA/m, A = 13 pJ/m, γ/(2π) = 28 GHz/T oraz pole anizotropii 5 Oe. Wartości Mₛ, A i γ są założeniami próbki numerycznej. Nie dostrajano ich do odłożonych punktów. Przeliczenie pola w próżni wynosi 10⁻⁴ T/Oe. Jawna przekładka Ru określa odległość i wiązanie. Nie dodajemy do niej magnetyzacji.
+
+- **0,49 nm, oś łatwa.** Z ciągłego śladu VSM pobrano 42 punkty. Pominięto przesuniętą krzywą osi trudnej. Porównujemy obie gałęzie z 14 niezależnie zrelaksowanymi stanami w polach ±25, ±75, ±150, ±300, ±500, ±800 i ±1200 Oe, razem 28 odchyłek. Dodatkowy stan w zerze określa remanencję wybranego minimum. Każdy start ma przeciwne składowe poprzeczne. Metoda gradientu rzutowanego Barzilaia–Borweina ma próg 0,1 A/m i limit 2000 kroków. Obsługa przejścia przez zero wymaga historii pola i modelu przełączania. Dlatego 14 odczytów w stromym odcinku pokazujemy osobno, bez oceny koercji. Granice odczytu to ±6,2 Oe i ±0,006 dla M/Mₛ.
+- **1,48 nm, powyżej nasycenia.** Użyto ośmiu otwartych symboli VNA-FMR, po cztery dla każdej symetrii przy polach około 286, 361, 482 i 604 Oe. Zachowano osobne współrzędne H dla obu modów. Granice odczytu to ±6,5 Oe i ±0,09 GHz. Wykluczono krzywe modelowe i symbole PIMM.
+- **Projekcja LLG.** Przy nasyceniu wzdłuż x wykonujemy po jednym kroku RK4 (10⁻¹⁶ s) bez tłumienia dla zaburzeń ±10⁻⁴ wzdłuż y oraz z. Składowe są zgodne w obu warstwach dla modu akustycznego i przeciwne dla optycznego. Z centralnych różnic średnich warstwowych wyznaczamy dwie sztywności w teslach. W FEM używamy wag objętościowych pryzmatów. Pole kształtu jednorodnej błony zastępuje lokalna energia ½μ₀Mₛ²m_z². To projekcja na dwa ruchy jednorodne w warstwach. Nie obejmuje pełnego widma przestrzennego ani szerokości linii.
+- **Wzorzec.** Dla s = +1 (mod akustyczny) albo −1 (optyczny) pierwsza sztywność wynosi k = μ₀(H + Hₖ) + (1 − s)(J₁ + 2J₂)/(Mₛt), druga k + μ₀Mₛ. Częstotliwość to γ/(2π) razy pierwiastek z iloczynu sztywności. Każda zmierzona sztywność ma być dodatnia i odtwarzać wzorzec z błędem względnym ≤ 10⁻⁵. Porównanie CPU–GPU dopuszcza 10⁻⁶ względnie dla częstotliwości i 10⁻⁴ dla normy różnicy wektorów warstwowych.
+
+Dla sześciu odłożonych grubości osobny test operatora na geometrii referencyjnej 2 i 4 nm sprawdza energię przy 0°, 60°, 90° i 180° oraz pole i moment przy 60°. Odejmuje próbę z wyłączonym sprzężeniem, porównuje z prawem stałym i odzyskuje J₁ = (E₁₈₀ − E₀)/2 oraz J₂ = E₉₀ − (E₀ + E₁₈₀)/2 z energii na jednostkę pola powierzchni. Granica 10⁻⁸ dotyczy błędów unormowanych przez 10⁻³ J/m² lub 10⁶ A/m. Ta próba sprawdza realizację współczynników niezależnie od grubości ferromagnetyków w eksperymencie.
+
+### Wynik obliczeń
+
+Pełne wykonanie obejmuje 49 grup i 81 zaliczonych testów. Użyto AMD Ryzen Threadripper 3960X i karty NVIDIA GeForce RTX 4080 SUPER ze sterownikiem 617.42. Rewizja testów to [`2faff6baac6b5d1fa1babf3c193919d289e9a33b`](https://github.com/MateuszZelent/fullmag/commit/2faff6baac6b5d1fa1babf3c193919d289e9a33b). Pakiet natywny z rewizji `72b6d8eeb2f2f63f861cd947ba6c435ba04ff29b` ma identyczne źródła w `backends` oraz `native/include`. Skrypt potwierdza to przed uruchomieniem. Cztery grupy C04 dały po 29 rekordów FP64 bez przejścia na inny silnik.
+
+![Odłożone sprzężenie Co, obwiednia pętli Py i dwie gałęzie dyspersji](c04/comparison.png)
+
+Na pierwszym wykresie pasmo oznacza przedział położenia zera. Środkowy pokazuje oba przebiegi pomiaru oraz stany równowagi dla CPU. Linie łączą próbki osobno po obu stronach zera. Prawy panel pokazuje odczyty oraz projekcję FDM CPU. Pozostałe trzy wykonania dają te same częstotliwości w skali wykresu.
+
+| Metoda | Urządzenie | Maks. błąd odzyskania J [J/m²] | Mᵣ/Mₛ | MAE M/Mₛ | MAE akustyczny [GHz] | MAE optyczny [GHz] |
+|---|---|---:|---:|---:|---:|---:|
+| FDM | CPU | 4,228·10⁻¹⁸ | 0,58831 | 0,04108 | 0,35714 | 0,05651 |
+| FDM | GPU | 4,228·10⁻¹⁸ | 0,58831 | 0,04108 | 0,35714 | 0,05651 |
+| FEM | CPU | 4,174·10⁻¹⁸ | 0,58965 | 0,02744 | 0,35714 | 0,05651 |
+| FEM | GPU | 4,283·10⁻¹⁸ | 0,58965 | 0,02744 | 0,35714 | 0,05651 |
+
+MAE to średni błąd bezwzględny względem odczytów, liczony osobno dla 28 wartości M/Mₛ i czterech punktów każdego modu. Różnice względem doświadczenia obejmują założenia fizyczne, dyskretyzację i odczyt. Nie są miarą błędu arytmetyki GPU.
+
+W FDM największa różnica wektorów CPU–GPU wyniosła 1,115·10⁻¹², a względna różnica częstotliwości 4,441·10⁻¹⁶. W FEM największa różnica wektorów CPU–GPU wyniosła 5,766·10⁻⁷, a względna różnica częstotliwości 1,887·10⁻¹⁴.
+
+**Wpływ dyskretyzacji.** FDM ma jedną komórkę na każdą warstwę magnetyczną. FEM ma dwie płaszczyzny po dziewięć węzłów na warstwę i pozwala na skręcenie magnetyzacji względem interfejsu. Przy |H| = 800 Oe skręcenie w FEM osiąga 14,35°. [Niezależna kontrola](c04/assess.py) różniczkuje energię w kątach płaszczyzn. Uwzględnia Zeemana, anizotropię, IEC na interfejsie i w FEM energię wymiany 2A[1 − cos(Δθ)]/t na warstwę i jednostkę powierzchni. Po podzieleniu przez μ₀Mₛ i grubość przypisaną do płaszczyzny największa reszta wyniosła 0,08286 A/m dla 60 stanów. To sprawdzenie równowagi dwóch różnych dyskretyzacji. Ocena zbieżności względem grubości komórki wymaga osobnego zagęszczenia siatki.
+
+### Odtwarzanie C04
+
+W katalogu głównym zarejestrowanego worktree z gotowym backendem Docker DEV oraz wymaganą kartą CUDA uruchom poniższe polecenia. Podaj pełny identyfikator czystej rewizji. Tryb `snapshot` i wybór pojedynczego przypadku służą wyłącznie do diagnozy.
+
+```bash
+D=docs/validation/rkky/c04
+python3 -B "$D/calibration.py"
+just verify-rkky-c04 "$(git rev-parse HEAD)"
+python3 -B -m unittest discover -s "$D"
+```
+
+Odpowiednikiem receptury bez `just` jest `python3 -B scripts/run_rkky_qualification.py --source "$(git rev-parse HEAD)" --suite all`. Świeży raport trafia do `artifacts/qualification/rkky/all-*.json`, ocena i CSV do sąsiedniego katalogu o rozszerzeniu `.c04`. Aby sprawdzić zapisane wyniki bez GPU i sieci, użyj biblioteki standardowej Pythona i pustego katalogu roboczego.
+
+```bash
+D=docs/validation/rkky/c04
+OUT=$(mktemp -d)
+python3 -B "$D/assess.py" "$D/qualification.json" --out "$OUT"
+cmp "$D/results.json" "$OUT/results.json"
+cmp "$D/matrix.csv" "$OUT/matrix.csv"
+(cd "$D/.." && sha256sum --quiet -c SHA256SUMS.txt)
+```
+
+Skrypt [plot.py](c04/plot.py) wymaga Matplotlib. Weryfikacja odczytów jest opcjonalna i niezależna od uruchomienia solverów. [bloemen.py](c04/bloemen.py) z `--pdf plik.pdf --crop wykres.png` odtwarza wycinek skanu przez pypdfium2. Współrzędne trójkątów wskazano ręcznie. [digitize.py](c04/digitize.py) z `--check` sprawdza serię Co(2, 2), a [extract_c04.py](c04/extract_c04.py) z `--pdf plik.pdf` odtwarza dwa pliki CSV z [pracy o Py](https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf). Oba skrypty korzystają z pypdf. Skrypty sprawdzają SHA-256 źródłowych PDF. Odtwarzanie wejścia `calibration.py --write` jest potrzebne wyłącznie po świadomej zmianie protokołu lub danych kalibracyjnych.

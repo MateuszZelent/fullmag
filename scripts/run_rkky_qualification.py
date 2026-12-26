@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the constant- and table-IEC gates in the selected checkout's managed DEV backend.
+"""Run the constant, table, mapped and held-out IEC gates in the selected checkout's managed DEV backend.
 
 Use 'snapshot' during development or a clean full revision for review. Each
 native runner test runs in a separate process (HYPRE device state is global).
@@ -41,7 +41,8 @@ INTEGRATION = {
 TARGETS = ("mtj_m1_1_saf_b1", "mtj_m2_1_b1_fem_saf")
 NATIVE = ("rkky_ab_cpu_numerical_qualification", "rkky_ab_cuda_numerical_qualification",
           "rkky_c_cpu_table_qualification", "rkky_c_cuda_table_qualification",
-          "rkky_c03_cpu_map_qualification", "rkky_c03_cuda_map_qualification")
+          "rkky_c03_cpu_map_qualification", "rkky_c03_cuda_map_qualification",
+          "rkky_c04_cpu_material_qualification", "rkky_c04_cuda_material_qualification")
 
 
 def checked(*args: str) -> str:
@@ -108,7 +109,9 @@ def main() -> int:
         # Rust targets below are compiled at the requested revision. Reuse an
         # older native package only when the FDM and FEM sources are identical.
         checked("git", "diff", "--exit-code", "--quiet", package_sha, "HEAD", "--", "backends", "native/include")
+    c04 = root / "docs/validation/rkky/c04"
     receipt = {
+        "c04_training_sha256": hashlib.sha256((c04 / "training.json").read_bytes()).hexdigest(),
         "schema": "fullmag.rkky.development.v1", "suite": args.suite,
         "source": identity, "project": project, "backend_image": inspect["Image"], "case": args.case,
         "package_sha256": _container_sha256(service, CONTAINER_BUILD_RECEIPT),
@@ -225,9 +228,9 @@ def main() -> int:
                 for name in sorted(tests, key=lambda x: ("cuda" in x, x)):
                     if args.case and args.case not in target + "/" + name:
                         continue
-                    if args.suite == "operators" and not name.startswith(("rkky_ab_", "rkky_c_", "rkky_c03_")):
+                    if args.suite == "operators" and not name.startswith(("rkky_ab_", "rkky_c_", "rkky_c03_", "rkky_c04_")):
                         continue
-                    if args.suite == "regression" and name.startswith(("rkky_ab_", "rkky_c_", "rkky_c03_")):
+                    if args.suite == "regression" and name.startswith(("rkky_ab_", "rkky_c_", "rkky_c03_", "rkky_c04_")):
                         continue
                     execute(target + "/" + name, [binary, name, "--exact", "--nocapture"])
         if not args.case and args.suite in ("all", "regression"):
@@ -241,6 +244,9 @@ def main() -> int:
     finally:
         report.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
         print("Evidence:", report, flush=True)
+        if receipt["passed"] and args.suite == "all" and args.source != "snapshot":
+            subprocess.run([sys.executable, "-B", str(c04 / "assess.py"), str(report),
+                            "--out", str(report.with_suffix(".c04"))], check=True)
 
 
 if __name__ == "__main__":

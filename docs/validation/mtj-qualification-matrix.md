@@ -26,8 +26,14 @@ Polecenie `just verify-rkky-c03 <full-commit>` sprawdza FDM i FEM
 na CPU i GPU w FP64. Obejmuje przeciwne lokalne momenty, energię,
 regresje A/B i prawo jednorodne. Osobne skrypty CLI porównują pełne
 wektory i częstotliwości. Zobacz [macierz C03](rkky/Macierz-C03.csv).
-Do raportu materiałowego potrzebne są dodatkowo niezależne dane. Procedura
-rozwojowa pozostawia statusy wydawnicze w poniższej macierzy bez zmian.
+
+[Etap C04](rkky/README.md#etap-c04-walidacja-na-odłożonych-grubościach)
+dodaje kontrolę bloków grubości z trzech serii i porównanie obwiedni pętli
+oraz dwóch modów Py/Ru/Py z odczytami doświadczalnymi.
+Polecenie `just verify-rkky-c04 <full-commit>` uruchamia również regresje
+A–C03. [Macierz C04](rkky/c04/matrix.csv) rozdziela błędy względem pomiaru
+i różnice CPU–GPU. [Ocena materiałowa](rkky/c04/results.json) pozostaje
+`not_qualified`. Statusy wydawnicze w poniższej macierzy pozostają bez zmian.
 
 ## Statusy
 
