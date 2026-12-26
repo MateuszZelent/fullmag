@@ -152,10 +152,13 @@ jobs:
           python -B -m unittest discover -s scripts/benchmarks -p test_regional_fdm_fem_convergence.py -v
           python -B -m unittest discover -s scripts/benchmarks -p test_fdm_regional_drive_density_abi_checks.py -v
 
-      - name: Verify precision-specific LLG qualification identities
+      - name: Verify LLG qualification identities, physical evidence and gate failures
         run: |
           python -B scripts/validate_llg_qualification_registry.py benchmarks/fem-llg/qualification-registry-v1.json --repo-root .
-          python -B -m pytest -q scripts/test_validate_llg_qualification_registry.py
+          python -B -m pytest -q scripts/test_validate_llg_qualification_registry.py \
+            scripts/test_validate_fem_llg_time_domain_qualification.py \
+            scripts/test_compare_fem_llg_time_domain_qualification.py \
+            scripts/test_run_llg_dev_contract.py
 
       - name: Verify canonical source snapshot identity
         run: python -m pytest -q scripts/test_capture_source_snapshot_identity.py

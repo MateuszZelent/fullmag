@@ -112,6 +112,18 @@ def macrospin(alpha: float) -> dict[str, object]:
 
 def physical_evidence() -> dict[str, object]:
     m = [0.0, 0.0, 1.0] * 4
+    alpha, gamma, kappa = 0.1, 2.211e5, 2.0e5
+    omega = gamma * kappa / (1 + alpha * alpha)
+    shape = [0.5, -0.5, 0.5, -0.5]
+    rows = []
+    for i in range(3):
+        dt, time = 2e-12 / 2**i, 4e-11
+        magnitude = math.exp(-alpha * omega * time)
+        exact = complex(magnitude * math.cos(omega * time), magnitude * math.sin(omega * time))
+        mode = exact + 1e-5 / 32**i
+        rows.append({"dt_s": dt, "steps": 20 * 2**i, "time_s": time,
+                     "mode": [mode.real, mode.imag], "complex_error": abs(mode - exact)})
+    mode = complex(*rows[-1]["mode"])
     return {
         "source_identity": {
             "source_snapshot_sha256": "b" * 64,
@@ -124,16 +136,20 @@ def physical_evidence() -> dict[str, object]:
         },
         "macrospin": [macrospin(alpha) for alpha in (0.1, 1.0, 10.0)],
         "exchange_eigenmode": {
-            "integrator": "rk45", "observed_order": 5.0,
-            "frequency_relative_error": 1e-7, "decay_relative_error": 1e-7,
-            "dt_study": [
-                {"dt_s": 2e-12 / 2**i, "time_s": 4e-11, "mode": [0.9, 0.1],
-                 "complex_error": 1e-5 / 32**i} for i in range(3)
-            ],
+            "integrator": "rk45", "alpha": alpha, "gamma_mu0": gamma,
+            "operator_eigenvalue_am": kappa, "operator_residual_relative": 0.0,
+            "operator_shape": shape, "operator_field_per_amplitude_am": [-kappa * x for x in shape],
+            "observed_order": min(math.log2(a["complex_error"] / b["complex_error"]) for a, b in zip(rows, rows[1:])),
+            "frequency_relative_error": abs(math.remainder(math.atan2(mode.imag, mode.real) - omega * time, math.tau)) / (omega * time),
+            "decay_relative_error": abs(math.log(abs(mode)) + alpha * omega * time) / (alpha * omega * time),
+            "dt_study": rows,
         },
         "fast_mode": {
             "decision": "accepted_after_rejection", "rejected_attempts": 1,
-            "amplitude_ratio": 0.98, "eta": 0.83,
+            "first_decision": "retry", "accepted_decision": "accepted",
+            "first_dt_s": 1e-9, "accepted_dt_s": 1e-13, "first_eta": 2.0, "eta": 0.83,
+            "initial_mode_amplitude": 1e-3, "accepted_mode_amplitude": 0.98e-3,
+            "amplitude_ratio": 0.98,
         },
         "relax_to_run": {
             "relax_converged": True, "state_handoff_exact": True,
@@ -471,6 +487,7 @@ def test_recompute_signed_power_balance_in_joules(tmp_path, torque):
 @pytest.mark.parametrize("inconsistency", [
     "header", "missing_fixture", "runtime_hash", "no_snapshot", "scope",
     "wrong_energy", "no_production_evidence", "unphysical", "order", "malformed",
+    "handoff_m", "endpoint_m", "accepted_dt_s", "delta", "budget",
 ])
 def test_promotions_require_hash_bound_physical_evidence(tmp_path, inconsistency):
     artifact = write_artifact(tmp_path)
@@ -492,6 +509,14 @@ def test_promotions_require_hash_bound_physical_evidence(tmp_path, inconsistency
     elif inconsistency == "no_production_evidence":
         entry["validation_state"] = "production_qualified"
         entry["completed_gates"].append("production")
+    elif inconsistency in {"handoff_m", "endpoint_m"}:
+        data["relax_to_run"][inconsistency][3:6] = [0.0] * 3
+    elif inconsistency == "accepted_dt_s":
+        data["relax_to_run"]["accepted_dt_s"] = 0.0
+    elif inconsistency == "delta":
+        data["energy_balance"]["energy_delta_j"] *= 2
+    elif inconsistency == "budget":
+        data["energy_balance"]["energy_balance_tolerance_j"] *= 2
     elif inconsistency == "unphysical":
         data["macrospin"][0]["m"] = [0.0] * 3
     elif inconsistency == "order":

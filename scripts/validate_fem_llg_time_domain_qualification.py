@@ -122,6 +122,27 @@ def validate_macrospin(rows: Any) -> None:
 def validate_exchange(case: Any) -> None:
     require(isinstance(case, dict), "exchange_eigenmode evidence is required")
     require(case.get("integrator") == "rk45", "exchange eigenmode must qualify RK45")
+    alpha = finite_number(case.get("alpha"), "exchange.alpha")
+    gamma = finite_number(case.get("gamma_mu0"), "exchange.gamma_mu0")
+    require(alpha == 0.1 and gamma == 2.211e5, "exchange fixture material differs from v1")
+    kappa = finite_number(case.get("operator_eigenvalue_am"), "exchange.operator_eigenvalue_am")
+    require(kappa > 0.0, "exchange operator eigenvalue must be positive")
+    shape, field = case.get("operator_shape"), case.get("operator_field_per_amplitude_am")
+    require(isinstance(shape, list) and isinstance(field, list) and len(shape) == len(field) == 4,
+            "exchange operator evidence must contain four nodes")
+    shape = [finite_number(x, "exchange.operator_shape") for x in shape]
+    field = [finite_number(x, "exchange.operator_field_per_amplitude_am") / kappa for x in field]
+    require(all(math.isfinite(x) and abs(x) <= 2.0 for x in field),
+            "exchange operator field is inconsistent with its eigenvalue")
+    require(abs(math.hypot(*shape) - 1.0) <= 1e-12 and abs(math.fsum(shape)) <= 1e-12,
+            "exchange operator shape must be normalized and zero mean")
+    rayleigh = -math.fsum(x * y for x, y in zip(shape, field))
+    require(abs(rayleigh - 1.0) <= 1e-12, "exchange operator eigenvalue disagrees with field")
+    residual = math.hypot(*(y + x for x, y in zip(shape, field))) / math.hypot(*shape)
+    reported_residual = nonnegative(case, "operator_residual_relative")
+    require(max(residual, reported_residual) <= 2e-6 and abs(residual - reported_residual) <= 1e-14,
+            "exchange operator residual disagrees with field or exceeds tolerance")
+
     steps = case.get("dt_study")
     require(isinstance(steps, list) and len(steps) == 3, "exchange eigenmode requires dt, dt/2, dt/4")
     require(all(isinstance(row, dict) for row in steps), "exchange runs must be objects")
@@ -129,29 +150,65 @@ def validate_exchange(case: Any) -> None:
     require(min(dts) > 0, "exchange steps must be positive")
     times = [nonnegative(row, "time_s") for row in steps]
     require(min(times) > 0 and max(times) - min(times) <= 1e-24, "exchange runs must share an endpoint")
-    errors = [nonnegative(row, "complex_error") for row in steps]
-    require(min(errors) > 0, "exchange convergence requires positive errors")
+    require(abs(dts[0] / dts[1] - 2.0) <= 1e-12 and abs(dts[1] / dts[2] - 2.0) <= 1e-12,
+            "exchange timestep study must halve dt exactly")
+    omega = gamma * kappa / (1.0 + alpha * alpha)
+    require(math.isfinite(omega) and omega > 0, "exchange frequency must be finite and positive")
+    errors = []
+    frequency_errors = []
+    decay_errors = []
+    for row, dt, time in zip(steps, dts, times):
+        count = row.get("steps")
+        require(type(count) is int and count > 0 and math.isclose(count * dt, time, rel_tol=1e-13, abs_tol=1e-25),
+                "exchange step count does not reach the stated time")
+        mode = row.get("mode")
+        require(isinstance(mode, list) and len(mode) == 2, "exchange mode must contain real and imaginary components")
+        real, imag = (finite_number(x, "exchange.mode") for x in mode)
+        phase = omega * time
+        require(math.isfinite(phase) and phase > 0.0, "exchange phase must be finite and positive")
+        amplitude = math.exp(-alpha * phase)
+        exact = complex(amplitude * math.cos(phase), amplitude * math.sin(phase))
+        measured_error = abs(complex(real, imag) - exact)
+        reported_error = nonnegative(row, "complex_error")
+        require(math.isclose(measured_error, reported_error, rel_tol=1e-10, abs_tol=8 * math.ulp(1.0)),
+                "exchange complex error disagrees with the measured mode")
+        require(reported_error > 0, "exchange convergence requires positive errors")
+        errors.append(reported_error)
+        norm = math.hypot(real, imag)
+        require(norm > 0 and math.isfinite(norm), "exchange mode amplitude must be finite and positive")
+        frequency_errors.append(abs(math.remainder(math.atan2(imag, real) - phase, math.tau)) / phase)
+        decay_errors.append(abs(math.log(norm) + alpha * phase) / (alpha * phase))
     measured_order = min(math.log2(a) - math.log2(b) for a, b in zip(errors, errors[1:]))
-    require(abs(dts[0] / dts[1] - 2.0) <= 1.0e-12 and abs(dts[1] / dts[2] - 2.0) <= 1.0e-12, "exchange timestep study must halve dt exactly")
     order = finite_number(case.get("observed_order"), "exchange.observed_order")
     require(math.isclose(order, measured_order, abs_tol=1e-12, rel_tol=1e-13),
             "exchange observed order does not match the error series")
     require(order >= 4.5, "RK45 exchange eigenmode observed order must be at least 4.5")
-    require(nonnegative(case, "frequency_relative_error") <= 2.0e-3, "exchange frequency error exceeds budget")
-    require(nonnegative(case, "decay_relative_error") <= 2.0e-3, "exchange decay error exceeds budget")
-    for row in steps:
-        mode = row.get("mode")
-        require(isinstance(mode, list) and len(mode) == 2, "exchange mode must contain real and imaginary components")
-        finite_number(mode[0], "exchange.mode.real")
-        finite_number(mode[1], "exchange.mode.imag")
+    for key, measured in (("frequency_relative_error", frequency_errors[-1]),
+                          ("decay_relative_error", decay_errors[-1])):
+        reported = nonnegative(case, key)
+        scale = omega * times[-1] * (alpha if key == "decay_relative_error" else 1.0)
+        require(max(measured, reported) <= 2e-3 and abs(measured - reported) <= 16 * math.ulp(1.0) / scale,
+                f"exchange {key} exceeds budget or disagrees with the measured mode")
 
 
 def validate_fast_mode(case: Any) -> None:
     require(isinstance(case, dict), "fast_mode evidence is required")
-    require(case.get("decision") == "accepted_after_rejection", "fast mode must reject the unstable first proposal")
-    require(type(case.get("rejected_attempts")) is int and case["rejected_attempts"] > 0, "fast mode must report at least one rejection")
-    require(nonnegative(case, "amplitude_ratio") <= 1.0, "accepted fast mode must not grow")
-    require(nonnegative(case, "eta") <= 1.0, "accepted fast-mode eta must be within tolerance")
+    require(case.get("decision") == "accepted_after_rejection" and
+            case.get("first_decision") == "retry" and case.get("accepted_decision") == "accepted",
+            "fast mode must reject the first proposal and accept the last")
+    require(type(case.get("rejected_attempts")) is int and case["rejected_attempts"] > 0,
+            "fast mode must report at least one rejection")
+    first_dt = nonnegative(case, "first_dt_s")
+    accepted_dt = nonnegative(case, "accepted_dt_s")
+    require(0 < accepted_dt < first_dt, "fast mode must reduce its timestep")
+    require(nonnegative(case, "first_eta") > 1.0 and nonnegative(case, "eta") <= 1.0,
+            "fast-mode attempt errors must cross the acceptance threshold")
+    initial = nonnegative(case, "initial_mode_amplitude")
+    accepted = nonnegative(case, "accepted_mode_amplitude")
+    require(initial > 0 and accepted <= initial, "accepted fast mode must not grow")
+    ratio = nonnegative(case, "amplitude_ratio")
+    require(ratio <= 1.0 and math.isclose(ratio, accepted / initial, rel_tol=1e-12, abs_tol=1e-15),
+            "fast-mode amplitude ratio disagrees with the measured amplitudes")
 
 
 def validate_relax_to_run(case: Any) -> None:
@@ -170,14 +227,13 @@ def validate_relax_to_run(case: Any) -> None:
     require(finite_number(case.get("demag_residual"), "relax_to_run.demag_residual") >= 0.0, "relax-to-run demag residual must be non-negative")
     require(nonnegative(case, "state_replay_max_abs_error") <= 1.0e-14, "relax-to-run replay state mismatch exceeds FP64 budget")
     require(nonnegative(case, "demag_residual_replay_abs_error") <= 1.0e-15, "relax-to-run replay demag residual mismatch exceeds FP64 budget")
-    endpoint_m = case.get("endpoint_m")
-    require(isinstance(endpoint_m, list) and len(endpoint_m) == 12, "relax-to-run endpoint_m must contain the four-node vector field")
-    for component in endpoint_m:
-        finite_number(component, "relax_to_run.endpoint_m")
-    handoff_m = case.get("handoff_m")
-    require(isinstance(handoff_m, list) and len(handoff_m) == 12, "relax-to-run handoff_m must contain the four-node vector field")
-    for component in handoff_m:
-        finite_number(component, "relax_to_run.handoff_m")
+    require(nonnegative(case, "accepted_dt_s") > 0, "relax-to-run must advance the clock")
+    for name in ("handoff_m", "endpoint_m"):
+        m = case.get(name)
+        require(isinstance(m, list) and len(m) == 12, f"{name} must contain four three-vectors")
+        for i in range(0, 12, 3):
+            norm = math.hypot(*(finite_number(v, name) for v in m[i:i+3]))
+            require(abs(norm - 1.0) <= 1e-10, f"invalid {name} norm at node {i // 3}")
 
 
 def validate(document: Any, expected_device: str) -> None:
@@ -192,6 +248,13 @@ def validate(document: Any, expected_device: str) -> None:
     validate_exchange(document.get("exchange_eigenmode"))
     validate_fast_mode(document.get("fast_mode"))
     validate_relax_to_run(document.get("relax_to_run"))
+    balance = document["energy_balance"]
+    if balance["energy_balance_kind"] == "undriven_dissipative":
+        # Both sets of values are serialized from the same native measurement.
+        relax = document["relax_to_run"]
+        require(balance["energy_delta_j"] == relax["energy_delta_j"]
+                and balance["energy_balance_tolerance_j"] == relax["energy_budget_j"],
+                "energy balance disagrees with the Relax → Run measurement")
 
 
 def main() -> int:
