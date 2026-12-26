@@ -8069,6 +8069,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     path: OpenApiV2Path,
     options: BinaryRequestOptions = {},
     pathParams?: PathParams,
+    retryPublication = true,
   ): Promise<BinaryResourceResult<DecodedTopology>> {
     const readTopologyFingerprint = (response: Response) => ({
       topologyFingerprint: response.headers.get("x-fullmag-mesh-topology-hash"),
@@ -8129,6 +8130,19 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         readTopologyFingerprint,
       );
       if (result.status !== "ready") return result;
+      // Build can replace v3 with v2 between the 64-byte probe and the
+      // complete body. Re-probe once under the original scope so the new
+      // size and range policy apply before publishing a cache entry.
+      if (result.etag !== headerResult.etag) {
+        if (retryPublication && isStrongEtag(result.etag)) {
+          this.requireApiInstanceCurrent();
+          return this.requestTopologyChunked(path, options, pathParams, false);
+        }
+        throw new ControlRoomApiError("FMMT topology ETag mismatch after header probe", 0);
+      }
+      if (result.byteLength !== expectedByteLength) {
+        throw new ControlRoomApiError("FMMT topology body length differs from its header", 0);
+      }
       return {
         ...result,
         data: { ...result.data, ...result.responseMetadata },

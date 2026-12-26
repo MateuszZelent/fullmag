@@ -4942,6 +4942,40 @@ describe("ControlRoomApi", () => {
     expect(observedRanges.length).toBeGreaterThan(2);
   });
 
+  it.each([false, true])("pins a small domain after a concurrent rebuild (repeated=%s)", async repeated => {
+    const body = makeQuadraticBuffer(4);
+    const transfers: Array<string | null> = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (_url, init) => {
+        const range = new Headers(init?.headers).get("range");
+        transfers.push(range);
+        const generation = transfers.length === 1 ? "old" :
+          repeated && transfers.length === 4 ? "moving" : "new";
+        const headers = {
+          ...contractHeaders, etag: '"' + generation + '"',
+          "x-fullmag-domain-generation-id": generation,
+          "x-fullmag-mesh-topology-hash": (generation === "old" ? "a" : "b").repeat(64),
+        };
+        return range
+          ? binaryResponse(body.slice(0, 64), {
+              headers: { ...headers, "content-range": "bytes 0-63/" + body.byteLength }, status: 206,
+            })
+          : binaryResponse(body.slice(0), { headers });
+      },
+    });
+    const read = api.data.domain.topologyChunked();
+    if (repeated) {
+      await expect(read).rejects.toThrow(/ETag mismatch/);
+    } else {
+      const current = await read;
+      if (current.status !== "ready") throw new Error("Missing topology");
+      expect(current.data.domainGenerationId).toBe("new");
+      expect(current.data.topologyFingerprint).toBe("b".repeat(64));
+    }
+    expect(transfers).toEqual(["bytes=0-63", null, "bytes=0-63", null]);
+  });
+
   it("binds a direct FMMT v3 read to its mesh generation and fingerprint", async () => {
     const body = makeQuadraticBuffer(4);
     const api = new ControlRoomApi({
