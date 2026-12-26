@@ -2231,6 +2231,19 @@ pub async fn get_solver_status(
             warnings.push(warning);
         }
     }
+    if let Some(failure) = snapshot.simulation_preparation.as_ref()
+        .filter(|_| snapshot.run.as_ref().is_some_and(|run| {
+            run.status == "waiting_for_compute" && run.run_id == snapshot.session.run_id
+        }))
+        .filter(|preparation| preparation.status == "failed")
+        .and_then(|preparation| preparation.failure.as_ref())
+        .filter(|failure| failure.error_code == "accepted_preparation_process_failed")
+    {
+        let warning = bounded_preparation_string(&failure.summary, 1024);
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     if warnings.len() > 8 {
         warnings.drain(0..warnings.len() - 8);
     }

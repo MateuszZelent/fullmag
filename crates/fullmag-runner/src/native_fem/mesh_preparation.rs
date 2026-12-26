@@ -62,14 +62,19 @@ pub fn prepare_fem_mesh_space(
             "native FEM mesh-space producer returned mismatched mesh or FE identity".into(),
         );
     }
+    let expected_dofs = match fe_order {
+        1 => mesh.nodes.len(),
+        2 => mesh.p2_tet4_dof_count()?,
+        _ => return Err("native FEM mesh preparation requires H1 order 1 or 2".into()),
+    } as u64;
     if evidence.node_count != mesh.nodes.len() as u64
         || evidence.cell_count != mesh.cells.types.len() as u64
         || evidence.boundary_element_count == 0
         || evidence.local_dof_count == 0
         || evidence.true_dof_count == 0
         || evidence.true_dof_count > evidence.local_dof_count
-        || evidence.local_dof_count != evidence.node_count
-        || evidence.true_dof_count != evidence.node_count
+        || evidence.local_dof_count != expected_dofs
+        || evidence.true_dof_count != expected_dofs
     {
         return Err(
             "native FEM mesh-space producer returned inconsistent mesh or DOF counts".into(),
@@ -229,8 +234,14 @@ mod tests {
             assert_eq!(fingerprint.len(), 71);
         }
 
-        let error = prepare_fem_mesh_space(&mesh, 2)
-            .expect_err("native producer must reject unsupported H1 P2");
+        let quadratic = prepare_fem_mesh_space(&mesh, 2).unwrap();
+        assert_eq!(quadratic.node_count, 4);
+        assert_eq!(quadratic.local_dof_count, 10);
+        assert_eq!(quadratic.true_dof_count, 10);
+        assert_eq!(quadratic.topology_fingerprint, evidence.topology_fingerprint);
+        assert_ne!(quadratic.space_fingerprint, evidence.space_fingerprint);
+        let error = prepare_fem_mesh_space(&mesh, 3)
+            .expect_err("native producer must reject unsupported H1 P3");
         assert!(error.contains("native FEM mesh-space producer failed"));
     }
 }

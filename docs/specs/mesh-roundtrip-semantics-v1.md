@@ -1,7 +1,7 @@
 # Mesh Round-Trip Semantics v1
 
 Status: canonical  
-Updated: 2026-07-30
+Updated: 2026-12-19
 
 ## 1. Vocabulary
 
@@ -33,6 +33,86 @@ Render controls can affect what is displayed in viewport only; they are not allo
 - `per_object_mesh_config` is the source of truth for object-level mesh overrides.
 
 Manual outer-domain policy must contain finite positive size; optional center retains the existing origin convention. Accepted `study.universe_mesh` takes precedence over a retained `scene.universe` projection. An authored body outside manual bounds blocks mesh build and solver run until bounds or placement are corrected; authoring edits remain allowed. Automatic policy may remain geometry-dependent before the first object. It does not require an executing engine. See [ADR 0053](../adr/0053-authoring-method-and-first-run-domain.md) for model method versus run resolution and readiness ownership.
+
+#### Explicit object policy
+
+The scene, canonical Python and ProblemIR retain controls explicitly set in a
+custom object policy, including values equal to the generator defaults. An
+inherited policy may still contain object-owned size rules or a build request.
+The background settings in that policy are resolved from the study defaults.
+
+Mesh reuse requires matching geometry and mesh-producing settings. The
+compatibility check can disregard a redundant numeric control when the
+object already had a custom policy,
+automatic sizing is inactive and no mesh policy supplies a different value.
+Qualified swept-prism builds accept redundant object defaults. Controls that
+would alter the qualified recipe are rejected before mesh generation.
+
+#### Object-owned size rules
+
+The canonical Python writer emits `study.objects.mesh.by_id(object_id).local_rule(...)`
+or its equivalent on the object handle. The corresponding record in
+`runtime_metadata.mesh_workflow.per_geometry[].size_fields[]` has
+`kind="LocalRule"`. Its `params` contain `id`, `name`, `enabled`, `frame`,
+`target`, `hmax` and `transition`. All coordinates and lengths use metres.
+`exclude` lists hit IDs and `overrides` maps included hits to positive sizes.
+`origin` records an element from one mesh generation. `field_origin` records
+a static magnetization angle and its field revision. These origins are
+mutually exclusive. Legacy size fields retain their type, parameters and order.
+
+A `woodpile` geometry stores counts `layers` and `rods_per_layer`, axial
+`length`, transverse `radius` and `half_height`, `pitch`, `axis_spacing`,
+`shell_thickness`, `stagger` and `mode`. A crossed pair uses a zero-based
+ID such as `L0:R1/L1:R1` and a pinned `gap`, `tangent` or `overlap` state.
+For a hollow stack the selector also pins `inner_state` to the state of
+the two offset cores. Solids omit this key. An inner tangency is singular
+even if the outer surfaces overlap. The signed spacing sweep reports
+both states and requires renewed binding after either changes.
+Losing an index, a referenced object or region, or changing the state blocks
+application until the selector is rebound or disabled. Imported surfaces
+have no parametric instance history.
+
+The realized report belongs to one generation. Each hit has its own status,
+resolved spatial target and measurement availability. Compare geometry,
+owner and target support before comparing size distributions. A changed
+generation alone proves neither local refinement nor solver convergence.
+See [ADR 0027](../adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md)
+and [geometry-only builds](../adr/0074-geometry-only-mesh-build.md).
+
+#### CAD entity selection
+
+An object-owned `LocalRule` with `target.kind="cad"` uses the resolved
+geometry of the entire scene. The rule owner provides persistence and
+the reference for object-scoped selection. A visibility change has no
+effect. The query stores the following values in Python, ProblemIR and
+the editable project.
+
+| Key | Meaning |
+|---|---|
+| `level` | `domain`, `boundary`, `edge` or `vertex` in the post-Boolean CAD topology. |
+| `mode` | `manual` starts empty, `all` covers the scene, `object` uses the rule owner, `material` uses identified material boundaries. Edge additionally supports `intersection` and `sharp`. |
+| `include`, `exclude` | Distinct, disjoint stable IDs at the selected level, added and subtracted respectively. An active selection must resolve to a nonempty set. |
+| `angle_deg` | Sharp-edge threshold between zero and 180 degrees. |
+| `hmin`, `thickness` | Positive lengths in metres. The minimum cannot exceed the parent rule's `hmax`. |
+| `growth` | Finite factor above one. The effective transition extends when necessary to bound the slope of the size field. |
+| `scope` | `material`, `air` or `both`. A material domain excludes the air-only case. A one-sided rule retains one conforming surface mesh. |
+
+Reevaluate predicates and resolve each explicit ID against the new CAD
+model after every geometry edit. Never fall back to all curves on an
+empty, missing or ambiguous reference. The legacy `edge` target with
+two points is a spatial segment. Its meaning stays unchanged.
+
+Preview reads the session's revision-bound `meshing/cad-entities.bin`.
+The FMCE v1 payload begins with four ASCII magic bytes and a little-endian
+uint32 UTF-8 header length. The header records the version, revision and
+entities. Each entry supplies an ID, owning object IDs, level, angle or
+null, intersection, material, seam and ambiguity flags, offset and count.
+Offsets and counts refer to XYZ points in the remaining little-endian
+float64 data, in metres. Curves use consecutive points. Surfaces and
+domains use triples of points per triangle. Vertices use individual points.
+Tessellation is for inspection and picking only. The generator resolves
+the same selection against live CAD entities. Applying a choice requires
+the corresponding scene revision and policy revision.
 
 ### 3.2 Derived solver level
 

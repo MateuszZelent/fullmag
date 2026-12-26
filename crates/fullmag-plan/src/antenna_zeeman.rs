@@ -172,6 +172,7 @@ fn geometry_contains_point(entry: &GeometryEntryIR, point: [f64; 3]) -> Result<b
         GeometryEntryIR::SinWaveguide { .. }
         | GeometryEntryIR::ArchWaveguide { .. }
         | GeometryEntryIR::WrinkleShell { .. }
+        | GeometryEntryIR::Woodpile { .. }
         | GeometryEntryIR::ImportedGeometry { .. }
         | GeometryEntryIR::Ellipsoid { .. }
         | GeometryEntryIR::Sphere { .. }
@@ -247,6 +248,7 @@ fn entry_kind(entry: &GeometryEntryIR) -> &'static str {
         GeometryEntryIR::SinWaveguide { .. } => "sin_waveguide",
         GeometryEntryIR::ArchWaveguide { .. } => "arch_waveguide",
         GeometryEntryIR::WrinkleShell { .. } => "wrinkle_shell",
+        GeometryEntryIR::Woodpile { .. } => "woodpile",
         GeometryEntryIR::Ellipsoid { .. } => "ellipsoid",
         GeometryEntryIR::Sphere { .. } => "sphere",
         GeometryEntryIR::Ellipse { .. } => "ellipse",

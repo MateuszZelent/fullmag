@@ -37,6 +37,8 @@ mod mtj_interfaces;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) mod mtj_transport;
 mod plan;
+mod p2_magnetization;
+pub use p2_magnetization::{p2_magnetization_space, P2MagnetizationSpace};
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
 mod object_average;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -5516,7 +5518,26 @@ impl NativeFemBackend {
                 message: single_precision_rejection(plan).to_string(),
             });
         }
-        let saturation_magnetisation_by_node = resolved_saturation_magnetisation_by_node(plan)?;
+        let p2_space = if plan.is_p2_magnetization() {
+            if is_gpu_device || plan.gpu_device_index.is_some_and(|index| index >= 0)
+                || plan.use_consistent_mass == Some(true) || plan.material.ms_field.is_some()
+                || plan.material.a_field.is_some() || plan.material.alpha_field.is_some()
+                || plan.ms_element_field.is_some() || plan.a_element_field.is_some()
+                || plan.frozen_spins.is_some() || plan.mtj_interfaces.is_some()
+                || !non_magnetic_solid_markers_and_objects(plan).0.is_empty()
+            {
+                return Err(RunError {
+                    message: "P2 magnetization requires CPU, scalar uniform coefficients, lumped mass and no constraints".into(),
+                });
+            }
+            Some(p2_magnetization_space(&plan.mesh)?)
+        } else {
+            None
+        };
+        let mut saturation_magnetisation_by_node = resolved_saturation_magnetisation_by_node(plan)?;
+        if let Some(space) = &p2_space {
+            saturation_magnetisation_by_node.resize(space.active.len(), plan.material.saturation_magnetisation);
+        }
         let dg0_energy_projection = if plan.enable_exchange
             && plan.use_consistent_mass == Some(true)
             && plan
@@ -5563,8 +5584,19 @@ impl NativeFemBackend {
         {
             packed_mesh.normalize_v3_one_owner_material_interfaces(&plan.mesh);
         }
-        let m_flat: Vec<f64> = plan
-            .initial_magnetization
+        let expanded;
+        let initial = if let Some(space) = &p2_space {
+            if plan.initial_magnetization.len() == space.vertex_count && plan.relaxation.is_some() {
+                expanded = space.expand_initial(&plan.initial_magnetization)?;
+                &expanded
+            } else {
+                space.validate_state(&plan.initial_magnetization)?;
+                &plan.initial_magnetization
+            }
+        } else {
+            &plan.initial_magnetization
+        };
+        let m_flat: Vec<f64> = initial
             .iter()
             .flat_map(|v| v.iter().copied())
             .collect();
@@ -6383,7 +6415,9 @@ impl NativeFemBackend {
             .enable_demag
             .then(|| resolved_native_fem_demag_solver_policy(plan));
 
-        let magnetic_node_mask_vec = if !nm_solid_markers.is_empty() {
+        let magnetic_node_mask_vec = if let Some(space) = p2_space {
+            space.active
+        } else if !nm_solid_markers.is_empty() {
             let nm_set: BTreeSet<u32> = nm_solid_markers.iter().copied().collect();
             let mut mask = vec![false; plan.mesh.nodes.len()];
             for (elem_idx, &marker) in plan.mesh.element_markers.iter().enumerate() {
@@ -6404,6 +6438,19 @@ impl NativeFemBackend {
                 .unwrap_or_else(|| vec![true; plan.mesh.nodes.len()])
         };
 
+        let mut object_node_indices = native_fem_object_node_indices(plan)
+            .into_iter()
+            .filter(|(oid, _)| !nm_solid_objects.contains(oid))
+            .collect::<Vec<_>>();
+        if plan.is_p2_magnetization() {
+            // P2 is restricted to one magnetic body. Include every active edge
+            // coefficient in the same weighted reduction as the global mean.
+            for (_, indices) in &mut object_node_indices {
+                *indices = magnetic_node_mask_vec.iter().enumerate()
+                    .filter_map(|(i, &active)| active.then_some(i as u32))
+                    .collect();
+            }
+        }
         let mut backend = Self {
             handle,
             stage_oersted_provider: None,
@@ -6435,10 +6482,7 @@ impl NativeFemBackend {
                     collected
                 }
             },
-            object_node_indices: native_fem_object_node_indices(plan)
-                .into_iter()
-                .filter(|(oid, _)| !nm_solid_objects.contains(oid))
-                .collect(),
+            object_node_indices,
             object_element_indices,
             demag_solver: demag_policy.as_ref().map(|policy| policy.solver.clone()),
             demag_preconditioner: demag_policy.map(|policy| policy.preconditioner),
@@ -9987,6 +10031,10 @@ impl NativeFemBackend {
             return Err(self.last_error_or("FEM GPU copy scalar field failed"));
         }
         Ok(values)
+    }
+
+    pub(crate) fn magnetic_dof_count(&self) -> usize {
+        self.magnetic_node_mask.len()
     }
 
     pub fn copy_m(&self, node_count: usize) -> Result<Vec<[f64; 3]>, RunError> {

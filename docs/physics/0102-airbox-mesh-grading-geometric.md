@@ -185,6 +185,14 @@ before meshing. A skipped plume is `degraded` with reason, never silently
 equivalent. Empty near/mid/far/corner sampling bands fail the 0105 production
 gate.
 
+For an object in `mesh_workflow.per_geometry`, the target report and
+the sizing fields read the same value in metres. The compatibility
+adapter checks `bulk_hmax`, `hmax` and `maximum_element_size` in that
+order. A missing, null or blank key leaves the next alias available.
+An explicit legacy zero disables that override and the inherited target
+applies. This rule does not permit zero as a public Python size. A typed
+per-object recipe retains precedence.
+
 (airbox-grading-discrete-realization)=
 ## 8. Discrete realization
 
@@ -262,6 +270,17 @@ at the study target on the conformal and single-geometry OCC routes.
 
 (airbox-grading-validation)=
 ## 10. Validation
+
+For an owner check, use two spheres of radius 50 nm at x = ±60 nm.
+Set the air target to 30 nm and the study target to 18 nm. Assign 6 nm
+and 18 nm to the two spheres, then swap their assignments. In both runs,
+require the reported sizes to match the owners. For each sphere, multiply
+the mean tetrahedron volume by 6√2 and take the cube root to obtain the
+equivalent edge length of a regular tetrahedron. On the finer sphere this
+length must be below 9 nm and below 75% of the other sphere's length.
+The factor 1.5 allows unstructured element shapes. The ratio checks
+locality independently of the global cell count. These diagnostic limits
+apply only to this fixture.
 
 Every final air cell is assigned to surface/edge/corner and near/mid/far bands
 defined in note 0105. Required bands are nonempty; p50/p95 sizes grow
@@ -531,6 +550,8 @@ production criteria, not claims about the current partial report.
 | Public universe mesh API | `packages/fullmag-py/src/fullmag/world.py` | `class StudyUniverseHandle` | validates canonical universe mesh controls | FEM CPU/GPU | API tests |
 | Geometric profile | `packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py` | `_geometric_size_profile_expression` | emits normalized geometric expression | FEM meshing | unit tests |
 | Airbox field | `packages/fullmag-py/src/fullmag/meshing/_airbox_grading.py` | `_add_airbox_grading_field` | creates GEO/OCC airbox grading field | FEM meshing | Gmsh tests |
+| Object target | `packages/fullmag-py/src/fullmag/meshing/_mesh_targets.py` | `_entry_hmax` | resolves blank and disabled aliases for the report and the field stack | FEM meshing | field plan tests |
+| Body field | `packages/fullmag-py/src/fullmag/meshing/_size_field_plan.py` | `_build_object_bulk_fields` | binds each upper target to its geometry | FEM meshing | two-sphere regression |
 | Boundary span | `packages/fullmag-py/src/fullmag/meshing/_size_field_plan.py` | `_resolve_airbox_boundary_transition_span` | resolves numeric side/corner transition spans | FEM meshing | planner tests |
 | Physical model | `docs/physics/0102-airbox-mesh-grading-geometric.md` | `DOC-ANCHOR:airbox-grading-governing-equations` | source-free exterior equations motivating grading | FEM contract | publication review |
 | Chordal ring volume bound | `docs/physics/0102-airbox-mesh-grading-geometric.md` | `DOC-ANCHOR:eq-ring-polygon-hole-volume-bound` | conditional geometric bound for a verified common polygonal hole prism | FEM mesh geometry | planned GHA regression |

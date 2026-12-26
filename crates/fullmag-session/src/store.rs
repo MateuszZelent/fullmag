@@ -147,6 +147,20 @@ fn retry_windows_folder_observation_with<T>(
     }
 }
 
+/// Only published process records participate in a catalog snapshot. An
+/// atomic rename may remove the UUID staging name between readdir and stat.
+fn is_published_process_record(entry: &fs::DirEntry, label: &str) -> Result<bool> {
+    let staging = is_atomic_write_staging_filename(&entry.file_name());
+    let kind = match entry.file_type() {
+        Err(error) if staging && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    if kind.is_symlink() || !kind.is_file() {
+        anyhow::bail!("unsafe {label} entry `{}`", entry.path().display());
+    }
+    Ok(!staging)
+}
+
 fn read_present_directory(root: &Path, relative: &str, label: &str) -> Result<Option<PathBuf>> {
     let path = checked_path(root, relative)?;
     match fs::symlink_metadata(&path) {
@@ -498,6 +512,16 @@ impl SessionStore {
     /// Fence a consistent read without creating files or changing writer ownership.
     pub fn read_transaction(&self) -> Result<ReadTransaction> {
         ReadTransaction::acquire(&self.root)
+    }
+
+    /// Run an observation under a validated shared transaction. A caller that
+    /// already owns this handle's writer on this thread receives None and keeps
+    /// that exact writer pinned. A shared observer must never acquire a writer.
+    pub fn with_read_transaction<T>(
+        &self,
+        observe: impl FnOnce(Option<&ReadTransaction>) -> Result<T>,
+    ) -> Result<T> {
+        self.writer.with_read_transaction(observe)
     }
 
     // ── Sessions ───────────────────────────────────────────────────────
@@ -1998,6 +2022,32 @@ impl SessionStore {
         receipt: &FmsAcceptedStagePreparationReceipt,
     ) -> Result<PreparationReceiptCommitDisposition> {
         receipt.validate()?;
+        let observed = self.with_read_transaction(|read| {
+            if read.is_none() {
+                // This thread already owns the writer. Keep its exact lease.
+                return self
+                    .commit_accepted_stage_preparation_receipt_unlocked(receipt)
+                    .map(Some);
+            }
+            // The reader validates the pointer against its immutable task,
+            // run catalog and intent. A malformed record is never a miss.
+            let Some(existing) = self.read_accepted_stage_preparation_receipt(
+                &receipt.run_id, &receipt.step_id,
+            )? else {
+                return Ok(None);
+            };
+            if !existing.same_immutable_payload(receipt) {
+                anyhow::bail!(
+                    "accepted stage receipt does not match the immutable task preparation receipt"
+                );
+            }
+            Ok(Some(PreparationReceiptCommitDisposition::Replayed))
+        })?;
+        if let Some(disposition) = observed {
+            return Ok(disposition);
+        }
+        // Never upgrade a reader. After a miss, start over under the writer:
+        // another publisher may have won the race or the task may have changed.
         let _lease = self.write_transaction()?;
         self.commit_accepted_stage_preparation_receipt_unlocked(receipt)
     }
@@ -2016,7 +2066,7 @@ impl SessionStore {
         }
         let relative = receipt.relative_path()?;
         let path = checked_path(&self.root, &relative)?;
-        if path.exists() {
+        if path.try_exists().with_context(|| format!("checking {relative}"))? {
             let data = crate::repository_path::read_bounded_regular_file(
                 &self.root,
                 &relative,
@@ -2483,12 +2533,8 @@ impl SessionStore {
         let mut receipts = Vec::new();
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = entry.file_type()?;
-            if metadata.is_symlink() || !metadata.is_file() {
-                anyhow::bail!(
-                    "unsafe worker process exit receipt entry `{}`",
-                    entry.path().display()
-                );
+            if !is_published_process_record(&entry, "worker process exit receipt")? {
+                continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let receipt_id = file_name
@@ -2649,12 +2695,8 @@ impl SessionStore {
         let mut launches = Vec::new();
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = entry.file_type()?;
-            if metadata.is_symlink() || !metadata.is_file() {
-                anyhow::bail!(
-                    "unsafe preparation process launch entry `{}`",
-                    entry.path().display()
-                );
+            if !is_published_process_record(&entry, "preparation process launch")? {
+                continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let launch_id = file_name
@@ -2792,12 +2834,8 @@ impl SessionStore {
         let mut receipts = Vec::new();
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            let metadata = entry.file_type()?;
-            if metadata.is_symlink() || !metadata.is_file() {
-                anyhow::bail!(
-                    "unsafe preparation process exit receipt entry `{}`",
-                    entry.path().display()
-                );
+            if !is_published_process_record(&entry, "preparation process exit receipt")? {
+                continue;
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let receipt_id = file_name
@@ -3154,8 +3192,9 @@ impl SessionStore {
     ) -> Result<Option<u32>> {
         validate_store_id(run_id)?;
         validate_store_id(task_id)?;
-        let _writer_lease = self.write_transaction()?;
-        self.preparation_attempt_authorization_sequence_unlocked(run_id, task_id)
+        self.writer.with_read_fence(|| {
+            self.preparation_attempt_authorization_sequence_unlocked(run_id, task_id)
+        })
     }
 
     fn preparation_attempt_authorization_sequence_unlocked(
@@ -3510,8 +3549,8 @@ impl SessionStore {
         run_id: &str,
     ) -> Result<Vec<FmsCoordinatorJournalEntry>> {
         validate_store_id(run_id)?;
-        let _lease = self.write_transaction()?;
-        self.read_coordinator_journal_unlocked(run_id)
+        self.writer
+            .with_read_fence(|| self.read_coordinator_journal_unlocked(run_id))
     }
 
     /// Read under the caller's shared fence, including nested cold integrity checks.
@@ -6303,15 +6342,16 @@ impl SessionStore {
     }
 
     /// Read the active lease for a task whose ownership is already recorded in
-    /// the run catalog. The catalog binding and lease are checked while the
-    /// store writer is held; absent or unclaimed tasks return `None`.
+    /// the run catalog. A single shared read or the caller's existing write
+    /// transaction protects the binding. Unclaimed tasks return `None`.
     pub fn read_active_resource_lease_for_task(
         &self,
         run_id: &str,
         task_id: &str,
     ) -> Result<Option<FmsResourceLease>> {
-        let _writer_lease = self.write_transaction()?;
-        self.read_active_resource_lease_for_task_fenced(run_id, task_id)
+        self.writer.with_read_fence(|| {
+            self.read_active_resource_lease_for_task_fenced(run_id, task_id)
+        })
     }
 
     /// Read the same exact active lease under an existing shared store fence.
@@ -6364,6 +6404,12 @@ impl SessionStore {
             || lease.ownership_epoch != ownership_epoch
         {
             anyhow::bail!("active resource lease does not match the durable task claim");
+        }
+        // Verify the canonical token path and the exact heartbeat in this same
+        // observation. A renewal between two independent transactions is legal.
+        let canonical = self.read_resource_lease(run_id, resource_id, &lease.lease_token)?;
+        if canonical.as_ref() != Some(&lease) {
+            anyhow::bail!("active resource lease ownership fence rejected");
         }
         Ok(Some(lease))
     }
@@ -7947,6 +7993,48 @@ mod tests {
     use chrono::Utc;
 
     #[test]
+    fn cancelled_preparation_ignores_only_regular_atomic_staging_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("store");
+        let store = SessionStore::open(&root).unwrap();
+        let run = "run-staging";
+        for kind in [
+            "preparation_process_launches",
+            "preparation_process_exit_receipts",
+            "worker_process_exit_receipts",
+        ] {
+            let folder = root.join("runs").join(run).join(kind);
+            fs::create_dir_all(&folder).unwrap();
+            let list = || match kind {
+                "preparation_process_launches" => {
+                    store.list_preparation_process_launches(run).map(|v| v.len())
+                }
+                "preparation_process_exit_receipts" => store
+                    .list_preparation_process_exit_receipts(run)
+                    .map(|v| v.len()),
+                _ => store.list_worker_process_exit_receipts(run).map(|v| v.len()),
+            };
+            let staging = folder.join(".95d3fb64-6dac-4ed1-83f8-c17f891371ee.part");
+            fs::write(&staging, b"{").unwrap();
+            assert_eq!(list().unwrap(), 0);
+            let malformed = folder.join(".unknown.part");
+            fs::rename(&staging, &malformed).unwrap();
+            assert!(list().is_err());
+            fs::rename(&malformed, folder.join("bad.json")).unwrap();
+            assert!(list().is_err());
+            fs::remove_file(folder.join("bad.json")).unwrap();
+            fs::create_dir(&staging).unwrap();
+            assert!(list().is_err());
+            #[cfg(unix)]
+            {
+                fs::remove_dir(&staging).unwrap();
+                std::os::unix::fs::symlink("missing", &staging).unwrap();
+                assert!(list().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn optional_reads_treat_a_file_removed_after_the_check_as_absent() {
         let removed = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound))
             .context("opening resource lease");
@@ -8996,12 +9084,17 @@ mod tests {
             store.commit_preparation_retry_decision(&replay).unwrap(),
             PreparationRetryDecisionCommitDisposition::Replayed
         );
+        let reader = store.read_transaction().unwrap();
+        let owner_record = store.root().join("WRITER.owner.json");
+        let before = fs::read(&owner_record).unwrap();
         assert_eq!(
             store
                 .preparation_attempt_authorization_sequence(run_id, task_id)
                 .unwrap(),
             Some(1)
         );
+        assert_eq!(fs::read(owner_record).unwrap(), before);
+        drop(reader);
 
         let second_now = Utc::now();
         let second_lease = FmsPreparationResourceLease {
@@ -9568,13 +9661,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn accepted_stage_receipt_rejects_fifo_and_symlink_task_sources() {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
-
+    fn accepted_stage_fixture() -> (tempfile::TempDir, SessionStore, FmsTaskPreparationReceipt) {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path().join("session-store")).unwrap();
         let run_id = "run-stage-reader";
@@ -9632,6 +9719,91 @@ mod tests {
         )
         .unwrap();
         store.commit_task_preparation_receipt(&receipt).unwrap();
+        (dir, store, receipt)
+    }
+
+    #[test]
+    fn accepted_stage_replay_uses_shared_fence_but_first_publish_requires_writer() {
+        let (_dir, store, task) = accepted_stage_fixture();
+        let stage = FmsAcceptedStagePreparationReceipt::from_task_receipt(&task).unwrap();
+        let path = store.root().join(stage.relative_path().unwrap());
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        let owner = store.root().join("WRITER.owner.json");
+        let before = fs::read(&owner).unwrap();
+        let shared = peer.read_transaction().unwrap();
+        let error = store.commit_accepted_stage_preparation_receipt(&stage).unwrap_err();
+        assert!(error.is::<crate::StoreWriterBusy>(), "{error:#}");
+        assert!(!path.exists());
+        assert_eq!(fs::read(&owner).unwrap(), before);
+        drop(shared);
+
+        assert_eq!(
+            store.commit_accepted_stage_preparation_receipt(&stage).unwrap(),
+            PreparationReceiptCommitDisposition::Accepted,
+        );
+        let replay = || {
+            let before = fs::read(&owner).unwrap();
+            assert_eq!(
+                store.commit_accepted_stage_preparation_receipt(&stage).unwrap(),
+                PreparationReceiptCommitDisposition::Replayed,
+            );
+            let mut impostor = stage.clone();
+            impostor.input_fingerprint = "d".repeat(64);
+            let mismatch = store.commit_accepted_stage_preparation_receipt(&impostor).unwrap_err();
+            assert!(mismatch.to_string().contains("immutable task preparation receipt"), "{mismatch:#}");
+            assert_eq!(fs::read(&owner).unwrap(), before);
+        };
+        let shared = peer.read_transaction().unwrap();
+        replay();
+        drop(shared);
+        let _writer = store.write_transaction().unwrap();
+        replay();
+        assert!(peer.read_transaction().is_err());
+    }
+
+    #[test]
+    fn accepted_stage_replay_rejects_corrupt_pointer_and_task_under_shared_fence() {
+        let (_dir, store, task) = accepted_stage_fixture();
+        let stage = FmsAcceptedStagePreparationReceipt::from_task_receipt(&task).unwrap();
+        store.commit_accepted_stage_preparation_receipt(&stage).unwrap();
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        for (relative, diagnostic) in [
+            (stage.relative_path().unwrap(), "parsing accepted stage receipt"),
+            (task.relative_path().unwrap(), "parsing task preparation receipt"),
+        ] {
+            let path = store.root().join(relative);
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, b"broken").unwrap();
+            let shared = peer.read_transaction().unwrap();
+            let error = store.commit_accepted_stage_preparation_receipt(&stage).unwrap_err();
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+            assert_eq!(fs::read(&path).unwrap().as_slice(), b"broken");
+            drop(shared);
+            fs::write(path, original).unwrap();
+        }
+    }
+
+    #[test]
+    fn accepted_stage_first_publish_preserves_uncertain_directory_barrier() {
+        let (_dir, store, task) = accepted_stage_fixture();
+        let stage = FmsAcceptedStagePreparationReceipt::from_task_receipt(&task).unwrap();
+        let path = store.root().join(stage.relative_path().unwrap());
+        crate::durability::fail_directory_barrier_for(&path);
+        let error = store.commit_accepted_stage_preparation_receipt(&stage).unwrap_err();
+        assert!(error.is::<crate::PublicationUncertain>(), "{error:#}");
+        assert!(path.is_file(), "the rename succeeded before the barrier failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepted_stage_receipt_rejects_fifo_and_symlink_task_sources() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let (dir, store, receipt) = accepted_stage_fixture();
+        let run_id = receipt.run_id.as_str();
+        let step_id = receipt.step_id.as_str();
         let stage_receipt =
             FmsAcceptedStagePreparationReceipt::from_task_receipt(&receipt).unwrap();
         store
@@ -9903,6 +10075,33 @@ mod tests {
         store.heartbeat_resource_lease(&heartbeat).unwrap();
         assert!(store.heartbeat_resource_lease(&lease).is_err());
 
+        let observer = SessionStore::open_existing(store.root()).unwrap();
+        let lookup = |source: &SessionStore| {
+            source.read_active_resource_lease_for_task(&lease.run_id, &lease.task_id)
+        };
+        let owner_record = store.root().join("WRITER.owner.json");
+        let before = fs::read(&owner_record).unwrap();
+        let read = observer.read_transaction().unwrap();
+        assert_eq!(lookup(&store).unwrap().as_ref(), Some(&heartbeat));
+        assert!(store.release_resource_lease(&heartbeat).unwrap_err().is::<crate::StoreWriterBusy>());
+        drop(read);
+        assert_eq!(fs::read(&owner_record).unwrap(), before);
+        let write = store.write_transaction().unwrap();
+        let owned = fs::read(&owner_record).unwrap();
+        assert_eq!(lookup(&store).unwrap().as_ref(), Some(&heartbeat));
+        assert_eq!(fs::read(&owner_record).unwrap(), owned);
+        assert!(lookup(&observer).unwrap_err().is::<crate::StoreWriterBusy>());
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(lookup(&store).unwrap_err().is::<crate::StoreWriterBusy>()));
+        });
+        drop(write);
+
+        // A lookup by resource ID alone must not accept a mismatched token path.
+        let canonical = store.resource_lease_path(&heartbeat).unwrap();
+        let wrong = canonical.with_file_name("other-token.json");
+        fs::rename(&canonical, &wrong).unwrap();
+        assert!(lookup(&store).is_err());
+        fs::rename(&wrong, &canonical).unwrap();
         store.release_resource_lease(&heartbeat).unwrap();
         let mut next = lease;
         next.lease_token = "lease-two".into();
@@ -12247,6 +12446,16 @@ mod admission_tests {
             observed_at: now,
         };
         store.commit_preparation_process_exit_receipt(&exit).unwrap();
+        let staging = store.root()
+            .join("runs")
+            .join(run_id)
+            .join("preparation_process_exit_receipts")
+            .join(".95d3fb64-6dac-4ed1-83f8-c17f891371ee.part");
+        fs::write(&staging, b"{").unwrap();
+        let listed = store.list_preparation_process_exit_receipts(run_id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].receipt_id, exit.receipt_id);
+        fs::remove_file(staging).unwrap();
         assert_eq!(
             store.finalize_preparation_process_exit(&exit).unwrap(),
             PreparationProcessFinalizationDisposition::Failed
@@ -12484,6 +12693,29 @@ mod read_transaction_tests {
             fs::write(root.join(format!("event-{sequence}.json")), serde_json::to_vec(&entry).unwrap()).unwrap();
         }
         (directory, store, catalog)
+    }
+
+    #[test]
+    fn journal_snapshot_shares_readers_and_pins_the_existing_writer_without_heartbeat() {
+        let (_directory, store, catalog) = journal_fixture(&[1, 2]);
+        let peer = SessionStore::open_existing(store.root()).unwrap();
+        let owner = store.root().join("WRITER.owner.json");
+        let shared = peer.read_transaction().unwrap();
+        let expected = peer.read_coordinator_journal_readonly(&catalog.run_id, &shared).unwrap();
+        assert_eq!(expected.len(), 2);
+        let check = || {
+            let before = fs::read(&owner).unwrap();
+            assert_eq!(store.read_coordinator_journal(&catalog.run_id).unwrap(), expected);
+            assert_eq!(fs::read(&owner).unwrap(), before);
+        };
+        check();
+        drop(shared);
+        let writer = store.write_transaction().unwrap();
+        check();
+        let error = peer.read_coordinator_journal(&catalog.run_id).unwrap_err();
+        assert!(error.is::<crate::StoreWriterBusy>(), "{error:#}");
+        drop(writer);
+        check();
     }
 
     #[test]

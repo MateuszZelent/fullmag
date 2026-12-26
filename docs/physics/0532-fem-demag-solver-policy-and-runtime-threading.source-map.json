@@ -1,14 +1,14 @@
 {
   "document": {
     "path": "docs/physics/0532-fem-demag-solver-policy-and-runtime-threading.md",
-    "reviewed_revision": "70d35b84dae4e840e8cc881c35ef45014c604284"
+    "reviewed_revision": "8f3fde86799335948c086cbbfa1c41a690ad7428"
   },
   "backend_matrix": [
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "documented source contract; not runtime-qualified by this page",
-      "scope": "Native FEM Poisson policy and run-start CPU thread setup."
+      "scope": "Native FEM Poisson policy, CPU host threads and validation of HYPRE candidates in both Fredkin–Koehler subproblems."
     },
     {
       "solver": "FEM",
@@ -37,7 +37,8 @@
         "grad",
         "u",
         "div",
-        "M"
+        "M",
+        "D"
       ],
       "sources": [
         "poisson-rhs",
@@ -343,6 +344,96 @@
       "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
       "symbol": "take_pgbb_accepted_stats",
       "responsibility": "Checks exact endpoint buffers and operator dependency keys before static CPU BB reuse. Runtime parity pending."
+    },
+    {
+      "id": "fk-solves",
+      "path": "backends/fem/cpu/mfem/interactions/demag_fem_bem_solve.cpp",
+      "symbol": "context_compute_demag_fem_bem",
+      "responsibility": "Routes both the gauged Neumann solve and the Dirichlet correction through the shared sparse solver.",
+      "lane": "FEM CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/demag_fem_bem_solve.cpp#L30"
+    },
+    {
+      "id": "fk-candidate",
+      "path": "backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp",
+      "symbol": "solve_demag_fem_bem_sparse_system",
+      "responsibility": "Recomputes the host residual after HYPRE, marks eligible zero-iteration candidates and validates before publication.",
+      "lane": "FEM CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp#L187"
+    },
+    {
+      "id": "fk-test",
+      "path": "backends/fem/tests/demag_fem_bem_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Runs the exact nonzero Dirichlet case with MPI and the one-iteration rejection without publishing a failed solution.",
+      "lane": "FEM CPU test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/demag_fem_bem_contract.cpp#L1269"
+    },
+    {
+      "id": "fk-gate",
+      "path": "scripts/ci/run_fem_positive_mass_contract.py",
+      "symbol": "_execute_contract",
+      "responsibility": "Checks native test results against the selected contract profile and required markers.",
+      "lane": "CI",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/scripts/ci/run_fem_positive_mass_contract.py#L1117"
+    },
+    {
+      "id": "solver-policy-ir",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "FemLinearSolverPolicy",
+      "responsibility": "Stores the GPU strategy and defaults omitted legacy values to auto.",
+      "lane": "IR",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-ir/src/study.rs#L1199"
+    },
+    {
+      "id": "solver-policy-legacy-test",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "legacy_fem_linear_solver_policy_json_defaults_gpu_strategy_to_auto",
+      "responsibility": "Requires legacy policy JSON to load with the automatic GPU strategy.",
+      "lane": "IR test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/crates/fullmag-ir/src/study.rs#L3655"
+    },
+    {
+      "id": "solver-policy-python-test",
+      "path": "packages/fullmag-py/tests/test_api.py",
+      "symbol": "test_fem_linear_solver_policy_gpu_strategy_roundtrip_and_validation",
+      "responsibility": "Covers the four GPU strategy names, script round-trip, invalid values and canonical lowering.",
+      "lane": "Python test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/packages/fullmag-py/tests/test_api.py#L11664"
+    },
+    {
+      "id": "cpu-armijo-poisson",
+      "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp",
+      "symbol": "void evaluate_refined_armijo",
+      "responsibility": "Scopes the internal tolerance to the two fresh endpoint solves.",
+      "lane": "FEM CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp#L169"
+    },
+    {
+      "id": "cpu-armijo-controls",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "set_relaxation_magnetization_state",
+      "responsibility": "Validates P2 coefficients for the exact state used by the increment.",
+      "lane": "FEM CPU",
+      "evidence_status": "source_reviewed",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/cpu/mfem/relaxation/relaxation_math.cpp#L83"
+    },
+    {
+      "id": "cpu-armijo-poisson-test",
+      "path": "backends/fem/tests/relaxation_energy_derivative_contract.cpp",
+      "symbol": "void direct_armijo_refinement_transaction_returns_the_accepted_snapshot",
+      "responsibility": "Exercises refinement and rollback with the same CPU Robin operator for P1 and P2.",
+      "lane": "FEM CPU test",
+      "evidence_status": "required_test",
+      "permalink": "https://github.com/MateuszZelent/fullmag/blob/8f3fde86799335948c086cbbfa1c41a690ad7428/backends/fem/tests/relaxation_energy_derivative_contract.cpp#L1305"
     }
   ],
   "public_api": {
@@ -408,6 +499,16 @@
         "problem_ir": "backend_policy.discretization_hints.fem.demag_solver_policy.print_level"
       },
       {
+        "python": "FemLinearSolverPolicy.gpu_strategy",
+        "type": "Literal[\"auto\", \"cg_amg\", \"cudss\", \"cudss_fp32\"]",
+        "default": "\"auto\"",
+        "si_unit": "1",
+        "validation": "Other strategy names raise `ValueError`.",
+        "meaning": "Requested GPU solver strategy.",
+        "backend_support": "FEM GPU subject to planner and runtime checks.",
+        "problem_ir": "backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy"
+      },
+      {
         "python": "FEM.demag_solver_policy",
         "type": "FemLinearSolverPolicy or None",
         "default": "None",
@@ -432,9 +533,44 @@
     }
   ],
   "validation": {
-    "object_example": "Policy.to_ir checked without Solve.",
+    "object_example": "Executed the Python policy example and compared its JSON with to_ir(). The strategy round-trip test covers all four values without native execution.",
     "gpu_residual_norm": "Managed native corrupted-potential RED/GREEN passed, followed by a seven-step 50 fs full-Zarr OFF parity check with independent relative residuals 2.16e-13..2.86e-13 <= 1e-12. Full 1 ns SP4 and corrected-source CUPTI remain unqualified.",
     "unchanged_tolerances": "SP4 uses rtol1e-12,atolNone,max500; the transport probe did not change these.",
-    "shared_acceptance": "Independent certificates already form an explicit alternative to solver-reported convergence; no new acceptance relaxation is proposed."
+    "shared_acceptance": "Independent certificates already form an explicit alternative to solver-reported convergence; no new acceptance relaxation is proposed.",
+    "fk_hypre_candidate": {
+      "scope": "Both CPU FK sparse solves use the original host operator for their modified rows. The independent certificate requires zero iterations and finite candidate, load and residual norms.",
+      "sources": [
+        "fk-solves",
+        "fk-candidate",
+        "shared-linear-validation"
+      ],
+      "tests": [
+        "fk-test",
+        "shared-linear-validation-regression"
+      ],
+      "profile": "accepted-control-cpu",
+      "required_native_target": "fem_demag_fem_bem_contract",
+      "required_marker": "PASS: fem_demag_fem_bem_contract exact initial Dirichlet residual",
+      "guard": "FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)",
+      "cases": [
+        "fem_bem_accepts_exact_initial_dirichlet_solution",
+        "fem_bem_rejects_one_iteration_candidate_without_publishing_it"
+      ],
+      "status": "required_not_run",
+      "boundary": "Only the HYPRE zero-iteration certificate changes. The serial branch and CUDA policy are outside this change."
+    },
+    "cpu_armijo_poisson": {
+      "sources": [
+        "cpu-poisson-solve",
+        "cpu-armijo-poisson",
+        "cpu-armijo-controls",
+        "shared-linear-validation"
+      ],
+      "tests": [
+        "cpu-armijo-poisson-test"
+      ],
+      "required_native_target": "fem_relaxation_energy_derivative_contract",
+      "status": "required_not_run"
+    }
   }
 }

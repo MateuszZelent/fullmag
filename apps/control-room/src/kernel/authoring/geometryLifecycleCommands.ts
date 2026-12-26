@@ -1,3 +1,5 @@
+import type { WoodpileParams } from "@/shared/domain/geometry/woodpile";
+
 import type {
   AuthoringTransactionRequest,
   AuthoringTransactionResponse,
@@ -42,9 +44,10 @@ interface SimulationCommandApi {
   };
 }
 
-export type PrimitiveDraftKind = "Box" | "Cylinder" | "Sphere";
+export type PrimitiveDraftKind = "Box" | "Cylinder" | "Sphere" | "Woodpile";
 
 export interface PrimitiveDraft {
+  woodpile?: WoodpileParams;
   cylinder?: {
     axis: [number, number, number];
     height: number;

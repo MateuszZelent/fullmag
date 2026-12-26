@@ -648,6 +648,20 @@ pub(crate) fn normalized_fem_plan_for_runtime(plan: &FemPlanIR) -> Result<FemPla
     let normalized_markers = normalized_runtime_element_markers(plan)?;
     let mut normalized = plan.clone();
     normalized.mesh.element_markers = normalized_markers;
+    if normalized.is_p2_magnetization() {
+        if !non_magnetic_solid_element_markers(plan).is_empty()
+            || plan.mesh.element_markers.len() != normalized.mesh.element_markers.len()
+            || plan.mesh.element_markers.iter().zip(&normalized.mesh.element_markers)
+                .any(|(&raw, &resolved)| (raw == 0) != (resolved == 0))
+        {
+            return Err(RunError {
+                message: "P2 magnetization requires explicit magnetic markers and marker zero for air".into(),
+            });
+        }
+        let space = crate::p2_magnetization_space(&normalized.mesh)?;
+        normalized.initial_magnetization = space.expand_initial(&normalized.initial_magnetization)?;
+        return Ok(normalized);
+    }
     if normalized.gpu_device_index.is_none() {
         normalized.gpu_device_index =
             crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
@@ -2540,7 +2554,7 @@ fn snapshot_native_fem_preview(
     let mut backend = NativeFemBackend::create(plan)?;
     // Compute effective fields (exchange, demag, H_eff, …) so that
     // copy_live_preview_field finds populated vectors for every observable.
-    let node_count = plan.mesh.nodes.len();
+    let node_count = backend.magnetic_dof_count();
     let _ = backend.snapshot_step_stats(node_count)?;
     backend.copy_live_preview_field(request, node_count)
 }
@@ -2553,7 +2567,7 @@ fn snapshot_native_fem_vector_fields(
 ) -> Result<Vec<crate::LivePreviewField>, RunError> {
     let mut backend = NativeFemBackend::create(plan)?;
     // Compute effective fields so that non-magnetization observables are available.
-    let node_count = plan.mesh.nodes.len();
+    let node_count = backend.magnetic_dof_count();
     let _ = backend.snapshot_step_stats(node_count)?;
     let mut cached = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -2567,7 +2581,7 @@ fn snapshot_native_fem_vector_fields(
         }
         let mut preview_request = request.clone();
         preview_request.quantity = quantity.to_string();
-        cached.push(backend.copy_live_preview_field(&preview_request, plan.mesh.nodes.len())?);
+        cached.push(backend.copy_live_preview_field(&preview_request, node_count)?);
     }
 
     Ok(cached)
@@ -3137,6 +3151,9 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
         return Err(RunError {
             message: "nonlinear_dispersion must use the dedicated periodic LLG orbit runner".into(),
         });
+    }
+    if plan.is_p2_magnetization() && engine != FemEngine::CpuNative {
+        return Err(RunError { message: "P2 magnetization requires the native FEM CPU engine".into() });
     }
     let normalized_plan = normalized_fem_plan_for_runtime(plan)?;
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -4495,7 +4512,7 @@ fn execute_native_fem(
         );
         runtime_log_once(level, &message);
     }
-    let node_count = plan.mesh.nodes.len();
+    let node_count = backend.magnetic_dof_count();
     let initial_magnetization = backend.copy_m(node_count)?;
     let timestep_policy =
         if static_probe || crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref()).is_some() {
@@ -5974,6 +5991,29 @@ mod tests {
             allow_zero_ms: false,
             llb: None,
         }
+    }
+
+    #[cfg(any(feature = "fem-native", feature = "fem-gpu"))]
+    #[test]
+    fn p2_magnetization_native_state_has_ten_coefficients_and_four_geometry_nodes() {
+        let mut plan = tiny_fem_plan();
+        plan.fe_order = 2;
+        plan.mfem_device_string = Some("cpu".into());
+        plan.use_consistent_mass = Some(false);
+        plan.enable_demag = false;
+        plan.external_field = None;
+        let mut normalized = normalized_fem_plan_for_runtime(&plan).unwrap();
+        assert_eq!(normalized.mesh.nodes.len(), 4);
+        assert_eq!(normalized.initial_magnetization, vec![[1., 0., 0.]; 10]);
+        let backend = NativeFemBackend::create_cpu_with_initial_effective_field(&normalized, true).unwrap();
+        assert_eq!(backend.magnetic_dof_count(), 10);
+        assert_eq!(backend.copy_m(10).unwrap(), normalized.initial_magnetization);
+        assert!(backend.copy_h_ex(10).unwrap().iter().flatten().all(|v| v.abs() < 1e-8));
+        normalized.initial_magnetization[7] = [0., 1., 0.];
+        let restarted = normalized_fem_plan_for_runtime(&normalized).unwrap();
+        assert_eq!(restarted.initial_magnetization, normalized.initial_magnetization);
+        normalized.initial_magnetization.pop();
+        assert!(normalized_fem_plan_for_runtime(&normalized).is_err());
     }
 
     fn stt_only_fem_plan() -> FemPlanIR {

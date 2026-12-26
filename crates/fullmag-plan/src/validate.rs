@@ -8,7 +8,23 @@ use std::collections::BTreeSet;
 
 use crate::util::runtime_requests_cuda;
 
+pub(crate) fn has_local_mesh_rules(problem: &ProblemIR) -> bool {
+    let Some(workflow) = problem.problem_meta.runtime_metadata.get("mesh_workflow") else {
+        return false;
+    };
+    [workflow, &workflow["mesh_options"]].iter().any(|options| {
+        options["per_geometry"].as_array().is_some_and(|entries| entries.iter().any(|entry| {
+            entry["size_fields"].as_array().is_some_and(|fields| {
+                fields.iter().any(|field| field["kind"] == "LocalRule")
+            })
+        }))
+    })
+}
+
 pub(crate) fn resolve_auto_backend(problem: &ProblemIR) -> BackendTarget {
+    if has_local_mesh_rules(problem) || problem.geometry.entries.iter().any(|entry| entry.contains_woodpile()) {
+        return BackendTarget::Fem;
+    }
     if matches!(
         problem.study,
         fullmag_ir::StudyIR::Relaxation {

@@ -30,6 +30,7 @@ import {
   ThinFilmDiagnosticsSpecView,
 } from "../../panels/mesh-details/MeshQualityAndHistorySpecViews";
 import { resolveMixedTopologyPresentation } from "../../panels/mesh-details/MixedTopologyProvenanceSection.model";
+import { currentQualityGeneration } from "@/shared/domain/mesh/meshQualityRefinement";
 import { resolveRetainedMeshArtifact } from "../../panels/mesh-details/useMeshDetailsModel";
 import { MeshRebuildConfirmDialog } from "./MeshRebuildConfirmDialog";
 import {
@@ -100,19 +101,22 @@ export function MeshBuildsInspectorSpecPanel({
 
   const lastBuildError =
     activeBuildRes.data?.last_build_error ?? latestBuildRes.data?.last_build_error;
+  const published = manifestRes.status === "ready" && !manifestRes.refreshError &&
+    currentQualityGeneration(sessionStatusData, manifestRes.data) ? manifestRes.data : null;
+  const meshRevision = sessionStatusData?.resources?.mesh_revision ?? summaryRes.data?.revision;
   const retainedArtifact = useMemo(
     () =>
       resolveRetainedMeshArtifact({
         lastBuildError,
         latestSuccess: latestBuildRes.data?.last_success,
-        manifest: manifestRes.data,
-        meshRevision: summaryRes.data?.revision,
+        manifest: published,
+        meshRevision,
       }),
     [
       lastBuildError,
       latestBuildRes.data?.last_success,
-      manifestRes.data,
-      summaryRes.data?.revision,
+      published,
+      meshRevision,
     ],
   );
 
@@ -331,7 +335,8 @@ export function MeshBuildsInspectorSpecPanel({
         kindLabel:
           activeLane === "fdm" ? "FDM voxelization provenance" : "FEM Gmsh build pipeline",
         statePill: () => {
-          if (retainedArtifact) return { label: "Retained after failure", tone: "warn" };
+          if (retainedArtifact?.state === "retained") return { label: "Retained after failure", tone: "warn" };
+          if (lastBuildError) return { label: "Build failed", tone: "err" };
           if (freshness?.state === "stale") return { label: "Stale", tone: "warn" };
           return { label: "Recorded", tone: "ok" };
         },
@@ -359,7 +364,7 @@ export function MeshBuildsInspectorSpecPanel({
         if (retainedArtifact?.state === "retained") {
           list.push({
             id: "retained-after-failure",
-            text: `Latest mesh build failed (${sanitizeMeshDisplayText(lastBuildError, "build error")}). Workspace retains ${retainedArtifact.meshName ?? retainedArtifact.meshId ?? "published mesh"} at revision ${retainedArtifact.meshRevision ?? "current"}.`,
+            text: `Latest mesh build failed (${sanitizeMeshDisplayText(lastBuildError, "build error")}). Workspace retains ${retainedArtifact.meshName ?? retainedArtifact.meshId ?? "published mesh"} at revision ${retainedArtifact.meshRevision} (generation ${retainedArtifact.generationId}).`,
             title: "Retained published mesh after failed build",
             tone: "warn",
           });
@@ -405,7 +410,7 @@ export function MeshBuildsInspectorSpecPanel({
               format: () =>
                 retainedArtifact?.state === "retained"
                   ? `Yes — ${retainedArtifact.meshName ?? retainedArtifact.meshId ?? "published artifact"}`
-                  : "Not applicable",
+                  : lastBuildError ? "Retention unconfirmed" : "Not applicable",
               label: "Retained after failure",
               type: "readonly",
             },

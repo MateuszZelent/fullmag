@@ -1029,6 +1029,10 @@ fn build_meshing_routes() -> Router<Arc<AppState>> {
                 .put(handlers::meshing::replace_mesh_interface_config),
         )
         .route(
+            "/v2/sessions/current/meshing/cad-entities.bin",
+            get(handlers::meshing::cad_entities::get_cad_entities_binary),
+        )
+        .route(
             "/v2/sessions/current/meshing/builds",
             get(handlers::meshing::get_mesh_build_history),
         )

@@ -1995,7 +1995,28 @@ Each point must include:
 - `susceptibility_tensor_provenance`, including whether the value is a full
   tensor or a drive-projected scalar response, and whether it represents
   `delta_M / h_drive` or a normalized `delta_m / h_drive` response.
-  A native response writer with a valid `Ms` contract must set
+  Open-boundary FEM CPU output with physical excitation, magnetic volume
+  weights and nonzero field norm uses the projection defined by
+  [the linearized LLG equations](../physics/0700-frequency-domain-linearized-llg.md#odczyt-przy-znanym-polu-wymuszającym).
+  Both orders report `kind = "drive_projected_si_susceptibility"`,
+  `basis = "applied_field_a_per_m"`, `volume_weighted = true`,
+  `spatial_reduction = "magnetic_lumped_mass"` and
+  `normalization = "sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))"`.
+  The denominator includes the longitudinal component of the applied
+  field. The projected torque in the linear system has different units
+  and cannot replace the field. The corresponding `absorbed_power_density`
+  is a magnetic-volume average with
+  `kind = "volume_averaged_absorbed_power_density"`,
+  `basis = "applied_field_a_per_m"`, `units = "W/m^3"`,
+  `normalization = "-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)"`,
+  `physical_power_density = true`, `full_power_density = true`,
+  `absolute_value_applied = false` and the same weighting and reduction.
+  Validators require the two weighted observables together. A scalar
+  projection on one drive does not determine the full susceptibility tensor.
+  Previously recorded unweighted artifacts retain their original metadata.
+  Their detector may use the torque right-hand side. Recompute from the
+  Cartesian field and the physical excitation before comparing them to SI data.
+  The legacy unweighted writer with a valid `Ms` contract uses
   `kind = "drive_projected_si_susceptibility"`,
   `basis = "local_tangent_drive"`,
   `response_quantity = "delta_M_over_h_drive"`,

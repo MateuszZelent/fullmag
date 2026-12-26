@@ -4413,6 +4413,40 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v15(
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 
+/* Nonperiodic production CPU P1 only, without DMI. Both arrays are borrowed
+ * for this call and have node_count entries in compact magnetic node order.
+ * Exchange edge stiffness is the signed off-diagonal K_A,ij [J]. Row scales
+ * are 2/(mu0 Ms_i V_i), and the longitudinal shift is m0 dot
+ * (H_ex0 + H_demag0 + H_ani0) [A/m]. The Zeeman block handles H_ext. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* Open CPU P1/P2. Same borrowed rows as v1, with physical normalization
+ * also required when exchange is disabled. Pass b = -gamma0 T^T(m0 x h)
+ * in the drive arrays, sum_i w_i |h_i|^2 [A^2 m] on the magnetic domain
+ * (including longitudinal components), and the source phase [rad].
+ * The phase convention is exp(+i omega t). */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
 FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     fullmag_fem_frequency_domain_solve_result *out_result
@@ -6180,6 +6214,18 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
     double *out_strain,
     double *out_stress,
     uint64_t tensor_capacity);
+
+/* Compact magnetic control DOFs in ascending MFEM order. The sink borrows
+ * the complete symmetric CSR and positive volume weights for one call only. */
+typedef int (*fullmag_fem_rf_rows_sink_v1)(
+    void *user_data, uint64_t n, const double *volume_m3,
+    const int32_t *offsets, const int32_t *columns, const double *stiffness_j,
+    uint64_t nnz);
+FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v1(
+    const fullmag_fem_mesh_desc *mesh, double exchange_j_per_m,
+    const uint64_t *compact_to_full, uint64_t compact_count, uint64_t full_count,
+    fullmag_fem_rf_rows_sink_v1 sink, void *user_data,
+    char *error_buffer, size_t error_buffer_len);
 
 FULLMAG_FEM_API int fullmag_fem_compute_p2_tet4_edge_dofs(
     const fullmag_fem_mesh_desc *mesh,

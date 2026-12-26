@@ -675,6 +675,43 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
     crossSectionWorkspaceStore.getSnapshot();
   });
 
+  it("commits the chosen FEM magnetic basis only after Apply", async () => {
+    resourceMocks.sessionStatus = {
+      ...(resourceMocks.sessionStatus as object), discretization: "fem",
+    };
+    resourceMocks.scene = {
+      revision: 7,
+      objects: [{ id: "ni", role: "magnet" }],
+      study: {
+        requested_backend: "fem", requested_device: "cpu", requested_precision: "double",
+        requested_mode: "strict", exchange_enabled: true, demag_enabled: true,
+        demag_realization: "poisson_robin", shared_domain_mesh: { order: 1 },
+      },
+    };
+    const { commitTransaction, kernel } = createMockKernel();
+    const selection: Selection = {
+      kind: "study.execution", label: "Execution", moduleSource: "explorer",
+      nodeId: "model:study:execution", objectId: null,
+      ref: { kind: "study.execution", nodeId: "model:study:execution", type: "study" },
+    };
+    const { host } = mountWithKernel(<StudyExecutionInspectorPanel selection={selection} />, kernel);
+    const button = (label: string) => findElement(host, (element) =>
+      element.tagName === "BUTTON" && Boolean(element.textContent?.includes(label)));
+    expect(host.textContent).toContain("Magnetization order");
+    expect(button("P1 linear")).toBeDefined();
+    act(() => { button("P2 quadratic")!.dispatchEvent(new TestEvent("click", { bubbles: true })); });
+    expect(host.textContent).toContain("Tet4");
+    expect(host.textContent).toContain("provided equilibrium with vertex and edge coefficients");
+    expect(host.textContent).toContain("free boundaries and k = 0");
+    expect(commitTransaction).not.toHaveBeenCalled();
+    await act(async () => { button("Apply")!.dispatchEvent(new TestEvent("click", { bubbles: true })); });
+    expect(commitTransaction).toHaveBeenCalledTimes(1);
+    expect(commitTransaction.mock.calls[0]?.[0]).toEqual({
+      kind: "merge_patch", base_revision: 7,
+      merge_patch: { study: { fem_magnetization_order: 2 } },
+    });
+  });
+
   it("hydrates StudyExecutionInspectorPanel from useSceneResource and commits merge_patch via commitTransaction", async () => {
     const { commitTransaction, invalidate, kernel } = createMockKernel();
     const selection: Selection = {
@@ -692,6 +729,7 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
     );
 
     expect(host.textContent).toContain("FDM (Session)");
+    expect(host.textContent).not.toContain("Magnetization order");
     expect(
       findElements(
         host,

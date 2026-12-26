@@ -2444,5 +2444,6 @@ int main() {
     profiler_off_does_not_collect_rk_transaction_telemetry();
     cpu_relaxation_energy_rejection_rolls_back_until_stagnation();
 #endif
+    std::puts("PASS: fem_rk_explicit_contract");
     return 0;
 }

@@ -21,7 +21,7 @@ RADIUS = 50e-9
 AIRBOX_HMAX = 30e-9
 
 
-def _realize(body_hmax: float):
+def _realize(body_hmax: float, *, ui_targets: list[float] | None = None):
     left = fm.Sphere(RADIUS, name="sphere-left").translate((-60e-9, 0.0, 0.0))
     right = fm.Sphere(RADIUS, name="sphere-right").translate((60e-9, 0.0, 0.0))
     mesh, region_markers, report = realize_fem_domain_mesh_asset_from_components_with_report(
@@ -35,7 +35,11 @@ def _realize(body_hmax: float):
         },
         mesh_workflow={
             "mesh_options": {"compute_quality": False, "per_element_quality": False},
-            "per_geometry": [],
+            "per_geometry": [
+                {"geometry": body.geometry_name, "mode": "custom",
+                 "maximum_element_size": str(size), "hmax": ""}
+                for body, size in zip((left, right), ui_targets or [])
+            ],
         },
     )
     return mesh, region_markers, report
@@ -67,6 +71,25 @@ class SharedDomainBodyHmaxTests(unittest.TestCase):
             # Unstructured tetrahedra average below the requested maximum;
             # the air size (30 nm) must not leak into the bodies.
             self.assertLess(edge, 1.5 * 10e-9, name)
+
+    def test_ui_body_size_follows_the_owner_when_the_two_spheres_swap_targets(self) -> None:
+        # Keep the air and geometry fixed. The refinement must move with the policy.
+        for fine_index in (0, 1):
+            with self.subTest(fine_index=fine_index):
+                targets = [18e-9, 18e-9]
+                targets[fine_index] = 6e-9
+                mesh, markers, report = _realize(18e-9, ui_targets=targets)
+                sizes = _body_edge_estimates(mesh, markers)
+                ordered = sorted(markers, key=lambda entry: str(entry["geometry_name"]))
+                self.assertEqual(len(ordered), 2)
+                names = [str(entry["geometry_name"]) for entry in ordered]
+                self.assertTrue(names[0].startswith("sphere-left"))
+                self.assertTrue(names[1].startswith("sphere-right"))
+                for name, value in zip(names, targets):
+                    self.assertEqual(report.effective_per_object_targets[name].hmax, value)
+                fine, coarse = sizes[names[fine_index]], sizes[names[1 - fine_index]]
+                self.assertLess(fine, 1.5 * 6e-9)
+                self.assertLess(fine, 0.75 * coarse)
 
     def test_body_resolution_follows_the_body_target(self) -> None:
         fine, fine_markers, _ = _realize(10e-9)

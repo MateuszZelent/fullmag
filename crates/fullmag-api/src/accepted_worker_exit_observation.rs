@@ -1367,6 +1367,63 @@ fn confirm_archive_barriers(store: &SessionStore, archive: &Path) -> Result<()> 
     Ok(())
 }
 
+/// Hold both original evidence locks across the canonical publication and rename.
+/// No missing file can select the separate lost-supervisor recovery protocol.
+pub(super) struct PinnedWait {
+    pub(super) raw: RawObservation,
+    pub(super) owner: SupervisorSlotOwner,
+    _owner_lock: File,
+    _publisher_lock: EvidencePublicationLock,
+}
+
+fn require_failed_wait(raw: &RawObservation) -> Result<()> {
+    if !(0x100..=0xff00).contains(&raw.unix_wait_status)
+        || raw.unix_wait_status & 0xff != 0
+        || raw.stop_requested || raw.timed_out || raw.control_failure_reason.is_some()
+    {
+        bail!("settlement requires an ordinary nonzero worker exit");
+    }
+    Ok(())
+}
+
+pub(super) fn pin_wait(path: &Path, hashes: [&str; 4]) -> Result<PinnedWait> {
+    use std::os::fd::AsRawFd;
+    let directory = open_slot(path)?;
+    let publisher_lock = EvidencePublicationLock::acquire(&directory)?;
+    let mut owner_lock = open_relative(&directory, SLOT_OWNER_FILE, false)?;
+    if unsafe { libc::flock(owner_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock observed slot owner");
+    }
+    let entries = fs::read_dir(path)?.take(5).collect::<std::io::Result<Vec<_>>>()?;
+    let names = [SLOT_OWNER_FILE, WORKER_IDENTITY_FILE, OBSERVATION_FILE, CLEANUP_FILE];
+    if entries.len() != names.len() {
+        bail!("observed slot must contain exactly four pinned records");
+    }
+    let owner_bytes = read_file(&mut owner_lock, 16 * 1024)?;
+    let owner: SupervisorSlotOwner = serde_json::from_slice(&owner_bytes)?;
+    let raw = read_slot_observation(path)?;
+    require_failed_wait(&raw)?;
+    for (name, expected) in names.into_iter().zip(hashes) {
+        let bytes = read_file(&mut open_relative(&directory, name, false)?, MAX_BYTES)?;
+        if fullmag_session::hex_sha256(&bytes) != expected {
+            bail!("settlement evidence pin changed for {name}");
+        }
+        if name == WORKER_IDENTITY_FILE {
+            let identity: WorkerProcessIdentity = serde_json::from_slice(&bytes)?;
+            validate_worker_identity(&identity, &owner, &owner_bytes, &directory, false)?;
+            if identity.lease != raw.lease || identity.observed_at > raw.observed_at {
+                bail!("pre-wait lease or observation time differs");
+            }
+        }
+    }
+    if raw.owner_sha256 != hashes[0] || fullmag_session::hex_sha256(&owner_bytes) != hashes[0]
+        || metadata_identity(&fs::symlink_metadata(path)?) != metadata_identity(&directory.metadata()?)
+    {
+        bail!("observed slot or owner changed during validation");
+    }
+    Ok(PinnedWait { raw, owner, _owner_lock: owner_lock, _publisher_lock: publisher_lock })
+}
+
 pub(super) fn read_pending(
     store: &SessionStore, run_id: &str, task_id: &str, resource_id: &str,
 ) -> Result<Option<RawObservation>> {
@@ -1497,6 +1554,40 @@ mod tests {
     use fullmag_application::{AttemptId, LeaseToken, OwnershipEpoch, ResourceBudget, ResourceKind, ResourceLease, RunId, TaskId};
     use std::collections::BTreeSet;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn settlement_requires_four_exact_files_and_a_plain_nonzero_wait() {
+        let (root, _store, mut slot, raw) = actual_wait_fixture();
+        let hashes = [SLOT_OWNER_FILE, WORKER_IDENTITY_FILE, OBSERVATION_FILE, CLEANUP_FILE]
+            .map(|name| fullmag_session::hex_sha256(&fs::read(slot.path.join(name)).unwrap()));
+        let pins = hashes.each_ref().map(String::as_str);
+        let evidence = pin_wait(&slot.path, pins).unwrap();
+        assert_eq!(evidence.raw.outcome().output.status.code(), Some(7));
+        assert!(pin_wait(&slot.path, pins).is_err(), "publisher lock must be exclusive");
+        drop(evidence);
+        for index in 0..4 {
+            let mut bad = pins;
+            bad[index] = "changed";
+            assert!(pin_wait(&slot.path, bad).is_err());
+        }
+        for status in [0, 9, 0x10000, 0x10100] {
+            let mut invalid = raw.clone();
+            invalid.unix_wait_status = status;
+            assert!(require_failed_wait(&invalid).is_err());
+        }
+        for (timeout, stop, control) in [(true, false, None), (false, true, None),
+            (false, false, Some("uncertain".to_owned()))] {
+            let mut invalid = raw.clone();
+            invalid.timed_out = timeout;
+            invalid.stop_requested = stop;
+            invalid.control_failure_reason = control;
+            assert!(require_failed_wait(&invalid).is_err());
+        }
+        fs::remove_file(slot.path.join(WORKER_IDENTITY_FILE)).unwrap();
+        assert!(pin_wait(&slot.path, pins).is_err(), "no legacy fallback for a missing identity");
+        slot.released = true;
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn actual_wait_fixture() -> (PathBuf, SessionStore, super::super::SupervisorSlot, RawObservation) {
         wait_fixture_at_heartbeat(1)

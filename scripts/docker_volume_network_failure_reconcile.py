@@ -36,6 +36,7 @@ from docker_volume_reconcile import digest, fingerprint, read_raw, require
 SCHEMA = "fullmag.docker-development-network-failure-reconciliation.v1"
 NVML_PRESTART_SCHEMA = "fullmag.docker-development-nvml-prestart.v1"
 PUBLICATION_TIMEOUT_SCHEMA = "fullmag.docker-development-publication-timeout.v1"
+RECREATED_WRITE_SCHEMA = "fullmag.docker-development-recreated-service-pin-timeout.v1"
 TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 MAX_CONTAINERS = 4096
@@ -547,7 +548,7 @@ def _publication_paths(attempt: str, recovery_id: str | None = None, *, schema=S
                 "Recovery identity must be a complete lowercase token")
         root += "/recoveries/" + recovery_id
     names = {SCHEMA: "network-failure", PUBLICATION_TIMEOUT_SCHEMA: "publication-timeout",
-             NVML_PRESTART_SCHEMA: "nvml-prestart"}
+             NVML_PRESTART_SCHEMA: "nvml-prestart", RECREATED_WRITE_SCHEMA: "recreated-service-pin-timeout"}
     require(schema in names, "Unknown failure publication")
     name = names[schema]
     return {"proof": root + "/" + name + "-proof.json",
@@ -658,6 +659,9 @@ def _cas_script(control: BuildControl, attempt: str, original_sha: str, compose_
     terminal = root + "/terminal.json"
     archive = root + "/unknown-receipt.json"
     compose = root + "/compose.json"
+    if schema == RECREATED_WRITE_SCHEMA:
+        require(not recover_absent_helper and recovery is None and retained_records is not None
+                and prepared_documents is not None, "Recreated startup needs the original helper and prior pointers")
     if schema in (PUBLICATION_TIMEOUT_SCHEMA, NVML_PRESTART_SCHEMA):
         require(not recover_absent_helper and recovery is None and retained_records is None
                 and prepared_documents is not None, "Initial startup recovery requires the original live helper")

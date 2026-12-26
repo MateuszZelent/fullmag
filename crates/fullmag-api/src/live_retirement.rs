@@ -1829,7 +1829,7 @@ async fn commit_retirement_decision_with_gpu_targets(
     let (targets, targets_captured) = match existing_sidecar {
         Some(prev) if prev.targets_captured => (prev.targets.clone(), true),
         _ => {
-            let registry = state.gpu_reservations.clone();
+            let registry = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
             let owner_id = retired_session_id.to_string();
             let scope_epoch = retired_request_scope_epoch.to_string();
             let extra_targets: Vec<fullmag_runner::gpu_reservations::PendingReservationTarget> =
@@ -1990,24 +1990,25 @@ async fn reconcile_retirement_gpu_on_replay(
         &proof.request_scope_epoch,
     )
     .await?;
-    if state.gpu_reservations.has_pending_owner_release(
-        fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
-        &proof.session_id,
-    ) {
-        let registry = state.gpu_reservations.clone();
-        tokio::task::spawn_blocking(move || registry.reconcile_pending_releases())
-            .await
-            .map_err(|error| {
-                ApiError::internal(format!(
-                    "live_retirement_gpu_release_failed: pending GPU release reconciliation task failed: {error}"
-                ))
-            })?
-            .map_err(|error| {
-                ApiError::internal(format!(
-                    "live_retirement_gpu_release_failed: {error}"
-                ))
-            })?;
-    }
+    let registry = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
+    let owner = proof.session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let pending = registry.try_pending_owner_release(
+            fullmag_runner::gpu_reservations::GpuReservationOwnerKind::Session,
+            &owner,
+        )?;
+        if pending.is_some() {
+            registry.reconcile_pending_releases()?;
+        }
+        Ok::<(), fullmag_runner::gpu_reservations::GpuReservationError>(())
+    })
+    .await
+    .map_err(|error| {
+        ApiError::internal(format!(
+            "live_retirement_gpu_release_failed: pending GPU release reconciliation task failed: {error}"
+        ))
+    })?
+    .map_err(|error| ApiError::internal(format!("live_retirement_gpu_release_failed: {error}")))?;
     // Remove the durable retirement sidecar ONLY AFTER both GPU release AND
     // any pending owner-release reconciliation have succeeded, so an API
     // restart after a failed reconciliation preserves the pending fence.
@@ -2080,6 +2081,47 @@ mod tests {
             predecessor: None,
         };
         request.validate().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn busy_gpu_retirement_replay_keeps_the_commitment_for_retry() {
+        use fullmag_runner::gpu_reservations::GpuReservationRegistry;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        Arc::get_mut(&mut state).unwrap().gpu_reservations =
+            GpuReservationRegistry::open(dir.path().join("gpu.json"));
+        let id = "0123456789abcdef0123456789abcdef";
+        let proof = valid_proof("api:4", id);
+        let sidecar = PendingRetirementGpuRelease {
+            schema: PENDING_GPU_RELEASE_SCHEMA.into(),
+            operation_id: id.into(),
+            session_id: proof.session_id.clone(),
+            request_scope_epoch: Some(proof.request_scope_epoch.clone()),
+            targets: Vec::new(),
+            targets_captured: true,
+            retirement_committed: true,
+        };
+        write_pending_gpu_release(&state, dir.path(), &sidecar).map_err(|e| e.error).unwrap();
+        let file = fs::File::create(dir.path().join("gpu.json.lock")).unwrap();
+        file.try_lock().unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let signalled = wait.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(file);
+            signalled
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(2), reconcile_retirement_gpu_on_replay(&state, dir.path(), id, &proof),
+        ).await.expect("replay waited for a GPU lock").unwrap_err();
+        assert!(error.message.contains("GPU reservation registry busy"), "{error}");
+        assert!(read_pending_gpu_release(dir.path(), id).unwrap().unwrap().retirement_committed);
+        release.send(()).unwrap();
+        assert!(watchdog.join().unwrap());
+        reconcile_retirement_gpu_on_replay(&state, dir.path(), id, &proof).await.unwrap();
+        assert!(read_pending_gpu_release(dir.path(), id).unwrap().is_none());
     }
 
     #[tokio::test]

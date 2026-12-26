@@ -138,7 +138,15 @@ struct PoissonRhsWorkspace {
         , rhs_form(potential_fes)
         , rhs_true(potential_fes->GetTrueVSize())
     {
-        rhs_form.AddDomainIntegrator(new mfem::DomainLFGradIntegrator(m_coeff));
+        if (ctx.base_plan.fe_order == 2u) {
+            // Match the fixed transfer and adjoint recovery quadrature even
+            // when the sparse transfer cache exceeds its memory budget.
+            auto *integrator = new mfem::DomainLFGradIntegrator(m_coeff);
+            integrator->SetIntRule(&mfem::IntRules.Get(mfem::Geometry::TETRAHEDRON, 4));
+            rhs_form.AddDomainIntegrator(integrator);
+        } else {
+            rhs_form.AddDomainIntegrator(new mfem::DomainLFGradIntegrator(m_coeff));
+        }
     }
 
     mfem::FiniteElementSpace *fes = nullptr;
@@ -309,7 +317,7 @@ static bool assemble_demag_poisson_rhs_impl(
         ctx.mfem_context.fes);
     if (source_fes == nullptr ||
         m_xyz.size() != 3u * static_cast<size_t>(source_fes->GetNDofs())) {
-        error = "Poisson RHS magnetization extent does not match the base P1 state space";
+        error = "Poisson RHS magnetization extent does not match the magnetic FE space";
         return false;
     }
     mfem::LinearForm &b = workspace->rhs_form;

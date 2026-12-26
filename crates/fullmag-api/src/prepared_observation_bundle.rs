@@ -50,6 +50,19 @@ pub(crate) struct PreparedObservationField {
     pub(crate) binary: Value,
 }
 
+/// Hash and evaluate all coefficients, including the edge controls of a fresh
+/// quadratic static state. Do not initialize a provided RF equilibrium here.
+pub(crate) fn prepared_fem_coefficients(
+    fem: &fullmag_ir::FemPlanIR,
+) -> Result<std::borrow::Cow<'_, [[f64; 3]]>, String> {
+    if !fem.is_p2_magnetization() {
+        return Ok(std::borrow::Cow::Borrowed(&fem.initial_magnetization));
+    }
+    let space = fullmag_runner::p2_magnetization_space(&fem.mesh).map_err(|e| e.message)?;
+    let expanded = space.expand_initial(&fem.initial_magnetization).map_err(|e| e.message)?;
+    Ok(std::borrow::Cow::Owned(expanded))
+}
+
 /// Layout of the live API's published prepared FEM magnetization.
 #[allow(dead_code)]
 pub(crate) fn prepared_fem_magnetization_layout(node_count: usize) -> Value {

@@ -9,11 +9,13 @@
 #include "cpu/mfem/interactions/exchange_legacy_gpu_upload.hpp"
 #include "cpu/mfem/interactions/zeeman_energy.hpp"
 #include "cpu/mfem/relaxation/direct_energy_increment.hpp"
+#include "cpu/mfem/relaxation/projected_gradient_bb.hpp"
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/backend_lifecycle.hpp"
 #include "fem_common.hpp"
 #include "src/relaxation_numerics.hpp"
+#include "src/armijo_failure.hpp"
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
 #endif
@@ -133,6 +135,31 @@ T *copy_to_device(const std::vector<T> &host);
 
 double copy_scalar_from_device(const double *device);
 #endif
+
+void armijo_failure_explains_the_final_trial_without_certifying_convergence()
+{
+    using fullmag::fem::relaxation::armijo_failure_summary;
+    using fullmag::fem::relaxation::EnergyDifference;
+    const EnergyDifference ni{5.483880051467879e-31, 1.e-23, 4.623311637983286e-39};
+    const auto text = armijo_failure_summary("cpu", 22, false, ni, 5.483880051467855e-35);
+    check(text.find("armijo_device=cpu accepted_step=22 armijo_reason=non_descent ") == 0,
+          "Ni non-descent chord must not be presented as a failed energy evaluation");
+    check(armijo_failure_summary("cpu", 22, false, ni, -0.0).find(
+              "armijo_reason=zero_threshold ") != std::string::npos,
+          "the sign of the unscaled chord cannot be inferred from a rounded zero");
+    const auto reason = [](bool unchanged, double delta, double bound) {
+        return armijo_failure_summary("gpu", 0, unchanged, {delta, 1., bound}, -1.e-31);
+    };
+    check(reason(true, 1., 0.).find("armijo_reason=unchanged ") != std::string::npos,
+          "an unchanged final trial must not inherit the previous energy diagnosis");
+    check(reason(false, -1.e-31, 1.e-37).find("armijo_reason=uncertain ") != std::string::npos,
+          "overlap with the threshold requires an uncertainty diagnosis");
+    check(reason(false, 1.e-30, 1.e-37).find("armijo_reason=insufficient ") != std::string::npos,
+          "a resolved uphill trial must not be blamed on rounding");
+    check(reason(false, std::numeric_limits<double>::quiet_NaN(), 0.).find(
+              "armijo_reason=nonfinite ") != std::string::npos,
+          "invalid numerical data must remain distinct from an uphill trial");
+}
 
 void term_complete_composition_preserves_endpoint_operand_uncertainty()
 {
@@ -770,14 +797,16 @@ public:
 
     fullmag_fem_step_stats snapshot(const std::vector<double> &m)
     {
+        const int upload_status =
+            fullmag_fem_backend_upload_magnetization_f64(handle_, m.data(), m.size());
         check(
-            fullmag_fem_backend_upload_magnetization_f64(handle_, m.data(), m.size()) ==
-                FULLMAG_FEM_OK,
+            upload_status == FULLMAG_FEM_OK,
             std::string("upload m for ") + interaction_name(interaction_) +
                 ": " + safe_error(handle_));
         fullmag_fem_step_stats stats{};
+        const int snapshot_status = fullmag_fem_backend_snapshot_stats(handle_, &stats);
         check(
-            fullmag_fem_backend_snapshot_stats(handle_, &stats) == FULLMAG_FEM_OK,
+            snapshot_status == FULLMAG_FEM_OK,
             std::string("snapshot for ") + interaction_name(interaction_) +
                 ": " + safe_error(handle_));
         return stats;
@@ -786,12 +815,10 @@ public:
     std::vector<double> field()
     {
         std::vector<double> result(kFieldLength, 0.0);
+        const int copy_status = fullmag_fem_backend_copy_field_f64(
+            handle_, interaction_observable(interaction_), result.data(), result.size());
         check(
-            fullmag_fem_backend_copy_field_f64(
-                handle_,
-                interaction_observable(interaction_),
-                result.data(),
-                result.size()) == FULLMAG_FEM_OK,
+            copy_status == FULLMAG_FEM_OK,
             std::string("copy field for ") + interaction_name(interaction_) +
                 ": " + safe_error(handle_));
         return result;
@@ -811,27 +838,43 @@ private:
 
 class DirectArmijoTransactionFixture {
 public:
-    DirectArmijoTransactionFixture()
+    explicit DirectArmijoTransactionFixture(uint32_t robin_order = 0u, bool gmres = false)
     {
-        current_m_.reserve(kFieldLength);
-        trial_m_.reserve(kFieldLength);
+        const size_t controls = robin_order == 2u ? kNodeCount + 6u : kNodeCount;
+        current_m_.reserve(3u * controls);
+        trial_m_.reserve(3u * controls);
         constexpr double transverse = 1.0e-6;
         const double longitudinal = 1.0 / std::sqrt(1.0 + transverse * transverse);
         const double rotated = transverse * longitudinal;
-        for (size_t node = 0; node < kNodeCount; ++node) {
+        for (size_t node = 0; node < controls; ++node) {
             current_m_.insert(current_m_.end(), {1.0, 0.0, 0.0});
             trial_m_.insert(trial_m_.end(), {longitudinal, rotated, 0.0});
         }
+        if (robin_order == 2u) {
+            // A valid P2 handoff can be close to the sphere without lying on it.
+            current_m_[3u * kNodeCount] += 3.e-9;
+        }
         fullmag_fem_plan_desc plan = plan_for(Interaction::Demag, current_m_);
+        if (robin_order != 0u) {
+            plan.fe_order = robin_order;
+            plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+            plan.demag_solver.solver = gmres
+                ? FULLMAG_FEM_LINEAR_SOLVER_GMRES : FULLMAG_FEM_LINEAR_SOLVER_CG;
+            plan.demag_solver.relative_tolerance = 1.e-12;
+            plan.demag_solver.has_absolute_tolerance = 0;
+            plan.demag_solver.absolute_tolerance = 0.;
+        }
         plan.has_external_field = 1;
         plan.external_field_am[0] = 0.0;
         plan.external_field_am[1] = 5.0e5;
         plan.external_field_am[2] = 0.0;
-        check(
-            fullmag::fem::initialize_backend_runtime(ctx_, plan, error_),
-            "direct Armijo transaction fixture initialization failed: " + error_);
+        // Function arguments have no guaranteed left-to-right evaluation order.
+        // Capture the return value before reading the diagnostic out-parameter.
+        const bool initialized = fullmag::fem::initialize_backend_runtime(ctx_, plan, error_);
+        check(initialized, "direct Armijo transaction fixture initialization failed: " + error_);
         original_demag_rtol_ = ctx_.demag.solver.relative_tolerance;
         current_stats_ = snapshot(current_m_, "ordinary current");
+        check(ctx_.state.m_xyz == current_m_, "the ordinary snapshot changed its base controls");
         previous_h_demag_ = ctx_.demag.h_xyz;
         trial_stats_ = snapshot(trial_m_, "ordinary trial");
     }
@@ -850,11 +893,11 @@ public:
     {
         error_.clear();
         fullmag_fem_step_stats stats{};
+        const int status = fullmag::fem::relaxation::upload_and_snapshot(
+            ctx_, magnetization, stats, "direct Armijo transaction", label, error_);
         check(
-            fullmag::fem::relaxation::upload_and_snapshot(
-                ctx_, magnetization, stats, "direct Armijo transaction", label, error_) ==
-                FULLMAG_FEM_OK,
-            std::string("direct Armijo transaction snapshot failed: ") + error_);
+            status == FULLMAG_FEM_OK,
+            std::string("direct Armijo transaction snapshot failed at ") + label + ": " + error_);
         return stats;
     }
 
@@ -1228,11 +1271,60 @@ int request_direct_armijo_interrupt(void *)
     return 1;
 }
 
-void direct_armijo_refinement_transaction_returns_the_accepted_snapshot()
+#if FULLMAG_HAS_MFEM_STACK
+void exhausted_armijo_rolls_back_before_reporting_diagnostics()
+{
+    DirectArmijoTransactionFixture fixture;
+    auto &ctx = fixture.ctx_;
+    const auto step = ctx.state.step_count;
+    const auto resets = ctx.poisson_demag.fresh_zero_guess_count;
+    auto near_unit = fixture.current_m_;
+    near_unit[0] = std::nextafter(1.0, 0.0);
+    const auto rounded = fullmag::fem::cpu_armijo_failure_summary(
+        ctx, near_unit, fixture.current_m_, {1.0, 1.0, 0.0}, 1.0, 0.25, 1.e-15);
+    check(rounded.evaluated && rounded.message.find(" renormalized_nodes=1") != std::string::npos,
+          "zero-step normalization must count one changed active vector");
+    const auto saved_direction = fixture.trial_m_;
+    ctx.relaxation.nonlinear_cg_direction = saved_direction;
+    const auto skipped = fullmag::fem::cpu_armijo_failure_summary(
+        ctx, fixture.current_m_, fixture.current_m_, {1.0, 1.0, 0.0}, 1.0, 0.25, 1.e-15);
+    check(!skipped.evaluated &&
+              skipped.message.find("armijo_reason=unchanged") != std::string::npos &&
+              skipped.message.find("trial_evaluated=false") != std::string::npos &&
+              skipped.message.find("direct_delta_j=") == std::string::npos,
+          "an unchanged trial must not inherit energy data from a larger rejected step");
+    std::string error;
+    const int status = fullmag::fem::relaxation::restore_after_failed_line_search(
+        ctx, fixture.current_m_, "projected-gradient BB", 20, skipped.message, error);
+    check(status == FULLMAG_FEM_ERR_INTERNAL &&
+              error.find("previous state restored") != std::string::npos &&
+              error.find("armijo_reason=unchanged") != std::string::npos &&
+              ctx.relaxation.nonlinear_cg_direction == saved_direction &&
+              ctx.state.m_xyz == fixture.current_m_ && ctx.state.step_count == step,
+          "exhausting Armijo must restore m and fail without publishing a new step");
+    if (ctx.poisson_demag.hypre_workspace != nullptr) {
+        check(ctx.poisson_demag.fresh_zero_guess_count > resets,
+              "CPU rollback must not warm-start from a rejected trial");
+    }
+    check(ctx.demag.h_xyz.size() == fixture.previous_h_demag_.size(),
+          "restored demag field shape changed");
+    for (size_t i = 0; i < fixture.previous_h_demag_.size(); ++i) {
+        const double reference = fixture.previous_h_demag_[i];
+        check(std::abs(ctx.demag.h_xyz[i] - reference) <= 1.e-8 * (1.0 + std::abs(reference)),
+              "CPU rollback changed the demag field at the restored state");
+    }
+}
+
+void direct_armijo_refinement_transaction_returns_the_accepted_snapshot(
+    uint32_t robin_order = 0u, bool gmres = false)
 {
     using fullmag::fem::DirectMinimizerArmijoOutcome;
 
-    DirectArmijoTransactionFixture fixture;
+    DirectArmijoTransactionFixture fixture(robin_order, gmres);
+    const auto &poisson = fixture.ctx_.poisson_demag;
+    const auto initial_lifecycle = poisson.operator_lifecycle;
+    const auto *const initial_solver = poisson.cached_hypre_solver;
+    const auto initial_zero_guesses = poisson.fresh_zero_guess_count;
     const auto baseline = fixture.evaluate(
         fixture.current_stats_, fixture.trial_stats_, 1.0);
     check(
@@ -1282,11 +1374,22 @@ void direct_armijo_refinement_transaction_returns_the_accepted_snapshot()
                 fixture.original_demag_rtol_,
         "refined Armijo acceptance must return refined trial stats matching the trial snapshot retained in Context");
 
+    if (robin_order != 0u) {
+        check(poisson.armijo_relative_tolerance == 0.0 &&
+                  poisson.ready && poisson.operator_lifecycle.setup_complete &&
+                  poisson.operator_lifecycle.apply_count == initial_lifecycle.apply_count + 2u &&
+                  poisson.fresh_zero_guess_count >= initial_zero_guesses + 2u &&
+                  poisson.last_residual <= 0.1 * fixture.original_demag_rtol_ &&
+                  poisson.last_solver_setup_reused,
+              "Robin refinement must certify two fresh endpoints on the cached operator");
+    }
+
     fixture.snapshot(fixture.trial_m_, "pre-refined rejection trial");
     const auto refined_reject = fixture.evaluate(
         ambiguous_current, ambiguous_trial, 1.5 * direct_delta);
     check(
         refined_reject.outcome == DirectMinimizerArmijoOutcome::Rejected &&
+            poisson.armijo_relative_tolerance == 0.0 &&
             fixture.ctx_.state.m_xyz == fixture.trial_m_,
         "a resolved refinement rejection must not report accepted stats and must leave restoration to the line-search transaction owner");
     fixture.error_.clear();
@@ -1309,6 +1412,7 @@ void direct_armijo_refinement_transaction_returns_the_accepted_snapshot()
         ambiguous_current, ambiguous_trial, refined_accept_rhs);
     check(
         interrupted.outcome == DirectMinimizerArmijoOutcome::Interrupted &&
+            poisson.armijo_relative_tolerance == 0.0 &&
             fixture.ctx_.interrupt.step_interrupted &&
             fixture.ctx_.state.m_xyz == fixture.current_m_,
         "an interrupted real refinement snapshot must return no accepted stats and stop on the current-state snapshot");
@@ -1326,7 +1430,20 @@ void direct_armijo_refinement_transaction_returns_the_accepted_snapshot()
             fixture.ctx_.state.m_xyz == fixture.current_m_,
         "a failed real refinement snapshot must return no accepted stats and preserve the last successfully uploaded current state");
     fixture.ctx_.mfem_context.ready = true;
+    if (robin_order != 0u) {
+        fixture.snapshot(fixture.current_m_, "ordinary Robin solve after failed refinement");
+        check(fixture.ctx_.state.m_xyz == fixture.current_m_ &&
+                  fixture.ctx_.demag.solver.relative_tolerance == fixture.original_demag_rtol_ &&
+                  poisson.armijo_relative_tolerance == 0.0 &&
+                  poisson.ready && initial_solver && poisson.cached_hypre_solver == initial_solver &&
+                  poisson.operator_lifecycle.active_key == initial_lifecycle.active_key &&
+                  poisson.operator_lifecycle.setup_count == initial_lifecycle.setup_count &&
+                  poisson.operator_lifecycle.invalidation_count == initial_lifecycle.invalidation_count,
+              "Robin refinement must leave the ordinary policy, solver and base state reusable");
+    }
 }
+
+#endif
 
 void polarized_demag_energy_difference_uses_endpoint_fields()
 {
@@ -1714,6 +1831,273 @@ void representable_chord_armijo_matches_the_fp_retraction()
         cudaFree(pointer);
     }
 #endif
+}
+
+void pgbb_angle_limit_uses_free_controls_and_resets_on_restart()
+{
+    using namespace fullmag::fem;
+    using namespace fullmag::fem::relaxation;
+    constexpr double proposal = 1.e-6;
+    for (const size_t controls : {4u, 10u}) {
+        // One magnetic Tet4 plus one inactive control. In P2 the largest
+        // direction belongs to the last edge control, not a vertex.
+        Context ctx;
+        ctx.mesh.magnetic_node_mask.assign(controls + 1, 1u);
+        ctx.mesh.magnetic_node_mask.back() = 0u;
+        ctx.material_fields.Ms_field.assign(controls + 1, 6.e5);
+        ctx.integration_weights.mfem_lumped_mass.assign(controls + 1, kTetVolume / controls);
+        ctx.integration_weights.mfem_lumped_mass.back() = 0.0;
+        std::vector<double> m(3 * (controls + 1), 0.0);
+        std::vector<double> direction(m.size(), 0.0);
+        for (size_t i = 0; i < controls; ++i) {
+            m[3 * i] = 1.0;
+            direction[3 * i + 1] = 1.e3;
+        }
+        direction.back() = 1.e10;
+        if (controls == 4u) {
+            const uint8_t frozen[] = {1, 0, 0, 0, 0};
+            std::string error;
+            const bool installed = ctx.frozen_spins.import_descriptor(
+                frozen, 5, m.data(), m.size(), 5, 4, "angle", error);
+            check(installed, "angle fixture frozen spin: " + error);
+            direction[1] = 1.e9;
+        }
+        check(pgbb_angle_limited_step(ctx, m, direction, proposal) == proposal,
+              "air and frozen controls must not clip a small PG-BB proposal");
+
+        const size_t last = 3 * (controls - 1);
+        direction[7] = 5.e5;
+        direction[last + 1] = 1.e6;
+        const double first = pgbb_angle_limited_step(ctx, m, direction, proposal);
+        const auto trial = retracted_step(ctx, m, direction, first);
+        const double turn = std::atan2(trial[last + 1], trial[last]);
+        check(turn <= 0.25 && turn > 0.25 - 1.e-12 &&
+                  std::abs(std::atan2(trial[4], trial[3]) - std::atan(1.e3 * first)) < 1.e-14,
+              "one scalar must cap the fastest mobile control and preserve the search direction");
+        check(pgbb_angle_limited_step(ctx, m, direction, first * 0.5) == first * 0.5,
+              "backtracking must never raise the step");
+        // A restart is calculated against m, even when the last rejected
+        // trial is still installed in the native Context.
+        ctx.state.m_xyz = trial;
+        for (double speed : {1.e3, 4.e6}) {
+            std::vector<double> g(m.size(), 0.0);
+            // The raw direction at control 2 opposes the rejected turn.
+            // Using that trial as the base would add a false inward rate.
+            g[7] = 0.5 * speed;
+            g[last + 1] = -speed;
+            auto p = direction;
+            double dot = energy_weighted_dot_fields(ctx, p, g);
+            uint32_t halves = kProjectedGradientMaxBacktracks;
+            double step = std::ldexp(first, -static_cast<int>(halves));
+            PgbbRawGradientRestart restart(true, proposal);
+            restart.record_changed_rejection({1.e-35, 1.e-32, 1.e-46}, 1.e-39);
+            check(restart.try_raw_gradient_restart(ctx, m, g, p, dot, step, halves) &&
+                      halves == 0 && p == negative_field(g) && dot < 0.0,
+                  "PG-BB must restart with the raw direction and a new trial budget");
+            const auto retry = retracted_step(ctx, m, p, step);
+            const double angle = std::atan2(retry[last + 1], retry[last]);
+            check(angle <= 0.25 && (speed == 1.e3 ? step == proposal :
+                      step < first && angle > 0.25 - 1.e-12),
+                  "raw direction must have its own cap from the original BB proposal");
+        }
+        direction[last] = -2.e5;
+        const double inward = pgbb_angle_limited_step(ctx, m, direction, proposal);
+        const auto skew = retracted_step(ctx, m, direction, inward);
+        check(inward < first && std::atan2(skew[last + 1], skew[last]) <= 0.25,
+              "an inward residual must not enlarge the retracted rotation");
+        direction[last] = 0.0;
+        direction[last + 1] = 1.e18;
+        const double tiny = pgbb_angle_limited_step(ctx, m, direction, proposal);
+        check(tiny > 0.0 && tiny < kMinStepSize && std::atan(tiny * 1.e18) <= 0.25,
+              "the lower BB proposal bound cannot override the angle cap");
+        direction[last + 1] = std::numeric_limits<double>::quiet_NaN();
+        check(!std::isfinite(pgbb_angle_limited_step(ctx, m, direction, proposal)),
+              "nonfinite mobile directions must not produce a trial");
+    }
+}
+
+#if FULLMAG_HAS_MFEM_STACK
+void pgbb_angle_limit_on_one_tet_and_stoner_wohlfarth_well()
+{
+    using namespace fullmag::fem;
+    using namespace fullmag::fem::relaxation;
+    // P2 supports exchange and Zeeman. The uniaxial macrospin is P1 only.
+    const auto run = [](unsigned order, bool uniaxial) {
+        constexpr double field = 1.e6; // A/m, also H_sw for field opposite the easy axis
+        constexpr double reduced = 0.95;
+        const double theta = uniaxial ? 0.25 : 0.0;
+        const size_t controls = order == 2 ? 10u : 4u;
+        std::vector<double> m;
+        for (size_t i = 0; i < controls; ++i) {
+            m.insert(m.end(), {std::cos(theta), std::sin(theta), 0.0});
+        }
+        auto plan = plan_for(Interaction::Zeeman, m);
+        plan.fe_order = order;
+        plan.ms_field = nullptr;
+        plan.ms_field_len = 0;
+        plan.enable_exchange = 1;
+        plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+        plan.external_field_am[0] = uniaxial ? -reduced * field : 0.0;
+        plan.external_field_am[1] = uniaxial ? 0.0 : field;
+        plan.external_field_am[2] = 0.0;
+        if (uniaxial) {
+            plan.has_uniaxial_anisotropy = 1;
+            plan.anisotropy_axis[0] = 1.0;
+            plan.uniaxial_anisotropy_constant =
+                0.5 * kMu0 * plan.material.saturation_magnetisation * field;
+            // The unbounded tangent proposal crosses the opposite saddle.
+            // This says nothing about whether Armijo would accept it.
+            const double raw = theta - std::atan(kMaxStepSize * field *
+                (std::cos(theta) - reduced) * std::sin(theta));
+            check(std::cos(theta) > reduced && std::cos(raw) < reduced,
+                  "SW test must exercise an overlarge proposal inside the metastable well");
+        }
+        Context ctx;
+        std::string error;
+        const bool ready = initialize_backend_runtime(ctx, plan, error);
+        check(ready, "PG-BB angle fixture initialization: " + error);
+        ctx.relaxation.step_size = uniaxial ? kMaxStepSize : kDefaultStepSize;
+        fullmag_fem_step_stats stats{};
+        const int status = run_projected_gradient_bb_step(ctx, stats, error);
+        check(status == FULLMAG_FEM_OK, "PG-BB angle step: " + error);
+        const auto &proof = ctx.relaxation.accepted_energy_proof;
+        check(stats.step == 1 && stats.rejected_attempts == 0 &&
+                  ctx.state.m_xyz.size() == m.size() && proof.available &&
+                  proof.delta_upper_j <= proof.armijo_rhs_j && proof.armijo_rhs_j < 0.0,
+              "a clipped first trial must independently pass strict direct Armijo");
+        for (size_t i = 0; i < m.size(); i += 3) {
+            const double x = ctx.state.m_xyz[i];
+            const double y = ctx.state.m_xyz[i + 1];
+            const double z = ctx.state.m_xyz[i + 2];
+            const double turn = std::atan2(std::hypot(z, m[i] * y - m[i + 1] * x),
+                                           m[i] * x + m[i + 1] * y);
+            check(turn <= 0.25 && turn > 0.25 - 1.e-7,
+                  "the accepted uniform control must rotate up to the cap");
+            if (uniaxial) {
+                const auto energy = [=](double c) { return -0.5 * c * c + reduced * c; };
+                check(x > reduced && std::hypot(y, z) < 1.e-7 && energy(x) < energy(m[i]),
+                      "P1 SW at 0.95 H_sw must approach +x inside the initial well");
+            } else {
+                check(y > 0.0, "Zeeman field must rotate each control toward +y");
+            }
+        }
+        destroy_backend_runtime(ctx);
+    };
+    run(1, false);
+    run(2, false);
+    run(1, true);
+}
+#endif
+
+void pgbb_raw_restart_requires_non_descending_changed_chords()
+{
+    using namespace fullmag::fem;
+    using namespace fullmag::fem::relaxation;
+    constexpr double initial_step = 4.3970102536246563e-7;
+    constexpr double ms = 4.0e5;
+    constexpr double torque = 0.03;
+    constexpr double volume = 1.6464e-23;
+    constexpr double mx = 0.7024701641224862;
+    constexpr double my = 0.7117131925977821;
+    // One Tet4's P1 or Bernstein P2 control layout plus one inactive DOF.
+    // Only the last active control (an edge for P2) has a transverse field.
+    for (const size_t controls : {4u, 10u}) {
+        Context ctx;
+        ctx.mesh.magnetic_node_mask.assign(controls + 1, 1u);
+        ctx.mesh.magnetic_node_mask.back() = 0u;
+        ctx.integration_weights.mfem_lumped_mass.assign(controls + 1, volume / controls);
+        ctx.integration_weights.mfem_lumped_mass.back() = 0.0;
+        ctx.material_fields.Ms_field.assign(controls + 1, ms);
+        std::vector<double> m(3 * (controls + 1), 0.0);
+        std::vector<double> g(m.size(), 0.0);
+        for (size_t i = 0; i < controls; ++i) {
+            m[3 * i] = 1.0;
+        }
+        const size_t base = 3 * (controls - 1);
+        m[base] = mx;
+        m[base + 1] = my;
+        g[base + 2] = -torque;
+        ctx.zeeman.has_external_field = true;
+        auto &field = ctx.zeeman.h_ext_xyz;
+        field = m;
+        for (auto &value : field) {
+            value *= 0.8 / kMu0;
+        }
+        field[base + 2] = torque;
+
+        // The suppressed direction has a negative analytic slope. All 21
+        // stored chords increase Zeeman energy through FP64 normalization.
+        std::vector<double> direction(m.size(), 0.0);
+        direction[base + 2] = torque / 8.0;
+        double slope = energy_weighted_dot_fields(ctx, direction, g);
+        double step = initial_step;
+        uint32_t backtracks = 0;
+        PgbbRawGradientRestart restart(true, initial_step);
+        check(slope < 0.0, "preconditioned test direction must descend analytically");
+        for (;;) {
+            const auto trial = retracted_step(ctx, m, direction, step);
+            const auto chord = representable_chord_energy_linear_increment(ctx, m, trial, field);
+            const auto direct = zeeman_energy_difference_from_field(ctx, m, trial);
+            check(trial[base + 2] > 0.0 && chord.value > 0.0 &&
+                      direct.delta_joules > direct.roundoff_bound_joules,
+                  "all suppressed trials must move and fail strict Zeeman descent");
+            restart.record_changed_rejection(direct, kArmijoCoefficient * chord.value);
+            if (backtracks == kProjectedGradientMaxBacktracks) {
+                break;
+            }
+            check(!restart.try_raw_gradient_restart(ctx, m, g, direction, slope, step, backtracks),
+                  "the initial search must consume its full budget before restart");
+            ++backtracks;
+            step *= 0.5;
+        }
+        check(restart.try_raw_gradient_restart(ctx, m, g, direction, slope, step, backtracks) &&
+                  restart.restarted() && backtracks == 0 && step == initial_step &&
+                  direction == negative_field(g) && slope < 0.0 &&
+                  slope == energy_weighted_dot_fields(ctx, direction, g),
+              "one raw retry must reset the step and recompute the weighted slope");
+        const auto retry = retracted_step(ctx, m, direction, step);
+        const auto chord = representable_chord_energy_linear_increment(ctx, m, retry, field);
+        const auto direct = zeeman_energy_difference_from_field(ctx, m, retry);
+        const double rhs = kArmijoCoefficient * chord.value;
+        check(rhs < 0.0 && strict_armijo_difference_decision(direct, rhs) ==
+                  ArmijoDifferenceDecision::Accept,
+              "only the newly evaluated raw chord may certify sufficient decrease");
+
+        // A second exhausted search must never start a third. Deliberately
+        // supply a distinct direction so the one-retry guard is exercised.
+        direction[base + 2] = torque / 8.0;
+        backtracks = kProjectedGradientMaxBacktracks;
+        step = std::ldexp(initial_step, -static_cast<int>(backtracks));
+        const auto rejects = [&](PgbbRawGradientRestart candidate) {
+            auto d = direction;
+            double dot = energy_weighted_dot_fields(ctx, d, g);
+            const double original_dot = dot;
+            double h = step;
+            uint32_t k = backtracks;
+            return !candidate.try_raw_gradient_restart(ctx, m, g, d, dot, h, k) &&
+                d == direction && dot == original_dot && h == step && k == backtracks;
+        };
+        check(rejects(restart), "a raw restart must be single-use");
+        const EnergyDifference uphill{1.e-35, 1.e-32, 1.e-46};
+        PgbbRawGradientRestart unchanged(true, initial_step);
+        check(rejects(unchanged), "unchanged trials alone cannot start a raw search");
+        PgbbRawGradientRestart raw(false, initial_step);
+        raw.record_changed_rejection(uphill, 1.e-39);
+        check(rejects(raw), "an initial raw policy or fallback must not restart");
+        for (const double threshold : {-1.e-39, 0.0, std::numeric_limits<double>::infinity()}) {
+            PgbbRawGradientRestart mixed(true, initial_step);
+            mixed.record_changed_rejection(uphill, threshold);
+            mixed.record_changed_rejection(uphill, 1.e-39);
+            check(rejects(mixed), "a final positive chord cannot hide an ineligible rejection");
+        }
+        PgbbRawGradientRestart invalid(true, initial_step);
+        invalid.record_changed_rejection({1.e-35, 1.e-32, -1.0}, 1.e-39);
+        check(rejects(invalid), "invalid energy intervals must not enable restart");
+        PgbbRawGradientRestart same(true, initial_step);
+        same.record_changed_rejection(uphill, 1.e-39);
+        direction = negative_field(g);
+        check(rejects(same), "an identical raw direction cannot add a second budget");
+    }
 }
 
 void pgbb_stationary_requires_every_permitted_active_trial_to_be_bitwise_unchanged()
@@ -3505,6 +3889,7 @@ void cuda_heterogeneous_nodal_ms_pgbb_ncg_calibration()
 int main()
 {
     exchange_gpu_graph_canonicalization_removes_near_laplacian_residual();
+    armijo_failure_explains_the_final_trial_without_certifying_convergence();
     term_complete_composition_preserves_endpoint_operand_uncertainty();
     adverse_drive_endpoint_delta_controls_strict_armijo();
     polarized_exchange_difference_matches_long_double_and_endpoint_oracles();
@@ -3517,7 +3902,14 @@ int main()
     strict_monotone_energy_scale_sweep();
     direct_armijo_difference_resolves_sub_ulp_total_energy_decrement();
     endpoint_total_armijo_can_accept_a_sub_ulp_energy_increase();
+#if FULLMAG_HAS_MFEM_STACK
+    exhausted_armijo_rolls_back_before_reporting_diagnostics();
     direct_armijo_refinement_transaction_returns_the_accepted_snapshot();
+    direct_armijo_refinement_transaction_returns_the_accepted_snapshot(1u);
+    direct_armijo_refinement_transaction_returns_the_accepted_snapshot(2u);
+    direct_armijo_refinement_transaction_returns_the_accepted_snapshot(1u, true);
+    direct_armijo_refinement_transaction_returns_the_accepted_snapshot(2u, true);
+#endif
     polarized_demag_energy_difference_uses_endpoint_fields();
     polarized_robin_boundary_energy_difference_uses_endpoint_potentials();
     direct_zeeman_energy_difference_avoids_endpoint_total_subtraction();
@@ -3527,6 +3919,11 @@ int main()
     direct_uniaxial_roundoff_bound_retains_denormal_operation_floor();
     representably_nonunit_tangent_projection_is_orthogonal();
     representable_chord_armijo_matches_the_fp_retraction();
+    pgbb_angle_limit_uses_free_controls_and_resets_on_restart();
+#if FULLMAG_HAS_MFEM_STACK
+    pgbb_angle_limit_on_one_tet_and_stoner_wohlfarth_well();
+#endif
+    pgbb_raw_restart_requires_non_descending_changed_chords();
     pgbb_stationary_requires_every_permitted_active_trial_to_be_bitwise_unchanged();
     direct_minimizer_stationary_accepts_only_fp64_unrepresentable_energy_intervals();
     near_aligned_uniaxial_increment_preserves_descent_and_strict_armijo();

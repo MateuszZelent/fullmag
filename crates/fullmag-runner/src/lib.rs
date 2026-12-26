@@ -95,7 +95,7 @@ pub mod artifact_pipeline;
 mod artifact_json;
 mod artifacts;
 mod iec_samples;
-pub use artifacts::fem_p1_magnetization_field_semantics;
+pub use artifacts::{fem_p1_magnetization_field_semantics, p2_magnetization_layout};
 #[cfg(feature = "stage-autosave-hdf5")]
 pub mod autosave_hdf5;
 pub mod autosave_storage;
@@ -234,6 +234,7 @@ mod mask_time;
 pub use live_demand::{live_quantity_demand, set_live_quantity_demand};
 mod live_field_cadence;
 mod native_fem;
+pub use native_fem::{p2_magnetization_space, P2MagnetizationSpace};
 mod native_fem_cuda_trace;
 pub use native_fem_cuda_trace::{fem_cuda_trace_available, FemCudaTrace, FemCudaTraceEnd, FemCudaTraceStats};
 #[cfg(feature = "fem-native")]
@@ -4546,19 +4547,21 @@ pub fn study_magnetization_layout_for_plan(
         return Err(field_only_plan_not_executable_as_llg());
     }
     if let BackendPlanIR::FemFrequencyResponse(response) = &plan.backend_plan {
-        if response.fe_order != 1 || plan.common.resolved_backend != fullmag_ir::BackendTarget::Fem {
+        if !matches!(response.fe_order, 1 | 2) || plan.common.resolved_backend != fullmag_ir::BackendTarget::Fem {
             return Err(RunError {
-                message: "study magnetization input is unsupported for FEM frequency-response layout outside native H1/P1".into(),
+                message: "study magnetization input requires native FEM H1/P1 or H1/P2".into(),
             });
         }
-        if !matches!(
-            &response.equilibrium,
-            fullmag_ir::EquilibriumSourceIR::Provided
-                | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-        ) {
+        if !response.supports_accepted_equilibrium() {
             return Err(RunError {
-                message: "study magnetization input requires a provided or relaxed-initial-state FEM frequency-response equilibrium M0".into(),
+                message: "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.".into(),
             });
+        }
+        if response.fe_order == 2 {
+            if response.mechanical_plan.is_some() {
+                return Err(RunError { message: "P2 magnetic RF handoff does not support mechanics".into() });
+            }
+            return artifacts::p2_magnetization_layout(&response.mesh, &response.mesh_source, response.hmax);
         }
         let semantics = artifacts::fem_frequency_response_equilibrium_field_semantics(plan)
             .map_err(|message| RunError { message })?
@@ -4587,7 +4590,7 @@ pub fn study_magnetization_layout_for_plan(
         .unwrap_or_default();
     if layout.get("layout_error").is_some()
         || !matches!(backend, "fdm" | "fdm_multilayer" | "fem")
-        || matches!(&plan.backend_plan, fullmag_ir::BackendPlanIR::Fem(fem) if fem.fe_order != 1)
+        || matches!(&plan.backend_plan, fullmag_ir::BackendPlanIR::Fem(fem) if fem.fe_order != 1 && !fem.is_p2_magnetization())
     {
         return Err(RunError {
             message: format!(
@@ -4726,8 +4729,13 @@ pub fn materialize_study_magnetization_input_with_overlay(
         });
     }
 
-    if matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_)) {
-        let active_mask = expected_layout["field_semantics"]["active_node_mask"]
+    let magnetic_p2 = expected_layout.get("p2_magnetization").is_some();
+    if magnetic_p2 && overlay.is_some() {
+        return Err(RunError { message: "P2 study magnetization overlays require coefficient-aware support".into() });
+    }
+    if magnetic_p2 || matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_)) {
+        let support = if magnetic_p2 { "p2_magnetization" } else { "field_semantics" };
+        let active_mask = expected_layout[support]["active_node_mask"]
             .as_array()
             .ok_or_else(|| RunError {
                 message: "FEM frequency-response M0 layout has no canonical magnetic support mask".into(),
@@ -4796,6 +4804,12 @@ pub fn materialize_study_magnetization_input_with_overlay(
                 offset += layer.initial_magnetization.len();
             }
         }
+        fullmag_ir::BackendPlanIR::Fem(fem) if magnetic_p2 => {
+            fem.initial_magnetization = values.to_vec();
+        }
+        fullmag_ir::BackendPlanIR::FemFrequencyResponse(response) if magnetic_p2 => {
+            response.equilibrium_magnetization = values.to_vec();
+        }
         fullmag_ir::BackendPlanIR::Fem(fem) => copy_predecessor(&mut fem.initial_magnetization, 0),
         fullmag_ir::BackendPlanIR::FemFrequencyResponse(response) => {
             copy_predecessor(&mut response.equilibrium_magnetization, 0);
@@ -4813,6 +4827,23 @@ fn study_plan_state_sample_count(
     let invalid_layout = || RunError {
         message: "study magnetization layout sample identity differs from the accepted execution plan".into(),
     };
+    if let Some(p2) = layout.get("p2_magnetization") {
+        let (mesh, current_count) = match &plan.backend_plan {
+            BackendPlanIR::Fem(fem) if fem.is_p2_magnetization() =>
+                (&fem.mesh, fem.initial_magnetization.len()),
+            BackendPlanIR::FemFrequencyResponse(response) if response.fe_order == 2 =>
+                (&response.mesh, response.equilibrium_magnetization.len()),
+            _ => return Err(invalid_layout()),
+        };
+        let n = mesh.p2_tet4_dof_count().map_err(|message| RunError { message })?;
+        if layout["n_nodes"].as_u64() != Some(n as u64)
+            || p2["vertex_count"].as_u64() != Some(mesh.nodes.len() as u64)
+            || (current_count != n && current_count != mesh.nodes.len())
+        {
+            return Err(invalid_layout());
+        }
+        return Ok(n);
+    }
     match (&plan.backend_plan, layout["backend"].as_str()) {
         (fullmag_ir::BackendPlanIR::Fdm(fdm), Some("fdm")) => {
             let sample_count = layout["total_cell_count"]
@@ -10482,12 +10513,12 @@ mod tests {
         )
         .is_err());
 
-        let mut unsupported_p2 = plan.clone();
-        let BackendPlanIR::FemFrequencyResponse(response) = &mut unsupported_p2.backend_plan else {
+        let mut unsupported_p3 = plan.clone();
+        let BackendPlanIR::FemFrequencyResponse(response) = &mut unsupported_p3.backend_plan else {
             unreachable!("fixture must retain the FR plan variant");
         };
-        response.fe_order = 2;
-        assert!(study_magnetization_layout_for_plan(&unsupported_p2).is_err());
+        response.fe_order = 3;
+        assert!(study_magnetization_layout_for_plan(&unsupported_p3).is_err());
 
         let mut unmaterialized_artifact = plan.clone();
         let BackendPlanIR::FemFrequencyResponse(response) = &mut unmaterialized_artifact.backend_plan
@@ -10498,6 +10529,75 @@ mod tests {
             path: "equilibrium/unloaded.json".into(),
         };
         assert!(study_magnetization_layout_for_plan(&unmaterialized_artifact).is_err());
+    }
+
+    #[cfg(any(feature = "fem-native", feature = "fem-gpu"))]
+    #[test]
+    fn p2_magnetization_handoff_preserves_edge_coefficients_and_rejects_incompatible_maps() {
+        let mut problem = fem_frequency_response_air_support_problem();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(), json!({"device":"cpu","precision":"double"}),
+        );
+        problem.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 2;
+        problem.magnets[0].initial_magnetization =
+            Some(fullmag_ir::InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+        let plan = fullmag_plan::plan(&problem).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(response) = &plan.backend_plan else {
+            unreachable!();
+        };
+        problem.study = fullmag_ir::StudyIR::Relaxation {
+            algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+            dynamics: None,
+            stop: fullmag_ir::RelaxStopIR {
+                torque_tolerance_apm: Some(1e-4), energy_tolerance_j: None,
+                max_steps: Some(100), max_relaxation_time_s: None,
+            },
+            sampling: fullmag_ir::SamplingIR {
+                outputs: vec![], table_autosave: None, stage_autosave: None,
+            },
+            mechanics: None,
+        };
+        let static_plan = fullmag_plan::plan(&problem).unwrap();
+        let space = p2_magnetization_space(&response.mesh).unwrap();
+        let mut values = space.expand_initial(&vec![[1., 0., 0.]; 8]).unwrap();
+        let edge = space.edge_dofs[0][0] as usize;
+        values[edge] = [0., 1., 0.];
+        let layout = study_magnetization_layout_for_plan(&plan).unwrap();
+        assert_eq!(layout["n_nodes"], 20);
+        assert_eq!(layout["geometry_node_count"], 8);
+        assert!(layout.get("field_semantics").is_none());
+        assert_eq!(study_magnetization_layout_for_plan(&static_plan).unwrap(), layout);
+        let output = artifacts::field_layout(&plan);
+        assert_eq!(output["backend"], "fem_frequency_response");
+        assert_eq!(output["p2_magnetization"], layout["p2_magnetization"]);
+        assert_eq!(output["n_magnetic_nodes"], 10);
+        let restart = materialize_study_magnetization_input(&static_plan, &layout, &values).unwrap();
+        let BackendPlanIR::Fem(restart) = restart.backend_plan else { unreachable!() };
+        assert_eq!(restart.initial_magnetization, values);
+        let flattened = values.iter().flatten().copied().collect::<Vec<_>>();
+        let identity = PreparedStateIdentity {
+            run_id: "r".into(), task_id: "t".into(), step_id: "s".into(),
+            preparation_id: "prep".into(), plan_fingerprint: "plan".into(),
+            magnetization_values_sha256: crate::types::live_preview_values_sha256(&flattened),
+        };
+        let prepared = materialize_prepared_observables(&PreparedMaterializationRequest {
+            plan: &static_plan, problem: &problem, identity: &identity,
+            lane: AcceptedMaterializationLane::FemCpu, values: &values, layout: &layout,
+            requested_quantity_ids: &[fullmag_quantities::QuantityId::HEx],
+        }).unwrap();
+        assert_eq!(prepared.fields[0].values.len(), 3 * values.len());
+        assert_eq!(prepared.fields[0].layout, layout);
+        let materialized = materialize_study_magnetization_input(&plan, &layout, &values).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(response) = materialized.backend_plan else {
+            unreachable!();
+        };
+        assert_eq!(response.equilibrium_magnetization, values);
+        assert!(materialize_study_magnetization_input(&plan, &layout, &values[..8]).is_err());
+        let mut invalid = layout.clone();
+        invalid["p2_magnetization"]["map_sha256"] = json!("wrong");
+        assert!(materialize_study_magnetization_input(&plan, &invalid, &values).is_err());
+        values[space.edge_dofs[1][0] as usize] = [1., 0., 0.];
+        assert!(materialize_study_magnetization_input(&plan, &layout, &values).is_err());
     }
 
     #[test]

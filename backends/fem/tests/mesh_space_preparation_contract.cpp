@@ -7,10 +7,12 @@
 
 #include <array>
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <vector>
 
 namespace {
 
@@ -66,6 +68,285 @@ bool valid_fingerprint(
         }
     }
     return true;
+}
+
+void quadratic_magnetization_contract()
+{
+    // Two straight tetrahedra share the face 012. Only the upper one is magnetic.
+    constexpr double h = 12.e-9;
+    constexpr double volume = h * h * h / 6.;
+    const double points[] = {0,0,0, h,0,0, 0,h,0, 0,0,h, 0,0,-h};
+    const uint32_t types[] = {FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4};
+    const uint32_t offsets[] = {0,4,8}, vertices[] = {0,1,2,3, 0,2,1,4};
+    const uint64_t ordinals[] = {0,1};
+    const uint32_t markers[] = {1,0}, facets[] = {0};
+    fullmag_fem_plan_desc plan{};
+    plan.mesh = tetrahedron_mesh(points, types, offsets, vertices, ordinals, markers, facets);
+    plan.mesh.nodes_xyz_len = 15u;
+    plan.mesh.cell_types_len = plan.mesh.cell_markers_len = plan.mesh.cell_global_ordinals_len = 2u;
+    plan.mesh.cell_offsets_len = 3u;
+    plan.mesh.cell_nodes_len = 8u;
+    plan.material.saturation_magnetisation = 400.e3;
+    plan.material.exchange_stiffness = 8.e-12;
+    plan.material.damping = .008;
+    plan.material.gyromagnetic_ratio = 2.211e5;
+    plan.precision = FULLMAG_FEM_PRECISION_DOUBLE;
+    plan.integrator = FULLMAG_FEM_INTEGRATOR_HEUN;
+    plan.has_precession_enabled = 1;
+    plan.fe_order = 2u;
+    plan.gpu_device_index = -1;
+    plan.mfem_device_string = "cpu";
+    plan.hmax = h;
+    plan.dt_seconds = 1.e-15;
+    plan.enable_exchange = 1;
+    plan.has_external_field = 1;
+    plan.external_field_am[1] = 5.e5;
+    plan.enable_demag = 1;
+    plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+    plan.poisson_boundary_marker = 1;
+    plan.robin_beta_mode = 2;
+    plan.demag_solver.solver = FULLMAG_FEM_LINEAR_SOLVER_CG;
+    plan.demag_solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_JACOBI;
+    plan.demag_solver.relative_tolerance = 1.e-11;
+    plan.demag_solver.max_iterations = 500;
+    plan.eager_initial_effective_field = 1;
+
+    constexpr int n = 5 + 9;
+    std::array<uint32_t, 12> edge_ids{};
+    std::array<char, 256> message{};
+    uint64_t potential_size = 0;
+    if (fullmag_fem_compute_p2_tet4_edge_dofs(
+            &plan.mesh, edge_ids.data(), edge_ids.size(), &potential_size,
+            message.data(), message.size()) != 0 || potential_size != n ||
+        !std::all_of(edge_ids.begin(), edge_ids.end(), [](uint32_t id) { return id >= 5u && id < n; })) {
+        check(false, "the MFEM edge adapter must enumerate nine physical edges");
+        return;
+    }
+    std::vector<double> state(3 * n, 0.);
+    for (int i = 0; i < 4; ++i) state[3*i] = 1.;
+    for (int i = 0; i < 6; ++i) state[3*edge_ids[i]] = 1.;
+    state[3*edge_ids[3]] += 3.e-9;
+    plan.initial_magnetization_xyz = state.data();
+    plan.initial_magnetization_len = state.size();
+    auto *handle = fullmag_fem_backend_create(&plan);
+    if (!handle) {
+        check(false, fullmag_fem_backend_last_error(nullptr));
+        return;
+    }
+    auto &ctx = handle->context;
+    check(ctx.state.m_xyz == state, "valid P2 handoff is not renormalized at startup");
+    state[3*edge_ids[3]] = 1.;
+    check(fullmag_fem_backend_upload_magnetization_f64(handle, state.data(), state.size()) ==
+              FULLMAG_FEM_OK,
+          "uniform P2 state with zero air coefficients is accepted");
+    auto &space = *ctx.mfem_context.fes;
+    const auto &weights = ctx.integration_weights.mfem_lumped_mass;
+    check(!ctx.gpu_state.device.lifecycle.allocated &&
+          ctx.gpu_state.device.lifecycle.node_count == n &&
+          ctx.gpu_state.device.lifecycle.dof_len == 3*n,
+          "host residency metadata describes all coefficients without allocating a GPU");
+    check(ctx.mesh.n_nodes == 5 && space.GetNDofs() == n && space.GetTrueVSize() == n &&
+          ctx.mesh.magnetic_node_mask.size() == n && weights.size() == n,
+          "the live mesh keeps five vertices and fourteen independent scalar coefficients");
+    if (weights.size() != n || ctx.mesh.magnetic_node_mask.size() != n || space.GetNDofs() != n) {
+        fullmag_fem_backend_destroy(handle);
+        return;
+    }
+    fullmag_fem_local_node_map_v1 map{};
+    map.abi_version = FULLMAG_FEM_LOCAL_NODE_MAP_V1_ABI_VERSION;
+    map.struct_size = sizeof(map);
+    check(fullmag_fem_backend_snapshot_local_node_map_v1(handle, &map) == FULLMAG_FEM_OK &&
+          map.local_node_count == n && map.mfem_true_dof_count == n,
+          "live state map includes edge DOFs");
+    std::array<double, 15> coordinates{};
+    check(fullmag_fem_backend_copy_local_node_geometry_v1(
+              handle, 5, 2, 0, 5, coordinates.data(), coordinates.size()) == FULLMAG_FEM_OK &&
+          std::equal(coordinates.begin(), coordinates.end(), points),
+          "live geometry still returns just the five physical vertices");
+    mfem::Array<int> magnetic, air;
+    space.GetElementDofs(0, magnetic);
+    space.GetElementDofs(1, air);
+    int shared = 0;
+    double sum = 0.;
+    for (int i = 0; i < n; ++i) {
+        const bool active = magnetic.Find(i) >= 0;
+        if (active && air.Find(i) >= 0) ++shared;
+        check((ctx.mesh.magnetic_node_mask[i] != 0) == active, "mask follows element incidence");
+        check(std::abs(weights[i] - (active ? volume / 10. : 0.)) < 1.e-13 * volume,
+              "positive Bernstein magnetic mass is V/10 on all ten active coefficients");
+        sum += weights[i];
+        if (!active) check(ctx.state.m_xyz[3*i] == 0., "air-only coefficients remain zero");
+    }
+    check(shared == 6 && std::abs(sum - volume) < 1.e-13 * volume,
+          "shared face has exactly three vertex and three edge DOFs");
+    std::vector<double> exchange(3*n, 0.);
+    check(fullmag_fem_backend_copy_linearization_field_f64(
+              handle, FULLMAG_FEM_OBSERVABLE_H_EX, exchange.data(), exchange.size()) == FULLMAG_FEM_OK &&
+          std::all_of(exchange.begin(), exchange.end(), [](double x) { return std::abs(x) < 1.e-6; }),
+          "constant magnetization has zero exchange field");
+    int edge = -1;
+    for (int e = 0; e < space.GetMesh()->GetNEdges(); ++e) {
+        mfem::Array<int> ends, dof;
+        space.GetMesh()->GetEdgeVertices(e, ends);
+        space.GetEdgeInteriorDofs(e, dof);
+        if (ends.Find(1) >= 0 && ends.Find(2) >= 0) edge = dof[0];
+    }
+    if (edge < 5 || edge >= n) {
+        check(false, "edge 12 is an independent scalar coefficient");
+        fullmag_fem_backend_destroy(handle);
+        return;
+    }
+    check(edge_ids[3] == static_cast<uint32_t>(edge) &&
+          edge_ids[9] == edge_ids[3] && edge_ids[0] == edge_ids[7] && edge_ids[1] == edge_ids[6],
+          "the scalar P2 edge adapter matches Bernstein controls on both tetrahedron orientations");
+    mfem::IntegrationPoint ip;
+    ip.Set3(.25, .375, .125);
+    mfem::Vector shape(10);
+    space.GetFE(0)->CalcShape(ip, shape);
+    const int local = magnetic.Find(edge);
+    check(local >= 0 && std::abs(shape[local] - 2.*ip.x*ip.y) < 1.e-14,
+          "edge coefficient evaluates the quadratic Bernstein polynomial");
+    // Integral of |grad(2*x*y/h^2)|^2 over the magnetic tetrahedron is 4V/(5h^2).
+    const auto &K = ctx.exchange.mfem.exchange_form->SpMat();
+    const double diagonal = plan.material.exchange_stiffness * .8 * volume / (h*h);
+    check(std::abs(K(edge,edge) - diagonal) < 1.e-12 * diagonal,
+          "assembled exchange acts on an edge-only perturbation with exact stiffness");
+    std::vector<double> a(3*n), b(3*n), ha(3*n), hb(3*n);
+    a[3*edge] = 1.;
+    b[0] = 1.;
+    check(fullmag_fem_backend_apply_demag_tangent_f64(
+              handle, a.data(), a.size(), ha.data(), ha.size()) == FULLMAG_FEM_OK &&
+          fullmag_fem_backend_apply_demag_tangent_f64(
+              handle, b.data(), b.size(), hb.data(), hb.size()) == FULLMAG_FEM_OK &&
+          ha[3*edge] < 0. && std::abs(ha[0] - hb[3*edge]) < 1.e-6,
+          "magnetostatic weak coupling is nonzero and reciprocal on edge and vertex DOFs");
+    check(fullmag_fem_backend_upload_magnetization_f64(handle, state.data(), 3*5) ==
+          FULLMAG_FEM_ERR_INVALID, "a vertex trace cannot replace the complete state");
+    auto invalid = state;
+    invalid[3*4] = 1.;
+    check(fullmag_fem_backend_upload_magnetization_f64(handle, invalid.data(), invalid.size()) ==
+              FULLMAG_FEM_ERR_INVALID && ctx.state.m_xyz == state,
+          "a nonzero air-only coefficient is rejected before changing the accepted state");
+    invalid = state;
+    invalid[3*edge] = .9;
+    check(fullmag_fem_backend_upload_magnetization_f64(handle, invalid.data(), invalid.size()) ==
+              FULLMAG_FEM_ERR_INVALID && ctx.state.m_xyz == state,
+          "a nonunit magnetic coefficient is rejected before changing the accepted state");
+    invalid[3*edge] = 1. - 3.e-9;
+    check(fullmag_fem_backend_upload_magnetization_f64(handle, invalid.data(), invalid.size()) ==
+              FULLMAG_FEM_OK && ctx.state.m_xyz == invalid,
+          "a validated upload preserves the accepted P2 coefficients bit for bit");
+    const auto sample = [&](double angle) {
+        std::vector<double> trial = state;
+        trial[3*edge] = std::cos(angle);
+        trial[3*edge+1] = std::sin(angle);
+        fullmag_fem_step_stats stats{};
+        check(fullmag_fem_backend_upload_magnetization_f64(handle, trial.data(), trial.size()) ==
+                  FULLMAG_FEM_OK &&
+              fullmag_fem_backend_static_field_probe_v1(handle, &stats) == FULLMAG_FEM_OK,
+              "upload and static probe accept an independent edge rotation");
+        return stats;
+    };
+    constexpr double angle = .18, eps = 1.e-4;
+    const auto plus = sample(angle + eps);
+    const auto minus = sample(angle - eps);
+    const auto center = sample(angle);
+    std::array<uint32_t, 10> selected{};
+    std::copy_n(magnetic.GetData(), 10, selected.begin());
+    std::array<double, 3> average{};
+    check(fullmag_fem_backend_average_m_for_nodes_f64(
+              handle, selected.data(), selected.size(), average.data(), average.size()) == FULLMAG_FEM_OK &&
+          std::abs(average[0] - (9. + std::cos(angle)) / 10.) < 1.e-13 &&
+          std::abs(average[1] - std::sin(angle) / 10.) < 1.e-13 &&
+          std::abs(center.my - average[1]) < 1.e-13,
+          "an edge-only rotation contributes one tenth to the magnetic moment");
+    check(std::abs(center.exchange_energy_joules - 2.*diagonal*(1.-std::cos(angle))) <
+              1.e-11 * diagonal,
+          "exchange energy includes the edge coefficient with exact Bernstein stiffness");
+    const auto &field = ctx.effective_field.h_xyz;
+    constexpr double mu0 = 1.2566370614359173e-6;
+    const double derivative = -mu0 * plan.material.saturation_magnetisation * weights[edge] *
+        (std::cos(angle)*field[3*edge+1] - std::sin(angle)*field[3*edge]);
+    const double finite_difference = (plus.total_energy_joules - minus.total_energy_joules) / (2.*eps);
+    check(std::abs(derivative - finite_difference) < 1.e-5 * std::abs(derivative),
+          "exchange, Robin demag and uniform field agree with the total energy derivative");
+    std::vector<double> roundtrip(3*n, 0.);
+    check(fullmag_fem_backend_copy_field_f64(handle, FULLMAG_FEM_OBSERVABLE_M,
+              roundtrip.data(), roundtrip.size()) == FULLMAG_FEM_OK &&
+          std::abs(roundtrip[3*edge+1] - std::sin(angle)) < 1.e-14,
+          "the accepted field contains the independent edge coefficient");
+    sample(0.);
+    fullmag_fem_step_stats initial{}, step{};
+    check(fullmag_fem_backend_step(handle, plan.dt_seconds, &step) == FULLMAG_FEM_ERR_UNAVAILABLE &&
+          fullmag_fem_backend_relax_step(handle, FULLMAG_FEM_RELAX_NONLINEAR_CG, &step) ==
+              FULLMAG_FEM_ERR_UNAVAILABLE &&
+          fullmag_fem_backend_set_gpu_execution_request_v1(
+              handle, FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) == FULLMAG_FEM_ERR_INVALID &&
+          ctx.state.step_count == 0u,
+          "unsupported P2 dynamics, relaxation and GPU execution fail without changing state");
+    check(fullmag_fem_backend_snapshot_stats(handle, &initial) == FULLMAG_FEM_OK &&
+          fullmag_fem_backend_relax_step(handle, FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB,
+                                         &step) == FULLMAG_FEM_OK &&
+          step.total_energy_joules < initial.total_energy_joules &&
+          ctx.state.m_xyz[3*edge+1] != 0., "a projected-gradient step changes edge spins and lowers energy");
+    check(ctx.poisson_demag.rhs_transfer.state == "ready" &&
+          ctx.poisson_demag.recovery_transfer.state == "ready",
+          "the reference Robin calculation exercised both sparse transfer matrices");
+    fullmag_fem_backend_destroy(handle);
+
+    // On larger meshes the optional transfer matrices can exceed their budget.
+    // Integrate the same cubic coupling directly and compare its full action.
+    plan.eager_initial_effective_field = 0;
+    handle = fullmag_fem_backend_create(&plan);
+    if (!handle) {
+        check(false, fullmag_fem_backend_last_error(nullptr));
+        return;
+    }
+    auto &poisson = handle->context.poisson_demag;
+    poisson.cpu_transfer_persistent_limit_bytes = 0;
+    std::vector<double> direct(3*n);
+    check(fullmag_fem_backend_apply_demag_tangent_f64(
+              handle, a.data(), a.size(), direct.data(), direct.size()) == FULLMAG_FEM_OK &&
+          poisson.rhs_transfer.state == "quadrature" &&
+          poisson.recovery_transfer.state == "quadrature" &&
+          std::equal(ha.begin(), ha.end(), direct.begin(),
+                     [](double x, double y) { return std::abs(x-y) < 1.e-5; }),
+          "P2 Robin tangent is invariant under the CPU transfer memory budget");
+    fullmag_fem_backend_destroy(handle);
+
+    plan.enable_demag = 0;
+    handle = fullmag_fem_backend_create(&plan);
+    if (!handle) {
+        check(false, fullmag_fem_backend_last_error(nullptr));
+        return;
+    }
+    check(fullmag_fem_backend_restore_accepted_state_v1(
+              handle, state.data(), state.size(), 1u, plan.dt_seconds, 0.) ==
+              FULLMAG_FEM_ERR_INVALID && handle->context.state.step_count == 0u,
+          "a P2 relaxation plan cannot restore a fixed-step LLG controller");
+    fullmag_fem_backend_destroy(handle);
+
+    // Every potential DOF in this two-cell fixture lies on the outer surface.
+    // A homogeneous Dirichlet solve must therefore return zero even for an
+    // edge-only source. This is also the lazy demag-only RF callback plan.
+    plan.enable_demag = 1;
+    plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET;
+    plan.robin_beta_mode = 0;
+    plan.enable_exchange = 0;
+    plan.material.exchange_stiffness = 0.;
+    plan.has_external_field = 0;
+    handle = fullmag_fem_backend_create(&plan);
+    if (!handle) {
+        check(false, fullmag_fem_backend_last_error(nullptr));
+        return;
+    }
+    std::array<double, n> phi{};
+    check(fullmag_fem_backend_apply_demag_tangent_with_potential_f64(
+              handle, a.data(), a.size(), ha.data(), ha.size(), phi.data(), phi.size()) == FULLMAG_FEM_OK &&
+          std::all_of(ha.begin(), ha.end(), [](double value) { return value == 0.; }) &&
+          std::all_of(phi.begin(), phi.end(), [](double value) { return value == 0.; }),
+          "Dirichlet RF callback enforces boundary conditions on vertex and edge potential DOFs");
+    fullmag_fem_backend_destroy(handle);
 }
 
 } // namespace
@@ -138,6 +419,32 @@ int main()
         mfem::FiniteElementSpace higher_order(realized_mesh.get(), &p2);
         check(!fullmag::fem::verify_mfem_local_node_ordering(imported, higher_order, ordering_error),
             "higher-order space cannot masquerade as local P1 node ordering");
+        check(!fullmag::fem::verify_mfem_magnetization_ordering(imported, higher_order, 2u, ordering_error),
+            "ordinary Lagrange P2 has the same cardinality but invalid lumped magnetic mass");
+        std::vector<fullmag::fem::MfemBoundaryRecord> records;
+        for (int face = 0; face < realized_mesh->GetNBE(); ++face) {
+            mfem::Array<int> ids;
+            realized_mesh->GetBdrElementVertices(face, ids);
+            fullmag::fem::MfemBoundaryRecord record{};
+            record.type = FULLMAG_FEM_FACET_TRI3;
+            std::copy_n(ids.GetData(), 3, record.nodes.begin());
+            record.attribute = realized_mesh->GetBdrAttribute(face);
+            records.push_back(record);
+        }
+        std::reverse(records.begin(), records.end());
+        const auto verify_boundaries = [&] {
+            return fullmag::fem::verify_mfem_boundary_records(records, *realized_mesh, ordering_error);
+        };
+        check(verify_boundaries(), "boundary matching is independent of facet enumeration");
+        std::swap(records[0].nodes[0], records[0].nodes[1]);
+        check(!verify_boundaries(), "boundary index preserves oriented owner connectivity");
+        std::swap(records[0].nodes[0], records[0].nodes[1]);
+        ++records[0].attribute;
+        check(!verify_boundaries(), "boundary index verifies the marker on each oriented face");
+        records[0] = records[1];
+        check(!verify_boundaries(), "a duplicate face cannot substitute for a missing face");
+        records.pop_back();
+        check(!verify_boundaries(), "boundary index rejects a different facet count");
         auto wrong_extent = imported;
         wrong_extent.n_nodes = 3u;
         check(!fullmag::fem::verify_mfem_local_node_ordering(wrong_extent, scalar, ordering_error),
@@ -209,7 +516,26 @@ int main()
         "evidence ABI size mismatch fails closed");
     check(untouched.node_count == 91u, "failed preparation does not publish partial evidence");
 
+    const auto linear = evidence;
     request.fe_order = 2u;
+    check(fullmag_fem_prepare_mesh_space_v1(
+        &request, &evidence, error_message.data(), error_message.size()) == FULLMAG_FEM_OK,
+        "a conforming Tet4 admits the quadratic magnetization space");
+    check(evidence.fe_order == 2u && evidence.node_count == 4u &&
+        evidence.cell_count == 1u && evidence.local_dof_count == 10u &&
+        evidence.true_dof_count == 10u,
+        "quadratic magnetization adds six coefficients without changing geometry");
+    check(std::equal(linear.topology_fingerprint, linear.topology_fingerprint + 64,
+                     evidence.topology_fingerprint) &&
+          std::equal(linear.quality_fingerprint, linear.quality_fingerprint + 64,
+                     evidence.quality_fingerprint) &&
+          !std::equal(linear.space_fingerprint, linear.space_fingerprint + 64,
+                      evidence.space_fingerprint),
+          "only the field space changes when the order changes");
+    check(mfem::Device::IsConfigured() == device_was_configured,
+          "quadratic preparation does not select a runtime device");
+
+    request.fe_order = 3u;
     evidence.abi_version = FULLMAG_FEM_MESH_SPACE_PREPARATION_ABI_VERSION;
     evidence.struct_size = sizeof(evidence);
     evidence.node_count = 91u;
@@ -218,5 +544,10 @@ int main()
         "unsupported H1 order fails closed");
     check(evidence.node_count == 91u, "unsupported order does not publish partial evidence");
 
-    return failures == 0 ? 0 : 1;
+    quadratic_magnetization_contract();
+    if (failures != 0) {
+        return 1;
+    }
+    std::cout << "PASS: fem_mesh_space_preparation_contract\n";
+    return 0;
 }

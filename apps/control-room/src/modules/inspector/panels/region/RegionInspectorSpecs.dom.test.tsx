@@ -1001,7 +1001,7 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
     expect(mounted.host.textContent).toContain("Maximum element size");
     expect(mounted.host.textContent).toContain("Minimum element size");
     expect(mounted.host.textContent).toContain("Transition distance");
-    expect(mounted.host.textContent).toContain("Element order");
+    expect(mounted.host.textContent).toContain("Geometry order");
     expect(mounted.host.textContent).not.toContain("Overlap conflict resolution");
   });
 
@@ -1557,6 +1557,26 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
       }),
       expect.objectContaining({ sessionScopeKey: "s1" }),
     );
+  });
+
+  it("blocks setting a higher geometry order on a linear FEM region", () => {
+    mocks.activeLane = { lane: "fem" };
+    const region = mocks.sceneData.objects[0]!.regions[0]!;
+    region.mesh_policy = { ...(region.mesh_policy as object), order: 1 };
+    const meshSel: Selection = {
+      kind: "object.region.mesh",
+      label: "Mesh",
+      moduleSource: "explorer",
+      nodeId: "model:object:film:region:reg-core:mesh",
+      objectId: "film",
+      ref: null,
+    };
+    mounted = mountWave4TestElement(<ObjectRegionMeshInspectorPanel selection={meshSel} />);
+    const row = findElement(mounted.host, (el) => el.getAttribute("data-row") === "order");
+    expect(row?.textContent).toContain("Geometry order");
+    const input = findElement(row!, (el) => el.tagName === "INPUT");
+    expect(input?.hasAttribute("disabled")).toBe(true);
+    expect(mocks.patchObjectRegion).not.toHaveBeenCalled();
   });
 
   it("preserves all 4 FEM mesh_policy fields + top-level realization_policy, triggers Build Mesh, and renders FDM cell membership", async () => {

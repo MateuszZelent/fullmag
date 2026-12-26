@@ -7,6 +7,7 @@ import {
   buildStudyGlobalMergePatch,
   createStudyGlobalDraft,
   FDM_SINGLE_GRID_MULTI_BODY_REASON,
+  hasNonlinearFemMeshOrder,
   isExplicitFdmStudy,
   normalizeDemagRealizationForLane,
   resolveFdmGridPreview,
@@ -58,6 +59,72 @@ function activeLaneSnapshot({
 }
 
 describe("StudyGlobalAuthoringModel", () => {
+  it("detects legacy study and object orders without treating them as a magnetic selection", () => {
+    for (const scene of [
+      { study: { mesh_defaults: { order: 2 } } },
+      { study: { shared_domain_mesh: { order: 2 } } },
+      { objects: [{ object_mesh: { order: 2 } }] },
+      { objects: [{ mesh_override: { order: 2 } }] },
+    ]) {
+      expect(hasNonlinearFemMeshOrder(scene)).toBe(true);
+      expect(createStudyGlobalDraft(scene).femMagnetizationOrder).toBeUndefined();
+    }
+    expect(hasNonlinearFemMeshOrder({
+      study: { fem_magnetization_order: 2, shared_domain_mesh: { order: 1 } },
+      objects: [{ object_mesh: { order: null } }],
+    })).toBe(false);
+  });
+
+  it("writes the magnetic order without changing geometry or implicitly pinning legacy P1", () => {
+    const baseline = createStudyGlobalDraft({
+      study: { requested_backend: "fem", requested_device: "cpu", mesh_defaults: { order: 1 } },
+    });
+    const request = (draft: StudyGlobalDraft) => {
+      const patch = buildStudyGlobalMergePatch(draft, { baselineDraft: baseline });
+      if (patch.kind !== "merge_patch") throw new Error("expected a study merge patch");
+      return requireJsonObject(patch.merge_patch.study);
+    };
+    expect(request(baseline)).not.toHaveProperty("fem_magnetization_order");
+    const updated = request({ ...baseline, femMagnetizationOrder: "2" });
+    expect(updated).toEqual({ fem_magnetization_order: 2 });
+    expect(request({ ...baseline, femMagnetizationOrder: "2", externalField: "0.1, 0, 0" }))
+      .toMatchObject({ fem_magnetization_order: 2, external_field: [0.1, 0, 0] });
+    expect(createStudyGlobalDraft({ study: updated }).femMagnetizationOrder).toBe("2");
+    expect(request({ ...baseline, femMagnetizationOrder: "1" }).fem_magnetization_order).toBe(1);
+  });
+
+  it.each([0, 3, true, "2"])("rejects malformed imported magnetic order %s", (order) => {
+    const draft = createStudyGlobalDraft({
+      study: { requested_backend: "fem", fem_magnetization_order: order },
+    });
+    expect(validateStudyGlobalDraft(draft)).toContainEqual(
+      expect.objectContaining({ severity: "error", message: expect.stringMatching(/magnetization order/i) }),
+    );
+    expect(() => buildStudyGlobalMergePatch(draft)).toThrow(/magnetization order/i);
+  });
+
+  it("rejects P2 on an explicit GPU without changing order or device", () => {
+    const draft = createStudyGlobalDraft({
+      study: { requested_backend: "fem", requested_device: "gpu", fem_magnetization_order: 2 },
+    });
+    expect(validateStudyGlobalDraft(draft)).toContainEqual(
+      expect.objectContaining({ severity: "error", message: expect.stringMatching(/P2.*CPU/i) }),
+    );
+    expect(draft.femMagnetizationOrder).toBe("2");
+    expect(draft.requestedDevice).toBe("gpu");
+    expect(() => buildStudyGlobalMergePatch(draft)).toThrow(/P2.*CPU/i);
+  });
+
+  it("uses the bound FEM CPU request for P2 instead of legacy automatic selectors", () => {
+    const lane = activeLaneSnapshot({ device: "cpu", precision: "double", mode: "strict", operations: {} });
+    const draft = createStudyGlobalDraft({ study: { fem_magnetization_order: 2 } });
+    const issues = validateStudyGlobalDraft(draft, {
+      executionProfileBound: true,
+      activeLane: { ...lane, requested: { ...lane.requested, backend: "fem", discretization: "fem" } },
+    });
+    expect(issues.filter((issue) => /magnetization order|P2/i.test(issue.message))).toEqual([]);
+  });
+
   it.each([
     ["cpu", "double", "strict"],
     ["gpu", "single", "extended"],

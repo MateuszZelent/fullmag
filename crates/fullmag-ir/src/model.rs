@@ -139,6 +139,11 @@ pub enum GeometryEntryIR {
         #[serde(default)]
         z0: f64,
     },
+    Woodpile {
+        name: String,
+        #[serde(flatten)]
+        spec: crate::WoodpileSpecIR,
+    },
     WrinkleShell {
         name: String,
         width: f64,
@@ -281,6 +286,21 @@ fn default_wrinkle_c13_over_c33() -> f64 {
 }
 
 impl GeometryEntryIR {
+    pub fn contains_woodpile(&self) -> bool {
+        match self {
+            Self::Woodpile { .. } => true,
+            Self::Translate { base: child, .. }
+            | Self::Transform { child, .. }
+            | Self::SlicePlane { child, .. }
+            | Self::Array3D { child, .. } => child.contains_woodpile(),
+            Self::Difference { base: a, tool: b, .. }
+            | Self::Union { a, b, .. }
+            | Self::Intersection { a, b, .. }
+            | Self::Xor { left: a, right: b, .. } => a.contains_woodpile() || b.contains_woodpile(),
+            _ => false,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::ImportedGeometry { name, .. }
@@ -288,6 +308,7 @@ impl GeometryEntryIR {
             | Self::Cylinder { name, .. }
             | Self::SinWaveguide { name, .. }
             | Self::ArchWaveguide { name, .. }
+            | Self::Woodpile { name, .. }
             | Self::WrinkleShell { name, .. }
             | Self::MicrostripAntenna { name, .. }
             | Self::CpwAntenna { name, .. }

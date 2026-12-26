@@ -8,6 +8,7 @@
 
 #include "core/fem_element_quadrature_material.hpp"
 #include "context.hpp"
+#include "cpu/mfem/relaxation/compensated_increment.hpp"
 #include "fem_common.hpp"
 
 #include <algorithm>
@@ -61,7 +62,8 @@ double zeeman_energy_from_field(
 relaxation::EnergyDifference zeeman_energy_difference_from_field(
     const Context &ctx,
     const std::vector<double> &current_m_xyz,
-    const std::vector<double> &trial_m_xyz)
+    const std::vector<double> &trial_m_xyz,
+    bool compensated)
 {
     relaxation::EnergyDifference result;
     if (current_m_xyz.size() == 0u || current_m_xyz.size() % 3u != 0u ||
@@ -101,6 +103,7 @@ relaxation::EnergyDifference zeeman_energy_difference_from_field(
     } else if (ctx.integration_weights.mfem_lumped_mass.size() < nodes) {
         return result;
     }
+    relaxation::CompensatedIncrement sum;
     for (size_t node = 0; node < nodes; ++node) {
         if (!ctx.mesh.magnetic_node_mask.empty() && ctx.mesh.magnetic_node_mask[node] == 0u) continue;
         const double moment_weight = dg0_lumped
@@ -113,9 +116,19 @@ relaxation::EnergyDifference zeeman_energy_difference_from_field(
         for (size_t c = 0; c < 3u; ++c) {
             const double term = weight * (trial_m_xyz[base+c] - current_m_xyz[base+c]) *
                 ctx.zeeman.h_ext_xyz[base+c];
-            result.delta_joules += term;
+            if (compensated) {
+                sum.add(term);
+            } else {
+                result.delta_joules += term;
+            }
             result.absolute_term_sum_joules += std::abs(term);
         }
+    }
+    if (compensated) {
+        result.delta_joules = sum.value();
+        result.roundoff_bound_joules = sum.roundoff() +
+            relaxation::reduction_roundoff_bound(5u) * result.absolute_term_sum_joules;
+        return result;
     }
     result.roundoff_bound_joules = relaxation::reduction_roundoff_bound(current_m_xyz.size()) * result.absolute_term_sum_joules;
     return result;

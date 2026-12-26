@@ -15,8 +15,8 @@ struct Context;
  * Runtime mesh state owned by the FEM mesh core module.
  *
  * The scalar counts and buffers hold imported topology, optional boundary/
- * marker metadata, static-periodic reduction maps, magnetic masks, and P1
- * nodal dual volumes. They are geometry/topology data consumed by interactions
+ * marker metadata, static-periodic reduction maps, magnetic masks, and
+ * magnetic integration weights. They are geometry/topology data consumed by interactions
  * and runtimes, not interaction outputs or material overrides.
  */
 struct FemMeshRuntimeState {
@@ -54,6 +54,12 @@ struct FemMeshRuntimeState {
     std::vector<uint8_t> magnetic_element_mask;
     std::vector<uint8_t> magnetic_node_mask;
     std::vector<double> node_volumes;
+    // n_nodes always counts physical vertices. P2 additionally stores one
+    // control coefficient per edge, including edges entirely in air.
+    uint32_t magnetization_edge_dofs = 0;
+    uint32_t magnetization_dof_count() const noexcept {
+        return n_nodes + magnetization_edge_dofs;
+    }
 };
 
 /*

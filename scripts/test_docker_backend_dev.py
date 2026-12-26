@@ -3593,7 +3593,8 @@ class BackendPackageTests(unittest.TestCase):
                     self.assertEqual((legacy / "keep.txt").read_bytes(), b"retain legacy data")
                     if custom:
                         self.assertEqual({path.name for path in legacy.iterdir()}, {"keep.txt"})
-            self.assertEqual(trace.read_text().splitlines().count("cargo"), 4)
+            # Both destinations install CLI, API and Python from one shared feature graph.
+            self.assertEqual(trace.read_text().splitlines().count("cargo"), 2)
 
     def test_package_alias_cannot_escape_library_directory(self):
         with tempfile.TemporaryDirectory() as directory:

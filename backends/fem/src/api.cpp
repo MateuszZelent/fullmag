@@ -177,7 +177,7 @@ bool collect_local_node_map(
     snapshot = {};
     error.clear();
 
-    const std::uint64_t local_node_count = static_cast<std::uint64_t>(ctx.mesh.n_nodes);
+    const std::uint64_t local_node_count = ctx.mesh.magnetization_dof_count();
     if (local_node_count == 0u ||
         local_node_count > kMaxLocalNodeMapNodes ||
         local_node_count > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
@@ -185,8 +185,8 @@ bool collect_local_node_map(
         error = "native local-node map requires a positive bounded MFEM-addressable node extent";
         return false;
     }
-    if (ctx.base_plan.fe_order != 1u) {
-        error = "native local-node map requires scalar H1 P1 magnetization space";
+    if (ctx.base_plan.fe_order != 1u && ctx.base_plan.fe_order != 2u) {
+        error = "native local-node map requires scalar H1 P1 or P2 magnetization";
         return false;
     }
     if (!ctx.mfem_context.ready || ctx.mfem_context.fes == nullptr) {
@@ -199,7 +199,7 @@ bool collect_local_node_map(
         error = "native local-node map MFEM space is not bound to the live context mesh";
         return false;
     }
-    if (!fullmag::fem::verify_mfem_local_node_ordering(ctx.mesh, *fes, error)) {
+    if (!fullmag::fem::verify_mfem_magnetization_ordering(ctx.mesh, *fes, ctx.base_plan.fe_order, error)) {
         return false;
     }
 
@@ -243,17 +243,21 @@ bool collect_local_node_map(
     snapshot.class_representatives.resize(static_cast<std::size_t>(core_periodic_class_count));
 
     std::vector<std::uint8_t> seen_mfem_dofs(static_cast<std::size_t>(mfem_local_dof_count), 0u);
-    mfem::Array<int> vertex_dofs;
+    mfem::Array<int> entity_dofs;
     for (std::uint64_t node = 0u; node < local_node_count; ++node) {
-        fes->GetVertexDofs(static_cast<int>(node), vertex_dofs);
-        if (vertex_dofs.Size() != 1) {
-            error = "native local-node map requires one MFEM scalar DOF per canonical vertex";
+        if (node < ctx.mesh.n_nodes) {
+            fes->GetVertexDofs(static_cast<int>(node), entity_dofs);
+        } else {
+            fes->GetEdgeInteriorDofs(static_cast<int>(node - ctx.mesh.n_nodes), entity_dofs);
+        }
+        if (entity_dofs.Size() != 1) {
+            error = "native local-node map requires one scalar DOF per magnetic control";
             return false;
         }
-        const int dof = vertex_dofs[0];
+        const int dof = entity_dofs[0];
         if (dof < 0 || dof >= mfem_local_dof_count ||
             dof != static_cast<int>(node) || seen_mfem_dofs[static_cast<std::size_t>(dof)] != 0u) {
-            error = "native local-node map MFEM vertex DOF ordering is not canonical identity";
+            error = "native local-node map MFEM DOF ordering is not canonical identity";
             return false;
         }
         seen_mfem_dofs[static_cast<std::size_t>(dof)] = 1u;
@@ -271,7 +275,7 @@ bool collect_local_node_map(
             static_cast<std::size_t>(core_periodic_class_count),
             snapshot.class_representatives.begin());
     } else {
-        for (std::uint32_t node = 0u; node < ctx.mesh.n_nodes; ++node) {
+        for (std::uint32_t node = 0u; node < local_node_count; ++node) {
             snapshot.local_to_core_class[static_cast<std::size_t>(node)] = node;
             snapshot.class_representatives[static_cast<std::size_t>(node)] = node;
         }
@@ -967,7 +971,7 @@ FemSnapshotPayload *begin_snapshot_payload(
     const bool scalar_snapshot = observable == FULLMAG_FEM_OBSERVABLE_DEMAG_PHI;
     const uint32_t component_count = scalar_snapshot ? 1u : 3u;
     const uint64_t len =
-        static_cast<uint64_t>(handle->context.mesh.n_nodes) *
+        static_cast<uint64_t>(handle->context.mesh.magnetization_dof_count()) *
         static_cast<uint64_t>(component_count);
     auto *snapshot = new (std::nothrow) FemSnapshotPayload();
     if (snapshot == nullptr) {
@@ -975,7 +979,7 @@ FemSnapshotPayload *begin_snapshot_payload(
         return nullptr;
     }
 
-    snapshot->desc.node_count = handle->context.mesh.n_nodes;
+    snapshot->desc.node_count = handle->context.mesh.magnetization_dof_count();
     if (scalar_snapshot) {
         snapshot->desc.component_count = 1;
     } else {
@@ -2759,13 +2763,21 @@ int fullmag_fem_frequency_domain_completed_sweep_progress(
     return FULLMAG_FEM_OK;
 }
 
+struct DrivenResponseP1CpuRows {
+    const double *exchange_row_scale;
+    const double *internal_longitudinal_a_per_m;
+    std::uint64_t count;
+    const fullmag::fem::frequency_domain::AppliedFieldProjection *projection = nullptr;
+};
+
 static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
     fullmag_fem_frequency_domain_solve_result *out_result,
     const FullmagFemFrequencyDomainArtifactIdentityV1 *artifact_identity = nullptr,
     const fullmag_fem_frequency_domain_gpu_direct_options *direct_options = nullptr,
-    const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics = nullptr
+    const fullmag_fem_frequency_domain_linearization_physics_v1 *linearization_physics = nullptr,
+    const DrivenResponseP1CpuRows *p1_rows = nullptr
 ) {
     if (request == nullptr || out_result == nullptr) {
         if (out_result != nullptr) {
@@ -2854,8 +2866,80 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     }
     fd::DrivenFrequencyResponseSolveRequest native_request{};
     native_request.artifact_identity = artifact_identity;
-    fd::DrivenFrequencyResponseDemagSparseBlocks native_demag_sparse_blocks{};
     fd::DrivenFrequencyResponseLinearizationPhysics native_linearization_physics{};
+    std::vector<double> open_inverse_mass, open_volumes;
+    if (p1_rows != nullptr) {
+        if (linearization_physics != nullptr || request->requested_execution_lane != FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_CPU ||
+            !request->mfem_operator_enabled || request->tiny_validation_enabled ||
+            request->mfem_static_periodic_node_pair_count != 0 ||
+            request->has_floquet_k_vector || request->mfem_floquet_periodic_pair_count != 0 ||
+            request->requires_periodic_airbox_dynamic_demag ||
+            request->requires_floquet_airbox_dynamic_demag ||
+            request->magnetic_periodic_constraint_set_count != 0 ||
+            request->magnetostatic_periodic_constraint_set_count != 0 ||
+            request->periodic_airbox_magnetostatic_periodic_node_pair_count != 0 ||
+            request->periodic_airbox_delta_phi_dof_count != 0 ||
+            request->periodic_airbox_coupled_block_enabled ||
+            request->mfem_dmi_element_count != 0 || request->mfem_dmi_elements != nullptr) {
+            fullmag_fem_set_global_error(
+                "P1 rows require nonperiodic production CPU MFEM response without DMI");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (p1_rows->exchange_row_scale == nullptr ||
+            p1_rows->internal_longitudinal_a_per_m == nullptr ||
+            p1_rows->count == 0 || p1_rows->count != request->node_count ||
+            p1_rows->count > std::numeric_limits<std::size_t>::max() / sizeof(double) ||
+            (request->mfem_exchange_edge_count != 0 && request->mfem_exchange_edges == nullptr)) {
+            fullmag_fem_set_global_error(
+                "P1 CPU response requires two nonempty node-sized rows and all declared exchange edges");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (p1_rows->projection != nullptr &&
+            request->mfem_observable_ms_field_len !=
+                (request->mfem_observable_ms_field ? p1_rows->count : 0u)) {
+            fullmag_fem_set_global_error("Open CPU RF requires one Ms value per magnetic coefficient");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        for (std::uint64_t i = 0; i < p1_rows->count; ++i) {
+            if (p1_rows->projection != nullptr) {
+                const double ms = request->mfem_observable_ms_field
+                    ? request->mfem_observable_ms_field[i] : request->mfem_observable_uniform_ms;
+                if (!std::isfinite(ms) || ms <= 0.0) {
+                    fullmag_fem_set_global_error("Open CPU RF requires positive finite magnetic Ms");
+                    return FULLMAG_FEM_ERR_INVALID;
+                }
+            }
+            if (!std::isfinite(p1_rows->exchange_row_scale[i]) ||
+                p1_rows->exchange_row_scale[i] <= 0.0 ||
+                !std::isfinite(p1_rows->internal_longitudinal_a_per_m[i])) {
+                fullmag_fem_set_global_error(
+                    "P1 CPU response requires positive finite exchange scales and finite longitudinal fields");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+        }
+        // The open FE assemblers return K_ij and 2/(mu0 Ms V). ABI v15
+        // applies -s_ij/(mu0 Ms V), so use s_ij = -2 K_ij exactly once.
+        open_inverse_mass.resize(p1_rows->count);
+        if (p1_rows->projection != nullptr) open_volumes.resize(p1_rows->count);
+        for (std::uint64_t i = 0; i < p1_rows->count; ++i) {
+            open_inverse_mass[i] = 0.5 * p1_rows->exchange_row_scale[i];
+            if (!open_volumes.empty()) {
+                const double ms = request->mfem_observable_ms_field != nullptr
+                    ? request->mfem_observable_ms_field[i] : request->mfem_observable_uniform_ms;
+                open_volumes[i] = 1.0 / (1.2566370614359172954e-6 * ms * open_inverse_mass[i]);
+            }
+        }
+        native_linearization_physics.exchange_inv_mu0_ms_volume = open_inverse_mass.data();
+        native_linearization_physics.exchange_inv_mu0_ms_volume_len = p1_rows->count;
+        native_linearization_physics.static_h_eff_parallel_a_per_m = p1_rows->internal_longitudinal_a_per_m;
+        native_linearization_physics.static_h_eff_parallel_a_per_m_len = p1_rows->count;
+        if (!open_volumes.empty()) {
+            native_linearization_physics.observable_node_volumes_m3 = open_volumes.data();
+            native_linearization_physics.observable_node_volumes_m3_len = p1_rows->count;
+        }
+        native_request.linearization_physics = &native_linearization_physics;
+    }
+    fd::DrivenFrequencyResponseDemagSparseBlocks native_demag_sparse_blocks{};
     if (linearization_physics != nullptr) {
         if (linearization_physics->abi_version !=
                 FULLMAG_FEM_FREQUENCY_DOMAIN_LINEARIZATION_PHYSICS_V1_ABI_VERSION ||
@@ -2909,6 +2993,12 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
             direct_options->gpu_direct_policy > FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_REQUIRED) {
             fullmag_fem_set_global_error(
                 "fullmag_fem_frequency_domain_solve_driven_response_v14 received invalid direct_options");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if (p1_rows != nullptr &&
+            (direct_options->gpu_direct_policy == FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_REQUIRED ||
+             direct_options->demag_sparse_blocks != nullptr)) {
+            fullmag_fem_set_global_error("P1 CPU response cannot use GPU direct solve or sparse blocks");
             return FULLMAG_FEM_ERR_INVALID;
         }
         native_request.gpu_direct_policy =
@@ -2968,7 +3058,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     native_request.struct_size = request->struct_size == 0
         ? 0
         : sizeof(fd::DrivenFrequencyResponseSolveRequest);
-    if (artifact_identity != nullptr || direct_options != nullptr || linearization_physics != nullptr) {
+    if (artifact_identity != nullptr || direct_options != nullptr || linearization_physics != nullptr || p1_rows != nullptr) {
         native_request.abi_version = fd::kDrivenFrequencyResponseSolveRequestAbiVersion;
         native_request.struct_size = sizeof(fd::DrivenFrequencyResponseSolveRequest);
     }
@@ -3316,11 +3406,15 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
                  ++edge_index) {
                 const fullmag_fem_frequency_domain_exchange_edge &edge =
                     request->mfem_exchange_edges[edge_index];
+                if (p1_rows != nullptr && !std::isfinite(-2.0 * edge.stiffness)) {
+                    fullmag_fem_set_global_error("P1 CPU exchange entries must be finite");
+                    return FULLMAG_FEM_ERR_INVALID;
+                }
                 frequency_domain_exchange_edges.push_back(fd::TangentOperatorEdgeBlock{
                     fd::FrequencyDomainOperatorTermKind::exchange,
                     edge.node_i,
                     edge.node_j,
-                    edge.stiffness,
+                    p1_rows != nullptr ? -2.0 * edge.stiffness : edge.stiffness,
                 });
             }
             native_request.mfem_validation_problem.exchange_edges =
@@ -3405,7 +3499,14 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     }
 
     fd::DrivenFrequencyResponseSolveResult native_result{};
-    fd::solve_driven_frequency_response(native_request, &native_result);
+    if (p1_rows != nullptr) {
+        const fd::AppliedFieldProjection uncalibrated{0.0, 0.0, false};
+        fd::solve_driven_frequency_response_with_projection(
+            native_request, &native_result,
+            p1_rows->projection != nullptr ? p1_rows->projection : &uncalibrated);
+    } else {
+        fd::solve_driven_frequency_response(native_request, &native_result);
+    }
     copy_frequency_domain_solve_result(native_result, out_result);
     fd::release_driven_frequency_response_result(&native_result);
     fullmag_fem_clear_global_error();
@@ -3487,6 +3588,58 @@ int fullmag_fem_frequency_domain_solve_driven_response_v15(
         identity,
         direct_options,
         linearization_physics);
+}
+
+int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (identity != nullptr &&
+        fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const DrivenResponseP1CpuRows rows{
+        exchange_row_scale, internal_longitudinal_a_per_m, row_count};
+    return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
+        request, mfem_apply_demag_tangent_with_potential, out_result, identity, direct_options, nullptr, &rows);
+}
+
+int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (identity != nullptr &&
+        fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (request == nullptr ||
+        request->phase_convention != FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_I_OMEGA_T ||
+        !std::isfinite(request->gamma0) || request->gamma0 <= 0.0 ||
+        !std::isfinite(field_norm_sq_a2_m) || field_norm_sq_a2_m <= 0.0 ||
+        !std::isfinite(excitation_phase_rad)) {
+        fullmag_fem_set_global_error("Open CPU RF requires exp(+i omega t), positive gamma0 and integrated field norm, and finite phase");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const fullmag::fem::frequency_domain::AppliedFieldProjection projection{
+        field_norm_sq_a2_m, excitation_phase_rad};
+    const DrivenResponseP1CpuRows rows{
+        exchange_row_scale, internal_longitudinal_a_per_m, row_count, &projection};
+    return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
+        request, mfem_apply_demag_tangent_with_potential, out_result, identity, direct_options, nullptr, &rows);
 }
 
 int fullmag_fem_frequency_domain_solve_driven_response(
@@ -7115,6 +7268,10 @@ int fullmag_fem_backend_supervisor_alloc_ring_v1(
             "fullmag_fem_backend_supervisor_alloc_ring_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    if (handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support hysteresis supervisor");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     std::string error;
     const int rc = fullmag::fem::supervisor_alloc_ring(handle->context, slot_count, error);
     if (rc != FULLMAG_FEM_OK) {
@@ -7177,6 +7334,10 @@ int fullmag_fem_backend_supervisor_perturb_v1(
             "fullmag_fem_backend_supervisor_perturb_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    if (handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support hysteresis perturbations");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     std::string error;
     const int rc = fullmag::fem::supervisor_perturb(
         handle->context, angle_rad, mode_flags, seed, error);
@@ -7196,6 +7357,10 @@ int fullmag_fem_backend_supervisor_prepare_thermal_v1(
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_supervisor_prepare_thermal_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support thermal noise");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
     std::string error;
     const int rc = fullmag::fem::supervisor_prepare_thermal(handle->context, error);
@@ -7233,6 +7398,10 @@ int fullmag_fem_backend_set_thermal_v1(
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_set_thermal_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle->context.base_plan.fe_order == 2u && temperature_k != 0.0) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support thermal noise");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
     std::string error;
     const int rc = fullmag::fem::supervisor_set_thermal(
@@ -7274,6 +7443,10 @@ int fullmag_fem_backend_set_gpu_execution_request_v1(
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_set_gpu_execution_request_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle->context.base_plan.fe_order == 2u && request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support GPU execution");
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (request != FULLMAG_FEM_GPU_EXECUTION_REQUEST_COMPATIBILITY &&
@@ -7415,6 +7588,10 @@ int fullmag_fem_backend_set_dmi_normal_field_v1(
             "fullmag_fem_backend_set_dmi_normal_field_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    if (handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support DMI");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     handle->last_error.clear();
     fullmag_fem_clear_global_error();
     auto &ctx = handle->context;
@@ -7455,7 +7632,7 @@ int fullmag_fem_backend_set_dmi_normal_field_v1(
             return FULLMAG_FEM_ERR_INTERNAL;
         }
         if (ctx.gpu_state.device.lifecycle.allocated &&
-            ctx.effective_field.h_xyz.size() == ctx.mesh.n_nodes * 3u) {
+            ctx.effective_field.h_xyz.size() == static_cast<size_t>(ctx.mesh.magnetization_dof_count()) * 3u) {
             if (!fullmag::fem::gpu_state_upload_effective_fields_aos(
                     ctx.gpu_state.device,
                     ctx.exchange.h_xyz.data(),
@@ -7496,6 +7673,10 @@ int fullmag_fem_backend_set_stage_oersted_callback_v1(
             "fullmag_fem_backend_set_stage_oersted_callback_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    if (handle->context.base_plan.fe_order == 2u && callback) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support Oersted callbacks");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     std::string error;
     if (!fullmag::fem::configure_oersted_stage_callback(
             handle->context, callback, error)) {
@@ -7518,6 +7699,10 @@ int fullmag_fem_backend_set_oersted_scaled_field_v1(
             "fullmag_fem_backend_set_oersted_scaled_field_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    if (handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support scaled Oersted fields");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     std::string error;
     if (!fullmag::fem::configure_oersted_scaled_field(
             handle->context, basis_h_xyz, basis_h_len, envelope, error)) {
@@ -7537,6 +7722,10 @@ int fullmag_fem_backend_set_stage_transport_callback_v1(
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_set_stage_transport_callback_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle->context.base_plan.fe_order == 2u && callback) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support transport callbacks");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
     std::string error;
     if (!fullmag::fem::configure_transport_stage_callback(
@@ -8320,9 +8509,9 @@ int fullmag_fem_backend_apply_demag_tangent_with_potential_f64(
     }
 
     const uint64_t expected_vector_len =
-        static_cast<uint64_t>(handle->context.mesh.n_nodes) * 3ull;
+        static_cast<uint64_t>(handle->context.mesh.magnetization_dof_count()) * 3ull;
     const uint64_t expected_phi_len =
-        static_cast<uint64_t>(handle->context.mesh.n_nodes);
+        static_cast<uint64_t>(handle->context.mesh.magnetization_dof_count());
     if (expected_vector_len == 0 ||
         delta_m_len != expected_vector_len ||
         out_len < expected_vector_len ||
@@ -10374,6 +10563,10 @@ int fullmag_fem_backend_configure_mechanics_v22_v1(
             "fullmag_fem_backend_configure_mechanics_v22_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    if (handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support mechanical coupling");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (!validate_fem_mechanics_desc_v1(
             handle, desc, "fullmag_fem_backend_configure_mechanics_v22_v1")) {
         return FULLMAG_FEM_ERR_INVALID;
@@ -10943,6 +11136,10 @@ int fullmag_fem_backend_configure_mechanics_piezo_v1(
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_configure_mechanics_piezo_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support piezoelectric coupling");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
     if (!validate_fem_mechanics_desc_v1(
             handle, desc, "fullmag_fem_backend_configure_mechanics_piezo_v1")) {

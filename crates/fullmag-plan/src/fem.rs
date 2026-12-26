@@ -10,6 +10,8 @@ use fullmag_ir::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod p2;
+
 use crate::antenna_zeeman::{has_prescribed_zeeman_mask_source, resolve_prescribed_zeeman_masks};
 use crate::current_transport::{
     has_mqs_antenna_field_source, resolve_current_transports, CurrentTransportExecutableLane,
@@ -5363,6 +5365,7 @@ pub(crate) fn plan_fem(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    let magnetic_p2 = p2::validate_request(problem)?;
     if problem.energy_terms.iter().any(|term| matches!(term,
         EnergyTermIR::RotatedInterfacialDmi { object_ids: Some(_), .. })) {
         return Err(PlanError { reasons: vec![
@@ -6506,16 +6509,12 @@ pub(crate) fn plan_fem(
         air_box_config.as_ref(),
     );
 
-    // Phase-0C: enforce P1-only constraint for magnetic-only lanes; v2
-    // magnetoelastic FEM additionally allows P2 (order=2, Tet10 + B-bar/SRI).
     let allow_order_2_mechanics =
         crate::mechanics::problem_has_v2_mechanics(problem) && fem_hints.order == 2;
-    if fem_hints.order != 1 && !allow_order_2_mechanics {
+    if fem_hints.order != 1 && !allow_order_2_mechanics && !magnetic_p2 {
         return Err(PlanError {
             reasons: vec![format!(
-                "FEM backend currently supports only first-order (P1) elements \
-                 (fe_order = 1). Requested fe_order = {}. Higher-order support is \
-                 planned but not yet implemented.",
+                "Unsupported FEM order {} for this study",
                 fem_hints.order,
             )],
         });
@@ -6760,6 +6759,14 @@ pub(crate) fn plan_fem(
         (legacy_magnetoelastic, legacy_mechanics)
     };
 
+    if magnetic_p2 {
+        if ms_element_field.is_some() || a_element_field.is_some() || requires_consistent_mass_exchange {
+            return Err(PlanError {
+                reasons: vec!["P2 magnetization requires scalar material coefficients and lumped mass".into()],
+            });
+        }
+        p2::validate_space(&mesh, &material, resolved_demag_realization)?;
+    }
     let mut fem_plan = FemPlanIR {
         gpu_bb_preconditioner: fem_hints.gpu_bb_preconditioner,
         mesh_name: mesh_name.clone(),
@@ -6855,6 +6862,12 @@ pub(crate) fn plan_fem(
         allow_zero_ms,
         llb,
     };
+
+    if magnetic_p2 {
+        fem_plan.gpu_device_index = None;
+        fem_plan.mfem_device_string = Some("cpu".into());
+        fem_plan.use_consistent_mass = Some(false);
+    }
 
     // Hand-written mask terms at the mesh nodes (physics note 0922, section 8.3).
     fem_plan.mask_field_term_bases =
@@ -7896,13 +7909,14 @@ pub(crate) fn plan_fem_eigen(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
-    plan_fem_eigen_with_mechanics_proxy(problem, resolved_backend, false)
+    plan_fem_eigen_with_mechanics_proxy(problem, resolved_backend, false, false)
 }
 
 fn plan_fem_eigen_with_mechanics_proxy(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
     allow_coupled_mechanics_proxy: bool,
+    magnetic_p2_response: bool,
 ) -> Result<ExecutionPlanIR, PlanError> {
     let mut errors = Vec::new();
     crate::mtj::validate_mtj_problem_legality(problem, resolved_backend, false)?;
@@ -8898,16 +8912,14 @@ fn plan_fem_eigen_with_mechanics_proxy(
         return Err(PlanError { reasons: errors });
     }
 
-    // Phase-0C: enforce P1-only constraint (eigen path), allowing P2 for coupled mechanics.
+    // Only the validated driven-response proxy may carry P2 magnetic coefficients.
     let allow_order_2_mechanics = (*include_mechanics || allow_coupled_mechanics_proxy)
         && crate::mechanics::problem_has_v2_mechanics(problem)
         && fem_hints.order == 2;
-    if fem_hints.order != 1 && !allow_order_2_mechanics {
+    if fem_hints.order != 1 && !allow_order_2_mechanics && !magnetic_p2_response {
         return Err(PlanError {
             reasons: vec![format!(
-                "FEM backend currently supports only first-order (P1) elements \
-                 (fe_order = 1). Requested fe_order = {}. Higher-order support is \
-                 planned but not yet implemented.",
+                "Magnetic FEM eigenmodes require first-order (P1) magnetization, requested fe_order = {}.",
                 fem_hints.order,
             )],
         });
@@ -9047,6 +9059,9 @@ fn plan_fem_eigen_with_mechanics_proxy(
         None
     };
 
+    if magnetic_p2_response {
+        p2::validate_space(&mesh, &material, resolved_demag_realization)?;
+    }
     let fem_plan = FemEigenPlanIR {
         mesh_name: mesh_name.clone(),
         mesh_source,
@@ -9219,10 +9234,27 @@ fn plan_fem_eigen_with_mechanics_proxy(
     })
 }
 
+pub(crate) fn validate_magnetic_response_material_transfer(
+    eigen: &FemEigenPlanIR,
+) -> Result<(), PlanError> {
+    // These element coefficients belong to the modal proxy. The magnetic
+    // response plan has no DG0 slots and must not silently lose a material jump.
+    if eigen.mtj_interfaces.as_ref().is_some_and(|fields| {
+        fields.ms_element_field.is_some()
+            || (eigen.enable_exchange && fields.a_element_field.is_some())
+    }) {
+        return Err(PlanError {
+            reasons: vec!["Magnetic FEM frequency response cannot preserve DG0 Ms or active DG0 exchange coefficients on a conformal interface.".into()],
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn plan_fem_frequency_response(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    let magnetic_p2 = p2::validate_request(problem)?;
     if problem
         .energy_terms
         .iter()
@@ -9529,6 +9561,7 @@ pub(crate) fn plan_fem_frequency_response(
         &eigen_proxy,
         resolved_backend,
         *include_mechanics,
+        magnetic_p2,
     )?;
     let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
@@ -9542,6 +9575,7 @@ pub(crate) fn plan_fem_frequency_response(
         });
     }
     if !*include_mechanics {
+        validate_magnetic_response_material_transfer(&eigen)?;
         let mut post_proxy_errors = Vec::new();
         if eigen.material.dind_field.is_some() || eigen.material.dbulk_field.is_some() {
             post_proxy_errors.push(
@@ -9741,6 +9775,11 @@ pub(crate) fn plan_fem_frequency_response(
 fn fem_frequency_response_production_slice_rejection_reason(
     plan: &FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
+    if !plan.include_mechanics {
+        if let Err(reason) = plan.uniaxial_response_ms() {
+            return Some(reason);
+        }
+    }
     if plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox {
         if plan.requested_device != fullmag_ir::ExecutionDevice::Gpu {
             return Some(

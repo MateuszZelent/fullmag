@@ -637,7 +637,7 @@ def test_install_cli_selects_one_package_qualified_cli_api_feature_graph(tmp_pat
     helper = recipe[helper_start:helper_end].replace("$$", "$")
     recipe_without_helper = recipe[:helper_start] + recipe[helper_end:]
     assert not re.search(
-        r"cargo \+nightly build --locked -p fullmag-(?:cli|api)\b",
+        r"cargo \+nightly build --locked -p fullmag-(?:cli|api|py-core)\b",
         recipe_without_helper,
     )
 
@@ -692,7 +692,7 @@ def test_install_cli_selects_one_package_qualified_cli_api_feature_graph(tmp_pat
 
     expected_prefix = [
         "+nightly", "build", "--locked", "-p", "fullmag-cli", "-p", "fullmag-api",
-        "--profile", "backend-dev", "--no-default-features",
+        "-p", "fullmag-py-core", "--profile", "backend-dev", "--no-default-features",
     ]
     cases = (
         ("", (), expected_prefix),

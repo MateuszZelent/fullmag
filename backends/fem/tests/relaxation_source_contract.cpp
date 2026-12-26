@@ -9,6 +9,7 @@
 #include "source_facade_contract_utils.hpp"
 
 #include <cctype>
+#include <cstdio>
 
 namespace {
 
@@ -988,11 +989,11 @@ void c_abi_exposes_native_relaxation_step() {
         projected_gradient.find("kLineSearchEnergyNoiseFloorJ") == std::string::npos &&
         projected_gradient.find("kLineSearchEnergyNoiseRelative") == std::string::npos &&
             pgbb_first_armijo != std::string::npos &&
-            projected_gradient.find("direct_minimizer_armijo_accepts(", pgbb_main_backtracks) <
             pgbb_backtrack_limit != std::string::npos &&
-            projected_gradient.find(
-                "if (backtracks >= relaxation::kProjectedGradientMaxBacktracks)",
-                pgbb_first_armijo) &&
+            projected_gradient.find("direct_minimizer_armijo_accepts(", pgbb_first_armijo) <
+                pgbb_backtrack_limit &&
+            projected_gradient.find("restart.try_raw_gradient_restart(", pgbb_backtrack_limit) !=
+                std::string::npos &&
             direct_energy_increment.find("strict_armijo_difference_decision(") !=
                 std::string::npos &&
             direct_energy_increment.find("evaluate_refined_armijo(") !=
@@ -1019,8 +1020,10 @@ void c_abi_exposes_native_relaxation_step() {
             nonlinear_cg.find("std::scientific") != std::string::npos &&
             nonlinear_cg.find("std::setprecision(17)") != std::string::npos &&
             nonlinear_cg.find("trial_energy_increment_j=") != std::string::npos &&
-            nonlinear_cg.find("current_torque_apm=") != std::string::npos &&
-            nonlinear_cg.find("torque_tolerance_apm=") != std::string::npos,
+            nonlinear_cg.find("cpu_armijo_failure_summary(") != std::string::npos &&
+            projected_gradient.find("cpu_armijo_failure_summary(") != std::string::npos &&
+            direct_energy_increment.find("current_torque_apm=") != std::string::npos &&
+            direct_energy_increment.find("torque_tolerance_apm=") != std::string::npos,
         "native FEM CPU nonlinear-CG exhausted Armijo diagnostics must preserve scientific values and the configured convergence criterion");
     check(
         nonlinear_cg.find("energy_weighted_dot_fields(") != std::string::npos &&
@@ -1173,8 +1176,10 @@ void c_abi_exposes_native_relaxation_step() {
                 std::string::npos &&
             nonlinear_cg.find("relaxation::negative_field(previous_gradient)") !=
                 std::string::npos &&
-            nonlinear_cg.find("ctx.relaxation.nonlinear_cg_direction.clear()") <
-                nonlinear_cg.find("restore_after_failed_line_search("),
+            nonlinear_cg.find("ctx.relaxation.nonlinear_cg_direction.clear()") == std::string::npos &&
+            nonlinear_cg.find("direction.clear()") != std::string::npos &&
+            nonlinear_cg.find("ctx.relaxation.nonlinear_cg_direction = next_direction_pr_plus(") !=
+                std::string::npos,
         "native FEM nonlinear CG must use the shared representable-chord direct-increment Armijo owner for initial, preconditioned-restart, and raw-gradient-restart trials without an endpoint-total fallback");
     check(
         relaxation_step.find("run_tangent_plane_implicit_step(") != std::string::npos,
@@ -1959,6 +1964,20 @@ void gpu_relaxation_pgbb_building_blocks_live_under_native_cuda() {
             pgbb_source.find("torque_confirmation_count=") != std::string::npos &&
             pgbb_source.find("format_gpu_relax_pgbb_scalar(") != std::string::npos,
         "native FEM GPU projected-gradient BB exhausted Armijo failures must include actionable scientific line-search diagnostics");
+    const auto restore_start = pgbb_source.find("bool gpu_relax_restore_previous_magnetization(");
+    const auto restore_end = pgbb_source.find("int gpu_relax_restore_previous_magnetization_after_failure(");
+    const auto restore_copy = pgbb_source.find("gpu_rk_copy_component_device(", restore_start);
+    check(restore_start < restore_copy && restore_copy < restore_end && restore_end != std::string::npos &&
+              pgbb_source.find("cudaStreamSynchronize(stream)", restore_start) < restore_end &&
+              pgbb_source.find("gpu.rk.fsal_valid = false", restore_start) < restore_copy &&
+              pgbb_source.find("gpu.fields.accepted_observables_valid = false", restore_start) < restore_copy &&
+              pgbb_source.find("fresh_initial_guess_required = true", restore_start) < restore_copy,
+          "GPU PG-BB must synchronize rollback and invalidate trial fields, FSAL and the Poisson guess");
+    check(count_occurrences(pgbb_source, " direct_delta_j=") == 1u &&
+              pgbb_source.find(" armijo_increment_rhs_j=") != std::string::npos &&
+              pgbb_source.find(" energy_gradient_norm_sq=") != std::string::npos &&
+              pgbb_source.find("format_gpu_relax_pgbb_scalar(gradient_norm_sq)") != std::string::npos,
+          "GPU PG-BB must report separate volume and energy gradient norms and unique Armijo keys");
     check(
         pgbb_source.find("gpu_relax_restore_previous_magnetization_after_failure(") !=
                 std::string::npos &&
@@ -2914,5 +2933,6 @@ int main() {
     direct_minimizer_accepted_armijo_proof_crosses_native_abi_only_after_acceptance();
     mixed_p1_gpu_relaxators_depend_on_operators_not_tetrahedral_connectivity();
     fem_relaxation_benchmark_recipes_prepare_required_binaries();
+    std::puts("PASS: FEM relaxation source contract");
     return 0;
 }

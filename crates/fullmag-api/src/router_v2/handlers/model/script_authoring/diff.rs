@@ -145,6 +145,50 @@ pub(crate) fn diff_scenes_to_patch_ops(
             force_override,
         });
     }
+    let before = base.study.fem_magnetization_order;
+    let after = target.study.fem_magnetization_order;
+    if before != after {
+        // Older static snapshots used the parameter name, unlike runtime provenance.
+        let field_path = resolve_bound_field_path_candidates(
+            known_bindings,
+            "base",
+            None,
+            &[
+                "fem_magnetization_order",
+                "study.fem_magnetization_order",
+                "runtime_solver.order",
+            ],
+        );
+        let mut order_bindings = known_bindings
+            .iter()
+            .filter(|b| b.scope == "base" && b.entity_id.is_none() && b.field_path == field_path)
+            .peekable();
+        let bound = order_bindings.peek().is_some();
+        // A pre-metadata keyword binding can cover the entire argument list. Never
+        // let UpdateValue treat that as a missing kwarg and append a second setting.
+        let scalar_spans = order_bindings.all(|b| b.value_span.end < b.span.end);
+        match (before, after, bound) {
+            (Some(_), Some(order @ (1 | 2)), true) if scalar_spans => {
+                ops.push(ScenePatchOp::UpdateValue {
+                    scope: "base".into(),
+                    entity_id: None,
+                    field_path,
+                    value: json!(order),
+                    const_strategy,
+                    force_override,
+                });
+            }
+            (None, Some(order @ (1 | 2)), false) => ops.push(ScenePatchOp::InsertEntity {
+                domain: "runtime_solver".into(),
+                payload: json!({"include_study_header": false, "fem_magnetization_order": order}),
+            }),
+            _ => unmapped_diffs.push(unmapped_scene_diff(
+                None,
+                "study.fem_magnetization_order",
+                "Cannot safely match the FEM magnetization order to the applied script. Edit or reapply the script.",
+            )),
+        }
+    }
 
     // Index materials by id for object material diffing and residual audit.
     let base_materials: BTreeMap<&str, Value> = base
@@ -498,7 +542,7 @@ fn collect_residual_scene_diffs(
         return;
     };
 
-    // 4a. Residual `study` subfields (ignoring already-lowered backend/device/precision).
+    // 4a. Residual `study` subfields, excluding only explicitly handled changes.
     if let (Some(Value::Object(bs)), Some(Value::Object(ts))) =
         (base_map.get("study"), target_map.get("study"))
     {
@@ -507,6 +551,7 @@ fn collect_residual_scene_diffs(
             if matches!(
                 key,
                 "requested_backend" | "requested_device" | "requested_precision"
+                    | "fem_magnetization_order"
             ) {
                 continue;
             }
