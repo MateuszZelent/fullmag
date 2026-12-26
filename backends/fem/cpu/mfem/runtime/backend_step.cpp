@@ -383,6 +383,10 @@ int run_backend_step(
     std::string &error)
 {
 #if FULLMAG_HAS_MFEM_STACK
+    if (ctx.base_plan.fe_order == 2u) {
+        error = "P2 magnetization supports PG-BB relaxation and driven frequency response only";
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (!ctx.base_plan.precession_enabled && has_relax_stop_criteria(ctx) &&
         !validate_elementwise_ms_relaxation_support(ctx, error)) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
@@ -487,6 +491,10 @@ int run_backend_relaxation_step(
 {
 #if FULLMAG_HAS_MFEM_STACK
     error.clear();
+    if (ctx.base_plan.fe_order == 2u && algorithm != FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB) {
+        error = "P2 magnetization requires projected-gradient BB relaxation";
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (ctx.llb.enabled) {
         error = "direct spherical relaxation (PGBB/NLCG/TPI) is unsupported when Brillouin-Landau LLB is enabled; integrate damped R^3 LLB dynamics instead";
         return FULLMAG_FEM_ERR_UNAVAILABLE;

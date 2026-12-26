@@ -71,7 +71,7 @@ interface UseResourceSelectorOptions<TData, TSelected>
 const NOOP_SUBSCRIBE = () => undefined;
 const NOOP_REFETCH = () => undefined;
 const NOOP_RESOLVE_REVISION = () => null;
-const DEFAULT_RESOURCE_RETRYABLE_REASON_CODES = [
+export const DEFAULT_RESOURCE_RETRYABLE_REASON_CODES = [
   "field_materialization_pending",
   "field_pending",
   "field_unmaterialized",

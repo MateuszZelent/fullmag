@@ -1,4 +1,6 @@
-import type { ResourceRevision } from "../api/apiTypes";
+import type { MeshObjectConfigReplaceRequest, MeshObjectConfigResource, ResourceRevision } from "../api/apiTypes";
+import type { ControlRoomApi } from "../api/ControlRoomApi";
+import { objectMeshPolicyWireRequest } from "../api/objectMeshPolicyWire";
 import { resourceRuntimeKeyForClientScope } from "./resourceClientScope";
 import type { ResourceInvalidationController } from "./ResourceInvalidationController";
 import {
@@ -72,5 +74,43 @@ export function publishCommittedMeshPolicyResource<
   }
   if (typeof resources.invalidate === "function") {
     resources.invalidate(unscopedResourceKey, revisionToken);
+  }
+}
+
+function comparableObjectPolicy(config: MeshObjectConfigReplaceRequest["config"]): string {
+  if (config == null) return "null";
+  // Compare the entire replacement, including rule IDs, geometry, provenance
+  // and list order. Serde fills defaults and sorts map keys on read-back.
+  const normalized = {
+    hmax: "", hmin: "", growth_rate: "", build_requested: false,
+    size_fields: [], operations: [],
+    ...objectMeshPolicyWireRequest({ config }).config,
+  };
+  return JSON.stringify(normalized, (_, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+      : value);
+}
+
+/** A missing PUT response is ambiguous. Read once within the same session.
+ * Never repeat the write or assume that a revision bump proves success. */
+export async function saveObjectPolicyWithReadback(
+  meshing: Pick<ControlRoomApi["meshing"], "replaceObjectPolicy" | "objectPolicy">,
+  objectId: string,
+  request: MeshObjectConfigReplaceRequest & { expected_revision: number },
+  sessionScopeKey: string,
+): Promise<MeshObjectConfigResource> {
+  const options = { sessionScopeKey };
+  try {
+    return await meshing.replaceObjectPolicy(objectId, request, options);
+  } catch (error) {
+    const status = error && typeof error === "object" && "status" in error ? error.status : null;
+    if (status !== 0 && status !== 502 && status !== 503 && status !== 504) throw error;
+    const saved = await meshing.objectPolicy(objectId, options).catch(() => null);
+    if (saved?.object_id === objectId && saved.revision > request.expected_revision &&
+        comparableObjectPolicy(saved.config) === comparableObjectPolicy(request.config)) {
+      return saved;
+    }
+    throw new Error("Save unconfirmed. Your draft is retained. Review the saved policy before applying again.", { cause: error });
   }
 }

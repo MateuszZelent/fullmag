@@ -315,6 +315,16 @@ pub fn geometry_capabilities(revision: u64) -> GeometryCapabilitiesResource {
                 GeometrySupportStatus::Production,
             ),
             primitive(
+                "woodpile",
+                "Woodpile",
+                "core",
+                true,
+                false,
+                true,
+                false,
+                GeometrySupportStatus::Preview,
+            ),
+            primitive(
                 "wrinkle_shell",
                 "Wrinkle Shell",
                 "core",
@@ -701,6 +711,17 @@ fn validate_object_geometry(
     diagnostics: &mut Vec<GeometryDiagnostic>,
 ) {
     let object_path = format!("objects/{}/geometry", object.id);
+    if let Err(message) = crate::local_mesh_rules::validate_object_rules(
+        scene, object, true, *backend_target == GeometryBackendTarget::Fdm,
+    ) {
+        diagnostics.push(error(
+            "MESH_LOCAL_RULE_INVALID",
+            message,
+            Some(object.id.clone()),
+            Some(format!("objects/{}/object_mesh/size_fields", object.id)),
+            &["build_mesh", "run_solver"],
+        ));
+    }
     if object.id.trim().is_empty() {
         diagnostics.push(error(
             "GEOMETRY_OBJECT_ID_EMPTY",
@@ -1083,6 +1104,37 @@ fn validate_geometry_node_depth(
                 path,
                 diagnostics,
             );
+        }
+        "Woodpile" | "woodpile" => {
+            if *backend_target == GeometryBackendTarget::Fdm {
+                diagnostics.push(error(
+                    "GEOMETRY_WOODPILE_REQUIRES_FEM",
+                    "Woodpile requires an OCC FEM domain. Select FEM before building the mesh.",
+                    Some(object_id.to_string()),
+                    Some(path.to_string()),
+                    &["build_mesh", "run_solver"],
+                ));
+            }
+            match fullmag_ir::WoodpileSpecIR::from_parameters(&geometry.geometry_params) {
+                Err(message) => diagnostics.push(error(
+                    "GEOMETRY_PARAM_INVALID",
+                    message,
+                    Some(object_id.to_string()),
+                    Some(format!("{path}.geometry_params")),
+                    &["realize_geometry", "build_mesh", "run_solver"],
+                )),
+                Ok(spec) => {
+                    if let Err(message) = spec.validate_topology() {
+                        diagnostics.push(error(
+                            "GEOMETRY_WOODPILE_TOPOLOGY_INVALID",
+                            message,
+                            Some(object_id.to_string()),
+                            Some(format!("{path}.geometry_params")),
+                            &["build_mesh", "run_solver"],
+                        ));
+                    }
+                }
+            }
         }
         "WrinkleShell" | "wrinkle_shell" => {
             for key in ["width", "period_y", "thickness"] {
@@ -2755,6 +2807,9 @@ pub fn derive_scene_geometry_bounds(geometry: &SceneGeometry) -> Option<([f64; 3
 
 fn derive_geometry_bounds(geometry: &SceneGeometry) -> Option<([f64; 3], [f64; 3])> {
     match geometry.geometry_kind.as_str() {
+        "Woodpile" | "woodpile" => fullmag_ir::WoodpileSpecIR::from_parameters(&geometry.geometry_params)
+            .ok()?
+            .bounds(),
         "MicrostripAntennaLayout" => microstrip_layout_bounds(&geometry.geometry_params),
         "CPWAntennaLayout" => cpw_layout_bounds(&geometry.geometry_params),
         "MeanderAntennaLayout" => meander_layout_bounds(&geometry.geometry_params),
@@ -3780,6 +3835,36 @@ mod tests {
         assert_eq!(snapshot.source_scene_revision, 7);
         assert_eq!(snapshot.bodies[0].bounds_min, [-0.5, -1.0, -1.5]);
         assert_eq!(snapshot.bodies[0].bounds_max, [0.5, 1.0, 1.5]);
+    }
+
+    #[test]
+    fn woodpile_authoring_reports_fem_bounds_and_blocks_singular_or_fdm_meshes() {
+        let capability = geometry_capabilities(1).primitive_capabilities.into_iter()
+            .find(|item| item.id == "woodpile").unwrap();
+        assert!(capability.fem && capability.dsl && !capability.fdm);
+        let mut scene = scene_with_object(SceneGeometry {
+            geometry_name: None,
+            source_asset: None,
+            geometry_kind: "Woodpile".into(),
+            geometry_params: json!({"layers": 3, "stagger": 2e-8}),
+            bounds_min: None,
+            bounds_max: None,
+        });
+        scene.objects[0].tags.clear();
+        // 90 + 20 + 13.08 nm exceeds the 120 nm half-span before the rounded end.
+        let invalid = realize_geometry_scene(&scene, GeometryBackendTarget::Fem);
+        assert_eq!(invalid.status, "blocked");
+        assert!(invalid.diagnostics.iter().any(|d| d.message.contains("straight spans")));
+        scene.objects[0].geometry.geometry_params = json!({"layers": 3, "stagger": 15e-9});
+        let snapshot = realize_geometry_scene(&scene, GeometryBackendTarget::Fem);
+        assert_eq!(snapshot.status, "ready", "{:?}", snapshot.diagnostics);
+        assert!((snapshot.bodies[0].bounds_min[0] + 150e-9).abs() < 1e-18);
+        assert!((snapshot.bodies[0].bounds_max[2] - 28e-9).abs() < 1e-18);
+        assert!(geometry_blocks_mesh_build(&scene, GeometryBackendTarget::Fdm).is_some());
+        assert!(geometry_blocks_solver_run(&scene, GeometryBackendTarget::Fdm).is_some());
+        scene.objects[0].geometry.geometry_params = json!({"axis_spacing": 2e-8});
+        assert!(geometry_blocks_mesh_build(&scene, GeometryBackendTarget::Fem)
+            .is_some_and(|message| message.contains("tangent")));
     }
 
     #[test]

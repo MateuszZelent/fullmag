@@ -343,7 +343,10 @@ class _Commands(_Namespace):
         )
         response = self._client.call_json("simulation_post_sessions_current_simulation_commands", body=body)
         command_id = str(response["command_id"])
-        return CommandHandle(self._client, command_id, kind, intent, {"status": "queued", "command_id": command_id})
+        detail: dict[str, Any] = {"status": "queued", "command_id": command_id}
+        if response.get("execution_binding") is not None:
+            detail["execution_binding"] = response["execution_binding"]
+        return CommandHandle(self._client, command_id, kind, intent, detail)
 
     def get(self, command_id: str) -> Any:
         return self._client.call_json(

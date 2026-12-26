@@ -104,11 +104,19 @@ class DevelopmentRestartError(ApiError):
 
 
 class CommandFailedError(FullmagClientError):
-    """A runtime command finished as rejected, failed or cancelled."""
+    """A command or its accepted study preparation failed."""
 
-    def __init__(self, command_id: str, kind: str, status: str, completion: Optional[str], reason: Optional[str]) -> None:
+    def __init__(
+        self, command_id: str, kind: str, status: str, completion: Optional[str], reason: Optional[str],
+        *, preparation_failure: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        self.preparation_failure = preparation_failure
         detail = f": {reason}" if reason else ""
-        super().__init__(f"command {kind} ({command_id}) ended as {completion or status}{detail}")
+        outcome = (
+            f"preparation failed at stage {preparation_failure['stage_id']} (command status {status})"
+            if preparation_failure is not None else f"ended as {completion or status}"
+        )
+        super().__init__(f"command {kind} ({command_id}) {outcome}{detail}")
         self.command_id = command_id
         self.kind = kind
         self.status = status

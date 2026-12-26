@@ -199,11 +199,11 @@ pub(crate) fn prepare(
         .collect::<Vec<_>>();
     if spaces.len() != 1
         || spaces[0].fe_family.as_deref() != Some("H1")
-        || spaces[0].fe_order != Some(1)
+        || !matches!(spaces[0].fe_order, Some(1 | 2))
         || !spaces[0].local_dof_count.is_some_and(|n| n > 0)
         || !spaces[0].true_dof_count.is_some_and(|n| n > 0)
     {
-        bail!("driven response requires exactly one native H1/P1 preparation certificate");
+        bail!("driven response requires exactly one native H1 preparation certificate");
     }
     let execution_plan =
         crate::accepted_study_worker::materialize_resolved_study_inputs(store, step)?;
@@ -214,6 +214,17 @@ pub(crate) fn prepare(
         bail!("accepted driven response requires a materialized equilibrium M0 before execution");
     }
     validate_plan_scope(&step.problem, &execution_plan, &runtime.resolved_device)?;
+    if spaces[0].fe_order != Some(plan.fe_order) {
+        bail!("driven-response preparation differs from the requested magnetization order");
+    }
+    if plan.fe_order == 2 {
+        let n = u64::try_from(plan.mesh.p2_tet4_dof_count().map_err(anyhow::Error::msg)?)?;
+        if spaces[0].local_dof_count != Some(n) || spaces[0].true_dof_count != Some(n)
+            || u64::try_from(plan.equilibrium_magnetization.len())? != n
+        {
+            bail!("P2 RF preparation and equilibrium require the same full vertex and edge space");
+        }
+    }
     validate_declared_outputs(&study_step.outputs, plan.frequencies_hz.values_hz.len())?;
     let descriptor = fullmag_runner::frequency_response_input_descriptor(plan)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -349,14 +360,19 @@ pub(crate) fn validate_plan_scope(
         || execution_plan.common.resolved_backend != BackendTarget::Fem
         || execution_plan.common.execution_mode != ExecutionMode::Strict
         || plan.precision != ExecutionPrecision::Double
-        || plan.fe_order != 1
-        || !matches!(
-            plan.equilibrium,
-            fullmag_ir::EquilibriumSourceIR::Provided
-                | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-        )
+        || !plan.supports_accepted_equilibrium()
     {
-        bail!("accepted driven response requires H1/P1 double/strict FEM with provided or relaxed-initial-state equilibrium");
+        bail!("accepted driven response requires H1 double/strict FEM. P1 accepts Provided or RelaxedInitialState. P2 requires Provided.");
+    }
+
+    // The FD18 lanes are P1. A P2 Relax predecessor supplies the full
+    // vertex + edge state via the Provided port, without a modal certificate.
+    if plan.fe_order == 2
+        && (requested_device != "cpu"
+            || plan.requested_device != fullmag_ir::ExecutionDevice::Cpu
+            || plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free)
+    {
+        bail!("accepted P2 driven response requires explicit CPU, provided equilibrium, and free spin-wave boundaries");
     }
 
     let is_gamma = plan
@@ -717,7 +733,7 @@ pub(crate) fn validate_outputs(
     if total > max_output_bytes || total.checked_mul(4).is_none_or(|n| n > memory_budget) {
         bail!("driven-response recovery exceeds aggregate output or peak RAM budget");
     }
-    let map_working_bytes = u64::try_from(plan.mesh.nodes.len())?
+    let map_working_bytes = u64::try_from(plan.equilibrium_magnetization.len())?
         .checked_mul(16)
         .context("driven-response input-map bound overflow")?;
     if map_working_bytes > memory_budget / 4 {
@@ -1053,6 +1069,32 @@ mod tests {
         // GPU cuDSS with RelaxedInitialState passes on GPU and rejects CPU fallback
         assert!(validate_plan_scope(&problem, &wrap(plan_ir.clone()), "gpu").is_ok());
         assert!(validate_plan_scope(&problem, &wrap(plan_ir.clone()), "cpu").is_err());
+
+        // P2 keeps the native CPU/free/Provided contract. It cannot inherit
+        // P1 GPU, periodic or certified-equilibrium admission from FD18.
+        let mut p2 = plan_ir.clone();
+        p2.fe_order = 2;
+        p2.equilibrium_magnetization = vec![[0.0, 0.0, 1.0]; 10];
+        p2.requested_device = fullmag_ir::ExecutionDevice::Cpu;
+        p2.solver_policy = None;
+        p2.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+        assert!(validate_plan_scope(&problem, &wrap(p2.clone()), "cpu").is_ok());
+        assert!(validate_plan_scope(&problem, &wrap(p2.clone()), "gpu").is_err());
+        p2.requested_device = fullmag_ir::ExecutionDevice::Gpu;
+        assert!(validate_plan_scope(&problem, &wrap(p2.clone()), "gpu").is_err());
+        p2.requested_device = fullmag_ir::ExecutionDevice::Cpu;
+        p2.equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+        assert!(validate_plan_scope(&problem, &wrap(p2.clone()), "cpu").is_err());
+        p2.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+        p2.spin_wave_bc = fullmag_ir::SpinWaveBoundaryConditionIR::Legacy(
+            fullmag_ir::SpinWaveBoundaryKindIR::Periodic,
+        );
+        p2.mesh.periodic_node_pairs.push(fullmag_ir::MeshPeriodicNodePairIR {
+            pair_id: "x".into(),
+            node_a: 0,
+            node_b: 1,
+        });
+        assert!(validate_plan_scope(&problem, &wrap(p2), "cpu").is_err());
 
         // DenseReference stays rejected on accepted production worker
         let mut dense_plan = plan_ir.clone();

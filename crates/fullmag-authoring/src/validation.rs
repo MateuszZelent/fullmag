@@ -181,6 +181,23 @@ pub fn validate_scene_document_for_authoring(
     validate_scene_document_with_mode(scene, false)
 }
 
+fn materialized_profile_request(
+    study: &crate::SceneStudyState,
+) -> Result<Option<fullmag_ir::ExecutionRequestIR>, SceneDocumentValidationError> {
+    study.execution_profile.as_ref().map(|profile| {
+        fullmag_ir::materialize_execution_request(
+            Some(profile.clone()),
+            study.execution_layers.clone(),
+        )
+        .map(|materialized| materialized.requested)
+        .map_err(|error| {
+            SceneDocumentValidationError::new(format!(
+                "study.execution_profile materialization is invalid: {error}"
+            ))
+        })
+    }).transpose()
+}
+
 fn validate_scene_document_with_mode(
     scene: &SceneDocument,
     require_solve_refs: bool,
@@ -195,6 +212,45 @@ fn validate_scene_document_with_mode(
         validate_scene_v1_has_no_region_owned_payloads(scene)?;
     }
     validate_execution_profile_intent(&scene.study)?;
+    if let Some(order) = scene.study.fem_magnetization_order {
+        if !matches!(order, 1 | 2) {
+            return Err(SceneDocumentValidationError::new(
+                "study.fem_magnetization_order must be 1 (P1) or 2 (P2)",
+            ));
+        }
+        let profile = materialized_profile_request(&scene.study)?;
+        let explicit_fem = profile.as_ref().map_or_else(
+            || scene.study.requested_backend.eq_ignore_ascii_case("fem"),
+            |request| request.backend == fullmag_ir::BackendTarget::Fem,
+        );
+        if !explicit_fem {
+            return Err(SceneDocumentValidationError::new(
+                "study.fem_magnetization_order requires an explicit FEM backend",
+            ));
+        }
+        if scene.study.shared_domain_mesh.order.is_some_and(|value| value != 1)
+            || scene.study.mesh_defaults.order.is_some_and(|value| value != 1)
+            || scene.objects.iter().any(|object| {
+                object.object_mesh.iter().chain(&object.mesh_override)
+                    .any(|mesh| mesh.order.is_some_and(|value| value != 1))
+            })
+        {
+            return Err(SceneDocumentValidationError::new(
+                "study.fem_magnetization_order requires linear geometry (mesh order=1)",
+            ));
+        }
+        let cpu_double = profile.as_ref().map_or_else(
+            || scene.study.requested_device.eq_ignore_ascii_case("cpu")
+                && scene.study.requested_precision.eq_ignore_ascii_case("double"),
+            |request| request.device == fullmag_ir::ExecutionDevice::Cpu
+                && request.precision == fullmag_ir::ExecutionPrecision::Double,
+        );
+        if order == 2 && !cpu_double {
+            return Err(SceneDocumentValidationError::new(
+                "study.fem_magnetization_order=2 requires explicit FEM CPU double precision",
+            ));
+        }
+    }
     if let Some(automatic) = &scene.study.automatic_mesh {
         automatic.validate().map_err(|error| {
             SceneDocumentValidationError::new(format!("study.automatic_mesh: {error}"))
@@ -314,18 +370,9 @@ fn validate_scene_document_with_mode(
         .validate()
         .map_err(SceneDocumentValidationError::new)?;
     if scene.study.parallel_execution.mode == fullmag_ir::ParallelExecutionModeIR::Adaptive {
-        let explicit_fem_cpu = if let Some(profile) = scene.study.execution_profile.as_ref() {
-            let materialized = fullmag_ir::materialize_execution_request(
-                Some(profile.clone()),
-                scene.study.execution_layers.clone(),
-            )
-            .map_err(|error| {
-                SceneDocumentValidationError::new(format!(
-                    "study.execution_profile materialization is invalid: {error}"
-                ))
-            })?;
-            materialized.requested.backend == fullmag_ir::BackendTarget::Fem
-                && materialized.requested.device == fullmag_ir::ExecutionDevice::Cpu
+        let explicit_fem_cpu = if let Some(request) = materialized_profile_request(&scene.study)? {
+            request.backend == fullmag_ir::BackendTarget::Fem
+                && request.device == fullmag_ir::ExecutionDevice::Cpu
         } else {
             scene.study.requested_backend.eq_ignore_ascii_case("fem")
                 && scene.study.requested_device.eq_ignore_ascii_case("cpu")
@@ -425,6 +472,21 @@ fn validate_scene_document_with_mode(
     }
     let mut geometry_keys = std::collections::BTreeSet::new();
     for object in &scene.objects {
+        if matches!(object.geometry.geometry_kind.as_str(), "Woodpile" | "woodpile") {
+            let invalid = |message: String| {
+                SceneDocumentValidationError::new(format!("object '{}': {message}", object.id))
+            };
+            let spec = fullmag_ir::WoodpileSpecIR::from_parameters(&object.geometry.geometry_params)
+                .map_err(&invalid)?;
+            if require_solve_refs {
+                spec.validate_topology().map_err(&invalid)?;
+                if scene.study.requested_backend.eq_ignore_ascii_case("fdm")
+                    || scene.study.requested_backend.eq_ignore_ascii_case("hybrid")
+                {
+                    return Err(invalid("Woodpile requires FEM execution".into()));
+                }
+            }
+        }
         let key = object.geometry.geometry_name.clone().unwrap_or_else(|| {
             if object.role == "magnet" {
                 format!("{}_geom", crate::adapters::builder_geometry_name_for_object(object))
@@ -477,6 +539,10 @@ fn validate_scene_document_with_mode(
                 object.id
             )));
         }
+        crate::local_mesh_rules::validate_object_rules(scene, object, require_solve_refs, fdm_lane)
+            .map_err(|message| SceneDocumentValidationError::new(format!(
+                "object '{}'.object_mesh: {message}", object.id
+            )))?;
         if let Some(mesh) = object.object_mesh.as_ref() {
             validate_requested_layered_mesh(
                 &format!("object '{}'.object_mesh", object.id),
@@ -5049,6 +5115,38 @@ mod tests {
     }
 
     #[test]
+    fn magnetic_order_checks_the_effective_profile_without_changing_selectors() {
+        use fullmag_ir::{
+            BackendTarget, ExecutionDevice, ExecutionPrecision, ExecutionProfileIR,
+            ExecutionRequestPatchIR, FieldPatch,
+        };
+        let mut scene = SceneDocument::default();
+        scene.study.fem_magnetization_order = Some(2);
+        scene.study.execution_profile = Some(ExecutionProfileIR {
+            defaults: ExecutionRequestPatchIR {
+                backend: FieldPatch::Value(BackendTarget::Fem),
+                device: FieldPatch::Value(ExecutionDevice::Cpu),
+                precision: FieldPatch::Value(ExecutionPrecision::Double),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let original = scene.clone();
+        validate_scene_document_for_authoring(&scene).unwrap();
+        assert_eq!(scene, original);
+        for (device, precision) in [
+            (ExecutionDevice::Gpu, ExecutionPrecision::Double),
+            (ExecutionDevice::Cpu, ExecutionPrecision::Single),
+        ] {
+            let defaults = &mut scene.study.execution_profile.as_mut().unwrap().defaults;
+            defaults.device = FieldPatch::Value(device);
+            defaults.precision = FieldPatch::Value(precision);
+            let error = validate_scene_document_for_authoring(&scene).unwrap_err();
+            assert!(error.message.contains("fem_magnetization_order"), "{error}");
+        }
+    }
+
+    #[test]
     fn adaptive_parallel_execution_requires_explicit_fem_cpu_lane() {
         let mut scene = SceneDocument::default();
         scene.study.parallel_execution.mode = fullmag_ir::ParallelExecutionModeIR::Adaptive;
@@ -7177,6 +7275,10 @@ fn object_region_owner_bounds(geometry: &crate::SceneGeometry) -> Option<ObjectR
     let kind = geometry.geometry_kind.trim().to_ascii_lowercase();
     let center = vec3_param(params, "center").unwrap_or([0.0, 0.0, 0.0]);
     let size = match kind.as_str() {
+        "woodpile" => {
+            let (min, max) = crate::derive_scene_geometry_bounds(geometry)?;
+            return owner_bounds_from_min_max(min, max);
+        }
         "box" => vec3_param(params, "size").or_else(|| vec3_param(params, "dimensions")),
         "cylinder" => {
             let radius = number_param(params, "radius")?;

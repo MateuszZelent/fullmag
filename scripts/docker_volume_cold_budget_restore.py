@@ -17,7 +17,8 @@ from docker_build_control import BuildControl, BuildControlError, canonical, bou
 
 VARIANT = 'cold-memory-increase-restore-stored-budget'
 import docker_volume_resumed_budget_proof as resumed
-VARIANTS = (VARIANT, resumed.VARIANT)
+DIRECT_VARIANT = 'cold-recreate-restore-stored-budget'
+VARIANTS = (VARIANT, resumed.VARIANT, DIRECT_VARIANT)
 SCHEMA = 'fullmag.cold-stored-budget-stop.v1'
 INTENT_SCHEMA = 'fullmag.cold-stored-budget-intent.v1'
 PHASE = 'cold-stored-budget-stop'
@@ -287,21 +288,29 @@ def _wait_backend_stop(backend_id, pin, *, timeout=60):
         time.sleep(.25)
 
 
+def _startup(control, previous, document, selected, recovery):
+    """Authenticate either a failed resume or the cold development receipt itself."""
+    if recovery and 'resume_attempt' in recovery:
+        base._require(set(recovery) == {'resume_attempt', 'recreate_attempt'}, 'invalid resumed recovery pins')
+        return resumed.load_startup(
+            control, previous, document, source_root=str(selected), resume_attempt=recovery['resume_attempt'])
+    backend_id = previous.get('worker_cgroup', {}).get('container_id')
+    if recovery is not None:
+        base._require(set(recovery) == {'recreate_attempt'} and previous.get('backend_container') == backend_id,
+                      'invalid direct recreation pins or worker')
+    _, parent_raw, compose_raw, _ = base._load_parent(
+        control, previous, document, selected=selected, attempt=previous['attempt'],
+        config_sha256=previous['config_sha256'], image_id=previous['inputs']['image_id'],
+        backend_container_id=backend_id, allow_legacy_root_namespace=True)
+    return previous, None, parent_raw, compose_raw
+
+
 def _collect(control, identity, selected, previous, document, layout, iteration, *, running, cold=None, removed_actual=None, helper_id=None, recovery=None):
     args = previous['inputs']
-    startup = previous
-    startup_hashes = None
-    if recovery is not None:
-        base._require(set(recovery) == {'resume_attempt', 'recreate_attempt'}, 'invalid resumed recovery pins')
-        startup, startup_hashes, parent_raw, compose_raw = resumed.load_startup(
-            control, previous, document, source_root=str(selected), resume_attempt=recovery['resume_attempt'])
+    startup, startup_hashes, parent_raw, compose_raw = _startup(control, previous, document, selected, recovery)
     backend_id = startup['worker_cgroup']['container_id']
     base._require(document.get('services', {}).get('backend', {}).get('environment', {}).get(
         'FULLMAG_STARTUP_ENABLED') != '1', 'cold restore cannot retain startup Solve activation')
-    if recovery is None:
-        _, parent_raw, compose_raw, _ = base._load_parent(control, previous, document, selected=selected,
-            attempt=previous['attempt'], config_sha256=previous['config_sha256'], image_id=args['image_id'],
-            backend_container_id=backend_id, allow_legacy_root_namespace=True)
     if removed_actual is None:
         ids, actual = _containers(control, identity, startup, document, backend_id, args['image_id'], running=running)
         _group_inventory(control, ids, helper_id)
@@ -356,14 +365,16 @@ def _collect(control, identity, selected, previous, document, layout, iteration,
                   and _history(control, previous, iteration, cold, **history_args) == history,
                   'ledger or historical native evidence changed during collection')
     if recovery:
-        fresh_startup, fresh_hashes, _, _ = resumed.load_startup(
-            control, previous, document, source_root=str(selected), resume_attempt=recovery['resume_attempt'])
-        base._require(fresh_startup == startup and fresh_hashes == startup_hashes,
-                      'resume authority changed during collection')
+        base._require(_startup(control, previous, document, selected, recovery)
+                      == (startup, startup_hashes, parent_raw, compose_raw),
+                      'startup authority changed during collection')
         if running:
             base._require(_cold(backend_id, document, ledger, startup=startup) == (cold, budget),
                           'cold startup or cgroup limits changed during collection')
-        result['resumed_authority'] = dict(recovery, control_hashes=startup_hashes)
+        if 'resume_attempt' in recovery:
+            result['resumed_authority'] = dict(recovery, control_hashes=startup_hashes)
+        else:
+            result['recreated_authority'] = dict(recovery)
     return result, actual
 
 
@@ -390,6 +401,11 @@ def _recovery_args(args):
     variant = getattr(args, 'variant', VARIANT)
     base._require(variant in VARIANTS, 'unknown cold restore variant')
     pins = {key: getattr(args, key, None) for key in ('resume_attempt', 'recreate_attempt')}
+    if variant == DIRECT_VARIANT:
+        base._require(pins.pop('resume_attempt') is None and isinstance(pins['recreate_attempt'], str)
+                      and base.ATTEMPT.fullmatch(pins['recreate_attempt']),
+                      'direct restore requires one recreate attempt without a resume')
+        return pins
     if variant == resumed.VARIANT:
         base._require(all(isinstance(v, str) and base.ATTEMPT.fullmatch(v) for v in pins.values()),
                       'resumed restore requires exact resume and recreate attempts')
@@ -398,8 +414,21 @@ def _recovery_args(args):
     return None
 
 
+def _variant(recovery):
+    if recovery is None:
+        return VARIANT
+    return resumed.VARIANT if 'resume_attempt' in recovery else DIRECT_VARIANT
+
+
 def _observed_recovery(observation, variant):
     authority = observation.get('resumed_authority')
+    if variant == DIRECT_VARIANT:
+        direct = observation.get('recreated_authority')
+        base._require('resumed_authority' not in observation and isinstance(direct, dict)
+                      and set(direct) == {'recreate_attempt'} and isinstance(direct['recreate_attempt'], str)
+                      and base.ATTEMPT.fullmatch(direct['recreate_attempt']), 'invalid direct recreate authority')
+        return direct
+    base._require('recreated_authority' not in observation, 'unexpected direct recreate authority')
     if variant == VARIANT:
         base._require(authority is None, 'legacy restore cannot carry resume authority')
         return None
@@ -421,7 +450,7 @@ def _controller_sha(variant):
 
 def stop(args):
     recovery = _recovery_args(args)
-    variant = resumed.VARIANT if recovery else VARIANT
+    variant = _variant(recovery)
     from docker_dev import _select_source, _compose_identity
     from docker_dev_host import require_host
     require_host()
@@ -527,13 +556,28 @@ def authenticate_journal(control, metadata):
     _, document, _ = base._record(control, parent_root + '/compose.json', expected=observed['compose_sha256'], canonical_record=True)
     recovery = _observed_recovery(observed, variant)
     if recovery:
-        startup, hashes, _, _ = resumed.load_startup(control, parent, document,
-            source_root=observed['source_root'], resume_attempt=recovery['resume_attempt'], current=False)
-        base._require(hashes == observed['resumed_authority']['control_hashes']
-                      and all(operation['inputs'].get(key) == value for key, value in recovery.items())
+        if 'resume_attempt' in recovery:
+            startup, hashes, _, _ = resumed.load_startup(control, parent, document,
+                source_root=observed['source_root'], resume_attempt=recovery['resume_attempt'], current=False)
+            base._require(hashes == observed['resumed_authority']['control_hashes'], 'journal resume hashes differ')
+        else:
+            startup = parent
+            base._record(control, parent_root + '/receipt.json', expected=observed['parent_terminal_sha256'],
+                         canonical_record=True)
+            base._require(parent.get('phase') == 'development' and parent.get('state') == 'failed-confirmed'
+                          and parent.get('attempt') == observed['attempt']
+                          and parent.get('config_sha256') == observed['config_sha256']
+                          and parent.get('compose_project') == control.project
+                          and parent.get('control_volume') == control.volume
+                          and parent.get('control_namespace', '') == control.namespace
+                          and parent.get('inputs', {}).get('source_root') == observed['source_root']
+                          and parent.get('inputs', {}).get('image_id') == operation['inputs'].get('image_id')
+                          and parent.get('worker_cgroup', {}).get('container_id') == match[1]
+                          and 'resume_attempt' not in operation['inputs'], 'journal direct startup differs')
+        base._require(all(operation['inputs'].get(key) == value for key, value in recovery.items())
                       and observed['history'].get('recreate_attempt') == recovery['recreate_attempt']
                       and startup['backend_started_at'] == observed['containers']['backend']['started_at']
-                      and startup['backend_container'] == match[1], 'journal resume authority differs')
+                      and startup['backend_container'] == match[1], 'journal startup authority differs')
         budget = resumed.projected_budget(observed['cold_api'], observed['ledger'], document)
         resumed.authenticate_archived_history(control, parent, observed)
     else:
@@ -689,7 +733,7 @@ def _wait_original_publication(control, op, terminal_raw, *, timeout=30):
 
 def _continue(control, identity, selected, layout, args, journal_path, intent_path):
     recovery = _recovery_args(args)
-    variant = resumed.VARIANT if recovery else VARIANT
+    variant = _variant(recovery)
     base._require(args.apply is True and isinstance(args.continue_intent_sha256, str)
                   and base.SHA.fullmatch(args.continue_intent_sha256), 'continuation requires explicit apply and exact intent SHA')
     _, intent, _ = base._record(control, intent_path, expected=args.continue_intent_sha256, canonical_record=True)

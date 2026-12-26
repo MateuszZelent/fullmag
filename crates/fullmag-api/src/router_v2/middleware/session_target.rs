@@ -53,6 +53,19 @@ pub(crate) fn current_requested_session_target() -> Option<RequestedSessionTarge
         .ok()
 }
 
+/// Tokio task locals do not propagate to spawned futures automatically.
+pub(crate) fn bind_current_session_target<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let target = current_requested_session_target();
+    async move {
+        match target {
+            Some(target) => REQUESTED_SESSION_TARGET.scope(target, future).await,
+            None => future.await,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn with_explicit_session_target_for_test<F: std::future::Future>(
     session_id: String,

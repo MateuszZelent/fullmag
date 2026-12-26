@@ -101,6 +101,16 @@ pub fn discover_host_gpus(
     registry: &GpuReservationRegistry,
     options: &GpuInventoryOptions,
 ) -> GpuInventorySnapshot {
+    let _ = registry.reconcile_pending_releases();
+    discover_host_gpus_with_reservations(registry.list_active().unwrap_or_default(), options)
+}
+
+/// Join an already verified reservation snapshot to the hardware inventory.
+/// Callers handling registry errors must not probe again and default to no leases.
+pub fn discover_host_gpus_with_reservations(
+    mut active_reservations: Vec<GpuReservationRecord>,
+    options: &GpuInventoryOptions,
+) -> GpuInventorySnapshot {
     let sample_time_unix_ms = now_unix_ms();
     let compiled_cuda_architectures = options
         .compiled_cuda_architectures
@@ -111,8 +121,6 @@ pub fn discover_host_gpus(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let _ = registry.reconcile_pending_releases();
-    let mut active_reservations = registry.list_active().unwrap_or_default();
     let mut reservation_by_uuid: BTreeMap<String, GpuReservationRecord> = BTreeMap::new();
     // External reservations (active compute allocations from HostResourceLedger)
     // take precedence for visibility if both exist on the same GPU.

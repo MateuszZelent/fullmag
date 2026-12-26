@@ -9,10 +9,10 @@ export type MeshBuildDialogRuntimeStatus = {
     SessionDiscretizationCapabilitiesProjection & {
       active_lane?: LiveStatusResource["capabilities"]["active_lane"] | null;
     };
-  domain: Pick<LiveStatusResource["domain"], "discretization">;
+  domain: Pick<LiveStatusResource["domain"], "discretization" | "generation_id">;
   resources: Pick<
     LiveStatusResource["resources"],
-    "mesh_build_revision" | "mesh_revision" | "scene_revision"
+    "domain_generation_id" | "mesh_build_revision" | "mesh_revision" | "scene_revision"
   >;
 };
 
@@ -35,8 +35,10 @@ export function selectMeshBuildDialogRuntimeStatus(status: {
     capabilities,
     domain: {
       discretization: status.data.domain.discretization,
+      generation_id: status.data.domain.generation_id,
     },
     resources: {
+      domain_generation_id: status.data.resources.domain_generation_id,
       mesh_build_revision: status.data.resources.mesh_build_revision,
       mesh_revision: status.data.resources.mesh_revision,
       scene_revision: status.data.resources.scene_revision,
@@ -82,6 +84,8 @@ export function meshBuildDialogRuntimeStatusEquals(
     previousActiveLane?.operations?.shared_mesh_build?.state ===
       nextActiveLane?.operations?.shared_mesh_build?.state &&
     previous.domain.discretization === next.domain.discretization &&
+    previous.domain.generation_id === next.domain.generation_id &&
+    previous.resources.domain_generation_id === next.resources.domain_generation_id &&
     previous.resources.mesh_build_revision ===
       next.resources.mesh_build_revision &&
     previous.resources.mesh_revision === next.resources.mesh_revision &&

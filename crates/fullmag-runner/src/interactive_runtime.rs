@@ -2442,8 +2442,12 @@ impl InteractiveFemPreviewRuntime {
                 }
             };
             let (mesh, stage_context) = reuse_stage_fem_mesh_asset(stage_asset);
-            let magnetic_node_mask = mesh_quantity_active_mask("m", &effective_plan.mesh)
-                .unwrap_or_else(|| vec![true; effective_plan.initial_magnetization.len()]);
+            let magnetic_node_mask = if effective_plan.is_p2_magnetization() {
+                crate::p2_magnetization_space(&effective_plan.mesh)?.active
+            } else {
+                mesh_quantity_active_mask("m", &effective_plan.mesh)
+                    .unwrap_or_else(|| vec![true; effective_plan.initial_magnetization.len()])
+            };
             let frozen_spins_state = effective_plan
                 .frozen_spins
                 .as_ref()
@@ -2490,7 +2494,7 @@ impl InteractiveFemPreviewRuntime {
             let inner = InteractiveFemPreviewRuntimeInner::Gpu(GpuInteractiveFemPreviewRuntime {
                 backend,
                 mesh,
-                node_count: effective_plan.mesh.nodes.len(),
+                node_count: magnetic_node_mask.len(),
                 plan_signature: normalize_fem_plan_signature(&effective_plan),
                 provenance,
                 total_steps: 0,

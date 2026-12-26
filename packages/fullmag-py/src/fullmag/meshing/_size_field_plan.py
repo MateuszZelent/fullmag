@@ -17,7 +17,7 @@ Component-aware path (when Gmsh has volume-tag identity):
   - ``EdgeDistanceThreshold`` — refine near component boundary curves
   - ``CornerDistanceThreshold`` — refine near component boundary curve endpoints
   - ``ComponentRestrictedBox`` — refine inside a named component sub-box
-  - ``ComponentRestrictedCylinder`` — refine inside a named component radial disk
+  - ``ComponentRestrictedCylinder`` — cylindrical refinement, finite for region policies
 
 Bounds-based fallback (concatenated-STL or unknown topology):
   - ``Box`` — set size inside an axis-aligned bounding box
@@ -28,6 +28,8 @@ from __future__ import annotations
 import math
 from typing import Mapping, Sequence
 
+import numpy as np
+
 from fullmag._progress import emit_progress
 from fullmag._validation import parse_bool, parse_finite_float, parse_integer
 from fullmag.model.discretization import PerObjectMeshRecipe, SharedMeshAssemblyPolicy
@@ -35,11 +37,13 @@ from fullmag.model.domain_frame import geometry_bounds
 from fullmag.model.geometry import ArchWaveguide, Box, Geometry, Translate
 
 from .gmsh_bridge import MeshOptions
+from ._region_geometry import world_region_shape
 
 from ._mesh_targets import (
     _MESH_GEOMETRY_POLICY_KEYS,
     _canonicalize_geometry_owner_mapping,
     _coerce_positive_float,
+    _entry_hmax,
     _geometry_owner_alias_index,
     _resolve_geometry_owner_name,
     _scope_per_geometry_entries,
@@ -391,14 +395,7 @@ def _build_perimeter_refinement_fields(
         axis_a, axis_b = in_plane_axes
         use_rectangular_distance_fields = _unwrap_translated_box_geometry(geometry) is None
         air_side_fields: list[dict[str, object]] = []
-        raw_bulk_hmax = (
-            _first_defined(entry, "bulk_hmax", "hmax")
-            if entry is not None
-            else None
-        )
-        bulk_hmax = _coerce_positive_float(raw_bulk_hmax)
-        if bulk_hmax is None:
-            bulk_hmax = default_hmax
+        bulk_hmax = _entry_hmax(entry) or default_hmax
         transition_growth = (
             _coerce_positive_float(entry.get("transition_growth"))
             if entry is not None
@@ -652,16 +649,6 @@ def _build_perimeter_refinement_fields(
 # Legacy Box-only fields (pre-Commit 2 path)
 # ===================================================================
 
-def _entry_hmax(entry: Mapping[str, object] | None) -> float | None:
-    if not isinstance(entry, Mapping):
-        return None
-    for key in ("maximum_element_size", "hmax", "bulk_hmax"):
-        value = _coerce_positive_float(entry.get(key))
-        if value is not None:
-            return value
-    return None
-
-
 def _legacy_box_size_fields(
     geometries: list[Geometry],
     *,
@@ -733,11 +720,7 @@ def _build_object_bulk_fields(
     fields: list[dict[str, object]] = []
     for geometry in geometries:
         entry = override_by_name.get(geometry.geometry_name)
-        bulk_hmax = _coerce_positive_float(
-            _first_defined(entry, "bulk_hmax", "hmax") if entry else None
-        )
-        if bulk_hmax is None:
-            bulk_hmax = default_hmax
+        bulk_hmax = _entry_hmax(entry) or default_hmax
 
         if bulk_hmax >= default_hmax:
             continue
@@ -799,11 +782,6 @@ def _build_interface_fields(
     fields: list[dict[str, object]] = []
     for geometry in geometries:
         entry = override_by_name.get(geometry.geometry_name)
-        bulk_hmax = _coerce_positive_float(
-            _first_defined(entry, "bulk_hmax", "hmax") if entry else None
-        )
-        if bulk_hmax is None:
-            bulk_hmax = default_hmax
         interface_hmax = _coerce_positive_float(
             entry.get("interface_hmax") if entry else None  # type: ignore[union-attr]
         )
@@ -913,11 +891,7 @@ def _build_transition_fields(
     fields: list[dict[str, object]] = []
     for geometry in geometries:
         entry = override_by_name.get(geometry.geometry_name)
-        bulk_hmax = _coerce_positive_float(
-            _first_defined(entry, "bulk_hmax", "hmax") if entry else None
-        )
-        if bulk_hmax is None:
-            bulk_hmax = default_hmax
+        bulk_hmax = _entry_hmax(entry) or default_hmax
         raw_transition_distance = entry.get("transition_distance") if entry else None  # type: ignore[union-attr]
         if raw_transition_distance == 0 or raw_transition_distance == 0.0:
             continue
@@ -1063,6 +1037,8 @@ def _build_manual_hotspot_fields(
             continue
         for sf in extra:
             if isinstance(sf, dict) and "kind" in sf:
+                if sf.get("kind") == "LocalRule":
+                    continue  # resolved below with the complete owner roster
                 if sf.get("kind") == "ObjectCoreRelaxation":
                     fields.extend(_expand_object_core_relaxation(entry, sf))
                 else:
@@ -1321,14 +1297,18 @@ def _build_field_stack(
         fields.extend(perimeter_fields)
 
     # Layer 4: Manual hotspot fields
+    from ._local_rules import resolve_local_rules
+
     hotspot_fields = _build_manual_hotspot_fields(scoped_per_geometry)
+    hotspot_fields.extend(resolve_local_rules(
+        scoped_per_geometry, geometries, default_hmax, object_regions,
+    ))
     if hotspot_fields:
         fields.extend(hotspot_fields)
 
     # Layer 5: Region-owned mesh policies
     region_fields = []
     if object_regions:
-        from fullmag.model.domain_frame import geometry_bounds
         for region_index, region in enumerate(object_regions):
             if not region.get("enabled", True):
                 continue
@@ -1365,30 +1345,9 @@ def _build_field_stack(
             if r_trans is not None:
                 r_trans = float(r_trans)
 
-            shape = region.get("shape", {})
-            kind = shape.get("kind")
-            if not kind:
-                continue
-
-            if kind not in ("box", "cylinder", "sphere"):
-                emit_progress(
-                    f"Gmsh: warning - region '{region.get('name')}' has unsupported shape kind '{kind}'; "
-                    "skipping region mesh policy"
-                )
-                continue
-
-            bounds = geometry_bounds(geometry, source_root=None)
-            if bounds is None or bounds[0] is None or bounds[1] is None:
-                continue
-            g_min, g_max = bounds
-            owner_center = [0.5 * (g_min[i] + g_max[i]) for i in range(3)]
-
-            frame = region.get("frame", "object")
-            raw_center = shape.get("center", [0.0, 0.0, 0.0])
-            if frame == "object":
-                region_center = [float(raw_center[i]) + owner_center[i] for i in range(3)]
-            else:
-                region_center = [float(raw_center[i]) for i in range(3)]
+            shape = world_region_shape(region, geometry)
+            kind = shape["kind"]
+            region_center = shape["center"]
 
             owner_override = (
                 override_by_name.get(resolved_owner, {})
@@ -1479,6 +1438,7 @@ def _build_field_stack(
                             "VIn": r_hmax,
                             "VOut": float(_NO_OP_FIELD_SIZE),
                             "Radius": radius,
+                            "Height": height,
                             "XCenter": float(region_center[0]),
                             "YCenter": float(region_center[1]),
                             "ZCenter": float(region_center[2]),
@@ -1795,27 +1755,8 @@ def _build_scoped_lower_bound_fields(
                 f"region='{region_id}' shape_kind='{kind}'"
             )
 
-        bounds = geometry_bounds(geometry, source_root=None)
-        if bounds is None or bounds[0] is None or bounds[1] is None:
-            raise ValueError(
-                "mesh_lower_bound_owner_binding_missing: "
-                f"region='{region_id}' owner='{owner}' has no recoverable geometry bounds"
-            )
-        g_min, g_max = bounds
-        owner_center = [0.5 * (g_min[axis] + g_max[axis]) for axis in range(3)]
-        frame = region.get("frame", "object")
-        raw_center = shape.get("center", [0.0, 0.0, 0.0])
-        if not isinstance(raw_center, (list, tuple)) or len(raw_center) != 3:
-            raise ValueError(
-                "mesh_lower_bound_shape_unsupported: "
-                f"region='{region_id}' center must have three coordinates"
-            )
-        center = [
-            float(raw_center[axis]) + owner_center[axis]
-            if frame == "object"
-            else float(raw_center[axis])
-            for axis in range(3)
-        ]
+        shape = world_region_shape(region, geometry)
+        center = shape["center"]
         params: dict[str, object] = {
             "GeometryName": geometry.geometry_name,
             "RegionId": region_id,
@@ -1825,25 +1766,12 @@ def _build_scoped_lower_bound_fields(
             "Source": "region_mesh_policy",
         }
         if kind == "box":
-            size = shape.get("size")
-            if not isinstance(size, (list, tuple)) or len(size) != 3:
-                raise ValueError(
-                    "mesh_lower_bound_shape_unsupported: "
-                    f"region='{region_id}' box size must have three coordinates"
-                )
-            params["Size"] = [float(value) for value in size]
-        elif kind == "cylinder":
-            params["Radius"] = float(shape.get("radius"))
-            params["Height"] = float(shape.get("height"))
-            axis = shape.get("axis", [0.0, 0.0, 1.0])
-            if not isinstance(axis, (list, tuple)) or len(axis) != 3:
-                raise ValueError(
-                    "mesh_lower_bound_shape_unsupported: "
-                    f"region='{region_id}' cylinder axis must have three coordinates"
-                )
-            params["Axis"] = [float(value) for value in axis]
+            params["Size"] = shape["size"]
         else:
-            params["Radius"] = float(shape.get("radius"))
+            params["Radius"] = shape["radius"]
+            if kind == "cylinder":
+                params["Height"] = shape["height"]
+                params["Axis"] = shape["axis"]
 
         lower_bounds.append(
             {
@@ -2199,6 +2127,31 @@ def _mesh_options_from_runtime_metadata(
 
     raw_optimize_iters = _mesh_option_value("optimize_iterations", "optimize_iters")
     raw_smoothing_steps = _mesh_option_value("smoothing_steps")
+    local = [f for f in size_fields if f.get("rule_id") and f.get("_gmsh_status") != "skipped"]
+    periodic_ids = _str_list(_first_non_none(
+        _mesh_option_value("periodic_pair_ids"), raw_default_mesh.get("periodic_pair_ids"),
+    ))
+    if local:
+        if raw_mesh_strategy in ("swept_hex", "swept_prism") or (
+            raw_mesh_strategy in (None, "auto") and raw_through_thickness_elements
+        ):
+            raise ValueError("Local sizing cannot be applied to fixed swept layers. Select free tetrahedra.")
+        minimum = _coerce_positive_float(_mesh_hmin_value())
+        for field in local:
+            params = field["params"]
+            if minimum and minimum > params.get("SizeMin", params.get("VIn")):
+                raise ValueError(f"Global minimum element size exceeds local target for {field['rule_name']}")
+        if periodic_ids:
+            from ._local_rules import periodic_images
+            domain = airbox_bounds
+            if domain is None:
+                from fullmag.model.domain_frame import geometry_bounds
+                spans = [geometry_bounds(g) for g in geometries]
+                if spans and all(lo is not None and hi is not None for lo, hi in spans):
+                    domain = (np.min([lo for lo, _ in spans], axis=0),
+                              np.max([hi for _, hi in spans], axis=0))
+            size_fields = periodic_images(size_fields, periodic_ids, domain)
+
 
     return MeshOptions(
         algorithm_2d=int(_legacy_int(_mesh_option_value("algorithm_2d"), "algorithm_2d", minimum=1, default=6)),
@@ -2286,10 +2239,5 @@ def _mesh_options_from_runtime_metadata(
         boundary_layer_target_curve_selectors=_selector_list(
             raw_boundary_layer_curve_selectors
         ),
-        periodic_pair_ids=_str_list(
-            _first_non_none(
-                _mesh_option_value("periodic_pair_ids"),
-                raw_default_mesh.get("periodic_pair_ids"),
-            )
-        ),
+        periodic_pair_ids=periodic_ids,
     )

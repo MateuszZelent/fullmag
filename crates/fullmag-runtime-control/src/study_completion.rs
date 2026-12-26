@@ -129,11 +129,22 @@ pub(crate) fn dependencies_ready_fenced(
         {
             bail!("completion producer lacks an exact durable successful Completed event");
         }
-        crate::study::validate_study_task_completion_for_snapshot(
-            store,
-            recovered.coordinator.claim(),
-            accepted,
-        )?;
+        let claim = recovered.coordinator.claim();
+        if read_transaction.is_some()
+            && matches!(source.kind, fullmag_authoring::StudyStepKind::RetainedCurrentFieldInspection { .. })
+        {
+            // H-only publication validation takes EX. Under SH use the same
+            // manifest/claim gates with the pinned-parent reader instead.
+            crate::study::read_study_task_completion_with_inspection(
+                store, claim, accepted, |_, step, bytes, maximum| {
+                    crate::study::validate_retained_current_completion_output(
+                        store, accepted, claim, step, bytes, maximum,
+                    ).map(|_| ())
+                },
+            )?;
+        } else {
+            crate::study::validate_study_task_completion_for_snapshot(store, claim, accepted)?;
+        }
     }
     Ok(ready)
 }

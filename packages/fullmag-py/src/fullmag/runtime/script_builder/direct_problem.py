@@ -409,6 +409,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "parallel_execution": copy.deepcopy(intent.get("parallel_execution")),
         "fem_demag_solver_policy": copy.deepcopy(runtime.get("fem_demag_solver_policy")),
         "fem_bb_preconditioner": copy.deepcopy(runtime.get("fem_bb_preconditioner")),
+        "fem_magnetization_order": runtime.get("fem_magnetization_order"),
         "fem_demag_accuracy_contract": copy.deepcopy(runtime.get("fem_demag_accuracy_contract")),
         "exchange_enabled": runtime.get("exchange_enabled", True),
         "demag_enabled": runtime.get("demag_enabled", True),
@@ -584,6 +585,14 @@ def _build_shape(raw_object: Mapping[str, object], *, source_root: Path) -> obje
             if size is None:
                 raise ValueError("Box geometry requires three positive size values.")
             shape: object = geom.Box(size[0], size[1], size[2], **name_kw)
+        elif k_lower == "woodpile":
+            from fullmag.meshing._woodpile import WoodpileSpec
+
+            spec = WoodpileSpec.from_mapping({
+                key: value for key, value in spec_params.items()
+                if key not in {"name", "translation", "transform"}
+            })
+            shape = geom.Woodpile(**spec.to_dict(), **name_kw)
         elif k_lower == "cylinder":
             radius = _finite_number(spec_params.get("radius", spec_params.get("r")))
             height = _finite_number(spec_params.get("height", spec_params.get("h")))
@@ -2431,6 +2440,10 @@ def _apply_mesh_workflow(
     if not isinstance(sanitized_mesh, Mapping):
         return False
 
+    fields = sanitized_mesh.get("size_fields") or []
+    has_local = any(isinstance(f, Mapping) and f.get("kind") == "LocalRule" for f in fields)
+    if has_local and (is_pure_fdm or sanitized_mesh.get("cell_size") is not None):
+        raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
     # Handle FDM cell_size exclusively; world.py forbids combining cell_size with FEM controls.
     cell = _vec3(sanitized_mesh.get("cell_size"))
     if cell is not None:
@@ -2443,10 +2456,12 @@ def _apply_mesh_workflow(
     raw_mode = sanitized_mesh.get("mode")
     build_requested = bool(sanitized_mesh.get("build_requested", False))
     if isinstance(raw_mode, str) and raw_mode.strip().lower() == "inherit":
-        if build_requested:
-            mesh_handle.build()
-            return True
-        return False
+        # Inheritance applies to the background, independently of local fields.
+        if not fields:
+            if build_requested:
+                mesh_handle.build()
+            return build_requested
+        sanitized_mesh = {"size_fields": fields}
 
     kwargs = _extract_filtered_mesh_kwargs(
         sanitized_mesh,
@@ -4824,6 +4839,8 @@ def materialize_loaded_problem(
         initial_intent = validate_execution_intent_fields(builder, context="builder")
         _apply_execution_intent(study, initial_intent)
 
+        if builder.get("fem_magnetization_order") is not None:
+            study.fem_magnetization_order(builder["fem_magnetization_order"])
         bb_policy = _validate_fem_bb_preconditioner(builder.get("fem_bb_preconditioner"))
         if bb_policy is not None:
             study.fem_bb_preconditioner(bb_policy)

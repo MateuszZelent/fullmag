@@ -236,6 +236,10 @@ int fullmag_fem_mtj_configure_tunnel_transport_v1(
             "fullmag_fem_mtj_configure_tunnel_transport_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
     }
+    if (config && handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support tunnel transport");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     handle->last_error.clear();
 
     std::string msg;
@@ -268,6 +272,10 @@ int fullmag_fem_mtj_configure_tunnel_transport_v2(
         fullmag_fem_set_global_error(
             "fullmag_fem_mtj_configure_tunnel_transport_v2 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((config || volumetric) && handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support tunnel transport");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
     handle->last_error.clear();
 

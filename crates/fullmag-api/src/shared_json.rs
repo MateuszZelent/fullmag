@@ -84,9 +84,9 @@ impl SharedJson {
         self.execution_plan
             .get_or_init(|| {
                 let plan = self.value.get("execution_plan")?;
-                serde_json::from_value::<ExecutionPlanIR>(plan.clone())
-                    .ok()
-                    .map(Arc::new)
+                // Decode directly from the immutable JSON tree. The typed
+                // result owns its storage and remains memoized as before.
+                ExecutionPlanIR::deserialize(plan).ok().map(Arc::new)
             })
             .clone()
     }

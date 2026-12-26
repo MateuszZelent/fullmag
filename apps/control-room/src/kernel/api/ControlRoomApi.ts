@@ -210,6 +210,7 @@ import {
   MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
   MESHING_HISTOGRAM_BIN_ELEMENTS_PATH,
   MESHING_PERIODIC_PAIRS_PATH,
+  MESHING_CAD_ENTITIES_PATH,
   MESHING_PERIODIC_PAIRS_BINARY_PATH,
   MESHING_SHARED_DOMAIN_CROSS_SECTION_IMAGE_PATH,
   MESHING_SHARED_DOMAIN_CROSS_SECTION_PATH,
@@ -1163,6 +1164,7 @@ import {
   materializedDatasetSliceByteLimit,
   type MaterializedDatasetSliceRange,
 } from "./codecs/materializedDatasetSliceCodec";
+import { decodeCadEntities } from "./codecs/cadEntitiesCodec";
 import { decodePeriodicPairs } from "./codecs/periodicPairsCodec";
 import { decodeTableRows } from "./codecs/tableRowsCodec";
 import {
@@ -3641,16 +3643,27 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       ),
     submit: (command: StructuredCommandRequest, options?: RequestOptions) => {
       const compute = command.kind === "solve" || command.kind === "run" || command.kind === "relax";
-      const key = compute ? command.client_intent_id : undefined;
+      const mesh = command.kind === "mesh_build";
+      const key = compute || mesh ? command.client_intent_id : undefined;
+      // Preserve the exact request across an ambiguous acknowledgement. Mesh options
+      // can contain nested size fields that the author may edit during the request.
+      const pinned = mesh && key ? structuredClone(command) : command;
       const submit = () =>
         this.postJson<CommandResponse, StructuredCommandRequest>(
           SIMULATION_COMMANDS_PATH,
-          command,
+          pinned,
           options,
           undefined,
           key ? { "Idempotency-Key": key } : undefined,
         );
       if (!key) return submit();
+      if (mesh) {
+        return this.retryHeldStudyRetirement(submit, options, {
+          maxRetries: 1,
+          shouldRetry: (error) => error instanceof ControlRoomApiError &&
+            [0, 408, 502, 503, 504].includes(error.status),
+        });
+      }
       return this.retryHeldStudyRetirement(submit, options);
     },
   };
@@ -5082,6 +5095,17 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         MESHING_PERIODIC_PAIRS_PATH,
         options,
       ),
+    cadEntities: async (revision: number, options?: BinaryRequestOptions) => {
+      if (!Number.isSafeInteger(revision) || revision < 0) throw Error("Invalid CAD scene revision.");
+      const result = await this.requestBinaryResource(
+        MESHING_CAD_ENTITIES_PATH, "cad-entities", decodeCadEntities,
+        { ...options, maxResponseBytes: 128 * 1024 * 1024 }, undefined, { revision },
+      );
+      if (result.status === "ready" && result.data.revision !== revision) {
+        throw Error("CAD catalog revision changed. Reload the current scene.");
+      }
+      return result;
+    },
     periodicPairsBinary: (options?: BinaryRequestOptions) =>
       this.requestBinaryResource(
         MESHING_PERIODIC_PAIRS_BINARY_PATH,
@@ -5181,15 +5205,16 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       objectId: string,
       request: MeshObjectConfigReplaceRequest,
       options?: RequestOptions,
-    ) =>
-      this.putJson<MeshObjectConfigResource, MeshObjectConfigReplaceRequest>(
-        MESHING_OBJECT_POLICY_PATH,
-        objectMeshPolicyWireRequest(request),
-        options,
-        {
-          path: { object_id: objectId },
-        },
-      ),
+    ) => {
+      const pinned = typeof request.expected_revision === "number" && Boolean(options?.sessionScopeKey);
+      const body = objectMeshPolicyWireRequest(pinned ? structuredClone(request) : request);
+      const scope = pinned ? { ...options } : options;
+      const submit = () => this.putJson<MeshObjectConfigResource, MeshObjectConfigReplaceRequest>(
+        MESHING_OBJECT_POLICY_PATH, body, scope, { path: { object_id: objectId } },
+      );
+      // Only a retirement-pending response guarantees that publication has not started.
+      return pinned ? this.retryHeldStudyRetirement(submit, scope) : submit();
+    },
     sharedDomain: {
       manifest: (options?: RequestOptions) =>
         this.requestOptionalJson<MeshSharedDomainManifestResource>(
@@ -9174,6 +9199,11 @@ function resolveRequestTimeoutMs(
     pathname.endsWith("/data/artifacts/content")
   ) {
     return null;
+  }
+  // Cold OCC assembly and tessellation have a 360 s server budget. Allow
+  // the binary response to arrive before an expensive GET would be retried.
+  if (method === "GET" && pathname.endsWith("/meshing/cad-entities.bin")) {
+    return 375_000;
   }
   if (
     pathname.includes("/analysis/") ||

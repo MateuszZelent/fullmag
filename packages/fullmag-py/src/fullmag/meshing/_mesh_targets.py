@@ -418,10 +418,13 @@ def _parse_per_geometry_overrides(
 def _entry_hmax(entry: Mapping[str, object] | None) -> float | None:
     if not isinstance(entry, Mapping):
         return None
-    for key in ("hmax", "maximum_element_size", "bulk_hmax"):
-        value = _coerce_positive_float(entry.get(key))
-        if value is not None:
-            return value
+    # A UI scene may store hmax="" alongside maximum_element_size. Preserve
+    # the field stack's legacy zero-disable semantics in the target report too.
+    for key in ("bulk_hmax", "hmax", "maximum_element_size"):
+        value = entry.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        return _coerce_positive_float(value)
     return None
 
 

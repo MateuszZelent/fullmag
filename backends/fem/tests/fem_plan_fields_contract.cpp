@@ -211,11 +211,11 @@ void base_plan_validation_rejects_invalid_inputs() {
         "dt validation error string");
 
     plan = valid_base_plan();
-    plan.fe_order = 2;
+    plan.fe_order = 3;
     check(
         !fullmag::fem::initialize_base_plan_fields(ctx, plan, error),
         "base plan rejects unsupported fe_order");
-    check(error.find("fe_order = 1") != std::string::npos, "fe_order validation error string");
+    check(error.find("fe_order = 1 or 2") != std::string::npos, "fe_order validation error string");
 
     plan = valid_base_plan();
     plan.integrator = static_cast<fullmag_fem_integrator>(999);
@@ -243,5 +243,6 @@ int main() {
     base_plan_import_copies_runtime_scalars_and_counts();
     base_plan_defaults_to_precessional_llg_for_legacy_abi_callers();
     base_plan_validation_rejects_invalid_inputs();
+    std::puts("PASS: fem_plan_fields_contract");
     return 0;
 }

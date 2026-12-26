@@ -118,6 +118,7 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
             pbc: Some(builder.pbc.clone()),
             fem_demag_solver_policy: builder.fem_demag_solver_policy.clone(),
             fem_bb_preconditioner: builder.fem_bb_preconditioner,
+            fem_magnetization_order: builder.fem_magnetization_order,
             fem_demag_accuracy_contract: builder.fem_demag_accuracy_contract.clone(),
             exchange_enabled: builder.exchange_enabled,
             demag_enabled: builder.demag_enabled,
@@ -278,6 +279,7 @@ pub fn scene_document_to_script_builder(
         pbc: normalized_scene.study.pbc.clone().flatten(),
         fem_demag_solver_policy: normalized_scene.study.fem_demag_solver_policy.clone(),
         fem_bb_preconditioner: normalized_scene.study.fem_bb_preconditioner,
+        fem_magnetization_order: normalized_scene.study.fem_magnetization_order,
         fem_demag_accuracy_contract: normalized_scene.study.fem_demag_accuracy_contract.clone(),
         exchange_enabled: normalized_scene.study.exchange_enabled,
         demag_enabled: normalized_scene.study.demag_enabled,
@@ -293,7 +295,7 @@ pub fn scene_document_to_script_builder(
         rotated_interfacial_dmi: normalized_scene.study.rotated_interfacial_dmi,
         rotated_interfacial_dmi_object_ids: normalized_scene.study.rotated_interfacial_dmi_object_ids.clone(),
         solver: normalized_scene.study.solver.clone(),
-        mesh: normalized_scene.study.shared_domain_mesh.clone(),
+        mesh: normalized_scene.study.authored_shared_domain_mesh(),
         fem_domain_mesh: normalized_scene.study.fem_domain_mesh.clone(),
         universe: normalized_scene
             .study
@@ -855,6 +857,7 @@ pub fn scene_document_to_script_builder_overrides(
             "parallel_execution": scene.study.parallel_execution,
             "fem_demag_solver_policy": scene.study.fem_demag_solver_policy,
             "fem_bb_preconditioner": scene.study.fem_bb_preconditioner,
+            "fem_magnetization_order": scene.study.fem_magnetization_order,
             "fem_demag_accuracy_contract": scene.study.fem_demag_accuracy_contract,
             "explicit_selection": scene.study.requested_backend != "auto"
                 || scene.study.requested_device != "auto"
@@ -1249,6 +1252,9 @@ pub fn scene_document_to_script_builder_overrides(
     if let Some(source) = scene.study.shared_domain_mesh_source.as_ref() {
         overrides["shared_domain_mesh_source"] = serde_json::to_value(source)
             .expect("shared domain source is serializable");
+    }
+    if !builder.mesh.periodic_pair_ids.is_empty() {
+        overrides["mesh"]["periodic_pair_ids"] = serde_json::json!(builder.mesh.periodic_pair_ids);
     }
     for key in ["algorithm_2d", "algorithm_3d", "compute_quality", "per_element_quality"] {
         if overrides["mesh"][key].is_null() {
@@ -3460,6 +3466,17 @@ mod tests {
     }
 
     #[test]
+    fn local_rule_periodic_defaults_survive_shared_domain_builder_overrides() {
+        let mut scene = scene_document_from_script_builder(&sample_builder());
+        scene.study.mesh_defaults.periodic_pair_ids = vec!["z_faces".into()];
+        let overrides = scene_document_to_script_builder_overrides(&scene).unwrap();
+        assert_eq!(overrides["mesh"]["periodic_pair_ids"], serde_json::json!(["z_faces"]));
+        scene.study.shared_domain_mesh.periodic_pair_ids = vec!["x_faces".into()];
+        let restored = scene_document_to_script_builder(&scene).unwrap();
+        assert_eq!(restored.mesh.periodic_pair_ids, vec!["x_faces"]);
+    }
+
+    #[test]
     fn scene_pbc_accepts_rank_one_airbox_and_rejects_inconsistent_demag_policy() {
         let mut scene = scene_document_from_script_builder(&sample_builder());
         scene.study.pbc = Some(Some(fullmag_ir::FdmPeriodicityIR {
@@ -3575,6 +3592,7 @@ mod tests {
             pbc: None,
             fem_demag_solver_policy: Some(fullmag_ir::FemLinearSolverPolicy::default()),
             fem_bb_preconditioner: None,
+            fem_magnetization_order: None,
             fem_demag_accuracy_contract: None,
             fem_domain_mesh: None,
             exchange_enabled: true,
@@ -3636,6 +3654,7 @@ mod tests {
                 adaptive_max_passes: 2,
                 adaptive_error_tolerance: "1e-3".to_string(),
                 order: None,
+                periodic_pair_ids: Vec::new(),
                 domain_mesh_mode: None,
                 domain_mesh_source: None,
                 domain_region_markers: None,
@@ -4661,6 +4680,35 @@ mod tests {
                 .message
                 .contains("study.study_pipeline.nodes[0].children[0]")
         );
+    }
+
+    #[test]
+    fn magnetic_order_round_trips_independently_of_tet4_and_potential() {
+        let mut builder = sample_builder();
+        builder.requested_backend = Some("fem".into());
+        builder.requested_device = Some("cpu".into());
+        builder.requested_precision = Some("double".into());
+        builder.mesh.order = Some(1);
+        for order in [None, Some(1), Some(2)] {
+            builder.fem_magnetization_order = order;
+            let scene = scene_document_from_script_builder(&builder);
+            let serialized = serde_json::to_value(&scene).unwrap();
+            assert_eq!(serialized["study"].get("fem_magnetization_order").is_some(), order.is_some());
+            let restored: SceneDocument = serde_json::from_value(serialized).unwrap();
+            assert_eq!(restored.study.fem_magnetization_order, order);
+            let draft = scene_document_to_script_builder(&restored).unwrap();
+            assert_eq!(draft.fem_magnetization_order, order);
+            assert_eq!(draft.mesh.order, Some(1));
+            let overrides = scene_document_to_script_builder_overrides(&restored).unwrap();
+            assert_eq!(overrides["runtime_selection"]["fem_magnetization_order"], serde_json::json!(order));
+            assert_eq!(overrides["mesh"]["order"], 1);
+        }
+        let mut invalid = scene_document_from_script_builder(&builder);
+        invalid.study.fem_magnetization_order = Some(3);
+        assert!(scene_document_to_script_builder(&invalid).unwrap_err().message.contains("fem_magnetization_order"));
+        invalid.study.fem_magnetization_order = Some(2);
+        invalid.study.requested_backend = "fdm".into();
+        assert!(scene_document_to_script_builder(&invalid).unwrap_err().message.contains("fem_magnetization_order"));
     }
 
     #[test]
@@ -6251,6 +6299,42 @@ mod tests {
         assert_eq!(serde_json::to_value(&round_trip).unwrap()["geometries"][0]["object_id"], "immutable-A");
         let overrides = scene_document_to_script_builder_overrides(&scene).unwrap();
         assert_eq!(overrides["geometries"][0]["object_id"], "immutable-A");
+    }
+
+    #[test]
+    fn local_rule_survives_rename_and_rejects_lost_owners_only_at_realization() {
+        let mut scene = scene_document_from_script_builder(&magnetic_identity_fixture());
+        scene.study.requested_backend = "fem".into();
+        scene.study.backend = Some("fem".into());
+        let mut peer = scene.objects[0].clone();
+        peer.id = "stable-peer".into();
+        peer.name = "Second film".into();
+        peer.geometry.geometry_name = Some("peer-geometry".into());
+        scene.objects.push(peer);
+        let rule = serde_json::json!({
+            "kind":"LocalRule", "params":{
+                "id":"join", "name":"Contact", "enabled":true, "frame":"world",
+                "hmax":2e-9, "transition":4e-9,
+                "target":{"kind":"pair","other_id":"stable-peer","thickness":5e-9}
+            }
+        });
+        scene.objects[0].object_mesh = Some(serde_json::from_value(serde_json::json!({
+            "mode":"inherit", "size_fields":[rule]
+        })).unwrap());
+        scene.objects[0].mesh_override = None;
+        scene.objects[0].name = "Renamed film".into();
+        scene.objects[1].name = "Renamed peer".into();
+        crate::validate_local_mesh_rules(&scene).unwrap();
+        let restored = scene_document_from_script_builder(&scene_document_to_script_builder(&scene).unwrap());
+        let field = &restored.objects[0].object_mesh.as_ref().unwrap().size_fields[0];
+        assert_eq!(serde_json::to_value(field).unwrap(), rule);
+        scene.objects.pop();
+        crate::validate_scene_document_for_authoring(&scene).unwrap();
+        assert!(crate::validate_local_mesh_rules(&scene).unwrap_err().message.contains("stable-peer"));
+        scene.objects[0].object_mesh.as_mut().unwrap().size_fields[0].params["enabled"] = Value::Bool(false);
+        crate::validate_local_mesh_rules(&scene).unwrap();
+        scene.study.requested_backend = "fdm".into();
+        assert!(crate::validate_local_mesh_rules(&scene).unwrap_err().message.contains("FEM"));
     }
 
     #[test]

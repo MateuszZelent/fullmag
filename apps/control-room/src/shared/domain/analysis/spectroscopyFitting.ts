@@ -838,16 +838,19 @@ function extractFromResponsePoints(
     const amp = toFiniteNumber(
       item.amplitude ?? item.response_amplitude ?? item.max_response_amplitude,
     );
-    const ph = toFiniteNumber(item.phaseRad ?? item.phase_rad ?? item.response_phase);
+    let polarPhase: number | null = null;
     if (cr == null || ci == null) {
+      polarPhase = toFiniteNumber(item.phaseRad ?? item.phase_rad ?? item.response_phase);
       const a = amp ?? 0;
-      const p = ph ?? 0;
+      const p = polarPhase ?? 0;
       cr = a * Math.cos(p);
       ci = a * Math.sin(p);
     }
 
     const absVal = Math.hypot(cr, ci);
-    const resolvedPhase = ph ?? Math.atan2(ci, cr);
+    // response_phase can refer to a peak Cartesian component elsewhere in
+    // the sample. A complex susceptibility has its own detector phase.
+    const resolvedPhase = polarPhase ?? Math.atan2(ci, cr);
     const publishedPower = toFiniteNumber(
       item.absorbedPowerDensity ?? item.absorbed_power_density,
     );
@@ -865,6 +868,7 @@ function extractFromResponsePoints(
   const resolvedConv = resolveSpectrumTimeConvention(
     [
       options.timeConvention,
+      tensorProv?.basis === "applied_field_a_per_m" ? "exp_plus_i_omega_t" : null,
       powerProv?.phase_convention,
       powerProv?.time_convention,
       tensorProv?.phase_convention,
@@ -879,9 +883,10 @@ function extractFromResponsePoints(
   const absSign = resolvedConv === "exp_plus_i_omega_t" ? -1 : 1;
   for (let i = 0; i < freqsGHz.length; i++) {
     const pub = publishedPowerByPoint[i];
-    powerAbs.push(
-      pub != null ? pub : Math.max(0, absSign * 2 * Math.PI * freqsGHz[i]! * chiImag[i]!),
-    );
+    const relativeLoss = absSign * 2 * Math.PI * freqsGHz[i]! * chiImag[i]!;
+    powerAbs.push(pub ?? (tensorProv?.basis === "applied_field_a_per_m"
+      ? relativeLoss
+      : Math.max(0, relativeLoss)));
   }
 
   const isPhysicalPowerDensity =

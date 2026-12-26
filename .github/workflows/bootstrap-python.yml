@@ -315,6 +315,10 @@ jobs:
         run: |
           mkdir -p "$FULLMAG_MESH_FAILURE_ARTIFACT_DIR"
           set -o pipefail
+          python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_mesh_bulk_fields.py' -v
+          python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_shared_domain_body_hmax.py' -v
+          python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_geometry_mesh_build.py' -v
+          python -B -m unittest discover -s packages/fullmag-py/tests -p 'test_local_mesh_rules.py' -v
           python -X faulthandler -m unittest discover -s packages/fullmag-py/tests -p 'test_meshing.py' -v 2>&1 | tee "$FULLMAG_MESH_FAILURE_ARTIFACT_DIR/unittest.log"
 
       - name: Preserve Python meshing failure diagnostics

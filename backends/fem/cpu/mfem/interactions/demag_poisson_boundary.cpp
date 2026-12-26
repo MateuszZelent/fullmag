@@ -205,8 +205,11 @@ std::array<double, 3> magnetic_volume_centroid_for_mesh(const Context &ctx)
     std::array<double, 3> origin = {0.0, 0.0, 0.0};
     double total_vol = 0.0;
     const size_t n_nodes = static_cast<size_t>(ctx.mesh.n_nodes);
-    const bool has_mask = ctx.mesh.magnetic_node_mask.size() == n_nodes;
-    const bool has_mass = ctx.integration_weights.mfem_lumped_mass.size() == n_nodes;
+    // On affine Tet4 the four Bernstein vertex weights are all V/10.
+    // Their common factor relative to V/4 cancels in the centroid ratio.
+    const size_t controls = ctx.mesh.magnetization_dof_count();
+    const bool has_mask = ctx.mesh.magnetic_node_mask.size() == controls;
+    const bool has_mass = ctx.integration_weights.mfem_lumped_mass.size() == controls;
     if (ctx.mesh.nodes_xyz.size() >= n_nodes * 3u) {
         for (size_t i = 0; i < n_nodes; ++i) {
             if (has_mask && ctx.mesh.magnetic_node_mask[i] == 0u) {

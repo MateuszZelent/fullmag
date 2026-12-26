@@ -37,6 +37,7 @@
 #include "gpu/cuda/relaxation/pgbb_kernels.hpp"
 #include "gpu/cuda/reductions/reduction_kernels.hpp"
 #include "gpu/cuda/reductions/reduction_workspace_state.hpp"
+#include "src/armijo_failure.hpp"
 #include "src/relaxation_numerics.hpp"
 
 #include <algorithm>
@@ -117,6 +118,7 @@ static_assert(
     "GPU nonlinear-CG accepted endpoint token must store every energy term");
 
 struct GpuNcgArmijoState {
+    bool last_unchanged = false;
     relaxation::EnergyDifference last_difference{};
     relaxation::EnergyDifference accepted_difference{};
     double last_increment_rhs_j = 0.0;
@@ -1269,6 +1271,7 @@ bool gpu_relax_retry_ncg_line_search_with_restart(
             armijo_state.last_increment_rhs_j = armijo_result.armijo_rhs_j;
             const bool trial_unchanged =
                 armijo_result.trial_active_state_unchanged;
+            armijo_state.last_unchanged = trial_unchanged;
             every_permitted_trial_unchanged =
                 every_permitted_trial_unchanged && trial_unchanged;
             if (armijo_result.refinement_attempted &&
@@ -2037,6 +2040,7 @@ int gpu_relax_nonlinear_cg_step(
             armijo_state.last_increment_rhs_j = armijo_result.armijo_rhs_j;
             const bool trial_unchanged =
                 armijo_result.trial_active_state_unchanged;
+            armijo_state.last_unchanged = trial_unchanged;
             every_permitted_trial_unchanged =
                 every_permitted_trial_unchanged && trial_unchanged;
             if (armijo_result.refinement_attempted &&
@@ -2206,7 +2210,11 @@ int gpu_relax_nonlinear_cg_step(
         const std::string original_error =
             "GPU nonlinear-CG failed Armijo line search after " +
             std::to_string(backtracks) +
-            " backtracks; current_energy_j=" +
+            " backtracks; " +
+            relaxation::armijo_failure_summary(
+                "gpu", ctx.state.step_count, armijo_state.last_unchanged,
+                armijo_state.last_difference, armijo_state.last_increment_rhs_j) +
+            " current_energy_j=" +
             format_gpu_relax_ncg_scalar(current_energy) +
             " last_trial_energy_j=" +
             format_gpu_relax_ncg_scalar(last_trial_energy_j) +

@@ -4,6 +4,7 @@ import { Layers, Ruler } from "lucide-react";
 import { useMemo, type ReactNode } from "react";
 
 import * as geometryLifecycleResources from "@/kernel/resources/geometryLifecycleResources";
+import { useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
 import {
   SpecInspectorHost,
   type InspectorPanelProps,
@@ -15,10 +16,29 @@ import {
   sanitizeMeshDisplayText,
   ThinFilmDiagnosticsSpecView,
 } from "../../panels/mesh-details/MeshQualityAndHistorySpecViews";
+import { LocalMeasurementView } from "./LocalMeasurementView";
 import { asRecord, asString } from "./meshShared";
 
 export interface SizeFieldsDraft {
   sourceFilter: string;
+}
+
+function sizeFieldStatus(field: Record<string, unknown>): string {
+  const status = asString(field.status)?.toLowerCase();
+  switch (status) {
+    case "applied":
+      return field.applied === false ? "Inconsistent status" : "Applied";
+    case "requested":
+      return "Requested";
+    case "ignored":
+    case "skipped":
+      return "Skipped";
+    case "rejected":
+      return "Rejected";
+    default:
+      if (!status && field.applied === true) return "Applied";
+      return sanitizeMeshDisplayText(field.status, "Not reported");
+  }
 }
 
 export function MeshSizeFieldsInspectorSpecPanel({
@@ -28,17 +48,30 @@ export function MeshSizeFieldsInspectorSpecPanel({
     geometryLifecycleResources.useMeshSharedDomainRealizedSizeFieldsResource();
   const activeBuild = geometryLifecycleResources.useMeshBuildCurrent();
 
+  const currentRevision = useSessionStatusSelector(
+    (state) => state.data?.resources?.mesh_revision ?? null,
+  );
+  const report = sizeFieldsRes.data;
+  const payload = report?.realized_size_fields;
+  const legacy = asRecord(report);
+  const fields = payload?.fields ?? legacy?.fields ?? legacy?.size_fields;
+  const emptyListRecorded = payload?.source === "workspace" ||
+    payload?.source === "shared_domain_build_report";
+  const stale =
+    sizeFieldsRes.status === "stale" ||
+    (currentRevision !== null && report != null && report.revision !== currentRevision);
+  const loading = sizeFieldsRes.status === "loading" && !report;
+  const unavailable =
+    stale ||
+    loading ||
+    sizeFieldsRes.status === "error" ||
+    !!sizeFieldsRes.refreshError ||
+    payload?.source === "unavailable" ||
+    (!Array.isArray(fields) && !(emptyListRecorded && fields === undefined));
+
   const rawFields = useMemo(() => {
-    const rec = asRecord(sizeFieldsRes.data);
-    const nested = asRecord(rec?.realized_size_fields);
-    const list = Array.isArray(nested?.fields)
-      ? nested.fields
-      : Array.isArray(rec?.fields)
-        ? rec.fields
-        : Array.isArray(rec?.size_fields)
-          ? rec.size_fields
-          : [];
-    return list.map((item, index) => {
+    if (unavailable || !Array.isArray(fields)) return [];
+    return fields.map((item, index) => {
       const r = asRecord(item) ?? {};
       const params = r.params;
       const summary = sizeFieldParamSummary(params);
@@ -49,21 +82,45 @@ export function MeshSizeFieldsInspectorSpecPanel({
         "shared-domain";
       const objectMatch = source.match(/^(?:object|object_mesh):(.+)$/);
       return {
+        ruleId: asString(r.rule_id),
+        ruleName: asString(r.rule_name),
+        hitId: asString(r.hit_id),
         id: asString(r.id) ?? `${asString(r.kind) ?? "field"}-${source}-${index}`,
         kind: asString(r.kind) ?? "SizeField",
         objectId: objectMatch?.[1] ?? asString(r.owner_object_id) ?? null,
-        paramSummary: summary ?? sanitizeMeshDisplayText(r.reason ?? source, "applied"),
+        paramSummary: summary ?? "—",
+        reason: asString(r.reason),
         source,
-        status: sanitizeMeshDisplayText(r.status, "applied"),
+        status: sizeFieldStatus(r),
       };
     });
-  }, [sizeFieldsRes.data]);
+  }, [fields, unavailable]);
 
-  const thinFilmDiagnostics = useMemo(
-    () =>
-      activeBuild.data?.shared_domain_build_report?.thin_film_diagnostics ?? [],
-    [activeBuild.data],
-  );
+  const applied = rawFields.filter((field) => field.status === "Applied").length;
+  const rejected = rawFields.some((field) => field.status === "Rejected");
+  const emptyTitle = stale
+    ? "Size field report is out of date"
+    : loading
+      ? "Loading size field report"
+      : unavailable
+        ? "Size field report unavailable"
+        : "No size fields in this build";
+  const emptyDescription = stale
+    ? "Waiting for the report for the current mesh revision."
+    : loading
+      ? "Reading the shared-domain build report."
+      : unavailable
+        ? sanitizeMeshDisplayText(
+            sizeFieldsRes.error?.message ?? sizeFieldsRes.refreshError?.message ?? payload?.reason,
+            "This mesh has no recorded size field data.",
+          )
+        : "The generator reported an empty list of size fields.";
+
+  const thinFilmDiagnostics = useMemo(() => {
+    const buildRevision = activeBuild.data?.published_resources?.mesh_revision;
+    if (stale || (buildRevision != null && buildRevision !== report?.revision)) return [];
+    return activeBuild.data?.shared_domain_build_report?.thin_film_diagnostics ?? [];
+  }, [activeBuild.data, report?.revision, stale]);
 
   const sourceOptions = useMemo(() => {
     const sources = Array.from(new Set(rawFields.map((f) => f.source)));
@@ -101,16 +158,22 @@ export function MeshSizeFieldsInspectorSpecPanel({
         kindLabel: "Realized Gmsh size fields & thin-film diagnostics",
         statePill: () =>
           rawFields.length > 0
-            ? { label: `${rawFields.length} active`, tone: "ok" }
-            : { label: "No fields realized", tone: "neutral" },
+            ? {
+                label: `${applied} of ${rawFields.length} applied`,
+                tone: rejected ? "err" : applied === rawFields.length ? "ok" : "warn",
+              }
+            : {
+                label: stale ? "Out of date" : loading ? "Loading" : unavailable ? "No report" : "0 fields",
+                tone: unavailable && !loading ? "warn" : "neutral",
+              },
         title: () => "Realized Size Fields",
       },
       facts: () => [
-        { id: "count", label: "Realized fields", value: String(rawFields.length) },
+        { id: "count", label: "Reported fields", value: unavailable ? "—" : String(rawFields.length) },
         {
           id: "sources",
           label: "Distinct sources",
-          value: String(Math.max(0, sourceOptions.length - 1)),
+          value: unavailable ? "—" : String(sourceOptions.length - 1),
         },
         {
           id: "thin-film",
@@ -120,14 +183,31 @@ export function MeshSizeFieldsInspectorSpecPanel({
       ],
       sections: [
         {
+          id: "local-measurements",
+          title: "Local measurements",
+          icon: Ruler,
+          defaultOpen: true,
+          showWhen: () => rawFields.some((f) => !!f.ruleId),
+          rows: [{
+            type: "custom",
+            wide: true,
+            render: () => (
+              <LocalMeasurementView
+                fields={fields}
+                generationId={report?.mesh_generation_id}
+                inputSha256={report?.input_sha256}
+              />
+            ),
+          }],
+        },
+        {
           defaultOpen: true,
           emptyState: () =>
             rawFields.length === 0
               ? {
-                  description:
-                    "Build the shared-domain FEM mesh to materialize distance, curvature, and object size fields.",
+                  description: emptyDescription,
                   icon: Ruler,
-                  title: "No realized size fields yet",
+                  title: emptyTitle,
                 }
               : null,
           icon: Ruler,
@@ -147,13 +227,16 @@ export function MeshSizeFieldsInspectorSpecPanel({
                   id: "kind",
                   renderCell: (row) => {
                     const r = row as (typeof rawFields)[number];
-                    return `${r.kind} · ${r.source}`;
+                    return [r.ruleName ?? r.ruleId, r.hitId, r.kind, r.source].filter(Boolean).join(" · ");
                   },
                 },
                 {
                   header: "Status",
                   id: "status",
-                  renderCell: (row) => (row as (typeof rawFields)[number]).status,
+                  renderCell: (row) => {
+                    const { status, reason } = row as (typeof rawFields)[number];
+                    return reason ? `${status} · ${reason}` : status;
+                  },
                 },
                 {
                   align: "right",
@@ -209,7 +292,11 @@ export function MeshSizeFieldsInspectorSpecPanel({
         statusMessage: () => "Click an object-scoped row to edit its source mesh policy",
       },
     }),
-    [rawFields, sourceOptions, thinFilmDiagnostics],
+    [
+      applied, emptyDescription, emptyTitle, fields, loading, rawFields, rejected,
+      report?.mesh_generation_id, report?.input_sha256,
+      sourceOptions, stale, thinFilmDiagnostics, unavailable,
+    ],
   );
 
   return <SpecInspectorHost baseline={baseline} selection={selection} spec={spec} />;

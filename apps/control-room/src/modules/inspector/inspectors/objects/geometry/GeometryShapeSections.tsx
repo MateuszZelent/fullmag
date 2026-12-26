@@ -5,16 +5,19 @@ import { useCallback, useRef, useState } from "react";
 
 import { resolveStlSessionRelativePath } from "@/kernel/authoring/importedStlImport";
 import { useOptionalKernel } from "@/kernel/KernelContext";
+import { validateWoodpile, type WoodpileParams } from "@/shared/domain/geometry/woodpile";
 import { Button } from "@/shared/ui/Button";
 import { Input } from "@/shared/ui/Input";
 
 import {
   ANGLE_UNITS,
+  buildObjectSelection,
   formatLengthAuto,
   LENGTH_UNITS,
 } from "../../../panels/model-roots/SpecInspectorHost";
 import type { InspectorSectionSpec } from "../../../template";
 
+import { WoodpileFields } from "./WoodpileFields";
 import {
   createPolygonVertexRow,
   primitiveKindDisplayLabel,
@@ -288,6 +291,7 @@ export function buildGeometryShapeSections({
             { value: "Cylinder", label: "Cylinder / disk", group: "Analytic solids" },
             { value: "Ellipsoid", label: "Ellipsoid", group: "Analytic solids" },
             { value: "Sphere", label: "Sphere", group: "Analytic solids" },
+            { value: "Woodpile", label: "Woodpile (FEM)", group: "Shells & rings" },
             { value: "Tube", label: "Tube (hollow cylinder / ring)", group: "Shells & rings" },
             { value: "Cone", label: "Cone / truncated frustum", group: "Shells & rings" },
             { value: "Torus", label: "Torus", group: "Shells & rings" },
@@ -339,6 +343,28 @@ export function buildGeometryShapeSections({
       defaultOpen: true,
       showWhen: (d) => !d.compositeSummary,
       rows: [
+        {
+          key: "woodpile",
+          type: "custom",
+          wide: true,
+          label: "Alternating rods",
+          showWhen: (d) => d.primitiveKind === "Woodpile",
+          validate: (p) => validateWoodpile(p as WoodpileParams),
+          render: (ctx) => (
+            <WoodpileFields
+              key={ctx.draft.objectId}
+              objectId={ctx.draft.mode === "committed" ? ctx.draft.objectId : undefined}
+              value={ctx.draft.woodpile}
+              onChange={(p) => ctx.setField("woodpile", p)}
+              onOpenRules={ctx.draft.mode === "committed" ? () => {
+                const selection = buildObjectSelection(ctx.draft.objectId, "object.mesh", "Mesh");
+                if (selection.ref?.type === "scene-object") {
+                  ctx.selectNode({ ...selection, ref: { ...selection.ref, initialMeshTab: "refinement" } });
+                }
+              } : undefined}
+            />
+          ),
+        },
         /* Box & Ellipsoid */
         {
           key: "sizeX",

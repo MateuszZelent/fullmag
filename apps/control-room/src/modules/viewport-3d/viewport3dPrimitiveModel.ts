@@ -296,6 +296,7 @@ function lowerGeometryKind(value: unknown): Viewport3DPrimitiveKind {
     kind === "translate" ||
     kind === "transform" ||
     kind === "csg" ||
+    kind === "woodpile" ||
     kind === "ellipsoid" ||
     kind === "cone" ||
     kind === "frustum" ||
@@ -345,7 +346,7 @@ function geometryDescriptorSize(value: unknown): [number, number, number] | null
 
 function geometryDescriptorTranslation(value: unknown): [number, number, number] {
   const params = geometryDescriptorParams(value);
-  return asVec3(params?.translation) ?? [0, 0, 0];
+  return asVec3(params?.translation ?? params?.by) ?? [0, 0, 0];
 }
 
 function geometryDescriptorAxis(value: unknown): [number, number, number] {
@@ -413,7 +414,7 @@ function resolveGeometryDescriptor(value: unknown): ResolvedGeometryDescriptor |
   for (let depth = 0; descriptor && depth < 8; depth += 1) {
     const kind = geometryDescriptorKind(descriptor.geometry_kind ?? descriptor.kind);
     const params = geometryDescriptorParams(descriptor) ?? {};
-    const offset = asVec3(params.translation);
+    const offset = asVec3(params.translation ?? params.by);
     if (offset) {
       translation = [
         translation[0] + offset[0],
@@ -579,6 +580,7 @@ function boundsSizeFromParams(
   params: JsonRecord | null,
 ): [number, number, number] | null {
   const kind = lowerGeometryKind(geometry.geometry_kind ?? geometry.kind);
+  if (geometryDescriptorKind(geometry.geometry_kind ?? geometry.kind) === "woodpile") return null;
   const radius = asNumber(params?.radius);
   const height = asNumber(params?.height ?? params?.length);
   if (kind === "cylinder" && radius !== null && height !== null) {

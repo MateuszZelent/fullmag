@@ -144,7 +144,7 @@ fn norm(v: [f64; 3]) -> f64 {
 
 // Lumped P1 mass for the 2x2 swept prism fixture. Each plane has the
 // triangle-incidence weights below, and each magnetic slab has one z interval.
-fn average_change(m: &[[f64; 3]], initial: [f64; 3], fem: bool) -> [f64; 3] {
+pub(super) fn average_change(m: &[[f64; 3]], initial: [f64; 3], fem: bool) -> [f64; 3] {
     let xy = [2., 3., 1., 3., 6., 3., 1., 3., 2.];
     let weights: Vec<f64> = if fem {
         xy.into_iter().chain(xy).collect()

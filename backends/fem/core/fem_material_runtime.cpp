@@ -199,11 +199,12 @@ bool compute_ms_weighted_nodal_mass(
         out_weights = ctx.material_fields.runtime->ms_weighted_nodal_mass();
         return true;
     }
+    const size_t dof_count = ctx.mesh.magnetization_dof_count();
     if (!ctx.integration_weights.mfem_lumped_mass.empty() &&
-        ctx.integration_weights.mfem_lumped_mass.size() == ctx.mesh.n_nodes &&
+        ctx.integration_weights.mfem_lumped_mass.size() == dof_count &&
         ctx.material_fields.Ms_element_field.empty()) {
-        out_weights.assign(ctx.mesh.n_nodes, 0.0);
-        for (std::size_t i = 0; i < ctx.mesh.n_nodes; ++i) {
+        out_weights.assign(dof_count, 0.0);
+        for (std::size_t i = 0; i < dof_count; ++i) {
             if (!ctx.mesh.magnetic_node_mask.empty() &&
                 ctx.mesh.magnetic_node_mask[i] == 0u) {
                 continue;
@@ -215,6 +216,10 @@ bool compute_ms_weighted_nodal_mass(
             out_weights[i] = ms * ctx.integration_weights.mfem_lumped_mass[i];
         }
         return true;
+    }
+    if (ctx.base_plan.fe_order == 2u) {
+        error = "P2 magnetic mass requires assembled Bernstein integration weights";
+        return false;
     }
 
     try {

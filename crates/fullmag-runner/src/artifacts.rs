@@ -483,9 +483,7 @@ fn fem_relaxation_producer_provenance_artifact(
         Ok(artifact.bytes.as_slice())
     };
     const UNAVAILABLE_PATH: &str = "equilibrium/certification_unavailable.v1.json";
-    if let Err(unavailable) =
-        crate::fem::equilibrium_identity::validate_supported_relax_source(source_plan)
-    {
+    if let Err(unavailable) = crate::validate_fem_relaxation_producer_source_scope(source_plan) {
         // Ordinary accepted-state publication has a wider physics scope than
         // certified modal replay. Preserve that explicit distinction instead
         // of requiring nonexistent modal certificates for a legal endpoint.
@@ -6433,6 +6431,23 @@ fn write_field_file_with_native_snapshot(
     node_map: Option<&fullmag_quantities::fem_local_node_map::FemLocalNodeIndexMap>,
 ) -> std::io::Result<()> {
     let mut layout = context.layout.clone();
+    if let Some(error) = layout.get("layout_error") {
+        return Err(Error::new(ErrorKind::InvalidData, format!("invalid field layout: {error}")));
+    }
+    if observable == "m" && layout.get("p2_magnetization").is_some() {
+        let mask = layout["p2_magnetization"]["active_node_mask"].as_array()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "P2 support mask missing"))?;
+        if mask.len() != values.len() || values.iter().zip(mask).any(|(m, active)| {
+            let norm = m.iter().map(|x| x * x).sum::<f64>().sqrt();
+            !norm.is_finite() || match active.as_bool() {
+                Some(true) => (norm - 1.0).abs() > 1e-8,
+                Some(false) => *m != [0.0; 3],
+                None => true,
+            }
+        }) {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid P2 magnetization coefficients or support"));
+        }
+    }
     if observable == "m" {
         let semantics = context
             .magnetization_field_semantics
@@ -6563,13 +6578,20 @@ fn write_field_file_with_native_snapshot(
                 }),
             );
     }
+    let magnetic_p2 = field_json["layout"].get("p2_magnetization").is_some();
     if node_map.is_some() {
-        validate_mapped_state_byte_budget(
-            &field_json,
-            fullmag_quantities::fem_local_node_map::MAX_FEM_MAPPED_STATE_JSON_BYTES,
-        )?;
+        let max_bytes = if magnetic_p2 {
+            fullmag_quantities::fem_local_node_map::MAX_FEM_P2_MAPPED_STATE_JSON_BYTES
+        } else {
+            fullmag_quantities::fem_local_node_map::MAX_FEM_MAPPED_STATE_JSON_BYTES
+        };
+        validate_mapped_state_byte_budget(&field_json, max_bytes)?;
     }
-    fs::write(path, serde_json::to_string_pretty(&field_json).unwrap())
+    if magnetic_p2 {
+        fs::write(path, serde_json::to_vec(&field_json)?)
+    } else {
+        fs::write(path, serde_json::to_string_pretty(&field_json).unwrap())
+    }
 }
 
 fn validate_mapped_state_byte_budget(
@@ -6595,8 +6617,12 @@ fn validate_mapped_state_byte_budget(
             Ok(())
         }
     }
-    serde_json::to_writer_pretty(Budget { used: 0, max_bytes }, value)
-        .map_err(|error| Error::new(ErrorKind::InvalidData, error))
+    let budget = Budget { used: 0, max_bytes };
+    if value["layout"].get("p2_magnetization").is_some() {
+        serde_json::to_writer(budget, value)
+    } else {
+        serde_json::to_writer_pretty(budget, value)
+    }.map_err(|error| Error::new(ErrorKind::InvalidData, error))
 }
 
 #[derive(Debug, Clone)]
@@ -7079,6 +7105,27 @@ fn retained_field_layout(
     })
 }
 
+/// Canonical static or equilibrium layout constructed from the producer's native MFEM map.
+pub fn p2_magnetization_layout(
+    mesh: &fullmag_ir::MeshIR,
+    mesh_source: &Option<String>,
+    hmax: f64,
+) -> Result<serde_json::Value, crate::types::RunError> {
+    let space = crate::p2_magnetization_space(mesh)?;
+    Ok(serde_json::json!({
+        "backend": "fem",
+        "mesh_name": mesh.mesh_name,
+        "mesh_source": mesh_source,
+        "fe_order": 2,
+        "hmax": hmax,
+        "topology_fingerprint": mesh.topology_fingerprint_v6(),
+        "geometry_node_count": space.vertex_count,
+        "n_nodes": space.active.len(),
+        "n_elements": mesh.cell_count(),
+        "p2_magnetization": space.layout_metadata(),
+    }))
+}
+
 pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Value {
     match &plan.backend_plan {
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(inspection) => {
@@ -7234,6 +7281,12 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             }
             layout
         }
+        BackendPlanIR::Fem(fem) if fem.is_p2_magnetization() => {
+            p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
+                .unwrap_or_else(|error| serde_json::json!({
+                    "backend": "fem", "fe_order": 2, "layout_error": error.message
+                }))
+        }
         BackendPlanIR::Fem(fem) => serde_json::json!({
             "backend": "fem",
             "mesh_name": fem.mesh.mesh_name,
@@ -7269,6 +7322,20 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             "signed_wave_number_rad_per_m": plan.wave_number_rad_per_m,
             "coordinate": "orbital_phase",
         }),
+        BackendPlanIR::FemFrequencyResponse(fem) if fem.fe_order == 2 && !fem.include_mechanics => {
+            let mut layout = p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
+                .unwrap_or_else(|error| serde_json::json!({
+                    "fe_order": 2, "layout_error": error.message
+                }));
+            layout["backend"] = serde_json::json!("fem_frequency_response");
+            layout["frequency_count"] = serde_json::json!(fem.frequencies_hz.values_hz.len());
+            layout["operator"] = serde_json::json!(fem.operator);
+            if let Some(mask) = layout["p2_magnetization"]["active_node_mask"].as_array() {
+                let active = mask.iter().filter(|value| value.as_bool() == Some(true)).count();
+                layout["n_magnetic_nodes"] = serde_json::json!(active);
+            }
+            layout
+        }
         BackendPlanIR::FemFrequencyResponse(fem) => serde_json::json!({
             "backend": "fem_frequency_response",
             "mesh_name": fem.mesh.mesh_name,
@@ -9974,6 +10041,81 @@ mod tests {
             auxiliary_artifacts: Vec::new(),
             provenance,
         }
+    }
+
+    #[test]
+    fn p2_magnetization_relaxation_export_requires_exact_nonmodal_marker() {
+        let mut problem = fem_execution_problem("cpu", ExecutionMode::Strict);
+        for (key, value) in [
+            ("producer_run_id", "run-p2"),
+            ("producer_stage_id", "stage-001"),
+            ("producer_stage_kind", "relaxation"),
+        ] {
+            problem.problem_meta.runtime_metadata.insert(key.into(), serde_json::json!(value));
+        }
+        let mut plan = test_fem_execution_plan();
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else { unreachable!() };
+        fem.relaxation = Some(fullmag_ir::RelaxationControlIR {
+            algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+            stop: fullmag_ir::RelaxStopIR {
+                torque_tolerance_apm: Some(0.003),
+                energy_tolerance_j: None,
+                max_steps: Some(500),
+                max_relaxation_time_s: None,
+            },
+        });
+        let mut run = final_execution_test_run(ExecutionProvenance::default());
+        let marker = serde_json::json!({
+            "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
+            "reason": "P2 Bernstein equilibrium has no modal certificate. Use the signed driven-response state.",
+            "accepted_step": 1,
+            "time_seconds": 0.0,
+            "state_role": "time_domain_observation_only",
+        });
+        let path = "equilibrium/certification_unavailable.v1.json";
+        let encode = |value: &serde_json::Value| crate::types::AuxiliaryArtifact {
+            relative_path: path.into(),
+            bytes: serde_json::to_vec(value).unwrap(),
+        };
+        let check = |plan: &ExecutionPlanIR, run: &ExecutedRun| {
+            fem_relaxation_producer_provenance_artifact(&problem, plan, run)
+        };
+        // A passive P1 relaxation still needs its modal certificates.
+        crate::validate_fem_relaxation_producer_source_scope(fem).unwrap();
+        run.auxiliary_artifacts.push(encode(&marker));
+        assert!(check(&plan, &run).is_err());
+
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else { unreachable!() };
+        fem.fe_order = 2;
+        let controls = fem.mesh.p2_tet4_dof_count().unwrap();
+        assert_eq!(controls, 10);
+        run.initial_magnetization.resize(controls, [1.0, 0.0, 0.0]);
+        run.result.final_magnetization = run.initial_magnetization.clone();
+        let reason = crate::validate_fem_relaxation_producer_source_scope(fem).unwrap_err();
+        assert_eq!(marker["reason"], reason.message);
+        // Static identity is also used by the signed driven response.
+        crate::fem_relax_equilibrium_identity_signatures(fem).unwrap();
+        let accepted = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
+            &fem.material, fem.mtj_interfaces.as_ref(),
+        );
+        assert!(check(&plan, &run).unwrap().is_none());
+        for (field, wrong) in [
+            ("accepted_step", serde_json::json!(2)),
+            ("time_seconds", serde_json::json!(1.0e-12)),
+            ("reason", serde_json::json!("unrelated")),
+            ("state_role", serde_json::json!("modal")),
+        ] {
+            let mut bad = marker.clone();
+            bad[field] = wrong;
+            run.auxiliary_artifacts = vec![encode(&bad)];
+            assert!(check(&plan, &run).is_err(), "accepted invalid {field}");
+        }
+        run.auxiliary_artifacts.clear();
+        assert!(check(&plan, &run).is_err());
+        run.auxiliary_artifacts = vec![encode(&marker), encode(&marker)];
+        assert!(check(&plan, &run).is_err());
+        run.auxiliary_artifacts[1].relative_path = accepted.into();
+        assert!(check(&plan, &run).is_err());
     }
 
     fn test_fem_eigen_execution_plan() -> ExecutionPlanIR {

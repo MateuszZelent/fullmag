@@ -168,6 +168,7 @@ pub(crate) struct NativeDrivenFrequencyResponseMfemOperatorProblem<'a> {
     pub drive_real: &'a [f64],
     pub drive_imag: Option<&'a [f64]>,
     pub exchange_edges: &'a [NativeDrivenFrequencyResponseExchangeEdge],
+    pub p1_cpu_rows: Option<crate::frequency_response::OpenCpuResponseRows<'a>>,
     pub dmi_elements: &'a [NativeDrivenFrequencyResponseDmiElement],
     pub dmi_lumped_mass: Option<&'a [f64]>,
     pub dmi_ms_field: Option<&'a [f64]>,
@@ -1460,6 +1461,20 @@ fn solve_native_driven_frequency_response_impl(
     };
     let tiny_validation = request.tiny_validation_problem.as_ref();
     let mfem_operator = request.mfem_operator_problem.as_ref();
+    let p1_cpu_rows = mfem_operator.and_then(|problem| problem.p1_cpu_rows);
+    if let Some(rows) = p1_cpu_rows {
+        let (scales, longitudinal) = (rows.scales, rows.longitudinal);
+        // The ABI takes one count for both borrows. Check both lengths before
+        // either slice can be indexed by the native validator.
+        if scales.is_empty()
+            || scales.len() != longitudinal.len()
+            || scales.len() as u64 != request.node_count
+        {
+            return Err(
+                "P1 CPU response requires one exchange scale and longitudinal field per magnetic node".into(),
+            );
+        }
+    }
     let periodic_airbox_coupled_block = request.periodic_airbox_coupled_block_problem.as_ref();
     let exchange_edges = mfem_operator
         .map(|problem| {
@@ -1922,15 +1937,32 @@ fn solve_native_driven_frequency_response_impl(
             }),
     };
     let mut ffi_result = NativeDrivenFrequencyResponseFfiResult::default();
+    let identity = ffi_identity.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let rc = unsafe {
-        ffi::fullmag_fem_frequency_domain_solve_driven_response_v15(
-            &ffi_request,
-            ffi_identity.as_ref().map_or(std::ptr::null(), |v| v),
-            mfem_apply_demag_tangent_with_potential,
-            &direct_options,
-            linearization_physics_ptr,
-            &mut ffi_result.inner,
-        )
+        if let Some(rows) = p1_cpu_rows {
+            if let Some(norm_sq) = rows.field_norm_sq_a2_m {
+                ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
+                    &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                    rows.scales.as_ptr(), rows.longitudinal.as_ptr(), rows.scales.len() as u64,
+                    norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                )
+            } else {
+                ffi::fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+                    &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                    rows.scales.as_ptr(), rows.longitudinal.as_ptr(), rows.scales.len() as u64,
+                    &mut ffi_result.inner,
+                )
+            }
+        } else {
+            ffi::fullmag_fem_frequency_domain_solve_driven_response_v15(
+                &ffi_request,
+                identity,
+                mfem_apply_demag_tangent_with_potential,
+                &direct_options,
+                linearization_physics_ptr,
+                &mut ffi_result.inner,
+            )
+        }
     };
     if rc != ffi::FULLMAG_FEM_OK {
         return Err(format!(
@@ -6733,6 +6765,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -6820,6 +6853,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -6941,6 +6975,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -7080,6 +7115,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: Some(&drive_imag),
                 exchange_edges: &exchange_edges,
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -7598,6 +7634,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &exchange_edges,
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -7724,6 +7761,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,
@@ -7841,6 +7879,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &exchange_edges,
+                p1_cpu_rows: None,
                 dmi_elements: &dmi_elements,
                 dmi_lumped_mass: Some(&dmi_lumped_mass),
                 dmi_ms_field: None,
@@ -7944,6 +7983,7 @@ mod tests {
                 drive_real: &drive_real,
                 drive_imag: None,
                 exchange_edges: &[],
+                p1_cpu_rows: None,
                 dmi_elements: &[],
                 dmi_lumped_mass: None,
                 dmi_ms_field: None,

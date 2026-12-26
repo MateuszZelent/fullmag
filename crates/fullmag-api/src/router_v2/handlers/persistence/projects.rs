@@ -3312,6 +3312,33 @@ mod authoring_open_tests {
     }
 
     #[test]
+    fn woodpile_uniform_texture_allows_an_empty_vector_placeholder_only() {
+        let raw = json!({
+            "version":"scene.v2", "revision":3,
+            "magnetization_assets":[{
+                "id":"mag:Ni", "name":"Ni magnetization", "kind":"preset_texture",
+                "preset_kind":"uniform", "preset_version":2,
+                "preset_params":{"direction":[1.0,0.0,0.0]}, "value":null
+            }]
+        });
+        let typed: SceneDocument = serde_json::from_value(raw.clone()).unwrap();
+        let projected = authoring_scene_wire_projection(&raw, &typed).unwrap();
+        assert!(raw_scene_survives_projection(&raw, &projected));
+        let mut missing = projected.clone();
+        let asset = missing["magnetization_assets"][0].as_object_mut().unwrap();
+        asset.remove("value");
+        assert!(raw_scene_survives_projection(&raw, &missing));
+        for value in [json!([1.,0.,0.]), json!([]), json!("")] {
+            let mut changed = raw.clone();
+            changed["magnetization_assets"][0]["value"] = value;
+            assert!(!raw_scene_survives_projection(&changed, &missing));
+        }
+        let mut other = raw.clone();
+        other["magnetization_assets"][0]["future"] = Value::Null;
+        assert!(!raw_scene_survives_projection(&other, &missing));
+    }
+
+    #[test]
     fn canonical_magnetic_relax_scene_survives_stl_project_open_projection() {
         // Canonical Python emits these optional placeholders and legacy stage
         // scalars. Opening must preserve their meaning and the original wire data.

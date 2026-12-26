@@ -309,6 +309,9 @@ pub(crate) fn disabled_reason(snapshot: &SessionStateResponse) -> Result<(), &'s
         if scene.study.requested_precision != "double" {
             return Err("Prepared Compute Fields requires double precision for FEM.");
         }
+        if scene.study.fem_magnetization_order == Some(2) {
+            return Err("Manual Compute Fields is unavailable for P2 magnetization. Use the prepared CPU relaxation and its evaluated fields.");
+        }
         if geometry_only {
             if !scene_imported_geometry_content_is_pinned(scene) {
                 return Err(FEM_IMPORTED_GEOMETRY_PIN_REQUIRED);

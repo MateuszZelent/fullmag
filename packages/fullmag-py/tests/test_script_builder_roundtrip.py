@@ -1784,6 +1784,35 @@ def _stage_study_ir(loaded: object) -> list[dict[str, object]]:
 class SceneRoundTripFidelityTests(unittest.TestCase):
     """The scene renderer must reproduce the physics the original script means."""
 
+    def test_region_mesh_policy_survives_scene_and_python_export(self) -> None:
+        from fullmag.runtime.script_builder.render import render_domain_fragment
+
+        script = 'import fullmag as fm\nstudy=fm.study("region-mesh")\nstudy.engine("fem")\n'
+        script += textwrap.dedent(_SCENE_BODY)
+        script += 'part = f.add_region("core", fm.Box(6e-9, 6e-9, 6e-9), realization_policy="conformal")\n'
+        script += 'part.mesh(maximum_element_size=2e-9, minimum_element_size=5e-10, transition_distance=1e-9, order=1)\n'
+        with TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            loaded = _load_text(script, root)
+            expected = loaded.problem.to_ir(include_geometry_assets=False)["object_regions"][0]
+            self.assertEqual(expected["mesh_policy"]["maximum_element_size"], 2e-9)
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            fragment = render_domain_fragment(
+                "geometry_materials",
+                {"objects": [{**scene["objects"][0], "material": {"Ms": 8e5, "Aex": 1.3e-11, "alpha": 0.5}}]},
+                surface="study",
+            )
+            for route, source in (
+                ("scene", render_scene_document_as_script(scene)),
+                ("python", render_loaded_problem_as_script(loaded)),
+                ("fragment", 'import fullmag as fm\nstudy=fm.study("region-mesh")\nstudy.engine("fem")\n' + fragment),
+            ):
+                with self.subTest(route=route):
+                    restored = _load_text(source, root, route + ".py")
+                    region = restored.problem.to_ir(include_geometry_assets=False)["object_regions"][0]
+                    for field in ("region_id", "owner_object", "realization_policy", "mesh_policy"):
+                        self.assertEqual(region.get(field), expected[field], field)
+
     def test_translate_node_and_owner_translation_round_trip_independently(self) -> None:
         inner_offset = [4e-9, 0.0, 0.0]
         node_offset = [0.0, 5e-9, 0.0]

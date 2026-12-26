@@ -8,6 +8,9 @@ pub const FEM_LOCAL_NODE_MAP_SCHEMA: &str = "fullmag.fem_local_node_index_map.v1
 pub const FEM_FINAL_NODE_MAP_ARTIFACT: &str = "representation/fem_final_node_map.v1.json";
 pub const MAX_FEM_LOCAL_NODE_MAP_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_FEM_MAPPED_STATE_JSON_BYTES: usize = 64 * 1024 * 1024;
+/// P2 stores three coefficients per vertex and edge, an activity mask and
+/// a native index map. Keep an independent ceiling for this compact format.
+pub const MAX_FEM_P2_MAPPED_STATE_JSON_BYTES: usize = 192 * 1024 * 1024;
 pub const MAX_FEM_LOCAL_NODE_MAP_NODES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -73,6 +73,7 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         pbc: None,
         fem_demag_solver_policy: None,
         fem_bb_preconditioner: None,
+        fem_magnetization_order: None,
         fem_demag_accuracy_contract: None,
         fem_domain_mesh: None,
         exchange_enabled: true,
@@ -134,6 +135,7 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
             adaptive_max_passes: 5,
             adaptive_error_tolerance: String::new(),
             order: None,
+            periodic_pair_ids: Vec::new(),
             domain_mesh_mode: None,
             domain_mesh_source: None,
             domain_region_markers: None,
@@ -18080,6 +18082,28 @@ async fn fdm_universe_config_put_preserves_shared_airbox_authoring_contract() {
     assert_eq!(status.status(), StatusCode::OK);
     let status_json = body_json(status).await;
     assert_eq!(status_json["domain"]["discretization"], "fdm");
+}
+
+#[tokio::test]
+async fn geometry_mesh_publication_exposes_periodic_defaults_in_both_policy_resources() {
+    let state = test_app_state_with_live_session().await;
+    let mut scene = sample_scene_document();
+    scene.study.mesh_defaults.periodic_pair_ids = vec!["z_faces".into()];
+    state.current_live_state.write().await.as_mut().unwrap().scene_document = Some(scene);
+    let app = build_v2_router().with_state(state);
+    for (route, key) in [
+        ("policies/shared-domain", "config"),
+        ("semantics", "shared_domain_config"),
+    ] {
+        let response = app.clone().oneshot(
+            Request::builder()
+                .uri(format!("/v2/sessions/current/meshing/{route}"))
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await[key]["periodic_pair_ids"], serde_json::json!(["z_faces"]));
+    }
 }
 
 #[tokio::test]

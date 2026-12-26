@@ -311,6 +311,18 @@ Jeżeli działająca grupa pochodzi z pomyślnego `resume-volume`, podaj
 wybraną fazę razem z dokładnym receiptem; nie można podstawić receiptu innej
 kontynuacji lub instancji kontenera.
 
+Dla nieudanego zewnętrznego przygotowania bezpośrednio po pierwszym
+udanym starcie DEV użyj `--runtime-phase initial-development` oraz
+`--preparation-kind failed-external`. Podaj ten sam pełny identyfikator
+operacji development w `--attempt` i `--iteration-attempt`. Kontroler
+ponownie odczyta terminal development i sprawdzi pierwotne identyfikatory
+obu usług, czas startu backendu, cgroup, obraz, źródła i konfigurację.
+Ta ścieżka wymaga zachowania pierwotnej instancji backendu. Najpierw
+sprawdź plan bez `--apply`. Wykonanie wymaga zgodnego SHA-256 planu.
+Po potwierdzonym zatrzymaniu użyj `recreate-volume --fresh-state`
+z tym samym identyfikatorem development, skrótem konfiguracji, katalogiem
+źródeł i portem. Zachowaj archiwum oraz dane anulowanej sesji.
+
 Gdy grupa ma już wcześniejszy rekord recovery, domyślnie podgląd odmawia
 kolejnego drain. `--previous-recovery-sha256 <sha-surowego-rekordu>` pozwala
 zakwalifikować rotację wyłącznie po weryfikacji jego niezmiennego terminalu
@@ -963,6 +975,14 @@ namespace. Nie przywraca go jako retained runtime i zachowuje stare dane.
 
 ### Przekroczenie limitu startu schedulera przed pierwszym Ready
 
+Nowa konfiguracja prywatnej grupy DEV na Linux/WSL
+(`group-ledger-v1`, `linux-native-v1`) daje schedulerowi 180 s na start.
+Klient sterujący czeka do 210 s na zakończenie `service-ensure`. Przy powolnym
+zapisie pierwsza próbka zasobów może się zdezaktualizować w trakcie publikacji.
+Dłuższy start pozwala ponowić pomiar. Nadal obowiązuje 30 s ważności próbki.
+Istniejąca konfiguracja 60 s zachowuje swój limit przy ponownym uruchomieniu.
+Pozostałe profile zachowują domyślne ustawienia.
+
 W świeżej grupie DEV scheduler może zakończyć pierwszy start błędem
 `global scheduler startup deadline exceeded before ready`. Gdy zostaje działające
 diagnostyczne API, operator może zachować stan tej generacji i uruchomić nową.
@@ -975,6 +995,11 @@ ten sam checkout i pierwotną próbę development na każdym etapie.
    ownera i obu zakończonych procesów schedulera oraz ogrodzenie API. Sprawdza
    zapis opublikowanego pakietu, techniczne metadane pustego store, prywatny
    ledger grupy i odczyt tych samych danych z montowań tylko do odczytu.
+   Jeśli klient wcześniej utracił możliwość obserwacji startu i w zapisie
+   launchera pozostało `spawned`, kontroler dodatkowo wymaga zgodności PID
+   usługi zgłoszonego w błędzie z PID usługi w zapisach launchera i ownera.
+   Log musi potwierdzić końcowy błąd przed Ready oraz świeżość każdej
+   próbki początkowej. Samo przekroczenie czasu obserwacji nie wystarcza.
 2. Przekaż zwrócony SHA do `stop-scheduler-timeout-volume --apply
    --expected-plan-sha256 <sha>`. Po ponownej weryfikacji pod blokadą grupy
    tylko zidentyfikowane kontenery backend i frontend otrzymują żądanie

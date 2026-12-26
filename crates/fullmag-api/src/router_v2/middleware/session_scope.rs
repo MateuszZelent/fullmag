@@ -34,6 +34,13 @@ pub(crate) fn current_expected_session_scope() -> Option<ExpectedSessionScope> {
         .flatten()
 }
 
+/// Capture from the request task before spawning its owned continuation.
+pub(crate) fn bind_current_session_scope<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    EXPECTED_SESSION_SCOPE.scope(current_expected_session_scope(), future)
+}
+
 /// Parse the canonical three-component current-session transport value.
 ///
 /// The parser deliberately accepts only the ordering and escaping emitted by
@@ -180,6 +187,30 @@ fn hex_digit(value: u8) -> char {
 #[cfg(test)]
 mod tests {
     use super::{encode_uri_component, parse_expected_session_scope, ExpectedSessionScope};
+
+    #[tokio::test]
+    async fn owned_session_task_retains_both_request_fences() {
+        use crate::router_v2::middleware::session_target::{
+            bind_current_session_target, current_requested_session_target,
+            with_explicit_session_target_for_test, RequestedSessionTarget,
+        };
+        let expected = ExpectedSessionScope {
+            session_id: "explicit".to_string(),
+            session_epoch: "science".to_string(),
+            request_scope_epoch: "api:2".to_string(),
+        };
+        let (scope, target) = super::EXPECTED_SESSION_SCOPE.scope(Some(expected.clone()),
+            with_explicit_session_target_for_test("explicit".into(), async {
+                tokio::spawn(bind_current_session_target(super::bind_current_session_scope(async {
+                    (super::current_expected_session_scope(), current_requested_session_target())
+                }))).await.unwrap()
+            }),
+        ).await;
+        assert_eq!(scope, Some(expected));
+        assert_eq!(target, Some(RequestedSessionTarget::Explicit("explicit".into())));
+        assert_eq!(super::current_expected_session_scope(), None);
+        assert_eq!(current_requested_session_target(), None);
+    }
 
     #[test]
     fn parser_accepts_the_control_room_scope_key() {

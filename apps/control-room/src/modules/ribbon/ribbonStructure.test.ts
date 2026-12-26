@@ -4473,20 +4473,33 @@ describe("ribbon structure", () => {
     ).toEqual(["mesh.open-overview"]);
   });
 
-  it.each(["fem", "fdm"] as const)("does not infer mesh actions from a retained %s domain with an unavailable planner lane", (discretization) => {
+  it.each(["fem", "fdm"] as const)("offers geometry-only CAD selection only for authored %s while the planner is unresolved", (discretization) => {
     const activeLane = ribbonActiveLane(discretization);
+    const visualization = new ObjectVisualizationController();
     const context = {
+      commands: createControlRoomCommandRegistry(),
+      selection: selectedMeshObject(),
       sessionStatus: {
         capabilities: { active_lane: { ...activeLane, resolved: null } },
-        domain: { discretization },
-        resources: { field_revision: 0, fields_revision: 0 },
+        domain: { discretization: "fem" as const },
+        resources: { field_revision: 0, fields_revision: 0, scene_revision: 1 },
       },
-    } as never;
+      visualization,
+      visualizationSnapshot: visualization.getSnapshot(),
+    };
     const geometry = buildRibbonTabContent("geometry", context);
     expect(geometry?.groups.find((group) => group.id === "builder-lifecycle")?.actions
       .some((action) => action.id === "mesh.build-selected")).not.toBe(true);
     const mesh = buildRibbonTabContent("mesh", context);
-    expect(mesh?.groups.map((group) => group.id)).toEqual(["mesh-view"]);
+    expect(mesh?.groups.some((group) => group.id === "build")).toBe(false);
+    const cadActions = mesh?.groups.find((group) => group.id === "size")?.actions;
+    if (discretization === "fem") {
+      expect(cadActions).toEqual([
+        expect.objectContaining({ id: "mesh.edge", label: "Edge", disabled: false }),
+      ]);
+    } else {
+      expect(cadActions).toBeUndefined();
+    }
   });
 
   it("exposes FEM meshing before the initial FDM domain is replaced", () => {
@@ -4514,7 +4527,7 @@ describe("ribbon structure", () => {
     const geometryBuildAction = geometry?.groups
       .find((group) => group.id === "builder-lifecycle")
       ?.actions.find((action) => action.id === "mesh.build-selected");
-    expect(geometryBuildAction?.label).toBe("Mesh Selected");
+    expect(geometryBuildAction?.label).toBe("Mesh Domain");
 
     const mesh = buildRibbonTabContent("mesh", context);
     const buildGroup = mesh?.groups.find((group) => group.id === "build");
@@ -4526,6 +4539,8 @@ describe("ribbon structure", () => {
         (action) => action.id === "mesh.build-shared-domain",
       ),
     ).toMatchObject({ label: "Build All" });
+    expect(mesh?.groups.find(group => group.id === "size")?.actions
+      .find(action => action.id === "mesh.edge")).toMatchObject({ label: "Edge" });
     const methodGroup = mesh?.groups.find((group) => group.id === "method");
     expect(
       methodGroup?.actions.find((action) => action.id === "mesh.open-quality"),
@@ -5440,7 +5455,7 @@ describe("ribbon structure", () => {
     ]);
     expect(lifecycleGroup?.actions.map((action) => action.label)).toEqual([
       "Realize Geometry",
-      "Mesh Selected",
+      "Mesh Domain",
       "Validate",
     ]);
   });
@@ -5482,6 +5497,7 @@ describe("ribbon structure", () => {
       "geometry.add-cylinder",
       "geometry.add-sphere",
       "geometry.add-ellipsoid",
+      "geometry.add-woodpile",
       "geometry.add-cone",
       "geometry.add-torus",
       "geometry.add-polygon-prism",

@@ -16,6 +16,7 @@ from fullmag.runtime.material_assets import (
 from fullmag.runtime.thermal_noise_authoring import canonical_thermal_noise
 from fullmag.runtime.imported_geometry_assets import imported_geometry_source_asset_fields
 from fullmag.model.geometry import RigidTransform
+from fullmag.model.discretization import validate_fem_magnetization_order
 from fullmag.model.study import _MAX_FEM_EIGEN_SOLVER_ITERATIONS
 from fullmag.model.compute_resources import ComputeResources
 from fullmag.model.output_storage import OutputStorage
@@ -146,6 +147,13 @@ _CURRENT_TRANSPORT_FIELDS = frozenset(
         "structured_current_closure",
     }
 )
+
+
+def _magnetization_order_fields(source: Mapping[str, object]) -> dict[str, int]:
+    value = source.get("fem_magnetization_order")
+    if value is None:
+        return {}
+    return {"fem_magnetization_order": validate_fem_magnetization_order(value)}
 
 
 def _material_id(name: str) -> str:
@@ -1561,6 +1569,7 @@ def build_scene_document_from_builder(builder: dict[str, Any]) -> dict[str, Any]
             "requested_cpu_threads": builder.get("cpu_threads"),
             "parallel_execution": copy.deepcopy(parallel_execution),
             "fem_demag_solver_policy": builder.get("fem_demag_solver_policy"),
+            **_magnetization_order_fields(builder),
             "fem_bb_preconditioner": builder.get("fem_bb_preconditioner"),
             "fem_demag_accuracy_contract": validate_fem_demag_accuracy_contract(
                 builder.get("fem_demag_accuracy_contract"),
@@ -1935,6 +1944,15 @@ def build_builder_from_scene_document(
         geometries.append(entry)
 
     study = dict(scene.get("study") or {})
+    if study.get("mesh_interfaces"):
+        from fullmag.meshing._local_rules import with_interface_fields
+        policies = with_interface_fields(
+            {g["object_id"]: g.get("mesh") for g in geometries if g["role"] == "magnet"},
+            study["mesh_interfaces"],
+        )
+        for geometry in geometries:
+            if geometry["object_id"] in policies:
+                geometry["mesh"] = policies[geometry["object_id"]]
     execution_intent = validate_execution_intent_fields(study, context="SceneDocument.study")
     _validate_stage_execution_intent(study.get("stages"), study.get("study_pipeline"))
     output_storage = study.get("output_storage")
@@ -2072,6 +2090,7 @@ def build_builder_from_scene_document(
         **_execution_profile_fields(study, "SceneDocument.study"),
         **_compute_resources_fields(study, "SceneDocument.study"),
         "fem_demag_solver_policy": study.get("fem_demag_solver_policy"),
+        **_magnetization_order_fields(study),
         "fem_bb_preconditioner": study.get("fem_bb_preconditioner"),
         "fem_demag_accuracy_contract": validate_fem_demag_accuracy_contract(
             study.get("fem_demag_accuracy_contract"),
@@ -2116,6 +2135,11 @@ def build_builder_from_scene_document(
         "excitation_analysis": excitation_analysis,
     }
     builder.update(execution_intent)
+    defaults = study.get("mesh_defaults")
+    mesh = builder["mesh"]
+    if isinstance(defaults, Mapping) and isinstance(mesh, Mapping):
+        if not mesh.get("periodic_pair_ids") and defaults.get("periodic_pair_ids"):
+            builder["mesh"] = {**mesh, "periodic_pair_ids": defaults["periodic_pair_ids"]}
     if "shared_domain_mesh_source" in study:
         from fullmag.runtime.domain_mesh_source import validate_scene_domain_marker_owners
         source = validate_scene_domain_marker_owners(study["shared_domain_mesh_source"], scene.get("objects") or [])
@@ -2411,6 +2435,7 @@ def builder_overrides_from_scene_document(
             "precision": builder.get("requested_precision", "double"),
             "parallel_execution": parallel_execution,
         },
+        **_magnetization_order_fields(builder),
         "fem_bb_preconditioner": builder.get("fem_bb_preconditioner"),
         "fem_demag_solver_policy": (
             dict(builder.get("fem_demag_solver_policy"))

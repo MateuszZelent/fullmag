@@ -884,10 +884,19 @@ def _selected_context(args: argparse.Namespace) -> tuple[Any, dict[str, str], Bu
     return selected, identity, control
 
 
+def _validate_initial_pins(phase, development, runtime, kind):
+    if phase == "initial-development" and (
+        runtime != development or kind != FAILED_EXTERNAL_PREPARATION_KIND
+    ):
+        raise _fail("initial development needs identical attempts and a failed external preparation")
+
+
 def _runtime_phase(args: argparse.Namespace) -> str:
     phase = getattr(args, "runtime_phase", "iteration")
-    if not isinstance(phase, str) or phase not in {"iteration", "resume"}:
-        raise _fail("runtime phase must be iteration or resume")
+    if not isinstance(phase, str) or phase not in {"iteration", "resume", "initial-development"}:
+        raise _fail("unsupported runtime phase")
+    _validate_initial_pins(phase, args.attempt, args.iteration_attempt,
+                           getattr(args, "preparation_kind", FAILED_EXTERNAL_PREPARATION_KIND))
     return phase
 
 
@@ -957,6 +966,8 @@ def _build_proof(args: argparse.Namespace) -> dict[str, Any]:
     inputs = previous.get("inputs")
     if not isinstance(inputs, Mapping):
         raise _fail("retained development receipt has no immutable runtime inputs")
+    if runtime_phase == "initial-development" and inputs.get("source_root") != str(selected):
+        raise _fail("initial development source root differs from this checkout")
     image_id = inputs.get("image_id")
     if not isinstance(image_id, str) or IMAGE_RE.fullmatch(image_id) is None:
         raise _fail("retained development image identity is invalid")
@@ -1155,12 +1166,14 @@ def _build_proof(args: argparse.Namespace) -> dict[str, Any]:
 
 def _plan(proof: Mapping[str, object]) -> dict[str, object]:
     runtime_phase = proof.get("runtime_phase", "iteration")
-    if not isinstance(runtime_phase, str) or runtime_phase not in {"iteration", "resume"}:
+    if not isinstance(runtime_phase, str) or runtime_phase not in {"iteration", "resume", "initial-development"}:
         raise _fail("runtime phase in cancelled activation proof is invalid")
     cancellation = proof.get("cancellation")
     if not isinstance(cancellation, Mapping):
         raise _fail("cancelled preparation proof is missing")
     preparation_kind = _preparation_kind(cancellation)
+    _validate_initial_pins(runtime_phase, proof["previous"]["attempt"], proof["pin"]["attempt"],
+                           preparation_kind)
     stop_policy = _stop_policy(preparation_kind, str(proof["backend"]["Id"]))
     body: dict[str, object] = {
         "schema": PLAN_SCHEMA,
@@ -1330,7 +1343,9 @@ def _record_from_journal(journal: Mapping[str, object]) -> dict[str, object]:
         "solve_or_retry": False,
     }
     if "runtime_phase" in target:
-        if target["runtime_phase"] != "resume":
+        _validate_initial_pins(target["runtime_phase"], target["development_attempt"],
+                               target["iteration_attempt"], _preparation_kind(cancellation))
+        if target["runtime_phase"] not in {"resume", "initial-development"}:
             raise _fail("recovery record runtime phase is invalid")
         record["runtime_phase"] = target["runtime_phase"]
     if "previous_recovery" in plan:
