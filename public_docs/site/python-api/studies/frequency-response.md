@@ -5,7 +5,7 @@ doc_kind: reference
 audience: user
 owner: fullmag-public-docs
 last_updated: 2026-11-26
-reviewed_revision: da92726ae376918852609a3ac9723fc14ab1ca3a
+reviewed_revision: 3987b8ef098c9b03602352f29e54af4aec5c55e1
 ---
 
 (public-docs-python-api-studies-frequency-response)=
@@ -139,7 +139,8 @@ study.stages.add_frequency_response(
 | `FrequencyResponse.mechanical_damping_policy` | `str \| None` | `None` | $1$ | `ignore` or `include` with `include_mechanics=True` | Treatment of mechanical damping | Coupled FEM | `mechanical_damping_policy` |
 | `FrequencyResponse.dynamics` | `LLG` | `LLG()` | mixed | Typed `LLG` dynamics contract | Gyromagnetic ratio and reference dynamics contract | FEM CPU/GPU | `dynamics` |
 | `FrequencyResponseSolverPolicy.method` | `str \| None` | `None` | $1$ | One of `auto`, `dense_reference`, `schur_reduced`, `cpu_sparse_direct`, `gpu_sparse_direct`, `full_coupled_field_split`, `modal_reduced`, `gpu_operator_host_krylov`, `gpu_device_krylov` | Requested linear solver lane (`gpu_sparse_direct` selects factor-once GPU `cuDSS`) | FEM CPU/GPU | `solver_policy.method` |
-| `FrequencyResponseSolverPolicy.preconditioner` | `str \| None` | `None` | $1$ | One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras` (Bernstein options on FEM CPU only, RAS requires oneMKL) | Requested Krylov preconditioner | FEM CPU/GPU | `solver_policy.preconditioner` |
+| `FrequencyResponseSolverPolicy.preconditioner` | `str \| None` | `None` | $1$ | One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras`, `bernstein_poisson_fp32` (FEM CPU for Bernstein, oneMKL for RAS and FP32 factors) | Requested Krylov preconditioner | FEM CPU/GPU | `solver_policy.preconditioner` |
+| `FrequencyResponseSolverPolicy.preconditioner_workspace_bytes` | `int \| None` | `None` | B | Integer 1 to 68719476736 bytes for a coupled Poisson correction | Additional correction memory limit, default 5 GiB | FEM CPU double | `solver_policy.preconditioner_workspace_bytes` |
 | `FrequencyResponseSolverPolicy.rtol` | `float \| None` | `None` | $1$ | Finite and positive | Relative algebraic residual tolerance | FEM CPU/GPU | `solver_policy.rtol` |
 | `FrequencyResponseSolverPolicy.max_iterations` | `int \| None` | `None` | $1$ | Positive integer | Maximum Krylov iterations per frequency | FEM CPU/GPU | `solver_policy.max_iterations` |
 | `FrequencyResponseSolverPolicy.restart_iterations` | `int \| None` | `None` | $1$ | Positive integer $\le$ `max_iterations` | GMRES/FGMRES restart subspace dimension | FEM CPU/GPU | `solver_policy.restart_iterations` |
@@ -201,7 +202,7 @@ Use a single uniform magnetic body on the shared quadratic mesh.
 
 This experimental option uses oneMKL for local solves in RAM. Each
 core contains up to 400 magnetic coefficients and has one layer of
-overlap. The correction has a 5 GiB budget including estimated factor
+overlap. By default the correction has a 5 GiB budget including estimated factor
 storage. When only some factors fit, the solver rebuilds the others
 in RAM on every application. Check `bernstein_ras_cached_parts` and
 `bernstein_ras_refactor_count` to assess the extra work. Missing oneMKL
@@ -210,6 +211,33 @@ physical operator and GMRES bases need additional RAM.
 See {doc}`/numerical-methods/frequency-domain/response-solver` for how
 the overlap and the returned correction are defined.
 
+### Factor the coupled system once
+
+Select `solver_preconditioner="bernstein_poisson_fp32"` for one open
+P2/Q2 point on FEM CPU double with one material and air. The stage must
+use the automatic solver method. The right preconditioner factors the
+entire scaled complex magnetic and potential system once in single
+precision using oneMKL. The outer GMRES iteration, demagnetizing field
+and final residual checks use double precision. This is an explicit
+selection. Failure to factor the matrix stops the solve.
+
+Set `solver_preconditioner_workspace_bytes` on
+`study.stages.add_frequency_response` to change the additional memory
+allowance for any of the three coupled Poisson corrections. For example,
+`solver_preconditioner_workspace_bytes=8 * (1 << 30)` reserves 8 GiB
+for the correction. Omitting it retains 5 GiB. Host and job limits
+still apply. Account for the physical operator and GMRES separately.
+An insufficient budget stops preparation. The solver checks the
+oneMKL estimate after symbolic analysis and before numeric factorization.
+
+Check `bernstein_poisson_budget_bytes` against the requested allowance.
+The global method reports `bernstein_fp32_factor_count` equal to one,
+`bernstein_fp32_apply_count` equal to the number of right corrections,
+and `bernstein_fp32_dofs` equal to twice the active magnetic count
+plus the free potential count. The factor and peak estimates are
+`bernstein_fp32_factor_bytes` and `bernstein_fp32_peak_estimate_bytes`.
+Measure the resident memory of the process separately.
+
 ### Verify the selected correction
 
 | Requested `solver_preconditioner` | Expected `resolved_solver_preconditioner` |
@@ -217,6 +245,7 @@ the overlap and the returned correction are defined.
 | `bernstein_two_level` | `bernstein_p2_p1_gs_right` |
 | `bernstein_poisson` | `bernstein_poisson_right` |
 | `bernstein_poisson_ras` | `bernstein_poisson_ras_right` |
+| `bernstein_poisson_fp32` | `bernstein_poisson_fp32_right` |
 
 Require a positive `right_preconditioner_apply_count` and a converged
 residual. For mapped CPU solves inspect `moment_residual` in the
@@ -346,6 +375,7 @@ Status: Frequency-response stage authoring, FMR susceptibility sweeps, peak extr
 | Swept FMR curve, resonance peaks, & complex susceptibility detail | `Analysis Plots` (`FmrResponseSweepInspectorPanel`, `FmrPeakInspector`, `FrequencyDomainResponseChart`) | `inspection-only` | Readback from `/v2/sessions/current/analysis/frequency-response/*` and `SolutionSet` artifacts |
 | Driven spatial response field & harmonic phase playback in 3D | `3D Viewport` (`ModeVisualizationInspectorPanel`) | `inspection-only` | `analysis.frequency-response.plot-response-field-3d` and `analysis.frequency-domain.set-3d-phase` |
 | `solver_preconditioner` | `Stages → Frequency Response → Preconditioner` | `partial` | Apply the draft and verify the resolved method in the solver diagnostics |
+| `solver_preconditioner_workspace_bytes` | `Stages → Frequency Response → Linear System Solver & Outputs → Workspace limit (bytes)` | `partial` | Select a coupled Poisson correction, enter whole bytes and apply. Clear the field to restore 5 GiB. |
 | Solver policy parameters without a named UI field | `Model Explorer -> Stages -> Add stage -> Frequency Response` | `Python-only` | Authored in Python |
 
 ```{image} /_static/images/ui/charts-dispersion-and-fmr-spectrum.png
@@ -370,9 +400,9 @@ Frontend source owners: `apps/control-room/src/modules/inspector/inspectors/stud
 | --- | --- | --- | --- | --- |
 | RAS request | `crates/fullmag-ir/src/study.rs` | `FrequencyResponsePreconditionerIR` | Preserve the explicit RAS choice independently of the solver method. | IR round trip |
 | Plan preservation | `crates/fullmag-plan/src/tests.rs` | `mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve` | Check the requested correction on a shared P2 airbox. | Planner contract test |
-| Frequency-response study parameters and IR lowering | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/da92726ae376918852609a3ac9723fc14ab1ca3a/packages/fullmag-py/src/fullmag/model/study.py#L3087) | `class FrequencyResponse` | Frequency-response study parameters and IR lowering | API contract and lowering tests |
-| Frequency-response solver policy validation and lowering | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/da92726ae376918852609a3ac9723fc14ab1ca3a/packages/fullmag-py/src/fullmag/model/study.py#L261) | `class FrequencyResponseSolverPolicy` | Frequency-response solver policy validation and lowering | API contract and lowering tests |
-| Stage specification and builder | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/da92726ae376918852609a3ac9723fc14ab1ca3a/packages/fullmag-py/src/fullmag/world.py#L5090) | `class FrequencyResponseStageSpec` | Stage-first frequency-response specification | API contract and lowering tests |
-| Stage authoring entrypoint | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/da92726ae376918852609a3ac9723fc14ab1ca3a/packages/fullmag-py/src/fullmag/world.py#L8212) | `add_frequency_response` | Stage-first authoring entrypoint on `StudyStagesBuilder` | API contract and lowering tests |
-| Planner frequency-response lowering | [`crates/fullmag-plan/src/fem.rs`](https://github.com/MateuszZelent/fullmag/blob/da92726ae376918852609a3ac9723fc14ab1ca3a/crates/fullmag-plan/src/fem.rs#L9403) | `plan_fem_frequency_response` | Lowers `FrequencyResponse` IR into `FemFrequencyResponsePlanIR` | Planner contract tests |
-| Native FEM driven response solver | [`backends/fem/src/frequency_domain/driven_response_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/da92726ae376918852609a3ac9723fc14ab1ca3a/backends/fem/src/frequency_domain/driven_response_solver.cpp#L18810) | `solve_driven_frequency_response` | Executes FEM harmonic response sweep and residual verification | Native frequency-domain tests |
+| Frequency-response study parameters and IR lowering | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/study.py#L3108) | `class FrequencyResponse` | Frequency-response study parameters and IR lowering | API contract and lowering tests |
+| Frequency-response solver policy validation and lowering | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/model/study.py#L277) | `class FrequencyResponseSolverPolicy` | Frequency-response solver policy validation and lowering | API contract and lowering tests |
+| Stage specification and builder | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/world.py#L5090) | `class FrequencyResponseStageSpec` | Stage-first frequency-response specification | API contract and lowering tests |
+| Stage authoring entrypoint | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/packages/fullmag-py/src/fullmag/world.py#L8217) | `add_frequency_response` | Stage-first authoring entrypoint on `StudyStagesBuilder` | API contract and lowering tests |
+| Planner frequency-response lowering | [`crates/fullmag-plan/src/fem.rs`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/crates/fullmag-plan/src/fem.rs#L9403) | `plan_fem_frequency_response` | Lowers `FrequencyResponse` IR into `FemFrequencyResponsePlanIR` | Planner contract tests |
+| Native FEM driven response solver | [`backends/fem/src/frequency_domain/driven_response_solver.cpp`](https://github.com/MateuszZelent/fullmag/blob/3987b8ef098c9b03602352f29e54af4aec5c55e1/backends/fem/src/frequency_domain/driven_response_solver.cpp#L18830) | `solve_driven_frequency_response` | Executes FEM harmonic response sweep and residual verification | Native frequency-domain tests |
