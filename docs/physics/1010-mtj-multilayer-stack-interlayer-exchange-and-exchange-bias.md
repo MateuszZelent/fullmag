@@ -2,7 +2,7 @@
 
 - **Status:** Draft — implementation-blocking normative physics contract (Phase 2 MTJ specification; M1.1 FDM and M2.1/M2.2e FEM FP64 `implemented_partial`)
 - **Owners:** Fullmag core
-- **Last updated:** 2026-12-04
+- **Last updated:** 2026-12-26
 - **Related physics notes:** `docs/physics/llg_conventions.md`, `docs/physics/0101-swept-mesh-through-thickness.md`, `docs/physics/0104-material-regions-parameter-fields-and-interface-couplings.md`, `docs/physics/0106-fem-mixed-prism-pyramid-shared-domain.md`, `docs/physics/0406-thermal-noise.md`, `docs/physics/0421-fdm-multilayer-convolution-demag.md`, `docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md`, `docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md`
 - **Related ADRs and specs:** `docs/adr/0088-mtj-tunnel-barrier-and-multilayer-interface-architecture.md`, `docs/specs/mtj-dynamics-runtime-contract-v1.md`, `docs/architecture/backend-golden-masterplan.md`
 - **Formula versions:** `interlayer_exchange_bilinear_biquadratic.fullmag.v1`, `exchange_bias_unidirectional.fullmag.v1`, `exchange_bias_rotatable_af.fullmag.v1`, `interfacial_pma_vcma.fullmag.v1`, `voronoi_granular_field.v1`
@@ -224,8 +224,37 @@ geometry and FEM certificate checks as B. The planner records the bracket,
 weight, effective constants and SHA-256 of the inline series. Both solvers
 receive the ordinary constant pair for this fixed geometry. The energy,
 field and Hessian therefore use identical coefficients on CPU and GPU.
-Spatial maps and derivatives with respect to a moving boundary require
-separate operators. A material name alone never selects a calibration.
+
+**Spatial Ru thickness (C03).** The reference conductor still fills the measured
+gap and must satisfy the B checks. A static map describes local effective
+thickness for IEC only, in metres in the global XY frame. It does not move
+the mesh, the dipolar sources or a transport boundary. No derivative with
+respect to a moving boundary is included. A separate height-resolved geometry
+would be needed for such effects. A material name alone never selects a series.
+
+Use `ru_thickness_map.v1` with strictly increasing `x_m`, `y_m` and row-major
+`values_m[y][x]`. For `piecewise_constant`, coordinates are bin edges, with
+right ownership at an internal edge and the last edge included. For
+`bilinear`, coordinates are the sample nodes. Interpolate the thickness
+first, then apply Eq. {eq}`eq-1010-iec-table` to each coefficient. The
+calibration must cover every supplied thickness. The map must cover the
+entire active interface. Neither spatial nor thickness extrapolation is valid.
+
+```{math}
+:label: eq-1010-iec-map
+E = -\sum_{p,q} A_p w_q [J_1(d_{pq})c_{pq}+J_2(d_{pq})c_{pq}^2],\quad
+c_{pq}=\mathbf m^-_{pq}\cdot\mathbf m^+_{pq}.
+```
+
+FDM samples each active overlap rectangle at its centre with unit weight.
+FEM samples each matching pair of projected triangles at the six points of
+the existing degree-four [Dunavant rule](https://doi.org/10.1002/nme.1620210612).
+The local field uses the same weighted $J_1+2J_2 c$ at each point on both
+traces. Linearization also retains the local $2J_2\,\delta c$ term.
+Quadrature with a spatial coefficient is an approximation. Align steps with
+the mesh and check convergence on refinement. A symmetric sign-changing
+map can cancel the total energy and layer torque while local fields remain
+nonzero. Substituting spatial means would lose this response.
 
 An example of a specific room-temperature reference is the sputtered
 Ni81Fe19(30 nm)/Ru/Ni81Fe19(30 nm) series in
@@ -639,6 +668,8 @@ All implementations strictly obey `docs/architecture/backend-golden-masterplan.m
 | `ir-coupling-kind` | `crates/fullmag-ir/src/model.rs` | `CouplingKindIR` | `ProblemIR` enum holding `Exchange`, `Rkky`, and `InterlayerExchange` | All 4 lanes (IR) | `implemented_ir_only` |
 | `ir-material-field` | `crates/fullmag-ir/src/model.rs` | `MaterialParameterFieldIR` | `ProblemIR` enum for spatial material parameter fields (`Sampled` currently blocked) | All 4 lanes (IR) | `implemented_ir_only` |
 | `iec-binding-v1` | `crates/fullmag-ir/src/model.rs` | `IecBindingIR` | Validate the alias and conductor identity | FDM and FEM, CPU and GPU | `implemented_ir_only` |
+| `iec-spatial` | `crates/fullmag-ir/src/iec_map.rs` | `IecThicknessMapIR` | Validate the map and sample local Ru thickness in global XY | FDM and FEM, CPU and GPU | `implemented_partial` |
+| `iec-sampling` | `crates/fullmag-plan/src/iec_spatial.rs` | `resolve_spatial` | Evaluate the table at overlap centres or six facet quadrature points | FDM and FEM, CPU and GPU | `implemented_partial` |
 | `iec-table` | `crates/fullmag-ir/src/iec_table.rs` | `IecTableIR` | Validate a series, resolve the two coefficients and bound their signs | FDM and FEM, CPU and GPU | `implemented_partial` |
 | `iec-table-test` | `crates/fullmag-plan/src/mtj/rkky_tests.rs` | `c01_table_knots_uncertainty_and_domain` | Verify piecewise-linear interpolation and bounds | All 4 lanes (planner) | `contract_test` |
 | `iec-spacer-volume` | `crates/fullmag-plan/src/iec_spacer.rs` | `resolve` | Bind the physical gap, footprint and certified FEM volume | FDM and FEM, CPU and GPU | `implemented_partial` |

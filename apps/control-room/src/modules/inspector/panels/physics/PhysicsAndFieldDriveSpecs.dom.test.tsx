@@ -1169,7 +1169,17 @@ describe("Physics, Transport, Spin & FieldDrive Specs (Wave 4 Parity)", () => {
     );
   });
 
-  it("preserves the inline Ru table on an enabled-state patch and hides constant defaults", async () => {
+  it.each([false, true])("preserves the Ru table on an enabled-state patch (map=%s)", async (mapped) => {
+    const coupling = mocks.sceneData.couplings.find((c) => c.coupling_id === "cpl-ru")!;
+    const original = coupling.parameters;
+    if (mapped && original.kind === "interlayer_exchange_table") {
+      coupling.parameters = { ...original, binding: { ...original.binding,
+        spacer: { object_id: "nm", material: "Ru", thickness_map: {
+          version: "ru_thickness_map.v1", interpolation: "piecewise_constant",
+          x_m: [-1e-8, 0, 1e-8], y_m: [-1e-8, 1e-8], values_m: [[5e-10, 1e-9]],
+        } },
+      } };
+    }
     mounted = mountWave4TestElement(
       <CouplingInspectorPanel selection={{
         kind: "physics.coupling", label: "cpl-ru", objectId: null,
@@ -1178,7 +1188,8 @@ describe("Physics, Transport, Spin & FieldDrive Specs (Wave 4 Parity)", () => {
           nodeId: "model:physics:couplings:cpl-ru", type: "physics-coupling" },
       }} />,
     );
-    expect(mounted.host.textContent).toContain("Ru thickness table");
+    expect(mounted.host.textContent).toContain(mapped ? "Ru thickness map" : "Ru thickness table");
+    if (mapped) expect(mounted.host.textContent).toContain("1 × 2 (Y × X), piecewise_constant");
     expect(mounted.host.textContent).toContain("synthetic-ru");
     expect(mounted.host.textContent).not.toContain("Bilinear interlayer constant");
     const toggle = findElement(mounted.host, (el) => el.getAttribute("role") === "switch");
@@ -1188,9 +1199,10 @@ describe("Physics, Transport, Spin & FieldDrive Specs (Wave 4 Parity)", () => {
     await act(async () => { apply?.dispatchEvent(new TestEvent("click", { bubbles: true })); });
     expect(mocks.patchCoupling).toHaveBeenCalledWith(
       "cpl-ru", expect.objectContaining({ enabled: false, kind: "interlayer_exchange",
-        parameters: mocks.sceneData.couplings.find((c) => c.coupling_id === "cpl-ru")?.parameters }),
+        parameters: coupling.parameters }),
       expect.objectContaining({ baseRevision: 44 }),
     );
+    coupling.parameters = original;
   });
 
   it("preserves coupling_kind='exchange', surface endpoints, parameters.scale, capability_policy, and mesh diagnostics", async () => {

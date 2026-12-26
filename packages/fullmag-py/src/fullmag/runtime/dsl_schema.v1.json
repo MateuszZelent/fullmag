@@ -17181,19 +17181,19 @@
           "required": true
         },
         {
-          "annotation": "float",
+          "annotation": "float | None",
           "control": "quantity",
+          "default_repr": "None",
           "kind": "positional_or_keyword",
           "meaning": "Bilinear interlayer exchange coupling energy per unit area in J/m^2.",
           "name": "J1",
-          "required": true,
+          "required": false,
           "unit": "J/m^2"
         },
         {
-          "annotation": "float",
+          "annotation": "float | None",
           "control": "quantity",
-          "default": 0.0,
-          "default_repr": "0.0",
+          "default_repr": "None",
           "kind": "positional_or_keyword",
           "meaning": "Biquadratic interlayer exchange coupling energy per unit area in J/m^2.",
           "name": "J2",
@@ -17238,6 +17238,52 @@
           "kind": "positional_or_keyword",
           "meaning": "Capability policy parameter for InterlayerExchangeCoupling (str).",
           "name": "capability_policy",
+          "required": false
+        },
+        {
+          "annotation": "dict[str, object] | None",
+          "control": "expression",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Inline iec_table.v1 Ru series in m and J/m2. Requires a spacer and excludes J1 and J2.",
+          "name": "law",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Spacer parameter for InterlayerExchangeCoupling (str | None).",
+          "name": "spacer",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Spacer material parameter for InterlayerExchangeCoupling (str | None).",
+          "name": "spacer_material",
+          "required": false
+        },
+        {
+          "annotation": "float | None",
+          "control": "quantity",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Spacer thickness m parameter for InterlayerExchangeCoupling (m).",
+          "name": "spacer_thickness_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "annotation": "dict[str, object] | None",
+          "control": "expression",
+          "default_repr": "field(default=None, kw_only=True)",
+          "kind": "positional_or_keyword",
+          "meaning": "Optional ru_thickness_map.v1 grid in global XY (m). Interpolate thickness before applying the Ru law.",
+          "name": "spacer_thickness_map",
           "required": false
         }
       ],
@@ -46709,6 +46755,15 @@
           "validation": "Positive and consistent with the physical gap"
         },
         {
+          "annotation": "dict[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Optional ru_thickness_map.v1 grid in global XY (m). Interpolate thickness before applying the Ru law.",
+          "name": "spacer_thickness_map",
+          "required": false
+        },
+        {
           "annotation": "str | None",
           "control": "text",
           "default_repr": "None",
@@ -56570,6 +56625,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "da75b38216a07dc419ea9699c90f3e74e87405f1533d1e7180d6049a8261f44b",
+  "schema_sha256": "2382c879ca4887b1d52ebd3b8e1dc9d10fbeb677b5ce1b7122aa41c4906000e8",
   "schema_version": "dsl_schema.v1"
 }
