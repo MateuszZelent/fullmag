@@ -10610,6 +10610,7 @@ fn fem_gpu_thermal_noise_plans_fixed_heun_and_rejects_adaptive_rk45() {
     assert_eq!(
         fem.thermal_seed_config,
         Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::SystemEntropy,
             seed: None,
         })
@@ -10832,6 +10833,7 @@ fn multilayer_planner_rejects_thermal_noise_until_rhs_coverage_exists() {
     assert_eq!(
         ml.thermal_seed_config,
         Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::SystemEntropy,
             seed: None,
         })
@@ -10852,6 +10854,7 @@ fn multilayer_planner_rejects_thermal_noise_until_rhs_coverage_exists() {
     assert_eq!(
         ml_term.thermal_seed_config,
         Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(77),
         })

@@ -4164,6 +4164,7 @@ mod adaptive_batch_tests {
         let mut thermal = plan.clone();
         thermal.temperature = Some(300.0);
         thermal.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(0x5a17),
         });

@@ -5643,6 +5643,7 @@ pub(crate) fn plan_fem(
                     errors.push("ThermalNoise seed must be positive; use system entropy for an unspecified seed".to_string());
                 }
                 thermal_seed_config = Some(ThermalSeedConfig {
+                    runtime_stream: None,
                     policy: if seed.is_some() {
                         SeedPolicy::Fixed
                     } else {
@@ -5711,6 +5712,7 @@ pub(crate) fn plan_fem(
     }
     if thermal_temperature.is_some_and(|t| t > 0.0) && thermal_seed_config.is_none() {
         thermal_seed_config = Some(ThermalSeedConfig {
+            runtime_stream: None,
             policy: SeedPolicy::SystemEntropy,
             seed: None,
         });

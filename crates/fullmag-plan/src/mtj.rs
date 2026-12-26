@@ -4719,6 +4719,7 @@ mod tests {
         assert_eq!(
             thermal_ml.thermal_seed_config,
             Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::SystemEntropy,
                 seed: None,
             })
@@ -6322,6 +6323,7 @@ mod tests {
         assert_eq!(
             therm_fem_plan.thermal_seed_config,
             Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::SystemEntropy,
                 seed: None,
             })

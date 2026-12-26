@@ -2917,6 +2917,7 @@ pub(crate) fn plan_fdm(
         .temperature
         .filter(|temperature| *temperature > 0.0)
         .map(|_| ThermalSeedConfig {
+            runtime_stream: None,
             policy: SeedPolicy::SystemEntropy,
             seed: None,
         });
@@ -3008,6 +3009,7 @@ pub(crate) fn plan_fdm(
                     );
                 }
                 thermal_seed_config = Some(ThermalSeedConfig {
+                    runtime_stream: None,
                     policy: if seed.is_some() {
                         SeedPolicy::Fixed
                     } else {
@@ -5992,6 +5994,7 @@ pub(crate) fn plan_fdm_multilayer(
                     );
                 }
                 thermal_seed_config = Some(ThermalSeedConfig {
+                    runtime_stream: None,
                     policy: if seed.is_some() {
                         SeedPolicy::Fixed
                     } else {
@@ -6004,6 +6007,7 @@ pub(crate) fn plan_fdm_multilayer(
     }
     if thermal_temperature.is_some_and(|t| t > 0.0) && thermal_seed_config.is_none() {
         thermal_seed_config = Some(ThermalSeedConfig {
+            runtime_stream: None,
             policy: SeedPolicy::SystemEntropy,
             seed: None,
         });

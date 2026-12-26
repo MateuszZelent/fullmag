@@ -15921,6 +15921,7 @@ mod tests {
         if let BackendPlanIR::Fem(fem_plan) = &mut exec_plan.backend_plan {
             fem_plan.temperature = Some(300.0);
             fem_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::SystemEntropy,
                 seed: None,
             });
@@ -15942,6 +15943,7 @@ mod tests {
         if let BackendPlanIR::FdmMultilayer(ml_plan) = &mut exec_plan.backend_plan {
             ml_plan.temperature = Some(300.0);
             ml_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::SystemEntropy,
                 seed: None,
             });

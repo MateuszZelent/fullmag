@@ -8050,6 +8050,7 @@ mod tests {
         if thermal {
             plan.temperature = Some(300.0);
             plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::Fixed,
                 seed: Some(0x5a17),
             });

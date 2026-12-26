@@ -19111,6 +19111,7 @@ mod tests {
         assert_eq!(resolve_fem_thermal_seed_with(None, None, || 123), None);
         assert_eq!(resolve_fem_thermal_seed_with(Some(0.0), None, || 123), None);
         let fixed = fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(42),
         };
@@ -19119,6 +19120,7 @@ mod tests {
             Some(42)
         );
         let entropy_cfg = fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::SystemEntropy,
             seed: None,
         };

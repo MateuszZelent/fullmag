@@ -7184,6 +7184,7 @@ mod tests {
         plan.enable_demag = true;
         plan.temperature = Some(321.0);
         plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(77),
         });
@@ -12003,6 +12004,7 @@ mod tests {
         let thermal_plan = FdmPlanIR {
             temperature: Some(300.0),
             thermal_seed_config: Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::SystemEntropy,
                 seed: None,
             }),
@@ -12079,6 +12081,7 @@ mod tests {
             "thermal_entropy" => {
                 plan.temperature = Some(300.0);
                 plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                    runtime_stream: None,
                     policy: fullmag_ir::SeedPolicy::SystemEntropy,
                     seed: None,
                 });
@@ -12244,6 +12247,7 @@ mod tests {
             let mut baseline_plan = plan.clone();
             if case == "thermal_entropy" {
                 baseline_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                    runtime_stream: None,
                     policy: fullmag_ir::SeedPolicy::Fixed,
                     seed: Some(checkpoint.thermal_seed),
                 });
