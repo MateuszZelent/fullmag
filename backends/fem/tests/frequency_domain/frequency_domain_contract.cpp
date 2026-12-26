@@ -4,6 +4,7 @@
 
 #include "frequency_domain/frequency_domain_contract.hpp"
 #include "frequency_domain/anisotropy_operator.hpp"
+#include "frequency_domain/checked_extent.hpp"
 #include "frequency_domain/driven_response_solver.hpp"
 #include "frequency_domain/dense_full_coupled_oracle.hpp"
 #include "frequency_domain/equilibrium_state.hpp"
@@ -44,9 +45,12 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #ifndef FULLMAG_FEM_WITH_SLEPC
 #define FULLMAG_FEM_WITH_SLEPC 0
@@ -7269,6 +7273,115 @@ void full_coupled_field_split_prototype_improves_residual_and_reuses_poisson_set
     check(
         result_256.poisson_solve_count >= result_256.completed_iterations,
         "256-iteration field-split solve reports Poisson reuse applications");
+}
+
+void production_cpu_preflights_the_active_gmres_bases()
+{
+    using Status = fd::FrequencyDomainStatus;
+    constexpr auto restart = fd::kMaxFrequencyDomainKrylovRestartDimension;
+    constexpr auto limit = std::min<std::uint64_t>(
+        fd::kMaxFrequencyDomainWorkspaceBytes, std::numeric_limits<std::size_t>::max());
+    // At this dimension each basis fits but the two together exceed the cap.
+    constexpr auto n = 2 * (limit / (4 * sizeof(double) * (2 * restart + 1)) + 1);
+    static_assert(n * 2 * sizeof(double) * (restart + 1) <= limit);
+    static_assert(n * 2 * sizeof(double) * (2 * restart + 1) > limit);
+    static_assert(n * 2 * sizeof(double) * (2 * restart - 1) <= limit);
+    const double frequency = 1.;
+    const std::vector<double> drive(n, 1.);
+    fd::ProductionCpuDrivenResponseProblem problem{};
+    problem.tangent_dof_count = n;
+    problem.frequencies_hz = &frequency;
+    problem.frequency_count = 1;
+    problem.drive_real = drive.data();
+    problem.apply_stiffness = apply_diagonal_stiffness;
+    problem.apply_mass = apply_diagonal_mass;
+    problem.max_iterations = problem.restart_iterations = restart;
+    problem.apply_right_preconditioner =
+        [](void *, double, const double *, double *, std::uint64_t, char *) { return Status::operator_error; };
+    // Always stop before any Krylov allocation, including on a broken build.
+    int projections = 0;
+    problem.project_block_user_data = &projections;
+    problem.project_block = [](void *user, const double *, double *, std::uint64_t, char *) {
+        ++(*static_cast<int *>(user));
+        return Status::interrupted;
+    };
+    fd::ProductionCpuDrivenResponseResult result{};
+    const auto solve = [&]() { return fd::solve_production_cpu_driven_response(problem, &result); };
+    check(solve() == Status::validation_error && contains(result.error_message, "GMRES basis") &&
+              projections == 0 && result.completed_frequency_count == 0,
+          "combined GMRES basis extent must reject before any callback");
+    problem.max_iterations = restart - 1;
+    check(solve() == Status::interrupted && projections == 1,
+          "preflight respects the effective restart bounded by max iterations");
+    problem.max_iterations = restart;
+    problem.apply_right_preconditioner = nullptr;
+    check(solve() == Status::interrupted && projections == 2,
+          "plain GMRES does not reserve a second basis");
+}
+
+void production_cpu_converts_allocation_failures_to_status()
+{
+    using Status = fd::FrequencyDomainStatus;
+    const double frequencies[] = {1., 2.}, diagonal[] = {1., 1.}, mass[] = {0., 0.};
+    const double drive[] = {1., 0.}, moments[] = {1.e-22};
+    double x[] = {42., 42., 42., 42.}, y[] = {42., 42., 42., 42.};
+    DiagonalProductionOperator op{diagonal, mass, 2};
+    fd::ProductionCpuMomentDiagnostics metrics{};
+    metrics.control_moments_am2 = moments;
+    metrics.node_count = 1;
+    metrics.dynamic_demag_apply_count = &op.stiffness_call_count;
+    fd::ProductionCpuDrivenResponseProblem problem{};
+    problem.tangent_dof_count = 2;
+    problem.frequencies_hz = frequencies;
+    problem.frequency_count = 1;
+    problem.drive_real = drive;
+    problem.apply_stiffness = apply_diagonal_stiffness;
+    problem.apply_mass = apply_diagonal_mass;
+    problem.operator_user_data = &op;
+    problem.max_iterations = problem.restart_iterations = 2;
+    problem.out_response_real = x;
+    problem.out_response_imag = y;
+    problem.response_capacity = 4;
+    problem.moment_diagnostics = &metrics;
+    // Trigger a real pilot with a harmful probe, then inject allocation
+    // failure beneath GMRES without replacing the process allocator.
+    problem.auto_disable_harmful_right_preconditioner = true;
+    problem.right_preconditioner_auto_pilot_iterations = 1;
+    problem.right_preconditioner_user_data = &op;
+    problem.apply_right_preconditioner =
+        [](void *user, double, const double *in, double *out, std::uint64_t n, char *) {
+            auto &state = *static_cast<DiagonalProductionOperator *>(user);
+            if (++state.preconditioner_call_count == 2) {
+                throw std::bad_alloc{};
+            }
+            for (std::uint64_t i = 0; i < 2 * n; ++i) out[i] = -in[i];
+            return Status::ok;
+        };
+    fd::ProductionCpuDrivenResponseResult result{};
+    static_assert(noexcept(fd::solve_production_cpu_driven_response(problem, &result)));
+    const auto solve = [&]() { return fd::solve_production_cpu_driven_response(problem, &result); };
+    check(solve() == Status::operator_error && contains(result.error_message, "memory allocation failed") &&
+              op.preconditioner_call_count == 2 && result.completed_frequency_count == 0 &&
+              !result.right_preconditioner_auto_disabled && !metrics.points.at(0).available &&
+              x[0] == 42. && y[0] == 42.,
+          "failed pilot allocation cannot terminate, fall back or publish a point");
+    problem.apply_right_preconditioner = nullptr;
+    problem.frequency_count = 2;
+    problem.progress_callback = [](void *, const fd::ProductionCpuDrivenResponseProgress &progress) {
+        if (progress.frequency_index == 1) {
+            throw std::length_error("injected impossible extent");
+        }
+    };
+    check(solve() == Status::validation_error && contains(result.error_message, "length") &&
+              result.completed_frequency_count == 1 && metrics.points.at(0).accepted &&
+              !metrics.points.at(1).available && x[0] == 1. && y[0] == 0. &&
+              x[2] == 42. && y[2] == 42.,
+          "vector length failure preserves the previous completed point only");
+    problem.progress_callback = nullptr;
+    check(solve() == Status::ok && result.completed_frequency_count == 2 &&
+              result.error_message[0] == '\0' && metrics.points.at(1).accepted &&
+              x[2] == 1. && y[2] == 0.,
+          "a subsequent solve returns a fresh, accepted response");
 }
 
 void production_cpu_reports_per_point_moment_norm_without_changing_gmres()
@@ -18639,6 +18752,8 @@ int main()
     modal_basis_completeness_certificate_gates_modal_response_use();
     full_coupled_field_split_prototype_improves_residual_and_reuses_poisson_setup();
     production_cpu_matrix_free_solver_solves_diagonal_harmonic_response();
+    production_cpu_preflights_the_active_gmres_bases();
+    production_cpu_converts_allocation_failures_to_status();
     production_cpu_reports_per_point_moment_norm_without_changing_gmres();
     production_cpu_matrix_free_solver_skips_zero_initial_residual_operator();
     production_cpu_matrix_free_solver_solves_complex_drive();

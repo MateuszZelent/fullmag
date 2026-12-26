@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <vector>
 
 namespace fullmag::fem::frequency_domain {
@@ -89,7 +91,7 @@ bool all_zero(const double *values, std::uint64_t count) noexcept
 
 void append_residual_history(
     std::vector<double> &history,
-    double relative_residual) noexcept
+    double relative_residual)
 {
     if (!std::isfinite(relative_residual)) {
         return;
@@ -186,7 +188,7 @@ FrequencyDomainStatus project_block_vector(
     const double *input,
     std::vector<double> &workspace,
     double *output,
-    char error_message[128]) noexcept
+    char error_message[128])
 {
     std::uint64_t block_count = 0;
     std::size_t block_bytes = 0;
@@ -256,7 +258,7 @@ void publish_progress(
     double frequency_hz,
     double residual_l2,
     double relative_residual_l2,
-    bool converged) noexcept
+    bool converged)
 {
     if (problem.progress_callback == nullptr) {
         return;
@@ -332,7 +334,7 @@ FrequencyDomainStatus apply_right_preconditioner(
     const double *input,
     std::vector<double> &workspace,
     double *output,
-    char error_message[128]) noexcept
+    char error_message[128])
 {
     std::uint64_t block_count = 0;
     std::size_t block_size = 0;
@@ -376,6 +378,39 @@ FrequencyDomainStatus apply_right_preconditioner(
     return FrequencyDomainStatus::ok;
 }
 
+// GMRES stores one real/imaginary pair per column of V and, only for a
+// right-preconditioned run, a second pair per column of Z. Both bases
+// coexist. Check the sum before allocating either one.
+struct GmresBasisExtent {
+    std::size_t basis = 0;
+    std::size_t preconditioned = 0;
+};
+
+bool checked_gmres_bases(
+    std::uint64_t block_count,
+    std::uint64_t restart,
+    bool right_preconditioned,
+    GmresBasisExtent &extent,
+    char error_message[128]) noexcept
+{
+    std::uint64_t columns = 0, v = 0, z = 0, total = 0;
+    std::size_t bytes = 0;
+    if (!checked_add_u64(restart, 1, columns) ||
+        !checked_mul_u64(columns, block_count, v) ||
+        (right_preconditioned && !checked_mul_u64(restart, block_count, z)) ||
+        !checked_add_u64(v, z, total) ||
+        !checked_to_size_t(v, extent.basis) || !checked_to_size_t(z, extent.preconditioned)) {
+        copy_error(error_message, "production CPU frequency response GMRES basis extent overflows");
+        return false;
+    }
+    if (checked_bytes_limited(total, sizeof(double), kMaxFrequencyDomainWorkspaceBytes, bytes) !=
+        CheckedExtentStatus::ok) {
+        copy_error(error_message, "production CPU frequency response GMRES basis storage exceeds workspace limit. Reduce restart.");
+        return false;
+    }
+    return true;
+}
+
 struct GmresKrylovWorkspace {
     std::vector<double> basis;
     std::vector<double> preconditioned_basis;
@@ -400,20 +435,22 @@ struct GmresKrylovWorkspace {
     }
 
     void ensure_gmres_buffers(
-        std::size_t basis_size,
-        std::size_t preconditioned_basis_size,
-        bool need_preconditioned_basis,
+        const GmresBasisExtent &extent,
         std::size_t hessenberg_size,
         std::size_t restart_size,
         std::size_t restart_plus_one_size,
         std::size_t block_size)
     {
-        if (basis.size() < basis_size) {
-            basis.resize(basis_size, 0.0);
+        // Pilot buffers contain scratch only. Release undersized storage
+        // before growth to avoid retaining old bases during reallocation.
+        if (basis.capacity() < extent.basis) {
+            std::vector<double>().swap(basis);
         }
-        if (need_preconditioned_basis && preconditioned_basis.size() < preconditioned_basis_size) {
-            preconditioned_basis.resize(preconditioned_basis_size, 0.0);
+        if (!extent.preconditioned || preconditioned_basis.capacity() < extent.preconditioned) {
+            std::vector<double>().swap(preconditioned_basis);
         }
+        basis.resize(extent.basis);
+        preconditioned_basis.resize(extent.preconditioned);
         if (h.size() < hessenberg_size) {
             h.resize(hessenberg_size, 0.0);
         }
@@ -448,7 +485,7 @@ FrequencyDomainStatus apply_block_operator(
     std::vector<double> &mass_workspace,
     std::vector<double> &projection_workspace,
     GmresKrylovWorkspace &krylov_workspace,
-    char error_message[128]) noexcept
+    char error_message[128])
 {
     const std::uint64_t n = problem.tangent_dof_count;
     std::uint64_t block_count = 0;
@@ -674,7 +711,7 @@ FrequencyDomainStatus compute_residual(
     std::vector<double> &projection_workspace,
     GmresKrylovWorkspace &krylov_workspace,
     double &residual_l2,
-    char error_message[128]) noexcept
+    char error_message[128])
 {
     std::uint64_t block_count = 0;
     if (!checked_mul_u64(problem.tangent_dof_count, 2, block_count)) {
@@ -723,7 +760,7 @@ FrequencyDomainStatus compute_right_preconditioner_probe(
     GmresKrylovWorkspace &krylov_workspace,
     double &probe_residual_l2,
     double &probe_relative_residual_l2,
-    char error_message[128]) noexcept
+    char error_message[128])
 {
     std::uint64_t block_count = 0;
     if (!checked_mul_u64(problem.tangent_dof_count, 2, block_count)) {
@@ -831,7 +868,7 @@ FrequencyDomainStatus solve_frequency_gmres(
     std::uint64_t &iteration_count,
     std::vector<double> &relative_residual_history,
     char error_message[128],
-    bool *final_residual_recomputed = nullptr) noexcept
+    bool *final_residual_recomputed = nullptr)
 {
     if (final_residual_recomputed) *final_residual_recomputed = false;
     const std::uint64_t n = problem.tangent_dof_count;
@@ -840,13 +877,9 @@ FrequencyDomainStatus solve_frequency_gmres(
         std::min(problem.restart_iterations, problem.max_iterations));
     std::uint64_t block_count = 0;
     std::uint64_t restart_plus_one = 0;
-    std::uint64_t basis_count = 0;
-    std::uint64_t preconditioned_basis_count = 0;
     std::uint64_t hessenberg_count = 0;
     if (!checked_mul_u64(n, 2, block_count) ||
         !checked_add_u64(restart, 1, restart_plus_one) ||
-        !checked_mul_u64(restart_plus_one, block_count, basis_count) ||
-        !checked_mul_u64(restart, block_count, preconditioned_basis_count) ||
         !checked_mul_u64(restart_plus_one, restart, hessenberg_count)) {
         copy_error(error_message, "production CPU frequency response Krylov extent overflows");
         return FrequencyDomainStatus::validation_error;
@@ -855,31 +888,20 @@ FrequencyDomainStatus solve_frequency_gmres(
         copy_error(error_message, "production CPU frequency response Krylov restart exceeds configured workspace limit");
         return FrequencyDomainStatus::validation_error;
     }
+    GmresBasisExtent extent{};
+    if (!checked_gmres_bases(block_count, restart, problem.apply_right_preconditioner != nullptr,
+                             extent, error_message)) {
+        return FrequencyDomainStatus::validation_error;
+    }
     std::size_t block_size = 0;
     std::size_t restart_size = 0;
     std::size_t restart_plus_one_size = 0;
-    std::size_t basis_size = 0;
-    std::size_t preconditioned_basis_size = 0;
     std::size_t hessenberg_size = 0;
-    std::size_t basis_bytes = 0;
-    std::size_t preconditioned_basis_bytes = 0;
     std::size_t hessenberg_bytes = 0;
     if (!checked_to_size_t(block_count, block_size) ||
         !checked_to_size_t(restart, restart_size) ||
         !checked_to_size_t(restart_plus_one, restart_plus_one_size) ||
-        !checked_to_size_t(basis_count, basis_size) ||
-        !checked_to_size_t(preconditioned_basis_count, preconditioned_basis_size) ||
         !checked_to_size_t(hessenberg_count, hessenberg_size) ||
-        checked_bytes_limited(
-            basis_count,
-            sizeof(double),
-            kMaxFrequencyDomainWorkspaceBytes,
-            basis_bytes) != CheckedExtentStatus::ok ||
-        checked_bytes_limited(
-            preconditioned_basis_count,
-            sizeof(double),
-            kMaxFrequencyDomainWorkspaceBytes,
-            preconditioned_basis_bytes) != CheckedExtentStatus::ok ||
         checked_bytes_limited(
             hessenberg_count,
             sizeof(double),
@@ -942,11 +964,8 @@ FrequencyDomainStatus solve_frequency_gmres(
         return FrequencyDomainStatus::ok;
     }
 
-    const bool need_preconditioned_basis = problem.apply_right_preconditioner != nullptr;
     krylov_workspace.ensure_gmres_buffers(
-        basis_size,
-        preconditioned_basis_size,
-        need_preconditioned_basis,
+        extent,
         hessenberg_size,
         restart_size,
         restart_plus_one_size,
@@ -1257,7 +1276,7 @@ FrequencyDomainStatus run_right_preconditioner_pilot(
     std::uint64_t pilot_iterations,
     GmresKrylovWorkspace &krylov_workspace,
     RightPreconditionerPilotMeasurement &measurement,
-    char error_message[128]) noexcept
+    char error_message[128])
 {
     measurement = RightPreconditionerPilotMeasurement{};
     if (pilot_iterations == 0) {
@@ -1352,15 +1371,10 @@ FrequencyDomainStatus run_right_preconditioner_pilot(
     return FrequencyDomainStatus::ok;
 }
 
-} // namespace
-
-FrequencyDomainStatus solve_production_cpu_driven_response(
+FrequencyDomainStatus solve_production_cpu_driven_response_impl(
     const ProductionCpuDrivenResponseProblem &problem,
-    ProductionCpuDrivenResponseResult *out_result) noexcept
+    ProductionCpuDrivenResponseResult *out_result)
 {
-    if (out_result == nullptr) {
-        return FrequencyDomainStatus::validation_error;
-    }
     *out_result = ProductionCpuDrivenResponseResult{};
     auto *metrics = problem.moment_diagnostics;
     if (metrics) metrics->points.clear();
@@ -1500,6 +1514,18 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
             problem.out_relative_residual_l2_norm == nullptr ||
             problem.residual_capacity < problem.frequency_count)) {
         copy_error(out_result->error_message, "production CPU frequency response has invalid residual output buffers");
+        return FrequencyDomainStatus::validation_error;
+    }
+
+    // Auto selection can disable Z. In that case preflight V now and
+    // check the active bases again in each pilot and in the selected run.
+    GmresBasisExtent extent{};
+    if (!checked_gmres_bases(
+            block_count,
+            out_result->restart_iterations_for_frequency,
+            problem.apply_right_preconditioner && !problem.auto_disable_harmful_right_preconditioner,
+            extent,
+            out_result->error_message)) {
         return FrequencyDomainStatus::validation_error;
     }
 
@@ -1980,6 +2006,32 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
     }
 
     return FrequencyDomainStatus::ok;
+}
+
+} // namespace
+
+FrequencyDomainStatus solve_production_cpu_driven_response(
+    const ProductionCpuDrivenResponseProblem &problem,
+    ProductionCpuDrivenResponseResult *out_result) noexcept
+{
+    if (out_result == nullptr) {
+        return FrequencyDomainStatus::validation_error;
+    }
+    // Unwind all local vectors before reporting a failure. The fixed-size
+    // diagnostic and earlier completed points require no new allocations.
+    try {
+        return solve_production_cpu_driven_response_impl(problem, out_result);
+    } catch (const std::bad_alloc &) {
+        copy_error(out_result->error_message,
+                   "production CPU frequency response memory allocation failed. Reduce GMRES restart or free memory.");
+        return FrequencyDomainStatus::operator_error;
+    } catch (const std::length_error &) {
+        copy_error(out_result->error_message, "production CPU frequency response vector length exceeds addressable size");
+        return FrequencyDomainStatus::validation_error;
+    } catch (...) {
+        copy_error(out_result->error_message, "production CPU frequency response unexpected exception during solve");
+        return FrequencyDomainStatus::operator_error;
+    }
 }
 
 } // namespace fullmag::fem::frequency_domain

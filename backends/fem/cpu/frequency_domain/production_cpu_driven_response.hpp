@@ -354,6 +354,9 @@ struct ProductionCpuDrivenResponseResult {
     char error_message[128] = "";
 };
 
+// The public boundary reports invalid extents as validation_error and
+// allocation failures as operator_error. Earlier completed points remain
+// available. GMRES checks the combined storage of its active V and Z bases.
 FrequencyDomainStatus solve_production_cpu_driven_response(
     const ProductionCpuDrivenResponseProblem &problem,
     ProductionCpuDrivenResponseResult *out_result) noexcept;
