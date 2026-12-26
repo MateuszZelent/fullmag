@@ -1216,6 +1216,9 @@ export function PropertyRow<TDraft>({
     }
 
     case "select": {
+      // Radix reserves "" for an unselected trigger. Encode every option
+      // in rows with an explicit empty choice so values cannot collide.
+      const prefix = row.options.some(option => option.value === "") ? "option:" : "";
       const grouped = new Map<string, typeof row.options[number][]>();
       for (const option of row.options) {
         const groupKey = option.group ?? "";
@@ -1226,9 +1229,9 @@ export function PropertyRow<TDraft>({
       controlNode = (
         <Select
           disabled={isDisabled}
-          value={String(value ?? "")}
+          value={prefix + String(value ?? "")}
           onValueChange={(nextValue) => {
-            setTypedField(nextValue);
+            setTypedField(nextValue.slice(prefix.length));
             handleFieldTouch();
           }}
         >
@@ -1248,7 +1251,7 @@ export function PropertyRow<TDraft>({
                   <SelectItem
                     key={option.value}
                     disabled={Boolean(option.disabledReason)}
-                    value={option.value}
+                    value={prefix + option.value}
                   >
                     <span className="fm-inspector-select-item__body">
                       {option.swatchCss ? (

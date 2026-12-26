@@ -31,5 +31,10 @@ study.b_ext(0.1, 0.0, 0.0)  # Uniform 100 mT bias along the initial magnetizatio
 study.demag(realization="poisson_robin")
 study.build_domain_mesh()
 study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=1)
+study.stages.add_frequency_response(
+    stage_id="response", frequencies_hz=[14.263e9], include_demag=True,
+    excitation_field_au_per_m=(0., 0., 1.), damping_policy="include",
+    equilibrium_source="provided", bc="free",
+)
 study.interactive(True)
 study.wait_for_solve(True)

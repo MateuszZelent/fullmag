@@ -68,6 +68,8 @@ class FemGeometryOrderTest(unittest.TestCase):
         loaded = fm.load_problem_from_script(source, lightweight_assets=True)
         scene = build_scene_document_from_builder(export_builder_draft(loaded))
         self.assertTrue(scene["study"]["wait_for_solve"])
+        self.assertEqual([(s["stage_id"], s["kind"]) for s in scene["study"]["stages"]],
+                         [("relax", "relax"), ("response", "frequency_response")])
         expected = [
             {"kind": "exchange"},
             {"kind": "zeeman", "B": [0.1, 0.0, 0.0]},

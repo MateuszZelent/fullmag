@@ -572,6 +572,41 @@ async function run(result) {
     result.reopened = { archive_sha256: archive, geometry: stored.study.fem_geometry_order,
       magnetization: stored.study.fem_magnetization_order, order: stored.objects[0].object_mesh.order,
       session_reloaded: true, redraw };
+    result.phase = "coupled preconditioner draft";
+    // Exercise the real select (including its unset item) and validation.
+    // This coupon may build a mesh but must never start a solver.
+    const beforeDraft = await scene();
+    await select("model:study:stages", "model:study:stages:stage:response");
+    await panel.getByText("Solver & Outputs", { exact: true }).click({ timeout: budget(20_000) });
+    const trigger = panel.locator('[data-row="solverPreconditioner"] [data-slot="select-trigger"]');
+    const workspace = panel.locator('[data-row="solverPreconditionerWorkspaceBytes"]');
+    const input = workspace.locator('input[type="text"]');
+    const shell = await panel.elementHandle();
+    const choose = async label => {
+      await trigger.click({ timeout: budget(15_000) });
+      await page.locator('[data-slot="select-item"]').filter({ hasText: label }).click({ timeout: budget(15_000) });
+    };
+    await choose(/Bernstein \+ Poisson FP32 factorization/);
+    await input.fill("68719476737");
+    await input.blur();
+    await workspace.locator('[data-slot="field-error"]').waitFor({ timeout: budget(10_000) });
+    await input.fill("30064771072");
+    await input.blur();
+    await panel.locator('[data-row="solverPreconditionerWorkspaceBytes"][data-invalid="false"]')
+      .waitFor({ timeout: budget(10_000) });
+    assert.equal(await input.inputValue(), "30064771072");
+    await choose(/^Solver default$/);
+    await input.waitFor({ state: "hidden", timeout: budget(10_000) });
+    await choose(/Bernstein \+ Poisson FP32 factorization/);
+    assert.equal(await input.inputValue(), "");
+    await choose(/^Solver default$/);
+    await input.waitFor({ state: "hidden", timeout: budget(10_000) });
+    assert(await shell.evaluate(el => el.isConnected && el === document.querySelector(".fm-inspector")));
+    await shell.dispose();
+    assert.equal((await scene()).revision, beforeDraft.revision);
+    assert.deepEqual(await fixture(), result.session);
+    result.workspace_draft = { over_limit_rejected: true, bytes: 30064771072,
+      cleared_when_default: true, revision_unchanged: true, panel_stable: true };
     result.source_sha256_after = await hashes();
     assert.deepEqual(result.source_sha256_before, result.source_sha256_after);
     result.proxy_failures = proxy.failures;
