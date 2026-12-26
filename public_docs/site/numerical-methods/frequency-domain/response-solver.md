@@ -302,11 +302,36 @@ study.stages.add_frequency_response(
 | `bc` | `str \| dict[str, object]` | `free` | $1$ | raw string allow-list; PeriodicBC/FloquetBC require nonempty pair_ids; raw dict checks only accepted kind and does not validate required fields | dynamic-magnetization boundary | FEM; malformed raw dict may survive authoring and fail later | `raw free/pinned/periodic/floquet/surface_anisotropy string unchanged; PeriodicBC -> {"kind":"periodic","pair_ids":[...]}; FloquetBC -> {"kind":"floquet","pair_ids":[...],"phase_convention": value}; raw dict -> unchanged after kind-only check` |
 | `magnetostatic_bc` | `str` | `open` | $1$ | one of open, periodic_airbox_k0, floquet_airbox | dynamic magnetostatic closure | FEM | `magnetostatic_bc` |
 | `solver_method` | `str \| None` | `None` | $1$ | one of auto, dense_reference, cpu_sparse_direct, full_coupled_field_split, schur_reduced, modal_reduced, gpu_operator_host_krylov, gpu_device_krylov, gpu_sparse_direct | requested algebraic route (`gpu_sparse_direct` selects GPU cuDSS; omission/auto resolves automatically) | FEM CPU/GPU (`gpu_sparse_direct` GPU non-Floquet only) | `solver_policy.method` |
-| `solver_preconditioner` | `str \| None` | `None` | $1$ | one of auto, graph_demag_coarse, demag_coarse, block_jacobi, none | requested Krylov preconditioner (unused under `gpu_sparse_direct_cudss`) | FEM bounded | `solver_policy.preconditioner` |
+| `solver_preconditioner` | `str \| None` | `None` | $1$ | one of auto, graph_demag_coarse, demag_coarse, block_jacobi, none, bernstein_two_level (FEM CPU only) | requested Krylov preconditioner (unused under `gpu_sparse_direct_cudss`) | FEM bounded | `solver_policy.preconditioner` |
 | `solver_rtol` | `float \| None` | `None` | $1$ | finite and positive | relative algebraic tolerance (defaults to $10^{-10}$ for `cuDSS` certification) | FEM | `solver_policy.rtol` |
 | `solver_max_iterations` | `int \| None` | `None` | $1$ | positive integer; Boolean rejected | iteration ceiling | FEM iterative lanes | `solver_policy.max_iterations` |
 | `solver_restart_iterations` | `int \| None` | `None` | $1$ | positive integer; at most solver_max_iterations when both are supplied | restarted-GMRES subspace length | FEM iterative lanes | `solver_policy.restart_iterations` |
 | `MAX_ITERATIONS` | `int \| None` | `None` | $1$ | compatibility alias; conflicts with a different solver_max_iterations value | legacy spelling of the iteration ceiling | FEM iterative lanes | `solver_policy.max_iterations` |
+
+### Use a P1 correction for a P2 response
+
+Choose **Study → Execution → Geometry order → Quadratic** and
+**Magnetization order → P2**. Build a conforming magnetic mesh and
+airbox. Relax the state on that same geometry. In **Frequency Response**
+select **Preconditioner → Bernstein P2/P1 (FEM CPU)**. The equivalent
+Python stage keyword is `solver_preconditioner="bernstein_two_level"`.
+The request is stored in `solver_policy.preconditioner`. Omitting the
+keyword preserves the existing policy.
+
+This experimental option applies to a single positive frequency with
+solver method **Auto**, CPU double precision, free exchange boundaries,
+a constant bias field, uniform excitation and an open Poisson demagnetizing
+field. Use one magnetic material. Periodicity, anisotropy, DMI, mechanical
+coupling and GPU execution are outside this scope. Unsupported requests
+stop before accepting a solution.
+
+The right preconditioner combines a local correction with a correction
+on the P1 tangent space. GMRES checks the residual of the full P2
+operator. Keep the original residual target when comparing runs.
+Check for `bernstein_p2_p1_gs_right`, a positive
+`right_preconditioner_apply_count` and a converged residual.
+Measure run time, memory and phase at the same frequency on the same
+mesh before drawing conclusions about performance or accuracy.
 
 (response-solver-problem-ir)=
 ## 6. ProblemIR, normalization, and provenance
