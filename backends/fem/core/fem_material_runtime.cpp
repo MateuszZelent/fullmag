@@ -430,34 +430,66 @@ bool mapped_dg0_magnetic_measures(
     const auto &volume = ctx.integration_weights.mfem_lumped_mass;
     const auto n = mesh.magnetization_dof_count();
     if (mesh.geometry_edges.empty() || !mesh.n_elements || !n ||
+        ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
         (ctx.base_plan.fe_order != 1u && ctx.base_plan.fe_order != 2u) ||
+        !ctx.zeeman.has_external_field ||
+        (ctx.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET &&
+         ctx.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_ROBIN) ||
         ctx.mfem_device.device_info_cache.is_gpu_enabled ||
         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE ||
         !ctx.exchange.enabled || !ctx.demag.enabled || ctx.exchange.mfem.use_consistent_mass ||
         ctx.demag.field_refresh.has_demag_interval_s || material.allow_zero_ms ||
         !material.Ms_field.empty() || !material.A_field.empty() ||
-        !material.runtime || !material.runtime->has_elementwise_ms() ||
-        ms.size() != mesh.n_elements || a.size() != mesh.n_elements ||
-        ms != material.runtime->realization().ms_values() ||
-        a != material.runtime->realization().a_values() ||
         mesh.magnetic_element_mask.size() != mesh.n_elements ||
         mesh.cell_markers.size() != mesh.n_elements ||
         mesh.magnetic_node_mask.size() != n || volume.size() != n) {
-        error = "Mapped DG0 requires matching cell coefficients and the CPU lumped magnetic layout";
+        error = "Mapped FEM handoff requires CPU FP64, lumped controls, exchange, uniform field and shared Poisson";
         return false;
     }
+    const bool cellwise = material.runtime.has_value() || !ms.empty() || !a.empty();
+    if (cellwise) {
+        if (!material.runtime || !material.runtime->has_elementwise_ms() ||
+            ms.size() != mesh.n_elements || a.size() != mesh.n_elements ||
+            ms != material.runtime->realization().ms_values() ||
+            a != material.runtime->realization().a_values()) {
+            error = "Mapped DG0 requires matching cell coefficients and the CPU lumped magnetic layout";
+            return false;
+        }
+    } else {
+        const auto &uniform = material.material;
+        if (!std::isfinite(uniform.saturation_magnetisation) ||
+            !(uniform.saturation_magnetisation > 0.) ||
+            !std::isfinite(uniform.exchange_stiffness) || !(uniform.exchange_stiffness > 0.)) {
+            error = "Mapped uniform material requires finite positive Ms and A";
+            return false;
+        }
+    }
+    std::uint32_t body = 0u;
+    bool air = false;
     for (std::size_t e = 0; e < mesh.n_elements; ++e) {
+        const auto marker = mesh.cell_markers[e];
         const bool active = mesh.magnetic_element_mask[e] != 0u;
-        if (active != (mesh.cell_markers[e] != 0u) ||
-            !std::isfinite(ms[e]) || !std::isfinite(a[e]) ||
-            (active ? (ms[e] <= 0. || a[e] <= 0.) : (ms[e] != 0. || a[e] != 0.))) {
+        if (active != (marker != 0u) || (!cellwise && active && body && marker != body)) {
+            error = "Mapped FEM handoff requires matching cell masks and explicit DG0 for multiple markers";
+            return false;
+        }
+        if (active) body = marker;
+        else air = true;
+        if (cellwise && (!std::isfinite(ms[e]) || !std::isfinite(a[e]) ||
+            (active ? (ms[e] <= 0. || a[e] <= 0.) : (ms[e] != 0. || a[e] != 0.)))) {
             error = "Mapped DG0 requires positive Ms and A on each magnetic cell and zero on air";
             return false;
         }
     }
+    if (!air || !body) {
+        error = "Mapped FEM handoff requires both air and magnetic cells";
+        return false;
+    }
+    // Use the assembled Bernstein control volumes for uniform Ms. The
+    // elementwise adapter retains both one-sided contributions at interfaces.
     if (!compute_ms_weighted_nodal_mass(ctx, moments, error)) return false;
     if (moments.size() != n) {
-        error = "Mapped DG0 control count differs from the magnetic measure";
+        error = "Mapped FEM control count differs from the magnetic measure";
         return false;
     }
     for (std::size_t i = 0; i < n; ++i) {
@@ -465,7 +497,7 @@ bool mapped_dg0_magnetic_measures(
         if (!std::isfinite(v) || !std::isfinite(w) ||
             (mesh.magnetic_node_mask[i] ? (v <= 0. || w <= 0. || !std::isfinite(w/v))
                                         : (v != 0. || w != 0.))) {
-            error = "Mapped DG0 requires matching positive V and W on magnetic controls only";
+            error = "Mapped FEM requires matching positive V and W on magnetic controls only";
             return false;
         }
     }

@@ -112,7 +112,7 @@ fn mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity() 
         assert!(super::open_p2::assemble(&plan, &(0..n).collect::<Vec<_>>()).is_none());
         assert!(super::build_native_production_payload(&plan).is_none());
         let mut demag = super::frequency_response_demag_backend_plan_for_lane(&plan, false).unwrap();
-        assert!(crate::artifacts::bind_mapped_dg0_layout(
+        assert!(crate::artifacts::bind_mapped_equilibrium_layout(
             &BackendPlanIR::Fem(demag.clone()), &mut serde_json::json!({}),
         ).is_err());
         demag.relaxation = Some(dg0_pg_bb_control());
@@ -123,10 +123,10 @@ fn mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity() 
         assert_eq!(demag.region_materials, plan.dg0_material.as_ref().unwrap().regions);
         let mut source = serde_json::json!({});
         let mut target = serde_json::json!({});
-        crate::artifacts::bind_mapped_dg0_layout(
+        crate::artifacts::bind_mapped_equilibrium_layout(
             &BackendPlanIR::Fem(demag.clone()), &mut source,
         ).unwrap();
-        crate::artifacts::bind_mapped_dg0_layout(
+        crate::artifacts::bind_mapped_equilibrium_layout(
             &BackendPlanIR::FemFrequencyResponse(plan.clone()), &mut target,
         ).unwrap();
         assert_eq!(source, target);
@@ -139,21 +139,21 @@ fn mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity() 
         let mut changed = demag.clone();
         changed.external_field = Some([0., 0., 123.]);
         let mut changed_layout = serde_json::json!({});
-        crate::artifacts::bind_mapped_dg0_layout(
+        crate::artifacts::bind_mapped_equilibrium_layout(
             &BackendPlanIR::Fem(changed), &mut changed_layout,
         ).unwrap();
         assert_ne!(changed_layout, target);
         let mut changed = demag.clone();
         changed.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] += 1e-14;
         let mut changed_layout = serde_json::json!({});
-        crate::artifacts::bind_mapped_dg0_layout(
+        crate::artifacts::bind_mapped_equilibrium_layout(
             &BackendPlanIR::Fem(changed), &mut changed_layout,
         ).unwrap();
         assert_ne!(changed_layout, target);
 
         let mut stale = demag;
         stale.ms_element_field.as_mut().unwrap().swap(0, 1);
-        assert!(crate::artifacts::bind_mapped_dg0_layout(
+        assert!(crate::artifacts::bind_mapped_equilibrium_layout(
             &BackendPlanIR::Fem(stale), &mut source,
         ).is_err());
         assert!(super::validate_mapped_response_scope(&plan, Some(false)).unwrap_err()
@@ -309,6 +309,8 @@ fn mapped_rf_excludes_conductor_cells_from_mass_and_drive() {
         open.enable_demag = true;
         open.operator.include_demag = true;
         open.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+        assert!(super::validate_mapped_response_scope(&open, Some(false)).is_err());
+        open.mapped_uniform_handoff_sha256 = Some(super::mapped_uniform_handoff_sha256(&open).unwrap());
         super::validate_mapped_response_scope(&open, Some(false)).unwrap();
         assert!(super::validate_mapped_response_scope(&open, Some(true)).is_err());
         let demag = super::frequency_response_demag_backend_plan_for_lane(&open, false).unwrap();
@@ -712,6 +714,107 @@ fn dg0_reference(order: u32) -> Dg0Reference {
     }
     target.backend_plan = BackendPlanIR::FemFrequencyResponse(plan);
     Dg0Reference { target, source_layout, m0, expected_by_full_index, chi, power }
+}
+
+#[cfg(feature = "fem-gpu")]
+fn uniform_handoff(order: u32) -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::ExecutionPlanIR) {
+    use fullmag_ir::{BackendPlanIR, FemFacetConnectivityIR, FemFacetRoleIR, ResolvedFemDemagIR};
+    let mut target = dg0_reference(order).target;
+    let BackendPlanIR::FemFrequencyResponse(plan) = &mut target.backend_plan else { unreachable!() };
+    plan.dg0_material = None;
+    plan.mesh.element_markers[11] = 0;
+    plan.mesh.element_markers[12] = 1;
+    plan.mesh.facets = FemFacetConnectivityIR::from_tri3(vec![
+        [1,2,3], [0,3,2], [0,1,3], [0,2,1], [5,6,7], [4,7,6], [4,5,7], [4,6,5],
+    ]);
+    plan.mesh.facets.roles[4..].fill(FemFacetRoleIR::MaterialInterface);
+    plan.mesh.boundary_markers = vec![17,17,17,17,18,18,18,18];
+    plan.material.exchange_stiffness = 8e-12;
+    plan.demag_realization = Some(ResolvedFemDemagIR::PoissonDirichlet);
+    let air = plan.air_box_config.as_mut().unwrap();
+    air.bc_kind = Some("dirichlet".into());
+    air.robin_beta_mode = None;
+    let a = std::f64::consts::FRAC_1_SQRT_2;
+    let m = [a, a, 0.];
+    plan.equilibrium_magnetization.fill([0.; 3]);
+    plan.equilibrium_magnetization[4..8].fill(m);
+    if order == 2 {
+        let space = crate::native_fem::p2_magnetization_space(&plan.mesh).unwrap();
+        for dof in space.edge_dofs[12] {
+            plan.equilibrium_magnetization[dof as usize] = m;
+        }
+    }
+    let mut fem = super::frequency_response_demag_backend_plan_for_lane(plan, false).unwrap();
+    fem.relaxation = Some(dg0_pg_bb_control());
+    let mut source = target.clone();
+    source.backend_plan = BackendPlanIR::Fem(fem);
+    (source, target)
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn mapped_uniform_requires_matching_pg_bb_for_both_orders() {
+    use fullmag_ir::{BackendPlanIR, ResolvedFemDemagIR};
+    for order in [1, 2] {
+        let (source, target) = uniform_handoff(order);
+        let BackendPlanIR::FemFrequencyResponse(rf) = &target.backend_plan else { unreachable!() };
+        let m = &rf.equilibrium_magnetization;
+        let layout = crate::study_magnetization_layout_for_plan(&source).unwrap();
+        assert_eq!(layout, crate::study_magnetization_layout_for_plan(&target).unwrap());
+        assert!(super::validate_mapped_response_scope(rf, Some(false)).unwrap_err()
+            .message.contains("PG-BB"));
+        for case in 0..5 {
+            let mut other = source.clone();
+            let BackendPlanIR::Fem(fem) = &mut other.backend_plan else { unreachable!() };
+            match case {
+                0 | 1 => {
+                    let angle = if case == 0 { 0. } else { 40.0_f64.to_radians() };
+                    let h = 0.7734693876390623 / crate::MU0;
+                    fem.external_field = Some([h * angle.cos(), h * angle.sin(), 0.]);
+                }
+                2 => fem.material.saturation_magnetisation = 480e3,
+                3 => fem.material.exchange_stiffness = 13e-12,
+                _ => fem.demag_realization = Some(ResolvedFemDemagIR::PoissonRobin),
+            }
+            let previous = crate::study_magnetization_layout_for_plan(&other).unwrap();
+            assert!(crate::materialize_study_magnetization_input(&target, &previous, m)
+                .is_err(), "P{order} accepted stale model {case}");
+            // An earlier field is still a valid starting guess for a new relaxation.
+            crate::materialize_study_magnetization_input(&source, &previous, m).unwrap();
+        }
+        let bound = crate::materialize_study_magnetization_input(&target, &layout, m).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(mut plan) = bound.backend_plan else { unreachable!() };
+        plan.frequencies_hz.values_hz[0] *= 1.01;
+        plan.excitation.phase_rad += 0.5;
+        super::validate_mapped_response_scope(&plan, Some(false)).unwrap();
+        let mut stale = plan.clone();
+        stale.external_field.as_mut().unwrap()[2] = 1.;
+        assert!(super::validate_mapped_response_scope(&stale, Some(false)).is_err());
+        let mut stale = plan.clone();
+        stale.material.exchange_stiffness *= 2.;
+        assert!(super::validate_mapped_response_scope(&stale, Some(false)).is_err());
+        plan.equilibrium_magnetization[5] = [1., 0., 0.];
+        assert!(super::validate_mapped_response_scope(&plan, Some(false)).is_err());
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn mapped_uniform_rejects_nonstationary_field_aligned_input() {
+    use fullmag_ir::BackendPlanIR;
+    for order in [1, 2] {
+        let (source, target) = uniform_handoff(order);
+        let BackendPlanIR::FemFrequencyResponse(rf) = &target.backend_plan else { unreachable!() };
+        let layout = crate::study_magnetization_layout_for_plan(&source).unwrap();
+        let bound = crate::materialize_study_magnetization_input(
+            &target, &layout, &rf.equilibrium_magnetization,
+        ).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(plan) = bound.backend_plan else { unreachable!() };
+        let payload = super::build_native_production_cpu_payload(&plan).unwrap();
+        let error = super::NativeBackendDemagTangentProvider::create(&plan, &payload, false)
+            .err().expect("metadata alone must not qualify a nonstationary state");
+        assert!(error.message.contains("max |m x H|"), "P{order} {}", error.message);
+    }
 }
 
 #[cfg(feature = "fem-gpu")]

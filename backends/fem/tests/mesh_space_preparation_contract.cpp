@@ -1250,6 +1250,146 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
             local.hmax *= 1.01;
             verify("geometry +1%", false);
         }
+        // A uniform material is the constant case of the same V/W and
+        // stationarity ABI. Only cell 12 is magnetic. Reference controls
+        // solve the Dirichlet problem with 14-point Duffy rules per axis
+        // and ten independent dense tangent Newton corrections. Vertices
+        // 4..7 precede the Bernstein controls on 45,46,47,56,57,67.
+        {
+            const double stationary_p1[] = {
+                0.70319676648215568, 0.71043818353519184, -0.028140628711134728,
+                0.70318373897251252, 0.71044870164178942, -0.028200559925879748,
+                0.70311076565554387, 0.71051193739577634, -0.028426009874326249,
+                0.7030712595640124, 0.71054435997763676, -0.028592245085754593};
+            const double stationary_p2[] = {
+                0.70321005939033998, 0.71042728741196126, -0.028083476863044042,
+                0.70318439353031714, 0.71044755437223017, -0.028213138462731546,
+                0.70311198443957046, 0.71051173158036218, -0.028400996886104927,
+                0.70303752967852051, 0.71057220617283767, -0.028729282590933759,
+                0.70318543624353669, 0.71044751522848315, -0.028188124461578739,
+                0.70314373938660601, 0.71048300433362876, -0.028333413392698518,
+                0.70314121551616848, 0.71048541280712108, -0.028335652996536859,
+                0.70314351518502305, 0.71048343941549708, -0.028328066816768017,
+                0.70314082961435587, 0.71048593214953348, -0.02833220688269918,
+                0.70310737038894189, 0.71051412684219362, -0.028455250173257694};
+            const double *reference = order == 1 ? stationary_p1 : stationary_p2;
+            std::vector<double> equilibrium(3*n, 0.), expected_v(n, 0.);
+            // |det J| = h^3 (1 + 0.2 y) / 4^4 on the last simplex.
+            // Under B_alpha, E[y] = sum((1+alpha_i)y_i)/(4+order).
+            const double sum_y = ref[4][1]+ref[5][1]+ref[6][1]+ref[7][1];
+            const double share = h*h*h/(6.*256.*(order == 1 ? 4. : 10.));
+            const auto bind = [&](size_t i, double alpha_y) {
+                std::copy_n(reference, 3, equilibrium.data()+3*i);
+                reference += 3;
+                expected_v.at(i) = share*(1.+.2*(sum_y+alpha_y)/(4.+order));
+            };
+            for (size_t i = 4; i < 8; ++i) bind(i, order*ref[i][1]);
+            if (order == 2) {
+                int edge = 12*6;
+                for (size_t i = 4; i < 8; ++i) {
+                    for (size_t j = i+1; j < 8; ++j) {
+                        bind(edge_dofs[edge++], ref[i][1]+ref[j][1]);
+                    }
+                }
+            }
+
+            auto target = request;
+            auto &local = target.base.base.base;
+            local.demag_solver.relative_tolerance = 1.e-14;
+            local.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET;
+            local.robin_beta_mode = 0;
+            const auto verify = [&](const char *label, double expected_torque) {
+                auto *candidate = fullmag_fem_backend_create_v5(&target, nullptr);
+                if (!candidate) {
+                    check(false, fullmag_fem_backend_last_error(nullptr));
+                    return;
+                }
+                auto &state = candidate->context;
+                auto &poisson = state.poisson_demag;
+                std::vector<double> v(n), w(n);
+                bool valid = fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+                    candidate, v.data(), w.data(), n) == FULLMAG_FEM_OK;
+                for (size_t i = 0; i < n; ++i) {
+                    const double vi = expected_v[i], wi = vi*local.material.saturation_magnetisation;
+                    valid = valid && std::abs(v[i]-vi) <= 1.e-12*vi &&
+                            std::abs(w[i]-wi) <= 1.e-12*wi;
+                }
+                check(valid, "uniform mapped V and W must agree on every active and air control");
+
+                auto invalid = equilibrium;
+                invalid[12] += 1.e-10;
+                check(fullmag_fem_backend_upload_magnetization_f64(
+                          candidate, invalid.data(), invalid.size()) == FULLMAG_FEM_ERR_INVALID,
+                      "do not renormalize an incompatible uniform-material RF handoff");
+                invalid = equilibrium;
+                invalid[0] = 1.e-24;
+                check(fullmag_fem_backend_upload_magnetization_f64(
+                          candidate, invalid.data(), invalid.size()) == FULLMAG_FEM_ERR_INVALID &&
+                      state.state.m_xyz == m, "nonzero air must not replace the previous state");
+                const int uploaded = fullmag_fem_backend_upload_magnetization_f64(
+                    candidate, equilibrium.data(), equilibrium.size());
+                const auto before = poisson.operator_lifecycle.apply_count;
+                poisson.last_residual_dual_norm = 1.;
+                double torque = -1., upper = -1.;
+                const int rc = uploaded == FULLMAG_FEM_OK
+                    ? fullmag_fem_backend_mapped_dg0_stationarity_v1(candidate, &torque, &upper)
+                    : uploaded;
+                const bool ok = rc == FULLMAG_FEM_OK && state.state.m_xyz == equilibrium &&
+                    !state.state.step_count && !poisson.residual_dual_norm_requested &&
+                    poisson.operator_lifecycle.apply_count == before+1 &&
+                    fullmag::fem::demag_poisson_error_norm_available(state) &&
+                    poisson.last_residual_dual_norm != 1. &&
+                    torque >= 0. && upper >= torque && std::isfinite(upper) &&
+                    (expected_torque == 0. ? upper <= .003
+                        : torque > .003 && std::abs(torque-expected_torque) < .02);
+                if (!ok) {
+                    const char *why = rc == FULLMAG_FEM_OK ? nullptr
+                        : fullmag_fem_backend_last_error(candidate);
+                    std::ostringstream report;
+                    report << std::setprecision(17) << "uniform P" << order << ' ' << label
+                           << " rc=" << rc << " torque_Apm=" << torque << " upper_Apm=" << upper
+                           << " expected_Apm=" << expected_torque
+                           << " residual_dual_norm=" << poisson.last_residual_dual_norm
+                           << " error=" << (why ? why : "(none)");
+                    check(false, report.str().c_str());
+                }
+                if (expected_torque == 0.) {
+                    fullmag_fem_step_stats snapshot{};
+                    std::string error;
+                    const double energy = order == 1 ? -3.583944940101713e-22 : -3.5839453012534054e-22;
+                    check(fullmag::fem::context_snapshot_stats_mfem(state, snapshot, error) &&
+                          std::abs(snapshot.total_energy_joules/energy-1.) < 1.e-8,
+                          "uniform stationary energy disagrees with the dense reference");
+                    state.material_fields.A_element_field.assign(13, 0.);
+                    check(fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+                              candidate, v.data(), w.data(), n) == FULLMAG_FEM_ERR_UNAVAILABLE,
+                          "incomplete DG0 coefficients must not select uniform material");
+                    state.material_fields.A_element_field.clear();
+                    poisson.error_inverse_diagonal.clear();
+                    torque = upper = -1.;
+                    check(fullmag_fem_backend_mapped_dg0_stationarity_v1(
+                              candidate, &torque, &upper) == FULLMAG_FEM_ERR_UNAVAILABLE &&
+                          torque == -1. && upper == -1. && state.state.m_xyz == equilibrium &&
+                          !state.state.step_count && !poisson.residual_dual_norm_requested,
+                          "a uniform handoff also requires an independent residual bound");
+                }
+                fullmag_fem_backend_destroy(candidate);
+            };
+            verify("Dirichlet", 0.);
+            local.external_field_am[2] += 100.;
+            verify("Hz +100 A/m", order == 1 ? 99.960397 : 99.960558);
+            local.external_field_am[2] -= 100.;
+            local.material.exchange_stiffness = 8.8e-12;
+            verify("A +10%", order == 1 ? 678.548484 : 1133.804217);
+            local.material.exchange_stiffness = 8.e-12;
+            local.material.saturation_magnetisation = 360.e3;
+            verify("Ms -10%", order == 1 ? 3214.579437 : 4182.269970);
+            local.material.saturation_magnetisation = 400.e3;
+            local.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+            local.robin_beta_mode = 2;
+            verify("Robin", order == 1 ? 437.482828 : 451.594617);
+        }
+
         auto *handle = fullmag_fem_backend_create_v5(&request, nullptr);
         if (!handle) {
             check(false, fullmag_fem_backend_last_error(nullptr));

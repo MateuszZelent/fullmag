@@ -242,6 +242,8 @@ def _woodpile_commands():
              'frequency_response::p2_tests::bernstein_two_level_carries_mfem_edges_and_real_gmres_proof',
              'frequency_response::p2_tests::bernstein_two_level_rejects_missing_or_inconsistent_execution_proof',
              'frequency_response::p2_tests::bernstein_two_level_compacts_air_holes_without_reordering_mfem_edges',
+             'frequency_response::p2_tests::mapped_uniform_requires_matching_pg_bb_for_both_orders',
+             'frequency_response::p2_tests::mapped_uniform_rejects_nonstationary_field_aligned_input',
              'frequency_response::p2_tests::mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf',
              'frequency_response::p2_tests::mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response',
              'frequency_response::p2_tests::mapped_dg0_response_matches_dense_gilbert_fields_and_absorption',

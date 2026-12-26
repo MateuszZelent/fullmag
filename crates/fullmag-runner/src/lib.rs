@@ -4572,7 +4572,7 @@ pub fn study_magnetization_layout_for_plan(
                 return Err(RunError { message: "P2 magnetic RF handoff does not support mechanics".into() });
             }
             let mut layout = artifacts::p2_magnetization_layout(&response.mesh, &response.mesh_source, response.hmax)?;
-            artifacts::bind_mapped_dg0_layout(&plan.backend_plan, &mut layout)?;
+            artifacts::bind_mapped_equilibrium_layout(&plan.backend_plan, &mut layout)?;
             return Ok(layout);
         }
         let semantics = artifacts::fem_frequency_response_equilibrium_field_semantics(plan)
@@ -4593,7 +4593,7 @@ pub fn study_magnetization_layout_for_plan(
         layout["field_semantics"] = serde_json::to_value(semantics).map_err(|error| RunError {
             message: format!("serialize canonical FEM frequency-response M0 semantics: {error}"),
         })?;
-        artifacts::bind_mapped_dg0_layout(&plan.backend_plan, &mut layout)?;
+        artifacts::bind_mapped_equilibrium_layout(&plan.backend_plan, &mut layout)?;
         return Ok(layout);
     }
     let mut layout = artifacts::field_layout(plan);
@@ -4720,7 +4720,25 @@ pub fn materialize_study_magnetization_input_with_overlay(
         });
     }
     let expected_layout = study_magnetization_layout_for_plan(plan)?;
-    if &expected_layout != source_layout {
+    // The static field is part of an RF equilibrium, but a new PG-BB step
+    // can start from another field on exactly the same coefficient space.
+    let warm_start = matches!(&plan.backend_plan, BackendPlanIR::Fem(fem)
+        if fem.mesh.quadratic_geometry.is_some() && fem.relaxation.is_some())
+        && expected_layout.get("mapped_uniform_equilibrium").is_some();
+    let matches = if warm_start {
+        expected_layout.as_object().zip(source_layout.as_object()).is_some_and(|(to, from)| {
+            to.len() == from.len() && from.contains_key("mapped_uniform_equilibrium")
+                && to.iter().all(|(key, value)| key == "mapped_uniform_equilibrium" || from.get(key) == Some(value))
+        })
+    } else {
+        &expected_layout == source_layout
+    };
+    if !matches {
+        if matches!(&plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_))
+            && expected_layout.get("mapped_uniform_equilibrium") != source_layout.get("mapped_uniform_equilibrium")
+        {
+            return Err(RunError { message: "Mapped RF requires a PG-BB predecessor with matching static field, Ms, exchange and demag settings. Relax again for this model. fallback=none".into() });
+        }
         return Err(RunError {
             message: "study magnetization input space does not exactly match the accepted execution plan; cross-space transfer is unsupported".into(),
         });
@@ -4840,6 +4858,9 @@ pub fn materialize_study_magnetization_input_with_overlay(
             if let Some(data) = response.dg0_material.as_mut() {
                 data.handoff_sha256 = Some(binding);
             }
+        } else if response.mesh.quadratic_geometry.is_some() {
+            response.mapped_uniform_handoff_sha256 =
+                Some(frequency_response::mapped_uniform_handoff_sha256(response)?);
         }
     }
     Ok(materialized)

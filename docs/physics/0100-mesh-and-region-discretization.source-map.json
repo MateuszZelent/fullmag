@@ -2736,7 +2736,7 @@
     {
       "id": "tet10-plan-m0",
       "path": "crates/fullmag-runner/src/artifacts.rs",
-      "symbol": "bind_mapped_dg0_layout",
+      "symbol": "bind_mapped_equilibrium_layout",
       "responsibility": "Porównanie pochodzenia stanu i tablic DG0",
       "backend": "FEM CPU"
     },

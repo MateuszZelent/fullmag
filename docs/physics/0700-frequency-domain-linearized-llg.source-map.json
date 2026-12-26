@@ -1261,6 +1261,41 @@
       "symbol": "validate_native",
       "responsibility": "Porównanie geometrii, równowagi, energii, zespolonych współczynników i reszty",
       "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-bind",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "bind_mapped_equilibrium_layout",
+      "responsibility": "Wspólny opis materiału i pola etapów PG-BB i RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-state",
+      "path": "crates/fullmag-runner/src/frequency_response/accepted_input.rs",
+      "symbol": "mapped_uniform_handoff_sha256",
+      "responsibility": "Wiązanie stanu jednorodnego materiału i parametrów statycznych",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-fresh",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "verify_mapped_equilibrium",
+      "responsibility": "Pomiar momentu z błędem Poissona i kontrola wymiany w modelu RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-measures",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "write_mapped_magnetic_volumes",
+      "responsibility": "Miary na nośniku magnetycznym P1 lub P2",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2uniform-modal",
+      "path": "crates/fullmag-cli/src/orchestrator.rs",
+      "symbol": "needs_modal_relaxation_certificate",
+      "responsibility": "Oddzielenie wymagań modalnych od kontroli przed RF",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {

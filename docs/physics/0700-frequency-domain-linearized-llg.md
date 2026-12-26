@@ -520,6 +520,52 @@ Python DSL → ProblemIR → wspólne selektory geometrii i materiałów → źr
 Główne miejsca w kodzie to `crates/fullmag-ir/src/plan.rs`, `crates/fullmag-runner/src/lib.rs`, `crates/fullmag-runner/src/frequency_response.rs`, `crates/fullmag-runner/src/frequency_response/{open_p1,open_p2,p2_tests}.rs`, `crates/fullmag-runner/src/native_fem/frequency_domain.rs`, `backends/fem/src/api.cpp` i `backends/fem/src/frequency_domain/driven_response_solver.cpp`.
 
 
+#### Stan stacjonarny jednego materiału w zakrzywionej domenie
+
+Warunek {eq}`mapped-dg0-rf-transfer-bound` obowiązuje również dla stałych
+$M_s$ i $A$. W tym przypadku $W_i=M_s V_i$. Stosujemy ten sam pomiar dla
+wszystkich aktywnych współczynników P1 i P2, w tym dla krawędzi w materiale.
+Powietrze uczestniczy w rozwiązaniu Poissona, a jego nieaktywne współczynniki
+magnetyzacji mają zerowe miary. Współrzędne są w metrach, $V_i$ w metrach
+sześciennych, $W_i$ w amperach razy metr kwadratowy, $A$ w J/m, $M_s$ oraz
+pole w planie natywnym w A/m. Skrypt podaje indukcję zewnętrzną w teslach.
+
+1. `study.fem_geometry_order` jest niezależne od `study.fem_magnetization_order`.
+   Dla współrzędnych kwadratowych w ProblemIR i wymuszonej odpowiedzi z
+   `equilibrium_source="relax"` wymagamy zgodności źródła PG-BB na CPU FP64
+   z planem RF. Obejmuje ona współrzędne, kolejność i nośnik współczynników,
+   pole statyczne, stałe materiału, realizację demagnetyzacji, otoczenie
+   i warunek brzegowy wymiany. Ponowna relaksacja może użyć poprzedniego
+   stanu jako punktu startu po zmianie pola. RF wymaga ponownego potwierdzenia.
+   Zapis żądania jako `Provided` wewnątrz planu po związaniu stanu nie
+   oznacza dopuszczenia dowolnego wektora z zewnątrz.
+2. Po przekazaniu sprawdzamy tożsamość stanu i parametrów jeszcze raz.
+   Zmiana częstotliwości, amplitudy lub fazy pobudzenia nie zmienia statyki.
+   Brak dowodu jest powodem odmowy. P1 z bezpośrednim następnym etapem RF
+   nie wymaga certyfikatu modalnego. Wymogi eigensolve pozostają odrębne.
+3. Dwa wywołania interfejsu v1, `fullmag_fem_backend_copy_mapped_dg0_measures_v1`
+   i `fullmag_fem_backend_mapped_dg0_stationarity_v1`, dotyczą zarówno
+   jednego stałego materiału, jak i pełnych danych komórkowych DG0.
+   Przed liniaryzacją wymagamy zachowania współczynników, zgodności
+   każdej pary miar, nowego rozwiązania Poissona dla pola etapu RF,
+   górnego ograniczenia błędu momentu i kontroli pola wymiany.
+   Maksymalny moment powiększony o obie poprawki musi wynosić najwyżej
+   0,003 A/m. Sam powód zakończenia relaksacji, w tym plateau energii,
+   nie zastępuje tego sprawdzenia. Rozszerzenie kontroli nie otwiera
+   wielomateriałowego RF w publicznym Solve.
+4. Próby negatywne obejmują zmianę pola z osi x na 45°, zmianę z 40° na 45°,
+   zmianę $M_s$ z 480 na 400 kA/m, zmianę $A$ z 13 na 8 pJ/m, zmianę
+   warunku Poissona oraz jednorodny stan równoległy do pola bez relaksacji.
+   Ostatnia próba wymaga również kontroli na uchwycie natywnym, nawet przy
+   zgodnych metadanych. W pięciu małych przypadkach przyjmujemy
+   `study.fem_demag_solver(rtol=1e-12)` i weryfikujemy zewnętrzną resztę
+   RF do $10^{-9}$. Sprawdzamy każdy aktywny wiersz masy RF z niezależną
+   całką funkcji kształtu z błędem względnym do $10^{-12}$. Dla najwyżej
+   4096 aktywnych współczynników plik `magnetic_volumes.v1.json` zawiera
+   numery współczynników, miary w SI i identyfikatory geometrii oraz bazy.
+   Dla większych problemów porównanie miar wewnątrz solvera pozostaje
+   obowiązkowe, a diagnostyka nie kopiuje całego wektora na dysk.
+
 #### Kontrola zgodności wymiany po stronie RF
 
 Po świeżym rozwiązaniu stacjonarnym zestawiamy natywne pole wymiany z wartością odtworzoną **ze złożonych wierszy RF** na każdym współczynniku, także na krawędziach P2 i na interfejsie. Na podstawie nierówności trójkąta stosujemy dodatkowy, zachowawczy warunek
@@ -1470,6 +1516,11 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `crates/fullmag-plan/src/fem.rs` | `validate_magnetic_response_material_transfer` | Guard against losing element coefficients when converting a modal proxy. |
 | `crates/fullmag-ir/src/plan.rs` | `uniaxial_response_ms` | Select uniform magnetic Ms for the scalar anisotropy field or report incompatible material data. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `production_rf_uniaxial_field_uses_only_uniform_magnetic_ms` | Test signed Ku1, an air node and a nonuniform Ms refusal with and without exchange. |
+| `crates/fullmag-runner/src/artifacts.rs` | `bind_mapped_equilibrium_layout` | Wspólny opis materiału i pola etapów PG-BB i RF. Test `mapped_uniform_requires_matching_pg_bb_for_both_orders`. |
+| `crates/fullmag-runner/src/frequency_response/accepted_input.rs` | `mapped_uniform_handoff_sha256` | Wiązanie stanu jednorodnego materiału i parametrów statycznych. Test `mapped_uniform_requires_matching_pg_bb_for_both_orders`. |
+| `crates/fullmag-runner/src/frequency_response.rs` | `verify_mapped_equilibrium` | Pomiar momentu z błędem Poissona i kontrola wymiany w modelu RF. Test `mapped_uniform_rejects_nonstationary_field_aligned_input`. |
+| `crates/fullmag-runner/src/frequency_response.rs` | `write_mapped_magnetic_volumes` | Miary na nośniku magnetycznym P1 lub P2. Test `validate_native`. |
+| `crates/fullmag-cli/src/orchestrator.rs` | `needs_modal_relaxation_certificate` | Oddzielenie wymagań modalnych od kontroli przed RF. Test `mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer`. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `validate_dg0_response_input` | Warunki wejścia na etapie odpowiedzi. Test `mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf`. |
 | `crates/fullmag-runner/src/frequency_response/accepted_input.rs` | `mapped_dg0_handoff_sha256` | Wiązanie stanu z mapą i parametrami. Test `mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf`. |
 | `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `mapped_exchange_discrepancy` | Kontrola zgodności pól przed liniaryzacją. Test `mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response`. |

@@ -704,7 +704,7 @@ bool mapped_dg0_handoff_controls_valid(
 {
     const auto &active = ctx.mesh.magnetic_node_mask;
     if (active.empty() || m.size() != 3*active.size()) {
-        error = "Mapped DG0 handoff requires the full magnetic field";
+        error = "Mapped FEM handoff requires the full magnetic field";
         return false;
     }
     for (std::size_t i = 0; i < active.size(); ++i) {
@@ -712,7 +712,7 @@ bool mapped_dg0_handoff_controls_valid(
         const double norm2 = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
         if (active[i] ? !(std::abs(norm2-1.) <= base_norm_budget())
                       : (v[0] != 0. || v[1] != 0. || v[2] != 0.)) {
-            error = "Mapped DG0 handoff requires unit controls within roundoff, zero in air";
+            error = "Mapped FEM handoff requires unit controls within roundoff, zero in air";
             return false;
         }
     }
@@ -730,7 +730,7 @@ bool mapped_dg0_stationarity(
     DemagFieldUpdateDecision decision{};
     if (!plan_demag_field_update(ctx, decision, error)) return false;
     if (decision.action != DemagFieldUpdateAction::FreshPoissonSolve) {
-        error = "Mapped DG0 handoff requires a fresh Poisson solve";
+        error = "Mapped FEM handoff requires a fresh Poisson solve";
         return false;
     }
     // A previous or tangent solve must never certify the uploaded field.
@@ -743,7 +743,7 @@ bool mapped_dg0_stationarity(
     if (!chord.unit_sphere() || !std::isfinite(residual) || residual < 0. ||
         field.size() != m.size()) {
         std::ostringstream diagnosis;
-        diagnosis << "Mapped DG0 handoff requires unit controls and a fresh certified Poisson residual"
+        diagnosis << "Mapped FEM handoff requires unit controls and a fresh certified Poisson residual"
                   << " (P" << ctx.base_plan.fe_order << ", unit_sphere=" << chord.unit_sphere()
                   << ", field_values=" << field.size() << '/' << m.size()
                   << ", bound_rows=" << ctx.poisson_demag.error_inverse_diagonal.size()
@@ -765,7 +765,7 @@ bool mapped_dg0_stationarity(
         const double bound = t + std::hypot(v[0], v[1], v[2])*
                                      std::sqrt(peak_ms/moments[i])*residual;
         if (!std::isfinite(bound)) {
-            error = "Mapped DG0 torque or its error bound is non-finite";
+            error = "Mapped FEM torque or its error bound is non-finite";
             return false;
         }
         torque = std::max(torque, t);
@@ -776,7 +776,7 @@ bool mapped_dg0_stationarity(
     (void)ctx;
     (void)torque;
     (void)upper;
-    error = "Mapped DG0 stationarity requires the native MFEM stack";
+    error = "Mapped FEM stationarity requires the native MFEM stack";
     return false;
 #endif
 }

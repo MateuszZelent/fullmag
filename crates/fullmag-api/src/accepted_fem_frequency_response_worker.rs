@@ -981,6 +981,7 @@ mod tests {
 
         let mut plan_ir = fullmag_ir::FemFrequencyResponsePlanIR {
             dg0_material: None,
+            mapped_uniform_handoff_sha256: None,
             mesh_name: "unit".into(),
             mesh_source: None,
             mesh: fullmag_ir::MeshIR::from_legacy_tet4(

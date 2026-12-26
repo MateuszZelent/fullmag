@@ -2815,6 +2815,10 @@ impl FemFrequencyResponseDg0IR {
 pub struct FemFrequencyResponsePlanIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dg0_material: Option<FemFrequencyResponseDg0IR>,
+    /// Bound only when the runner materializes a mapped PG-BB predecessor.
+    /// No authored field can replace a fresh stationarity check at RF entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_uniform_handoff_sha256: Option<String>,
     pub mesh_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mesh_source: Option<String>,

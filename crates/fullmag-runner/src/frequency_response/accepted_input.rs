@@ -121,6 +121,30 @@ pub(crate) fn mapped_dg0_handoff_sha256(plan: &FemFrequencyResponsePlanIR) -> Re
     Ok(format!("sha256:{:x}", Sha256::digest(static_inputs)))
 }
 
+/// Bind the static inputs after the producer layout and the exact magnetic
+/// support have been verified. New RF drives may reuse the same equilibrium.
+pub(crate) fn mapped_uniform_handoff_sha256(plan: &FemFrequencyResponsePlanIR) -> Result<String, RunError> {
+    if plan.dg0_material.is_some() || plan.mesh.quadratic_geometry.is_none() {
+        return Err(invalid("Expected one uniform material on a mapped RF mesh"));
+    }
+    let descriptor = frequency_response_input_descriptor(plan)?;
+    let edge_map = if plan.fe_order == 2 {
+        Some(crate::p2_magnetization_space(&plan.mesh)?.map_sha256)
+    } else {
+        None
+    };
+    let static_inputs = serde_json::to_vec(&(
+        "fullmag.fem.cpu.pg_bb.mapped_uniform.v1",
+        descriptor.topology_fingerprint,
+        descriptor.equilibrium_sha256,
+        descriptor.magnetic_node_indices_sha256,
+        plan.fe_order, edge_map, plan.hmax,
+        plan.material.saturation_magnetisation, plan.material.exchange_stiffness,
+        plan.external_field, &plan.demag_realization, &plan.air_box_config, &plan.exchange_bc,
+    )).map_err(|error| invalid(format!("Cannot bind mapped equilibrium: {error}")))?;
+    Ok(format!("sha256:{:x}", Sha256::digest(static_inputs)))
+}
+
 fn invalid(message: impl Into<String>) -> RunError {
     RunError {
         message: message.into(),

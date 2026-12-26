@@ -995,7 +995,7 @@ Pierwszy test obejmuje dwa zakrzywione czworościany o przeciwnym porządku wier
 
 `FemFrequencyResponsePlanIR.dg0_material` zapisuje zwarte przypisania dodatnich znaczników do niezmiennych identyfikatorów obiektów i materiałów. Każdy punkt podziału w domenie magnetycznej ma jedną parę wartości $M_{s,K}, A_K$ na komórkę. Planista sprawdza właściciela, pokrycie komórek przez selektory i zgodność z istniejącymi polami objętościowymi. Odcisk SHA-256 obejmuje wersję danych materiałowych, odcisk topologii v3 z punktami krawędzi, uporządkowane znaczniki, identyfikatory, nazwy materiałów oraz wartości $M_s, A, \alpha$. Podczas złożenia następuje powtórne sprawdzenie odcisku i rozwinięcie przypisań w kolejności komórek. W pamięci trwałej pomijamy obie tablice o długości liczby komórek.
 
-`artifacts::bind_mapped_dg0_layout` wiąże ten sam odcisk ze stanem producenta i wejściem RF, sprawdza obie tablice producenta i uwzględnia pole stałe, sposób rozwiązania demagnetyzacji, konfigurację powietrza i warunek brzegowy wymiany. Ta kontrola nie stanowi dowodu zbieżności relaksacji. Krzywizna elementów i rząd pola magnetycznego są niezależne.
+`artifacts::bind_mapped_equilibrium_layout` wiąże ten sam odcisk ze stanem producenta i wejściem RF, sprawdza obie tablice producenta i uwzględnia pole stałe, sposób rozwiązania demagnetyzacji, konfigurację powietrza i warunek brzegowy wymiany. Ta kontrola nie stanowi dowodu zbieżności relaksacji. Krzywizna elementów i rząd pola magnetycznego są niezależne.
 
 Nowa funkcja C `fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3` przyjmuje $V_i$ oraz $W_i$ w zwartej kolejności magnetycznej, razem ze skalą wymiany $s_i=2/(\mu_0 W_i)$ i polem podłużnym. Wymaga pełnego aktualnego deskryptora i sprawdza dodatniość, skończoność i zgodność iloczynów $M_{s,i}^{\mathrm{obs}}V_i/W_i$ oraz $s_i\mu_0W_i/2$ z jednością do $64\epsilon_{64}$. Warunek dotyczy zgodności danych wejściowych i nie zmienia tolerancji solvera. Wersja v2 zachowuje dotychczasowe argumenty. Przekazywanie $W_i/V_i$ jako ilorazu pomocniczego do obserwabli jest równoważne bezpośredniemu użyciu $W_i$ w liczniku. Częstotliwościową gęstość mocy pochłoniętej dla konwencji dodatniego wykładnika oblicza się jako $-\mu_0\omega\,\operatorname{Im}(N)/(2\sum_i V_i)$ w $\mathrm{W/m^3}$.
 
@@ -1134,7 +1134,7 @@ Ostatnie cztery testy pozostawiają współczynniki magnetyzacji niezmienione i 
 
 #### Bramka przekazania
 
-Wersjonowane wywołania `fullmag_fem_backend_copy_mapped_dg0_measures_v1` i `fullmag_fem_backend_mapped_dg0_stationarity_v1` zwracają odpowiednio pary miar oraz parę wartości momentu siły. Te drugie oznaczają pomiar i górną granicę uwzględniającą błąd algebraiczny. Stan wczytuje się bez ponownego normowania. Każdy współczynnik aktywny musi spełniać warunek normy używany przez sferyczny test Armijo. Nawet przy równych ilorazach $W_i/V_i$ porównujemy obie miary niezależnie, przy względnym limicie różnicy $10^{-10}$. Ta granica dotyczy zgodności współczynników złożonych dwiema drogami, bez zmieniania tolerancji relaksacji ani progu przekazania.
+Wersjonowane wywołania `fullmag_fem_backend_copy_mapped_dg0_measures_v1` i `fullmag_fem_backend_mapped_dg0_stationarity_v1` zwracają odpowiednio pary miar oraz parę wartości momentu siły. Te drugie oznaczają pomiar i górną granicę uwzględniającą błąd algebraiczny. Stan wczytuje się bez ponownego normowania. Każdy współczynnik aktywny musi spełniać warunek normy używany przez sferyczny test Armijo. Nawet przy równych ilorazach $W_i/V_i$ porównujemy obie miary niezależnie, przy względnym limicie różnicy $10^{-12}$. Ta granica dotyczy zgodności współczynników złożonych dwiema drogami, bez zmieniania tolerancji relaksacji ani progu przekazania.
 
 `fullmag_runner::verify_mapped_dg0_equilibrium_handoff` przyjmuje docelowy plan, metadane źródłowej przestrzeni i współczynniki. Wymaga dostępności interfejsu natywnego RF kompilowanego z cechą `fem-gpu`, przy czym wykonanie obliczeń pozostaje jawnie CPU. Funkcja sprawdza tożsamość problemu, porządek aktywnych współczynników, obie miary i świeże $T_\mathrm{upper}$. Nie uruchamia przemiatania częstotliwości. Pełna odpowiedź wymuszona pozostaje objęta osobną bramką kwalifikacji. Źródła obejmują też `crates/fullmag-ir/src/plan.rs`, `backends/fem/cpu/mfem/runtime/state_io.cpp`, `native/include/fullmag_fem.h` i `crates/fullmag-fem-sys/src/lib.rs`.
 
@@ -1581,6 +1581,23 @@ Dla $F_K(\xi,\eta,\zeta)=h(\xi(1+0{,}8\eta),\eta,\zeta)$ obowiązuje $V_K=h^3/5$
 | $\xi$ | Współrzędne na czworościanie odniesienia | $1$ |
 | $D$ | Zbiór indeksów komórek domeny | $1$ |
 | $\widehat K$ | Czworościan odniesienia | $1$ |
+
+Dla jednego dodatniego markera w powietrzu sprawdzamy ten sam kontrakt przy
+stałych $M_s$ i $A$, bez tworzenia zastępczych pól komórkowych. Dla każdej
+aktywnej funkcji kształtu obowiązuje $W_i=M_s V_i$. Współczynniki bez
+podparcia w materiale muszą być dokładnie zerowe. Niepełny opis DG0
+jest błędem. Ponowne przekazanie zaakceptowanego stanu nie może zmieniać
+normy jego współczynników. Nowy pomiar na uchwycie RF obejmuje także
+sprawdzenie zgodności wymiany z noty 0700.
+
+Test `curved_cpu_admission_contract` obejmuje też jeden materiał na ostatnim
+z 13 czworościanów, pole 0,7734693876390623 T pod kątem 45°, magnetyzację
+nasycenia 400 kA/m i stałą wymiany 8 pJ/m. Kontrolą jest rozwiązanie gęste
+przy jednorodnym warunku Dirichleta i dziesięciu korektach Newtona
+na przestrzeni stycznej. Ocenie podlegają obie miary w każdym węźle,
+energia całkowita i zmiana momentu po oddzielnym zaburzeniu pola, obu
+stałych materiałowych i warunku brzegowego. Ocena wymaga rzeczywistego
+wykonania testu. Dane odniesienia nie są pomiarem z solvera natywnego.
 
 #### Świeżość oszacowania błędu przy przekazaniu DG0
 
@@ -2470,7 +2487,7 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-rf-v3-test | `crates/fullmag-runner/src/frequency_response/p2_tests.rs` | `mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment` | Pomiar objętości, wag momentu oraz energii wymiany | FEM CPU | `mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment` |
 | tet10-plan-dg0 | `crates/fullmag-ir/src/plan.rs` | `FemFrequencyResponseDg0IR` | Przypisanie materiałów do komórek i identyfikacja | FEM CPU | `mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity` |
 | tet10-plan-material | `crates/fullmag-plan/src/fem.rs` | `mapped_rf_material` | Przeniesienie materiałów do planu RF | FEM CPU | `mapped_rf_material_packs_cells_not_shared_vertices` |
-| tet10-plan-m0 | `crates/fullmag-runner/src/artifacts.rs` | `bind_mapped_dg0_layout` | Porównanie pochodzenia stanu i tablic DG0 | FEM CPU | `mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity` |
+| tet10-plan-m0 | `crates/fullmag-runner/src/artifacts.rs` | `bind_mapped_equilibrium_layout` | Porównanie pochodzenia stanu i tablic DG0 | FEM CPU | `mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity` |
 | tet10-plan-operator | `crates/fullmag-runner/src/native_fem.rs` | `create_for_dg0_response` | Wspólne dane w polu statycznym i odpowiedzi | FEM CPU | `mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity` |
 | tet10-plan-projection | `native/include/fullmag_fem.h` | `fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3` | Przekazanie miar na współczynnik | FEM CPU | `mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity` |
 | tet10-plan-check | `crates/fullmag-runner/src/frequency_response/p2_tests.rs` | `mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity` | Spójność operatorów i równowagi | FEM CPU | `mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity` |

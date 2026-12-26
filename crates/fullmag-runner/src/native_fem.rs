@@ -6759,7 +6759,7 @@ impl NativeFemBackend {
             )
         };
         if rc != ffi::FULLMAG_FEM_OK {
-            return Err(self.last_error_or("Mapped DG0 V/W export failed"));
+            return Err(self.last_error_or("Mapped V/W export failed"));
         }
         for (i, &active) in self.magnetic_node_mask.iter().enumerate() {
             let (v, w) = (volumes[i], moments[i]);
@@ -6768,7 +6768,7 @@ impl NativeFemBackend {
                 || (!active && (v != 0. || w != 0.))
             {
                 return Err(RunError {
-                    message: format!("Mapped DG0 support mismatch at control {i}: V={v} m³, W={w} A m²"),
+                    message: format!("Mapped support mismatch at control {i}: V={v} m³, W={w} A m²"),
                 });
             }
         }
@@ -6776,7 +6776,7 @@ impl NativeFemBackend {
     }
 
     #[cfg(feature = "fem-gpu")]
-    pub(crate) fn verify_mapped_dg0_stationarity(
+    pub(crate) fn verify_mapped_stationarity(
         &mut self,
         active: &[usize],
         expected_v: &[f64],
@@ -6787,15 +6787,15 @@ impl NativeFemBackend {
             || !self.magnetic_node_mask.iter().enumerate()
                 .filter_map(|(i, &enabled)| enabled.then_some(i)).eq(active.iter().copied())
         {
-            return Err(RunError { message: "Mapped DG0 RF control order differs from Poisson".into() });
+            return Err(RunError { message: "Mapped RF control order differs from Poisson".into() });
         }
         for (k, &i) in active.iter().enumerate() {
             for (quantity, native, expected) in [
                 ("V", volumes[i], expected_v[k]), ("W", moments[i], expected_w[k]),
             ] {
-                if !expected.is_finite() || expected <= 0. || (native-expected).abs() > 1e-10*native {
+                if !expected.is_finite() || expected <= 0. || (native-expected).abs() > 1e-12*native {
                     return Err(RunError { message: format!(
-                        "Mapped DG0 {quantity} mismatch at control {i}: Poisson={native}, RF={expected}"
+                        "Mapped {quantity} mismatch at control {i}: Poisson={native}, RF={expected}"
                     ) });
                 }
             }
@@ -6807,14 +6807,14 @@ impl NativeFemBackend {
             )
         };
         if rc != ffi::FULLMAG_FEM_OK {
-            return Err(self.last_error_or("Mapped DG0 fresh stationarity measurement failed"));
+            return Err(self.last_error_or("Mapped fresh stationarity measurement failed"));
         }
-        Self::require_mapped_dg0_stationarity(measured, upper)?;
+        Self::require_mapped_stationarity(measured, upper)?;
         Ok((measured, upper))
     }
 
     #[cfg(feature = "fem-gpu")]
-    pub(crate) fn require_mapped_dg0_stationarity(measured: f64, upper: f64) -> Result<(), RunError> {
+    pub(crate) fn require_mapped_stationarity(measured: f64, upper: f64) -> Result<(), RunError> {
         // Independent of the PG-BB stopping tolerance, iteration budget or
         // convergence reason. Never consume a field with unknown residual.
         const HANDOFF_MAX_TORQUE_APM: f64 = 0.003;
@@ -6822,7 +6822,7 @@ impl NativeFemBackend {
             || upper < measured || upper > HANDOFF_MAX_TORQUE_APM
         {
             return Err(RunError { message: format!(
-                "Mapped DG0 equilibrium has max |m x H|={measured:.8e} A/m, upper bound={upper:.8e} A/m, required <= {HANDOFF_MAX_TORQUE_APM} A/m. fallback=none"
+                "Mapped equilibrium has max |m x H|={measured:.8e} A/m, upper bound={upper:.8e} A/m, required <= {HANDOFF_MAX_TORQUE_APM} A/m. fallback=none"
             ) });
         }
         Ok(())
@@ -13689,7 +13689,7 @@ mod tests {
 
     #[test]
     fn mapped_dg0_handoff_requires_independent_finite_upper_bound() {
-        let verify = NativeFemBackend::require_mapped_dg0_stationarity;
+        let verify = NativeFemBackend::require_mapped_stationarity;
         assert!(verify(0.002, 0.003).is_ok());
         for (torque, upper) in [
             (0., 0.0030001), (0.004, 0.004), (0.002, 0.001), (-1., 0.),

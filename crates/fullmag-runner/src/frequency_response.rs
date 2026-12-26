@@ -6,7 +6,7 @@ mod p2_tests;
 #[cfg(all(test, feature = "fem-gpu"))]
 mod rf_observables_tests;
 mod accepted_input;
-pub(crate) use accepted_input::mapped_dg0_handoff_sha256;
+pub(crate) use accepted_input::{mapped_dg0_handoff_sha256, mapped_uniform_handoff_sha256};
 pub use accepted_input::{FrequencyResponseInputDescriptor, frequency_response_input_descriptor};
 mod accepted_artifacts;
 pub use accepted_artifacts::{
@@ -772,6 +772,14 @@ fn validate_mapped_response_scope(
     {
         return Err(RunError {
             message: "Mapped RF requires explicit CPU linearized LLG, exchange, uniform field and shared-domain Poisson. fallback=none".into(),
+        });
+    }
+    if !matches!(plan.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided)
+        || plan.equilibrium_provenance.is_some()
+        || plan.mapped_uniform_handoff_sha256.as_ref() != Some(&mapped_uniform_handoff_sha256(plan)?)
+    {
+        return Err(RunError {
+            message: "Mapped RF requires an unchanged PG-BB equilibrium for this field, material and geometry. Run relaxation before RF. fallback=none".into(),
         });
     }
     let mut body = plan.mesh.element_markers.iter().copied().filter(|&m| m != 0);
@@ -2375,6 +2383,8 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     }
     if plan.dg0_material.is_some() {
         validate_dg0_response_input(plan, resolved_use_gpu)?;
+    } else if plan.mesh.quadratic_geometry.is_some() {
+        validate_mapped_response_scope(plan, resolved_use_gpu)?;
     }
     let forced_gpu = plan.requested_device == fullmag_ir::ExecutionDevice::Gpu;
     let requested_gpu = match plan.requested_device {
@@ -2688,7 +2698,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
         })
         .to_string()
     });
-    let input_preflight =
+    let mut input_preflight =
         frequency_response_input_preflight_diagnostics(plan).ok_or_else(|| RunError {
             message: "failed to build FEM frequency-response input preflight diagnostics"
                 .to_string(),
@@ -2701,6 +2711,15 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 message: "P2 RF transfer disagrees with the verified MFEM map or active count. fallback=none".into(),
             });
         }
+    }
+    if plan.mesh.quadratic_geometry.is_some() {
+        let verification = demag_tangent_provider.as_ref()
+            .and_then(|provider| provider.mapped_equilibrium.as_ref())
+            .ok_or_else(|| RunError {
+                message: "Missing fresh mapped equilibrium measurement. fallback=none".into(),
+            })?;
+        input_preflight["mapped_equilibrium"] = verification.clone();
+        write_mapped_magnetic_volumes(output_dir, plan, &payload, &input_preflight)?;
     }
     write_frequency_response_input_preflight_artifact(output_dir, &input_preflight).map_err(
         |err| RunError {
@@ -3196,6 +3215,77 @@ impl Drop for DemagPoissonSparseBlocksGuard {
     }
 }
 
+/// Always use the equilibrium loaded into the RF operator. A previous stopping
+/// reason cannot establish stationarity for a different field or material.
+#[cfg(feature = "fem-gpu")]
+fn verify_mapped_equilibrium(
+    backend: &mut NativeFemBackend,
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    payload: &NativeProductionCpuPayload,
+) -> Result<serde_json::Value, RunError> {
+    let volumes = payload.observable_node_volumes_m3.as_deref().ok_or_else(|| RunError {
+        message: "Mapped RF payload lacks magnetic control volumes".into(),
+    })?;
+    // A uniform material uses the scalar RF ABI. Derive W for this check
+    // without advertising a DG0 data block to the driven solver.
+    let uniform_moments;
+    let moments = if plan.dg0_material.is_some() {
+        payload.magnetic_moments_am2.as_deref().ok_or_else(|| RunError {
+            message: "DG0 RF payload lacks magnetic control moments".into(),
+        })?
+    } else {
+        uniform_moments = volumes.iter().map(|v| v * plan.material.saturation_magnetisation)
+            .collect::<Vec<_>>();
+        uniform_moments.as_slice()
+    };
+    let (measured, upper) = backend.verify_mapped_stationarity(
+        &payload.magnetic_node_indices, volumes, moments,
+    )?;
+    let field = backend.copy_linearization_field(
+        ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EX,
+        plan.equilibrium_magnetization.len(),
+    )?;
+    let discrepancy = payload.mapped_exchange_discrepancy(field)?;
+    NativeFemBackend::require_mapped_stationarity(measured, upper + discrepancy)
+        .map_err(|error| RunError {
+            message: format!("{} Exchange row discrepancy={discrepancy:.8e} A/m", error.message),
+        })?;
+    Ok(serde_json::json!({
+        "max_torque_apm": measured,
+        "poisson_upper_apm": upper,
+        "exchange_discrepancy_apm": discrepancy,
+        "upper_apm": upper + discrepancy,
+        "handoff_sha256": plan.dg0_material.as_ref().and_then(|d| d.handoff_sha256.as_ref())
+            .or(plan.mapped_uniform_handoff_sha256.as_ref()),
+    }))
+}
+
+#[cfg(feature = "fem-gpu")]
+fn write_mapped_magnetic_volumes(
+    output_dir: &Path,
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    payload: &NativeProductionCpuPayload,
+    preflight: &serde_json::Value,
+) -> Result<(), RunError> {
+    // Limit this row-by-row diagnostic to small validation problems. All
+    // sizes have already had every control compared with the Poisson space.
+    if payload.magnetic_node_indices.len() > 4096 { return Ok(()); }
+    let data = serde_json::json!({
+        "schema_version": "fullmag.fem.frequency_response_magnetic_volumes.v1",
+        "topology_fingerprint": plan.mesh.topology_fingerprint_v6(),
+        "coefficient_map_sha256": preflight["coefficient_map_sha256"],
+        "magnetization_order": plan.fe_order,
+        "magnetic_node_indices": payload.magnetic_node_indices,
+        "volumes_m3": payload.observable_node_volumes_m3,
+    });
+    let directory = output_dir.join("response/diagnostics");
+    std::fs::create_dir_all(&directory)
+        .and_then(|()| std::fs::write(directory.join("magnetic_volumes.v1.json"), data.to_string()))
+        .map_err(|error| RunError {
+            message: format!("Cannot write mapped RF control volumes: {error}"),
+        })
+}
+
 #[cfg(feature = "fem-gpu")]
 struct NativeBackendDemagTangentProvider {
     backend: NativeFemBackend,
@@ -3204,6 +3294,7 @@ struct NativeBackendDemagTangentProvider {
     full_node_count: usize,
     trace_enabled: bool,
     flux_monitor: Option<PeriodicAirboxDynamicFluxMonitor>,
+    mapped_equilibrium: Option<serde_json::Value>,
 }
 
 /// Qualify one immutable DG0 equilibrium handoff without starting a frequency
@@ -3269,28 +3360,11 @@ impl NativeBackendDemagTangentProvider {
         }
         let upload_start = Instant::now();
         backend.upload_magnetization(&plan.equilibrium_magnetization)?;
-        if plan.dg0_material.is_some() {
-            let (measured, upper) = backend.verify_mapped_dg0_stationarity(
-                &payload.magnetic_node_indices,
-                payload.observable_node_volumes_m3.as_deref().ok_or_else(|| RunError {
-                    message: "DG0 RF payload lacks magnetic control volumes".into(),
-                })?,
-                payload.magnetic_moments_am2.as_deref().ok_or_else(|| RunError {
-                    message: "DG0 RF payload lacks magnetic control moments".into(),
-                })?,
-            )?;
-            // The fresh solve also evaluated the actual exchange field on
-            // this state. Account for any mismatch of the RF row action.
-            let field = backend.copy_linearization_field(
-                ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EX,
-                plan.equilibrium_magnetization.len(),
-            )?;
-            let discrepancy = payload.mapped_exchange_discrepancy(field)?;
-            NativeFemBackend::require_mapped_dg0_stationarity(measured, upper + discrepancy)
-                .map_err(|error| RunError {
-                    message: format!("{} Exchange row discrepancy={discrepancy:.8e} A/m", error.message),
-                })?;
-        }
+        let mapped_equilibrium = if plan.mesh.quadratic_geometry.is_some() {
+            Some(verify_mapped_equilibrium(&mut backend, plan, payload)?)
+        } else {
+            None
+        };
         if trace_enabled {
             eprintln!(
                 "[fullmag-runner] frequency-response demag tangent provider: equilibrium uploaded in {:.3}s",
@@ -3322,6 +3396,7 @@ impl NativeBackendDemagTangentProvider {
             full_node_count: plan.equilibrium_magnetization.len(),
             trace_enabled,
             flux_monitor: PeriodicAirboxDynamicFluxMonitor::from_plan(plan),
+            mapped_equilibrium,
         })
     }
 
@@ -8127,6 +8202,7 @@ mod tests {
     pub(super) fn minimal_frequency_response_plan() -> fullmag_ir::FemFrequencyResponsePlanIR {
         fullmag_ir::FemFrequencyResponsePlanIR {
             dg0_material: None,
+            mapped_uniform_handoff_sha256: None,
             mesh_build_report: None,
             mesh_name: "unit".to_string(),
             mesh_source: None,

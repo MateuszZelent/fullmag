@@ -7167,11 +7167,49 @@ pub fn p2_magnetization_layout(
 
 /// Bind both sides of the study handoff. Matching topology and vector
 /// length alone cannot establish that the equilibrium solves this material.
-pub(crate) fn bind_mapped_dg0_layout(
+pub(crate) fn bind_mapped_equilibrium_layout(
     plan: &BackendPlanIR,
     layout: &mut serde_json::Value,
 ) -> Result<(), crate::types::RunError> {
     let invalid = |message| crate::types::RunError { message };
+    let uniform = match plan {
+        BackendPlanIR::FemFrequencyResponse(rf)
+            if rf.mesh.quadratic_geometry.is_some() && rf.dg0_material.is_none() =>
+            Some((&rf.material, rf.external_field, &rf.demag_realization,
+                  &rf.air_box_config, &rf.exchange_bc, rf.enable_exchange, rf.enable_demag)),
+        BackendPlanIR::Fem(fem) if fem.mesh.quadratic_geometry.is_some()
+            && fem.ms_element_field.is_none() && fem.a_element_field.is_none() => {
+            if fem.relaxation.as_ref().is_none_or(|control|
+                control.algorithm != fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb)
+                || fem.mfem_device_string.as_deref() != Some("cpu")
+                || fem.precision != fullmag_ir::ExecutionPrecision::Double
+            {
+                return Err(invalid("Mapped RF requires a double-precision CPU PG-BB producer".into()));
+            }
+            Some((&fem.material, fem.external_field, &fem.demag_realization,
+                  &fem.air_box_config, &fem.exchange_bc, fem.enable_exchange, fem.enable_demag))
+        }
+        _ => None,
+    };
+    if let Some((material, field, demag, air, exchange, use_exchange, use_demag)) = uniform {
+        if !use_exchange || !use_demag || !demag.is_some_and(|d| d.is_poisson())
+            || field.is_none_or(|h| h.iter().any(|v| !v.is_finite()))
+            || ![material.saturation_magnetisation, material.exchange_stiffness]
+                .iter().all(|v| v.is_finite() && *v > 0.)
+        {
+            return Err(invalid("Mapped RF requires positive Ms and A, finite field and Poisson demagnetization".into()));
+        }
+        layout["mapped_uniform_equilibrium"] = serde_json::json!({
+            "producer": "fem_cpu_pg_bb_v1",
+            "saturation_magnetisation": material.saturation_magnetisation,
+            "exchange_stiffness": material.exchange_stiffness,
+            "external_field": field,
+            "demag_realization": demag,
+            "air_box_config": air,
+            "exchange_bc": exchange,
+        });
+        return Ok(());
+    }
     let (identity, field, demag, air, exchange) = match plan {
         BackendPlanIR::FemFrequencyResponse(rf) => {
             let Some(data) = &rf.dg0_material else { return Ok(()) };
@@ -7379,7 +7417,7 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                     "n_elements": fem.mesh.cell_count(),
                 })
             };
-            if let Err(error) = bind_mapped_dg0_layout(&plan.backend_plan, &mut layout) {
+            if let Err(error) = bind_mapped_equilibrium_layout(&plan.backend_plan, &mut layout) {
                 layout["layout_error"] = serde_json::json!(error.message);
             }
             layout
@@ -14666,6 +14704,7 @@ mod tests {
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
                     dg0_material: None,
+                    mapped_uniform_handoff_sha256: None,
                     mesh_build_report: None,
                     mesh_name: fem.mesh_name,
                     mesh_source: fem.mesh_source,
@@ -14821,6 +14860,7 @@ mod tests {
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
                     dg0_material: None,
+                    mapped_uniform_handoff_sha256: None,
                     mesh_build_report: None,
                     mesh_name: fem.mesh_name,
                     mesh_source: fem.mesh_source,
@@ -16082,6 +16122,7 @@ mod tests {
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
                     dg0_material: None,
+                    mapped_uniform_handoff_sha256: None,
                     mesh_build_report: None,
                     mesh_name: mesh.mesh_name.clone(),
                     mesh_source: None,

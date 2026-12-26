@@ -115,7 +115,7 @@ impl NativeProductionCpuPayload {
         mut difference: Vec<[f64; 3]>,
     ) -> Result<f64, RunError> {
         let invalid = || RunError {
-            message: "Invalid mapped DG0 exchange control, field or scale".into(),
+            message: "Invalid mapped exchange control, field or scale".into(),
         };
         let rows = self.p1_cpu_rows.as_ref().ok_or_else(invalid)?;
         let m = &self.equilibrium_magnetization;

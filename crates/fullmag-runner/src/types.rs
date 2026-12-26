@@ -6305,6 +6305,7 @@ mod tests {
     ) -> fullmag_ir::FemFrequencyResponsePlanIR {
         fullmag_ir::FemFrequencyResponsePlanIR {
             dg0_material: None,
+            mapped_uniform_handoff_sha256: None,
             mesh_name: plan.mesh_name.clone(),
             mesh_source: plan.mesh_source.clone(),
             mesh: plan.mesh.clone(),

@@ -3073,8 +3073,10 @@ fn qualify_scripted_frequency_response_input(
     Ok(())
 }
 
-fn needs_modal_relaxation_certificate(fem: &fullmag_ir::FemPlanIR) -> bool {
-    if fem.is_p2_magnetization() {
+fn needs_modal_relaxation_certificate(fem: &fullmag_ir::FemPlanIR, next_is_driven_rf: bool) -> bool {
+    // Mapped RF consumes the full coefficient layout and performs its own
+    // fresh stationarity measurement. Do not waive any eigen handoff.
+    if fem.is_p2_magnetization() || (fem.mesh.quadratic_geometry.is_some() && next_is_driven_rf) {
         return false;
     }
     // A mapped DG0 producer outside modal scope publishes only the
@@ -12450,6 +12452,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             .map(|stage| (&stage.ir, stage.action.is_some()))
             .collect::<Vec<_>>(),
     );
+    let next_is_driven_rf = stages.iter().skip(1).map(|next| {
+        next.action.is_none() && matches!(&next.ir.study,
+            StudyIR::FrequencyResponse { include_mechanics: false, .. })
+    }).collect::<Vec<_>>();
     let source_carrier_floquet_stages = stages
         .iter()
         .enumerate()
@@ -13959,7 +13965,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         }
         let needs_modal_certificate = !has_bidirectional_mechanics
             && matches!(&execution_plan.backend_plan,
-                BackendPlanIR::Fem(fem) if needs_modal_relaxation_certificate(fem));
+                BackendPlanIR::Fem(fem) if needs_modal_relaxation_certificate(
+                    fem, next_is_driven_rf.get(stage_index).copied().unwrap_or(false),
+                ));
         let next_continuation_accepted_fields =
             if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. })
                 && matches!(&execution_plan.backend_plan, BackendPlanIR::Fem(_))
@@ -21502,16 +21510,20 @@ mod tests {
             object_id: "strip".into(), material: fem.material.clone(), element_marker: 1,
         }];
         assert!(fullmag_runner::validate_fem_relaxation_producer_source_scope(&fem).is_err());
-        assert!(!super::needs_modal_relaxation_certificate(&fem));
+        assert!(!super::needs_modal_relaxation_certificate(&fem, false));
         fem.mesh.quadratic_geometry = None;
-        assert!(super::needs_modal_relaxation_certificate(&fem));
+        assert!(super::needs_modal_relaxation_certificate(&fem, false));
     }
 
     #[test]
     fn mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer() {
         let (relax, mut stage) = mapped_p1_relax_rf_fixture();
         let BackendPlanIR::Fem(fem) = &relax.backend_plan else { unreachable!() };
-        assert!(super::needs_modal_relaxation_certificate(fem));
+        assert!(super::needs_modal_relaxation_certificate(fem, false));
+        assert!(!super::needs_modal_relaxation_certificate(fem, true));
+        let mut flat = fem.clone();
+        flat.mesh.quadratic_geometry = None;
+        assert!(super::needs_modal_relaxation_certificate(&flat, true));
         let source = super::continuation_source_from_execution_plan(&relax);
         assert!(matches!(source, super::ContinuationSource::FemMappedP1 { .. }));
         let layout = source.mapped_layout().unwrap();

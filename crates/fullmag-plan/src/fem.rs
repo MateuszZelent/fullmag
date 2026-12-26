@@ -9863,6 +9863,7 @@ pub(crate) fn plan_fem_frequency_response(
         normalize_frequency_response_gamma_floquet_spin_wave_bc(spin_wave_bc, k_sampling.as_ref());
     let mut response_plan = FemFrequencyResponsePlanIR {
         dg0_material,
+        mapped_uniform_handoff_sha256: None,
         mesh_name: eigen.mesh_name,
         mesh_source: eigen.mesh_source,
         mesh: eigen.mesh,

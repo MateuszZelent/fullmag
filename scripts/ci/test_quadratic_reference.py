@@ -10,6 +10,24 @@ from quadratic_fixture import prepare
 
 
 class QuadraticReferenceTests(unittest.TestCase):
+    def test_rf_handoff_requires_the_measured_bound_for_this_state(self):
+        from validate_quadratic_response import verify_handoff
+
+        key = "sha256:" + "b" * 64
+        plan = {"mapped_uniform_handoff_sha256": key}
+        proof = dict(handoff_sha256=key, max_torque_apm=0.001, poisson_upper_apm=0.002,
+                     exchange_discrepancy_apm=0.001, upper_apm=0.003)
+
+        def validate(**changes):
+            return verify_handoff({"mapped_equilibrium": {**proof, **changes}}, plan)
+
+        self.assertEqual(validate(), 0.003)
+        for change in (dict(handoff_sha256="stale"), dict(max_torque_apm=0.0025),
+                       dict(exchange_discrepancy_apm=0.00101), dict(upper_apm=0.0031),
+                       dict(poisson_upper_apm=float("nan")), dict(max_torque_apm=-1.)):
+            with self.assertRaises(ValueError):
+                validate(**change)
+
     def test_frozen_magnetic_volume_and_interface_counts(self):
         with tempfile.TemporaryDirectory() as name:
             for case, volume, outer, interface in (
@@ -61,6 +79,79 @@ class QuadraticReferenceTests(unittest.TestCase):
                 if order == 2:
                     self.assertGreater(len(edges), len(expected))
                     self.assertFalse(np.array_equal(active, expected))
+
+    def test_native_rf_volumes_have_the_right_distribution_and_map(self):
+        from validate_quadratic_response import coefficient_map, rf_volumes
+
+        for case in ("ball", "shell"):
+            grid = ref.grid(case)
+            volume = ref.volume_by_faces(*grid[:3])
+            for order in (1, 2):
+                with self.subTest(case=case, order=order):
+                    weights, ids = ref.integrate(case, order, 5)[:2]
+                    mask, active, fingerprint = coefficient_map(grid, order)
+                    native = weights[np.searchsorted(ids, active)]
+                    record = dict(
+                        schema_version="fullmag.fem.frequency_response_magnetic_volumes.v1",
+                        topology_fingerprint="fixture", magnetization_order=order,
+                        coefficient_map_sha256=fingerprint,
+                        magnetic_node_indices=np.flatnonzero(mask).tolist(),
+                        volumes_m3=native.tolist(),
+                    )
+
+                    def validate(**changes):
+                        return rf_volumes({**record, **changes}, "fixture", order, fingerprint,
+                                          mask, np.argsort(active), weights, volume)
+
+                    self.assertLessEqual(validate()["max_rf_weight_relative"], 1e-12)
+                    if case == "ball":
+                        # All 20 magnetic cells are congruent. Dividing their
+                        # volumes equally between controls gives the correct
+                        # total even though the Q2 Jacobian is not constant.
+                        _, tet, nt, _ = grid
+                        local = tet[:nt, :4 if order == 1 else 10]
+                        split = np.bincount(local.ravel())[active] * (volume / local.size)
+                        self.assertLess(abs(split.sum()/volume - 1), 1e-12)
+                        with self.assertRaisesRegex(ValueError, "RF weight"):
+                            validate(volumes_m3=split.tolist())
+                    # Also reject a small conservative transfer in either mesh.
+                    bad = native.copy()
+                    shift = 2e-10 * min(bad[:2])
+                    bad[0] += shift
+                    bad[1] -= shift
+                    self.assertLess(abs(bad.sum()/volume - 1), 1e-12)
+                    with self.assertRaisesRegex(ValueError, "RF weight"):
+                        validate(volumes_m3=bad.tolist())
+                    for change in (
+                        dict(volumes_m3=[0.] + native[1:].tolist()),
+                        dict(volumes_m3=[np.nan] + native[1:].tolist()),
+                        dict(volumes_m3=native[:-1].tolist()),
+                        dict(magnetic_node_indices=record["magnetic_node_indices"][::-1]),
+                        dict(coefficient_map_sha256="stale"),
+                        dict(topology_fingerprint="different"),
+                    ):
+                        with self.assertRaises(ValueError):
+                            validate(**change)
+
+    def test_volume_from_zeeman_energy_requires_a_consistent_uniform_moment(self):
+        from validate_quadratic_response import relax_volume
+
+        plan = dict(material=dict(saturation_magnetisation=ref.Ms),
+                    external_field=[0.8 / ref.mu, 0., 0.])
+        m = np.array([[1., 0., 0.], [0.8, 0.6, 0.]])
+        weights = np.array([1., 3.]) * 1e-23
+        volume = 4e-23
+        energy = -ref.Ms * 0.8 * (1. + 3.*0.8) * 1e-23
+        terminal = dict(mx=0.85, my=0.45, mz=0., e_ext=energy, e_drive=0.)
+        result = relax_volume(plan, terminal, m, weights, volume)
+        self.assertLess(abs(result["native_relax_volume_m3"]/volume - 1), 1e-12)
+        for change in (dict(e_ext=energy * (1. + 2e-12)), dict(mx=0.), dict(my=0.44),
+                       dict(e_ext=np.nan), dict(e_drive=energy)):
+            with self.assertRaises(ValueError):
+                relax_volume(plan, {**terminal, **change}, m, weights, volume)
+        with self.assertRaises(ValueError):
+            relax_volume({**plan, "ms_element_field": [ref.Ms, 2*ref.Ms]},
+                         terminal, m, weights, volume)
 
     def test_strong_response_and_geometry_control(self):
         for case in ("ball", "shell"):

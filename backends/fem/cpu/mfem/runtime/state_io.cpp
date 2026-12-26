@@ -1055,10 +1055,9 @@ int context_upload_magnetization_f64(
         return FULLMAG_FEM_ERR_INVALID;
     }
     // The RF basis and stationarity evidence must use exactly the supplied
-    // coefficients on both P1 and P2. Do not repair nonunit DG0 snapshots.
-    const bool mapped_dg0 = !ctx.mesh.geometry_edges.empty() &&
-                            !ctx.material_fields.Ms_element_field.empty();
-    const bool valid = mapped_dg0
+    // coefficients on both P1 and P2, also for a single uniform material.
+    // Keep initial texture preparation separate from this exact handoff.
+    const bool valid = !ctx.mesh.geometry_edges.empty()
         ? mapped_dg0_handoff_controls_valid(ctx, uploaded_m, error)
         : (ctx.base_plan.fe_order == 2u
             ? validate_p2_magnetization_input(ctx, uploaded_m, error)

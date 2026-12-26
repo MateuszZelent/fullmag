@@ -18,6 +18,7 @@ from numpy.linalg import norm
 import quadratic_reference as ref
 
 
+VOLUME_REL = 1e-12
 TORQUE = 3e-3  # A/m
 DEMAG_REL = 1e-8
 RESPONSE_REL = 1e-4
@@ -146,6 +147,7 @@ def check_stage(metadata, state, grid, case, order, mask, fingerprint, rf):
     fields(plan, kind, kind=kind, fe_order=order, precision="double",
            domain_mesh_mode="shared_domain_mesh_with_air", enable_exchange=True,
            enable_demag=True, demag_realization="poisson_dirichlet", exchange_bc="neumann")
+    fields(plan["demag_solver_policy"], "demag solver", rtol=1e-12)
     fields(plan["material"], "material", saturation_magnetisation=ref.Ms,
            exchange_stiffness=ref.A, damping=ref.alpha)
     fields(plan["air_box_config"], "outer", boundary_marker=10, bc_kind="dirichlet")
@@ -235,6 +237,7 @@ def residual(solver, point):
            resolved_execution_lane="production_cpu", validation_fallback_used=False,
            resolved_solver_method="production_cpu_host_gmres", krylov_solver="gmres",
            phasor_convention="exp_i_omega_t", residual_consistency_status="ok")
+    fields(solver, "effective Poisson policy", demag_solver_relative_tolerance=1e-12)
     check(sorted(solver["operator_terms_included"]) == ["demag", "exchange", "zeeman"],
           "wrong RF operator terms")
     fields(point, "point", residual_source="matrix_free_gmres",
@@ -255,6 +258,65 @@ def residual(solver, point):
     return true
 
 
+def rf_volumes(record, mesh_id, order, fingerprint, mask, perm, weights, volume):
+    """Check every assembly row before reducing to the magnetic volume."""
+    indices = np.flatnonzero(mask)
+    fields(record, "RF volumes", schema_version="fullmag.fem.frequency_response_magnetic_volumes.v1",
+           topology_fingerprint=mesh_id, magnetization_order=order,
+           coefficient_map_sha256=fingerprint, magnetic_node_indices=indices.tolist())
+    check(all(type(i) is int for i in record["magnetic_node_indices"]), "RF magnetic indices")
+    native = real(record["volumes_m3"], (len(indices),), "RF weights")[perm]
+    check(np.all(native > 0.), "nonpositive RF weight")
+    relative = np.abs(native - weights) / weights
+    worst = int(np.argmax(relative))
+    error = float(relative[worst])
+    check(error <= VOLUME_REL, f"RF weight error at MFEM {indices[perm[worst]]} = {error:.9g}")
+    total = math.fsum(native)
+    err = abs(total - volume) / volume
+    check(err <= VOLUME_REL, f"relative RF volume error = {err:.9g}")
+    return dict(native_rf_volume_m3=total, rf_volume_relative=float(err),
+                max_rf_weight_relative=error)
+
+
+def relax_volume(plan, terminal, m, weights, volume):
+    """Independent total from one static observation, valid for constant Ms and B."""
+    material = plan["material"]
+    fields(material, "uniform material", saturation_magnetisation=ref.Ms)
+    check(material.get("ms_field") is None and plan.get("ms_element_field") is None
+          and not plan.get("region_materials") and not plan.get("field_drives")
+          and not plan.get("has_oersted_cylinder") and not plan.get("antenna_zeeman_masks")
+          and not plan.get("mask_field_term_bases"), "nonuniform material or field")
+    fields(terminal, "terminal", e_drive=0.)
+    mean = real([terminal[k] for k in ("mx", "my", "mz")], (3,), "native mean m")
+    field = ref.mu * real(plan["external_field"], (3,), "H_ext")
+    projection = float(field @ mean)
+    check(projection > 0.5 * norm(field), "ill-conditioned Zeeman volume")
+    # Both terminal quantities use Ms_i * V_i in step_metrics and zeeman_energy.
+    # This identity cannot certify individual relaxation weights.
+    energy = number(terminal["e_ext"], "E_Z")
+    total = -energy / (ref.Ms * projection)
+    err = abs(total - volume) / volume
+    check(err <= VOLUME_REL, f"relative relaxation volume error = {err:.9g}")
+    mean_error = float(norm(mean - (weights @ m) / math.fsum(weights)))
+    check(mean_error <= 1e-12, f"static mean magnetization error = {mean_error:.9g}")
+    return dict(native_relax_volume_m3=total, relax_volume_relative=float(err),
+                relax_mean_m_absolute=mean_error)
+
+
+def verify_handoff(preflight, plan):
+    proof = preflight["mapped_equilibrium"]
+    fingerprint = plan["mapped_uniform_handoff_sha256"]
+    check(re.fullmatch(r"sha256:[0-9a-f]{64}", fingerprint), "equilibrium binding")
+    fields(proof, "equilibrium", handoff_sha256=fingerprint)
+    measured = number(proof["max_torque_apm"], "fresh torque")
+    poisson = number(proof["poisson_upper_apm"], "Poisson torque bound")
+    delta = number(proof["exchange_discrepancy_apm"], "exchange discrepancy")
+    bound = number(proof["upper_apm"], "stationarity bound")
+    check(0 <= measured <= poisson <= bound <= TORQUE and delta >= 0
+          and math.isclose(poisson + delta, bound, rel_tol=2e-15), "unqualified RF equilibrium")
+    return bound
+
+
 def validate_native(path, case, order):
     """Return scalar evidence or raise on any missing or inconsistent observation."""
     check(__debug__, "run without -O so reference assertions are enabled")
@@ -271,7 +333,7 @@ def validate_native(path, case, order):
     mask, native_ids, fingerprint = coefficient_map(grid, order)
     static = read(stage / "metadata.json")
     final = read(stage / "m_final.json")
-    _, indexed = check_stage(static, final, grid, case, order, mask, fingerprint, False)
+    relax, indexed = check_stage(static, final, grid, case, order, mask, fingerprint, False)
     done = static["completion"]
     fields(done, "relax completion", status="completed", converged=True, reason="torque",
            metric="max_torque_apm", threshold=TORQUE)
@@ -297,6 +359,7 @@ def validate_native(path, case, order):
         actual = real(copy, m_full.shape, "RF equilibrium")
         check(actual.tobytes() == m_full.tobytes(), "RF changed the native equilibrium")
     pre = read(root / "response/diagnostics/input_preflight.v1.json")
+    handoff_bound = verify_handoff(pre, plan)
     fields(pre, "RF preflight", schema_version="frequency_response_input_preflight.v1",
            status="ok", magnetization_order=order, magnetostatic_bc="Open",
            magnetization_basis="bernstein" if order == 2 else "lagrange",
@@ -322,7 +385,11 @@ def validate_native(path, case, order):
     m, z = m[perm], z[perm]
     h = ref.B0(case)
     volume = ref.volume_by_faces(x, tet, nt)
-    check(volume > 0 and abs(v.sum() / volume - 1) <= 1e-12, "oracle volume")
+    check(volume > 0 and abs(v.sum() / volume - 1) <= VOLUME_REL, "oracle volume")
+    volumes = read(root / "response/diagnostics/magnetic_volumes.v1.json")
+    rf_check = rf_volumes(volumes, mesh_id, order, fingerprint, mask, perm, v, volume)
+    fields(final["native_state_snapshot"]["representation"], "relaxation", ms_location="scalar")
+    relax_check = relax_volume(relax, terminal, m, v, volume)
     ref_torque = float(np.max(norm(np.cross(m, ref.field(operator, m, h)), axis=1)) / ref.mu)
     check(ref_torque <= TORQUE, f"independent torque at native m = {ref_torque:.9g} A/m")
     expected = ref.energy(data, m)
@@ -334,10 +401,11 @@ def validate_native(path, case, order):
     return dict(case=case, order=order, geometry_order=2, topology_fingerprint=mesh_id,
                 p2_map_sha256=fingerprint, active_dofs=len(ids), phi_dofs=len(x),
                 m_sha256=sha(m_full.tobytes()), torque_A_m=torque,
-                reference_torque_at_native_m_A_m=ref_torque, demag_J=energy,
+                handoff_upper_A_m=handoff_bound, reference_torque_at_native_m_A_m=ref_torque, demag_J=energy,
                 reference_demag_at_native_m_J=expected, demag_relative=err_energy,
                 complex_relative=err_z, true_residual=true,
-                reference_residual=diag["true_residual"], reference_volume_m3=float(volume))
+                reference_residual=diag["true_residual"], reference_volume_m3=float(volume),
+                **rf_check, **relax_check)
 
 
 if __name__ == "__main__":
