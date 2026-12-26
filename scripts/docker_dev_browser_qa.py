@@ -68,6 +68,11 @@ BROWSER_IMAGE_DIGESTS_BY_VERSION = {
 }
 RESULT_SCHEMA = "fullmag.docker-dev-browser-qa-result.v1"
 AIRBOX_INSPECTOR_RESULT_SCHEMA = "fullmag.docker-dev-airbox-inspector-result.v1"
+QUADRATIC_GEOMETRY_RESULT_SCHEMA = "fullmag.docker-dev-quadratic-geometry-result.v1"
+QUADRATIC_GEOMETRY_SOURCES = {
+    "runner": "apps/control-room/scripts/check-quadratic-geometry-browser.mjs",
+    "loopback_proxy": "apps/control-room/scripts/lib/browser-qa-loopback-proxy.mjs",
+}
 WOODPILE_RESULT_SCHEMA = "fullmag.docker-dev-woodpile-result.v2"
 WOODPILE_SOURCES = {
     "runner": "apps/control-room/scripts/check-woodpile-browser.mjs",
@@ -465,24 +470,32 @@ def _script_bind_groups(selected: Path) -> list[str]:
 
 
 def _woodpile_source_sha256(selected: Path) -> dict[str, str]:
+    return _mesh_browser_source_sha256(selected, WOODPILE_SOURCES)
+
+
+def _mesh_browser_source_sha256(selected: Path, sources: Mapping[str, str]) -> dict[str, str]:
     hashes = {}
-    for key, relative in WOODPILE_SOURCES.items():
+    for key, relative in sources.items():
         path = selected / relative
         try:
             with path.open("rb") as source:
                 payload = source.read(2 * 1024 * 1024 + 1)
         except OSError as error:
-            raise BuildControlError("Selected checkout is missing an Woodpile proof source") from error
+            raise BuildControlError("Selected checkout is missing a mesh browser proof source") from error
         if len(payload) > 2 * 1024 * 1024:
-            raise BuildControlError("Woodpile proof source exceeds its pin bound")
+            raise BuildControlError("Mesh browser proof source exceeds its pin bound")
         hashes[key] = hashlib.sha256(payload).hexdigest()
     return hashes
 
 
 def _validate_woodpile_hashes(value) -> None:
-    if (not isinstance(value, Mapping) or set(value) != set(WOODPILE_SOURCES)
+    _validate_mesh_browser_hashes(value, WOODPILE_SOURCES)
+
+
+def _validate_mesh_browser_hashes(value, sources) -> None:
+    if (not isinstance(value, Mapping) or set(value) != set(sources)
             or any(not isinstance(digest, str) or not SHA256_RE.fullmatch(digest) for digest in value.values())):
-        raise BuildControlError("Woodpile proof source pins are malformed")
+        raise BuildControlError("Mesh browser proof source pins are malformed")
 
 
 def _inspector_ack_source_sha256(selected: Path) -> dict[str, str]:
@@ -1358,6 +1371,8 @@ def _compose_document(
     private_group_storage: bool = False,
     woodpile: bool = False,
     woodpile_source_sha256: Mapping[str, str] | None = None,
+    quadratic_geometry: bool = False,
+    quadratic_geometry_source_sha256: Mapping[str, str] | None = None,
     inspector_ack: bool = False,
     inspector_ack_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun: str | None = None,
@@ -1366,19 +1381,24 @@ def _compose_document(
     expect_fdm_cell_physics: bool = False,
     playwright_version: str = PLAYWRIGHT_VERSION,
 ) -> dict[str, object]:
-    if type(woodpile) is not bool:
-        raise BuildControlError("Woodpile scenario marker must be boolean")
+    if type(woodpile) is not bool or type(quadratic_geometry) is not bool or (woodpile and quadratic_geometry):
+        raise BuildControlError("Select exactly one mesh browser scenario")
+    if quadratic_geometry:
+        _validate_mesh_browser_hashes(quadratic_geometry_source_sha256, QUADRATIC_GEOMETRY_SOURCES)
+    elif quadratic_geometry_source_sha256 is not None:
+        raise BuildControlError("Quadratic geometry source pins require their scenario")
     if woodpile:
         _validate_woodpile_hashes(woodpile_source_sha256)
+    elif woodpile_source_sha256 is not None:
+        raise BuildControlError("Woodpile source pins require their scenario")
+    if woodpile or quadratic_geometry:
         if (prepare_viewport_fixture or canvas_only is not None or expect_live_field is not None
                 or expect_airbox_vectors is not None or expect_ambiguous_compute_fields is not None
                 or airbox_inspector or saved_playback_item_id is not None
                 or expect_fem_airbox_vectors is not None or expect_terminal_telemetry is True
                 or expect_run_performance is True or expect_planar_airbox or inspector_ack
                 or study_stage_rerun is not None or expect_fdm_cell_physics):
-            raise BuildControlError("Woodpile QA is a separate task-owned live-resource scenario")
-    elif woodpile_source_sha256 is not None:
-        raise BuildControlError("Woodpile source pins require their scenario")
+            raise BuildControlError("Mesh QA is a separate task-owned live-resource scenario")
     if type(inspector_ack) is not bool:
         raise BuildControlError("Inspector ACK scenario marker must be boolean")
     if inspector_ack:
@@ -1564,6 +1584,11 @@ def _compose_document(
     elif woodpile:
         environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "woodpile"
         environment["CONTROL_ROOM_WOODPILE_SOURCE_SHA256"] = canonical(dict(woodpile_source_sha256)).decode("utf-8")
+    elif quadratic_geometry:
+        environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "quadratic-geometry"
+        environment["CONTROL_ROOM_QUADRATIC_GEOMETRY_SOURCE_SHA256"] = canonical(
+            dict(quadratic_geometry_source_sha256)
+        ).decode("utf-8")
     elif study_stage_rerun is not None:
         environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "study-stage-rerun"
         environment["CONTROL_ROOM_STUDY_STAGE_RERUN_MODE"] = study_stage_rerun
@@ -1671,6 +1696,7 @@ def _compose_document(
                         "/state/development/workspace/apps/control-room/scripts/"
                         + ("check-inspector-ack-browser.mjs" if inspector_ack
                            else "check-woodpile-browser.mjs" if woodpile
+                           else "check-quadratic-geometry-browser.mjs" if quadratic_geometry
                            else "verify-airbox-inspector.mjs" if airbox_inspector else "docker-dev-browser-qa.mjs"),
                     ]
                 ),
@@ -1724,6 +1750,8 @@ def _validate_browser_helper(
     private_group_storage: bool = False,
     woodpile: bool = False,
     woodpile_source_sha256: Mapping[str, str] | None = None,
+    quadratic_geometry: bool = False,
+    quadratic_geometry_source_sha256: Mapping[str, str] | None = None,
     inspector_ack: bool = False,
     inspector_ack_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun: str | None = None,
@@ -1789,6 +1817,22 @@ def _validate_browser_helper(
                                 if entry.startswith("CONTROL_ROOM_STUDY_STAGE_RERUN_RESUME_EVIDENCE=")]
     rerun_scenario = [entry for entry in raw_environment
                       if entry.startswith("CONTROL_ROOM_BROWSER_QA_SCENARIO=study-stage-rerun")]
+    geometry_key = "CONTROL_ROOM_QUADRATIC_GEOMETRY_SOURCE_SHA256="
+    geometry_environment = [entry for entry in raw_environment if entry.startswith(geometry_key)]
+    if quadratic_geometry:
+        try:
+            _validate_mesh_browser_hashes(quadratic_geometry_source_sha256, QUADRATIC_GEOMETRY_SOURCES)
+        except BuildControlError as error:
+            raise ControlOutcomeUnknown(str(error)) from error
+        expected_pin = canonical(dict(quadratic_geometry_source_sha256)).decode("utf-8")
+        if (geometry_environment != [geometry_key + expected_pin]
+                or ack_scenario != ["CONTROL_ROOM_BROWSER_QA_SCENARIO=quadratic-geometry"]
+                or config.get("Cmd") != [
+                    "node", "/state/development/workspace/apps/control-room/scripts/check-quadratic-geometry-browser.mjs",
+                ]):
+            raise ControlOutcomeUnknown("Browser helper quadratic geometry command or source pins differ")
+    elif geometry_environment or "CONTROL_ROOM_BROWSER_QA_SCENARIO=quadratic-geometry" in environment:
+        raise ControlOutcomeUnknown("Browser helper reported an unrequested quadratic geometry scenario")
     woodpile_environment = [entry for entry in raw_environment
                             if entry.startswith("CONTROL_ROOM_WOODPILE_SOURCE_SHA256=")]
     if woodpile:
@@ -3137,6 +3181,78 @@ def _validate_woodpile_cad(cad):
         for k, value in expected_m.items()
     ):
         raise BuildControlError("Woodpile CAD transitions differ on the material or air side")
+
+
+def _parse_quadratic_geometry_result(output, public_url, browser_url, expected_sources):
+    """Require a curved, linear, P2-only, curved cycle on the disposable OCC session."""
+    _validate_mesh_browser_hashes(expected_sources, QUADRATIC_GEOMETRY_SOURCES)
+    if not isinstance(output, bytes) or len(output) > MAX_RESULT_BYTES:
+        raise BuildControlError("Quadratic geometry proof exceeds its evidence budget")
+    try:
+        payload = json.loads(output)
+    except (ValueError, UnicodeError) as error:
+        raise BuildControlError("Quadratic geometry proof requires one JSON document") from error
+    if (not isinstance(payload, dict) or payload.get("schema") != QUADRATIC_GEOMETRY_RESULT_SCHEMA
+            or payload.get("scenario") != "quadratic-geometry" or payload.get("state") != "passed"
+            or payload.get("failure") is not None or any(payload.get(k) != [] for k in ("errors", "violations", "proxy_failures"))):
+        detail = (payload.get("failure") if isinstance(payload, dict) else None) or "no diagnostic"
+        raise BuildControlError(f"Quadratic geometry proof failed ({str(detail)[:400]})")
+    if (payload.get("public_url") != public_url or payload.get("probe_url") != browser_url
+            or payload.get("playwright_version") != PLAYWRIGHT_VERSION
+            or payload.get("browser_gpu_mode") != "swiftshader-webgl-requested"
+            or payload.get("source_sha256_before") != expected_sources
+            or payload.get("source_sha256_after") != expected_sources):
+        raise BuildControlError("Quadratic geometry browser or source pins differ")
+    session = payload.get("session")
+    _validate_session_result(session)
+    if (session.get("name") != "quadratic_geometry_qa" or payload.get("session_after") != session
+            or payload.get("object_id") != "quadratic-cylinder" or payload.get("transactions") != 3
+            or payload.get("builds") not in (2, 3)):
+        raise BuildControlError("Quadratic geometry fixture or request count differs")
+    stages = payload.get("stages")
+    expected = (("auto", 1, 3), ("linear", 1, 2), ("linear", 2, 2), ("quadratic", 2, 3))
+    if not isinstance(stages, list) or len(stages) != len(expected):
+        raise BuildControlError("Missing geometry order transitions")
+    reopened = payload.get("reopened")
+    if not isinstance(reopened, dict):
+        raise BuildControlError("Missing .fms geometry and magnetization round trip")
+    redraw = reopened.get("redraw")
+    for stage, (order, basis, version) in zip([*stages, redraw], [*expected, expected[-1]]):
+        if (not isinstance(stage, dict) or stage.get("geometry") != order
+                or type(stage.get("magnetization")) is not int or stage["magnetization"] != basis
+                or stage.get("version") != version or not _woodpile_generation(stage.get("generation"))
+                or any(not isinstance(stage.get(k), str) or not SHA256_RE.fullmatch(stage[k])
+                       for k in ("wire_sha256", "topology_sha256"))
+                or stage.get("fragments") is not True
+                or not _woodpile_count(stage.get("samples")) or not _woodpile_count(stage.get("matched"))
+                or not 8 <= stage["matched"] <= stage["samples"]
+                or type(stage.get("edge_count")) is not int):
+            raise BuildControlError("Invalid geometry generation, draw or FMMT version")
+        offset = stage.get("max_chord_offset_m")
+        if ((version == 2 and (offset != 0 or stage["edge_count"] != 0))
+                or (version == 3 and (not _woodpile_length(offset) or not 1e-12 < offset <= 40e-9
+                                     or stage["edge_count"] < stage["samples"]))):
+            raise BuildControlError("FMMT edge evidence is missing or inconsistent with cylinder curvature")
+        canvas = stage.get("canvas")
+        _validate_canvas_result(canvas, order)
+        if (canvas.get("visible") is not True or canvas["context_type"] != "webgl2"
+                or any(not _woodpile_count(canvas[k]) for k in ("drawing_buffer_width", "drawing_buffer_height"))):
+            raise BuildControlError("Quadratic geometry WebGL canvas was not visible")
+    for key in ("generation", "topology_sha256", "wire_sha256"):
+        first, flat, p2, last = (stage[key] for stage in stages)
+        if first == flat or flat != p2 or p2 == last or last != redraw[key]:
+            raise BuildControlError("Only a geometry rebuild should replace the topology")
+    if (reopened.get("session_reloaded") is not True
+            or reopened.get("geometry") != "quadratic" or reopened.get("magnetization") != 2
+            or type(reopened.get("order")) is not int or reopened["order"] != 1
+            or not isinstance(reopened.get("archive_sha256"), str) or not SHA256_RE.fullmatch(reopened["archive_sha256"])):
+        raise BuildControlError("Missing .fms geometry and magnetization round trip")
+    for field in ("linear_canvas", "quadratic_canvas"):
+        screenshot = payload.get(field)
+        _validate_canvas_screenshot(screenshot)
+        if screenshot.get("state") != "captured":
+            raise BuildControlError("Missing geometry viewport screenshot")
+    return payload
 
 
 def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
@@ -6416,6 +6532,8 @@ def _run(
     planar_field_evidence_sha256: str | None = None,
     woodpile: bool = False,
     woodpile_source_sha256: Mapping[str, str] | None = None,
+    quadratic_geometry: bool = False,
+    quadratic_geometry_source_sha256: Mapping[str, str] | None = None,
     inspector_ack: bool = False,
     inspector_ack_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun: str | None = None,
@@ -6500,13 +6618,15 @@ def _run(
         expect_run_performance=(True if expect_run_performance else None),
         expect_ambiguous_compute_fields=(
             expect_ambiguous_compute_fields
-            if not airbox_inspector and not inspector_ack and not woodpile and saved_playback_item_id is None
-            and study_stage_rerun is None
+            if not airbox_inspector and not inspector_ack and not woodpile and not quadratic_geometry
+            and saved_playback_item_id is None and study_stage_rerun is None
             else None
         ),
         airbox_inspector=airbox_inspector,
         woodpile=woodpile,
         woodpile_source_sha256=woodpile_source_sha256,
+        quadratic_geometry=quadratic_geometry,
+        quadratic_geometry_source_sha256=quadratic_geometry_source_sha256,
         inspector_ack=inspector_ack,
         inspector_ack_source_sha256=inspector_ack_source_sha256,
         study_stage_rerun=study_stage_rerun,
@@ -6528,6 +6648,10 @@ def _run(
             payload = _parse_saved_playback_result(
                 raw, public_url, browser_url, saved_playback_item_id, source_script_sha256,
             )
+        elif quadratic_geometry:
+            payload = _parse_quadratic_geometry_result(raw, public_url, browser_url, quadratic_geometry_source_sha256)
+            if _mesh_browser_source_sha256(selected, QUADRATIC_GEOMETRY_SOURCES) != quadratic_geometry_source_sha256:
+                raise BuildControlError("Quadratic geometry proof sources changed during verification")
         elif woodpile:
             payload = _parse_woodpile_result(raw, public_url, browser_url, woodpile_source_sha256)
             if _woodpile_source_sha256(selected) != woodpile_source_sha256:
@@ -6575,6 +6699,7 @@ def _run(
             "stdout_tail": _text(result.stdout),
             "stderr_tail": _text(result.stderr),
             "error": str(error),
+            **({"quadratic_geometry_build": "unknown", "requires_object_readback": True} if quadratic_geometry else {}),
             **({"woodpile_build": "unknown", "requires_object_readback": True} if woodpile else {}),
             **({"inspector_ack_restoration": "unknown", "requires_object_readback": True} if inspector_ack else {}),
             **({"study_stage_rerun_native_outcome": "not-dispatched"}
@@ -6782,9 +6907,17 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     if private_group_storage and inputs.get("frontend_volume") != control.volume:
         raise BuildControlError("QA reconciliation frontend volume differs from its group profile")
     scenario = inputs.get("scenario", "standard")
-    if scenario not in {"standard", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "woodpile", "study-stage-rerun"}:
+    if scenario not in {"standard", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "woodpile", "quadratic-geometry", "study-stage-rerun"}:
         raise BuildControlError("QA reconciliation scenario is unsupported")
     woodpile = scenario == "woodpile"
+    quadratic_geometry = scenario == "quadratic-geometry"
+    geometry_sources = inputs.get("quadratic_geometry_source_sha256")
+    if quadratic_geometry:
+        _validate_mesh_browser_hashes(geometry_sources, QUADRATIC_GEOMETRY_SOURCES)
+        if _mesh_browser_source_sha256(selected, QUADRATIC_GEOMETRY_SOURCES) != geometry_sources:
+            raise BuildControlError("QA reconciliation quadratic geometry proof sources changed")
+    elif geometry_sources is not None:
+        raise BuildControlError("QA reconciliation quadratic geometry source pins have another scenario")
     inspector_ack = scenario == "inspector-ack"
     study_stage_rerun = scenario == "study-stage-rerun"
     woodpile_sources = inputs.get("woodpile_source_sha256")
@@ -6796,14 +6929,16 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         _validate_woodpile_hashes(woodpile_sources)
         if _woodpile_source_sha256(selected) != woodpile_sources:
             raise BuildControlError("QA reconciliation Woodpile proof sources changed")
+    elif woodpile_sources is not None:
+        raise BuildControlError("QA reconciliation Woodpile source pins have another scenario")
+    mesh_scenario = woodpile or quadratic_geometry
+    if mesh_scenario:
         if (inputs.get("prepare_viewport_fixture") is not False or inputs.get("canvas_only") is not False
                 or inputs.get("expect_live_field") is not None or inputs.get("expect_airbox_vectors") is not False
                 or inputs.get("expect_fem_airbox_vectors", False) is not False
                 or inputs.get("expect_terminal_telemetry") is not False or inputs.get("expect_run_performance") is not False
                 or inputs.get("expect_ambiguous_compute_fields") is not False):
-            raise BuildControlError("QA reconciliation Woodpile receipt includes another scenario")
-    elif woodpile_sources is not None:
-        raise BuildControlError("QA reconciliation Woodpile source pins have another scenario")
+            raise BuildControlError("QA reconciliation mesh browser receipt includes another scenario")
     if inspector_ack:
         _validate_inspector_ack_hashes(inspector_ack_sources)
         if _inspector_ack_source_sha256(selected) != inspector_ack_sources:
@@ -7051,7 +7186,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     expected_document = _compose_document(selected, identity, browser_image,
         inputs["frontend_volume"], args.port, inputs["browser_runtime_timeout"],
         prepare_viewport_fixture=prepare_viewport_fixture,
-        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack or woodpile
+        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack or mesh_scenario
                      or study_stage_rerun else canvas_only_compose_pin),
         expect_live_field=(None if scenario == "saved-playback" else expect_live_field_compose_pin),
         expect_airbox_vectors=(None if scenario == "saved-playback" else expect_airbox_compose_pin),
@@ -7063,12 +7198,14 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         expect_fdm_cell_physics=expect_fdm_cell_physics_input,
         expect_planar_airbox=expect_planar_airbox_input,
         expect_ambiguous_compute_fields=(
-            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or woodpile or study_stage_rerun
+            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or mesh_scenario or study_stage_rerun
             else expect_ambiguous_command_compose_pin
         ),
         airbox_inspector=airbox_inspector,
         woodpile=woodpile,
         woodpile_source_sha256=woodpile_sources,
+        quadratic_geometry=quadratic_geometry,
+        quadratic_geometry_source_sha256=geometry_sources,
         inspector_ack=inspector_ack,
         inspector_ack_source_sha256=inspector_ack_sources,
         study_stage_rerun=study_stage_rerun_mode if study_stage_rerun else None,
@@ -7130,7 +7267,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         raise BuildControlError("QA reconciliation browser image pin differs")
     _validate_browser_helper(observed, control, identity, inputs["frontend_volume"],
         image_id, state["ExitCode"], selected,
-        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack or woodpile
+        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack or mesh_scenario
                      or study_stage_rerun else canvas_only_compose_pin),
         expect_live_field=(None if scenario == "saved-playback" else expect_live_field_compose_pin),
         expect_airbox_vectors=(None if scenario == "saved-playback" else expect_airbox_compose_pin),
@@ -7141,12 +7278,14 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         expect_run_performance=(True if expect_run_performance_input else None),
         expect_fdm_cell_physics=expect_fdm_cell_physics_input,
         expect_ambiguous_compute_fields=(
-            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or woodpile or study_stage_rerun
+            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or mesh_scenario or study_stage_rerun
             else expect_ambiguous_command_compose_pin
         ),
         airbox_inspector=airbox_inspector,
         woodpile=woodpile,
         woodpile_source_sha256=woodpile_sources,
+        quadratic_geometry=quadratic_geometry,
+        quadratic_geometry_source_sha256=geometry_sources,
         inspector_ack=inspector_ack,
         inspector_ack_source_sha256=inspector_ack_sources,
         study_stage_rerun=study_stage_rerun_mode if study_stage_rerun else None,
@@ -7168,6 +7307,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         "receipt_sha256": args.expected_receipt_sha256, "compose_sha256": args.expected_compose_sha256,
         "helper_id": helper_id, "helper_log": helper_log, "browser_inspect": observed,
         "verification": "NOT VERIFIED",
+        **({"quadratic_geometry_build": "unknown", "requires_object_readback": True} if quadratic_geometry else {}),
         **({"woodpile_build": "unknown", "requires_object_readback": True} if woodpile else {}),
         **({"inspector_ack_restoration": "unknown", "requires_object_readback": True} if inspector_ack else {})}
     if retained_evidence is not None:
@@ -7284,6 +7424,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exercise one real Compute Fields command with its accepted response dropped (canvas-only)",
     )
+    parser.add_argument("--quadratic-geometry", action="store_true",
+                        help="Check a dedicated OCC cylinder, FMMT v3 WebGL draws and independent P1/P2 authoring")
     parser.add_argument("--woodpile", action="store_true",
                         help="Measure the task-owned woodpile coupon before and after refining its central crossing")
     parser.add_argument("--inspector-ack", action="store_true",
@@ -7330,14 +7472,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.study_stage_rerun is not None:
             raise BuildControlError("--resume-fdm-grid-attempt cannot be combined with --study-stage-rerun")
         args.study_stage_rerun = "fdm-cell-study-resume"
-    if args.woodpile and (
-        args.reconcile_attempt or args.reconcile_prestart or args.inspector_ack or args.study_stage_rerun is not None
+    mesh_scenario = args.woodpile or args.quadratic_geometry
+    if mesh_scenario and (
+        (args.woodpile and args.quadratic_geometry) or args.reconcile_attempt or args.reconcile_prestart
+        or args.inspector_ack or args.study_stage_rerun is not None
         or args.prepare_viewport_fixture or args.canvas_only or args.expect_live_field is not None
         or args.expect_airbox_vectors or args.expect_fem_airbox_vectors or args.expect_planar_airbox
         or args.expect_terminal_telemetry or args.expect_run_performance or args.expect_ambiguous_compute_fields
         or args.airbox_inspector or args.saved_playback_item_id is not None or args.expect_fdm_cell_physics
     ):
-        raise BuildControlError("--woodpile cannot be combined with another browser QA scenario")
+        option = "--quadratic-geometry" if args.quadratic_geometry else "--woodpile"
+        raise BuildControlError(f"{option} cannot be combined with another browser QA scenario")
     if args.study_stage_rerun is not None and (
         args.reconcile_attempt or args.reconcile_prestart
         or args.prepare_viewport_fixture or args.canvas_only or args.expect_live_field is not None
@@ -7490,6 +7635,9 @@ def main(argv: list[str] | None = None) -> int:
     public_url = f"http://127.0.0.1:{args.port}"
     browser_url = "http://frontend:8080"
     woodpile_sources = _woodpile_source_sha256(selected) if args.woodpile else None
+    geometry_sources = (
+        _mesh_browser_source_sha256(selected, QUADRATIC_GEOMETRY_SOURCES) if args.quadratic_geometry else None
+    )
     inspector_ack_sources = _inspector_ack_source_sha256(selected) if args.inspector_ack else None
     study_stage_rerun_sources = (
         _study_stage_rerun_source_sha256(selected, args.study_stage_rerun)
@@ -7536,7 +7684,7 @@ def main(argv: list[str] | None = None) -> int:
         args.port,
         args.timeout,
         prepare_viewport_fixture=args.prepare_viewport_fixture,
-        canvas_only=(None if args.airbox_inspector or args.inspector_ack or args.woodpile or args.saved_playback_item_id is not None
+        canvas_only=(None if args.airbox_inspector or args.inspector_ack or mesh_scenario or args.saved_playback_item_id is not None
                      or args.study_stage_rerun is not None else args.canvas_only),
         expect_live_field=args.expect_live_field,
         expect_airbox_vectors=(args.expect_airbox_vectors if args.expect_live_field is not None else None),
@@ -7546,13 +7694,15 @@ def main(argv: list[str] | None = None) -> int:
         expect_fdm_cell_physics=args.expect_fdm_cell_physics,
         expect_planar_airbox=args.expect_planar_airbox,
         expect_ambiguous_compute_fields=(
-            None if args.airbox_inspector or args.inspector_ack or args.woodpile or args.saved_playback_item_id is not None
+            None if args.airbox_inspector or args.inspector_ack or mesh_scenario or args.saved_playback_item_id is not None
             or args.study_stage_rerun is not None
             else args.expect_ambiguous_compute_fields
         ),
         airbox_inspector=args.airbox_inspector,
         woodpile=args.woodpile,
         woodpile_source_sha256=woodpile_sources,
+        quadratic_geometry=args.quadratic_geometry,
+        quadratic_geometry_source_sha256=geometry_sources,
         inspector_ack=args.inspector_ack,
         inspector_ack_source_sha256=inspector_ack_sources,
         study_stage_rerun=args.study_stage_rerun,
@@ -7599,6 +7749,7 @@ def main(argv: list[str] | None = None) -> int:
             "study-stage-rerun" if args.study_stage_rerun is not None
             else "saved-playback" if args.saved_playback_item_id is not None
             else "woodpile" if args.woodpile
+            else "quadratic-geometry" if args.quadratic_geometry
             else "inspector-ack" if args.inspector_ack
             else "airbox-inspector" if args.airbox_inspector
             else "planar-airbox" if args.expect_planar_airbox
@@ -7608,6 +7759,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.woodpile:
         inputs["woodpile_source_sha256"] = woodpile_sources
+    if args.quadratic_geometry:
+        inputs["quadratic_geometry_source_sha256"] = geometry_sources
     if args.inspector_ack:
         inputs["inspector_ack_source_sha256"] = inspector_ack_sources
     if args.study_stage_rerun is not None:
@@ -7655,7 +7808,7 @@ def main(argv: list[str] | None = None) -> int:
             public_url,
             browser_url,
             args.timeout,
-            (None if args.airbox_inspector or args.inspector_ack or args.woodpile or args.saved_playback_item_id is not None
+            (None if args.airbox_inspector or args.inspector_ack or mesh_scenario or args.saved_playback_item_id is not None
              or args.study_stage_rerun is not None else args.canvas_only),
             args.expect_live_field,
             args.expect_airbox_vectors,
@@ -7675,6 +7828,8 @@ def main(argv: list[str] | None = None) -> int:
             planar_field_evidence_sha256,
             woodpile=args.woodpile,
             woodpile_source_sha256=woodpile_sources,
+            quadratic_geometry=args.quadratic_geometry,
+            quadratic_geometry_source_sha256=geometry_sources,
             inspector_ack=args.inspector_ack,
             inspector_ack_source_sha256=inspector_ack_sources,
             study_stage_rerun=args.study_stage_rerun,

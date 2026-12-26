@@ -337,6 +337,8 @@ ANTENNA_COMMANDS = (
 
 
 WOODPILE_TESTS = (
+    'src/modules/viewport-3d/hooks/usePrimitiveDraftOverlay.test.tsx',
+    'src/modules/viewport-3d/viewport3dResources.test.ts',
     'src/modules/viewport-3d/layers/viewport3dVolumeCutCap.test.ts',
     'src/modules/viewport-3d/viewport3dQualityMapping.test.ts',
     'src/modules/inspector/panels/mesh-details/MeshQualityGatesSection.model.test.ts',
@@ -394,6 +396,7 @@ WOODPILE_TESTS = (
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )
 WOODPILE_FILES = (
+    'src/modules/viewport-3d/viewport3dResources.ts',
     'src/modules/viewport-3d/layers/TrimCutawayLayer.tsx',
     'src/modules/viewport-3d/layers/viewport3dVolumeCutCap.ts',
     'src/shared/export-3d/export3dTypes.ts',

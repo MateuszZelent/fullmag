@@ -1448,6 +1448,132 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
                     inspector_ack=change != "unrequested", inspector_ack_source_sha256=sources,
                 )
 
+    def test_quadratic_geometry_samples_exclude_chords_and_corner_aliases(self):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node is required for the browser harness pure geometry contract")
+        source = (ROOT / "apps/control-room/scripts/check-quadratic-geometry-browser.mjs").as_uri()
+        javascript = """
+import assert from "node:assert/strict";
+const { cylinderSamples, assertCoupon } = await import(process.argv[1]);
+const scene = { version: "scene.v2", objects: [{ id: "quadratic-cylinder", object_mesh: { order: 1 },
+  geometry: { geometry_kind: "Cylinder", geometry_params: { radius: 20e-9, height: 40e-9 } } }],
+  study: { fem_geometry_order: "auto", fem_magnetization_order: 1,
+    requested_backend: "fem", requested_device: "cpu", requested_precision: "double" } };
+assertCoupon(scene, "auto", 1);
+assert.throws(() => assertCoupon(scene, "auto", 2));
+scene.objects[0].object_mesh.order = 2;
+assert.throws(() => assertCoupon(scene, "auto", 1));
+
+// An analytic regular octagon. Only the measured FMMT sections are populated.
+// The production decoder and complete mesh are exercised by the browser.
+const count = 8, head = 64, tail = head + 24 * count;
+const bytes = Buffer.alloc(tail + 32 * count);
+bytes.write("FMMT");
+bytes.writeUInt32LE(count, 8);
+bytes.writeUInt32LE(head, 36);
+const vertex = i => [20e-9 * Math.cos(i * Math.PI / 4), 20e-9 * Math.sin(i * Math.PI / 4), 0];
+const put = (start, point) => point.forEach((value,k) => bytes.writeDoubleLE(value, start + 8*k));
+for (let i = 0; i < count; i++) {
+  put(head + 24*i, vertex(i));
+  bytes.writeUInt32LE(i, tail + 8*i);
+  bytes.writeUInt32LE((i+1) % count, tail + 8*i + 4);
+  put(tail + 8*count + 24*i, vertex(i + 0.5));
+}
+bytes[4] = 2;
+assert.equal(cylinderSamples(bytes.subarray(0,tail), 2).samples.length, 8);
+bytes[4] = 3;
+bytes.writeUInt32LE(count, 48);
+const result = cylinderSamples(bytes, 3);
+assert.equal(result.samples.length, 8);
+assert(Math.abs(result.max_chord_offset_m - 20e-9 * (1 - Math.cos(Math.PI / 8))) < 1e-20);
+assert.throws(() => cylinderSamples(bytes, 2));
+put(tail + 8*count, vertex(0));
+assert.throws(() => cylinderSamples(bytes, 3), /distinct cylindrical samples/);
+put(tail + 8*count, vertex(0).map((x,i) => (x + vertex(1)[i]) / 2));
+assert.throws(() => cylinderSamples(bytes, 3), /distinct cylindrical samples/);
+assert.throws(() => cylinderSamples(bytes.subarray(0,-24), 3));
+"""
+        subprocess.run([node, "--input-type=module", "-e", javascript, source], check=True)
+
+    def test_quadratic_geometry_is_an_isolated_browser_scenario(self):
+        qa = self.qa
+        for other in (["--woodpile"], ["--canvas-only"], ["--study-stage-rerun", "study"]):
+            with self.subTest(other=other), self.assertRaisesRegex(qa.BuildControlError, "--quadratic-geometry"):
+                qa.main(["--repo-root", str(ROOT), "--quadratic-geometry", *other])
+        pins = qa._mesh_browser_source_sha256(ROOT, qa.QUADRATIC_GEOMETRY_SOURCES)
+        self.assertEqual(set(pins), {"runner", "loopback_proxy"})
+        identity = {"project_name": "fullmag-worktree-fixture", "network_name": "fullmag-worktree-fixture_fullmag",
+                    "project_id": "fullmag", "worktree_id": "fixture", "checkout_kind": "worktree", "source_root": str(ROOT)}
+        args = (ROOT, identity, qa.DEFAULT_BROWSER_IMAGE, "fullmag-frontend-state", 3242, 180)
+        options = dict(quadratic_geometry=True, quadratic_geometry_source_sha256=pins)
+        service = qa._compose_document(*args, **options)["services"]["browser-qa"]
+        self.assertTrue(all(mount["read_only"] for mount in service["volumes"]))
+        self.assertEqual(service["command"], [
+            "node", "/state/development/workspace/apps/control-room/scripts/check-quadratic-geometry-browser.mjs",
+        ])
+        self.assertEqual(service["environment"]["CONTROL_ROOM_BROWSER_QA_SCENARIO"], "quadratic-geometry")
+        self.assertEqual(json.loads(service["environment"]["CONTROL_ROOM_QUADRATIC_GEOMETRY_SOURCE_SHA256"]), pins)
+        for override in ({"woodpile": True}, {"inspector_ack": True}, {"quadratic_geometry": False},
+                         {"quadratic_geometry_source_sha256": None}, {"canvas_only": False}):
+            with self.subTest(override=override), self.assertRaises(qa.BuildControlError):
+                qa._compose_document(*args, **{**options, **override})
+
+    def test_quadratic_geometry_requires_drawn_curved_nodes_and_an_independent_p2_roundtrip(self):
+        qa = self.qa
+        pins = {key: "a" * 64 for key in qa.QUADRATIC_GEOMETRY_SOURCES}
+        session = dict(name="quadratic_geometry_qa", session_id="s", session_epoch="e", request_scope_epoch="r")
+        canvas = dict(context_type="webgl2", context_lost=False, visible=True, width=1024, height=900,
+                      drawing_buffer_width=1024, drawing_buffer_height=900, rect={"width": 1024, "height": 900})
+
+        def sample(order, basis, generation, version):
+            return dict(geometry=order, magnetization=basis, generation=generation, version=version,
+                        topology_sha256=str(version) * 64, wire_sha256=str(version + 1) * 64,
+                        samples=16, matched=14, fragments=True, max_chord_offset_m=2e-10 if version == 3 else 0,
+                        edge_count=180 if version == 3 else 0, canvas=canvas)
+
+        header = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (1024).to_bytes(4, "big") * 2
+        screenshot = dict(state="captured", media_type="image/png", image_proof=True, width=1024, height=1024,
+                          byte_length=len(header), png_base64=base64.b64encode(header).decode())
+        result = dict(linear_canvas=screenshot, quadratic_canvas=screenshot,
+                      schema=qa.QUADRATIC_GEOMETRY_RESULT_SCHEMA, scenario="quadratic-geometry",
+                      state="passed", failure=None, errors=[], violations=[], proxy_failures=[],
+                      public_url="http://127.0.0.1:3242", probe_url="http://frontend:8080",
+                      playwright_version=qa.PLAYWRIGHT_VERSION, browser_gpu_mode="swiftshader-webgl-requested",
+                      source_sha256_before=pins, source_sha256_after=pins, session=session, session_after=session,
+                      object_id="quadratic-cylinder", transactions=3, builds=2,
+                      stages=[sample("auto", 1, "1", 3), sample("linear", 1, "2", 2),
+                              sample("linear", 2, "2", 2), sample("quadratic", 2, "3", 3)],
+                      reopened={"archive_sha256": "e" * 64, "geometry": "quadratic", "magnetization": 2,
+                                "order": 1, "session_reloaded": True, "redraw": sample("quadratic", 2, "3", 3)})
+
+        def parse(value):
+            return qa._parse_quadratic_geometry_result(json.dumps(value).encode(), result["public_url"],
+                                                       result["probe_url"], pins)
+
+        self.assertEqual(parse(result), result)
+        for change in (
+            lambda r: r["stages"][0].update(version=2),
+            lambda r: r["stages"][0].update(max_chord_offset_m=0),
+            lambda r: r["stages"][1].update(edge_count=42),
+            lambda r: r["stages"][2].update(generation="9"),
+            lambda r: r["stages"][2].update(wire_sha256="b" * 64),
+            lambda r: r["stages"][-1].update(fragments=False),
+            lambda r: r["stages"][-1].update(matched=0),
+            lambda r: r["stages"][-1]["canvas"].update(context_lost=True),
+            lambda r: r["stages"][-1]["canvas"].update(drawing_buffer_width=0),
+            lambda r: r["reopened"].update(magnetization=1),
+            lambda r: r["reopened"]["redraw"].update(wire_sha256="b" * 64),
+            lambda r: r["reopened"].update(order=2),
+            lambda r: r.pop("quadratic_canvas"),
+            lambda r: r.update(session_after={**session, "name": "another_session"}),
+            lambda r: r.update(transactions=4),
+        ):
+            with self.subTest(change=change), self.assertRaises(qa.BuildControlError):
+                altered = deepcopy(result)
+                change(altered)
+                parse(altered)
+
     def test_woodpile_compose_is_standalone_and_attests_its_exact_command_and_sources(self):
         qa = self.qa
         identity = {"project_name": "fullmag-worktree-fixture", "network_name": "fullmag-worktree-fixture_fullmag",
@@ -1496,6 +1622,20 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
         control = SimpleNamespace(project=identity["project_name"])
         qa._validate_browser_helper(helper, control, identity, "fullmag-frontend-state", helper["Image"], 0, ROOT,
                                     woodpile=True, woodpile_source_sha256=sources)
+        geometry_sources = {key: "b" * 64 for key in qa.QUADRATIC_GEOMETRY_SOURCES}
+        geometry_options = dict(quadratic_geometry=True, quadratic_geometry_source_sha256=geometry_sources)
+        geometry_service = qa._compose_document(
+            ROOT, identity, qa.DEFAULT_BROWSER_IMAGE, "fullmag-frontend-state", 3242, 180, **geometry_options,
+        )["services"]["browser-qa"]
+        geometry_helper = deepcopy(helper)
+        geometry_helper["Config"]["Cmd"] = geometry_service["command"]
+        geometry_helper["Config"]["Env"] = [f"{k}={v}" for k, v in geometry_service["environment"].items()]
+        qa._validate_browser_helper(geometry_helper, control, identity, "fullmag-frontend-state", helper["Image"], 0,
+                                    ROOT, **geometry_options)
+        for wrong, options in ((helper, geometry_options), (geometry_helper, {})):
+            with self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._validate_browser_helper(wrong, control, identity, "fullmag-frontend-state", helper["Image"], 0,
+                                            ROOT, **options)
         for change in ("command", "source", "unrequested"):
             altered = deepcopy(helper)
             if change == "command":
