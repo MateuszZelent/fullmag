@@ -1143,6 +1143,11 @@ impl FdmMultilayerPlanIR {
                     "interlayer_couplings[{idx}].face_areas_m2 must be finite and > 0"
                 ));
             }
+            if let Err(why) = crate::validate_iec_samples(
+                &coupling.local_samples, coupling.spacer.as_ref(), coupling.face_areas_m2.len(), 1,
+            ) {
+                errors.push(format!("interlayer_couplings[{idx}] {why}"));
+            }
             if !coupling.j1_j_per_m2.is_finite() || !coupling.j2_j_per_m2.is_finite() {
                 errors.push(format!(
                     "interlayer_couplings[{idx}] J1/J2 must be finite"

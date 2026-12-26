@@ -789,6 +789,8 @@ pub struct IecBindingIR {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IecSpacerIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_map: Option<crate::IecThicknessMapIR>,
     pub object_id: String,
     pub material: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -809,6 +811,9 @@ impl IecBindingIR {
         j2: Option<f64>,
         is_unique_conductor: impl FnOnce(&str) -> bool,
     ) -> Result<(), String> {
+        if self.spacer.as_ref().is_some_and(|s| s.thickness_map.is_some()) {
+            return Err("a Ru thickness map requires a tabulated IEC law".into());
+        }
         if self.version != "constant_iec.v1" {
             return Err("unsupported IEC binding version".into());
         }
@@ -841,6 +846,8 @@ impl IecSpacerIR {
 /// A nonmagnetic volume. The enclosing operator owns the active face mask and weights.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResolvedIecSpacerIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<crate::ResolvedIecMapIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<crate::ResolvedIecTableIR>,
     pub object_id: String,

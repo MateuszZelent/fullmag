@@ -884,6 +884,17 @@ fn rkky_fixture(gap: f64, t1: f64, t2: f64, explicit: bool) -> ProblemIR {
 }
 
 #[test]
+fn rkky_c03_cpu_map_qualification() {
+    rkky_qualify::spatial_suite(rkky_fixture, false, "cpu");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn rkky_c03_cuda_map_qualification() {
+    rkky_qualify::spatial_suite(rkky_fixture, false, "cuda");
+}
+
+#[test]
 fn rkky_c_cpu_table_qualification() {
     rkky_qualify::table_suite(rkky_fixture, false, "cpu");
 }

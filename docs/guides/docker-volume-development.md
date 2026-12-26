@@ -1567,6 +1567,13 @@ stare/nowe bajty i piny w host-device-reattest/<old-sha>/intent.json oraz dopusz
 ponowienie wyłącznie tych dwóch wersji po przerwanym zapisie. Zmienia tylko
 host_device; nie potwierdza nowej symulacji ani nie uruchamia API/solvera.
 
+Gdy pierwszy start zakończył się stanem `failed-confirmed`, launcher wymaga
+aktualnego, udanego wznowienia powiązanego z tą próbą. Sprawdza zgodność
+zapisów `current`, `verified` i wyniku wznowienia, identyfikatory obu kontenerów
+z pierwszego startu oraz czasy ich uruchomienia z potwierdzonego wznowienia.
+Zapisuje skrót tego potwierdzenia w dzienniku operacji. Sam zapis nieudanego
+startu nie wystarcza do zmiany numeru urządzenia.
+
 Jeśli po przerwaniu hosta active wskazuje osieroconą iterację, można dodatkowo
 podać --interrupted-iteration <exact-uuid>. Ścieżka jest ograniczona do starej
 głównej przestrzeni kontrolnej, nieobecnego helpera, obu zatrzymanych usług i

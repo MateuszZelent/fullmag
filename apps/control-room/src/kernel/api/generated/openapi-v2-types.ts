@@ -18787,6 +18787,7 @@ export interface components {
             object_id: string;
             /** Format: double */
             thickness_m?: number | null;
+            thickness_map?: null | components["schemas"]["IecThicknessMapIR"];
         };
         IecTableIR: {
             conditions: string;
@@ -18821,6 +18822,14 @@ export interface components {
             j2: number;
             /** Format: double */
             j2_error?: number | null;
+        };
+        IecThicknessMapIR: {
+            interpolation: string;
+            /** @description Global XY, one row per Y interval (piecewise_constant) or node (bilinear). */
+            values_m: number[][];
+            version: string;
+            x_m: number[];
+            y_m: number[];
         };
         ImportSessionAssetRequest: {
             content_base64: string;

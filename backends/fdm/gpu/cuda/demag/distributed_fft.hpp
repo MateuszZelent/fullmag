@@ -21,6 +21,14 @@ bool measure_demag_fft_2d(
 
 struct Context;
 struct DistributedFFT2D;
+
+// Attach once before the first step of a dedicated FP64 Heun handle.
+// Use (2,2) or (4,4) for physical devices. (1,2) and (1,4) are test-only
+// logical decompositions. The caller exclusively owns these GPUs until
+// fullmag_fdm_backend_destroy. Failure leaves the handle unconfigured.
+bool enable_distributed_heun_2d(
+    fullmag_fdm_backend *handle, int devices, int parts, std::string &error);
+void release_distributed_fft_2d(Context &ctx);
 void launch_demag_field_fp64_with_plan(Context &ctx, DistributedFFT2D *distributed);
 bool execute_distributed_fft_2d(Context &ctx, DistributedFFT2D &plan);
 

@@ -34,6 +34,7 @@ mod fem;
 pub mod fem_bdmm;
 mod geometry;
 mod iec_spacer;
+mod iec_spatial;
 pub mod hysteresis_auto;
 pub mod hysteresis_supervisor;
 mod magnetization_textures;

@@ -128,6 +128,7 @@ struct ElastodynamicsDeviceWorkspace;
 } // namespace elastodynamics
 
 struct Context;
+struct DistributedFFT2D;
 
 enum class GpuTransportStageRole { Rhs, EndpointCandidate };
 
@@ -282,6 +283,9 @@ struct DeviceMultilayerLayer {
 };
 
 struct DeviceMultilayerMtjIecInterface {
+    // Optional resident per-overlap coefficients for the energy reduction.
+    double *pair_j1 = nullptr;
+    double *pair_j2 = nullptr;
     uint32_t lower_layer_index = 0;
     uint32_t upper_layer_index = 0;
     uint64_t pair_count = 0;
@@ -568,6 +572,10 @@ struct Context {
     bool has_region_mask = false;
     bool has_demag_tensor_kernel = false;
     bool thin_film_2d_demag = false;
+    // Private fixed-step Heun opt-in. Released before any primary FFT storage.
+    DistributedFFT2D *distributed_fft_2d = nullptr;
+    uint64_t distributed_fft_evaluations = 0;
+    int distributed_fft_peer_pairs = 0;
     // Active magnetic Z-slab [demag_z_min, demag_z_min + demag_z_span) when
     // all nonzero magnetic moments reside in a strict contiguous Z subset.
     bool demag_z_slab_active = false;
@@ -3762,7 +3770,9 @@ bool context_configure_multilayer_mtj_v1(
     uint32_t eb_count,
     const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
     uint32_t ipma_count,
-    bool &out_abi_error);
+    bool &out_abi_error,
+    const double *pair_j1 = nullptr,
+    const double *pair_j2 = nullptr);
 
 /// Slice M1.2A+B multilayer MTJ transport, circuit, STT, VCMA, and Oersted entrypoints.
 bool context_configure_multilayer_mtj_transport_v1(

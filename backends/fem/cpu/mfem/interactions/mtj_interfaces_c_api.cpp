@@ -346,6 +346,7 @@ uint64_t gpu_mtj_interfaces_signature(const Context &ctx) noexcept
     uint64_t seed = 0x71d67fffad92c3e1ULL;
     seed = gpu_mtj_mix_u64(seed, ctx.interlayer_exchange.enabled ? 1u : 0u);
     seed = gpu_mtj_mix_u64(seed, ctx.interlayer_exchange.config_revision);
+    seed = gpu_mtj_mix_u64(seed, ctx.interlayer_exchange.coefficient_fingerprint);
     seed = gpu_mtj_mix_u64(seed, ctx.interlayer_exchange.facet_pairs.size());
     seed = gpu_mtj_mix_u64(seed, ctx.exchange_bias.enabled ? 1u : 0u);
     seed = gpu_mtj_mix_u64(seed, ctx.exchange_bias.config_revision);
@@ -410,9 +411,12 @@ int fullmag_fem_validate_mixed_body_certificate_v3(
     return FULLMAG_FEM_OK;
 }
 
-int fullmag_fem_mtj_configure_interfaces_v1(
+static int configure_mtj_interfaces_impl(
     fullmag_fem_backend *handle,
-    const fullmag_fem_mtj_interfaces_config_v1 *config)
+    const fullmag_fem_mtj_interfaces_config_v1 *config,
+    uint64_t iec_quadrature_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2)
 {
     if (handle == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_mtj_configure_interfaces_v1 received null handle");
@@ -439,6 +443,10 @@ int fullmag_fem_mtj_configure_interfaces_v1(
     auto &ctx = handle->context;
     std::string error;
 
+    if (config->iec_count > 0u && config->iec_terms == nullptr) {
+        fullmag_fem_set_handle_error(handle, "IEC terms pointer is required");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
     const bool any_terms_requested =
         config->iec_count > 0u || config->eb_count > 0u || config->ipma_count > 0u;
     if (ctx.base_plan.fe_order == 2u && any_terms_requested) {
@@ -461,11 +469,6 @@ int fullmag_fem_mtj_configure_interfaces_v1(
         }
         if (!fullmag::fem::validate_split_interface_demag_tie_contract(
                 ctx, config->mixed_certificate_v3, error)) {
-            fullmag_fem_set_handle_error(handle, error);
-            return FULLMAG_FEM_ERR_INVALID;
-        }
-        if (!fullmag::fem::validate_iec_not_touching_conformal(
-                config->mixed_certificate_v3, config->iec_terms, config->iec_count, error)) {
             fullmag_fem_set_handle_error(handle, error);
             return FULLMAG_FEM_ERR_INVALID;
         }
@@ -531,7 +534,10 @@ int fullmag_fem_mtj_configure_interfaces_v1(
     (void)rollback_guard;
 
     if (!fullmag::fem::configure_interlayer_exchange(
-            ctx, config->iec_terms, config->iec_count, ms_weighted_node_volumes, error) ||
+            ctx, config->iec_terms, config->iec_count, ms_weighted_node_volumes, error,
+            iec_quadrature_count, iec_j1_j_per_m2, iec_j2_j_per_m2) ||
+        !fullmag::fem::validate_iec_not_touching_conformal(
+            config->mixed_certificate_v3, config->iec_terms, config->iec_count, error) ||
         !fullmag::fem::configure_exchange_bias(
             ctx, config->eb_terms, config->eb_count, ms_weighted_node_volumes, error) ||
         !fullmag::fem::configure_interfacial_anisotropy(
@@ -587,6 +593,32 @@ int fullmag_fem_mtj_configure_interfaces_v1(
     }
     committed = true;
     return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_mtj_configure_interfaces_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_interfaces_config_v1 *config)
+{
+    return configure_mtj_interfaces_impl(handle, config, 0u, nullptr, nullptr);
+}
+
+int fullmag_fem_mtj_configure_interfaces_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_interfaces_config_v1 *config,
+    uint64_t iec_quadrature_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_mtj_configure_interfaces_v2 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (iec_quadrature_count == 0u || iec_j1_j_per_m2 == nullptr || iec_j2_j_per_m2 == nullptr) {
+        fullmag_fem_set_handle_error(handle, "IEC quadrature arrays and nonzero count are required");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return configure_mtj_interfaces_impl(
+        handle, config, iec_quadrature_count, iec_j1_j_per_m2, iec_j2_j_per_m2);
 }
 
 int fullmag_fem_mtj_set_barrier_voltage_view_v1(

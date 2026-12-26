@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fullmag._validation import require_finite, require_non_empty
-from fullmag.model.iec_table import snapshot_iec_table
+from fullmag.model.iec_table import snapshot_iec_table, snapshot_thickness_map
 from fullmag.model.structure import ObjectRegion
 
 _COUPLING_KINDS = {"exchange", "rkky", "interlayer_exchange"}
@@ -69,15 +69,16 @@ class Coupling:
         if kind == "interlayer_exchange" and parameters.get("kind") == "interlayer_exchange_table":
             if set(parameters) != {"kind", "binding", "law"}:
                 raise ValueError("table IEC cannot include J1 or J2")
-            binding = parameters["binding"]
-            volume = binding.get("spacer") if isinstance(binding, dict) else None
-            if (not isinstance(binding, dict) or binding.get("version") != "table_iec.v1"
-                    or binding.get("requested_kind") != kind or not isinstance(volume, dict)):
-                raise ValueError("table IEC requires a physical spacer")
-            parameters["law"] = snapshot_iec_table(parameters["law"], volume.get("material"))
-            parameters["binding"] = {**binding, "spacer": dict(volume)}
+            parameters["law"], parameters["binding"] = snapshot_table_binding(
+                parameters["binding"], parameters["law"]
+            )
         elif parameters.get("kind") != kind or "law" in parameters:
             raise ValueError("coupling parameters kind must match coupling kind")
+        else:
+            binding = parameters.get("binding")
+            volume = binding.get("spacer") if isinstance(binding, dict) else None
+            if isinstance(volume, dict) and "thickness_map" in volume:
+                raise ValueError("thickness map requires a tabulated IEC law")
         return {
             "coupling_id": require_non_empty(self.coupling_id, "coupling_id"),
             "kind": kind,
@@ -194,6 +195,7 @@ class CouplingRegistry:
         spacer: str | None = None,
         spacer_material: str | None = None,
         spacer_thickness_m: float | None = None,
+        spacer_thickness_map: dict[str, object] | None = None,
         coupling_id: str | None = None,
         enabled: bool = True,
         capability_policy: str = "require_runtime",
@@ -207,12 +209,19 @@ class CouplingRegistry:
                 raise ValueError("a tabulated IEC law requires a physical spacer")
             binding = _iec_binding("interlayer_exchange", spacer, spacer_material, spacer_thickness_m)
             binding["version"] = "table_iec.v1"
+            table = snapshot_iec_table(law, spacer_material)
+            if spacer_thickness_map is not None:
+                volume = binding["spacer"]
+                assert isinstance(volume, dict)
+                volume["thickness_map"] = snapshot_thickness_map(spacer_thickness_map, table)
             parameters = {
                 "kind": "interlayer_exchange_table",
-                "law": snapshot_iec_table(law, spacer_material),
+                "law": table,
                 "binding": binding,
             }
         else:
+            if spacer_thickness_map is not None:
+                raise ValueError("thickness map requires a tabulated IEC law")
             if J1 is None:
                 raise ValueError("interlayer_exchange requires J1 or law")
             parameters = {
@@ -295,6 +304,24 @@ class CouplingRegistry:
         ]
 
 
+def snapshot_table_binding(binding: object, law: object) -> tuple[dict[str, object], dict[str, object]]:
+    """Validate the complete table binding without losing spatial data."""
+    if (not isinstance(binding, dict) or set(binding) != {"version", "requested_kind", "spacer"}
+            or binding.get("version") != "table_iec.v1"
+            or binding.get("requested_kind") != "interlayer_exchange"):
+        raise ValueError("table IEC requires a physical spacer")
+    volume = binding["spacer"]
+    if (not isinstance(volume, dict)
+            or set(volume) - {"object_id", "material", "thickness_m", "thickness_map"}
+            or not isinstance(volume.get("object_id"), str) or not volume["object_id"].strip()):
+        raise ValueError("invalid table IEC spacer")
+    table = snapshot_iec_table(law, volume.get("material"))
+    copied = dict(volume)
+    if "thickness_map" in copied:
+        copied["thickness_map"] = snapshot_thickness_map(copied["thickness_map"], table)
+    return table, {**binding, "spacer": copied}
+
+
 def _iec_binding(
     requested_kind: str, spacer: str | None, material: str | None, thickness_m: float | None,
 ) -> dict[str, object]:
@@ -342,20 +369,51 @@ class InterlayerExchangeCoupling:
 
     source: object
     target: object
-    J1: float
-    J2: float = 0.0
+    J1: float | None = None
+    J2: float | None = None
     surface_selector: object = "auto_facing"
     id: str | None = None
     enabled: bool = True
     capability_policy: str = "require_runtime"
+    law: dict[str, object] | None = field(default=None, kw_only=True)
+    spacer: str | None = field(default=None, kw_only=True)
+    spacer_material: str | None = field(default=None, kw_only=True)
+    spacer_thickness_m: float | None = field(default=None, kw_only=True)
+    spacer_thickness_map: dict[str, object] | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.law is None and self.J2 is None:
+            object.__setattr__(self, "J2", 0.0)
+        if self.law is not None or self.spacer_thickness_map is not None:
+            parameters = self.to_coupling().parameters
+            if self.law is not None:
+                object.__setattr__(self, "law", parameters["law"])
+            if self.spacer_thickness_map is not None:
+                binding = parameters["binding"]
+                assert isinstance(binding, dict)
+                volume = binding["spacer"]
+                assert isinstance(volume, dict)
+                object.__setattr__(self, "spacer_thickness_map", volume["thickness_map"])
 
     def to_coupling(self) -> Coupling:
+        if self.law is not None or self.spacer_thickness_map is not None or any(
+            value is not None for value in (self.spacer, self.spacer_material, self.spacer_thickness_m)
+        ):
+            return CouplingRegistry().interlayer_exchange(
+                self.source, self.target, J1=self.J1, J2=self.J2, law=self.law,
+                surface_selector=self.surface_selector, spacer=self.spacer,
+                spacer_material=self.spacer_material, spacer_thickness_m=self.spacer_thickness_m,
+                spacer_thickness_map=self.spacer_thickness_map, coupling_id=self.id,
+                enabled=self.enabled, capability_policy=self.capability_policy,
+            )
+        if self.J1 is None:
+            raise ValueError("interlayer_exchange requires J1 or law")
         resolved_source = _resolve_surface_coupling_endpoint(self.source, self.surface_selector)
         resolved_target = _resolve_surface_coupling_endpoint(self.target, self.surface_selector)
         parameters: dict[str, object] = {
             "kind": "interlayer_exchange",
             "j1": require_finite(float(self.J1), "J1"),
-            "j2": require_finite(float(self.J2), "J2"),
+            "j2": require_finite(float(self.J2 if self.J2 is not None else 0.0), "J2"),
         }
         return Coupling(
             coupling_id=self.id or _default_coupling_id("interlayer_exchange", resolved_source, resolved_target),
@@ -369,6 +427,8 @@ class InterlayerExchangeCoupling:
 
     def to_ir(self) -> dict[str, object]:
         coupling = self.to_coupling()
+        if self.law is not None or self.spacer is not None:
+            return coupling.to_ir()
         return {
             "id": coupling.coupling_id,
             "schema_version": "mtj_interlayer_exchange.v1",
@@ -380,7 +440,7 @@ class InterlayerExchangeCoupling:
                 "axis": "z",
             },
             "J1": float(self.J1),
-            "J2": float(self.J2),
+            "J2": float(self.J2 if self.J2 is not None else 0.0),
             "enabled": bool(self.enabled),
         }
 

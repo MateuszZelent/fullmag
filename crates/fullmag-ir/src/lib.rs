@@ -40,6 +40,8 @@ mod cad_selection;
 pub use cad_selection::validate_cad_local_rule;
 mod woodpile;
 pub use woodpile::{WoodpileModeIR, WoodpileSpecIR};
+mod iec_map;
+pub use iec_map::{validate_iec_samples, IecSampleIR, IecThicknessMapIR, ResolvedIecMapIR};
 mod iec_table;
 pub use iec_table::{IecTableIR, IecTablePointIR, ResolvedIecTableIR};
 pub mod mtj;

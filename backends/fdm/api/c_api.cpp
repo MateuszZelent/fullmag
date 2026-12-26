@@ -2807,14 +2807,16 @@ int fullmag_fdm_backend_set_multilayer_xy_periodic_v1(
 #endif
 }
 
-int fullmag_fdm_backend_set_multilayer_mtj_v1(
+static int set_mtj_interfaces(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_mtj_iec_desc_v1 *iecs,
     uint32_t iec_count,
     const fullmag_fdm_mtj_eb_desc_v1 *ebs,
     uint32_t eb_count,
     const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
-    uint32_t ipma_count)
+    uint32_t ipma_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2)
 {
 #if FULLMAG_HAS_CUDA
     if (!handle) return FULLMAG_FDM_ERR_INVALID;
@@ -2834,7 +2836,8 @@ int fullmag_fdm_backend_set_multilayer_mtj_v1(
 
     bool abi_error = false;
     if (!context_configure_multilayer_mtj_v1(
-            *ctx, iecs, iec_count, ebs, eb_count, ipmas, ipma_count, abi_error)) {
+            *ctx, iecs, iec_count, ebs, eb_count, ipmas, ipma_count, abi_error,
+            iec_j1_j_per_m2, iec_j2_j_per_m2)) {
         return abi_error ? FULLMAG_FDM_ERR_ABI : FULLMAG_FDM_ERR_INVALID;
     }
     context_invalidate_observables(*ctx);
@@ -2848,8 +2851,52 @@ int fullmag_fdm_backend_set_multilayer_mtj_v1(
     (void)eb_count;
     (void)ipmas;
     (void)ipma_count;
+    (void)iec_j1_j_per_m2;
+    (void)iec_j2_j_per_m2;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
+}
+
+int fullmag_fdm_backend_set_multilayer_mtj_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count)
+{
+    return set_mtj_interfaces(handle, iecs, iec_count, ebs, eb_count, ipmas, ipma_count,
+                              nullptr, nullptr);
+}
+
+int fullmag_fdm_backend_set_multilayer_mtj_v2(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count,
+    uint64_t iec_pair_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2)
+{
+    if (!iecs || !iec_j1_j_per_m2 || !iec_j2_j_per_m2 || !iec_pair_count) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    uint64_t expected = 0;
+    for (uint32_t i = 0; i < iec_count; ++i) {
+        expected += iecs[i].base.pair_count;
+    }
+    if (expected != iec_pair_count) return FULLMAG_FDM_ERR_INVALID;
+    for (uint64_t p = 0; p < expected; ++p) {
+        if (!std::isfinite(iec_j1_j_per_m2[p]) || !std::isfinite(iec_j2_j_per_m2[p])) {
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+    }
+    return set_mtj_interfaces(handle, iecs, iec_count, ebs, eb_count, ipmas, ipma_count,
+                              iec_j1_j_per_m2, iec_j2_j_per_m2);
 }
 
 int fullmag_fdm_backend_set_multilayer_mtj_transport_v1(
@@ -6578,6 +6625,10 @@ int fullmag_fdm_backend_set_integrator_v1(
     }
     if (ctx->accepted_step_pending ||
         reject_step_transaction_mutation(*ctx, "set_integrator")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->distributed_fft_2d && integrator != FULLMAG_FDM_INTEGRATOR_HEUN) {
+        ctx->last_error = "distributed demag FFT requires fixed-step Heun";
         return FULLMAG_FDM_ERR_INVALID;
     }
 

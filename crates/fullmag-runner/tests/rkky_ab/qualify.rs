@@ -157,6 +157,14 @@ fn run_sample(
         assert_eq!(t["law_sha256"].as_str().unwrap().len(), 64);
         assert!((t["j1_j_per_m2"].as_f64().unwrap() - j1).abs() <= 1e-15);
         assert!((t["j2_j_per_m2"].as_f64().unwrap() - j2).abs() <= 1e-15);
+    } else if matches!(&p.couplings[0].parameters,
+        CouplingParametersIR::InterlayerExchangeTable { binding, .. }
+        if binding.spacer.as_ref().is_some_and(|s| s.thickness_map.is_some()))
+    {
+        let volume = &prov["iec_tables"][&p.couplings[0].coupling_id];
+        assert_eq!(volume["material"], "Ru");
+        assert!(volume.get("table").is_none());
+        assert_eq!(volume["spatial"]["version"], "ru_thickness_map.v1");
     } else {
         assert!(prov.get("iec_tables").is_none());
     }
@@ -368,3 +376,7 @@ pub fn suite(make: impl Fn(f64, f64, f64, bool) -> ProblemIR, fem: bool, device:
 #[path = "table.rs"]
 mod table;
 pub use table::suite as table_suite;
+
+#[path = "spatial.rs"]
+mod spatial;
+pub use spatial::suite as spatial_suite;
