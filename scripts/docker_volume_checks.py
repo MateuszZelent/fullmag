@@ -340,6 +340,7 @@ WOODPILE_TESTS = (
     'src/modules/inspector/inspectorArchitectureGuard.test.ts',
     'src/shared/domain/analysis/spectroscopyFitting.test.ts',
     'src/modules/inspector/panels/StudyGlobalAuthoringModel.test.ts',
+    'src/modules/inspector/panels/ObjectRegionsPanelModel.test.ts',
     'src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.test.ts',
     'src/modules/inspector/panels/study/Wave6ConnectedRoutes.dom.test.tsx',
     'src/modules/inspector/panels/stages/StudyAndStagesSpecs.dom.test.tsx',
@@ -382,6 +383,8 @@ WOODPILE_TESTS = (
 )
 WOODPILE_FILES = (
     'src/modules/inspector/panels/StudyGlobalAuthoringModel.ts',
+    'src/modules/inspector/panels/study/useConnectedStudyAuthoring.ts',
+    'src/modules/inspector/panels/ObjectRegionsPanelModel.ts',
     'src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx',
     'src/modules/inspector/inspectors/study/StudyExecutionSpec.tsx',
     'src/modules/inspector/inspectors/study/studyShared.ts',

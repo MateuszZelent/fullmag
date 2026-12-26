@@ -68,8 +68,8 @@ interface RegionMeshPolicyDraft {
   order: number;
 }
 
-function isAllowedGeometryOrder(order: number, storedOrder: number): boolean {
-  // Keep a legacy policy intact on unrelated edits. Its only migration is to linear geometry.
+function isAllowedConnectivityOrder(order: number, storedOrder: number): boolean {
+  // Keep the legacy connectivity until the user explicitly chooses order 1.
   return order === 1 || order === storedOrder;
 }
 
@@ -214,7 +214,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
 
   const applyMeshDraft = useCallback(
     async (draft: RegionMeshPolicyDraft): Promise<boolean> => {
-      if (draft.enableMeshPolicy && !isAllowedGeometryOrder(draft.order, baseline.order)) {
+      if (draft.enableMeshPolicy && !isAllowedConnectivityOrder(draft.order, baseline.order)) {
         return false;
       }
       const regionPatch: SceneObjectRegionPatch = {
@@ -552,20 +552,20 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
             {
               key: "order",
               type: "number",
-              label: "Geometry order",
+              label: "Connectivity order",
               hint: baseline.order === 1
-                ? "Choose the global magnetization order in Study → Execution."
-                : "This region has a legacy geometry order. Keep it or enter 1 for linear geometry.",
-              disabledReason: () => baseline.order === 1 ? "Region geometry is linear." : null,
+                ? "Set geometry and magnetization orders separately in Study → Execution."
+                : "Keep this region’s saved connectivity order or enter 1. Choose geometry order in Study → Execution.",
+              disabledReason: () => baseline.order === 1 ? "Region connectivity is fixed at order 1." : null,
               integer: true,
               min: 1,
               max: baseline.order,
               step: 1,
               showWhen: (d) => d.enableMeshPolicy,
               validate: (v) =>
-                isAllowedGeometryOrder(v, baseline.order)
+                isAllowedConnectivityOrder(v, baseline.order)
                   ? null
-                  : "Keep the stored geometry order or enter 1.",
+                  : "Keep the stored connectivity order or enter 1.",
             },
             ...(femLane
               ? [

@@ -706,6 +706,8 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
       );
     });
 
+    expect(harness.container.textContent).toContain("Connectivity order");
+    expect(harness.container.textContent).toContain("Study → Execution");
     const inheritBtn = findElement(
       harness.container,
       (el) =>

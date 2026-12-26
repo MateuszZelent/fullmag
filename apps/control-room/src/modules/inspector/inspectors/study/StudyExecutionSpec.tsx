@@ -248,12 +248,12 @@ function ConnectedStudyExecutionInspectorPanel({
       stageDrafts={stageDrafts}
       onApplyFdmGrid={handleApplyFdmGrid}
       onApplyProfile={commitExecutionProfile}
-      onCommitExecution={(draft) =>
+      onCommitExecution={(draft, appliedBaseline) =>
         applyStudyExecutionDraftToGlobal(
           draft,
           sessionDiscretization,
           commitGlobalDraft,
-          hydratedBaseline,
+          appliedBaseline,
         )
       }
       onReleaseSessionGpu={handleReleaseSessionGpu}
@@ -293,7 +293,7 @@ function StudyExecutionInspectorPanelView({
   lastAuthoringError?: string | null;
   onApplyFdmGrid?: () => Promise<void>;
   onApplyProfile?: (assignment: StudyExecutionProfileAssignment) => Promise<boolean>;
-  onCommitExecution?: (draft: StudyExecutionDraft) => Promise<boolean>;
+  onCommitExecution?: (draft: StudyExecutionDraft, baseline: StudyExecutionDraft) => Promise<boolean>;
   onReleaseSessionGpu?: () => Promise<void>;
   onReserveSessionGpu?: (draft: GpuSelectionDraft) => Promise<void>;
   sceneData?: SceneResource | null;
@@ -354,6 +354,9 @@ function StudyExecutionInspectorPanelView({
           if (draft.femMagnetizationOrder === "2") {
             return { tone: "info", label: "P2 requested" };
           }
+          if (draft.femGeometryOrder === "quadratic" && resolveLockedSessionDiscretization(draft) === "fem") {
+            return { tone: "info", label: "Quadratic geometry requested" };
+          }
           if (draft.requestedDevice === "auto") {
             return { tone: "info", label: "Auto-resolved" };
           }
@@ -398,8 +401,30 @@ function StudyExecutionInspectorPanelView({
           list.push({
             id: "fem-legacy-mesh-order",
             tone: "warn",
-            text: "This project has a higher mesh order. Set order=1 in mesh defaults and object policies before choosing the magnetization order.",
-            focusFieldKey: "femMagnetizationOrder",
+            text: "Set order=1 for Tet4 and Tri3 connectivity in mesh defaults and object policies before choosing geometry or magnetization order.",
+            focusFieldKey: "femGeometryOrder",
+          });
+        }
+        if (
+          (draft.femGeometryOrder === "quadratic" || draft.femGeometryOrder === "auto") &&
+          resolveLockedSessionDiscretization(draft) === "fem"
+        ) {
+          list.push({
+            id: "fem-geometry-support",
+            tone: "info",
+            placement: "after-content",
+            text: "Build can prepare curved elements. Solve checks support for every selected interaction and device before starting.",
+          });
+        }
+        if (
+          draft.femGeometryOrder !== baseline.femGeometryOrder &&
+          resolveLockedSessionDiscretization(draft) === "fem"
+        ) {
+          list.push({
+            id: "fem-geometry-rebuild",
+            tone: "info",
+            placement: "after-content",
+            text: "After Apply, run Mesh → Build. Recompute the equilibrium if the geometry changes.",
           });
         }
         if (lastAuthoringError) {
@@ -897,9 +922,9 @@ function StudyExecutionInspectorPanelView({
         mode: "staged",
         lockReason: (draft) =>
           draft.parallelMode === "adaptive" ? adaptiveWorkflowError : null,
-        onApply: async (draft) => {
+        onApply: async (draft, appliedBaseline) => {
           if (onCommitExecution) {
-            return onCommitExecution(draft);
+            return onCommitExecution(draft, appliedBaseline);
           }
           return true;
         },
@@ -909,6 +934,7 @@ function StudyExecutionInspectorPanelView({
       activeGpuReservation,
       adaptiveWorkflowError,
       baseline.executionProfileBound,
+      baseline.femGeometryOrder,
       baseline.sessionDiscretization,
       canSubscribeResources,
       currentSessionId,
