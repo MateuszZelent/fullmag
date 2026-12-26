@@ -55,7 +55,7 @@ bool validate_quadratic_plan(
         plan.ms_field_len || plan.a_field_len || plan.alpha_field_len ||
         plan.ku_field_len || plan.ku2_field_len || plan.anisotropy_axis_x_field_len ||
         plan.anisotropy_axis_y_field_len || plan.anisotropy_axis_z_field_len ||
-        plan.dind_field_len || plan.dbulk_field_len || plan.kc1_field_len ||
+        plan.kc1_field_len ||
         plan.kc2_field_len || plan.kc3_field_len;
     if (plan.ms_element_field_len || plan.a_element_field_len) {
         const auto count = plan.mesh.cell_types_len;
@@ -68,8 +68,12 @@ bool validate_quadratic_plan(
         // Validate the values after the mesh and material spans are imported.
         // Never index a borrowed span until its descriptor is validated.
     }
+    if (plan.has_interfacial_dmi || plan.has_bulk_dmi || ctx.dmi.rotated_interfacial_enabled ||
+        plan.dind_field_len || plan.dbulk_field_len) {
+        error = "P2 magnetization does not support DMI";
+        return false;
+    }
     if (spatial_material || plan.has_uniaxial_anisotropy || plan.has_cubic_anisotropy ||
-        plan.has_interfacial_dmi || plan.has_bulk_dmi || ctx.dmi.rotated_interfacial_enabled ||
         plan.has_zhang_li_stt || plan.has_slonczewski_stt || plan.has_prescribed_sot ||
         plan.has_oersted_cylinder || plan.oersted_field_len || plan.has_magnetoelastic ||
         plan.temperature != 0.0 || plan.regional_field_drive_count ||
