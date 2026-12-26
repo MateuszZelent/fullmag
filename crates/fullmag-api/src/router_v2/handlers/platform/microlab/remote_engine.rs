@@ -42,10 +42,11 @@ use uuid::Uuid;
 use super::{
     no_store,
     pools::{
-        resolve_staged_files, sanitize_worker_label, sha256_hex, write_confined_output_atomic,
-        FailurePolicy, PoolControlDriver, PoolFsPolicy, PoolInputFile, PoolOutputFile,
-        PoolTimingConfig, RequestedDevice, ReqwestPoolControlDriver, ResolvedStagedFile,
-        ShardExecError, WorkerGrant, MAX_SCRIPT_BYTES,
+        meets_pcss_resource_minimum, resolve_staged_files, sanitize_worker_label, sha256_hex,
+        write_confined_output_atomic, write_result_atomic, FailurePolicy, PoolControlDriver,
+        PoolFsPolicy, PoolInputFile, PoolOutputFile, PoolTimingConfig, RequestedDevice,
+        ReqwestPoolControlDriver, ResolvedStagedFile, ShardExecError, WorkerGrant,
+        MAX_SCRIPT_BYTES, MIN_PCSS_CPUS, MIN_PCSS_MEMORY_GB,
     },
     queue::Partition,
     session_handle, unix_time_ms, workspace, MicroLabSessions,
@@ -557,8 +558,8 @@ impl Default for PcssEngineDefaults {
             project_id: None,
             partition: Partition::Proxima,
             requested_device: RequestedDevice::Gpu,
-            num_cpus: 8,
-            memory_gb: 32,
+            num_cpus: MIN_PCSS_CPUS,
+            memory_gb: MIN_PCSS_MEMORY_GB,
             reserved_duration_minutes: 240, // 4 hours default
             idle_auto_release_minutes: 60,  // 1 hour idle guard
             pool_max_workers: 4,
@@ -1664,13 +1665,6 @@ impl HybridEngineCoordinator {
                 "A valid MicroLab project_id >= 1 is required.".to_string(),
             ));
         }
-        if req.num_cpus < 4 || req.num_cpus > 128 || req.memory_gb == 0 || req.memory_gb > 1024 {
-            return Err(bad_request(
-                "remote_engine_invalid_resources",
-                "PCSS remote-controlled reservations require num_cpus in 4..=128 and memory_gb in 1..=1024."
-                    .to_string(),
-            ));
-        }
         if !(MIN_RESERVED_MINUTES..=MAX_RESERVED_MINUTES).contains(&req.duration_minutes) {
             return Err(bad_request(
                 "remote_engine_invalid_duration",
@@ -1710,6 +1704,17 @@ impl HybridEngineCoordinator {
                 return Err(ApiError::conflict_with_code(
                     "remote_engine_reservation_conflict",
                     "This request already has a reservation.",
+                ));
+            }
+            // Look up an existing request first so a legacy idempotent replay remains readable.
+            if !meets_pcss_resource_minimum(req.num_cpus, req.memory_gb)
+                || req.num_cpus > 128
+                || req.memory_gb > 1024
+            {
+                return Err(bad_request(
+                    "remote_engine_invalid_resources",
+                    "New PCSS remote-controlled reservations require 10..=128 CPUs and 24..=1024 GB of memory."
+                        .to_string(),
                 ));
             }
             if guard.reservations.len() >= MAX_RESERVATIONS_IN_MEMORY {
@@ -3108,7 +3113,7 @@ fn write_stage_checkpoint(
         "completed_at_ms": unix_time_ms(),
     });
     let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
-    write_confined_output_atomic(stage_dir, "checkpoint.json", &bytes)
+    write_result_atomic(stage_dir, "checkpoint.json", &bytes)
         .map_err(|e| format!("Failed to save verified stage checkpoint: {e}"))?;
     Ok(stage_dir
         .join("checkpoint.json")
@@ -3406,7 +3411,15 @@ mod tests {
     fn policy_enforces_gpu_fail_closed_and_reserved_duration_bounds() {
         let mut policy = RemoteEnginePolicy::default();
         assert_eq!(policy.pcss_defaults.requested_device, RequestedDevice::Gpu);
+        assert_eq!(policy.pcss_defaults.num_cpus, MIN_PCSS_CPUS);
+        assert_eq!(policy.pcss_defaults.memory_gb, MIN_PCSS_MEMORY_GB);
         assert!(policy.validate().is_ok());
+
+        // Persisted settings remain readable. The allocation boundary enforces the new floor.
+        let mut legacy_policy = RemoteEnginePolicy::default();
+        legacy_policy.pcss_defaults.num_cpus = 4;
+        legacy_policy.pcss_defaults.memory_gb = 1;
+        assert!(legacy_policy.validate().is_ok());
 
         // Forced GPU on CPU partition must fail closed.
         policy.pcss_defaults.requested_device = RequestedDevice::Gpu;
@@ -3560,7 +3573,7 @@ mod tests {
             "Policy must persist atomically to host state file"
         );
 
-        // 1b. Reject PCSS remote-controlled reservation with < 4 CPUs locally before hitting MicroLab.
+        // 1b. Reject undersized PCSS reservations locally before hitting MicroLab.
         let low_cpu_resp = app
             .clone()
             .oneshot(
@@ -3585,6 +3598,30 @@ mod tests {
             .unwrap();
         assert_eq!(low_cpu_resp.status(), StatusCode::BAD_REQUEST);
 
+        let low_memory_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/reservations")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(super::super::SESSION_HEADER, &login.session_handle)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "Too Little Memory",
+                            "project_id": 9,
+                            "partition": "proxima",
+                            "requested_device": "gpu",
+                            "num_cpus": 10,
+                            "memory_gb": 23,
+                            "duration_minutes": 60
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(low_memory_resp.status(), StatusCode::BAD_REQUEST);
+
         // 2. Allocate 3-day (4320m) Reserved Engine — verify multi-day JWT warning since no host token saved.
         let res_resp = app
             .clone()
@@ -3599,8 +3636,8 @@ mod tests {
                             "workspace_project_id": "proj-antidot",
                             "partition": "proxima",
                             "requested_device": "gpu",
-                            "num_cpus": 8,
-                            "memory_gb": 32,
+                            "num_cpus": 10,
+                            "memory_gb": 24,
                             "duration_minutes": 4320,
                             "idle_auto_release_minutes": 60
                         })

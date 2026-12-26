@@ -27,7 +27,13 @@ widać w oknie Compute Engine. W Home proces widnieje w Remote Tasks jako
 
 ## 2. Przydział w MicroLabie
 
-Wybierz procesor lub kartę, liczbę CPU, pamięć i czas. Dostępne partycje
+Każdy nowy przydział Fullmaga na PCSS wymaga co najmniej **10 CPU
+i 24 GB RAM**. Minimum dotyczy także zadań GPU. Wartości odnoszą się do
+jednego przydziału. Kolejne etapy na tym samym runnerze współdzielą jego
+zasoby. Wcześniejsze rezerwacje zachowują swoje parametry. Lokalne obliczenia
+korzystają z ustawień komputera.
+
+Wybierz urządzenie, liczbę CPU, pamięć i czas. Dostępne partycje
 zależą od odpowiedzi MicroLaba. Na `standard` i `proxima-cpu` pracuje obraz
 CPU, na `proxima` obraz GPU. Wymuszenie GPU wyklucza wykonanie na CPU.
 Przy `auto` manifest zachowuje preferencję i faktyczne urządzenie.
@@ -67,8 +73,11 @@ lub sekwencji etapów. Obowiązuje również walidacja konkretnego modelu.
    **Check availability**. Przy pierwszym odczycie obrazu MicroLab sprawdza
    jego sumę SHA-256. Fullmag odświeża wtedy dostępność co 10 sekund przez
    maksymalnie 15 minut. Zmiana projektu lub partycji przerywa sprawdzanie
-   dla poprzedniego wyboru. Po komunikacie **Ready to reserve** naciśnij
-   **Reserve runner**. Kolejka MicroLaba przyjmie jedno zgłoszenie. Identyfikator Slurma pojawi się
+   dla poprzedniego wyboru. Przy **Ready to reserve** porównaj identyfikator
+   wydania i SHA-256 pliku SIF z obrazem aktywowanym przez administratora.
+   **Reserve runner** przekazuje oba identyfikatory do MicroLaba. Jeśli obraz
+   zmienił się w międzyczasie, ponownie sprawdź dostępność i potwierdź wybór. Kolejka MicroLaba przyjmie jedno zgłoszenie.
+   Identyfikator Slurma pojawi się
    po wysłaniu zadania na klaster. Po utracie odpowiedzi ponów zapisane
    zgłoszenie z tym samym UUID.
 2. Otwórz lokalną symulację A. W **Simulation → Compute Engine** wybierz
@@ -111,6 +120,22 @@ runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi
 utrwalony, samodzielny opis sceny w trybie `strict`, z liniowym przebiegiem
 etapów, do 2 MiB. Runner nie przyjmuje dowolnych skryptów użytkownika
 ani odwołań do plików lokalnych. Limit przesyłanej magnetyzacji to 128 MiB.
+
+Odpowiedź `GET /v2/platform/microlab/runners/readiness` z
+`can_reserve=true` zawiera `release` i `sif_sha256`. Dla nowego żądania
+`POST /v2/platform/microlab/runners` klient kopiuje je do
+`expected_release` i `expected_sif_sha256`. Błąd HTTP 409
+`RUNNER_RELEASE_CHANGED` oznacza, że trzeba odświeżyć wybór. Żądanie
+z poprzedniej wersji aplikacji bez obu pól może wyłącznie odczytać istniejące
+potwierdzenie pod tym samym UUID. Karta przydziału i okno Compute Engine
+pokazują wersję zarezerwowaną dla tego zadania, także po kolejnej aktywacji.
+
+W profilu Docker DEV `linux-native-v1` operator WSL ma dostęp do
+zweryfikowanego katalogu etapu, danych Zarr, skryptu, manifestu i dziennika
+wykonania. Maska ACL przywraca uprawnienia operatora na otwartych plikach
+i katalogach przed potwierdzeniem odbioru. Nie przyznaje dostępu grupie ani
+innym użytkownikom. Prywatny stan koordynatora i części pobieranych plików
+pozostają oddzielone od wyników.
 
 ### Przydziały na żądanie i indywidualne rezerwacje
 

@@ -657,6 +657,28 @@ domyślnie wykonuje preview; jawne `--apply` zatwierdza wyłącznie
 `failed-confirmed` pod blokadą i CAS. Receipty zachowują nieznany status wyjścia
 producenta, a dalszy start lub odtworzenie usług przechodzi własne bramki.
 
+Jeżeli kompilacja zakończyła się poprawnie, ale proces uruchamiający został
+przerwany, backend może zakończyć się kodem 2 podczas oczekiwania na dopuszczenie
+katalogu sesji Linux. Dla tej sytuacji kontroler sprawdza, czy nadal działa
+oryginalny proces trzymający blokadę i czy frontend jest zdrowy. Porównuje
+identyfikatory kontenerów, czas ich uruchomienia, konfigurację Compose, pakiet
+i log błędu. W katalogu sesji mogą pozostać początkowe pliki właściciela,
+certyfikatu i znacznika oraz puste katalogi przygotowane przez launcher.
+Ślad uruchomienia API, sesja, wynik, zmiana właściciela lub działający
+launcher w tym samym checkoutcie zatrzymują procedurę. Inne grupy mogą
+dalej pracować, jeśli nie używają chronionych zasobów tej próby.
+
+1. W wybranym checkoutcie uruchom `python3 -B scripts/docker_volume_development_interrupted.py --source-root "$PWD" --build-gate-active-helper-request --attempt <id> --expected-port <port> --expected-network-subnet <CIDR>`.
+   Zachowaj ścieżkę żądania w wolumenie grupy i jego SHA-256.
+2. Wywołaj ten sam skrypt z `--source-root "$PWD" --request <ścieżka> --request-sha256 <sha256>`.
+   Sprawdź wynik podglądu `validated-only` oraz tożsamość próby.
+3. Powtórz krok 2 z `--apply`. Po ponownej weryfikacji kontroler zapisze
+   `failed-confirmed`. Oryginalny proces sam zwolni blokadę. Jeśli wynik
+   operacji pozostaje nieznany, zachowaj żądanie i sprawdź stan tej samej próby.
+4. Po potwierdzeniu zwolnienia blokady uruchom `just docker-dev "$PWD" <port>`
+   z tymi samymi opcjami grupy. Sprawdź wynik wznowienia i dostępność API.
+   Domknięcie poprzedniej próby nie uruchamia usług ani obliczeń.
+
 Jeżeli późniejsze resume zatrzyma się przed PID1 na błędzie OCI `not a directory`
 przy montowaniu `/run/fullmag/linux-native-host.json`, builder
 `scripts/docker_volume_resume_mount_refusal.py --source-root <checkout>

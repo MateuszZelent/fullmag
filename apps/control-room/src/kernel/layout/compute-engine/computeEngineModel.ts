@@ -23,6 +23,10 @@ import {
   type StudyPipelineTreeNode,
 } from "@/shared/domain/study/studyStageSource";
 import {
+  PCSS_DEFAULT_MEMORY_GB,
+  PCSS_DEFAULT_NUM_CPUS,
+} from "@/shared/compute/pcssResourceLimits";
+import {
   computeEffectiveSweepParallelism,
   computeSweepAxisCaseCount,
   inferSweepInvalidationScope,
@@ -133,8 +137,8 @@ export function createDefaultRemoteEnginePolicy(
     pcss_defaults: {
       partition: "proxima",
       requested_device: "gpu",
-      num_cpus: 8,
-      memory_gb: 32,
+      num_cpus: PCSS_DEFAULT_NUM_CPUS,
+      memory_gb: PCSS_DEFAULT_MEMORY_GB,
       reserved_duration_minutes: 240,
       idle_auto_release_minutes: 60,
       pool_max_workers: 4,

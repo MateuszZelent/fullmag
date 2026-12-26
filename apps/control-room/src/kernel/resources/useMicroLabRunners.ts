@@ -19,6 +19,7 @@ import {
   getPendingRunnerReservationStorageSnapshot,
   parsePendingRunnerReservationSnapshot,
   readPendingRunnerReservation,
+  runnerImageIdentity,
   subscribePendingRunnerReservation,
   writePendingRunnerReservation,
 } from "../api/microLabRunners";
@@ -26,6 +27,7 @@ import { ControlRoomApiError } from "../api/ControlRoomApi";
 import type { MicroLabPoolPartition } from "../api/apiTypes";
 import { useMicroLabEnabled } from "../remote/microLabModule";
 import { getMicroLabSessionHandle, type MicroLabClient } from "./useMicroLabSession";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 
 export interface MicroLabRunnerApi {
   readonly list: (handle: string, before?: number, signal?: AbortSignal) => Promise<RunnerList>;
@@ -369,14 +371,32 @@ export function useMicroLabRunners(
       }
       return receipt;
     } catch (cause) {
-      // Only a definitive validation/permission rejection unlocks editing.
-      // An interrupted response must keep the original idempotency key.
-      const rejected = cause instanceof ControlRoomApiError && [400, 403, 422].includes(cause.status);
+      // A release change is definitive and proves no new runner was created. Clear
+      // the old request so the user can check the image again, but never mutate
+      // its idempotency payload or replay it against the newly active image.
+      const releaseChanged = cause instanceof ControlRoomApiError &&
+        cause.status === 409 && cause.code === "RUNNER_RELEASE_CHANGED";
+      const replayMissing = cause instanceof ControlRoomApiError &&
+        cause.status === 409 && cause.code === "RUNNER_REPLAY_NOT_FOUND";
+      const hasPinnedImage = runnerImageIdentity({
+        release: request.expected_release,
+        sif_sha256: request.expected_sif_sha256,
+      }) !== null;
+      // Generic request rejections can unlock a new pinned request. A legacy
+      // replay remains uncertain until MicroLab explicitly returns
+      // RUNNER_REPLAY_NOT_FOUND, since an older server may reject its shape.
+      const rejected = releaseChanged || replayMissing ||
+        hasPinnedImage && cause instanceof ControlRoomApiError && [400, 403, 422].includes(cause.status);
       if (rejected) clearPendingRunnerReservation(userId, request.request_id);
       if (currentIdentity.current === identity) {
         updateSnapshot(current => ({
           ...current,
-          error: rejected ? errorMessage(cause) : `MicroLab did not confirm the reservation. Its result may still be pending. Retry the same request to safely check it. ${errorMessage(cause)}`,
+          readiness: releaseChanged || replayMissing ? null : current.readiness,
+          error: releaseChanged
+            ? "The active Shared Engine image changed after this availability check. Check availability again to review the new release and SIF checksum."
+            : replayMissing
+              ? "The saved request has no matching reservation. Check availability again to verify the current image before submitting another request."
+              : rejected ? errorMessage(cause) : `MicroLab did not confirm the reservation. Its result may still be pending. Retry the same request to safely check it. ${errorMessage(cause)}`,
         }));
       }
       return null;
@@ -390,6 +410,24 @@ export function useMicroLabRunners(
     request: Omit<RunnerReserve, "request_id">,
   ): Promise<RunnerReceipt | null> => {
     if (userId == null) return null;
+    if (!runnerImageIdentity({
+      release: request.expected_release,
+      sif_sha256: request.expected_sif_sha256,
+    })) {
+      updateSnapshot(current => ({
+        ...current,
+        error: "MicroLab has not confirmed a complete Shared Engine release and SIF SHA-256. Check availability before reserving.",
+      }));
+      return null;
+    }
+    if (!Number.isInteger(request.num_cpus) || request.num_cpus < PCSS_MINIMUM_NUM_CPUS ||
+      !Number.isInteger(request.memory_gb) || request.memory_gb < PCSS_MINIMUM_MEMORY_GB) {
+      updateSnapshot(current => ({
+        ...current,
+        error: `New Fullmag PCSS shared runners require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores and ${PCSS_MINIMUM_MEMORY_GB} GB RAM.`,
+      }));
+      return null;
+    }
     const existing = readPendingRunnerReservation(userId);
     if (existing) {
       const { request_id: _requestId, ...body } = existing.request;

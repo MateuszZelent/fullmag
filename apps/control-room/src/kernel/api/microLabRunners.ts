@@ -35,6 +35,32 @@ export type RunnerSolver = "fdm" | "fem";
 export type RunnerPrecision = "single" | "double";
 export type RunnerDevice = "cpu" | "gpu";
 
+export interface RunnerImageIdentity {
+  readonly release: string;
+  readonly sif_sha256: string;
+}
+
+/** Reject partial or malformed PCSS image identity before it reaches UI or a request. */
+export function runnerImageIdentity(value: {
+  readonly release?: unknown;
+  readonly sif_sha256?: unknown;
+} | null | undefined): RunnerImageIdentity | null {
+  if (
+    !value ||
+    typeof value.release !== "string" ||
+    !/^[0-9a-f]{12}-[0-9a-f]{20}$/.test(value.release) ||
+    typeof value.sif_sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(value.sif_sha256)
+  ) return null;
+  return { release: value.release, sif_sha256: value.sif_sha256 };
+}
+
+/** The release prefix identifies the build commit for current PCSS release IDs. */
+export function runnerImageCommit(release: string): string | null {
+  const match = /^([a-f0-9]{12})-[a-f0-9]{20}$/.exec(release);
+  return match?.[1] ?? null;
+}
+
 export interface RunnerSolverCapability {
   readonly solver: RunnerSolver;
   readonly precision: RunnerPrecision;
@@ -200,6 +226,13 @@ function parsePendingRunnerReservation(value: unknown): PendingRunnerReservation
     !Number.isInteger(request.memory_gb) ||
     typeof request.time_limit !== "string" ||
     !Number.isInteger(request.idle_seconds)) return null;
+  const hasRelease = request.expected_release != null;
+  const hasImageDigest = request.expected_sif_sha256 != null;
+  if (hasRelease !== hasImageDigest) return null;
+  const expectedImage = hasRelease
+    ? runnerImageIdentity({ release: request.expected_release, sif_sha256: request.expected_sif_sha256 })
+    : null;
+  if (hasRelease && !expectedImage) return null;
   // Reconstruct from the allow-listed protocol fields so localStorage cannot
   // smuggle arbitrary values into an idempotent retry request.
   return {
@@ -213,6 +246,10 @@ function parsePendingRunnerReservation(value: unknown): PendingRunnerReservation
       memory_gb: request.memory_gb!,
       time_limit: request.time_limit,
       idle_seconds: request.idle_seconds!,
+      ...(expectedImage ? {
+        expected_release: expectedImage.release,
+        expected_sif_sha256: expectedImage.sif_sha256,
+      } : {}),
     },
   };
 }
