@@ -37,6 +37,7 @@ import json
 import asyncio
 import math
 import os
+import sys
 import threading
 import warnings
 from contextlib import contextmanager
@@ -178,6 +179,11 @@ from fullmag.model.outputs import FourierProjection, ModalStorageProfile, SaveEi
 from fullmag.model.planar_monitor import (
     PlanarMonitor,
     StudyMonitorRegistry,
+)
+from fullmag.model.texture_monitor import (
+    TextureMonitor,
+    TextureMonitorConfig,
+    TextureSupportSpec,
 )
 from fullmag.model.output_storage import OutputStorage
 from fullmag.model.compute_resources import ComputeResources
@@ -4146,6 +4152,7 @@ class _WorldState:
     _created_mask_antennas: list[MaskAntenna] = field(default_factory=list)
     _added_mask_antenna_ids: set[str] = field(default_factory=set)
     _planar_monitors: list[PlanarMonitor] = field(default_factory=list)
+    _texture_monitors: list[TextureMonitor] = field(default_factory=list)
     _spin_torques: list[SpinTorqueModule] = field(default_factory=list)
     _spin_torque_activation: dict[str, bool] = field(default_factory=dict)
     _spin_transports: list[SpinDriftDiffusion] = field(default_factory=list)
@@ -4217,6 +4224,7 @@ class _ActiveSweepFrame:
     saved_table_autosave: TableAutosave | None = None
     saved_outputs: list[Any] = field(default_factory=list)
     saved_outputs_explicit: bool = False
+    saved_texture_monitors: list[TextureMonitor] = field(default_factory=list)
     saved_extra_runtime_metadata: dict[str, Any] = field(default_factory=dict)
     saved_current_modules: list[Any] = field(default_factory=list)
     saved_spin_torque_activation: dict[str, bool] = field(default_factory=dict)
@@ -4314,6 +4322,7 @@ class _SweepContextManager:
             saved_table_autosave=_state._table_autosave,
             saved_outputs=list(_state._outputs),
             saved_outputs_explicit=_state._outputs_explicit,
+            saved_texture_monitors=list(_state._texture_monitors),
             saved_extra_runtime_metadata=copy.deepcopy(_state._extra_runtime_metadata),
             saved_current_modules=list(_state._current_modules),
             saved_spin_torque_activation=dict(_state._spin_torque_activation),
@@ -4352,6 +4361,7 @@ class _SweepContextManager:
         _state._table_autosave = frame.saved_table_autosave
         _state._outputs = frame.saved_outputs
         _state._outputs_explicit = frame.saved_outputs_explicit
+        _state._texture_monitors = frame.saved_texture_monitors
         _state._extra_runtime_metadata = frame.saved_extra_runtime_metadata
         _state._current_modules = frame.saved_current_modules
         _state._spin_torque_activation = frame.saved_spin_torque_activation
@@ -6322,9 +6332,13 @@ def _warn_unused_mask_antennas() -> None:
 def finish_script_capture() -> list[CapturedStage]:
     """Return captured flat-script execution data and clear capture mode."""
     _warn_unused_mask_antennas()
-    captured = list(_capture_binding.current().stages)
-    _capture_binding.replace(_CaptureState())
-    reset()
+    try:
+        if sys.exc_info()[0] is None:
+            _validate_all_texture_monitors_bound()
+        captured = list(_capture_binding.current().stages)
+    finally:
+        _capture_binding.replace(_CaptureState())
+        reset()
     return captured
 
 
@@ -6355,6 +6369,7 @@ def capture_workspace_problem() -> Problem | None:
 def capture_declared_stages() -> list[CapturedStage]:
     if not _capture_binding.current().enabled:
         return []
+    _validate_all_texture_monitors_bound()
     return list(_state._declared_stages)
 
 
@@ -6580,12 +6595,164 @@ def _validate_stage_autosave_clock(stage_kind: str, policy: StageAutosave) -> No
         raise ValueError("run stage autosave requires physical-time cadence")
 
 
+def _declared_magnetic_object_ids() -> set[str]:
+    ids: set[str] = set()
+    for handle in _state._magnets:
+        ids.add(handle._name)
+        if handle._object_id:
+            ids.add(handle._object_id)
+    return ids
+
+
+def _validate_texture_monitor_target(monitor: TextureMonitor) -> None:
+    if monitor.object_id is None:
+        return
+    if monitor.object_id not in _declared_magnetic_object_ids():
+        raise ValueError(
+            f"TextureMonitor {monitor.name!r} targets unknown magnetic object {monitor.object_id!r}"
+        )
+    if monitor.support.region_id is not None:
+        target_handles = [
+            h
+            for h in _state._magnets
+            if monitor.object_id in {h._name, h._object_id}
+        ]
+        found_region = any(
+            monitor.support.region_id in {reg.name, reg.region_id}
+            for h in target_handles
+            for reg in h._object_regions
+        )
+        if not found_region:
+            raise ValueError(
+                f"TextureMonitor {monitor.name!r} targets unknown region {monitor.support.region_id!r} on object {monitor.object_id!r}"
+            )
+
+
+def _sync_stage_with_texture_monitors(
+    stage: CapturedStage,
+    all_monitors: Sequence[TextureMonitor],
+) -> CapturedStage:
+    updated_meta = dict(stage.problem.runtime_metadata)
+    if all_monitors:
+        updated_meta["texture_monitors"] = [m.to_ir() for m in all_monitors]
+    updated_problem = replace(stage.problem, runtime_metadata=updated_meta)
+    if stage.action is None and isinstance(updated_problem.study, TimeEvolution):
+        existing_ids = {
+            getattr(out, "id", None)
+            for out in updated_problem.study.outputs
+            if isinstance(out, TextureMonitor)
+        }
+        matching = [
+            m
+            for m in all_monitors
+            if (m.stage_id is None or m.stage_id == stage.stage_id)
+            and m.id not in existing_ids
+        ]
+        if matching:
+            te = updated_problem.study
+            updated_problem = replace(
+                updated_problem,
+                study=TimeEvolution(
+                    dynamics=te.dynamics,
+                    outputs=(*te.outputs, *matching),
+                    constraints=te.constraints,
+                    table_autosave=te._table_autosave,
+                    mechanics=te.mechanics,
+                    mechanical_scheme=te.mechanical_scheme,
+                    mechanical_solver=te.mechanical_solver,
+                    elastic_rtol=te.elastic_rtol,
+                    mechanical_dt=te.mechanical_dt,
+                    kinematics=te.kinematics,
+                    newton_max_iterations=te.newton_max_iterations,
+                    newton_rtol=te.newton_rtol,
+                    newton_atol=te.newton_atol,
+                    load_steps=te.load_steps,
+                    mechanical_layout=te.mechanical_layout,
+                    rho_inf=te.rho_inf,
+                ),
+            )
+    return replace(stage, problem=updated_problem)
+
+
+def _register_study_texture_monitor(monitor: TextureMonitor) -> None:
+    _validate_texture_monitor_target(monitor)
+    for stage in _visible_authored_stages():
+        if monitor.stage_id is not None and stage.stage_id == monitor.stage_id:
+            if stage.action is not None or not isinstance(
+                stage.problem.study, TimeEvolution
+            ):
+                raise ValueError(
+                    f"TextureMonitor {monitor.name!r} cannot attach to non-time-evolution stage {monitor.stage_id!r} ({stage.entrypoint_kind})"
+                )
+    next_monitors = [*_state._texture_monitors, monitor]
+    for idx, stage in enumerate(_state._declared_stages):
+        updated = _sync_stage_with_texture_monitors(stage, next_monitors)
+        _state._declared_stages[idx] = updated
+        for p_idx, entry in enumerate(_state._pipeline_entries):
+            if entry[0] == "stage" and entry[1].stage_id == stage.stage_id:
+                _state._pipeline_entries[p_idx] = ("stage", updated)
+                break
+    for frame in _state._active_sweep_stack:
+        for idx, entry in enumerate(frame.children):
+            if entry[0] == "stage":
+                frame.children[idx] = (
+                    "stage",
+                    _sync_stage_with_texture_monitors(entry[1], next_monitors),
+                    entry[2],
+                )
+
+
+def _validate_all_texture_monitors_bound() -> None:
+    if not _state._texture_monitors:
+        return
+    all_stages = [
+        *_visible_authored_stages(),
+        *(
+            _capture_binding.current().stages
+            if _capture_binding.current().enabled
+            else ()
+        ),
+    ]
+    valid_time_ids = {
+        st.stage_id
+        for st in all_stages
+        if st.stage_id
+        and st.action is None
+        and isinstance(st.problem.study, TimeEvolution)
+    }
+    all_ids = {st.stage_id for st in all_stages if st.stage_id}
+    for mon in _state._texture_monitors:
+        _validate_texture_monitor_target(mon)
+        if mon.stage_id is not None:
+            if mon.stage_id in all_ids and mon.stage_id not in valid_time_ids:
+                raise ValueError(
+                    f"TextureMonitor {mon.name!r} targets incompatible non-time-evolution stage {mon.stage_id!r}"
+                )
+            if all_stages and mon.stage_id not in valid_time_ids:
+                raise ValueError(
+                    f"TextureMonitor {mon.name!r} references undeclared stage_id {mon.stage_id!r}"
+                )
+
+
 def _commit_pipeline_stage(
     captured_stage: CapturedStage,
     *,
     merged_constraints: list[FrozenSpins] | None = None,
     notify_provenance: bool = False,
 ) -> CapturedStage:
+    if _state._texture_monitors:
+        for mon in _state._texture_monitors:
+            _validate_texture_monitor_target(mon)
+            if mon.stage_id is not None and mon.stage_id == captured_stage.stage_id:
+                if captured_stage.action is not None or not isinstance(
+                    captured_stage.problem.study, TimeEvolution
+                ):
+                    raise ValueError(
+                        f"TextureMonitor {mon.name!r} cannot attach to non-time-evolution stage {captured_stage.stage_id!r} ({captured_stage.entrypoint_kind})"
+                    )
+        captured_stage = _sync_stage_with_texture_monitors(
+            captured_stage, _state._texture_monitors
+        )
     if merged_constraints is not None:
         _state._magnetization_constraints = merged_constraints
     committed = _capture_magnetization_assignments(captured_stage)
@@ -9501,7 +9668,11 @@ class StudyBuilder:
         self.mechanical_interfaces = StudyMechanicalInterfaceRegistry()
         self.add_simpleantenna = StudySimpleAntennaFactory()
         self.terms = StudyEnergyTermRegistry()
-        self.monitors = StudyMonitorRegistry(_state._planar_monitors)
+        self.monitors = StudyMonitorRegistry(
+            _state._planar_monitors,
+            texture_storage=_state._texture_monitors,
+            texture_registrar=_register_study_texture_monitor,
+        )
         self.universe = StudyUniverseHandle(self)
         self.airbox = StudyAirboxHandle(self)
         self.objects = StudyObjectsHandle(self)
@@ -10335,6 +10506,7 @@ class StudyBuilder:
 
     def to_problem(self, *, stage_index: int | None = None) -> Problem:
         """Materialize the current study world (or one declared stage) as a Problem."""
+        _validate_all_texture_monitors_bound()
         if stage_index is not None:
             if stage_index < 0 or stage_index >= len(_state._declared_stages):
                 raise IndexError(
@@ -14644,6 +14816,10 @@ def _build_problem(
         runtime_metadata["wait_for_solve"] = True
     if s._adaptive_mesh is not None:
         runtime_metadata["adaptive_mesh"] = dict(s._adaptive_mesh)
+    if s._texture_monitors:
+        runtime_metadata["texture_monitors"] = [
+            monitor.to_ir() for monitor in s._texture_monitors
+        ]
     # Assemble complete visualization_hint from all sources.
     viz_hint: dict[str, object] = dict(s._visualization_hint) if s._visualization_hint else {}
     if s._geometry_visualization_hints:

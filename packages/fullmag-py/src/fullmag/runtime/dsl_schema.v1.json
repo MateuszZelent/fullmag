@@ -49249,6 +49249,113 @@
         "build_fn"
       ]
     },
+    "study.monitors.add_textures": {
+      "aliases": [
+        "StudyMonitorRegistry.add_textures"
+      ],
+      "domain": "outputs_monitors",
+      "id": "study.monitors.add_textures",
+      "name": "add_textures",
+      "owner": "StudyMonitorRegistry",
+      "params": [
+        {
+          "annotation": "str",
+          "control": "text",
+          "kind": "keyword_only",
+          "meaning": "Human-readable name identifying this entity, object, or stage.",
+          "name": "name",
+          "required": true
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Immutable identifier linking this object across scene, mesh, and script bindings.",
+          "name": "object_id",
+          "required": false
+        },
+        {
+          "annotation": "TextureSupportSpec | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Support parameter for study.monitors.add_textures (TextureSupportSpec | Mapping[str, object] | None).",
+          "name": "support",
+          "required": false
+        },
+        {
+          "annotation": "float",
+          "control": "quantity",
+          "kind": "keyword_only",
+          "meaning": "Every s parameter for study.monitors.add_textures (s).",
+          "name": "every_s",
+          "required": true,
+          "unit": "s"
+        },
+        {
+          "annotation": "TextureStoragePolicyLiteral",
+          "control": "expression",
+          "default": "replayable",
+          "default_repr": "'replayable'",
+          "kind": "keyword_only",
+          "meaning": "Storage parameter for study.monitors.add_textures (TextureStoragePolicyLiteral).",
+          "name": "storage",
+          "required": false
+        },
+        {
+          "annotation": "TextureMonitorConfig | Mapping[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Config parameter for study.monitors.add_textures (TextureMonitorConfig | Mapping[str, object] | None).",
+          "name": "config",
+          "required": false
+        },
+        {
+          "annotation": "TextureFamilyLiteral | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Texture family parameter for study.monitors.add_textures (TextureFamilyLiteral | None).",
+          "name": "texture_family",
+          "required": false
+        },
+        {
+          "annotation": "TextureAnalysisDeviceLiteral",
+          "control": "expression",
+          "default": "cpu",
+          "default_repr": "'cpu'",
+          "kind": "keyword_only",
+          "meaning": "Analysis device parameter for study.monitors.add_textures (TextureAnalysisDeviceLiteral).",
+          "name": "analysis_device",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Monitor id parameter for study.monitors.add_textures (str | None).",
+          "name": "monitor_id",
+          "required": false
+        }
+      ],
+      "summary": "Configure add_textures on study.monitors.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
     "study.monitors.items": {
       "aliases": [
         "StudyMonitorRegistry.items"
@@ -49259,6 +49366,21 @@
       "owner": "StudyMonitorRegistry",
       "params": [],
       "summary": "Configure items on study.monitors.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.monitors.texture_items": {
+      "aliases": [
+        "StudyMonitorRegistry.texture_items"
+      ],
+      "domain": "outputs_monitors",
+      "id": "study.monitors.texture_items",
+      "name": "texture_items",
+      "owner": "StudyMonitorRegistry",
+      "params": [],
+      "summary": "Configure texture_items on study.monitors.",
       "surface": [
         "study",
         "build_fn"
@@ -55223,7 +55345,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:306",
+      "description": "Promoted choices from fullmag/world.py:312",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -55267,7 +55389,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:303",
+      "description": "Promoted choices from fullmag/world.py:309",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -56207,7 +56329,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:294",
+      "description": "Promoted choices from fullmag/world.py:300",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -56229,7 +56351,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:305",
+      "description": "Promoted choices from fullmag/world.py:311",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -56249,7 +56371,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:304",
+      "description": "Promoted choices from fullmag/world.py:310",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -56265,7 +56387,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:293",
+      "description": "Promoted choices from fullmag/world.py:299",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -56570,6 +56692,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "da75b38216a07dc419ea9699c90f3e74e87405f1533d1e7180d6049a8261f44b",
+  "schema_sha256": "e950ec76d59aa09fbb842c23227a6126d8ff48549931127d4ce974f7692fa315",
   "schema_version": "dsl_schema.v1"
 }

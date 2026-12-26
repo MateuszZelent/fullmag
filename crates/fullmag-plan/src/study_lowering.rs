@@ -453,6 +453,44 @@ where
                 _ => {}
             }
             let probe = problem.static_field_probe().map_err(StudyLoweringError::Contract)?;
+            let step_texture_errors: Vec<String> = problem
+                .study
+                .sampling()
+                .outputs
+                .iter()
+                .filter_map(|output| match output {
+                    fullmag_ir::OutputIR::TextureMonitor(monitor) => Some(monitor),
+                    _ => None,
+                })
+                .filter_map(|monitor| {
+                    if !matches!(
+                        step.kind,
+                        StudyStepKind::Primitive {
+                            stage_kind: fullmag_authoring::StudyPrimitiveStageKind::Run
+                        }
+                    ) {
+                        return Some(format!(
+                            "texture_monitor '{}' requires a Run step; step '{}' has incompatible kind {:?}",
+                            monitor.monitor_id, step.step_id, step.kind
+                        ));
+                    }
+                    if let Some(target_stage) = monitor.stage_id.as_deref() {
+                        if target_stage.trim() != step.step_id {
+                            return Some(format!(
+                                "texture_monitor '{}' targets stage_id '{}', which is incompatible with lowered step '{}'",
+                                monitor.monitor_id, target_stage, step.step_id
+                            ));
+                        }
+                    }
+                    None
+                })
+                .collect();
+            if !step_texture_errors.is_empty() {
+                return Err(StudyLoweringError::Planner {
+                    step_id: step.step_id.clone(),
+                    reasons: step_texture_errors,
+                });
+            }
             if matches!(problem.study, fullmag_ir::StudyIR::TimeEvolution { .. })
                 && step.until_seconds.is_none()
                 && probe.is_none()
