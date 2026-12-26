@@ -1863,6 +1863,8 @@ fn normalized_native_runtime_element_markers(
     let nm_solid_markers: BTreeSet<u32> = nm_solid_markers_vec.into_iter().collect();
 
     let preserve_body_markers = preserve_mixed_body_markers_for_runtime(plan)
+        || (plan.mesh.quadratic_geometry.is_some()
+            && plan.ms_element_field.is_some() && plan.a_element_field.is_some())
         || tier2_spin_transport::plan_has_tier2_spin_transport(plan)
         || plan.mechanics.as_ref().is_some_and(|m| {
             m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
@@ -5431,7 +5433,7 @@ impl NativeFemBackend {
     ) -> Result<Self, RunError> {
         #[cfg(feature = "fem-gpu")]
         {
-            Self::create_backend_with_options(plan, false, false, false)
+            Self::create_backend_with_options(plan, false, false, false, None)
         }
         #[cfg(not(feature = "fem-gpu"))]
         {
@@ -5443,7 +5445,7 @@ impl NativeFemBackend {
             }
             let mut cpu_plan = plan.clone();
             cpu_plan.mfem_device_string = Some("cpu".to_string());
-            Self::create_backend_with_options(&cpu_plan, false, false, false)
+            Self::create_backend_with_options(&cpu_plan, false, false, false, None)
         }
     }
 
@@ -5467,7 +5469,7 @@ impl NativeFemBackend {
     ) -> Result<Self, RunError> {
         #[cfg(feature = "fem-gpu")]
         {
-            Self::create_backend_with_options(plan, eager_initial_effective_field, true, true)
+            Self::create_backend_with_options(plan, eager_initial_effective_field, true, true, None)
         }
         #[cfg(not(feature = "fem-gpu"))]
         {
@@ -5495,7 +5497,16 @@ impl NativeFemBackend {
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
     ) -> Result<Self, RunError> {
-        Self::create_backend_with_options(plan, eager_initial_effective_field, true, false)
+        Self::create_backend_with_options(plan, eager_initial_effective_field, true, false, None)
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    pub(crate) fn create_for_dg0_response(
+        plan: &fullmag_ir::FemPlanIR,
+        active: &[usize],
+        observable_ms: &[f64],
+    ) -> Result<Self, RunError> {
+        Self::create_backend_with_options(plan, false, true, false, Some((active, observable_ms)))
     }
 
     fn create_backend_with_options(
@@ -5503,7 +5514,19 @@ impl NativeFemBackend {
         eager_initial_effective_field: bool,
         configure_time_domain_mechanics: bool,
         allow_dormant_gpu_bb_preconditioner: bool,
+        dg0_rf_observables: Option<(&[usize], &[f64])>,
     ) -> Result<Self, RunError> {
+        let mapped_dg0 = plan.mesh.quadratic_geometry.is_some()
+            && (plan.ms_element_field.is_some() || plan.a_element_field.is_some());
+        if (mapped_dg0 && plan.relaxation.is_none()) != dg0_rf_observables.is_some() {
+            return Err(RunError {
+                message: "Mapped DG0 requires either PG-BB relaxation or direct RF observation weights. fallback=none".into(),
+            });
+        }
+        if mapped_dg0 {
+            fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(plan)
+                .map_err(|message| RunError { message })?;
+        }
         // The RF tangent provider has no time-domain relaxation controls.
         // Validate common constraints before deriving markers or a native device.
         if plan.mesh.quadratic_geometry.is_some()
@@ -5612,22 +5635,54 @@ impl NativeFemBackend {
             if is_gpu_device || plan.gpu_device_index.is_some_and(|index| index >= 0)
                 || plan.use_consistent_mass == Some(true) || plan.material.ms_field.is_some()
                 || plan.material.a_field.is_some() || plan.material.alpha_field.is_some()
-                || plan.ms_element_field.is_some() || plan.a_element_field.is_some()
+                || (!mapped_dg0 && (plan.ms_element_field.is_some() || plan.a_element_field.is_some()))
                 || plan.frozen_spins.is_some() || plan.mtj_interfaces.is_some()
                 || !non_magnetic_solid_markers_and_objects(plan).0.is_empty()
             {
                 return Err(RunError {
-                    message: "P2 magnetization requires CPU, scalar uniform coefficients, lumped mass and no constraints".into(),
+                    message: "P2 magnetization requires CPU, scalar or mapped DG0 coefficients, lumped mass and no constraints".into(),
                 });
             }
             Some(p2_magnetization_space(&plan.mesh)?)
         } else {
             None
         };
-        let mut saturation_magnetisation_by_node = resolved_saturation_magnetisation_by_node(plan)?;
-        if let Some(space) = &p2_space {
-            saturation_magnetisation_by_node.resize(space.active.len(), plan.material.saturation_magnetisation);
-        }
+        let saturation_magnetisation_by_node = if let Some((indices, effective_ms)) = dg0_rf_observables {
+            // RF preview reductions may use W/V. The native source and
+            // recovery take Ms_K directly via the existing descriptor below.
+            let mut active = vec![false; plan.mesh.nodes.len()];
+            let support = if let Some(space) = &p2_space {
+                &space.active
+            } else {
+                for (tet, marker) in plan.mesh.require_tet4_elements()
+                    .map_err(|message| RunError { message })?.iter().zip(&plan.mesh.element_markers)
+                {
+                    if *marker != 0 {
+                        for &v in tet { active[v as usize] = true; }
+                    }
+                }
+                &active
+            };
+            if indices.len() != effective_ms.len()
+                || !support.iter().enumerate().filter_map(|(i, &enabled)| enabled.then_some(i))
+                    .eq(indices.iter().copied())
+                || effective_ms.iter().any(|&v| !v.is_finite() || v <= 0.)
+            {
+                return Err(RunError { message: "DG0 RF observation support mismatch".into() });
+            }
+            let mut values = vec![0.; support.len()];
+            for (&i, &value) in indices.iter().zip(effective_ms) { values[i] = value; }
+            values
+        } else if mapped_dg0 {
+            // Fill W/V only from the actual mapped magnetic controls after creation.
+            Vec::new()
+        } else {
+            let mut values = resolved_saturation_magnetisation_by_node(plan)?;
+            if let Some(space) = &p2_space {
+                values.resize(space.active.len(), plan.material.saturation_magnetisation);
+            }
+            values
+        };
         let dg0_energy_projection = if plan.enable_exchange
             && plan.use_consistent_mass == Some(true)
             && plan
@@ -6533,8 +6588,8 @@ impl NativeFemBackend {
             .into_iter()
             .filter(|(oid, _)| !nm_solid_objects.contains(oid))
             .collect::<Vec<_>>();
-        if plan.is_p2_magnetization() {
-            // P2 is restricted to one magnetic body. Include every active edge
+        if plan.is_p2_magnetization() && !mapped_dg0 {
+            // Single-body P2. Include every active edge
             // coefficient in the same weighted reduction as the global mean.
             for (_, indices) in &mut object_node_indices {
                 *indices = magnetic_node_mask_vec.iter().enumerate()
@@ -6671,6 +6726,20 @@ impl NativeFemBackend {
             // subsequent observations reuse the uploaded ownership records.
             backend.attach_native_object_average_m(&mut StepStats::default())?;
         }
+        if mapped_dg0 {
+            let (volumes, moments) = backend.mapped_dg0_measures()?;
+            let effective_ms: Vec<_> = volumes.iter().zip(&moments)
+                .map(|(&v, &w)| if v > 0. { w/v } else { 0. }).collect();
+            if dg0_rf_observables.is_some() && !effective_ms.iter()
+                .zip(backend.saturation_magnetisation_by_node.iter())
+                .all(|(&ms, &expected)| (ms-expected).abs() <= 1e-10*ms)
+            {
+                return Err(RunError {
+                    message: "DG0 RF and Poisson have different W/V on a magnetic control".into(),
+                });
+            }
+            backend.saturation_magnetisation_by_node = effective_ms.into();
+        }
         backend.backend_create_wall_time_ns = Some(
             backend_create_started
                 .elapsed()
@@ -6678,6 +6747,84 @@ impl NativeFemBackend {
                 .min(u128::from(u64::MAX)) as u64,
         );
         Ok(backend)
+    }
+
+    fn mapped_dg0_measures(&self) -> Result<(Vec<f64>, Vec<f64>), RunError> {
+        let n = self.magnetic_node_mask.len();
+        let mut volumes = vec![0.; n];
+        let mut moments = vec![0.; n];
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+                self.handle, volumes.as_mut_ptr(), moments.as_mut_ptr(), n as u64,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("Mapped DG0 V/W export failed"));
+        }
+        for (i, &active) in self.magnetic_node_mask.iter().enumerate() {
+            let (v, w) = (volumes[i], moments[i]);
+            if !v.is_finite() || !w.is_finite()
+                || (active && (v <= 0. || w <= 0. || !(w/v).is_finite()))
+                || (!active && (v != 0. || w != 0.))
+            {
+                return Err(RunError {
+                    message: format!("Mapped DG0 support mismatch at control {i}: V={v} m³, W={w} A m²"),
+                });
+            }
+        }
+        Ok((volumes, moments))
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    pub(crate) fn verify_mapped_dg0_stationarity(
+        &mut self,
+        active: &[usize],
+        expected_v: &[f64],
+        expected_w: &[f64],
+    ) -> Result<(), RunError> {
+        let (volumes, moments) = self.mapped_dg0_measures()?;
+        if active.is_empty() || active.len() != expected_v.len() || active.len() != expected_w.len()
+            || !self.magnetic_node_mask.iter().enumerate()
+                .filter_map(|(i, &enabled)| enabled.then_some(i)).eq(active.iter().copied())
+        {
+            return Err(RunError { message: "Mapped DG0 RF control order differs from Poisson".into() });
+        }
+        for (k, &i) in active.iter().enumerate() {
+            for (quantity, native, expected) in [
+                ("V", volumes[i], expected_v[k]), ("W", moments[i], expected_w[k]),
+            ] {
+                if !expected.is_finite() || expected <= 0. || (native-expected).abs() > 1e-10*native {
+                    return Err(RunError { message: format!(
+                        "Mapped DG0 {quantity} mismatch at control {i}: Poisson={native}, RF={expected}"
+                    ) });
+                }
+            }
+        }
+        let (mut measured, mut upper) = (f64::NAN, f64::NAN);
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_mapped_dg0_stationarity_v1(
+                self.handle, &mut measured, &mut upper,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("Mapped DG0 fresh stationarity measurement failed"));
+        }
+        Self::require_mapped_dg0_stationarity(measured, upper)
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    fn require_mapped_dg0_stationarity(measured: f64, upper: f64) -> Result<(), RunError> {
+        // Independent of the PG-BB stopping tolerance, iteration budget or
+        // convergence reason. Never consume a field with unknown residual.
+        const HANDOFF_MAX_TORQUE_APM: f64 = 0.003;
+        if !measured.is_finite() || !upper.is_finite() || measured < 0.
+            || upper < measured || upper > HANDOFF_MAX_TORQUE_APM
+        {
+            return Err(RunError { message: format!(
+                "Mapped DG0 equilibrium has max |m x H|={measured:.8e} A/m, Poisson bound={upper:.8e} A/m, required <= {HANDOFF_MAX_TORQUE_APM} A/m. fallback=none"
+            ) });
+        }
+        Ok(())
     }
 
     fn attach_backend_create_timing(&mut self, stats: &mut StepStats) {
@@ -13538,6 +13685,18 @@ mod cpu_fixed_coupling_tests {
 #[cfg(all(test, feature = "fem-gpu"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_dg0_handoff_requires_independent_finite_upper_bound() {
+        let verify = NativeFemBackend::require_mapped_dg0_stationarity;
+        assert!(verify(0.002, 0.003).is_ok());
+        for (torque, upper) in [
+            (0., 0.0030001), (0.004, 0.004), (0.002, 0.001), (-1., 0.),
+            (f64::NAN, 0.), (0., f64::NAN), (0., f64::INFINITY),
+        ] {
+            assert!(verify(torque, upper).is_err());
+        }
+    }
 
     #[test]
     fn llg_persistent_fem_rebinds_thermal_cursor_without_rebuilding() {

@@ -65,6 +65,105 @@ fn mapped_two_tet() -> fullmag_ir::FemFrequencyResponsePlanIR {
 
 #[cfg(feature = "fem-gpu")]
 #[test]
+fn mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity() {
+    use fullmag_ir::{BackendPlanIR, FemFrequencyResponseDg0IR, FemRegionMaterialIR};
+    let mut plan = mapped_two_tet();
+    let h = plan.mesh.nodes[1][0];
+    assert!(serde_json::to_value(&plan).unwrap().get("dg0_material").is_none());
+    let mut regions = Vec::new();
+    for (marker, ms, a) in [(1, 4e5, 7e-12), (2, 8e5, 22e-12)] {
+        let mut material = plan.material.clone();
+        material.name = format!("material-{marker}");
+        material.saturation_magnetisation = ms;
+        material.exchange_stiffness = a;
+        regions.push(FemRegionMaterialIR {
+            object_id: format!("body-{marker}"), element_marker: marker, material,
+        });
+    }
+    plan.dg0_material = Some(FemFrequencyResponseDg0IR::bind(
+        &plan.mesh, regions, plan.material.damping,
+    ).unwrap());
+    plan.enable_demag = true;
+    plan.operator.include_demag = true;
+    plan.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+    // This two-cell fixture exercises assembly. A complete airbox is tested
+    // by the native contract, with a second marker inside the air domain.
+    let mut plan: fullmag_ir::FemFrequencyResponsePlanIR =
+        serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    for (order, n) in [(1, 5), (2, 14)] {
+        plan.fe_order = order;
+        plan.equilibrium_magnetization = vec![[0., 0., 1.]; n];
+        let op = super::build_native_production_cpu_payload(&plan).expect("mapped DG0 rows");
+        let volumes = op.observable_node_volumes_m3.as_ref().unwrap();
+        let moments = op.magnetic_moments_am2.as_ref().unwrap();
+        let effective = op.observable_ms_field.as_ref().unwrap();
+        let inv = op.exchange_inv_mu0_ms_volume.as_ref().unwrap();
+        assert_eq!(moments.len(), n);
+        assert!((op.field_norm_sq_a2_m.unwrap() / h.powi(3) - 0.4).abs() < 1e-13);
+        assert!((moments.iter().sum::<f64>() / h.powi(3) - 2.4e5).abs() < 1e-7);
+        let mut shared = 0;
+        for i in 0..n {
+            if (effective[i] - 6e5).abs() < 1e-7 { shared += 1; }
+            assert!((effective[i] * volumes[i] / moments[i] - 1.).abs() < 1e-13);
+            assert!((inv[i] * crate::MU0 * moments[i] - 1.).abs() < 1e-13);
+        }
+        assert_eq!(shared, if order == 1 { 3 } else { 6 });
+        // The scalar-template path cannot be used for a DG0 solve.
+        assert!(super::open_p2::assemble(&plan, &(0..n).collect::<Vec<_>>()).is_none());
+        assert!(super::build_native_production_payload(&plan).is_none());
+        let demag = super::frequency_response_demag_backend_plan_for_lane(&plan, false).unwrap();
+        assert_eq!(demag.ms_element_field.as_deref().unwrap(), &[4e5, 8e5]);
+        assert_eq!(demag.a_element_field.as_deref().unwrap(), &[7e-12, 22e-12]);
+        assert_eq!(demag.mesh, plan.mesh);
+        assert!(demag.material.ms_field.is_none() && demag.material.a_field.is_none());
+        assert_eq!(demag.region_materials, plan.dg0_material.as_ref().unwrap().regions);
+        let mut source = serde_json::json!({});
+        let mut target = serde_json::json!({});
+        crate::artifacts::bind_mapped_dg0_layout(
+            &BackendPlanIR::Fem(demag.clone()), &mut source,
+        ).unwrap();
+        crate::artifacts::bind_mapped_dg0_layout(
+            &BackendPlanIR::FemFrequencyResponse(plan.clone()), &mut target,
+        ).unwrap();
+        assert_eq!(source, target);
+        assert!(target.get("mapped_dg0_equilibrium").is_some());
+        assert_eq!(crate::dispatch::normalized_runtime_element_markers(&demag).unwrap(),
+                   plan.mesh.element_markers);
+        let mut stale = demag.clone();
+        stale.mesh.element_markers.swap(0, 1);
+        assert!(crate::dispatch::normalized_runtime_element_markers(&stale).is_err());
+        let mut changed = demag.clone();
+        changed.external_field = Some([0., 0., 123.]);
+        let mut changed_layout = serde_json::json!({});
+        crate::artifacts::bind_mapped_dg0_layout(
+            &BackendPlanIR::Fem(changed), &mut changed_layout,
+        ).unwrap();
+        assert_ne!(changed_layout, target);
+        let mut changed = demag.clone();
+        changed.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] += 1e-14;
+        let mut changed_layout = serde_json::json!({});
+        crate::artifacts::bind_mapped_dg0_layout(
+            &BackendPlanIR::Fem(changed), &mut changed_layout,
+        ).unwrap();
+        assert_ne!(changed_layout, target);
+
+        let mut stale = demag;
+        stale.ms_element_field.as_mut().unwrap().swap(0, 1);
+        assert!(crate::artifacts::bind_mapped_dg0_layout(
+            &BackendPlanIR::Fem(stale), &mut source,
+        ).is_err());
+        assert!(super::validate_mapped_response_scope(&plan, Some(false)).unwrap_err()
+            .message.contains("qualified two-material equilibrium"));
+        let mut stale = plan.clone();
+        stale.dg0_material.as_mut().unwrap().regions[1].material.exchange_stiffness *= 2.;
+        assert!(super::build_native_production_cpu_payload(&stale).is_none());
+        assert!(super::frequency_response_demag_backend_plan_for_lane(&stale, false).is_err());
+        assert!(super::frequency_response_demag_backend_plan_for_lane(&plan, true).is_err());
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
 fn mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment() {
     use super::open_p2::{assemble, native::assemble_dg0};
     let mut plan = mapped_two_tet();

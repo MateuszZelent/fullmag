@@ -1475,6 +1475,21 @@ fn solve_native_driven_frequency_response_impl(
             );
         }
     }
+    // Validate all borrows before the ABI reads any of the row_count entries.
+    let dg0_measures = if let Some(rows) = p1_cpu_rows.filter(|r| r.moments_am2.is_some()) {
+        let moments = rows.moments_am2.ok_or("Missing DG0 RF moments")?;
+        let volumes = mfem_operator.and_then(|p| p.observable_node_volumes_m3)
+            .ok_or("Missing DG0 RF volumes")?;
+        if moments.len() != rows.scales.len() || volumes.len() != rows.scales.len()
+            || rows.field_norm_sq_a2_m.is_none()
+            || mfem_operator.and_then(|p| p.observable_ms_field).map(|ms| ms.len()) != Some(moments.len())
+        {
+            return Err("Incomplete DG0 RF measures, normalization or observable Ms".into());
+        }
+        Some((volumes, moments))
+    } else {
+        None
+    };
     let periodic_airbox_coupled_block = request.periodic_airbox_coupled_block_problem.as_ref();
     let exchange_edges = mfem_operator
         .map(|problem| {
@@ -1940,7 +1955,13 @@ fn solve_native_driven_frequency_response_impl(
     let identity = ffi_identity.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let rc = unsafe {
         if let Some(rows) = p1_cpu_rows {
-            if let Some(norm_sq) = rows.field_norm_sq_a2_m {
+            if let (Some((volumes, moments)), Some(norm_sq)) = (dg0_measures, rows.field_norm_sq_a2_m) {
+                ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
+                    &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                    rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
+                    rows.scales.len() as u64, norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                )
+            } else if let Some(norm_sq) = rows.field_norm_sq_a2_m {
                 ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
                     &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
                     rows.scales.as_ptr(), rows.longitudinal.as_ptr(), rows.scales.len() as u64,

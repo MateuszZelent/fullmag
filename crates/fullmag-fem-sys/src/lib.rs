@@ -4090,6 +4090,20 @@ extern "C" {
         excitation_phase_rad: f64,
         out_result: *mut fullmag_fem_frequency_domain_solve_result,
     ) -> i32;
+    pub fn fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
+        request: *const fullmag_fem_frequency_domain_driven_response_request,
+        identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
+        mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
+        direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        exchange_row_scale: *const f64,
+        internal_longitudinal_a_per_m: *const f64,
+        node_volumes_m3: *const f64,
+        node_moments_am2: *const f64,
+        row_count: u64,
+        field_norm_sq_a2_m: f64,
+        excitation_phase_rad: f64,
+        out_result: *mut fullmag_fem_frequency_domain_solve_result,
+    ) -> i32;
 
     pub fn fullmag_fem_frequency_domain_validate_artifact_identity_v1(
         identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
@@ -4391,6 +4405,19 @@ extern "C" {
         handle: *mut fullmag_fem_backend,
         algorithm: fullmag_fem_relax_algorithm,
         out_stats: *mut fullmag_fem_step_stats,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+        handle: *mut fullmag_fem_backend,
+        out_volumes_m3: *mut f64,
+        out_moments_am2: *mut f64,
+        count: u64,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_mapped_dg0_stationarity_v1(
+        handle: *mut fullmag_fem_backend,
+        out_max_torque_apm: *mut f64,
+        out_upper_apm: *mut f64,
     ) -> i32;
 
     pub fn fullmag_fem_backend_set_interrupt_poll(

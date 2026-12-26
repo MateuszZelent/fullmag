@@ -420,6 +420,58 @@ bool compute_ms_weighted_nodal_mass(
     }
 }
 
+bool mapped_dg0_magnetic_measures(
+    const Context &ctx, std::vector<double> &moments, std::string &error)
+{
+    const auto &mesh = ctx.mesh;
+    const auto &material = ctx.material_fields;
+    const auto &ms = material.Ms_element_field;
+    const auto &a = material.A_element_field;
+    const auto &volume = ctx.integration_weights.mfem_lumped_mass;
+    const auto n = mesh.magnetization_dof_count();
+    if (mesh.geometry_edges.empty() || !mesh.n_elements || !n ||
+        (ctx.base_plan.fe_order != 1u && ctx.base_plan.fe_order != 2u) ||
+        ctx.mfem_device.device_info_cache.is_gpu_enabled ||
+        ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE ||
+        !ctx.exchange.enabled || !ctx.demag.enabled || ctx.exchange.mfem.use_consistent_mass ||
+        ctx.demag.field_refresh.has_demag_interval_s || material.allow_zero_ms ||
+        !material.Ms_field.empty() || !material.A_field.empty() ||
+        !material.runtime || !material.runtime->has_elementwise_ms() ||
+        ms.size() != mesh.n_elements || a.size() != mesh.n_elements ||
+        ms != material.runtime->realization().ms_values() ||
+        a != material.runtime->realization().a_values() ||
+        mesh.magnetic_element_mask.size() != mesh.n_elements ||
+        mesh.cell_markers.size() != mesh.n_elements ||
+        mesh.magnetic_node_mask.size() != n || volume.size() != n) {
+        error = "Mapped DG0 requires matching cell coefficients and the CPU lumped magnetic layout";
+        return false;
+    }
+    for (std::size_t e = 0; e < mesh.n_elements; ++e) {
+        const bool active = mesh.magnetic_element_mask[e] != 0u;
+        if (active != (mesh.cell_markers[e] != 0u) ||
+            !std::isfinite(ms[e]) || !std::isfinite(a[e]) ||
+            (active ? (ms[e] <= 0. || a[e] <= 0.) : (ms[e] != 0. || a[e] != 0.))) {
+            error = "Mapped DG0 requires positive Ms and A on each magnetic cell and zero on air";
+            return false;
+        }
+    }
+    if (!compute_ms_weighted_nodal_mass(ctx, moments, error)) return false;
+    if (moments.size() != n) {
+        error = "Mapped DG0 control count differs from the magnetic measure";
+        return false;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const double v = volume[i], w = moments[i];
+        if (!std::isfinite(v) || !std::isfinite(w) ||
+            (mesh.magnetic_node_mask[i] ? (v <= 0. || w <= 0. || !std::isfinite(w/v))
+                                        : (v != 0. || w != 0.))) {
+            error = "Mapped DG0 requires matching positive V and W on magnetic controls only";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool initialize_material_runtime(Context &ctx, std::string &error) {
     if (ctx.material_fields.runtime.has_value()) {
         return true;

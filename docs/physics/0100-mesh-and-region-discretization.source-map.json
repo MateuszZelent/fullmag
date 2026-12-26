@@ -508,6 +508,129 @@
         "tet10-rf-v3-runner",
         "tet10-rf-v3-test"
       ]
+    },
+    {
+      "id": "mapped-rf-dg0-state-operators",
+      "symbols": [
+        "tet10_plan_1",
+        "tet10_plan_2",
+        "tet10_plan_3",
+        "tet10_plan_4",
+        "tet10_plan_5",
+        "tet10_plan_6",
+        "tet10_plan_7",
+        "tet10_plan_8",
+        "tet10_plan_9",
+        "tet10_plan_10",
+        "tet10_plan_11",
+        "tet10_plan_12",
+        "tet10_plan_13",
+        "tet10_plan_14",
+        "tet10_plan_15"
+      ],
+      "sources": [
+        "tet10-plan-dg0",
+        "tet10-plan-material",
+        "tet10-plan-m0",
+        "tet10-plan-operator",
+        "tet10-plan-check"
+      ]
+    },
+    {
+      "id": "mapped-rf-dg0-projection",
+      "symbols": [
+        "tet10_plan_1",
+        "tet10_plan_2",
+        "tet10_plan_12",
+        "tet10_plan_16",
+        "tet10_plan_17",
+        "tet10_plan_18",
+        "tet10_plan_19"
+      ],
+      "sources": [
+        "tet10-plan-projection",
+        "tet10-plan-dg0",
+        "tet10-plan-check"
+      ]
+    },
+    {
+      "id": "mapped-dg0-relax-measure",
+      "symbols": [
+        "tet10_static_1",
+        "tet10_static_2",
+        "tet10_static_3",
+        "tet10_static_4",
+        "tet10_static_5",
+        "tet10_static_6",
+        "tet10_static_7",
+        "tet10_static_8"
+      ],
+      "sources": [
+        "tet10-static-weight",
+        "tet10-static-source"
+      ]
+    },
+    {
+      "id": "mapped-dg0-relax-energy",
+      "symbols": [
+        "tet10_static_2",
+        "tet10_static_3",
+        "tet10_static_4",
+        "tet10_static_5",
+        "tet10_static_6",
+        "tet10_static_7",
+        "tet10_static_8",
+        "tet10_static_9",
+        "tet10_static_10",
+        "tet10_static_11",
+        "tet10_static_12",
+        "tet10_static_13",
+        "tet10_static_14",
+        "tet10_static_15",
+        "tet10_static_16",
+        "tet10_static_17",
+        "tet10_static_18",
+        "tet10_static_19",
+        "tet10_static_20"
+      ],
+      "sources": [
+        "tet10-static-weight",
+        "tet10-static-control",
+        "tet10-relaxation",
+        "tet10-static-poisson"
+      ]
+    },
+    {
+      "id": "mapped-dg0-test-warp",
+      "symbols": [
+        "tet10_static_24",
+        "tet10_static_25",
+        "tet10_static_26"
+      ],
+      "sources": [
+        "tet10-dg0-test",
+        "tet10-static-poisson"
+      ]
+    },
+    {
+      "id": "mapped-dg0-static-residual",
+      "symbols": [
+        "tet10_static_2",
+        "tet10_static_5",
+        "tet10_static_6",
+        "tet10_static_14",
+        "tet10_static_20",
+        "tet10_static_21",
+        "tet10_static_22",
+        "tet10_static_23"
+      ],
+      "sources": [
+        "tet10-static-weight",
+        "tet10-static-control",
+        "tet10-static-poisson",
+        "tet10-static-transfer",
+        "tet10-static-check"
+      ]
     }
   ],
   "symbols": [
@@ -1254,6 +1377,276 @@
       "latex": "\\mathcal M",
       "meaning": "Zbiór komórek magnetycznych",
       "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_1",
+      "latex": "V_i",
+      "meaning": "Całka z funkcji bazowej magnetyzacji",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_plan_2",
+      "latex": "W_i",
+      "meaning": "Moment magnetyczny w wierszu",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_plan_3",
+      "latex": "B_i",
+      "meaning": "Funkcja bazowa magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_4",
+      "latex": "\\psi_b",
+      "meaning": "Funkcja bazowa potencjału",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_5",
+      "latex": "S_{ij}",
+      "meaning": "Macierz wymiany po uwzględnieniu współczynnika",
+      "si_unit": "J"
+    },
+    {
+      "id": "tet10_plan_6",
+      "latex": "M_{s,K}",
+      "meaning": "Magnetyzacja nasycenia elementu",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_plan_7",
+      "latex": "A_K",
+      "meaning": "Współczynnik wymiany w elemencie",
+      "si_unit": "J/m"
+    },
+    {
+      "id": "tet10_plan_8",
+      "latex": "Q",
+      "meaning": "Sprzężenie potencjału z magnetyzacją",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "tet10_plan_9",
+      "latex": "G",
+      "meaning": "Macierz potencjału skalarnego",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_plan_10",
+      "latex": "\\phi",
+      "meaning": "Potencjał statyczny lub jego zmiana",
+      "si_unit": "A"
+    },
+    {
+      "id": "tet10_plan_11",
+      "latex": "\\mathbf m_0",
+      "meaning": "Kierunek równowagi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_12",
+      "latex": "\\delta\\mathbf m",
+      "meaning": "Zespolona odpowiedź kierunku",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_13",
+      "latex": "\\mathbf H_{\\rm d}",
+      "meaning": "Pole demagnetyzacji",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_plan_14",
+      "latex": "\\delta\\mathbf H_{\\rm ex}",
+      "meaning": "Zmiana pola wymiany",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_plan_15",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "tet10_plan_16",
+      "latex": "\\mathbf h",
+      "meaning": "Wymuszenie harmoniczne",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_plan_17",
+      "latex": "D",
+      "meaning": "Norma kwadratowa pola z miarą objętości",
+      "si_unit": "\\mathrm{A^2\\,m}"
+    },
+    {
+      "id": "tet10_plan_18",
+      "latex": "N",
+      "meaning": "Projekcja odpowiedzi na wymuszenie",
+      "si_unit": "\\mathrm{A^2\\,m}"
+    },
+    {
+      "id": "tet10_plan_19",
+      "latex": "\\chi",
+      "meaning": "Podatność zespolona",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_static_1",
+      "latex": "V_i",
+      "meaning": "Waga objętości współczynnika",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_static_2",
+      "latex": "W_i",
+      "meaning": "Waga materiałowa współczynnika",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_static_3",
+      "latex": "M_C",
+      "meaning": "Macierz masy magnetycznej",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_static_4",
+      "latex": "S",
+      "meaning": "Macierz sztywności wymiany",
+      "si_unit": "J"
+    },
+    {
+      "id": "tet10_static_5",
+      "latex": "B_i",
+      "meaning": "Baza Bernsteina",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_static_6",
+      "latex": "M_{s,K}",
+      "meaning": "Magnetyzacja nasycenia komórki",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_7",
+      "latex": "A_K",
+      "meaning": "Współczynnik wymiany komórki",
+      "si_unit": "J/m"
+    },
+    {
+      "id": "tet10_static_8",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "tet10_static_9",
+      "latex": "E",
+      "meaning": "Energia całego modelu",
+      "si_unit": "J"
+    },
+    {
+      "id": "tet10_static_10",
+      "latex": "G",
+      "meaning": "Macierz sztywności potencjału z warunkiem brzegowym",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_static_11",
+      "latex": "Q",
+      "meaning": "Sprzężenie potencjału z magnetyzacją",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "tet10_static_12",
+      "latex": "\\phi",
+      "meaning": "Potencjał pola magnetycznego",
+      "si_unit": "A"
+    },
+    {
+      "id": "tet10_static_13",
+      "latex": "\\mathbf H_\\mathrm{ext}",
+      "meaning": "Pole zewnętrzne",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_14",
+      "latex": "\\mathbf H_\\mathrm{eff}",
+      "meaning": "Pole efektywne",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_15",
+      "latex": "\\mathbf g",
+      "meaning": "Rzut gradientu w metryce ważonej",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_16",
+      "latex": "\\mathbf z",
+      "meaning": "Rozwiązanie układu pomocniczego",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_17",
+      "latex": "\\mathbf d",
+      "meaning": "Kierunek po rzutowaniu",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_18",
+      "latex": "P_i",
+      "meaning": "Rzut na płaszczyznę styczną",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_static_19",
+      "latex": "\\alpha",
+      "meaning": "Długość kroku optymalizacji",
+      "si_unit": "m/A"
+    },
+    {
+      "id": "tet10_static_20",
+      "latex": "\\mathbf m_i",
+      "meaning": "Kierunek współczynnika magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_static_21",
+      "latex": "\\rho",
+      "meaning": "Granica błędu gradientu potencjału w normie całkowej",
+      "si_unit": "\\mathrm{A\\sqrt{m}}"
+    },
+    {
+      "id": "tet10_static_22",
+      "latex": "T_\\mathrm{upper}",
+      "meaning": "Górna granica momentu przed linearyzacją",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_23",
+      "latex": "M_{s,\\max}",
+      "meaning": "Największa magnetyzacja nasycenia",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_24",
+      "latex": "F",
+      "meaning": "Testowe odwzorowanie współrzędnych",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_static_25",
+      "latex": "h",
+      "meaning": "Długość odniesienia testu",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_static_26",
+      "latex": "(x,y,z)",
+      "meaning": "Współrzędne czworościanu odniesienia",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -1848,6 +2241,90 @@
       "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
       "symbol": "mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment",
       "responsibility": "Pomiar objętości, wag momentu oraz energii wymiany",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-dg0",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "FemFrequencyResponseDg0IR",
+      "responsibility": "Przypisanie materiałów do komórek i identyfikacja",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-material",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "mapped_rf_material",
+      "responsibility": "Przeniesienie materiałów do planu RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-m0",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "bind_mapped_dg0_layout",
+      "responsibility": "Porównanie pochodzenia stanu i tablic DG0",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-operator",
+      "path": "crates/fullmag-runner/src/native_fem.rs",
+      "symbol": "create_for_dg0_response",
+      "responsibility": "Wspólne dane w polu statycznym i odpowiedzi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-projection",
+      "path": "native/include/fullmag_fem.h",
+      "symbol": "fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3",
+      "responsibility": "Przekazanie miar na współczynnik",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-check",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity",
+      "responsibility": "Spójność operatorów i równowagi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-weight",
+      "path": "backends/fem/core/fem_material_runtime.hpp",
+      "symbol": "mapped_dg0_magnetic_measures",
+      "responsibility": "Obie miary wyliczone z tego samego uchwytu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-control",
+      "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.hpp",
+      "symbol": "mapped_dg0_handoff_controls_valid",
+      "responsibility": "Sprawdzenie ograniczenia sferycznego",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-poisson",
+      "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.hpp",
+      "symbol": "mapped_dg0_stationarity",
+      "responsibility": "Oszacowanie błędu pola przy przekazaniu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-source",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "from_mapped_fem_plan",
+      "responsibility": "Identyfikacja komórkowych danych materiałowych",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-transfer",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "verify_mapped_dg0_equilibrium_handoff",
+      "responsibility": "Niezależna kontrola przekazania stanu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-check",
+      "path": "crates/fullmag-runner/src/native_fem.rs",
+      "symbol": "mapped_dg0_handoff_requires_independent_finite_upper_bound",
+      "responsibility": "Sprawdzenie odrzucenia niepotwierdzonego progu",
       "backend": "FEM CPU"
     }
   ],

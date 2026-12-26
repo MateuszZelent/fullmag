@@ -536,6 +536,15 @@ pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec
         });
     }
 
+    if plan.mesh.quadratic_geometry.is_some()
+        && (plan.ms_element_field.is_some() || plan.a_element_field.is_some())
+    {
+        // Keep the material markers used by the PG-BB and RF geometry binding.
+        fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(plan)
+            .map_err(|message| RunError { message })?;
+        return Ok(markers.clone());
+    }
+
     // Preserve distinct FM and NM solid body markers for multi-material bidirectional mechanics
     // (e.g., conforming FM/NM bilayers such as Ni/Al or YIG/GGG).
     let preserve_mech_body_markers = plan.mechanics.as_ref().is_some_and(|m| {

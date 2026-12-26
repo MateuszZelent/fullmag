@@ -3,6 +3,12 @@
 use fullmag_ir::{FemFrequencyResponsePlanIR as Plan, ResolvedFemDemagIR};
 
 pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
+    if plan.dg0_material.is_some() && (plan.mesh.quadratic_geometry.is_none()
+        || plan.requested_device != fullmag_ir::ExecutionDevice::Cpu || !plan.enable_exchange
+        || !matches!(plan.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided))
+    {
+        return Some("DG0 RF requires explicit mapped CPU exchange and a provided equilibrium");
+    }
     use fullmag_ir::{ExecutionDevice, ExecutionPrecision, FrequencyResponseSolverMethodIR};
     if plan.precision != ExecutionPrecision::Double || plan.requested_device == ExecutionDevice::Gpu {
         return Some("Mapped P1 and P2 RF require double-precision FEM CPU");
@@ -45,7 +51,7 @@ pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
         || m.cubic_anisotropy_kc3.is_some() || m.ku_field.is_some() || m.ku2_field.is_some()
         || m.kc1_field.is_some() || m.kc2_field.is_some() || m.kc3_field.is_some()
     {
-        return Some("Mapped P1 and P2 RF require a uniform material and drive, exchange, Zeeman and optional Poisson demagnetization");
+        return Some("Mapped P1 and P2 RF require scalar or certified DG0 exchange and Ms, uniform drive, Zeeman and optional Poisson demagnetization");
     }
     if !cfg!(feature = "fem-gpu")
         || plan.solver_policy.as_ref().and_then(|p| p.method) == Some(FrequencyResponseSolverMethodIR::DenseReference)
@@ -250,7 +256,6 @@ pub(super) mod native {
         if matches!(outcome, Ok(Some(()))) { 0 } else { -1 }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::frequency_response) struct Dg0Rows {
         pub(in crate::frequency_response) edges: Vec<Edge>,
         pub(in crate::frequency_response) rows: Rows,
@@ -258,10 +263,8 @@ pub(super) mod native {
         pub(in crate::frequency_response) moments_am2: Vec<f64>,
     }
 
-    /// Assembly only. A future planner must supply these DG0 arrays together
-    /// with the identity of the mesh on which their cell order was resolved.
-    /// Never infer material jumps from the RF plan's uniform scalar defaults.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The caller supplies both DG0 arrays and the identity of their packed
+    /// mesh. The scalar template cannot represent a jump at an interface.
     pub(in crate::frequency_response) fn assemble_dg0(
         plan: &Plan,
         magnetic: &[usize],
@@ -365,7 +368,7 @@ pub(super) mod native {
         plan: &Plan,
         magnetic: &[usize],
     ) -> Option<(Vec<Edge>, Rows, Vec<f64>)> {
-        if super::rejection(plan).is_some() {
+        if plan.dg0_material.is_some() || super::rejection(plan).is_some() {
             return None;
         }
         let mut packed = PackedNativeMesh::new(&plan.mesh);

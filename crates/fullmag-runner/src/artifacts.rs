@@ -2167,6 +2167,10 @@ pub(crate) fn fem_frequency_response_equilibrium_field_semantics(
     // output layout or borrowing its native response-node map.
     let mut support_plan = fullmag_ir::FemPlanIR::default();
     support_plan.mesh = response.mesh.clone();
+    if let Some(data) = &response.dg0_material {
+        data.cell_fields(&response.mesh, response.material.damping)?;
+        support_plan.region_materials = data.regions.clone();
+    }
     support_plan.mesh_build_report = response.mesh_build_report.clone();
     support_plan.object_segments = response.object_segments.clone();
     support_plan.mesh_parts = response.mesh_parts.clone();
@@ -7161,6 +7165,39 @@ pub fn p2_magnetization_layout(
     }))
 }
 
+/// Bind both sides of the study handoff. Matching topology and vector
+/// length alone cannot establish that the equilibrium solves this material.
+pub(crate) fn bind_mapped_dg0_layout(
+    plan: &BackendPlanIR,
+    layout: &mut serde_json::Value,
+) -> Result<(), crate::types::RunError> {
+    let invalid = |message| crate::types::RunError { message };
+    let (identity, field, demag, air, exchange) = match plan {
+        BackendPlanIR::FemFrequencyResponse(rf) => {
+            let Some(data) = &rf.dg0_material else { return Ok(()) };
+            data.cell_fields(&rf.mesh, rf.material.damping).map_err(invalid)?;
+            (data.material_fingerprint.clone(), rf.external_field, &rf.demag_realization,
+             &rf.air_box_config, &rf.exchange_bc)
+        }
+        BackendPlanIR::Fem(fem) if fem.mesh.quadratic_geometry.is_some()
+            && (fem.ms_element_field.is_some() || fem.a_element_field.is_some()) => {
+            let data = fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(fem)
+                .map_err(invalid)?;
+            (data.material_fingerprint, fem.external_field, &fem.demag_realization,
+             &fem.air_box_config, &fem.exchange_bc)
+        }
+        _ => return Ok(()),
+    };
+    layout["mapped_dg0_equilibrium"] = serde_json::json!({
+        "material_fingerprint": identity,
+        "external_field": field,
+        "demag_realization": demag,
+        "air_box_config": air,
+        "exchange_bc": exchange,
+    });
+    Ok(())
+}
+
 pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Value {
     match &plan.backend_plan {
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(inspection) => {
@@ -7316,22 +7353,29 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             }
             layout
         }
-        BackendPlanIR::Fem(fem) if fem.is_p2_magnetization() => {
-            p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
-                .unwrap_or_else(|error| serde_json::json!({
-                    "backend": "fem", "fe_order": 2, "layout_error": error.message
-                }))
+        BackendPlanIR::Fem(fem) => {
+            let mut layout = if fem.is_p2_magnetization() {
+                p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
+                    .unwrap_or_else(|error| serde_json::json!({
+                        "backend": "fem", "fe_order": 2, "layout_error": error.message
+                    }))
+            } else {
+                serde_json::json!({
+                    "backend": "fem",
+                    "mesh_name": fem.mesh.mesh_name,
+                    "mesh_source": fem.mesh_source,
+                    "fe_order": fem.fe_order,
+                    "hmax": fem.hmax,
+                    "topology_fingerprint": fem.mesh.topology_fingerprint_v6(),
+                    "n_nodes": fem.mesh.nodes.len(),
+                    "n_elements": fem.mesh.cell_count(),
+                })
+            };
+            if let Err(error) = bind_mapped_dg0_layout(&plan.backend_plan, &mut layout) {
+                layout["layout_error"] = serde_json::json!(error.message);
+            }
+            layout
         }
-        BackendPlanIR::Fem(fem) => serde_json::json!({
-            "backend": "fem",
-            "mesh_name": fem.mesh.mesh_name,
-            "mesh_source": fem.mesh_source,
-            "fe_order": fem.fe_order,
-            "hmax": fem.hmax,
-            "topology_fingerprint": fem.mesh.topology_fingerprint_v6(),
-            "n_nodes": fem.mesh.nodes.len(),
-            "n_elements": fem.mesh.cell_count(),
-        }),
         BackendPlanIR::FemEigen(fem) => serde_json::json!({
             "backend": "fem_eigen",
             "mesh_name": fem.mesh.mesh_name,
@@ -14613,6 +14657,7 @@ mod tests {
             common,
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
+                    dg0_material: None,
                     mesh_build_report: None,
                     mesh_name: fem.mesh_name,
                     mesh_source: fem.mesh_source,
@@ -14767,6 +14812,7 @@ mod tests {
             common,
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
+                    dg0_material: None,
                     mesh_build_report: None,
                     mesh_name: fem.mesh_name,
                     mesh_source: fem.mesh_source,
@@ -16027,6 +16073,7 @@ mod tests {
             common,
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
+                    dg0_material: None,
                     mesh_build_report: None,
                     mesh_name: mesh.mesh_name.clone(),
                     mesh_source: None,

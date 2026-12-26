@@ -638,6 +638,16 @@ fn validate_mapped_response_scope(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     resolved_use_gpu: Option<bool>,
 ) -> Result<(), RunError> {
+    if let Some(data) = plan.dg0_material.as_ref() {
+        data.cell_fields(&plan.mesh, plan.material.damping)
+            .map_err(|message| RunError { message })?;
+        // Assembly and auxiliary Poisson operations are distinct from a
+        // certified dynamics run. A provided vector alone carries no evidence
+        // of a stationary state for this particular material realization.
+        return Err(RunError {
+            message: "DG0 RF requires a qualified two-material equilibrium and driven-response validation. fallback=none".into(),
+        });
+    }
     if plan.mesh.quadratic_geometry.is_none() {
         return Ok(());
     }
@@ -678,7 +688,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     let materialized_plan = materialize_frequency_response_equilibrium_plan(plan)?;
     let plan = materialized_plan.as_ref();
     validate_frequency_response_artifact_identity(plan, artifact_identity)?;
-    if plan.mesh.quadratic_geometry.is_some() {
+    if plan.mesh.quadratic_geometry.is_some() || plan.dg0_material.is_some() {
         validate_mapped_response_scope(plan, resolved_use_gpu)?;
     } else if plan.fe_order == 2 && !plan.include_mechanics && plan.mechanical_plan.is_none() {
         if resolved_use_gpu == Some(true) {
@@ -2589,6 +2599,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 exchange_edges: &payload.exchange_edges,
                 p1_cpu_rows: payload.p1_cpu_rows.as_ref().zip(static_h_eff_parallel_a_per_m.as_deref())
                     .map(|(rows, field)| OpenCpuResponseRows {
+                        moments_am2: payload.magnetic_moments_am2.as_deref(),
                         scales: &rows.exchange_row_scale,
                         longitudinal: field,
                         field_norm_sq_a2_m: payload.field_norm_sq_a2_m,
@@ -2905,6 +2916,7 @@ fn frequency_domain_json_f64(json: &str, key: &str) -> Option<f64> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OpenCpuResponseRows<'a> {
+    pub moments_am2: Option<&'a [f64]>,
     pub scales: &'a [f64],
     pub longitudinal: &'a [f64],
     pub field_norm_sq_a2_m: Option<f64>,
@@ -2913,6 +2925,7 @@ pub(crate) struct OpenCpuResponseRows<'a> {
 
 #[cfg(feature = "fem-gpu")]
 struct NativeProductionCpuPayload {
+    magnetic_moments_am2: Option<Vec<f64>>,
     p1_cpu_rows: Option<open_p1::Rows>,
     field_norm_sq_a2_m: Option<f64>,
     equilibrium_magnetization: Vec<[f64; 3]>,
@@ -2991,6 +3004,37 @@ struct NativeBackendDemagTangentProvider {
     flux_monitor: Option<PeriodicAirboxDynamicFluxMonitor>,
 }
 
+/// Qualify one immutable DG0 equilibrium handoff without starting a frequency
+/// sweep. The native RF bindings are feature-gated. Execution is CPU only.
+#[cfg(feature = "fem-gpu")]
+pub fn verify_mapped_dg0_equilibrium_handoff(
+    target: &fullmag_ir::ExecutionPlanIR,
+    source_layout: &serde_json::Value,
+    values: &[[f64; 3]],
+) -> Result<(), RunError> {
+    let materialized = crate::materialize_study_magnetization_input(target, source_layout, values)?;
+    let fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan) = &materialized.backend_plan else {
+        return Err(RunError { message: "DG0 handoff requires a FEM frequency response target".into() });
+    };
+    if plan.dg0_material.is_none() || plan.requested_device != fullmag_ir::ExecutionDevice::Cpu
+        || !plan.enable_demag || !plan.operator.include_demag
+        || plan.operator.kind != fullmag_ir::EigenOperatorIR::LinearizedLlg
+        || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+        || !plan.mesh.element_markers.contains(&0)
+        || !plan.demag_realization.is_some_and(|d| d.is_poisson())
+        || plan.external_field.is_none_or(|b| b.iter().any(|v| !v.is_finite()))
+    {
+        return Err(RunError {
+            message: "DG0 handoff requires mapped CPU RF with a fixed field and shared airbox Poisson".into(),
+        });
+    }
+    let payload = build_native_production_cpu_payload(plan).ok_or_else(|| RunError {
+        message: "Cannot assemble the mapped DG0 RF control measures. fallback=none".into(),
+    })?;
+    NativeBackendDemagTangentProvider::create(plan, &payload, false)?;
+    Ok(())
+}
+
 #[cfg(feature = "fem-gpu")]
 impl NativeBackendDemagTangentProvider {
     fn create(
@@ -3013,8 +3057,19 @@ impl NativeBackendDemagTangentProvider {
                 plan.mesh.periodic_node_pairs.len()
             );
         }
-        let mut backend =
-            NativeFemBackend::create_with_initial_effective_field(&backend_plan, false)?;
+        let mut backend = if plan.dg0_material.is_some() {
+            if payload.magnetic_moments_am2.is_none() {
+                return Err(RunError { message: "Missing DG0 RF control moments".into() });
+            }
+            NativeFemBackend::create_for_dg0_response(
+                &backend_plan, &payload.magnetic_node_indices,
+                payload.observable_ms_field.as_deref().ok_or_else(|| RunError {
+                    message: "Missing DG0 RF observable weights".into(),
+                })?,
+            )?
+        } else {
+            NativeFemBackend::create_with_initial_effective_field(&backend_plan, false)?
+        };
         if trace_enabled {
             eprintln!(
                 "[fullmag-runner] frequency-response demag tangent provider: backend created in {:.3}s",
@@ -3023,6 +3078,17 @@ impl NativeBackendDemagTangentProvider {
         }
         let upload_start = Instant::now();
         backend.upload_magnetization(&plan.equilibrium_magnetization)?;
+        if plan.dg0_material.is_some() {
+            backend.verify_mapped_dg0_stationarity(
+                &payload.magnetic_node_indices,
+                payload.observable_node_volumes_m3.as_deref().ok_or_else(|| RunError {
+                    message: "DG0 RF payload lacks magnetic control volumes".into(),
+                })?,
+                payload.magnetic_moments_am2.as_deref().ok_or_else(|| RunError {
+                    message: "DG0 RF payload lacks magnetic control moments".into(),
+                })?,
+            )?;
+        }
         if trace_enabled {
             eprintln!(
                 "[fullmag-runner] frequency-response demag tangent provider: equilibrium uploaded in {:.3}s",
@@ -3315,6 +3381,18 @@ fn frequency_response_demag_backend_plan_for_lane(
             mesh.element_markers = selected;
         }
     }
+    let (ms_element_field, a_element_field, region_materials) = if let Some(data) = &plan.dg0_material {
+        if let Some(reason) = open_p2::rejection(plan) {
+            return Err(RunError { message: reason.into() });
+        }
+        // Validate again against the actual Poisson mesh. A different marker
+        // mask would change the source without changing the RF matrix.
+        let (ms, a) = data.cell_fields(&mesh, plan.material.damping)
+            .map_err(|message| RunError { message })?;
+        (Some(ms), Some(a), data.regions.clone())
+    } else {
+        (None, None, build_frequency_response_region_materials(plan))
+    };
     Ok(fullmag_ir::FemPlanIR {
         gpu_bb_preconditioner: None,
         mesh_name: plan.mesh_name.clone(),
@@ -3331,9 +3409,9 @@ fn frequency_response_demag_backend_plan_for_lane(
         frozen_spins: None,
         material: plan.material.clone(),
         anisotropy_axis_field: None,
-        ms_element_field: None,
-        a_element_field: None,
-        region_materials: build_frequency_response_region_materials(plan),
+        ms_element_field,
+        a_element_field,
+        region_materials,
         enable_exchange: plan.enable_exchange || !plan.mesh.periodic_node_pairs.is_empty(),
         enable_demag: plan.enable_demag,
         external_field: plan.external_field,
@@ -3764,7 +3842,7 @@ fn build_native_production_payload_for_rows(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     open_cpu: bool,
 ) -> Option<NativeProductionCpuPayload> {
-    if plan.mesh.quadratic_geometry.is_some() && !open_cpu {
+    if (plan.mesh.quadratic_geometry.is_some() || plan.dg0_material.is_some()) && !open_cpu {
         return None;
     }
     let trace_enabled = frequency_response_trace_enabled();
@@ -3807,8 +3885,12 @@ fn build_native_production_payload_for_rows(
         .iter()
         .map(|node_index| plan.equilibrium_magnetization[*node_index])
         .collect::<Vec<_>>();
-    let observable_ms_field =
-        build_frequency_response_observable_ms_field(plan, &magnetic_node_indices)?;
+    let mut observable_ms_field = if plan.dg0_material.is_some() {
+        None
+    } else {
+        build_frequency_response_observable_ms_field(plan, &magnetic_node_indices)?
+    };
+    let mut magnetic_moments_am2 = None;
     let (alpha_uniform, alpha_per_node) = build_damping_payload(plan, &magnetic_node_indices)?;
     if trace_enabled {
         eprintln!(
@@ -3842,10 +3924,27 @@ fn build_native_production_payload_for_rows(
     // assemblers return K_ij and twice the inverse lumped magnetic mass.
     // The C adapter converts these rows when constructing the v15 pencil.
     let (exchange_edges, p1_cpu_rows, nodal_volumes, exchange_inv_mu0_ms_volume) = if open_cpu {
-        let (edges, rows, volumes) = match plan.fe_order {
-            1 => open_p1::assemble(plan, &node_index_map, &magnetic_node_indices)?,
-            2 => open_p2::assemble(plan, &magnetic_node_indices)?,
-            _ => return None,
+        let (edges, rows, volumes) = if let Some(data) = &plan.dg0_material {
+            let (ms, a) = data.cell_fields(&plan.mesh, plan.material.damping).ok()?;
+            let dg = open_p2::native::assemble_dg0(
+                plan, &magnetic_node_indices, &data.topology_fingerprint_v3, &a, &ms,
+            ).ok()?;
+            // The observable kernel integrates V_i Ms_i: only that reduction
+            // may use W_i / V_i. Both Poisson loads use the original Ms_K.
+            let effective = dg.moments_am2.iter().zip(&dg.volumes_m3)
+                .map(|(&w, &v)| w / v).collect::<Vec<_>>();
+            if effective.iter().any(|&v| !v.is_finite() || v <= 0.) {
+                return None;
+            }
+            observable_ms_field = Some(effective);
+            magnetic_moments_am2 = Some(dg.moments_am2);
+            (dg.edges, dg.rows, dg.volumes_m3)
+        } else {
+            match plan.fe_order {
+                1 => open_p1::assemble(plan, &node_index_map, &magnetic_node_indices)?,
+                2 => open_p2::assemble(plan, &magnetic_node_indices)?,
+                _ => return None,
+            }
         };
         // Preserve the actual quadrature weights for RF normalization and observables.
         let volumes = (!plan.mesh.cells.is_empty()).then_some(volumes);
@@ -4090,6 +4189,7 @@ fn build_native_production_payload_for_rows(
         return None;
     }
     Some(NativeProductionCpuPayload {
+        magnetic_moments_am2,
         p1_cpu_rows,
         field_norm_sq_a2_m,
         equilibrium_magnetization,
@@ -4690,6 +4790,9 @@ fn collect_mesh_part_node_indices(
 fn production_cpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
+    if plan.dg0_material.is_some() && plan.mesh.quadratic_geometry.is_none() {
+        return Some("DG0 RF requires a mapped CPU mesh");
+    }
     if plan.fe_order == 2 || plan.mesh.quadratic_geometry.is_some() {
         if let Some(reason) = open_p2::rejection(plan) {
             return Some(reason);
@@ -4787,8 +4890,8 @@ fn production_cpu_frequency_response_rejection_reason(
 pub(crate) fn production_gpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
-    if plan.mesh.quadratic_geometry.is_some() {
-        return Some("Production GPU frequency response does not support quadratic geometry");
+    if plan.mesh.quadratic_geometry.is_some() || plan.dg0_material.is_some() {
+        return Some("Production GPU frequency response does not support quadratic geometry or DG0 RF");
     }
     if plan.fe_order != 1 {
         return Some(
@@ -7802,6 +7905,7 @@ mod tests {
 
     pub(super) fn minimal_frequency_response_plan() -> fullmag_ir::FemFrequencyResponsePlanIR {
         fullmag_ir::FemFrequencyResponsePlanIR {
+            dg0_material: None,
             mesh_build_report: None,
             mesh_name: "unit".to_string(),
             mesh_source: None,

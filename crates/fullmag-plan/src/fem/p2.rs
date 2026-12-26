@@ -23,6 +23,14 @@ pub(super) fn validate_request(problem: &ProblemIR) -> Result<bool, PlanError> {
     Ok(true)
 }
 
+fn requests_dg0_problem(problem: &ProblemIR) -> bool {
+    problem.magnets.len() > 1 && matches!(&problem.study,
+        StudyIR::FrequencyResponse { equilibrium: EquilibriumSourceIR::Provided, .. }
+        | StudyIR::Relaxation {
+            algorithm: RelaxationAlgorithmIR::ProjectedGradientBb, mechanics: None, ..
+        })
+}
+
 // P1 on a mapped cell has the same initial operator scope as magnetic P2.
 // Keep the field-order decision separate from the shared validation.
 fn validate_uniform_request(problem: &ProblemIR) -> Result<(), PlanError> {
@@ -61,7 +69,9 @@ fn validate_uniform_request(problem: &ProblemIR) -> Result<(), PlanError> {
             "requires PG-BB relaxation or uniform driven linearized LLG at k=0 with free exchange boundaries and a provided equilibrium",
         )),
     }
-    if problem.magnets.len() != 1 || problem.magnets[0].absorbing_boundary.is_some()
+    if (problem.magnets.len() != 1 && !requests_dg0_problem(problem))
+        || problem.magnets.iter().any(|m| m.absorbing_boundary.is_some()
+            || m.initial_magnetization != problem.magnets[0].initial_magnetization)
         || !problem.object_regions.is_empty() || !problem.material_parameter_fields.is_empty()
         || !problem.voronoi_fields.is_empty() || !problem.magnetization_constraints.is_empty()
         || !problem.couplings.is_empty() || !problem.current_modules.is_empty()
@@ -73,7 +83,7 @@ fn validate_uniform_request(problem: &ProblemIR) -> Result<(), PlanError> {
         || !problem.exchange_bias_interfaces.is_empty() || !problem.interfacial_anisotropies.is_empty()
         || !problem.tunnel_barriers.is_empty()
     {
-        return Err(reject("requires one uniform magnetic body without constraints, PBC, transport or extra drives"));
+        return Err(reject("requires the same initial direction in every magnetic body and no constraints, PBC, transport or extra drives"));
     }
     match problem.magnets[0].initial_magnetization.as_ref() {
         Some(InitialMagnetizationIR::Uniform { .. }) => {}
@@ -107,7 +117,11 @@ pub(crate) fn validate_mapped_request(problem: &ProblemIR, mesh: &MeshIR) -> Res
         return Err("requires nonperiodic shared-domain air and P1 or P2 magnetization".into());
     }
     let mut body = mesh.element_markers.iter().copied().filter(|&m| m != 0);
-    if body.next().is_none_or(|first| body.any(|marker| marker != first)) {
+    if requests_dg0_problem(problem) {
+        if body.next().is_none() {
+            return Err("Mapped DG0 requires positive magnetic markers".into());
+        }
+    } else if body.next().is_none_or(|first| body.any(|marker| marker != first)) {
         return Err("requires a single positive magnetic marker".into());
     }
     let terms = &problem.energy_terms;

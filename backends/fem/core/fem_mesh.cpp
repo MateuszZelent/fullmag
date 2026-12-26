@@ -1309,10 +1309,12 @@ bool validate_supported_physics_topology(
                 : "P2 magnetization requires a nonperiodic magnetic Tet4 mesh with Tri3 facets";
             return false;
         }
+        const bool cellwise = mapped && plan.ms_element_field_len == ctx.mesh.n_elements &&
+            plan.a_element_field_len == ctx.mesh.n_elements;
         uint32_t magnetic_marker = 0u;
         for (const uint32_t marker : ctx.mesh.cell_markers) {
             if (marker == 0u) continue;
-            if (magnetic_marker != 0u && marker != magnetic_marker) {
+            if (!cellwise && magnetic_marker != 0u && marker != magnetic_marker) {
                 error = mapped
                     ? "Mapped CPU requires a single magnetic body marker"
                     : "P2 magnetization requires a single magnetic body marker";

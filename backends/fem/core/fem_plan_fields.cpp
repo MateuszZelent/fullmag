@@ -56,8 +56,18 @@ bool validate_quadratic_plan(
         plan.ku_field_len || plan.ku2_field_len || plan.anisotropy_axis_x_field_len ||
         plan.anisotropy_axis_y_field_len || plan.anisotropy_axis_z_field_len ||
         plan.dind_field_len || plan.dbulk_field_len || plan.kc1_field_len ||
-        plan.kc2_field_len || plan.kc3_field_len || plan.ms_element_field_len ||
-        plan.a_element_field_len;
+        plan.kc2_field_len || plan.kc3_field_len;
+    if (plan.ms_element_field_len || plan.a_element_field_len) {
+        const auto count = plan.mesh.cell_types_len;
+        if (!plan.mesh.geometry_edges_len || !plan.mesh.cell_markers ||
+            plan.mesh.cell_markers_len != count || !plan.ms_element_field || !plan.a_element_field ||
+            plan.ms_element_field_len != count || plan.a_element_field_len != count) {
+            error = "Mapped DG0 requires both complete cell fields and explicit markers";
+            return false;
+        }
+        // Validate the values after the mesh and material spans are imported.
+        // Never index a borrowed span until its descriptor is validated.
+    }
     if (spatial_material || plan.has_uniaxial_anisotropy || plan.has_cubic_anisotropy ||
         plan.has_interfacial_dmi || plan.has_bulk_dmi || ctx.dmi.rotated_interfacial_enabled ||
         plan.has_zhang_li_stt || plan.has_slonczewski_stt || plan.has_prescribed_sot ||
@@ -67,7 +77,7 @@ bool validate_quadratic_plan(
         ctx.material_fields.allow_zero_ms || ctx.material_fields.has_exchange_stiffness_perp ||
         ctx.material_fields.has_exchange_normal || !ctx.material_fields.A_perp_field.empty() ||
         !ctx.material_fields.exchange_normal_x_field.empty()) {
-        error = "P2 magnetization supports only uniform material, exchange, uniform field and airbox demagnetization";
+        error = "P2 magnetization requires scalar or mapped DG0 material, exchange, uniform field and airbox demagnetization";
         return false;
     }
     return true;
@@ -140,7 +150,7 @@ bool initialize_base_plan_fields(
             !std::isfinite(plan.external_field_am[0]) || !std::isfinite(plan.external_field_am[1]) ||
             !std::isfinite(plan.external_field_am[2]) ||
             (plan.demag_realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN && !constant_beta)) {
-            error = "Mapped CPU requires positive uniform Ms and A, uniform field and fresh "
+            error = "Mapped CPU requires positive material defaults, a uniform field and fresh "
                     "Dirichlet or constant Robin airbox Poisson. fallback=none";
             return false;
         }

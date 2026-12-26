@@ -9,6 +9,7 @@
 
 #include "context.hpp"
 #include "core/fem_field_buffers.hpp"
+#include "cpu/mfem/relaxation/direct_energy_increment.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/stt.hpp"
@@ -1053,9 +1054,15 @@ int context_upload_magnetization_f64(
         error = "upload_magnetization: periodic projection failed: " + error;
         return FULLMAG_FEM_ERR_INVALID;
     }
-    const bool valid = ctx.base_plan.fe_order == 2u
-        ? validate_p2_magnetization_input(ctx, uploaded_m, error)
-        : normalize_active_magnetization_aos(ctx, uploaded_m, error);
+    // The RF basis and stationarity evidence must use exactly the supplied
+    // coefficients on both P1 and P2. Do not repair nonunit DG0 snapshots.
+    const bool mapped_dg0 = !ctx.mesh.geometry_edges.empty() &&
+                            !ctx.material_fields.Ms_element_field.empty();
+    const bool valid = mapped_dg0
+        ? mapped_dg0_handoff_controls_valid(ctx, uploaded_m, error)
+        : (ctx.base_plan.fe_order == 2u
+            ? validate_p2_magnetization_input(ctx, uploaded_m, error)
+            : normalize_active_magnetization_aos(ctx, uploaded_m, error));
     if (!valid) {
         error = "upload_magnetization: " + error;
         return FULLMAG_FEM_ERR_INVALID;

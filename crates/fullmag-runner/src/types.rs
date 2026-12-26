@@ -6304,6 +6304,7 @@ mod tests {
         plan: &FemPlanIR,
     ) -> fullmag_ir::FemFrequencyResponsePlanIR {
         fullmag_ir::FemFrequencyResponsePlanIR {
+            dg0_material: None,
             mesh_name: plan.mesh_name.clone(),
             mesh_source: plan.mesh_source.clone(),
             mesh: plan.mesh.clone(),

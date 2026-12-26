@@ -20849,6 +20849,208 @@ fn auto_backend_rejects_mixed_fem_topology_for_all_modes_and_devices() {
 }
 
 #[test]
+fn mapped_rf_planner_preserves_two_objects_in_a_common_airbox() {
+    let mut ir = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.study = fem_frequency_response_mesh_asset_problem().study;
+    let StudyIR::FrequencyResponse { operator, .. } = &mut ir.study else { unreachable!() };
+    operator.include_demag = true;
+    ir.energy_terms = vec![
+        EnergyTermIR::Exchange,
+        EnergyTermIR::Zeeman { b: [0.7, 0., 0.] },
+        EnergyTermIR::Demag { realization: fullmag_ir::RequestedFemDemagIR::PoissonRobin },
+    ];
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    ir.materials[0].saturation_magnetisation = 4e5;
+    ir.materials[0].exchange_stiffness = 7e-12;
+    let mut second = ir.materials[0].clone();
+    second.name = "second_material".into();
+    second.saturation_magnetisation = 8e5;
+    second.exchange_stiffness = 22e-12;
+    let mut magnet = ir.magnets[0].clone();
+    magnet.name = "second".into();
+    magnet.object_id = Some("stable_second".into());
+    magnet.region = "second".into();
+    magnet.material = second.name.clone();
+    ir.materials.push(second);
+    ir.magnets.push(magnet);
+    ir.geometry.entries.push(GeometryEntryIR::Box {
+        name: "second_geom".into(), size: [1., 1., 1.],
+    });
+    ir.regions.push(fullmag_ir::RegionIR {
+        name: "second".into(), geometry: "second_geom".into(),
+    });
+    let asset = ir.geometry_assets.as_mut().unwrap().fem_domain_mesh_asset.as_mut().unwrap();
+    asset.region_markers.push(fullmag_ir::FemDomainRegionMarkerIR {
+        geometry_name: "second_geom".into(), marker: 2,
+    });
+    // Two disjoint interior tetrahedra obtained by refining two children
+    // of the same simplex. No unqualified contact between authored bodies.
+    let mesh = asset.mesh.as_mut().unwrap();
+    mesh.nodes.truncate(4);
+    mesh.nodes.push([0.25; 3]);
+    let mut cells = vec![[0,1,4,3], [0,1,2,4]];
+    let mut markers = vec![0,0];
+    for (marker, mut inner) in [(1, [4,1,2,3]), (2, [0,4,2,3])] {
+        for k in 0..4 {
+            let v = mesh.nodes.len() as u32;
+            let centre = std::array::from_fn(|axis| {
+                inner.iter().map(|&i| 0.25 * mesh.nodes[i as usize][axis]).sum::<f64>()
+            });
+            mesh.nodes.push(centre);
+            for i in 0..4 {
+                if i != k {
+                    let mut cell = inner;
+                    cell[i] = v;
+                    cells.push(cell);
+                    markers.push(0);
+                }
+            }
+            inner[k] = v;
+        }
+        cells.push(inner);
+        markers.push(marker);
+    }
+    let mut edges = std::collections::BTreeSet::new();
+    for cell in &cells {
+        for &a in cell {
+            for &b in cell {
+                if a < b { edges.insert([a,b]); }
+            }
+        }
+    }
+    mesh.set_tet4_cells(cells);
+    mesh.element_markers = markers;
+    mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![]);
+    mesh.boundary_markers.clear();
+    complete_test_airbox_boundaries(mesh);
+    let map = |[x,y,z]: [f64; 3]| [12e-9*x*(1.+0.2*y), 12e-9*y, 12e-9*z];
+    let points_m = edges.iter().map(|&[a,b]| {
+        map(std::array::from_fn(|i| (mesh.nodes[a as usize][i] + mesh.nodes[b as usize][i])*0.5))
+    }).collect();
+    mesh.nodes = mesh.nodes.iter().copied().map(map).collect();
+    mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: edges.into_iter().collect(), points_m,
+    });
+    for order in [1, 2] {
+        ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = order;
+        let BackendPlanIR::FemFrequencyResponse(rf) = plan(&ir).unwrap().backend_plan else {
+            panic!("expected FEM RF")
+        };
+        assert_eq!(rf.fe_order, order);
+        let dg = rf.dg0_material.as_ref().unwrap();
+        assert_eq!(dg.regions[1].object_id, "stable_second");
+        assert!(rf.material.ms_field.is_none() && rf.material.a_field.is_none());
+        let (ms, a) = dg.cell_fields(&rf.mesh, rf.material.damping).unwrap();
+        assert_eq!(ms.len(), 28);
+        for (i, &marker) in rf.mesh.element_markers.iter().enumerate() {
+            assert_eq!(ms[i], [0.,4e5,8e5][marker as usize]);
+            assert_eq!(a[i], [0.,7e-12,22e-12][marker as usize]);
+        }
+        let mut producer = ir.clone();
+        producer.study = fem_demag_relaxation_policy_ir(
+            fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+        ).study;
+        let BackendPlanIR::Fem(relax) = plan(&producer).expect("mapped DG0 PG-BB").backend_plan else {
+            panic!("expected FEM relaxation")
+        };
+        assert_eq!(relax.mesh, rf.mesh);
+        assert_eq!(relax.fe_order, order);
+        assert_eq!(relax.external_field, rf.external_field);
+        assert_eq!(relax.demag_realization, rf.demag_realization);
+        assert_eq!(relax.air_box_config, rf.air_box_config);
+        assert_eq!(relax.exchange_bc, rf.exchange_bc);
+        assert_eq!(relax.region_materials, dg.regions);
+        assert_eq!(relax.ms_element_field.as_ref(), Some(&ms));
+        assert_eq!(relax.a_element_field.as_ref(), Some(&a));
+        let binding = fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(&relax).unwrap();
+        assert_eq!(binding.material_fingerprint, dg.material_fingerprint);
+        let mut stale = relax.clone();
+        stale.a_element_field.as_mut().unwrap()[0] += 1.e-12;
+        assert!(fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(&stale).is_err());
+        let mut stale = relax.clone();
+        stale.material.ms_field = Some(vec![4e5; stale.mesh.nodes.len()]);
+        assert!(fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(&stale).is_err());
+        let mut bad = producer.clone();
+        bad.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(), serde_json::json!({"device":"gpu"}),
+        );
+        assert!(plan(&bad).is_err());
+        let mut bad = producer;
+        bad.study = fem_demag_relaxation_policy_ir(
+            fullmag_ir::RelaxationAlgorithmIR::NonlinearCg,
+        ).study;
+        assert!(plan(&bad).is_err());
+        let mut bad = ir.clone();
+        bad.materials[1].damping += 0.01;
+        assert!(plan(&bad).is_err());
+    }
+}
+
+#[test]
+fn mapped_rf_material_packs_cells_not_shared_vertices() {
+    use fullmag_ir::{FemMeshPartIR, FemMeshPartRole, FemMeshPartSelector as Selector};
+    let mut ir = fem_minimal_test_ir();
+    let mut mesh = ir.geometry_assets.as_ref().unwrap()
+        .fem_domain_mesh_asset.as_ref().unwrap().mesh.clone().unwrap();
+    mesh.nodes = vec![[0.,0.,0.], [1.,0.,0.], [0.,1.,0.], [0.,0.,1.], [0.,0.,-1.]];
+    mesh.set_tet4_cells(vec![[0,1,2,3], [0,2,1,4]]);
+    mesh.element_markers = vec![5, 3];
+    mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![]);
+    mesh.boundary_markers.clear();
+    mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: vec![[0,1],[0,2],[0,3],[0,4],[1,2],[1,3],[1,4],[2,3],[2,4]],
+        points_m: vec![
+            [0.5,0.,0.],[0.,0.5,0.],[0.,0.,0.5],[0.,0.,-0.5],
+            [0.7,0.5,0.],[0.5,0.,0.5],[0.5,0.,-0.5],[0.,0.5,0.5],[0.,0.5,-0.5],
+        ],
+    });
+    let template = ir.magnets[0].clone();
+    ir.magnets.clear();
+    ir.materials.clear();
+    let mut parts = Vec::new();
+    for (i, marker) in [5, 3].into_iter().enumerate() {
+        let id = format!("magnetic-{i}");
+        let mut magnet = template.clone();
+        magnet.object_id = Some(id.clone());
+        magnet.material = format!("mat-{i}");
+        magnet.name = format!("label-{i}");
+        let material = fullmag_ir::MaterialIR {
+            name: magnet.material.clone(),
+            saturation_magnetisation: [4e5, 8e5][i],
+            exchange_stiffness: [7e-12, 22e-12][i],
+            damping: 0.01,
+            ..Default::default()
+        };
+        ir.materials.push(material);
+        ir.magnets.push(magnet);
+        parts.push(FemMeshPartIR {
+            id: id.clone(), label: id.clone(), object_id: Some(id),
+            role: FemMeshPartRole::MagneticObject, geometry_id: None, material_id: None,
+            element_selector: Selector::ElementMarkerSet { markers: vec![marker] },
+            boundary_face_selector: Selector::BoundaryFaceRange { start: 0, count: 0 },
+            node_selector: Selector::NodeRange { start: 0, count: 0 },
+            boundary_face_indices: vec![], node_indices: vec![], facet_global_ordinals: vec![],
+            bounds_min: None, bounds_max: None, parent_id: None,
+        });
+    }
+    let mut malformed = mesh.clone();
+    malformed.element_markers.push(3);
+    assert!(crate::fem::mapped_rf_material(&ir, &malformed, &parts, 0.01).is_err());
+    let data = crate::fem::mapped_rf_material(&ir, &mesh, &parts, 0.01).unwrap();
+    assert_eq!(data.cell_fields(&mesh, 0.01).unwrap(), (vec![4e5, 8e5], vec![7e-12, 22e-12]));
+    assert!(data.cell_fields(&mesh, 0.05).is_err());
+    assert!(crate::fem::mapped_rf_material(&ir, &mesh, &parts[..1], 0.01).is_err());
+    parts[1].element_selector = Selector::ElementRange { start: 0, count: 2 };
+    assert!(crate::fem::mapped_rf_material(&ir, &mesh, &parts, 0.01).is_err());
+    mesh.element_markers.swap(0, 1);
+    assert!(data.cell_fields(&mesh, 0.01).is_err());
+}
+
+#[test]
 fn mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve() {
     let mut ir = fem_eigen_shared_domain_open_airbox_test_problem(false);
     let eigen = ir.study.clone();

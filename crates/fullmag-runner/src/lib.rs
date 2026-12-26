@@ -205,6 +205,8 @@ pub use floquet_stability::run_planned_floquet_stability;
 mod nonlinear_orbit;
 mod dispersive_nep;
 pub use dispersive_nep::run_dispersive_nep as run_planned_dispersive_nep;
+#[cfg(feature = "fem-gpu")]
+pub use frequency_response::verify_mapped_dg0_equilibrium_handoff;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{
     assemble_llg_tangent_rf_rhs,
@@ -4561,7 +4563,9 @@ pub fn study_magnetization_layout_for_plan(
             if response.mechanical_plan.is_some() {
                 return Err(RunError { message: "P2 magnetic RF handoff does not support mechanics".into() });
             }
-            return artifacts::p2_magnetization_layout(&response.mesh, &response.mesh_source, response.hmax);
+            let mut layout = artifacts::p2_magnetization_layout(&response.mesh, &response.mesh_source, response.hmax)?;
+            artifacts::bind_mapped_dg0_layout(&plan.backend_plan, &mut layout)?;
+            return Ok(layout);
         }
         let semantics = artifacts::fem_frequency_response_equilibrium_field_semantics(plan)
             .map_err(|message| RunError { message })?
@@ -4581,6 +4585,7 @@ pub fn study_magnetization_layout_for_plan(
         layout["field_semantics"] = serde_json::to_value(semantics).map_err(|error| RunError {
             message: format!("serialize canonical FEM frequency-response M0 semantics: {error}"),
         })?;
+        artifacts::bind_mapped_dg0_layout(&plan.backend_plan, &mut layout)?;
         return Ok(layout);
     }
     let mut layout = artifacts::field_layout(plan);

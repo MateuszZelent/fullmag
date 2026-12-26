@@ -4458,6 +4458,25 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 
+/* Mapped DG0, current ABI request with full struct_size required.
+ * All four row arrays have row_count entries in the same compact
+ * magnetic order. The observable Ms field is W/V. Pass the original V and W
+ * to validate that both the response and exchange use the same material. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
 FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     fullmag_fem_frequency_domain_solve_result *out_result
@@ -4735,6 +4754,24 @@ FULLMAG_FEM_API int fullmag_fem_backend_relax_step(
     fullmag_fem_backend *handle,
     fullmag_fem_relax_algorithm algorithm,
     fullmag_fem_step_stats *out_stats
+);
+
+/* Full magnetic control order, including zeros on air-only DOFs.
+ * The two count-sized output buffers must be disjoint. */
+FULLMAG_FEM_API int fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+    fullmag_fem_backend *handle,
+    double *out_volumes_m3,
+    double *out_moments_am2,
+    uint64_t count
+);
+
+/* Fresh field evaluation on the current state without advancing time or PG-BB.
+ * On success returns max |m x H| and its Poisson-error upper bound, both A/m.
+ * A successful measurement alone is not a stationarity decision. */
+FULLMAG_FEM_API int fullmag_fem_backend_mapped_dg0_stationarity_v1(
+    fullmag_fem_backend *handle,
+    double *out_max_torque_apm,
+    double *out_upper_apm
 );
 
 FULLMAG_FEM_API int fullmag_fem_backend_set_interrupt_poll(

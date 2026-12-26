@@ -12,6 +12,7 @@
 
 #include "context.hpp"
 #include "core/fem_material_fields.hpp"
+#include "core/fem_material_runtime.hpp"
 #include "cpu/mfem/integrators/rk_explicit.hpp"
 #include "cpu/mfem/integrators/rk_explicit_step.hpp"
 #include "cpu/mfem/integrators/rk_step_failure_injection.hpp"
@@ -500,6 +501,14 @@ int run_backend_relaxation_step(
 {
 #if FULLMAG_HAS_MFEM_STACK
     error.clear();
+    if (!ctx.mesh.geometry_edges.empty() &&
+        (!ctx.material_fields.Ms_element_field.empty() || !ctx.material_fields.A_element_field.empty())) {
+        std::vector<double> moments;
+        if (!mapped_dg0_magnetic_measures(ctx, moments, error)) {
+            ctx.relaxation.accepted_energy_proof = {};
+            return FULLMAG_FEM_ERR_UNAVAILABLE;
+        }
+    }
     if (!ctx.mesh.geometry_edges.empty() && algorithm != FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB) {
         error = "Mapped magnetic FEM requires projected-gradient BB relaxation. fallback=none";
         return FULLMAG_FEM_ERR_UNAVAILABLE;

@@ -69,6 +69,9 @@ bool compute_ms_weighted_nodal_mass(
 
 // Build the exact tetrahedral or prism6/mixed adapter for element-DG0 fields
 // after validation. Uniform and nodal-P1 coefficients bypass it in favor of MFEM.
+bool mapped_dg0_magnetic_measures(
+    const Context &ctx, std::vector<double> &moments, std::string &error);
+
 bool initialize_material_runtime(Context &ctx, std::string &error);
 
 // Native v3 mixed-body topology certificate verification (implemented in fem_mesh.cpp).

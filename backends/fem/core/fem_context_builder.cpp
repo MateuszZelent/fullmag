@@ -121,6 +121,22 @@ bool build_context_from_plan(
     if (!validate_material_fields(ctx, error)) {
         return false;
     }
+    if (!ctx.mesh.geometry_edges.empty() && !ctx.material_fields.Ms_element_field.empty()) {
+        const auto &ms = ctx.material_fields.Ms_element_field;
+        const auto &a = ctx.material_fields.A_element_field;
+        if (ms.size() != ctx.mesh.cell_markers.size() || a.size() != ms.size()) {
+            error = "Mapped DG0 material extent mismatch";
+            return false;
+        }
+        for (std::size_t e = 0; e < ms.size(); ++e) {
+            const bool active = ctx.mesh.cell_markers[e] != 0;
+            if (!std::isfinite(ms[e]) || !std::isfinite(a[e]) ||
+                (active ? !(ms[e] > 0. && a[e] > 0.) : ms[e] != 0. || a[e] != 0.)) {
+                error = "Mapped DG0 requires positive Ms and A in magnetic cells and zeros in air";
+                return false;
+            }
+        }
+    }
 
     if (!initialize_material_runtime(ctx, error)) {
         return false;

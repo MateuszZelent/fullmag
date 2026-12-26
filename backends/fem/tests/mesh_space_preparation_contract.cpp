@@ -980,6 +980,230 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
         rejected(request, "mapped Poisson requires an MPI/Hypre-enabled runtime");
         continue;
 #endif
+        // A second material occupies cell 11. Its face with cell 12 has
+        // three shared P1 controls and six shared Bernstein P2 controls.
+        {
+            auto joint = request;
+            auto &local = joint.base.base.base;
+            auto marked = regions;
+            marked[11] = 5;
+            local.mesh.cell_markers = marked.data();
+            // The common face {4,5,7} is already in the base descriptor.
+            // Add all three remaining material boundaries of cell 11.
+            const uint32_t joint_faces[] = {
+                1,2,3, 0,3,2, 0,1,3, 0,2,1, 5,6,7, 4,7,6, 4,5,7, 4,6,5,
+                5,7,3, 4,3,7, 4,5,3};
+            const uint32_t joint_types[] = {tri,tri,tri,tri,tri,tri,tri,tri,tri,tri,tri};
+            const uint32_t joint_roles[] = {
+                ext,ext,ext,ext,material,material,material,material,material,material,material};
+            const uint32_t joint_markers[] = {17,17,17,17,18,18,19,18,18,18,18};
+            const uint32_t joint_offsets[] = {0,3,6,9,12,15,18,21,24,27,30,33};
+            auto &topology = local.mesh;
+            topology.facet_types = joint_types;
+            topology.facet_roles = joint_roles;
+            topology.facet_nodes = joint_faces;
+            topology.facet_markers = joint_markers;
+            topology.facet_offsets = joint_offsets;
+            topology.facet_types_len = topology.facet_roles_len = topology.facet_markers_len = 11;
+            topology.facet_global_ordinals_len = 11;
+            topology.facet_nodes_len = 33;
+            topology.facet_offsets_len = 12;
+            std::array<double,13> ms{}, a{};
+            ms[11] = 4.e5;  ms[12] = 8.e5;
+            a[11] = 7.e-12; a[12] = 22.e-12;
+            local.ms_element_field = ms.data();
+            local.ms_element_field_len = ms.size();
+            local.a_element_field = a.data();
+            local.a_element_field_len = a.size();
+            auto initial = m;
+            for (int j = 0; j < 4; ++j) initial.at(3*corners[4*11+j]) = 1.;
+            if (order == 2) {
+                for (int i = 0; i < 6; ++i) initial.at(3*edge_dofs[11*6+i]) = 1.;
+            }
+            local.initial_magnetization_xyz = initial.data();
+            local.ms_element_field_len--;
+            rejected(joint, "mapped DG0 must not truncate an element field");
+            local.ms_element_field_len++;
+            a[0] = 4.e-12;
+            rejected(joint, "mapped DG0 must exclude exchange from air");
+            a[0] = 0.;
+            auto *aux = fullmag_fem_backend_create_v5(&joint, nullptr);
+            if (!aux) {
+                check(false, fullmag_fem_backend_last_error(nullptr));
+            } else {
+                auto &state = aux->context;
+                std::vector<double> moment;
+                std::string detail;
+                std::vector<double> drive(3*n, 0.), image(3*n), probe(3*n, 0.), adjoint(3*n);
+                for (size_t i = 0; i < n; ++i) drive[3*i+1] = initial[3*i];
+                probe[3*4+1] = 1.;
+                const int direct = fullmag_fem_backend_apply_demag_tangent_f64(
+                    aux, drive.data(), drive.size(), image.data(), image.size());
+                const int dual = fullmag_fem_backend_apply_demag_tangent_f64(
+                    aux, probe.data(), probe.size(), adjoint.data(), adjoint.size());
+                if (direct != FULLMAG_FEM_OK || dual != FULLMAG_FEM_OK ||
+                    !fullmag::fem::compute_ms_weighted_nodal_mass(state, moment, detail) ||
+                    moment.size() != n) {
+                    check(false, "mapped two-material Poisson tangent must be available");
+                } else {
+                    double mutual = 0., self = 0., scale = 0., total = 0.;
+                    for (size_t i = 0; i < n; ++i) {
+                        total += moment[i];
+                        mutual += moment[i]*drive[3*i+1]*adjoint[3*i+1];
+                        self += moment[i]*drive[3*i+1]*image[3*i+1];
+                        scale += moment[i]*(std::abs(image[3*i+1]) + std::abs(adjoint[3*i+1]));
+                    }
+                    check(self < 0. && scale > 0. && std::isfinite(scale) &&
+                          std::abs(mutual - moment[4]*image[3*4+1]) < 1.e-8*scale,
+                          "mapped DG0 tangent is reciprocal in W on the shared airbox");
+                    // Independent 30x30 P2 Poisson solve on the reference
+                    // simplex, beta=4/h. A nodal Ms interpolant changes Q
+                    // at the interface even when the action is reciprocal.
+                    check(total > 0. && std::abs(self / total + 49870.19781322892) < .005,
+                          "the demag source must use the one-sided Ms of each cell");
+                }
+                std::vector<double> volume(n), weights(n);
+                check(fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+                          aux, volume.data(), weights.data(), n-1) != FULLMAG_FEM_OK &&
+                      fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+                          aux, volume.data(), weights.data(), n) == FULLMAG_FEM_OK &&
+                      weights == moment && volume == state.integration_weights.mfem_lumped_mass &&
+                      volume[0] == 0. && weights[0] == 0. &&
+                      weights[4] > ms[11]*volume[4] && weights[4] < ms[12]*volume[4],
+                      "full controls must preserve both independent interface moments");
+                double torque = 0., upper = 0.;
+                const auto inspect = [&]() {
+                    return fullmag_fem_backend_mapped_dg0_stationarity_v1(aux, &torque, &upper);
+                };
+                const double expected = order == 1 ? 442617.3848 : 479512.76105;
+                check(inspect() == FULLMAG_FEM_OK && std::abs(torque-expected) < .02 &&
+                      upper >= torque && state.state.m_xyz == initial && !state.state.step_count,
+                      "fresh DG0 torque must agree with the independent dense solve");
+                fullmag_fem_step_stats stats{};
+                state.relaxation.step_size = 1.e-8;
+                check(fullmag::fem::context_snapshot_stats_mfem(state, stats, detail) &&
+                      std::abs(stats.total_energy_joules / -7.0160785928264e-22 - 1.) < 1.e-8,
+                      "DG0 initial energy must include both magnetic cells");
+                const double initial_energy = stats.total_energy_joules;
+                const auto pg = [&]() {
+                    return fullmag_fem_backend_relax_step(
+                        aux, FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB, &stats);
+                };
+                auto &volumes = state.integration_weights.mfem_lumped_mass;
+                const double shared_volume = volumes[4];
+                volumes[4] = 0.;
+                check(inspect() != FULLMAG_FEM_OK && pg() != FULLMAG_FEM_OK &&
+                      !state.state.step_count && state.state.m_xyz == initial,
+                      "zero DG0 mass cannot enter the PG-BB metric");
+                volumes[4] = shared_volume;
+                state.material_fields.Ms_element_field[11] *= 2.;
+                check(inspect() != FULLMAG_FEM_OK && pg() != FULLMAG_FEM_OK &&
+                      !state.state.step_count && state.state.m_xyz == initial,
+                      "stale DG0 moments must not advance the producer");
+                state.material_fields.Ms_element_field[11] = ms[11];
+                const auto &proof = state.relaxation.accepted_energy_proof;
+                check(pg() == FULLMAG_FEM_OK && stats.step == 1 && proof.available &&
+                      stats.total_energy_joules < initial_energy &&
+                      proof.delta_upper_j <= proof.armijo_rhs_j && proof.armijo_rhs_j < 0. &&
+                      fullmag::fem::demag_poisson_error_norm_available(state),
+                      "mapped DG0 PG-BB must prove strict descent");
+                const auto accepted = state.state.m_xyz;
+                state.poisson_demag.error_inverse_diagonal.clear();
+                check(inspect() != FULLMAG_FEM_OK && pg() != FULLMAG_FEM_OK &&
+                      state.state.step_count == 1 && state.state.m_xyz == accepted && !proof.available,
+                      "an unavailable Poisson bound forbids both handoff and a new step");
+                fullmag_fem_backend_destroy(aux);
+            }
+
+            // Independent tangent Newton solution with 14-point Duffy rules.
+            // Global vertices 3..7 then 34,35,37,45,46,47,56,57,67.
+            const double stationary_p1[] = {
+                    0.68232329304731687, 0.72541550765690488, -0.090593956840069892,
+                    0.6824183011895264, 0.72552604284567512, -0.088978780359682846,
+                    0.68256414722809311, 0.72537710844685932, -0.089074325481922151,
+                    0.68253517302735001, 0.72537261153998966, -0.089332592082513276,
+                    0.68241904999155267, 0.72545263673387239, -0.089569593414836307};
+            const double stationary_p2[] = {
+                    0.68632230029018304, 0.72216808833222024, -0.08622616957153198,
+                    0.68240356541093106, 0.72556197345627971, -0.088798629430178633,
+                    0.68267258038392808, 0.72528276237221001, -0.089011586873202264,
+                    0.68236119711962717, 0.72552668329985992, -0.089410449531217448,
+                    0.68230142212502476, 0.72554156528762181, -0.089745230548238478,
+                    0.68109187481320355, 0.72650612212000876, -0.09111922182274565,
+                    0.68147993803775109, 0.72615790558803883, -0.090993352526741608,
+                    0.6827060866639203, 0.72516762517490474, -0.08969010330144947,
+                    0.68253580444916229, 0.72541423938669836, -0.088989083262795712,
+                    0.682470285106893, 0.72542946816189258, -0.089366641810408348,
+                    0.68220339514825923, 0.72566082537202103, -0.089525941316388982,
+                    0.68231293574345231, 0.72557786579169914, -0.089363406326720171,
+                    0.68225405103817593, 0.7256118425316781, -0.089536941090152491,
+                    0.68237458335816459, 0.72549741128823675, -0.089545710119683361};
+            std::vector<double> equilibrium(3*n, 0.);
+            const double *reference = order == 1 ? stationary_p1 : stationary_p2;
+            std::copy_n(reference, 15, equilibrium.data()+9);
+            if (order == 2) {
+                const int local_edges[] = {11*6+2,11*6+4,11*6+5,12*6+0,12*6+1,12*6+2,
+                                           12*6+3,12*6+4,12*6+5};
+                for (int i = 0; i < 9; ++i) {
+                    std::copy_n(reference+15+3*i, 3,
+                                equilibrium.data()+3*edge_dofs[local_edges[i]]);
+                }
+            }
+            local.initial_magnetization_xyz = equilibrium.data();
+            local.demag_solver.relative_tolerance = 1.e-14;
+            const auto verify = [&](bool stationary) {
+                auto *candidate = fullmag_fem_backend_create_v5(&joint, nullptr);
+                double torque = 0., upper = 0.;
+                auto invalid = equilibrium;
+                invalid[12] += 1.e-10;
+                check(candidate && fullmag_fem_backend_upload_magnetization_f64(
+                          candidate, invalid.data(), invalid.size()) == FULLMAG_FEM_ERR_INVALID,
+                      "do not renormalize an incompatible handoff");
+                invalid = equilibrium;
+                invalid[0] = 1.e-24;
+                check(candidate && fullmag_fem_backend_upload_magnetization_f64(
+                          candidate, invalid.data(), invalid.size()) == FULLMAG_FEM_ERR_INVALID,
+                      "nonzero coefficients in air must invalidate the handoff");
+                check(candidate && fullmag_fem_backend_upload_magnetization_f64(
+                          candidate, equilibrium.data(), equilibrium.size()) == FULLMAG_FEM_OK &&
+                      candidate->context.state.m_xyz == equilibrium,
+                      "an exact DG0 upload must preserve all control values");
+                check(candidate && fullmag_fem_backend_mapped_dg0_stationarity_v1(
+                          candidate, &torque, &upper) == FULLMAG_FEM_OK &&
+                      torque >= 0. && upper >= torque && std::isfinite(upper) &&
+                      (stationary ? upper <= .003 : torque > .003) &&
+                      candidate->context.state.step_count == 0,
+                      "DG0 handoff requires stationarity for this field and this material");
+                if (stationary) {
+                    fullmag_fem_step_stats snapshot{};
+                    std::string error;
+                    const double target = order == 1 ? -1.019981616496171e-21 : -1.0199864973468238e-21;
+                    check(candidate && fullmag::fem::context_snapshot_stats_mfem(
+                              candidate->context, snapshot, error) &&
+                          std::abs(snapshot.total_energy_joules/target-1.) < 1.e-8,
+                          "DG0 stationary energy disagrees with the dense reference");
+                }
+                if (candidate) fullmag_fem_backend_destroy(candidate);
+            };
+            verify(true);
+            local.external_field_am[2] += 100.;
+            verify(false);
+            local.external_field_am[2] -= 100.;
+            a[11] *= 1.1;
+            verify(false);
+            a[11] = 7.e-12;
+            ms[12] *= .9;
+            verify(false);
+            ms[12] = 8.e5;
+            auto scaled_vertices = vertices;
+            auto scaled_points = points;
+            for (double &x : scaled_vertices) x *= 1.01;
+            for (double &x : scaled_points) x *= 1.01;
+            topology.nodes_xyz = scaled_vertices.data();
+            topology.geometry_points_m = scaled_points.data();
+            local.hmax *= 1.01;
+            verify(false);
+        }
         auto *handle = fullmag_fem_backend_create_v5(&request, nullptr);
         if (!handle) {
             check(false, fullmag_fem_backend_last_error(nullptr));
@@ -1075,6 +1299,34 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
           "a nonzero eliminated potential cannot carry a certificate");
     fullmag_fem_backend_destroy(handle);
 #endif
+}
+
+void open_cpu_v3_rejects_mismatched_measures()
+{
+    fullmag_fem_frequency_domain_driven_response_request request{};
+    request.abi_version = FULLMAG_FEM_FREQUENCY_DOMAIN_ABI_VERSION;
+    request.struct_size = sizeof(request);
+    request.requested_execution_lane = FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_CPU;
+    request.phase_convention = FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_I_OMEGA_T;
+    request.gamma0 = 2.211e5;
+    request.mfem_operator_enabled = 1;
+    request.node_count = 1;
+    const double ms = 6.e5, v = 2.e-25, w = ms*v;
+    const double longitudinal = 0., scale = 2./(fullmag::fem::kMu0*w);
+    request.mfem_observable_ms_field = &ms;
+    request.mfem_observable_ms_field_len = 1;
+    const auto rejected = [&](double supplied_volume, double moment, double supplied_scale) {
+        fullmag_fem_frequency_domain_solve_result result{};
+        const int status = fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
+            &request, nullptr, nullptr, nullptr, &supplied_scale, &longitudinal,
+            &supplied_volume, &moment, 1, v, 0., &result);
+        const char *why = fullmag_fem_backend_last_error(nullptr);
+        const bool right_error = why && std::string(why).find("DG0 RF volume") != std::string::npos;
+        fullmag_fem_frequency_domain_solve_result_release(&result);
+        return status == FULLMAG_FEM_ERR_INVALID && right_error;
+    };
+    check(rejected(v, 0., scale) && rejected(2.*v, w, scale) && rejected(v, w, scale*2.),
+          "RF v3 must check V, W and the row scale independently");
 }
 
 void quadratic_geometry_contract()
@@ -1716,6 +1968,7 @@ int main()
         "unsupported H1 order fails closed");
     check(evidence.node_count == 91u, "unsupported order does not publish partial evidence");
 
+    open_cpu_v3_rejects_mismatched_measures();
     quadratic_geometry_contract();
     quadratic_magnetization_contract();
     if (failures != 0) {
