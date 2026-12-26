@@ -1245,8 +1245,9 @@ fn materialize_reference_problem(
         problem.thermal_seed = plan
             .thermal_seed_config
             .as_ref()
-            .and_then(|config| config.seed)
+            .and_then(|config| config.resolved_seed())
             .unwrap_or_else(|| (uuid::Uuid::new_v4().as_u128() as u64).max(1));
+        problem.restore_thermal_step(plan.thermal_seed_config.as_ref().map_or(0, |config| config.interval_offset()));
     }
     if let Some(dt) = plan.fixed_timestep {
         problem.thermal_dt = dt;
@@ -1335,32 +1336,8 @@ fn engine_projection_policy(policy: FdmProjectionPolicyIR) -> ProjectionPolicy {
     }
 }
 
-fn build_reference_problem(plan: &FdmPlanIR) -> Result<ExchangeLlgProblem, RunError> {
-    validate_single_grid_budget(plan)?;
-    crate::antenna_fields::validate_fdm_antenna_sample_counts(
-        plan,
-        plan.initial_magnetization.len(),
-    )?;
-    let grid = GridShape::new(
-        plan.grid.cells[0] as usize,
-        plan.grid.cells[1] as usize,
-        plan.grid.cells[2] as usize,
-    )
-    .map_err(|e| RunError {
-        message: format!("Grid: {}", e),
-    })?;
-    let cell_size = CellSize::new(plan.cell_size[0], plan.cell_size[1], plan.cell_size[2])
-        .map_err(|e| RunError {
-            message: format!("CellSize: {}", e),
-        })?;
-    let material = MaterialParameters::new(
-        plan.material.saturation_magnetisation,
-        plan.material.exchange_stiffness,
-        plan.material.damping,
-    )
-    .map_err(|e| RunError {
-        message: format!("Material: {}", e),
-    })?;
+/// Resolve the same CPU dynamics for initial construction and stage changes.
+pub(crate) fn resolve_cpu_llg_dynamics(plan: &FdmPlanIR) -> Result<LlgConfig, RunError> {
     let integrator = match plan.integrator.unwrap_or(IntegratorChoice::Heun) {
         IntegratorChoice::Heun => TimeIntegrator::Heun,
         IntegratorChoice::Rk4 => TimeIntegrator::RK4,
@@ -1393,6 +1370,41 @@ fn build_reference_problem(plan: &FdmPlanIR) -> Result<ExchangeLlgProblem, RunEr
             shrink_limit: adaptive.shrink_limit,
         });
     }
+    Ok(dynamics)
+}
+
+fn build_reference_problem(plan: &FdmPlanIR) -> Result<ExchangeLlgProblem, RunError> {
+    if plan.temperature.is_some_and(|t| t > 0.0)
+        && plan.thermal_seed_config.as_ref().is_some_and(|config| config.has_invalid_fixed_seed())
+    {
+        return Err(RunError { message: "fixed thermal seed must be positive".into() });
+    }
+    validate_single_grid_budget(plan)?;
+    crate::antenna_fields::validate_fdm_antenna_sample_counts(
+        plan,
+        plan.initial_magnetization.len(),
+    )?;
+    let grid = GridShape::new(
+        plan.grid.cells[0] as usize,
+        plan.grid.cells[1] as usize,
+        plan.grid.cells[2] as usize,
+    )
+    .map_err(|e| RunError {
+        message: format!("Grid: {}", e),
+    })?;
+    let cell_size = CellSize::new(plan.cell_size[0], plan.cell_size[1], plan.cell_size[2])
+        .map_err(|e| RunError {
+            message: format!("CellSize: {}", e),
+        })?;
+    let material = MaterialParameters::new(
+        plan.material.saturation_magnetisation,
+        plan.material.exchange_stiffness,
+        plan.material.damping,
+    )
+    .map_err(|e| RunError {
+        message: format!("Material: {}", e),
+    })?;
+    let dynamics = resolve_cpu_llg_dynamics(plan)?;
 
     let mut problem = ExchangeLlgProblem::with_terms_and_mask(
         grid,
@@ -2264,34 +2276,39 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             artifacts.start_field_schedule(origin, output_clock)?;
         }
     }
-    let mut time_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
-        &plan.field_drives,
-        &plan.solved_antenna_drive_bases,
-        plan.time_stage.start_time_s,
-        plan.time_stage.waveform_origin_time_s(),
-        stage_end_time_s,
-        // Periodic sampling already has a streaming clock. Materializing all
-        // deadlines here would make fix_dt depend on the sampling period.
-        if mechanical_clock && spin_transport.is_none() { &[] } else { outputs },
-        if spin_transport.is_some() || mechanical_clock {
-            0.0
-        } else {
-            crate::schedules::OUTPUT_TIME_TOLERANCE
-        },
-    );
-    if let Some(edges) = crate::time_events::mechanical_cylinder_pulse(plan) {
-        time_events.times_s.extend(edges.into_iter().filter(|&t| {
-            t > plan.time_stage.start_time_s && t < stage_end_time_s
-        }));
-        time_events.times_s.sort_by(f64::total_cmp);
-        time_events.times_s.dedup();
-    }
-    crate::time_events::extend_absolute_time_expression_events(
-        &mut time_events,
-        plan.slonczewski_time_expression.as_ref(),
-        plan.time_stage.start_time_s,
-        stage_end_time_s,
-    );
+    let output_events = if spin_transport.is_none() && !mechanical_clock {
+        Some(crate::time_events::build_resolved_stage_event_schedule_with_origin(
+            &[], &[], plan.time_stage.start_time_s, plan.time_stage.waveform_origin_time_s(),
+            stage_end_time_s, outputs, crate::schedules::OUTPUT_TIME_TOLERANCE,
+        ))
+    } else {
+        None
+    };
+    let mut time_events = if spin_transport.is_none() {
+        cpu_physical_event_schedule(
+            plan, plan.time_stage.start_time_s, plan.time_stage.waveform_origin_time_s(),
+            stage_end_time_s,
+        )
+    } else {
+        // Coupled transport retains its existing shared event/output grid.
+        let mut schedule = crate::time_events::build_resolved_stage_event_schedule_with_origin(
+            &plan.field_drives, &plan.solved_antenna_drive_bases,
+            plan.time_stage.start_time_s, plan.time_stage.waveform_origin_time_s(),
+            stage_end_time_s, outputs, 0.0,
+        );
+        if let Some(edges) = crate::time_events::mechanical_cylinder_pulse(plan) {
+            schedule.times_s.extend(edges.into_iter().filter(|&t| {
+                t > plan.time_stage.start_time_s && t < stage_end_time_s
+            }));
+            schedule.times_s.sort_by(f64::total_cmp);
+            schedule.times_s.dedup();
+        }
+        crate::time_events::extend_absolute_time_expression_events(
+            &mut schedule, plan.slonczewski_time_expression.as_ref(),
+            plan.time_stage.start_time_s, stage_end_time_s,
+        );
+        schedule
+    };
     if spin_transport.is_some() {
         let envelopes = plan.spin_transport_plans.iter().filter_map(|resolved| {
             resolved
@@ -2793,33 +2810,23 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             };
             // Preserve the actual physical instant when the rounded interval
             // cannot reproduce it by addition. Periodic samples are not events.
-            let exact_drive_clock = spin_transport.is_none()
-                && (mechanical_clock || plan.slonczewski_time_expression.is_some());
-            let mechanical_event = if exact_drive_clock {
-                time_events.next_after(step_start_time_s)
-            } else {
-                None
-            };
-            problem.set_next_mechanical_event(mechanical_event);
-            let dt_step = transport_step_end.map_or_else(
-                || {
-                    if exact_drive_clock {
-                        let proposed = dt.min(remaining);
-                        return mechanical_event.map_or(proposed, |t| proposed.min(t - step_start_time_s));
-                    }
-                    crate::time_events::cap_timestep_to_next_event(
-                        state.time_seconds,
-                        dt.min(remaining),
-                        &time_events.times_s,
-                        if mechanical_clock || plan.slonczewski_time_expression.is_some() {
-                            0.0
-                        } else {
-                            crate::schedules::OUTPUT_TIME_TOLERANCE
-                        },
-                    )
-                },
-                |target| target - state.time_seconds,
+            let mechanical_event = spin_transport.is_none()
+                .then(|| time_events.next_after(step_start_time_s))
+                .flatten();
+            problem.set_next_mechanical_event(
+                mechanical_event.or_else(|| transport_step_end.is_none().then_some(stage_end_time_s)),
             );
+            let dt_step = if let Some(target) = transport_step_end {
+                target - state.time_seconds
+            } else {
+                let proposed = output_events.as_ref().map_or(dt.min(remaining), |outputs| {
+                    cpu_output_capped_proposal(plan, step_start_time_s, dt.min(remaining), &outputs.times_s)
+                });
+                cpu_physical_step(
+                    plan, step_start_time_s, proposed,
+                    mechanical_event.unwrap_or(stage_end_time_s), stage_end_time_s,
+                )?
+            };
             if mechanical_clock && spin_transport.is_none() {
                 let at_stage_end = dt_step == remaining
                     && mechanical_event.is_none_or(|t| t >= stage_end_time_s);
@@ -2853,7 +2860,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 plan.adaptive_timestep.as_ref(),
                 plan.relaxation.is_none() && spin_transport.is_none(),
                 transport_step_end.is_some(),
-                plan.slonczewski_time_expression.is_some(),
+                false,
                 remaining,
                 dt_step,
             );
@@ -4316,7 +4323,146 @@ fn step_reference_fdm_problem(
     }
 }
 
-fn should_use_rk45_hard_endpoint_step(
+#[cfg(test)]
+pub(crate) fn llg_configure_pulse_test_plan(plan: &mut FdmPlanIR) {
+    let drive = fullmag_ir::RegionalFieldDriveIR {
+        id: "pulse".into(), name: "Pulse".into(),
+        kind: fullmag_ir::FieldDriveKindIR::Regional, enabled: true,
+        target: fullmag_ir::FieldTargetIR::Global {},
+        amplitude_b_t: 2500.0, direction: [0.0, 0.0, 1.0],
+        spatial_profile: fullmag_ir::FieldSpatialProfileIR::Uniform {},
+        waveform: fullmag_ir::TimeDependenceIR::Pulse { t_on: 0.8e-18, t_off: 1.2e-18 },
+        time_origin: fullmag_ir::FieldTimeOriginIR::Absolute,
+        activation: fullmag_ir::DriveActivationIR::AllTimeEvolution {}, migration: None,
+    };
+    plan.enable_exchange = false;
+    plan.enable_demag = false;
+    plan.external_field = None;
+    plan.static_external_field_xyz = None;
+    plan.material.damping = 0.1;
+    plan.integrator = Some(IntegratorChoice::Rk45);
+    plan.fixed_timestep = Some(2.0e-18);
+    plan.adaptive_timestep = None;
+    plan.field_drives = vec![drive.clone()];
+    plan.regional_field_drive_bases = vec![fullmag_ir::ResolvedRegionalFieldDriveBasisIR {
+        drive, field_xyz: vec![[0.0, 0.0, 2.0e9]; plan.initial_magnetization.len()],
+        projection_signature: "test".into(),
+    }];
+}
+
+#[cfg(test)]
+pub(crate) fn llg_assert_pulse_phase(plan: &FdmPlanIR, magnetization: &[[f64; 3]]) {
+    let alpha = plan.material.damping;
+    let phase = plan.gyromagnetic_ratio * 2.0e9 * (1.2e-18 - 0.8e-18) / (1.0 + alpha * alpha);
+    let damping = alpha * phase;
+    let expected = [phase.cos() / damping.cosh(), phase.sin() / damping.cosh(), damping.tanh()];
+    for m in magnetization {
+        for (actual, expected) in m.iter().zip(expected) {
+            assert!((actual - expected).abs() < 2.0e-13, "{m:?} vs {expected}");
+        }
+    }
+}
+
+/// Physical drive boundaries use the solver clock and are never coalesced
+/// with output deadlines. Output streams observe accepted states independently.
+pub(crate) fn cpu_physical_event_schedule(
+    plan: &FdmPlanIR,
+    start_s: f64,
+    waveform_origin_s: f64,
+    end_s: f64,
+) -> crate::time_events::TimeEventSchedule {
+    let mut schedule = crate::time_events::build_resolved_stage_event_schedule_with_origin(
+        &plan.field_drives, &plan.solved_antenna_drive_bases, start_s,
+        waveform_origin_s, end_s, &[], 0.0,
+    );
+    crate::time_events::extend_absolute_time_expression_events(
+        &mut schedule, plan.slonczewski_time_expression.as_ref(), start_s, end_s,
+    );
+    if plan.has_oersted_cylinder && plan.oersted_time_dep_kind == 2 {
+        schedule.times_s.extend([plan.oersted_time_dep_t_on, plan.oersted_time_dep_t_off]
+            .into_iter().filter(|&t| t.is_finite() && t > start_s && t < end_s));
+        schedule.times_s.sort_by(f64::total_cmp);
+        schedule.times_s.dedup();
+    }
+    schedule
+}
+
+/// Keep ordinary output-aligned steps when legal. A sampling deadline cannot
+/// authorize a subminimum adaptive interval.
+pub(crate) fn cpu_output_capped_proposal(
+    plan: &FdmPlanIR,
+    current_s: f64,
+    proposed_s: f64,
+    output_events: &[f64],
+) -> f64 {
+    let capped = crate::time_events::cap_timestep_to_next_event(
+        current_s, proposed_s, output_events,
+        if plan.slonczewski_time_expression.is_some() {
+            0.0
+        } else {
+            crate::schedules::OUTPUT_TIME_TOLERANCE
+        },
+    );
+    if plan.adaptive_timestep.as_ref().is_some_and(|policy| capped < policy.dt_min) {
+        proposed_s
+    } else {
+        capped
+    }
+}
+
+/// Clip to a physical boundary. An interior switch must be reachable within
+/// the adaptive bounds. Only the physical end may use RK45's short exception.
+pub(crate) fn cpu_physical_step(
+    plan: &FdmPlanIR,
+    current_s: f64,
+    proposed_s: f64,
+    next_s: f64,
+    stage_end_s: f64,
+) -> Result<f64, RunError> {
+    if !current_s.is_finite() || !proposed_s.is_finite() || proposed_s <= 0.0 {
+        return Err(RunError { message: "FDM physical interval must be finite and positive".into() });
+    }
+    // An unbounded relaxation has no physical end after its last drive edge.
+    if next_s == f64::INFINITY {
+        return Ok(proposed_s);
+    }
+    let remaining = next_s - current_s;
+    if !remaining.is_finite() || remaining <= 0.0 || !proposed_s.is_finite() || proposed_s <= 0.0 {
+        return Err(RunError { message: "FDM physical interval must be finite and positive".into() });
+    }
+    let mut dt = proposed_s.min(remaining);
+    if let Some(policy) = plan.adaptive_timestep.as_ref() {
+        let terminal = next_s == stage_end_s;
+        if dt < policy.dt_min && !(terminal && plan.integrator == Some(IntegratorChoice::Rk45) && dt == remaining) {
+            return Err(RunError { message: format!(
+                "FDM cannot reach physical boundary {next_s:e} s from {current_s:e} s within dt_min={:e} s",
+                policy.dt_min,
+            ) });
+        }
+        let remainder = remaining - dt;
+        if remainder > 0.0 && remainder < policy.dt_min
+            && (!terminal || plan.integrator != Some(IntegratorChoice::Rk45))
+        {
+            let max_dt = policy.dt_max.unwrap_or(f64::INFINITY);
+            let half = 0.5 * remaining;
+            dt = if remaining <= max_dt {
+                remaining
+            } else if half >= policy.dt_min && half <= max_dt {
+                half
+            } else {
+                return Err(RunError { message: format!(
+                    "FDM cannot partition the interval to physical boundary {next_s:e} s"
+                ) });
+            };
+        }
+    }
+    if current_s + dt <= current_s {
+        return Err(RunError { message: format!("FDM step of {dt} s cannot advance from {current_s} s") });
+    }
+    Ok(dt)
+}
+
+pub(crate) fn should_use_rk45_hard_endpoint_step(
     integrator: Option<IntegratorChoice>,
     adaptive: Option<&AdaptiveTimeStepIR>,
     is_physical_time_evolution: bool,
@@ -6213,6 +6359,20 @@ mod tests {
     }
 
     #[test]
+    fn llg_cpu_short_regional_pulse_is_not_coalesced_with_output_deadlines() {
+        let mut plan = make_test_plan();
+        llg_configure_pulse_test_plan(&mut plan);
+        let outputs = [fullmag_ir::OutputIR::Scalar {
+            name: "E_total".into(), every_seconds: 0.7e-18,
+        }];
+        let plain = execute_reference_fdm(&plan, 2.0e-18, &[], None, None).unwrap();
+        let sampled = execute_reference_fdm(&plan, 2.0e-18, &outputs, None, None).unwrap();
+        llg_assert_pulse_phase(&plan, &plain.result.final_magnetization);
+        llg_assert_pulse_phase(&plan, &sampled.result.final_magnetization);
+        assert_eq!(plain.result.final_magnetization, sampled.result.final_magnetization);
+    }
+
+    #[test]
     fn only_subminimum_rk45_physical_endpoint_steps_use_endpoint_entrypoint() {
         let adaptive = adaptive_test_policy();
         let endpoint_interval = adaptive.dt_min * 0.5;
@@ -6885,6 +7045,33 @@ mod tests {
                     assert_eq!(attempt["target_step"], step["step"]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn thermal_run_continuation_matches_one_uninterrupted_run() {
+        let mut plan = make_test_plan();
+        plan.temperature = Some(300.0);
+        plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed,
+            seed: Some(123),
+            runtime_stream: None,
+        });
+        let whole = execute_reference_fdm(&plan, 1.0e-13, &[], None, None).expect("whole run");
+        let first = execute_reference_fdm(&plan, 5.0e-14, &[], None, None).expect("first run");
+        let first_index = first.provenance.fdm_cpu_step_transaction_telemetry.as_ref()
+            .expect("first thermal counter").thermal_interval_index;
+        assert_eq!(first_index, 5);
+        plan.initial_magnetization = first.result.final_magnetization;
+        plan.thermal_seed_config.as_mut().unwrap().runtime_stream =
+            Some(fullmag_ir::ThermalStreamState { resolved_seed: 123, next_interval: first_index });
+        let second = execute_reference_fdm(&plan, 5.0e-14, &[], None, None).expect("continued run");
+        assert_eq!(second.provenance.fdm_cpu_step_transaction_telemetry.as_ref()
+            .expect("continued thermal counter").thermal_interval_index, 10);
+        for (actual, expected) in second.result.final_magnetization.iter().flatten()
+            .zip(whole.result.final_magnetization.iter().flatten())
+        {
+            assert!((actual - expected).abs() < 1.0e-13, "{actual} != {expected}");
         }
     }
 
