@@ -17,6 +17,7 @@ import {
   installSimulationPreparationTestDom,
   TestEvent,
 } from "@/kernel/layout/simulationPreparationTestDom.test-support";
+import { activeLaneCapabilityFixture } from "@/kernel/resources/activeLaneCapabilityFixture.testSupport";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import type { KernelApi } from "@/kernel/types";
 import { crossSectionWorkspaceStore } from "@/kernel/workspace/crossSectionWorkspace";
@@ -680,8 +681,15 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
   });
 
   function mountFemExecution(order?: "auto" | "linear" | "quadratic") {
+    const identity = { backend: "fem", discretization: "fem", device: "cpu", precision: "double", mode: "strict" };
     resourceMocks.sessionStatus = {
       ...(resourceMocks.sessionStatus as object), discretization: "fem",
+      capabilities: {
+        active_lane: {
+          ...activeLaneCapabilityFixture(),
+          authored: identity, requested: identity, resolved: identity, operations: {},
+        },
+      },
     };
     resourceMocks.scene = {
       revision: 7,

@@ -338,13 +338,54 @@ async function run(result) {
     };
     async function submit(write, button) {
       assert.deepEqual(await fixture(), result.session);
-      allowed = write;
-      const [response] = await Promise.all([
-        page.waitForResponse(r => r.request().method() === "POST" && localPath(r) === write.path, { timeout: budget() }),
-        button.click(),
-      ]);
-      assert(!allowed && response.ok(), write.path + " HTTP " + response.status());
-      return response.json();
+      const fence = page.locator("[data-slot=no-divergence-fence-dialog]");
+      const errors = panel.locator(
+        "[data-notice-id=exec-authoring-err], [data-slot=inspector-commit-bar] [role=alert]",
+      );
+      const matches = request => request.method() === "POST" && localPath(request) === write.path;
+      const events = [];
+      let sent = false;
+      const observe = request => {
+        if (matches(request)) sent = true;
+        if (request.method() === "GET" || events.length >= 8) return;
+        const path = localPath(request);
+        const kind = path === transactions || path === commands ? path
+          : path?.includes("script") ? "script" : "other";
+        events.push(request.method() + " " + kind);
+      };
+      page.on("request", observe);
+      try {
+        await button.waitFor({ state: "visible", timeout: budget(15_000) });
+        allowed = write;
+        const [response] = await Promise.all([
+          page.waitForResponse(r => matches(r.request()), { timeout: budget() }),
+          Promise.race([
+            page.waitForRequest(matches, { timeout: budget(30_000) }),
+            fence.or(errors).first().waitFor({ state: "visible", timeout: budget() }).then(() => {
+              throw new Error("Inspector refused the edit or requires a script decision");
+            }),
+          ]),
+          button.click({ timeout: budget(15_000) }),
+        ]);
+        assert(!allowed && response.ok(), write.path + " HTTP " + response.status());
+        return await response.json();
+      } catch (error) {
+        const status = await read("/status").catch(() => null);
+        const ops = status?.capabilities?.active_lane?.operations;
+        const notes = await errors.allTextContents().catch(() => []);
+        const diagnostics = {
+          sent, events, fence: await fence.isVisible().catch(() => false),
+          enabled: await button.isEnabled({ timeout: 1000 }).catch(() => null),
+          relaxation: ops?.["study.relaxation"]?.state ?? null,
+          integration: ops?.["study.time_integration"]?.state ?? null,
+          error: notes.join(" ").replace(/Bearer\s+\S+/gi, "[redacted]").slice(0, 180),
+        };
+        result.submit_diagnostics = diagnostics;
+        throw new Error(write.path + " " + JSON.stringify(diagnostics) + " " + error.message);
+      } finally {
+        allowed = null;
+        page.off("request", observe);
+      }
     }
     async function apply(order, basis, change) {
       const before = await scene();

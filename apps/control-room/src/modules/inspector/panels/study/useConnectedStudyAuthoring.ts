@@ -529,6 +529,7 @@ export function useKernelStudyAuthoring(selection: Selection) {
         runtimeStatus?.capabilities?.active_lane?.requested?.discretization ??
         null;
       const validationErrors = validateStudyGlobalDraft(nextGlobal, {
+        baselineDraft: baselineGlobal,
         studyStages: rawStudyStages(current.scene),
         activeLane: runtimeStatus?.capabilities?.active_lane,
         algorithmsAvailable: runtimeStatus?.capabilities?.algorithms_available,

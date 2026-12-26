@@ -372,6 +372,7 @@ export function femMagnetizationOrderIssue(
 export function validateStudyGlobalDraft(
   draft: StudyGlobalDraft,
   capabilities?: {
+    baselineDraft?: StudyGlobalDraft;
     activeLane?: ActiveLaneCapabilitySnapshot | null;
     algorithmsAvailable?: readonly string[];
     executionProfileBound?: boolean;
@@ -384,7 +385,12 @@ export function validateStudyGlobalDraft(
   },
 ): StudyGlobalDraftValidation[] {
   const issues: StudyGlobalDraftValidation[] = [];
-  if (capabilities?.activeLane !== undefined) {
+  // Match the narrow merge patch. Editing FEM orders neither authors a
+  // transient solver nor requires the ability to execute one. An explicitly
+  // unavailable lane still fails closed, as do edits to any other setting.
+  const ordersOnly = capabilities?.baselineDraft !== undefined &&
+    isOnlyFemOrderChange(draft, capabilities.baselineDraft);
+  if (capabilities?.activeLane !== undefined && (!ordersOnly || !capabilities.activeLane)) {
     const operationReasons = new Set<string>();
     for (const operationId of [
       "study.relaxation",
@@ -466,7 +472,7 @@ export function validateStudyGlobalDraft(
       ...validateAdaptiveWorkflow(capabilities?.studyStages, capabilities?.studyStageDrafts),
     );
   }
-  validateSolverDraft(issues, draft.solver, draft, capabilities);
+  if (!ordersOnly) validateSolverDraft(issues, draft.solver, draft, capabilities);
   const explicitFdm = isExplicitFdmStudy({
     requestedBackend: capabilities?.executionProfileBound
       ? null

@@ -100,6 +100,38 @@ describe("StudyGlobalAuthoringModel", () => {
     },
   );
 
+  it("does not require transient solvers for a narrow FEM order edit", () => {
+    const baselineDraft = createStudyGlobalDraft({
+      study: {
+        requested_backend: "fem", requested_device: "cpu", requested_precision: "double",
+        requested_mode: "strict", fem_geometry_order: "auto",
+      },
+    });
+    const lane = activeLaneSnapshot({ device: "cpu", mode: "strict", precision: "double", operations: {} });
+    const identity = { ...lane.requested, backend: "fem", discretization: "fem" };
+    const activeLane = { ...lane, authored: identity, requested: identity, resolved: identity };
+    const draft: StudyGlobalDraft = {
+      ...baselineDraft, femGeometryOrder: "linear", femMagnetizationOrder: "2",
+    };
+    const context = { activeLane, baselineDraft, magneticObjectCount: 1 };
+    const errors = (value: StudyGlobalDraft, options = context) =>
+      validateStudyGlobalDraft(value, options).filter((issue) => issue.severity === "error");
+    expect(errors(draft)).toEqual([]);
+    expect(errors(draft, { ...context, magneticObjectCount: 2 })).toContainEqual(
+      expect.objectContaining({ message: expect.stringMatching(/one uniform magnetic body/i) }),
+    );
+    expect(errors({ ...draft, externalField: "0.5, 0, 0" })).toContainEqual(
+      expect.objectContaining({ message: expect.stringMatching(/snapshot is unavailable/i) }),
+    );
+    expect(validateStudyGlobalDraft(draft, { baselineDraft, activeLane: null })).toContainEqual(
+      expect.objectContaining({ severity: "error", message: expect.stringMatching(/snapshot is unavailable/i) }),
+    );
+    const gpu = { ...baselineDraft, requestedDevice: "gpu" };
+    expect(validateStudyGlobalDraft(
+      { ...gpu, femMagnetizationOrder: "2" }, { activeLane, baselineDraft: gpu },
+    )).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/explicit CPU/i) }));
+  });
+
   it("writes simultaneous geometry and magnetization edits as one narrow transaction", () => {
     const baselineDraft = createStudyGlobalDraft({
       study: { requested_backend: "fem", requested_device: "cpu", fem_geometry_order: "linear" },
