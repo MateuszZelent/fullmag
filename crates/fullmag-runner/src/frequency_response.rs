@@ -8367,9 +8367,29 @@ mod tests {
         high_order.fe_order = 2;
         assert!(
             super::production_cpu_frequency_response_rejection_reason(&high_order)
-                .expect("P2 requires an edge-complete equilibrium")
-                .contains("vertex + edge")
+                .expect("P2 requires a nonempty mesh")
+                .contains("valid Tet4 mesh")
         );
+        high_order.mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        high_order.mesh.set_tet4_cells(vec![[0, 1, 2, 3]]);
+        high_order.mesh.element_markers = vec![1];
+        high_order.equilibrium_magnetization = vec![[1.0, 0.0, 0.0]; 4];
+        assert!(
+            super::production_cpu_frequency_response_rejection_reason(&high_order)
+                .expect("P2 requires an edge-complete equilibrium")
+                .contains("V+E for P2")
+        );
+        high_order.equilibrium_magnetization = vec![[1.0, 0.0, 0.0]; 10];
+        let complete = super::production_cpu_frequency_response_rejection_reason(&high_order);
+        #[cfg(feature = "fem-gpu")]
+        assert!(complete.is_none(), "{complete:?}");
+        #[cfg(not(feature = "fem-gpu"))]
+        assert!(complete.expect("missing native feature").contains("native CPU driven operator"));
 
         let mut shared_domain = minimal_frequency_response_plan();
         shared_domain.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;

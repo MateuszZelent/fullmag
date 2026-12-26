@@ -21055,7 +21055,7 @@ fn mapped_rf_planner_preserves_two_objects_in_a_common_airbox() {
         let binding = fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(&relax).unwrap();
         assert_eq!(binding.material_fingerprint, dg.material_fingerprint);
         let mut stale = relax.clone();
-        stale.a_element_field.as_mut().unwrap()[0] += 1.e-12;
+        stale.a_element_field.as_mut().unwrap()[0] += 1.0e-12;
         assert!(fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(&stale).is_err());
         let mut stale = relax.clone();
         stale.material.ms_field = Some(vec![4e5; stale.mesh.nodes.len()]);
