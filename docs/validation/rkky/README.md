@@ -2,7 +2,7 @@
 
 **Stan na 25 grudnia 2026 r.** Dokumentacja i wzorce dla rewizji `63a6e201ceef94d136b14bcde331691c1bfe5803`. Raport PDF można czytać samodzielnie.
 
-**Aktualny zakres.** [Stałe sprzężenie i fizyczna przekładka](#wdrożenie-a-i-b) oraz [zależność J₁ i J₂ od grubości Ru](#etap-c-zależność-j₁-i-j₂-od-grubości-ru) mają osobne procedury i wyniki poniżej. PDF i pierwotne wzorce opisują stan przed tymi wdrożeniami.
+**Aktualny zakres.** [Stałe sprzężenie i fizyczna przekładka](#wdrożenie-a-i-b) oraz [zależność J₁ i J₂ od grubości Ru](#etap-c-zależność-j₁-i-j₂-od-grubości-ru) oraz [lokalna mapa C03](#etap-c03-lokalna-grubość-ru) mają osobne procedury i wyniki poniżej. PDF i pierwotne wzorce opisują stan przed tymi wdrożeniami.
 
 ## Od czego zacząć
 
@@ -203,7 +203,7 @@ Dla dwóch równoważnych makrospinów bez anizotropii i pola rozmagnesowania w 
 3. W zarejestrowanym, czystym worktree z gotowym backendem Docker DEV oraz GPU uruchom `just verify-rkky-c "$(git rev-parse HEAD)"`. Polecenie obejmuje także regresje A/B i zapisuje raport w `artifacts/qualification/rkky/`. Wymagane jest rzeczywiste wykonanie CUDA.
 4. W kontenerze tego samego backendu z aktualnym pakietem, z katalogu `/opt/fullmag/source`, uruchom `python3 -B docs/validation/rkky/check_cli_c.py` z `PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package`. Dla FEM wszystkie próby korzystają z jednej siatki. W osobnym katalogu można uruchomić `study_ru.py` przez CLI Fullmag z sąsiednim plikiem JSON.
 
-**Granice wydania.** C01 i C02 dotyczą stałej przestrzennie grubości. C03 wymaga osobnego rozszerzenia dla lokalnych map i dla współczynników na parę komórek lub punkt kwadratury. C04 obejmuje tu sprawdzian wewnętrzny jednej serii. Obliczanie sprzężenia ze struktury elektronowej należy do etapu D. Weryfikacja opisana tutaj nie zmienia rejestru kwalifikacji wydawniczej MTJ.
+**Granice wydania.** C01 i C02 dotyczą stałej przestrzennie grubości. C03 wprowadza współczynniki dla każdej pary komórek lub punktu kwadratury. C04 obejmuje tu sprawdzian wewnętrzny jednej serii. Obliczanie sprzężenia ze struktury elektronowej należy do etapu D. Weryfikacja opisana tutaj nie zmienia rejestru kwalifikacji wydawniczej MTJ.
 
 ### Wyniki weryfikacji etapu C
 
@@ -236,3 +236,47 @@ Są to dwa różne wzorce numeryczne. W FDM użyto równych warstw 2 nm o $M_s=1
 - [Macierz pomiarów](Macierz-C.csv) zawiera osobne maksima dla C01, C02 i C04.
 - [Raport testów natywnych](wyniki-c.json) zawiera kontrolę wersji, nazwy prób, czasy i obserwacje.
 - [Wyniki CLI](wyniki-c-cli.json) zawierają skróty skryptów, wektorów, informacje o wykonaniu, wyniki widm i podsumowanie sprawdzianu danych. Widma można powtórzyć przez `python3 -B docs/validation/rkky/check_spectrum_c.py` w tym samym kontenerze co `check_cli_c.py`.
+
+## Etap C03. Lokalna grubość Ru
+
+W tej wersji przekładka wypełnia zadaną płaską szczelinę. Zmierzona odległość między ferromagnetykami pozostaje grubością geometryczną. Użytkownik może dodatkowo zadać statyczny profil efektywny $d(x,y)$ dla wymiany międzywarstwowej. Ta sama tabela zwraca dwa lokalne współczynniki. W szczególności nie należy uśredniać grubości przed obliczeniem energii. W przedziale przecinającym węzeł tabeli wynik dla średniej grubości może się różnić od średniej wartości sprzężenia.
+
+### Wprowadzenie mapy
+
+[Przykład przestrzenny Py/Ru/Py](../../../examples/rkky_ru_map.py) podaje mapę w wywołaniu `study.couplings.interlayer_exchange` razem z `law`, `spacer`, `spacer_material="Ru"` i grubością odniesienia `spacer_thickness_m`. Zestaw 27 punktów pochodzi z [rys. 1(b) pracy Belmeguenai i in.](https://doi.org/10.1103/PhysRevB.76.104414). Przykładowy gradient jest syntetyczny. Publikacja opisuje zależność od grubości dla Py(30 nm)/Ru/Py(30 nm). Nie dostarcza mapy lokalnej tej próbki.
+
+```python
+ru_map = {
+    "version": "ru_thickness_map.v1",
+    "interpolation": "piecewise_constant",
+    "x_m": [-10e-9, 0.0, 10e-9],
+    "y_m": [-10e-9, 10e-9],
+    "values_m": [[0.65e-9, 1.20e-9]],
+}
+study.couplings.interlayer_exchange(
+    bottom, top, surface_selector="auto_facing", coupling_id="iec_ru",
+    spacer="ru", spacer_material="Ru", spacer_thickness_m=1e-9,
+    law=law, spacer_thickness_map=ru_map,
+)
+```
+
+Ten fragment zastępuje wywołanie w przykładzie. Ustala grubości 0,65 i 1,20 nm na dwóch połówkach interfejsu o wymiarach 20 × 20 nm. Każdy punkt mapy ma dwie współrzędne w globalnym układzie XY. Wszystkie długości są w metrach, oba współczynniki w J/m². Pierwszy indeks macierzy wybiera wiersz Y, drugi kolumnę X.
+
+| Interpolacja | Interpretacja osi o długościach Nx i Ny | Rozmiar `values_m` |
+|---|---|---|
+| `piecewise_constant` | Granice przedziałów. Na granicy wewnętrznej obowiązuje przedział o większej współrzędnej. Ostatni zawiera także prawy koniec. | (Ny − 1) × (Nx − 1) |
+| `bilinear` | Węzły. Najpierw interpoluje się grubość po X i Y. Następnie dla tej grubości wyznacza się oddzielnie J₁ i J₂, odcinkami liniowo. | Ny × Nx |
+
+Każda oś musi rosnąć, zawierać co najmniej dwie skończone liczby i mieć odstępy powyżej 2 × 10⁻¹⁵ m. Mapa musi obejmować cały aktywny styk, także jego brzegi. Tolerancja brzegowa 10⁻¹⁵ m dotyczy błędów położenia. Każda zadana grubość, również poza użytym fragmentem mapy, musi należeć do zakresu kalibracji. Brak pokrycia, zły wymiar, wyjście poza zakres lub równoczesne podanie stałych i mapy kończy obliczenia błędem. Bez mapy działa jednorodny model C01.
+
+### Obliczenia i zapis wyniku
+
+Dla $c=\mathbf m_1\cdot\mathbf m_2$ lokalna energia powierzchniowa wynosi $e=-J_1(d)c-J_2(d)c^2$. Wkład do pola po obu stronach zawiera $J_1(d)+2J_2(d)c$. Solver wykorzystuje te same próbki w energii i polu. W operatorze modalnym FEM uwzględnia je również w drugiej pochodnej.
+
+- **FDM** wyznacza środek prostokąta wspólnego dla aktywnej pary komórek. Waga odpowiada rzeczywistemu polu części wspólnej. Maska wyłącza nieaktywne pary. Dwa kierunki odczytu pola korzystają z tych samych współczynników.
+- **FEM** wymaga certyfikowanej pary trójkątów o zgodnych współrzędnych XY i jawnej, niemagnetycznej objętości Ru. Dla każdej pary stosuje sześć punktów [kwadratury Dunavanta stopnia czwartego](https://doi.org/10.1002/nme.1620210612). To skończone próbkowanie. Na nieciągłości należy dopasować krawędzie siatki do skoku lub sprawdzić zbieżność po zagęszczeniu.
+- **CPU i GPU** dostają próbki z tego samego planu. Wersja v2 funkcji konfiguracji przenosi lokalne J₁ i J₂, a v1 zostaje dla przypadku skalarnego. W układzie mieszanym pary skalarne dostają powtórzone stałe. Po inicjalizacji wartości pozostają w pamięci urządzenia. Operator modalny używa bitu 7 i grup po sześć rekordów.
+
+Pełne wejście jest w `parameters.binding.spacer.thickness_map` i `parameters.law`. Metadane etapu pod `execution_provenance.iec_tables[id].spatial` podają metodę, wymiary, serię, liczbę próbek i zakresy obliczonych wartości. `map_sha256` i `law_sha256` identyfikują typowane wejścia po serializacji w Rust. `samples_sha256` identyfikuje kolejne trójki liczb FP64 (d, J₁, J₂) w porządku little-endian. Kolejność zależy od par i kwadratury, więc porównujemy CPU z GPU przy tej samej dyskretyzacji. Minima i maksima próbek opisują zróżnicowanie przestrzenne. Do szacowania niepewności materiałowej potrzebne są dodatkowe dane.
+
+**Granice modelu.** Profil efektywny zmienia wyłącznie wymianę międzywarstwową. Geometria, demagnetyzacja i transport nadal korzystają z płaskiej szczeliny odniesienia. Metoda nie odtwarza ruchu granicy ani struktury elektronowej. Redukcja B-DMM zakłada jednorodność boczną i odrzuca tę mapę. Niezależna walidacja materiałowa C04 pozostaje odrębnym zadaniem.
