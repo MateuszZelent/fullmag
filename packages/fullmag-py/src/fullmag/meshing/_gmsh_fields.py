@@ -197,11 +197,9 @@ def _apply_mesh_options(
         else hmax
     )
     gmsh.option.setNumber("Mesh.CharacteristicLengthMax", effective_hmax)
-    # The exported mesh asset is intentionally first-order topology.
-    # Higher-order FEM lives in the solver space (`fe_order`), not in the
-    # geometric mesh connectivity. Generating quadratic Gmsh elements here
-    # introduces mid-edge nodes that are not part of our MeshIR contract and
-    # has produced unstable/degenerate tetrahedra for imported STL cases.
+    # Extract corner topology first, independently of field order. An OCC
+    # request can elevate the disposable model after linear extraction and
+    # attach a separate shared table of geometry points to the SI mesh.
     gmsh.option.setNumber("Mesh.ElementOrder", 1)
     gmsh.option.setNumber("Mesh.Algorithm", opts.algorithm_2d)
     gmsh.option.setNumber("Mesh.Algorithm3D", algorithm_3d)

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import combinations
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -12,6 +13,42 @@ from ._gmsh_types import MeshData
 from ._quadratic_mesh import QuadraticGeometry, quadratic_geometry_from_tet10
 
 _CHUNK = 16384
+CAD_SUFFIXES = frozenset({".step", ".stp", ".iges", ".igs", ".brep"})
+GeometryOrder = Literal["linear", "auto", "quadratic"]
+
+
+def geometry_order_options(geometry_order: GeometryOrder) -> dict[str, GeometryOrder]:
+    """Pass the optional geometry request without altering legacy generator calls."""
+    if not isinstance(geometry_order, str) or geometry_order not in ("linear", "auto", "quadratic"):
+        raise ValueError("geometry_order must be 'linear', 'auto', or 'quadratic'")
+    return {} if geometry_order == "linear" else {"geometry_order": geometry_order}
+
+
+def apply_occ_geometry(
+    gmsh: Any,
+    mesh: MeshData,
+    *,
+    geometry_order: GeometryOrder,
+    scale_to_m: float | NDArray,
+) -> MeshData:
+    """Finish the SI mesh after all work requiring the original linear Gmsh model."""
+    if not geometry_order_options(geometry_order):
+        return mesh
+    data = _occ_quadratic_data(
+        gmsh, mesh, scale_to_m=scale_to_m, force=geometry_order == "quadratic",
+    )
+    if data is None:  # Affine CAD in automatic mode.
+        return mesh
+    from ._quadratic_projection import certify_quadratic_candidate
+
+    candidate, cad_faces = data
+    # Global edge keys survive local orientation changes. Keep every CAD face
+    # fixed during repair, including unmarked faces inside one material.
+    mesh = mesh.oriented_copy()
+    certified = certify_quadratic_candidate(mesh, candidate, cad_faces=cad_faces)
+    if not isinstance(certified, QuadraticGeometry):
+        raise ValueError("Quadratic CAD projection did not return a certified geometry")
+    return replace(mesh, quadratic_geometry=certified)
 
 
 def curved_occ_entities(gmsh: Any) -> tuple[tuple[int, int], ...]:
@@ -178,8 +215,19 @@ def occ_quadratic_candidate(
     This is a candidate only. Before use call geometry.validate(mesh_m.nodes,
     mesh_m.elements, mesh_m.element_markers) on the final oriented mesh.
     """
-    if not curved_occ_entities(gmsh):
+    data = _occ_quadratic_data(gmsh, mesh_m, scale_to_m=scale_to_m, force=False)
+    return data[0] if data is not None else None
+
+
+def _occ_quadratic_data(
+    gmsh: Any, mesh_m: MeshData, *, scale_to_m: float | NDArray, force: bool,
+) -> tuple[QuadraticGeometry, NDArray] | None:
+    if not curved_occ_entities(gmsh) and not force:
         return None
+    if (mesh_m.periodic_boundary_pairs or mesh_m.periodic_node_pairs
+            or mesh_m.periodic_mesh_certificate is not None
+            or np.any(mesh_m.facet_roles == "periodic_seam")):
+        raise ValueError("Quadratic CAD geometry does not support periodic topology")
     scale = np.asarray(scale_to_m)
     if (scale.shape not in ((), (3,)) or scale.dtype.kind not in "fiu"
             or not np.isfinite(scale).all() or np.any(scale <= 0)):
@@ -214,7 +262,8 @@ def occ_quadratic_candidate(
     is_vertex[vertices] = True
     if np.any(is_vertex[edge_rows]):
         raise ValueError("Gmsh reused a vertex as an edge node")
-    return quadratic_geometry_from_tet10(
+    geometry = quadratic_geometry_from_tet10(
         mesh_m.nodes, elements, edge_tags, positions[edge_rows],
         boundary_faces=tri, boundary_edge_node_ids=face_tags,
     )
+    return geometry, tri

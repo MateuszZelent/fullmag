@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace as _dc_replace
 import itertools
 import math
+from pathlib import Path
 
 from fullmag.model.geometry import (
     ANTENNA_LAYOUT_TYPES,
@@ -35,6 +36,7 @@ from fullmag.model.geometry import (
     Xor,
 )
 from ._gmsh_types import MeshData, SharedDomainMeshResult
+from ._gmsh_quadratic import CAD_SUFFIXES, GeometryOrder, apply_occ_geometry, geometry_order_options
 from ._region_geometry import world_region_shape
 from ._gmsh_infra import _quality_volumes_in_si
 from ._airbox_feature_fields import add_airbox_feature_fields
@@ -130,10 +132,18 @@ def _entity_bounds(
 AUTOMATIC_AIR_OWNER = "__fullmag_airbox__"
 
 
-def is_occ_compatible(geometries: list[Geometry]) -> bool:
+def is_occ_compatible(
+    geometries: list[Geometry], *, allow_cad_imports: bool = False,
+) -> bool:
     """Check if all geometries are standard shapes compatible with native OCC pipeline."""
+    def compatible(children: list[Geometry]) -> bool:
+        return is_occ_compatible(children, allow_cad_imports=allow_cad_imports)
+
     for geometry in geometries:
         if isinstance(geometry, ImportedGeometry):
+            if (allow_cad_imports and geometry.volume == "full"
+                    and Path(geometry.source).suffix.lower() in CAD_SUFFIXES):
+                continue
             return False
         if isinstance(geometry, Cylinder):
             continue
@@ -155,33 +165,33 @@ def is_occ_compatible(geometries: list[Geometry]) -> bool:
         ):
             continue
         if isinstance(geometry, Translate):
-            if not is_occ_compatible([geometry.geometry]):
+            if not compatible([geometry.geometry]):
                 return False
             continue
         if isinstance(geometry, (Transform, SlicePlane)):
-            if not is_occ_compatible([geometry.child]):
+            if not compatible([geometry.child]):
                 return False
             continue
         if isinstance(geometry, Array3D):
             if geometry.total_instances > MAX_ARRAY_INSTANCES_FEM_OCC:
                 return False
-            if not is_occ_compatible([geometry.child]):
+            if not compatible([geometry.child]):
                 return False
             continue
         if isinstance(geometry, Difference):
-            if not is_occ_compatible([geometry.base, geometry.tool]):
+            if not compatible([geometry.base, geometry.tool]):
                 return False
             continue
         if isinstance(geometry, Union):
-            if not is_occ_compatible([geometry.a, geometry.b]):
+            if not compatible([geometry.a, geometry.b]):
                 return False
             continue
         if isinstance(geometry, Intersection):
-            if not is_occ_compatible([geometry.a, geometry.b]):
+            if not compatible([geometry.a, geometry.b]):
                 return False
             continue
         if isinstance(geometry, Xor):
-            if not is_occ_compatible([geometry.left, geometry.right]):
+            if not compatible([geometry.left, geometry.right]):
                 return False
             continue
         return False
@@ -567,6 +577,7 @@ def generate_shared_domain_mesh_via_occ(
     *,
     hmax: float,
     order: int = 1,
+    geometry_order: GeometryOrder = "linear",
     airbox: AirboxOptions | None = None,
     options: MeshOptions | None = None,
     object_regions: list[dict[str, object]] | None = None,
@@ -579,6 +590,7 @@ def generate_shared_domain_mesh_via_occ(
     if not geometries:
         raise ValueError("at least one geometry is required")
 
+    geometry_order_options(geometry_order)
     gmsh = _import_gmsh()
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
@@ -1164,6 +1176,9 @@ def generate_shared_domain_mesh_via_occ(
             from ._cad_fields import measure_cad_hits
 
             measure_cad_hits(gmsh.model, hits, scaled_mesh, volume_cell_ranges, SCALE)
+        scaled_mesh = apply_occ_geometry(
+            gmsh, scaled_mesh, geometry_order=geometry_order, scale_to_m=1.0 / SCALE,
+        )
         return SharedDomainMeshResult(
             mesh=scaled_mesh,
             component_marker_tags=component_marker_tags,

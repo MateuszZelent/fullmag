@@ -153,6 +153,20 @@
         "tet10-quality",
         "tet10-native"
       ]
+    },
+    {
+      "id": "eq-tet10-projection",
+      "symbols": [
+        "tet10_offset",
+        "tet10_derivative",
+        "tet10_ratio",
+        "tet10_normal",
+        "tet10_mobility",
+        "tet10_update"
+      ],
+      "sources": [
+        "tet10-projection"
+      ]
     }
   ],
   "symbols": [
@@ -425,6 +439,42 @@
       "latex": "V_e",
       "meaning": "Objętość ze znakiem elementu e",
       "si_unit": "\\mathrm{m}^3"
+    },
+    {
+      "id": "tet10_offset",
+      "latex": "\\mathbf v_j",
+      "meaning": "Wektor cięciwy od narożnika",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_derivative",
+      "latex": "\\mathbf z_j",
+      "meaning": "Pochodna wzdłuż krawędzi w narożniku",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_ratio",
+      "latex": "r",
+      "meaning": "Stosunek wyznaczników w narożniku",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_normal",
+      "latex": "\\mathbf g_j",
+      "meaning": "Gradient stosunku wyznaczników względem położenia punktu krawędzi",
+      "si_unit": "\\mathrm{m}^{-1}"
+    },
+    {
+      "id": "tet10_mobility",
+      "latex": "w_j",
+      "meaning": "Mobilność punktu krawędzi w korekcie geometrii",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_update",
+      "latex": "\\Delta\\mathbf x_{ij}",
+      "meaning": "Liniowa poprawka położenia punktu krawędzi",
+      "si_unit": "\\mathrm{m}"
     }
   ],
   "sources": [
@@ -725,6 +775,13 @@
       "path": "backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp",
       "symbol": "install_quadratic_geometry",
       "responsibility": "Osobna przestrzeń współrzędnych Lagrange’a w MFEM",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-projection",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_projection.py",
+      "symbol": "certify_quadratic_candidate",
+      "responsibility": "Korekta i ponowna kontrola orientacji całej siatki",
       "backend": "FEM CPU/GPU"
     }
   ],

@@ -147,6 +147,49 @@ Dla sztywności, znormalizowanych normalnych i współczynników zmiennych
 trzeba sprawdzić zbieżność przy zwiększaniu rzędu kwadratury. Samo
 zainstalowanie współrzędnych w MFEM nie kwalifikuje żadnego z tych operatorów.
 
+### Korekta położeń wewnętrznych po projekcji na CAD
+
+Punkty na CAD mogą odwrócić sąsiedni czworościan. Szukamy wspólnej poprawki
+punktów Lagrange'a na krawędziach bez zmiany położenia wierzchołków.
+Dla narożnika i ustawiamy wiersze $\mathbf v_j=\mathbf x_j-\mathbf x_i$,
+gdzie j przebiega pozostałe trzy wierzchołki. Pochodne wzdłuż krawędzi
+mają postać $\mathbf z_j=\mathbf v_j+4(\mathbf x_{ij}-(\mathbf x_i+\mathbf x_j)/2)$.
+Zmiana lokalnej orientacji występuje w liczniku i w mianowniku tego samego
+ilorazu. Z wieloliniowości wyznacznika i minimalizacji ważonej sumy kwadratów
+poprawek przy jednym zlinearyzowanym warunku otrzymujemy
+
+```{math}
+:label: eq-tet10-projection
+
+r=\frac{\det(\mathbf z_1,\mathbf z_2,\mathbf z_3)}
+        {\det(\mathbf v_1,\mathbf v_2,\mathbf v_3)},\qquad
+\mathbf g_j=\frac{4(\mathbf z_k\times\mathbf z_l)}
+                   {\det(\mathbf v_1,\mathbf v_2,\mathbf v_3)},\qquad
+\Delta\mathbf x_{ij}=\frac{(1/8-r)\,w_j\mathbf g_j}
+                                {\sum_k w_k\|\mathbf g_k\|^2}.
+
+```
+
+Indeksy j, k, l w iloczynie wektorowym są cykliczną permutacją 1, 2, 3.
+Współczynnik mobilności wynosi jeden we wnętrzu i zero na brzegu, na
+interfejsach między znacznikami i na wszystkich wskazanych ścianach CAD.
+Jedynie w teście z jawnym dodatnim limitem ruchu w metrach można dopuścić
+mobilność 1/25 na wewnętrznej powierzchni. Brzeg zewnętrzny pozostaje
+nieruchomy. Ograniczenie ruchu dotyczy różnicy względem początkowej pozycji
+węzła. Nie daje oszacowania odległości całej powierzchni od CAD.
+
+Poprawki z warunków o $r<1/8$ uśredniamy na wspólnej krawędzi i mnożymy
+przez 0,85. Ograniczamy całkowite przesunięcie do 1/8 długości cięciwy
+we wnętrzu i do mniejszej z wartości 1/64 długości i jawnego limitu
+na ruchomym interfejsie. Są to parametry iteracji, bez interpretacji jako
+dokładność fizyczna. Procedura dotyczy wyłącznie kandydatów, które nie
+przeszły pełnej kontroli. Wykonuje najwyżej 96 iteracji, z wcześniejszym
+zakończeniem po osiągnięciu 0,1 w poprawianych narożnikach albo wyczerpaniu
+możliwości ruchu. W każdym przypadku o przyjęciu decyduje osobna ocena
+wszystkich współczynników z równania {eq}`eq-tet10-bernstein` w każdej domenie.
+Nierozstrzygnięta orientacja wymaga zmiany siatki. Oryginalny kandydat
+pozostaje dostępny do diagnostyki.
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -364,6 +407,12 @@ Operacja odczytuje gotową siatkę. Nie zmienia fizyki, sceny ani ProblemIR.
 | $c_\alpha$ | Współczynnik Bernsteina wyznacznika | $\mathrm{m}^3$ |
 | $D_e$ | Wyznacznik afiniczny dla narożników elementu e | $\mathrm{m}^3$ |
 | $V_e$ | Objętość ze znakiem elementu e | $\mathrm{m}^3$ |
+| $\mathbf v_j$ | Wektor cięciwy od narożnika | $\mathrm{m}$ |
+| $\mathbf z_j$ | Pochodna wzdłuż krawędzi w narożniku | $\mathrm{m}$ |
+| $r$ | Stosunek wyznaczników w narożniku | $1$ |
+| $\mathbf g_j$ | Gradient stosunku wyznaczników względem położenia punktu krawędzi | $\mathrm{m}^{-1}$ |
+| $w_j$ | Mobilność punktu krawędzi w korekcie geometrii | $1$ |
+| $\Delta\mathbf x_{ij}$ | Liniowa poprawka położenia punktu krawędzi | $\mathrm{m}$ |
 | $h_S$ | Local upper constraint | $\mathrm{m}$ |
 | $h_0$ | Target size in the selected zone | $\mathrm{m}$ |
 | $b$ | Bulk target size | $\mathrm{m}$ |
@@ -842,6 +891,12 @@ zamiennikiem tej regresji ani dowodem zbieżności mikromagnetycznej.
 (validation)=
 ## 10. Validation
 
+Kontrolę korekty przeprowadzić na krawędzi otoczonej trzema czworościanami
+w trzech skalach. Zbadać nieruchomy brzeg, współdzielony interfejs bez
+znacznika i położenie po wielu iteracjach przy zadanym limicie całkowitym.
+Wymagane są zachowanie każdego unieruchomionego punktu, odrzucenie
+nienaprawialnej komórki i dodatnie ograniczenie w każdym elemencie po naprawie.
+
 Dla geometrii kwadratowej porównać analityczny przypadek afiniczny i
 przesunięcie jednego węzła z wartościami dokładnymi. Zweryfikować zmianę
 skali, obrót, translację, degenerację, ujemny wyznacznik przy dodatniej
@@ -937,6 +992,7 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-quality | `packages/fullmag-py/src/fullmag/meshing/_quadratic_geometry.py` | `tet10_quality` | Ograniczenia wyznacznika i całka objętości | FEM CPU/GPU, przygotowanie | `test_quadratic_geometry.py` |
 | tet10-geometry | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `class QuadraticGeometry` | Wspólne punkty, odcisk i walidacja całej siatki | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh.py` |
 | tet10-assembly | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `quadratic_geometry_from_tet10` | Kontrola tożsamości węzłów Tet10 i Tri6 | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh.py` |
+| tet10-projection | `packages/fullmag-py/src/fullmag/meshing/_quadratic_projection.py` | `certify_quadratic_candidate` | Korekta i ponowna kontrola orientacji całej siatki | FEM CPU/GPU, przygotowanie | `test_quadratic_projection.py` |
 | tet10-occ | `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `occ_quadratic_candidate` | Pobranie geometrii ze wspólnej siatki po podziałach CAD | FEM CPU/GPU, przygotowanie | `test_gmsh_quadratic.py` |
 | tet10-wire | `packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py` | `class MeshData` | Topologia, współrzędne, zapis i ProblemIR | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh_data.py` |
 | tet10-artifact | `packages/fullmag-py/src/fullmag/meshing/persistence.py` | `_geometry_from_npz` | Weryfikacja pary tablic binarnych i rzędu geometrii | FEM CPU/GPU, przygotowanie | `test_quadratic_persistence.py` |

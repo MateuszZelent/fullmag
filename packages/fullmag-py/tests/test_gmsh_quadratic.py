@@ -7,12 +7,20 @@ import unittest
 from dataclasses import replace
 from itertools import combinations
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from fullmag.meshing._gmsh_extraction import _extract_mesh_data
+from fullmag.meshing._gmsh_generators import (
+    generate_mesh, generate_mesh_from_file, generate_shared_domain_mesh_from_components,
+)
+from fullmag.meshing._gmsh_occ import generate_shared_domain_mesh_via_occ, is_occ_compatible
 from fullmag.meshing._gmsh_quadratic import curved_occ_entities, occ_quadratic_candidate
-from fullmag.meshing._gmsh_types import MeshData
+from fullmag.meshing._gmsh_types import AirboxOptions, MeshData, MeshOptions
+from fullmag.meshing.asset_pipeline import realize_fem_domain_mesh_asset_from_components_with_report
+from fullmag.model.discretization import FEM
+from fullmag.model.geometry import Box, Cylinder, ImportedGeometry, Translate
 
 _XYZ = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]], dtype=float)
 _TAGS = [29, 11, 40_000_000, 73, 2]
@@ -225,6 +233,150 @@ class TestGmshQuadratic(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "projection failed"):
             occ_quadratic_candidate(gmsh, linear_mesh(), scale_to_m=1e-6)
         self.assertEqual(gmsh.options, original)
+
+    def test_auto_and_explicit_orders_apply_to_geometry_only(self):
+        from fullmag.meshing._gmsh_quadratic import apply_occ_geometry
+
+        mesh = linear_mesh()
+        gmsh = FakeGmsh()
+        certify = Mock(side_effect=lambda mesh, geometry, **kwargs: geometry)
+        with patch.dict("sys.modules", {
+            "fullmag.meshing._quadratic_projection":
+                SimpleNamespace(certify_quadratic_candidate=certify),
+        }):
+            flat = apply_occ_geometry(gmsh, mesh, geometry_order="linear", scale_to_m=1e-6)
+            self.assertIs(flat, mesh)
+            gmsh.kinds.clear()
+            auto = apply_occ_geometry(gmsh, mesh, geometry_order="auto", scale_to_m=1e-6)
+            self.assertIs(auto, mesh)
+            self.assertEqual(gmsh.order, 1)
+            certify.assert_not_called()
+            for order, model in (("quadratic", gmsh), ("auto", FakeGmsh())):
+                result = apply_occ_geometry(model, mesh, geometry_order=order, scale_to_m=1e-6)
+                self.assertEqual(model.order, 2)
+                self.assertEqual(len(result.quadratic_geometry.edges), 9)
+                self.assertIs(certify.call_args.args[1], result.quadratic_geometry)
+                self.assertEqual(set(map(tuple, certify.call_args.kwargs["cad_faces"])), set(_FACES))
+                np.testing.assert_array_equal(result.element_markers, [50, 0])
+                self.assertIsNone(mesh.quadratic_geometry)
+            certify.side_effect = ValueError("uncertified air cell")
+            with self.assertRaisesRegex(ValueError, "uncertified air cell"):
+                apply_occ_geometry(FakeGmsh(), mesh, geometry_order="auto", scale_to_m=1e-6)
+
+    def test_imported_cad_preserves_scale_and_translation_before_finalize(self):
+        import contextlib
+        from fullmag.meshing import _gmsh_generators as generators
+
+        scale = (1e-8, 2e-8, 3e-8)
+        offset = (3e-8, -4e-8, 5e-8)
+        source = ImportedGeometry("rod.step", scale=scale)
+        geometry = Translate(geometry=source, offset=offset)
+        gmsh = FakeGmsh()
+        gmsh.add = gmsh.initialize = gmsh.generate = Mock()
+        gmsh.finalize = Mock()
+        gmsh.occ = SimpleNamespace(importShapes=Mock(return_value=[(3, 50)]), synchronize=Mock())
+
+        def certify(mesh, candidate, *, cad_faces):
+            self.assertEqual(len(cad_faces), len(_FACES))
+            self.assertFalse(gmsh.finalize.called)
+            np.testing.assert_array_equal(mesh.nodes, _XYZ * scale)
+            return candidate
+
+        with patch.dict("sys.modules", {
+            "fullmag.meshing._quadratic_projection":
+                SimpleNamespace(certify_quadratic_candidate=certify),
+        }), patch.multiple(
+            generators,
+            _import_gmsh=Mock(return_value=gmsh),
+            _configure_gmsh_threads=Mock(),
+            _apply_mesh_options=Mock(),
+            _apply_post_mesh_options=Mock(),
+            _GmshProgressLogger=Mock(return_value=contextlib.nullcontext()),
+            _extract_mesh_data=Mock(return_value=linear_mesh(scale=1.0)),
+        ):
+            mesh = generate_mesh(geometry, hmax=1e-9, order=1, geometry_order="auto",
+                                 options=MeshOptions(compute_quality=False))
+        gmsh.finalize.assert_called_once()
+        np.testing.assert_array_equal(mesh.nodes, _XYZ * scale + offset)
+        for edge, point in zip(mesh.quadratic_geometry.edges, mesh.quadratic_geometry.points_m):
+            expected = gmsh.points[gmsh.edge_tags[tuple(edge)]] * scale + offset
+            np.testing.assert_array_equal(point, expected)
+
+    def test_curved_occ_failure_cannot_retry_with_stl(self):
+        for order, field_order in (("auto", 1), ("quadratic", 2)):
+            with self.subTest(order=order), patch(
+                "fullmag.meshing._gmsh_occ.generate_shared_domain_mesh_via_occ",
+                side_effect=ValueError("rejected Tet10"),
+            ) as occ, patch("fullmag.meshing.asset_pipeline._import_trimesh") as stl:
+                with self.assertRaisesRegex(ValueError, "rejected Tet10"):
+                    realize_fem_domain_mesh_asset_from_components_with_report(
+                        [Box((1e-6, 1e-6, 1e-6), name="body")],
+                        FEM(order=field_order, maximum_element_size=2e-7),
+                        study_universe=dict(mode="manual", size=[3e-6] * 3, airbox_hmax=4e-7),
+                        geometry_order=order,
+                    )
+                self.assertEqual(occ.call_args.kwargs["geometry_order"], order)
+                self.assertEqual(occ.call_args.kwargs["order"], field_order)
+                stl.assert_not_called()
+
+    def test_mixed_stl_and_cad_cannot_erase_the_curved_body(self):
+        for order in ("auto", "quadratic"):
+            with self.subTest(order=order), patch(
+                "fullmag.meshing.asset_pipeline._import_trimesh"
+            ) as stl:
+                with self.assertRaisesRegex(ValueError, "OCC-compatible CAD"):
+                    realize_fem_domain_mesh_asset_from_components_with_report(
+                        [Cylinder(2e-7, 5e-7), ImportedGeometry("surface.stl", name="facets")],
+                        FEM(order=1, maximum_element_size=2e-7),
+                        study_universe=dict(mode="manual", size=[3e-6] * 3, airbox_hmax=4e-7),
+                        geometry_order=order,
+                    )
+                stl.assert_not_called()
+
+    def test_embedded_geometry_and_explicit_non_cad_inputs(self):
+        mesh = linear_mesh()
+        candidate = occ_quadratic_candidate(FakeGmsh(), mesh, scale_to_m=1e-6)
+        curved = replace(mesh, quadratic_geometry=candidate)
+        with patch.object(MeshData, "load", return_value=curved):
+            self.assertIs(generate_mesh_from_file(
+                "saved.npz", 1e-7, geometry_order="quadratic"
+            ).quadratic_geometry, candidate)
+        with patch.object(MeshData, "load", return_value=mesh):
+            self.assertIs(generate_mesh_from_file("saved.json", 1e-7, geometry_order="auto"), mesh)
+            for source in ("saved.json", "facets.stl", "volume.vtk"):
+                with self.assertRaisesRegex(ValueError, "quadratic"):
+                    generate_mesh_from_file(source, 1e-7, geometry_order="quadratic")
+        with self.assertRaisesRegex(ValueError, "quadratic"):
+            generate_shared_domain_mesh_from_components([], hmax=1e-7, geometry_order="quadratic")
+        with self.assertRaisesRegex(ValueError, "geometry_order"):
+            generate_mesh_from_file("body.step", 1e-7, geometry_order="P2")
+        with self.assertRaisesRegex(ValueError, "quadratic"):
+            generate_mesh(Box((1., 1., 1.)), 0.1, geometry_order="quadratic",
+                          options=MeshOptions(mesh_strategy="swept_prism"))
+        for suffix in ("STEP", "stp", "igs", "iges", "brep", "stl", "npz"):
+            model = Translate(geometry=ImportedGeometry("solid." + suffix), offset=(0., 0., 1.))
+            self.assertFalse(is_occ_compatible([model]))
+            self.assertEqual(is_occ_compatible([model], allow_cad_imports=True),
+                             suffix not in {"stl", "npz"})
+
+    @unittest.skipUnless(importlib.util.find_spec("gmsh"), "Gmsh is optional")
+    def test_real_generators_dispatch_by_cad_independently_of_field_order(self):
+        box = Box((40e-9, 40e-9, 40e-9), name="box")
+        self.assertIsNone(generate_mesh(box, 12e-9, order=2, geometry_order="auto").quadratic_geometry)
+        cylinder = Cylinder(radius=20e-9, height=40e-9, name="magnet")
+        self.assertIsNone(generate_mesh(cylinder, 8e-9, order=2).quadratic_geometry)
+        mesh = generate_shared_domain_mesh_via_occ(
+            [cylinder], hmax=6e-9, order=1, geometry_order="auto",
+            airbox=AirboxOptions(size=(120e-9, 120e-9, 120e-9), center=(0., 0., 0.),
+                                 maximum_element_size=15e-9),
+        ).mesh
+        self.assertGreaterEqual(len(np.unique(mesh.element_markers)), 2)
+        q = mesh.quadratic_geometry.validate(mesh.nodes, mesh.elements, mesh.element_markers)
+        self.assertTrue(q.positive.all())
+        edges = mesh.quadratic_geometry.edges
+        self.assertGreater(np.linalg.norm(
+            mesh.quadratic_geometry.points_m - mesh.nodes[edges].mean(axis=1), axis=1
+        ).max(), 1e-12)
 
     @unittest.skipUnless(importlib.util.find_spec("gmsh"), "Gmsh is optional")
     def test_real_occ_sphere_and_surrounding_air_share_curved_interface(self):
