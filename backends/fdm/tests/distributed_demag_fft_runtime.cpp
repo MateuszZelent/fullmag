@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+void run_distributed_heun(int argc, char **argv);
+
 namespace {
 
 constexpr double kMu0 = 1.25663706212e-6;
@@ -67,9 +69,10 @@ int parse_integer(const std::string &option, const std::string &value) {
 void print_usage(const char *program) {
     std::printf(
         "Usage: %s [--gpus 1|2|4] [--size N] [--repetitions N]\n"
+        "       %s --llg --gpus 1|2|4 --nx N --ny N --steps K --warmup W\n"
         "  --size N uses a thin-film grid N x (N-7) x 1 (default 38 x 31).\n"
         "  --gpus 2 or 4 requires those visible, mutually P2P-capable CUDA devices.\n",
-        program);
+        program, program);
 }
 
 Options parse_options(int argc, char **argv) {
@@ -375,12 +378,15 @@ struct DeviceOverride {
 
 int main(int argc, char **argv) {
     try {
-        const Options options = parse_options(argc, argv);
+        const bool llg = argc > 1 && std::string(argv[1]) == "--llg";
+        const Options options = llg ? Options{} : parse_options(argc, argv);
         if (!fullmag_fdm_is_available()) {
             fail("no CUDA device is available; refusing to skip or use a CPU fallback");
         }
 
         DeviceOverride device_override;
+        if (llg || argc == 1) run_distributed_heun(argc, argv);
+        if (llg) return EXIT_SUCCESS;
         const Fixture fixture = make_fixture(options);
         const std::size_t cell_count = static_cast<std::size_t>(fixture.nx) * fixture.ny;
         auto handle = create_backend(fixture);

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -88,13 +89,15 @@ void transform_y(Part &p, int ny, int direction) {
 
 } // namespace
 
-// Owned only by a synchronous qualification run. All allocation, peer setup,
+// Owned by a dedicated Heun handle or a field-only run. Allocation, peer setup,
 // tensor distribution and planning precede the warm-up and timed evaluations.
 struct DistributedFFT2D {
     Context &ctx;
     const int ny, half;
     std::vector<Part> parts;
     bool enabled[4][4]{};
+    bool failed = false;
+    int peer_pairs = 0;
 
     DistributedFFT2D(Context &context, int count)
         : ctx(context), ny(ctx.fft_ny), half(ctx.fft_half_nx), parts(count) {}
@@ -154,6 +157,7 @@ struct DistributedFFT2D {
                     check(status, "enable FFT peer access");
                     enabled[i][j] = true;
                 }
+                ++peer_pairs;
             }
         }
     }
@@ -254,29 +258,27 @@ struct DistributedFFT2D {
 
 bool execute_distributed_fft_2d(Context &ctx, DistributedFFT2D &plan) {
     try {
+        if (plan.failed) throw std::runtime_error("distributed FFT failed earlier, recreate the handle");
         plan.convolve();
+        if (ctx.distributed_fft_2d == &plan) ++ctx.distributed_fft_evaluations;
         return true;
     } catch (const std::exception &e) {
+        // A partial redistribution may still be reading GPU 0. Drain all
+        // peers before releasing the step transaction or reusing its buffers.
+        plan.failed = true;
+        for (auto &p : plan.parts) {
+            if (p.stream && cudaSetDevice(p.device) == cudaSuccess)
+                cudaStreamSynchronize(p.stream);
+        }
         cudaSetDevice(0);
         ctx.last_error = e.what();
         return false;
     }
 }
 
-bool measure_demag_fft_2d(
-    fullmag_fdm_backend *handle, int devices, int parts, int repetitions,
-    double *out_xyz, double &seconds_per_field, std::string &error)
-{
-    error.clear();
-    seconds_per_field = 0;
-    if (!handle || !out_xyz || repetitions < 1 ||
-        (parts != 1 && parts != 2 && parts != 4) || (devices != 1 && devices != parts)) {
-        error = "expected a handle, output, positive repetitions and 1, 2 or 4 matching GPUs/parts";
-        return false;
-    }
-    auto &ctx = *reinterpret_cast<Context *>(handle);
+static bool validate_fft_setup(Context &ctx, int parts, std::string &error) {
     const auto &k = ctx.demag_kernel;
-    if (!ctx.last_error.empty() || !ctx.enable_demag || !ctx.has_demag_tensor_kernel ||
+    if (ctx.distributed_fft_2d || !ctx.last_error.empty() || !ctx.enable_demag || !ctx.has_demag_tensor_kernel ||
         !ctx.thin_film_2d_demag || ctx.nz != 1 || ctx.fft_nz != 1 ||
         ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE || ctx.has_multilayer_plan_v2 ||
         ctx.demag_z_slab_active || ctx.adaptive_graph_capture_active || ctx.gpu_workspace_step_active ||
@@ -305,6 +307,63 @@ bool measure_demag_fft_2d(
             return false;
         }
         check(cudaDeviceSynchronize(), "finish preparing primary demag workspace");
+        return true;
+    } catch (const std::exception &e) {
+        error = e.what();
+        return false;
+    }
+}
+
+bool enable_distributed_heun_2d(
+    fullmag_fdm_backend *handle, int devices, int parts, std::string &error)
+{
+    error.clear();
+    if (!handle || (parts != 2 && parts != 4) || (devices != 1 && devices != parts)) {
+        error = "expected a dedicated handle and two or four matching GPUs/parts, or one test GPU";
+        return false;
+    }
+    auto &ctx = *reinterpret_cast<Context *>(handle);
+    if (ctx.integrator != FULLMAG_FDM_INTEGRATOR_HEUN || ctx.static_field_probe ||
+        ctx.adaptive_enabled || ctx.step_count != 0 || ctx.accepted_step_pending) {
+        error = "distributed demag requires fixed-step Heun before the first step";
+        return false;
+    }
+    if (!validate_fft_setup(ctx, parts, error)) return false;
+    try {
+        auto plan = std::make_unique<DistributedFFT2D>(ctx, parts);
+        plan->prepare(devices);
+        context_invalidate_observables(ctx);
+        context_mark_gpu_workspace_setup_complete(ctx);
+        ctx.distributed_fft_peer_pairs = plan->peer_pairs;
+        ctx.distributed_fft_2d = plan.release();
+        return true;
+    } catch (const std::exception &e) {
+        error = e.what();
+        return false;
+    }
+}
+
+void release_distributed_fft_2d(Context &ctx) {
+    delete ctx.distributed_fft_2d;
+    ctx.distributed_fft_2d = nullptr;
+    ctx.distributed_fft_peer_pairs = 0;
+}
+
+bool measure_demag_fft_2d(
+    fullmag_fdm_backend *handle, int devices, int parts, int repetitions,
+    double *out_xyz, double &seconds_per_field, std::string &error)
+{
+    error.clear();
+    seconds_per_field = 0;
+    if (!handle || !out_xyz || repetitions < 1 ||
+        (parts != 1 && parts != 2 && parts != 4) || (devices != 1 && devices != parts)) {
+        error = "expected a handle, output, positive repetitions and 1, 2 or 4 matching GPUs/parts";
+        return false;
+    }
+    auto &ctx = *reinterpret_cast<Context *>(handle);
+    if (!validate_fft_setup(ctx, parts, error)) return false;
+    try {
+        const auto stream = context_compute_stream(ctx);
         DistributedFFT2D plan(ctx, parts == 1 ? 0 : parts);
         if (parts > 1) plan.prepare(devices);
         context_invalidate_observables(ctx);
