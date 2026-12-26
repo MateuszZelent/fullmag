@@ -1262,8 +1262,10 @@ if(FULLMAG_ENABLE_CUDA)
         COMMAND endpoint_cache_cuda_runtime)
 
     add_executable(fdm_distributed_demag_fft_runtime
-        tests/distributed_demag_fft_runtime.cpp)
-    target_link_libraries(fdm_distributed_demag_fft_runtime PRIVATE fullmag_fdm)
+        tests/distributed_demag_fft_runtime.cpp
+        tests/distributed_heun_runtime.cpp)
+    target_compile_definitions(fdm_distributed_demag_fft_runtime PRIVATE FULLMAG_HAS_CUDA=1)
+    target_link_libraries(fdm_distributed_demag_fft_runtime PRIVATE fullmag_fdm CUDA::cudart CUDA::cufft)
     add_test(NAME fdm_distributed_demag_fft_runtime
         COMMAND fdm_distributed_demag_fft_runtime)
 

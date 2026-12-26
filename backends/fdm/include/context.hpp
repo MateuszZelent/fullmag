@@ -128,6 +128,7 @@ struct ElastodynamicsDeviceWorkspace;
 } // namespace elastodynamics
 
 struct Context;
+struct DistributedFFT2D;
 
 enum class GpuTransportStageRole { Rhs, EndpointCandidate };
 
@@ -568,6 +569,10 @@ struct Context {
     bool has_region_mask = false;
     bool has_demag_tensor_kernel = false;
     bool thin_film_2d_demag = false;
+    // Private fixed-step Heun opt-in. Released before any primary FFT storage.
+    DistributedFFT2D *distributed_fft_2d = nullptr;
+    uint64_t distributed_fft_evaluations = 0;
+    int distributed_fft_peer_pairs = 0;
     // Active magnetic Z-slab [demag_z_min, demag_z_min + demag_z_span) when
     // all nonzero magnetic moments reside in a strict contiguous Z subset.
     bool demag_z_slab_active = false;

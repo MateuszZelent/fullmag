@@ -879,7 +879,7 @@ void launch_partition_tensor_fp64(
 }
 
 void launch_demag_field_fp64(Context &ctx) {
-    launch_demag_field_fp64_with_plan(ctx, nullptr);
+    launch_demag_field_fp64_with_plan(ctx, ctx.distributed_fft_2d);
 }
 
 void launch_demag_field_fp64_with_plan(Context &ctx, DistributedFFT2D *distributed) {

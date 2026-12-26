@@ -211,7 +211,9 @@ void demag_launches_use_one_forward_and_inverse_batch() {
         read_text_file(root / "gpu" / "cuda" / "interactions" / "demag_fp64.cu"),
         "void launch_demag_field_fp64(Context &ctx)");
     check(
-        default_fp64.find("launch_demag_field_fp64_with_plan(ctx, nullptr)") != std::string::npos &&
+        read_text_file(root / "include" / "context.hpp").find(
+            "DistributedFFT2D *distributed_fft_2d = nullptr;") != std::string::npos &&
+            default_fp64.find("launch_demag_field_fp64_with_plan(ctx, ctx.distributed_fft_2d)") != std::string::npos &&
             fp64.find("execute_distributed_fft_2d(ctx, *distributed)") != std::string::npos,
         "the stock launch must keep the distributed plan opt-in");
     check(
