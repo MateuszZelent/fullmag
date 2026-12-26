@@ -17,6 +17,7 @@ const FMMT_KIND_F64_U32: u8 = 1;
 
 #[derive(Debug, Deserialize)]
 struct MeshSummaryResource {
+    revision: Option<u64>,
     mesh_summary: Option<MeshSummaryPayload>,
 }
 
@@ -36,7 +37,18 @@ struct MeshActiveBuildResource {
 }
 
 #[derive(Debug, Deserialize)]
+struct MeshTopologyCounts {
+    node_count: u32,
+    element_count: u32,
+    boundary_face_count: u32,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct MeshSharedDomainManifestResource {
+    revision: Option<u64>,
+    topology_schema_version: Option<u8>,
+    topology_fingerprint: Option<String>,
+    topology_counts: Option<MeshTopologyCounts>,
     mesh_name: String,
     mesh_id: String,
     generation_id: Option<String>,
@@ -105,7 +117,7 @@ pub(crate) fn run_post_materialization_dev_smoke_tests(
         session_id
     );
 
-    let smoke_result = run_mesh_api_smoke_test();
+    let smoke_result = run_mesh_api_smoke_test(&execution_plan.backend_plan);
     match smoke_result {
         Ok(summary) => {
             let message = format!("Dev mesh API smoke test passed: {summary}");
@@ -122,7 +134,7 @@ pub(crate) fn run_post_materialization_dev_smoke_tests(
     }
 }
 
-fn run_mesh_api_smoke_test() -> Result<String> {
+fn run_mesh_api_smoke_test(plan: &BackendPlanIR) -> Result<String> {
     let scene = wait_for_json_resource::<AuthoringSceneResource, _>(
         "/v2/sessions/current/model/scene",
         "authoring scene",
@@ -152,9 +164,32 @@ fn run_mesh_api_smoke_test() -> Result<String> {
         "mesh shared-domain manifest",
         |manifest| !manifest.object_segments.is_empty(),
     )?;
-    let shared_topology = wait_for_binary_resource(
+    let summary_mesh = summary
+        .mesh_summary
+        .as_ref()
+        .ok_or_else(|| anyhow!("mesh summary missing after readiness wait"))?;
+    // The FMMT bytes do not carry a generation. Bind the live publication to
+    // the same identity as StageFemMeshAsset, without cloning its mesh payload.
+    let generation = match plan {
+        BackendPlanIR::Fem(plan) if plan.mesh.quadratic_geometry.is_some() => {
+            Some(fullmag_runner::fem_plan_mesh_generation_id(plan))
+        }
+        BackendPlanIR::FemEigen(plan) if plan.mesh.quadratic_geometry.is_some() => {
+            Some(fullmag_runner::fem_eigen_mesh_generation_id(plan))
+        }
+        _ => None,
+    };
+    validate_quadratic_publication(
+        &manifest,
+        summary_mesh,
+        summary.revision,
+        generation.as_deref(),
+    )?;
+    let shared_header = wait_for_topology(
         "/v2/sessions/current/meshing/meshes/shared-domain/topology",
         "mesh shared-domain topology",
+        &manifest,
+        None,
     )?;
 
     let scene_object_ids = scene
@@ -164,17 +199,12 @@ fn run_mesh_api_smoke_test() -> Result<String> {
         .collect::<BTreeSet<_>>();
     let object_id = resolve_smoke_object_id(&scene_object_ids, &manifest)?;
 
-    let object_topology = wait_for_binary_resource(
+    let object_header = wait_for_topology(
         &format!("/v2/sessions/current/meshing/meshes/objects/{object_id}/topology"),
         "mesh object topology",
+        &manifest,
+        Some(&object_id),
     )?;
-
-    let summary_mesh = summary
-        .mesh_summary
-        .as_ref()
-        .ok_or_else(|| anyhow!("mesh summary missing after readiness wait"))?;
-    let shared_header = parse_fmmt_header(&shared_topology)?;
-    let object_header = parse_fmmt_header(&object_topology)?;
 
     if shared_header.node_count == 0 || shared_header.element_count == 0 {
         bail!(
@@ -398,7 +428,118 @@ where
         .with_context(|| format!("timed out waiting for {label}"))
 }
 
-fn wait_for_binary_resource(path: &str, label: &str) -> Result<Vec<u8>> {
+fn validate_quadratic_publication(
+    manifest: &MeshSharedDomainManifestResource,
+    summary: &MeshSummaryPayload,
+    summary_revision: Option<u64>,
+    plan_generation: Option<&str>,
+) -> Result<()> {
+    if plan_generation.is_none() && manifest.topology_schema_version != Some(3) {
+        return Ok(());
+    }
+    let generation = plan_generation.context("unexpected quadratic mesh in live manifest")?;
+    if manifest.topology_schema_version != Some(3)
+        || manifest.generation_id.as_deref() != Some(generation)
+        || manifest.mesh_id != format!("{}:{generation}", manifest.mesh_name)
+    {
+        bail!("FMMT v3 manifest does not match planned mesh generation {generation}");
+    }
+    if summary_revision.is_none() || summary_revision != manifest.revision {
+        bail!("FMMT v3 summary and manifest have inconsistent mesh revisions");
+    }
+    let counts = manifest
+        .topology_counts
+        .as_ref()
+        .context("FMMT v3 manifest missing topology counts")?;
+    if counts.node_count as usize != summary.node_count
+        || counts.element_count as usize != summary.element_count
+        || counts.boundary_face_count as usize != summary.boundary_face_count
+    {
+        bail!("FMMT v3 summary and manifest topology counts disagree");
+    }
+    // current_fem_mesh_workspace still writes this display key to both
+    // summary IDs. It is not authoritative, even for equal-sized meshes.
+    let display_key = format!(
+        "{}:{}:{}",
+        manifest.mesh_name, summary.node_count, summary.element_count
+    );
+    for (id, canonical) in [
+        (summary.mesh_id.as_deref(), manifest.mesh_id.as_str()),
+        (summary.generation_id.as_deref(), generation),
+    ] {
+        if id.is_some_and(|id| id != canonical && id != display_key.as_str()) {
+            bail!("FMMT v3 summary is for a different mesh generation");
+        }
+    }
+    Ok(())
+}
+
+fn validate_topology_response(
+    header: &FmmtHeader,
+    manifest: &MeshSharedDomainManifestResource,
+    object_id: Option<&str>,
+    response_generation: Option<&str>,
+    topology_hash: Option<&str>,
+    etag: Option<&str>,
+) -> Result<()> {
+    if header.version != 3 && manifest.topology_schema_version != Some(3) {
+        return Ok(());
+    }
+    if header.version != 3 || manifest.topology_schema_version != Some(3) {
+        bail!("FMMT v3 topology version does not match the shared manifest");
+    }
+    let generation = manifest
+        .generation_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .context("FMMT v3 missing mesh generation")?;
+    if response_generation != Some(generation) {
+        bail!("FMMT v3 missing or stale domain generation header, expected {generation}");
+    }
+    let revision = manifest.revision.context("FMMT v3 missing mesh revision")?;
+    let hash = topology_hash.context("FMMT v3 missing mesh topology hash")?;
+    if !hash.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }) {
+        bail!("FMMT v3 invalid topology hash");
+    }
+    // Object subsets have a different hash, but the same parent generation
+    // and revision. The API includes all three in the representation ETag.
+    let scope = if let Some(id) = object_id {
+        format!("mesh-object-topology:{id}")
+    } else {
+        if Some(hash) != manifest.topology_fingerprint.as_deref() {
+            bail!("FMMT v3 shared topology hash differs from the manifest");
+        }
+        let counts = manifest
+            .topology_counts
+            .as_ref()
+            .context("FMMT v3 manifest missing topology counts")?;
+        if counts.node_count != header.node_count
+            || counts.element_count != header.element_count
+            || counts.boundary_face_count != header.boundary_face_count
+        {
+            bail!("FMMT v3 shared topology counts differ from the manifest");
+        }
+        "mesh-shared-domain-topology".to_owned()
+    };
+    let token = format!("fmmt3:{scope}:{generation}:{hash}:{revision}");
+    let expected = format!("\"{}\"", token.replace('\\', "\\\\").replace('"', "\\\""));
+    if etag != Some(expected.as_str()) {
+        bail!("FMMT v3 {scope} ETag does not match generation {generation} revision {revision}");
+    }
+    Ok(())
+}
+
+fn wait_for_topology(
+    path: &str,
+    label: &str,
+    manifest: &MeshSharedDomainManifestResource,
+    object_id: Option<&str>,
+) -> Result<FmmtHeader> {
     let deadline = Instant::now() + DEV_SMOKE_TIMEOUT;
     let url = format!("{}{}", api_base_url(), path);
     let mut last_error: Option<anyhow::Error> = None;
@@ -420,7 +561,18 @@ fn wait_for_binary_resource(path: &str, label: &str) -> Result<Vec<u8>> {
                     match response.error_for_status() {
                         Ok(()) => {
                             if !response.body.is_empty() {
-                                return Ok(response.body);
+                                let header = parse_fmmt_header(&response.body)
+                                    .with_context(|| format!("invalid {label}"))?;
+                                validate_topology_response(
+                                    &header,
+                                    manifest,
+                                    object_id,
+                                    response.header("x-fullmag-domain-generation-id"),
+                                    response.header("x-fullmag-mesh-topology-hash"),
+                                    response.header("etag"),
+                                )
+                                .with_context(|| format!("invalid {label} identity"))?;
+                                return Ok(header);
                             }
                             last_error =
                                 Some(anyhow!("{label} responded with an empty binary payload"));
@@ -459,7 +611,7 @@ fn parse_fmmt_header(bytes: &[u8]) -> Result<FmmtHeader> {
 
     match bytes[4] {
         1 => parse_fmmt_v1_header(bytes),
-        2 => parse_fmmt_v2_header(bytes),
+        2 | 3 => parse_fmmt_csr_header(bytes),
         version => bail!("unsupported FMMT version {version}"),
     }
 }
@@ -470,13 +622,13 @@ fn parse_fmmt_v1_header(bytes: &[u8]) -> Result<FmmtHeader> {
     let boundary_face_count = u32::from_le_bytes(bytes[16..20].try_into().expect("slice length"));
     let element_marker_count = u32::from_le_bytes(bytes[20..24].try_into().expect("slice length"));
     let boundary_marker_count = u32::from_le_bytes(bytes[24..28].try_into().expect("slice length"));
-    let expected_len = FMMT_HEADER_LEN
-        + node_count as usize * 3 * std::mem::size_of::<f64>()
-        + element_count as usize * 4 * std::mem::size_of::<u32>()
-        + boundary_face_count as usize * 3 * std::mem::size_of::<u32>()
-        + element_marker_count as usize * std::mem::size_of::<u32>()
-        + boundary_marker_count as usize * std::mem::size_of::<u32>();
-    if bytes.len() != expected_len {
+    let expected_len = FMMT_HEADER_LEN as u64
+        + u64::from(node_count) * 24
+        + u64::from(element_count) * 16
+        + u64::from(boundary_face_count) * 12
+        + u64::from(element_marker_count) * 4
+        + u64::from(boundary_marker_count) * 4;
+    if bytes.len() as u64 != expected_len {
         bail!(
             "FMMT byte-length mismatch: expected {}, got {}",
             expected_len,
@@ -495,10 +647,11 @@ fn parse_fmmt_v1_header(bytes: &[u8]) -> Result<FmmtHeader> {
     })
 }
 
-fn parse_fmmt_v2_header(bytes: &[u8]) -> Result<FmmtHeader> {
+fn parse_fmmt_csr_header(bytes: &[u8]) -> Result<FmmtHeader> {
+    let version = bytes[4];
     if bytes.len() < FMMT_V2_HEADER_LEN {
         bail!(
-            "FMMT v2 buffer too short: got {} bytes, need at least {}",
+            "FMMT v{version} buffer too short: got {} bytes, need at least {}",
             bytes.len(),
             FMMT_V2_HEADER_LEN
         );
@@ -519,26 +672,26 @@ fn parse_fmmt_v2_header(bytes: &[u8]) -> Result<FmmtHeader> {
         ("facet", facet_ordinal_count, boundary_face_count),
     ] {
         if count != 0 && count != expected {
-            bail!("FMMT v2 {label} global ordinal count must be zero or {expected}, got {count}");
+            bail!("FMMT v{version} {label} global ordinal count must be zero or {expected}, got {count}");
         }
     }
     if header_len != FMMT_V2_HEADER_LEN || !header_len.is_multiple_of(8) {
         bail!(
-            "FMMT v2 header length must be {} and 8-byte aligned, got {}",
+            "FMMT v{version} header length must be {} and 8-byte aligned, got {}",
             FMMT_V2_HEADER_LEN,
             header_len
         );
     }
     if element_marker_count != 0 && element_marker_count != element_count {
         bail!(
-            "FMMT v2 cell marker count must be zero or {}, got {}",
+            "FMMT v{version} cell marker count must be zero or {}, got {}",
             element_count,
             element_marker_count
         );
     }
     if boundary_marker_count != 0 && boundary_marker_count != boundary_face_count {
         bail!(
-            "FMMT v2 facet marker count must be zero or {}, got {}",
+            "FMMT v{version} facet marker count must be zero or {}, got {}",
             boundary_face_count,
             boundary_marker_count
         );
@@ -546,13 +699,13 @@ fn parse_fmmt_v2_header(bytes: &[u8]) -> Result<FmmtHeader> {
 
     let position_count = (node_count as usize)
         .checked_mul(3)
-        .ok_or_else(|| anyhow!("FMMT v2 position count overflow"))?;
+        .ok_or_else(|| anyhow!("FMMT v{version} position count overflow"))?;
     let cell_offset_count = (element_count as usize)
         .checked_add(1)
-        .ok_or_else(|| anyhow!("FMMT v2 cell offset count overflow"))?;
+        .ok_or_else(|| anyhow!("FMMT v{version} cell offset count overflow"))?;
     let facet_offset_count = (boundary_face_count as usize)
         .checked_add(1)
-        .ok_or_else(|| anyhow!("FMMT v2 facet offset count overflow"))?;
+        .ok_or_else(|| anyhow!("FMMT v{version} facet offset count overflow"))?;
     let mut offset = header_len;
     let positions = fmmt_v2_section(&mut offset, position_count, 8, "positions")?;
     let cell_types = fmmt_v2_section(&mut offset, element_count as usize, 4, "cell types")?;
@@ -594,6 +747,30 @@ fn parse_fmmt_v2_header(bytes: &[u8]) -> Result<FmmtHeader> {
             fmmt_v2_section(&mut offset, count as usize, 8, label)?;
         }
     }
+    // V3 retains the full v2 layout including optional global ordinals.
+    // Prove the exact aligned length before any indexing or scratch allocation.
+    let geometry = if version == 3 {
+        let edges = read_u32(bytes, 48);
+        if bytes[6..8] != [0; 2] || bytes[52..64] != [0; 12] {
+            bail!("FMMT v3 nonzero flags or reserved header bytes");
+        }
+        if node_count < 4
+            || edges < 6
+            || u64::from(edges) > 6 * u64::from(element_count)
+            || u64::from(boundary_face_count) > 4 * u64::from(element_count)
+            || node_count.checked_add(edges).is_none()
+            || element_count.checked_mul(4) != Some(cell_connectivity_count)
+            || boundary_face_count.checked_mul(3) != Some(facet_connectivity_count)
+        {
+            bail!("FMMT v3 inconsistent Tet4/Tri3 connectivity or geometry edge count");
+        }
+        Some((
+            fmmt_v2_section(&mut offset, edges as usize, 8, "geometry edges")?,
+            fmmt_v2_section(&mut offset, edges as usize, 24, "geometry points")?,
+        ))
+    } else {
+        None
+    };
     if bytes.len() != offset {
         bail!(
             "FMMT byte-length mismatch: expected {}, got {}",
@@ -612,9 +789,9 @@ fn parse_fmmt_v2_header(bytes: &[u8]) -> Result<FmmtHeader> {
         node_count,
         |code| match code {
             1 => Some(4),
-            2 => Some(6),
-            3 => Some(5),
-            4 => Some(8),
+            2 if version == 2 => Some(6),
+            3 if version == 2 => Some(5),
+            4 if version == 2 => Some(8),
             _ => None,
         },
     )?;
@@ -627,14 +804,25 @@ fn parse_fmmt_v2_header(bytes: &[u8]) -> Result<FmmtHeader> {
         node_count,
         |code| match code {
             1 => Some(3),
-            2 => Some(4),
+            2 if version == 2 => Some(4),
             _ => None,
         },
     )?;
-    validate_fmmt_v2_codes(bytes, &facet_roles, "facet role", 1..=3)?;
+    if let Some((edges, points)) = geometry {
+        validate_fmmt_v2_codes(bytes, &facet_roles, "facet role", 1..=2)?;
+        validate_fmmt_v2_positions(bytes, &points).context("FMMT v3 invalid geometry point")?;
+        validate_fmmt_v3_support(
+            node_count,
+            &bytes[cell_nodes],
+            &bytes[facet_nodes],
+            &bytes[edges],
+        )?;
+    } else {
+        validate_fmmt_v2_codes(bytes, &facet_roles, "facet role", 1..=3)?;
+    }
 
     Ok(FmmtHeader {
-        version: 2,
+        version,
         node_count,
         element_count,
         boundary_face_count,
@@ -642,6 +830,87 @@ fn parse_fmmt_v2_header(bytes: &[u8]) -> Result<FmmtHeader> {
         boundary_marker_count,
         cell_type_counts: counts,
     })
+}
+
+fn validate_fmmt_v3_support(
+    node_count: u32,
+    cells: &[u8],
+    facets: &[u8],
+    edges: &[u8],
+) -> Result<()> {
+    // All slices are bounded by the verified response and the exact CSR
+    // lengths. Search the wire table in place instead of expanding six edges
+    // and four faces for every tetrahedron into mesh-sized hash sets.
+    let edge_count = edges.len() / 8;
+    let edge_at = |row: usize| [read_u32(edges, row * 8), read_u32(edges, row * 8 + 4)];
+    let mut previous = None;
+    for row in 0..edge_count {
+        let [a, b] = edge_at(row);
+        if a >= b || b >= node_count || previous.is_some_and(|pair| pair >= [a, b]) {
+            bail!("FMMT v3 invalid or unsorted geometry edge at row {row}");
+        }
+        previous = Some([a, b]);
+    }
+
+    let mut seen = Vec::new();
+    seen.try_reserve_exact(edge_count)
+        .context("FMMT v3 edge coverage allocation failed")?;
+    seen.resize(edge_count, false);
+    let mut marked = Vec::new();
+    marked
+        .try_reserve_exact(facets.len() / 12)
+        .context("FMMT v3 marked face allocation failed")?;
+    for raw in facets.chunks_exact(12) {
+        let mut face = [read_u32(raw, 0), read_u32(raw, 4), read_u32(raw, 8)];
+        face.sort_unstable();
+        marked.push((face, false));
+    }
+    marked.sort_unstable();
+    if marked.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        bail!("FMMT v3 repeated Tri3 facet");
+    }
+
+    for (cell, raw) in cells.chunks_exact(16).enumerate() {
+        let mut vertices = [
+            read_u32(raw, 0),
+            read_u32(raw, 4),
+            read_u32(raw, 8),
+            read_u32(raw, 12),
+        ];
+        vertices.sort_unstable();
+        let [a, b, c, d] = vertices;
+        if a == b || b == c || c == d {
+            bail!("FMMT v3 repeated vertex in Tet4 cell {cell}");
+        }
+        for key in [[a, b], [a, c], [a, d], [b, c], [b, d], [c, d]] {
+            let (mut lo, mut hi) = (0, edge_count);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if edge_at(mid) < key {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo == edge_count || edge_at(lo) != key {
+                bail!("FMMT v3 missing geometry edge {key:?} of Tet4 cell {cell}");
+            }
+            seen[lo] = true;
+        }
+        // Three existing edges alone do not prove that a face exists.
+        for face in [[a, b, c], [a, b, d], [a, c, d], [b, c, d]] {
+            if let Ok(index) = marked.binary_search_by_key(&face, |entry| entry.0) {
+                marked[index].1 = true;
+            }
+        }
+    }
+    if seen.contains(&false) {
+        bail!("FMMT v3 geometry edge outside the Tet4 mesh");
+    }
+    if marked.iter().any(|entry| !entry.1) {
+        bail!("FMMT v3 marked Tri3 facet is not a Tet4 face");
+    }
+    Ok(())
 }
 
 fn fmmt_v2_section(
@@ -653,11 +922,11 @@ fn fmmt_v2_section(
     let start = offset
         .checked_add(7)
         .map(|value| value & !7)
-        .ok_or_else(|| anyhow!("FMMT v2 {label} alignment overflow"))?;
+        .ok_or_else(|| anyhow!("FMMT {label} alignment overflow"))?;
     let end = element_count
         .checked_mul(bytes_per_element)
         .and_then(|byte_len| start.checked_add(byte_len))
-        .ok_or_else(|| anyhow!("FMMT v2 {label} byte-length overflow"))?;
+        .ok_or_else(|| anyhow!("FMMT {label} byte-length overflow"))?;
     *offset = end;
     Ok(start..end)
 }
@@ -666,7 +935,7 @@ fn validate_fmmt_v2_positions(bytes: &[u8], positions: &Range<usize>) -> Result<
     for (index, raw) in bytes[positions.clone()].chunks_exact(8).enumerate() {
         let value = f64::from_le_bytes(raw.try_into().expect("position value length"));
         if !value.is_finite() {
-            bail!("FMMT v2 contains non-finite position at scalar index {index}");
+            bail!("FMMT contains non-finite position at scalar index {index}");
         }
     }
     Ok(())
@@ -684,22 +953,22 @@ fn validate_fmmt_v2_csr(
     let entity_count = types.len() / 4;
     let connectivity_count = nodes.len() / 4;
     if read_section_u32(bytes, offsets, 0) != 0 {
-        bail!("FMMT v2 {label} offsets must start at zero");
+        bail!("FMMT {label} offsets must start at zero");
     }
 
     let mut counts = [0u32; 4];
     for ordinal in 0..entity_count {
         let code = read_section_u32(bytes, types, ordinal);
         let expected_arity = arity(code)
-            .ok_or_else(|| anyhow!("FMMT v2 contains unknown {label} type code {code}"))?;
+            .ok_or_else(|| anyhow!("FMMT contains unknown {label} type code {code}"))?;
         let start = read_section_u32(bytes, offsets, ordinal) as usize;
         let end = read_section_u32(bytes, offsets, ordinal + 1) as usize;
         if end < start || end > connectivity_count {
-            bail!("FMMT v2 {label} {ordinal} has invalid CSR range {start}..{end}");
+            bail!("FMMT {label} {ordinal} has invalid CSR range {start}..{end}");
         }
         if end - start != expected_arity {
             bail!(
-                "FMMT v2 {label} {ordinal} has arity {}, expected {}",
+                "FMMT {label} {ordinal} has arity {}, expected {}",
                 end - start,
                 expected_arity
             );
@@ -710,13 +979,13 @@ fn validate_fmmt_v2_csr(
     let terminal = read_section_u32(bytes, offsets, entity_count) as usize;
     if terminal != connectivity_count {
         bail!(
-            "FMMT v2 {label} terminal offset {terminal} does not match connectivity count {connectivity_count}"
+            "FMMT {label} terminal offset {terminal} does not match connectivity count {connectivity_count}"
         );
     }
     for ordinal in 0..connectivity_count {
         let node = read_section_u32(bytes, nodes, ordinal);
         if node >= node_count {
-            bail!("FMMT v2 {label} connectivity contains out-of-range node {node}");
+            bail!("FMMT {label} connectivity contains out-of-range node {node}");
         }
     }
     Ok(counts)
@@ -731,7 +1000,7 @@ fn validate_fmmt_v2_codes(
     for index in 0..section.len() / 4 {
         let code = read_section_u32(bytes, section, index);
         if !allowed.contains(&code) {
-            bail!("FMMT v2 contains unknown {label} code {code}");
+            bail!("FMMT contains unknown {label} code {code}");
         }
     }
     Ok(())
@@ -959,6 +1228,222 @@ mod tests {
         }
     }
 
+    // Two tetrahedra with a common triangular face and nine distinct edges.
+    // These offsets are independent of the decoder, without global ordinals.
+    const V3_EDGES: usize = 312;
+    const V3_POINTS: usize = 384;
+
+    fn quadratic_fmmt_v3_payload(ordinals: bool) -> Vec<u8> {
+        let count = if ordinals { 2 } else { 0 };
+        let mut bytes = b"FMMT\x03\x01\0\0".to_vec();
+        append_u32_section(&mut bytes, &[5, 2, 2, 8, 6, 2, 2, 64, count, count, 9]);
+        bytes.resize(64, 0);
+        append_f64_section(
+            &mut bytes,
+            &[0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., -1.],
+        );
+        append_u32_section(&mut bytes, &[1, 1]);
+        append_u32_section(&mut bytes, &[0, 4, 8]);
+        append_u32_section(&mut bytes, &[0, 1, 2, 3, 0, 2, 1, 4]);
+        append_u32_section(&mut bytes, &[1, 1]);
+        append_u32_section(&mut bytes, &[1, 2]);
+        append_u32_section(&mut bytes, &[0, 3, 6]);
+        append_u32_section(&mut bytes, &[0, 1, 3, 2, 1, 0]);
+        append_u32_section(&mut bytes, &[1, 2]);
+        append_u32_section(&mut bytes, &[7, 8]);
+        if ordinals {
+            for id in [16u64, 21, 33, 72] {
+                bytes.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+        append_u32_section(
+            &mut bytes,
+            &[0, 1, 0, 2, 0, 3, 0, 4, 1, 2, 1, 3, 1, 4, 2, 3, 2, 4],
+        );
+        append_f64_section(
+            &mut bytes,
+            &[
+                0.5, -0.05, 0., 0., 0.5, 0., 0., 0., 0.5, 0., 0., -0.5, 0.5, 0.5, 0.,
+                0.5, 0., 0.5, 0.5, 0., -0.5, 0., 0.5, 0.5, 0., 0.5, -0.5,
+            ],
+        );
+        bytes
+    }
+
+    fn assert_v3_corrupt(offset: usize, value: u32, message: &str) {
+        let mut bytes = quadratic_fmmt_v3_payload(false);
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        let err = parse_fmmt_header(&bytes).unwrap_err();
+        assert!(err.to_string().contains(message), "{offset}: {err:#}");
+    }
+
+    #[test]
+    fn parse_fmmt_header_accepts_complete_v3_geometry() {
+        for ordinals in [false, true] {
+            let bytes = quadratic_fmmt_v3_payload(ordinals);
+            assert_eq!(bytes.len(), if ordinals { 632 } else { 600 });
+            let header = parse_fmmt_header(&bytes).expect("complete quadratic topology");
+            assert_eq!(header.version, 3);
+            assert_eq!(header.node_count, 5);
+            assert_eq!(header.cell_type_counts, [2, 0, 0, 0]);
+            assert_eq!(header.boundary_face_count, 2);
+        }
+    }
+
+    #[test]
+    fn parse_fmmt_header_rejects_malformed_v3_headers_and_lengths() {
+        let mut bytes = quadratic_fmmt_v3_payload(true);
+        for end in 0..bytes.len() {
+            assert!(
+                parse_fmmt_header(&bytes[..end]).is_err(),
+                "accepted {end} bytes"
+            );
+        }
+        bytes.push(0);
+        assert!(parse_fmmt_header(&bytes).is_err());
+        for index in [6, 7, 52, 55, 59, 63] {
+            let mut bytes = quadratic_fmmt_v3_payload(false);
+            bytes[index] = 1;
+            assert!(parse_fmmt_header(&bytes).is_err());
+        }
+        for (offset, value) in [(8, u32::MAX), (20, 7), (24, 5), (48, 0), (48, u32::MAX)] {
+            assert_v3_corrupt(offset, value, "inconsistent");
+        }
+        assert_v3_corrupt(36, 56, "header length");
+        assert_v3_corrupt(40, 1, "global ordinal count");
+        assert_v3_corrupt(32, 1, "marker count");
+        assert_v3_corrupt(48, 8, "byte-length mismatch");
+        // Large internally plausible counts must fail before any allocation.
+        let mut tiny = quadratic_fmmt_v3_payload(false);
+        tiny.truncate(64);
+        for (offset, value) in [
+            (12, 100_000_000u32),
+            (20, 400_000_000),
+            (28, 0),
+            (48, 500_000_000),
+        ] {
+            tiny[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert!(parse_fmmt_header(&tiny).is_err());
+    }
+
+    #[test]
+    fn parse_fmmt_header_rejects_wrong_v3_edge_support_and_coordinates() {
+        for (offset, value) in [(0, 1), (12, 1), (12, 4), (28, 5)] {
+            assert_v3_corrupt(V3_EDGES + offset, value, "invalid or unsorted");
+        }
+        for offset in [64, V3_POINTS, V3_POINTS + 208] {
+            let mut bytes = quadratic_fmmt_v3_payload(false);
+            bytes[offset..offset + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+            assert!(parse_fmmt_header(&bytes).is_err());
+        }
+        // Both wrong tables remain sorted and have exactly the declared length.
+        let mut missing = quadratic_fmmt_v3_payload(false);
+        missing[48..52].copy_from_slice(&8u32.to_le_bytes());
+        missing.drain(V3_POINTS - 8..V3_POINTS);
+        missing.truncate(missing.len() - 24);
+        let err = parse_fmmt_header(&missing).unwrap_err();
+        assert!(err.to_string().contains("missing geometry edge"), "{err:#}");
+
+        let mut extra = quadratic_fmmt_v3_payload(false);
+        extra[48..52].copy_from_slice(&10u32.to_le_bytes());
+        extra.splice(
+            V3_POINTS..V3_POINTS,
+            3u32.to_le_bytes().into_iter().chain(4u32.to_le_bytes()),
+        );
+        append_f64_section(&mut extra, &[0., 0., 0.]);
+        let err = parse_fmmt_header(&extra).unwrap_err();
+        assert!(err.to_string().contains("outside the Tet4 mesh"), "{err:#}");
+    }
+
+    #[test]
+    fn parse_fmmt_header_rejects_invalid_v3_surface_or_csr() {
+        assert_v3_corrupt(184, 2, "unknown cell type");
+        assert_v3_corrupt(196, 3, "arity");
+        assert_v3_corrupt(208, 1, "repeated vertex");
+        assert_v3_corrupt(212, 5, "out-of-range node");
+        assert_v3_corrupt(240, 2, "unknown facet type");
+        assert_v3_corrupt(248, 3, "unknown facet role");
+        assert_v3_corrupt(260, 2, "arity");
+        assert_v3_corrupt(272, 4, "not a Tet4 face");
+        assert_v3_corrupt(284, 3, "repeated Tri3 facet");
+
+        // All edges of [2,3,4] exist, but no tetrahedron contains that face.
+        let mut cells = Vec::new();
+        let mut facets = Vec::new();
+        let mut edges = Vec::new();
+        append_u32_section(&mut cells, &[0, 1, 2, 3, 0, 1, 2, 4, 0, 1, 3, 4]);
+        append_u32_section(&mut facets, &[2, 3, 4]);
+        append_u32_section(
+            &mut edges,
+            &[0, 1, 0, 2, 0, 3, 0, 4, 1, 2, 1, 3, 1, 4, 2, 3, 2, 4, 3, 4],
+        );
+        let err = super::validate_fmmt_v3_support(5, &cells, &facets, &edges).unwrap_err();
+        assert!(err.to_string().contains("not a Tet4 face"), "{err:#}");
+    }
+
+    #[test]
+    fn v3_topology_requires_same_generation_revision_and_hash() {
+        use super::{validate_quadratic_publication, validate_topology_response};
+        let header = parse_fmmt_header(&quadratic_fmmt_v3_payload(false)).unwrap();
+        let shared_hash = format!("sha256:{}", "a".repeat(64));
+        let subset_hash = format!("sha256:{}", "b".repeat(64));
+        let mut manifest = super::MeshSharedDomainManifestResource {
+            mesh_name: "mesh".into(),
+            mesh_id: "mesh:41".into(),
+            generation_id: Some("41".into()),
+            revision: Some(12),
+            topology_schema_version: Some(3),
+            topology_fingerprint: Some(shared_hash.clone()),
+            topology_counts: Some(super::MeshTopologyCounts {
+                node_count: 5,
+                element_count: 2,
+                boundary_face_count: 2,
+            }),
+            ..Default::default()
+        };
+        let mut summary = super::MeshSummaryPayload {
+            mesh_id: Some("mesh:5:2".into()),
+            generation_id: Some("mesh:5:2".into()),
+            domain_mesh_mode: None,
+            node_count: 5,
+            element_count: 2,
+            boundary_face_count: 2,
+        };
+        validate_quadratic_publication(&manifest, &summary, Some(12), Some("41")).unwrap();
+        for (revision, generation) in [(11, Some("41")), (12, Some("40")), (12, None)] {
+            assert!(validate_quadratic_publication(
+                &manifest,
+                &summary,
+                Some(revision),
+                generation,
+            )
+            .is_err());
+        }
+        summary.generation_id = Some("40".into());
+        assert!(validate_quadratic_publication(&manifest, &summary, Some(12), Some("41")).is_err());
+        let shared = format!("\"fmmt3:mesh-shared-domain-topology:41:{shared_hash}:12\"");
+        let object = format!("\"fmmt3:mesh-object-topology:bar:41:{subset_hash}:12\"");
+        let stale = format!("\"fmmt3:mesh-object-topology:bar:41:{subset_hash}:11\"");
+        let bar = Some("bar");
+        let check = |id: Option<&str>, generation: Option<&str>, hash: &str, tag: &str| {
+            validate_topology_response(&header, &manifest, id, generation, Some(hash), Some(tag))
+        };
+        check(None, Some("41"), &shared_hash, &shared).unwrap();
+        check(bar, Some("41"), &subset_hash, &object).unwrap();
+        assert!(check(None, Some("41"), &subset_hash, &shared).is_err());
+        assert!(check(bar, Some("40"), &subset_hash, &object).is_err());
+        assert!(check(bar, None, &subset_hash, &object).is_err());
+        assert!(check(bar, Some("41"), &subset_hash, &stale).is_err());
+        assert!(check(bar, Some("41"), &shared_hash, &object).is_err());
+        assert!(check(Some("other"), Some("41"), &subset_hash, &object).is_err());
+        let legacy = parse_fmmt_header(&mixed_fmmt_v2_payload()).unwrap();
+        assert!(validate_topology_response(&legacy, &manifest, None, None, None, None).is_err());
+        manifest.topology_schema_version = Some(2);
+        validate_topology_response(&legacy, &manifest, None, None, None, None).unwrap();
+        assert!(validate_topology_response(&header, &manifest, None, None, None, None).is_err());
+    }
+
     #[test]
     fn resolve_smoke_object_prefers_manifest_parts_and_scene_overlap() {
         let scene_ids = ["body".to_string(), "other".to_string()]
@@ -983,6 +1468,7 @@ mod tests {
                 element_count: 1,
                 boundary_face_count: 4,
             }],
+            ..Default::default()
         };
         let object_id = resolve_smoke_object_id(&scene_ids, &manifest).expect("object id");
         assert_eq!(object_id, "body");
@@ -1027,6 +1513,7 @@ mod tests {
                     boundary_face_count: 23,
                 },
             ],
+            ..Default::default()
         };
 
         let summary_line = super::format_mesh_api_smoke_summary(

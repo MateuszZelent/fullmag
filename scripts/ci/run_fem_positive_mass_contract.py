@@ -494,6 +494,11 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "frequency_response::p2_tests::mapped_dg0_response_matches_dense_gilbert_fields_and_absorption",
         )),
         (("fullmag-cli", "--features", "fem-gpu", "--bin", "fullmag"), (
+            "dev_smoke::tests::parse_fmmt_header_accepts_complete_v3_geometry",
+            "dev_smoke::tests::parse_fmmt_header_rejects_malformed_v3_headers_and_lengths",
+            "dev_smoke::tests::parse_fmmt_header_rejects_wrong_v3_edge_support_and_coordinates",
+            "dev_smoke::tests::parse_fmmt_header_rejects_invalid_v3_surface_or_csr",
+            "dev_smoke::tests::v3_topology_requires_same_generation_revision_and_hash",
             "orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer",
             "orchestrator::tests::mapped_p1_dg0_with_unavailable_modal_certificate_cannot_feed_eigenmodes",
             "orchestrator::tests::p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge",

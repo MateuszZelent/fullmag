@@ -231,6 +231,13 @@ jobs:
           fi
           cat "$ABL_EVIDENCE/browser.log"
           test "$(cat "$ABL_EVIDENCE/browser.exit")" = 0
+          if [[ "$ABL_BACKEND" == quadratic-geometry ]]; then
+            # The dev launcher logs mesh publication failures without exiting.
+            if grep -F 'Dev mesh API smoke test failed:' "$ABL_EVIDENCE/launcher.log"; then
+              exit 1
+            fi
+            grep -F 'Dev mesh API smoke test passed:' "$ABL_EVIDENCE/launcher.log"
+          fi
       - name: Preserve screenshots and measured field evidence
         if: always()
         uses: actions/upload-artifact@v7
