@@ -477,3 +477,252 @@ fn c02_reject_bad_table_or_ambiguous_source() {
     let e = crate::iec_spacer::resolve(&p, &p.couplings[0], &[1e-16], None).unwrap_err();
     assert!(e.reasons[0].contains("temperature"));
 }
+
+fn c03_map(p: &mut ProblemIR) -> &mut fullmag_ir::IecThicknessMapIR {
+    let CouplingParametersIR::InterlayerExchangeTable { binding, .. } =
+        &mut p.couplings[0].parameters
+    else {
+        panic!("table required")
+    };
+    binding
+        .spacer
+        .as_mut()
+        .unwrap()
+        .thickness_map
+        .get_or_insert_with(|| fullmag_ir::IecThicknessMapIR {
+            version: "ru_thickness_map.v1".into(),
+            interpolation: "piecewise_constant".into(),
+            x_m: vec![-5e-9, 0., 5e-9],
+            y_m: vec![-5e-9, 0., 5e-9],
+            values_m: vec![vec![0.6e-9, 0.8e-9], vec![1e-9, 1.2e-9]],
+        })
+}
+
+fn c03_resolve(p: &ProblemIR) -> fullmag_ir::ResolvedFdmInterlayerCouplingIR {
+    let fullmag_ir::BackendPlanIR::FdmMultilayer(plan) = crate::plan(p).unwrap().backend_plan
+    else {
+        panic!("expected multilayer FDM")
+    };
+    plan.interlayer_couplings.into_iter().next().unwrap()
+}
+
+#[test]
+fn c03_yx_bins_edge_ownership_reload_reversal_and_identity() {
+    let mut p = tabulated_ru();
+    let map = c03_map(&mut p);
+    for (x, y, d) in [
+        (-5., -5., 0.6e-9),
+        (0., -5., 0.8e-9),
+        (-5., 0., 1e-9),
+        (0., 0., 1.2e-9),
+        (5., 5., 1.2e-9),
+    ] {
+        assert_eq!(map.thickness_at([x * 1e-9, y * 1e-9]), Some(d));
+    }
+    let c = c03_resolve(&p);
+    let s = c.spacer.as_ref().unwrap();
+    let summary = s.spatial.as_ref().unwrap();
+    assert!(s.table.is_none());
+    assert_eq!(summary.sampling, "fdm_overlap_center");
+    assert_eq!(summary.sample_count, 4);
+    assert_eq!(summary.shape_yx, [2, 2]);
+    assert_eq!(summary.j1_range_j_per_m2, [-5e-4, 5e-4]);
+    assert_eq!(summary.j2_range_j_per_m2, [-2e-4, 2e-4]);
+    for (&id, sample) in c.lower_cell_ids.iter().zip(&c.local_samples) {
+        let i = (id % 4) as usize;
+        assert_eq!(sample.j1_j_per_m2, [-5e-4, -2.5e-4, 2.5e-4, 5e-4][i]);
+        assert_eq!(sample.j2_j_per_m2, [-1e-4, -2e-4, 0., 2e-4][i]);
+    }
+    let mut q: ProblemIR = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+    let pair = &mut q.couplings[0];
+    std::mem::swap(&mut pair.source, &mut pair.target);
+    assert_eq!(c03_resolve(&q), c);
+    c03_map(&mut q).values_m[1][0] = 0.8e-9;
+    let changed = c03_resolve(&q).spacer.unwrap().spatial.unwrap();
+    assert_ne!(summary.map_sha256, changed.map_sha256);
+    assert_ne!(summary.samples_sha256, changed.samples_sha256);
+    assert_eq!(summary.law_sha256, changed.law_sha256);
+    table_law(&mut p).points[0].j2 = 4e-4;
+    let law = c03_resolve(&p).spacer.unwrap().spatial.unwrap();
+    assert_eq!(summary.map_sha256, law.map_sha256);
+    assert_ne!(summary.law_sha256, law.law_sha256);
+    assert_ne!(summary.samples_sha256, law.samples_sha256);
+    let validate =
+        |v: &[fullmag_ir::IecSampleIR]| fullmag_ir::validate_iec_samples(v, Some(s), 4, 1);
+    assert!(validate(&c.local_samples).is_ok());
+    assert!(validate(&c.local_samples[1..]).is_err());
+    let mut bad = c.local_samples.clone();
+    bad[0].j2_j_per_m2 = f64::NAN;
+    assert!(validate(&bad).is_err());
+}
+
+#[test]
+fn c03_bilinear_interpolates_d_before_j_even_across_a_knot() {
+    let mut p = tabulated_ru();
+    let m = c03_map(&mut p);
+    m.interpolation = "bilinear".into();
+    m.x_m.remove(1);
+    m.y_m.remove(1);
+    m.values_m = vec![vec![0.6e-9, 1.2e-9], vec![0.6e-9, 1.2e-9]];
+    let c = c03_resolve(&p);
+    for (&id, sample) in c.lower_cell_ids.iter().zip(&c.local_samples) {
+        // X at 1/4 and 3/4. Interpolating endpoint J1 directly would give ±2.5e-4.
+        let (d, j1, j2) = if id % 2 == 0 {
+            (0.75e-9, -3.125e-4, -1.75e-4)
+        } else {
+            (1.05e-9, 3.125e-4, 0.5e-4)
+        };
+        assert!((sample.thickness_m - d).abs() < 1e-23);
+        assert!((sample.j1_j_per_m2 - j1).abs() < 1e-17);
+        assert!((sample.j2_j_per_m2 - j2).abs() < 1e-17);
+    }
+}
+
+#[test]
+fn c03_reject_invalid_ambiguous_or_incomplete_maps() {
+    for case in 0..11 {
+        let mut p = tabulated_ru();
+        let m = c03_map(&mut p);
+        match case {
+            0 => m.version = "ru_thickness_map.v0".into(),
+            1 => m.interpolation = "nearest".into(),
+            2 => m.values_m[0].clear(),
+            3 => m.x_m[1] = m.x_m[0],
+            4 => m.y_m[1] = f64::NAN,
+            5 => m.values_m[0][0] = f64::INFINITY,
+            6 => m.values_m[1][1] = 1.21e-9,
+            7 => m.x_m[0] = -4.9e-9, // all centres inside, but incomplete overlap
+            8 => m.y_m[2] = 4.9e-9,
+            9 => {
+                let map = m.clone();
+                p = physical_spacer();
+                let CouplingParametersIR::InterlayerExchange {
+                    binding: Some(b), ..
+                } = &mut p.couplings[0].parameters
+                else {
+                    unreachable!()
+                };
+                b.spacer.as_mut().unwrap().thickness_map = Some(map);
+            }
+            _ => {
+                m.x_m.push(6e-9);
+                for row in &mut m.values_m {
+                    row.push(0.5e-9);
+                } // unused outside calibration
+            }
+        }
+        assert!(
+            crate::plan(&p).is_err(),
+            "accepted malformed C03 map {case}"
+        );
+    }
+}
+
+#[test]
+fn c03_shifted_masked_grid_uses_overlap_centres() {
+    use crate::iec_spatial::{resolve_spatial, Interface};
+    let mut p = tabulated_ru();
+    let m = c03_map(&mut p);
+    m.interpolation = "bilinear".into();
+    m.x_m = vec![2e-9, 10e-9];
+    m.y_m = vec![0., 4e-9];
+    m.values_m = vec![vec![0.6e-9, 1e-9]; 2];
+    let map = m.clone();
+    let mut layers = fdm_layers();
+    for (i, l) in layers.iter_mut().enumerate() {
+        l.native_grid = [2, 1, 1];
+        l.native_origin = [i as f64 * 2e-9, 0., i as f64 * 2e-9];
+        l.native_cell_size = [5e-9, 4e-9, 1e-9];
+        l.native_active_mask = None;
+    }
+    layers[1].native_active_mask = Some(vec![true, false]);
+    let (a, b, areas) = resolve_z_facing_pair_cells(
+        &layers[0],
+        &layers[1],
+        BoxFaceSelectorIR::Top,
+        BoxFaceSelectorIR::Bottom,
+    )
+    .unwrap();
+    let (meta, v) = resolve_spatial(
+        table_law(&mut p),
+        &map,
+        Interface::Fdm {
+            layers: [&layers[0], &layers[1]],
+            ids: [&a, &b],
+        },
+    )
+    .unwrap();
+    assert_eq!(meta.sample_count, 2);
+    // Upper active cell [2,7] nm intersects the lower cells at [2,5] and [5,7].
+    for ((&i, s), area) in a.iter().zip(v).zip(areas) {
+        let expected = if i == 0 {
+            (0.675e-9, 12e-18)
+        } else {
+            (0.8e-9, 8e-18)
+        };
+        assert!((s.thickness_m - expected.0).abs() < 1e-23);
+        assert!((area - expected.1).abs() < 1e-30);
+    }
+}
+
+#[test]
+fn c03_fem_integrates_xy_in_dunavant_order_and_checks_both_traces() {
+    use crate::iec_spatial::{resolve_spatial, Interface};
+    let mut mesh = super::tests::fem_m21_v3_spacer_problem()
+        .geometry_assets
+        .unwrap()
+        .fem_domain_mesh_asset
+        .unwrap()
+        .mesh
+        .unwrap();
+    mesh.nodes = [0., 1e-9]
+        .into_iter()
+        .flat_map(|z| [[0., 0., z], [1e-9, 0., z], [0., 1e-9, z]])
+        .collect();
+    let mut p = tabulated_ru();
+    let m = c03_map(&mut p);
+    m.interpolation = "bilinear".into();
+    m.x_m = vec![0., 1e-9];
+    m.y_m = vec![0., 1e-9];
+    // d = 0.8 + 0.1*x + 0.1*x*y in nm. The entire triangle lies on one law segment.
+    m.values_m = vec![vec![0.8e-9, 0.9e-9], vec![0.8e-9, 1e-9]];
+    let map = m.clone();
+    let law = table_law(&mut p);
+    let resolve = |mesh: &fullmag_ir::MeshIR, map: &fullmag_ir::IecThicknessMapIR| {
+        resolve_spatial(
+            law,
+            map,
+            Interface::Fem {
+                mesh,
+                minus: &[[0, 1, 2]],
+                plus: &[[3, 4, 5]],
+            },
+        )
+    };
+    let (meta, v) = resolve(&mesh, &map).unwrap();
+    assert_eq!(meta.sample_count, 6);
+    assert_eq!(meta.sampling, "fem_dunavant6");
+    assert!(v[1].thickness_m > v[2].thickness_m && v[2].thickness_m > v[0].thickness_m);
+    assert!(v[3].thickness_m > v[5].thickness_m && v[5].thickness_m > v[4].thickness_m);
+    // On the unit right triangle mean(x)=1/3 and mean(xy)=1/12.
+    let mean = |f: fn(&fullmag_ir::IecSampleIR) -> f64| {
+        v.iter()
+            .enumerate()
+            .map(|(i, s)| {
+                f(s) * if i < 3 {
+                    0.109951743655322
+                } else {
+                    0.223381589678011
+                }
+            })
+            .sum::<f64>()
+    };
+    let u = (1. / 3. + 1. / 12.) / 2.;
+    assert!((mean(|s| s.j1_j_per_m2) - (-2.5e-4 + 5e-4 * u)).abs() < 1e-17);
+    assert!((mean(|s| s.j2_j_per_m2) - (-2e-4 + 2e-4 * u)).abs() < 1e-17);
+    let mut clipped = map.clone();
+    clipped.y_m[1] = 0.95e-9;
+    assert!(resolve(&mesh, &clipped).is_err());
+    mesh.nodes[4][0] -= 0.01e-9;
+    assert!(resolve(&mesh, &map).is_err());
+}

@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/interactions/inter-region-couplings.md",
-    "reviewed_revision": "d8e7de57d67306d246bc192940218d523c6d7d71"
+    "reviewed_revision": "b7f8a8511a2730086b57c1834bb26c6a56eca358"
   },
   "backend_matrix": [
     {
@@ -93,6 +93,24 @@
       "responsibility": "Runs the CPU and GPU checks for constant and tabulated coupling."
     },
     {
+      "id": "iec-spatial",
+      "path": "crates/fullmag-ir/src/iec_map.rs",
+      "symbol": "IecThicknessMapIR",
+      "responsibility": "Validate the spatial grid and interpolate local thickness."
+    },
+    {
+      "id": "iec-sampling",
+      "path": "crates/fullmag-plan/src/iec_spatial.rs",
+      "symbol": "resolve_spatial",
+      "responsibility": "Sample each overlap or quadrature point and record the coefficient ranges."
+    },
+    {
+      "id": "iec-map-example",
+      "path": "examples/rkky_ru_map.py",
+      "symbol": "ru_map",
+      "responsibility": "Set up a varying Ru spacer in a Py bilayer."
+    },
+    {
       "id": "iec-table-law",
       "path": "crates/fullmag-ir/src/iec_table.rs",
       "symbol": "IecTableIR",
@@ -181,7 +199,7 @@
         "si_unit": "$1$",
         "validation": "One iec_table.v1 Ru series. Excludes J1 and J2.",
         "meaning": "Thickness-dependent bilinear and biquadratic exchange",
-        "backend_support": "Uniform physical Ru spacer in FDM and FEM on CPU and GPU",
+        "backend_support": "Physical Ru spacer in FDM and FEM on CPU and GPU",
         "problem_ir": "parameters.law"
       },
       {
@@ -223,6 +241,16 @@
         "meaning": "Nonmagnetic material label for the spacer",
         "backend_support": "FDM and FEM on CPU and GPU with an eligible pair",
         "problem_ir": "parameters.binding.spacer.material"
+      },
+      {
+        "python": "spacer_thickness_map",
+        "type": "dict | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "Requires law and an explicit Ru spacer. Cover the full active interface.",
+        "meaning": "Local effective thickness in global XY",
+        "backend_support": "Planar FDM and certified FEM on CPU and GPU",
+        "problem_ir": "parameters.binding.spacer.thickness_map"
       },
       {
         "python": "spacer_thickness_m",

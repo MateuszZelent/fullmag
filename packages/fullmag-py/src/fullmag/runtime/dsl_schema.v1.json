@@ -17284,7 +17284,8 @@
           "kind": "positional_or_keyword",
           "meaning": "Optional ru_thickness_map.v1 grid in global XY (m). Interpolate thickness before applying the Ru law.",
           "name": "spacer_thickness_map",
-          "required": false
+          "required": false,
+          "unit": "m"
         }
       ],
       "summary": "Authoring object for bilinear + biquadratic interlayer exchange (§3.2).",
@@ -46759,9 +46760,12 @@
           "control": "expression",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Optional ru_thickness_map.v1 grid in global XY (m). Interpolate thickness before applying the Ru law.",
+          "meaning": "Local effective thickness in global XY",
           "name": "spacer_thickness_map",
-          "required": false
+          "problem_ir": "parameters.binding.spacer.thickness_map",
+          "required": false,
+          "unit": "m",
+          "validation": "Requires law and an explicit Ru spacer. Cover the full active interface."
         },
         {
           "annotation": "str | None",
@@ -56625,6 +56629,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "2382c879ca4887b1d52ebd3b8e1dc9d10fbeb677b5ce1b7122aa41c4906000e8",
+  "schema_sha256": "8d36efdb80eea5eb4c5925e95ff04c530a9a47c756dcbab00cb3afb7c811cb4a",
   "schema_version": "dsl_schema.v1"
 }
