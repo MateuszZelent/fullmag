@@ -26,10 +26,10 @@ static_assert(alignof(fullmag_fem_charge_transport_request_v1) == 8);
 static_assert(offsetof(fullmag_fem_charge_transport_request_v1, mesh) == 48);
 static_assert(offsetof(
     fullmag_fem_charge_transport_request_v1,
-    charge_conductivity_spm_per_element) == 280);
+    charge_conductivity_spm_per_element) == 312);
 static_assert(offsetof(
     fullmag_fem_charge_transport_request_v1,
-    dirichlet_boundary_attributes) == 320);
+    dirichlet_boundary_attributes) == 352);
 static_assert(sizeof(fullmag_fem_charge_transport_result_v1) == 1392);
 static_assert(alignof(fullmag_fem_charge_transport_result_v1) == 8);
 static_assert(offsetof(

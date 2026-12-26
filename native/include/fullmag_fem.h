@@ -1541,8 +1541,8 @@ static_assert(sizeof(fullmag_fem_prepared_closed_loop_binding_v2) == 136, "prepa
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_material_part_v2) == 32, "prepared part ABI");
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_observation_face_v2) == 40, "prepared observation face ABI");
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_observation_v2) == 48, "prepared observation ABI");
-static_assert(sizeof(fullmag_fem_prepared_closed_loop_request_v2) == 608, "prepared request ABI");
-static_assert(sizeof(fullmag_fem_prepared_closed_loop_oersted_request_v2) == 672, "prepared Oersted ABI");
+static_assert(sizeof(fullmag_fem_prepared_closed_loop_request_v2) == 640, "prepared request ABI");
+static_assert(sizeof(fullmag_fem_prepared_closed_loop_oersted_request_v2) == 704, "prepared Oersted ABI");
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_source_snapshot_result_v2) == 1336, "prepared source outer ABI");
 static_assert(offsetof(fullmag_fem_prepared_closed_loop_source_snapshot_result_v2, canonical_balance_certificate_bytes) == 1312, "prepared certificate pointer ABI");
 #endif
@@ -1602,7 +1602,7 @@ typedef struct {
 static_assert(sizeof(fullmag_fem_surface_rt0_work_limits_v1) == 272, "surface limits ABI");
 static_assert(sizeof(fullmag_fem_surface_rt0_tolerances_v1) == 88, "surface tolerances ABI");
 static_assert(sizeof(fullmag_fem_surface_rt0_options_v1) == 368, "surface options ABI");
-static_assert(sizeof(fullmag_fem_prepared_closed_loop_rt0_surface_request_v1) == 1008, "surface request ABI");
+static_assert(sizeof(fullmag_fem_prepared_closed_loop_rt0_surface_request_v1) == 1040, "surface request ABI");
 static_assert(sizeof(fullmag_fem_prepared_closed_loop_rt0_surface_result_v1) == 2072, "surface result ABI");
 static_assert(offsetof(fullmag_fem_prepared_closed_loop_rt0_surface_result_v1, evidence_json) == 1792, "surface evidence pointer ABI");
 #endif

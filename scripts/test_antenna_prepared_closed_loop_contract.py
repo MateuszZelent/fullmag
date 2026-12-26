@@ -44,8 +44,12 @@ def guarded_write(ranges,storage):
 class PreparedContract(unittest.TestCase):
     def test_header_abi_sizes_and_offsets(self):
         get,_=structures(HEADER.read_text(encoding='utf-8'))
-        sizes={'binding':136,'material_part':32,'observation_face':40,'observation':48,'request':608,'oersted_request':672,'source_snapshot_result':1336}
+        sizes={'binding':136,'material_part':32,'observation_face':40,'observation':48,'request':640,'oersted_request':704,'source_snapshot_result':1336}
         for suffix,size in sizes.items():self.assertEqual(c.sizeof(get('fullmag_fem_prepared_closed_loop_'+suffix+'_v2')),size)
+        self.assertEqual(c.sizeof(get('fullmag_fem_prepared_closed_loop_rt0_surface_request_v1')),1040)
+        base=get('fullmag_fem_charge_transport_request_v1')
+        self.assertEqual(base.charge_conductivity_spm_per_element.offset,312)
+        self.assertEqual(base.dirichlet_boundary_attributes.offset,352)
         outer=get('fullmag_fem_prepared_closed_loop_source_snapshot_result_v2')
         self.assertEqual(outer.canonical_balance_certificate_bytes.offset,1312)
         self.assertEqual(outer.prepared_execution_digest.offset,728)

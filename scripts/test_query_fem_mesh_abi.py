@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import re
 import struct
 import sys
 
@@ -14,6 +15,26 @@ assert SPEC is not None and SPEC.loader is not None
 query = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = query
 SPEC.loader.exec_module(query)
+
+
+def test_embedded_mesh_size_assertions_match_across_the_native_header_and_rust():
+    # A nested mesh also changes the size of its enclosing request.
+    root = SCRIPT.parents[1]
+    header = (root / "native/include/fullmag_fem.h").read_text(encoding="utf-8")
+    binding = (root / "crates/fullmag-fem-sys/src/lib.rs").read_text(encoding="utf-8")
+    native = dict(re.findall(
+        r"static_assert\(\s*sizeof\((fullmag_fem_\w+)\)\s*==\s*(\d+)", header
+    ))
+    rust = dict(re.findall(
+        r"size_of::<(fullmag_fem_\w+)>\(\)\s*(?:==|,)\s*(\d+)", binding
+    ))
+    shared = native.keys() & rust.keys()
+    assert {
+        "fullmag_fem_prepared_closed_loop_request_v2",
+        "fullmag_fem_prepared_closed_loop_oersted_request_v2",
+        "fullmag_fem_prepared_closed_loop_rt0_surface_request_v1",
+    } <= shared
+    assert {name: native[name] for name in shared} == {name: rust[name] for name in shared}
 
 
 def record(*, mesh_version=3, mesh_size=264, offset_index=None, fingerprint=None) -> bytes:
