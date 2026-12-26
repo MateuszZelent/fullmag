@@ -5908,6 +5908,10 @@ fn current_fem_mesh_workspace(
             "order": fe_order,
             "hmax": hmax,
             "node_count": mesh.nodes.len(),
+            "geometry_order": problem.backend_policy.discretization_hints.as_ref()
+                .and_then(|hints| hints.fem.as_ref())
+                .and_then(|hints| hints.geometry_order),
+            "resolved_geometry_order": if mesh.quadratic_geometry.is_some() { 2 } else { 1 },
             "element_count": mesh.cell_count(),
             "boundary_face_count": mesh.facet_count(),
             "bounds_min": bounds_min,
@@ -7498,6 +7502,7 @@ fn apply_current_fem_overrides(
             Some(fem) => fem.hmax = hmax,
             None => {
                 hints.fem = Some(FemHintsIR {
+                    geometry_order: None,
                     gpu_bb_preconditioner: None,
                     order: 1,
                     hmax,
@@ -7622,6 +7627,23 @@ fn completed_quasistatic_state(
     fullmag_runner::mechanical_equilibrium::capture_quasistatic(
         plan, last, &result.final_magnetization, directory, run_id, stage_id,
     ).map_err(|error| anyhow!(error.message))
+}
+
+/// A stored quadratic mesh without an authored request still needs curved coordinates.
+fn remesh_geometry_request(
+    problem: &ProblemIR, plan: &fullmag_ir::FemPlanIR,
+) -> (u32, Option<fullmag_ir::FemGeometryOrderIR>) {
+    let order = problem.backend_policy.discretization_hints.as_ref()
+        .and_then(|hints| hints.fem.as_ref())
+        .and_then(|fem| fem.geometry_order)
+        .or_else(|| plan.mesh.quadratic_geometry.as_ref()
+            .map(|_| fullmag_ir::FemGeometryOrderIR::Quadratic));
+    let connectivity = problem.problem_meta.runtime_metadata.get("mesh_workflow")
+        .and_then(|workflow| workflow.pointer("/fem/order"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(if order.is_some() { 1 } else { plan.fe_order });
+    (connectivity, order)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7944,6 +7966,9 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
             ),
         );
         previous_solve_summary = current_solve_summary;
+        if fem_plan.mesh.quadratic_geometry.is_some() {
+            return Err(anyhow!("Adaptive solution transfer requires linear geometry. No mesh was replaced."));
+        }
         let remesh_result = invoke_adaptive_remesh_full(
             &geometry_entry,
             remesh_hmax,
@@ -11763,7 +11788,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 );
 
                 let geometry_entry = stages[0].ir.geometry.entries.first().cloned();
-                let fe_order = fem_plan.fe_order;
+                let (connectivity_order, geometry_order) = remesh_geometry_request(&stages[0].ir, fem_plan);
                 let mut current_hmax = fem_plan.hmax;
                 let shared_domain_remesh = matches!(
                     fem_plan.domain_mesh_mode,
@@ -11807,7 +11832,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                                 &body_material_fields,
                                 &geometry_object_ids,
                                 current_hmax,
-                                fe_order,
+                                connectivity_order,
+                                geometry_order,
                                 &serde_json::json!({"compute_quality": true}),
                                 None,
                             )
@@ -11815,7 +11841,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             invoke_remesh_full(
                                 &geom,
                                 current_hmax,
-                                fe_order,
+                                connectivity_order,
+                                geometry_order,
                                 &serde_json::json!({"compute_quality": true}),
                                 None,
                             )
@@ -11919,7 +11946,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                                             } else {
                                                 fem_plan.mesh_source.as_deref()
                                             },
-                                            fe_order,
+                                            fem_plan.fe_order,
                                             current_hmax,
                                             "waiting_for_compute",
                                             stages[0]
@@ -21387,6 +21414,7 @@ mod tests {
         let mut stage = frequency_response_relaxed_stage();
         stage.ir.backend_policy.discretization_hints.as_mut().unwrap().fem =
             Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 order: 2, hmax: 1e-8, mesh: None, demag_solver_policy: None, gpu_bb_preconditioner: None,
             });
         let source = super::ContinuationSource::FemP2 {
@@ -22973,6 +23001,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 order: 2, hmax: 1e-8, mesh: None, demag_solver_policy: None, gpu_bb_preconditioner: None,
             }),
             hybrid: None,

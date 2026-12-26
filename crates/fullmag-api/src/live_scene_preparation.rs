@@ -6318,6 +6318,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
             fdm: None, hybrid: None,
             fem: Some(FemHintsIR {
+                    geometry_order: None,
                     gpu_bb_preconditioner: None,
                     order: 1,
                     hmax: 2e-9,

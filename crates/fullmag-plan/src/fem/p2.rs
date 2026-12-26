@@ -25,7 +25,7 @@ pub(super) fn validate_request(problem: &ProblemIR) -> Result<bool, PlanError> {
         .is_some_and(|order| order.as_u64() != Some(1))
     {
         return Err(reject(
-            "requires linear geometry (mesh_workflow.fem.order=1). Set study.fem_magnetization_order(2) separately",
+            "requires Tet4 connectivity (mesh_workflow.fem.order=1). Set study.fem_magnetization_order(2) separately",
         ));
     }
     if problem.backend_policy.requested_backend != BackendTarget::Fem

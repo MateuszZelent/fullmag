@@ -348,6 +348,7 @@ pub(crate) fn scene_has_automatic_mesh(scene: &SceneDocument) -> bool {
 }
 
 const AUTOMATIC_MESH_STUDY_KEYS: &[&str] = &[
+    "fem_geometry_order",
     "automatic_mesh",
     "shared_domain_mesh_source",
     "pbc",
@@ -581,6 +582,9 @@ pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value,
         "mesh_name": MESH_NAME,
         "mesh_options": options,
     });
+    if let Some(order) = scene.study.fem_geometry_order {
+        payload["geometry_order"] = json!(order);
+    }
     if has_cad_selection(scene) {
         payload["geometry_material_ids"] = cad_material_ids(scene);
     }
@@ -932,6 +936,7 @@ pub(crate) fn bind_reused_geometry_to_inputs(
         let metadata = &problem.problem_meta.runtime_metadata;
         recipes.push(json!({
             "order": hints.order,
+            "geometry_order": hints.geometry_order,
             "hmax": hints.hmax,
             "mesh": hints.mesh,
             "geometries": problem.geometry.entries,
@@ -1204,6 +1209,8 @@ fn geometry_mesh_publication(
             "backend": "fem",
             "source_kind": "geometry_only_shared_domain",
             "order": provenance.get("order"),
+            "geometry_order": provenance.get("geometry_order"),
+            "resolved_geometry_order": if mesh.quadratic_geometry.is_some() { 2 } else { 1 },
             "hmax": hmax,
             "node_count": mesh.nodes.len(),
             "element_count": mesh.cell_count(),
@@ -2130,6 +2137,32 @@ mod tests {
         assert_eq!(snapshot["regions"][0]["region_id"], "a:core");
         assert_eq!(snapshot["mesh_interfaces"], payload["mesh_interfaces"]);
         assert_eq!(snapshot["mesh_interfaces"][0]["interface_id"], "ab");
+    }
+
+    #[test]
+    fn geometry_order_reaches_both_build_paths_and_invalidates_reuse() {
+        let mut scene: SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "objects": [{
+                "id": "a", "name": "First", "role": "magnet", "material_ref": "",
+                "geometry": {"geometry_kind": "Sphere", "geometry_params": {"radius": 5e-8}}
+            }],
+            "study": {"requested_backend": "fem"},
+            "universe": {"mode": "manual", "size": [3e-7, 3e-7, 3e-7]}
+        })).unwrap();
+        let initial = geometry_only_mesh_payload(&scene).unwrap();
+        assert!(initial.get("geometry_order").is_none());
+        let hash = mesh_input_sha256(&scene, &initial);
+        scene.study.fem_geometry_order = Some(fullmag_ir::FemGeometryOrderIR::Auto);
+        let payload = geometry_only_mesh_payload(&scene).unwrap();
+        assert_eq!(payload["geometry_order"], "auto");
+        assert_eq!(payload["order"], 1);
+        assert_ne!(hash, mesh_input_sha256(&scene, &payload));
+        let automatic = automatic_mesh_scene_input(&scene).unwrap();
+        assert_eq!(automatic["study"]["fem_geometry_order"], "auto");
+        let before = crate::scene_mesh_signature(&scene);
+        scene.study.fem_magnetization_order = Some(2);
+        assert_eq!(before, crate::scene_mesh_signature(&scene));
     }
 
     #[test]

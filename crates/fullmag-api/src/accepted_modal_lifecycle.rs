@@ -617,6 +617,7 @@ mod tests {
                 projection_policy: None,
             }),
             fem: Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,

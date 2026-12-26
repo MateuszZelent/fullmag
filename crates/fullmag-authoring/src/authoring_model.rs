@@ -552,6 +552,9 @@ fn discretization_payload(scene: &SceneDocument) -> Value {
     if let Some(order) = scene.study.fem_magnetization_order {
         object.insert("fem_magnetization_order".to_string(), json!(order));
     }
+    if let Some(order) = scene.study.fem_geometry_order {
+        object.insert("fem_geometry_order".to_string(), json!(order));
+    }
     if let Some(resources) = scene.study.compute_resources.as_ref() {
         object.insert(
             "compute_resources".to_string(),

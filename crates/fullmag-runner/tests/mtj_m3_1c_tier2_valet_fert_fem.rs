@@ -803,6 +803,7 @@ fn build_bilayer_column_problem(
             discretization_hints: Some(DiscretizationHintsIR {
                 fdm: None,
                 fem: Some(FemHintsIR {
+                    geometry_order: None,
                     gpu_bb_preconditioner: None,
                     order: 1,
                     hmax: lx,
@@ -1777,6 +1778,7 @@ fn build_d40nm_pmtj_cylinder_problem(
             discretization_hints: Some(DiscretizationHintsIR {
                 fdm: None,
                 fem: Some(FemHintsIR {
+                    geometry_order: None,
                     gpu_bb_preconditioner: None,
                     order: 1,
                     hmax: 4.0e-9,

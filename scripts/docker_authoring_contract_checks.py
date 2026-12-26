@@ -215,10 +215,12 @@ def _woodpile_commands():
     return {
         'woodpile-quadratic-geometry': tuple(
             (*discover, 'packages/fullmag-py/tests', '-p', pattern)
-            for pattern in ('test_gmsh_quadratic.py', 'test_quadratic*.py')
+            for pattern in ('test_gmsh_quadratic.py', 'test_quadratic*.py', 'test_fem_geometry_order.py',
+                            'test_geometry_mesh_build.py')
         ),
         'woodpile-quadratic-geometry-rust': (
             (*cargo, 'fullmag-ir', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
+             'mesh_hints::multilayer_contract_tests::geometry_order_survives_without_changing_the_solver_order',
              'quadratic_geometry::tests::topology_hashes_match_python_and_preserve_linear_identity',
              'quadratic_geometry::tests::material_and_air_share_edges_across_wire_and_reordering',
              'quadratic_geometry::tests::concatenation_offsets_indices_and_keeps_affine_parts_straight',
@@ -233,6 +235,16 @@ def _woodpile_commands():
              'native_fem::tests::runner_mesh_pack_borrows_complete_lagrange_geometry_in_si',
              'native_fem::steady_transport::tests::moving_only_an_edge_changes_solver_and_transport_identities',
              'native_fem::mesh_preparation::tests::runner_preparation_tracks_geometry_independently_of_field_order'),
+            (*cargo, 'fullmag-authoring', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
+             'adapters::tests::geometry_order_survives_scene_draft_and_overrides',
+             'region_revisions::tests::geometry_order_invalidates_the_mesh_and_dependent_state'),
+            (*cargo, 'fullmag-plan', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
+             'tests::fem_planner_rejects_unqualified_quadratic_operators_before_flattening'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '-j1', '--',
+             '--test-threads=1', '--exact', '--nocapture',
+             'live_geometry_mesh_build::tests::geometry_order_reaches_both_build_paths_and_invalidates_reuse',
+             'router_v2::handlers::model::script_authoring::tests::script_authoring_routes::fem_geometry_order_patch_has_a_distinct_binding'),
         ),
         'woodpile-meshing-contracts': (*tests, (*discover, 'tests/fem_woodpile_validation', '-p', 'test_qualify.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_reference.py'),

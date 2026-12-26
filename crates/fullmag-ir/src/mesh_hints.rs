@@ -1338,6 +1338,15 @@ impl FdmMultilayerPlanIR {
     }
 }
 
+/// Coordinate interpolation on the common FEM mesh. Field order is independent.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FemGeometryOrderIR {
+    Auto,
+    Linear,
+    Quadratic,
+}
+
 /// Per-run GPU projected-gradient BB direction policy. `Auto` retains intent.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1367,6 +1376,8 @@ impl FemGpuBbPreconditionerIR {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FemHintsIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry_order: Option<FemGeometryOrderIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_bb_preconditioner: Option<FemGpuBbPreconditionerIR>,
     pub order: u32,
     pub hmax: f64,
@@ -1380,6 +1391,25 @@ pub struct FemHintsIR {
 mod multilayer_contract_tests {
     use super::*;
     use crate::plan::FdmGridCertificateIR;
+
+    #[test]
+    fn geometry_order_survives_without_changing_the_solver_order() {
+        for order in ["auto", "linear", "quadratic"] {
+            let input = serde_json::json!({"order":2, "hmax":1e-8, "geometry_order":order});
+            let decoded: FemHintsIR = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(decoded.order, 2);
+            assert_eq!(serde_json::to_value(decoded).unwrap(), input);
+        }
+        let legacy: FemHintsIR = serde_json::from_value(serde_json::json!({
+            "order":1, "hmax":1e-8,
+        })).unwrap();
+        assert!(serde_json::to_value(legacy).unwrap().get("geometry_order").is_none());
+        for invalid in [serde_json::json!(2), serde_json::json!("high")] {
+            assert!(serde_json::from_value::<FemHintsIR>(serde_json::json!({
+                "order":1, "hmax":1e-8, "geometry_order":invalid
+            })).is_err());
+        }
+    }
 
     #[test]
     fn gpu_bb_policy_round_trip_and_native_ids_are_explicit() {

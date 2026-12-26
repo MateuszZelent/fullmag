@@ -69,7 +69,10 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
 
         scope = 'woodpile-quadratic-geometry'
         commands = authoring.WOODPILE_COMMANDS[scope]
-        self.assertEqual([cmd[-1] for cmd in commands], ['test_gmsh_quadratic.py', 'test_quadratic*.py'])
+        self.assertEqual([cmd[-1] for cmd in commands], [
+            'test_gmsh_quadratic.py', 'test_quadratic*.py', 'test_fem_geometry_order.py',
+            'test_geometry_mesh_build.py',
+        ])
         for cmd in commands:
             self.assertIn('FULLMAG_RUN_GMSH_TESTS=1', cmd)
             self.assertIn('unittest', cmd)
@@ -81,20 +84,25 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                                       (real + skipped, ok, 1), (real + ok, skipped, 1)):
             with self.subTest(first=first, last=last):
                 results = [subprocess.CompletedProcess([], 0, stdout=b'', stderr=err)
-                           for err in (first, last)]
+                           for err in (first, last, ok, ok)]
                 self._check_quadratic_scope(scope, results, expected, native=False)
 
     def test_quadratic_rust_checks_match_the_package_and_require_every_exact_case(self):
         import docker_authoring_contract_checks as authoring
 
         scope = 'woodpile-quadratic-geometry-rust'
-        ir, runner = authoring.WOODPILE_COMMANDS[scope]
+        commands = authoring.WOODPILE_COMMANDS[scope]
+        ir, runner, scene, plan, api = commands
+        self.assertIn('fullmag-authoring', scene)
+        self.assertIn('fullmag-plan', plan)
+        self.assertIn('fullmag-api', api)
+        self.assertIn('FULLMAG_RUNTIME_SERVICE_CONFIG', api)
         self.assertIn('fullmag-ir', ir)
         self.assertIn('fullmag-runner', runner)
         self.assertIn('fem-gpu', runner)
         self.assertIn('FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib', runner)
         results = []
-        for cmd in (ir, runner):
+        for cmd in commands:
             self.assertIn('--locked', cmd)
             self.assertIn('--exact', cmd)
             cases = cmd[cmd.index('--nocapture') + 1:]

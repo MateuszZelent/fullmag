@@ -480,6 +480,15 @@ class SweptMeshControls:
 # ---------------------------------------------------------------------------
 # FEM discretization hints
 # ---------------------------------------------------------------------------
+FemGeometryOrder = Literal["auto", "linear", "quadratic"]
+
+
+def validate_fem_geometry_order(order: object) -> FemGeometryOrder:
+    if not isinstance(order, str) or order not in ("auto", "linear", "quadratic"):
+        raise ValueError("fem_geometry_order must be 'auto', 'linear', or 'quadratic'")
+    return order
+
+
 def validate_fem_magnetization_order(order: object) -> Literal[1, 2]:
     if isinstance(order, bool) or not isinstance(order, Integral) or order not in (1, 2):
         raise ValueError("fem_magnetization_order must be the integer 1 (P1) or 2 (P2)")
@@ -491,10 +500,11 @@ class FEM:
     """FEM mesh controls and an optional study-wide magnetization space.
 
     The historical ``order`` input still describes the meshing request. An
-    explicit ``magnetization_order`` changes the solver space on linear cells.
+    explicit ``magnetization_order`` changes the solver space independently of geometry.
 
     Attributes:
-        magnetization_order: Global P1 (1) or P2 (2) magnetization on Tet4 geometry.
+        magnetization_order: Global P1 (1) or P2 (2) magnetization with Tet4 connectivity.
+        geometry_order: Coordinate map for all FEM domains (auto, linear or quadratic).
     """
 
     order: int
@@ -503,6 +513,7 @@ class FEM:
     demag_solver_policy: FemLinearSolverPolicy | None = None
     gpu_bb_preconditioner: str | None = None
     magnetization_order: Literal[1, 2] | None = None
+    geometry_order: FemGeometryOrder | None = None
 
     def __init__(
         self,
@@ -514,6 +525,7 @@ class FEM:
         demag_solver_policy: FemLinearSolverPolicy | None = None,
         gpu_bb_preconditioner: str | None = None,
         magnetization_order: Literal[1, 2] | None = None,
+        geometry_order: FemGeometryOrder | None = None,
     ) -> None:
         resolved_maximum_element_size = (
             maximum_element_size if maximum_element_size is not None else hmax
@@ -533,6 +545,7 @@ class FEM:
         object.__setattr__(self, "demag_solver_policy", demag_solver_policy)
         object.__setattr__(self, "gpu_bb_preconditioner", gpu_bb_preconditioner)
         object.__setattr__(self, "magnetization_order", magnetization_order)
+        object.__setattr__(self, "geometry_order", geometry_order)
         self.__post_init__()
 
     @property
@@ -543,9 +556,13 @@ class FEM:
         if isinstance(self.order, bool) or not isinstance(self.order, Integral) or self.order < 1:
             raise ValueError("order must be an integer >= 1")
         object.__setattr__(self, "order", int(self.order))
+        if self.geometry_order is not None:
+            validate_fem_geometry_order(self.geometry_order)
+            if self.order != 1:
+                raise ValueError("fem_geometry_order requires Tet4 connectivity (order=1)")
         if self.magnetization_order is not None:
             if self.order != 1:
-                raise ValueError("fem_magnetization_order requires linear geometry (order=1)")
+                raise ValueError("fem_magnetization_order requires Tet4 connectivity (order=1)")
             object.__setattr__(
                 self, "magnetization_order", validate_fem_magnetization_order(self.magnetization_order)
             )
@@ -569,6 +586,8 @@ class FEM:
             "hmax": self.maximum_element_size,
             "mesh": self.mesh,
         }
+        if self.geometry_order is not None:
+            ir["geometry_order"] = self.geometry_order
         if self.gpu_bb_preconditioner is not None:
             ir["gpu_bb_preconditioner"] = self.gpu_bb_preconditioner
         if self.demag_solver_policy is not None:

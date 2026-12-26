@@ -506,6 +506,7 @@ fn phase3_spatial_graded_ms_and_aex_relax_and_eigen_signatures_match() {
     eigen_ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,

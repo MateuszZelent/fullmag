@@ -405,6 +405,7 @@ _DOMAIN_BY_METHOD_PREFIX: tuple[tuple[tuple[str, ...], str], ...] = (
             "resources",
             "fem_demag_solver",
             "fem_magnetization_order",
+            "fem_geometry_order",
             "fem_bb_preconditioner",
             "solver",
             "pbc",

@@ -1259,6 +1259,39 @@
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "read only",
         "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord"
+      },
+      {
+        "python": "study.fem_geometry_order.order",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "auto, linear or quadratic. Requires FEM and Tet4 connectivity.",
+        "meaning": "Coordinate interpolation on the shared mesh, including air.",
+        "backend_support": "FEM CPU/GPU preparation",
+        "problem_ir": "backend_policy.discretization_hints.fem.geometry_order",
+        "source": "packages/fullmag-py/src/fullmag/world.py::StudyBuilder.fem_geometry_order"
+      },
+      {
+        "python": "fm.fem_geometry_order.order",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "auto, linear or quadratic. Requires FEM and Tet4 connectivity.",
+        "meaning": "Coordinate interpolation on the shared mesh, including air.",
+        "backend_support": "FEM CPU/GPU preparation",
+        "problem_ir": "backend_policy.discretization_hints.fem.geometry_order",
+        "source": "packages/fullmag-py/src/fullmag/world.py::fem_geometry_order"
+      },
+      {
+        "python": "FEM.geometry_order",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "auto, linear or quadratic. Requires FEM and Tet4 connectivity.",
+        "meaning": "Coordinate interpolation on the shared mesh, including air.",
+        "backend_support": "FEM CPU/GPU preparation",
+        "problem_ir": "backend_policy.discretization_hints.fem.geometry_order",
+        "source": "packages/fullmag-py/src/fullmag/model/discretization.py::FEM"
       }
     ]
   }

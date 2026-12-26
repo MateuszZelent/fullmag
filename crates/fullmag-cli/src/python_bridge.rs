@@ -2172,7 +2172,8 @@ fn write_magnetization_f64le(writer: &mut impl Write, vectors: &[[f64; 3]]) -> R
 pub(crate) fn invoke_remesh_full(
     geometry_entry: &fullmag_ir::GeometryEntryIR,
     hmax: f64,
-    fe_order: u32,
+    connectivity_order: u32,
+    geometry_order: Option<fullmag_ir::FemGeometryOrderIR>,
     mesh_options: &serde_json::Value,
     progress_callback: Option<PythonProgressCallback>,
 ) -> Result<RemeshCliResponse> {
@@ -2180,7 +2181,8 @@ pub(crate) fn invoke_remesh_full(
         "mode": "manual_remesh",
         "geometry": geometry_entry,
         "hmax": hmax,
-        "order": fe_order,
+        "order": connectivity_order,
+        "geometry_order": geometry_order,
         "mesh_options": mesh_options,
     });
     let payload_str = serde_json::to_string(&payload)?;
@@ -2213,7 +2215,8 @@ pub(crate) fn invoke_shared_domain_remesh_full(
     body_material_fields: &serde_json::Value,
     geometry_object_ids: &serde_json::Value,
     hmax: f64,
-    fe_order: u32,
+    connectivity_order: u32,
+    geometry_order: Option<fullmag_ir::FemGeometryOrderIR>,
     mesh_options: &serde_json::Value,
     progress_callback: Option<PythonProgressCallback>,
 ) -> Result<RemeshCliResponse> {
@@ -2225,7 +2228,8 @@ pub(crate) fn invoke_shared_domain_remesh_full(
         "body_material_fields": body_material_fields,
         "geometry_object_ids": geometry_object_ids,
         "hmax": hmax,
-        "order": fe_order,
+        "order": connectivity_order,
+        "geometry_order": geometry_order,
         "mesh_name": "study_domain",
         "mesh_options": mesh_options,
     });

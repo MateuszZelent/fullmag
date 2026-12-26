@@ -4071,6 +4071,9 @@ fn execution_semantic_section(snapshot: &SessionStateResponse) -> serde_json::Va
         if let Some(order) = scene.study.fem_magnetization_order {
             section["fem_magnetization_order"] = serde_json::json!(order);
         }
+        if let Some(order) = scene.study.fem_geometry_order {
+            section["fem_geometry_order"] = serde_json::json!(order);
+        }
         if scene.study.execution_profile.is_some() || !scene.study.execution_layers.is_empty() {
             section["authored_execution"] = serde_json::json!({
                 "execution_profile": scene.study.execution_profile,

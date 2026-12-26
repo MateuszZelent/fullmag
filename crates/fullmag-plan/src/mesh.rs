@@ -3237,6 +3237,14 @@ pub(crate) fn reject_unsupported_mixed_topology(
     mesh: &MeshIR,
     build_report: Option<&fullmag_ir::FemSharedDomainBuildReportIR>,
 ) -> Result<(), String> {
+    let request = problem.backend_policy.discretization_hints.as_ref()
+        .and_then(|hints| hints.fem.as_ref())
+        .and_then(|fem| fem.geometry_order);
+    use fullmag_ir::FemGeometryOrderIR::{Linear, Quadratic};
+    if matches!((request, mesh.quadratic_geometry.is_some()),
+                (Some(Quadratic), false) | (Some(Linear), true)) {
+        return Err("fem_geometry_order_mismatch: requested and supplied geometry disagree. Rebuild the mesh.".into());
+    }
     if mesh.quadratic_geometry.is_some() {
         mesh.validate_quadratic_geometry()?;
         return Err(

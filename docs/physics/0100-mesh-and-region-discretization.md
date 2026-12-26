@@ -504,6 +504,9 @@ Operacja odczytuje gotową siatkę. Nie zmienia fizyki, sceny ani ProblemIR.
 | `fm.mesh_diagnostics.minimum_chord.span` | `float` | required | $\mathrm{m}$ | Finite and positive. | Full width of the scan. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
 | `fm.mesh_diagnostics.minimum_chord.count` | `int` | required | $1$ | Odd integer from 3 to 33. | Number of parallel probes. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
 | `fm.mesh_diagnostics.minimum_chord.marker` | `int` | required | $1$ | Nonnegative integer. | Cell marker to measure, including air at zero. | FEM CPU/GPU | `read only` | `packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord` |
+| `study.fem_geometry_order.order` | `str` | required | $1$ | auto, linear or quadratic. Requires FEM and Tet4 connectivity. | Coordinate interpolation on the shared mesh, including air. | FEM CPU/GPU preparation | `backend_policy.discretization_hints.fem.geometry_order` | `packages/fullmag-py/src/fullmag/world.py::StudyBuilder.fem_geometry_order` |
+| `fm.fem_geometry_order.order` | `str` | required | $1$ | auto, linear or quadratic. Requires FEM and Tet4 connectivity. | Coordinate interpolation on the shared mesh, including air. | FEM CPU/GPU preparation | `backend_policy.discretization_hints.fem.geometry_order` | `packages/fullmag-py/src/fullmag/world.py::fem_geometry_order` |
+| `FEM.geometry_order` | `str \| None` | None | $1$ | auto, linear or quadratic. Requires FEM and Tet4 connectivity. | Coordinate interpolation on the shared mesh, including air. | FEM CPU/GPU preparation | `backend_policy.discretization_hints.fem.geometry_order` | `packages/fullmag-py/src/fullmag/model/discretization.py::FEM` |
 | `study.mesh.save.path` | `str \| Path` | required | $1$ | otherwise `ValueError`; must end in `.fullmag-mesh` and resolve to a strictly valid shared-domain FEM mesh. | Native artifact destination. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::save_mesh_artifact` |
 | `study.mesh.load.path` | `str \| Path` | required | $1$ | Schema, digests, authoring fingerprint, topology fingerprint, markers, and certificates must validate. | Native artifact source. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::load_mesh_artifact` |
 | `study.mesh.load.expected_sha256` | `str \| None` | `None` | $1$ | When provided, 64 lowercase hexadecimal characters must match the full archive. A canonical reference must resolve beneath the script directory. | Opt into canonical transport of the exact native archive. | FEM CPU/GPU | `study.fem_domain_mesh.sha256` | `packages/fullmag-py/src/fullmag/world.py::StudyMeshHandle.load` |
@@ -696,6 +699,22 @@ wymaga jawnej diagnostyki przed obliczeniami. Nie wolno pominąć tych danych
 w którymkolwiek składniku energii ani zmienić urządzenia bez zgody użytkownika.
 Opis określa wymagania dla implementacji. Dostępność wyznaczają walidacja
 planera oraz osobne próby każdego operatora na CPU i GPU.
+
+`study.fem_geometry_order("auto")` sprawdza typ powierzchni i krawędzi
+CAD po podziale objętości. Wykrycie krzywej lub powierzchni innej niż
+płaszczyzna wybiera odwzorowanie kwadratowe na całym obszarze FEM.
+`linear` wybiera cięciwy przy generacji, a `quadratic` wymaga zapisanych lub
+wyznaczonych położeń również na płaskim CAD. Zachowujemy punkty przy wczytaniu
+gotowej siatki. Tryb automatyczny dla STL bez CAD pozostawia powierzchnię
+wielokątną. Generator odrzuca utratę parametryzacji CAD przy przejściu
+do STL, jeśli podano `auto` lub `quadratic`. Nieobsługiwane połączenia
+topologii periodycznej i zakrzywionych elementów wymagają błędu.
+
+Użytkownik ustawia parametr przed etapami badania. Parametry `fem_geometry_order` i `fem_magnetization_order`
+można zmieniać niezależnie. Brak wyboru zachowuje dotychczasowe zachowanie.
+Zapis wyboru w `problem_meta.runtime_metadata.mesh_workflow.fem.geometry_order`
+określa żądanie przebudowy. Pole siatki `quadratic_geometry` określa
+faktyczne odwzorowanie. Sam wybór rzędu geometrii nie kwalifikuje solvera.
 
 Kontrakt rozdziela przygotowanie geometrii i dopuszczenie obliczeń.
 Funkcja `occ_quadratic_candidate` pobiera punkty z modelu OpenCASCADE
