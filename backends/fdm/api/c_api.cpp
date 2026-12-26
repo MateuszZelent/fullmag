@@ -5740,7 +5740,7 @@ int fullmag_fdm_backend_get_adaptive_numerics_telemetry_v1(
     result.embedded_error_semantics =
         FULLMAG_FDM_EMBEDDED_ERROR_PRE_PROJECTION_DIFFERENCE;
     result.norm_defect_semantics =
-        FULLMAG_FDM_NORM_DEFECT_POST_PROJECTION_ABS_UNIT;
+        FULLMAG_FDM_NORM_DEFECT_PRE_PROJECTION_ABS_UNIT;
     result.spin_rotation_semantics =
         FULLMAG_FDM_SPIN_ROTATION_ATTEMPT_GEODESIC_RADIANS;
     result.accounting_valid =

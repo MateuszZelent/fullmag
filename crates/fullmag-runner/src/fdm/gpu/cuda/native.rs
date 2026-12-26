@@ -7728,6 +7728,58 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_cuda_rejects_raw_norm_defect_before_projection() {
+        if !single_layer_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "raw norm CUDA regression requires CUDA");
+            eprintln!("skipping raw norm CUDA regression: CUDA is unavailable");
+            return;
+        }
+        let h = 3.0e-12;
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            for method in [IntegratorChoice::Rk23, IntegratorChoice::Rk45] {
+                for batched in [false, true] {
+                    let mut plan = prescribed_adaptive_plan(precision, h);
+                    plan.integrator = Some(method);
+                    plan.material.damping = 0.1;
+                    plan.gyromagnetic_ratio = 221100.0;
+                    plan.mel_b1 = None;
+                    plan.mel_b2 = None;
+                    plan.mel_uniform_strain = None;
+                    plan.static_external_field_xyz = Some(vec![[0.0, 0.0, 2.0e5]; 9]);
+                    let policy = plan.adaptive_timestep.as_mut().unwrap();
+                    policy.dt_initial = Some(h);
+                    policy.dt_min = h;
+                    policy.dt_max = Some(h);
+                    policy.atol = 1.0e-4;
+                    policy.rtol = 0.0;
+                    policy.max_spin_rotation = None;
+                    policy.norm_tolerance = Some(if method == IntegratorChoice::Rk23 {
+                        1.0e-6
+                    } else {
+                        1.0e-14
+                    });
+                    let mut solver = if batched {
+                        NativeFdmBackend::create_for_adaptive_batch(&plan).unwrap()
+                    } else {
+                        NativeFdmBackend::create(&plan).unwrap()
+                    };
+                    let before = solver.copy_m(9).unwrap();
+                    let result = if batched {
+                        solver.step_adaptive_batch_interruptible(h, h, 1, None).map(|_| ())
+                    } else {
+                        solver.step(h).map(|_| ())
+                    };
+                    assert!(result.is_err(), "{precision:?} {method:?} batch={batched}");
+                    assert_eq!(solver.copy_m(9).unwrap(), before);
+                    let stats = solver.snapshot_step_stats(plan.grid.cells).unwrap();
+                    assert_eq!((stats.step, stats.time), (0, 0.0));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn prescribed_rk45_stage_end_keeps_policy_and_committed_prefix_on_cuda() {
         if !single_layer_cuda_available() {
             eprintln!("skipping prescribed RK45 endpoint test: CUDA is unavailable");

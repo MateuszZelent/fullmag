@@ -1415,6 +1415,7 @@ typedef enum {
 
 typedef enum {
     FULLMAG_FDM_NORM_DEFECT_POST_PROJECTION_ABS_UNIT = 1,
+    FULLMAG_FDM_NORM_DEFECT_PRE_PROJECTION_ABS_UNIT = 2,
 } fullmag_fdm_norm_defect_semantics_v1;
 
 typedef enum {
