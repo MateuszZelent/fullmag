@@ -49,6 +49,7 @@ export type {
   SavedAnalysisRecordKind,
   SavedRunAnalysisSource,
   StandaloneFileAnalysisSource,
+  TextureSelectionState,
 } from "./analysisContextTypes";
 
 export {

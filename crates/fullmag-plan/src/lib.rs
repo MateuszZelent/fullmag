@@ -139,9 +139,11 @@ pub use quantities::{
     QuantityCapability,
 };
 pub use sampling::{
-    resolve_auto_sampling_for_stage, validate_continuous_autosave_targets,
-    validate_stage_autosave_capabilities, ResolvedAutosaveClock, ResolvedStageAutosave,
+    resolve_auto_sampling_for_stage, resolve_texture_monitors,
+    validate_continuous_autosave_targets, validate_stage_autosave_capabilities,
+    ResolvedAutosaveClock, ResolvedStageAutosave, ResolvedTextureMonitorPlan,
     SamplingResolutionIR, SAMPLING_RESOLUTION_SCHEMA_VERSION,
+    TEXTURE_MONITOR_PLAN_SCHEMA_VERSION,
 };
 pub use selection::geometry::{
     evaluate_geometry_predicate, object_region_bounds_in_object_space,
@@ -248,6 +250,7 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             reasons: validation_errors,
         });
     }
+    let _ = sampling::resolve_texture_monitors(problem)?;
     mechanics::validate_legacy_loads(problem)?;
     if let Err(graph_errors) = resolve_physics_graph(problem) {
         return Err(PlanError {
@@ -1187,6 +1190,12 @@ fn finalize_execution_plan(
     compute_resources: Option<&fullmag_ir::ComputeResourcesIR>,
     mut execution_plan: ExecutionPlanIR,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    for monitor_plan in sampling::resolve_texture_monitors(problem)? {
+        execution_plan
+            .provenance
+            .notes
+            .push(monitor_plan.provenance_note());
+    }
     execution_plan
         .provenance
         .notes

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState, type PointerEventHandler } from "react";
+import { useMemo, useRef, useState, type PointerEventHandler, type ReactNode } from "react";
 
 import { cn } from "@/shared/utils/className";
 
@@ -68,6 +68,7 @@ export interface StandalonePlanarFieldViewerProps {
   readonly onColorbarHide?: () => void;
   readonly onRangeChange?: (next: PlanarColorRangeUpdate) => void;
   readonly onColormapChange?: (colormap: string) => void;
+  readonly fieldOverlayContent?: ReactNode;
   readonly className?: string;
 }
 
@@ -139,6 +140,7 @@ export function StandalonePlanarFieldViewer({
   onColorbarHide,
   onRangeChange,
   onColormapChange,
+  fieldOverlayContent,
   className,
 }: StandalonePlanarFieldViewerProps) {
   const [interactionState, setInteractionState] = useState<{
@@ -322,6 +324,7 @@ export function StandalonePlanarFieldViewer({
     >
       <div className="fm-field-map__stage">
         <PlanarSurface
+          fieldOverlayContent={fieldOverlayContent}
           model={model}
           onInteraction={(next) => setInteractionState({ plane, value: next })}
         />

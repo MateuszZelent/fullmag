@@ -1,6 +1,7 @@
 use fullmag_ir::{
     AutosaveFormatIR, AutosaveLayoutIR, OutputIR, ProblemIR, SamplingPeriodPolicyIR,
-    StageAutosaveIR, StudyIR, TimeDependenceIR, AUTO_SINC_NYQUIST_GUARD_FACTOR,
+    StageAutosaveIR, StudyIR, TextureAnalysisDeviceIR, TextureFamilyIR, TextureMonitorIR,
+    TextureStoragePolicyIR, TimeDependenceIR, AUTO_SINC_NYQUIST_GUARD_FACTOR,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -374,4 +375,117 @@ pub fn resolve_auto_sampling_for_stage(
     );
 
     Ok(Some(resolution))
+}
+
+pub const TEXTURE_MONITOR_PLAN_SCHEMA_VERSION: &str = "texture_monitor_plan.v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedTextureMonitorPlan {
+    pub schema_version: String,
+    pub monitor_id: String,
+    pub name: String,
+    pub stage_id: Option<String>,
+    pub object_id: Option<String>,
+    pub every_s: f64,
+    pub storage_policy: TextureStoragePolicyIR,
+    pub texture_family: TextureFamilyIR,
+    pub requested_analysis_device: TextureAnalysisDeviceIR,
+    pub resolved_analysis_device: TextureAnalysisDeviceIR,
+    pub reused_magnetization_output: bool,
+}
+
+impl ResolvedTextureMonitorPlan {
+    pub fn provenance_note(&self) -> String {
+        format!(
+            "TextureMonitor '{}': requested_analysis_device={}, resolved_analysis_device={}, storage_policy={}, texture_family={}, every_s={:.6e}, reused_field_m={}",
+            self.monitor_id,
+            self.requested_analysis_device.as_str(),
+            self.resolved_analysis_device.as_str(),
+            self.storage_policy.as_str(),
+            self.texture_family.as_str(),
+            self.every_s,
+            self.reused_magnetization_output,
+        )
+    }
+}
+
+pub fn resolve_texture_monitors(
+    problem: &ProblemIR,
+) -> Result<Vec<ResolvedTextureMonitorPlan>, PlanError> {
+    let monitors: Vec<&TextureMonitorIR> = problem
+        .study
+        .sampling()
+        .outputs
+        .iter()
+        .filter_map(|output| match output {
+            OutputIR::TextureMonitor(monitor) => Some(monitor),
+            _ => None,
+        })
+        .collect();
+    if monitors.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut reasons = Vec::new();
+    let existing_m_periods: Vec<f64> = problem
+        .study
+        .sampling()
+        .outputs
+        .iter()
+        .filter_map(|output| match output {
+            OutputIR::Field {
+                name,
+                every_seconds,
+            }
+            | OutputIR::FieldResolvedAuto {
+                name,
+                every_seconds,
+                ..
+            } if name == "m" => Some(*every_seconds),
+            _ => None,
+        })
+        .chain(
+            problem
+                .study
+                .sampling()
+                .stage_autosave
+                .iter()
+                .flat_map(|policy| policy.fields.iter())
+                .filter(|field| field.quantity == "m")
+                .filter_map(|field| field.every_seconds),
+        )
+        .collect();
+
+    let mut resolved = Vec::with_capacity(monitors.len());
+    for monitor in monitors {
+        if monitor.analysis_device == TextureAnalysisDeviceIR::Gpu {
+            reasons.push(format!(
+                "texture_monitor '{}' requests analysis_device='gpu', which is unsupported in v1 (magnetic texture analysis executes on CPU; silent fallback to CPU is forbidden; fallback=none)",
+                monitor.monitor_id
+            ));
+            continue;
+        }
+        let reused_magnetization_output = existing_m_periods
+            .iter()
+            .any(|period| (*period - monitor.every_s).abs() <= 1.0e-18 * monitor.every_s.max(1.0));
+        resolved.push(ResolvedTextureMonitorPlan {
+            schema_version: TEXTURE_MONITOR_PLAN_SCHEMA_VERSION.to_string(),
+            monitor_id: monitor.monitor_id.clone(),
+            name: monitor.name.clone(),
+            stage_id: monitor.stage_id.clone(),
+            object_id: monitor.object_id.clone(),
+            every_s: monitor.every_s,
+            storage_policy: monitor.storage_policy,
+            texture_family: monitor.texture_family,
+            requested_analysis_device: monitor.analysis_device,
+            resolved_analysis_device: TextureAnalysisDeviceIR::Cpu,
+            reused_magnetization_output,
+        });
+    }
+
+    if reasons.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(PlanError { reasons })
+    }
 }

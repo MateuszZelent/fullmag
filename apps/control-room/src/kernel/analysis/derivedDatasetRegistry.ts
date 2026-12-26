@@ -89,20 +89,33 @@ export function compatibleModulesForDatasetKind(
       return ["analysis.dispersion", "analysis.postprocess", "analysis.runs"];
     case "fmr_spectrum":
     case "fmr_field_map":
-      return ["analysis.resonance", "analysis.runs"];
+      return ["analysis.resonance", "analysis.magnetic-textures", "analysis.runs"];
     case "folder_sweep_map":
-      return ["analysis.resonance", "analysis.dispersion", "analysis.postprocess", "analysis.runs"];
+      return [
+        "analysis.resonance",
+        "analysis.dispersion",
+        "analysis.magnetic-textures",
+        "analysis.postprocess",
+        "analysis.runs",
+      ];
     case "folder_overlay_bundle":
       return [
         "analysis.resonance",
         "analysis.hysteresis",
         "analysis.time-tables",
         "analysis.dispersion",
+        "analysis.magnetic-textures",
         "analysis.postprocess",
         "analysis.runs",
       ];
     case "eigen_spectrum":
-      return ["analysis.eigensolve", "analysis.dispersion", "analysis.resonance", "analysis.runs"];
+      return [
+        "analysis.eigensolve",
+        "analysis.magnetic-textures",
+        "analysis.dispersion",
+        "analysis.resonance",
+        "analysis.runs",
+      ];
     case "parametric_cube":
       return ["analysis.eigensolve", "analysis.dispersion", "analysis.runs"];
     case "hysteresis_loop":
@@ -111,7 +124,12 @@ export function compatibleModulesForDatasetKind(
     case "time_trajectory":
     case "stft_spectrogram":
     case "core_trajectory":
-      return ["analysis.postprocess", "analysis.time-tables", "analysis.runs"];
+      return [
+        "analysis.magnetic-textures",
+        "analysis.postprocess",
+        "analysis.time-tables",
+        "analysis.runs",
+      ];
   }
 }
 

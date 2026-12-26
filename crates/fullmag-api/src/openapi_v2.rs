@@ -24,6 +24,7 @@ impl utoipa::OpenApi for ApiDoc {
         doc.merge(ApiDocStudySweeps::openapi());
         doc.merge(ApiDocParametricCube::openapi());
         doc.merge(ApiDocSessionlessAnalysis::openapi());
+        doc.merge(ApiDocMagneticTextures::openapi());
         doc.merge(crate::router_v2::handlers::platform::microlab::RunnerApi::openapi());
         doc
     }
@@ -1789,6 +1790,79 @@ struct ApiDocParametricCube;
     ))
 )]
 struct ApiDocSessionlessAnalysis;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        crate::router_v2::handlers::analysis::magnetic_textures::get_live_textures_analysis,
+        crate::router_v2::handlers::analysis::magnetic_textures::create_live_texture_subscription,
+        crate::router_v2::handlers::analysis::magnetic_textures::delete_live_texture_subscription,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_live_texture_frame,
+        crate::router_v2::handlers::analysis::magnetic_textures::submit_texture_analysis_job,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_job,
+        crate::router_v2::handlers::analysis::magnetic_textures::cancel_texture_analysis_job,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_result,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_result_tracks,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_result_events,
+        crate::router_v2::handlers::analysis::magnetic_textures::get_texture_analysis_result_block,
+        crate::router_v2::handlers::analysis::magnetic_textures::export_topological_pptx_report,
+        crate::router_v2::handlers::analysis::magnetic_textures::download_topological_pptx_report,
+    ),
+    components(schemas(
+        crate::schemas::magnetic_textures::TextureSupportPlaneV2,
+        crate::schemas::magnetic_textures::TextureSliceModeV2,
+        crate::schemas::magnetic_textures::TextureStoragePolicyV2,
+        crate::schemas::magnetic_textures::TextureFamilyV2,
+        crate::schemas::magnetic_textures::TextureAnalysisDeviceV2,
+        crate::schemas::magnetic_textures::PhasorConventionV2,
+        crate::schemas::magnetic_textures::TextureRoiBoundsV2,
+        crate::schemas::magnetic_textures::TextureSupportRequestV2,
+        crate::schemas::magnetic_textures::TextureSupportSummaryV2,
+        crate::schemas::magnetic_textures::TextureExecutionLaneProvenanceV2,
+        crate::schemas::magnetic_textures::TextureExecutionProvenanceV2,
+        crate::schemas::magnetic_textures::LiveTextureCapabilitiesV2,
+        crate::schemas::magnetic_textures::LiveTextureMonitorStatusV2,
+        crate::schemas::magnetic_textures::LiveTextureMonitorSummaryV2,
+        crate::schemas::magnetic_textures::CreateTextureSubscriptionRequestV2,
+        crate::schemas::magnetic_textures::LiveTextureSubscriptionResourceV2,
+        crate::schemas::magnetic_textures::DeleteTextureSubscriptionResponseV2,
+        crate::schemas::magnetic_textures::LiveTexturesAnalysisResourceV2,
+        crate::schemas::magnetic_textures::TextureDetectionSummaryV2,
+        crate::schemas::magnetic_textures::TextureTrackSampleSummaryV2,
+        crate::schemas::magnetic_textures::TextureTrackSummaryV2,
+        crate::schemas::magnetic_textures::TextureEventSummaryV2,
+        crate::schemas::magnetic_textures::LiveTextureFrameResourceV2,
+        crate::schemas::magnetic_textures::TextureJobOperationV2,
+        crate::schemas::magnetic_textures::TextureJobSourceSpecV2,
+        crate::schemas::magnetic_textures::CreateTextureAnalysisJobRequestV2,
+        crate::schemas::magnetic_textures::TextureJobStatusV2,
+        crate::schemas::magnetic_textures::TextureAnalysisJobResourceV2,
+        crate::schemas::magnetic_textures::TextureSourceSummaryV2,
+        crate::schemas::magnetic_textures::TextureGapRecordV2,
+        crate::schemas::magnetic_textures::TextureResultCompletenessV2,
+        crate::schemas::magnetic_textures::TextureBinaryBlockDescriptorV2,
+        crate::schemas::magnetic_textures::TopologicalEquilibriumInvariantsV2,
+        crate::schemas::magnetic_textures::AzimuthalHarmonicWeightV2,
+        crate::schemas::magnetic_textures::TopologicalModeEntryV2,
+        crate::schemas::magnetic_textures::GyroscopicDoubletEntryV2,
+        crate::schemas::magnetic_textures::CircularDichroismSummaryV2,
+        crate::schemas::magnetic_textures::TopologicalModeClassificationResourceV2,
+        crate::schemas::magnetic_textures::ThieleTrajectoryFitResourceV2,
+        crate::schemas::magnetic_textures::ThreeMagnonChannelCandidateV2,
+        crate::schemas::magnetic_textures::ThreeMagnonBicoherenceResourceV2,
+        crate::schemas::magnetic_textures::TextureAnalysisResultManifestV2,
+        crate::schemas::magnetic_textures::TextureTracksQueryV2,
+        crate::schemas::magnetic_textures::TextureTracksPageResourceV2,
+        crate::schemas::magnetic_textures::TextureEventsQueryV2,
+        crate::schemas::magnetic_textures::TextureEventsPageResourceV2,
+        crate::schemas::magnetic_textures::PptxReportThemeV2,
+        crate::schemas::magnetic_textures::PptxUiCaptureAttachmentV2,
+        crate::schemas::magnetic_textures::TopologicalPptxExportRequestV2,
+        crate::schemas::magnetic_textures::PlotProvenanceSummaryV2,
+        crate::schemas::magnetic_textures::TopologicalPptxExportReceiptV2,
+    ))
+)]
+struct ApiDocMagneticTextures;
 
 pub fn openapi_json() -> Value {
     std::thread::Builder::new()
