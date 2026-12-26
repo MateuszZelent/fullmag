@@ -106,8 +106,6 @@ class Calibration(unittest.TestCase):
 
     def test_recorded_evidence(self):
         receipt = c.ROOT / "qualification.json"
-        if not receipt.exists():
-            self.skipTest("No recorded C04 qualification yet")
         original = json.loads(receipt.read_text())
         result = score(original)
         self.assertEqual(result["material_status"], "not_qualified")
@@ -131,6 +129,20 @@ class Calibration(unittest.TestCase):
                     break
             with self.assertRaises(ValueError, msg=prop):
                 score(modified)
+        damaged = deepcopy(original)
+        damaged["tests"] = [g for g in damaged["tests"] if g["name"] != "mtj planner"]
+        with self.assertRaisesRegex(ValueError, "missing regression"):
+            score(damaged)
+        bad = deepcopy(original)
+        target = next(g for g in bad["tests"] if g["name"] == group["name"])
+        for i, line in enumerate(target["observations"]):
+            if '"equilibrium":' in line:
+                row = json.loads(line[4:])
+                row["planes_xy"][0][0] += 0.1
+                target["observations"][i] = "C04 " + json.dumps(row)
+                break
+        with self.assertRaisesRegex(ValueError, "uniform plane"):
+            score(bad)
         group["observations"].pop()
         with self.assertRaises(ValueError):
             score(original)

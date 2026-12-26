@@ -3,7 +3,7 @@
 **Raport techniczny i plan wdrożenia • 25.12.2026 • wersja 1.0**
 Zakres obejmuje statykę i dynamikę deterministyczną dwóch ferromagnetyków (FM) rozdzielonych niemagnetyczną warstwą (NM). IEC oznacza wymianę międzywarstwową. RKKY jest jednym z mikroskopowych mechanizmów IEC w metalach. Dokument jest załącznikiem do noty `docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md`. Nie zmienia statusu kwalifikacji ani publicznego API.
 
-> **Stan wdrożenia po audycie.** [Wyniki A i B oraz etapu C dla jednorodnej i przestrzennie zmiennej grubości Ru](rkky/README.md) i [tabela Py/Ru/Py w SI](rkky/ru-py-2007.json) uzupełniają ten plan. Statusy w pierwotnych tabelach dotyczą rewizji audytowanej. Etap C03 rozszerza statyczną wymianę o mapę grubości. Otwarta pozostaje niezależna kwalifikacja materiałowa C04.
+> **Stan wdrożenia po audycie.** [Wyniki A i B oraz etapu C dla jednorodnej i przestrzennie zmiennej grubości Ru](rkky/README.md) i [tabela Py/Ru/Py w SI](rkky/ru-py-2007.json) uzupełniają ten plan. Statusy w pierwotnych tabelach dotyczą rewizji audytowanej. Etap C03 rozszerza statyczną wymianę o mapę grubości. [Etap C04](rkky/README.md#etap-c04-walidacja-na-odłożonych-grubościach) sprawdza trzy serie po odłożeniu grubości oraz odczyty pętli i modów Py/Ru/Py. Brakuje danych z pełnymi niepewnościami do kwalifikacji materiałowej.
 
 (problem-statement)=
 ## 1. Co wdrażać i w jakiej kolejności
@@ -577,7 +577,8 @@ W kolumnie stanu „wzorzec” oznacza oczekiwanie analityczne lub obliczenie ni
 - [x] Sprawdzono utworzenie deklaracji, certyfikat stożkowego stosu i zestaw niezależnych danych odniesienia.
 - [ ] Uruchomić izolowane testy natywne A oraz regresje B1 na bieżącym CPU i GPU. Zmierzyć rzeczywistą zbieżność przy zmianie kroku. Zweryfikować selektory i duplikaty.
 - [ ] Powiązać powierzchnie z regionem NM w obu dyskretyzacjach, zweryfikować wyzerowanie energii magnetycznej w NM, zmianę demag i zgodność wznowień.
-- [ ] Uzyskać serię grubości dla konkretnego stosu z niepewnościami. Wymagać kontroli poza próbkami użytymi do kalibracji.
+- [x] Wykonać [C04 na odłożonych grubościach](rkky/README.md#etap-c04-walidacja-na-odłożonych-grubościach) z badaną zmianą znaku, amplitudą, pętlą i modami. [Wyniki liczbowe](rkky/c04/matrix.csv) obejmują FDM i FEM na CPU i GPU.
+- [ ] Uzyskać niezależne pomiary tego samego stosu z pełnym budżetem niepewności. Sam odczyt wykresów nie wystarcza do kwalifikacji materiałowej.
 - [ ] Potwierdzić model elektronowy na układzie o znanej strukturze. Rozszerzenie na nielokalność, sprzężenia chiralne, zależność od czasu lub ruch granic wymaga oddzielnej kwalifikacji.
 
 **Pierwszy pakiet prac obejmuje etapy 0–2.** Warunkiem odbioru jest zgodność pojedynczej pary, zachowanie znaku i skali, poprawna identyfikacja powierzchni oraz zmierzona zbieżność w grubej warstwie. Samo odtworzenie pętli z dopasowanym $J_1$ nie rozdziela błędów dyskretyzacji od błędów parametrów.
