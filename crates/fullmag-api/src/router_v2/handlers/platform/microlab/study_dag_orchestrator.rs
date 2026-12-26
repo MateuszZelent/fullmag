@@ -3814,8 +3814,8 @@ mod tests {
             "partition": "proxima",
             "requested_device": "gpu",
             "max_workers": 1,
-            "num_cpus": 4,
-            "memory_gb": 16,
+            "num_cpus": MIN_PCSS_CPUS,
+            "memory_gb": MIN_PCSS_MEMORY_GB,
             "time_limit": "01:00:00"
         });
 
