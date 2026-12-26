@@ -490,6 +490,25 @@ $\varepsilon_{\mathrm{rtol}}$, oraz pod
 `FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1`. Pominięta certyfikacja to jedno
 mnożenie macierzy i jeden odczyt 16 B na układ.
 
+**Pomiar (2026-12-26, RTX 3080).** Kula $R=50$ nm, P1, $\varepsilon_{\mathrm{rtol}}=10^{-9}$.
+Dwie biblioteki FEM z tych samych źródeł różniły się tylko przekazaniem celu
+solve. Bariery to wywołania `cudaStreamSynchronize` z `libfullmag_fem`,
+uśrednione na krok w całym przebiegu.
+
+| Przebieg, HYPRE | Iteracje PCG na krok, przed → po | Bariery na krok, przed → po |
+|---|---|---|
+| RK45 adaptacyjny, 98 kroków, 3 odrzucenia na starcie | 272.8 → 240.0 | 15.8 → 3.4 |
+| RK45, 44 kroki, 8 odrzuceń wymuszonych w trakcie | 312.0 → 284.1 | 18.7 → 4.1 |
+| Relaksacja `llg_overdamped`, 142 kroki, bez odrzuceń | 240.4 → 210.3 | 15.2 → 3.2 |
+
+Ze ścisłą certyfikacją iteracji jest tyle samo co bez niej, a barier tyle co
+przedtem: iteracje obniża sam predyktor, a bariery samo pominięcie
+certyfikacji. Największe niezależnie policzone rezyduum po solve wyniosło
+$10^{-10}$. Końcowe $\mathbf H_{\mathrm d}$ z pierwszego i trzeciego przebiegu
+zgadza się z CPU do $7\cdot10^{-10}$ w normie względnej. Dla `cuDSS`, PGBB i NCG
+liczniki się nie zmieniły. To pomiar biblioteki deweloperskiej, a nie managed
+receipt, więc nie zmienia statusów w sekcji 10.3.
+
 #### Atomowy preflight VRAM pary `(u1, u2)`, `HypreStreamInterop` i certyfikacja `ScaledNormPair`
 
 Ponieważ recepta wykonania (`execution_receipt.cpp::linear_solve_bits_are_consistent`)
