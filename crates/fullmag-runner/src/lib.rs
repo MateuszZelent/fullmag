@@ -15087,6 +15087,7 @@ mod tests {
             solver_policy: Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
                 method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
                 preconditioner: None,
+                preconditioner_workspace_bytes: None,
                 rtol: None,
                 max_iterations: None,
                 restart_iterations: None,
@@ -15209,6 +15210,7 @@ mod tests {
             *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
                 method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
                 preconditioner: None,
+                preconditioner_workspace_bytes: None,
                 rtol: None,
                 max_iterations: None,
                 restart_iterations: None,
@@ -15583,6 +15585,7 @@ mod tests {
             *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
                 method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
                 preconditioner: None,
+                preconditioner_workspace_bytes: None,
                 rtol: None,
                 max_iterations: None,
                 restart_iterations: None,

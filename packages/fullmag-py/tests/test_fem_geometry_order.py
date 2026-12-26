@@ -87,7 +87,7 @@ class FemGeometryOrderTest(unittest.TestCase):
                 self.assertCountEqual(config["ir"]["energy_terms"], expected)
 
     def test_two_level_preconditioner_survives_scene_and_script(self):
-        choices = ("bernstein_two_level", "bernstein_poisson", "bernstein_poisson_ras")
+        choices = ("bernstein_two_level", "bernstein_poisson", "bernstein_poisson_ras", "bernstein_poisson_fp32")
         for method, choice in product((None, "auto"), choices):
             with self.subTest(method=method, choice=choice):
                 request = f'solver_preconditioner="{choice}", '
@@ -108,12 +108,68 @@ class FemGeometryOrderTest(unittest.TestCase):
                     policy = ir["study"]["solver_policy"]
                     self.assertEqual(policy["preconditioner"], choice)
                     self.assertEqual(policy.get("method"), method)
+                    self.assertNotIn("solver_preconditioner_workspace_bytes", script)
+                    self.assertNotIn("preconditioner_workspace_bytes", policy)
                 for bad in ('frequencies_hz=[14.26e9, 14.27e9]', 'frequencies_hz=[14.26e9]'):
                     invalid = source.replace('frequencies_hz=[14.263e9]', bad)
                     if '14.27e9' not in bad:
                         invalid = invalid.replace('include_demag=True', 'include_demag=False')
                     with self.assertRaisesRegex(ValueError, choice):
                         self.load(invalid, "unsupported.py")
+
+    def test_coupled_workspace_round_trips_as_integer_bytes(self):
+        for choice, budget in (("bernstein_poisson", 1), ("bernstein_poisson_ras", 6 << 30),
+                               ("bernstein_poisson_fp32", 64 << 30)):
+            with self.subTest(choice=choice, budget=budget):
+                source = SCRIPT.format(
+                    selection='study.fem_geometry_order("quadratic")\nstudy.fem_magnetization_order(2)'
+                ).replace("frequencies_hz=[14.26e9]", f'frequencies_hz=[14.26e9], solver_preconditioner="{choice}", '
+                          f'solver_preconditioner_workspace_bytes={budget}')
+                loaded = self.load(source)
+                scene = build_scene_document_from_builder(export_builder_draft(loaded))
+                key = "frequency_solver_preconditioner_workspace_bytes"
+                stage = scene["study"]["stages"][-1]
+                self.assertIs(type(stage[key]), int)
+                self.assertEqual(stage[key], budget)
+                for i, script in enumerate((render_loaded_problem_as_script(loaded),
+                                            render_scene_document_as_script(scene))):
+                    self.assertIn(f"solver_preconditioner_workspace_bytes={budget}", script)
+                    result = self.load(script, f"workspace_{i}.py").stages[-1]
+                    policy = result.problem.to_ir(include_geometry_assets=False)["study"]["solver_policy"]
+                    self.assertEqual(policy["preconditioner_workspace_bytes"], budget)
+                    self.assertEqual(policy["preconditioner"], choice)
+                # The pipeline payload is authoritative when present. Flat scenes
+                # instead use study.stages directly. Exercise both UI edit paths.
+                payload = scene["study"]["study_pipeline"]["nodes"][-1]["payload"]
+                self.assertEqual(payload[key], budget)
+                for target in (payload, stage):
+                    if target is stage:
+                        del scene["study"]["study_pipeline"]
+                    target[key] = 12345678901
+                    self.assertIn("solver_preconditioner_workspace_bytes=12345678901",
+                                  render_scene_document_as_script(scene))
+                    config = scene_document_to_execution_config(
+                        scene, requested_backend="fem", requested_device="cpu",
+                        requested_precision="double", requested_mode="strict", source_root=self.root,
+                    )
+                    self.assertEqual(config["study_pipeline"]["nodes"][-1]["payload"][key], 12345678901)
+                    del target[key]
+                    self.assertNotIn("solver_preconditioner_workspace_bytes", render_scene_document_as_script(scene))
+                    for wrong in (True, 1.5, 0, (64 << 30) + 1):
+                        target[key] = wrong
+                        with self.assertRaisesRegex((TypeError, ValueError), "workspace_bytes"):
+                            render_scene_document_as_script(scene)
+
+    def test_workspace_rejects_non_integer_limits_and_uncoupled_preconditioners(self):
+        for choice in (None, "auto", "none", "graph_demag_coarse", "demag_coarse", "block_jacobi", "bernstein_two_level"):
+            with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, "workspace_bytes"):
+                fm.FrequencyResponseSolverPolicy(preconditioner=choice, preconditioner_workspace_bytes=1)
+        for wrong in (True, False, "42", 1.0, 0, -1, (64 << 30) + 1):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex((TypeError, ValueError), "workspace_bytes"):
+                fm.FrequencyResponseSolverPolicy(preconditioner="bernstein_poisson_fp32",
+                                                 preconditioner_workspace_bytes=wrong)
+        with self.assertRaisesRegex(ValueError, "workspace_bytes"):
+            fm.frequency_response_stage(frequencies_hz=[14.26e9], solver_preconditioner_workspace_bytes=64)
 
     def test_poisson_ras_requires_an_explicit_preconditioner(self):
         self.assertEqual(fm.FrequencyResponseSolverPolicy().to_ir(), {})

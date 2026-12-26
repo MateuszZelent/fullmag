@@ -16232,6 +16232,7 @@ fn two_level_response_refuses_a_linear_fem_plan() {
         (Pc::BernsteinTwoLevel, "bernstein_two_level"),
         (Pc::BernsteinPoisson, "bernstein_poisson"),
         (Pc::BernsteinPoissonRas, "bernstein_poisson_ras"),
+        (Pc::BernsteinPoissonFp32, "bernstein_poisson_fp32"),
     ] {
         check_two_level_rejection(choice, key);
     }
@@ -16251,6 +16252,7 @@ fn set_response_preconditioner(ir: &mut ProblemIR, choice: fullmag_ir::Frequency
     *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
         method: None,
         preconditioner: Some(choice),
+        preconditioner_workspace_bytes: None,
         rtol: None,
         max_iterations: None,
         restart_iterations: None,
@@ -16264,6 +16266,7 @@ fn fem_frequency_response_carries_solver_policy_into_backend_plan() {
         *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced),
             preconditioner: Some(fullmag_ir::FrequencyResponsePreconditionerIR::BlockJacobi),
+            preconditioner_workspace_bytes: None,
             rtol: Some(1.0e-2),
             max_iterations: Some(128),
             restart_iterations: Some(32),
@@ -21052,7 +21055,7 @@ fn mapped_rf_planner_preserves_two_objects_in_a_common_airbox() {
                 unreachable!()
             };
             frequencies_hz.values_hz.truncate(1);
-            for choice in [Pc::BernsteinPoisson, Pc::BernsteinPoissonRas] {
+            for choice in [Pc::BernsteinPoisson, Pc::BernsteinPoissonRas, Pc::BernsteinPoissonFp32] {
                 set_response_preconditioner(&mut coupled, choice);
                 let error = plan(&coupled).expect_err("mixed Poisson corrections require a single magnet");
                 assert!(error.reasons.iter().any(|r| r.contains("one uniform magnetic material")), "{error:?}");
@@ -21260,13 +21263,26 @@ fn mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve()
         if order == 2 {
             use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
             let mut explicit = ir.clone();
-            for choice in [Pc::Auto, Pc::BernsteinPoisson, Pc::BernsteinPoissonRas] {
+            for choice in [Pc::Auto, Pc::BernsteinPoisson, Pc::BernsteinPoissonRas, Pc::BernsteinPoissonFp32] {
                 set_response_preconditioner(&mut explicit, choice);
-                let BackendPlanIR::FemFrequencyResponse(selected) = plan(&explicit).unwrap().backend_plan else {
-                    panic!("expected driven P2")
-                };
-                assert_eq!(selected.solver_policy.unwrap().preconditioner, Some(choice));
-                assert_eq!(selected.mesh, rf.mesh);
+                for budget in [None, Some(8_u64 << 30)] {
+                    let StudyIR::FrequencyResponse { solver_policy: Some(policy), .. } = &mut explicit.study else {
+                        unreachable!()
+                    };
+                    policy.preconditioner_workspace_bytes = budget;
+                    if choice == Pc::Auto && budget.is_some() {
+                        let error = plan(&explicit).expect_err("auto cannot consume a coupled workspace limit");
+                        assert!(error.reasons.iter().any(|r| r.contains("preconditioner_workspace_bytes")));
+                        continue;
+                    }
+                    let BackendPlanIR::FemFrequencyResponse(selected) = plan(&explicit).unwrap().backend_plan else {
+                        panic!("expected driven P2")
+                    };
+                    let policy = selected.solver_policy.unwrap();
+                    assert_eq!(policy.preconditioner, Some(choice));
+                    assert_eq!(policy.preconditioner_workspace_bytes, budget);
+                    assert_eq!(selected.mesh, rf.mesh);
+                }
             }
         }
         let mut bad = ir.clone();

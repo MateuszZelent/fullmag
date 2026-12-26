@@ -6087,6 +6087,7 @@ fn frequency_response_round_trips_as_first_class_study() {
         solver_policy: Some(FrequencyResponseSolverPolicyIR {
             method: Some(FrequencyResponseSolverMethodIR::GpuOperatorHostKrylov),
             preconditioner: Some(FrequencyResponsePreconditionerIR::BlockJacobi),
+            preconditioner_workspace_bytes: None,
             rtol: Some(1.0e-2),
             max_iterations: Some(128),
             restart_iterations: Some(32),

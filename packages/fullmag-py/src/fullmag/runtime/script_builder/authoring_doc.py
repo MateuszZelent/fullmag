@@ -20,6 +20,7 @@ from fullmag.model.current_transport import (
 )
 from fullmag.model.energy import RotatedInterfacialDMI
 from fullmag.model.problem import FdmPbc
+from fullmag.model.study import validate_preconditioner_workspace
 
 
 INTERACTION_ORDER: tuple[str, ...] = (
@@ -48,6 +49,20 @@ _ADAPTIVE_TIMESTEP_NUMERIC_FIELDS: tuple[str, ...] = (
     "max_spin_rotation",
     "norm_tolerance",
 )
+
+
+def frequency_workspace_bytes(stage: Mapping[str, object]) -> int | None:
+    """Preserve exact byte counts across both scene aliases and script exports."""
+    selected = stage.get("frequency_solver_preconditioner") or stage.get("solver_preconditioner")
+    budget = None
+    for key in ("frequency_solver_preconditioner_workspace_bytes", "solver_preconditioner_workspace_bytes"):
+        value = stage.get(key)
+        if value is not None:
+            size = validate_preconditioner_workspace(selected, value)
+            if budget is not None and size != budget:
+                raise ValueError("conflicting solver_preconditioner_workspace_bytes")
+            budget = size
+    return budget
 
 
 def validate_fem_domain_mesh_reference(

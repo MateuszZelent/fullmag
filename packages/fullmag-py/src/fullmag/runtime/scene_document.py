@@ -99,6 +99,7 @@ from fullmag.runtime.script_builder.authoring_doc import (
     decode_external_lead_preparation as _decode_external_lead_preparation,
     default_interaction_params as _default_interaction_params,
     ensure_physics_stack as _ensure_physics_stack,
+    frequency_workspace_bytes,
     normalize_axis3 as _normalize_axis3,
     normalize_interaction_entry as _normalize_interaction_entry,
     normalize_unit_axis3 as _normalize_unit_axis3,
@@ -2587,6 +2588,11 @@ def builder_overrides_from_scene_document(
                 "frequency_magnetostatic_bc": stage.get("frequency_magnetostatic_bc") or stage.get("magnetostatic_bc") or None,
                 "frequency_solver_method": stage.get("frequency_solver_method") or stage.get("solver_method") or None,
                 "frequency_solver_preconditioner": stage.get("frequency_solver_preconditioner") or stage.get("solver_preconditioner") or None,
+                **(
+                    {"frequency_solver_preconditioner_workspace_bytes": budget}
+                    if (budget := frequency_workspace_bytes(stage)) is not None
+                    else {}
+                ),
                 "frequency_solver_rtol": _number_or_none(
                     stage.get("frequency_solver_rtol")
                     if stage.get("frequency_solver_rtol") not in (None, "")

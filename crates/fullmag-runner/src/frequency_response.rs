@@ -89,6 +89,8 @@ const ABI_PRECONDITIONER_BERNSTEIN_TWO_LEVEL: u32 = 6;
 const ABI_PRECONDITIONER_BERNSTEIN_POISSON: u32 = 7;
 #[cfg(any(feature = "fem-gpu", test))]
 const ABI_PRECONDITIONER_BERNSTEIN_POISSON_RAS: u32 = 8;
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_PRECONDITIONER_BERNSTEIN_POISSON_FP32: u32 = 9;
 
 #[cfg(any(feature = "fem-gpu", test))]
 const ABI_GPU_DEMAG_MODE_DEVICE: u32 = 1;
@@ -117,6 +119,8 @@ const _: () = {
         == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON);
     assert!(ABI_PRECONDITIONER_BERNSTEIN_POISSON_RAS
         == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS);
+    assert!(ABI_PRECONDITIONER_BERNSTEIN_POISSON_FP32
+        == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32);
     assert!(ABI_GPU_DEMAG_MODE_DEVICE == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE);
     assert!(
         ABI_GPU_DEMAG_MODE_HYBRID_CPU_POISSON
@@ -131,6 +135,7 @@ struct NativeDrivenResponseSolverAbiOptions {
     solver_max_iterations: Option<u64>,
     solver_restart_iterations: Option<u64>,
     preconditioner_variant: Option<u32>,
+    preconditioner_workspace_bytes: Option<u64>,
     gpu_demag_mode: Option<u32>,
 }
 
@@ -158,6 +163,9 @@ fn frequency_response_preconditioner_abi_code(
         }
         fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonRas => {
             ABI_PRECONDITIONER_BERNSTEIN_POISSON_RAS
+        }
+        fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonFp32 => {
+            ABI_PRECONDITIONER_BERNSTEIN_POISSON_FP32
         }
     }
 }
@@ -190,6 +198,7 @@ fn native_driven_response_solver_abi_options(
         preconditioner_variant: policy
             .and_then(|p| p.preconditioner)
             .map(frequency_response_preconditioner_abi_code),
+        preconditioner_workspace_bytes: policy.and_then(|p| p.preconditioner_workspace_bytes),
         gpu_demag_mode: frequency_response_gpu_demag_mode_abi_code(effective_gpu_demag_mode),
     }
 }
@@ -254,6 +263,7 @@ fn frequency_response_preconditioner_name(
         fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel => "bernstein_two_level",
         fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson => "bernstein_poisson",
         fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonRas => "bernstein_poisson_ras",
+        fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonFp32 => "bernstein_poisson_fp32",
     }
 }
 
@@ -299,15 +309,14 @@ fn resolved_frequency_response_solver_method_name(
 }
 
 fn requests_bernstein_two_level(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> bool {
-    use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
-    matches!(plan.solver_policy.as_ref().and_then(|p| p.preconditioner),
-             Some(Pc::BernsteinTwoLevel | Pc::BernsteinPoisson | Pc::BernsteinPoissonRas))
+    plan.solver_policy.as_ref().and_then(|p| p.preconditioner).is_some_and(|pc| {
+        pc == fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel || pc.is_bernstein_poisson()
+    })
 }
 
 fn requests_bernstein_poisson(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> bool {
-    use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
-    matches!(plan.solver_policy.as_ref().and_then(|p| p.preconditioner),
-             Some(Pc::BernsteinPoisson | Pc::BernsteinPoissonRas))
+    plan.solver_policy.as_ref().and_then(|p| p.preconditioner)
+        .is_some_and(fullmag_ir::FrequencyResponsePreconditionerIR::is_bernstein_poisson)
 }
 
 // Run before the coupled/periodic/GPU dispatch too. The full mapped-P2
@@ -316,6 +325,11 @@ fn bernstein_two_level_rejection(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     resolved_use_gpu: Option<bool>,
 ) -> Option<String> {
+    if let Some(policy) = &plan.solver_policy {
+        if let Err(message) = policy.validate_preconditioner_workspace() {
+            return Some(format!("{message}. fallback=none"));
+        }
+    }
     if !requests_bernstein_two_level(plan) {
         return None;
     }
@@ -1892,6 +1906,7 @@ fn verify_bernstein_two_level_provenance(
     rows: usize,
     edges: usize,
     selection: fullmag_ir::FrequencyResponsePreconditionerIR,
+    requested_budget: Option<u64>,
 ) -> Result<(), RunError> {
     use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
     let requested = frequency_response_preconditioner_name(selection);
@@ -1899,6 +1914,7 @@ fn verify_bernstein_two_level_provenance(
         Pc::BernsteinTwoLevel => "bernstein_p2_p1_gs_right",
         Pc::BernsteinPoisson => "bernstein_poisson_right",
         Pc::BernsteinPoissonRas => "bernstein_poisson_ras_right",
+        Pc::BernsteinPoissonFp32 => "bernstein_poisson_fp32_right",
         _ => return Err(RunError { message: "Invalid Bernstein solver selection".into() }),
     };
     let coupled = selection != Pc::BernsteinTwoLevel;
@@ -1933,16 +1949,50 @@ fn verify_bernstein_two_level_provenance(
     if selection != Pc::BernsteinPoissonRas && ras_keys.iter().any(|&key| d.get(key).is_some()) {
         return Err(invalid());
     }
+    let fp32_keys = [
+        "bernstein_fp32_factor_count", "bernstein_fp32_apply_count", "bernstein_fp32_dofs",
+        "bernstein_fp32_factor_bytes", "bernstein_fp32_peak_estimate_bytes",
+    ];
+    if selection != Pc::BernsteinPoissonFp32 && fp32_keys.iter().any(|&key| d.get(key).is_some()) {
+        return Err(invalid());
+    }
+    if !coupled && (requested_budget.is_some() || d.get("bernstein_poisson_budget_bytes").is_some()) {
+        return Err(invalid());
+    }
     if coupled {
+        let budget = requested_budget.unwrap_or(
+            fullmag_ir::FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES,
+        );
+        if !(1..=(64u64 << 30)).contains(&budget)
+            || d["bernstein_poisson_budget_bytes"].as_u64() != Some(budget)
+        {
+            return Err(invalid());
+        }
         for key in ["bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
                     "bernstein_poisson_workspace_bytes"] {
             if d[key].as_u64().unwrap_or(0) == 0 { return Err(invalid()); }
         }
         let free = d["bernstein_poisson_free_dofs"].as_u64().ok_or_else(invalid)?;
         if Some(free) < d["bernstein_poisson_coarse_dofs"].as_u64()
-            || d["bernstein_poisson_workspace_bytes"].as_u64().unwrap_or(0) > (5u64 << 30)
+            || d["bernstein_poisson_workspace_bytes"].as_u64().unwrap_or(0) > budget
         {
             return Err(invalid());
+        }
+        if selection == Pc::BernsteinPoissonFp32 {
+            let dimension = (rows as u64).checked_mul(2).and_then(|n| n.checked_add(free)).ok_or_else(invalid)?;
+            let retained = d["bernstein_poisson_workspace_bytes"].as_u64().ok_or_else(invalid)?;
+            let peak = d["bernstein_fp32_peak_estimate_bytes"].as_u64().ok_or_else(invalid)?;
+            let factors = d["bernstein_fp32_factor_bytes"].as_u64().ok_or_else(invalid)?;
+            if d["bernstein_fp32_factor_count"].as_u64() != Some(1)
+                || d["bernstein_fp32_apply_count"].as_u64() != d["right_preconditioner_apply_count"].as_u64()
+                || d["bernstein_fp32_dofs"].as_u64() != Some(dimension)
+                || !(1..=retained).contains(&factors) || !(retained..=budget).contains(&peak)
+            {
+                return Err(invalid());
+            }
+            for key in fp32_keys {
+                runtime.extra_fields.insert(key.to_owned(), d[key].clone());
+            }
         }
         if selection == Pc::BernsteinPoissonRas {
             let parts = d["bernstein_ras_parts"].as_u64().ok_or_else(invalid)?;
@@ -1958,7 +2008,7 @@ fn verify_bernstein_two_level_provenance(
             let rows = rows as u64;
             if parts < rows.div_ceil(400) || parts > rows || max_dofs < 2 * rows.div_ceil(parts)
                 || max_dofs > free.saturating_add(rows.saturating_mul(2))
-                || !(retained..=(5u64 << 30)).contains(&peak)
+                || !(retained..=budget).contains(&peak)
                 || d["bernstein_ras_refactor_count"].as_u64() != Some(expected)
             {
                 return Err(invalid());
@@ -1968,7 +2018,7 @@ fn verify_bernstein_two_level_provenance(
             }
         }
         for key in ["bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
-                    "bernstein_poisson_workspace_bytes"] {
+                    "bernstein_poisson_workspace_bytes", "bernstein_poisson_budget_bytes"] {
             runtime.extra_fields.insert(key.to_owned(), d[key].clone());
         }
     }
@@ -2922,6 +2972,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
             solver_restart_iterations: solver_abi_options.solver_restart_iterations,
             solver_progress_interval_iterations: None,
             preconditioner_variant: solver_abi_options.preconditioner_variant,
+            preconditioner_workspace_bytes: solver_abi_options.preconditioner_workspace_bytes,
             gpu_demag_mode: solver_abi_options.gpu_demag_mode,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
                 equilibrium_m: &payload.equilibrium_magnetization,
@@ -2992,6 +3043,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
             map.edges.len(),
             plan.solver_policy.as_ref().and_then(|p| p.preconditioner)
                 .ok_or_else(|| RunError { message: "Missing Bernstein preconditioner selection".into() })?,
+            plan.solver_policy.as_ref().and_then(|policy| policy.preconditioner_workspace_bytes),
         )?;
     }
     patch_frequency_response_solver_diagnostics_with_native_provenance(
@@ -6829,6 +6881,7 @@ mod tests {
         let policy = fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: None,
             preconditioner: Some(fullmag_ir::FrequencyResponsePreconditionerIR::BlockJacobi),
+            preconditioner_workspace_bytes: None,
             rtol: Some(2.5e-6),
             max_iterations: Some(4096),
             restart_iterations: Some(256),
@@ -6858,6 +6911,7 @@ mod tests {
         let method_only = fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -8114,6 +8168,7 @@ mod tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -8153,6 +8208,7 @@ mod tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -8230,6 +8286,7 @@ mod tests {
             plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
                 method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
                 preconditioner: None,
+                preconditioner_workspace_bytes: None,
                 rtol: None,
                 max_iterations: None,
                 restart_iterations: None,
@@ -8337,6 +8394,7 @@ mod tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -9615,6 +9673,7 @@ mod tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::CpuSparseDirect),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -9628,6 +9687,7 @@ mod tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuOperatorHostKrylov),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -9639,6 +9699,7 @@ mod tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -9654,6 +9715,7 @@ mod tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -9700,6 +9762,7 @@ mod tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -9712,6 +9775,7 @@ mod tests {
         airbox.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -9725,6 +9789,7 @@ mod tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::CpuSparseDirect),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,
@@ -9878,6 +9943,7 @@ mod tests {
         cpu_plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: None,
             max_iterations: None,
             restart_iterations: None,

@@ -1456,6 +1456,7 @@ mod tests {
             solver_policy: Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
                 method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect),
                 preconditioner: None,
+                preconditioner_workspace_bytes: None,
                 rtol: Some(1.0e-8),
                 max_iterations: None,
                 restart_iterations: None,

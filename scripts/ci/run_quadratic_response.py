@@ -58,12 +58,24 @@ def check_auto(data):
     return check_applied(data)
 
 
-def check_two_level(data, *, coupled=False, ras=False, refined=False):
+def check_two_level(data, *, coupled=False, ras=False, refined=False, fp32=False):
     # Independent counts from the tensor grid, including the free air vertices.
     vertices, edges, free, parts = (75, 330, 847, 2) if refined else (16, 47, 225, 1)
-    if refined and not (coupled and ras):
-        raise ValueError("The refined sector checks the overlapping Schwarz correction")
-    request = "bernstein_poisson_ras" if ras else "bernstein_poisson" if coupled else "bernstein_two_level"
+    if refined and not (coupled and (ras != fp32)):
+        raise ValueError("The refined sector checks either RAS or the global FP32 correction")
+    request = ("bernstein_poisson_fp32" if fp32 else "bernstein_poisson_ras" if ras
+               else "bernstein_poisson" if coupled else "bernstein_two_level")
+    budget = (1 if fp32 else 5) << 30
+    if not fp32 and any(key.startswith("bernstein_fp32_") for key in data):
+        raise ValueError("Unexpected FP32 factor diagnostics")
+    if fp32:
+        retained = positive_count(data, "bernstein_poisson_workspace_bytes")
+        if (not coupled or ras or positive_count(data, "bernstein_fp32_factor_count") != 1
+                or positive_count(data, "bernstein_fp32_dofs") != 2 * (vertices + edges) + free
+                or positive_count(data, "bernstein_fp32_apply_count") != check_applied(data)
+                or positive_count(data, "bernstein_fp32_factor_bytes") > retained
+                or not retained <= positive_count(data, "bernstein_fp32_peak_estimate_bytes") <= budget):
+            raise ValueError("Wrong single-precision factor, application count or workspace")
     applied = request + "_right" if coupled else "bernstein_p2_p1_gs_right"
     if not ras and any(key.startswith("bernstein_ras_") for key in data):
         raise ValueError("Unexpected restricted Schwarz diagnostics")
@@ -82,7 +94,8 @@ def check_two_level(data, *, coupled=False, ras=False, refined=False):
         raise ValueError("Wrong restricted Schwarz subdomain or memory report for the shell")
     if coupled and (positive_count(data, "bernstein_poisson_free_dofs") != free
                     or positive_count(data, "bernstein_poisson_coarse_dofs") != vertices
-                    or positive_count(data, "bernstein_poisson_workspace_bytes") > (5 << 30)):
+                    or positive_count(data, "bernstein_poisson_workspace_bytes") > budget
+                    or positive_count(data, "bernstein_poisson_budget_bytes") != budget):
         raise ValueError("Missing or stale mixed Poisson spaces or workspace")
     if (data["requested_solver_preconditioner"] != request
             or data["resolved_solver_preconditioner"] != applied
@@ -169,12 +182,12 @@ def capture_diagnostics(answer, receipt, root):
         answer["solver_error"] = str(error)
 
 
-def run_case(cli, output, case, order, two_level, coupled, *, ras, answer):
+def run_case(cli, output, case, order, two_level, coupled, *, ras, answer, fp32=False):
     from validate_quadratic_response import validate_native
 
-    script, source = prepare(output, case, order, two_level=two_level, coupled=coupled, ras=ras)
+    script, source = prepare(output, case, order, two_level=two_level, coupled=coupled, ras=ras, fp32=fp32)
     answer.update(source=source, requested_preconditioner=(
-        "bernstein_poisson_ras" if ras else "bernstein_poisson" if coupled else
+        "bernstein_poisson_fp32" if fp32 else "bernstein_poisson_ras" if ras else "bernstein_poisson" if coupled else
         "bernstein_two_level" if two_level else "auto"))
     work = script.parent
     receipt = work / "receipt.json"
@@ -199,7 +212,7 @@ def run_case(cli, output, case, order, two_level, coupled, *, ras, answer):
         raise ValueError(answer["solver_error"])
     data = answer["solver"]
     answer["preconditioner_applications"] = (
-        check_two_level(data, coupled=coupled, ras=ras, refined=case == "refined")
+        check_two_level(data, coupled=coupled, ras=ras, refined=case == "refined", fp32=fp32)
         if two_level or coupled else check_auto(data))
     if coupled:
         answer["mixed_workspace_bytes"] = data["bernstein_poisson_workspace_bytes"]
@@ -224,15 +237,17 @@ def main():
     for case, order, suffix in (
         ("shell", 1, ""), ("shell", 2, ""), ("shell", 2, "_two_level"), ("shell", 2, "_poisson"),
         ("shell", 2, "_ras"),
-        ("ball", 1, ""), ("ball", 2, ""), ("refined", 2, "_ras"),
+        ("ball", 1, ""), ("ball", 2, ""), ("refined", 2, "_ras"), ("refined", 2, "_fp32"),
     ):
         name = f"{case}_p{order}" + suffix
         result = details[name] = {}
         try:
             run_case(args.cli, args.output, case, order, suffix == "_two_level",
-                     suffix in ("_poisson", "_ras"), ras=suffix == "_ras", answer=result)
-            if case == "shell" and suffix and "checks" in details.get("shell_p2", {}):
-                baseline = details["shell_p2"]["checks"]
+                     suffix in ("_poisson", "_ras", "_fp32"), ras=suffix == "_ras",
+                     fp32=suffix == "_fp32", answer=result)
+            comparison = "refined_p2_ras" if case == "refined" else "shell_p2"
+            if suffix and name != comparison and "checks" in details.get(comparison, {}):
+                baseline = details[comparison]["checks"]
                 for key in ("topology_fingerprint", "p2_map_sha256", "m_sha256"):
                     if baseline[key] != result["checks"][key]:
                         raise ValueError(f"Different {key} in the P2 comparison")

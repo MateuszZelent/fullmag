@@ -1140,7 +1140,7 @@ bool validate_driven_response_request_header(
     const std::uint32_t precond_code =
         (request.reserved_contract_flags & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
-    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS) {
+    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32) {
         std::snprintf(error_message, 128, "invalid driven response preconditioner_variant flag");
         return false;
     }
@@ -1606,6 +1606,7 @@ MfemTangentPreconditionerVariantRequest requested_mfem_tangent_preconditioner_va
                 return MfemTangentPreconditionerVariantRequest::demag_coarse;
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI:
                 return MfemTangentPreconditionerVariantRequest::block_jacobi;
+            case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32:
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS:
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON:
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL:
@@ -11801,7 +11802,8 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
     DrivenFrequencyResponseSolveResult &result,
     const AppliedFieldProjection *projection,
     const BernsteinTangentTransfer *transfer,
-    const BernsteinPoissonBlocks *poisson) noexcept
+    const BernsteinPoissonBlocks *poisson,
+    std::uint64_t preconditioner_workspace_bytes) noexcept
 {
     const DrivenFrequencyResponseMfemValidationProblem &problem =
         request.mfem_validation_problem;
@@ -12111,12 +12113,14 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             production_problem.moment_diagnostics = &metrics;
         }
     }
-    const bool use_ras = ((request.reserved_contract_flags &
+    const auto variant = (request.reserved_contract_flags &
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
-        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT) ==
-        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS;
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+    const bool use_ras = variant == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS;
+    const bool use_fp32 = variant == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32;
     BernsteinRasStats ras_stats;
-    char transfer_metadata[896]{};
+    BernsteinFp32Stats fp32_stats;
+    char transfer_metadata[1024]{};
     std::uint64_t coupled_workspace = 0;
     if (transfer) {
         const auto vertices = transfer->coarse().volume_m3.size();
@@ -12125,6 +12129,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             "\"requested_solver_preconditioner\":\"%s\","
             "\"preconditioning_side\":\"right\","
             "\"bernstein_coarse_vertices\":%llu,\"bernstein_active_edges\":%llu,",
+            use_fp32 ? "bernstein_poisson_fp32" :
             use_ras ? "bernstein_poisson_ras" : poisson ? "bernstein_poisson" : "bernstein_two_level",
             static_cast<unsigned long long>(vertices),
             static_cast<unsigned long long>(rows - vertices));
@@ -12132,7 +12137,8 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
     const FrequencyDomainStatus solve_status = poisson
         ? solve_bernstein_poisson_cpu(production_problem, request,
               adapter.block_jacobi_effective_field_blocks, *transfer, *poisson,
-              coupled_workspace, &production_result, use_ras ? &ras_stats : nullptr)
+              coupled_workspace, &production_result, use_ras ? &ras_stats : nullptr,
+              use_fp32 ? &fp32_stats : nullptr, preconditioner_workspace_bytes)
         : transfer ? solve_bernstein_two_level_cpu(production_problem, request,
               adapter.block_jacobi_effective_field_blocks, *transfer, &production_result)
         : solve_production_cpu_driven_response(production_problem, &production_result);
@@ -12140,10 +12146,23 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         const auto used = std::strlen(transfer_metadata);
         std::snprintf(transfer_metadata + used, sizeof(transfer_metadata) - used,
             "\"bernstein_poisson_free_dofs\":%llu,\"bernstein_poisson_coarse_dofs\":%u,"
-            "\"bernstein_poisson_workspace_bytes\":%llu,",
+            "\"bernstein_poisson_workspace_bytes\":%llu,\"bernstein_poisson_budget_bytes\":%llu,",
             static_cast<unsigned long long>(poisson->q_vertices.size()),
             static_cast<unsigned>(poisson->coarse_count),
-            static_cast<unsigned long long>(coupled_workspace));
+            static_cast<unsigned long long>(coupled_workspace),
+            static_cast<unsigned long long>(preconditioner_workspace_bytes));
+        if (use_fp32) {
+            const auto offset = std::strlen(transfer_metadata);
+            std::snprintf(transfer_metadata + offset, sizeof(transfer_metadata) - offset,
+                "\"bernstein_fp32_dofs\":%llu,\"bernstein_fp32_factor_count\":%llu,"
+                "\"bernstein_fp32_apply_count\":%llu,\"bernstein_fp32_factor_bytes\":%llu,"
+                "\"bernstein_fp32_peak_estimate_bytes\":%llu,",
+                static_cast<unsigned long long>(fp32_stats.dofs),
+                static_cast<unsigned long long>(fp32_stats.factor_count),
+                static_cast<unsigned long long>(fp32_stats.apply_count),
+                static_cast<unsigned long long>(fp32_stats.factor_bytes),
+                static_cast<unsigned long long>(fp32_stats.peak_estimate_bytes));
+        }
         if (use_ras) {
             const auto offset = std::strlen(transfer_metadata);
             std::snprintf(transfer_metadata + offset, sizeof(transfer_metadata) - offset,
@@ -12158,7 +12177,8 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
     }
     if (transfer && solve_status == FrequencyDomainStatus::ok) {
         const auto count = production_result.right_preconditioner_apply_count;
-        if (!production_result.right_preconditioner_applied || !count) {
+        if (!production_result.right_preconditioner_applied || !count ||
+            (use_fp32 && fp32_stats.apply_count != count)) {
             result.status = FrequencyDomainStatus::operator_error;
             assign_result_strings(result, "Two-level preconditioner was not applied, fallback=none",
                 status_diagnostics_json(result.status), status_result_json(result.status), "");
@@ -18828,7 +18848,8 @@ FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
     DrivenFrequencyResponseSolveResult *out_result,
     const AppliedFieldProjection *projection,
     const BernsteinTangentTransfer *transfer,
-    const BernsteinPoissonBlocks *poisson) noexcept
+    const BernsteinPoissonBlocks *poisson,
+    std::uint64_t preconditioner_workspace_bytes) noexcept
 {
     if (out_result == nullptr) {
         return FrequencyDomainStatus::validation_error;
@@ -18871,16 +18892,18 @@ FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
     }
     out_result->total_frequency_count = request.solve_request.frequency_count;
 
-    // Codes 6-8 are explicit versioned selections. Do not silently dispatch a
+    // Codes 6-9 are explicit versioned selections. Do not silently dispatch a
     // GPU, validation, periodic solver or an environmental preconditioner.
     const std::uint32_t encoded = (request.reserved_contract_flags &
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
     const bool coupled = encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON ||
-        encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS;
+        encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS ||
+        encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32;
     const bool two_level = coupled ||
         encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL;
-    if (coupled != (poisson != nullptr) ||
+    if (coupled != (poisson != nullptr) || coupled != (preconditioner_workspace_bytes != 0) ||
+        preconditioner_workspace_bytes > (64ull << 30) ||
         (coupled && !request.mfem_validation_problem.descriptor.demag_enabled) ||
         two_level != (transfer != nullptr) ||
         (two_level && (!projection || !projection->calibrated ||
@@ -19231,7 +19254,8 @@ FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_cpu) {
-        return solve_mfem_production_cpu_problem(execution_request, *out_result, projection, transfer, poisson);
+        return solve_mfem_production_cpu_problem(execution_request, *out_result, projection, transfer,
+                                                     poisson, preconditioner_workspace_bytes);
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu) {

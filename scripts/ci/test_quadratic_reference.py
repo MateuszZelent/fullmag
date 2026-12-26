@@ -110,6 +110,12 @@ class QuadraticReferenceTests(unittest.TestCase):
             script, evidence = prepare(Path(name), "refined", 2, coupled=True, ras=True)
             self.assertIn('solver_preconditioner="bernstein_poisson_ras"', script.read_text())
             self.assertEqual(evidence["magnetic_cells"], 192)
+            direct, second = prepare(Path(name), "refined", 2, coupled=True, fp32=True)
+            self.assertIn('solver_preconditioner="bernstein_poisson_fp32"', direct.read_text())
+            self.assertIn('solver_preconditioner_workspace_bytes=1073741824', direct.read_text())
+            self.assertEqual(evidence["magnetic_volume_m3"], second["magnetic_volume_m3"])
+            with self.assertRaises(ValueError):
+                prepare(Path(name), "refined", 2, coupled=True, fp32=True, ras=True)
             # Same sector, with smaller boundary interpolation error.
             volume = np.pi / 8 * (155**2 - 125**2) * 60e-27
             self.assertLess(abs(evidence["magnetic_volume_m3"] / volume - 1), 5e-6)
@@ -141,7 +147,7 @@ class QuadraticReferenceTests(unittest.TestCase):
                      resolved_solver_preconditioner="bernstein_poisson_right",
                      krylov_preconditioner_kind="bernstein_poisson_right",
                      bernstein_poisson_free_dofs=225, bernstein_poisson_coarse_dofs=16,
-                     bernstein_poisson_workspace_bytes=46080)
+                     bernstein_poisson_workspace_bytes=46080, bernstein_poisson_budget_bytes=5 << 30)
         self.assertEqual(check_two_level(mixed, coupled=True), 7)
         ras = dict(mixed, requested_solver_preconditioner="bernstein_poisson_ras",
                    resolved_solver_preconditioner="bernstein_poisson_ras_right",
@@ -155,6 +161,23 @@ class QuadraticReferenceTests(unittest.TestCase):
                        bernstein_ras_parts=2, bernstein_ras_cached_parts=2,
                        bernstein_ras_max_dofs=1240)
         self.assertEqual(check_two_level(refined, coupled=True, ras=True, refined=True), 7)
+        direct = dict(mixed, requested_solver_preconditioner="bernstein_poisson_fp32",
+                      resolved_solver_preconditioner="bernstein_poisson_fp32_right",
+                      krylov_preconditioner_kind="bernstein_poisson_fp32_right",
+                      bernstein_poisson_free_dofs=847, bernstein_poisson_coarse_dofs=75,
+                      bernstein_coarse_vertices=75, bernstein_active_edges=330,
+                      bernstein_poisson_budget_bytes=1 << 30, bernstein_fp32_factor_count=1,
+                      bernstein_fp32_apply_count=7, bernstein_fp32_dofs=1657,
+                      bernstein_fp32_factor_bytes=32768, bernstein_fp32_peak_estimate_bytes=65536)
+        self.assertEqual(check_two_level(direct, coupled=True, fp32=True, refined=True), 7)
+        for key, wrong in (("bernstein_fp32_factor_count", True), ("bernstein_fp32_factor_count", 2),
+                           ("bernstein_fp32_apply_count", 6), ("bernstein_fp32_dofs", 1656),
+                           ("bernstein_fp32_factor_bytes", 46081), ("bernstein_ras_parts", 1),
+                           ("bernstein_fp32_peak_estimate_bytes", 46079),
+                           ("bernstein_fp32_peak_estimate_bytes", (1 << 30) + 1),
+                           ("bernstein_poisson_budget_bytes", 5 << 30)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_two_level({**direct, key: wrong}, coupled=True, fp32=True, refined=True)
         for record in (ras, dict(refined, bernstein_ras_max_dofs=1657),
                        dict(refined, bernstein_ras_parts=1), dict(refined, bernstein_poisson_free_dofs=225)):
             with self.assertRaises(ValueError):
@@ -294,7 +317,10 @@ class QuadraticReferenceTests(unittest.TestCase):
                 runner.main()
             wave.assert_not_called()
             cases = json.loads((output / "comparison.json").read_text())
-            self.assertEqual(len(cases), 8)
+            from run_fem_positive_mass_contract import CONTRACT_PROFILES
+            self.assertEqual(len(cases), 9)
+            self.assertEqual(set(cases), set(CONTRACT_PROFILES["accepted-control-cpu"]["quadratic_fixtures"]))
+            self.assertEqual(cases["refined_p2_fp32"]["requested_preconditioner"], "bernstein_poisson_fp32")
             self.assertEqual(cases["refined_p2_ras"]["requested_preconditioner"], "bernstein_poisson_ras")
             self.assertEqual(cases["shell_p2_ras"]["requested_preconditioner"], "bernstein_poisson_ras")
             for record in cases.values():

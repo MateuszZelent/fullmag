@@ -84,13 +84,13 @@ def file_hash(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def prepare(directory: Path, case: str, order: int, *, two_level=False, coupled=False, ras=False):
+def prepare(directory: Path, case: str, order: int, *, two_level=False, coupled=False, ras=False, fp32=False):
     from fullmag.meshing.gmsh_bridge import MeshData
     from fullmag.meshing._quadratic_mesh import QuadraticGeometry
     from fullmag.meshing.persistence import load_mesh_artifact, save_mesh_artifact
 
-    if ras and not coupled:
-        raise ValueError("RAS requires coupled magnetic and potential blocks")
+    if (ras or fp32) and (not coupled or (ras and fp32)):
+        raise ValueError("Choose only one coupled magnetic and potential preconditioner")
     if order not in (1, 2) or ((two_level or coupled) and order != 2) or (two_level and coupled):
         raise ValueError("The two-level control is specific to P2")
     x, cells, nt, edges = grid(case)
@@ -103,8 +103,13 @@ def prepare(directory: Path, case: str, order: int, *, two_level=False, coupled=
         facet_roles=["exterior"]*len(f) + ["material_interface"]*len(interfaces),
         quadratic_geometry=shape,
     )
-    choice = "bernstein_poisson_ras" if ras else "bernstein_poisson" if coupled else "bernstein_two_level" if two_level else ""
-    stem = f"{case}_q2_fixed_p{order}" + ("_ras" if ras else "_poisson" if coupled else "_two_level" if two_level else "")
+    choice = ("bernstein_poisson_fp32" if fp32 else "bernstein_poisson_ras" if ras
+              else "bernstein_poisson" if coupled else "bernstein_two_level" if two_level else "")
+    stem = f"{case}_q2_fixed_p{order}" + (
+        "_fp32" if fp32 else "_ras" if ras else "_poisson" if coupled else "_two_level" if two_level else "")
+    options = f'\n    solver_preconditioner="{choice}",' if choice else ""
+    if fp32:
+        options += "\n    solver_preconditioner_workspace_bytes=1073741824,"
     target = directory / stem
     target.mkdir()
     artifact = target / f"{case}-q2.fullmag-mesh"
@@ -126,7 +131,7 @@ def prepare(directory: Path, case: str, order: int, *, two_level=False, coupled=
     script.write_text(SCRIPT.format(
         case=case, angle=0. if case == "ball" else 45., order=order, digest=file_hash(artifact),
         mesh_name=artifact.name, stem=stem, shape=BALL_SHAPE if case == "ball" else SHELL_SHAPE,
-        preconditioner=f'\n    solver_preconditioner="{choice}",' if choice else "",
+        preconditioner=options,
     ), encoding="utf-8")
     # Exercise both public IR stages before submitting to the separate CLI process.
     study = runpy.run_path(str(script))["study"]
@@ -136,6 +141,10 @@ def prepare(directory: Path, case: str, order: int, *, two_level=False, coupled=
         hints = ir["backend_policy"]["discretization_hints"]["fem"]
         if hints["geometry_order"] != "quadratic" or hints["order"] != order:
             raise ValueError("Geometry or magnetic order was lost during lowering")
+        if index == 1 and fp32:
+            policy = ir["study"]["solver_policy"]
+            if policy.get("preconditioner") != choice or policy.get("preconditioner_workspace_bytes") != 1 << 30:
+                raise ValueError("Mixed FP32 selection or memory budget was lost during lowering")
         mesh = ir["geometry_assets"]["fem_domain_mesh_asset"]["mesh"]
         np.testing.assert_array_equal(mesh["quadratic_geometry"]["edges"], edges)
         np.testing.assert_array_equal(mesh["quadratic_geometry"]["points_m"], shape.points_m)

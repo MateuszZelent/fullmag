@@ -22,9 +22,6 @@ using Complex = std::complex<double>;
 using Groups = std::vector<std::vector<Index>>;
 constexpr Index fixed = BernsteinPoissonBlocks::fixed;
 constexpr double mu0 = 1.2566370614359172954e-6;
-// Additional storage only. The physical operator and Krylov vectors are
-// owned by the outer problem and have separate admission limits.
-constexpr Count budget = 5ull << 30;
 
 Status fail(char error[128], const char *why, Status status = Status::validation_error) noexcept
 {
@@ -112,7 +109,7 @@ public:
     Status prepare(const ProductionCpuDrivenResponseProblem &problem,
                    const DrivenFrequencyResponseSolveRequest &request,
                    const std::vector<double> &diagonal, Count &workspace, BernsteinRasStats *ras_stats,
-                   char error[128])
+                   BernsteinFp32Stats *fp32_stats, Count budget, char error[128])
     {
         const auto valid = validate_bernstein_rf_space(problem,request,diagonal,transfer_,omega_,error);
         if (valid != Status::ok) return valid;
@@ -131,6 +128,9 @@ public:
         const auto coarse_dim = 2*nv_+b.coarse_count;
         check_graph(b.k_row_ptr,b.k_col,nq,nq,b.k_value.size());
         check_graph(b.s_row_ptr,b.s_col,nq,n,b.s_value.size());
+        // The physical operator and Krylov vectors have separate admission limits.
+        require(budget && budget <= kMaxFrequencyDomainWorkspaceBytes && !(ras_stats && fp32_stats),
+                "Invalid mixed RF correction budget or selection");
         Count remaining = budget;
         charge(remaining,b.storage_bytes,1);
         for (const auto *measures : {&fine,&transfer_.coarse()}) {
@@ -209,6 +209,22 @@ public:
                 }
             }
         });
+        if (fp32_stats) {
+            const auto status = fp32_.prepare(std::move(matrix),remaining,
+                                              problem.cancel_requested,problem.cancel_user_data,error);
+            if (status != Status::ok) return status;
+            const auto stats = fp32_.stats();
+            require(stats.dofs == dim && stats.factor_count == 1 && stats.factor_bytes &&
+                    stats.factor_bytes <= stats.workspace_bytes &&
+                    stats.workspace_bytes <= stats.peak_estimate_bytes && stats.peak_estimate_bytes <= remaining,
+                    "Invalid mixed RF FP32 factor or memory report");
+            // The input CSR is no longer retained after preparing the factors.
+            workspace = budget-cycle_budget+stats.workspace_bytes;
+            factor_base_ = budget-remaining;
+            rhs_.resize(dim);
+            solution_.resize(dim);
+            return Status::ok;
+        }
         if (ras_stats) {
             const auto status = ras_.prepare(std::move(matrix),b,400,remaining,
                                              problem.cancel_requested,problem.cancel_user_data,error);
@@ -221,8 +237,8 @@ public:
             // Only a streamed solve keeps the assembled matrix after preparation.
             const bool streamed = ras_stats->cached_parts < ras_stats->parts;
             workspace = budget-(streamed ? remaining : cycle_budget)+ras_stats->workspace_bytes;
-            ras_base_ = budget-remaining;
-            ras_stats->peak_estimate_bytes += ras_base_;
+            factor_base_ = budget-remaining;
+            ras_stats->peak_estimate_bytes += factor_base_;
             rhs_.resize(dim);
             solution_.resize(dim);
             return Status::ok;
@@ -281,7 +297,9 @@ public:
             rhs[2*i+1] = w*Complex(in[2*i],in[count+2*i]);
         }
         std::fill(rhs.begin()+count,rhs.end(),Complex{});
-        const auto status = self->ras_.stats().parts
+        const auto status = self->fp32_.stats().factor_count
+            ? self->fp32_.apply(rhs,self->solution_,error)
+            : self->ras_.stats().parts
             ? self->ras_.apply(rhs,self->solution_,error)
             : self->cycle_.apply(rhs,self->solution_,error);
         if (status != Status::ok) return status;
@@ -292,10 +310,16 @@ public:
         return Status::ok;
     }
 
+    void read_fp32_stats(BernsteinFp32Stats &stats) const noexcept
+    {
+        stats = fp32_.stats();
+        stats.peak_estimate_bytes += factor_base_;
+    }
+
     void read_ras_stats(BernsteinRasStats &stats) const noexcept
     {
         stats = ras_.stats();
-        stats.peak_estimate_bytes += ras_base_;
+        stats.peak_estimate_bytes += factor_base_;
     }
 
 private:
@@ -353,7 +377,8 @@ private:
     std::vector<Complex> rhs_, solution_;
     BernsteinMixedCycle cycle_;
     BernsteinPoissonRas ras_;
-    Count ras_base_ = 0;
+    BernsteinPoissonFp32 fp32_;
+    Count factor_base_ = 0;
 };
 
 FrequencyDomainStatus solve_bernstein_poisson_cpu(
@@ -364,23 +389,29 @@ FrequencyDomainStatus solve_bernstein_poisson_cpu(
     const BernsteinPoissonBlocks &poisson,
     std::uint64_t &workspace_bytes,
     ProductionCpuDrivenResponseResult *out_result,
-    BernsteinRasStats *ras_stats) noexcept
+    BernsteinRasStats *ras_stats,
+    BernsteinFp32Stats *fp32_stats,
+    std::uint64_t budget_bytes) noexcept
 {
     workspace_bytes = 0;
     if (ras_stats) *ras_stats = {};
+    if (fp32_stats) *fp32_stats = {};
     if (!out_result) return Status::validation_error;
     *out_result = {};
     auto *error = out_result->error_message;
     try {
         BernsteinRfPoisson context(transfer,poisson);
-        const auto status = context.prepare(problem,request,diagonal,workspace_bytes,ras_stats,error);
+        const auto status = context.prepare(problem,request,diagonal,workspace_bytes,ras_stats,
+                                            fp32_stats,budget_bytes,error);
         if (status != Status::ok) return status;
         auto selected = problem;
         selected.apply_right_preconditioner = BernsteinRfPoisson::apply;
         selected.right_preconditioner_user_data = &context;
-        selected.krylov_preconditioner_name = ras_stats ? "bernstein_poisson_ras_right" : "bernstein_poisson_right";
+        selected.krylov_preconditioner_name = fp32_stats ? "bernstein_poisson_fp32_right" :
+            ras_stats ? "bernstein_poisson_ras_right" : "bernstein_poisson_right";
         const auto solved = solve_production_cpu_driven_response(selected,out_result);
         if (ras_stats) context.read_ras_stats(*ras_stats);
+        if (fp32_stats) context.read_fp32_stats(*fp32_stats);
         return solved;
     } catch (const std::invalid_argument &ex) {
         return fail(error,ex.what());

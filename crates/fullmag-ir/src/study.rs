@@ -2113,6 +2113,14 @@ pub enum FrequencyResponsePreconditionerIR {
     None,
     /// Explicit restricted additive Schwarz correction on FEM CPU with oneMKL.
     BernsteinPoissonRas,
+    /// Factor the scaled mixed system once in FP32, keeping the outer GMRES in FP64.
+    BernsteinPoissonFp32,
+}
+
+impl FrequencyResponsePreconditionerIR {
+    pub fn is_bernstein_poisson(self) -> bool {
+        matches!(self, Self::BernsteinPoisson | Self::BernsteinPoissonRas | Self::BernsteinPoissonFp32)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2127,6 +2135,26 @@ pub struct FrequencyResponseSolverPolicyIR {
     pub max_iterations: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_iterations: Option<u64>,
+    /// Optional budget for the coupled preconditioner alone, separate from Krylov storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preconditioner_workspace_bytes: Option<u64>,
+}
+
+impl FrequencyResponseSolverPolicyIR {
+    pub const DEFAULT_PRECONDITIONER_WORKSPACE_BYTES: u64 = 5 << 30;
+
+    pub fn validate_preconditioner_workspace(&self) -> Result<(), &'static str> {
+        let Some(bytes) = self.preconditioner_workspace_bytes else {
+            return Ok(());
+        };
+        if !(1..=(64_u64 << 30)).contains(&bytes) {
+            return Err("frequency_response.solver_policy.preconditioner_workspace_bytes must be in 1..=68719476736");
+        }
+        if !self.preconditioner.is_some_and(FrequencyResponsePreconditionerIR::is_bernstein_poisson) {
+            return Err("frequency_response.solver_policy.preconditioner_workspace_bytes requires a coupled Bernstein + Poisson preconditioner");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -3707,6 +3735,47 @@ fn default_field_segment_endpoint_policy() -> String {
 #[cfg(test)]
 mod frequency_preconditioner_tests {
     use super::{FrequencyResponsePreconditionerIR, FrequencyResponseSolverPolicyIR};
+
+    #[test]
+    fn coupled_preconditioner_workspace_is_optional_and_bounded() {
+        use FrequencyResponsePreconditionerIR as Pc;
+        let absent: FrequencyResponseSolverPolicyIR = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_value(&absent).unwrap(), serde_json::json!({}));
+        assert_eq!(FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES, 5_368_709_120);
+        for (choice, name) in [
+            (Pc::BernsteinPoisson, "bernstein_poisson"),
+            (Pc::BernsteinPoissonRas, "bernstein_poisson_ras"),
+            (Pc::BernsteinPoissonFp32, "bernstein_poisson_fp32"),
+        ] {
+            for bytes in [1_u64, 5 << 30, 64 << 30] {
+                let wire = serde_json::json!({"preconditioner": name, "preconditioner_workspace_bytes": bytes});
+                let policy: FrequencyResponseSolverPolicyIR = serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(policy.preconditioner, Some(choice));
+                policy.validate_preconditioner_workspace().unwrap();
+                assert_eq!(serde_json::to_value(policy).unwrap(), wire);
+            }
+            for bytes in [0_u64, (64 << 30) + 1] {
+                let policy = FrequencyResponseSolverPolicyIR {
+                    preconditioner: Some(choice),
+                    preconditioner_workspace_bytes: Some(bytes),
+                    ..absent.clone()
+                };
+                assert!(policy.validate_preconditioner_workspace().is_err());
+            }
+        }
+        for choice in [None, Some(Pc::None), Some(Pc::Auto), Some(Pc::BernsteinTwoLevel), Some(Pc::BlockJacobi)] {
+            let policy = FrequencyResponseSolverPolicyIR {
+                preconditioner: choice,
+                preconditioner_workspace_bytes: Some(1),
+                ..absent.clone()
+            };
+            assert!(policy.validate_preconditioner_workspace().is_err());
+        }
+        for invalid in ["true", "-1", "1.5", r#""5""#] {
+            let input = format!(r#"{{"preconditioner":"bernstein_poisson_fp32","preconditioner_workspace_bytes":{invalid}}}"#);
+            assert!(serde_json::from_str::<FrequencyResponseSolverPolicyIR>(&input).is_err());
+        }
+    }
 
     #[test]
     fn frequency_response_two_level_preconditioner_is_explicit() {

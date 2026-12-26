@@ -57,6 +57,31 @@ function fixture() {
 }
 
 describe("canonical pipeline stage authoring", () => {
+  it("clears both workspace aliases without changing the RF stage or its siblings", () => {
+    const { relax } = fixture();
+    const retained = {
+      frequency_solver_preconditioner: "bernstein_poisson_fp32", frequency_values_hz: [14.263e9],
+      frequency_solver_restart_iterations: 32, frequency_include_demag: true,
+    };
+    const node = {
+      node_kind: "primitive", id: "rf", stage_kind: "frequency_response", label: "Driven response",
+      payload: {
+        ...retained, frequency_solver_preconditioner_workspace_bytes: 4294967296,
+        solver_preconditioner_workspace_bytes: 4294967296,
+      },
+    };
+    const pipeline = { version: "study_pipeline.v2", nodes: [relax, node] };
+    const scene = { study: { study_pipeline: pipeline } };
+    const [, draft] = createPipelineStudyStageDrafts(readStudyStageSource(scene.study).entries);
+    expect(draft.solverPreconditionerWorkspaceBytes).toBe("4294967296");
+    const patch = buildStudyPipelineStageMergePatch({ ...draft, solverPreconditionerWorkspaceBytes: "" }, 7, scene);
+    expect(patch).toEqual({
+      kind: "merge_patch", base_revision: 7, merge_patch: {
+        study: { study_pipeline: { ...pipeline, nodes: [relax, { ...node, payload: retained }] } },
+      },
+    });
+  });
+
   it("updates only the chosen nested payload and preserves reset events and capture identity", () => {
     const { drafts, group, pipeline, relax, run, scene } = fixture();
     const patch = buildStudyPipelineStageMergePatch({ ...drafts[0], maxSteps: "75" }, 12, scene);

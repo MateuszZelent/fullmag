@@ -5,6 +5,7 @@ import {
   buildEigenmodesStageNotices,
   buildHydratedEigenmodesBaseline,
   createFallbackFrequencyResponseBaseline,
+  deriveFrequencyResponseFieldPatch,
   toFrequencyResponseStudyStageDraft,
   createFallbackEigenmodesBaseline,
   deriveEigenmodesFieldPatch,
@@ -23,7 +24,54 @@ import {
 } from "./StudyStageAuthoringModel";
 
 describe("frequency response preconditioner", () => {
-  const bernstein = ["bernstein_two_level", "bernstein_poisson", "bernstein_poisson_ras"];
+  const coupled = ["bernstein_poisson", "bernstein_poisson_ras", "bernstein_poisson_fp32"];
+  const bernstein = ["bernstein_two_level", ...coupled];
+
+  it.each(coupled)("round-trips an optional integer workspace budget for %s", (choice) => {
+    const loaded = createStudyStageDraft({
+      kind: "frequency_response", frequency_solver_method: "auto",
+      frequency_solver_preconditioner: choice, frequency_solver_preconditioner_workspace_bytes: 5368709120,
+      frequency_values_hz: [14.263e9],
+    }, 0);
+    expect(loaded.solverPreconditionerWorkspaceBytes).toBe("5368709120");
+    const editor = {
+      ...createFallbackFrequencyResponseBaseline(loaded.stageId),
+      solverPreconditioner: choice, solverPreconditionerWorkspaceBytes: "68719476736",
+    };
+    const edited = toFrequencyResponseStudyStageDraft(editor, loaded);
+    expect(studyStageDraftToSceneStage(edited)).toMatchObject({
+      frequency_solver_preconditioner_workspace_bytes: 68719476736,
+      solver_preconditioner_workspace_bytes: 68719476736,
+    });
+    const removed = studyStageDraftToSceneStage({ ...edited, solverPreconditionerWorkspaceBytes: "" });
+    expect(removed).not.toHaveProperty("frequency_solver_preconditioner_workspace_bytes");
+    expect(removed).not.toHaveProperty("solver_preconditioner_workspace_bytes");
+    expect(deriveFrequencyResponseFieldPatch("solverPreconditioner", "bernstein_poisson_fp32", editor)).toBeNull();
+    expect(deriveFrequencyResponseFieldPatch("solverPreconditioner", "auto", editor))
+      .toEqual({ solverPreconditionerWorkspaceBytes: "" });
+  });
+
+  it("rejects fractional, excessive or unrelated workspace limits before Apply", () => {
+    const draft = {
+      ...createDefaultStudyStageDraft("frequency_response", 0),
+      solverPreconditioner: "bernstein_poisson_fp32", frequenciesHz: "14.263GHz",
+      includeDemag: true, bc: "free", magnetostaticBc: "open", solverMethod: "auto",
+      solverPreconditionerWorkspaceBytes: "1",
+    };
+    const workspaceErrors = (value: typeof draft) =>
+      validateStudyStageDraft(value).filter(issue => issue.message.includes("workspace"));
+    expect(workspaceErrors(draft)).toHaveLength(0);
+    for (const raw of ["0", "-1", "1.5", "1e9", "NaN", "68719476737"]) {
+      const bad = { ...draft, solverPreconditionerWorkspaceBytes: raw };
+      expect(workspaceErrors(bad)).not.toHaveLength(0);
+      expect(() => studyStageDraftToSceneStage(bad)).toThrow(/workspace/);
+    }
+    for (const solverPreconditioner of ["", "auto", "block_jacobi", "none", "bernstein_two_level"]) {
+      const bad = { ...draft, solverPreconditioner };
+      expect(workspaceErrors(bad)).not.toHaveLength(0);
+      expect(() => studyStageDraftToSceneStage(bad)).toThrow(/workspace/);
+    }
+  });
 
   it("offers the oneMKL correction only as an explicit choice", () => {
     expect(FREQUENCY_PRECONDITIONERS).toContainEqual({
@@ -31,6 +79,9 @@ describe("frequency response preconditioner", () => {
     });
     const draft = createDefaultStudyStageDraft("frequency_response", 0);
     expect(draft.solverPreconditioner).not.toBe("bernstein_poisson_ras");
+    expect(draft.solverPreconditioner).not.toBe("bernstein_poisson_fp32");
+    expect(FREQUENCY_PRECONDITIONERS.some(({ value }) => value === "bernstein_poisson_fp32")).toBe(true);
+    expect(studyStageDraftToSceneStage(draft)).not.toHaveProperty("frequency_solver_preconditioner_workspace_bytes");
   });
 
   it.each(["auto", "block_jacobi", "none", ...bernstein])(

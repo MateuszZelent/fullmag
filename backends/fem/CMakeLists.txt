@@ -253,6 +253,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/bernstein_poisson.cpp
     cpu/frequency_domain/operators/bernstein_mixed_cycle.cpp
     cpu/frequency_domain/operators/bernstein_poisson_ras.cpp
+    cpu/frequency_domain/operators/bernstein_poisson_fp32.cpp
     cpu/frequency_domain/slepc_modal_eigen.cpp
     cpu/frequency_domain/spectral_transform.cpp
     src/frequency_domain/conservative_orbit_abi.cpp
@@ -1603,6 +1604,10 @@ set_tests_properties(fem_frequency_domain_contract PROPERTIES
 add_fem_source_facade_contract(
     fem_bernstein_poisson_ras_contract
     tests/frequency_domain/bernstein_poisson_ras_contract.cpp
+)
+add_fem_source_facade_contract(
+    fem_bernstein_poisson_fp32_contract
+    tests/frequency_domain/bernstein_poisson_fp32_contract.cpp
 )
 add_fem_source_facade_contract(
     fem_bernstein_mixed_cycle_contract

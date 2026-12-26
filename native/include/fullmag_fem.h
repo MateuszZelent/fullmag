@@ -2587,6 +2587,7 @@ typedef struct {
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL 6u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON 7u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS 8u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32 9u
 
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK 0x000000F0u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT 4u
@@ -4509,6 +4510,7 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_
 
 /* Coupled correction on a single mapped, uniform CPU point.
  * Code 7 selects the P2/P1 cycle. Code 8 selects in-core oneMKL RAS.
+ * v5 retains its 5 GiB correction limit and 1536 MiB block extraction limit.
  * Caller must revalidate stationarity and supply matching physical callbacks.
  * Borrow the live backend of the demag callbacks and one full scalar MFEM
  * index per active row. Preparation copies the free
@@ -4533,6 +4535,35 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_
     uint64_t compact_to_full_len,
     double field_norm_sq_a2_m,
     double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* As v5, with a required in-core correction budget in [1, 2^36] bytes.
+ * Only codes 7, 8 and 9 are valid. Code 9 uses one scaled complex FP32
+ * factorization, with the physical operator and GMRES remaining FP64.
+ * The budget covers Poisson block extraction and the coupled correction,
+ * separately from Krylov storage. No implicit default at the C boundary. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v6(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    uint32_t magnetic_order,
+    uint32_t geometry_order,
+    uint64_t active_vertex_count,
+    const uint32_t *edge_vertices,
+    uint64_t edge_vertices_len,
+    fullmag_fem_backend *poisson_backend,
+    const uint64_t *compact_to_full,
+    uint64_t compact_to_full_len,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    uint64_t preconditioner_workspace_bytes,
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 

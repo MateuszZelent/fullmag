@@ -251,10 +251,26 @@ SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS = {
     "bernstein_two_level",
     "bernstein_poisson",
     "bernstein_poisson_ras",
+    "bernstein_poisson_fp32",
     "demag_coarse",
     "block_jacobi",
     "none",
 }
+
+
+_COUPLED_POISSON_PRECONDITIONERS = frozenset({
+    "bernstein_poisson", "bernstein_poisson_ras", "bernstein_poisson_fp32",
+})
+
+
+def validate_preconditioner_workspace(preconditioner: object, value: object) -> int:
+    field_name = "solver_preconditioner_workspace_bytes"
+    budget = _positive_int(value, field_name)
+    if budget > 64 << 30:
+        raise ValueError(f"{field_name} must be <= 68719476736 (64 GiB)")
+    if not isinstance(preconditioner, str) or preconditioner not in _COUPLED_POISSON_PRECONDITIONERS:
+        raise ValueError(f"{field_name} requires a coupled Bernstein + Poisson preconditioner")
+    return budget
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +280,7 @@ class FrequencyResponseSolverPolicy:
     rtol: float | None = None
     max_iterations: int | None = None
     restart_iterations: int | None = None
+    preconditioner_workspace_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.method is not None:
@@ -283,6 +300,8 @@ class FrequencyResponseSolverPolicy:
                 )
                 raise ValueError(f"solver_preconditioner must be one of: {supported}")
             object.__setattr__(self, "preconditioner", preconditioner)
+        if self.preconditioner_workspace_bytes is not None:
+            validate_preconditioner_workspace(self.preconditioner, self.preconditioner_workspace_bytes)
         if self.rtol is not None:
             rtol = float(self.rtol)
             if not math.isfinite(rtol) or rtol <= 0.0:
@@ -311,6 +330,8 @@ class FrequencyResponseSolverPolicy:
             policy["method"] = self.method
         if self.preconditioner is not None:
             policy["preconditioner"] = self.preconditioner
+        if self.preconditioner_workspace_bytes is not None:
+            policy["preconditioner_workspace_bytes"] = self.preconditioner_workspace_bytes
         if self.rtol is not None:
             policy["rtol"] = self.rtol
         if self.max_iterations is not None:
@@ -3228,9 +3249,8 @@ class FrequencyResponse:
         ):
             raise TypeError("solver_policy must be FrequencyResponseSolverPolicy")
         if (self.solver_policy is not None
-                and self.solver_policy.preconditioner in (
-                    "bernstein_two_level", "bernstein_poisson", "bernstein_poisson_ras",
-                )
+                and (self.solver_policy.preconditioner == "bernstein_two_level"
+                     or self.solver_policy.preconditioner in _COUPLED_POISSON_PRECONDITIONERS)
                 and (self.solver_policy.method not in (None, "auto")
                      or len(normalized_freqs) != 1 or not self.include_demag
                      or self.include_mechanics or self.excitation_spatial_profile is not None

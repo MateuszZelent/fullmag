@@ -5,6 +5,7 @@ import type { InspectorNotice } from "../../../template";
 import {
   createDefaultStudyStageDraft,
   isFloquetSpinWaveBc,
+  usesCoupledPoissonWorkspace,
   validateStudyStageDraft,
   type StudyStageDraft,
 } from "../../../panels/StudyStageAuthoringModel";
@@ -375,6 +376,7 @@ export interface FrequencyResponseStageSpecDraft {
   kSamplingJson: string;
   solverMethod: FrequencyResponseSolverMethod;
   solverPreconditioner?: string;
+  solverPreconditionerWorkspaceBytes?: string;
   normalization: "unit_l2" | "unit_max_amplitude";
   observable:
     | "susceptibility_tensor"
@@ -438,6 +440,8 @@ export function toFrequencyResponseStudyStageDraft(
     frequenciesHz,
     solverMethod: draft.solverMethod,
     solverPreconditioner: draft.solverPreconditioner ?? seed.solverPreconditioner,
+    solverPreconditionerWorkspaceBytes:
+      draft.solverPreconditionerWorkspaceBytes ?? seed.solverPreconditionerWorkspaceBytes,
     normalization: draft.normalization,
     observable:
       draft.observable === "custom"
@@ -550,6 +554,7 @@ export function buildHydratedFrequencyResponseBaseline({
       kSamplingJson: d.kSampling ?? "",
       solverMethod,
       solverPreconditioner: d.solverPreconditioner ?? "",
+      solverPreconditionerWorkspaceBytes: d.solverPreconditionerWorkspaceBytes ?? "",
       normalization:
         d.normalization === "unit_l2" ? "unit_l2" : "unit_max_amplitude",
       observable: knownObs
@@ -592,6 +597,7 @@ export function createFallbackFrequencyResponseBaseline(
       kSamplingJson: "",
       solverMethod: "auto",
       solverPreconditioner: "",
+      solverPreconditionerWorkspaceBytes: "",
       normalization: "unit_max_amplitude",
       observable: "susceptibility_tensor",
       customObservableKey: "",
@@ -609,6 +615,9 @@ export function deriveFrequencyResponseFieldPatch<
   value: FrequencyResponseStageSpecDraft[K],
   nextDraft: FrequencyResponseStageSpecDraft,
 ): Partial<FrequencyResponseStageSpecDraft> | null {
+        if (key === "solverPreconditioner" && !usesCoupledPoissonWorkspace(String(value ?? ""))) {
+          return { solverPreconditionerWorkspaceBytes: "" };
+        }
         if (key === "kGridCountX" || key === "kGridMaxRadPerM") {
           return {
             kSamplingJson: buildKGridSamplingJson(

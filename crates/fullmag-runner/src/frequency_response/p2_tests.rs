@@ -483,6 +483,7 @@ fn p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode() {
         p.frequencies_hz.values_hz = vec![resonance * 0.5, resonance, resonance * 1.3];
         p.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: None, preconditioner: None, rtol: Some(1.0e-9),
+            preconditioner_workspace_bytes: None,
             max_iterations: Some(128), restart_iterations: Some(16),
         });
         let root = tempfile::tempdir().unwrap();
@@ -681,6 +682,7 @@ fn dg0_reference(order: u32) -> Dg0Reference {
     plan.frequencies_hz.values_hz = vec![14.26e9];
     plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
         method: None, preconditioner: None, rtol: Some(1.0e-11),
+        preconditioner_workspace_bytes: None,
         max_iterations: Some(512), restart_iterations: Some(32),
     });
 
@@ -1162,6 +1164,7 @@ fn bernstein_two_level_requires_a_single_open_mapped_cpu_p2_point() {
     p.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
         method: Some(Method::Auto),
         preconditioner: Some(Pc::BernsteinTwoLevel),
+        preconditioner_workspace_bytes: None,
         rtol: Some(1.0e-10),
         max_iterations: Some(56),
         restart_iterations: Some(16),
@@ -1203,7 +1206,7 @@ fn bernstein_two_level_carries_mfem_edges_and_real_gmres_proof() {
     assert_eq!(default.magnetic_node_indices.len(), 14);
     let minimum = 32 * 14 * 43 + 8 * (16 * 17 + 64 + 65);
     assert_eq!(size(&sized), minimum);
-    for correction in [Pc::BernsteinPoisson, Pc::BernsteinPoissonRas] {
+    for correction in [Pc::BernsteinPoisson, Pc::BernsteinPoissonRas, Pc::BernsteinPoissonFp32] {
         let BackendPlanIR::FemFrequencyResponse(mut coupled) = uniform_handoff(2).1.backend_plan else {
             unreachable!()
         };
@@ -1215,6 +1218,18 @@ fn bernstein_two_level_carries_mfem_edges_and_real_gmres_proof() {
         let mixed_minimum = 32 * 10 * 43 + 8 * (16 * 17 + 64 + 65);
         assert_eq!(estimate.bernstein_gmres_min_bytes, mixed_minimum);
         assert_eq!(estimate.bernstein_solver_reserved_bytes, mixed_minimum + (5_u64 << 30));
+        let budget = 28_u64 << 30;
+        coupled.solver_policy.as_mut().unwrap().preconditioner_workspace_bytes = Some(budget);
+        let estimate = super::accepted_artifacts::preflight_frequency_response_artifact_resources(
+            &coupled, Default::default(),
+        ).unwrap();
+        assert_eq!(estimate.bernstein_solver_reserved_bytes, mixed_minimum + budget);
+        let abi = super::native_driven_response_solver_abi_options(coupled.solver_policy.as_ref(), None);
+        assert_eq!(abi.preconditioner_workspace_bytes, Some(budget));
+        coupled.solver_policy.as_mut().unwrap().preconditioner_workspace_bytes = Some(0);
+        assert!(super::accepted_artifacts::preflight_frequency_response_artifact_resources(
+            &coupled, Default::default(),
+        ).is_err());
     }
     assert!(super::frequency_response_solver_method_rejection_reason(&plan).is_none());
     let payload = super::build_native_production_cpu_payload(&plan).unwrap();
@@ -1232,6 +1247,7 @@ fn bernstein_two_level_carries_mfem_edges_and_real_gmres_proof() {
     let mut unsupported = plan.clone();
     unsupported.solver_policy.as_mut().unwrap().preconditioner = Some(Pc::BernsteinPoissonRas);
     assert_eq!(super::frequency_response_preconditioner_abi_code(Pc::BernsteinPoissonRas), 8);
+    assert_eq!(super::frequency_response_preconditioner_abi_code(Pc::BernsteinPoissonFp32), 9);
     assert!(super::frequency_response_solver_method_rejection_reason(&unsupported)
         .unwrap().contains("bernstein_poisson_ras"));
     unsupported.solver_policy.as_mut().unwrap().preconditioner = Some(Pc::BernsteinPoisson);
@@ -1295,14 +1311,14 @@ fn bernstein_two_level_rejects_missing_or_inconsistent_execution_proof() {
         let mut runtime = super::resolve_native_frequency_response_solver_provenance(
             &json, "production_cpu_host_gmres",
         );
-        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, Pc::BernsteinTwoLevel)
+        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, Pc::BernsteinTwoLevel, None)
     };
     let coupled = |value: &serde_json::Value| {
         let json = value.to_string();
         let mut runtime = super::resolve_native_frequency_response_solver_provenance(
             &json, "production_cpu_host_gmres",
         );
-        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, Pc::BernsteinPoisson)
+        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, Pc::BernsteinPoisson, None)
     };
     assert!(check(&d).is_ok());
     assert!(coupled(&d).is_err());
@@ -1313,6 +1329,7 @@ fn bernstein_two_level_rejects_missing_or_inconsistent_execution_proof() {
     v5["bernstein_poisson_free_dofs"] = 20.into();
     v5["bernstein_poisson_coarse_dofs"] = 7.into();
     v5["bernstein_poisson_workspace_bytes"] = 16384.into();
+    v5["bernstein_poisson_budget_bytes"] = (5u64 << 30).into();
     assert!(coupled(&v5).is_ok());
     assert!(check(&v5).is_err());
     let ras = |value: &serde_json::Value| {
@@ -1320,9 +1337,48 @@ fn bernstein_two_level_rejects_missing_or_inconsistent_execution_proof() {
         let mut runtime = super::resolve_native_frequency_response_solver_provenance(
             &json, "production_cpu_host_gmres",
         );
-        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, Pc::BernsteinPoissonRas)
+        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, Pc::BernsteinPoissonRas, None)
     };
     assert!(ras(&v5).is_err());
+    let global = |value: &serde_json::Value, budget| {
+        let json = value.to_string();
+        let mut runtime = super::resolve_native_frequency_response_solver_provenance(
+            &json, "production_cpu_host_gmres",
+        );
+        super::verify_bernstein_two_level_provenance(
+            &mut runtime, &json, 10, 6, Pc::BernsteinPoissonFp32, budget,
+        )
+    };
+    let mut direct = v5.clone();
+    direct["requested_solver_preconditioner"] = "bernstein_poisson_fp32".into();
+    direct["krylov_preconditioner_kind"] = "bernstein_poisson_fp32_right".into();
+    assert!(global(&direct, None).is_err());
+    let limit = 28u64 << 30;
+    direct["bernstein_poisson_budget_bytes"] = limit.into();
+    direct["bernstein_fp32_factor_count"] = 1.into();
+    direct["bernstein_fp32_apply_count"] = 8.into();
+    direct["bernstein_fp32_dofs"] = 40.into();
+    direct["bernstein_fp32_factor_bytes"] = 4096.into();
+    direct["bernstein_fp32_peak_estimate_bytes"] = (6u64 << 30).into();
+    assert!(global(&direct, Some(limit)).is_ok());
+    assert!(global(&direct, None).is_err());
+    for (key, wrong) in [
+        ("bernstein_fp32_factor_count", 2),
+        ("bernstein_fp32_apply_count", 7),
+        ("bernstein_fp32_dofs", 39),
+        ("bernstein_fp32_factor_bytes", 16385),
+        ("bernstein_fp32_peak_estimate_bytes", 16383),
+        ("bernstein_fp32_peak_estimate_bytes", limit + 1),
+        ("bernstein_poisson_budget_bytes", limit - 1),
+        ("bernstein_ras_parts", 1),
+    ] {
+        let mut tampered = direct.clone();
+        tampered[key] = wrong.into();
+        assert!(global(&tampered, Some(limit)).is_err(), "{key}");
+    }
+    let mut stale = v5.clone();
+    stale["bernstein_fp32_factor_count"] = 1.into();
+    assert!(coupled(&stale).is_err());
     let mut patch = v5.clone();
     patch["requested_solver_preconditioner"] = "bernstein_poisson_ras".into();
     patch["krylov_preconditioner_kind"] = "bernstein_poisson_ras_right".into();

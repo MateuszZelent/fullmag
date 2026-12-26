@@ -5650,6 +5650,7 @@ def frequency_response_stage(
     magnetostatic_bc: str = "open",
     solver_method: str | None = None,
     solver_preconditioner: str | None = None,
+    solver_preconditioner_workspace_bytes: int | None = None,
     solver_rtol: float | None = None,
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
@@ -5661,6 +5662,7 @@ def frequency_response_stage(
     solver_policy = _frequency_response_solver_policy(
         solver_method=solver_method,
         solver_preconditioner=solver_preconditioner,
+        solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         solver_rtol=solver_rtol,
         solver_max_iterations=solver_max_iterations,
         solver_restart_iterations=solver_restart_iterations,
@@ -5693,6 +5695,7 @@ def _frequency_response_solver_policy(
     *,
     solver_method: str | None,
     solver_preconditioner: str | None,
+    solver_preconditioner_workspace_bytes: int | None,
     solver_rtol: float | None,
     solver_max_iterations: int | None,
     solver_restart_iterations: int | None,
@@ -5707,6 +5710,7 @@ def _frequency_response_solver_policy(
     if (
         solver_method is None
         and solver_preconditioner is None
+        and solver_preconditioner_workspace_bytes is None
         and solver_rtol is None
         and solver_max_iterations is None
         and solver_restart_iterations is None
@@ -5715,6 +5719,7 @@ def _frequency_response_solver_policy(
     return FrequencyResponseSolverPolicy(
         method=solver_method,
         preconditioner=solver_preconditioner,
+        preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         rtol=solver_rtol,
         max_iterations=solver_max_iterations,
         restart_iterations=solver_restart_iterations,
@@ -8230,6 +8235,7 @@ class StudyStagesBuilder:
         magnetostatic_bc: str = "open",
         solver_method: str | None = None,
         solver_preconditioner: str | None = None,
+        solver_preconditioner_workspace_bytes: int | None = None,
         solver_rtol: float | None = None,
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
@@ -8257,6 +8263,7 @@ class StudyStagesBuilder:
                 magnetostatic_bc=magnetostatic_bc,
                 solver_method=solver_method,
                 solver_preconditioner=solver_preconditioner,
+                solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
                 solver_rtol=solver_rtol,
                 solver_max_iterations=solver_max_iterations,
                 solver_restart_iterations=solver_restart_iterations,
@@ -11198,6 +11205,7 @@ class StudyBuilder:
         magnetostatic_bc: str = "open",
         solver_method: str | None = None,
         solver_preconditioner: str | None = None,
+        solver_preconditioner_workspace_bytes: int | None = None,
         solver_rtol: float | None = None,
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
@@ -11220,6 +11228,7 @@ class StudyBuilder:
             magnetostatic_bc=magnetostatic_bc,
             solver_method=solver_method,
             solver_preconditioner=solver_preconditioner,
+            solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
             solver_rtol=solver_rtol,
             solver_max_iterations=solver_max_iterations,
             solver_restart_iterations=solver_restart_iterations,
@@ -11248,6 +11257,7 @@ def frequency_response(
     magnetostatic_bc: str = "open",
     solver_method: str | None = None,
     solver_preconditioner: str | None = None,
+    solver_preconditioner_workspace_bytes: int | None = None,
     solver_rtol: float | None = None,
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
@@ -11259,6 +11269,7 @@ def frequency_response(
     solver_policy = _frequency_response_solver_policy(
         solver_method=solver_method,
         solver_preconditioner=solver_preconditioner,
+        solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         solver_rtol=solver_rtol,
         solver_max_iterations=solver_max_iterations,
         solver_restart_iterations=solver_restart_iterations,

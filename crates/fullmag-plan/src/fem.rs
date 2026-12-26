@@ -9522,6 +9522,9 @@ pub(crate) fn plan_fem_frequency_response(
         Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonRas) => {
             Some("bernstein_poisson_ras")
         }
+        Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonFp32) => {
+            Some("bernstein_poisson_fp32")
+        }
         _ => None,
     };
     if bernstein_kind.is_some()
@@ -9736,9 +9739,11 @@ pub(crate) fn plan_fem_frequency_response(
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
     };
     if let Some(kind) = bernstein_kind {
-        // Both mixed corrections use the same physical operator. The native
-        // CPU implementation must additionally admit oneMKL and RAM for RAS.
-        if matches!(kind, "bernstein_poisson" | "bernstein_poisson_ras") && problem.magnets.len() != 1 {
+        // All three coupled corrections share one uniform magnetic material.
+        if problem.magnets.len() != 1
+            && solver_policy.as_ref().and_then(|p| p.preconditioner)
+                .is_some_and(fullmag_ir::FrequencyResponsePreconditionerIR::is_bernstein_poisson)
+        {
             return Err(PlanError {
                 reasons: vec![format!("{kind} requires one uniform magnetic material. fallback=none")],
             });

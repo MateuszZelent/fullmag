@@ -1337,7 +1337,8 @@ operatora natywnego, interfejs Pythona i ProblemIR.
 ### Sprzężona korekta magnetyzacji i potencjału
 
 Użytkownik może osobno zlecić `solver_preconditioner="bernstein_poisson"`
-albo `solver_preconditioner="bernstein_poisson_ras"`.
+albo `solver_preconditioner="bernstein_poisson_ras"`. Wariant
+`solver_preconditioner="bernstein_poisson_fp32"` stosuje pełny rozkład.
 Inspektor Frequency Response przekazuje tę samą wartość pola
 `study.solver_policy.preconditioner` do `FrequencyResponsePreconditionerIR`.
 To doświadczalny wariant dla jednej dodatniej częstotliwości,
@@ -1435,7 +1436,7 @@ Kolejność i liczba przebiegów są stałe. Lokalne rozkłady LU służą
 wszystkim iteracjom jednego punktu. Macierz globalna pozostaje rzadka.
 Nie przenosimy rozwiązania poprzedniej aplikacji. Budżet zasobów
 obejmuje obie przestrzenie, współczynniki rozkładów i przygotowanie.
-Pojedynczy blok ma najwyżej 192 składowe zespolone. Limit 5 GiB
+Pojedynczy blok ma najwyżej 192 składowe zespolone. Domyślny limit 5 GiB
 dotyczy pamięci korekcji, w tym eksportu macierzy. Baza Kryłowa
 i pełny operator mają osobne limity. Pole `bernstein_poisson_workspace_bytes`
 podaje zachowany rozmiar danych korekcji bez narzutu alokatora.
@@ -1465,7 +1466,7 @@ z oneMKL, bez obliczeń na dysku. Stosujemy FP64, sekwencyjne porządkowanie
 METIS i rozwiązanie bez poprawiania iteracyjnego. Odrzucamy perturbację
 pivotów. Ponowne złożenie korzysta z tych samych wierszy i wartości.
 
-Budżet 5 GiB obejmuje macierz sprzężoną, mapy, wektory robocze i szacunki
+Domyślny budżet 5 GiB obejmuje macierz sprzężoną, mapy, wektory robocze i szacunki
 pamięci rozkładów. Po odjęciu niezbędnych tablic rezerwujemy połowę
 pozostałego miejsca na pojedynczy rozkład roboczy. Pozostałe miejsce
 służy do przechowywania rozkładów kolejnych podobszarów. Po analizie
@@ -1482,9 +1483,53 @@ między wywołaniami (`bernstein_poisson_workspace_bytes`). Estymacja
 pomija narzut alokatora, bazy GMRES i operator fizyczny. Rzeczywisty
 szczyt pamięci procesu mierzymy osobno.
 
-#### Weryfikacja obu wariantów
+#### Pojedynczy rozkład całego układu w FP32
 
-Kontrola wymaga liniowości zespolonej, powtarzalności, poprawnego znaku
+Opcja `solver_preconditioner="bernstein_poisson_fp32"` stosuje tę samą
+macierz sprzężoną i to samo przeliczenie reszty $g=(Tr,0)$ co RAS.
+Przechowujemy jeden rozkład rzadkiej macierzy zespolonej. Skalujemy
+ją obustronnie diagonalą o wpisach $D_{ii}=|\mathcal M_{ii}|^{-1/2}$.
+Wartość bezwzględna uwzględnia ujemny znak bloku potencjału. Skala
+ma jednostkę $\mathrm{J}^{-1/2}$, a macierz skalowana jest bezwymiarowa.
+Przygotowanie odrzuca zera na diagonali i wartości nieskończone.
+
+Najpierw tworzymy $D\mathcal M D$ w FP64. Po konwersji do FP32
+wykonujemy analizę symboliczną i jeden rozkład numeryczny w pamięci.
+Każdą prawą stronę $Dg$ rozwiązujemy w FP32 po unormowaniu jej jednym
+dodatnim skalarem, który cofamy po przejściu do FP64. Zerowa prawa
+strona daje zerową poprawkę. Po przemnożeniu przez $D$ zwracamy tylko
+część magnetyczną. Zastosowanie przybliżonej odwrotności nie zastępuje
+obliczenia pola demagnetyzacji w pełnym operatorze.
+
+Osobne wektory kierunków i ich korekt w prawostronnym GMRES pozwalają
+przechować faktyczne poprawki z błędami zaokrągleń. Wymuszenie, operator,
+bazy Kryłowa, ponowne obliczenie $b-Ax$ i obie normy pozostają w FP64.
+Przyjmujemy wyłącznie rozwiązanie spełniające dotychczasowe progi.
+Brak obsługi jednoprecyzyjnego rozkładu, przekroczenie limitu, osobliwość,
+przerwanie obliczeń lub poprawka zawierająca NaN lub nieskończoność wykluczają publikację.
+Weryfikacja obejmuje znak siły, potencjał o znaku przeciwnym do bloku
+magnetycznego, wiele skal wymuszenia, faktyczną liczbę rozkładów i porównanie
+pola z niezależnym rozwiązaniem FP64 na zagęszczonym sektorze powłoki.
+
+Dla trzech sprzężonych wariantów Pythona dodatkowy limit
+`solver_preconditioner_workspace_bytes` przechodzi do
+`study.solver_policy.preconditioner_workspace_bytes`. Jawna wartość
+to całkowita liczba bajtów od 1 do 68 719 476 736. Brak pola zachowuje
+5 GiB. W v6 przed utworzeniem transferu sprawdzamy, czy mieszczą się
+pary końców, dane obu przestrzeni, tablica stopni i tymczasowe kopie
+miar. Przed ekstrakcją Poissona odejmujemy pamięć par i gotowego transferu.
+Osobno rezerwujemy pamięć Kryłowa. Konfiguracja nie zwiększa limitu
+uruchomienia ani cgroup. Ścieżka `open_cpu_v6` przekazuje limit i kod
+7, 8 albo 9. Kod 9 wybiera pełny rozkład FP32. ABI v5 zachowuje kody 7 i 8
+oraz stały budżet. Raport odróżnia rezerwę, oszacowanie szczytu i pamięć
+utrzymywaną między zastosowaniami. Po analizie symbolicznej ponownie
+sprawdzamy budżet, zanim ruszy faktoryzacja. Porównanie czasu i RSS
+wymaga tej samej siatki, operatora, stanu, pola i liczby wątków.
+
+#### Weryfikacja korekt sprzężonych
+
+Kontrola wymaga zgodności liniowej w granicach dokładności zastosowanej
+arytmetyki, powtarzalności, poprawnego znaku
 po eliminacji, zgodności z bezpośrednim wzorcem powłoki i odrzucenia
 nieaktualnej mapy oraz braku pamięci. Miarą wydajności dla wycinka
 o promieniu 1200 nm jest osiągnięcie obu reszt względnych najwyżej
@@ -1499,7 +1544,11 @@ otrzymujemy 864 czworościany. Pozostaje 75 aktywnych wierzchołków,
 330 krawędzi i 847 swobodnych współczynników potencjału. Próba P2
 z RAS musi użyć dwóch podobszarów przy limicie 400 współczynników
 magnetycznych w rdzeniu. Żaden lokalny układ nie może objąć wszystkich
-1657 niewiadomych. Stosujemy ten sam skrypt wymuszenia oraz te same progi
+1657 niewiadomych. Wariant FP32 ma objąć wszystkie 1657 niewiadomych
+jednym rozkładem przy jawnej rezerwie 1 GiB. Porównanie sprawdza
+odciski topologii, mapy P2 i stanu przekazanego z relaksacji. Liczba
+użyć rozkładu ma być równa liczbie zaaplikowanych korekt GMRES.
+Stosujemy ten sam skrypt wymuszenia oraz te same progi
 równowagi, energii, wag, zespolonego wektora i czterech reszt względnych,
 co w pierwszej próbie. Porównujemy z niezależnym rozwiązaniem bezpośrednim
 dla zagęszczonej siatki i jej własnego stanu końcowego. Brak podziału lub
@@ -1511,19 +1560,19 @@ Odróżniamy to sprawdzenie składania korekcji od pomiaru na wycinku
 
 Dla $N$ aktywnych współczynników magnetycznych i długości restartu
 $r$ jeden rzeczywisty zapis zespolonego wektora stycznego zajmuje
-$B = 32N$ bajtów. Warianty 6, 7 i 8 przechowują obie bazy o łącznym
+$B = 32N$ bajtów. Warianty 6, 7, 8 i 9 przechowują obie bazy o łącznym
 rozmiarze $(2r+1)B$. Po uwzględnieniu dziesięciu równoważnych buforów,
 macierzy Hessenberga, obrotów, współczynników i historii reszt potrzeba
 co najmniej $(2r+11)B+8[r(r+1)+4r+65]$ bajtów podczas iteracji.
 Wartość $r$ uwzględnia limit iteracji i parametry wykonania.
 
-Warianty 7 i 8 zachowują dane korekcji podczas iteracji. Do dolnej
-granicy GMRES dodajemy zatem budżet korekcji 5 GiB. Jest to rezerwa
+Warianty 7, 8 i 9 zachowują dane korekcji podczas iteracji. Do dolnej
+granicy GMRES dodajemy zatem budżet korekcji, domyślnie 5 GiB. Jest to rezerwa
 na jednoczesne wykorzystanie obu obszarów pamięci. Mniejszy układ
 może faktycznie zająć znacznie mniej. Wykonanie zaakceptowane
 rezerwuje większą z otrzymanej sumy oraz oszacowania publikacji.
 Dla $N=296872$ i $r=512$ sama iteracja wymaga 9 834 518 792 bajtów,
-a wraz z rezerwą na korekcję wymagamy 15 203 227 912 bajtów.
+a wraz z domyślną rezerwą na korekcję wymagamy 15 203 227 912 bajtów.
 
 Przed wywołaniem natywnego solvera w Linuksie sprawdzamy dostępną
 pamięć hosta, odczytane ograniczenia cgroup v2 i limit zadania Slurm.
@@ -1782,7 +1831,8 @@ be treated as an open-space or zero-wave-vector substitute.
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `study.fem_magnetization_order` | `Literal[1, 2]` | `1` | $1$ | P2 requires explicit FEM CPU double on Tet4 connectivity with a linear or supported quadratic geometry map | polynomial order of magnetization | P1 as before, P2 for PG-BB and forced LLG | `backend_policy.discretization_hints.fem.order` |
-| `study.stages.add_frequency_response.solver_preconditioner` | `str \| None` | `None` | $1$ | Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level`, `bernstein_poisson` and `bernstein_poisson_ras`. All Bernstein options require one open, uniform drive at Γ with solver method auto. | Explicit preconditioner choice for the driven linear system. | Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner` |
+| `study.stages.add_frequency_response.solver_preconditioner` | `str \| None` | `None` | $1$ | Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras` and `bernstein_poisson_fp32`. All Bernstein options require one open, uniform drive at Γ with solver method auto. | Explicit preconditioner choice for the driven linear system. | Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner` |
+| `study.stages.add_frequency_response.solver_preconditioner_workspace_bytes` | `int \| None` | `None` | B | Integer 1 to 68719476736, only for a coupled Bernstein Poisson preconditioner. | Maximum additional memory for the coupled correction. The default is 5 GiB. | FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner_workspace_bytes` |
 | `study.stages.add_frequency_response.frequencies_hz` | `Sequence[float]` | `required` | $\mathrm{Hz}$ | finite non-empty positive sequence | driven-frequency samples | FEM CPU/GPU authoring; runtime gated | `studies[].frequency_response.frequencies_hz` |
 
 ```python
@@ -1879,6 +1929,9 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `backends/fem/cpu/frequency_domain/bernstein_poisson.cpp` | `solve_bernstein_poisson_cpu` | Złożenie macierzy sprzężonej i jawne wywołanie korekcji po prawej stronie. |
 | `backends/fem/cpu/frequency_domain/operators/bernstein_poisson_ras.cpp` | `BernsteinPoissonRas::prepare` | Podział siatki, układy lokalne i ograniczenie rozwiązania do rdzeni. |
 | `backends/fem/tests/frequency_domain/bernstein_poisson_ras_contract.cpp` | `void verify_restricted_correction` | Kontrola lokalnej korekcji, podziału i limitu zasobów. |
+| `backends/fem/cpu/frequency_domain/operators/bernstein_poisson_fp32.cpp` | `BernsteinPoissonFp32::prepare` | Skalowanie macierzy, jeden rozkład FP32 i sprawdzenie pamięci. |
+| `backends/fem/tests/frequency_domain/bernstein_poisson_fp32_contract.cpp` | `void verify_mixed_inverse` | Rozwiązanie ze znanym wynikiem i odrzucanie niepoprawnego rozkładu. |
+| `crates/fullmag-ir/src/study.rs` | `validate_preconditioner_workspace` | Zgodność limitu pamięci z wyborem korekcji. |
 | `backends/fem/cpu/frequency_domain/operators/bernstein_mixed_cycle.cpp` | `BernsteinMixedCycle::prepare` | Budowa macierzy Galerkina i rozkładów blokowych. |
 | `backends/fem/cpu/mfem/interactions/demag_poisson_rf_blocks.cpp` | `extract_demag_poisson_rf_blocks` | Odczyt macierzy z warunkami brzegowymi i całkowanie sprzężenia. |
 | `backends/fem/tests/frequency_domain/bernstein_mixed_cycle_contract.cpp` | `void reference_cycle` | Porównanie pełnego cyklu z obliczeniem gęstym. |

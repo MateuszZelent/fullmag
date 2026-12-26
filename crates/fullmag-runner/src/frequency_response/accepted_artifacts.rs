@@ -315,8 +315,17 @@ fn estimate_artifact_resources(
     } else {
         0
     };
+    if let Some(policy) = &plan.solver_policy {
+        policy.validate_preconditioner_workspace().map_err(invalid)?;
+    }
+    let budget = if super::requests_bernstein_poisson(plan) {
+        plan.solver_policy.as_ref().and_then(|p| p.preconditioner_workspace_bytes)
+            .unwrap_or(fullmag_ir::FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES)
+    } else {
+        0
+    };
     let bernstein_solver_reserved_bytes = crate::native_fem::bernstein_reservation(
-        bernstein_gmres_min_bytes, super::requests_bernstein_poisson(plan),
+        bernstein_gmres_min_bytes, budget,
     ).map_err(invalid)?;
     let estimate = AcceptedFrequencyResponseResourceEstimate {
         bernstein_gmres_min_bytes,
@@ -3439,6 +3448,7 @@ mod output_publication_tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: Some(1.0e-8),
             max_iterations: None,
             restart_iterations: None,

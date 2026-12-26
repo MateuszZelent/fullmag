@@ -29,6 +29,11 @@ public:
         const std::vector<double> &moment_am2,
         char error[128]) noexcept;
 
+    // Check peak transfer storage before copying inputs, then reserve the
+    // pairs and completed transfer while extracting the Poisson blocks.
+    static bool block_budget(std::uint64_t rows, std::uint64_t edges,
+                             std::uint64_t limit, std::uint64_t &available) noexcept;
+
     const Measures &fine() const noexcept { return fine_; }
     const Measures &coarse() const noexcept { return coarse_; }
 

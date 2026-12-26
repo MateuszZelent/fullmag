@@ -5233,6 +5233,9 @@ match &study {
             );
         }
         if let Some(policy) = solver_policy {
+            if let Err(message) = policy.validate_preconditioner_workspace() {
+                errors.push(message.to_owned());
+            }
             if let Some(rtol) = policy.rtol {
                 if !rtol.is_finite() || rtol <= 0.0 {
                     errors.push(

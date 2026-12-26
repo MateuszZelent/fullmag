@@ -1004,6 +1004,7 @@ _CURATED_ENUM_LABELS: dict[str, str] = {
     "bernstein_two_level": "Bernstein P2/P1 (FEM CPU)",
     "bernstein_poisson": "Bernstein P2/P1 + Poisson (FEM CPU)",
     "bernstein_poisson_ras": "Bernstein + Poisson RAS (FEM CPU, oneMKL)",
+    "bernstein_poisson_fp32": "Bernstein + Poisson FP32 factorization (FEM CPU, oneMKL)",
     "zarr": "Zarr v3 Store",
     "hdf5": "HDF5 Archive",
     "txt": "Plain Text Table",

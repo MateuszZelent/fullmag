@@ -229,6 +229,27 @@ void two_level_contract()
     for (int i = 0; i < nt; ++i)
         check(std::abs(x[i]-x0[i]) < 1.e-20 && std::abs(y[i]-y0[i]) < 1.e-20,
               "mixed cycle preserves original physical solution");
+    fd::BernsteinFp32Stats stats;
+    auto fp32 = [&](std::uint64_t budget) {
+        return fd::solve_bernstein_poisson_cpu(
+            problem,request,diag,transfer,blocks,workspace,&result,nullptr,&stats,budget);
+    };
+    check(fp32(4096) == Status::validation_error && !workspace && !stats.factor_count,
+          "no fallback on insufficient FP32 preconditioner budget");
+    if (fd::BernsteinPoissonFp32::available()) {
+        constexpr std::uint64_t limit = 1ull << 30;
+        check(fp32(limit) == Status::ok,result.error_message);
+        check(stats.dofs == nt+n && stats.factor_count == 1 && stats.apply_count &&
+              stats.apply_count == result.right_preconditioner_apply_count &&
+              stats.factor_bytes && stats.factor_bytes <= workspace &&
+              workspace <= stats.peak_estimate_bytes && stats.peak_estimate_bytes <= limit &&
+              std::strcmp(result.krylov_preconditioner,"bernstein_poisson_fp32_right") == 0 &&
+              result.relative_residual_l2_norm <= problem.relative_tolerance,
+              "global mixed correction, single factor, double outer GMRES");
+        for (int i = 0; i < nt; ++i)
+            check(std::abs(x[i]-x0[i]) < 1.e-20 && std::abs(y[i]-y0[i]) < 1.e-20,
+                  "FP32 preconditioning preserves original FP64 physical solution");
+    }
     blocks.magnetic_to_potential[4] = 0;
     check(mixed() == Status::validation_error && !workspace,"wrong potential support");
     blocks.magnetic_to_potential[4] = 4;
@@ -350,9 +371,50 @@ void open_cpu_v4_contract()
             &req,nullptr,nullptr,nullptr,scale.data(),longitudinal.data(),v.data(),w.data(),n,
             2u,2u,4u,pairs,12,nullptr,nullptr,0,1.e-24,0.,&result);
     };
-    rejected(missing_backend());
+    const auto missing_backend_v6 = [&](std::uint64_t workspace) {
+        return fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v6(
+            &req,nullptr,nullptr,nullptr,scale.data(),longitudinal.data(),v.data(),w.data(),n,
+            2u,2u,4u,pairs,12,nullptr,nullptr,0,1.e-24,0.,workspace,&result);
+    };
+    // A valid selector and budget must reach backend validation. Rejection
+    // of an invalid ABI combination must occur before looking up that backend.
+    const auto rejected_for = [&](int rc, const char *why) {
+        const auto *error = fullmag_fem_backend_last_error(nullptr);
+        check(error && std::strstr(error, why), why);
+        rejected(rc);
+    };
+    constexpr auto max_bytes = std::uint64_t{64} << 30;
+    // The compact P2 tetrahedron has ten magnetic rows, six edges and four vertices.
+    using Transfer = fd::BernsteinTangentTransfer;
+    constexpr auto held = 14 * 2 * sizeof(double) + 6 * (2 * sizeof(Transfer::Endpoints) + 8 * sizeof(double));
+    constexpr auto scratch = 20 * sizeof(double) + 4 * sizeof(unsigned);
+    std::uint64_t remaining = 1;
+    check(!Transfer::block_budget(10,6,held+scratch-1,remaining) && !remaining,
+          "v6 rejects transfer scratch before allocating pairs");
+    check(Transfer::block_budget(10,6,held+scratch,remaining) && remaining == scratch,
+          "Poisson extraction can reuse only released transfer scratch");
+    check(!Transfer::block_budget(~std::uint64_t{0},6,max_bytes,remaining) && !remaining,
+          "invalid transfer row count does not wrap");
+    for (auto bits : {0x109u, 0x39u}) {
+        req.reserved_contract_flags = bits;
+        rejected_for(missing_backend_v6(max_bytes), "contract flags");
+    }
+    for (auto bits : {0x19u, 0x29u}) {
+        req.reserved_contract_flags = bits;
+        rejected_for(missing_backend_v6(max_bytes), "Poisson backend");
+    }
+    for (const auto code : {7u, 8u, 9u}) {
+        req.reserved_contract_flags = code << FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+        rejected(solve(pairs,12));
+        rejected_for(missing_backend(), code == 9u ? "v5 accepts only" : "Poisson backend");
+        rejected_for(missing_backend_v6(0), "preconditioner_workspace_bytes");
+        rejected_for(missing_backend_v6(max_bytes + 1), "preconditioner_workspace_bytes");
+        rejected_for(missing_backend_v6(1), "Poisson backend");
+        rejected_for(missing_backend_v6(max_bytes), "Poisson backend");
+    }
     req.reserved_contract_flags = flags;
-    rejected(missing_backend()); // v5 must not infer the v4 policy.
+    rejected_for(missing_backend(), "v5 accepts only");
+    rejected_for(missing_backend_v6(1), "v6 accepts only");
     const auto rc = solve(pairs,12);
     check(rc == FULLMAG_FEM_OK && result.status == FULLMAG_FEM_FREQUENCY_DOMAIN_STATUS_OK &&
           result.completed_frequency_count == 1 && result.diagnostics_json != nullptr,

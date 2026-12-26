@@ -2788,7 +2788,16 @@ struct DrivenResponseP1CpuRows {
     uint64_t edge_vertices_len = 0;
     fullmag_fem_backend *poisson_backend = nullptr;
     const uint64_t *compact_to_full = nullptr;
+    // The v5 wrapper alone may omit the budget for a coupled correction.
+    std::uint64_t preconditioner_workspace_bytes = 0;
 };
+
+static std::uint32_t driven_preconditioner_code(
+    const fullmag_fem_frequency_domain_driven_response_request &request)
+{
+    return (request.reserved_contract_flags & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+}
 
 static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     const fullmag_fem_frequency_domain_driven_response_request *request,
@@ -2885,16 +2894,16 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         return FULLMAG_FEM_OK;
     }
     const bool with_transfer = p1_rows && p1_rows->edge_vertices;
-    const auto preconditioner = (request->reserved_contract_flags &
-        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
-        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+    const auto preconditioner = driven_preconditioner_code(*request);
     const bool ras = preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS;
-    const bool coupled = ras || preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON;
+    const bool fp32 = preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32;
+    const bool coupled = ras || fp32 ||
+        preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON;
     if (with_transfer != (coupled ||
             preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL) ||
         coupled != (p1_rows && p1_rows->poisson_backend && p1_rows->compact_to_full)) {
         fullmag_fem_set_global_error(
-            "bernstein_two_level requires open_cpu_v4 and both Poisson variants require open_cpu_v5, fallback=none");
+            "bernstein_two_level requires open_cpu_v4, Poisson requires open_cpu_v5/v6 and FP32 requires v6, fallback=none");
         return FULLMAG_FEM_ERR_INVALID;
     }
     fd::DrivenFrequencyResponseSolveRequest native_request{};
@@ -3560,7 +3569,14 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     if (p1_rows != nullptr) {
         fd::BernsteinTangentTransfer transfer;
         fd::BernsteinPoissonBlocks blocks;
+        const auto workspace_bytes = p1_rows->preconditioner_workspace_bytes;
         if (with_transfer) {
+            std::uint64_t block_bytes = 0;
+            if (workspace_bytes && !fd::BernsteinTangentTransfer::block_budget(
+                    p1_rows->count, p1_rows->edge_vertices_len / 2, workspace_bytes, block_bytes)) {
+                fullmag_fem_set_global_error("Bernstein RF transfer exceeds the workspace budget, fallback=none");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
             std::vector<fd::BernsteinTangentTransfer::Endpoints> pairs;
             pairs.reserve(p1_rows->edge_vertices_len / 2);
             for (std::uint64_t j = 0; j < p1_rows->edge_vertices_len; j += 2) {
@@ -3582,7 +3598,8 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
                 if (!fullmag::fem::extract_demag_poisson_rf_blocks(
                         p1_rows->poisson_backend->context, p1_rows->compact_to_full, p1_rows->count,
                         frequency_domain_tangent_nodes, pairs, transfer.fine(), blocks, error,
-                        fullmag::fem::default_rf_poisson_block_budget, ras)) {
+                        workspace_bytes ? static_cast<std::size_t>(block_bytes)
+                                        : fullmag::fem::default_rf_poisson_block_budget, ras)) {
                     fullmag_fem_set_global_error(error);
                     return FULLMAG_FEM_ERR_INVALID;
                 }
@@ -3596,7 +3613,8 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         fd::solve_driven_frequency_response_with_transfer(
             native_request, &native_result,
             p1_rows->projection != nullptr ? p1_rows->projection : &uncalibrated,
-            with_transfer ? &transfer : nullptr, coupled ? &blocks : nullptr);
+            with_transfer ? &transfer : nullptr, coupled ? &blocks : nullptr,
+            coupled ? (workspace_bytes ? workspace_bytes : (std::uint64_t{5} << 30)) : 0);
     } else {
         fd::solve_driven_frequency_response(native_request, &native_result);
     }
@@ -3719,7 +3737,8 @@ static int solve_open_cpu_response(
     const uint32_t *edge_vertices = nullptr,
     uint64_t edge_vertices_len = 0,
     fullmag_fem_backend *poisson_backend = nullptr,
-    const uint64_t *compact_to_full = nullptr)
+    const uint64_t *compact_to_full = nullptr,
+    uint64_t preconditioner_workspace_bytes = 0)
 {
     if (identity != nullptr &&
         fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
@@ -3739,7 +3758,7 @@ static int solve_open_cpu_response(
     const DrivenResponseP1CpuRows rows{
         exchange_row_scale, internal_longitudinal_a_per_m, row_count, &projection,
         node_volumes_m3, node_moments_am2, edge_vertices, edge_vertices_len,
-        poisson_backend, compact_to_full};
+        poisson_backend, compact_to_full, preconditioner_workspace_bytes};
     return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         request, mfem_apply_demag_tangent_with_potential, out_result, identity, direct_options, nullptr, &rows);
 }
@@ -3836,6 +3855,74 @@ int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
         edge_vertices, edge_vertices_len);
 }
 
+static int solve_open_cpu_poisson_response(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    uint32_t magnetic_order,
+    uint32_t geometry_order,
+    uint64_t active_vertex_count,
+    const uint32_t *edge_vertices,
+    uint64_t edge_vertices_len,
+    fullmag_fem_backend *poisson_backend,
+    const uint64_t *compact_to_full,
+    uint64_t compact_to_full_len,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    uint64_t preconditioner_workspace_bytes,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (out_result) *out_result = {};
+    if (!valid_bernstein_cpu_input(request, node_volumes_m3, node_moments_am2,
+            row_count, magnetic_order, geometry_order, active_vertex_count, edge_vertices, edge_vertices_len)) {
+        fullmag_fem_set_global_error("Open CPU Poisson RF requires a single magnetic P2/Q2 point and map");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    constexpr auto mask = FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK |
+                          FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK;
+    const auto flags = request->reserved_contract_flags;
+    const auto mode = (flags & FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK) >>
+                      FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT;
+    if ((flags & ~mask) || mode > FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON) {
+        fullmag_fem_set_global_error("Open CPU Poisson RF has invalid contract flags, fallback=none");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const auto code = driven_preconditioner_code(*request);
+    if (code != FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON &&
+        code != FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS &&
+        !(preconditioner_workspace_bytes &&
+          code == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32)) {
+        fullmag_fem_set_global_error(preconditioner_workspace_bytes
+            ? "Open CPU RF v6 accepts only codes 7, 8 and 9, fallback=none"
+            : "Open CPU RF v5 accepts only codes 7 and 8, fallback=none");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!poisson_backend || !compact_to_full || compact_to_full_len != row_count ||
+        request->mfem_observable_ms_field || request->mfem_demag_tangent_matrix_row_major ||
+        !request->mfem_apply_demag_tangent || !request->mfem_demag_tangent_user_data) {
+        fullmag_fem_set_global_error(
+            "Open CPU RF requires the matching uniform MFEM Poisson backend, callback and compact P2/Q2 map, fallback=none");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    try {
+        return solve_open_cpu_response(request, identity, mfem_apply_demag_tangent_with_potential,
+            direct_options, exchange_row_scale, internal_longitudinal_a_per_m, node_volumes_m3,
+            node_moments_am2, row_count, field_norm_sq_a2_m, excitation_phase_rad, out_result,
+            edge_vertices, edge_vertices_len, poisson_backend, compact_to_full, preconditioner_workspace_bytes);
+    } catch (const std::exception &error) {
+        fullmag_fem_set_global_error(error.what());
+    } catch (...) {
+        fullmag_fem_set_global_error("Open CPU RF failed during coupled matrix preparation");
+    }
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
 int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v5(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
@@ -3858,27 +3945,51 @@ int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v5(
     double excitation_phase_rad,
     fullmag_fem_frequency_domain_solve_result *out_result)
 {
-    if (out_result) *out_result = {};
-    if (!poisson_backend || !compact_to_full || compact_to_full_len != row_count ||
-        !valid_bernstein_cpu_input(request, node_volumes_m3, node_moments_am2,
-            row_count, magnetic_order, geometry_order, active_vertex_count, edge_vertices, edge_vertices_len) ||
-        request->mfem_observable_ms_field || request->mfem_demag_tangent_matrix_row_major ||
-        !request->mfem_apply_demag_tangent || !request->mfem_demag_tangent_user_data) {
+    return solve_open_cpu_poisson_response(
+        request, identity, mfem_apply_demag_tangent_with_potential, direct_options,
+        exchange_row_scale, internal_longitudinal_a_per_m, node_volumes_m3, node_moments_am2,
+        row_count, magnetic_order, geometry_order, active_vertex_count, edge_vertices, edge_vertices_len,
+        poisson_backend, compact_to_full, compact_to_full_len, field_norm_sq_a2_m, excitation_phase_rad,
+        0, out_result);
+}
+
+int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v6(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    uint32_t magnetic_order,
+    uint32_t geometry_order,
+    uint64_t active_vertex_count,
+    const uint32_t *edge_vertices,
+    uint64_t edge_vertices_len,
+    fullmag_fem_backend *poisson_backend,
+    const uint64_t *compact_to_full,
+    uint64_t compact_to_full_len,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    uint64_t preconditioner_workspace_bytes,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (!preconditioner_workspace_bytes ||
+        preconditioner_workspace_bytes > (std::uint64_t{64} << 30) ||
+        preconditioner_workspace_bytes > std::numeric_limits<std::size_t>::max()) {
+        if (out_result) *out_result = {};
         fullmag_fem_set_global_error(
-            "Open CPU RF v5 requires the matching uniform MFEM Poisson backend, callback and compact P2/Q2 map, fallback=none");
+            "Open CPU RF v6 requires preconditioner_workspace_bytes in 1..68719476736, fallback=none");
         return FULLMAG_FEM_ERR_INVALID;
     }
-    try {
-        return solve_open_cpu_response(request, identity, mfem_apply_demag_tangent_with_potential,
-            direct_options, exchange_row_scale, internal_longitudinal_a_per_m, node_volumes_m3,
-            node_moments_am2, row_count, field_norm_sq_a2_m, excitation_phase_rad, out_result,
-            edge_vertices, edge_vertices_len, poisson_backend, compact_to_full);
-    } catch (const std::exception &error) {
-        fullmag_fem_set_global_error(error.what());
-    } catch (...) {
-        fullmag_fem_set_global_error("Open CPU RF v5 failed during coupled matrix preparation");
-    }
-    return FULLMAG_FEM_ERR_UNAVAILABLE;
+    return solve_open_cpu_poisson_response(
+        request, identity, mfem_apply_demag_tangent_with_potential, direct_options,
+        exchange_row_scale, internal_longitudinal_a_per_m, node_volumes_m3, node_moments_am2,
+        row_count, magnetic_order, geometry_order, active_vertex_count, edge_vertices, edge_vertices_len,
+        poisson_backend, compact_to_full, compact_to_full_len, field_norm_sq_a2_m, excitation_phase_rad,
+        preconditioner_workspace_bytes, out_result);
 }
 
 int fullmag_fem_frequency_domain_solve_driven_response(

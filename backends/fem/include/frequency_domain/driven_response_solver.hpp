@@ -247,7 +247,8 @@ FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
     DrivenFrequencyResponseSolveResult *out_result,
     const AppliedFieldProjection *projection,
     const BernsteinTangentTransfer *transfer,
-    const BernsteinPoissonBlocks *poisson = nullptr) noexcept;
+    const BernsteinPoissonBlocks *poisson = nullptr,
+    std::uint64_t preconditioner_workspace_bytes = 0) noexcept;
 
 FrequencyDomainStatus solve_driven_frequency_response_with_projection(
     const DrivenFrequencyResponseSolveRequest &request,

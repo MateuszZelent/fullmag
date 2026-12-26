@@ -177,11 +177,29 @@ export const FREQUENCY_PRECONDITIONERS = [
   { value: "bernstein_two_level", label: "Bernstein P2/P1 (FEM CPU)" },
   { value: "bernstein_poisson", label: "Bernstein P2/P1 + Poisson (FEM CPU)" },
   { value: "bernstein_poisson_ras", label: "Bernstein + Poisson RAS (FEM CPU, oneMKL)" },
+  { value: "bernstein_poisson_fp32", label: "Bernstein + Poisson FP32 factorization (FEM CPU, oneMKL)" },
   { value: "block_jacobi", label: "Block Jacobi" },
   { value: "graph_demag_coarse", label: "Graph demag coarse grid" },
   { value: "demag_coarse", label: "Demag coarse grid" },
   { value: "none", label: "None" },
 ] as const;
+
+export function usesCoupledPoissonWorkspace(choice?: string): boolean {
+  return choice === "bernstein_poisson" || choice === "bernstein_poisson_ras" || choice === "bernstein_poisson_fp32";
+}
+
+export function frequencyWorkspaceError(choice?: string, value?: string): string | null {
+  const raw = value?.trim();
+  if (!raw) return null;
+  if (!usesCoupledPoissonWorkspace(choice)) {
+    return "A workspace limit requires a coupled Bernstein + Poisson preconditioner.";
+  }
+  if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 68_719_476_736) {
+    return "Enter the workspace limit as an integer from 1 to 68719476736 bytes (64 GiB).";
+  }
+  return null;
+}
+
 const SUPPORTED_FREQUENCY_SOLVER_METHODS = [
   "auto",
   "dense_reference",
@@ -315,6 +333,7 @@ export interface StudyStageDraft {
   solver: string;
   solverMethod: string;
   solverPreconditioner?: string;
+  solverPreconditionerWorkspaceBytes?: string;
   stageId: string;
   stageAutosave: StageAutosaveDraft;
   startField: string;
@@ -2281,10 +2300,13 @@ export function validateStudyStageDraft(
         FREQUENCY_PRECONDITIONERS.map(({ value }) => value), "Preconditioner",
       );
     }
+    const workspaceError = frequencyWorkspaceError(
+      draft.solverPreconditioner, draft.solverPreconditionerWorkspaceBytes,
+    );
+    if (workspaceError) issues.push({ severity: "error", message: workspaceError });
     const isBernstein =
       draft.solverPreconditioner === "bernstein_two_level" ||
-      draft.solverPreconditioner === "bernstein_poisson" ||
-      draft.solverPreconditioner === "bernstein_poisson_ras";
+      usesCoupledPoissonWorkspace(draft.solverPreconditioner);
     if (isBernstein && (
       (execution && (execution.backend !== "fem" || execution.device !== "cpu" || execution.precision === "single")) ||
       draft.solverMethod !== "auto" || !draft.includeDemag || draft.magnetostaticBc !== "open" ||
@@ -2293,8 +2315,8 @@ export function validateStudyStageDraft(
     )) {
       issues.push({
         severity: "error",
-        message: draft.solverPreconditioner === "bernstein_poisson_ras"
-          ? "Bernstein + Poisson RAS requires oneMKL, FEM CPU double, solver Auto, one frequency, free spins and open demagnetization."
+        message: draft.solverPreconditioner === "bernstein_poisson_ras" || draft.solverPreconditioner === "bernstein_poisson_fp32"
+          ? "Bernstein + Poisson factorization requires oneMKL, FEM CPU double, solver Auto, one frequency, free spins and open demagnetization."
           : "Bernstein P2/P1 requires FEM CPU double, solver Auto, one frequency, free spins and open demagnetization.",
       });
     }
@@ -4632,6 +4654,9 @@ function spectralDraft(
     solverPreconditioner: kind === "frequency_response"
       ? scalarText(spectralRecordValue(record, kind, "solver_preconditioner"), "")
       : "",
+    solverPreconditionerWorkspaceBytes: kind === "frequency_response"
+      ? String(spectralRecordValue(record, kind, "solver_preconditioner_workspace_bytes") ?? "")
+      : "",
     solverMethod:
       kind === "frequency_response"
         ? scalarText(
@@ -4725,6 +4750,13 @@ function spectralSceneStage(
     if (draft.solverPreconditioner) {
       stage.frequency_solver_preconditioner = draft.solverPreconditioner;
       stage.solver_preconditioner = draft.solverPreconditioner;
+    }
+    const workspace = draft.solverPreconditionerWorkspaceBytes?.trim();
+    if (workspace) {
+      const error = frequencyWorkspaceError(draft.solverPreconditioner, workspace);
+      if (error) throw new Error(error);
+      stage.frequency_solver_preconditioner_workspace_bytes = Number(workspace);
+      stage.solver_preconditioner_workspace_bytes = Number(workspace);
     }
     stage.frequency_normalization = stage.normalization;
     stage.frequency_damping_policy = stage.damping_policy;

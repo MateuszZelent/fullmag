@@ -2796,6 +2796,7 @@ pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE: u32 = 5;
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL: u32 = 6;
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON: u32 = 7;
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS: u32 = 8;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32: u32 = 9;
 
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK: u32 = 0x0000_00F0;
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT: u32 = 4;
@@ -4148,6 +4149,30 @@ extern "C" {
         compact_to_full_len: u64,
         field_norm_sq_a2_m: f64,
         excitation_phase_rad: f64,
+        out_result: *mut fullmag_fem_frequency_domain_solve_result,
+    ) -> i32;
+
+    pub fn fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v6(
+        request: *const fullmag_fem_frequency_domain_driven_response_request,
+        identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
+        mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
+        direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        exchange_row_scale: *const f64,
+        internal_longitudinal_a_per_m: *const f64,
+        node_volumes_m3: *const f64,
+        node_moments_am2: *const f64,
+        row_count: u64,
+        magnetic_order: u32,
+        geometry_order: u32,
+        active_vertex_count: u64,
+        edge_vertices: *const u32,
+        edge_vertices_len: u64,
+        poisson_backend: *mut fullmag_fem_backend,
+        compact_to_full: *const u64,
+        compact_to_full_len: u64,
+        field_norm_sq_a2_m: f64,
+        excitation_phase_rad: f64,
+        preconditioner_workspace_bytes: u64,
         out_result: *mut fullmag_fem_frequency_domain_solve_result,
     ) -> i32;
 

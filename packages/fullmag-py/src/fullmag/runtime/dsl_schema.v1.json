@@ -14710,6 +14710,7 @@
           "choices": [
             "auto",
             "bernstein_poisson",
+            "bernstein_poisson_fp32",
             "bernstein_poisson_ras",
             "bernstein_two_level",
             "block_jacobi",
@@ -14762,6 +14763,15 @@
           "required": false,
           "unit": "1",
           "validation": "Positive integer $\\le$ `max_iterations`"
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Preconditioner workspace bytes parameter for FrequencyResponseSolverPolicy (int | None).",
+          "name": "preconditioner_workspace_bytes",
+          "required": false
         }
       ],
       "summary": "Construct a Fullmag FrequencyResponseSolverPolicy model object.",
@@ -36840,6 +36850,7 @@
           "choices": [
             "auto",
             "bernstein_poisson",
+            "bernstein_poisson_fp32",
             "bernstein_poisson_ras",
             "bernstein_two_level",
             "block_jacobi",
@@ -36853,6 +36864,15 @@
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for fm.frequency_response (str | None).",
           "name": "solver_preconditioner",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Solver preconditioner workspace bytes parameter for fm.frequency_response (int | None).",
+          "name": "solver_preconditioner_workspace_bytes",
           "required": false
         },
         {
@@ -37110,6 +37130,7 @@
           "choices": [
             "auto",
             "bernstein_poisson",
+            "bernstein_poisson_fp32",
             "bernstein_poisson_ras",
             "bernstein_two_level",
             "block_jacobi",
@@ -37123,6 +37144,15 @@
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for fm.frequency_response_stage (str | None).",
           "name": "solver_preconditioner",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Solver preconditioner workspace bytes parameter for fm.frequency_response_stage (int | None).",
+          "name": "solver_preconditioner_workspace_bytes",
           "required": false
         },
         {
@@ -48873,6 +48903,7 @@
           "choices": [
             "auto",
             "bernstein_poisson",
+            "bernstein_poisson_fp32",
             "bernstein_poisson_ras",
             "bernstein_two_level",
             "block_jacobi",
@@ -48886,6 +48917,15 @@
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for study.frequency_response (str | None).",
           "name": "solver_preconditioner",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Solver preconditioner workspace bytes parameter for study.frequency_response (int | None).",
+          "name": "solver_preconditioner_workspace_bytes",
           "required": false
         },
         {
@@ -52674,6 +52714,7 @@
           "choices": [
             "auto",
             "bernstein_poisson",
+            "bernstein_poisson_fp32",
             "bernstein_poisson_ras",
             "bernstein_two_level",
             "block_jacobi",
@@ -52687,6 +52728,15 @@
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for study.stages.add_frequency_response (str | None).",
           "name": "solver_preconditioner",
+          "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "integer",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Solver preconditioner workspace bytes parameter for study.stages.add_frequency_response (int | None).",
+          "name": "solver_preconditioner_workspace_bytes",
           "required": false
         },
         {
@@ -56115,7 +56165,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:504",
+      "description": "Promoted choices from fullmag/model/study.py:525",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "labels": {
         "hdf5": "HDF5 Archive",
@@ -56129,7 +56179,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:503",
+      "description": "Promoted choices from fullmag/model/study.py:524",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "labels": {
         "continuous": "Continuous Timeline",
@@ -56141,7 +56191,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3795",
+      "description": "Promoted choices from fullmag/model/study.py:3815",
       "id": "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES",
       "labels": {
         "per_variant": "Per Variant",
@@ -56153,7 +56203,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3794",
+      "description": "Promoted choices from fullmag/model/study.py:3814",
       "id": "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES",
       "labels": {
         "physics_and_probe": "Physics And Probe",
@@ -56319,7 +56369,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:389",
+      "description": "Promoted choices from fullmag/model/study.py:410",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "labels": {
         "in_plane_x": "In-Plane (+x)",
@@ -56354,6 +56404,7 @@
       "labels": {
         "auto": "Auto (recommended)",
         "bernstein_poisson": "Bernstein P2/P1 + Poisson (FEM CPU)",
+        "bernstein_poisson_fp32": "Bernstein + Poisson FP32 factorization (FEM CPU, oneMKL)",
         "bernstein_poisson_ras": "Bernstein + Poisson RAS (FEM CPU, oneMKL)",
         "bernstein_two_level": "Bernstein P2/P1 (FEM CPU)",
         "block_jacobi": "Block Jacobi",
@@ -56364,6 +56415,7 @@
       "values": [
         "auto",
         "bernstein_poisson",
+        "bernstein_poisson_fp32",
         "bernstein_poisson_ras",
         "bernstein_two_level",
         "block_jacobi",
@@ -56399,7 +56451,7 @@
       ]
     },
     "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:3907",
+      "description": "Promoted choices from fullmag/model/study.py:3927",
       "id": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
       "labels": {
         "cone": "Cone",
@@ -56417,7 +56469,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:407",
+      "description": "Promoted choices from fullmag/model/study.py:428",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "labels": {
         "major_loop": "Major Hysteresis Loop",
@@ -56433,7 +56485,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:400",
+      "description": "Promoted choices from fullmag/model/study.py:421",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "labels": {
         "as_authored": "As Authored",
@@ -56451,7 +56503,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:395",
+      "description": "Promoted choices from fullmag/model/study.py:416",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "labels": {
         "easy_axis": "Easy Axis",
@@ -56465,7 +56517,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:413",
+      "description": "Promoted choices from fullmag/model/study.py:434",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "labels": {
         "branch_only": "Branch Only",
@@ -56479,7 +56531,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:418",
+      "description": "Promoted choices from fullmag/model/study.py:439",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "labels": {
         "every_n": "Every N",
@@ -56497,7 +56549,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3893",
+      "description": "Promoted choices from fullmag/model/study.py:3913",
       "id": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56655,7 +56707,7 @@
       ]
     },
     "SUPPORTED_NUCLEATION_SPOT_PARAMETERS": {
-      "description": "Promoted choices from fullmag/model/study.py:3914",
+      "description": "Promoted choices from fullmag/model/study.py:3934",
       "id": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56849,7 +56901,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_REALISM_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3901",
+      "description": "Promoted choices from fullmag/model/study.py:3921",
       "id": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -56865,7 +56917,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_TOOL_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3900",
+      "description": "Promoted choices from fullmag/model/study.py:3920",
       "id": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -56879,7 +56931,7 @@
       ]
     },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:443",
+      "description": "Promoted choices from fullmag/model/study.py:464",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "labels": {
         "dt": "Dt",
@@ -57346,6 +57398,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "5d26e011bb4529c88d7bb348ce93ed83816a183a6d146e2d2915b0983d32c6b7",
+  "schema_sha256": "9e1f42e406c3a7a617edac6b7060f5a1d9356a2632f311085542025b3db5d03d",
   "schema_version": "dsl_schema.v1"
 }

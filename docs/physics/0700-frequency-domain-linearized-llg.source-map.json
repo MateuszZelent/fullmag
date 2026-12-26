@@ -1707,6 +1707,27 @@
       "symbol": "solve_frequency_gmres",
       "responsibility": "Ponowne zastosowanie operatora i pomiar rzeczywistej reszty",
       "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-fp32",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_poisson_fp32.cpp",
+      "symbol": "BernsteinPoissonFp32::prepare",
+      "responsibility": "Skalowanie macierzy, jeden rozkład FP32 i sprawdzenie pamięci",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-fp32-contract",
+      "path": "backends/fem/tests/frequency_domain/bernstein_poisson_fp32_contract.cpp",
+      "symbol": "void verify_mixed_inverse",
+      "responsibility": "Rozwiązanie ze znanym wynikiem i odrzucanie niepoprawnego rozkładu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-poisson-budget",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "validate_preconditioner_workspace",
+      "responsibility": "Zgodność limitu pamięci z wyborem korekcji",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {
@@ -1736,10 +1757,20 @@
         "type": "`str | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level`, `bernstein_poisson` and `bernstein_poisson_ras`. All Bernstein options require one open, uniform drive at Γ with solver method auto.",
+        "validation": "Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras` and `bernstein_poisson_fp32`. All Bernstein options require one open, uniform drive at Γ with solver method auto.",
         "meaning": "Explicit preconditioner choice for the driven linear system.",
         "backend_support": "Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra.",
         "problem_ir": "`study.solver_policy.preconditioner`"
+      },
+      {
+        "python": "study.stages.add_frequency_response.solver_preconditioner_workspace_bytes",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "B",
+        "validation": "Integer 1 to 68719476736, only for a coupled Bernstein Poisson preconditioner.",
+        "meaning": "Maximum additional memory for the coupled correction. The default is 5 GiB.",
+        "backend_support": "FEM CPU double with P2 on mapped tetrahedra.",
+        "problem_ir": "`study.solver_policy.preconditioner_workspace_bytes`"
       }
     ]
   }

@@ -62,6 +62,23 @@ Status check_result(const double *out, std::size_t count, char error[128]) noexc
 
 } // namespace
 
+bool BernsteinTangentTransfer::block_budget(
+    std::uint64_t rows, std::uint64_t edges,
+    std::uint64_t limit, std::uint64_t &available) noexcept
+{
+    available = 0;
+    // Bounds also make all byte counts below representable in uint64_t.
+    if (rows > std::numeric_limits<int>::max() || edges < 6 ||
+        edges >= rows || rows-edges < 4) return false;
+    const auto vertices = rows-edges;
+    const auto held = (rows+vertices)*2*sizeof(double) + edges*(sizeof(Edge)+sizeof(Endpoints));
+    // The sorted duplicate-check copy dies before the map and degree array.
+    const auto scratch = rows*2*sizeof(double) + vertices*sizeof(unsigned);
+    if (limit < held+scratch) return false;
+    available = limit-held;
+    return true;
+}
+
 FrequencyDomainStatus BernsteinTangentTransfer::prepare(
     const std::vector<Endpoints> &edge_vertices,
     const std::vector<TangentFrameNode> &frames,

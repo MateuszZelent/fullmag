@@ -121,6 +121,7 @@ pub(crate) struct NativeDrivenFrequencyResponseRequest<'a> {
     pub solver_restart_iterations: Option<u64>,
     pub solver_progress_interval_iterations: Option<u64>,
     pub preconditioner_variant: Option<u32>,
+    pub preconditioner_workspace_bytes: Option<u64>,
     pub gpu_demag_mode: Option<u32>,
 }
 
@@ -1409,11 +1410,41 @@ pub(crate) fn bernstein_gmres_floor(
     check_bernstein_gmres_workspace(active, maximum, restart, None)
 }
 
-// Match the in-core correction cap in bernstein_poisson.cpp. Its retained
-// factors and scratch may coexist with both GMRES bases on each application.
-pub(crate) fn bernstein_reservation(iteration_bytes: u64, coupled: bool) -> Result<u64, String> {
-    let correction = if coupled { 5_u64 << 30 } else { 0 };
-    iteration_bytes.checked_add(correction)
+const MAX_POISSON_WORKSPACE_BYTES: u64 = 64_u64 << 30;
+
+#[cfg(feature = "fem-gpu")]
+fn poisson_workspace_v6(variant: Option<u32>, requested: Option<u64>) -> Result<Option<u64>, String> {
+    use fullmag_fem_sys::{
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON as CYCLE,
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_FP32 as FP32,
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS as RAS,
+    };
+    match variant {
+        Some(CYCLE | RAS | FP32) => {
+            let bytes = requested.unwrap_or(
+                fullmag_ir::FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES,
+            );
+            if !(1..=MAX_POISSON_WORKSPACE_BYTES).contains(&bytes) {
+                return Err("preconditioner_workspace_bytes must be in 1..68719476736. fallback=none".into());
+            }
+            Ok(Some(bytes))
+        }
+        // Reject unknown codes before packing into a four-bit field.
+        Some(code) if code > FP32 => Err("Invalid RF preconditioner code. fallback=none".into()),
+        _ if requested.is_some() => Err(
+            "preconditioner_workspace_bytes requires a Bernstein Poisson correction. fallback=none".into(),
+        ),
+        _ => Ok(None),
+    }
+}
+
+// The correction and both GMRES bases are live simultaneously. A zero
+// correction reserve here means no coupled method was selected.
+pub(crate) fn bernstein_reservation(iteration_bytes: u64, workspace_bytes: u64) -> Result<u64, String> {
+    if workspace_bytes > MAX_POISSON_WORKSPACE_BYTES {
+        return Err("Bernstein Poisson workspace exceeds 64 GiB. fallback=none".into());
+    }
+    iteration_bytes.checked_add(workspace_bytes)
         .ok_or_else(|| "Bernstein CPU GMRES and correction reservation overflow".to_string())
 }
 
@@ -1422,13 +1453,13 @@ fn admit_bernstein_iterations(
     active: u64,
     maximum: u64,
     restart: u64,
-    coupled: bool,
+    workspace_bytes: u64,
     headroom: Result<Option<u64>, String>,
 ) -> Result<u64, String> {
     let available = headroom.map_err(|error|
         format!("Cannot verify CPU RAM before Bernstein GMRES: {error}. fallback=none"))?;
     let iterations = check_bernstein_gmres_workspace(active, maximum, restart, available)?;
-    let required = bernstein_reservation(iterations, coupled)?;
+    let required = bernstein_reservation(iterations, workspace_bytes)?;
     if let Some(free) = available.filter(|&free| free < required) {
         let (_, restart) = bernstein_iteration_limits(maximum, restart);
         let correction = required - iterations;
@@ -1582,11 +1613,11 @@ fn solve_native_driven_frequency_response_impl(
     } else {
         None
     };
-    let coupled = matches!(
+    let workspace_bytes = poisson_workspace_v6(
         request.preconditioner_variant,
-        Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON
-            | ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS)
-    );
+        request.preconditioner_workspace_bytes,
+    )?;
+    let coupled = workspace_bytes.is_some();
     let two_level = coupled || request.preconditioner_variant
         == Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL);
     if coupled != p1_cpu_rows.is_some_and(|r| r.poisson_backend.is_some()) {
@@ -1595,7 +1626,7 @@ fn solve_native_driven_frequency_response_impl(
     if two_level != p1_cpu_rows.is_some_and(|r| r.bernstein_edges.is_some()) {
         return Err("The Bernstein correction requires its compact MFEM map and explicit selection. fallback=none".into());
     }
-    // Keep uniform W owned here until the synchronous v4/v5 call returns. DG0
+    // Keep uniform W owned here until the synchronous v4/v6 call returns. DG0
     // borrows the actual quadrature moments, never W reconstructed from W/V.
     let transfer = if two_level {
         use std::borrow::Cow;
@@ -2091,7 +2122,7 @@ fn solve_native_driven_frequency_response_impl(
             active,
             ffi_request.solver_max_iterations,
             ffi_request.solver_restart_iterations,
-            coupled,
+            workspace_bytes.unwrap_or(0),
             headroom,
         )?;
     }
@@ -2106,12 +2137,13 @@ fn solve_native_driven_frequency_response_impl(
                         indices.windows(2).any(|p| p[0] >= p[1]) || dg0_measures.is_some() {
                         return Err("Invalid mapped RF Poisson backend or support. fallback=none".into());
                     }
-                    ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v5(
+                    ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v6(
                         &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
                         rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
                         rows.scales.len() as u64, 2, 2, nv, edges.as_ptr().cast::<u32>(),
                         2 * edges.len() as u64, backend, indices.as_ptr(), indices.len() as u64,
-                        norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                        norm_sq, rows.excitation_phase_rad,
+                        workspace_bytes.ok_or("Missing Poisson correction budget")?, &mut ffi_result.inner,
                     )
                 } else {
                     ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
@@ -4715,6 +4747,29 @@ fn map_contract_status(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn poisson_workspace_v6_requires_explicit_coupled_policy() {
+        let max = 68_719_476_736_u64;
+        for code in [7, 8, 9] {
+            let resolve = |bytes| poisson_workspace_v6(Some(code), bytes);
+            assert_eq!(resolve(None), Ok(Some(5_u64 << 30)));
+            for valid in [1, 123_456_789, max] {
+                assert_eq!(resolve(Some(valid)), Ok(Some(valid)));
+            }
+            for invalid in [0, max + 1, u64::MAX] {
+                assert!(resolve(Some(invalid)).is_err());
+            }
+        }
+        for code in [None, Some(0), Some(1), Some(5), Some(6)] {
+            assert_eq!(poisson_workspace_v6(code, None), Ok(None));
+            assert!(poisson_workspace_v6(code, Some(1)).is_err());
+        }
+        for code in [10, 0x19, u32::MAX] {
+            assert!(poisson_workspace_v6(Some(code), None).is_err());
+        }
+    }
+
     #[test]
     fn bernstein_gmres_preflight_accounts_for_both_bases_and_restart() {
         let n = 296_872;
@@ -4726,10 +4781,17 @@ mod tests {
         assert_eq!(exact, Ok(need));
         let reserve = need + (5_u64 << 30);
         assert_eq!(reserve, 15_203_227_912);
-        assert_eq!(bernstein_reservation(need, false).unwrap(), need);
-        assert_eq!(bernstein_reservation(need, true).unwrap(), reserve);
-        assert!(bernstein_reservation(u64::MAX, true).is_err());
-        let check = |available| admit_bernstein_iterations(n, 512, 512, true, available);
+        assert_eq!(bernstein_reservation(need, 0).unwrap(), need);
+        assert_eq!(bernstein_reservation(need, 5 << 30).unwrap(), reserve);
+        assert!(bernstein_reservation(u64::MAX, 1).is_err());
+        assert!(bernstein_reservation(0, (64_u64 << 30) + 1).is_err());
+        let custom = 7_u64 << 30;
+        assert_eq!(
+            admit_bernstein_iterations(n, 512, 512, custom, Ok(Some(need + custom))),
+            Ok(need + custom)
+        );
+        assert!(admit_bernstein_iterations(n, 512, 512, custom, Ok(Some(need + custom - 1))).is_err());
+        let check = |available| admit_bernstein_iterations(n, 512, 512, 5 << 30, available);
         assert_eq!(check(Ok(Some(reserve))), Ok(reserve));
         assert!(check(Ok(Some(reserve - 1))).is_err());
         // Ten GiB would admit the bases in isolation, but not the mixed solve.
@@ -6169,6 +6231,7 @@ mod tests {
                     solver_max_iterations: None,
                     solver_restart_iterations: None,
                     solver_progress_interval_iterations: None,
+                    preconditioner_workspace_bytes: None,
                     preconditioner_variant: None,
                     gpu_demag_mode: None,
                 })
@@ -6991,6 +7054,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -7079,6 +7143,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -7201,6 +7266,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -7341,6 +7407,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -7463,6 +7530,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
@@ -7535,6 +7603,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
@@ -7607,6 +7676,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
@@ -7667,6 +7737,7 @@ mod tests {
                 solver_max_iterations: None,
                 solver_restart_iterations: None,
                 solver_progress_interval_iterations: None,
+                preconditioner_workspace_bytes: None,
                 preconditioner_variant: None,
                 gpu_demag_mode: None,
                 tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
@@ -7860,6 +7931,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -7987,6 +8059,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -8105,6 +8178,7 @@ mod tests {
             solver_max_iterations: None,
             solver_restart_iterations: None,
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: None,
             gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
@@ -8207,6 +8281,7 @@ mod tests {
             solver_max_iterations: Some(512),
             solver_restart_iterations: Some(64),
             solver_progress_interval_iterations: None,
+            preconditioner_workspace_bytes: None,
             preconditioner_variant: Some(
                 ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI,
             ),

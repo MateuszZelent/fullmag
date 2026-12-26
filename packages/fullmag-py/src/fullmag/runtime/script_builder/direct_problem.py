@@ -21,6 +21,7 @@ from .authoring_doc import (
     AuthoringDoc,
     PinnedFemMeshSourceOutsideRoot,
     canonical_material_constitutive_hint,
+    frequency_workspace_bytes,
     normalize_adaptive_timestep_fields,
     normalize_stage_mechanics_fields,
     scene_pbc_from_ir,
@@ -4088,6 +4089,7 @@ def _apply_stage(
                 "frequency_magnetostatic_bc", "magnetostatic_bc",
                 "frequency_solver_method", "solver_method",
                 "frequency_solver_preconditioner", "solver_preconditioner",
+                "frequency_solver_preconditioner_workspace_bytes", "solver_preconditioner_workspace_bytes",
                 "frequency_solver_max_iterations", "solver_max_iterations",
                 "frequency_solver_restart_iterations", "solver_restart_iterations",
                 "frequency_k_vector", "k_vector",
@@ -4163,6 +4165,9 @@ def _apply_stage(
         )
         if isinstance(raw_eq_mech, Mapping):
             fr_kw["equilibrium_mechanics"] = EquilibriumMechanicalState.from_ir(raw_eq_mech)
+        workspace = frequency_workspace_bytes(stage)
+        if workspace is not None:
+            fr_kw["solver_preconditioner_workspace_bytes"] = workspace
         max_it = _positive_int(
             stage.get("frequency_solver_max_iterations")
             if stage.get("frequency_solver_max_iterations") not in (None, "")
