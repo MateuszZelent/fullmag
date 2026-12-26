@@ -280,3 +280,59 @@ Dla $c=\mathbf m_1\cdot\mathbf m_2$ lokalna energia powierzchniowa wynosi $e=-J_
 Pełne wejście jest w `parameters.binding.spacer.thickness_map` i `parameters.law`. Metadane etapu pod `execution_provenance.iec_tables[id].spatial` podają metodę, wymiary, serię, liczbę próbek i zakresy obliczonych wartości. `map_sha256` i `law_sha256` identyfikują typowane wejścia po serializacji w Rust. `samples_sha256` identyfikuje kolejne trójki liczb FP64 (d, J₁, J₂) w porządku little-endian. Kolejność zależy od par i kwadratury, więc porównujemy CPU z GPU przy tej samej dyskretyzacji. Minima i maksima próbek opisują zróżnicowanie przestrzenne. Do szacowania niepewności materiałowej potrzebne są dodatkowe dane.
 
 **Granice modelu.** Profil efektywny zmienia wyłącznie wymianę międzywarstwową. Geometria, demagnetyzacja i transport nadal korzystają z płaskiej szczeliny odniesienia. Metoda nie odtwarza ruchu granicy ani struktury elektronowej. Redukcja B-DMM zakłada jednorodność boczną i odrzuca tę mapę. Niezależna walidacja materiałowa C04 pozostaje odrębnym zadaniem.
+
+### Weryfikacja C03
+
+![Lokalne wartości grubości i współczynników w środku komórek oraz osobny test znoszenia momentów](ru-c03.png)
+
+Górny rząd pokazuje niezależne przeliczenie w środkach 16 komórek z [przykładu](../../../examples/rkky_ru_map.py). Grubość wynosi tam 0,615–1,200 nm. Wartości J₁ mieszczą się między −613,83 i −52,57 µJ/m², a J₂ między −344,00 i −27,89 µJ/m². Mniejsza wartość bezwzględna J₁ przy 0,865 nm niż przy 1,200 nm ilustruje, dlaczego proste przeskalowanie całej mapy nie wystarczy. Przykład zakończył 1000 kroków RK4 w czasie fizycznym 10 ps. Porównano wszystkie trzy zakresy z metadanymi planu i sprawdzono normy 32 wektorów końcowych.
+
+**Znoszenie wypadkowe i odpowiedź lokalna.** Dolna część wykresu dotyczy oddzielnego wzorca syntetycznego. Na kwadracie 10 × 10 nm ustawiono kąt 60°, jednakowe ferromagnetyki i dwa przedziały o równej powierzchni. Przy J₁ = ±0,5 mJ/m² i J₂ = 0 przewidywane wkłady połówek po podzieleniu przez całe pole styku wynoszą ∓1,25 × 10⁻⁴ J/m². Dla J₁ = 0 i J₂ = ±0,25 mJ/m² wynoszą ∓3,125 × 10⁻⁵ J/m². Wkład każdej połowy zmierzono również osobno, zerując drugą.
+
+Od wyniku odejmujemy przebieg o zerowym IEC. Po kroku RK4 o długości 10⁻¹⁷ s mierzymy znaki i maksimum |Δm_z| w wybranych punktach po dwóch stronach granicy. Osobno liczymy normę średniej zmiany wektora każdej warstwy, w FEM z wagami skupionej macierzy mas. Jest to test krótkoczasowej odpowiedzi na moment. Skończony krok pozostawia składnik drugiego rzędu. Kryterium wymaga, aby większa z obu norm była mniejsza niż 10⁻⁴ maksimum lokalnego. Dla obu składników wymagamy błędu energii poniżej 10⁻¹³ J/m² i lokalnego sygnału powyżej 10⁻⁹. Iloraz odpowiedzi dla osobnych prób J₂ i J₁ powinien wynieść 0,5 z tolerancją 0,001.
+
+**Dynamika.** Oba urządzenia korzystają z identycznego stanu początkowego w ramach danej dyskretyzacji. Po dwóch krokach RK4 po 10⁻¹⁴ s porównujemy parami pełne wektory w 200 komórkach FDM albo 6424 węzłach FEM. Model FDM ma 100 par. Stożkowy model FEM używa 1272 próbek na 212 parach trójkątów i jawnej przekładki Ru o dwóch warstwach elementów. Jednorodna mapa 1 nm ma dać ten sam wynik co tabela i jawne stałe. Dla mapy biliniowej i schodkowej mierzymy przestrzenne zróżnicowanie różnicy względem przypadku jednorodnego po odjęciu średniej. Dodatkowo w FDM wybieramy kąt zerujący J₁ + 2J₂ cos θ i porównujemy go z wyłączeniem IEC.
+
+**Częstotliwości.** W FDM wyznaczamy szybkość zmiany fazy średniej magnetyzacji po 128 krokach przy 0,3 T, dla zaburzeń zgodnych i przeciwnych. W przypadku niejednorodnym jest to krótki pomiar fazy, który może zawierać wiele modów. W FEM po minimalizacji rozwiązujemy problem własny i wybieramy jeden mod w pobliżu zadanej częstotliwości docelowej 0,6 GHz. GPU musi zgłosić `production_gpu`. Próg względnej różnicy CPU–GPU wynosi 10⁻⁶ w FDM i 10⁻⁴ w FEM. Dla zmiennej mapy wymagamy też zmiany powyżej 10⁻⁴ względem wyniku jednorodnego w serii przeciwfazowej FDM i w wybranym modzie FEM. Dwa modele mają inne geometrie i obserwable. Porównania CPU–GPU wykonujemy osobno dla każdej metody.
+
+### Wyniki C03
+
+| Metoda | Urządzenie | Maks. moduł energii netto dla J₁ lub J₂ [J/m²] | Maks. lokalne Δm_z (moduł) dla J₁ | Norma średniej Δm dla J₁ | Maks. norma różnicy wektorów CPU–GPU |
+|---|---|---:|---:|---:|---:|
+| FDM | CPU | 0 | 3,809 × 10⁻⁷ | 1,451 × 10⁻¹³ | 3,511 × 10⁻¹⁶ |
+| FDM | GPU | 0 | 3,809 × 10⁻⁷ | 1,451 × 10⁻¹³ | 3,511 × 10⁻¹⁶ |
+| FEM | CPU | 3,291 × 10⁻²¹ | 7,619 × 10⁻⁷ | 1,532 × 10⁻¹³ | 3,450 × 10⁻¹³ |
+| FEM | GPU | 0 | 7,619 × 10⁻⁷ | 1,532 × 10⁻¹³ | 3,450 × 10⁻¹³ |
+
+Kolumna CPU–GPU podaje wspólne maksimum dla obu urządzeń danej metody. Dwukrotnie większa odpowiedź węzła powierzchniowego FEM wynika z jego masy skupionej. Przy jednym pryzmacie P1 przez grubość warstwy przypada na ten węzeł połowa masy kolumny.
+
+| Pomiar CPU | Jednorodne 1 nm [GHz] | Mapa biliniowa [GHz] | Mapa schodkowa [GHz] | Maks. względna różnica CPU–GPU |
+|---|---:|---:|---:|---:|
+| FDM, faza przeciwna | 4,929474 | 0,965310 | 1,230136 | 1,729 × 10⁻¹⁵ |
+| FEM, mod po minimalizacji | 1,696505 | 1,692781 | 1,684459 | 8,686 × 10⁻⁸ |
+
+Największa norma różnicy końcowych wektorów magnetyzacji CPU–GPU wyniosła 3,450 × 10⁻¹³ przy progu 10⁻⁸. Dla mapy jednorodnej porównanej z tabelą i stałymi maksimum wyniosło 2,221 × 10⁻¹⁶. Dla profili niejednorodnych odchylenie RMS lokalnej odpowiedzi wynosiło od 8,795 × 10⁻⁵ do 3,136 × 10⁻⁴.
+
+**Kontrola pochodnej energii FEM.** Dla sześciu różnych par współczynników obliczono energię osobno z funkcji kształtu i sprawdzono jej zgodność z operatorem. Pochodną energii w kierunku stycznym porównano z polem. Pierwsze przybliżenie różnicą centralną przy kroku 10⁻⁶ dało błąd 2,81 × 10⁻³⁰ J, powyżej granicy 10⁻³⁰ J. Normalizacja wektorów poprzedza obliczenie różnicy i wnosi błąd zaokrąglenia. Dla kroków h = 10⁻⁴ i h/2 błąd zmalał około czterokrotnie. Ekstrapolacja (4D(h/2) − D(h))/3 usuwa wyraz rzędu h². Przy niezmienionym progu odchylenie wyniosło 1,386 × 10⁻³¹ J. Raport zapisuje oba przybliżenia, ekstrapolację i wartość z pola.
+
+**Powtarzalność.** Dwa uruchomienia tego samego pakietu dały identyczne skróty uporządkowanych próbek. Identyczne bitowo wektory końcowe uzyskano w 17 z 22 prób. Rozbieżności dotyczyły wyłącznie FEM na GPU. Dla każdego z tych przypadków porównano obie serie z tym samym wynikiem CPU. Z nierówności trójkąta wynika górne ograniczenie 6,900 × 10⁻¹³ dla różnicy między przebiegami GPU. Jest to oszacowanie. Maksymalna względna różnica częstotliwości między uruchomieniami wyniosła 0 dla FDM i 1,058 × 10⁻⁷ dla FEM. Przykład dał identyczne wyniki. Pole `repeat_check` w raporcie CLI zawiera dane porównawcze.
+
+Na obu urządzeniach dla zgodnej fazy FDM uzyskano 8,4 GHz. Dla stożka FEM przesunięcia względem mapy stałej wyniosły około 0,22% i 0,71%. Model stożkowy oraz wzorce dwuwarstwowe służą do kontroli numerycznej. Przeniesienie odczytanej serii Py/Ru/Py na inną geometrię w tych testach nie stanowi potwierdzenia materiałowego.
+
+### Odtwarzanie i dane C03
+
+Pakiet i testy pochodzą z czystej rewizji `15bcdaa1daca8451c7be52b375a597111db46562`. Urządzenia użyte do obliczeń to AMD Ryzen Threadripper 3960X 24-Core Processor i NVIDIA GeForce RTX 4080 SUPER, 617.42. Procedura `all` zaliczyła 77 prób w 45 grupach. Dodatkowo dwukrotnie uruchomiono 22 próby dynamiki, 30 pomiarów częstotliwości i przykład 4 × 4. Tabele zawierają drugą serię. W pierwszej serii największa względna różnica częstotliwości CPU–GPU wyniosła 1,729 × 10⁻¹⁵ dla FDM i 3,289 × 10⁻⁸ dla FEM. W próbach CLI sprawdzono FP64 oraz brak przełączenia na inny silnik.
+
+1. W czystym, zarejestrowanym worktree z działającym GPU uruchom `just verify-rkky-c03 <pełny-SHA>` lub `python3 -B scripts/run_rkky_qualification.py --source <pełny-SHA> --suite all`. Narzędzie zapisuje raport w `artifacts/qualification/rkky`. Do diagnostyki służą `--suite operators --case rkky_c03`. Pełny przebieg obejmuje też próby A/B, C01, C02, testy natywne i integracyjne.
+2. W zarządzanym kontenerze backendu, w katalogu `/opt/fullmag/source`, wykonaj poniższe polecenia dwukrotnie, zapisując osobno wyniki każdej serii. Potrzebne są moduły Python Fullmag, NumPy, Gmsh oraz binarka z obsługą CUDA i natywnego FEM. W danych użytkowych rozróżniaj `gpu` od etykiety wykonawczej `cuda` w teście Rust FDM.
+
+```bash
+export PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package
+export OMP_NUM_THREADS=1 FULLMAG_CPU_THREADS=1 RAYON_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export CUDA_VISIBLE_DEVICES=0 FULLMAG_REQUIRE_CUDA_TESTS=1
+python3 -B docs/validation/rkky/check_cli_c03.py
+python3 -B docs/validation/rkky/check_spectrum_c03.py
+python3 -B docs/validation/rkky/check_example_c03.py
+```
+
+3. [Raport testów natywnych](wyniki-c03.json) zawiera pomiary `C03` z prób składowych, identyfikatory źródeł i bibliotek. [Raport CLI](wyniki-c03-cli.json) zawiera tablice `parity`, `spectrum` i obiekt `example` z wierszy `PARITY_C03`, `SPECTRUM_C03` i `EXAMPLE_C03`. Aby odtworzyć [macierz CSV](Macierz-C03.csv) z dołączonych raportów, uruchom `python3 -B docs/validation/rkky/check_c03.py`. Wykres odtwarza `PYTHONPATH=packages/fullmag-py/src python3 -B docs/validation/rkky/plot_c03.py` z NumPy i Matplotlib. W katalogu raportu polecenie `sha256sum -c SHA256SUMS.txt` sprawdza pakiet.

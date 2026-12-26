@@ -53,6 +53,28 @@ for result in parity + spectrum["fdm"] + spectrum["fem"]:
             assert result["lane"] == "production_gpu"
     assert result["engine"] == expected
     assert result["precision"] == "double" and result["fallback"] is False
+# Both runs use the same build. Check the bound against the same CPU vectors
+# before quoting it as an upper limit on the GPU repeat difference.
+repeat = cli["repeat_check"]
+assert repeat["previous_package_revision"] == cli["package_revision"]
+assert repeat["example_identical"] is True
+assert len(repeat["previous_dynamics"]) == len(parity)
+for first, final in zip(repeat["previous_dynamics"], parity):
+    assert all(first[k] == final[k] for k in ("lane", "model", "cancellation"))
+    if first["model"].endswith("_map"):
+        assert first["previous_samples_sha256"] == final["spatial"]["samples_sha256"]
+    if first["final_sha256_le_f64"] != final["final_sha256_le_f64"]:
+        assert final["lane"] == "fem-gpu"
+        bound = first["max_vector_delta_cpu_gpu"] + final["max_vector_delta_cpu_gpu"]
+        assert first["triangle_bound"] == bound and 0 <= bound <= 2e-8
+for solver, tol in (("fdm", 1e-6), ("fem", 1e-4)):
+    before, after = repeat["previous_spectrum"][solver], spectrum[solver]
+    assert len(before) == len(after)
+    for first, final in zip(before, after):
+        assert all(first.get(k) == final.get(k)
+                   for k in ("device", "engine", "model", "sign", "precision", "fallback"))
+    delta = max(abs(a["frequency_hz"] / b["frequency_hz"] - 1) for a, b in zip(before, after))
+    assert delta == repeat["frequency_max_relative_difference"][solver] and delta < tol
 rows = []
 for solver in ("fdm", "fem"):
     for device in ("cpu", "gpu"):
