@@ -69590,6 +69590,70 @@
         ],
         "type": "object"
       },
+      "WorkspaceDraft": {
+        "description": "Unsaved edits of one closed session.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "object_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "script_path": {
+            "description": "Script the session was opened from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "description": "RFC 3339 time of the last stored edit.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "updated_at",
+          "object_count"
+        ],
+        "type": "object"
+      },
+      "WorkspaceDraftList": {
+        "properties": {
+          "drafts": {
+            "description": "Newest first. Drafts of open sessions are not listed.",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceDraft"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "drafts"
+        ],
+        "type": "object"
+      },
+      "WorkspaceDraftRestored": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "name"
+        ],
+        "type": "object"
+      },
       "WorkspaceEvent": {
         "properties": {
           "actor": {
@@ -152823,6 +152887,157 @@
         },
         "tags": [
           "workspace_items"
+        ]
+      }
+    },
+    "/v2/workspace/drafts": {
+      "get": {
+        "operationId": "workspace_get_workspace_drafts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceDraftList"
+                }
+              }
+            },
+            "description": "Unsaved edits of closed sessions"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/v2/workspace/drafts/{id}": {
+      "delete": {
+        "operationId": "workspace_delete_workspace_drafts_id",
+        "parameters": [
+          {
+            "description": "Draft id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceDraftList"
+                }
+              }
+            },
+            "description": "Draft removed; the remaining drafts"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The draft no longer exists"
+          },
+          "409": {
+            "description": "The draft belongs to an open session, or the database is read-only"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/v2/workspace/drafts/{id}/restore": {
+      "post": {
+        "operationId": "workspace_post_workspace_drafts_id_restore",
+        "parameters": [
+          {
+            "description": "Draft id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceDraftRestored"
+                }
+              }
+            },
+            "description": "Draft opened in a new session; it stays unsaved"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The draft no longer exists"
+          },
+          "409": {
+            "description": "The draft belongs to an open session or cannot be read"
+          }
+        },
+        "tags": [
+          "workspace"
         ]
       }
     },

@@ -22,6 +22,7 @@ import { ContinueCard } from "./ContinueCard";
 import { LaunchTiles } from "./LaunchTiles";
 import { StudyIllustration } from "./StudyIllustration";
 import { RecentProjects } from "./RecentProjects";
+import { UnsavedDrafts } from "./UnsavedDrafts";
 
 const dateFormat = new Intl.DateTimeFormat("en-US", {
   day: "numeric",
@@ -198,6 +199,12 @@ export function HomeSection({
           <StudyIllustration />
         </section>
       )}
+      {onOpenActiveSession ? (
+        <UnsavedDrafts
+          onRestored={onOpenActiveSession}
+          sessionsKey={activeSessions.map((entry) => entry.sessionId).join("\n")}
+        />
+      ) : null}
       {session && resolution && continueEntry ? (
         <section aria-labelledby="fm-start-continue-title" className="fm-start-section">
           <SectionHeader id="fm-start-continue-title" title="Continue where you left off" />
