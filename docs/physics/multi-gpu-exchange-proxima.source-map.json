@@ -13,7 +13,7 @@
       "solver": "FDM",
       "device": "GPU",
       "status": "unsupported",
-      "reason": "The public planner rejects distributed solves. Private tests cover exchange and the 2D FP64 tensor demag operator separately."
+      "reason": "The public planner rejects distributed solves. Private tests cover exchange, the FP64 demag field and fixed-step 2D Heun with a distributed demag plan."
     },
     {
       "solver": "FEM",
@@ -88,6 +88,30 @@
       "path": "backends/fdm/tests/distributed_demag_fft_runtime.cpp",
       "symbol": "main",
       "responsibility": "Porównanie pola z bazowym planem jednej karty"
+    },
+    {
+      "id": "heun-partition",
+      "path": "backends/fdm/gpu/cuda/demag/distributed_fft.cu",
+      "symbol": "enable_distributed_heun_2d",
+      "responsibility": "Przygotowanie stałego planu demag dla kroków Heuna"
+    },
+    {
+      "id": "heun-stages",
+      "path": "backends/fdm/gpu/cuda/integrators/llg_fp64.cu",
+      "symbol": "launch_heun_step_fp64",
+      "responsibility": "Dwie oceny pola dla predyktora i korektora"
+    },
+    {
+      "id": "heun-runtime",
+      "path": "backends/fdm/tests/distributed_heun_runtime.cpp",
+      "symbol": "run_distributed_heun",
+      "responsibility": "Końcowe pola i energia względem trajektorii na jednej karcie"
+    },
+    {
+      "id": "heun-matrix",
+      "path": "tools/multigpu_llg/runner.py",
+      "symbol": "validate_result",
+      "responsibility": "Kontrola liczby kart i poprawności przed porównaniem czasów"
     },
     {
       "id": "fem",

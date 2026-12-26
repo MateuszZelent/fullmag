@@ -1,6 +1,6 @@
 # Jeden model na czterech GPU Proximy · wymiana i demagnetyzacja FFT w FP64
 
-**Decyzja techniczna, 25.12.2026.** Najpierw porównujemy pole i energię wymiany na jednym węźle dla 1, 2 i 4 części tego samego stanu. Uruchomienie produkcyjnego Solve na wielu GPU pozostaje zablokowane. Pierwsza próba obejmuje tylko działanie operatora. Nie zmienia DSL, IR, ABI, rezerwacji ani formatu wyników.
+**Decyzja techniczna, 25.12.2026.** Najpierw porównujemy pole i energię wymiany na jednym węźle dla 1, 2 i 4 części tego samego stanu. Uruchomienie produkcyjnego Solve na wielu GPU pozostaje zablokowane. Po próbach operatorów mierzymy pełne kroki Heuna z rozproszoną demagnetyzacją w prywatnym interfejsie natywnym. Zachowujemy DSL, IR, publiczne ABI, rezerwacje i format wyników solvera.
 
 (mg-problem-statement)=
 ## 1. Co musi pozostać wspólne
@@ -10,7 +10,7 @@ Cztery karty mają liczyć jeden stan magnetyzacji, jeden krok czasu i jedną de
 | Ścieżka | Rola w teście | Stan produkcyjnego Solve na wielu GPU |
 |---|---|---|
 | FDM CPU | Niezależna suma po wiązaniach do porównań z GPU. Docelowo także CpuReference | Poza zakresem. MPI mechaniki nie kwalifikuje magnetyki |
-| FDM GPU | Współrzędne siatki → sąsiedzi → podział pola wymiany | Niedostępny. Brak integracji rozproszonego pola z CUDA LLG |
+| FDM GPU | Osobny test wymiany i kwalifikacja rozproszonego demag FFT w pełnym kroku Heuna | Niedostępny. Trwa kwalifikacja ścieżki natywnej |
 | FEM CPU | Mała, analityczna macierz P1 do sprawdzenia znaków i objętości. Docelowo także MFEM CPU | Poza zakresem |
 | FEM GPU | Podział wierszy operatora P1, w tym wspólnych węzłów | Niedostępny. Docelowo ParMesh i rozproszony układ hypre |
 
@@ -151,6 +151,20 @@ Demag wymaga **jednego globalnego splotu**. Lokalna FFT każdego fragmentu zmien
 
 Pierwsza wersja zachowuje pełny obszar roboczy na GPU 0. Koszt rozdzielania, dwóch wymian i zbierania danych oraz synchronizacji wchodzi do czasu pola. Rozmiar możliwego zadania nadal ogranicza pamięć GPU 0. Czas jednej oceny pola obejmuje synchronizację po rozpakowaniu. Przygotowanie planów, jedna rozgrzewka i odczyt na CPU są poza pomiarem. Z pomiaru pola nie wnioskujemy o czasie trajektorii LLG.
 
+### FDM GPU · pełny krok Heuna i koszt komunikacji
+
+Prywatny tryb kwalifikacyjny `enable_distributed_heun_2d` przypina jeden plan do dedykowanego uchwytu przed pierwszym krokiem. Każde wywołanie `fullmag_fdm_backend_step` przechodzi przez istniejący integrator `launch_heun_step_fp64`. Obliczamy pole dla magnetyzacji na początku kroku i ponownie dla znormalizowanej predykcji. Korektor korzysta z obu pochodnych. Wymiana, jednorodne pole zewnętrzne, obliczenie prawej strony LLG i aktualizacja stanu pozostają na GPU 0. Tylko globalny splot tensora jest rozproszony. Bufory i plany cuFFT powstają przed rozgrzewką i żyją do zwolnienia uchwytu. Wykluczamy zmianę integratora, kroki adaptacyjne, grafy CUDA, stosy warstw, FP32 i FFT 3D. Zwykłe uchwyty działają nadal na jednej karcie.
+
+**PCIe też może wystarczyć.** [Dokumentacja CUDA o połączeniach między GPU](https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/multi-gpu-systems.html) opisuje dostęp bezpośredni również przez PCIe. Sprawdzamy każdy wymagany kierunek P2P i włączamy dostęp przed obliczeniami. Dwie karty wymagają dwóch kierunków, cztery wymagają dwunastu. Brak któregokolwiek kończy próbę błędem. Nie przenosimy danych przez pamięć hosta. Zapisujemy topologię węzła. Jedna szybka para może wyprzedzić cztery karty podłączone przez wolniejsze łącza. [Pomiary BORIS, suplement S4 i S5](https://arxiv.org/pdf/2308.08447#page=41) pokazują znaczenie topologii dla innego solvera. O wyniku Fullmaga rozstrzyga czas pełnego kroku.
+
+Dla dopełnienia do $2n_x$ na $2n_y$ oznaczmy $H=n_x+1$, $Y=2n_y$. Część $i$ ma $y_i$ wierszy i $h_i$ kolumn półwidma. Jedna liczba zespolona FP64 zajmuje 16 bajtów. W jednym obliczeniu pola trzy składowe przechodzą przez rozdział i zebranie wierszy oraz dwie zmiany podziału. Łączna liczba bajtów logicznych przekraczających granicę kart wynosi
+
+$$
+B=2\cdot 3\cdot 16\left[(Y-y_0)H+YH-\sum_i y_i h_i\right].
+$$
+
+Dla kroku bez dodatkowych obserwacji jest to $2B$. Wzór pomija inicjalizację tensora, narzut protokołu, lokalne kopie i synchronizację. Nie jest pomiarem przepustowości. Dodatkowe GPU skrócą krok, jeśli oszczędność czasu FFT i mnożenia przewyższy koszt przesyłania, lokalnego przepakowania i barier.
+
 ### FEM GPU · przestrzenie i układy liniowe
 
 Wzorcowa próbka obejmuje dwa czworościany P1 o wspólnej ścianie. Stosujemy analitycznie zadane wagi oraz masę skupioną, po jednej czwartej objętości każdego przyległego elementu. Dla różnych węzłów
@@ -248,6 +262,27 @@ nvidia-smi topo -m
 
 Najpierw sprawdzamy poprawność, następnie dla tych samych wymiarów i precyzji powtarzamy pomiar z różnymi liczbami GPU. Do porównania stosujemy mediany wielu serii. Jednokartowe wykonanie dwóch lub czterech części służy wyłącznie sprawdzeniu indeksów i rachunku. Nie przewiduje ono przepustowości P2P ani przyspieszenia.
 
+### Benchmark całego kroku LLG na Proximie
+
+Wymagany jest ten sam natywny cel CUDA `fdm_distributed_demag_fft_runtime` z pasującą biblioteką `libfullmag_fdm.so`, skompilowany dla GPU przydziału. W katalogu głównym repozytorium, w ramach **istniejącego** przydziału Slurma na jednym węźle, uruchamiamy jeden proces z dostępem do czterech urządzeń. Podajemy ścieżkę do binarium oraz nowy katalog wyników. Skrypt nie wysyła zadań do kolejki.
+
+```bash
+bash tools/multigpu_llg/proxima.sh --binary "$FDM_BENCH" \
+  --output "$PWD/llg-$SLURM_JOB_ID" \
+  --sizes 256x256,512x512,1024x1024,2048x2048,1024x1017 \
+  --steps 20 --warmup 3 --repeats 5
+```
+
+Dla każdego rozmiaru mierzymy 1, 2 i 4 fizyczne GPU. Cztery kwadraty rozdzielają koszt uruchomienia i koszt dużych FFT. Prostokąt dodatkowo sprawdza nierówny podział wierszy oraz inne czynniki długości transformacji. Ostatniego przypadku nie porównujemy bezpośrednio z kwadratem jako miary samej komunikacji.
+
+Test wykorzystuje jednowarstwowy film o komórce 4 × 5 × 1,5 nm, otwarte brzegi, deterministyczny niejednorodny stan początkowy, $M_s=8\cdot10^5$ A/m, $A=13$ pJ/m, $\alpha=0{,}02$, $\gamma=2{,}211\cdot10^5$ m/(A·s), $H_{ext}=(0,16000,4000)$ A/m i $\Delta t=10^{-14}$ s. Sześć widm do testu tworzy istniejąca procedura CUDA Newella przed inicjalizacją solvera. Sprawdzamy zgodność podziałów dla tych samych widm. Niezależna walidacja generatora względem produkcyjnego wzorca Rust pozostaje osobną bramką.
+
+Mierzymy czas ścienny serii kroków po rozgrzewce, od synchronizacji do synchronizacji. Ustawienie `FULLMAG_FDM_STATS_NONE` wyłącza dodatkowe diagnostyki w pętli. Wymagamy dwóch ocen demag na krok, braku nowych planów i alokacji urządzenia w kroku oraz zgodności czasu fizycznego. Odczyty pełnych pól i diagnostyki są poza pomiarem. Dla każdej próby wielokartowej odtwarzamy identyczny przebieg na jednej karcie, łącznie z rozgrzewką. Sprawdzamy wszystkie składowe końcowych pól $m$ i $H_{demag}$, normę $m$, energię i moment siły. Miarą przyspieszenia jest iloraz median czasów kroku $S_p=T_1/T_p$, a efektywności $S_p/p$. Przy $S_p<1$ rozproszenie wydłuża obliczenia. Wyniku emulacji nie wliczamy do tej tabeli.
+
+Względny błąd pól liczymy jako największą różnicę składowych podzieloną przez większą z wartości 1 i maksimum modułów składowych wzorca w jednostkach danego pola. Dopuszczamy $2 \cdot 10^{-10}$ dla pól i $2 \cdot 10^{-9}$ dla energii wymiany, demagnetyzacji, pola zewnętrznego, sumy oraz maksymalnego momentu, z dolnym ograniczeniem mianownika $10^{-30}$ w jednostkach SI. Odchylenie kwadratu normy od jedności ma być najwyżej $2 \cdot 10^{-12}$. Porównanie dotyczy stanu końcowego, bez zapisu trajektorii w pętli.
+
+Plik `manifest.json` zawiera ustawienia, topologię i identyfikatory, a `events.jsonl` zawiera surowe wyniki poszczególnych wywołań. Dopiero po powodzeniu całej macierzy powstają `summary.csv` i `summary.json`. Uruchomienie celu bez argumentów sprawdza dodatkowo 38 × 31 komórek przez 2 kroki rozgrzewki i 5 mierzonych dla 1, 2 i 4 części logicznych na jednym GPU. To test poprawności podziału.
+
 ### Wynik wstępny · jedna RTX 4080 SUPER
 
 W Ubuntu2 z CUDA Runtime 12.6 i cuSPARSE 12.5.4 próba przeszła dla 1, 2 i 4 części logicznych na jednym GPU. Film 17 × 11 × 1 i dwa czworościany P1 sprawdzono w trzech stanach. Największa różnica pola względem niezależnej sumy po parach wyniosła $1{,}17\cdot10^{-9}\,\mathrm{A/m}$ lub mniej, a energii $6{,}17\cdot10^{-33}\,\mathrm J$ lub mniej. Żądanie czterech fizycznych kart zostało odrzucone. Na tej samej karcie cuFFT 11.3.0 przeszedł test powrotu na pięciu rozmiarach. Testy P2P, cuFFT Xt na wielu kartach, solver natywny i skalowanie na Proximie pozostają **NOT VERIFIED**.
@@ -283,6 +318,10 @@ Dla istniejących backendów punktem odniesienia jest baza `9e3e4c678dc12a3cb1a9
 | `backends/fdm/gpu/cuda/interactions/demag_fp64.cu` | `tensor_convolution_fp64_kernel` | Mnożenie widm FDM GPU |
 | `backends/fdm/gpu/cuda/demag/distributed_fft.cu` | `measure_demag_fft_2d` | Natywny pomiar globalnego pola FFT na częściach jednej siatki |
 | `backends/fdm/tests/distributed_demag_fft_runtime.cpp` | `main` | Porównanie pola z bazowym planem jednej karty |
+| `backends/fdm/gpu/cuda/demag/distributed_fft.cu` | `enable_distributed_heun_2d` | Przygotowanie stałego planu demag dla kroków Heuna |
+| `backends/fdm/gpu/cuda/integrators/llg_fp64.cu` | `launch_heun_step_fp64` | Dwie oceny pola dla predyktora i korektora |
+| `backends/fdm/tests/distributed_heun_runtime.cpp` | `run_distributed_heun` | Końcowe pola i energia względem trajektorii na jednej karcie |
+| `tools/multigpu_llg/runner.py` | `validate_result` | Kontrola liczby kart i poprawności przed porównaniem czasów |
 | `backends/fem/gpu/cuda/exchange/exchange_operator.cpp` | `build_gpu_exchange_off_diagonal_csr` | Postać pozadiagonalna CSR w FEM GPU |
 | `backends/fem/cpu/mfem/runtime/mpi_init.hpp` | `fullmag_serial_comm` | Szeregowy adapter hypre |
 | `packages/fullmag-py/tests/test_compute_resources.py` | `test_compute_resources_rejects_distributed_shape_conflicts` | Test sprzecznych budżetów |
