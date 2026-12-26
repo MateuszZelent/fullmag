@@ -102,6 +102,51 @@ Dowodem odwrócenia jest ujemna wartość wyznacznika w konkretnym punkcie.
 Dodatnia średnia lub dodatnie wartości w węzłach kwadratury są niewystarczające.
 Warunek lokalny nie rozstrzyga globalnej iniektywności ani odchyłki od CAD.
 
+### Wspólne odwzorowanie materiałów i otoczenia
+
+Dla siatki czworościennej para globalnych indeksów wierzchołków w kolejności
+rosnącej wyznacza krawędź. Łączność pól pierwszego rzędu nadal opisują
+cztery wierzchołki. Oddzielna tablica geometrii drugiego rzędu zawiera
+dokładnie jeden punkt Lagrange'a na każdą krawędź, również prostą, w porządku
+leksykograficznym par. Punkt oznacza obraz środka krawędzi odniesienia
+w metrach. Nie jest to współczynnik Bernsteina pola magnetyzacji.
+Lista jest wspólna dla całej siatki po podziałach CAD, łącznie z powietrzem.
+Nie używamy jako klucza numeru materiału ani odległości między punktami.
+Dwa niepołączone topologicznie brzegi mogą zajmować to samo położenie.
+
+Na wspólnej ścianie w równaniu {eq}`eq-tet10-map` znika współrzędna
+barycentryczna dla przeciwległego wierzchołka. Zostają te same trzy
+wierzchołki i trzy punkty na krawędziach obu sąsiadów, również po permutacji
+lokalnych numerów. Daje to identyczną parametryzację po uzgodnieniu
+kolejności wierzchołków i przeciwne normalne zewnętrzne. Przed wykorzystaniem
+siatki trzeba potwierdzić tę zgodność także dla oznaczonych trójkątów
+brzegowych. Niedopuszczalne są brakujące i nadmiarowe rekordy, różne
+identyfikatory węzła jednej krawędzi, ponowne użycie węzła dla dwóch krawędzi
+oraz niejednoznaczne przypisania. Weryfikacji podlegają wszystkie elementy
+obu stron. Po zmianie geometrii lub skali trzeba sprawdzić je ponownie.
+
+W imporcie Gmsh trzeba uwzględnić lokalną numerację węzłów elementu
+i odrębne identyfikatory węzłów siatki. Do pól i znaczników trafiają gęste
+indeksy wierzchołków. Położenia na krawędziach przechowujemy oddzielnie
+z takim samym przelicznikiem jednostek. Na wyjściu kolejność krawędzi
+konsumenta jest ustalana przez końce krawędzi, również po zmianie orientacji
+elementów. Zbiór samych narożników bez opisu CAD nie wystarcza do
+odtworzenia zakrzywienia. Dla źródła liniowego o nieznanej powierzchni
+odniesienia dokładność kształtu względem CAD pozostaje nieokreślona.
+
+Rząd odwzorowania i rząd pola są niezależne. Całkę objętościową waży lokalny
+wyznacznik jakobianu. Gradient w postaci kolumny w układzie świata otrzymujemy
+przez rozwiązanie układu z macierzą $J$ zdefiniowaną powyżej i gradientem
+odniesienia po prawej stronie. Miarę powierzchni i normalną wyznacza iloczyn
+wektorowy pochodnych parametryzacji ściany. Dla stałych współczynników
+materiałowych całka jednej funkcji bazy stopnia pierwszego lub drugiego
+wymaga kwadratury dokładnej co najmniej do stopnia odpowiednio 4 lub 5,
+a iloczynu dwóch takich funkcji tego samego rzędu do stopnia 5 lub 7.
+Jednakowy podział objętości między węzły w ogólności daje błędne masy.
+Dla sztywności, znormalizowanych normalnych i współczynników zmiennych
+trzeba sprawdzić zbieżność przy zwiększaniu rzędu kwadratury. Samo
+zainstalowanie współrzędnych w MFEM nie kwalifikuje żadnego z tych operatorów.
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -583,6 +628,26 @@ elementy odniesienia. Sama funkcja nie zmienia publicznego konstruktora,
 przekazania Tet10 do ABI dla Tet4. FDM CPU i GPU używają siatki
 kartezjańskiej, dla której ta kontrola nie ma zastosowania.
 
+W Pythonie `quadratic_geometry_from_tet10` łączy lokalne rekordy, a
+`QuadraticGeometry.validate` sprawdza wszystkie komórki w kolejności wejścia.
+Identyfikacja obejmuje domenę `fullmag.quadratic_geometry.v1` z końcowym
+bajtem zerowym, 32 bajty wyniku SHA-256 liniowej topologii, liczbę krawędzi
+jako uint64, pary uint32 i pozycje FP64. Liczby zapisuje się w porządku
+little-endian i tablice wierszami. Zmiana samego położenia na krawędzi
+oznacza inną siatkę. Kontrola identyfikatora nie zastępuje walidacji.
+
+Docelowy kontrakt dla siatki z odwzorowaniem kwadratowym zachowuje
+łączność Tet4 i Tri3 oraz dołącza pole `quadratic_geometry` do siatki
+w `ProblemIR`. Tablica `edges` zawiera pary indeksów od zera, tablica
+`points_m` odpowiadające im trójki liczb FP64 w metrach. Obie tablice
+uczestniczą w identyfikacji siatki, zapisie, wznowieniu i przekazaniu do
+natywnego ABI. Brak pola zachowuje reprezentację liniową i jej dotychczasowe
+identyfikatory. Przekazanie geometrii w częściowo obsługiwanej konfiguracji
+wymaga jawnej diagnostyki przed obliczeniami. Nie wolno pominąć tych danych
+w którymkolwiek składniku energii ani zmienić urządzenia bez zgody użytkownika.
+Opis określa wymagania dla implementacji. Dostępność wyznaczają walidacja
+planera oraz osobne próby każdego operatora na CPU i GPU.
+
 ### 8.1 FDM CPU and GPU
 
 FDM continues to use its resolved Cartesian grid certificate. The FEM mesh API
@@ -764,7 +829,11 @@ skali, obrót, translację, degenerację, ujemny wyznacznik przy dodatniej
 kwadraturze oraz dodatnie odwzorowanie z nierozstrzygającym ograniczeniem.
 Kryterium dla dobrze uwarunkowanych analitycznych stosunków to błąd
 bezwzględny do $10^{-12}$. Osobno zbadać wartości po obu stronach interfejsu,
-zgodność współrzędnych i błąd położenia na powierzchni.
+zgodność współrzędnych i błąd położenia na powierzchni. Testy obejmują
+zamianę stron interfejsu, permutacje numeracji, sprzeczny punkt przypisany
+przez sąsiada, brakujące i nadmiarowe krawędzie oraz odwrócenie wyłącznie
+po stronie powietrza. Odcisk po zmianie samego punktu na krawędzi musi się
+zmienić. Dla reprezentacji liniowej pozostaje identyczny.
 
 Tests prove native round-trip, digest rejection, authoring mismatch reporting,
 quality-report preservation, no-builder reuse, ProblemIR materialization,
@@ -847,6 +916,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | Claim | Path | Stable symbol | Responsibility | Lane | Evidence |
 |---|---|---|---|---|---|
 | tet10-quality | `packages/fullmag-py/src/fullmag/meshing/_quadratic_geometry.py` | `tet10_quality` | Ograniczenia wyznacznika i całka objętości | FEM CPU/GPU, przygotowanie | `test_quadratic_geometry.py` |
+| tet10-geometry | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `class QuadraticGeometry` | Wspólne punkty, odcisk i walidacja całej siatki | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh.py` |
+| tet10-assembly | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `quadratic_geometry_from_tet10` | Kontrola tożsamości węzłów Tet10 i Tri6 | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh.py` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-minimum-chord | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `minimum_chord` | Shortest complete sampled chord for one material marker. | FEM CPU/GPU | `test_mesh_section.py` |

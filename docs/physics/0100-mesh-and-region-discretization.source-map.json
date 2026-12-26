@@ -128,7 +128,9 @@
         "tet10_edge"
       ],
       "sources": [
-        "tet10-quality"
+        "tet10-quality",
+        "tet10-geometry",
+        "tet10-assembly"
       ]
     },
     {
@@ -661,6 +663,20 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_geometry.py",
       "symbol": "tet10_quality",
       "responsibility": "Bound the cubic determinant over a quadratic tetrahedron and integrate its signed volume.",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-geometry",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py",
+      "symbol": "class QuadraticGeometry",
+      "responsibility": "Validate the complete per-edge Lagrange positions, bind them to topology, and assess every cell including air.",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-assembly",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py",
+      "symbol": "quadratic_geometry_from_tet10",
+      "responsibility": "Resolve a shared edge once and check consistency of Tet10 and Tri6 source node identities.",
       "backend": "FEM CPU/GPU"
     }
   ],
