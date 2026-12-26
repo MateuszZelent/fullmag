@@ -37,24 +37,24 @@ const CORE_SERIES_TABS: readonly { readonly id: CoreDynamicsSeriesId; readonly l
 ];
 
 const TRACK_TABLE_LABELS = {
-  "--label-2": '"Frame"',
-  "--label-3": '"t (ns)"',
-  "--label-4": '"x (nm)"',
-  "--label-5": '"y (nm)"',
-  "--label-6": '"v_x (m/s)"',
-  "--label-7": '"v_y (m/s)"',
-  "--label-8": '"Q_local"',
-  "--label-9": '"r_core (nm)"',
-  "--label-10": '"Quality"',
+  "--fm-magtex-label-2": '"Frame"',
+  "--fm-magtex-label-3": '"t (ns)"',
+  "--fm-magtex-label-4": '"x (nm)"',
+  "--fm-magtex-label-5": '"y (nm)"',
+  "--fm-magtex-label-6": '"v_x (m/s)"',
+  "--fm-magtex-label-7": '"v_y (m/s)"',
+  "--fm-magtex-label-8": '"Q_local"',
+  "--fm-magtex-label-9": '"r_core (nm)"',
+  "--fm-magtex-label-10": '"Quality"',
 } as CSSProperties;
 
 const EVENT_TABLE_LABELS = {
-  "--label-2": '"Kind"',
-  "--label-3": '"Status"',
-  "--label-4": '"Window (ns)"',
-  "--label-5": '"Before → After"',
-  "--label-6": '"Confidence"',
-  "--label-7": '"Link Override"',
+  "--fm-magtex-label-2": '"Kind"',
+  "--fm-magtex-label-3": '"Status"',
+  "--fm-magtex-label-4": '"Window (ns)"',
+  "--fm-magtex-label-5": '"Before → After"',
+  "--fm-magtex-label-6": '"Confidence"',
+  "--fm-magtex-label-7": '"Link Override"',
 } as CSSProperties;
 
 export function CoreDomainView(): JSX.Element {

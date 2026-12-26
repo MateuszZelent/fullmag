@@ -387,6 +387,18 @@
 }
 
 @container (width < 560px) {
+  .fm-magtex-table {
+    --fm-magtex-label-2: "Value";
+    --fm-magtex-label-3: "Value";
+    --fm-magtex-label-4: "Value";
+    --fm-magtex-label-5: "Value";
+    --fm-magtex-label-6: "Value";
+    --fm-magtex-label-7: "Value";
+    --fm-magtex-label-8: "Value";
+    --fm-magtex-label-9: "Value";
+    --fm-magtex-label-10: "Value";
+  }
+
   .fm-magtex-table,
   .fm-magtex-table thead,
   .fm-magtex-table tbody,
@@ -415,15 +427,15 @@
     background: var(--fm-bg-panel-raised);
   }
 
-  .fm-magtex-table td:nth-child(2)::before { content: var(--label-2, "Value") ": "; color: var(--fm-text-secondary); }
-  .fm-magtex-table td:nth-child(3)::before { content: var(--label-3, "Value") ": "; color: var(--fm-text-secondary); }
-  .fm-magtex-table td:nth-child(4)::before { content: var(--label-4, "Value") ": "; color: var(--fm-text-secondary); }
-  .fm-magtex-table td:nth-child(5)::before { content: var(--label-5, "Value") ": "; color: var(--fm-text-secondary); }
-  .fm-magtex-table td:nth-child(6)::before { content: var(--label-6, "Value") ": "; color: var(--fm-text-secondary); }
-  .fm-magtex-table td:nth-child(7)::before { content: var(--label-7, "Value") ": "; color: var(--fm-text-secondary); }
-  .fm-magtex-table td:nth-child(8)::before { content: var(--label-8, "Value") ": "; color: var(--fm-text-secondary); }
-  .fm-magtex-table td:nth-child(9)::before { content: var(--label-9, "Value") ": "; color: var(--fm-text-secondary); }
-  .fm-magtex-table td:nth-child(10)::before { content: var(--label-10, "Value") ": "; color: var(--fm-text-secondary); }
+  .fm-magtex-table td:nth-child(2)::before { content: var(--fm-magtex-label-2, "Value") ": "; color: var(--fm-text-secondary); }
+  .fm-magtex-table td:nth-child(3)::before { content: var(--fm-magtex-label-3, "Value") ": "; color: var(--fm-text-secondary); }
+  .fm-magtex-table td:nth-child(4)::before { content: var(--fm-magtex-label-4, "Value") ": "; color: var(--fm-text-secondary); }
+  .fm-magtex-table td:nth-child(5)::before { content: var(--fm-magtex-label-5, "Value") ": "; color: var(--fm-text-secondary); }
+  .fm-magtex-table td:nth-child(6)::before { content: var(--fm-magtex-label-6, "Value") ": "; color: var(--fm-text-secondary); }
+  .fm-magtex-table td:nth-child(7)::before { content: var(--fm-magtex-label-7, "Value") ": "; color: var(--fm-text-secondary); }
+  .fm-magtex-table td:nth-child(8)::before { content: var(--fm-magtex-label-8, "Value") ": "; color: var(--fm-text-secondary); }
+  .fm-magtex-table td:nth-child(9)::before { content: var(--fm-magtex-label-9, "Value") ": "; color: var(--fm-text-secondary); }
+  .fm-magtex-table td:nth-child(10)::before { content: var(--fm-magtex-label-10, "Value") ": "; color: var(--fm-text-secondary); }
 }
 
 /* Bipolar rotary asymmetry meter (CW <-> Standing <-> CCW) */

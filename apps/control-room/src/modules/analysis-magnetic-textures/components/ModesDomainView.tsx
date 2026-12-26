@@ -64,22 +64,22 @@ const ANTENNA_FILTERS: readonly { readonly id: DrivenAntennaFilterId; readonly l
 ];
 
 const MODE_TABLE_LABELS = {
-  "--label-2": '"f (GHz)"',
-  "--label-3": '"(n_r, m, n_z)"',
-  "--label-4": '"Family"',
-  "--label-5": '"Π_m"',
-  "--label-6": '"A_rot"',
-  "--label-7": '"Sense"',
-  "--label-8": '"η_x / η_z"',
-  "--label-9": '"Status"',
+  "--fm-magtex-label-2": '"f (GHz)"',
+  "--fm-magtex-label-3": '"(n_r, m, n_z)"',
+  "--fm-magtex-label-4": '"Family"',
+  "--fm-magtex-label-5": '"Π_m"',
+  "--fm-magtex-label-6": '"A_rot"',
+  "--fm-magtex-label-7": '"Sense"',
+  "--fm-magtex-label-8": '"η_x / η_z"',
+  "--fm-magtex-label-9": '"Status"',
 } as CSSProperties;
 
 const BICOHERENCE_TABLE_LABELS = {
-  "--label-2": '"f₁ + f₂ (GHz)"',
-  "--label-3": '"m_p → m₁ + m₂"',
-  "--label-4": '"b² peak"',
-  "--label-5": '"Δf residual"',
-  "--label-6": '"Common-drive guard"',
+  "--fm-magtex-label-2": '"f₁ + f₂ (GHz)"',
+  "--fm-magtex-label-3": '"m_p → m₁ + m₂"',
+  "--fm-magtex-label-4": '"b² peak"',
+  "--fm-magtex-label-5": '"Δf residual"',
+  "--fm-magtex-label-6": '"Common-drive guard"',
 } as CSSProperties;
 
 function formatModeFamilyLabel(mode: ClassifiedTopologicalMode): string {

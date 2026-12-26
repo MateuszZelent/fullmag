@@ -16,10 +16,10 @@ import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticT
 import type { MagneticLatticeSnapshot } from "../magneticTexturesTypes";
 
 const BRAGG_TABLE_LABELS = {
-  "--label-2": '"k_x (rad/μm)"',
-  "--label-3": '"k_y (rad/μm)"',
-  "--label-4": '"|k| (rad/μm)"',
-  "--label-5": '"S_R(k)"',
+  "--fm-magtex-label-2": '"k_x (rad/μm)"',
+  "--fm-magtex-label-3": '"k_y (rad/μm)"',
+  "--fm-magtex-label-4": '"|k| (rad/μm)"',
+  "--fm-magtex-label-5": '"S_R(k)"',
 } as CSSProperties;
 
 function computeLatticeBounds(lattice: MagneticLatticeSnapshot) {

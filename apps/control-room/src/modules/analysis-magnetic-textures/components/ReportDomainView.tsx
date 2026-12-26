@@ -22,13 +22,13 @@ import {
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
 
 const SWEEP_TABLE_LABELS = {
-  "--label-2": '"Parameter"',
-  "--label-3": '"Cores"',
-  "--label-4": '"Mean |v| (m/s)"',
-  "--label-5": '"θ_SkH (deg)"',
-  "--label-6": '"f_gyro (GHz)"',
-  "--label-7": '"Δf doublet (MHz)"',
-  "--label-8": '"Status"',
+  "--fm-magtex-label-2": '"Parameter"',
+  "--fm-magtex-label-3": '"Cores"',
+  "--fm-magtex-label-4": '"Mean |v| (m/s)"',
+  "--fm-magtex-label-5": '"θ_SkH (deg)"',
+  "--fm-magtex-label-6": '"f_gyro (GHz)"',
+  "--fm-magtex-label-7": '"Δf doublet (MHz)"',
+  "--fm-magtex-label-8": '"Status"',
 } as CSSProperties;
 
 const SHA256_K = new Uint32Array([
