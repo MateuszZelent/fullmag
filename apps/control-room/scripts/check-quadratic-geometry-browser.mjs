@@ -309,8 +309,16 @@ async function run(result) {
     });
 
     const received = new Map();
+    const transfers = [];
     page.on("response", response => {
       if (localPath(response) !== "/data/domain/topology") return;
+      const request = response.request().headers();
+      const headers = response.headers();
+      transfers.push({ phase: result.phase, status: response.status(), range: request.range,
+        scoped: request["x-fullmag-session-scope"] === scope,
+        hash: headers["x-fullmag-mesh-topology-hash"], generation: headers["x-fullmag-domain-generation-id"],
+        tag: headers.etag && sha(headers.etag).slice(0, 12) });
+      if (transfers.length > 12) transfers.shift();
       void observeTopology(received, scope, response);
     });
     await page.goto(url("/session/" + sessionName), { waitUntil: "domcontentloaded", timeout: budget(120_000) });
@@ -461,7 +469,12 @@ async function run(result) {
       const until = Date.now() + budget();
       while (!received.get(hash)?.bytes && Date.now() < until) await sleep(100);
       const evidence = received.get(hash);
-      assert(evidence?.bytes, "Viewport did not fetch its current scoped FMMT bytes");
+      if (!evidence?.bytes) {
+        result.topology_diagnostics = { hash, generation: current.generation_id, transfers,
+          remaining_ms: deadline - Date.now(), header: Boolean(evidence) };
+        result.failed_canvas = await screenshot().catch(() => null);
+        assert.fail("Viewport did not fetch its current scoped FMMT bytes");
+      }
       const { bytes, etag, generation } = evidence;
       assert.equal(etag.startsWith('"fmmt3:'), version === 3, "Stale topology ETag representation");
       if (version === 3) assert.equal(generation, current.generation_id, "Stale FMMT v3 generation");

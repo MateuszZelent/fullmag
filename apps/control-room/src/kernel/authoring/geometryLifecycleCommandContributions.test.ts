@@ -11,6 +11,8 @@ import {
 } from "@/modules/inspector/panels/antenna/MicrostripGeometryEditorModel";
 
 import {
+  DATA_DOMAIN_META_PATH,
+  DATA_DOMAIN_TOPOLOGY_PATH,
   MESHING_BUILDS_CURRENT_PATH,
   MESHING_BUILDS_PATH,
   MESHING_CAPABILITIES_PATH,
@@ -1962,6 +1964,10 @@ describe("geometry lifecycle command contributions", () => {
     const bus = new EventBus<KernelEventMap>();
     const resources = new ResourceInvalidationController(bus);
     resources.invalidate(MESHING_SHARED_DOMAIN_MANIFEST_PATH, 7);
+    // The previous scene has a higher revision than the next mesh.
+    // No websocket notification is delivered during this build.
+    resources.invalidate(DATA_DOMAIN_META_PATH, 41);
+    resources.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, 41);
     const confirmations = vi.fn();
     bus.on("mesh:build-confirm-requested", confirmations);
     const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-resume" }));
@@ -1979,12 +1985,15 @@ describe("geometry lifecycle command contributions", () => {
       commandId: "cmd-resume", observation: "waiting", status: "pending",
     });
     expect(detail).toHaveBeenCalledOnce();
+    expect(resources.getRevision(DATA_DOMAIN_TOPOLOGY_PATH)).toBe(41);
     expect(await resumeMeshBuildObservation(context)).toEqual({
       commandId: "cmd-resume", status: "completed",
     });
     expect(submit).toHaveBeenCalledOnce();
     expect(confirmations).toHaveBeenCalledOnce();
     expect(resources.getRevision(MESHING_SHARED_DOMAIN_MANIFEST_PATH)).toBe(8);
+    expect(resources.getRevision(DATA_DOMAIN_META_PATH)).toBe("mesh-completion:cmd-resume:8");
+    expect(resources.getRevision(DATA_DOMAIN_TOPOLOGY_PATH)).toBe("mesh-completion:cmd-resume:8");
   });
 
   it("preserves mesh resource generations after an authoritative failed build", async () => {
