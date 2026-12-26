@@ -1132,6 +1132,16 @@ FEM GPU, obu realizacji FDM i pełnego modelu woodpile.
 | $L$ | Operator silny układu stycznego | $\mathrm{s^{-1}}$ |
 | $u$ | Współczynniki styczne odpowiedzi zespolonej | $1$ |
 
+Przypadki wykonuje profil CI `accepted-control-cpu` na zbudowanym programie
+`fullmag` po sprawdzeniu linkowanej biblioteki i adapterów. Dla każdej próby
+zachowujemy źródło, sumę kontrolną siatki, końcowy stan, zapis wektorów
+i porównanie `curved-geometry/comparison.json`. Kontrola wymaga tożsamości
+stanu końcowego relaksacji i początkowego RF, kontroli obu kopii pola XYZ
+i stycznego oraz rzeczywistej reszty. Test dwupoziomowy wymaga
+co najmniej jednego zastosowania operatora z 16 wierzchołkami i 47 krawędziami
+próbki magnetycznej. Brak lub niespójność danych oznacza brak potwierdzenia.
+Raport z niezależnych obliczeń bez wykonania CLI nie spełnia tej bramki.
+
 ## Boundary conditions
 
 Periodic and Floquet studies use the convention in
@@ -1485,6 +1495,8 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `scripts/ci/quadratic_reference.py` | `RF` | Bezpośrednie rozwiązanie odpowiedzi przy ustalonym stanie relaksacji. Test `test_strong_response_and_geometry_control`. |
 | `scripts/ci/quadratic_reference.py` | `integrate` | Niezależna całka objętości i macierze próbki oraz powietrza. Test `test_strong_response_and_geometry_control`. |
 | `scripts/ci/quadratic_fixture.py` | `prepare` | Skrypt i sprawdzenie objętości w obu etapach ProblemIR. Test `test_frozen_magnetic_volume_and_interface_counts`. |
+| `scripts/ci/run_quadratic_response.py` | `run_case` | Wykonanie przypiętego skryptu i powiązanie dowodu CLI z danymi. Test `test_curved_solve_is_bound_to_the_same_cpu_job_and_fresh_output`. |
+| `scripts/ci/validate_quadratic_response.py` | `validate_native` | Porównanie geometrii, równowagi, energii, zespolonych współczynników i reszty. Test `test_native_map_is_a_permutation_on_magnetic_coefficients_only`. |
 | `packages/fullmag-py/src/fullmag/model/discretization.py` | `validate_fem_magnetization_order` | Select the order of the magnetic field independently of the geometry. |
 | `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Reject unsupported quadratic magnetic workloads. |
 | `crates/fullmag-runner/src/native_fem/p2_magnetization.rs` | `p2_magnetization_space` | Bind edge coefficients and distinguish the active support from air. |

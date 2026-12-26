@@ -504,7 +504,8 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
     "slug": "fem-accepted-control-cpu-contract",
     "schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_contract.v1",
     "preflight_schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_preflight.v1",
-    "qualification_scope": "mfem_cpu_llg_accepted_controller_checkpoint_and_relaxation_source_contract_only",
+    "qualification_scope": "mfem_cpu_llg_accepted_controller_checkpoint_relaxation_and_curved_rf_source_contract_only",
+    "quadratic_fixtures": ("ball_p1", "ball_p2", "shell_p1", "shell_p2", "shell_p2_two_level"),
     "tests": [{
         "name": "fem_accepted_control_checkpoint_cpu",
         "source_suffix": "backends/fem/tests/llg_time_domain_qualification.cpp",
@@ -582,6 +583,26 @@ def _native_rust_checks(profile: dict[str, Any]) -> list[str]:
             ))
             for target, cases in profile["rust_targets"] for case in cases
         ),
+    ]
+
+
+def _quadratic_cpu_commands(profile: dict[str, Any]) -> list[str]:
+    if not profile.get("quadratic_fixtures"):
+        return []
+    # The test harness does not install a CLI. Reuse its target and linked CPU
+    # library, with raw artifacts under the same pinned job as the CTest log.
+    return [
+        'test "$FULLMAG_MANAGED_FEM_DEVICE" = cpu',
+        'test ! -e "$FM_RUN_DIR/curved-geometry"',
+        'export FULLMAG_REPO_ROOT=/workspace FULLMAG_PROJECT_STORAGE_ROOT=/fullmag-storage',
+        'export FULLMAG_PYTHON="$(command -v python3)" PYTHONPATH=/workspace/packages/fullmag-py/src',
+        'export PYTHONDONTWRITEBYTECODE=1 FULLMAG_STATE_ROOT="$FM_TEMP_DIR/fixture-state"',
+        'mkdir -p "$FULLMAG_STATE_ROOT" "$FM_TEMP_DIR/history"',
+        'export FULLMAG_CPU_THREADS=2 OMP_NUM_THREADS=2 CARGO_PROFILE_DEV_DEBUG=0',
+        'python3 -B scripts/ci/test_quadratic_reference.py -q',
+        'cargo build --locked --no-default-features --features fem-gpu -j1 -p fullmag-cli --bin fullmag',
+        'python3 -B scripts/ci/run_quadratic_response.py --cli "$CARGO_TARGET_DIR/debug/fullmag" '
+        '--output "$FM_RUN_DIR/curved-geometry"',
     ]
 
 
@@ -1636,6 +1657,21 @@ def _execute_contract(args: Any) -> int:
             ("FULLMAG_FEM_REQUIRE_CEED", "0"),
             ("FULLMAG_FEM_WITH_SLEPC", slepc_enabled),
         ]
+        if profile.get("quadratic_fixtures"):
+            source_path = run_dir / "cpu-source.json"
+            _capture([
+                sys.executable, "-B", "scripts/capture_source_snapshot_identity.py",
+                "--repo-root", str(REPO_ROOT), "--ignore-non-runtime-dirty", "--output", str(source_path),
+            ], cwd=REPO_ROOT, env=env)
+            source = json.loads(source_path.read_text(encoding="utf-8"))
+            if source["head_commit_full"] != args.git_head or source["source_snapshot_dirty"]:
+                raise ContractRunError("CPU source snapshot does not match the pinned clean checkout")
+            container_environment.extend([
+                ("FM_RUN_DIR", f"/fullmag-storage/{run_dir.relative_to(storage_root).as_posix()}"),
+                ("FULLMAG_SOURCE_GIT_COMMIT", args.git_head),
+                ("FULLMAG_SOURCE_WORKTREE_STATE", "clean"),
+                ("FULLMAG_SOURCE_SNAPSHOT_SHA256", source["source_snapshot_sha256"]),
+            ])
         dense_oracle_enabled = args.contract_profile == "floquet-modal-slepc"
         receipt["diagnostic_configuration"] = {
             "floquet_dense_oracle_enabled": dense_oracle_enabled,
@@ -1675,6 +1711,7 @@ def _execute_contract(args: Any) -> int:
                 f'export LD_LIBRARY_PATH="$FM_BUILD_DIR/backends/fem:{library_dir}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"',
                 f'ctest --test-dir "$FM_BUILD_DIR/backends/fem" --output-on-failure --verbose --no-tests=error -R {shlex.quote(test_regex)}',
                 *_native_rust_checks(profile),
+                *_quadratic_cpu_commands(profile),
                 "",
             ]
         )
@@ -1763,6 +1800,17 @@ def _execute_contract(args: Any) -> int:
                 "targets": [target for target, _ in profile["rust_targets"]],
                 "library_sha256": _sha256_file(native_build_dir / "backends/fem/libfullmag_fem.so"),
                 "exact_passes": observed,
+            }
+        if profile.get("quadratic_fixtures"):
+            report_path = run_dir / "curved-geometry" / "comparison.json"
+            comparisons = json.loads(report_path.read_text(encoding="utf-8"))
+            if set(comparisons) != set(profile["quadratic_fixtures"]) or any(
+                "failure" in item or not item.get("checks") for item in comparisons.values()
+            ):
+                raise ContractRunError("Incomplete curved CPU response comparison")
+            receipt["test"]["quadratic_fixtures"] = {
+                "names": list(comparisons), "report_sha256": _sha256_file(report_path),
+                "cli_sha256": _sha256_file(native_build_dir / "cargo-test/debug/fullmag"),
             }
         _assert_source_identity(
             args.git_head, args.github_sha, env=env, stage="after native build and CTest"

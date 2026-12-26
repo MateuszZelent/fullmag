@@ -131,6 +131,21 @@ class FemContractFailureReceiptTests(unittest.TestCase):
                 if cmd[cmd.index("-p") + 1] in ("fullmag-cli", "fullmag-runner"):
                     self.assertEqual(cmd[cmd.index("--features") + 1], "fem-gpu")
 
+    def test_curved_solve_is_bound_to_the_same_cpu_job_and_fresh_output(self):
+        for name, profile in contract.CONTRACT_PROFILES.items():
+            commands = contract._quadratic_cpu_commands(profile)
+            if name != "accepted-control-cpu":
+                self.assertEqual(commands, [], name)
+                continue
+            script = "\n".join(commands)
+            self.assertIn("cargo build --locked --no-default-features --features fem-gpu", script)
+            self.assertIn('test "$FULLMAG_MANAGED_FEM_DEVICE" = cpu', script)
+            self.assertIn('test ! -e "$FM_RUN_DIR/curved-geometry"', script)
+            self.assertIn("--cli \"$CARGO_TARGET_DIR/debug/fullmag\"", script)
+            self.assertIn('scripts/ci/run_quadratic_response.py', script)
+            self.assertIn('scripts/ci/test_quadratic_reference.py', script)
+            self.assertNotIn("|| true", script)
+
     def test_rust_observation_excludes_skipped_empty_and_repeated_selections(self):
         profile = {"rust_targets": ((("pkg", "--lib"), ("a", "b", "c", "d")),)}
         log = "test a ... ok\ntest b ... ignored\ntest d ... ok\ntest d ... ok\n"

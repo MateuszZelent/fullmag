@@ -1247,6 +1247,20 @@
       "symbol": "prepare",
       "responsibility": "Skrypt i sprawdzenie objętości w obu etapach ProblemIR",
       "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-cli",
+      "path": "scripts/ci/run_quadratic_response.py",
+      "symbol": "run_case",
+      "responsibility": "Wykonanie przypiętego skryptu i powiązanie dowodu CLI z danymi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-native",
+      "path": "scripts/ci/validate_quadratic_response.py",
+      "symbol": "validate_native",
+      "responsibility": "Porównanie geometrii, równowagi, energii, zespolonych współczynników i reszty",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {

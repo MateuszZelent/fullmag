@@ -27,6 +27,41 @@ class QuadraticReferenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare(Path(name), "shell", 1, two_level=True)
 
+    def test_execution_receipt_cannot_claim_a_different_or_unused_coarse_operator(self):
+        from run_quadratic_response import check_two_level
+        record = dict(
+            requested_solver_preconditioner="bernstein_two_level",
+            resolved_solver_preconditioner="bernstein_p2_p1_gs_right",
+            preconditioning_side="right",
+            krylov_preconditioner_applied=True,
+            krylov_preconditioner_setup_status="ok",
+            right_preconditioner_apply_count=7,
+            bernstein_coarse_vertices=16,
+            bernstein_active_edges=47,
+        )
+        self.assertEqual(check_two_level(record), 7)
+        for key, wrong in (
+            ("bernstein_active_edges", 46), ("right_preconditioner_apply_count", 0),
+            ("preconditioning_side", "left"), ("resolved_solver_preconditioner", "auto"),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_two_level({**record, key: wrong})
+
+    def test_native_map_is_a_permutation_on_magnetic_coefficients_only(self):
+        from validate_quadratic_response import coefficient_map
+        for case in ("ball", "shell"):
+            grid = ref.grid(case)
+            _, cells, nt, edges = grid
+            for order in (1, 2):
+                mask, active, fingerprint = coefficient_map(grid, order)
+                expected = np.unique(cells[:nt, :4 if order == 1 else 10])
+                np.testing.assert_array_equal(np.sort(active), expected)
+                self.assertEqual(mask.sum(), len(expected))
+                self.assertEqual(fingerprint is None, order == 1)
+                if order == 2:
+                    self.assertGreater(len(edges), len(expected))
+                    self.assertFalse(np.array_equal(active, expected))
+
     def test_strong_response_and_geometry_control(self):
         for case in ("ball", "shell"):
             x, t, nt, _ = ref.grid(case)
