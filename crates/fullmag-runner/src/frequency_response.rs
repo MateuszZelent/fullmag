@@ -7754,6 +7754,7 @@ mod tests {
             mesh_name: "unit".to_string(),
             mesh_source: None,
             mesh: fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit".to_string(),
                 nodes: vec![[0.0, 0.0, 0.0]],
                 cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),

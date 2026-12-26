@@ -5103,6 +5103,7 @@ fn build_periodic_pairs_resource(
 
 fn periodic_mesh_ir(mesh: &FemMeshPayload) -> fullmag_ir::MeshIR {
     fullmag_ir::MeshIR {
+        quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name: mesh.mesh_name.clone(),
         nodes: mesh.nodes.clone(),
         cells: mesh.cells.clone(),
@@ -5996,6 +5997,9 @@ fn subset_part_payload_with_elements(
     };
 
     Ok(FemMeshPayload {
+        quadratic_geometry: mesh
+            .quadratic_geometry_for_subset(&node_map, &nodes, &cells, &facets)
+            .map_err(|detail| malformed_part_topology(part, detail))?,
         mesh_name: format!("{}:{mesh_suffix}", mesh.mesh_name),
         mesh_id: format!("{}:{mesh_suffix}", mesh.mesh_id),
         nodes,
@@ -6159,6 +6163,7 @@ mod tests {
 
     fn mesh_for_size_field_tests() -> FemMeshPayload {
         FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "counts-test".to_string(),
             mesh_id: "counts-test:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0]; 5],
@@ -6725,6 +6730,7 @@ mod tests {
     #[test]
     fn subset_part_mesh_uses_explicit_node_indices_for_shared_airbox_nodes() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             mesh_id: "shared:1".to_string(),
             nodes: vec![
@@ -6806,6 +6812,7 @@ mod tests {
     #[test]
     fn subset_part_mesh_rejects_truncated_cell_mesh_parts() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             mesh_id: "shared:1".to_string(),
             nodes: vec![
@@ -6863,6 +6870,7 @@ mod tests {
     #[test]
     fn subset_part_mesh_resolves_canonical_facet_ids() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             mesh_id: "shared:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
@@ -6920,6 +6928,7 @@ mod tests {
     #[test]
     fn subset_object_mesh_fallback_remaps_segment_elements_with_shared_nodes() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             mesh_id: "shared:1".to_string(),
             nodes: vec![

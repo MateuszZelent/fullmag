@@ -1,6 +1,7 @@
 """One quadratic geometry for every domain sharing a tetrahedral mesh."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 from itertools import combinations
@@ -91,6 +92,37 @@ class QuadraticGeometry:
             frozen = np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
             object.__setattr__(self, name, frozen)
 
+    @classmethod
+    def from_ir(cls, payload: object) -> QuadraticGeometry:
+        if not isinstance(payload, Mapping) or set(payload) != {"edges", "points_m"}:
+            raise ValueError("quadratic_geometry requires exactly edges and points_m")
+        return cls(payload["edges"], payload["points_m"])
+
+    def to_ir(self) -> dict[str, object]:
+        return {"edges": self.edges.tolist(), "points_m": self.points_m.tolist()}
+
+    def subset(
+        self, elements: object, *, parent_vertices: object | None = None,
+    ) -> QuadraticGeometry:
+        """Restrict to edges of retained cells, optionally mapping new vertices to old."""
+        cells = _indices(elements, 4, _U32_MAX + 1, "Tet10 subset")
+        keys = np.unique(_local_keys(cells, _TET))
+        edges = _decode(keys)
+        if parent_vertices is not None:
+            parent = np.asarray(parent_vertices)
+            if (parent.ndim != 1 or parent.dtype.kind not in "iu" or edges.max() >= len(parent)
+                    or parent.min() < 0 or parent.max() > _U32_MAX
+                    or len(np.unique(parent)) != len(parent)):
+                raise ValueError("Invalid Tet10 subset vertex map")
+            mapped = np.sort(parent[edges].astype(np.uint32), axis=1)
+            keys = _keys(mapped[:, 0], mapped[:, 1])
+        index = _lookup(_keys(self.edges[:, 0], self.edges[:, 1]), keys, "Tet10 subset")
+        return QuadraticGeometry(edges, self.points_m[index])
+
+    def transformed(self, *, scale: object = 1.0, shift: object = 0.0) -> QuadraticGeometry:
+        """Apply the diagonal scale and translation used for the corner vertices."""
+        return QuadraticGeometry(self.edges, self.points_m * np.asarray(scale) + np.asarray(shift))
+
     def fingerprint(self, linear: str) -> str:
         """Bind the parent topology digest and the complete little-endian geometry."""
         parent = linear.removeprefix("sha256:")
@@ -144,6 +176,43 @@ class QuadraticGeometry:
         return q
 
 
+def _decode(keys: NDArray[np.uint64]) -> NDArray[np.uint32]:
+    return np.column_stack((keys >> np.uint64(32), keys & np.uint64(_U32_MAX))).astype(np.uint32)
+
+
+def join_quadratic_geometry(
+    nodes_m: object, elements: object,
+    body: QuadraticGeometry | None, air: QuadraticGeometry | None, air_map: NDArray,
+) -> QuadraticGeometry | None:
+    """Merge a conformal air mesh appended to the original body vertex table.
+
+    A linear part contributes straight edges except where a curved neighbour
+    already determines the common trace. Two explicit traces must agree.
+    """
+    if body is None and air is None:
+        return None
+    vertices, cells = _mesh(nodes_m, elements)
+    keys = np.unique(_local_keys(cells, _TET))
+    edges = _decode(keys)
+    points = 0.5 * (vertices[edges[:, 0]] + vertices[edges[:, 1]])
+    claimed = np.zeros(len(edges), dtype=bool)
+    for geometry, remap in ((body, None), (air, air_map)):
+        if geometry is None:
+            continue
+        source = geometry.edges
+        if remap is not None:
+            source = np.sort(remap[source], axis=1).astype(np.uint32)
+        target = _lookup(keys, _keys(source[:, 0], source[:, 1]), "Merged Tet10 mesh")
+        if remap is not None and len(np.unique(target)) != len(target):
+            raise ValueError("Ambiguous air remapping of quadratic edges")
+        shared = claimed[target]
+        if not np.array_equal(points[target[shared]], geometry.points_m[shared]):
+            raise ValueError("Shared material and air edges have conflicting geometry")
+        points[target] = geometry.points_m
+        claimed[target] = True
+    return QuadraticGeometry(edges, points)
+
+
 def quadratic_geometry_from_tet10(
     nodes_m: object,
     elements: object,
@@ -184,5 +253,4 @@ def quadratic_geometry_from_tet10(
         if np.any(representatives[found] != face_ids):
             raise ValueError("Tri6 edge node identifiers disagree with the Tet10 volume")
 
-    edges = np.column_stack((unique >> np.uint64(32), unique & np.uint64(_U32_MAX)))
-    return QuadraticGeometry(edges.astype(np.uint32), positions)
+    return QuadraticGeometry(_decode(unique), positions)

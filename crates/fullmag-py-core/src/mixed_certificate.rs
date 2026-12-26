@@ -430,6 +430,7 @@ fn build_mesh(input: TypedMeshSlices<'_>, metadata: TypedMeshMetadata) -> Result
     };
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: metadata.mesh_name,
         nodes,
         cells,
@@ -1187,6 +1188,7 @@ mod tests {
             global_ordinals: (0..8).collect(),
         };
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "preflight-probe".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -1226,6 +1228,7 @@ mod tests {
     #[test]
     fn production_preflight_rejects_invalid_mesh_structure() {
         let mut mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "invalid-preflight".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -1389,6 +1392,7 @@ mod tests {
             global_ordinals: (0..13).collect(),
         };
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "tapered-mtj-stack".to_string(),
             nodes,
             cells,

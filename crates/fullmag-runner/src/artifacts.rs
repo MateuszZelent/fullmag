@@ -2002,6 +2002,10 @@ pub(crate) fn solver_mesh_signature(mesh: &fullmag_ir::MeshIR) -> String {
     });
     let encoded = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(encoded);
+    let digest = match &mesh.quadratic_geometry {
+        Some(geometry) => geometry.topology_digest(digest),
+        None => digest,
+    };
     digest.iter().map(|byte| format!("{:02x}", byte)).collect()
 }
 
@@ -9914,6 +9918,7 @@ mod tests {
                 mesh_name: "unit_tet".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "unit_tet".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -10172,6 +10177,7 @@ mod tests {
                 mesh_name: "unit_tet".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "unit_tet".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -14368,6 +14374,7 @@ mod tests {
     #[test]
     fn periodic_certificate_identity_rejects_stale_topology_fingerprint() {
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "identity-test".to_string(),
             nodes: Vec::new(),
             cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -15802,6 +15809,7 @@ mod tests {
         };
 
         let mut mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "yig_ggg_bilayer_test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

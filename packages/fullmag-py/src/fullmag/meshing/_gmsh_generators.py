@@ -446,7 +446,13 @@ def generate_mesh(
                 ox, oy, oz = offset
                 if ox != 0.0 or oy != 0.0 or oz != 0.0:
                     shift = np.array([ox, oy, oz], dtype=np.float64)
-                    mesh = _dc_replace(mesh, nodes=mesh.nodes + shift)
+                    mesh = _dc_replace(
+                        mesh, nodes=mesh.nodes + shift,
+                        quadratic_geometry=(
+                            mesh.quadratic_geometry.transformed(shift=shift)
+                            if mesh.quadratic_geometry is not None else None
+                        ),
+                    )
                 return mesh
         return _generate_csg_mesh(geometry, hmax=resolved_hmax, order=order, airbox=resolved_airbox, options=opts, object_id=object_id)
     if isinstance(geometry, ImportedGeometry):

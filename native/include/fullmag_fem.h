@@ -433,10 +433,10 @@ typedef struct {
     fullmag_fem_stage_transport_attempt_fn rollback_attempt;
 } fullmag_fem_stage_transport_callback_v1;
 
-/* Canonical typed P1 mesh descriptor. Wire values are stable ABI, not Gmsh IDs. */
-#define FULLMAG_FEM_MESH_DESC_ABI_VERSION 2u
+/* Canonical typed mesh descriptor. Wire values are stable ABI, not Gmsh IDs. */
+#define FULLMAG_FEM_MESH_DESC_ABI_VERSION 3u
 #define FULLMAG_FEM_MESH_DESC_ABI_LAYOUT_FINGERPRINT \
-    "fullmag:fem-mesh-desc:abi:v2:lp64:size232:typed-csr-global-ordinals"
+    "fullmag:fem-mesh-desc:abi:v3:lp64:size264:typed-csr-quadratic-geometry"
 
 #define FULLMAG_FEM_CELL_TET4 1u
 #define FULLMAG_FEM_CELL_PRISM6 2u
@@ -495,6 +495,16 @@ typedef struct {
        when demag PBC is enabled.  Pass NULL / 0 when not applicable. */
     const uint32_t *periodic_boundary_pair_markers;
     uint64_t periodic_boundary_pair_markers_len;
+
+    /* Optional quadratic Tet4 geometry. Both pairs must be NULL/0 for
+       linear geometry. Otherwise include all E edges, even straight and air
+       edges. List zero-based (a,b), a < b, in strict lexicographic order.
+       The corresponding xyz triple is the physical image in metres of the
+       reference edge midpoint (Lagrange geometry, not a field coefficient). */
+    const uint32_t *geometry_edges;
+    uint64_t geometry_edges_len;    /* scalar count = 2E */
+    const double *geometry_points_m;
+    uint64_t geometry_points_m_len; /* scalar count = 3E */
 } fullmag_fem_mesh_desc;
 
 /*
@@ -542,8 +552,8 @@ typedef struct {
     char space_fingerprint[FULLMAG_FEM_MESH_SPACE_PREPARATION_FINGERPRINT_CAPACITY];
 } fullmag_fem_mesh_space_preparation_evidence_v1;
 
-#define FULLMAG_FEM_MESH_ABI_LAYOUT_VERSION 1u
-#define FULLMAG_FEM_MESH_ABI_FIELD_COUNT 30u
+#define FULLMAG_FEM_MESH_ABI_LAYOUT_VERSION 2u
+#define FULLMAG_FEM_MESH_ABI_FIELD_COUNT 34u
 #define FULLMAG_FEM_MESH_ABI_FINGERPRINT_CAPACITY 96u
 #define FULLMAG_FEM_MESH_ABI_RECORD_VERSION 1u
 #define FULLMAG_FEM_MESH_ABI_RECORD_MAGIC_CAPACITY 40u
@@ -908,11 +918,11 @@ typedef struct fullmag_fem_vdw_thermo_llb_ext_v1 {
 
 /* Versioned plan wrapper delivering vdw_thermo_llb_ext BEFORE backend
    material validation, exchange operator assembly, and GPU bootstrap.
-   Exact LP64 size = 1704 bytes, alignment = 8 bytes. */
+   Exact LP64 size = 1736 bytes, alignment = 8 bytes. */
 #define FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION 6u
 typedef struct fullmag_fem_plan_desc_v6 {
     uint32_t abi_version;                                       /* FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION */
-    uint32_t struct_size;                                       /* sizeof(fullmag_fem_plan_desc_v6) == 1704 */
+    uint32_t struct_size;                                       /* sizeof(fullmag_fem_plan_desc_v6) == 1736 */
     const fullmag_fem_vdw_thermo_llb_ext_v1 *vdw_thermo_llb_ext;/* nullable => defaults */
     fullmag_fem_plan_desc_v5 base;
 } fullmag_fem_plan_desc_v6;
@@ -4243,6 +4253,7 @@ FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v5(
 FULLMAG_FEM_API int fullmag_fem_get_frequency_domain_modal_abi_layout_v6(
     fullmag_fem_frequency_domain_modal_abi_layout_v6 *out_layout
 );
+/* Initialize abi_version and struct_size on entry. Stale buffers are rejected. */
 FULLMAG_FEM_API int fullmag_fem_get_mesh_abi_layout(fullmag_fem_mesh_abi_layout *out_layout);
 FULLMAG_FEM_API int fullmag_fem_prepare_mesh_space_v1(
     const fullmag_fem_mesh_space_preparation_request_v1 *request,

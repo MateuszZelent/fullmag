@@ -1981,6 +1981,7 @@ mod tests {
             mesh_name: "unit_tet".to_string(),
             mesh_source: Some("meshes/unit_tet.msh".to_string()),
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit_tet".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -2368,6 +2369,7 @@ mod tests {
             mesh_name: "box_40x20x10_coarse".to_string(),
             mesh_source: Some("examples/assets/box_40x20x10_coarse.mesh.json".to_string()),
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "box_40x20x10_coarse".to_string(),
                 nodes: vec![
                     [-20e-9, -10e-9, -5e-9],
@@ -2595,6 +2597,7 @@ mod tests {
         let boundary_faces = collect_boundary_faces(&elements);
         let boundary_markers = vec![99u32; boundary_faces.len()];
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "shared_domain_airbox_structured".to_string(),
             nodes,
             cells: fullmag_ir::FemConnectivityIR::from_tet4(elements),

@@ -1409,6 +1409,7 @@ mod tests {
         let mut fem_snap = test_snapshot();
         fem_snap.fem_mesh = Some(
             FemMeshPayload {
+                quadratic_geometry: None,
                 mesh_name: "tet".to_string(),
                 mesh_id: "tet:1".to_string(),
                 nodes: vec![

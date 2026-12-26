@@ -14722,6 +14722,7 @@ mod tests {
             mesh_name: "two_tets".to_string(),
             mesh_source: None,
             mesh: fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "two_tets".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -18866,6 +18867,7 @@ mod tests {
             [0.0, 1.0, 1.0],
         ];
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "ms-precedence-probe".to_string(),
             nodes,
             cells: FemConnectivityIR {

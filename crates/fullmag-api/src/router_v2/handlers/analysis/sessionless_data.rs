@@ -2084,6 +2084,7 @@ mod tests {
 
     fn single_tet_fem_mesh(generation_id: &str, scale: f64) -> FemMeshPayload {
         FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: format!("test-tet-{generation_id}"),
             mesh_id: format!("mesh-{generation_id}"),
             nodes: vec![

@@ -2904,6 +2904,7 @@ mod tests {
             mesh_name: "unit".to_string(),
             mesh_source: None,
             mesh: fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit".to_string(),
                 nodes: vec![[0.0, 0.0, 0.0]],
                 cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -3143,6 +3144,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "shared_domain".to_string(),
                     nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                     cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -3322,6 +3324,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "touching".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -6570,6 +6573,7 @@ mod tests {
         let boundary_markers = vec![1u32; 12];
 
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "test_cube".to_string(),
             nodes,
             cells: fullmag_ir::FemConnectivityIR::from_tet4(elements),

@@ -429,6 +429,7 @@ mod tests {
 
     fn terminal_mesh(marker: u32) -> (MeshIR, Vec<FemMeshPartIR>) {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "antenna-terminal-test".into(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

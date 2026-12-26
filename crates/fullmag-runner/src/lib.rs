@@ -10283,6 +10283,7 @@ mod tests {
                 geometry_name: "strip".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -10351,6 +10352,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "frequency-response-air-support".into(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -11366,6 +11368,7 @@ mod tests {
         let cell_count = cell_types.len();
         let facet_count = facet_types.len();
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: format!("pure-prism-runner-l{layer_count}"),
             nodes,
             cells: fullmag_ir::FemConnectivityIR {
@@ -13811,6 +13814,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -14936,6 +14940,7 @@ mod tests {
                 geometry_name: "strip".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -15654,6 +15659,7 @@ mod tests {
     #[test]
     fn mesh_preview_active_mask_marks_only_non_air_nodes_for_m() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

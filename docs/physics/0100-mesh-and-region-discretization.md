@@ -648,6 +648,25 @@ w którymkolwiek składniku energii ani zmienić urządzenia bez zgody użytkown
 Opis określa wymagania dla implementacji. Dostępność wyznaczają walidacja
 planera oraz osobne próby każdego operatora na CPU i GPU.
 
+Kontrakt rozdziela przygotowanie geometrii i dopuszczenie obliczeń.
+Funkcja `occ_quadratic_candidate` pobiera punkty z modelu OpenCASCADE
+po fragmentacji i liniowej ekstrakcji. Wyznacza kolejność lokalną z położeń
+w elemencie odniesienia Gmsh. Obejmuje także powierzchnie bez grupy fizycznej.
+Kandydat wymaga kontroli orientacji. Funkcja nie określa dokładności CAD.
+W pliku `.fullmag-mesh` pola `geometry_order`, `geometry_edges`
+i `geometry_points_m` należą do jednego rekordu topologii. Liniowe eksportery
+zatrzymują zapis, jeśli nie potrafią przenieść położeń.
+
+Wersja 3 deskryptora `fullmag_fem_mesh_desc` zawiera liczby skalarów,
+odpowiednio dwa indeksy i trzy współrzędne na krawędź. Dla siatki liniowej
+oba wskaźniki są puste i obie długości zerowe. Klient i biblioteka muszą
+uzgodnić wersję i rozmiar struktury przed odczytem. MFEM uzyskuje odrębne
+pole współrzędnych rzędu drugiego po ustaleniu numeracji na całym obszarze.
+W tej ścieżce przygotowania wymagane są komórki Tet4, ściany Tri3 i brak
+periodyczności. Planer i natywna warstwa obliczeń odrzucają bezpośredni
+Solve na tej geometrii do czasu dopuszczenia operatorów. Sama zmiana rzędu
+pola nie usuwa ograniczenia.
+
 ### 8.1 FDM CPU and GPU
 
 FDM continues to use its resolved Cartesian grid certificate. The FEM mesh API
@@ -918,6 +937,12 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-quality | `packages/fullmag-py/src/fullmag/meshing/_quadratic_geometry.py` | `tet10_quality` | Ograniczenia wyznacznika i całka objętości | FEM CPU/GPU, przygotowanie | `test_quadratic_geometry.py` |
 | tet10-geometry | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `class QuadraticGeometry` | Wspólne punkty, odcisk i walidacja całej siatki | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh.py` |
 | tet10-assembly | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `quadratic_geometry_from_tet10` | Kontrola tożsamości węzłów Tet10 i Tri6 | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh.py` |
+| tet10-occ | `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `occ_quadratic_candidate` | Pobranie geometrii ze wspólnej siatki po podziałach CAD | FEM CPU/GPU, przygotowanie | `test_gmsh_quadratic.py` |
+| tet10-wire | `packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py` | `class MeshData` | Topologia, współrzędne, zapis i ProblemIR | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh_data.py` |
+| tet10-artifact | `packages/fullmag-py/src/fullmag/meshing/persistence.py` | `_geometry_from_npz` | Weryfikacja pary tablic binarnych i rzędu geometrii | FEM CPU/GPU, przygotowanie | `test_quadratic_persistence.py` |
+| tet10-ir | `crates/fullmag-ir/src/quadratic_geometry.rs` | `QuadraticGeometryIR` | Walidacja strukturalna i identyfikacja geometrii | FEM CPU/GPU, przygotowanie | `quadratic_geometry::tests` |
+| tet10-native | `backends/fem/core/fem_quadratic_geometry.cpp` | `validate_quadratic_geometry` | Natywna walidacja i ograniczenie jakobianu | FEM CPU/GPU, przygotowanie | `fem_mesh_contract` |
+| tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-minimum-chord | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `minimum_chord` | Shortest complete sampled chord for one material marker. | FEM CPU/GPU | `test_mesh_section.py` |

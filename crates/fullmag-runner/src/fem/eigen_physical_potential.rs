@@ -820,6 +820,7 @@ mod tests {
 
     fn two_tet_open_topology() -> MeshTopology {
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two-tet-open".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -841,6 +842,7 @@ mod tests {
 
     fn p2_prism_mesh() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "p2_prism_artifact_fixture".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

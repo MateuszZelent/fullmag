@@ -8706,6 +8706,7 @@ mod generation_snapshot_tests {
         let artifact_root = temporary.0.clone();
         let state = crate::router_v2::tests::test_app_state_with_live_session().await;
         let mesh = fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "generation-bound-mode".to_string(),
             mesh_id: "generation-bound-mode:1".to_string(),
             nodes: vec![

@@ -6419,6 +6419,7 @@ fn periodic_constraint_set_accepts_bloch_phase_policy() {
 #[test]
 fn mesh_periodic_pair_validation_allows_shared_boundary_marker_pairs() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -6456,6 +6457,7 @@ fn mesh_periodic_pair_validation_allows_shared_boundary_marker_pairs() {
 #[test]
 fn mesh_periodic_pair_validation_allows_fragmented_boundary_pairs_with_same_pair_id() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fragmented_periodic_box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -6557,6 +6559,7 @@ fn mesh_periodic_boundary_pair_accepts_documented_marker_form() {
 #[test]
 fn mesh_periodic_pair_validation_rejects_bad_translation_residual() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -6599,6 +6602,7 @@ fn mesh_periodic_pair_validation_rejects_bad_translation_residual() {
 #[test]
 fn mesh_periodic_pair_validation_rejects_duplicate_destination_nodes() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "box".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -8002,6 +8006,7 @@ fn preset_texture_backward_compat_params_alias() {
 
 fn mixed_topology_mesh() -> MeshIR {
     MeshIR {
+        quadratic_geometry: None,
         mesh_name: "mixed".into(),
         nodes: vec![
             [0.0, 0.0, 0.0],

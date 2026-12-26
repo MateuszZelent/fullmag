@@ -374,6 +374,7 @@ fn build_bilayer_column_problem(
     let facet_count = facet_types.len();
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: name.to_string(),
         nodes,
         cells: FemConnectivityIR {
@@ -1267,6 +1268,7 @@ fn build_d40nm_pmtj_cylinder_problem(
     let facet_count = facet_types.len();
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: if is_2b {
             "d40nm-pmtj-2b".to_string()
         } else {
@@ -2661,6 +2663,7 @@ fn tier2_fail_closed_gates_and_conforming_h1_preserved() {
         }
         foffsets.push(fnodes.len() as u32);
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "conforming-fm-box".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

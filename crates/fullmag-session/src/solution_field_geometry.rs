@@ -57,7 +57,7 @@ pub struct SavedFemP1FieldGeometry {
     /// Nodes and periodic translations use the canonical MeshIR SI contract.
     pub coordinate_unit: String,
     pub representation_evidence: SavedFieldRepresentationEvidence,
-    #[serde(serialize_with = "serialize_saved_mesh")]
+    // MeshIR serializes the full geometry and sorts its quality map for stable CAS bytes.
     pub mesh: MeshIR,
     /// Includes the exact active-node mask; original region markers are not
     /// reinterpreted as a magnetic mask by the saved-result consumer.
@@ -71,45 +71,6 @@ pub struct SolutionFieldGeometryManifest {
     pub source: PinnedSolutionTensorSource,
     pub tensor_artifact: SolutionArtifactRef,
     pub geometry: SavedFieldGeometryRef,
-}
-
-fn serialize_saved_mesh<S: serde::Serializer>(
-    mesh: &MeshIR,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    // HashMap iteration must not make equal geometry produce different CAS
-    // identities across processes. Preserve every canonical MeshIR field.
-    #[derive(Serialize)]
-    struct CanonicalMesh<'a> {
-        mesh_name: &'a str,
-        nodes: &'a [[f64; 3]],
-        cells: &'a fullmag_ir::FemConnectivityIR,
-        element_markers: &'a [u32],
-        facets: &'a fullmag_ir::FemFacetConnectivityIR,
-        boundary_markers: &'a [u32],
-        #[serde(skip_serializing_if = "<[fullmag_ir::MeshPeriodicBoundaryPairIR]>::is_empty")]
-        periodic_boundary_pairs: &'a [fullmag_ir::MeshPeriodicBoundaryPairIR],
-        #[serde(skip_serializing_if = "<[fullmag_ir::MeshPeriodicNodePairIR]>::is_empty")]
-        periodic_node_pairs: &'a [fullmag_ir::MeshPeriodicNodePairIR],
-        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-        per_domain_quality: std::collections::BTreeMap<u32, &'a fullmag_ir::MeshQualityIR>,
-    }
-    CanonicalMesh {
-        mesh_name: &mesh.mesh_name,
-        nodes: &mesh.nodes,
-        cells: &mesh.cells,
-        element_markers: &mesh.element_markers,
-        facets: &mesh.facets,
-        boundary_markers: &mesh.boundary_markers,
-        periodic_boundary_pairs: &mesh.periodic_boundary_pairs,
-        periodic_node_pairs: &mesh.periodic_node_pairs,
-        per_domain_quality: mesh
-            .per_domain_quality
-            .iter()
-            .map(|(key, value)| (*key, value))
-            .collect(),
-    }
-    .serialize(serializer)
 }
 
 impl SavedFemP1FieldGeometry {

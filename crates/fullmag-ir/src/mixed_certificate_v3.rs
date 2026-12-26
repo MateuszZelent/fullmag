@@ -2478,6 +2478,7 @@ mod tests {
         };
         let boundary_markers = vec![101, 102, 103, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "tapered-mtj-stack".to_string(),
             nodes,
             cells,

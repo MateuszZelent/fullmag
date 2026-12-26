@@ -130,7 +130,12 @@
       "sources": [
         "tet10-quality",
         "tet10-geometry",
-        "tet10-assembly"
+        "tet10-assembly",
+        "tet10-occ",
+        "tet10-wire",
+        "tet10-artifact",
+        "tet10-ir",
+        "tet10-mfem"
       ]
     },
     {
@@ -145,7 +150,8 @@
         "tet10_volume"
       ],
       "sources": [
-        "tet10-quality"
+        "tet10-quality",
+        "tet10-native"
       ]
     }
   ],
@@ -677,6 +683,48 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py",
       "symbol": "quadratic_geometry_from_tet10",
       "responsibility": "Resolve a shared edge once and check consistency of Tet10 and Tri6 source node identities.",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-occ",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py",
+      "symbol": "occ_quadratic_candidate",
+      "responsibility": "Pobranie geometrii ze wspólnej siatki po podziałach CAD",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-wire",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
+      "symbol": "class MeshData",
+      "responsibility": "Topologia, współrzędne, zapis i ProblemIR",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-artifact",
+      "path": "packages/fullmag-py/src/fullmag/meshing/persistence.py",
+      "symbol": "_geometry_from_npz",
+      "responsibility": "Weryfikacja pary tablic binarnych i rzędu geometrii",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-ir",
+      "path": "crates/fullmag-ir/src/quadratic_geometry.rs",
+      "symbol": "QuadraticGeometryIR",
+      "responsibility": "Walidacja strukturalna i identyfikacja geometrii",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-native",
+      "path": "backends/fem/core/fem_quadratic_geometry.cpp",
+      "symbol": "validate_quadratic_geometry",
+      "responsibility": "Natywna walidacja i ograniczenie jakobianu",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-mfem",
+      "path": "backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp",
+      "symbol": "install_quadratic_geometry",
+      "responsibility": "Osobna przestrzeń współrzędnych Lagrange’a w MFEM",
       "backend": "FEM CPU/GPU"
     }
   ],

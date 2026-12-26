@@ -12123,6 +12123,7 @@ mod tests {
         .expect("minimal live snapshot request should deserialize");
         let mut snapshot = default_current_live_state(&request);
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "availability-fem".to_string(),
             mesh_id: "mesh:availability-fem".to_string(),
             nodes: vec![
@@ -12297,6 +12298,7 @@ mod tests {
         snapshot.capabilities = None;
         snapshot.metadata = Some(serde_json::json!({"magnetic_state_present": false}).into());
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "stored-domain".into(), mesh_id: "mesh:stored-domain".into(),
             nodes: vec![[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]],
             cells: fullmag_ir::FemConnectivityIR::from_tet4(vec![[0,1,2,3]]),
@@ -12814,6 +12816,7 @@ mod tests {
     #[test]
     fn airbox_field_scope_honors_explicit_part_scope_id() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "multi-airbox-test".to_string(),
             mesh_id: "multi-airbox-test:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0]; 8],
@@ -13008,6 +13011,7 @@ mod tests {
     #[test]
     fn compact_magnetic_field_scope_keeps_global_nodes_and_uses_compact_offsets() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "compact-scope-test".to_string(),
             mesh_id: "compact-scope-test:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0]; 5],
@@ -13349,6 +13353,7 @@ mod tests {
             fem_mesh: None,
         });
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: None,
             facets: fullmag_ir::FemFacetConnectivityIR::empty(),
             boundary_markers: Vec::new(),
             domain_frame: None,
@@ -13653,6 +13658,7 @@ mod tests {
 
     fn generation_test_mesh() -> FemMeshPayload {
         FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "gen-cache-test".to_string(),
             mesh_id: "mesh:gen-cache-test".to_string(),
             nodes: vec![

@@ -727,6 +727,7 @@ mod path_potential_publication_tests {
         use sha2::{Digest, Sha256};
 
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "selector_p2_prism".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

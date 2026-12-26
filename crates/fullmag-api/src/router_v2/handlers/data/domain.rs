@@ -1726,7 +1726,7 @@ pub async fn get_domain_topology(
         let point_cloud;
         let mesh=if let Some(mesh)=carrier.topology.as_ref() {mesh} else {
             // Retained point samples have no cells; no magnetic topology is fabricated.
-            point_cloud=fullmag_runner::FemMeshPayload {mesh_name:carrier_id.into(),mesh_id:carrier_id.into(),nodes:carrier.positions_xyz_m.clone(),
+            point_cloud=fullmag_runner::FemMeshPayload {quadratic_geometry: None,mesh_name:carrier_id.into(),mesh_id:carrier_id.into(),nodes:carrier.positions_xyz_m.clone(),
                 cells:fullmag_ir::FemConnectivityIR::empty(),facets:fullmag_ir::FemFacetConnectivityIR::empty(),
                 element_markers:Vec::new(),boundary_markers:Vec::new(),periodic_boundary_pairs:Vec::new(),periodic_node_pairs:Vec::new(),
                 object_segments:Vec::new(),mesh_parts:Vec::new(),domain_mesh_mode:None,domain_frame:None,

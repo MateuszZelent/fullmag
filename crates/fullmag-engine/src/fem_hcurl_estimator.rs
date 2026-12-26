@@ -286,6 +286,7 @@ mod tests {
     /// Build a two-tet mesh sharing face (0,1,2).
     fn two_tet_mesh() -> (MeshTopology, FaceTopology, EdgeTopology) {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two_tet".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

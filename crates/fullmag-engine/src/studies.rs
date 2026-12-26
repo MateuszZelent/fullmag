@@ -565,6 +565,7 @@ pub(crate) fn build_structured_box_tet_mesh(box_size_m: [f64; 3], divisions: usi
     let boundary_face_count = boundary_faces.len();
     let (periodic_boundary_pairs, periodic_node_pairs) = structured_periodic_pairs(divisions);
     MeshIR {
+        quadratic_geometry: None,
         mesh_name: format!("structured_box_{}", divisions),
         nodes,
         cells: fullmag_ir::FemConnectivityIR::from_tet4(elements),

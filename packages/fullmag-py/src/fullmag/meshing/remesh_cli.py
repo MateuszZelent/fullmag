@@ -472,8 +472,11 @@ def _resolve_quality_artifact_dir(explicit: str | Path | None) -> Path:
 
 
 def _topology_byte_count(mesh_data: Any) -> int:
+    geometry = getattr(mesh_data, "quadratic_geometry", None)
+    geometry_bytes = 0 if geometry is None else geometry.edges.nbytes + geometry.points_m.nbytes
     return int(
-        mesh_data.nodes.nbytes
+        geometry_bytes
+        + mesh_data.nodes.nbytes
         + mesh_data.cell_types.nbytes
         + mesh_data.cell_offsets.nbytes
         + mesh_data.cell_nodes.nbytes
@@ -549,6 +552,8 @@ def _write_topology_artifact_if_needed(
     }
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as fp:
+            if (geometry := getattr(mesh_data, "quadratic_geometry", None)) is not None:
+                payload["quadratic_geometry"] = geometry.to_ir()
             json.dump(payload, fp, separators=(",", ":"))
             fp.flush()
             os.fsync(fp.fileno())
@@ -880,6 +885,8 @@ def _mesh_result_payload(
 
     if topology_artifact is not None:
         result["topology_artifact"] = topology_artifact
+    elif (geometry := getattr(mesh, "quadratic_geometry", None)) is not None:
+        result["quadratic_geometry"] = geometry.to_ir()
 
     if quality_data_artifact is not None:
         result["quality_data_artifact"] = quality_data_artifact

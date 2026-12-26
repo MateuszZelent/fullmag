@@ -330,6 +330,7 @@ pub(crate) fn certified_source_mesh_topology_sha256(
     let source = &source_plan.mesh;
     let executed = &executed_plan.mesh;
     if source.nodes != executed.nodes
+        || source.quadratic_geometry != executed.quadratic_geometry
         || source.cells != executed.cells
         || source.facets != executed.facets
         || source.boundary_markers != executed.boundary_markers

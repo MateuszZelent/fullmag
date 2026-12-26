@@ -719,6 +719,7 @@ fn attach_split_two_layer_prism_airbox_v3_mesh(
     let cell_count = cell_types.len();
     let facet_count = facet_types.len();
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22e-split-airbox".to_string(),
         nodes,
         cells: FemConnectivityIR {
@@ -1096,6 +1097,7 @@ fn attach_split_two_layer_prism_v3_mesh(
     };
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22e-split-two-layer".to_string(),
         nodes,
         cells,
@@ -1461,6 +1463,7 @@ fn attach_vortex_axisymmetric_split_two_layer_v3_mesh(
 
     let facet_count = facet_types.len();
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: mesh_name.to_string(),
         nodes,
         cells: FemConnectivityIR {

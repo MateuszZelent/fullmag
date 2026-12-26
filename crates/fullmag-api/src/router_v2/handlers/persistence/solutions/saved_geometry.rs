@@ -633,6 +633,7 @@ fn saved_mesh_payload(
 ) -> Result<fullmag_runner::FemMeshPayload, ApiError> {
     let mesh = geometry.mesh;
     Ok(fullmag_runner::FemMeshPayload {
+        quadratic_geometry: mesh.quadratic_geometry,
         mesh_name: mesh.mesh_name,
         mesh_id: topology_fingerprint,
         nodes: mesh.nodes,
@@ -657,6 +658,7 @@ fn fem_mesh_payload_borrowed(
     topology_fingerprint: String,
 ) -> fullmag_runner::FemMeshPayload {
     fullmag_runner::FemMeshPayload {
+        quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name: mesh.mesh_name.clone(),
         mesh_id: topology_fingerprint,
         nodes: mesh.nodes.clone(),

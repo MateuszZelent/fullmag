@@ -14,6 +14,7 @@
 
 #include "backend_handle.hpp"
 #include "context.hpp"
+#include "core/fem_mesh.hpp"
 #include "cpu/mfem/interactions/demag.hpp"
 #include "cpu/mfem/interactions/demag_poisson_sparse_export.hpp"
 #include "cpu/mfem/interactions/dmi.hpp"
@@ -162,7 +163,7 @@ static_assert(offsetof(fullmag_fem_vdw_thermo_llb_ext_v1, enable_llb) == 116u,
     "vdw_thermo_llb_ext_v1 enable_llb offset changed");
 static_assert(offsetof(fullmag_fem_vdw_thermo_llb_ext_v1, tc_field) == 184u,
     "vdw_thermo_llb_ext_v1 tc_field offset changed");
-static_assert(sizeof(fullmag_fem_plan_desc_v6) == 1704u,
+static_assert(sizeof(fullmag_fem_plan_desc_v6) == 1736u,
     "fullmag_fem_plan_desc_v6 ABI size changed");
 static_assert(alignof(fullmag_fem_plan_desc_v6) == 8u,
     "fullmag_fem_plan_desc_v6 ABI alignment changed");
@@ -1661,7 +1662,7 @@ frequency_domain_mfem_apply_demag_tangent_with_potential_from_c_abi(
 }
 
 constexpr fullmag_fem_mesh_abi_record make_mesh_abi_record() {
-    static_assert(sizeof(fullmag_fem_mesh_abi_layout) == 360u);
+    static_assert(sizeof(fullmag_fem_mesh_abi_layout) == 392u);
     static_assert(alignof(fullmag_fem_mesh_abi_layout) == 8u);
     static_assert(offsetof(fullmag_fem_mesh_abi_layout, abi_version) == 0u);
     static_assert(offsetof(fullmag_fem_mesh_abi_layout, struct_size) == 4u);
@@ -1670,8 +1671,8 @@ constexpr fullmag_fem_mesh_abi_record make_mesh_abi_record() {
     static_assert(offsetof(fullmag_fem_mesh_abi_layout, field_count) == 16u);
     static_assert(offsetof(fullmag_fem_mesh_abi_layout, reserved) == 20u);
     static_assert(offsetof(fullmag_fem_mesh_abi_layout, field_offsets) == 24u);
-    static_assert(offsetof(fullmag_fem_mesh_abi_layout, layout_fingerprint) == 264u);
-    static_assert(sizeof(fullmag_fem_mesh_abi_record) == 416u);
+    static_assert(offsetof(fullmag_fem_mesh_abi_layout, layout_fingerprint) == 296u);
+    static_assert(sizeof(fullmag_fem_mesh_abi_record) == 448u);
     static_assert(alignof(fullmag_fem_mesh_abi_record) == 8u);
     static_assert(offsetof(fullmag_fem_mesh_abi_record, magic) == 0u);
     static_assert(offsetof(fullmag_fem_mesh_abi_record, record_version) == 40u);
@@ -1722,6 +1723,10 @@ constexpr fullmag_fem_mesh_abi_record make_mesh_abi_record() {
         offsetof(fullmag_fem_mesh_desc, periodic_node_pairs_len),
         offsetof(fullmag_fem_mesh_desc, periodic_boundary_pair_markers),
         offsetof(fullmag_fem_mesh_desc, periodic_boundary_pair_markers_len),
+        offsetof(fullmag_fem_mesh_desc, geometry_edges),
+        offsetof(fullmag_fem_mesh_desc, geometry_edges_len),
+        offsetof(fullmag_fem_mesh_desc, geometry_points_m),
+        offsetof(fullmag_fem_mesh_desc, geometry_points_m_len),
     };
     static_assert(sizeof(offsets) / sizeof(offsets[0]) == FULLMAG_FEM_MESH_ABI_FIELD_COUNT);
     for (size_t i = 0; i < FULLMAG_FEM_MESH_ABI_FIELD_COUNT; ++i) {
@@ -2649,6 +2654,11 @@ int fullmag_fem_get_mesh_abi_layout(fullmag_fem_mesh_abi_layout *out_layout)
     if (out_layout == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_get_mesh_abi_layout received null out_layout");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (out_layout->abi_version != FULLMAG_FEM_MESH_ABI_LAYOUT_VERSION ||
+        out_layout->struct_size != sizeof(*out_layout)) {
+        fullmag_fem_set_global_error("FEM mesh ABI layout version or buffer size mismatch");
         return FULLMAG_FEM_ERR_INVALID;
     }
     *out_layout = fullmag_fem_mesh_abi_record_v1.layout;
@@ -6226,6 +6236,11 @@ fullmag_fem_backend *fullmag_fem_backend_create(const fullmag_fem_plan_desc *pla
         fullmag_fem_set_global_error("fullmag_fem_backend_create received null plan");
         return nullptr;
     }
+    std::string geometry_error;
+    if (!fullmag::fem::require_linear_solver_geometry(plan->mesh, geometry_error)) {
+        fullmag_fem_set_global_error(geometry_error);
+        return nullptr;
+    }
 
     auto *handle = new (std::nothrow) fullmag_fem_backend();
     if (handle == nullptr) {
@@ -6252,6 +6267,11 @@ fullmag_fem_backend *fullmag_fem_backend_create_v2(
 {
     if (plan == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_backend_create_v2 received null plan");
+        return nullptr;
+    }
+    std::string geometry_error;
+    if (!fullmag::fem::require_linear_solver_geometry(plan->mesh, geometry_error)) {
+        fullmag_fem_set_global_error(geometry_error);
         return nullptr;
     }
     if (adaptive_config == nullptr) {

@@ -70,6 +70,166 @@ bool valid_fingerprint(
     return true;
 }
 
+void quadratic_geometry_contract()
+{
+    // One magnetic cell and one air cell have opposite local ordering on 012.
+    // Moving the global 12 midpoint to x=.7 maps x -> x+.8xy in units of h.
+    // det J/h^3 = 1+.8y, so each volume is h^3/5 instead of h^3/6.
+    constexpr double h = 12.e-9;
+    const double points[] = {0,0,0, h,0,0, 0,h,0, 0,0,h, 0,0,-h};
+    const uint32_t types[] = {FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4};
+    const uint32_t offsets[] = {0,4,8}, vertices[] = {0,1,2,3, 0,2,1,4};
+    const uint64_t ordinals[] = {0,1};
+    const uint32_t markers[] = {3,0}, facets[] = {0};
+    auto mesh = tetrahedron_mesh(points, types, offsets, vertices, ordinals, markers, facets);
+    mesh.nodes_xyz_len = 15u;
+    mesh.cell_types_len = mesh.cell_markers_len = mesh.cell_global_ordinals_len = 2u;
+    mesh.cell_offsets_len = 3u;
+    mesh.cell_nodes_len = 8u;
+    std::array<uint32_t, 18> edges{0,1, 0,2, 0,3, 0,4, 1,2, 1,3, 1,4, 2,3, 2,4};
+    std::array<double, 27> nodes{
+        .5*h,0,0, 0,.5*h,0, 0,0,.5*h, 0,0,-.5*h,
+        .7*h,.5*h,0, .5*h,0,.5*h, .5*h,0,-.5*h, 0,.5*h,.5*h, 0,.5*h,-.5*h};
+    mesh.geometry_edges = edges.data();
+    mesh.geometry_edges_len = edges.size();
+    mesh.geometry_points_m = nodes.data();
+    mesh.geometry_points_m_len = nodes.size();
+    std::string error;
+    fullmag::fem::FemMeshRuntimeState source;
+    if (!fullmag::fem::import_mesh_descriptor(mesh, source, error)) {
+        check(false, error.c_str());
+        return;
+    }
+    std::unique_ptr<mfem::Mesh> realized;
+    if (!fullmag::fem::build_mfem_mesh(source, realized, error)) {
+        check(false, error.c_str());
+        return;
+    }
+    check(realized->GetNV() == 5 && realized->GetNodes() &&
+          realized->GetNodes()->Size() == 3*(5+9), "one geometry node per global edge");
+    for (int e = 0; e < 2; ++e) {
+        auto *transformation = realized->GetElementTransformation(e);
+        mfem::IntegrationPoint midpoint;
+        midpoint.Set3(.5, .5, 0.);
+        mfem::Vector position(3);
+        transformation->Transform(midpoint, position);
+        check(std::abs(position[0]/h - .7) < 1.e-12 &&
+              std::abs(position[1]/h - .5) < 1.e-12 && std::abs(position[2]/h) < 1.e-12,
+              "permuted magnetic and air cells agree on the curved edge");
+        check(std::abs(realized->GetElementVolume(e)/(h*h*h) - .2) < 1.e-12,
+              "MFEM integrates the analytic mapped volume");
+    }
+    auto scaled = source;
+    for (auto &x : scaled.nodes_xyz) x /= h;
+    for (auto &x : scaled.geometry_points_m) x /= h;
+    check(fullmag::fem::build_mfem_mesh(scaled, realized, error) &&
+          std::abs(realized->GetElementVolume(1) - .2) < 1.e-12,
+          "uniform rescaling preserves the relative geometry of the air cell");
+    scaled.geometry_points_m[11] = -.751;
+    check(!fullmag::fem::build_mfem_mesh(scaled, realized, error) && !realized,
+          "a changed mapping is checked again before publication");
+
+    fullmag_fem_mesh_space_preparation_request_v1 request{};
+    request.abi_version = FULLMAG_FEM_MESH_SPACE_PREPARATION_ABI_VERSION;
+    request.struct_size = sizeof(request);
+    request.mesh = &mesh;
+    request.fe_order = 1u;
+    fullmag_fem_mesh_space_preparation_evidence_v1 evidence{};
+    evidence.abi_version = FULLMAG_FEM_MESH_SPACE_PREPARATION_ABI_VERSION;
+    evidence.struct_size = sizeof(evidence);
+    char reason[512]{};
+    const auto prepare = [&] {
+        return fullmag_fem_prepare_mesh_space_v1(&request, &evidence, reason, sizeof(reason));
+    };
+    check(prepare() == FULLMAG_FEM_OK && evidence.true_dof_count == 5u,
+          "P1 on a curved mesh keeps five field vertices");
+    const auto first = evidence;
+    nodes[12] = .6*h;
+    check(prepare() == FULLMAG_FEM_OK &&
+          !std::equal(first.topology_fingerprint, first.topology_fingerprint+64,
+                      evidence.topology_fingerprint), "moving only an edge changes the mesh identity");
+    request.fe_order = 2u;
+    check(prepare() == FULLMAG_FEM_OK && evidence.true_dof_count == 14u,
+          "P2 field order remains independent of the mapping");
+    nodes[12] = .7*h;
+    fullmag::fem::Context ctx;
+    check(!fullmag::fem::initialize_mesh_plan_fields(ctx, mesh, error) &&
+          error.find("quadratic geometry") != std::string::npos,
+          "unqualified solver cannot consume a curved mesh as linear");
+
+    const auto reject = [&](const char *why) {
+        check(!fullmag::fem::import_mesh_descriptor(mesh, source, error), why);
+        check(source.geometry_points_m.size() == nodes.size() && source.geometry_points_m[12] == .7*h,
+              "a failed re-import preserves the last good geometry");
+    };
+    const auto good = mesh;
+    mesh.geometry_edges = nullptr;
+    reject("geometry edge pointer cannot be absent with a nonzero length");
+    mesh = good;
+    mesh.geometry_edges_len = mesh.geometry_points_m_len = 0;
+    reject("linear geometry requires null pointers");
+    mesh = good;
+    const uint32_t periodic[] = {0, 3};
+    mesh.periodic_node_pairs = periodic;
+    mesh.periodic_node_pairs_len = 2;
+    reject("unsupported periodic geometry");
+    mesh = good;
+    const uint32_t face_nodes[] = {1, 3, 4};
+    const uint32_t face_types[] = {FULLMAG_FEM_FACET_TRI3};
+    const uint32_t face_roles[] = {FULLMAG_FEM_FACET_ROLE_EXTERIOR};
+    const uint32_t face_offsets[] = {0, 3};
+    mesh.facet_nodes = face_nodes;
+    mesh.facet_nodes_len = 3;
+    mesh.facet_offsets = face_offsets;
+    mesh.facet_offsets_len = 2;
+    mesh.facet_types = face_types;
+    mesh.facet_roles = face_roles;
+    mesh.facet_markers = markers;
+    mesh.facet_global_ordinals = ordinals;
+    mesh.facet_types_len = mesh.facet_roles_len = mesh.facet_markers_len = 1;
+    mesh.facet_global_ordinals_len = 1;
+    reject("marked triangle absent from the topology");
+    mesh = good;
+    auto extra_edges = std::vector<uint32_t>(edges.begin(), edges.end());
+    auto extra_points = std::vector<double>(nodes.begin(), nodes.end());
+    extra_edges.insert(extra_edges.end(), {3u, 4u});
+    extra_points.insert(extra_points.end(), {0., 0., 0.});
+    mesh.geometry_edges = extra_edges.data();
+    mesh.geometry_edges_len = extra_edges.size();
+    mesh.geometry_points_m = extra_points.data();
+    mesh.geometry_points_m_len = extra_points.size();
+    reject("edge with no tetrahedral owner");
+    mesh = good;
+    mesh.geometry_edges_len -= 2u;
+    mesh.geometry_points_m_len -= 3u;
+    reject("cannot omit an air-only edge");
+    mesh.geometry_edges_len += 2u;
+    reject("point count must equal edge count");
+    mesh.geometry_points_m_len += 3u;
+    std::swap(edges[1], edges[3]);
+    reject("unsorted edge records");
+    std::swap(edges[1], edges[3]);
+    edges[1] = 2u;
+    reject("duplicate global edge");
+    edges[1] = 1u;
+    nodes[11] = std::numeric_limits<double>::quiet_NaN();
+    reject("nonfinite air point");
+    nodes[11] = -.751*h;
+    reject("fold near an air vertex between quadrature points");
+    nodes[11] = -.5*h;
+    nodes[12] = .5*h;
+    nodes[0] = std::nextafter(.75*h, .5*h);
+    reject("roundoff margin excludes an almost collapsed corner");
+    nodes[0] = .5*h;
+    // det=(1-2x)^2+(.2x)^2 has positive corner samples but a negative
+    // Bernstein coefficient. No local regularity certificate is possible here.
+    nodes[13] = 0.;
+    nodes[14] = -.05*h;
+    nodes[16] = .05*h;
+    nodes[17] = 0.;
+    reject("an inconclusive lower bound cannot certify a positive map");
+}
+
 void quadratic_magnetization_contract()
 {
     // Two straight tetrahedra share the face 012. Only the upper one is magnetic.
@@ -544,6 +704,7 @@ int main()
         "unsupported H1 order fails closed");
     check(evidence.node_count == 91u, "unsupported order does not publish partial evidence");
 
+    quadratic_geometry_contract();
     quadratic_magnetization_contract();
     if (failures != 0) {
         return 1;

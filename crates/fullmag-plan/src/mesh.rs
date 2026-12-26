@@ -1313,6 +1313,7 @@ pub(crate) fn pack_mesh_by_analysis_with_options(
     }
 
     let reordered_mesh = MeshIR {
+        quadratic_geometry: mesh.remap_quadratic_geometry(remap_node)?,
         mesh_name: mesh.mesh_name.clone(),
         nodes: reordered_nodes,
         cells: FemConnectivityIR {
@@ -3236,6 +3237,14 @@ pub(crate) fn reject_unsupported_mixed_topology(
     mesh: &MeshIR,
     build_report: Option<&fullmag_ir::FemSharedDomainBuildReportIR>,
 ) -> Result<(), String> {
+    if mesh.quadratic_geometry.is_some() {
+        mesh.validate_quadratic_geometry()?;
+        return Err(
+            "fem_quadratic_geometry_operator_unsupported: the selected operators require linear geometry. \
+             Rebuild a conforming mesh with a linear geometric approximation. Changing the magnetization \
+             order does not change the geometry. fallback=none".into(),
+        );
+    }
     let Some((cell_families, facet_families)) = mixed_topology_families(mesh) else {
         return Ok(());
     };
@@ -4182,6 +4191,9 @@ pub(crate) fn merge_fem_meshes(
     }
 
     let merged = MeshIR {
+        quadratic_geometry: MeshIR::concatenated_quadratic_geometry(
+            meshes.iter().map(|(_, mesh)| mesh),
+        )?,
         mesh_name: format!("multibody_{merged_name}"),
         nodes,
         cells: FemConnectivityIR {
@@ -4285,6 +4297,7 @@ mod tests {
             material_transition: None,
         }];
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "current".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

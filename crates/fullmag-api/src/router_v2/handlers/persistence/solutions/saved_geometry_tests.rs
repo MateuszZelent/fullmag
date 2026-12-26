@@ -2,6 +2,7 @@ use super::*;
 
 fn mixed_topology_fixture() -> fullmag_runner::FemMeshPayload {
     fullmag_runner::FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name: "saved-geometry-mixed-test".to_string(),
         mesh_id: "saved-geometry-mixed-test".to_string(),
         nodes: vec![

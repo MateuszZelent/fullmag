@@ -1189,6 +1189,7 @@ mod tests {
 
     fn mixed_topology_mesh() -> fullmag_runner::FemMeshPayload {
         fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "mixed".to_string(),
             mesh_id: "mixed:1".to_string(),
             nodes: vec![

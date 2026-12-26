@@ -21,6 +21,8 @@ from fullmag._progress import emit_progress
 from fullmag._validation import parse_bool, parse_finite_float, parse_integer
 from fullmag.model.discretization import _MESH_SIZE_PRESET_ALIASES
 
+from ._quadratic_mesh import QuadraticGeometry
+
 
 def _canonical_marker_array(values: object, name: str) -> NDArray[np.uint32]:
     """Validate before conversion; legacy nonnegative int32 buffers remain valid."""
@@ -3969,6 +3971,7 @@ class MeshData:
     vertex_identity: Mapping[str, object] | None = None
     # Mesher execution evidence only; never a solved-field certificate.
     size_field_realization: Mapping[str, object] | None = None
+    quadratic_geometry: QuadraticGeometry | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "nodes", np.asarray(self.nodes, dtype=np.float64))
@@ -4057,6 +4060,13 @@ class MeshData:
                     self.pure_prism_topology_certificate
                 ),
             )
+
+        if self.quadratic_geometry is not None:
+            if not isinstance(self.quadratic_geometry, QuadraticGeometry):
+                raise TypeError("quadratic_geometry must be a QuadraticGeometry")
+            if (self.mixed_layer_topology_certificate is not None
+                    or self.pure_prism_topology_certificate is not None):
+                raise ValueError("Quadratic geometry cannot reuse a mixed or prism certificate")
 
         # A native mixed certificate is emitted only after the Rust bridge has
         # parsed and validated the complete typed CSR mesh (including node
@@ -5011,7 +5021,12 @@ class MeshData:
         digest = hashlib.sha256(
             b"fullmag:fem-mesh-topology-fingerprint:v2" + encoded
         ).hexdigest()
-        return f"sha256:{digest}"
+        return self._bind_geometry(f"sha256:{digest}")
+
+    def _bind_geometry(self, linear: str) -> str:
+        if self.quadratic_geometry is None:
+            return linear
+        return self.quadratic_geometry.fingerprint(linear)
 
     def topology_fingerprint_v3(self) -> str:
         encoded = bytearray(b"fullmag:fem-mesh-topology-fingerprint:v3")
@@ -5140,7 +5155,7 @@ class MeshData:
             u32(pair.get("node_b"))
 
         sequence(self.periodic_node_pairs, periodic_node_pair)
-        return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+        return self._bind_geometry(f"sha256:{hashlib.sha256(encoded).hexdigest()}")
 
     @classmethod
     def from_legacy_tet4(
@@ -5162,6 +5177,7 @@ class MeshData:
         pure_prism_topology_certificate: Mapping[str, object] | None = None,
         vertex_identity: Mapping[str, object] | None = None,
         size_field_realization: Mapping[str, object] | None = None,
+        quadratic_geometry: QuadraticGeometry | None = None,
     ) -> "MeshData":
         """Normalize the explicit legacy tet4/tri3 boundary into canonical CSR."""
         if pure_prism_topology_certificate is not None:
@@ -5204,6 +5220,7 @@ class MeshData:
             mixed_layer_topology_certificate=mixed_layer_topology_certificate,
             vertex_identity=vertex_identity,
             size_field_realization=size_field_realization,
+            quadratic_geometry=quadratic_geometry,
             cell_mesh_parts=np.asarray([], dtype=np.str_),
         )
 
@@ -5315,6 +5332,14 @@ class MeshData:
             raise ValueError("boundary_markers must have shape (facet count,)")
         _validate_global_ordinals(self.facet_global_ordinals, self.n_boundary_faces, "facet")
         mixed_cells = np.any(self.cell_types != "tet4")
+        if self.quadratic_geometry is not None:
+            if mixed_cells or np.any(self.facet_types != "tri3"):
+                raise ValueError("Quadratic geometry requires Tet4 cells and Tri3 facets")
+            if (self.periodic_boundary_pairs or self.periodic_node_pairs
+                    or self.periodic_mesh_certificate is not None
+                    or np.any(self.facet_roles == "periodic_seam")):
+                raise ValueError("Quadratic geometry does not support periodic topology")
+            self.quadratic_geometry.validate(self.nodes, self.elements, self.element_markers)
         if mixed_cells and (
             self.periodic_boundary_pairs
             or self.periodic_node_pairs
@@ -5640,6 +5665,7 @@ class MeshData:
             pure_prism_topology_certificate=None,
             vertex_identity=self.vertex_identity,
             size_field_realization=self.size_field_realization,
+            quadratic_geometry=self.quadratic_geometry,
         )
 
     def save(self, path: str | Path) -> None:
@@ -5652,6 +5678,8 @@ class MeshData:
                         "mesh_name": target.stem,
                         "vertex_identity": _vertex_identity_to_dict(self.vertex_identity),
                         "size_field_realization": self.size_field_realization,
+                        **({"quadratic_geometry": self.quadratic_geometry.to_ir()}
+                           if self.quadratic_geometry is not None else {}),
                         "nodes": self.nodes.tolist(),
                         "cell_types": self.cell_types.tolist(),
                         "cell_offsets": self.cell_offsets.tolist(),
@@ -5694,8 +5722,16 @@ class MeshData:
                 encoding="utf-8",
             )
             return
+        geometry_arrays = {}
+        if self.quadratic_geometry is not None:
+            geometry_arrays = {
+                "geometry_edges": self.quadratic_geometry.edges,
+                "geometry_points_m": self.quadratic_geometry.points_m,
+                "geometry_order": np.asarray(2, dtype=np.uint8),
+            }
         np.savez_compressed(
             target,
+            **geometry_arrays,
             nodes=self.nodes,
             vertex_identity_json=np.asarray(json.dumps(_vertex_identity_to_dict(self.vertex_identity))),
             size_field_realization_json=np.asarray(json.dumps(self.size_field_realization, allow_nan=False)),
@@ -5978,8 +6014,19 @@ class MeshData:
         v2 = any(name in payload for name in v2_names)
         if legacy and v2:
             raise ValueError("mesh payload contains both legacy and v2 topology")
+        geometry_fields = {"geometry_edges", "geometry_points_m", "geometry_order"}
+        if geometry_fields.intersection(payload):
+            if ("quadratic_geometry" in payload or not geometry_fields.issubset(payload)
+                    or not np.array_equal(payload["geometry_order"], 2)):
+                raise ValueError("Missing or conflicting quadratic geometry arrays")
+            geometry = QuadraticGeometry(payload["geometry_edges"], payload["geometry_points_m"])
+        elif "quadratic_geometry" in payload:
+            geometry = QuadraticGeometry.from_ir(payload["quadratic_geometry"])
+        else:
+            geometry = None
         common = dict(
             nodes=payload["nodes"],
+            quadratic_geometry=geometry,
             vertex_identity=payload.get("vertex_identity"),
             size_field_realization=payload.get("size_field_realization"),
             element_markers=payload["element_markers"],
@@ -6083,6 +6130,8 @@ class MeshData:
             },
             "boundary_markers": mesh.boundary_markers.tolist(),
         }
+        if mesh.quadratic_geometry is not None:
+            ir["quadratic_geometry"] = mesh.quadratic_geometry.to_ir()
         periodic_boundary_pairs = mesh.periodic_boundary_pairs
         periodic_node_pairs = mesh.periodic_node_pairs
         if periodic_boundary_pairs:

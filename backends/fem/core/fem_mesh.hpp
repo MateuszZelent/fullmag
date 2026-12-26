@@ -2,6 +2,7 @@
 
 #include "fullmag_fem.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <unordered_set>
@@ -24,6 +25,10 @@ struct FemMeshRuntimeState {
     uint32_t n_elements = 0;
     uint32_t n_boundary_faces = 0;
     std::vector<double> nodes_xyz;
+    // Lexicographic vertex pairs and corresponding Lagrange positions (SI).
+    // Independent of the coefficient basis and order of all physical fields.
+    std::vector<uint32_t> geometry_edges;
+    std::vector<double> geometry_points_m;
     std::vector<uint32_t> cell_types;
     std::vector<uint32_t> cell_offsets;
     std::vector<uint32_t> cell_nodes;
@@ -71,6 +76,15 @@ bool import_mesh_descriptor(
     const fullmag_fem_mesh_desc &descriptor,
     FemMeshRuntimeState &mesh,
     std::string &error);
+
+// Import and mesh-space preparation are independent of solver qualifications.
+bool require_linear_solver_geometry(const fullmag_fem_mesh_desc &mesh, std::string &error);
+
+// Requires a validated vertex CSR. Recheck after changes to either coordinate array.
+bool validate_quadratic_geometry(const FemMeshRuntimeState &source, std::string &error);
+
+// Lookup by global endpoints. Returns geometry_edges.size()/2 if absent.
+std::size_t geometry_edge_index(const FemMeshRuntimeState &source, uint32_t a, uint32_t b);
 
 struct LocalEntityTopology {
     const uint8_t *offsets = nullptr;

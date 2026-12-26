@@ -957,6 +957,7 @@ fn fem_eigen_demag_lowers_frequency() {
 #[test]
 fn fem_eigen_poisson_robin_demag_runs_on_shared_domain_mesh() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "eigen_shared_domain_robin".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],

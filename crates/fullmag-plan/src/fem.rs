@@ -639,6 +639,7 @@ mod fem_region_texture_tests {
     #[test]
     fn fem_region_textures_are_independent_and_strictly_clipped() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "region-texture-test".to_string(),
             nodes: vec![
                 [-1.0, 0.0, 0.0],
@@ -735,6 +736,7 @@ mod fem_region_texture_tests {
     #[test]
     fn fem_study_magnetization_scopes_use_exact_object_and_winning_region_masks() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "overlay-mask-test".to_string(),
             nodes: vec![
                 [-1.0, 0.0, 0.0],
@@ -1556,6 +1558,7 @@ mod fem_exchange_stiffness_tests {
 
     fn tet_mesh(edge: f64) -> MeshIR {
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "exchange-stiffness-test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -2788,6 +2791,7 @@ mod fem_demag_accuracy_contract_tests {
 
     fn tet_mesh() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "demag-accuracy-contract".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -3507,6 +3511,7 @@ mod spin_torque_target_tests {
 
     fn mesh_with_two_tets() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two-disjoint-tets".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -7835,6 +7840,7 @@ mod open_airbox_modal_execution_tests {
     #[test]
     fn open_airbox_k0_rejects_periodic_k_path_and_resolves_potential_order() {
         let mut mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "open-airbox-k0-test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

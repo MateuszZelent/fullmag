@@ -3328,9 +3328,10 @@ fn fem_mesh_matches_fingerprint(
     expected: &str,
 ) -> bool {
     binary_fingerprint == expected
-        || fullmag_ir::fem_mesh_topology_fingerprint_v2(
+        || fullmag_ir::fem_mesh_topology_fingerprint_v2_with_geometry(
             &mesh.nodes, &mesh.cells, &mesh.element_markers, &mesh.facets,
             &mesh.boundary_markers, &mesh.periodic_boundary_pairs, &mesh.periodic_node_pairs,
+            mesh.quadratic_geometry.as_ref(),
         ) == expected
 }
 
@@ -8743,6 +8744,7 @@ mod tests {
             "quantity":"m", "dt_s": 1.0e-12, "provenance": {"execution_engine":"fem_native_gpu"}
         }), frames);
         let payload = fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "ringdown".into(),
             mesh_id: "ringdown:test".into(),
             nodes: vec![[0.,0.,0.], [1e-9,0.,0.], [0.,1e-9,0.], [0.,0.,1e-9], [0.,0.,-1e-9]],

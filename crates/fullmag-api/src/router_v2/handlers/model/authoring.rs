@@ -2728,6 +2728,7 @@ fn coupling_resolution_mesh(
     mesh: &fullmag_runner::FemMeshPayload,
 ) -> (fullmag_ir::MeshIR, Vec<fullmag_ir::FemMeshPartIR>) {
     let mesh_ir = fullmag_ir::MeshIR {
+        quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name: mesh.mesh_name.clone(),
         nodes: mesh.nodes.clone(),
         cells: mesh.cells.clone(),

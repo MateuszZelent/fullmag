@@ -227,6 +227,7 @@ fn sample_scene_document_with_stage(stage: serde_json::Value) -> fullmag_authori
 
 fn sample_fem_mesh_payload() -> FemMeshPayload {
     FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name: "test-mesh".to_string(),
         mesh_id: "test-mesh:1".to_string(),
         nodes: vec![
@@ -263,6 +264,7 @@ fn sample_fem_mesh_payload() -> FemMeshPayload {
 fn regular_tetra_fem_mesh_payload() -> FemMeshPayload {
     let h = (2.0_f64 / 3.0).sqrt();
     FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name: "regular-tetra".to_string(),
         mesh_id: "regular-tetra:1".to_string(),
         nodes: vec![
@@ -389,6 +391,7 @@ fn sample_periodic_fem_mesh_payload() -> FemMeshPayload {
 
 fn sample_scoped_fem_mesh_payload() -> FemMeshPayload {
     FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name: "scoped-test-mesh".to_string(),
         mesh_id: "scoped-test-mesh:1".to_string(),
         nodes: vec![
@@ -530,6 +533,7 @@ fn sample_fem_neel_skyrmion_mesh_and_values(
 
     let node_indices = (0..nodes.len() as u32).collect::<Vec<_>>();
     let mesh = FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name: "skyrmion-test-mesh".to_string(),
         mesh_id: "skyrmion-test-mesh:1".to_string(),
         nodes,
@@ -590,6 +594,7 @@ fn neel_skyrmion_vector(x: f64, y: f64, radius: f64, wall_width: f64) -> [f64; 3
 
 fn sample_shared_node_airbox_mesh_payload() -> FemMeshPayload {
     FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name: "shared-node-test-mesh".to_string(),
         mesh_id: "shared-node-test-mesh:1".to_string(),
         nodes: vec![
@@ -12903,6 +12908,7 @@ async fn mesh_quality_gates_publishes_revision_bound_mixed_certificate_evidence(
             }))
             .expect("mixed build report should deserialize");
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: mesh_ir.quadratic_geometry,
             mesh_name: mesh_ir.mesh_name,
             mesh_id: "mixed-quality:1".to_string(),
             nodes: mesh_ir.nodes,
@@ -12982,6 +12988,7 @@ async fn mesh_quality_gates_preserves_legacy_v2_mixed_certificate_evidence() {
             }))
             .expect("mixed build report should deserialize");
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: mesh_ir.quadratic_geometry,
             mesh_name: mesh_ir.mesh_name,
             mesh_id: "mixed-quality:v2".to_string(),
             nodes: mesh_ir.nodes,
@@ -13052,6 +13059,7 @@ async fn mesh_quality_gates_rejects_quality_evidence_mutated_for_the_same_topolo
             }))
             .expect("mixed build report should deserialize");
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: mesh_ir.quadratic_geometry,
             mesh_name: mesh_ir.mesh_name,
             mesh_id: "mixed-quality:mutated".to_string(),
             nodes: mesh_ir.nodes,
@@ -15547,6 +15555,7 @@ async fn mesh_periodic_pairs_marks_matching_topology_artifact_stale_after_scene_
     let mut mesh = sample_periodic_fem_mesh_payload();
     mesh.generation_id = Some("periodic-generation-45".to_string());
     let topology_fingerprint = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: mesh.mesh_name.clone(),
         nodes: mesh.nodes.clone(),
         cells: mesh.cells.clone(),
@@ -15634,6 +15643,7 @@ async fn mesh_periodic_pairs_rejects_artifact_with_mismatched_marker_certificate
     let mut mesh = sample_periodic_fem_mesh_payload();
     mesh.generation_id = Some("periodic-generation-45".to_string());
     let mesh_ir = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: mesh.mesh_name.clone(),
         nodes: mesh.nodes.clone(),
         cells: mesh.cells.clone(),
@@ -31062,6 +31072,7 @@ async fn object_metrics_endpoint_uses_mesh_part_node_indices_for_shared_fem_node
                 grid: [1, 1, 1],
                 fem_mesh_generation_id: None,
                 fem_mesh: Some(FemMeshPayload {
+                    quadratic_geometry: None,
                     mesh_name: "shared-node-test-mesh".to_string(),
                     mesh_id: "shared-node-test-mesh:1".to_string(),
                     nodes: vec![
@@ -39291,6 +39302,7 @@ async fn test_router_with_mock_field_fem_without_topology() -> axum::Router {
         .expect("mock FEM field should be published from a physical observation");
         snapshot.state_version = 11;
         snapshot.fem_mesh = Some(FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "fem-empty-topology".to_string(),
             mesh_id: "fem-empty-topology:1".to_string(),
             nodes: Vec::new(),

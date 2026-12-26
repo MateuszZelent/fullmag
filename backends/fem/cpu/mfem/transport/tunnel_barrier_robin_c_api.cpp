@@ -143,7 +143,8 @@ int solve_tunnel_robin_cpu_impl(
     }
 
     fullmag::fem::FemMeshRuntimeState mesh_state;
-    if (!fullmag::fem::import_mesh_descriptor(*problem->mesh, mesh_state, msg)) {
+    if (!fullmag::fem::require_linear_solver_geometry(*problem->mesh, msg) ||
+        !fullmag::fem::import_mesh_descriptor(*problem->mesh, mesh_state, msg)) {
         return fail_with(error, error_len, FULLMAG_FEM_ERR_INVALID, msg);
     }
 

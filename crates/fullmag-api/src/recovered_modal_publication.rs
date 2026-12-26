@@ -1217,6 +1217,7 @@ pub(crate) mod tests {
             hybrid: None,
         });
         let mut mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "strip_air_open".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

@@ -95,6 +95,10 @@ fullmag_fem_mesh_desc mesh_desc_from_context(const Context &ctx)
         m.periodic_boundary_pair_markers.empty() ? nullptr : m.periodic_boundary_pair_markers.data();
     desc.periodic_boundary_pair_markers_len =
         static_cast<uint64_t>(m.periodic_boundary_pair_markers.size());
+    desc.geometry_edges = m.geometry_edges.empty() ? nullptr : m.geometry_edges.data();
+    desc.geometry_edges_len = m.geometry_edges.size();
+    desc.geometry_points_m = m.geometry_points_m.empty() ? nullptr : m.geometry_points_m.data();
+    desc.geometry_points_m_len = m.geometry_points_m.size();
     return desc;
 }
 

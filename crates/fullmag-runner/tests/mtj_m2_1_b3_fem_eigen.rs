@@ -1876,6 +1876,7 @@ mod native_b3_fem_eigen_tests {
 
     impl NativeFemMeshFfi {
         fn new(mesh: &MeshIR) -> Self {
+            assert!(mesh.quadratic_geometry.is_none(), "linear MTJ fixture required");
             let mut nodes_xyz = Vec::with_capacity(mesh.nodes.len() * 3);
             for p in &mesh.nodes {
                 nodes_xyz.extend_from_slice(p);
@@ -1960,6 +1961,10 @@ mod native_b3_fem_eigen_tests {
                 periodic_node_pairs_len: 0,
                 periodic_boundary_pair_markers: std::ptr::null(),
                 periodic_boundary_pair_markers_len: 0,
+                geometry_edges: std::ptr::null(),
+                geometry_edges_len: 0,
+                geometry_points_m: std::ptr::null(),
+                geometry_points_m_len: 0,
             }
         }
     }

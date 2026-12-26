@@ -17478,6 +17478,7 @@ mod tests {
     #[test]
     fn periodic_remesh_rejects_candidate_without_fresh_pairs() {
         let previous = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "previous".to_string(),
             nodes: Vec::new(),
             cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -17504,6 +17505,7 @@ mod tests {
             per_domain_quality: std::collections::HashMap::new(),
         };
         let candidate = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "candidate".to_string(),
             nodes: Vec::new(),
             cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -17533,6 +17535,7 @@ mod tests {
         let stages_before = stages.clone();
         let plans_before = plans.clone();
         let candidate = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "candidate".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -20801,6 +20804,7 @@ mod tests {
             mesh_name: "tiny".to_string(),
             mesh_source: None,
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "tiny".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -20932,6 +20936,7 @@ mod tests {
             mesh_name: "shared".to_string(),
             mesh_source: None,
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "shared".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -21119,6 +21124,7 @@ mod tests {
                 fem_domain_mesh_asset: Some(FemDomainMeshAssetIR {
                     mesh_source: None,
                     mesh: Some(MeshIR {
+                        quadratic_geometry: None,
                         mesh_name: "old_shared".to_string(),
                         nodes: vec![[0.0, 0.0, 0.0]],
                         cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -23204,6 +23210,7 @@ mod tests {
             runtime_selection: None,
         };
         let new_mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "study_domain_after_ui_patch".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -23271,6 +23278,7 @@ mod tests {
     fn fem_overrides_update_shared_domain_asset_instead_of_object_mesh_assets() {
         let mut problem = tiny_problem_with_shared_domain_asset();
         let new_mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "study_domain".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

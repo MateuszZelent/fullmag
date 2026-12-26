@@ -2,7 +2,7 @@
 use crate::{
     ExchangeBoundaryCondition, ExecutionPrecision, FdmMaterialIR, FdmPeriodicityIR,
     FdmProjectionPolicyIR, FemLinearSolverPolicy, FieldRefreshPolicyIR, HybridHintsIR,
-    IntegratorChoice, RelaxationControlIR,
+    IntegratorChoice, QuadraticGeometryIR, RelaxationControlIR,
 };
 use serde::{
     de::{Error as DeError, MapAccess, Visitor},
@@ -2071,6 +2071,8 @@ pub struct FemFacetView<'a> {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MeshIR {
     pub mesh_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quadratic_geometry: Option<QuadraticGeometryIR>,
     pub nodes: Vec<[f64; 3]>,
     pub cells: FemConnectivityIR,
     pub element_markers: Vec<u32>,
@@ -2095,6 +2097,7 @@ impl Default for MeshIR {
     fn default() -> Self {
         Self {
             mesh_name: String::new(),
+            quadratic_geometry: None,
             nodes: Vec::new(),
             cells: FemConnectivityIR::empty(),
             element_markers: Vec::new(),
@@ -2166,6 +2169,8 @@ where
 #[derive(Deserialize)]
 struct MeshIRWire {
     mesh_name: String,
+    #[serde(default)]
+    quadratic_geometry: Option<QuadraticGeometryIR>,
     nodes: Vec<[f64; 3]>,
     #[serde(default)]
     cells: Option<FemConnectivityIR>,
@@ -2232,8 +2237,9 @@ impl<'de> Deserialize<'de> for MeshIR {
         if facets.global_ordinals.is_empty() && !facets.types.is_empty() {
             facets.global_ordinals = (0..facets.types.len() as u64).collect();
         }
-        Ok(Self {
+        let mesh = Self {
             mesh_name: wire.mesh_name,
+            quadratic_geometry: wire.quadratic_geometry,
             nodes: wire.nodes,
             cells,
             element_markers: wire.element_markers,
@@ -2242,7 +2248,14 @@ impl<'de> Deserialize<'de> for MeshIR {
             periodic_boundary_pairs: wire.periodic_boundary_pairs,
             periodic_node_pairs: wire.periodic_node_pairs,
             per_domain_quality: wire.per_domain_quality,
-        })
+        };
+        // Linear payloads retain the historical read path. A malformed curved
+        // carrier must never reach a cache as an apparently valid linear mesh.
+        if mesh.quadratic_geometry.is_some() {
+            mesh.validate()
+                .map_err(|errors| D::Error::custom(errors.join("; ")))?;
+        }
+        Ok(mesh)
     }
 }
 
@@ -2261,6 +2274,7 @@ impl MeshIR {
     ) -> Self {
         Self {
             mesh_name,
+            quadratic_geometry: None,
             nodes,
             cells: FemConnectivityIR::from_tet4(elements),
             element_markers,
@@ -2291,7 +2305,7 @@ impl MeshIR {
     pub const TET4_EDGE_VERTICES: [(usize, usize); 6] =
         [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
 
-    /// Scalar dimension of unconstrained H1(P2) on a linear tetrahedral mesh.
+    /// Scalar dimension of unconstrained H1(P2) on a tetrahedral mesh.
     /// Numbering is owned by MFEM. This independent count also includes air.
     pub fn p2_tet4_dof_count(&self) -> Result<usize, String> {
         if self.nodes.is_empty() || self.cell_count() == 0
@@ -2443,6 +2457,7 @@ pub const FEM_MESH_TOPOLOGY_FINGERPRINT_V2_DOMAIN: &[u8] =
 pub const FEM_MESH_TOPOLOGY_FINGERPRINT_V3_DOMAIN: &[u8] =
     b"fullmag:fem-mesh-topology-fingerprint:v3";
 
+/// Compatibility entry point for linear meshes. Use the MeshIR methods for solver data.
 pub fn fem_mesh_topology_fingerprint_v2(
     nodes: &[[f64; 3]],
     cells: &FemConnectivityIR,
@@ -2451,6 +2466,29 @@ pub fn fem_mesh_topology_fingerprint_v2(
     boundary_markers: &[u32],
     periodic_boundary_pairs: &[MeshPeriodicBoundaryPairIR],
     periodic_node_pairs: &[MeshPeriodicNodePairIR],
+) -> String {
+    fem_mesh_topology_fingerprint_v2_with_geometry(
+        nodes,
+        cells,
+        element_markers,
+        facets,
+        boundary_markers,
+        periodic_boundary_pairs,
+        periodic_node_pairs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fem_mesh_topology_fingerprint_v2_with_geometry(
+    nodes: &[[f64; 3]],
+    cells: &FemConnectivityIR,
+    element_markers: &[u32],
+    facets: &FemFacetConnectivityIR,
+    boundary_markers: &[u32],
+    periodic_boundary_pairs: &[MeshPeriodicBoundaryPairIR],
+    periodic_node_pairs: &[MeshPeriodicNodePairIR],
+    quadratic_geometry: Option<&QuadraticGeometryIR>,
 ) -> String {
     #[derive(Serialize)]
     struct CanonicalCells<'a> {
@@ -2503,7 +2541,16 @@ pub fn fem_mesh_topology_fingerprint_v2(
     let mut hasher = Sha256::new();
     hasher.update(FEM_MESH_TOPOLOGY_FINGERPRINT_V2_DOMAIN);
     hasher.update(encoded);
-    format!("sha256:{:x}", hasher.finalize())
+    finish_topology_digest(hasher, quadratic_geometry)
+}
+
+fn finish_topology_digest(hasher: Sha256, geometry: Option<&QuadraticGeometryIR>) -> String {
+    let linear = hasher.finalize();
+    let digest = match geometry {
+        Some(geometry) => geometry.topology_digest(linear),
+        None => linear,
+    };
+    format!("sha256:{digest:x}")
 }
 
 struct FemMeshTopologyFingerprintV3Writer {
@@ -2556,12 +2603,9 @@ impl FemMeshTopologyFingerprintV3Writer {
         }
         Ok(())
     }
-
-    fn finish(self) -> String {
-        format!("sha256:{:x}", self.hasher.finalize())
-    }
 }
 
+/// Compatibility entry point for linear meshes. Use the MeshIR methods for solver data.
 pub fn fem_mesh_topology_fingerprint_v3(
     nodes: &[[f64; 3]],
     cells: &FemConnectivityIR,
@@ -2570,6 +2614,29 @@ pub fn fem_mesh_topology_fingerprint_v3(
     boundary_markers: &[u32],
     periodic_boundary_pairs: &[MeshPeriodicBoundaryPairIR],
     periodic_node_pairs: &[MeshPeriodicNodePairIR],
+) -> Result<String, String> {
+    fem_mesh_topology_fingerprint_v3_with_geometry(
+        nodes,
+        cells,
+        element_markers,
+        facets,
+        boundary_markers,
+        periodic_boundary_pairs,
+        periodic_node_pairs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fem_mesh_topology_fingerprint_v3_with_geometry(
+    nodes: &[[f64; 3]],
+    cells: &FemConnectivityIR,
+    element_markers: &[u32],
+    facets: &FemFacetConnectivityIR,
+    boundary_markers: &[u32],
+    periodic_boundary_pairs: &[MeshPeriodicBoundaryPairIR],
+    periodic_node_pairs: &[MeshPeriodicNodePairIR],
+    quadratic_geometry: Option<&QuadraticGeometryIR>,
 ) -> Result<String, String> {
     let mut writer = FemMeshTopologyFingerprintV3Writer::new();
     writer.u64(nodes.len() as u64);
@@ -2681,11 +2748,16 @@ pub fn fem_mesh_topology_fingerprint_v3(
         writer.u32(pair.node_a);
         writer.u32(pair.node_b);
     }
-    Ok(writer.finish())
+    if quadratic_geometry.is_some_and(|geometry| {
+        geometry.points_m.iter().flatten().any(|value| !value.is_finite())
+    }) {
+        return Err("topology fingerprint v3 requires finite quadratic_geometry points_m".into());
+    }
+    Ok(finish_topology_digest(writer.hasher, quadratic_geometry))
 }
 
 fn mesh_topology_fingerprint(mesh: &MeshIR) -> String {
-    fem_mesh_topology_fingerprint_v2(
+    fem_mesh_topology_fingerprint_v2_with_geometry(
         &mesh.nodes,
         &mesh.cells,
         &mesh.element_markers,
@@ -2693,6 +2765,7 @@ fn mesh_topology_fingerprint(mesh: &MeshIR) -> String {
         &mesh.boundary_markers,
         &mesh.periodic_boundary_pairs,
         &mesh.periodic_node_pairs,
+        mesh.quadratic_geometry.as_ref(),
     )
 }
 
@@ -3327,7 +3400,7 @@ impl MeshIR {
 
     /// Return the language-neutral topology identity used by mixed certificates v3.
     pub fn mixed_topology_fingerprint_v3(&self) -> Result<String, String> {
-        fem_mesh_topology_fingerprint_v3(
+        fem_mesh_topology_fingerprint_v3_with_geometry(
             &self.nodes,
             &self.cells,
             &self.element_markers,
@@ -3335,6 +3408,7 @@ impl MeshIR {
             &self.boundary_markers,
             &self.periodic_boundary_pairs,
             &self.periodic_node_pairs,
+            self.quadratic_geometry.as_ref(),
         )
     }
 
@@ -4091,6 +4165,10 @@ impl MeshIR {
             );
         }
 
+        if let Err(error) = self.validate_quadratic_geometry() {
+            errors.push(error);
+        }
+
         let mut periodic_pair_ids = BTreeSet::new();
         let mut periodic_pair_translations = BTreeMap::new();
         for (index, pair) in self.periodic_boundary_pairs.iter().enumerate() {
@@ -4660,6 +4738,7 @@ mod mesh_validation_tests {
         ];
         nodes.extend((3..23).map(|index| [f64::from(index), 0.0, 0.0]));
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "excluded-name".to_string(),
             nodes,
             cells: FemConnectivityIR {
@@ -4911,6 +4990,7 @@ mod mesh_validation_tests {
     #[test]
     fn strict_validation_never_panics_for_malformed_cell_arity() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "malformed".to_string(),
             nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             cells: FemConnectivityIR {
@@ -4934,6 +5014,7 @@ mod mesh_validation_tests {
 
     fn certified_airbox_mesh() -> MeshIR {
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "certified-airbox".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5016,6 +5097,7 @@ mod mesh_validation_tests {
 
     fn base_mesh(elements: Vec<[u32; 4]>) -> MeshIR {
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "unit".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5062,6 +5144,7 @@ mod mesh_validation_tests {
 
     fn mirrored_periodic_mesh() -> MeshIR {
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "mirrored-periodic".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5110,6 +5193,7 @@ mod mesh_validation_tests {
 
     fn two_axis_periodic_nodes() -> MeshIR {
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two-axis-periodic".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

@@ -515,6 +515,7 @@ fn phase3_spatial_graded_ms_and_aex_relax_and_eigen_signatures_match() {
         hybrid: None,
     });
     let mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "strip_graded_open".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -3707,6 +3708,7 @@ fn modal_v6_xy_shared_domain_mesh() -> fullmag_ir::MeshIR {
     let mut facets = boundary_faces.to_vec();
     facets.extend(boundary_faces.iter().map(|face| face.map(|node| node + 8)));
     fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "modal-v6-xy-open-z".to_string(),
         nodes,
         cells: fullmag_ir::FemConnectivityIR::from_tet4(cells),
@@ -3828,6 +3830,7 @@ fn modal_v6_multi_part_mesh_and_parts() -> (fullmag_ir::MeshIR, Vec<fullmag_ir::
     );
 
     let mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "modal-v6-multi-part-xy-open-z".to_string(),
         nodes,
         cells: fullmag_ir::FemConnectivityIR::from_tet4(cells),
@@ -4769,6 +4772,7 @@ pub(super) fn minimal_native_modal_plan() -> FemEigenPlanIR {
         mesh_name: "native_modal_mesh".to_string(),
         mesh_source: None,
         mesh: fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "native_modal_mesh".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -5089,6 +5093,7 @@ pub(super) fn real_bounded_k0_problem(
     .expect("standalone bounded K0 ProblemIR JSON must deserialize");
 
     let mut mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "runner_exact_k0_shared_domain".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -11245,6 +11250,7 @@ fn runner_allows_floquet_without_dynamic_demag_gate() {
 #[test]
 fn floquet_phase_uses_minus_sign_and_boundary_translation() {
     let mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "periodic_tet".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -11310,6 +11316,7 @@ fn floquet_phase_uses_minus_sign_and_boundary_translation() {
 fn native_modal_floquet_pair_payload_uses_selected_boundary_translation() {
     let mut plan = minimal_native_modal_plan();
     plan.mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "periodic_tet".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],
@@ -14304,6 +14311,34 @@ fn two_region_relaxation_certificate_binds_the_authored_mesh_topology() {
             authored
         );
     }
+}
+
+#[test]
+fn relaxation_certificate_binds_the_executed_quadratic_edge_positions() {
+    let mut source = relax_source_plan_from_eigen(&minimal_native_modal_plan());
+    let mut executed = source.clone();
+    source.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+        points_m: vec![
+            [0.5, -0.0625, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.5, 0.5, 0.0],
+            [0.5, 0.0, 0.5],
+            [0.0, 0.5, 0.5],
+        ],
+    });
+    let check = |executed: &fullmag_ir::FemPlanIR| {
+        certified_source_mesh_topology_sha256(&source, executed)
+    };
+    assert!(check(&executed).is_err());
+    executed.mesh.quadratic_geometry = source.mesh.quadratic_geometry.clone();
+    assert!(check(&executed).is_ok());
+    executed.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][1] = -0.03125;
+    assert!(check(&executed)
+        .expect_err("unchanged corners do not imply the same curved element")
+        .message
+        .contains("executed topology differs"));
 }
 
 #[test]

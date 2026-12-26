@@ -422,6 +422,18 @@ bool validate_mesh_topology(
         error = "FEM mesh periodic_boundary_pair_markers length must be even";
         return false;
     }
+    if (mesh.geometry_edges != nullptr || mesh.geometry_edges_len != 0u ||
+        mesh.geometry_points_m != nullptr || mesh.geometry_points_m_len != 0u) {
+        const uint64_t edge_count = mesh.geometry_edges_len / 2u;
+        if (!mesh.geometry_edges || !mesh.geometry_points_m || edge_count == 0u ||
+            edge_count > 6u * mesh.cell_types_len ||
+            edge_count + node_count_u64 > std::numeric_limits<int>::max() / 3u ||
+            mesh.geometry_edges_len != 2u * edge_count ||
+            mesh.geometry_points_m_len != 3u * edge_count) {
+            error = "FEM quadratic geometry requires bounded vertex pairs and xyz points (2E, 3E)";
+            return false;
+        }
+    }
     const uint32_t node_count = static_cast<uint32_t>(node_count_u64);
     return validate_csr(mesh.cell_types, mesh.cell_types_len, mesh.cell_offsets, mesh.cell_offsets_len,
                mesh.cell_nodes, mesh.cell_nodes_len, mesh.cell_global_ordinals, mesh.cell_global_ordinals_len,
@@ -469,6 +481,8 @@ bool import_mesh_descriptor(
     candidate.n_elements = static_cast<uint32_t>(descriptor.cell_types_len);
     candidate.n_boundary_faces = static_cast<uint32_t>(descriptor.facet_types_len);
     copy_span(candidate.nodes_xyz, descriptor.nodes_xyz, descriptor.nodes_xyz_len);
+    copy_span(candidate.geometry_edges, descriptor.geometry_edges, descriptor.geometry_edges_len);
+    copy_span(candidate.geometry_points_m, descriptor.geometry_points_m, descriptor.geometry_points_m_len);
     copy_span(candidate.cell_types, descriptor.cell_types, descriptor.cell_types_len);
     copy_span(candidate.cell_offsets, descriptor.cell_offsets, descriptor.cell_offsets_len);
     copy_span(candidate.cell_nodes, descriptor.cell_nodes, descriptor.cell_nodes_len);
@@ -487,6 +501,9 @@ bool import_mesh_descriptor(
     copy_span(candidate.periodic_boundary_pair_markers,
         descriptor.periodic_boundary_pair_markers,
         descriptor.periodic_boundary_pair_markers_len);
+    if (!validate_quadratic_geometry(candidate, error)) {
+        return false;
+    }
     mesh = std::move(candidate);
     return true;
 }
@@ -1180,11 +1197,29 @@ bool validate_mixed_body_certificate_v3(
     return true;
 }
 
+bool require_linear_solver_geometry(const fullmag_fem_mesh_desc &mesh, std::string &error)
+{
+    // Do not access optional tails until the wire prefix is known to match.
+    if (mesh.abi_version != FULLMAG_FEM_MESH_DESC_ABI_VERSION ||
+        mesh.struct_size != sizeof(mesh)) {
+        error = "FEM mesh ABI version or struct_size mismatch";
+        return false;
+    }
+    if (mesh.geometry_edges || mesh.geometry_edges_len ||
+        mesh.geometry_points_m || mesh.geometry_points_m_len) {
+        error = "FEM quadratic geometry is supported for mesh preparation only. "
+                "The requested solver has no qualified curved-element operators.";
+        return false;
+    }
+    return true;
+}
+
 bool initialize_mesh_plan_fields(
     Context &ctx,
     const fullmag_fem_mesh_desc &mesh,
     std::string &error)
 {
+    if (!require_linear_solver_geometry(mesh, error)) return false;
     invalidate_thermal_brown_moments(ctx);
     auto saved_nm_markers = std::move(ctx.mesh.non_magnetic_solid_markers);
     auto saved_tie_pairs = std::move(ctx.mesh.scalar_potential_tie_pairs);

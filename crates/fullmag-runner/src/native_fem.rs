@@ -794,7 +794,12 @@ impl PackedNativeMesh {
         }
     }
 
+    /// The caller must keep both the packed buffers and the source mesh alive.
     pub(crate) fn descriptor(&self, mesh: &fullmag_ir::MeshIR) -> ffi::fullmag_fem_mesh_desc {
+        let (edges, points) = mesh.quadratic_geometry.as_ref().map_or_else(
+            || (&[][..], &[][..]),
+            |geo| (geo.edges.as_flattened(), geo.points_m.as_flattened()),
+        );
         ffi::fullmag_fem_mesh_desc {
             abi_version: ffi::FULLMAG_FEM_MESH_DESC_ABI_VERSION,
             struct_size: std::mem::size_of::<ffi::fullmag_fem_mesh_desc>() as u32,
@@ -828,6 +833,10 @@ impl PackedNativeMesh {
                 &self.periodic_boundary_pair_markers,
             ),
             periodic_boundary_pair_markers_len: self.periodic_boundary_pair_markers.len() as u64,
+            geometry_edges: optional_slice_ptr(edges),
+            geometry_edges_len: edges.len() as u64,
+            geometry_points_m: optional_slice_ptr(points),
+            geometry_points_m_len: points.len() as u64,
         }
     }
 
@@ -3921,6 +3930,7 @@ pub(crate) fn make_test_plan() -> fullmag_ir::FemPlanIR {
             boundary_markers: vec![1],
             periodic_boundary_pairs: Vec::new(),
             periodic_node_pairs: Vec::new(),
+            quadratic_geometry: None,
             per_domain_quality: std::collections::HashMap::new(),
         },
         object_segments: Vec::new(),
@@ -11762,6 +11772,7 @@ mod task5_energy_density_tests {
             boundary_markers: Vec::new(),
             periodic_boundary_pairs: Vec::new(),
             periodic_node_pairs: Vec::new(),
+            quadratic_geometry: None,
             per_domain_quality: Default::default(),
         };
 
@@ -13713,6 +13724,30 @@ mod tests {
     }
 
     #[test]
+    fn runner_mesh_pack_borrows_complete_lagrange_geometry_in_si() {
+        let mut plan = make_test_plan();
+        plan.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![
+                [0.625, 0.0, 0.0],
+                [0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.5],
+                [0.5, 0.5, 0.0],
+                [0.5, 0.0, 0.5],
+                [0.0, 0.5, 0.5],
+            ],
+        });
+        let packed = PackedNativeMesh::new(&plan.mesh);
+        let desc = packed.descriptor(&plan.mesh);
+        let geo = plan.mesh.quadratic_geometry.as_ref().unwrap();
+        assert_eq!(desc.nodes_xyz_len, 12);
+        assert_eq!(desc.geometry_edges_len, 12);
+        assert_eq!(desc.geometry_points_m_len, 18);
+        assert_eq!(desc.geometry_edges, geo.edges.as_flattened().as_ptr());
+        assert_eq!(desc.geometry_points_m, geo.points_m.as_flattened().as_ptr());
+    }
+
+    #[test]
     fn runner_mesh_pack_preserves_all_typed_csr_buffers_and_lifetimes() {
         let mut plan = make_test_plan();
         plan.mesh.nodes.extend([
@@ -13776,6 +13811,10 @@ mod tests {
             std::mem::size_of::<ffi::fullmag_fem_mesh_desc>() as u32
         );
         assert_eq!(descriptor.nodes_xyz_len, 30);
+        assert!(descriptor.geometry_edges.is_null());
+        assert_eq!(descriptor.geometry_edges_len, 0);
+        assert!(descriptor.geometry_points_m.is_null());
+        assert_eq!(descriptor.geometry_points_m_len, 0);
         assert_eq!(descriptor.cell_types_len, 2);
         assert_eq!(descriptor.cell_offsets_len, 3);
         assert_eq!(descriptor.cell_nodes_len, 10);
@@ -15326,6 +15365,7 @@ mod tests {
                 boundary_markers: vec![1; 6],
                 periodic_boundary_pairs: Vec::new(),
                 periodic_node_pairs: Vec::new(),
+                quadratic_geometry: None,
                 per_domain_quality: std::collections::HashMap::new(),
             },
             object_segments: Vec::new(),

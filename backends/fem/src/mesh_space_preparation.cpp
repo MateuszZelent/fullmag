@@ -139,6 +139,12 @@ std::string digest_topology(const fullmag::fem::FemMeshRuntimeState &mesh)
     digest.add_bytes("facet_nodes_be", facet_nodes.data(), facet_nodes.size());
     digest.add_bytes("facet_global_ordinals_be", facet_ordinals.data(), facet_ordinals.size());
     digest.add_bytes("periodic_node_pairs_be", periodic_pairs.data(), periodic_pairs.size());
+    if (!mesh.geometry_edges.empty()) {
+        const auto edges = pack_values(mesh.geometry_edges, append_u32_be);
+        const auto points = pack_values(mesh.geometry_points_m, append_double_be);
+        digest.add_bytes("geometry_edges_be", edges.data(), edges.size());
+        digest.add_bytes("geometry_points_m_be", points.data(), points.size());
+    }
     return digest.sha256_hex();
 }
 

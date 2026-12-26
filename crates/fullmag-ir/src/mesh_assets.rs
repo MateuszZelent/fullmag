@@ -173,6 +173,7 @@ mod mesh_asset_validation_tests {
             cell_offsets.push(cell_nodes.len() as u32);
         }
         let mut mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "mixed-certificate".to_string(),
             nodes,
             cells: crate::FemConnectivityIR {
@@ -1143,6 +1144,7 @@ mod mesh_asset_validation_tests {
 
     fn inverted_mesh() -> MeshIR {
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "inverted".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -1316,6 +1318,7 @@ mod mesh_asset_validation_tests {
         let cell_count = cell_types.len();
         let facet_count = facet_types.len();
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: format!("pure-prism-l{layer_count}"),
             nodes,
             cells: crate::FemConnectivityIR {

@@ -30,6 +30,7 @@ from fullmag.model.geometry import (
 )
 
 from ._gmsh_stl_shells import StlTopologyError
+from ._quadratic_mesh import join_quadratic_geometry
 from ._stl_shells import stl_summary
 from .gmsh_bridge import (
     ALGO_2D_FRONTAL_DELAUNAY,
@@ -485,6 +486,11 @@ def _extract_frozen_magnetic_submesh(
 
     frozen_mesh = MeshData(
         nodes=np.asarray(shared_mesh.nodes[used_nodes], dtype=np.float64),
+        quadratic_geometry=(
+            shared_mesh.quadratic_geometry.subset(
+                cell_nodes.reshape(-1, 4), parent_vertices=used_nodes,
+            ) if shared_mesh.quadratic_geometry is not None else None
+        ),
         vertex_identity=(
             {
                 **shared_mesh.vertex_identity,
@@ -679,6 +685,13 @@ def _merge_frozen_magnetic_submesh_with_air_mesh(
 
     return MeshData(
         nodes=np.asarray(merged_nodes, dtype=np.float64),
+        quadratic_geometry=(
+            join_quadratic_geometry(
+                merged_nodes, merged_cell_nodes.reshape(-1, 4),
+                magnetic_mesh.quadratic_geometry, air_mesh.quadratic_geometry, air_node_map,
+            ) if (magnetic_mesh.quadratic_geometry is not None
+                  or air_mesh.quadratic_geometry is not None) else None
+        ),
         cell_types=merged_cell_types,
         cell_offsets=merged_cell_offsets,
         cell_nodes=merged_cell_nodes,
@@ -1123,6 +1136,10 @@ def _generate_air_mesh_for_frozen_magnetic_submesh(
     return MeshData.from_legacy_tet4(
         nodes=np.asarray(generated.nodes, dtype=np.float64),
         elements=np.asarray(generated.elements[air_mask], dtype=np.int32),
+        quadratic_geometry=(
+            generated.quadratic_geometry.subset(generated.elements[air_mask])
+            if generated.quadratic_geometry is not None else None
+        ),
         element_markers=np.zeros(int(np.count_nonzero(air_mask)), dtype=np.int32),
         boundary_faces=boundary_faces,
         boundary_markers=boundary_markers,
@@ -1243,6 +1260,10 @@ def _drop_degenerate_tetrahedra(
         nodes=mesh.nodes,
         vertex_identity=mesh.vertex_identity,
         elements=kept_elements,
+        quadratic_geometry=(
+            mesh.quadratic_geometry.subset(kept_elements)
+            if mesh.quadratic_geometry is not None else None
+        ),
         element_markers=kept_markers,
         boundary_faces=boundary_faces,
         boundary_markers=boundary_markers,
@@ -2566,6 +2587,12 @@ def _magnetic_submesh_signatures(
         digest = hashlib.sha256()
         digest.update(sorted_rounded_nodes.tobytes())
         digest.update(canonical_elements.tobytes())
+        signature = digest.hexdigest()
+        if mesh.quadratic_geometry is not None:
+            selected = mesh.quadratic_geometry.subset(
+                canonical_elements, parent_vertices=canonical_node_ids,
+            )
+            signature = selected.fingerprint(signature)
         signatures.append(
             {
                 "geometry_name": geometry_name,
@@ -2574,7 +2601,7 @@ def _magnetic_submesh_signatures(
                 "tetra_count": int(magnetic_elements.shape[0]),
                 "edge_count": int(unique_edges.shape[0]),
                 "coordinate_quantization_m": 1.0e-12,
-                "digest": digest.hexdigest(),
+                "digest": signature,
             }
         )
     return signatures
@@ -4814,6 +4841,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         else:
             classified_mesh = MeshData(
                 nodes=mesh.nodes,
+                quadratic_geometry=mesh.quadratic_geometry,
                 vertex_identity=mesh.vertex_identity,
                 cell_types=mesh.cell_types,
                 cell_offsets=mesh.cell_offsets,

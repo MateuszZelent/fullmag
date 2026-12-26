@@ -5173,6 +5173,7 @@ mod tests {
 
     fn shared_domain_mesh_with_air_only_node() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "runner-ffi-film-airbox".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

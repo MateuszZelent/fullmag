@@ -336,6 +336,7 @@ mod output_publication_tests {
 
     fn residual_transport_test_plan() -> FemEigenPlanIR {
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "residual-transport-test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -6835,6 +6836,7 @@ mod deferred_physical_potential_tests {
 
         let mut plan = crate::fem::eigen_tests::bounded_open_airbox_k0_execution_plan();
         plan.mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "deferred_p2_prism".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

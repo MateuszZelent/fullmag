@@ -1203,6 +1203,7 @@ fn tier2_fdm_vs_fem_cross_backend_parity_within_one_percent() {
     let facet_count = facet_types.len();
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fdm-fem-parity-bilayer".to_string(),
         nodes,
         cells: FemConnectivityIR {

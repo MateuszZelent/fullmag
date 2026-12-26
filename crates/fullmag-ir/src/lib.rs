@@ -31,6 +31,8 @@ pub mod mechanics;
 pub mod mesh_assets;
 pub mod mesh_hints;
 pub mod mesh_policy;
+mod quadratic_geometry;
+pub use quadratic_geometry::QuadraticGeometryIR;
 pub mod mixed_certificate;
 pub mod mixed_certificate_v2;
 pub mod mixed_certificate_v3;

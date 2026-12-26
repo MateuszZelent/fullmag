@@ -6333,6 +6333,7 @@ mod tests {
                 mesh_source: None, build_report: None, object_region_markers: vec![],
                 region_markers: vec![FemDomainRegionMarkerIR { geometry_name: "strip".into(), marker: 1 }],
                 mesh: Some(MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".into(),
                     nodes: vec![[0.,0.,0.], [1e-9,0.,0.], [0.,1e-9,0.], [0.,0.,1e-9],
                         [-2e-9,-2e-9,-2e-9], [2e-9,-2e-9,-2e-9], [-2e-9,2e-9,-2e-9], [-2e-9,-2e-9,2e-9]],

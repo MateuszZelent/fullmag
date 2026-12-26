@@ -578,6 +578,7 @@ mod tests {
 
     fn test_mesh(element_markers: Vec<u32>) -> MeshIR {
         MeshIR {
+            quadratic_geometry: None,
             mesh_name: "test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

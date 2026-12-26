@@ -53,6 +53,7 @@ set(FEM_SOURCES
     core/fem_material_fields.cpp
     core/fem_material_runtime.cpp
     core/fem_mesh.cpp
+    core/fem_quadratic_geometry.cpp
     core/fem_plan_fields.cpp
     core/fem_state.cpp
     cpu/mfem/transport/steady_transport_c_api.cpp

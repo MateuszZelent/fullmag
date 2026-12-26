@@ -329,6 +329,7 @@ fn fem_plan(n: u32) -> Result<FemPlanIR, Box<dyn Error>> {
     };
     let resolved = compile_fem_frozen_spins(&domain, &request)?;
     let mesh = fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: format!("cross_discretization_fem_n{n}"),
         nodes: points,
         cells: fullmag_ir::FemConnectivityIR::from_tet4(elements),

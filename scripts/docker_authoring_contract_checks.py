@@ -213,6 +213,27 @@ def _woodpile_commands():
              """target.'cfg(target_os = "linux")'.runner = ["/usr/bin/env", "TMPDIR=/dev/shm"]""",
              '--locked', '--profile', 'backend-dev', '-p')
     return {
+        'woodpile-quadratic-geometry': tuple(
+            (*discover, 'packages/fullmag-py/tests', '-p', pattern)
+            for pattern in ('test_gmsh_quadratic.py', 'test_quadratic*.py')
+        ),
+        'woodpile-quadratic-geometry-rust': (
+            (*cargo, 'fullmag-ir', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
+             'quadratic_geometry::tests::topology_hashes_match_python_and_preserve_linear_identity',
+             'quadratic_geometry::tests::material_and_air_share_edges_across_wire_and_reordering',
+             'quadratic_geometry::tests::concatenation_offsets_indices_and_keeps_affine_parts_straight',
+             'quadratic_geometry::tests::bad_edge_carriers_reject_on_read_and_after_mesh_mutation',
+             'quadratic_geometry::tests::periodic_mixed_and_spurious_facets_cannot_reuse_quadratic_geometry'),
+            (*cargo, 'fullmag-runner', '--features', 'fem-gpu', '--lib', '--',
+             '--test-threads=1', '--exact', '--nocapture',
+             'types::tests::fem_payload_roundtrips_quadratic_geometry_and_rejects_stale_edges',
+             'types::tests::displaced_edge_changes_mesh_identity_for_every_fem_plan_family',
+             'types::tests::fem_payload_subset_keeps_only_edges_of_selected_cells_after_reindexing',
+             'native_fem::mesh_preparation::tests::runner_preparation_exercises_native_mesh_space_abi',
+             'native_fem::tests::runner_mesh_pack_borrows_complete_lagrange_geometry_in_si',
+             'native_fem::steady_transport::tests::moving_only_an_edge_changes_solver_and_transport_identities',
+             'native_fem::mesh_preparation::tests::runner_preparation_tracks_geometry_independently_of_field_order'),
+        ),
         'woodpile-meshing-contracts': (*tests, (*discover, 'tests/fem_woodpile_validation', '-p', 'test_qualify.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_reference.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_convergence.py'),
@@ -479,7 +500,8 @@ def _check_timeout(scope, command):
         return 4 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
-    if scope in ('static-field-probes', 'woodpile-rust-contracts', 'woodpile-ledger-contracts') and '/root/.cargo/bin/cargo' in command:
+    if (scope in ('static-field-probes', 'woodpile-rust-contracts', 'woodpile-ledger-contracts',
+                  'woodpile-quadratic-geometry-rust') and '/root/.cargo/bin/cargo' in command):
         return 2 * 60 * 60
     return 30 * 60
 
@@ -834,6 +856,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
     requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts')
+                    or scope == 'woodpile-quadratic-geometry-rust'
                     or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
     native_checks = requires_fem or scope == 'fdm-cuda-single-layer'
     if native_checks:
@@ -901,8 +924,13 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     break
             if 'unittest' in command:
                 test_diagnostic = result.stderr.decode('utf-8', 'replace')
-                if scope == 'woodpile-meshing-contracts' and not test_diagnostic.rstrip().endswith('OK'):
+                if (scope in ('woodpile-meshing-contracts', 'woodpile-quadratic-geometry')
+                        and not test_diagnostic.rstrip().endswith('OK')):
                     harness_error = 'All selected mesh regressions must run without skips'
+                    break
+                if (scope == 'woodpile-quadratic-geometry' and 'test_gmsh_quadratic.py' in command
+                        and 'test_real_occ_sphere_and_surrounding_air_share_curved_interface (' not in test_diagnostic):
+                    harness_error = 'The real Gmsh OCC interface regression must execute and pass'
                     break
                 if probes and ('Ran 1 test in ' not in test_diagnostic
                                or 'skipped' in test_diagnostic or not test_diagnostic.rstrip().endswith('OK')):

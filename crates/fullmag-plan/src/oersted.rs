@@ -1220,6 +1220,7 @@ mod tests {
         }];
 
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "wire_mesh".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
