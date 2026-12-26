@@ -3284,6 +3284,19 @@ def _post_build_binding_state(
         "previous_config_sha256": binding["previous_config_sha256"],
     }
 
+def _dev_startup_budget(
+    expected: dict[str, Any], current: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    # The first resource publication can require a second fresh sample on
+    # slow WSL mounts. Do not rotate existing 60 s configurations on restart.
+    if (os.environ.get("FULLMAG_HOST_LEDGER_PROFILE") == GROUP_LEDGER_PROFILE
+            and os.environ.get("FULLMAG_SESSION_STORAGE_PROFILE") == LINUX_STORAGE_PROFILE
+            and expected.get("startup_timeout_seconds") == 60
+            and (current is None or current.get("startup_timeout_seconds") == 180)):
+        return {**expected, "startup_timeout_seconds": 180}
+    return expected
+
+
 def ensure_configuration(
     paths: RuntimePaths | None = None,
     *,
@@ -3312,9 +3325,11 @@ def ensure_configuration(
             or os.environ.get(POST_BUILD_START_SHA_ENV) is not None
         ):
             _fail("authorized recreate runtime configuration is missing")
+        expected = _dev_startup_budget(expected, None)
         _atomic_json(paths.config, expected, "runtime service configuration")
         return expected
 
+    expected = _dev_startup_budget(expected, current)
     post_build = _post_build_binding_state(
         paths, current_raw, accepted_preflight=accepted_preflight
     )
@@ -6244,7 +6259,7 @@ def start(
     *,
     api_port: int | None = None,
     cli: Path | None = None,
-    timeout: float = 90.0,
+    timeout: float | None = None,
     api_startup_timeout: float | None = None,
     api_process_poll: Callable[[], int | None] | None = None,
     expected_binding: str,
@@ -6261,6 +6276,10 @@ def start(
         if persisted != configuration:
             _fail("runtime service configuration changed after native host initialization")
         configuration = persisted
+    if timeout is None:
+        # Keep the outer CLI alive through native discovery and its grace period.
+        budget = configuration.get("startup_timeout_seconds")
+        timeout = max(90.0, budget + 30.0) if type(budget) is int and 0 < budget <= 300 else 90.0
     port = api_port or int(os.environ.get("FULLMAG_API_PORT", "8081"))
     if not 1 <= port <= 65535:
         _fail("API port is outside the valid range")

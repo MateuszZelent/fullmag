@@ -582,7 +582,11 @@ bool copy_regional_field_drive_plan(
 bool project_regional_field_drive_bases(Context &ctx, std::string &error)
 {
     constexpr double mu0 = 1.2566370614359172953850573533118e-6;
-    const size_t nodes = ctx.mesh.n_nodes;
+    const size_t nodes = ctx.mesh.magnetization_dof_count();
+    if (ctx.base_plan.fe_order == 2u && !ctx.zeeman.regional_drives.empty()) {
+        error = "P2 magnetization requires a spatially uniform applied field";
+        return false;
+    }
     if (!ctx.zeeman.regional_drives.empty() && ctx.mesh.node_volumes.size() != nodes) {
         error = "regional field drive projection requires published nodal integration weights";
         return false;
@@ -711,7 +715,7 @@ bool project_regional_field_drive_bases(Context &ctx, std::string &error)
 
 void materialize_regional_field_drive(Context &ctx, double evaluation_time_s)
 {
-    const size_t expected = static_cast<size_t>(ctx.mesh.n_nodes) * 3u;
+    const size_t expected = static_cast<size_t>(ctx.mesh.magnetization_dof_count()) * 3u;
     if (ctx.zeeman.regional_drives.empty()) {
         if (ctx.zeeman.h_drive_xyz.size() != expected) {
             ctx.zeeman.h_drive_xyz.assign(expected, 0.0);

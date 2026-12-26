@@ -135,7 +135,7 @@ const METRIC_LABELS: Record<string, string> = {
 const STOP_REASONS: Record<string, { text: string; tone: RunTone }> = {
   backend_error: { text: "Stopped by a backend error", tone: "danger" },
   energy: { text: "Converged: energy plateau reached", tone: "success" },
-  gradient: { text: "Converged: gradient tolerance reached", tone: "success" },
+  gradient: { text: "The solver stopped without confirming convergence.", tone: "warning" },
   max_physical_time: { text: "Reached the physical time limit", tone: "neutral" },
   max_pseudotime: { text: "Reached the pseudo-time limit without converging", tone: "warning" },
   max_steps: { text: "Reached the step limit without converging", tone: "warning" },
@@ -250,19 +250,29 @@ function stageMessage(
   runFailure: string | null,
 ): { message: string | null; tone: RunTone } {
   const commandError = record.command_id ? commandErrors.get(record.command_id) : undefined;
+  const reason = record.reason ? STOP_REASONS[record.reason] : undefined;
+  const stagnated = record.metric_kind === "numerical_stagnation";
+  const unconfirmed = reason?.tone === "success" && (!record.converged || state !== "completed");
+  const stop = stagnated || unconfirmed
+    ? {
+        text: stagnated
+          ? "Numerical stagnation stopped relaxation before equilibrium was confirmed."
+          : "The solver stopped without confirming convergence.",
+        tone: "warning" as const,
+      }
+    : reason;
   if (state === "failed") {
     return {
       message:
         commandError ??
-        (record.reason ? STOP_REASONS[record.reason]?.text : undefined) ??
         runFailure ??
+        stop?.text ??
         "Stage failed without a published reason",
       tone: "danger",
     };
   }
-  if (record.reason && (state === "completed" || state === "cancelled")) {
-    const reason = STOP_REASONS[record.reason];
-    if (reason) return { message: reason.text, tone: reason.tone };
+  if (stop && (state === "completed" || state === "cancelled")) {
+    return { message: stop.text, tone: stop.tone };
   }
   if (state === "active" || state === "paused") {
     return { message: readableDetail(record.progress_detail), tone: "neutral" };
@@ -543,6 +553,7 @@ function runPhase(
   const runState = normalizeRunStepState(
     currentRun?.status ?? stageExecution?.runtime_state ?? input.sessionSolverState,
   );
+  if (stages.some((stage) => stage.state === "failed") || runState === "failed") return "failed";
   const executionState = normalizeRunStepState(stageExecution?.runtime_state);
   if (
     runState === "active" && executionState === "completed" &&
@@ -552,7 +563,6 @@ function runPhase(
   ) {
     return "completed";
   }
-  if (stages.some((stage) => stage.state === "failed") || runState === "failed") return "failed";
   if (preparation?.state === "active" && runState !== "active") return "preparing";
   if (runState === "active" || stages.some((stage) => stage.state === "active")) return "running";
   if (runState === "paused" || stages.some((stage) => stage.state === "paused")) return "paused";

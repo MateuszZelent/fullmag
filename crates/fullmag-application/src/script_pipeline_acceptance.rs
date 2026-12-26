@@ -344,6 +344,57 @@ pub fn bind_scene_study_physical_state_flow(
         }
         assignments
     };
+    // A two-stage magnetic P2 study obtains full Bernstein coefficients
+    // from Relax through the response's Provided port. A P1 Provided input
+    // keeps its authored source, and explicit graph edges take precedence.
+    let enabled: Vec<_> = study.steps.iter().enumerate()
+        .filter(|(_, s)| s.enabled && !matches!(&s.kind, StudyStepKind::Group { .. }))
+        .map(|(i, _)| i).collect();
+    if let &[first, last] = enabled.as_slice() {
+        let start = &study.steps[first];
+        let end = &study.steps[last];
+        if assignments.is_empty()
+            && matches!(&start.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
+            && matches!(&end.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::FrequencyResponse })
+            && end.inputs.is_empty() && end.initial_state_overlay.is_none()
+        {
+            let by_id: BTreeMap<_, _> = inputs.iter()
+                .map(|i| (i.step_id.as_str(), &i.problem)).collect();
+            if by_id.len() != inputs.len() {
+                bail!("duplicate materialized input for relaxation and driven response");
+            }
+            let source = by_id.get(start.step_id.as_str()).copied()
+                .context("relaxation has no materialized input")?;
+            let target = by_id.get(end.step_id.as_str()).copied()
+                .context("driven response has no materialized input")?;
+            if target.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && source.requests_p2_magnetization()
+                && target.requests_p2_magnetization()
+                && matches!(&source.study, fullmag_ir::StudyIR::Relaxation { .. })
+                && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::Provided, ..
+                })
+            {
+                validate_physical_state_predecessor(Some(source), target)?;
+                let prior = start.step_id.clone();
+                let (ports, overlay) = physical_state_input(target, Some(&prior), &[])?;
+                if !start.outputs.iter().any(|p| p.port_id == "final_state") {
+                    study.steps[first].outputs.push(StudyOutputPort {
+                        port_id: "final_state".into(), data_kind: StudyPortDataKind::State,
+                    });
+                }
+                let response = &mut study.steps[last];
+                response.inputs = ports;
+                response.initial_state_overlay = overlay;
+                if !response.completion_dependencies.contains(&prior) {
+                    response.completion_dependencies.push(prior);
+                }
+                study.schema_version = fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION.into();
+                study.validate()?;
+                return Ok(());
+            }
+        }
+    }
     if !study.steps.iter().filter(|step| step.enabled).all(|step| {
         is_physical(step) || matches!(&step.kind, StudyStepKind::Group { .. })
     }) {

@@ -5,6 +5,8 @@
 //! projector for the Docker API-only lane: it never claims a task, starts a
 //! solver, allocates a device, or writes a durable catalog.
 
+mod preparation_failure;
+
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -300,6 +302,8 @@ struct StageJournalDetails {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedStageJournalDetails {
     run_id: String,
+    resource_id: Option<String>,
+    genesis_digest: Option<String>,
     input_fingerprint: String,
     attempt_id: Option<String>,
     ownership_epoch: Option<u64>,
@@ -311,6 +315,8 @@ struct CachedStageJournalDetails {
 impl CachedStageJournalDetails {
     fn matches(&self, run_id: &str, task: &fullmag_session::FmsTaskCatalogEntry) -> bool {
         self.run_id == run_id
+            && self.resource_id == task.resource_id
+            && self.genesis_digest.as_ref() == task.coordinator_genesis.as_ref().map(|g| &g.checkpoint_sha256)
             && self.input_fingerprint == task.input_fingerprint
             && self.attempt_id == task.attempt_id
             && self.ownership_epoch == task.ownership_epoch
@@ -338,7 +344,8 @@ fn matching_journal_cache(
 fn journal_identity(catalog: &fullmag_session::FmsRunCatalog) -> String {
     fullmag_session::canonical_json_sha256(&json!({"run": catalog.run_id,
         "tasks": catalog.tasks.iter().map(|task| json!([task.task_id, task.input_fingerprint,
-            task.attempt_id, task.ownership_epoch, task.lifecycle, task.coordinator_watermark]))
+            task.attempt_id, task.ownership_epoch, task.lifecycle, task.coordinator_watermark,
+            task.resource_id, task.coordinator_genesis.as_ref().map(|g| &g.checkpoint_sha256)]))
             .collect::<Vec<_>>() }))
 }
 
@@ -362,6 +369,7 @@ fn journal_retry_schedule(
 
 #[derive(Debug, Clone, PartialEq)]
 struct ProjectionCursor {
+    preparation_key: Option<preparation_failure::FailureKey>,
     api_instance_id: String,
     session_id: String,
     session_epoch: u64,
@@ -423,6 +431,12 @@ impl CompletedModalEigenProjection {
 
 #[derive(Debug, Clone)]
 struct DurableProjection {
+    preparation_key: Option<preparation_failure::FailureKey>,
+    previous_preparation_key: Option<preparation_failure::FailureKey>,
+    failed_preparation: Option<crate::types::SimulationPreparationSnapshot>,
+    // Retain the catalog lifecycle separately while a preparation failure
+    // overlays one pending stage. A retry can reuse the verified outputs.
+    pending_stages: Option<crate::types::StageExecutionState>,
     requested_device: String,
     run_catalog_revision: u64,
     artifact_catalog_revision: Option<u64>,
@@ -436,9 +450,9 @@ struct DurableProjection {
     hysteresis_root: Option<std::path::PathBuf>,
     accepted_runtime_capabilities: Option<fullmag_runner::BackendCapabilities>,
     accepted_runtime_mode: Option<fullmag_ir::ExecutionMode>,
-    accepted_runtime_problem: Option<fullmag_ir::ProblemIR>,
     command_id: Option<String>,
     recovered_compute: Option<crate::types::TrackedCommandRecord>,
+    pending_failure: Option<(String, String)>,
     preclaim_cancellations: Vec<(String, String)>,
     /// Runtime capabilities of the finished step, including the resolved
     /// quantity registry that admits its published fields for reading.
@@ -1036,6 +1050,7 @@ async fn poll_once(
         projection.stage_journal_attempted, Instant::now(),
     );
     let next_cursor = ProjectionCursor {
+        preparation_key: projection.preparation_key.clone(),
         api_instance_id: context.api_instance_id.clone(),
         session_id: context.session_id.clone(),
         session_epoch: context.session_epoch,
@@ -1057,7 +1072,7 @@ async fn poll_once(
         live_field_sequence: projection.live_field_sequence,
         live_modal_progress_identity: projection.live_modal_progress_identity.clone(),
         live_modal_progress_sequence: projection.live_modal_progress_sequence,
-        stage_execution: projection.stage_execution.clone(),
+        stage_execution: projection.pending_stages.as_ref().unwrap_or(&projection.stage_execution).clone(),
         stage_journal_details: projection.stage_journal_details.clone(),
         stage_journal_pending: projection.stage_journal_pending,
         stage_journal_identity: projection.stage_journal_identity.clone(),
@@ -1090,9 +1105,11 @@ async fn poll_once(
                     validate_live_magnetization_domain(retained, &prepared.execution_plan)?;
                 }
                 if !matches!(projection.status, "completed" | "failed" | "cancelled") {
-                    running_capabilities = projection
-                        .accepted_runtime_problem
-                        .as_ref()
+                    running_capabilities = accepted_runtime_problem(
+                        study_cache.as_deref(),
+                        &context.run_id,
+                        &observation.header.step_id,
+                    )
                         .and_then(|problem| {
                             running_runtime_capabilities(
                                 problem,
@@ -1148,9 +1165,11 @@ async fn poll_once(
                     ).map_err(rejected_output_layout)?;
                     prepared
                 };
-                projection.accepted_runtime_capabilities = projection
-                    .accepted_runtime_problem
-                    .as_ref()
+                projection.accepted_runtime_capabilities = accepted_runtime_problem(
+                    study_cache.as_deref(),
+                    &context.run_id,
+                    &output.step_id,
+                )
                     .and_then(|problem| {
                         accepted_runtime_capabilities_for_state(
                             problem,
@@ -1463,6 +1482,19 @@ fn load_durable_projection_with_journal_and_revision(
     } else {
         accepted_projection_status(&store, &context.run_id, &run_catalog.tasks)?
     };
+    // A native preparation may finish without changing either catalog.
+    // Leave manual Solve gates and their startup observer untouched.
+    let preparation_key = if status == "waiting_for_compute" {
+        preparation_failure::candidate(&store, &run_catalog)
+            .map_err(|error| ApiError::conflict(format!("read preparation exit: {error:#}")))?
+    } else {
+        None
+    };
+    let exit_summaries = if status == "failed" {
+        failed_exit_summaries(&store, &run_catalog)
+    } else {
+        Default::default()
+    };
     drop(core_transaction);
     drop(core_elapsed);
     let stage_journal_identity = journal_identity(&run_catalog);
@@ -1479,6 +1511,10 @@ fn load_durable_projection_with_journal_and_revision(
     }
     let current_recovery_id =
         crate::modal_artifact_source::latest_recovered_modal_solution_set_id(&store, &context.run_id)?;
+    let previous_preparation_key = previous_cursor
+        .filter(|cursor| cursor_matches_context(cursor, context))
+        .and_then(|cursor| cursor.preparation_key.clone());
+    let preparation_changed = previous_preparation_key != preparation_key;
     let durable_unchanged = previous_cursor.is_some_and(|cursor| {
         cursor_matches_context(cursor, context)
             && cursor.run_revision == run_catalog.revision
@@ -1509,11 +1545,11 @@ fn load_durable_projection_with_journal_and_revision(
             && cursor.live_modal_progress_sequence.is_none()
     });
     if !first_failure_candidate
-        && durable_unchanged && previous_journal_pending && !stage_journal_attempted
+        && durable_unchanged && !preparation_changed && previous_journal_pending && !stage_journal_attempted
         && !has_active_task && previous_live_observation_is_empty {
         return Ok(None);
     }
-    if !first_failure_candidate && durable_unchanged && !previous_journal_pending
+    if !first_failure_candidate && durable_unchanged && !preparation_changed && !previous_journal_pending
         && !has_active_task && previous_live_observation_is_empty {
         // RunIntent, catalog identities, lifecycle, start gate, and current
         // session binding were freshly checked above. With no active attempt
@@ -1783,7 +1819,7 @@ fn load_durable_projection_with_journal_and_revision(
             || cursor.live_modal_progress_identity != live_modal_progress_identity
             || cursor.live_modal_progress_sequence != live_modal_progress_sequence
     });
-    if !durable_changed && !live_changed {
+    if !durable_changed && !preparation_changed && !live_changed {
         // Keep the bounded sidecar header fresh, but do not decode CAS outputs
         // or rebuild the read model until a durable or live sequence changes.
         return Ok(None);
@@ -1865,27 +1901,6 @@ fn load_durable_projection_with_journal_and_revision(
             )
         })
     } else { None };
-    let accepted_runtime_problem = if matches!(status, "completed" | "failed" | "cancelled") {
-        latest_state.as_ref().and_then(|output| {
-            accepted
-                .catalog
-                .entries()
-                .iter()
-                .find(|entry| entry.step_id() == output.step_id)
-                .map(|entry| entry.problem().clone())
-        })
-    } else {
-        // A running stage publishes its planned capabilities from the same
-        // accepted problem the worker executes (see `running_runtime_capabilities`).
-        live_observation.as_ref().and_then(|(_, observation)| {
-            accepted
-                .catalog
-                .entries()
-                .iter()
-                .find(|entry| entry.step_id() == observation.header.step_id)
-                .map(|entry| entry.problem().clone())
-        })
-    };
     let latest_total_energy = verified
         .iter()
         .filter_map(|output| match &output.decoded {
@@ -1953,6 +1968,26 @@ fn load_durable_projection_with_journal_and_revision(
             preserve_verified_modal_manifest_refs(&mut stage_execution, &cursor.stage_execution);
         }
     }
+    // Command completion is durable and one-shot. An optional journal scan
+    // can still be pending when the catalog first publishes the failure.
+    if stage_journal.pending && !exit_summaries.is_empty() {
+        for stage in &mut stage_execution.stages {
+            if stage.status != crate::types::StageLifecycleState::Failed
+                || stage.state_transition_reason.is_some()
+            {
+                continue;
+            }
+            let Some(step_id) = stage.stage_id.as_deref() else { continue };
+            let task_id = fullmag_session::task_id_for_study_step(&run_catalog.run_id, step_id)
+                .map_err(|_| ApiError::conflict("invalid failed Study step identity"))?;
+            stage.state_transition_reason = exit_summaries.get(&task_id).cloned();
+        }
+    }
+    let pending_stages = preparation_key.as_ref().map(|_| stage_execution.clone());
+    let failed_preparation = preparation_key.as_ref().map(|key| {
+        preparation_failure::project(&store, &run_catalog, &accepted, key, &mut stage_execution)
+            .map_err(|error| ApiError::conflict(format!("validate preparation failure: {error:#}")))
+    }).transpose()?;
     let command_id = intent
         .specification
         .pointer("/parameters/live_workspace/command_id")
@@ -2007,7 +2042,29 @@ fn load_durable_projection_with_journal_and_revision(
         .as_ref()
         .and_then(|modal| modal.recovery_solution_set_id.clone())
         .or(current_recovery_id);
+    let recovered_compute = crate::live_compute_request::accepted_command_readback(&store, &intent, status)?;
+    // The catalog can publish Failed just before the supervisor releases its
+    // lease. An unavailable journal then leaves a placeholder on the exact
+    // Compute. Never carry it to another attempt, command or live session.
+    let pending_failure = previous_cursor.filter(|cursor| {
+        status == "failed" && cursor.status == "failed" && cursor.stage_journal_pending
+            && cursor_matches_context(cursor, context)
+            && cursor.stage_journal_identity == stage_journal_identity
+    }).and_then(|cursor| {
+        let failed = cursor.stage_execution.stages.iter().find(|stage|
+            stage.status == crate::types::StageLifecycleState::Failed)?;
+        if failed.state_transition_reason.is_some() {
+            return None;
+        }
+        let id = recovered_compute.as_ref().map(|record| &record.command.command_id)
+            .or(command_id.as_ref())?;
+        Some((id.clone(), accepted_command_failure_message(Some(&cursor.stage_execution))))
+    });
     Ok(Some(DurableProjection {
+        preparation_key,
+        previous_preparation_key,
+        failed_preparation,
+        pending_stages,
         requested_device: specification.requested_execution.device.clone(),
         solver_profile,
         run_catalog_revision: run_catalog.revision,
@@ -2022,9 +2079,9 @@ fn load_durable_projection_with_journal_and_revision(
         hysteresis_root,
         accepted_runtime_capabilities: None,
         accepted_runtime_mode: None,
-        accepted_runtime_problem,
         command_id,
-        recovered_compute: crate::live_compute_request::accepted_command_readback(&store, &intent, status)?,
+        recovered_compute,
+        pending_failure,
         preclaim_cancellations,
         resolved_capabilities,
         latest_state,
@@ -2106,6 +2163,19 @@ fn cached_accepted_study_snapshot(
     let snapshot = Arc::new(snapshot);
     *cache = Some(Arc::clone(&snapshot));
     Ok(snapshot)
+}
+
+/// The blocking load returns the exact intent-checked snapshot to this poll.
+/// Borrow its immutable input instead of copying the mesh into every update.
+fn accepted_runtime_problem<'a>(
+    study: Option<&'a fullmag_runtime_control::AcceptedStudySnapshot>,
+    run_id: &str,
+    step_id: &str,
+) -> Option<&'a fullmag_ir::ProblemIR> {
+    let study = study.filter(|study| study.run.intent.run_id == run_id)?;
+    study.catalog.entries().iter()
+        .find(|entry| entry.step_id() == step_id)
+        .map(|entry| entry.problem())
 }
 
 /// Rebuild plan-scoped provider capabilities only after the accepted state has
@@ -2235,6 +2305,8 @@ pub(crate) fn build_terminal_observation_stage_execution(
     let mut details = StageJournalDetailsCache::new();
     for task in &catalog.tasks {
         details.insert(task.task_id.clone(), CachedStageJournalDetails {
+            resource_id: task.resource_id.clone(),
+            genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
             run_id: catalog.run_id.clone(),
             input_fingerprint: task.input_fingerprint.clone(),
             attempt_id: task.attempt_id.clone(),
@@ -3411,6 +3483,103 @@ mod current_scalar_source_identity_tests {
     }
 }
 
+fn stage_failure_summary(reason: &str, lease_token: &str) -> String {
+    let report = reason.split_once(" | stdout:").map_or(reason, |(head, _)| head);
+    let summary = crate::router_v2::handlers::simulation::stage_recovery::worker_failure_summary(
+        report, lease_token,
+    );
+    // An unstructured worker stderr excerpt can contain command lines and paths.
+    if let Some(status) = summary.strip_prefix("accepted worker process failed (") {
+        for prefix in ["signal: 9 (SIGKILL)", "signal: 11 (SIGSEGV)", "signal: 6 (SIGABRT)", "exit status: 137"] {
+            if status.strip_prefix(prefix).is_some_and(|tail| tail.starts_with(')') || tail.starts_with(" (core dumped))")) {
+                return format!("Worker process failed ({prefix}).");
+            }
+        }
+        return "Worker process failed before reporting a solver error.".into();
+    }
+    summary.split_whitespace().map(|word| {
+        let diagnostic = word.split_once('=').is_some_and(|(key, value)| match key {
+            "armijo_device" => matches!(value, "cpu" | "gpu"),
+            "armijo_reason" => matches!(value, "non_descent" | "unchanged" | "uncertain"
+                | "zero_threshold" | "nonfinite" | "insufficient" | "insufficient_decrease"),
+            "accepted_step" | "raw_gradient_restart" | "rejected_attempts" | "renormalized_nodes" =>
+                value.parse::<u64>().is_ok(),
+            "current_torque_apm" | "torque_tolerance_apm" =>
+                value.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0),
+            _ => false,
+        });
+        if word.contains(['/', '\\']) || (word.contains('=') && !diagnostic) {
+            "[redacted]"
+        } else {
+            word
+        }
+    }).collect::<Vec<_>>().join(" ").chars().take(768).collect()
+}
+
+/// Observe diagnostics under the same read fence as the failed catalog. They
+/// cannot establish a lifecycle, an end time, or a verified journal cache hit.
+fn failed_exit_summaries(
+    store: &fullmag_session::SessionStore,
+    catalog: &fullmag_session::FmsRunCatalog,
+) -> std::collections::BTreeMap<String, String> {
+    let Ok(receipts) = store.list_worker_process_exit_receipts(&catalog.run_id) else {
+        return Default::default();
+    };
+    catalog.tasks.iter().filter_map(|task| {
+        let reason = verified_worker_failure(
+            store, &catalog.run_id, task, &receipts, WorkerFailureSource::PendingJournal,
+        )?;
+        Some((task.task_id.clone(), reason))
+    }).collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkerFailureSource {
+    PendingJournal,
+    History,
+}
+
+/// Called under the same read fence as the catalog. Only the historical views
+/// accept wait receipts predating termination_evidence. Neither path treats
+/// supervisor loss, an operator stop or an ambiguous receipt as a solver error.
+pub(crate) fn verified_worker_failure(
+    store: &fullmag_session::SessionStore,
+    run_id: &str,
+    task: &fullmag_session::FmsTaskCatalogEntry,
+    receipts: &[fullmag_session::FmsWorkerProcessExitReceipt],
+    source: WorkerFailureSource,
+) -> Option<String> {
+    use fullmag_session::{FmsResourceLeaseState, FmsTaskLifecycle, FmsWorkerProcessTerminationEvidence};
+    if task.lifecycle != FmsTaskLifecycle::Failed {
+        return None;
+    }
+    let genesis = task.coordinator_genesis.as_ref()?;
+    let mut matching = receipts.iter().filter(|exit| {
+        exit.run_id == run_id && exit.validate_for_task(task).is_ok()
+    });
+    let exit = matching.next()?;
+    if matching.next().is_some() || exit.status_success || exit.stop_requested
+        || exit.lease_token != genesis.lease_token
+    {
+        return None;
+    }
+    match exit.termination_evidence.as_ref() {
+        Some(FmsWorkerProcessTerminationEvidence::WaitStatus) => {}
+        None if matches!(source, WorkerFailureSource::History) => {}
+        _ => return None,
+    }
+    let mut lease = store.read_resource_lease(run_id, &exit.resource_id, &exit.lease_token).ok()??;
+    if lease.state != FmsResourceLeaseState::Released || lease.released_at.is_none() {
+        return None;
+    }
+    // Validate the receipted pre-release identity in memory only.
+    lease.state = FmsResourceLeaseState::Active;
+    lease.released_at = None;
+    exit.validate_for_lease(&lease).ok()?;
+    let reason = stage_failure_summary(exit.failure_reason.as_deref()?, &exit.lease_token);
+    (!reason.is_empty()).then_some(reason)
+}
+
 /// Reuse details only for the same task input, attempt and lifecycle. Durable
 /// entries are immutable; heartbeat revisions must not trigger a full replay.
 fn load_stage_journal_details(
@@ -3458,6 +3627,8 @@ fn load_stage_journal_details(
             }
         }
         details.insert(task.task_id.clone(), CachedStageJournalDetails {
+            resource_id: task.resource_id.clone(),
+            genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
             run_id: catalog.run_id.clone(), input_fingerprint: task.input_fingerprint.clone(),
             attempt_id: task.attempt_id.clone(), ownership_epoch: task.ownership_epoch,
             lifecycle: task.lifecycle, watermark: task.coordinator_watermark,
@@ -3507,6 +3678,8 @@ fn stage_journal_details_for_task(
             || claim.attempt_id.as_str() != attempt_id
             || claim.ownership_epoch.value() != epoch
             || entry.lease_token != claim.lease.lease_token.as_str()
+            || task.resource_id.as_ref().is_some_and(|id| id != &claim.lease.resource_id)
+            || task.coordinator_genesis.as_ref().is_some_and(|g| g.lease_token != entry.lease_token)
             || transition.schema_version != fullmag_application::COORDINATOR_TRANSITION_SCHEMA
             || checkpoint.schema_version != fullmag_application::COORDINATOR_CHECKPOINT_SCHEMA
             || checkpoint.task.run_id != claim.run_id
@@ -3586,7 +3759,7 @@ fn stage_journal_details_for_task(
                     WorkerEvent::Completed { .. } => Some((Life::Succeeded, TaskLife::Succeeded)),
                     WorkerEvent::Stopped => Some((Life::Cancelled, TaskLife::Cancelled)),
                     WorkerEvent::Failed { reason, .. } | WorkerEvent::Rejected { reason } => {
-                        failure_reason = Some(reason.clone());
+                        failure_reason = Some(stage_failure_summary(reason, &entry.lease_token));
                         Some((Life::Failed, TaskLife::Failed))
                     }
                     _ => None,
@@ -5196,7 +5369,7 @@ async fn invalidate_rejected_preparation(
     if matches!(
         error.code.as_deref(),
         Some("accepted_preparation_current_state_changed" | "accepted_preparation_pending"
-            | "accepted_projection_receipt_read_deferred" | "accepted_projection_output_layout_invalid")
+            | "accepted_projection_store_pending" | "accepted_projection_receipt_read_deferred" | "accepted_projection_output_layout_invalid")
     ) {
         return Ok(());
     }
@@ -5271,20 +5444,25 @@ fn validate_live_magnetization_domain(
             ("fdm_multilayer", expected_offset)
         }
         fullmag_ir::BackendPlanIR::Fem(plan)
-            if plan.fe_order == 1
-                && matches!(observation.header.realization.as_str(), "fem_cpu" | "fem_gpu") =>
+            if (plan.fe_order == 1
+                && matches!(observation.header.realization.as_str(), "fem_cpu" | "fem_gpu"))
+                || (plan.is_p2_magnetization() && observation.header.realization == "fem_cpu") =>
         {
             let map = reference
                 .fem_local_node_map
                 .as_ref()
                 .ok_or_else(|| domain_mismatch("accepted live FEM field has no native node-map identity"))?;
-            let node_count = plan.mesh.nodes.len();
+            let node_count = if plan.is_p2_magnetization() {
+                plan.mesh.p2_tet4_dof_count().map_err(domain_mismatch)?
+            } else {
+                plan.mesh.nodes.len()
+            };
             if map.mesh_generation_id.is_empty()
                 || map.node_count != node_count
                 || !fullmag_quantities::is_canonical_sha256(&map.local_node_index_map_sha256)
             {
                 return Err(domain_mismatch(
-                    "accepted live FEM node-map identity does not match the pinned P1 node domain",
+                    "accepted live FEM node-map identity does not match the pinned coefficient domain",
                 ));
             }
             ("fem", node_count)
@@ -5351,6 +5529,11 @@ pub(crate) fn validate_accepted_state_domain(
     match (&execution_plan.backend_plan, backend) {
         (fullmag_ir::BackendPlanIR::Fdm(_), "fdm")
         | (fullmag_ir::BackendPlanIR::FdmMultilayer(_), "fdm_multilayer") => {
+            validate_exact_study_layout(&state.layout, execution_plan)?;
+        }
+        (fullmag_ir::BackendPlanIR::Fem(plan), "fem") if plan.is_p2_magnetization() => {
+            // Validate the complete edge order, topology and material mask
+            // against the pinned plan before taking a display trace.
             validate_exact_study_layout(&state.layout, execution_plan)?;
         }
         (fullmag_ir::BackendPlanIR::Fem(plan), "fem") => {
@@ -5620,19 +5803,24 @@ fn accepted_profile_candidate(
     candidate
 }
 
-async fn validate_observation_publication_candidate(
+fn validate_observation_publication_candidate(
     state: &AppState,
     context: &ProjectionContext,
     display_revision: u64,
     expected: &ProjectionPublicationFence,
 ) -> Result<(), ApiError> {
-    if state.current_display_selection.read().await.revision != display_revision {
+    // The second CAS runs with a shared native observation fence.
+    let busy = |_| ApiError::conflict_with_code(
+        "accepted_projection_store_pending",
+        "live resources are busy during observation validation",
+    );
+    if state.current_display_selection.try_read().map_err(busy)?.revision != display_revision {
         return Err(ApiError::conflict_with_code(
             "accepted_projection_current_state_changed",
             "display selection changed while accepted output was being projected",
         ));
     }
-    let current = state.current_live_state.read().await;
+    let current = state.current_live_state.try_read().map_err(busy)?;
     let snapshot = current
         .as_ref()
         .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
@@ -5646,6 +5834,32 @@ async fn validate_observation_publication_candidate(
     Ok(())
 }
 
+/// A quadratic Bernstein coefficient is a nodal sample only at a vertex.
+/// Keep the original N-coefficient source and its fingerprint in the artifact.
+pub(crate) fn display_trace(layout: &Value, count: usize) -> Result<(usize, std::borrow::Cow<'_, Value>), ApiError> {
+    let Some(space) = layout.get("p2_magnetization") else {
+        return Ok((count, std::borrow::Cow::Borrowed(layout)));
+    };
+    let v = layout["geometry_node_count"].as_u64().and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| domain_mismatch("P2 display trace has no geometric domain"))?;
+    if v == 0 || v >= count || space["vertex_count"].as_u64() != Some(v as u64)
+        || space["edge_count"].as_u64() != Some((count - v) as u64)
+        || space["ordering"] != "vertices_then_mfem_edges" || space["basis"] != "bernstein"
+        || layout["n_nodes"].as_u64() != Some(count as u64)
+        || layout["fe_order"].as_u64() != Some(2)
+    {
+        return Err(domain_mismatch("P2 display trace differs from its verified source"));
+    }
+    let trace = json!({
+        "backend": "fem", "n_nodes": v,
+        "topology_fingerprint": layout["topology_fingerprint"],
+        "sampling": "tet4_vertex_trace", "source_fe_order": 2,
+        "source_coefficient_count": count, "source_map_sha256": space["map_sha256"],
+    });
+    Ok((v, std::borrow::Cow::Owned(trace)))
+}
+
+// Each caller owns an unpublished candidate and must discard it on error.
 fn publish_accepted_live_observation_fields(
     next: &mut crate::types::SessionStateResponse,
     context: &ProjectionContext,
@@ -5662,6 +5876,7 @@ fn publish_accepted_live_observation_fields(
         .as_ref()
         .ok_or_else(|| domain_mismatch("accepted live field payload was not read"))?;
     let frame = accepted_output_frame(next, reference.source_step, reference.source_time_s)?;
+    let (display_count, display_layout) = display_trace(&reference.layout, values.len())?;
     let provenance = json!({
         "source": "accepted_live_observation",
         "run_id": observation.header.run_id,
@@ -5690,8 +5905,8 @@ fn publish_accepted_live_observation_fields(
                 "solver_dt": reference.solver_dt_s,
                 "source_revision": reference.sequence,
                 "carrier_fingerprint": reference.space_fingerprint,
-                "values": values,
-                "layout": reference.layout,
+                "values": &values[..display_count],
+                "layout": display_layout,
                 "provenance": provenance,
                 "observation_frame": frame,
             }),
@@ -5701,9 +5916,17 @@ fn publish_accepted_live_observation_fields(
         if field.quantity_id == "m" || field.layout != reference.layout {
             return Err(domain_mismatch("accepted live quantity carrier differs from magnetization"));
         }
+        let field_values = if display_count < values.len() {
+            if field.n_comp == 0 || values.len().checked_mul(field.n_comp) != Some(field.values.len()) {
+                return Err(domain_mismatch("P2 quantity differs from its coefficient domain"));
+            }
+            &field.values[..display_count * field.n_comp]
+        } else {
+            &field.values[..]
+        };
         fields.insert(field.quantity_id.clone(), json!({
-            "values": field.values, "n_comp": field.n_comp,
-            "layout": field.layout, "carrier_id": field.carrier_id,
+            "values": field_values, "n_comp": field.n_comp,
+            "layout": display_layout, "carrier_id": field.carrier_id,
             "spatial_kind": field.spatial_kind,
             "carrier_fingerprint": reference.space_fingerprint,
             "source_step": reference.source_step, "source_time_seconds": reference.source_time_s,
@@ -5718,7 +5941,7 @@ fn publish_accepted_live_observation_fields(
         .copied()
         .unwrap_or_default()
         .saturating_add(1);
-    crate::session::apply_current_live_accepted_field_frame(
+    crate::session::apply_current_live_field_frame_to_candidate(
         next,
         CurrentLiveFieldFrameRequest {
             session_id: context.session_id.clone(),
@@ -5731,7 +5954,7 @@ fn publish_accepted_live_observation_fields(
             preview_fields: None,
             clear_preview_cache: false,
         },
-        frame,
+        Some(&frame),
     )?;
     Ok(crate::router_v2::handlers::sessions::status::field_revision(next) != field_revision)
 }
@@ -5897,6 +6120,9 @@ async fn apply_projection(
         changed = true;
     }
 
+    changed |= preparation_failure::install(
+        &mut next, projection.failed_preparation.clone(), projection.previous_preparation_key.as_ref(),
+    );
     if crate::session::replace_current_live_stage_execution(
         &mut next,
         projection.stage_execution.clone(),
@@ -6158,7 +6384,7 @@ async fn apply_projection(
                 .copied()
                 .unwrap_or_default()
                 .saturating_add(1);
-            crate::session::apply_current_live_field_frame(
+            crate::session::apply_current_live_field_frame_to_candidate(
                 &mut next,
                 CurrentLiveFieldFrameRequest {
                     session_id: context.session_id.clone(),
@@ -6171,6 +6397,7 @@ async fn apply_projection(
                     preview_fields: None,
                     clear_preview_cache: true,
                 },
+                None,
             )?;
             changed |= crate::router_v2::handlers::sessions::status::field_revision(&next) != field_revision;
         }
@@ -6223,7 +6450,7 @@ async fn apply_projection(
     // only the final identity/revision CAS, terminal command completion, and
     // state pointer swap.
     let transition = state.current_live_session_transition.lock().await;
-    validate_observation_publication_candidate(state, context, display_revision, &publication_fence).await?;
+    validate_observation_publication_candidate(state, context, display_revision, &publication_fence)?;
     let journal_before = state.current_command_journal_revision.load(std::sync::atomic::Ordering::Acquire);
     if let Some(record) = projection.recovered_compute {
         crate::live_command_journal::recover_accepted_compute(state, &next, record).await?;
@@ -6237,6 +6464,7 @@ async fn apply_projection(
             projection.command_id.as_deref(),
             &projection.preclaim_cancellations,
             projection.status,
+            projection.pending_failure.as_ref(),
         )
         .await?;
     }
@@ -6273,13 +6501,13 @@ async fn apply_projection(
                     ).await?;
                     let transition = state.current_live_session_transition.try_lock().map_err(|_| {
                         ApiError::conflict_with_code(
-                            "accepted_projection_current_state_changed",
+                            "accepted_projection_store_pending",
                             "session transition is busy after reading the live observation",
                         )
                     })?;
                     validate_observation_publication_candidate(
                         state, context, display_revision, &publication_fence,
-                    ).await?;
+                    )?;
                     if state.current_command_journal_revision.load(std::sync::atomic::Ordering::Acquire) != journal_after {
                         return Err(ApiError::conflict_with_code(
                             "accepted_projection_current_state_changed",
@@ -6293,10 +6521,32 @@ async fn apply_projection(
         } else {
             (transition, None)
         };
+    // Clearing an old failure must also prove that no newer exit arrived
+    // after the retry. Running and terminal states have their own authority.
+    let preparation_fence = if projection.status == "waiting_for_compute"
+        && (projection.preparation_key.is_some() || projection.previous_preparation_key.is_some())
+    {
+        let root = state.submit_store_root.clone()
+            .ok_or_else(|| ApiError::conflict("preparation projection has no session store"))?;
+        Some(preparation_failure::publication_fence(
+            root, context.run_id.clone(), projection.run_catalog_revision, projection.preparation_key.clone(),
+        ).await?)
+    } else {
+        None
+    };
     let previous = {
-        let mut current = state.current_live_state.write().await;
+        let mut current = if preparation_fence.is_some() || observation_fence.is_some() {
+            // Do not wait on a session reader while holding the store fence.
+            state.current_live_state.try_write().map_err(|_| ApiError::conflict_with_code(
+                "accepted_projection_store_pending",
+                "session state is in use while publishing accepted output",
+            ))?
+        } else {
+            state.current_live_state.write().await
+        };
         std::mem::replace(&mut *current, Some(next))
     };
+    drop(preparation_fence);
     drop(observation_fence);
     if let Some(sample) = scalar_sample {
         crate::queue_current_live_realtime_scalar_sample(state.as_ref(), sample).await?;
@@ -6371,6 +6621,7 @@ async fn apply_projection(
     ).await
 }
 
+// Both callers propagate failure before swapping their private snapshot.
 fn install_verified_output_m(
     snapshot: &mut SessionStateResponse,
     context: &ProjectionContext,
@@ -6379,6 +6630,7 @@ fn install_verified_output_m(
     artifact_revision: u64,
 ) -> Result<(), ApiError> {
     let frame = accepted_output_frame(snapshot, state_output.step, state_output.time_s)?;
+    let (display_count, display_layout) = display_trace(&state_output.layout, state_output.values.len())?;
     let mut fields = crate::types::LatestFields::default();
     fields.insert(
         "m".to_string(),
@@ -6390,15 +6642,15 @@ fn install_verified_output_m(
             "carrier_fingerprint": state_output.space_fingerprint.clone(),
             "accepted_state_ref": output.accepted_state_ref,
             "state_object_ref": output.object_ref,
-            "values": &state_output.values,
-            "layout": state_output.layout.clone(),
+            "values": &state_output.values[..display_count],
+            "layout": display_layout,
             "provenance": state_output.provenance.clone(),
             "observation_frame": frame,
         }),
     );
     let final_generation = snapshot.terminal_field_generations.get(&context.run_id)
         .copied().unwrap_or_default().saturating_add(1);
-    crate::session::apply_current_live_accepted_field_frame(
+    crate::session::apply_current_live_field_frame_to_candidate(
         snapshot,
         CurrentLiveFieldFrameRequest {
             session_id: context.session_id.clone(),
@@ -6414,7 +6666,7 @@ fn install_verified_output_m(
             preview_fields: None,
             clear_preview_cache: true,
         },
-        frame,
+        Some(&frame),
     )?;
     Ok(())
 }
@@ -6442,6 +6694,7 @@ async fn complete_bound_command(
     command_id: Option<&str>,
     preclaim_cancellations: &[(String, String)],
     status: &str,
+    pending_failure: Option<&(String, String)>,
 ) -> Result<(), ApiError> {
     let run_id = snapshot.run.as_ref().map(|run| run.run_id.as_str());
     let completion = match status {
@@ -6451,7 +6704,7 @@ async fn complete_bound_command(
         _ => return Ok(()),
     };
     let failure_message = (completion == crate::types::CommandCompletionState::Failed)
-        .then(|| accepted_command_failure_message(snapshot));
+        .then(|| accepted_command_failure_message(snapshot.stage_execution.as_ref()));
     let completed_at = unix_time_millis_now();
     crate::live_command_journal::mutate(state, snapshot, |records| {
         let mut changed = false;
@@ -6483,8 +6736,21 @@ async fn complete_bound_command(
             let stops_this_run = targets_this_run
                 && record.command.kind == "stop"
                 && matches!(status, "cancelled" | "failed");
-            if (!bound_execution && !bound_stop && !releases_this_run && !stops_this_run)
-                || matches!(
+            if !bound_execution && !bound_stop && !releases_this_run && !stops_this_run {
+                continue;
+            }
+            if record.status == crate::types::CommandLifecycleState::Failed
+                && record.completion_status == Some(crate::types::CommandCompletionState::Failed)
+                && failure_message.is_some() && record.error != failure_message
+                && pending_failure.is_some_and(|(id, prior)| {
+                    id == &record.command.command_id && record.error.as_ref() == Some(prior)
+                })
+            {
+                // Enrich the message only. Completion and its timestamp are final.
+                record.error = failure_message.clone();
+                changed = true;
+            }
+            if matches!(
                     record.status,
                     crate::types::CommandLifecycleState::Completed
                         | crate::types::CommandLifecycleState::Failed
@@ -6513,8 +6779,8 @@ async fn complete_bound_command(
     .await
 }
 
-fn accepted_command_failure_message(snapshot: &SessionStateResponse) -> String {
-    let failed_stage = snapshot.stage_execution.as_ref().and_then(|execution| {
+fn accepted_command_failure_message(execution: Option<&crate::types::StageExecutionState>) -> String {
+    let failed_stage = execution.and_then(|execution| {
         execution.stages.iter().enumerate().find(|(_, stage)| {
             stage.status == crate::types::StageLifecycleState::Failed
         })
@@ -6525,10 +6791,10 @@ fn accepted_command_failure_message(snapshot: &SessionStateResponse) -> String {
             .unwrap_or_else(|| format!("stage {}", index + 1));
         let cause = stage.state_transition_reason.as_deref()
             .filter(|reason| !reason.trim().is_empty())
-            .unwrap_or("no failure detail was published");
+            .unwrap_or("no verified failure detail is available");
         let cause = cause.split_whitespace().collect::<Vec<_>>().join(" ");
         format!("Stage {stage_id} failed: {}", cause.chars().take(768).collect::<String>())
-    }).unwrap_or_else(|| "Accepted Study execution failed; no stage detail was published".into());
+    }).unwrap_or_else(|| "Accepted Study execution failed. No verified stage detail is available.".into());
     detail
 }
 
@@ -6544,6 +6810,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn p2_display_trace_preserves_source_and_never_treats_edge_controls_as_samples() {
+        let mut layout = serde_json::json!({
+            "backend": "fem", "geometry_node_count": 4, "n_nodes": 10, "fe_order": 2,
+            "p2_magnetization": {"vertex_count": 4, "edge_count": 6,
+                "ordering": "vertices_then_mfem_edges", "basis": "bernstein"},
+        });
+        let (count, trace) = super::display_trace(&layout, 10).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(trace["source_coefficient_count"], 10);
+        assert_eq!(layout["n_nodes"], 10);
+        assert!(super::display_trace(&layout, 9).is_err());
+        layout["p2_magnetization"]["ordering"] = serde_json::json!("unknown");
+        assert!(super::display_trace(&layout, 10).is_err());
+        let p1 = serde_json::json!({"backend": "fem", "fe_order": 1, "n_nodes": 4});
+        assert_eq!(super::display_trace(&p1, 4).unwrap().1.as_ref(), &p1);
+    }
+
+    #[test]
     fn retryable_store_contention_keeps_the_normal_live_poll_period() {
         let busy = ApiError::with_status_and_code(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -6551,6 +6835,10 @@ mod tests {
             "writer holds the session store",
         );
         assert_eq!(projection_deferral_backoff(&busy, 20), Duration::ZERO);
+        let publication = crate::live_scene_preparation::preparation_publication_error(
+            anyhow::Error::new(fullmag_session::StoreWriterBusy),
+        );
+        assert_eq!(projection_deferral_backoff(&publication, 20), Duration::ZERO);
 
         let awaiting_preparation = ApiError::with_status_and_code(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -7153,6 +7441,7 @@ mod tests {
 
     fn pending_cursor(context: &ProjectionContext, projection: &DurableProjection) -> ProjectionCursor {
         ProjectionCursor {
+            preparation_key: projection.preparation_key.clone(),
             api_instance_id: context.api_instance_id.clone(), session_id: context.session_id.clone(),
             session_epoch: context.session_epoch, scene_revision: context.scene_revision,
             execution_input_sha256: context.execution_input.as_ref().map(|v| v.sha256.clone()),
@@ -7167,7 +7456,8 @@ mod tests {
             live_field_sequence: projection.live_field_sequence,
             live_modal_progress_identity: projection.live_modal_progress_identity.clone(),
             live_modal_progress_sequence: projection.live_modal_progress_sequence,
-            stage_execution: projection.stage_execution.clone(), stage_journal_details: projection.stage_journal_details.clone(),
+            stage_execution: projection.pending_stages.as_ref().unwrap_or(&projection.stage_execution).clone(),
+            stage_journal_details: projection.stage_journal_details.clone(),
             stage_journal_pending: projection.stage_journal_pending, stage_journal_identity: projection.stage_journal_identity.clone(),
             stage_journal_retry_after: Some(Instant::now() + Duration::from_secs(30)),
             stage_journal_retry_delay: Duration::from_secs(30),
@@ -7525,6 +7815,8 @@ mod tests {
         let enriched = load_durable_projection_with_journal(store.root(), &context, Some(&cursor), &mut cache,
             &mut |_, catalog, _| Ok(StageJournalCapture { pending: false,
                 details: catalog.tasks.iter().map(|task| (task.task_id.clone(), CachedStageJournalDetails {
+                    resource_id: task.resource_id.clone(),
+                    genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
                     run_id: catalog.run_id.clone(), input_fingerprint: task.input_fingerprint.clone(),
                     attempt_id: task.attempt_id.clone(), ownership_epoch: task.ownership_epoch,
                     lifecycle: task.lifecycle, watermark: task.coordinator_watermark,
@@ -7534,6 +7826,25 @@ mod tests {
         assert_eq!(enriched.run_catalog_revision, catalog.revision);
         assert!(enriched.stage_execution.stages.iter().all(|stage| stage.completed_at_unix_ms == Some(2000)));
         assert_eq!(enriched.status, "completed");
+    }
+
+    #[test]
+    fn projected_problem_borrows_the_cached_run_and_exact_step() {
+        let (_directory, store, context, _catalog) =
+            accepted_projection_fixture(None, &["step:first", "step:second"], false);
+        let mut cache = None;
+        load_durable_projection(store.root(), &context, None, &mut cache).unwrap().unwrap();
+        let study = cache.as_deref().unwrap();
+        let entry = study.catalog.entries().iter()
+            .find(|entry| entry.step_id() == "step:second").unwrap();
+        let lookup = |run: &str, step: &str| accepted_runtime_problem(Some(study), run, step);
+        assert!(std::ptr::eq(
+            lookup(&context.run_id, "step:second").unwrap(),
+            entry.problem(),
+        ));
+        assert!(lookup("another-run", "step:second").is_none());
+        assert!(lookup(&context.run_id, "step:missing").is_none());
+        assert!(accepted_runtime_problem(None, &context.run_id, "step:second").is_none());
     }
 
     #[test]
@@ -7634,6 +7945,38 @@ mod tests {
             *wrong.pointer_mut(pointer).unwrap() = value;
             assert!(!displays_current_step_input(&wrong, &workspace, &header, "grid"), "{pointer}");
         }
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_preparation_publication_keeps_m_but_invalid_proof_clears_it() {
+        let (_directory, store, context, _catalog) =
+            accepted_projection_fixture(None, &["step:run"], false);
+        let state = projection_workspace(&context).await;
+        let field = json!({"values": [[1.0, 0.0, 0.0]], "provenance": {"source": "prepared"}});
+        state.current_live_state.write().await.as_mut().unwrap()
+            .latest_fields.insert("m".into(), field.clone());
+        let reader = store.read_transaction().unwrap();
+        let conflict = store.write_transaction().err().unwrap().context("commit stage receipt");
+        let pending = crate::live_scene_preparation::preparation_publication_error(conflict);
+        assert_eq!(pending.code.as_deref(), Some("accepted_projection_store_pending"));
+        assert_eq!(pending.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        drop(reader);
+        invalidate_rejected_preparation(&state, &context, &pending).await.unwrap();
+        assert_eq!(state.current_live_state.read().await.as_ref().unwrap().latest_fields.get("m"),
+                   Some(&field));
+        let io = crate::live_scene_preparation::preparation_publication_error(
+            anyhow::Error::new(std::io::Error::from_raw_os_error(12)),
+        );
+        assert_eq!(io.code.as_deref(), Some("accepted_projection_store_pending"));
+        invalidate_rejected_preparation(&state, &context, &io).await.unwrap();
+        assert_eq!(state.current_live_state.read().await.as_ref().unwrap().latest_fields.get("m"),
+                   Some(&field));
+        let corrupt = crate::live_scene_preparation::preparation_publication_error(
+            anyhow::anyhow!("session store writer is busy"),
+        );
+        assert_eq!(corrupt.status, axum::http::StatusCode::CONFLICT);
+        invalidate_rejected_preparation(&state, &context, &corrupt).await.unwrap();
+        assert!(state.current_live_state.read().await.as_ref().unwrap().latest_fields.get("m").is_none());
     }
 
     #[tokio::test]
@@ -7808,6 +8151,24 @@ mod tests {
             assert_eq!(snapshot.latest_scalar_source.as_ref().unwrap().series.as_ref().unwrap().identity, previous);
         }
         assert!(projection.preferred_live_observation().is_some());
+        {
+            // The private candidate already owns this String. A second snapshot
+            // clone would allocate a different buffer while the first is live.
+            let mut candidate = state.current_live_state.read().await.as_ref().unwrap().clone();
+            assert!(!candidate.session.session_id.is_empty());
+            let session_id_storage = candidate.session.session_id.as_ptr();
+            for (observation, include_m) in [
+                (projection.preferred_live_observation().unwrap(), true),
+                (projection.retained_live_fields.as_ref().unwrap(), false),
+            ] {
+                publish_accepted_live_observation_fields(
+                    &mut candidate, &context, observation, include_m,
+                ).unwrap();
+                assert_eq!(candidate.session.session_id.as_ptr(), session_id_storage);
+            }
+            assert_eq!(candidate.latest_fields.get("m").unwrap()["source_step"], 1);
+            assert_eq!(candidate.latest_fields.get("H_demag").unwrap()["source_step"], 0);
+        }
 
         // A scalar-only ordinary header can be the first observation the API
         // reads after the worker has retained a field-bearing frame. Keep the
@@ -8628,6 +8989,8 @@ mod tests {
         task.attempt_id = Some("attempt-timing".into());
         task.ownership_epoch = Some(1);
         let cached = CachedStageJournalDetails {
+            resource_id: task.resource_id.clone(),
+            genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
             run_id: catalog.run_id.clone(),
             input_fingerprint: task.input_fingerprint.clone(),
             attempt_id: task.attempt_id.clone(),
@@ -8875,6 +9238,34 @@ mod tests {
     }
 
     #[test]
+    fn accepted_stage_rejects_a_self_consistent_event_from_another_resource_or_genesis() {
+        let (application, mut task) = timing_task(fullmag_session::FmsTaskLifecycle::Failed);
+        let entry = timing_event(&application, fullmag_application::WorkerEvent::Failed {
+            retryable: false, reason: "worker: RunError: solver error".into(),
+        }, 3, 4000);
+        let parse = |task: &fullmag_session::FmsTaskCatalogEntry| {
+            stage_journal_details_for_task("run-timing", task, std::slice::from_ref(&entry))
+        };
+        task.resource_id = Some("cpu-timing".into());
+        assert_eq!(parse(&task).unwrap().reason.as_deref(), Some("solver error"));
+        task.resource_id = Some("foreign-resource".into());
+        assert!(parse(&task).is_err());
+        task.resource_id = Some("cpu-timing".into());
+        let owner = json!({
+            "run_id": "run-timing", "task_id": task.task_id,
+            "attempt_id": entry.attempt_id, "ownership_epoch": entry.ownership_epoch,
+            "lease": {"lease_token": "foreign-lease", "heartbeat_sequence": 0}
+        });
+        task.coordinator_genesis = Some(fullmag_session::FmsCoordinatorGenesis::new(
+            "run-timing", &task.task_id, &entry.attempt_id, entry.ownership_epoch,
+            "foreign-lease", 0,
+            json!({"schema_version":"coordinator_checkpoint.v1", "command_sequence":0,
+                "event_sequence":0, "claim":owner, "task":owner}),
+        ).unwrap());
+        assert!(parse(&task).is_err());
+    }
+
+    #[test]
     fn accepted_stage_times_reject_crossed_envelope_checkpoint_and_journal_fences() {
         let (application, task) = timing_task(fullmag_session::FmsTaskLifecycle::Running);
         let entry = timing_event(
@@ -8984,6 +9375,8 @@ mod tests {
         task.attempt_id = Some("attempt-timing".into());
         task.ownership_epoch = Some(1);
         let cached = CachedStageJournalDetails {
+            resource_id: task.resource_id.clone(),
+            genesis_digest: task.coordinator_genesis.as_ref().map(|g| g.checkpoint_sha256.clone()),
             run_id: catalog.run_id.clone(),
             input_fingerprint: task.input_fingerprint.clone(),
             attempt_id: task.attempt_id.clone(),
@@ -9007,13 +9400,14 @@ mod tests {
         );
         let pending = load_stage_journal_details(&store, &catalog, None).unwrap();
         assert!(pending.pending && pending.details.is_empty());
-        for key in ["run", "fingerprint", "attempt", "epoch", "lifecycle", "watermark"] {
+        for key in ["run", "fingerprint", "attempt", "epoch", "resource", "lifecycle", "watermark"] {
             let mut changed = catalog.clone();
             match key {
                 "run" => changed.run_id = "different-run".into(),
                 "fingerprint" => changed.tasks[0].input_fingerprint = "b".repeat(64),
                 "attempt" => changed.tasks[0].attempt_id = Some("next-attempt".into()),
                 "epoch" => changed.tasks[0].ownership_epoch = Some(2),
+                "resource" => changed.tasks[0].resource_id = Some("foreign-resource".into()),
                 "watermark" => changed.tasks[0].coordinator_watermark = Some(fullmag_session::FmsCoordinatorWatermark {
                     command_sequence: 1, event_sequence: 1 }),
                 _ => changed.tasks[0].lifecycle = fullmag_session::FmsTaskLifecycle::Succeeded,
@@ -9021,6 +9415,154 @@ mod tests {
             let invalidated = load_stage_journal_details(&store, &changed, Some(&previous)).unwrap();
             assert!(invalidated.pending && invalidated.details.is_empty(), "{key}");
         }
+    }
+
+    #[tokio::test]
+    async fn failed_native_preparation_surfaces_and_retries_without_a_catalog_change() {
+        use fullmag_application::{ProjectEnvelope, ProjectId, ProjectSnapshot, RunIntent};
+        use fullmag_session::{FmsPreparationRetryDecision, FMS_PREPARATION_RETRY_DECISION_SCHEMA};
+        use crate::types::StageLifecycleState;
+
+        use fullmag_ir::{FemConnectivityIR, FemFacetConnectivityIR, FemMeshAssetIR, GeometryAssetsIR, MeshIR};
+        let mut fixture: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runtime/accepted-fem-preparation-run-v2.json"
+        ))).unwrap();
+        // Inline structural mesh; no file reads, runtime session, or solver execution.
+        fixture["study_problem_catalog"]["entries"][0]["problem"]["geometry_assets"] =
+            serde_json::to_value(GeometryAssetsIR {
+                fem_mesh_assets: vec![FemMeshAssetIR {
+                    geometry_name: "strip".into(),
+                    mesh_source: None,
+                    mesh: Some(MeshIR {
+                        mesh_name: "identity-fixture".into(),
+                        nodes: vec![
+                            [0.0, 0.0, 0.0],
+                            [1e-9, 0.0, 0.0],
+                            [0.0, 1e-9, 0.0],
+                            [0.0, 0.0, 1e-9],
+                        ],
+                        cells: FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+                        element_markers: vec![1],
+                        facets: FemFacetConnectivityIR::empty(),
+                        ..Default::default()
+                    }),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        // Keep this structural identity fixture below the inline mesh exchange limit.
+        fixture["study_problem_catalog"]["entries"][0]["problem"]["study"]["dynamics"]
+            ["fixed_timestep"] = serde_json::json!(1e-15);
+        let study: fullmag_authoring::StudyPlan =
+            serde_json::from_value(fixture["study_plan"].clone()).unwrap();
+        let problems: fullmag_plan::StudyProblemCatalog =
+            serde_json::from_value(fixture["study_problem_catalog"].clone()).unwrap();
+        let mut intent: RunIntent = serde_json::from_value(fixture["run_intent"].clone()).unwrap();
+        let project_id = ProjectId::parse("project-submit").unwrap();
+        let definition = ProjectEnvelope::blank(project_id.clone(), "Fixture").unwrap();
+        let spec = &mut intent.specification;
+        spec.snapshot = ProjectSnapshot::from_envelope(&definition).unwrap();
+        spec.study.plan_sha256 = study.canonical_sha256().unwrap();
+        spec.study_catalog_sha256 =
+            fullmag_session::canonical_json_sha256(&serde_json::to_value(&problems).unwrap());
+        let context = ProjectionContext {
+            api_instance_id: "api-prep".into(), session_id: "session-prep".into(),
+            session_epoch: 2, scene_revision: 3, execution_input: None,
+            run_id: spec.run_id.as_str().into(), allow_api_instance_rebind: false,
+        };
+        spec.parameters = json!({"live_workspace": {
+            "api_instance_id": context.api_instance_id, "session_id": context.session_id,
+            "session_epoch": context.session_epoch, "scene_revision": context.scene_revision,
+            "command_id": "compute-exact",
+        }});
+        let directory = tempfile::tempdir().unwrap();
+        let store = fullmag_session::SessionStore::open(directory.path().join("store")).unwrap();
+        crate::run_intent_persistence::commit_validated_run_intent(
+            &store, &intent, &definition, &study, &problems, &Default::default(),
+        ).unwrap();
+        let run_id = context.run_id.as_str();
+        let catalog = crate::run_intent_persistence::materialize_accepted_run_catalog(
+            &store, run_id, &project_id,
+        ).unwrap();
+        let task = &catalog.tasks[0];
+        let mut cache = None;
+        let pending = load_durable_projection(store.root(), &context, None, &mut cache)
+            .unwrap().unwrap();
+        let before = pending_cursor(&context, &pending);
+        assert_eq!(before.stage_execution.stage_statuses, [StageLifecycleState::Pending]);
+        crate::development_accepted_restore::tests::commit_failed_preparation(
+            &store, run_id, &task.task_id,
+        );
+        assert_eq!(store.read_run_catalog(run_id).unwrap().as_ref(), Some(&catalog));
+        let owner = std::fs::read(store.root().join("WRITER.owner.json")).unwrap();
+        let failed = load_durable_projection(store.root(), &context, Some(&before), &mut cache)
+            .unwrap().expect("a finalized preparation failure changes an otherwise idle projection");
+        assert_eq!(failed.status, pending.status);
+        assert_eq!(failed.command_id.as_deref(), Some("compute-exact"));
+        assert_eq!(failed.stage_execution.stage_statuses, [StageLifecycleState::Failed]);
+        let stage = &failed.stage_execution.stages[0];
+        assert_eq!(stage.stage_id.as_deref(), Some(study.steps[0].step_id.as_str()));
+        assert!(stage.state_transition_reason.as_deref().unwrap().contains("fixture failure"));
+        assert!(stage.applied_step.is_none() && stage.completed_step.is_none());
+        let observed = pending_cursor(&context, &failed);
+        assert_eq!(observed.stage_execution.stage_statuses, [StageLifecycleState::Pending]);
+        let mut state = projection_workspace(&context).await;
+        Arc::get_mut(&mut state).unwrap().submit_store_root = Some(store.root().to_path_buf());
+        state.current_command_ledger.lock().await.push_back(serde_json::from_value(json!({
+            "command":{"seq":1,"command_id":"compute-exact","kind":"solve","created_at_unix_ms":1},
+            "status":"accepted"
+        })).unwrap());
+        apply_projection(&state, &context, failed.clone()).await.unwrap();
+        use crate::router_v2::handlers::simulation::runtime::{get_simulation_preparation, get_solver_status};
+        let prep = get_simulation_preparation(axum::extract::State(state.clone())).await.unwrap().0;
+        assert_eq!(prep.preparation_id, "prep-attempt-r0-first");
+        assert!(prep.receipt.is_none());
+        assert_eq!(prep.failure.unwrap().error_code, "accepted_preparation_process_failed");
+        let solver = get_solver_status(axum::extract::State(state.clone())).await.unwrap().0;
+        assert!(solver.warnings.iter().any(|message| message.contains("Preparation failed")));
+        assert_eq!(state.current_command_ledger.lock().await.back().unwrap().status,
+            crate::types::CommandLifecycleState::Accepted);
+        assert!(load_durable_projection(store.root(), &context, Some(&observed), &mut cache)
+            .unwrap().is_none());
+        assert_eq!(std::fs::read(store.root().join("WRITER.owner.json")).unwrap(), owner);
+
+        store.commit_preparation_retry_decision(&FmsPreparationRetryDecision {
+            schema_version: FMS_PREPARATION_RETRY_DECISION_SCHEMA.into(),
+            decision_id: "retry-exact".into(), run_id: run_id.into(), task_id: task.task_id.clone(),
+            failed_preparation_attempt_id: "prep-attempt-r0-first".into(),
+            retry_sequence: 1, max_attempts: 2, reason: "operator approved retry".into(),
+            created_at: chrono::Utc::now(),
+        }).unwrap();
+        assert_eq!(store.read_run_catalog(run_id).unwrap().as_ref(), Some(&catalog));
+        let retried = load_durable_projection(store.root(), &context, Some(&observed), &mut cache)
+            .unwrap().expect("an explicit retry clears the previous attempt without a new run");
+        assert_eq!(retried.status, pending.status);
+        assert_eq!(retried.stage_execution.stage_statuses, [StageLifecycleState::Pending]);
+        // A delayed poll must not put the old attempt back after retry.
+        let stale = apply_projection(&state, &context, failed).await.unwrap_err();
+        assert_eq!(stale.code.as_deref(), Some("accepted_projection_store_pending"));
+        apply_projection(&state, &context, retried.clone()).await.unwrap();
+        let solver = get_solver_status(axum::extract::State(state.clone())).await.unwrap().0;
+        assert!(!solver.warnings.iter().any(|message| message.contains("Preparation failed")));
+        assert_eq!(retried.stage_execution.stages[0].state_transition_reason,
+            pending.stage_execution.stages[0].state_transition_reason);
+        // A retry can itself fail before the observer publishes its prior
+        // clear. Both transitions leave RunCatalog and artifacts unchanged.
+        let after_retry = pending_cursor(&context, &retried);
+        crate::development_accepted_restore::tests::fail_preparation_attempt(
+            &store, run_id, &task.task_id, 1,
+        );
+        let second = load_durable_projection(store.root(), &context, Some(&after_retry), &mut cache)
+            .unwrap().expect("observe the next failed preparation");
+        apply_projection(&state, &context, second).await.unwrap();
+        let stale_clear = apply_projection(&state, &context, retried).await.unwrap_err();
+        assert_eq!(stale_clear.code.as_deref(), Some("accepted_projection_store_pending"));
+        let live = state.current_live_state.read().await;
+        let live = live.as_ref().unwrap();
+        assert_eq!(live.simulation_preparation.as_ref().unwrap().preparation_id,
+            "prep-attempt-r1-second");
+        assert_eq!(live.stage_execution.as_ref().unwrap().stage_statuses, [StageLifecycleState::Failed]);
     }
 
     #[test]
@@ -9170,6 +9712,176 @@ mod tests {
         assert!(store.read_artifact_catalog(&context.run_id).unwrap().is_none());
     }
 
+    #[test]
+    fn task_failure_preserves_each_native_armijo_reason_and_hides_unknown_values() {
+        // Keep this vocabulary aligned with backends/fem/src/armijo_failure.hpp.
+        for reason in ["unchanged", "nonfinite", "zero_threshold", "non_descent", "uncertain", "insufficient"] {
+            let code = format!("armijo_reason={reason}");
+            assert_eq!(stage_failure_summary(&code, "private-lease"), code);
+        }
+        assert_eq!(stage_failure_summary("armijo_reason=secret", "private-lease"), "[redacted]");
+    }
+
+    #[test]
+    fn task_failure_keeps_numeric_armijo_evidence_but_hides_unrelated_parameters() {
+        let message = stage_failure_summary(
+            "worker: RunError: PG-BB failed armijo_device=cpu accepted_step=22 armijo_reason=non_descent current_torque_apm=0.0277 torque_tolerance_apm=3e-3 raw_gradient_restart=1 rejected_attempts=42 renormalized_nodes=13454 renormalized_nodes=private secret=value file=/private",
+            "lease-current",
+        );
+        assert_eq!(message, "PG-BB failed armijo_device=cpu accepted_step=22 armijo_reason=non_descent current_torque_apm=0.0277 torque_tolerance_apm=3e-3 raw_gradient_restart=1 rejected_attempts=42 renormalized_nodes=13454 [redacted] [redacted] [redacted]");
+    }
+
+    #[test]
+    fn task_failure_verified_journal_suppresses_private_worker_evidence() {
+        let (application, task) = timing_task(fullmag_session::FmsTaskLifecycle::Failed);
+        let token = application.claim.as_ref().unwrap().lease.lease_token.as_str();
+        let event = timing_event(&application, fullmag_application::WorkerEvent::Failed {
+            retryable: true,
+            reason: format!(
+                "private worker preamble: RunError: solver failed {token} /private/input.py | stdout: private output",
+            ),
+        }, 3, 4000);
+        let details = stage_journal_details_for_task("run-timing", &task, &[event]).unwrap();
+        assert_eq!(details.reason.as_deref(),
+            Some("solver failed [redacted lease token] [redacted]"));
+        assert_eq!(details.completed_at_unix_ms, Some(4000));
+    }
+
+    #[tokio::test]
+    async fn task_failure_pending_journal_uses_only_the_released_current_exit() {
+        use fullmag_session::*;
+        let (_dir, store, context, mut catalog) =
+            accepted_projection_fixture(None, &["step:run"], false);
+        let task = &mut catalog.tasks[0];
+        task.lifecycle = FmsTaskLifecycle::Failed;
+        task.readiness = FmsTaskReadiness::Ready;
+        task.attempt_id = Some("attempt-failed".into());
+        task.ownership_epoch = Some(2);
+        task.resource_id = Some("cpu-1".into());
+        task.coordinator_watermark = Some(FmsCoordinatorWatermark {
+            command_sequence: 176, event_sequence: 176,
+        });
+        let owner = json!({
+            "run_id": context.run_id, "task_id": task.task_id,
+            "attempt_id": "attempt-failed", "ownership_epoch": 2,
+            "lease": {"lease_token": "private-lease", "heartbeat_sequence": 0}
+        });
+        task.coordinator_genesis = Some(FmsCoordinatorGenesis::new(
+            &context.run_id, &task.task_id, "attempt-failed", 2, "private-lease", 0,
+            json!({"schema_version":"coordinator_checkpoint.v1", "command_sequence":0,
+                "event_sequence":0, "claim":owner, "task":owner}),
+        ).unwrap());
+        catalog.revision += 1;
+        let root = store.root().join("runs").join(&context.run_id);
+        let exits = root.join("worker_process_exit_receipts");
+        let leases = root.join("resource_leases/cpu-1");
+        std::fs::create_dir_all(&exits).unwrap();
+        std::fs::create_dir_all(&leases).unwrap();
+        let now = chrono::Utc::now();
+        let lease = FmsResourceLease {
+            schema_version: FMS_RESOURCE_LEASE_SCHEMA.into(),
+            run_id: context.run_id.clone(), task_id: task.task_id.clone(),
+            resource_id: "cpu-1".into(), attempt_id: "attempt-failed".into(),
+            ownership_epoch: 2, lease_token: "private-lease".into(),
+            kind: FmsResourceKind::Cpu, budget: FmsResourceBudget {
+                cpu_millis: 100, memory_bytes: 1024, gpu_memory_bytes: 0, storage_bytes: 1024,
+            },
+            state: FmsResourceLeaseState::Released, acquired_at: now, heartbeat_at: now,
+            heartbeat_sequence: 173, released_at: Some(now), host_launch_binding: None,
+        };
+        let exit = FmsWorkerProcessExitReceipt {
+            schema_version: FMS_WORKER_PROCESS_EXIT_RECEIPT_SCHEMA.into(),
+            receipt_id: "worker-process-exit-current".into(), run_id: context.run_id.clone(),
+            task_id: task.task_id.clone(), attempt_id: "attempt-failed".into(),
+            ownership_epoch: 2, resource_id: "cpu-1".into(), lease_token: "private-lease".into(),
+            lease_heartbeat_sequence: 173, process_id: 7, process_start_token: None,
+            termination_evidence: Some(FmsWorkerProcessTerminationEvidence::WaitStatus),
+            status_success: false, exit_code: Some(1), timed_out: false,
+            stop_requested: false, observed_at: now,
+            failure_reason: Some(concat!(
+                "accepted worker process failed (exit status: 1): private preamble: RunError: ",
+                "Poisson demag operator dependencies changed (private-lease)",
+                "; native GPU evidence: private evidence | stdout: private output",
+            ).into()),
+        };
+        catalog.validate().unwrap();
+        std::fs::write(root.join("run_catalog.json"), serde_json::to_vec(&catalog).unwrap()).unwrap();
+        std::fs::write(leases.join("private-lease.json"), serde_json::to_vec(&lease).unwrap()).unwrap();
+        let save = |receipt: &FmsWorkerProcessExitReceipt| {
+            std::fs::write(exits.join(format!("{}.json", receipt.receipt_id)),
+                serde_json::to_vec(receipt).unwrap()).unwrap();
+        };
+        let load_with_cursor = |cursor: Option<&ProjectionCursor>| load_durable_projection_with_journal(
+            store.root(), &context, cursor, &mut None, &mut |store, expected, previous| {
+                let _writer = store.write_transaction().unwrap();
+                load_stage_journal_details(store, expected, previous)
+            }).unwrap().unwrap();
+        let load = || load_with_cursor(None);
+        for change in 0..5 {
+            let mut foreign = exit.clone();
+            match change {
+                0 => foreign.attempt_id = "earlier-attempt".into(),
+                1 => foreign.ownership_epoch = 1,
+                2 => foreign.lease_token = "another-lease".into(),
+                3 => foreign.lease_heartbeat_sequence -= 1,
+                _ => foreign.stop_requested = true,
+            }
+            save(&foreign);
+            assert!(load().stage_execution.stages[0].state_transition_reason.is_none());
+        }
+        save(&exit);
+        let projection = load();
+        assert!(projection.stage_journal_pending && projection.stage_journal_details.is_empty());
+        assert_eq!(projection.stage_execution.stages[0].completed_at_unix_ms, None);
+        let state = projection_workspace(&context).await;
+        state.current_command_ledger.lock().await.push_back(serde_json::from_value(json!({
+            "command":{"seq":1,"command_id":"live-preparation-mesh-command","kind":"solve",
+                "created_at_unix_ms":1}, "status":"running"
+        })).unwrap());
+        apply_projection(&state, &context, projection).await.unwrap();
+        assert_eq!(state.current_command_ledger.lock().await[0].error.as_deref(),
+            Some("Stage step:run failed: Poisson demag operator dependencies changed ([redacted lease token])"));
+        // The supervisor writes Failed and releases the lease separately.
+        // Capture the first snapshot between those transactions.
+        let mut active = lease.clone();
+        active.state = FmsResourceLeaseState::Active;
+        active.released_at = None;
+        let path = leases.join("private-lease.json");
+        std::fs::write(&path, serde_json::to_vec(&active).unwrap()).unwrap();
+        let pending = load();
+        let mut cursor = pending_cursor(&context, &pending);
+        cursor.stage_journal_retry_after = None;
+        let state = projection_workspace(&context).await;
+        state.current_command_ledger.lock().await.push_back(serde_json::from_value(json!({
+            "command":{"seq":1,"command_id":"live-preparation-mesh-command","kind":"solve",
+                "created_at_unix_ms":1}, "status":"running"
+        })).unwrap());
+        apply_projection(&state, &context, pending).await.unwrap();
+        let completed = {
+            let ledger = state.current_command_ledger.lock().await;
+            assert_eq!(ledger[0].error.as_deref(),
+                Some("Stage step:run failed: no verified failure detail is available"));
+            ledger[0].completed_at_unix_ms.unwrap()
+        };
+        std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+        let mut other = cursor.clone();
+        other.stage_journal_identity = "another-attempt".into();
+        assert!(load_with_cursor(Some(&other)).pending_failure.is_none());
+        let enriched = load_with_cursor(Some(&cursor));
+        apply_projection(&state, &context, enriched).await.unwrap();
+        {
+            let ledger = state.current_command_ledger.lock().await;
+            assert_eq!(ledger[0].error.as_deref(),
+                Some("Stage step:run failed: Poisson demag operator dependencies changed ([redacted lease token])"));
+            assert_eq!(ledger[0].completed_at_unix_ms, Some(completed));
+            assert_eq!(ledger[0].status, crate::types::CommandLifecycleState::Failed);
+        }
+        let mut duplicate = exit;
+        duplicate.receipt_id = "worker-process-exit-duplicate".into();
+        save(&duplicate);
+        assert!(load().stage_execution.stages[0].state_transition_reason.is_none());
+    }
+
     #[tokio::test]
     async fn failed_run_without_outputs_completes_only_its_bound_command() {
         let (directory, store, context, mut catalog) = preclaim_cancelled_fixture();
@@ -9222,7 +9934,7 @@ mod tests {
             assert_eq!(ledger[0].status, crate::types::CommandLifecycleState::Failed);
             assert_eq!(ledger[0].completion_status, Some(crate::types::CommandCompletionState::Failed));
             assert_eq!(ledger[0].error.as_deref(), Some(
-                "Stage step:run failed: no failure detail was published",
+                "Stage step:run failed: no verified failure detail is available",
             ));
             assert!(ledger.iter().skip(1).all(|record|
                 record.status == crate::types::CommandLifecycleState::Running));
@@ -9500,7 +10212,7 @@ mod tests {
             })).unwrap());
         }
 
-        complete_bound_command(&state, &snapshot, None, &[], "failed").await.unwrap();
+        complete_bound_command(&state, &snapshot, None, &[], "failed", None).await.unwrap();
 
         let ledger = state.current_command_ledger.lock().await;
         assert_eq!(ledger[0].status, crate::types::CommandLifecycleState::Failed);
@@ -9525,12 +10237,12 @@ mod tests {
             vec![proof(&snapshot.session.run_id, "task-a"), proof("other-run", "task-b")],
         ] {
             complete_bound_command(&state, &snapshot, Some("live-preparation-mesh-command"),
-                &proofs, "cancelled").await.unwrap();
+                &proofs, "cancelled", None).await.unwrap();
             assert_eq!(state.current_command_ledger.lock().await[0].status,
                 crate::types::CommandLifecycleState::Accepted);
         }
         complete_bound_command(&state, &snapshot, Some("live-preparation-mesh-command"),
-            &[proof(&snapshot.session.run_id, "task-a")], "cancelled").await.unwrap();
+            &[proof(&snapshot.session.run_id, "task-a")], "cancelled", None).await.unwrap();
         assert_eq!(state.current_command_ledger.lock().await[0].completion_status,
             Some(crate::types::CommandCompletionState::Cancelled));
     }
@@ -9795,6 +10507,7 @@ mod tests {
             allow_api_instance_rebind: false,
         };
         let previous = ProjectionCursor {
+            preparation_key: None,
             api_instance_id: "instance".into(),
             session_id: "session-a".into(),
             session_epoch: 1,

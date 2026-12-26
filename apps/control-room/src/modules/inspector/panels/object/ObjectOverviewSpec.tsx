@@ -1,5 +1,6 @@
 "use client";
 
+import { readWoodpileParams, validateWoodpile, woodpileMetrics } from "@/shared/domain/geometry/woodpile";
 import {
   Activity,
   ArrowRight,
@@ -355,6 +356,14 @@ function estimateGeometryMetrics(
       kind: "ArchWaveguide",
       spanText: l > 0 && w > 0 && h > 0 ? formatSpanAuto([l, w, h + ah]) : null,
       volumeText: l > 0 && w > 0 && h > 0 ? formatVolumeAuto(l * w * h) : null,
+    };
+  }
+  if (lower === "woodpile") {
+    const p = readWoodpileParams(params);
+    return {
+      kind: "Woodpile",
+      spanText: validateWoodpile(p) ? null : formatSpanAuto(woodpileMetrics(p).size),
+      volumeText: null,
     };
   }
   if (lower === "wrinkleshell" || lower === "wrinkle_shell") {

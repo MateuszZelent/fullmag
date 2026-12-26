@@ -35,6 +35,18 @@ describe("useMeshDetailsModel helpers", () => {
     });
   });
 
+  it.each([
+    [null, { mesh_name: "same name" }],
+    [{ mesh_name: "same name" }, { mesh_name: "same name" }],
+    [{ generation_id: "g8" }, { mesh_generation_id: "g7" }],
+    [{ generation_id: "g7", revision: 6 }, { mesh_generation_id: "g7" }],
+    [{ generation_id: "g7", source_scene_revision: 10 }, { source_scene_revision: 9 }],
+  ])("does not infer retention from a name or conflicting evidence (%j)", (manifest, latestSuccess) => {
+    expect(resolveRetainedMeshArtifact({
+      lastBuildError: "candidate rejected", manifest, latestSuccess, meshRevision: 7,
+    })?.state).toBe("identity-unavailable");
+  });
+
   it("does not claim rollback when the published artifact identity is incomplete", () => {
     expect(resolveRetainedMeshArtifact({
       lastBuildError: "mesher rejected the candidate",

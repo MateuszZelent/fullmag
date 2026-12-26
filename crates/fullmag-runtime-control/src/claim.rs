@@ -871,17 +871,10 @@ fn load_current_task_claim_once(
         bail!("durable resource lease differs from the task claim in the run catalog");
     }
 
-    let claim = task_claim_from_lease(run_id, &durable_lease)?;
-    store.require_active_resource_lease(
-        run_id.as_str(),
-        task_id,
-        claim.attempt_id.as_str(),
-        claim.ownership_epoch.value(),
-        claim.lease.resource_id.as_str(),
-        claim.lease.lease_token.as_str(),
-        claim.lease.heartbeat_sequence,
-    )?;
-    Ok(claim)
+    // The store checked the catalog, unique active lease, canonical token
+    // path and heartbeat under one fence. A later heartbeat may already have
+    // advanced. Mutating operations still require the exact current sequence.
+    task_claim_from_lease(run_id, &durable_lease)
 }
 
 /// Observe a claim without acquiring a writer or renewing the resource lease.

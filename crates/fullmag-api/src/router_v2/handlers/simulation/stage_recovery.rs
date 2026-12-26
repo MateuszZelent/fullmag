@@ -276,12 +276,12 @@ fn find_recovery(
     study: &RecoveryStudy,
 ) -> Result<Option<Recovery>, ApiError> {
     let run_id = study.run_id.as_str();
+    let read = store.read_transaction().map_err(store_error)?;
+    let Some(catalog) = store.read_run_catalog(run_id).map_err(store_error)? else {
+        return Ok(None);
+    };
+    let steps = catalog_steps(study, &catalog)?;
     {
-        let read = store.read_transaction().map_err(store_error)?;
-        let Some(catalog) = store.read_run_catalog(run_id).map_err(store_error)? else {
-            return Ok(None);
-        };
-        let steps = catalog_steps(study, &catalog)?;
         if let Some(mut recovery) = find_execution_recovery(store, &read, study, &catalog, &steps)?
         {
             drop(read);
@@ -315,18 +315,14 @@ fn find_recovery(
             return Ok(None);
         }
     }
-    // Preparation authorization validates retry history under the store writer.
-    // Release the shared fence before using that existing authorization path.
-    let _writer = store.write_transaction().map_err(store_error)?;
-    let Some(catalog) = store.read_run_catalog(run_id).map_err(store_error)? else {
-        return Ok(None);
-    };
+    // Keep the same snapshot through retry-history validation. Only the
+    // later retry commit acquires EX and rechecks the expected revision.
+    read.validate_writer_admission().map_err(store_error)?;
     let Some(preparation) =
         preparation_recovery::find_preparation_recovery(store, run_id, &study.accepted, &catalog)?
     else {
         return Ok(None);
     };
-    let steps = catalog_steps(study, &catalog)?;
     let position = steps
         .iter()
         .position(|(step, task)| {
@@ -408,30 +404,8 @@ fn find_execution_recovery(
     let task_id =
         TaskId::parse(task.task_id.clone()).map_err(|error| unavailable(error.to_string()))?;
     let run_id = study.run_id.as_str();
-    let receipt = store
-        .list_worker_process_exit_receipts(run_id)
-        .map_err(store_error)?
-        .into_iter()
-        .find(|receipt| {
-            receipt.run_id == run_id
-                && receipt.task_id == task.task_id
-                && task.attempt_id.as_deref() == Some(receipt.attempt_id.as_str())
-                && task.ownership_epoch == Some(receipt.ownership_epoch)
-                && task.resource_id.as_deref() == Some(receipt.resource_id.as_str())
-        });
-    let message = receipt
-        .and_then(|receipt| {
-            receipt
-                .failure_reason
-                .map(|reason| worker_failure_summary(&reason, &receipt.lease_token))
-        })
-        .unwrap_or_else(|| {
-            if task.attempt_id.is_some() {
-                "The worker exited before publishing the required stage result.".into()
-            } else {
-                "The stage failed before a worker attempt could be started.".into()
-            }
-        });
+    let receipts = store.list_worker_process_exit_receipts(run_id).map_err(store_error)?;
+    let message = execution_failure_message(store, run_id, task, &receipts);
     let unavailable_reason = match &study.input_issue {
         Some(issue) => Some(issue.clone()),
         None => match validate_run_task_retry_in_store(
@@ -473,7 +447,26 @@ fn find_execution_recovery(
     }))
 }
 
-fn worker_failure_summary(message: &str, lease_token: &str) -> String {
+fn execution_failure_message(
+    store: &SessionStore,
+    run_id: &str,
+    task: &FmsTaskCatalogEntry,
+    receipts: &[fullmag_session::FmsWorkerProcessExitReceipt],
+) -> String {
+    use crate::live_accepted_projection::{verified_worker_failure, WorkerFailureSource};
+    verified_worker_failure(store, run_id, task, receipts, WorkerFailureSource::History)
+        .unwrap_or_else(|| {
+            if task.lifecycle == FmsTaskLifecycle::Interrupted {
+                "The stage was interrupted. No verified worker error is available for this attempt.".into()
+            } else if task.attempt_id.is_some() {
+                "The stage failed. No verified worker error is available for this attempt.".into()
+            } else {
+                "The stage failed before a worker attempt could be started.".into()
+            }
+        })
+}
+
+pub(crate) fn worker_failure_summary(message: &str, lease_token: &str) -> String {
     let summary = message
         .split_once("; native GPU evidence:")
         .map_or(message, |(reason, _)| reason);
@@ -695,6 +688,44 @@ fn join_error(error: tokio::task::JoinError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_recovery_uses_only_the_released_current_worker_failure() {
+        let fixture = crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt(false);
+        let store = &fixture.store;
+        let _read = store.read_transaction().unwrap();
+        let catalog = store.read_run_catalog(&fixture.run_id).unwrap().unwrap();
+        let task = catalog.tasks.iter().find(|task| task.task_id == fixture.task_id).unwrap();
+        let mut exit = store.list_worker_process_exit_receipts(&fixture.run_id).unwrap()
+            .into_iter().find(|receipt| receipt.task_id == task.task_id).unwrap();
+        // This fixture represents a legacy wait receipt.
+        assert!(exit.termination_evidence.is_none());
+        let message = |receipts: &[fullmag_session::FmsWorkerProcessExitReceipt]| {
+            execution_failure_message(store, &fixture.run_id, task, receipts)
+        };
+        assert!(message(&[exit.clone()]).contains("modal completion"));
+        exit.failure_reason = Some(format!(
+            "worker: RunError: solver failed {} /private/input.py | stdout: private output",
+            fixture.lease_token,
+        ));
+        assert_eq!(message(&[exit.clone()]), "solver failed [redacted lease token] [redacted]");
+        let unavailable = message(&[]);
+        assert!(unavailable.contains("No verified worker error"));
+        for change in 0..5 {
+            let mut other = exit.clone();
+            match change {
+                0 => other.lease_token = "another-lease".into(),
+                1 => other.lease_heartbeat_sequence += 1,
+                2 => other.stop_requested = true,
+                3 => other.attempt_id = "earlier-attempt".into(),
+                _ => other.ownership_epoch += 1,
+            }
+            assert_eq!(message(&[other]), unavailable);
+        }
+        let mut duplicate = exit.clone();
+        duplicate.receipt_id = "another-exit".into();
+        assert_eq!(message(&[duplicate, exit]), unavailable);
+    }
 
     #[test]
     fn stage_recovery_worker_error_keeps_the_cause_and_omits_gpu_trace_data() {
@@ -948,5 +979,35 @@ mod tests {
         let (status, recovered) = request(&app, Method::GET, get, json!(null)).await;
         assert_eq!(status, StatusCode::OK, "{recovered}");
         assert!(recovered.get("notice").is_none());
+
+        // A historical preparation exit for the completed producer triggers
+        // the recovery scan, but cannot authorize another retry or require EX.
+        let historical = fullmag_session::FmsPreparationProcessExitReceipt {
+            schema_version: fullmag_session::FMS_PREPARATION_PROCESS_EXIT_RECEIPT_SCHEMA.into(),
+            receipt_id: "prep-exit-old".into(),
+            run_id: fixture.run_id.clone(),
+            task_id: relax.task_id.clone(),
+            preparation_attempt_id: "prep-attempt-r0-old".into(),
+            resource_id: "cpu-old".into(),
+            lease_token: "prep-lease-old".into(),
+            lease_heartbeat_sequence: 0,
+            process_id: 42,
+            process_start_token: None,
+            status_success: false,
+            exit_code: Some(1),
+            timed_out: false,
+            failure_reason: Some("old preparation".into()),
+            observed_at: chrono::Utc::now(),
+        };
+        let path = store.root().join(historical.relative_path().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&historical).unwrap()).unwrap();
+        let owner = store.root().join("WRITER.owner.json");
+        let before = std::fs::read(&owner).unwrap();
+        let _reader = store.read_transaction().unwrap();
+        let (status, observed) = request(&app, Method::GET, get, json!(null)).await;
+        assert_eq!(status, StatusCode::OK, "{observed}");
+        assert!(observed.get("notice").is_none());
+        assert_eq!(std::fs::read(&owner).unwrap(), before);
     }
 }

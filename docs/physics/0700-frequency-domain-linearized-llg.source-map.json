@@ -29,54 +29,337 @@
   "equations": [
     {
       "id": "eq-0700-modal-pencil",
-      "symbols": ["L", "q", "lambda", "B_alpha", "omega"],
-      "sources": ["source-native-pencil", "source-runner-response"]
+      "symbols": [
+        "L",
+        "q",
+        "lambda",
+        "B_alpha",
+        "omega"
+      ],
+      "sources": [
+        "source-native-pencil",
+        "source-runner-response"
+      ]
     },
     {
       "id": "eq-0700-forced-pencil",
-      "symbols": ["omega", "B_alpha", "L", "q", "b"],
-      "sources": ["source-native-pencil", "source-runner-response"]
+      "symbols": [
+        "omega",
+        "B_alpha",
+        "L",
+        "q",
+        "b"
+      ],
+      "sources": [
+        "source-native-pencil",
+        "source-runner-response",
+        "source-cpu-forced-pencil",
+        "source-open-p1-rows",
+        "source-rf-uniaxial-ms",
+        "test-rf-uniaxial-ms",
+        "source-open-p1-static",
+        "source-strong-p1",
+        "test-p1-macrospin",
+        "test-p1-torque"
+      ]
     },
     {
       "id": "eq-0700-floquet-phase",
-      "symbols": ["k", "delta_r"],
-      "sources": ["source-python-stage", "source-runner-response"]
+      "symbols": [
+        "k",
+        "delta_r"
+      ],
+      "sources": [
+        "source-python-stage",
+        "source-runner-response"
+      ]
     },
     {
       "id": "eq-0700-modal-width-provenance",
-      "symbols": ["delta_f_nu_fwhm", "f_nu", "alpha_eff_nu", "alpha", "E_nu", "re_f_nu", "im_f_nu"],
-      "sources": ["source-eigensolve-parse", "source-mode-diagnostics", "test-eigensolve-fmr", "test-mode-diagnostics-linewidth"]
+      "symbols": [
+        "delta_f_nu_fwhm",
+        "f_nu",
+        "alpha_eff_nu",
+        "alpha",
+        "E_nu",
+        "re_f_nu",
+        "im_f_nu"
+      ],
+      "sources": [
+        "source-eigensolve-parse",
+        "source-mode-diagnostics",
+        "test-eigensolve-fmr",
+        "test-mode-diagnostics-linewidth"
+      ]
     },
     {
       "id": "eq-0700-qualitative-modal-envelope",
-      "symbols": ["E_rel", "eta_nu", "Gamma_nu", "f", "f_nu", "f_prime", "delta_f_nu_fwhm", "M_plus", "F"],
-      "sources": ["source-eigensolve-ui", "test-eigensolve-fmr"]
+      "symbols": [
+        "E_rel",
+        "eta_nu",
+        "Gamma_nu",
+        "f",
+        "f_nu",
+        "f_prime",
+        "delta_f_nu_fwhm",
+        "M_plus",
+        "F"
+      ],
+      "sources": [
+        "source-eigensolve-ui",
+        "test-eigensolve-fmr"
+      ]
+    },
+    {
+      "id": "eq-0700-bernstein-magnetic-energy",
+      "symbols": [
+        "magnetic_volume",
+        "basis_support",
+        "bernstein_vectors",
+        "exchange_stiffness",
+        "potential_pair",
+        "fields_SI"
+      ],
+      "sources": [
+        "source-magnetic-order",
+        "source-order-request",
+        "source-coefficient-space",
+        "source-bernstein-exchange"
+      ]
+    },
+    {
+      "id": "eq-0700-bernstein-forced-torque",
+      "symbols": [
+        "alpha",
+        "omega",
+        "bernstein_vectors",
+        "fields_SI",
+        "field_derivative",
+        "precession_constant"
+      ],
+      "sources": [
+        "source-coefficient-space",
+        "source-bernstein-exchange",
+        "test-p2-driven-uniform",
+        "source-cpu-forced-pencil"
+      ]
+    },
+    {
+      "id": "eq-0700-applied-field-projection",
+      "symbols": [
+        "omega",
+        "magnetic_volume",
+        "bernstein_vectors",
+        "fields_SI",
+        "precession_constant",
+        "reduced_observables"
+      ],
+      "sources": [
+        "source-runner-response",
+        "source-cpu-forced-pencil",
+        "test-p2-driven-uniform"
+      ]
     }
   ],
   "symbols": [
-    {"id": "q", "latex": "$q$", "meaning": "tangent-plane unknown", "si_unit": "$1$"},
-    {"id": "omega", "latex": "$\\omega$", "meaning": "angular frequency", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
-    {"id": "B_alpha", "latex": "$B_\\alpha$", "meaning": "gyrotropic/mass operator", "si_unit": "$\\mathrm{m^3}$"},
-    {"id": "L", "latex": "$L$", "meaning": "linearized restoring operator", "si_unit": "$\\mathrm{m^3\\,s^{-1}}$"},
-    {"id": "b", "latex": "$b$", "meaning": "projected RF drive", "si_unit": "$\\mathrm{m^3\\,s^{-1}}$"},
-    {"id": "k", "latex": "$k$", "meaning": "Bloch wave vector", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
-    {"id": "delta_r", "latex": "$\\Delta\\mathbf r$", "meaning": "pair translation", "si_unit": "$\\mathrm{m}$"},
-    {"id": "lambda", "latex": "$\\lambda$", "meaning": "modal eigenvalue", "si_unit": "$\\mathrm{s^{-1}}$"},
-    {"id": "eta_nu", "latex": "$\\eta_\\nu$", "meaning": "source-reported dimensionless modal weight", "si_unit": "$1$"},
-    {"id": "f", "latex": "$f$", "meaning": "frequency on the qualitative display grid", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "f_nu", "latex": "$f_\\nu$", "meaning": "resonance frequency of mode $\\nu$", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "f_prime", "latex": "$f'$", "meaning": "frequency used when normalizing the displayed curve", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "delta_f_nu_fwhm", "latex": "$\\Delta f_{\\nu,\\mathrm{FWHM}}$", "meaning": "modal full width at half maximum with recorded provenance", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "Gamma_nu", "latex": "$\\Gamma_\\nu$", "meaning": "half-width used by the illustrative modal shape", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "M_plus", "latex": "$\\mathcal{M}_+$", "meaning": "set of modes with positive reported $\\eta_\\nu$", "si_unit": "$1$"},
-    {"id": "F", "latex": "$\\mathcal{F}$", "meaning": "finite set of sampled frequencies in the displayed curve", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "E_rel", "latex": "$\\mathcal{E}_{\\mathrm{rel}}$", "meaning": "maximum-normalized illustrative modal envelope", "si_unit": "$1$"},
-    {"id": "nu", "latex": "$\\nu$", "meaning": "mode index", "si_unit": "$1$"},
-    {"id": "alpha", "latex": "$\\alpha$", "meaning": "material Gilbert damping parameter", "si_unit": "$1$"},
-    {"id": "E_nu", "latex": "$E_\\nu$", "meaning": "Verba-Korber modal ellipticity factor used by the Gilbert estimate", "si_unit": "$1$"},
-    {"id": "alpha_eff_nu", "latex": "$\\alpha_{\\mathrm{eff},\\nu}$", "meaning": "effective modal damping", "si_unit": "$1$"},
-    {"id": "re_f_nu", "latex": "$\\operatorname{Re}f_\\nu$", "meaning": "real part of the complex modal frequency", "si_unit": "$\\mathrm{Hz}$"},
-    {"id": "im_f_nu", "latex": "$\\operatorname{Im}f_\\nu$", "meaning": "imaginary part of the complex modal frequency", "si_unit": "$\\mathrm{Hz}$"}
+    {
+      "id": "q",
+      "latex": "$q$",
+      "meaning": "tangent-plane unknown",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "omega",
+      "latex": "$\\omega$",
+      "meaning": "angular frequency",
+      "si_unit": "$\\mathrm{rad\\,s^{-1}}$"
+    },
+    {
+      "id": "B_alpha",
+      "latex": "$B_\\alpha$",
+      "meaning": "gyrotropic/mass operator",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "L",
+      "latex": "$L$",
+      "meaning": "linearized restoring operator",
+      "si_unit": "$\\mathrm{m^3\\,s^{-1}}$"
+    },
+    {
+      "id": "b",
+      "latex": "$b$",
+      "meaning": "projected RF drive",
+      "si_unit": "$\\mathrm{m^3\\,s^{-1}}$"
+    },
+    {
+      "id": "k",
+      "latex": "$k$",
+      "meaning": "Bloch wave vector",
+      "si_unit": "$\\mathrm{rad\\,m^{-1}}$"
+    },
+    {
+      "id": "delta_r",
+      "latex": "$\\Delta\\mathbf r$",
+      "meaning": "pair translation",
+      "si_unit": "$\\mathrm{m}$"
+    },
+    {
+      "id": "lambda",
+      "latex": "$\\lambda$",
+      "meaning": "modal eigenvalue",
+      "si_unit": "$\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "eta_nu",
+      "latex": "$\\eta_\\nu$",
+      "meaning": "source-reported dimensionless modal weight",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "f",
+      "latex": "$f$",
+      "meaning": "frequency on the qualitative display grid",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "f_nu",
+      "latex": "$f_\\nu$",
+      "meaning": "resonance frequency of mode $\\nu$",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "f_prime",
+      "latex": "$f'$",
+      "meaning": "frequency used when normalizing the displayed curve",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "delta_f_nu_fwhm",
+      "latex": "$\\Delta f_{\\nu,\\mathrm{FWHM}}$",
+      "meaning": "modal full width at half maximum with recorded provenance",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "Gamma_nu",
+      "latex": "$\\Gamma_\\nu$",
+      "meaning": "half-width used by the illustrative modal shape",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "M_plus",
+      "latex": "$\\mathcal{M}_+$",
+      "meaning": "set of modes with positive reported $\\eta_\\nu$",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "F",
+      "latex": "$\\mathcal{F}$",
+      "meaning": "finite set of sampled frequencies in the displayed curve",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "E_rel",
+      "latex": "$\\mathcal{E}_{\\mathrm{rel}}$",
+      "meaning": "maximum-normalized illustrative modal envelope",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "nu",
+      "latex": "$\\nu$",
+      "meaning": "mode index",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "alpha",
+      "latex": "$\\alpha$",
+      "meaning": "material Gilbert damping parameter",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "E_nu",
+      "latex": "$E_\\nu$",
+      "meaning": "Verba-Korber modal ellipticity factor used by the Gilbert estimate",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "alpha_eff_nu",
+      "latex": "$\\alpha_{\\mathrm{eff},\\nu}$",
+      "meaning": "effective modal damping",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "re_f_nu",
+      "latex": "$\\operatorname{Re}f_\\nu$",
+      "meaning": "real part of the complex modal frequency",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "im_f_nu",
+      "latex": "$\\operatorname{Im}f_\\nu$",
+      "meaning": "imaginary part of the complex modal frequency",
+      "si_unit": "$\\mathrm{Hz}$"
+    },
+    {
+      "id": "magnetic_volume",
+      "latex": "$\\Omega_m$, $V$, $w_i$",
+      "meaning": "Domena magnetyczna, objętość elementu i waga magnetyczna współczynnika",
+      "si_unit": "$\\mathrm{m^3}$ dla objętości i wagi"
+    },
+    {
+      "id": "basis_support",
+      "latex": "$i,j$, $\\lambda_i$, $B_i$, $B_{ij}$",
+      "meaning": "Indeksy lokalne, współrzędna barycentryczna i skalarne funkcje kształtu",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "bernstein_vectors",
+      "latex": "$\\mathbf c_i$, $\\mathbf m_h$, $\\mathbf q_i$",
+      "meaning": "Współczynnik równowagi, interpolant i zespolone zaburzenie",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "exchange_stiffness",
+      "latex": "$E$, $A$, $K_{ij}$",
+      "meaning": "Energia, stała wymiany i macierz sztywności bez stałej wymiany",
+      "si_unit": "$\\mathrm{J}$, $\\mathrm{J\\,m^{-1}}$, $\\mathrm{m}$"
+    },
+    {
+      "id": "potential_pair",
+      "latex": "$u,v$, $a(u,v)$",
+      "meaning": "Potencjał, funkcja testowa i forma biliniowa z warunkiem zewnętrznym",
+      "si_unit": "$\\mathrm{A}$, $\\mathrm{A^2\\,m}$ dla formy"
+    },
+    {
+      "id": "fields_SI",
+      "latex": "$M_s$, $M_{s,i}$, $\\mathbf H_0$, $\\mathbf H_i$, $\\mathbf H_{\\rm ex,i}$, $\\mathbf h_i$",
+      "meaning": "Magnetyzacja nasycenia oraz pola przyłożone, efektywne, wymiany i RF",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "field_derivative",
+      "latex": "$D\\mathbf H[\\mathbf q]_i$",
+      "meaning": "Zmiana pola w kierunku zaburzenia",
+      "si_unit": "$\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "precession_constant",
+      "latex": "$\\mu_0$, $\\gamma_0$, $b_{i1},b_{i2}$",
+      "meaning": "Przenikalność próżni, dodatni współczynnik precesji dla pola H i wymuszenie styczne po podzieleniu przez masę",
+      "si_unit": "$\\mathrm{H\\,m^{-1}}$, $\\mathrm{m\\,A^{-1}\\,s^{-1}}$, $\\mathrm{s^{-1}}$"
+    },
+    {
+      "id": "reduced_observables",
+      "latex": "$S,D$, $\\chi_{\\parallel h}$, $\\overline p_{\\rm abs}$",
+      "meaning": "Całki odpowiedzi i wzbudzenia, podatność oraz średnia moc pochłonięta na jednostkę objętości",
+      "si_unit": "$\\mathrm{A^2\\,m}$ dla obu całek, $1$, $\\mathrm{W\\,m^{-3}}$"
+    },
+    {
+      "id": "probe_phase",
+      "latex": "$z_j$, $\\arg(z_j\\overline{z_1})$",
+      "meaning": "Zespolona składowa sygnału sondy i jej faza względem pierwszej sondy",
+      "si_unit": "$1$, $\\mathrm{rad}$"
+    }
   ],
   "sources": [
     {
@@ -102,6 +385,69 @@
       "path": "crates/fullmag-runner/src/frequency_response.rs",
       "symbol": "try_execute_fem_frequency_response_native_production_cpu",
       "responsibility": "Dispatch the native FEM CPU response lane."
+    },
+    {
+      "id": "source-cpu-forced-pencil",
+      "path": "backends/fem/src/frequency_domain/driven_response_solver.cpp",
+      "symbol": "apply_mfem_production_cpu_canonical_pencil",
+      "responsibility": "Pass the phase-sensitive field and mass rows to the forced CPU magnetic pencil."
+    },
+    {
+      "id": "source-rf-v3-scope",
+      "path": "crates/fullmag-plan/src/mesh.rs",
+      "symbol": "mixed_p1_v3_scope_failed_predicates",
+      "responsibility": "Check the mixed P1 v3 study scope before frequency-response lowering."
+    },
+    {
+      "id": "source-rf-material-transfer",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "validate_magnetic_response_material_transfer",
+      "responsibility": "Prevent loss of elementwise magnetic coefficients at modal conversion."
+    },
+    {
+      "id": "source-rf-uniaxial-ms",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "uniaxial_response_ms",
+      "responsibility": "Resolve the common Ms for the magnetic RF anisotropy coefficient."
+    },
+    {
+      "id": "test-rf-uniaxial-ms",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "production_rf_uniaxial_field_uses_only_uniform_magnetic_ms",
+      "responsibility": "Check the static and transverse anisotropy coefficient using the magnetic node subset.",
+      "evidence_status": "source_test"
+    },
+    {
+      "id": "source-open-p1-rows",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p1.rs",
+      "symbol": "assemble",
+      "responsibility": "Assemble signed P1 stiffness and lumped row scales on magnetic tetrahedra."
+    },
+    {
+      "id": "source-open-p1-static",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p1.rs",
+      "symbol": "internal_longitudinal_field",
+      "responsibility": "Project static internal fields in magnetic-node order."
+    },
+    {
+      "id": "source-strong-p1",
+      "path": "backends/fem/cpu/frequency_domain/mfem_linearized_operator.cpp",
+      "symbol": "apply_mfem_linearized_cpu_operator",
+      "responsibility": "Apply row scaling and the longitudinal shift before precession."
+    },
+    {
+      "id": "test-p1-macrospin",
+      "path": "backends/fem/tests/frequency_domain/driven_response_contract_test.cpp",
+      "symbol": "void test_production_cpu_macrospin_absolute_phase",
+      "responsibility": "Compare exported complex XYZ with the analytic Gilbert susceptibility.",
+      "evidence_status": "source_test"
+    },
+    {
+      "id": "test-p1-torque",
+      "path": "backends/fem/tests/frequency_domain/frequency_domain_contract.cpp",
+      "symbol": "void mfem_open_p1_rows_match_cartesian_torque_derivative",
+      "responsibility": "Difference the Cartesian torque on nonparallel spins with unequal masses.",
+      "evidence_status": "source_test"
     },
     {
       "id": "source-eigensolve-ui",
@@ -140,6 +486,37 @@
       "symbol": "preservesZeroGilbertDampingWithoutManufacturingPositiveLinewidth",
       "responsibility": "Verify zero material damping remains zero in effective damping, FWHM, quality factor, and lifetime.",
       "evidence_status": "source_test"
+    },
+    {
+      "id": "source-magnetic-order",
+      "path": "packages/fullmag-py/src/fullmag/model/discretization.py",
+      "symbol": "validate_fem_magnetization_order",
+      "responsibility": "Select the order of the magnetic field independently of the geometry."
+    },
+    {
+      "id": "source-order-request",
+      "path": "crates/fullmag-plan/src/fem/p2.rs",
+      "symbol": "validate_request",
+      "responsibility": "Reject unsupported quadratic magnetic workloads."
+    },
+    {
+      "id": "source-coefficient-space",
+      "path": "crates/fullmag-runner/src/native_fem/p2_magnetization.rs",
+      "symbol": "p2_magnetization_space",
+      "responsibility": "Bind edge coefficients and distinguish the active support from air."
+    },
+    {
+      "id": "source-bernstein-exchange",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp",
+      "symbol": "extern \"C\" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v1",
+      "responsibility": "Assemble signed stiffness and positive magnetic volumes on Tet4."
+    },
+    {
+      "id": "test-p2-driven-uniform",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode",
+      "responsibility": "Compare native complex response, residual, power and susceptibility with the uniform analytical solution.",
+      "evidence_status": "source_test"
     }
   ],
   "public_api": {
@@ -153,6 +530,16 @@
         "meaning": "driven-frequency samples",
         "backend_support": "FEM CPU/GPU authoring; runtime gated",
         "problem_ir": "studies[].frequency_response.frequencies_hz"
+      },
+      {
+        "python": "study.fem_magnetization_order",
+        "type": "Literal[1, 2]",
+        "default": "1",
+        "si_unit": "$1$",
+        "validation": "P2 requires explicit FEM CPU double on linear Tet4",
+        "meaning": "polynomial order of magnetization",
+        "backend_support": "P1 as before, P2 for PG-BB and forced LLG",
+        "problem_ir": "backend_policy.discretization_hints.fem.order"
       }
     ]
   }

@@ -44,6 +44,7 @@ mod material;
 mod material_transition;
 mod mechanics;
 mod mesh;
+pub use mesh::{pack_geometry_only_domain_with_object_regions, rebind_ranked_cells};
 pub mod mtj;
 mod nonlinear_waveguide;
 mod oersted;
@@ -215,6 +216,13 @@ pub fn pack_geometry_only_shared_domain_mesh(
 /// - executable multilayer FDM for stacked multi-body cases,
 /// - executable FEM / FEM eigen with precomputed mesh assets.
 pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
+    if problem.backend_policy.requested_backend != BackendTarget::Fem
+        && fem::p2::requested(problem)
+    {
+        return Err(PlanError {
+            reasons: vec!["P2 magnetization requires an explicit FEM backend".into()],
+        });
+    }
     execution_profile_guard::validate_bound_intent(problem).map_err(|reason| PlanError {
         reasons: vec![reason],
     })?;
@@ -360,6 +368,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             .is_some_and(|automatic| !automatic.is_null())
     {
         errors.push("automatic mesh preparation requires FEM execution".to_string());
+    }
+    if resolved_backend != BackendTarget::Fem && validate::has_local_mesh_rules(problem) {
+        errors.push("LocalRule size fields require FEM execution".to_string());
     }
 
     let tw_bloch_floquet = matches!(

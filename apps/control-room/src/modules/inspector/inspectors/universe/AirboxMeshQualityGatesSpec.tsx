@@ -22,7 +22,8 @@ import {
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import { shouldLoadRuntimeMeshSummary } from "@/kernel/resources/studyRuntimeResources";
 import { SESSION_STATUS_RESOURCE_KEY, useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
-import { resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { currentQualityGeneration, resolveMeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
+import { MESHING_SHARED_DOMAIN_MANIFEST_PATH } from "@/kernel/api/apiPaths";
 import { normalizeMeshQualityStatistics, type MeshQualityMetric } from "@/shared/domain/mesh/qualityStatistics";
 import { Button } from "@/shared/ui/Button";
 import type { InspectorPanelProps } from "../../inspectorTypes";
@@ -125,9 +126,11 @@ export function AirboxMeshQualityGatesInspectorSpecPanel({
     () => normalizeMeshQualityStatistics(qualityEvidence?.quality),
     [qualityEvidence?.quality],
   );
+  const currentManifest = manifestRes.status === "ready" && !manifestRes.refreshError ? manifestRes.data : null;
+  const currentGeneration = topologyMatches ? currentQualityGeneration(runtimeStatus, currentManifest) : null;
   const refinementState = useMemo(
-    () => resolveMeshQualityRefinementState(statistics),
-    [statistics],
+    () => resolveMeshQualityRefinementState(statistics, currentGeneration),
+    [statistics, currentGeneration],
   );
 
   const mixedCertificate = useMemo(() => {
@@ -167,6 +170,7 @@ export function AirboxMeshQualityGatesInspectorSpecPanel({
       createCommandContext("inspector", kernel, {
         resourceData: {
           [SESSION_STATUS_RESOURCE_KEY]: runtimeStatus,
+          [MESHING_SHARED_DOMAIN_MANIFEST_PATH]: currentManifest,
         },
         sessionScopeKey: sessionScopeKey ?? null,
         sourceDetail: "airbox.mesh.quality-gates",
@@ -176,7 +180,7 @@ export function AirboxMeshQualityGatesInspectorSpecPanel({
         meshOptions: refinementState.plan.meshOptions,
       },
     );
-  }, [kernel, refinementState.plan, runtimeStatus, sessionScopeKey]);
+  }, [currentManifest, kernel, refinementState.plan, runtimeStatus, sessionScopeKey]);
 
   const roleEvidence = useMemo(
     () =>

@@ -543,7 +543,7 @@ mod tests {
             "status":"completed", "converged":true, "reason":"torque", "metric":"max_torque_apm",
             "metric_name":"max_torque_apm", "metric_value":0.0, "threshold":0.5,
         })).unwrap();
-        let admit = FemCpuAcceptedStateSnapshotV1::from_stationary_relax_handoff;
+        let admit = FemCpuAcceptedStateSnapshotV1::from_stationary_relax;
         assert!(FemCpuAcceptedStateSnapshotV1::from_magnetization_state(&state, None).is_err());
         let snapshot = admit(&state, &plan, &completion).unwrap();
         assert_eq!(snapshot.clock.accepted_step, 0);
@@ -564,6 +564,57 @@ mod tests {
         let mut forged = state.clone();
         forged.provenance["requested_energy_minimizer"] = json!("projected_gradient_bb");
         assert!(admit(&forged, &plan, &completion).is_err());
+        // The ordinary final_state path has no modal output. Reproduce
+        // the Ni-28 case where the full native torque check finished at 0.
+        let mut pg = state.clone();
+        pg.provenance["requested_energy_minimizer"] = json!("projected_gradient_bb");
+        pg.provenance["resolved_energy_minimizer"] = json!("projected_gradient_bb");
+        pg.provenance["energy_minimizer_realization"] = json!("native_mfem_pgbb");
+        let mut resolved = plan.clone();
+        let control = resolved.relaxation.as_mut().unwrap();
+        control.algorithm = fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb;
+        control.stop.torque_tolerance_apm = Some(0.003);
+        let study = fullmag_ir::StudyIR::Relaxation {
+            algorithm: control.algorithm,
+            stop: control.stop.clone(),
+            dynamics: None,
+            sampling: fullmag_ir::ProblemIR::bootstrap_example().study.sampling().clone(),
+            mechanics: None,
+        };
+        let mut receipt = completion.clone();
+        receipt.metric_value = Some(0.0005109673473644455);
+        receipt.threshold = Some(0.003);
+        let endpoint = crate::accepted_fem_study_worker::cpu_endpoint_snapshot;
+        let backend = fullmag_ir::BackendPlanIR::Fem(resolved.clone());
+        let published = endpoint(&pg, None, &study, &backend, Some(&receipt)).unwrap();
+        assert_eq!(published.clock.accepted_step, 0);
+        assert_eq!(published.clock.dt_seconds, None);
+        // Replay with the same resolved plan. The pre-overlay input cannot
+        // serve as proof for an endpoint that used the predecessor state.
+        let persisted = serde_json::to_vec(&published).unwrap();
+        let restored: FemCpuAcceptedStateSnapshotV1 = serde_json::from_slice(&persisted).unwrap();
+        restored.validate().unwrap();
+        let wire = serde_json::to_vec(&receipt).unwrap();
+        let recovered = serde_json::from_slice(&wire).unwrap();
+        let replayed = endpoint(&pg, None, &study, &backend, Some(&recovered)).unwrap();
+        assert_eq!(restored, replayed);
+        let mut changed_budget = study.clone();
+        let fullmag_ir::StudyIR::Relaxation { stop, .. } = &mut changed_budget else {
+            unreachable!()
+        };
+        stop.max_steps = Some(11);
+        assert!(endpoint(&pg, None, &changed_budget, &backend, Some(&receipt)).is_err());
+        resolved.initial_magnetization.swap(0, 1);
+        let stale = fullmag_ir::BackendPlanIR::Fem(resolved);
+        assert!(endpoint(&pg, None, &study, &stale, Some(&receipt)).is_err());
+        assert!(endpoint(&pg, None, &study, &backend, None).is_err());
+        assert!(endpoint(&pg, None, &study, &backend, Some(&completion)).is_err());
+        assert!(endpoint(&state, None, &study, &backend, Some(&receipt)).is_err());
+        let other = fullmag_ir::StudyIR::FieldOnly { sampling: study.sampling().clone() };
+        assert!(endpoint(&pg, None, &other, &backend, Some(&receipt)).is_err());
+        receipt.metric_value = Some(0.027710261982223303);
+        assert!(endpoint(&pg, None, &study, &backend, Some(&receipt)).is_err());
+
         let mut shifted = plan.clone();
         shifted.initial_magnetization.swap(0, 1);
         assert!(admit(&state, &shifted, &completion).is_err());

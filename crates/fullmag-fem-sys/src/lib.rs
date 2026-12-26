@@ -4056,6 +4056,29 @@ extern "C" {
         linearization_physics: *const fullmag_fem_frequency_domain_linearization_physics_v1,
         out_result: *mut fullmag_fem_frequency_domain_solve_result,
     ) -> i32;
+    pub fn fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+        request: *const fullmag_fem_frequency_domain_driven_response_request,
+        identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
+        mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
+        direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        exchange_row_scale: *const f64,
+        internal_longitudinal_a_per_m: *const f64,
+        row_count: u64,
+        out_result: *mut fullmag_fem_frequency_domain_solve_result,
+    ) -> i32;
+
+    pub fn fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
+        request: *const fullmag_fem_frequency_domain_driven_response_request,
+        identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
+        mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
+        direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        exchange_row_scale: *const f64,
+        internal_longitudinal_a_per_m: *const f64,
+        row_count: u64,
+        field_norm_sq_a2_m: f64,
+        excitation_phase_rad: f64,
+        out_result: *mut fullmag_fem_frequency_domain_solve_result,
+    ) -> i32;
 
     pub fn fullmag_fem_frequency_domain_validate_artifact_identity_v1(
         identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
@@ -4108,6 +4131,19 @@ extern "C" {
     pub fn fullmag_fem_modal_gpu_path_cache_end_v1();
     pub fn fullmag_fem_modal_eigen_gpu_runtime_finalize() -> i32;
     pub fn fullmag_fem_process_runtime_finalize_v1() -> i32;
+    pub fn fullmag_fem_bernstein_rf_rows_v1(
+        mesh: *const fullmag_fem_mesh_desc,
+        exchange_j_per_m: f64,
+        compact_to_full: *const u64,
+        compact_count: u64,
+        full_count: u64,
+        sink: unsafe extern "C" fn(
+            *mut std::ffi::c_void, u64, *const f64, *const i32, *const i32, *const f64, u64,
+        ) -> i32,
+        user_data: *mut std::ffi::c_void,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
     pub fn fullmag_fem_compute_p2_tet4_edge_dofs(
         mesh: *const fullmag_fem_mesh_desc,
         out_edge_dofs: *mut u32,
@@ -8102,6 +8138,106 @@ mod tests {
                 + std::mem::size_of::<*const FullmagFemModalSharedDomainPayload>()
                 <= std::mem::size_of::<Request>()
         );
+    }
+
+    #[cfg(feature = "build-native")]
+    #[test]
+    fn driven_response_p1_cpu_rejects_invalid_rows_and_incompatible_lanes() {
+        use fullmag_fem_frequency_domain_execution_lane::*;
+        // All request enums have a zero discriminant. No solver or file I/O is
+        // needed to validate the borrowed P1 buffers at the C boundary.
+        let mut request: fullmag_fem_frequency_domain_driven_response_request =
+            unsafe { std::mem::zeroed() };
+        request.requested_execution_lane = FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_CPU;
+        request.mfem_operator_enabled = 1;
+        request.node_count = 2;
+        request.tangent_dof_count = 4;
+        let scale = [1.0, 2.0];
+        let shift = [-1.0, 0.0];
+        let reject = |request: &fullmag_fem_frequency_domain_driven_response_request,
+                      scale: *const f64,
+                      shift: *const f64,
+                      count: u64| {
+            let mut result: fullmag_fem_frequency_domain_solve_result =
+                unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+                    request,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null(),
+                    scale,
+                    shift,
+                    count,
+                    &mut result,
+                )
+            };
+            assert_eq!(rc, FULLMAG_FEM_ERR_INVALID);
+            assert!(result.error_message.is_null() && result.result_json.is_null());
+        };
+        reject(&request, std::ptr::null(), shift.as_ptr(), 2);
+        reject(&request, scale.as_ptr(), std::ptr::null(), 2);
+        reject(&request, std::ptr::null(), std::ptr::null(), 0);
+        reject(&request, scale.as_ptr(), shift.as_ptr(), 1);
+        for invalid in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            reject(&request, [1.0, invalid].as_ptr(), shift.as_ptr(), 2);
+        }
+        reject(&request, scale.as_ptr(), [0.0, f64::NAN].as_ptr(), 2);
+        let mut incompatible = request;
+        incompatible.requested_execution_lane = FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_GPU;
+        reject(&incompatible, scale.as_ptr(), shift.as_ptr(), 2);
+        incompatible = request;
+        incompatible.requires_periodic_airbox_dynamic_demag = 1;
+        reject(&incompatible, scale.as_ptr(), shift.as_ptr(), 2);
+        incompatible = request;
+        incompatible.has_floquet_k_vector = 1;
+        reject(&incompatible, scale.as_ptr(), shift.as_ptr(), 2);
+        incompatible = request;
+        incompatible.mfem_dmi_element_count = 1;
+        reject(&incompatible, scale.as_ptr(), shift.as_ptr(), 2);
+        incompatible = request;
+        incompatible.mfem_static_periodic_node_pair_count = 1;
+        reject(&incompatible, scale.as_ptr(), shift.as_ptr(), 2);
+
+        // Signed off-diagonals and a negative longitudinal field must reach
+        // ordinary solver validation. A zero m0 stops before the actual solve.
+        let m0 = [0.0; 6];
+        request.mfem_equilibrium_m = m0.as_ptr();
+        request.mfem_equilibrium_m_value_count = m0.len() as u64;
+        request.periodic_airbox_delta_m_tangent_dof_count = request.tangent_dof_count;
+        request.mfem_exchange_edge_count = 1;
+        let mut edge = fullmag_fem_frequency_domain_exchange_edge {
+            node_i: 0,
+            node_j: 1,
+            stiffness: f64::NAN,
+        };
+        request.mfem_exchange_edges = &edge;
+        reject(&request, scale.as_ptr(), shift.as_ptr(), 2);
+        for stiffness in [-1.0e-20, 1.0e-20] {
+            edge.stiffness = stiffness;
+            request.mfem_exchange_edges = &edge;
+            let mut result: fullmag_fem_frequency_domain_solve_result =
+                unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+                    &request,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null(),
+                    scale.as_ptr(),
+                    shift.as_ptr(),
+                    2,
+                    &mut result,
+                )
+            };
+            assert_eq!(rc, FULLMAG_FEM_OK);
+            let status = result.status;
+            unsafe { fullmag_fem_frequency_domain_solve_result_release(&mut result) };
+            assert_eq!(
+                status,
+                fullmag_fem_frequency_domain_status::FULLMAG_FEM_FREQUENCY_DOMAIN_STATUS_VALIDATION_ERROR
+            );
+        }
     }
 
     #[test]

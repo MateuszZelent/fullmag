@@ -146,6 +146,7 @@ describe("MeshQualityStatisticsView", () => {
 
   it("renders quality refinement action when a local refinement plan is ready", () => {
     const statistics = normalizeMeshQualityStatistics({
+      generation_id: "g1",
       global: {
         edge_length: { mean: 4e-9 },
         element_count: 24,
@@ -166,7 +167,7 @@ describe("MeshQualityStatisticsView", () => {
     const html = renderToStaticMarkup(
       <MeshQualityStatisticsView
         statistics={statistics}
-        refinementState={resolveMeshQualityRefinementState(statistics)}
+        refinementState={resolveMeshQualityRefinementState(statistics, "g1")}
         onRefineWorstElement={() => undefined}
       />,
     );

@@ -23,6 +23,10 @@ use crate::{compute_operator_env, owned_worker_process};
 #[path = "accepted_worker_exit_observation.rs"]
 mod accepted_worker_exit_observation;
 
+#[cfg(target_os = "linux")]
+#[path = "observed_exit_settlement.rs"]
+pub(crate) mod observed_exit_settlement;
+
 use owned_worker_process::OwnedWorkerProcess;
 
 /// How long the read-only Stop poll, or a heartbeat failing on transient store
@@ -1561,7 +1565,7 @@ fn finish_host_worker_exit(
         .read_resource_lease(&receipt.run_id, &receipt.resource_id, &receipt.lease_token)?
         .context("host exit reconciliation requires the exact local resource lease")?;
     if lease.state == fullmag_session::FmsResourceLeaseState::Released {
-        retry_store_writer_busy(|| {
+        retry_after_worker_exit(|| {
             host.ledger()
                 .release_worker_after_exit(store, &receipt.run_id, &receipt.receipt_id)
         })
@@ -1582,7 +1586,7 @@ fn finish_host_worker_exit(
             ownership_epoch: receipt.ownership_epoch,
         },
     };
-    retry_store_writer_busy(|| host.ledger().quarantine_reservation(&identity))
+    retry_after_worker_exit(|| host.ledger().quarantine_reservation(&identity))
         .context("quarantine host reservation after worker exit")?;
     if require_release {
         bail!("successful worker reconciliation retained its local lease; host capacity remains quarantined");
@@ -1733,7 +1737,9 @@ fn renew_resource_lease(
     let recovered =
         retry_store_writer_busy(|| fullmag_runtime_control::recover_coordinator(store, &claim))
             .context("recover accepted-worker coordinator before heartbeat command")?;
-    if reconcile_acknowledged_resource_lease_from(store, &recovered, lease)? {
+    if reconcile_acknowledged_resource_lease_from(&recovered, lease, |renewed| {
+        retry_store_writer_busy(|| store.heartbeat_resource_lease(renewed))
+    })? {
         return Ok(true);
     }
     if recovered
@@ -1805,15 +1811,17 @@ fn reconcile_acknowledged_resource_lease(
     lease: &mut FmsResourceLease,
 ) -> Result<bool> {
     let recovered =
-        retry_store_writer_busy(|| fullmag_runtime_control::recover_coordinator(store, claim))
+        retry_after_worker_exit(|| fullmag_runtime_control::recover_coordinator(store, claim))
             .context("recover accepted-worker heartbeat acknowledgement")?;
-    reconcile_acknowledged_resource_lease_from(store, &recovered, lease)
+    reconcile_acknowledged_resource_lease_from(&recovered, lease, |renewed| {
+        retry_after_worker_exit(|| store.heartbeat_resource_lease(renewed))
+    })
 }
 
 fn reconcile_acknowledged_resource_lease_from(
-    store: &SessionStore,
     recovered: &fullmag_runtime_control::RecoveredCoordinator,
     lease: &mut FmsResourceLease,
+    persist: impl FnOnce(&FmsResourceLease) -> Result<()>,
 ) -> Result<bool> {
     let Some(pending_sequence) = recovered
         .commands
@@ -1854,8 +1862,7 @@ fn reconcile_acknowledged_resource_lease_from(
     let mut renewed = lease.clone();
     renewed.heartbeat_sequence = pending_sequence;
     renewed.heartbeat_at = chrono::Utc::now();
-    retry_store_writer_busy(|| store.heartbeat_resource_lease(&renewed))
-        .context("renew worker-acknowledged resource lease")?;
+    persist(&renewed).context("renew worker-acknowledged resource lease")?;
     *lease = renewed;
     Ok(true)
 }
@@ -1867,7 +1874,7 @@ fn reconcile_final_resource_heartbeat(
 ) -> Result<FinalHeartbeatReconciliation> {
     reconcile_acknowledged_resource_lease(store, claim, lease)?;
     let recovered =
-        retry_store_writer_busy(|| fullmag_runtime_control::recover_coordinator(store, claim))
+        retry_after_worker_exit(|| fullmag_runtime_control::recover_coordinator(store, claim))
             .context("recover final accepted-worker heartbeat state")?;
     classify_final_heartbeat_reconciliation(
         &recovered.commands,
@@ -2596,7 +2603,7 @@ fn reconcile_worker_exit(
 ) -> Result<SupervisedWorkerResult> {
     process_exit.validate_for_lease(lease)?;
     let recovered =
-        retry_store_writer_busy(|| fullmag_runtime_control::recover_coordinator(store, claim))
+        retry_after_worker_exit(|| fullmag_runtime_control::recover_coordinator(store, claim))
             .context("recover coordinator after worker exit")?;
     let final_heartbeat_reconciliation = classify_final_heartbeat_reconciliation(
         &recovered.commands,
@@ -2627,21 +2634,26 @@ fn reconcile_worker_exit(
         bail!("supervised worker claim requires exactly one durable Start");
     }
     let start = starts[0];
-    let mut inbox = retry_store_writer_busy(|| {
-        let inbox_store = SessionStore::open_existing(store.root().to_path_buf())
-            .context("open worker inbox store after process exit")?;
-        fullmag_runtime_control::DurableWorkerInbox::recover(inbox_store, claim.clone())
+    // Recovery may already own this exact handle's writer under the host fence.
+    // Opening a second writer here would wait on the caller's own transaction.
+    let mut inbox_checkpoint = retry_after_worker_exit(|| {
+        fullmag_runtime_control::recover_worker_inbox(store, claim)
             .context("recover worker inbox after process exit")
-    })?;
-    let mut inbox_checkpoint = inbox.checkpoint();
+    })?.checkpoint();
 
     let durable_success = phase == CoordinatorPhase::Terminal
         && checkpoint.task.lifecycle == TaskLifecycle::Succeeded;
     if durable_success && inbox_checkpoint.pending.as_ref() == Some(start) {
-        retry_store_writer_busy(|| {
+        retry_after_worker_exit(|| {
             fullmag_runtime_control::validate_study_task_completion(store, claim)
         })
         .context("validate completion before reconciling pending Start")?;
+        let mut inbox = retry_after_worker_exit(|| {
+            let inbox_store = SessionStore::open_existing(store.root().to_path_buf())
+                .context("open worker inbox store after process exit")?;
+            fullmag_runtime_control::DurableWorkerInbox::recover(inbox_store, claim.clone())
+                .context("recover pending Start after process exit")
+        })?;
         inbox
             .confirm_applied(start)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -2649,7 +2661,7 @@ fn reconcile_worker_exit(
     }
 
     if durable_success {
-        retry_store_writer_busy(|| {
+        retry_after_worker_exit(|| {
             fullmag_runtime_control::validate_study_task_completion(store, claim)
         })
         .context("validate terminal worker completion")?;
@@ -2669,7 +2681,7 @@ fn reconcile_worker_exit(
                 "receipt_id": process_exit.receipt_id,
             }),
         };
-        retry_store_writer_busy(|| store.release_resource_lease(lease))
+        retry_after_worker_exit(|| store.release_resource_lease(lease))
             .context("release exact worker resource lease after terminal exit")?;
         return Ok(SupervisedWorkerResult {
             recovered_terminal_completion: observed_output.is_none()
@@ -2696,10 +2708,11 @@ fn reconcile_worker_exit(
         if phase == CoordinatorPhase::Stopping {
             let mut coordinator =
                 fullmag_application::DurableWorkerCoordinator::new(recovered.coordinator);
-            commit_worker_event(store, &mut coordinator, WorkerEvent::Stopped)
-                .context("persist terminal worker cancellation after confirmed process exit")?;
+            commit_worker_event_with_budget(
+                store, &mut coordinator, WorkerEvent::Stopped, fullmag_runtime_control::WORKER_STORE_WRITER_WAIT,
+            ).context("persist terminal worker cancellation after confirmed process exit")?;
         }
-        retry_store_writer_busy(|| store.release_resource_lease(lease))
+        retry_after_worker_exit(|| store.release_resource_lease(lease))
             .context("release cancelled worker resource lease after confirmed process exit")?;
         return Ok(SupervisedWorkerResult {
             recovered_terminal_completion: false,
@@ -2716,15 +2729,15 @@ fn reconcile_worker_exit(
     if recovered.events.last().is_some_and(|event|
         matches!(event.event, WorkerEvent::Failed { retryable: false, .. })
     ) {
-        let _transaction = retry_store_writer_busy(|| store.write_transaction())?;
+        let _transaction = retry_after_worker_exit(|| store.write_transaction())?;
         let fresh = fullmag_runtime_control::recover_coordinator(store, claim)?;
         let fresh_inbox = fullmag_runtime_control::recover_worker_inbox(store, claim)?.checkpoint();
         let decision = reported_nonretryable_failure(
             store, claim, lease, process_exit, &fresh, &fresh_inbox,
         )?.context("nonretryable terminal report changed before release")?;
-        retry_store_writer_busy(|| store.commit_retry_decision(&decision))
+        store.commit_retry_decision(&decision)
             .context("persist worker-reported DoNotRetry before releasing its lease")?;
-        retry_store_writer_busy(|| store.release_resource_lease(lease))
+        store.release_resource_lease(lease)
             .context("release exact lease after reported nonretryable worker exit")?;
         return Ok(reported_failure_result(process_exit));
     }
@@ -2766,13 +2779,14 @@ fn reconcile_worker_exit(
             .context("failed worker process exit receipt has no reason")?;
         let mut coordinator =
             fullmag_application::DurableWorkerCoordinator::new(recovered.coordinator);
-        commit_worker_event(
+        commit_worker_event_with_budget(
             store,
             &mut coordinator,
             WorkerEvent::Failed {
                 retryable: true,
                 reason: reason.clone(),
             },
+            fullmag_runtime_control::WORKER_STORE_WRITER_WAIT,
         )?;
         retryable_failure_reason = Some(reason);
     } else if phase == CoordinatorPhase::Terminal
@@ -2797,12 +2811,12 @@ fn reconcile_worker_exit(
             if let Some(decision) =
                 automatic_retry_decision(store, claim, lease, &reason, max_automatic_retries)?
             {
-                retry_store_writer_busy(|| store.commit_retry_decision(&decision))
+                retry_after_worker_exit(|| store.commit_retry_decision(&decision))
                     .context("persist automatic retry decision before releasing its lease")?;
                 accepted_supervisor_test_fail_after_retry_decision()?;
-                retry_store_writer_busy(|| store.release_resource_lease(lease))
+                retry_after_worker_exit(|| store.release_resource_lease(lease))
                     .context("release failed worker resource lease after durable retry decision")?;
-                retry_store_writer_busy(|| store.apply_retry_decision(&decision))
+                retry_after_worker_exit(|| store.apply_retry_decision(&decision))
                     .context("apply automatic retry decision after explicit lease release")?;
                 return Ok(SupervisedWorkerResult {
                     recovered_terminal_completion: false,
@@ -2816,7 +2830,7 @@ fn reconcile_worker_exit(
                 });
             }
         }
-        retry_store_writer_busy(|| store.release_resource_lease(lease))
+        retry_after_worker_exit(|| store.release_resource_lease(lease))
             .context("release failed worker resource lease after terminal process exit")?;
         return Ok(SupervisedWorkerResult {
             recovered_terminal_completion: false,
@@ -2833,7 +2847,7 @@ fn reconcile_worker_exit(
     }
 
     if phase == CoordinatorPhase::Terminal {
-        retry_store_writer_busy(|| store.release_resource_lease(lease))
+        retry_after_worker_exit(|| store.release_resource_lease(lease))
             .context("release terminal failed worker resource lease")?;
     }
     bail!("accepted worker exited without a successful durable completion")
@@ -3068,7 +3082,7 @@ fn receipt_lease_after_final_heartbeat(
     ) {
         return Ok(active_lease.clone());
     }
-    let lease = retry_store_writer_busy(|| {
+    let lease = retry_after_worker_exit(|| {
         store.read_resource_lease(
             claim.run_id.as_str(),
             active_lease.resource_id.as_str(),
@@ -3106,7 +3120,13 @@ fn persist_worker_process_exit_receipt(
     outcome: &ObservedWorkerProcess,
 ) -> Result<FmsWorkerProcessExitReceipt> {
     let receipt = worker_process_exit_receipt(claim, lease, outcome)?;
-    retry_store_writer_busy(|| store.commit_worker_process_exit_receipt(&receipt))?;
+    // Freeze observed_at and the exact claim before waiting. A publication
+    // conflict can never justify another launch or a different receipt.
+    retry_after_worker_exit(|| store.commit_worker_process_exit_receipt(&receipt))
+        .with_context(|| format!(
+            "commit reaped worker exit for run {} task {} attempt {} receipt {}",
+            receipt.run_id, receipt.task_id, receipt.attempt_id, receipt.receipt_id,
+        ))?;
     Ok(receipt)
 }
 
@@ -3529,6 +3549,31 @@ fn retry_store_writer_busy<T>(mut operation: impl FnMut() -> Result<T>) -> Resul
     fullmag_runtime_control::retry_store_writer_busy(&mut operation)
 }
 
+/// The child has been reaped. Only retry an exact store operation, never
+/// spawn, reconciliation as a whole, or an uncertain publication. Keep the
+/// supervisor slot and worker budget while a contended write is pending.
+fn retry_after_worker_exit<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    let mut reported = false;
+    let wait = fullmag_runtime_control::WORKER_STORE_WRITER_WAIT;
+    fullmag_runtime_control::retry_store_writer_busy_within(wait, || {
+        let result = operation();
+        if let Err(error) = &result {
+            if !reported && started.elapsed() >= Duration::from_secs(5) && is_store_writer_busy(error) {
+                reported = true;
+                eprintln!("{}", serde_json::json!({
+                    "schema_version": "scheduler_worker_exit_wait.v1",
+                    "component": "accepted_compute_scheduler",
+                    "event": "waiting_for_store_after_worker_exit",
+                    "budget_ms": wait.as_millis(),
+                    "detail": format!("{error:#}"),
+                }));
+            }
+        }
+        result
+    })
+}
+
 fn parse_worker_summary(output: &Output) -> Result<serde_json::Value> {
     if !output.status.success() {
         return Ok(serde_json::json!({
@@ -3763,6 +3808,15 @@ fn commit_worker_event(
     coordinator: &mut fullmag_application::DurableWorkerCoordinator,
     event: WorkerEvent,
 ) -> Result<()> {
+    commit_worker_event_with_budget(store, coordinator, event, Duration::from_secs(5))
+}
+
+fn commit_worker_event_with_budget(
+    store: &SessionStore,
+    coordinator: &mut fullmag_application::DurableWorkerCoordinator,
+    event: WorkerEvent,
+    wait: Duration,
+) -> Result<()> {
     let checkpoint = coordinator.checkpoint();
     let sequence = checkpoint
         .event_sequence
@@ -3790,7 +3844,7 @@ fn commit_worker_event(
     match (result, publication_error) {
         (Ok(_), None) => Ok(()),
         (_, Some(error)) if is_store_writer_busy(&error) => {
-            retry_pending_worker_event(store, coordinator, &expected)
+            retry_pending_worker_event(store, coordinator, &expected, wait)
         }
         (_, Some(error)) => Err(error).context("publish durable supervisor event"),
         (Err(error), None) => Err(anyhow::Error::new(error)).context("commit supervisor event"),
@@ -3801,8 +3855,9 @@ fn retry_pending_worker_event(
     store: &SessionStore,
     coordinator: &mut fullmag_application::DurableWorkerCoordinator,
     expected: &fullmag_application::WorkerEventEnvelope,
+    wait: Duration,
 ) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + wait;
     loop {
         let mut publication_error = None;
         let result = coordinator.retry_publication(|transition| {
@@ -3841,9 +3896,8 @@ fn retry_pending_worker_event(
 }
 
 fn is_store_writer_busy(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.is::<fullmag_session::StoreWriterBusy>())
+    !error.chain().any(|cause| cause.is::<fullmag_session::PublicationUncertain>())
+        && error.chain().any(|cause| cause.is::<fullmag_session::StoreWriterBusy>())
 }
 
 fn is_coordinator_watermark_conflict(error: &anyhow::Error) -> bool {
@@ -5307,6 +5361,81 @@ accepted worker failed: execute accepted worker Start: controlled failure\n";
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn settlement_accepts_only_heartbeat_renewal_and_exact_release() {
+        use observed_exit_settlement::active_snapshot;
+        let fixture = host_launch_test_fixture();
+        let initial = &fixture.lease;
+        let mut current = initial.clone();
+        current.heartbeat_sequence += 3;
+        current.heartbeat_at = chrono::Utc::now();
+        assert_eq!(active_snapshot(initial, &current).unwrap(), current);
+        let mut released = current.clone();
+        released.state = fullmag_session::FmsResourceLeaseState::Released;
+        released.released_at = Some(chrono::Utc::now());
+        assert_eq!(active_snapshot(initial, &released).unwrap(), current);
+        assert!(active_snapshot(&current, initial).is_err());
+        for mutation in ["attempt", "token", "epoch", "resource", "budget", "host"] {
+            let mut changed = current.clone();
+            match mutation {
+                "attempt" => changed.attempt_id.push('x'),
+                "token" => changed.lease_token.push('x'),
+                "epoch" => changed.ownership_epoch += 1,
+                "resource" => changed.resource_id.push('x'),
+                "budget" => changed.budget.memory_bytes += 1,
+                "host" => changed.host_launch_binding = None,
+                _ => unreachable!(),
+            }
+            assert!(active_snapshot(initial, &changed).is_err(), "{mutation}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settlement_reuses_locked_store_and_replays_proof_after_local_release() {
+        use std::os::unix::process::ExitStatusExt;
+        use fullmag_session::host_resource_ledger::HostResourceReservationState;
+        let (fixture, attempt) = running_solver_attempt_fixture();
+        let store = &fixture.store;
+        let id = fixture.ledger.read().unwrap().reservations[0].identity.clone();
+        let outcome = ObservedWorkerProcess {
+            output: Output {
+                status: ExitStatus::from_raw(1 << 8), stdout: vec![], stderr: vec![],
+            },
+            timed_out: false,
+            stop_requested: false,
+            process_id: 321,
+            process_start_token: Some("linux-starttime-321".into()),
+            control_failure_reason: None,
+        };
+        let receipt = fixture.ledger.with_worker_release_recovery_fence(&id, |_| {
+            let _writer = store.write_transaction()?;
+            let receipt = persist_worker_process_exit_receipt(
+                store, &fixture.claim, &fixture.lease, &outcome,
+            )?;
+            let result = reconcile_worker_exit(
+                store, &fixture.claim, &fixture.lease, &receipt, None, 0,
+            )?;
+            assert!(!result.retry_scheduled);
+            assert_eq!(result.worker_summary["status"], "failed");
+            Ok(receipt)
+        }).unwrap();
+        let before = store.read_coordinator_journal(&id.run_id).unwrap().len();
+        for _ in 0..2 {
+            let row = fixture.ledger.release_worker_after_exit(
+                store, &id.run_id, &receipt.receipt_id,
+            ).unwrap();
+            assert_eq!(row.state, HostResourceReservationState::Released);
+            assert!(row.release_proof_sha256.is_some());
+            assert_eq!(row.identity, id);
+        }
+        assert_eq!(before, store.read_coordinator_journal(&id.run_id).unwrap().len());
+        assert!(store.list_retry_decisions(&id.run_id).unwrap().is_empty());
+        assert_eq!(fs::read(attempt.join("partial-solver-output.bin")).unwrap(),
+            b"preserve this partial output");
+    }
+
+    #[cfg(target_os = "linux")]
     fn assert_started_solver_failure_is_not_retried(
         fixture: &HostLaunchTestFixture,
         attempt: &Path,
@@ -5393,6 +5522,47 @@ accepted worker failed: execute accepted worker Start: controlled failure\n";
         assert_eq!(reservation.identity.task_id, fixture.claim.task_id.as_str());
         assert_eq!(reservation.identity.resource_id, fixture.lease.resource_id);
         receipt
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reaped_worker_waits_past_scheduler_poll_and_settles_without_replay() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (fixture, attempt) = running_solver_attempt_fixture();
+        let outcome = ObservedWorkerProcess {
+            output: Output {
+                status: ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"Armijo line search failed".to_vec(),
+            },
+            timed_out: false,
+            stop_requested: false,
+            process_id: 137,
+            process_start_token: None,
+            control_failure_reason: None,
+        };
+        // A separate native reader prevents publication beyond one scheduler
+        // poll. No worker is launched and no lock in the real store is touched.
+        let reader = fixture.store.read_transaction().unwrap();
+        let conflict = fixture.store.write_transaction().err().unwrap();
+        assert!(is_store_writer_busy(&conflict), "{conflict:#}");
+        let hold = Duration::from_millis(5_500);
+        let before = Instant::now();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            drop(reader);
+        });
+        let receipt = assert_started_solver_failure_is_not_retried(&fixture, &attempt, &outcome);
+        release.join().unwrap();
+        assert!(before.elapsed() >= hold);
+        assert!(receipt.failure_reason.as_deref().unwrap().contains("Armijo"));
+        let receipts = fixture.store.list_worker_process_exit_receipts(&fixture.lease.run_id).unwrap();
+        assert_eq!(receipts, vec![receipt]);
+        let coordinator = fullmag_runtime_control::recover_coordinator(&fixture.store, &fixture.claim)
+            .unwrap();
+        assert_eq!(coordinator.commands.iter()
+            .filter(|command| matches!(command.command, WorkerCommand::Start)).count(), 1);
     }
 
     #[cfg(target_os = "linux")]

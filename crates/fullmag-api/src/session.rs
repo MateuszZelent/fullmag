@@ -6,8 +6,7 @@ use crate::quantities::{build_quantities, extract_fem_mesh_from_metadata};
 use crate::router_v2::handlers::data::field_resolution::{
     field_values_hash, field_values_match_current_domain, flatten_json_field_values,
     is_fdm_snapshot, json_field_grid, json_field_matches_current_domain,
-    json_field_payload_signature,
-    live_magnetization_values_ref,
+    json_field_payload_signature, json_field_value_count, live_magnetization_values_ref,
 };
 use crate::router_v2::handlers::data::fields::{
     load_fdm_multilayer_airbox_carrier_for_quantity,
@@ -1827,8 +1826,25 @@ pub(crate) fn default_current_live_state(req: &CurrentLiveSnapshotRequest) -> Se
 
 fn merge_simulation_preparation(
     current: &mut SessionStateResponse,
-    incoming: Option<SimulationPreparationSnapshot>,
+    mut incoming: Option<SimulationPreparationSnapshot>,
+    incoming_run_id: Option<&str>,
 ) {
+    // An accepted preparation failure belongs to one run. A new Compute
+    // normally carries no preparation snapshot of its own.
+    if incoming_run_id.is_some_and(|id| current.run.as_ref().is_some_and(|run| run.run_id != id))
+        && current.simulation_preparation.as_ref().is_some_and(|previous| {
+            previous.status == "failed" && previous.failure.as_ref().is_some_and(|failure| {
+                failure.error_code == "accepted_preparation_process_failed"
+            })
+        })
+    {
+        let previous = current.simulation_preparation.take().expect("checked above");
+        let revision = next_revision(current.simulation_preparation_revision.max(previous.revision));
+        current.simulation_preparation_revision = revision;
+        if let Some(new) = incoming.as_mut() {
+            new.revision = new.revision.max(revision);
+        }
+    }
     let Some(incoming) = incoming else {
         return;
     };
@@ -2154,13 +2170,18 @@ fn expand_uniform_material_latest_fields(latest_fields: &mut LatestFields, sampl
         return;
     }
     for quantity in ["mat_ms", "mat_aex", "mat_alpha", "mat_dind", "mat_dbulk"] {
-        let Some(value) = latest_fields.get(quantity) else {
+        let Some(value) = latest_fields.get_shared(quantity) else {
             continue;
         };
         // A binary accepted field is immutable and its descriptor must remain
         // paired with its registered reader. Uniform expansion is reserved
         // for the legacy inline scalar representation.
         if value.get("accepted_binary_field").is_some() {
+            continue;
+        }
+        // Scalar ticks and field frames revisit the same FEM material arrays.
+        // Count on the shared payload before allocating a flattened buffer.
+        if value.memoized_count(json_field_value_count) != 1 {
             continue;
         }
         let values = flatten_json_field_values(value);
@@ -2837,7 +2858,9 @@ fn apply_current_live_snapshot_in_place(
     if let Some(mesh_workspace) = req.mesh_workspace {
         apply_mesh_workspace_update(current, mesh_workspace);
     }
-    merge_simulation_preparation(current, req.simulation_preparation);
+    merge_simulation_preparation(
+        current, req.simulation_preparation, req.run.as_ref().map(|run| run.run_id.as_str()),
+    );
     if let Some(mut stage_execution) = req.stage_execution {
         merge_stage_execution_linkage(current.stage_execution.as_ref(), &mut stage_execution);
         current.stage_execution = Some(stage_execution);
@@ -3002,7 +3025,9 @@ pub(crate) fn apply_current_live_session_frame(
     if let Some(mesh_workspace) = frame.mesh_workspace {
         apply_mesh_workspace_update(current, mesh_workspace);
     }
-    merge_simulation_preparation(current, frame.simulation_preparation);
+    merge_simulation_preparation(
+        current, frame.simulation_preparation, frame.run.as_ref().map(|run| run.run_id.as_str()),
+    );
     if let Some(mut stage_execution) = frame.stage_execution {
         merge_stage_execution_linkage(current.stage_execution.as_ref(), &mut stage_execution);
         current.stage_execution = Some(stage_execution);
@@ -5819,6 +5844,32 @@ mod tests {
         assert!(current.latest_fields.get("mat_dbulk").is_some());
         assert!(current.latest_fields.get("Ms").is_none());
         assert!(current.latest_fields.get("Aex").is_none());
+    }
+
+    #[test]
+    fn fem_material_expansion_reuses_dense_counts_and_only_expands_inline_singletons() {
+        let mut fields = LatestFields::default();
+        fields.insert("mat_ms".into(), json!({"values": [[1.0, 2.0], 3.0]}));
+        fields.insert("mat_alpha".into(), json!({"values": [[0.02]], "sample_location": "node"}));
+        fields.insert("mat_aex".into(), json!({"accepted_binary_field": {}, "values": [4.0]}));
+        fields.insert("mat_dind".into(), json!({"values": [null, []]}));
+        let original = fields.clone();
+
+        expand_uniform_material_latest_fields(&mut fields, 3);
+
+        // A subsequent snapshot must reuse this count, even for nested values.
+        let dense = original.get_shared("mat_ms").unwrap();
+        assert_eq!(dense.memoized_count(|_| panic!("dense field count was not cached")), 3);
+        for id in ["mat_ms", "mat_aex", "mat_dind"] {
+            assert!(std::ptr::eq(original.get(id).unwrap(), fields.get(id).unwrap()));
+        }
+        assert_eq!(fields.get("mat_alpha").unwrap(), &json!({
+            "values": [0.02, 0.02, 0.02], "sample_location": "node"
+        }));
+
+        fields.insert("mat_ms".into(), json!({"values": [7.0]}));
+        expand_uniform_material_latest_fields(&mut fields, 3);
+        assert_eq!(fields.get("mat_ms").unwrap()["values"], json!([7.0, 7.0, 7.0]));
     }
 
     #[test]

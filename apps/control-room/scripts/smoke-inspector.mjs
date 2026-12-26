@@ -331,7 +331,11 @@ const browser = await playwright.chromium.launch({
     ? { channel: process.env.CONTROL_ROOM_INSPECTOR_BROWSER_CHANNEL }
     : {}),
 });
-const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+const preparationRecovery = process.env.CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY === "preparation";
+const page = await browser.newPage({
+  viewport: { width: 1600, height: 900 },
+  ...(preparationRecovery && { serviceWorkers: "block" }),
+});
 if (process.env.CONTROL_ROOM_INSPECTOR_COMMIT_TRACE === "1") {
   await installInspectorCommitTrace(page);
 }
@@ -451,10 +455,11 @@ await page.context().grantPermissions(["clipboard-read", "clipboard-write"], {
 });
 await installInspectorFixtureApi(page, fixture);
 
-if (process.env.CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY === "1") {
+if (preparationRecovery || process.env.CONTROL_ROOM_INSPECTOR_STAGE_RECOVERY === "1") {
   try {
     const { qualifyStageRecovery } = await import("./lib/stage-recovery-browser.mjs");
     await qualifyStageRecovery({
+      preparationRecovery,
       page,
       workspaceUrl,
       outputDir,

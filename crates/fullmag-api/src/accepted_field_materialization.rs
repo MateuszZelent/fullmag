@@ -233,7 +233,13 @@ fn adopted_candidate(
                     .map_err(|error| ApiError::internal(error.to_string()))?;
                 readers.push((field.quantity_id.clone(), Arc::new(
                     AcceptedFieldReader::new(reader_root.to_path_buf(), reference.clone())?)));
-            } else { raw["values"] = json!(field.values); }
+            } else {
+                let (vertices, layout) = crate::live_accepted_projection::display_trace(
+                    &field.layout, field.values.len() / field.n_comp,
+                )?;
+                raw["values"] = json!(&field.values[..vertices * field.n_comp]);
+                raw["layout"] = layout.into_owned();
+            }
             fields.insert(field.quantity_id.clone(), raw);
         }
         for field in batch.fields.iter().filter(|field| field.role == "airbox") {

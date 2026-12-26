@@ -902,12 +902,20 @@ def require_response_observables(point: dict, point_name: str) -> None:
         f"{point_name}.susceptibility_tensor_provenance.full_tensor",
     )
     susceptibility_kind = provenance.get("kind")
+    weighted = provenance.get("basis") == "applied_field_a_per_m"
+    if weighted:
+        require_equal(susceptibility_kind, "drive_projected_si_susceptibility", f"{point_name}.projection.kind")
+        require_equal(provenance.get("component_pair_count"), 1, f"{point_name}.projection.component_pair_count")
+        require_equal(provenance.get("volume_weighted"), True, f"{point_name}.projection.volume_weighted")
+        require_equal(provenance.get("spatial_reduction"), "magnetic_lumped_mass", f"{point_name}.projection.spatial_reduction")
+    elif provenance.get("volume_weighted") or provenance.get("spatial_reduction") is not None:
+        raise SystemExit(f"{point_name}.legacy susceptibility has unexpected magnetic weights")
     if susceptibility_kind == "drive_projected_si_susceptibility":
         require_expected(
             {
                 f"{point_name}.susceptibility_tensor_provenance.basis": (
                     provenance.get("basis"),
-                    "local_tangent_drive",
+                    "applied_field_a_per_m" if weighted else "local_tangent_drive",
                 ),
                 f"{point_name}.susceptibility_tensor_provenance.response_quantity": (
                     provenance.get("response_quantity"),
@@ -931,7 +939,8 @@ def require_response_observables(point: dict, point_name: str) -> None:
                 ),
                 f"{point_name}.susceptibility_tensor_provenance.normalization": (
                     provenance.get("normalization"),
-                    "sum(Ms*response*conj(drive))/sum(abs(drive)^2)",
+                    "sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))" if weighted
+                    else "sum(Ms*response*conj(drive))/sum(abs(drive)^2)",
                 ),
             }
         )
@@ -986,12 +995,21 @@ def require_response_observables(point: dict, point_name: str) -> None:
         )
     require_non_empty_string(absorbed_provenance.get("kind"), f"{point_name}.absorbed_power_density_provenance.kind")
     absorbed_kind = absorbed_provenance.get("kind")
-    if absorbed_kind == "drive_projected_absorbed_power_density":
+    if "ms_factor_applied" in absorbed_provenance and (
+        "mu0_ms_factor_applied" in absorbed_provenance or absorbed_provenance["ms_factor_applied"] is not False
+    ):
+        raise SystemExit(f"{point_name}.absorbed_power_density_provenance has ambiguous Ms factors")
+    if weighted != (absorbed_kind == "volume_averaged_absorbed_power_density"):
+        raise SystemExit(f"{point_name}.susceptibility and absorption use different magnetic measures")
+    if weighted:
+        require_equal(absorbed_provenance.get("ms_source"), provenance["ms_source"], f"{point_name}.power.ms_source")
+        require_equal(absorbed_provenance.get("spatial_reduction"), "magnetic_lumped_mass", f"{point_name}.power.spatial_reduction")
+    if absorbed_kind in {"drive_projected_absorbed_power_density", "volume_averaged_absorbed_power_density"}:
         require_expected(
             {
                 f"{point_name}.absorbed_power_density_provenance.basis": (
                     absorbed_provenance.get("basis"),
-                    "local_tangent_drive",
+                    "applied_field_a_per_m" if weighted else "local_tangent_drive",
                 ),
                 f"{point_name}.absorbed_power_density_provenance.physical_power_density": (
                     absorbed_provenance.get("physical_power_density"),
@@ -1011,7 +1029,8 @@ def require_response_observables(point: dict, point_name: str) -> None:
                 ),
                 f"{point_name}.absorbed_power_density_provenance.normalization": (
                     absorbed_provenance.get("normalization"),
-                    "0.5*mu0*omega*volume_integral(imag(conj(h_drive)*delta_m*Ms))/magnetic_volume",
+                    "-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)" if weighted
+                    else "0.5*mu0*omega*volume_integral(imag(conj(h_drive)*delta_m*Ms))/magnetic_volume",
                 ),
                 f"{point_name}.absorbed_power_density_provenance.volume_weighted": (
                     absorbed_provenance.get("volume_weighted"),
@@ -1082,7 +1101,7 @@ def require_response_observables(point: dict, point_name: str) -> None:
             require_expected(
                 {
                     f"{point_name}.absorbed_power_density_provenance.ms_factor_applied": (
-                        absorbed_provenance.get("ms_factor_applied"),
+                        absorbed_provenance.get("ms_factor_applied", absorbed_provenance.get("mu0_ms_factor_applied")),
                         False,
                     ),
                 }
@@ -1090,7 +1109,7 @@ def require_response_observables(point: dict, point_name: str) -> None:
     else:
         raise SystemExit(
             "invalid frequency-domain runtime artifacts:\n"
-            f"{point_name}.absorbed_power_density_provenance.kind must be drive_projected_absorption_proxy or drive_projected_absorbed_power_density"
+            f"{point_name}.absorbed_power_density_provenance.kind must identify a supported absorption proxy or power density"
         )
     tangent_leakage = point.get("tangent_leakage")
     if not isinstance(tangent_leakage, dict):

@@ -7,7 +7,7 @@ coarsen a magnetic body or an interface target: they enter the background
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from fullmag._progress import emit_progress, emit_progress_event
@@ -16,9 +16,6 @@ from ._gmsh_fields import _sample_surface_curvature_radius
 from ._gmsh_types import AirboxOptions, _resolve_narrow_region_count
 
 AIRBOX_FEATURE_UNSUPPORTED_ROUTE = "airbox_feature_refinement_unsupported_route"
-# The gap estimate sums distances over every wall pair; past this count the
-# per-point cost grows quadratically, so reject instead of degrading silently.
-MAX_AIRBOX_GAP_WALLS = 32
 _CURVATURE_SAMPLES_PER_AXIS = 5
 _DISTANCE_SAMPLING = 20
 _LOWER_CLAMP_FRACTION = 0.05
@@ -115,6 +112,17 @@ def _add_air_curvature_field(
     return _restrict_to_air(gmsh, thresholds, air_volume_tags), report
 
 
+def _wall_partitions(
+    walls: Sequence[Sequence[int]],
+) -> Iterator[tuple[list[int], list[int]]]:
+    """Separate every pair without splitting any one wall (note 0107)."""
+    for bit in range((len(walls) - 1).bit_length()):
+        groups: tuple[list[int], list[int]] = ([], [])
+        for index, wall in enumerate(walls):
+            groups[(index >> bit) & 1].extend(int(tag) for tag in wall)
+        yield groups
+
+
 def _add_air_gap_field(
     gmsh: Any,
     *,
@@ -135,27 +143,23 @@ def _add_air_gap_field(
         report["status"] = "inactive"
         report["reason"] = "fewer than two air walls (one body and no outer boundary)"
         return None, report
-    if len(walls) > MAX_AIRBOX_GAP_WALLS:
-        raise ValueError(
-            f"airbox narrow_region_resolution supports at most {MAX_AIRBOX_GAP_WALLS} "
-            f"air walls (bodies plus outer boundary); got {len(walls)}"
-        )
-    distances: list[int] = []
-    for wall in walls:
-        distance = gmsh.model.mesh.field.add("Distance")
-        gmsh.model.mesh.field.setNumbers(distance, "SurfacesList", [int(tag) for tag in wall])
-        gmsh.model.mesh.field.setNumber(distance, "Sampling", _DISTANCE_SAMPLING)
-        distances.append(distance)
     pair_fields: list[int] = []
-    for first in range(len(distances)):
-        for second in range(first + 1, len(distances)):
-            expression = (
-                f"Min(Max((F{distances[first]} + F{distances[second]}) / {elements_across}, "
-                f"{size_min!r}), {size_max!r})"
-            )
-            pair = gmsh.model.mesh.field.add("MathEval")
-            gmsh.model.mesh.field.setString(pair, "F", expression)
-            pair_fields.append(pair)
+    for split in _wall_partitions(walls):
+        distances: list[int] = []
+        for surfaces in split:
+            distance = gmsh.model.mesh.field.add("Distance")
+            gmsh.model.mesh.field.setNumbers(distance, "SurfacesList", surfaces)
+            gmsh.model.mesh.field.setNumber(distance, "Sampling", _DISTANCE_SAMPLING)
+            distances.append(distance)
+        expression = (
+            f"Min(Max((F{distances[0]} + F{distances[1]}) / {elements_across}, "
+            f"{size_min!r}), {size_max!r})"
+        )
+        pair = gmsh.model.mesh.field.add("MathEval")
+        gmsh.model.mesh.field.setString(pair, "F", expression)
+        pair_fields.append(pair)
+    report["covered_pairs"] = len(walls) * (len(walls) - 1) // 2
+    report["distance_queries"] = 2 * len(pair_fields)
     report["status"] = "active"
     return _restrict_to_air(gmsh, pair_fields, air_volume_tags), report
 

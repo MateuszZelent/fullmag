@@ -120,6 +120,7 @@ set(FEM_SOURCES
     cpu/mfem/interactions/demag_poisson_cache.cpp
     cpu/mfem/interactions/demag_poisson_dependency.cpp
     cpu/mfem/interactions/demag_poisson_energy.cpp
+    cpu/mfem/interactions/demag_poisson_error_bound.cpp
     cpu/mfem/interactions/demag_poisson_field.cpp
     cpu/mfem/interactions/demag_poisson_hypre.cpp
     cpu/mfem/interactions/demag_poisson_lifecycle.cpp
@@ -229,6 +230,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/modal/floquet_modal_solver.cpp
     cpu/frequency_domain/operators/floquet_magnetic_operator.cpp
     cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp
+    cpu/frequency_domain/operators/bernstein_exchange_rows.cpp
     cpu/frequency_domain/poisson_airbox_modal_eigen.cpp
     cpu/frequency_domain/poisson_airbox_schur_matshell.cpp
     cpu/frequency_domain/dense_driven_response.cpp
@@ -1536,21 +1538,48 @@ add_fem_source_facade_contract(
     tests/relaxation_operator_contract.cpp
 )
 if(FULLMAG_USE_MFEM_STACK)
+    add_fem_source_facade_contract(
+        fem_pgbb_sphere_chord_contract
+        tests/pgbb_sphere_chord_contract.cpp
+    )
+    add_fem_source_facade_contract(
+        fem_ni_prism_pgbb_contract
+        tests/ni_prism_pgbb_contract.cpp
+    )
+    # The source-contract runner builds targets by CTest name. Reuse the
+    # r47 executable, fixture, stack definitions and CUDA linkage verbatim.
+    add_custom_target(fem_ni_prism_poisson_probe)
+    add_dependencies(fem_ni_prism_poisson_probe fem_ni_prism_pgbb_contract)
+    add_test(NAME fem_ni_prism_poisson_probe COMMAND fem_ni_prism_pgbb_contract
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/ni_prism_r47.txt" --poisson-probe)
+    target_compile_definitions(fem_ni_prism_pgbb_contract PRIVATE
+        FULLMAG_NI_PRISM_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/ni_prism_r47.txt"
+    )
     if(TARGET MFEM::mfem)
+        target_link_libraries(fem_pgbb_sphere_chord_contract PRIVATE MFEM::mfem)
+        target_link_libraries(fem_ni_prism_pgbb_contract PRIVATE MFEM::mfem)
         target_link_libraries(fem_relaxation_energy_derivative_contract PRIVATE MFEM::mfem)
         target_link_libraries(fem_relaxation_operator_contract PRIVATE MFEM::mfem)
     else()
         target_link_libraries(fem_relaxation_energy_derivative_contract PRIVATE mfem)
         target_link_libraries(fem_relaxation_operator_contract PRIVATE mfem)
+        target_link_libraries(fem_pgbb_sphere_chord_contract PRIVATE mfem)
+        target_link_libraries(fem_ni_prism_pgbb_contract PRIVATE mfem)
     endif()
 endif()
 if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA)
     target_link_libraries(fem_relaxation_energy_derivative_contract PRIVATE CUDA::cudart)
     target_link_libraries(fem_relaxation_operator_contract PRIVATE CUDA::cudart)
+    target_link_libraries(fem_pgbb_sphere_chord_contract PRIVATE CUDA::cudart)
+    target_link_libraries(fem_ni_prism_pgbb_contract PRIVATE CUDA::cudart)
 endif()
 add_fem_source_facade_contract(
     fem_frequency_domain_contract
     tests/frequency_domain/frequency_domain_contract.cpp
+)
+# The source checks open repository-relative paths, including in out-of-tree CI builds.
+set_tests_properties(fem_frequency_domain_contract PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
 )
 add_fem_source_facade_contract(
     fem_frequency_domain_checked_extent_contract

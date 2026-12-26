@@ -40,7 +40,9 @@ pub(crate) fn adopt_prepared_observation(
     else {
         return Ok(false);
     };
-    let flattened = plan.initial_magnetization.iter().flatten().copied().collect::<Vec<_>>();
+    let coefficients = crate::prepared_observation_bundle::prepared_fem_coefficients(plan)
+        .map_err(ApiError::conflict)?;
+    let flattened = coefficients.iter().flatten().copied().collect::<Vec<_>>();
     if record.preparation_id != read_model.preparation_id
         || record.plan_fingerprint != read_model.plan_fingerprint
         || record.magnetization_values_sha256 != fullmag_runner::live_preview_values_sha256(&flattened)

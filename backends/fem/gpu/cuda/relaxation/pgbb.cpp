@@ -32,6 +32,7 @@
 #include "gpu/cuda/relaxation/direct_energy_increment.hpp"
 #include "gpu/cuda/relaxation/pgbb_kernels.hpp"
 #include "gpu/cuda/reductions/reduction_kernels.hpp"
+#include "src/armijo_failure.hpp"
 #include "src/relaxation_numerics.hpp"
 
 #include <algorithm>
@@ -729,6 +730,11 @@ bool gpu_relax_restore_previous_magnetization(
 {
     auto &gpu = ctx.gpu_state.device;
     gpu_relax_invalidate_accepted_evaluation(gpu.relaxation);
+    // Never expose trial-derived data, even when the restore itself fails.
+    gpu.rk.fsal_valid = false;
+    gpu.fields.accepted_observables_valid = false;
+    gpu.fields.accepted_observables_step = ctx.state.step_count;
+    ctx.poisson_demag.fresh_initial_guess_required = true;
     if (!gpu_rk_copy_component_device(
             gpu.rk.m_backup,
             gpu.magnetization.m,
@@ -740,6 +746,12 @@ bool gpu_relax_restore_previous_magnetization(
     }
     if (gpu_mechanics_is_active(ctx) &&
         !restore_gpu_mechanics_primal_dual_reference(ctx, reason)) {
+        return false;
+    }
+    if (!cuda_ok(
+            cudaStreamSynchronize(stream),
+            "GPU projected-gradient BB rollback synchronization",
+            reason)) {
         return false;
     }
     mark_gpu_relax_pgbb_device_source_of_truth(ctx);
@@ -1166,6 +1178,7 @@ int gpu_relax_projected_gradient_bb_step(
     double last_direct_exchange_component = 0.0;
     double last_direct_interfacial_dmi_component = 0.0;
     double last_direct_bulk_dmi_component = 0.0;
+    bool last_unchanged = false;
     bool every_permitted_trial_unchanged = true;
     {
         FULLMAG_NVTX_RANGE("fem.relax.armijo");
@@ -1304,6 +1317,7 @@ int gpu_relax_projected_gradient_bb_step(
             }
             const bool trial_unchanged =
                 armijo_result.trial_active_state_unchanged;
+            last_unchanged = trial_unchanged;
             every_permitted_trial_unchanged =
                 every_permitted_trial_unchanged && trial_unchanged;
             armijo = !trial_unchanged &&
@@ -1358,7 +1372,11 @@ int gpu_relax_projected_gradient_bb_step(
         const std::string original_error =
             "GPU projected-gradient BB failed Armijo line search after " +
             std::to_string(backtracks) +
-            " backtracks; current_energy_j=" +
+            " backtracks; " +
+            relaxation::armijo_failure_summary(
+                "gpu", ctx.state.step_count, last_unchanged,
+                last_direct_difference, last_armijo_increment_rhs_j) +
+            " current_energy_j=" +
             format_gpu_relax_pgbb_scalar(current_energy) +
             " last_trial_energy_j=" +
             format_gpu_relax_pgbb_scalar(last_trial_energy_j) +
@@ -1390,6 +1408,8 @@ int gpu_relax_projected_gradient_bb_step(
             std::to_string(last_refinement_accepted) +
             " last_trial_step=" + format_gpu_relax_pgbb_scalar(trial_step) +
             " gradient_norm_sq=" +
+            format_gpu_relax_pgbb_scalar(gradient_norm_sq) +
+            " energy_gradient_norm_sq=" +
             format_gpu_relax_pgbb_scalar(energy_gradient_norm_sq) +
             " current_torque_apm=" +
             format_gpu_relax_pgbb_scalar(current_torque_apm) +
@@ -1397,8 +1417,8 @@ int gpu_relax_projected_gradient_bb_step(
             format_gpu_relax_pgbb_scalar(torque_tolerance_apm) +
             " torque_confirmation_count=" +
             std::to_string(ctx.stage_completion.relax_torque_confirmation_count) +
-            " direct_delta_j=" +
-            format_gpu_relax_pgbb_scalar(last_direct_difference.delta_joules) +
+            " armijo_increment_rhs_j=" +
+            format_gpu_relax_pgbb_scalar(last_armijo_increment_rhs_j) +
             " direct_delta_over_step_j_per_m_per_a=" +
             format_gpu_relax_pgbb_scalar(
                 last_direct_difference.delta_joules / trial_step) +

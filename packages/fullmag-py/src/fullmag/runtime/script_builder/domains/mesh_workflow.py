@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import keyword
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -121,12 +122,10 @@ def _py_literal(value: object) -> str:
 
 
 def _omit_scene_mesh_editor_defaults(overrides: dict[str, object]) -> None:
-    """Keep typed SceneDocument defaults from becoming explicit DSL settings.
+    """Keep inherited or legacy editor placeholders from becoming explicit DSL settings.
 
-    A normal script-builder export must retain an authored ``True`` or default
-    algorithm value. This filter applies only to the SceneDocument bootstrap,
-    where those values come from editor state and were never authored by the
-    source DSL.
+    A custom object policy can deliberately use a default-valued setting to
+    override a different study default. Its populated values remain explicit.
     """
     defaults: dict[str, object] = {
         "algorithm_2d": 6,
@@ -164,8 +163,11 @@ def _omit_scene_mesh_editor_defaults(overrides: dict[str, object]) -> None:
     if isinstance(geometries, list):
         for geometry in geometries:
             if isinstance(geometry, dict):
+                mesh = geometry.get("mesh")
+                if isinstance(mesh, dict) and mesh.get("mode") == "custom":
+                    continue
                 omit(
-                    geometry.get("mesh"),
+                    mesh,
                     preserve_algorithm_3d=preserve_pinned_object_algorithm,
                 )
 
@@ -734,10 +736,19 @@ def _render_mesh_size_fields(target_var: str, mesh_config: dict[str, object]) ->
         params = _normalize_mapping(field_map.get("params"))
         if not isinstance(kind, str) or not params:
             continue
+        if any(not isinstance(key, str) or not key.isidentifier() or keyword.iskeyword(key)
+               for key in params):
+            raise ValueError("Invalid size field keyword")
+        # A local rule is serialized again into ProblemIR and the .fms
+        # document. Compact .12g would change angles, thresholds and IDs.
+        literal = format_literal if kind == "LocalRule" else _py_literal
         rendered_params = ", ".join(
-            f"{key}={_py_literal(value)}" for key, value in sorted(params.items())
+            f"{key}={literal(value)}" for key, value in sorted(params.items())
         )
-        lines.append(f"{target_var}.mesh.size_field({_py_repr(kind)}, {rendered_params})")
+        if kind == "LocalRule":
+            lines.append(f"{target_var}.mesh.local_rule({rendered_params})")
+        else:
+            lines.append(f"{target_var}.mesh.size_field({_py_repr(kind)}, {rendered_params})")
     return lines
 
 
@@ -805,7 +816,16 @@ def _study_geometry_mesh_configs(
             name = geometry.get("name")
             if not isinstance(name, str) or not name.strip():
                 continue
-            items.append((name, _normalize_mapping(geometry.get("mesh"))))
+            mesh = _normalize_mapping(geometry.get("mesh"))
+            if mesh.get("mode") is None:
+                # Legacy scenes can contain authored controls without a mode.
+                for mesh_name in (name, geometry.get("geometry_name")):
+                    if isinstance(mesh_name, str) and _normalize_mapping(
+                        _export_geometry_mesh_entry(mesh_name, problem)
+                    ).get("mode") == "custom":
+                        mesh = {**mesh, "mode": "custom"}
+                        break
+            items.append((name, mesh))
         return items
     return [
         (magnet.name, _normalize_mapping(_export_geometry_mesh_entry(magnet.name, problem)))
@@ -821,7 +841,16 @@ def _mesh_entry_requests_build(mesh_config: Mapping[str, object]) -> bool:
 
 
 def _mesh_entry_requires_explicit_render(mesh_config: Mapping[str, object]) -> bool:
-    return _mesh_mode(mesh_config.get("mode")) == "custom" or _mesh_entry_requests_build(mesh_config)
+    return (_mesh_mode(mesh_config.get("mode")) == "custom"
+            or _mesh_entry_requests_build(mesh_config) or bool(mesh_config.get("size_fields")))
+
+
+def _explicit_object_settings(config: dict[str, object]) -> dict[str, object]:
+    # Match direct_problem: an inherited background can still own local size
+    # fields. Never turn its stale editor sizes or operations into DSL calls.
+    if config.get("mode") == "inherit":
+        return {key: config[key] for key in ("size_fields", "build_requested") if key in config}
+    return config
 
 
 def _render_object_id_mesh_workflow(
@@ -906,6 +935,7 @@ def _render_study_mesh_workflow(
     for magnet_name, mesh_config in _study_geometry_mesh_configs(problem, overrides):
         if not _mesh_entry_requires_explicit_render(mesh_config):
             continue
+        mesh_config = _explicit_object_settings(mesh_config)
         target_var = magnet_vars.get(magnet_name)
         geometries_override = overrides.get("geometries")
         geometry_override = next((
@@ -993,7 +1023,7 @@ def _render_mesh_workflow(
 
     geometry_mesh_configs = _study_geometry_mesh_configs(problem, overrides)
     explicit_geometry_mesh_configs = [
-        (magnet_name, mesh_config)
+        (magnet_name, _explicit_object_settings(mesh_config))
         for magnet_name, mesh_config in geometry_mesh_configs
         if _mesh_entry_requires_explicit_render(mesh_config)
     ]
@@ -1320,6 +1350,7 @@ def emit_mesh_workflow(
             obj_id = str(cfg.get("object_id") or key)
             role = str(cfg.get("role") or object_roles_by_id.get(obj_id) or "magnet").strip().lower()
             target_var = str(cfg.get("var_name") or object_vars_by_id.get(obj_id) or _safe_identifier(obj_id))
+            cfg = _explicit_object_settings(cfg)
             item_meta = StatementMeta(
                 domain="mesh_workflow",
                 entity_id=obj_id,

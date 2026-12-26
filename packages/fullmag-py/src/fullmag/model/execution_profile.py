@@ -432,20 +432,29 @@ class ExecutionProfile:
 
 
 def _parallel_execution_lane(source: Mapping[str, object], backend: object, device: object) -> tuple[object, object]:
-    """Project authored selectors for policy validation, never resource admission.
-
-    Profile declarations make legacy selectors inactive. Replay only backend
-    and device with the shared application resolver's layer order/conflict
-    rules. The original profile/layers remain intact for full Rust binding.
-    """
     if "execution_profile" not in source:
         return backend, device
+    values = _profile_execution_selectors(source)
+    return values["backend"], values["device"]
+
+
+def _profile_execution_selectors(
+    source: Mapping[str, object], *, include_precision: bool = False,
+) -> dict[str, object]:
+    """Project authored selectors for policy validation, never resource admission.
+
+    Profile declarations make legacy selectors inactive. Replay only the
+    relevant fields with the shared application resolver's layer order/conflict
+    rules. The original profile/layers remain intact for full Rust binding.
+    """
     profile = ExecutionProfile.from_ir(source["execution_profile"])
     raw_layers = source.get("execution_layers", [])
     if not isinstance(raw_layers, list):
         raise TypeError("execution_layers must be a list")
     layers = [ExecutionRequestLayer.from_ir(item) for item in raw_layers]
-    values = {"backend": "auto", "device": "auto"}
+    values: dict[str, object] = {"backend": "auto", "device": "auto"}
+    if include_precision:
+        values["precision"] = "double"
     origins = {key: "product_default" for key in values}
     defaults = profile.defaults.to_ir()
     for key in values:
@@ -483,4 +492,4 @@ def _parallel_execution_lane(source: Mapping[str, object], backend: object, devi
                 raise ValueError(f"execution_intent_conflict: {key} conflicts with legacy_env")
             if origins[key] == "product_default":
                 values[key], origins[key] = patch[key], "legacy_env"
-    return values["backend"], values["device"]
+    return values

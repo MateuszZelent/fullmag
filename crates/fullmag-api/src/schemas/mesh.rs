@@ -826,7 +826,96 @@ fn aggregate_facet_counts_by_role(
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
+pub struct MeshLocalWeakGroupResource {
+    pub count: u64,
+    pub center_m: [f64; 3],
+    pub size_m: [f64; 3],
+    pub min_mean_ratio: Option<f64>,
+    pub invalid_count: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
+pub struct MeshLocalMeasurementResource {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weak_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric: Option<String>,
+    pub count: Option<u64>,
+    pub magnetic_count: Option<u64>,
+    pub air_count: Option<u64>,
+    pub median_m: Option<f64>,
+    pub p95_m: Option<f64>,
+    pub max_m: Option<f64>,
+    pub min_mean_ratio: Option<f64>,
+    pub invalid_count: Option<u64>,
+    #[serde(default)]
+    pub weak_groups: Vec<MeshLocalWeakGroupResource>,
+    pub weak_groups_truncated: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
+pub struct MeshLocalCoverageResource {
+    pub expected: u64,
+    pub found: u64,
+    pub excluded: u64,
+    pub applied: u64,
+    pub measured: u64,
+    pub unmeasured: u64,
+    pub complete: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
+pub struct MeshLocalQualityOriginResource {
+    pub generation_id: String,
+    pub element_index: u64,
+    pub metric: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
+pub struct MeshLocalFieldOriginResource {
+    pub generation_id: String,
+    pub part_id: String,
+    pub field_revision: String,
+    pub metric: String,
+    pub angle_rad: f64,
+    pub edge_length_m: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
 pub struct MeshRealizedSizeFieldResource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MeshLocalQualityOriginResource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_origin: Option<MeshLocalFieldOriginResource>,
+    #[schema(value_type = Object, nullable)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_target: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_object_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded_hits: Option<u64>,
+    /// Connected interface patches, or face-connected Tet4 sets for a gap anchor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_components: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_component_basis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<MeshLocalCoverageResource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<MeshLocalMeasurementResource>,
     pub kind: String,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -855,6 +944,10 @@ pub struct MeshRealizedSizeFieldsPayload {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
 pub struct MeshRealizedSizeFieldsResource {
     pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_generation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<String>,
     pub realized_size_fields: MeshRealizedSizeFieldsPayload,
 }
 
@@ -1333,6 +1426,12 @@ pub struct MeshObjectConfigResource {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, ToSchema)]
 pub struct MeshObjectConfigReplaceRequest {
+    /// Revision of the CAD catalogue, required for active CAD selections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_scene_revision: Option<u64>,
+    /// Mesh revision from which the editor started this full policy replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
     #[schema(additional_properties, nullable)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<BTreeMap<String, Value>>,

@@ -95,6 +95,12 @@ struct EnergyDifference {
     double delta_joules = 0.0;
     double absolute_term_sum_joules = 0.0;
     double roundoff_bound_joules = 0.0;
+    // Set only by the CPU unit-sphere chord, where delta_joules is their sum.
+    double ambient_delta_joules = 0.0;
+    double constraint_correction_joules = 0.0;
+    bool unit_sphere_frozen_q = false;
+    // Share of roundoff_bound_joules caused by inexact Poisson solves.
+    double poisson_error_bound_joules = 0.0;
 };
 
 inline bool energy_difference_unrepresentable_at_baseline(

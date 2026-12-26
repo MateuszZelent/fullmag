@@ -1775,7 +1775,7 @@ pub(crate) fn capture_native_fem_observables(
     mesh_generation_id: Option<&str>,
     update: &mut crate::types::StepUpdate,
 ) -> Result<(), RunError> {
-    let node_count = plan.mesh.nodes.len();
+    let node_count = backend.magnetic_dof_count();
     let map = native_local_node_map_identity(backend, mesh_generation_id, node_count)
         .ok_or_else(|| RunError { message: "native live observations require the actual local-node map".into() })?;
     let clock = ObservationClock {
@@ -1876,12 +1876,12 @@ pub(super) fn capture_native_fem_observable_field(
     let field = if engine == FemEngine::CpuNative && request.quantity == "H_ant" {
         build_fem_antenna_preview_field(&request, plan, clock.accepted_step, clock.time_seconds)?
     } else {
-        build_fem_live_preview_field(backend, &request, plan.mesh.nodes.len())?
+        build_fem_live_preview_field(backend, &request, backend.magnetic_dof_count())?
     };
     finish_native_fem_observable_field(
         field,
         &request.quantity,
-        plan.mesh.nodes.len(),
+        backend.magnetic_dof_count(),
         clock,
         started,
         0,
@@ -1952,7 +1952,14 @@ pub(super) fn build_native_fem_magnetization_field_from_values(
     clock.validate().map_err(|error| RunError {
         message: error.to_string(),
     })?;
-    let node_count = plan.mesh.nodes.len();
+    let active_mask = if plan.is_p2_magnetization() {
+        let space = crate::p2_magnetization_space(&plan.mesh)?;
+        space.validate_state(values)?;
+        Some(space.active)
+    } else {
+        mesh_quantity_active_mask("m", &plan.mesh)
+    };
+    let node_count = active_mask.as_ref().map_or(plan.mesh.nodes.len(), Vec::len);
     if values.len() != node_count || values.iter().flatten().any(|value| !value.is_finite()) {
         return Err(RunError {
             message: format!(
@@ -1973,7 +1980,7 @@ pub(super) fn build_native_fem_magnetization_field_from_values(
     let mut field = build_mesh_preview_field_with_active_mask(
         &request,
         values,
-        mesh_quantity_active_mask("m", &plan.mesh),
+        active_mask,
     );
     if field.preview_grid[0] as usize != node_count
         || field.preview_grid[1..] != [1, 1]

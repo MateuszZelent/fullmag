@@ -23,9 +23,10 @@ describe("Etap B geometry primitives, Boolean CSG, Modify & Operand commands", (
     geometryGhostVisibilityStore.clear();
   });
 
-  it("opens and commits Ellipsoid, Cone, Torus, and PolygonPrism drafts", async () => {
+  it("opens and commits parametric primitive drafts", async () => {
     const registry = createRegistry();
     const cases = [
+      { commandId: "geometry.add-woodpile", expectedKind: "Woodpile", label: "New woodpile" },
       { commandId: "geometry.add-ellipsoid", expectedKind: "Ellipsoid", label: "New ellipsoid" },
       { commandId: "geometry.add-cone", expectedKind: "Cone", label: "New cone" },
       { commandId: "geometry.add-torus", expectedKind: "Torus", label: "New torus" },

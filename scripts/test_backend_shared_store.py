@@ -97,6 +97,190 @@ class SharedStoreTests(unittest.TestCase):
                 with self.assertRaises(shared.StoreError):
                     store.collect(max_entries=0)
 
+    def test_gc_allows_claims_while_hashing_but_fences_detach_and_unlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            with store.claim({"source": "a"}) as entry:
+                entry.publish(root / "group", payload(root / "group"))
+            original_verify = shared._verify
+            original_rename = shared.os.rename
+            original_rmtree = shared.shutil.rmtree
+            observations = []
+
+            def verify(*args, **kwargs):
+                with store.claim({"source": "other"}, timeout=0):
+                    observations.append("hash")
+                return original_verify(*args, **kwargs)
+
+            def rename(*args):
+                # An old image uses this same global SH fence before claiming a key.
+                with self.assertRaises(shared.StoreBusy):
+                    with shared.locked(root / ".gc.lock", exclusive=False, timeout=0):
+                        pass
+                observations.append("detach")
+                return original_rename(*args)
+
+            def remove(*args):
+                with self.assertRaises(shared.StoreBusy):
+                    with store.claim({"source": "a"}, timeout=0):
+                        pass
+                observations.append("unlink")
+                return original_rmtree(*args)
+
+            with patch.object(shared, "_verify", verify), patch.object(shared.os, "rename", rename), \
+                    patch.object(shared.shutil, "rmtree", remove):
+                self.assertEqual(store.collect()["evicted"], [])
+                self.assertEqual(store.collect(max_entries=0)["evicted"], [entry.key])
+            self.assertEqual(observations, ["hash", "hash", "detach", "unlink"])
+            self.assertEqual((root / "group/bin/worker").read_bytes(), b"binary")
+
+    def test_gc_defers_if_a_legacy_reader_remains_after_validation(self):
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as owners:
+            root = Path(temporary)
+            store = shared.Store(root)
+            with store.claim({"source": "a"}) as entry:
+                entry.publish(root / "group", payload(root / "group"))
+            original = shared.Entry.read
+            acquired = []
+
+            def retain_read_lock(current):
+                result = original(current)
+                owners.enter_context(shared.locked(root / ".gc.lock", exclusive=False, timeout=0))
+                acquired.append(current.key)
+                return result
+
+            with patch.object(shared.Entry, "read", retain_read_lock):
+                with self.assertRaises(shared.StoreBusy):
+                    store.collect(max_entries=0)
+            self.assertEqual(acquired, [entry.key])
+            self.assertIsNotNone(entry.read())
+            self.assertEqual(list((root / "staging").iterdir()), [])
+
+    def test_gc_invalidates_entire_eviction_plan_on_any_changed_input(self):
+        for change in ("bytes", "metadata", "link", "restore_links", "manifest", "extra", "package"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                store = shared.Store(root)
+                for name in ("old", "new"):
+                    with store.claim({"source": name}) as entry:
+                        entry.publish(root / name, payload(root / name))
+                originals = set((root / "artifacts").iterdir())
+                original = shared.Entry.read
+                changed = []
+
+                def mutate_after_read(current):
+                    result = original(current)
+                    if current.key != entry.key or changed:
+                        return result
+                    changed.append(current.key)
+                    target = entry.path / "bin/worker"
+                    info = target.stat()
+                    if change == "bytes":
+                        time.sleep(0.01)
+                        target.chmod(0o755)
+                        target.write_bytes(b"edited")
+                        target.chmod(0o555)
+                        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+                    elif change == "metadata":
+                        target.chmod(0o511)
+                    elif change in {"link", "restore_links"}:
+                        time.sleep(0.01)
+                        os.link(target, root / "extra-link")
+                        if change == "restore_links":
+                            (root / "extra-link").unlink()
+                    elif change == "manifest":
+                        manifest = entry.path / "manifest.json"
+                        new_file = root / "replacement"
+                        new_file.write_bytes(manifest.read_bytes())
+                        os.replace(new_file, manifest)
+                    elif change == "extra":
+                        (entry.path / "foreign").write_bytes(b"retain")
+                    else:
+                        with store.claim({"source": "concurrent"}, timeout=0) as extra:
+                            extra.publish(root / "extra", payload(root / "extra"))
+                    return result
+
+                with patch.object(shared.Entry, "read", mutate_after_read):
+                    with self.assertRaises(shared.StoreBusy):
+                        store.collect(max_entries=0)
+                self.assertEqual(changed, [entry.key])
+                if change == "package":
+                    key = shared.key_for({"source": "concurrent"})
+                    self.assertTrue((root / "artifacts" / key).exists())
+                self.assertTrue(originals.issubset(set((root / "artifacts").iterdir())))
+                self.assertEqual(list((root / "staging").iterdir()), [])
+
+    def test_gc_expired_metadata_check_defers_before_first_rename(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            with store.claim({"source": "a"}) as entry:
+                entry.publish(root / "group", payload(root / "group"))
+            with patch.object(shared, "GC_RECHECK_SECONDS", 0, create=True):
+                with self.assertRaises(shared.StoreBusy):
+                    store.collect(max_entries=0)
+            self.assertIsNotNone(entry.read())
+            self.assertEqual(list((root / "staging").iterdir()), [])
+
+    def test_gc_syncs_detach_and_fences_ready_package_republication_through_unlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            ready = root / "ready"
+            receipt = payload(ready)
+            with store.claim({"source": "a"}) as entry:
+                entry.publish(ready, receipt)
+            original_rmtree = shared.shutil.rmtree
+            original_sync = shared.fsync_dir
+            synced = []
+
+            def sync(directory):
+                with self.assertRaises(shared.StoreBusy):
+                    with shared.locked(root / ".gc.lock", exclusive=False, timeout=0):
+                        pass
+                synced.append(directory)
+                return original_sync(directory)
+
+            def remove(retired):
+                self.assertEqual(synced, [root / "artifacts", root / "staging"])
+                self.assertTrue((ready / "bin/worker").samefile(retired / "bin/worker"))
+                # A legacy recovery hashes the same inode and checks ctime.
+                # It must start after the last GC hardlink is unlinked.
+                with self.assertRaises(shared.StoreBusy):
+                    with store.claim({"source": "a"}, timeout=0):
+                        pass
+                return original_rmtree(retired)
+
+            with patch.object(shared, "fsync_dir", sync), patch.object(shared.shutil, "rmtree", remove):
+                self.assertEqual(store.collect(max_entries=0)["evicted"], [entry.key])
+            self.assertEqual(synced, [root / "artifacts", root / "staging", root / "staging"])
+            with store.claim({"source": "a"}, timeout=0) as replacement:
+                self.assertIsNone(replacement.read())
+                replacement.publish(ready, receipt)
+                self.assertIsNotNone(replacement.read())
+                self.assertTrue((ready / "bin/worker").samefile(replacement.path / "bin/worker"))
+            self.assertEqual((ready / "bin/worker").read_bytes(), b"binary")
+            self.assertEqual(list((root / "staging").iterdir()), [])
+
+    def test_gc_detects_corrupt_payload_without_an_active_claim(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = shared.Store(root)
+            for name in ("old", "new"):
+                with store.claim({"source": name}) as entry:
+                    entry.publish(root / name, payload(root / name))
+            originals = set((root / "artifacts").iterdir())
+            target = entry.path / "bin/worker"
+            target.chmod(0o755)
+            target.write_bytes(b"edited")
+            target.chmod(0o555)
+            with self.assertRaisesRegex(shared.StoreError, "content hash"):
+                store.collect(max_entries=0)
+            self.assertEqual(originals, set((root / "artifacts").iterdir()))
+            self.assertEqual(list((root / "staging").iterdir()), [])
+
     def test_dead_publisher_releases_kernel_lock(self):
         with tempfile.TemporaryDirectory() as temporary:
             shared.Store(temporary)

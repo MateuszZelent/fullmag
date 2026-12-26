@@ -336,6 +336,144 @@ ANTENNA_COMMANDS = (
 )
 
 
+WOODPILE_TESTS = (
+    'src/modules/inspector/inspectorArchitectureGuard.test.ts',
+    'src/shared/domain/analysis/spectroscopyFitting.test.ts',
+    'src/modules/inspector/panels/StudyGlobalAuthoringModel.test.ts',
+    'src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.test.ts',
+    'src/modules/inspector/panels/study/Wave6ConnectedRoutes.dom.test.tsx',
+    'src/modules/inspector/panels/stages/StudyAndStagesSpecs.dom.test.tsx',
+    'src/modules/inspector/panels/region/RegionInspectorSpecs.dom.test.tsx',
+    'src/modules/footer/runProgressModel.test.ts',
+    'src/kernel/layout/stageRecoveryPresentation.test.ts',
+    'src/kernel/layout/StageRecoveryDialog.test.tsx',
+    'src/kernel/resources/stageRecoveryResources.test.tsx',
+    'src/modules/inspector/InspectorDirtySelectionGuard.dom.test.tsx',
+    'src/kernel/api/codecs/cadEntitiesCodec.test.ts',
+    'src/kernel/authoring/geometryLifecycleCommandContributions.test.ts',
+    'src/shared/domain/mesh/cadSelection.test.ts',
+    'src/modules/viewport-3d/layers/cadMeshPicking.test.ts',
+    'src/shared/domain/mesh/meshQualityRefinement.test.ts',
+    'src/modules/overlay/MeshBuildDialog.test.tsx',
+    'src/modules/inspector/panels/MeshQualityStatisticsView.test.tsx',
+    'src/modules/inspector/panels/airbox/FdmAirboxAndSlicesSpecs.dom.test.tsx',
+    'src/modules/inspector/panels/mesh-details/useMeshDetailsModel.test.ts',
+    'src/kernel/api/ControlRoomApi.test.ts',
+    'src/shared/domain/mesh/localRules.test.ts',
+    'src/shared/domain/mesh/localMeasurements.test.ts',
+    'src/shared/domain/geometry/woodpile.test.ts',
+    'src/modules/inspector/panels/ObjectMeshPolicyPanelModel.test.ts',
+    'src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx',
+    'src/modules/inspector/panels/mesh-details/automaticMeshPreparationSettings.test.ts',
+    'src/modules/inspector/inspectors/objects/geometry/etapBGeometryInspector.test.ts',
+    'src/modules/inspector/inspectors/objects/geometry/geometryErgonomicsRedesign.test.tsx',
+    'src/modules/inspector/panels/geometry/ObjectGeometrySpec.test.tsx',
+    'src/kernel/authoring/geometryBooleanCommands.test.ts',
+    'src/kernel/authoring/geometryLifecycleCommandContributions.test.ts',
+    'src/modules/explorer/builders/geometryTreeExplorerNodes.test.ts',
+    'src/modules/ribbon/ribbonStructure.test.ts',
+    'src/modules/viewport-3d/viewport3dInvalidation.test.ts',
+    'src/modules/viewport-3d/Viewport3DCanvas.test.ts',
+    'src/modules/viewport-3d/layers/woodpilePreview.test.ts',
+    'src/modules/viewport-3d/layers/localMeshPicking.test.ts',
+    'src/modules/viewport-3d/layers/localMeshSection.test.ts',
+    'src/modules/viewport-3d/layers/ruleAtPoint.test.ts',
+    'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
+)
+WOODPILE_FILES = (
+    'src/modules/inspector/panels/StudyGlobalAuthoringModel.ts',
+    'src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx',
+    'src/modules/inspector/inspectors/study/StudyExecutionSpec.tsx',
+    'src/modules/inspector/inspectors/study/studyShared.ts',
+    'src/modules/inspector/inspectors/objects/regions/RegionMeshSpec.tsx',
+    'src/modules/footer/runProgressModel.ts',
+    'src/kernel/layout/stageRecoveryPresentation.ts',
+    'src/kernel/layout/WorkspaceShellClient.tsx',
+    'src/kernel/resources/useResource.ts',
+    'src/kernel/resources/stageRecoveryResources.ts',
+    'src/modules/inspector/InspectorModule.tsx',
+    'src/kernel/api/apiPaths.ts',
+    'src/kernel/api/binaryDecodePayload.ts',
+    'src/kernel/api/codecs/cadEntitiesCodec.ts',
+    'src/shared/domain/mesh/cadSelection.ts',
+    'src/modules/inspector/panels/mesh-details/CadRuleEditor.tsx',
+    'src/modules/viewport-3d/layers/cadMeshPicking.ts',
+    'src/modules/viewport-3d/layers/CadMeshLayer.tsx',
+    'src/modules/viewport-3d/Viewport3DCanvas.tsx',
+    'src/modules/viewport-3d/layers/Viewport3DScene.tsx',
+    'src/kernel/api/ControlRoomApi.ts',
+    'src/kernel/api/apiTypes.ts',
+    'src/kernel/authoring/geometryLifecycleCommandContributions.ts',
+    'src/kernel/authoring/geometryLifecycleCommands.ts',
+    'src/kernel/authoring/uniqueObjectName.ts',
+    'src/kernel/events/eventTypes.ts',
+    'src/kernel/resources/geometryLifecycleResources.ts',
+    'src/kernel/selection/selectionTypes.ts',
+    'src/modules/explorer/builders/modelRootNodes.ts',
+    'src/modules/inspector/inspectors/mesh/MeshBuildHistorySpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshQualitySpec.tsx',
+    'src/modules/inspector/inspectors/mesh/MeshSizeFieldSpec.tsx',
+    'src/modules/inspector/inspectors/objects/geometry/GeometryShapeSections.tsx',
+    'src/modules/inspector/inspectors/objects/geometry/geometryDraftMetrics.ts',
+    'src/modules/inspector/inspectors/objects/geometry/geometryMutations.ts',
+    'src/modules/inspector/inspectors/objects/geometry/geometrySerialization.ts',
+    'src/modules/inspector/inspectors/objects/geometry/geometryShared.ts',
+    'src/modules/inspector/inspectors/universe/AirboxMeshQualityGatesSpec.tsx',
+    'src/modules/inspector/inspectors/universe/AirboxMeshStatisticsSpec.tsx',
+    'src/modules/inspector/panels/mesh-details/useMeshDetailsModel.ts',
+    'src/modules/inspector/panels/object/ObjectOverviewSpec.tsx',
+    'src/modules/overlay/MeshBuildDialog.tsx',
+    'src/modules/overlay/MeshBuildDialogRuntimeStatus.ts',
+    'src/modules/ribbon/ribbonContributions.tsx',
+    'src/modules/viewport-3d/Viewport3DModule.tsx',
+    'src/modules/viewport-3d/layers/PrimitiveObjectLayerModel.ts',
+    'src/modules/viewport-3d/layers/previewGeometryBuilder.ts',
+    'src/modules/viewport-3d/viewport3dPrimitiveModel.ts',
+    'src/modules/viewport-3d/viewport3dRenderModel.ts',
+    'src/shared/domain/geometry/sceneGeometryBounds.ts',
+    'src/shared/domain/mesh/qualityStatistics.ts',
+    'src/modules/inspector/panels/mesh-details/MaterialPairPicker.tsx',
+    'src/shared/domain/mesh/meshQualityRefinement.ts',
+    'src/kernel/resources/meshPolicyResourceCache.ts',
+    'src/modules/inspector/panels/mesh-details/SpecInspectorHost.tsx',
+    'src/modules/inspector/panels/mesh-details/ImportedStlSummary.tsx',
+    'src/modules/viewport-3d/layers/LocalGradientSuggestion.tsx',
+    'src/shared/domain/mesh/materialPairRules.ts',
+    'src/shared/domain/mesh/woodpileSeries.ts',
+    'src/shared/domain/mesh/localRules.ts',
+    'src/shared/domain/mesh/localMeasurements.ts',
+    'src/shared/domain/geometry/woodpile.ts',
+    'src/modules/inspector/inspectors/objects/geometry/WoodpileFields.tsx',
+    'src/modules/inspector/panels/mesh-details/LocalRuleEditor.tsx',
+    'src/modules/inspector/panels/mesh-details/LocalRuleInputs.tsx',
+    'src/modules/inspector/panels/mesh-details/ObjectMeshSpecPanel.tsx',
+    'src/modules/inspector/panels/ObjectMeshPolicyPanelModel.ts',
+    'src/modules/viewport-3d/layers/LocalMeshLayer.tsx',
+    'src/modules/viewport-3d/layers/woodpilePreview.ts',
+    'src/modules/viewport-3d/layers/localMeshPicking.ts',
+    'src/modules/viewport-3d/layers/PrimitiveObjectLayer.tsx',
+    'src/modules/viewport-3d/layers/MeshPartLayer.tsx',
+    'src/modules/viewport-3d/layers/localMeshSection.ts',
+    'src/modules/viewport-3d/layers/MeshSections.tsx',
+    'src/modules/viewport-3d/layers/ruleAtPoint.ts',
+    'src/shared/domain/mesh/localRulePreview.ts',
+    'src/modules/inspector/inspectors/mesh/LocalMeasurementView.tsx',
+    'src/modules/viewport-3d/layers/localMeshSectionWorker.ts',
+    'src/modules/viewport-3d/model/localMagnetizationAngle.ts',
+    *WOODPILE_TESTS,
+)
+WOODPILE_COMMANDS = (
+    *FRONTEND_COMMANDS[:2],
+    ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
+                *WOODPILE_TESTS, '--pool=threads', '--maxWorkers=1')),
+    ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint', *WOODPILE_FILES, '--max-warnings=0')),
+    # The source mirror has no Git metadata. Pass the pinned file list directly.
+    ('react-doctor', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'react-doctor', *WOODPILE_FILES,
+                      '--verbose', '--no-cache', '--no-score', '--no-supply-chain', '--no-dead-code',
+                      '--no-parallel', '--yes', '--output-dir', '/state/development/tmp/woodpile-doctor')),
+)
+
+
 FIELD_MAP_TESTS = (
     'src/kernel/visualization/planarSectionModel.test.ts',
     'src/kernel/visualization/VisualizationRegistrySyncController.test.ts',
@@ -781,9 +919,10 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
     import hashlib
     import time
     import docker_dev_codegen as codegen
-    if scope not in ('frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
+    if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
         raise BuildControlError('Unknown frontend verification scope')
     source_files, commands = {
+        'frontend-woodpile': (WOODPILE_FILES, WOODPILE_COMMANDS),
         'frontend-bdmm': (BDMM_FILES, BDMM_COMMANDS),
         'frontend-materials': (MATERIAL_FILES, MATERIAL_COMMANDS),
         'frontend-materials-full': (MATERIAL_FILES, MATERIAL_FULL_COMMANDS),
@@ -809,11 +948,11 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                'compose_project': control.project, 'state': 'running', 'commands': [],
                'source_head': storage.git(selected, 'rev-parse', 'HEAD'),
                'driver_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
-    if source_only_field_map or scope == 'frontend-materials':
+    if source_only_field_map or scope in ('frontend-materials', 'frontend-woodpile'):
         receipt.update(runtime_qualification='NOT VERIFIED',
                        qualification='source-only; no API or runtime commands or proof')
     root = f'verification/{scope}-checks'
-    if scope in ('frontend-stl', 'frontend-bdmm', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile'):
+    if scope in ('frontend-woodpile', 'frontend-stl', 'frontend-bdmm', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile'):
         # Keep every failed/passed attempt and its logs; retries must not
         # overwrite the evidence they are intended to explain.
         import uuid
@@ -831,7 +970,11 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
             _identifier, document = codegen._running_service(control.project, name, identity, selected)
             # Telemetry source checks need the healthy frontend; the pinned backend
             # may still be compiling in its persistent service. This proves no runtime.
-            if (name == 'frontend' or scope not in ('frontend-telemetry', 'frontend-telemetry-focused', 'frontend-materials')) and document.get('State', {}).get('Health', {}).get('Status') != 'healthy':
+            health = document.get('State', {}).get('Health', {}).get('Status')
+            compiling = name == 'backend' and scope == 'frontend-woodpile' and health == 'starting'
+            requires_health = name == 'frontend' or scope not in (
+                'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-materials')
+            if requires_health and not compiling and health != 'healthy':
                 raise codegen.CodegenError('Frontend checks require healthy existing services')
             result[name] = (document['Id'], document)
         return result
@@ -946,13 +1089,15 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
 
 
 def main():
+    from docker_authoring_contract_checks import WOODPILE_COMMANDS as woodpile_backend_checks
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-root', type=Path, required=True)
     parser.add_argument('--oracle-wheel', help='Explicit registered mpmath wheel in the group verification volume (all scope only)')
     parser.add_argument('--offline', action='store_true', help='Run interpreted checks in a private group helper when backend is stopped')
     parser.add_argument('--initial-attempt', help='Pinned pre-service development attempt for offline checks')
     parser.add_argument('--modules', nargs='+', help='Explicit unittest modules (offline mode only)')
-    parser.add_argument('--scope', choices=('fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
+    parser.add_argument('--scope', choices=(*woodpile_backend_checks, 'frontend-woodpile', 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts', 'all', 'source-capture', 'activation-history', 'gsg-preparation', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-tools', 'field-only', 'network-failure', 'empty-authoring', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'), default='all')
     args = parser.parse_args()
     if args.initial_attempt is not None and not args.offline:
         raise BuildControlError('--initial-attempt requires --offline')
@@ -974,10 +1119,10 @@ def main():
     helper = configured["services"]["fem-gpu-toolchain"]["build"]["args"]["FULLMAG_CUDA_BASE_IMAGE"]
     control = BuildControl(identity, helper)
     control.prepare()
-    if args.scope in ('fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
+    if args.scope in (*woodpile_backend_checks, 'fdm-cuda-single-layer', 'static-field-probes', 'gpu-temperature-contracts', 'material-library-contracts', 'material-library-python-contracts', 'authoring-contracts', 'microlab-runner-contracts', 'bdmm-contracts', 'magnetoelastic-contracts', 'magnetoelastic-native-contracts', 'time-expression-contracts', 'stl-api-contracts', 'live-observation-contracts', 'accepted-runtime-ownership-contracts', 'fem-live-control-contracts', 'fem-response-codec-contracts', 'fem-response-input-contracts', 'fem-response-preparation-contracts', 'fem-response-preparer-contracts', 'fem-response-descriptor-contracts', 'fem-response-worker-contracts', 'fem-preparation-contracts', 'stl-classification-contracts', 'stl-meshing-contracts'):
         from docker_authoring_contract_checks import run
         return run(control, selected, identity, scope=args.scope)
-    if args.scope in ('frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
+    if args.scope in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
         return frontend_import_checks(control, selected, identity, scope=args.scope)
     if args.initial_attempt is not None:
         return _offline_checks(control, selected, None, args.modules, initial_attempt=args.initial_attempt)

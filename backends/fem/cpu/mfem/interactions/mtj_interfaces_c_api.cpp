@@ -449,6 +449,10 @@ static int configure_mtj_interfaces_impl(
     }
     const bool any_terms_requested =
         config->iec_count > 0u || config->eb_count > 0u || config->ipma_count > 0u;
+    if (ctx.base_plan.fe_order == 2u && any_terms_requested) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support MTJ interfaces");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (any_terms_requested && config->mixed_certificate_v3 == nullptr) {
         const std::string err =
             "fullmag_fem_mtj_configure_interfaces_v1 requires non-null mixed_certificate_v3 when MTJ interface terms are configured";

@@ -131,6 +131,13 @@ void pack_components_to_aos(
     const std::vector<double> &z,
     std::vector<double> &aos);
 
+// P2 initialization and restarts already carry the full accepted state.
+// Reject malformed controls without changing valid input or projecting it.
+bool validate_p2_magnetization_input(
+    const Context &ctx,
+    const std::vector<double> &m_xyz,
+    std::string &error);
+
 /*
  * Normalize active magnetic nodes in an AoS-3 reduced-magnetization field.
  *

@@ -6,14 +6,18 @@
 #include "frequency_domain/driven_response_solver.hpp"
 #include "frequency_domain/operator_terms.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -272,6 +276,132 @@ void test_cpu_krylov_workspace_and_sparse_direct_symbolic_reuse()
               "CPU sparse-direct sweep must perform 1 symbolic factorization and 2 reuses");
     }
     clear_cpu_sparse_direct_symbolic_cache();
+}
+
+void test_production_cpu_macrospin_absolute_phase()
+{
+    namespace fs = std::filesystem;
+    constexpr double gamma0 = 2.211e5; // m/(A s)
+    constexpr double alpha = 0.01;
+    constexpr double h0 = 8.0e4; // A/m
+    constexpr double hx = 10.0; // A/m
+    constexpr double two_pi = 6.2831853071795864769;
+    constexpr double omega0 = gamma0 * h0;
+    const double frequencies_hz[] = {0.1 * omega0 / two_pi, omega0 / two_pi};
+    const double equilibrium[] = {0.0, 0.0, 1.0};
+    // The second pass uses the P1 ABI with a static longitudinal shift.
+    // The net field and hence the analytic response must be unchanged.
+    // At +z the tangent axes are x,y. The runner supplies -gamma0 m0 x h.
+    const double drive[] = {0.0, -gamma0 * hx};
+    for (const int sample : {1, -1, 2, -2}) {
+        const int sigma = sample > 0 ? 1 : -1;
+        const bool p1 = std::abs(sample) == 2;
+        const double row_scale[] = {1.0};
+        const double internal[] = {p1 ? -0.25 * h0 : 0.0};
+        const double bias[] = {0.0, 0.0, h0 - internal[0]};
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path root = fs::temp_directory_path() /
+            ("fullmag-fmr-macrospin-" + std::to_string(stamp));
+        check(fs::create_directory(root), "macrospin test needs a fresh output directory");
+        const std::string output = root.string();
+        fullmag_fem_frequency_domain_driven_response_request request{};
+        request.abi_version = FULLMAG_FEM_FREQUENCY_DOMAIN_ABI_VERSION;
+        request.struct_size = sizeof(request);
+        request.requested_execution_lane = FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_CPU;
+        request.phase_convention = sigma > 0
+            ? FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_I_OMEGA_T
+            : FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_MINUS_I_OMEGA_T;
+        request.node_count = 1;
+        request.tangent_dof_count = 2;
+        request.gamma0 = gamma0;
+        request.alpha = alpha;
+        request.frequencies_hz = frequencies_hz;
+        request.frequency_count = 2;
+        request.mfem_operator_enabled = 1;
+        request.mfem_include_zeeman = 1;
+        request.mfem_equilibrium_m = equilibrium;
+        request.mfem_equilibrium_m_value_count = 3;
+        request.mfem_h_ext_a_per_m = bias;
+        request.mfem_h_ext_value_count = 3;
+        request.drive_kind = FULLMAG_FEM_FREQUENCY_DOMAIN_DRIVE_TANGENT_RHS;
+        request.require_nonzero_rhs = 1;
+        request.mfem_drive_real = drive;
+        request.mfem_drive_real_value_count = 2;
+        request.reserved_contract_flags =
+            FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI <<
+            FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+        request.solver_absolute_tolerance = 1.0e-14;
+        request.solver_relative_tolerance = 1.0e-12;
+        request.solver_max_iterations = 32;
+        request.solver_restart_iterations = 8;
+        request.output_directory = output.c_str();
+        request.write_response_fields = 1;
+        request.write_partial_artifacts = 1;
+
+        fullmag_fem_frequency_domain_solve_result result{};
+        const int status = p1
+            ? fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+                &request, nullptr, nullptr, nullptr, row_scale, internal, 1, &result)
+            : fullmag_fem_frequency_domain_solve_driven_response(&request, &result);
+        const bool completed = status == FULLMAG_FEM_OK &&
+            result.status == FULLMAG_FEM_FREQUENCY_DOMAIN_STATUS_OK &&
+            result.completed_frequency_count == 2;
+        const bool production_gmres =
+            contains(result.diagnostics_json, "\"requested_execution_lane\":\"production_cpu\"") &&
+            contains(result.diagnostics_json, "\"matrix_free_solver\":true") &&
+            contains(result.diagnostics_json, "\"krylov_solver\":\"gmres\"") &&
+            contains(result.diagnostics_json, "\"assembled_mfem_operator_solver\":false") &&
+            contains(result.diagnostics_json, "\"validation_fallback_used\":false");
+        if (completed && production_gmres && p1) {
+            const char *key = "\"right_preconditioner_probe_relative_residual_l2_norm\":";
+            const char *probe = std::strstr(result.diagnostics_json, key);
+            double relative = -1.;
+            check(contains(result.diagnostics_json, "\"right_preconditioner_probe_available\":true") &&
+                  probe != nullptr && std::sscanf(probe + std::strlen(key), "%lf", &relative) == 1 &&
+                  relative >= 0. && relative < 1.e-10,
+                  "P1 block Jacobi must invert the signed macrospin pencil");
+        }
+        if (!completed || !production_gmres) {
+            std::fprintf(stderr, "Macrospin sigma=%d failed, %s\n%s\n", sigma,
+                         result.error_message ? result.error_message : "",
+                         result.diagnostics_json ? result.diagnostics_json : "");
+        }
+        fullmag_fem_frequency_domain_solve_result_release(&result);
+
+        double xyz[2][6]{};
+        bool fields_complete = true;
+        for (int k = 0; k < 2; ++k) {
+            std::ifstream field(root / "response/field_payloads.zarr" /
+                ("frequency_000" + std::to_string(k)) / "vector_xyz_complex/0.0.0",
+                std::ios::binary);
+            field.read(reinterpret_cast<char *>(xyz[k]), sizeof(xyz[k]));
+            fields_complete = fields_complete && field && field.peek() == std::char_traits<char>::eof();
+        }
+        fs::remove_all(root);
+        check(completed, "production macrospin sweep must complete both frequencies");
+        check(production_gmres, "macrospin response must use production CPU matrix-free GMRES");
+        check(fields_complete, "each macrospin Zarr chunk must contain three complex XYZ values");
+
+        // Gilbert susceptibility from the applied field, independent of the solver matrix.
+        for (int k = 0; k < 2; ++k) {
+            const double omega = two_pi * frequencies_hz[k];
+            const std::complex<double> iw(0.0, sigma * omega);
+            const auto d = omega0 + alpha * iw;
+            const auto scale = gamma0 * hx / (d * d - omega * omega);
+            const std::complex<double> x(xyz[k][0], xyz[k][1]);
+            const std::complex<double> y(xyz[k][2], xyz[k][3]);
+            const std::complex<double> z(xyz[k][4], xyz[k][5]);
+            const double error_x = std::abs(x - d * scale) / std::abs(d * scale);
+            const double error_y = std::abs(y + iw * scale) / std::abs(iw * scale);
+            if (!(error_x < 1.0e-9 && error_y < 1.0e-9)) {
+                std::fprintf(stderr, "Macrospin sigma=%d f=%.17g Hz, relative errors X=%g Y=%g\n",
+                             sigma, frequencies_hz[k], error_x, error_y);
+            }
+            check(error_x < 1.0e-9, "macrospin X must match the complex response along the drive");
+            check(error_y < 1.0e-9, "macrospin Y must match the complex cross response");
+            check(std::abs(z) < 1.0e-14, "macrospin response must be tangent to +z");
+        }
+    }
 }
 
 void test_explicit_c_abi_contract_flags_encoding()
@@ -1415,6 +1545,7 @@ int main()
 
     test_mfem_operator_context_multi_k_cache_reuse();
     test_cpu_krylov_workspace_and_sparse_direct_symbolic_reuse();
+    test_production_cpu_macrospin_absolute_phase();
     test_explicit_c_abi_contract_flags_encoding();
     test_physical_macrospin_dc_kittel_anisotropy_exchange_and_dmi_cpu();
     test_c_abi_v15_safety_strict_gpu_and_bfs_loop_guards();

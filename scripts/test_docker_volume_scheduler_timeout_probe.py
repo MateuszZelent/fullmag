@@ -78,6 +78,30 @@ class SchedulerTimeoutEvidenceTests(unittest.TestCase):
             with self.subTest(old=old), self.assertRaises(BuildControlError):
                 probe.process_contract(data)
 
+    def test_expired_discovery_requires_the_original_spawned_pid_and_launcher(self):
+        data = process()
+        data["error"] = data["error"].split("\nError:")[0] + (
+            "\nError: native service PID 91 startup unknown; retained without kill or restart"
+            "\n\nCaused by:\n    native service discovery timed out; outcome unknown, restart refused")
+        pins = probe.process_contract(data)
+        self.assertEqual(pins["discovery_pid"], 91)
+        launch = dict(schema_version="runtime_service_launch.v1", launch_id=LAUNCH, state="spawned", pid=91)
+        self.assertEqual(probe._failed_launch_id(pins, launch, {"pid": 91}), LAUNCH)
+        for override in (dict(pid=90), dict(state="ready"), dict(launch_id="../unbound")):
+            with self.subTest(override=override), self.assertRaises(BuildControlError):
+                probe._failed_launch_id(pins, {**launch, **override}, {"pid": 91})
+        with self.assertRaises(BuildControlError):
+            probe._failed_launch_id(pins, launch, {"pid": 92})
+        with self.assertRaises(BuildControlError):
+            probe.process_contract({**data, "error": data["error"] + " extra"})
+
+    def test_two_fresh_initial_samples_still_require_the_global_ready_deadline(self):
+        sample = b'{"event":"compute_node_sample_timing","outcome":"fresh"}\n'
+        rows = phase_log().replace(sample, sample + sample)
+        probe._validate_launcher(rows, 60)
+        with self.assertRaises(BuildControlError):
+            probe._validate_launcher(rows.replace(b'"fresh"', b'"missing"', 1), 60)
+
     def test_clock_expired_in_ready_without_any_ready_success(self):
         probe._validate_launcher(phase_log(), 60)
         for raw in (phase_log().replace(b'"phase": "ready", "status": "failed"',

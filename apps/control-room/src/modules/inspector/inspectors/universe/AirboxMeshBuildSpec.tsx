@@ -17,6 +17,7 @@ import {
   type ReactNode,
 } from "react";
 import { createCommandContext } from "@/kernel/commands/commandContext";
+import { SIMULATION_COMMANDS_PATH } from "@/kernel/api/apiPaths";
 import { useKernel } from "@/kernel/KernelContext";
 import {
   useDomainMetaResource,
@@ -224,12 +225,13 @@ export function AirboxMeshBuildInspectorSpecPanel({
         input: { origin: "airbox" },
         resourceData: {
           [SESSION_STATUS_RESOURCE_KEY]: runtimeStatus,
+          [SIMULATION_COMMANDS_PATH]: commandQueueRes.data,
         },
         sessionScopeKey: sessionScopeKey ?? null,
         sourceDetail: "airbox.mesh.build",
       }),
     );
-  }, [kernel, lane, runtimeStatus, sessionScopeKey]);
+  }, [commandQueueRes.data, kernel, lane, runtimeStatus, sessionScopeKey]);
 
   const roleEvidence = useMemo(
     () =>
