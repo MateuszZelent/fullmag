@@ -345,7 +345,7 @@ install-cli install-cli-dev install-cli-static:
 				rk23_ rk45_ llg_ relative_error_scaling_ adaptive_cuda_ adaptive_error_reporting_ spatial_damping_only_ \
 				abm3_ thermal_ brown_ step_toward_stage_end terminal_interval adaptive_batch_limits_work continuation_preserves_entropy \
 				authored_data_cannot_override_a_fixed_seed prescribed_pulse_commits nonterminal_events_keep \
-				headless_adaptive_runner_batches public_cuda_step_rolls_back_after_every_integrator mechanical_batch_ || llg_status=$$?; \
+				headless_adaptive_runner_batches public_cuda_step_rolls_back_after_every_integrator mechanical_batch_ coupled_fdm_prescribed_strain_ || llg_status=$$?; \
 			LD_LIBRARY_PATH="$$llg_libs" FULLMAG_CMAKE="$$cmake_bin" python3 -B scripts/run_llg_dev_contract.py || llg_status=$$?; \
 			if [ "$$llg_status" != "0" ]; then exit "$$llg_status"; fi; \
 		fi; \

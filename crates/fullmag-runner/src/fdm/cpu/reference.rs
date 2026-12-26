@@ -2818,6 +2818,11 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             );
             let dt_step = if let Some(target) = transport_step_end {
                 target - state.time_seconds
+            } else if mechanical_clock {
+                // Keep the coupled cadence. The mechanical interval guard below
+                // owns short event and endpoint decisions for prescribed strain.
+                let proposed = dt.min(remaining);
+                mechanical_event.map_or(proposed, |t| proposed.min(t - step_start_time_s))
             } else {
                 let proposed = output_events.as_ref().map_or(dt.min(remaining), |outputs| {
                     cpu_output_capped_proposal(plan, step_start_time_s, dt.min(remaining), &outputs.times_s)
