@@ -948,6 +948,8 @@ pub(crate) fn is_probable_dsl_call(
             | "add_stage"
             | "add_load_state"
             | "add_planar"
+            | "add_textures"
+            | "add_texture_monitor"
             | "absorbing_boundary"
             | "arbitrary_mask"
             | "clamped"

@@ -285,6 +285,8 @@ pub mod solver_trace;
 pub mod spin_wave_response;
 pub mod spin_wave_sampling;
 pub mod table_autosave;
+pub mod texture_monitor;
+pub use texture_monitor::support as texture_support;
 mod time_dependence;
 mod time_envelope;
 mod time_events;
