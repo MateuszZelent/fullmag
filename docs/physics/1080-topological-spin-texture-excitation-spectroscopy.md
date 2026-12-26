@@ -3,8 +3,8 @@
 - **Status:** planowany kontrakt fizyczny i analityczny do zatwierdzenia przed implementacją (`implemented_partial` dla istniejących prymitywów śledzenia i solverów źródłowych)
 - **Data:** 2026-12-25
 - **Właściciel kontraktu:** Fullmag core physics / Analyze Studio
-- **Powiązane noty fizyczne:** [0600 — Mody własne FEM](0600-fem-eigenmodes-linearized-llg.md), [0700 — Liniaryzowana LLG w dziedzinie częstotliwości](0700-frequency-domain-linearized-llg.md), [0842 — Zachowawcze mody nieliniowe](0842-conservative-nonlinear-spin-wave-eigenmodes.md), [0843 — Driven-FRC](0843-driven-nonlinear-frequency-response-frc.md), [0844 — Stabilność Floqueta](0844-fem-periodic-orbit-floquet-stability.md), [0853 — GPU orbity nieliniowe i Floquet](0853-fem-gpu-nonlinear-orbits-and-floquet.md), [0940 — Ładunek topologiczny](0940-topological-charge-observable.md), [1040 — Obserwable MTJ i diagnostyka vorteksów](1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md)
-- **Powiązane specyfikacje:** [Projekt nadrzędny](../superpowers/specs/2026-12-25-vortex-skyrmion-excitation-analysis-design.md), [35 — UI, API v2 i eksport PPTX](../specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md)
+- **Powiązane noty fizyczne:** [0600 — Mody własne FEM](0600-fem-eigenmodes-linearized-llg.md), [0700 — Liniaryzowana LLG w dziedzinie częstotliwości](0700-frequency-domain-linearized-llg.md), [0842 — Zachowawcze mody nieliniowe](0842-conservative-nonlinear-spin-wave-eigenmodes.md), [0843 — Driven-FRC](0843-driven-nonlinear-frequency-response-frc.md), [0844 — Stabilność Floqueta](0844-fem-periodic-orbit-floquet-stability.md), [0853 — GPU orbity nieliniowe i Floquet](0853-fem-gpu-nonlinear-orbits-and-floquet.md), [0940 — Ładunek topologiczny](0940-topological-charge-observable.md), [1040 — Obserwable MTJ i diagnostyka vorteksów](1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md), [1081 — Detekcja i śledzenie tekstur](1081-magnetic-texture-detection-and-tracking.md), [1082 — Sieci tekstur i dynamika kolektywna](1082-magnetic-texture-lattices.md), [1083 — Transport i rozpraszanie w falowodach](1083-waveguide-texture-transport-and-scattering.md)
+- **Powiązane specyfikacje:** [Projekt nadrzędny](../superpowers/specs/2026-12-25-vortex-skyrmion-excitation-analysis-design.md), [Plan implementacji](../superpowers/plans/2026-12-25-magnetic-textures-plan.md), [35 — Magnetic Textures, API v2 i eksport PPTX](../specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md)
 
 (problem-statement)=
 ## 1. Domena fizyczna i cel analizy
@@ -39,24 +39,41 @@ P = \operatorname{sgn}\!\left(m_{0,z}(\mathbf{R}_0)\right),
 
 Dla vorteksu $Q \approx \frac{1}{2}PW$ i $\gamma_{\mathrm{hel}} = \pm \pi/2$ odpowiada cyrkulacji $C = \operatorname{sgn}(\sin\gamma_{\mathrm{hel}})$. Dla skyrmionu ($|Q| \approx 1$) wartość $\gamma_{\mathrm{hel}} \in \{0, \pi\}$ identyfikuje typ Néela, a $\gamma_{\mathrm{hel}} \in \{-\pi/2, +\pi/2\}$ typ Blocha; dla antyskyrmionu $W = -1$.
 
-### 2.2. Lokalna baza styczna i projekcja na harmoniczne cylindryczne
+### 2.2. Ciągła sferyczno-stereograficzna lokalna baza styczna, maskowanie biegunów i projekcja cylindryczna
 
-Wokół równowagi $\mathbf{m}_0(\mathbf{r})$ konstruujemy prawoskrętną lokalną bazę styczną $(\mathbf{e}_1, \mathbf{e}_2, \mathbf{m}_0)$ spełniającą $\mathbf{e}_1 \times \mathbf{e}_2 = \mathbf{m}_0$. Dla zespolonego pola modu własnego lub piku FFT $\tilde{\mathbf{m}}(\mathbf{r})$ (w kanonicznej konwencji czasowej $\exp(+\mathrm{i}\omega t)$ z noty `0700`) tworzymy skalarne pole styczne $\tilde{\psi}(\mathbf{r})$ (lub równoważnie składową osiową $\tilde{m}_z(\mathbf{r})$ w trybie `mz`) i rzutujemy je na bazę Fouriera po kącie $\varphi$ wokół $\mathbf{R}_0$ w warstwie $z$:
+Wokół znormalizowanego stanu równowagi $\mathbf{m}_0(\mathbf{r}) = (\sin\theta_0\cos\phi_0,\;\sin\theta_0\sin\phi_0,\;\cos\theta_0)$ (gdzie azymut $\varphi$ i $\phi_0$ są zorientowane względem prawoskrętnego układu przekroju $(\mathbf{e}_u, \mathbf{e}_v, \mathbf{n})$ z noty `0940`) zwykła baza sferyczna $(\mathbf{e}_\theta, \mathbf{e}_\phi)$ jest ortonormalna i prawoskrętna ($\mathbf{e}_\theta \times \mathbf{e}_\phi = \mathbf{m}_0$) poza biegunami $\theta_0 \in \{0, \pi\}$, lecz posiada osobliwość fazową w samym środku rdzenia oraz w nasyconym tle ferromagnetycznym ($\sin\theta_0 \to 0$). Aby wyeliminować nieokreślone skoki fazy $\operatorname{atan2}(0, 0)$, definiujemy równocześnie maskę wycinającą osobliwości biegunowe $\chi_{\mathrm{pole}}(\mathbf{r})$ (z progiem $\varepsilon_{\mathrm{pole}}$, domyślnie $10^{-3}$) oraz gładką w biegunie rdzenia $m_{0,z} = P \in \{+1, -1\}$ prawoskrętną bazę stereograficzną $(\mathbf{e}_1, \mathbf{e}_2, \mathbf{m}_0)$ otrzymaną przez minimalny obrót geodezyjny z bieguna $P\hat{\mathbf{z}}$ do $\mathbf{m}_0(\mathbf{r})$:
+
+```{math}
+:label: eq-1080-spherical-stereographic-basis
+\mathbf{e}_\theta = (\cos\theta_0\cos\phi_0,\;\cos\theta_0\sin\phi_0,\;-\sin\theta_0),
+\qquad
+\mathbf{e}_\phi = (-\sin\phi_0,\;\cos\phi_0,\;0),
+\qquad
+\mathbf{e}_1 = P\cos\phi_0\,\mathbf{e}_\theta - \sin\phi_0\,\mathbf{e}_\phi,
+\qquad
+\mathbf{e}_2 = \sin\phi_0\,\mathbf{e}_\theta + P\cos\phi_0\,\mathbf{e}_\phi,
+\qquad
+\chi_{\mathrm{pole}}(\mathbf{r}) = \Theta\!\left(\sin\theta_0(\mathbf{r}) - \varepsilon_{\mathrm{pole}}\right).
+```
+
+W zapisie kartezjańskim składowe stereograficzne $\mathbf{e}_1 = \left(1 - \frac{m_{0,x}^2}{1 + P m_{0,z}},\;-\frac{m_{0,x}m_{0,y}}{1 + P m_{0,z}},\;-P m_{0,x}\right)$ oraz $\mathbf{e}_2 = \left(-P\frac{m_{0,x}m_{0,y}}{1 + P m_{0,z}},\;P\!\left(1 - \frac{m_{0,y}^2}{1 + P m_{0,z}}\right),\;-m_{0,y}\right)$ spełniają ściśle $\mathbf{e}_1 \times \mathbf{e}_2 = \mathbf{m}_0$, pozostają klasy $C^\infty$ w samym środku rdzenia ($\theta_0 = 0$ dla $P = +1$ lub $\theta_0 = \pi$ dla $P = -1$, gdzie $\mathbf{e}_1 \to \hat{\mathbf{x}}$ i $\mathbf{e}_2 \to P\hat{\mathbf{y}}$) i wymagają maskowania jedynie w otoczeniu antypodalnego bieguna tła $1 + P m_{0,z} < \varepsilon_{\mathrm{pole}}^2 / 2$. Dla zespolonego pola modu własnego lub piku FFT $\tilde{\mathbf{m}}(\mathbf{r})$ (w kanonicznej konwencji czasowej $\exp(+\mathrm{i}\omega t)$ z noty `0700`) definiujemy maskowaną projekcję sferyczną $\tilde{\psi}_{\mathrm{sph}}(\mathbf{r})$ oraz ciągłą projekcję stereograficzną $\tilde{\psi}(\mathbf{r})$ (powiązane poza biegunami dokładną transformacją cechowania $\tilde{\psi} = P\,\mathrm{e}^{\mathrm{i}P\phi_0}\tilde{\psi}_{\mathrm{sph}}$) i rozwijamy mod w szereg Fouriera po kącie $\varphi$ wokół $\mathbf{R}_0$ w warstwie $z$:
 
 ```{math}
 :label: eq-1080-tangent-azimuthal-projection
-\tilde{\psi}(\mathbf{r}) = \mathbf{e}_1(\mathbf{r})\cdot\tilde{\mathbf{m}}(\mathbf{r}) + \mathrm{i}\,\mathbf{e}_2(\mathbf{r})\cdot\tilde{\mathbf{m}}(\mathbf{r}),
+\tilde{\psi}_{\mathrm{sph}}(\mathbf{r}) = \chi_{\mathrm{pole}}(\mathbf{r})\,\left[\mathbf{e}_\theta(\mathbf{r}) + \mathrm{i}\,\mathbf{e}_\phi(\mathbf{r})\right]\cdot\tilde{\mathbf{m}}(\mathbf{r}),
 \qquad
-c_m(r, z) = \frac{1}{2\pi}\int_{0}^{2\pi} \tilde{\psi}(r, \varphi, z)\,\mathrm{e}^{-\mathrm{i}m\varphi}\,\mathrm{d}\varphi,
+\tilde{\psi}(\mathbf{r}) = \left[\mathbf{e}_1(\mathbf{r}) + \mathrm{i}\,\mathbf{e}_2(\mathbf{r})\right]\cdot\tilde{\mathbf{m}}(\mathbf{r}),
+\qquad
+c_m(r, z) = \frac{1}{2\pi}\int_{0}^{2\pi} \tilde{\psi}_{\mathrm{sph}}(r, \varphi, z)\,\mathrm{e}^{-\mathrm{i}m\varphi}\,\mathrm{d}\varphi,
 \qquad
 m_{\mathrm{lab},\pm} = m \pm W.
 ```
 
-Relacja przesunięcia $m_{\mathrm{lab},\pm} = m \pm W$ łączy azymutalną liczbę kwantową w lokalnym układzie tekstury $m$ z obserwowaną liczbą węzłów fazowych w układzie laboratoryjnym. Dzięki rzutowaniu na bazę styczną unikamy pozornego mieszania modów przy zmianie kąta $\theta_0(r)$ na brzegu rdzenia.
+Dla osiowo symetrycznej tekstury równowagi $\phi_0(r, \varphi) = W\varphi + \gamma_{\mathrm{hel}}$ współczynniki $c_m(r, z)$ na maskowanej bazie sferycznej wyznaczają wewnętrzną azymutalną liczbę kwantową $m \in \mathbb{Z}$ w układzie tekstury bez mieszania modów przy zmianie kąta $\theta_0(r)$ na ścianie rdzenia, natomiast przejście cechowania $\mathrm{e}^{\pm\mathrm{i}\phi_0} = \mathrm{e}^{\pm\mathrm{i}\gamma_{\mathrm{hel}}}\mathrm{e}^{\pm\mathrm{i}W\varphi}$ do ciągłej bazy stereograficznej oraz laboratoryjnych składowych poprzecznych $\tilde{m}_x \pm \mathrm{i}\tilde{m}_y$ czyni relację przesunięcia $m_{\mathrm{lab},\pm} = m \pm W$ ściśle określoną. Jeżeli maskowanie biegunowe lub granica próbki wycinają fragment okręgu o promieniu $r$, klasyfikator zapisuje pokrycie kątowe pierścienia i odrzuca pierścienie z pokryciem poniżej wymaganego minimum ($0.75$) zamiast zgadywać brakujące sektory.
 
 ### 2.3. Czystość azymutalna, asymetria rotacyjna, indeks $n_z$ i lokalizacja rdzeniowa
 
-Dla danego przedziału radialnego $[R_{\min}, R_{\max}]$ wyznaczamy znormalizowane wagi harmonicznych $w_m$, czystość azymutalną $\Pi_m$, asymetrię rotacyjną $\mathcal{A}_{\mathrm{rot}}$ dla $|m| > 0$, wskaźnik lokalizacji rdzeniowej $\eta_{\mathrm{core}}$ (z aperturą $r_{\mathrm{ap}}$) oraz udział harmonicznych grubościowych $n_z$ na profilu pionowym o grubości $L_z$:
+Dla pierścienia radialnego $[R_{\min}, R_{\max}]$ wolnego od sąsiednich rdzeni (i po odfiltrowaniu promieni całkowicie zamaskowanych przez $\chi_{\mathrm{pole}} = 0$ przy $\theta_0 \in \{0, \pi\}$) wyznaczamy znormalizowane wagi harmonicznych $w_m$, czystość azymutalną $\Pi_m$, asymetrię rotacyjną $\mathcal{A}_{\mathrm{rot}}$ dla $|m| > 0$, wskaźnik lokalizacji rdzeniowej $\eta_{\mathrm{core}}$ (z aperturą $r_{\mathrm{ap}}$) oraz udział harmonicznych grubościowych $n_z$ na profilu pionowym o grubości $L_z$:
 
 ```{math}
 :label: eq-1080-azimuthal-purity-and-rotary-sense
@@ -112,7 +129,7 @@ Z trajektorii środka rdzenia $\mathbf{R}_c(t) = (X_c(t), Y_c(t))$ (uzyskanej z 
 \theta_{\mathrm{SkHE}} = \operatorname{atan2}(v_\perp, v_\parallel).
 ```
 
-Przy ruchu ustalonym wywołanym prądem spinowym ($\ddot{\mathbf{R}}_c = \mathbf{0}$, $\hat{\kappa} = \mathbf{0}$, $\mathbf{F}_{\mathrm{ext}} = \mathbf{0}$) składowe prędkości $v_\parallel$ i $v_\perp$ względem $\mathbf{u}_s$ bezpośrednio określają $\theta_{\mathrm{SkHE}}$ oraz stosunek $G_z / (\alpha \mathcal{D})$.
+Przy ruchu ustalonym wywołanym prądem spinowym ($\ddot{\mathbf{R}}_c = \mathbf{0}$, $\hat{\kappa} = \mathbf{0}$, $\mathbf{F}_{\mathrm{ext}} = \mathbf{0}$) składowe prędkości $v_\parallel$ i $v_\perp$ względem $\mathbf{u}_s$ bezpośrednio określają $\theta_{\mathrm{SkHE}}$ oraz stosunek $G_z / (\alpha \mathcal{D})$. Ponieważ jednorodne równanie ruchu przy $\mathbf{F}_{\mathrm{ext}}(t) \equiv \mathbf{0}$ jest niezmiennicze względem wspólnego przeskalowania $(\mathcal{M}, G_z, \mathcal{D}, \hat{\kappa}) \mapsto \lambda(\mathcal{M}, G_z, \mathcal{D}, \hat{\kappa})$, pełna identyfikowalność bezwzględnych wartości w jednostkach SI ($\mathrm{kg}$, $\mathrm{N\,s\,m^{-1}}$, $\mathrm{N\,m^{-1}}$) wymaga ustalenia skali siły przez topologiczny żyrowektor $G_z = -(4\pi\mu_0 M_s L_z / \gamma_0)Q$ (dla cienkiej warstwy o zweryfikowanym $Q \neq 0$) albo przez niezależnie skalibrowaną siłę zewnętrzną $\mathbf{F}_{\mathrm{ext}}(t)$ o pełnym rzędzie i ograniczonym uwarunkowaniu macierzy regresji; w braku skali siły raportowane są wyłącznie identyfikowalne stosunki znormalizowane względem $\lvert G_z\rvert$ (`fit_regime = "normalized_ratios_only"`).
 
 ### 2.7. Nieliniowa krzywa grzbietowa i częstotliwość chwilowa Hilberta
 
@@ -140,7 +157,7 @@ m_0 = m_1 + m_2,
 b^2(f_1, f_2) = \frac{\left\lvert \left\langle S(f_1)\,S(f_2)\,S^*(f_1 + f_2) \right\rangle \right\rvert^2}{\left\langle \lvert S(f_1)\,S(f_2) \rvert^2 \right\rangle\,\left\langle \lvert S(f_1 + f_2) \rvert^2 \right\rangle}.
 ```
 
-Wartość $b^2(f_1, f_2) \approx 1$ dowodzi ścisłej blokady fazowej wynikającej z nieliniowego procesu 3MS, odróżniając ją od nieskorelowanego szumu lub niezależnych pików liniowych.
+Wartość $b^2(f_1, f_2) \approx 1$ wskazuje na ścisłą blokadę fazową trójki częstotliwości, odróżniając ją od nieskorelowanego szumu lub niezależnych pików liniowych. Ponieważ deterministyczne wymuszenie wielotonowe lub nieliniowe harmoniczne wspólnego generatora RF ($H_{\mathrm{drive}}(t)$ zawierające składowe na $f_1, f_2$ i $f_1 + f_2$) również dają wysoką surową bikoherencję bez rzeczywistego rozpadu magnonowego, potwierdzenie kanału 3MS wymaga przejścia ochrony przed wspólnym wymuszeniem (*common-drive false-positive guard*): odrzucenia trójek, w których $f_1$ lub $f_2$ występują bezpośrednio w widmie sygnału wymuszającego $H_{\mathrm{drive}}(t)$ (wysoka koherencja liniowa odpowiedzi z napędem na częstotliwościach potomnych), weryfikacji progu istotności względem zrandomizowanych fazowo sygnałów kontrolnych z korektą na wielokrotne porównania oraz sprawdzenia przestrzennej reguły wyboru $m_0 = m_1 + m_2$ (w przeciwnym razie pik otrzymuje wyłącznie status `phase_coupled_candidate`).
 
 ---
 
@@ -166,10 +183,16 @@ Wartość $b^2(f_1, f_2) \approx 1$ dowodzi ścisłej blokady fazowej wynikając
 | $P$ | Polaryzacja rdzenia tekstury | $1$ |
 | $\gamma_{\mathrm{hel}}$ | Helikalność tekstury magnetycznej | $\mathrm{rad}$ |
 | $\mathbf{R}_0$ | Położenie statycznego środka rdzenia tekstury | $\mathrm{m}$ |
-| $\mathbf{e}_1$ | Pierwszy wektor lokalnej bazy stycznej | $1$ |
-| $\mathbf{e}_2$ | Drugi wektor lokalnej bazy stycznej | $1$ |
+| $\mathbf{e}_\theta$ | Południkowy wektor sferycznej bazy stycznej poza biegunami | $1$ |
+| $\mathbf{e}_\phi$ | Równoleżnikowy wektor sferycznej bazy stycznej poza biegunami | $1$ |
+| $\mathbf{e}_1$ | Pierwszy wektor ciągłej stereograficznej bazy stycznej | $1$ |
+| $\mathbf{e}_2$ | Drugi wektor ciągłej stereograficznej bazy stycznej | $1$ |
+| $\chi_{\mathrm{pole}}$ | Maska wycinająca osobliwości biegunowe sferycznej bazy stycznej | $1$ |
+| $\Theta$ | Funkcja skokowa Heaviside'a maskowania biegunowego | $1$ |
+| $\varepsilon_{\mathrm{pole}}$ | Próg odcięcia kąta polarnego wokół biegunów $\theta_0 \in \{0, \pi\}$ | $1$ |
 | $\tilde{\mathbf{m}}$ | Zespolona amplituda dynamicznego modu magnetyzacji | $1$ |
-| $\tilde{\psi}$ | Zespolona projekcja modu na lokalną płaszczyznę styczną | $1$ |
+| $\tilde{\psi}_{\mathrm{sph}}$ | Zespolona projekcja modu na maskowaną sferyczną bazę styczną | $1$ |
+| $\tilde{\psi}$ | Zespolona projekcja modu na ciągłą stereograficzną bazę styczną | $1$ |
 | $c_m$ | Radialna amplituda harmonicznej cylindrycznej rzędu $m$ | $1$ |
 | $m$ | Lokalna azymutalna liczba kwantowa modu | $1$ |
 | $k$ | Pomocniczy indeks sumowania harmonicznych azymutalnych | $1$ |
@@ -240,8 +263,9 @@ Wartość $b^2(f_1, f_2) \approx 1$ dowodzi ścisłej blokady fazowej wynikając
 1. **Jednoznaczność środka $\mathbf{R}_0$:** klasyfikacja cylindryczna $(n_r, m, n_z)$ jest ważna dla tekstur pojedynczych (vortex, skyrmion, antyskyrmion, skyrmionium) lub wyraźnie odseparowanego regionu wokół wskazanego rdzenia. Przy wykryciu wielu rdzeni (`multi_core_detected = True`) klasyfikator wymaga jawnego zawężenia `[R_min, R_max]` lub zwraca status `unsupported`.
 2. **Brak zgadywania w geometriach silnie zaburzonych:** jeśli $\Pi_m < \Pi_{\min}$ (domyślnie `0.70`), np. na skutek hybrydyzacji narożnej w kwadracie lub antyprzecięcia dwóch gałęzi, mod otrzymuje status `hybrid_unclassified` wraz z listą top-3 udziałów $w_m$.
 3. **Jednorodność próbkowania czasowego:** analiza bikoherencji 3MS, transformata Hilberta oraz dopasowanie Thielego wymagają ściśle równomiernego kroku $\Delta t_s$ (tolerancja jittera $\le 10^{-6}\Delta t_s$, jak w `spatial_fft.py`). Trajektorie adaptacyjne o zmiennym kroku muszą być najpierw jawnie przepróbkowane albo są odrzucane (`Validation errors`).
-4. **Zakres ważności równania Thielego:** dopasowanie odwrotne zakłada sztywną lub quasi-sztywną teksturę (bez rozpadu lub anihilacji rdzenia w analizowanym oknie czasowym) oraz liniową lub słabo nieliniową siłę przywracającą. Skoki pinningowe i kreacja par $V\text{–}AV$ przerywają okno dopasowania.
-5. **Konwencja fazora:** cały potok trzyma się kanonicznej konwencji czasowej $\exp(+\mathrm{i}\omega t)$ (nota `0700`), w której $m < 0$ oznacza rotację `CCW`, $m > 0$ oznacza `CW`, $\hat{\mathbf{e}}_-$ rotuje `CCW`, a dodatnia absorpcja mocy odpowiada $\chi_\pm'' = -\operatorname{Im}\chi_\pm > 0$. Ponieważ część pomocniczych funkcji UI (`modeDiagnostics.ts`) używa domyślnie `"exp_minus_i_omega_t"`, nowy moduł `topologicalModes.ts` oraz API zawsze jawnie przekazują `phasorConvention` zamiast polegać na wartości domyślnej.
+4. **Zakres ważności i identyfikowalność równania Thielego:** dopasowanie odwrotne zakłada sztywną lub quasi-sztywną teksturę (bez kolizji, rozpadu lub anihilacji rdzenia w analizowanym oknie czasowym) oraz liniową lub słabo nieliniową siłę przywracającą. Skoki pinningowe i kreacja par $V\text{–}AV$ przerywają okno dopasowania. Bezwzględne wartości $(\mathcal{M}, \mathcal{D}, \hat{\kappa})$ w jednostkach SI są wyznaczane wyłącznie wtedy, gdy skala siły jest zakotwiczona przez niezerowy ładunek topologiczny $Q \to G_z$ albo przez znaną siłę zewnętrzną $\mathbf{F}_{\mathrm{ext}}(t)$ przy dobrze uwarunkowanej macierzy regresji; bez skali siły algorytm zwraca jawnie wyłącznie znormalizowane stosunki parametrów.
+5. **Konwencja fazora i maskowanie biegunów:** cały potok trzyma się kanonicznej konwencji czasowej $\exp(+\mathrm{i}\omega t)$ (nota `0700`), w której $m < 0$ oznacza rotację `CCW`, $m > 0$ oznacza `CW`, $\hat{\mathbf{e}}_-$ rotuje `CCW`, a dodatnia absorpcja mocy odpowiada $\chi_\pm'' = -\operatorname{Im}\chi_\pm > 0$. Relacja $m_{\mathrm{lab},\pm} = m \pm W$ obowiązuje dla osiowo symetrycznego profilu równowagi po zamaskowaniu osobliwości biegunowych $\sin\theta_0 < \varepsilon_{\mathrm{pole}}$ ($\theta_0 \in \{0, \pi\}$). Moduł `topologicalModes.ts` oraz API zawsze jawnie przekazują `phasorConvention`.
+6. **Ochrona 3MS przed wspólnym wymuszeniem:** wysoka bikoherencja $b^2(f_1, f_2)$ na częstotliwościach obecnych bezpośrednio w widmie zewnętrznego pola wymuszającego $H_{\mathrm{drive}}(t)$ (lub jego trywialnych harmonicznych zegarowych) nie jest klasyfikowana jako spontaniczny rozpad trójmagnonowy 3MS.
 
 ---
 
@@ -284,6 +308,7 @@ study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_
 study.stages.add_eigenmodes(
     stage_id="eigen_vortex",
     operator="full_2x2",
+    target="frequency_window",
     count=24,
     frequency_min=100e6,
     frequency_max=20e9,
@@ -360,7 +385,7 @@ Narzędzia klasyfikacji modów, dopasowania Thielego, bikoherencji 3MS i eksport
 - **Requested intent:** każde żądanie klasyfikacji, dopasowania Thielego, bikoherencji lub eksportu `.pptx` zachowuje jawnie przekazane parametry użytkownika (`center_mode="auto_core"`, `m_max`, `purity_threshold`, `projection`, `theme`, `overwrite`) oraz żądane urządzenie dla ciężkiego etapu FFT/bikoherencji.
 - **Resolved execution:** odpowiedź API i notatki prezentera `.pptx` zapisują faktycznie rozwiązany środek $\mathbf{R}_0$, rzeczywistą liczbę węzłów/komórek użytych w kwadraturze, dyskretyzację (`fdm` / `fem`), backend źródłowego biegu (`fdm_cpu` / `fdm_gpu` / `fem_cpu` / `fem_gpu`), precyzję (`double` / `single`), tryb (`strict` / `extended`) oraz klucz cache SHA-256. Wymuszone GPU na etapie źródłowym lub postprocessingu nie może wykonywać cichego fallbacku na CPU.
 - **Validation errors:** niejednolity krok czasowy $\Delta t_s$ (jitter $> 10^{-6}\Delta t_s$), wartości `NaN`/`Inf` w polach, `r_min_m >= r_max_m`, `m_max < 1` lub `m_max > 24`, brak wymaganej siatki FEM dla bufora `FMVP v5`, parzysta liczba `window_samples` dla Savitzky–Golay, traversal ścieżek (`..`) lub próba nadpisania istniejącego `.pptx` bez `overwrite=true` kończą się jawnym błędem `400`/`409`/`422`.
-- **Unsupported combinations:** klasyfikacja pojedynczego modalu przy `multi_core_detected=True` bez zawężenia pierścienia ROI, próba wyznaczenia `n_z` na polu ściśle dwuwymiarowym (`nz == 1`), obliczenie dychroizmu kołowego $\mathcal{D}_{\mathrm{CD}}$ bez obu pozadiagonalnych składowych $\chi_{xy}, \chi_{yx}$, oraz generacja `.pptx` bez zainstalowanej zależności `python-pptx` zwracają jawny stan `unsupported` z dokładnym powodem (bez cichej aproksymacji).
+- **Unsupported combinations:** klasyfikacja pojedynczego modalu przy `multi_core_detected=True` bez zawężenia pierścienia ROI, próba wyznaczenia `n_z` na polu ściśle dwuwymiarowym (`nz == 1`), obliczenie dychroizmu kołowego $\mathcal{D}_{\mathrm{CD}}$ bez obu pozadiagonalnych składowych $\chi_{xy}, \chi_{yx}$ (z pojedynczego wymuszenia liniowego), żądanie bezwzględnych parametrów SI równania Thielego bez skali siły ($Q = 0$ i brak skalibrowanego $\mathbf{F}_{\mathrm{ext}}$) oraz wymuszenie `analysis_device="gpu"` zwracają jawny stan `unsupported` lub `normalized_ratios_only` z dokładnym powodem (bez cichej aproksymacji). Generator `.pptx` działa w oparciu o czystą bibliotekę standardową ECMA-376 OOXML (`zipfile` + `xml.etree.ElementTree` + `matplotlib` + `Pillow`), nie wymagając `lxml` ani Windows COM.
 
 ---
 
@@ -385,7 +410,7 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 - **FFT przestrzenne i energia rdzenia:** `compute_spatial_fft_mode_map`, `compute_core_local_energy`, `TrajectoryPipelineSpec`, `TrajectoryPostprocessResult`.
 - **Nieliniowości i Floquet:** `solve_conservative_orbit`, `floquet_stability_crossings`, `suhl_pair_threshold`, `add_nonlinear_frequency_response`, `add_floquet_stability`.
 - **Diagnostyka modów w Control Room:** `computeModeScalarField`, `computeVerbaKorberEllipticity`, `computeSymplecticInnerProduct`, `resolveEigenSpectrumContext`.
-- **Nowe planowane moduły (Faza 2, po zatwierdzeniu):** `fullmag.analysis.topological_modes`, `fullmag.analysis.thiele`, `fullmag.analysis.nonlinear_spectroscopy`, `fullmag.analysis.pptx_report`, endpointy `crates/fullmag-api` opisane w `docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md` oraz wtyczka `apps/control-room/src/modules/analysis-topological-modes/`.
+- **Nowe moduły pakietu `Magnetic Textures`:** `fullmag.analysis.topological_modes`, `fullmag.analysis.textures_driven`, `fullmag.analysis.thiele`, `fullmag.analysis.nonlinear_spectroscopy`, `fullmag.analysis.pptx_report` (bez-zależnościowy generator ECMA-376 OOXML bez `lxml`/COM), endpointy `crates/fullmag-api` (`/v2/analysis/textures/jobs`, `/v2/analysis/reports/pptx`, `/v2/sessions/current/analysis/textures/subscriptions` + WebSocket `/v2/sessions/current/events/ws`) opisane w `docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md` oraz ósmy moduł core `apps/control-room/src/modules/analysis-magnetic-textures/` (`id: "analysis.magnetic-textures"`, `order: 58`, zakładka `Modes`) korzystający wyłącznie ze współdzielonego `SpatialModeViewerPane`.
 
 ---
 
@@ -395,8 +420,8 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 1. **Testy analityczne syntetycznych tekstur:** weryfikacja dokładnych wartości $(Q, W, P, C, \gamma_{\mathrm{hel}})$ dla vorteksu ($P=\pm 1, C=\pm 1$), skyrmionu Néela ($\gamma_{\mathrm{hel}}=0, \pi$), skyrmionu Blocha ($\gamma_{\mathrm{hel}}=\pm\pi/2$), antyskyrmionu ($W=-1$) oraz skyrmionium ($Q \approx 0$).
 2. **Testy czystości i ortogonalności klasyfikatora $(n_r, m, n_z)$:** syntetyczne mody Bessela $J_m(\alpha_{m, n_r} r / R)\mathrm{e}^{\mathrm{i}m\varphi}\cos(n_z \pi z / L_z)$ na regularnej siatce FDM oraz niestrukturalnej siatce dysku FEM (oczekiwana czystość $\Pi_m > 0.99$, dokładne rozpoznanie `CCW`, `CW` oraz fali stojącej przy $|\mathcal{A}_{\mathrm{rot}}| < 0.05$).
 3. **Test hybrydyzacji:** równa superpozycja modów $m=1$ i $m=2$ musi zostać oznaczona statusem `hybrid_unclassified` z jawnym udziałem $w_1 \approx 0.5, w_2 \approx 0.5$.
-4. **Test odwrotnego dopasowania Thielego:** syntetyczna trajektoria całkująca równanie Thielego z zadanymi $(G_z, \mathcal{M}, \mathcal{D}, \hat{\kappa})$ musi zostać odzyskana z błędem względnym $< 10^{-3}$ na danych bezszumowych.
-5. **Test bikoherencji 3MS:** sygnał testowy zawierający fazowo sprzężoną trójkę $\cos(\omega_1 t) + \cos(\omega_2 t) + \cos((\omega_1+\omega_2)t + \phi_0)$ musi dawać $b^2(f_1, f_2) > 0.90$, a sygnał o niezależnej losowej fazie $b^2 < 0.15$.
+4. **Test odwrotnego dopasowania Thielego i identyfikowalności:** syntetyczna trajektoria całkująca równanie Thielego z zadanymi $(G_z, \mathcal{M}, \mathcal{D}, \hat{\kappa})$ musi zostać odzyskana z błędem względnym $< 10^{-3}$ na danych bezszumowych przy zakotwiczonym $G_z(Q)$ lub znanym $\mathbf{F}_{\mathrm{ext}}$, natomiast przypadek bez skali siły musi jawnie zwrócić wyłącznie znormalizowane stosunki `normalized_ratios_only`.
+5. **Test bikoherencji 3MS i ochrony przed wspólnym wymuszeniem:** sygnał testowy zawierający fazowo sprzężoną trójkę $\cos(\omega_1 t) + \cos(\omega_2 t) + \cos((\omega_1+\omega_2)t + \phi_0)$ musi dawać $b^2(f_1, f_2) > 0.90$, sygnał o niezależnej losowej fazie $b^2 < 0.15$, natomiast sygnał napędzany wspólnym wielotonowym polem $H_{\mathrm{drive}}(t)$ na częstotliwościach $(f_1, f_2, f_1+f_2)$ musi zostać zatrzymany przez strażnika wspólnego wymuszenia bez fałszywego potwierdzenia 3MS.
 6. **Test integralności `.pptx`:** kontrola ZIP/OOXML, liczby slajdów i notatek prezentera, zgodności sum SHA-256 osadzonych PNG, rozróżnienia etykiet `ui_capture` vs `data_render` oraz odrzucenia path-traversal (`..`).
 7. **Status obecny:** testy dla istniejących modułów (`vortex.py`, `skyrmion.py`, `spatial_fft.py`, `nonlinear_eigenmodes.py`, `parametric_stability.py`, `modeDiagnostics.ts`) istnieją w repozytorium; testy nowych kontraktów (`M1`–`M5`) pozostają `NOT VERIFIED` do czasu zatwierdzenia dokumentacji i implementacji.
 
@@ -405,7 +430,7 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 (limitations)=
 ## 11. Ograniczenia
 
-- Bieżący dokument opisuje kontrakt naukowy przed implementacją; funkcje `classify_topological_modes`, `fit_thiele_trajectory`, `compute_three_magnon_bicoherence`, `export_topological_excitation_pptx` oraz wtyczka `analysis.topological-modes` nie zostały jeszcze zaimplementowane.
+- Bieżący dokument definiuje kontrakt spektroskopii dla zintegrowanego modułu `analysis.magnetic-textures` (zakładka `Modes`); kwalifikacja w zarządzanym środowisku Docker GPU oraz testy przeglądarkowe pozostają oznaczone jako `NOT VERIFIED` w `docs/validation/magnetic-textures/README.md`.
 - Dla bimeronów i silnie eliptycznych tekstur płaszczyznowych definicja jednego promienia $r_{\mathrm{core}}$ i prostej symetrii cylindrycznej wymaga użycia układu głównych osi elipsy lub trybu `hybrid_unclassified`.
 - Wykrywanie par $V\text{–}AV$ podczas dynamicznego przełączania polaryzacji wymaga wystarczająco krótkiego kroku zapisu klatek `.zarr` (rozdzielenie czasowe $\le 2\text{–}5\,\mathrm{ps}$).
 - Kwalifikacja runtime GPU i testy przeglądarkowe Control Room nie zostały wykonane w Fazie 1 (wyłącznie dokumentacja).
@@ -457,11 +482,14 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 | `apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts` | `function computeModeScalarField` | Projekcje skalarne zespolonego modu (amplituda, faza, fazor, Stokes $s_3$) | Istnieje |
 | `apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts` | `function computeVerbaKorberEllipticity` | Współczynnik eliptyczności Verby–Körbera $E_\nu$ | Istnieje |
 | `apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts` | `function computeSymplecticInnerProduct` | Iloczyn symplektyczny Kreina dla modów LLG | Istnieje |
-| `apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts` | `function resolveEigenSpectrumContext` | Klasyfikacja kontekstu widma własnego (`k=0`, dyspersja, fixed $k$) | Istnieje |
-| `docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md` | `DOC-ANCHOR:contract-1080-angular-harmonic-classifier` | Planowany kontrakt klasyfikatora harmonicznych cylindrycznych | Planowany kontrakt |
-| `docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md` | `DOC-ANCHOR:contract-1080-thiele-inverse-fit` | Planowany kontrakt odwrotnego dopasowania równania Thielego | Planowany kontrakt |
-| `docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md` | `DOC-ANCHOR:contract-1080-bicoherence-3ms` | Planowany kontrakt estymatora bikoherencji trójmagnonowej 3MS | Planowany kontrakt |
-| `docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md` | `DOC-ANCHOR:spec35-analyze-plugin-manifest` | Planowany manifest wtyczki `analysis.topological-modes` | Planowany kontrakt |
-| `docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md` | `DOC-ANCHOR:spec35-polar-and-multiplet-visualizations` | Planowana specyfikacja wizualizacji biegunowych i multipletowych | Planowany kontrakt |
-| `docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md` | `DOC-ANCHOR:spec35-openapi-v2-endpoints` | Planowane trasy i schematy OpenAPI v2 | Planowany kontrakt |
-| `docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md` | `DOC-ANCHOR:spec35-pptx-presentation-exporter` | Planowany kontrakt wieloplatformowego eksportera OOXML `.pptx` | Planowany kontrakt |
+| `apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts` | `function resolveEigenSpectrumContext` | Klasyfikacja kontekstu widma własnego (`k=0`, dyspersja, fixed $k$) | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/topological_modes.py` | `build_local_tangent_basis` | Ciągła sferyczno-stereograficzna baza styczna z maskowaniem biegunów $\theta_0 \in \{0, \pi\}$ | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/topological_modes.py` | `classify_topological_modes` | Klasyfikator harmonicznych cylindrycznych $(n_r, m, n_z)$, czystości $\Pi_m$ i dubletów | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures_driven.py` | `compute_circular_dichroism_spectrum` | Dekompozycja helikalna $\chi_\pm''(\omega)$ i magnetyczny dychroizm kołowy $\mathcal{D}_{\mathrm{CD}}(\omega)$ | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/thiele.py` | `fit_thiele_trajectory` | Odwrotne dopasowanie równania Thielego z bramką identyfikowalności skali siły | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py` | `compute_three_magnon_bicoherence` | Estymator bikoherencji trójmagnonowej 3MS $b^2(f_1, f_2)$ ze strażnikiem wspólnego napędu | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/pptx_report.py` | `export_topological_excitation_pptx` | Bez-zależnościowy generator prezentacji ECMA-376 OOXML `.pptx` 16:9 | Zaimplementowane |
+| `crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs` | `submit_texture_analysis_job` | Endpoint OpenAPI v2 asynchronicznych zadań analizy tekstur (`202 Accepted`) | Zaimplementowane |
+| `crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs` | `export_topological_pptx_report` | Endpoint OpenAPI v2 atomowej generacji i weryfikacji raportu `.pptx` | Zaimplementowane |
+| `apps/control-room/src/shared/domain/analysis/topologicalModes.ts` | `function classifyTopologicalModeSlice` | Interaktywna projekcja biegunowa $(r, \varphi)$ i klasyfikacja harmonicznych w Control Room | Zaimplementowane |
+| `apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx` | `magneticTexturesPlugin` | Ósmy moduł core `analysis.magnetic-textures` (`order: 58`) w `Analyze Studio` | Zaimplementowane |

@@ -1,0 +1,213 @@
+{
+  "document": {
+    "path": "docs/physics/1082-magnetic-texture-lattices.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "implemented_partial",
+      "reason": "Istnieje generator stanu poczatkowego skyrmion_lattice oraz referencyjna ewolucja periodyczna FP64. Analiza Voronoia/Delaunaya z PBC, psi_6/psi_4, defektow 5-7, g(r), S_R(k) i widm kolektywnych stanowi wdrazany kontrakt CPU FP64."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "implemented_partial",
+      "reason": "Natywna ewolucja CUDA FDM FP64 obsluguje duze periodyczne i otwarte warstwy wieloskyrmionowe; wyekstrahowane trajektorie rdzeni sa analizowane strukturalnie i widmowo na CPU FP64 bez cichego fallbacku solvera."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented_partial",
+      "reason": "Natywny solver MFEM CPU obsluguje siatki P1 z okresowymi szwami oraz uklady wielu rozlacznych nanodyskow; detekcja po object_id i agregacja macierzy vorteksow oraz sieci dzialaja na CPU FP64."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "implemented_partial",
+      "reason": "Natywny solver MFEM/CUDA FP64 publikuje artefakty pol dla ukladow wielodyskowych i periodycznych; postprocessing struktury sieci i synchronizacji Kuramoto dziala na CPU FP64 z zachowaniem provenance GPU."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-1082-bond-orientational-order-and-chain",
+      "symbols": ["psi_n", "i_idx", "N_nb_i", "j_idx", "n_fold", "theta_ij", "Psi_n_coh", "N_int", "Psi_n_loc", "dz_i", "sigma_ch", "a_bar_ch", "N_ch", "l_ch", "ds_l"],
+      "sources": ["src-skyrmion-lattice", "src-py-lattice", "src-py-burgers"]
+    },
+    {
+      "id": "eq-1082-pair-correlation-and-structure-factor",
+      "symbols": ["g_pair", "r_dist", "A_dom", "N_tot", "i_idx", "j_idx", "K_dr", "R_ij_min", "A_ring_i", "dr_bin", "S_R", "k_vec", "R_j", "b_Burgers", "e_edge", "C_Burgers", "dR_e_ref"],
+      "sources": ["src-skyrmion-lattice", "src-py-lattice", "src-py-burgers"]
+    },
+    {
+      "id": "eq-1082-affine-strain-and-vortex-array-displacement",
+      "symbols": ["u_j", "t_time", "R_j_unw", "R_j0", "u_drift", "F_aff", "I_2", "R_bar_0", "u_tilde_j", "eps_lat", "xi_j", "R_j", "R_disk_j"],
+      "sources": ["src-orbit-metrics", "src-py-motion-decomp", "src-ui-plugin"]
+    },
+    {
+      "id": "eq-1082-msd-and-diffusion-gate",
+      "symbols": ["MSD_com", "tau_lag", "N_val", "j_idx", "u_tilde_j", "t_0", "D_eff", "d_eff"],
+      "sources": ["src-py-msd"]
+    },
+    {
+      "id": "eq-1082-collective-phonon-and-phase-spectra",
+      "symbols": ["u_tilde_lambda", "q_vec", "omega_ang", "N_com", "N_t", "j_idx", "n_step", "e_hat_lambda", "u_tilde_j", "t_n", "R_j0", "r_sync", "t_time", "Phi_j"],
+      "sources": ["src-orbit-metrics", "src-spatial-fft", "src-py-collective", "src-ui-plugin"]
+    }
+  ],
+  "symbols": [
+    {"id": "psi_n", "latex": "$\\psi_n$", "meaning": "Lokalny zespolony parametr porządku orientacyjnego wiązań rzędu $n$", "si_unit": "$1$"},
+    {"id": "i_idx", "latex": "$i$", "meaning": "Indeks analizowanego rdzenia tekstury w sieci", "si_unit": "$1$"},
+    {"id": "N_nb_i", "latex": "$N_{\\mathrm{nb},i}$", "meaning": "Liczba sąsiadów pierwszej powłoki dla wewnętrznego rdzenia $i$", "si_unit": "$1$"},
+    {"id": "j_idx", "latex": "$j$", "meaning": "Indeks sąsiedniego lub sumowanego rdzenia w populacji", "si_unit": "$1$"},
+    {"id": "n_fold", "latex": "$n$", "meaning": "Rząd krotności symetrii orientacyjnej ($n = 4$ lub $n = 6$)", "si_unit": "$1$"},
+    {"id": "theta_ij", "latex": "$\\theta_{ij}$", "meaning": "Kąt wiązania od rdzenia $i$ do sąsiada $j$ w płaszczyźnie przekroju", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "Psi_n_coh", "latex": "$\\Psi_{n,\\mathrm{coh}}$", "meaning": "Moduł globalnej koherentnej średniej parametru orientacyjnego $\\psi_n$", "si_unit": "$1$"},
+    {"id": "N_int", "latex": "$N_{\\mathrm{int}}$", "meaning": "Liczba wewnętrznych rdzeni z wyłączeniem komórek brzegowych", "si_unit": "$1$"},
+    {"id": "Psi_n_loc", "latex": "$\\Psi_{n,\\mathrm{loc}}$", "meaning": "Średnia arytmetyczna lokalnych modułów $\\lvert\\psi_n(i)\\rvert$", "si_unit": "$1$"},
+    {"id": "dz_i", "latex": "$\\delta z_i$", "meaning": "Topologiczny ładunek dysklinacji względem koordynacji sześciokrotnej", "si_unit": "$1$"},
+    {"id": "sigma_ch", "latex": "$\\sigma_{\\mathrm{ch}}$", "meaning": "Względne odchylenie standardowe odstępów w łańcuchu jednowymiarowym", "si_unit": "$1$"},
+    {"id": "a_bar_ch", "latex": "$\\bar{a}_{\\mathrm{ch}}$", "meaning": "Średni odstęp pomiędzy kolejnymi rdzeniami w łańcuchu 1D", "si_unit": "$\\mathrm{m}$"},
+    {"id": "N_ch", "latex": "$N_{\\mathrm{ch}}$", "meaning": "Liczba uporządkowanych rdzeni w łańcuchu jednowymiarowym", "si_unit": "$1$"},
+    {"id": "l_ch", "latex": "$l$", "meaning": "Indeks kolejnego wiązania wzdłuż osi łańcucha 1D", "si_unit": "$1$"},
+    {"id": "ds_l", "latex": "$\\Delta s_l$", "meaning": "Odległość pomiędzy sąsiednimi rdzeniami $l$ i $l+1$ w łańcuchu", "si_unit": "$\\mathrm{m}$"},
+    {"id": "g_pair", "latex": "$g$", "meaning": "Radialna funkcja korelacji par środków tekstur", "si_unit": "$1$"},
+    {"id": "r_dist", "latex": "$r$", "meaning": "Odległość radialna w funkcji korelacji par", "si_unit": "$\\mathrm{m}$"},
+    {"id": "A_dom", "latex": "$A_{\\mathrm{dom}}$", "meaning": "Efektywne pole powierzchni domeny analizy sieci", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "N_tot", "latex": "$N$", "meaning": "Całkowita liczba wykrytych rdzeni w analizowanej klatce", "si_unit": "$1$"},
+    {"id": "K_dr", "latex": "$K_{\\Delta r}$", "meaning": "Funkcja indykatorowa przedziału radialnego o szerokości $\\Delta r$", "si_unit": "$1$"},
+    {"id": "R_ij_min", "latex": "$\\mathbf{R}_{ij}^{\\mathrm{min}}$", "meaning": "Wektor separacji pary $(i, j)$ w konwencji minimalnego obrazu PBC", "si_unit": "$\\mathrm{m}$"},
+    {"id": "A_ring_i", "latex": "$A_{\\mathrm{ring},i}$", "meaning": "Pole części pierścienia $(r, \\Delta r)$ wokół $i$ zawartej w domenie", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "dr_bin", "latex": "$\\Delta r$", "meaning": "Szerokość przedziału histogramu radialnego $g(r)$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "S_R", "latex": "$S_R$", "meaning": "Statyczny czynnik struktury położeń środków rdzeni", "si_unit": "$1$"},
+    {"id": "k_vec", "latex": "$\\mathbf{k}$", "meaning": "Dwuwymiarowy wektor falowy w przestrzeni odwrotnej przekroju", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "R_j", "latex": "$\\mathbf{R}_j$", "meaning": "Położenie środka $j$-tego rdzenia w płaszczyźnie przekroju", "si_unit": "$\\mathrm{m}$"},
+    {"id": "b_Burgers", "latex": "$\\mathbf{b}_{\\mathrm{B}}$", "meaning": "Wektor Burgersa dyslokacji sieci tekstur", "si_unit": "$\\mathrm{m}$"},
+    {"id": "e_edge", "latex": "$e$", "meaning": "Skierowana krawędź na zamkniętym obwodzie Burgersa", "si_unit": "$1$"},
+    {"id": "C_Burgers", "latex": "$\\mathcal{C}_{\\mathrm{B}}$", "meaning": "Zamknięty obwód Delaunaya otaczający rdzeń dyslokacji 5–7", "si_unit": "$1$"},
+    {"id": "dR_e_ref", "latex": "$\\Delta\\mathbf{R}_e^{\\mathrm{ref}}$", "meaning": "Wektor kroku sieci idealnej odpowiadający krawędzi $e$ obwodu", "si_unit": "$\\mathrm{m}$"},
+    {"id": "u_j", "latex": "$\\mathbf{u}_j$", "meaning": "Całkowite rozwinięte przemieszczenie rdzenia $j$ od stanu odniesienia", "si_unit": "$\\mathrm{m}$"},
+    {"id": "t_time", "latex": "$t$", "meaning": "Czas fizyczny próbki dynamicznej", "si_unit": "$\\mathrm{s}$"},
+    {"id": "R_j_unw", "latex": "$\\mathbf{R}_j^{\\mathrm{unw}}$", "meaning": "Rozwinięte położenie rdzenia $j$ po uwzględnieniu szwów PBC", "si_unit": "$\\mathrm{m}$"},
+    {"id": "R_j0", "latex": "$\\mathbf{R}_{j,0}$", "meaning": "Położenie odniesienia rdzenia $j$ w konfiguracji referencyjnej", "si_unit": "$\\mathrm{m}$"},
+    {"id": "u_drift", "latex": "$\\mathbf{u}_{\\mathrm{drift}}$", "meaning": "Średni wektor dryfu translacyjnego całej populacji rdzeni", "si_unit": "$\\mathrm{m}$"},
+    {"id": "F_aff", "latex": "$\\mathbf{F}_{\\mathrm{aff}}$", "meaning": "Dwuwymiarowa macierz dopasowanego gradientu deformacji afinicznej", "si_unit": "$1$"},
+    {"id": "I_2", "latex": "$\\mathbf{I}_2$", "meaning": "Jednostkowa macierz wymiaru $2\\times 2$", "si_unit": "$1$"},
+    {"id": "R_bar_0", "latex": "$\\bar{\\mathbf{R}}_0$", "meaning": "Środek geometryczny konfiguracji odniesienia populacji", "si_unit": "$\\mathrm{m}$"},
+    {"id": "u_tilde_j", "latex": "$\\tilde{\\mathbf{u}}_j$", "meaning": "Nieafiniczne (współporuszające się) przemieszczenie resztkowe rdzenia $j$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "eps_lat", "latex": "$\\boldsymbol{\\varepsilon}_{\\mathrm{lat}}$", "meaning": "Symetryczny liniowy tensor odkształcenia sieci tekstur", "si_unit": "$1$"},
+    {"id": "xi_j", "latex": "$\\boldsymbol{\\xi}_j$", "meaning": "Wektor wychylenia rdzenia vorteksu względem środka nanodysku $j$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "R_disk_j", "latex": "$\\mathbf{R}_{\\mathrm{disk},j}$", "meaning": "Stały geometryczny środek $j$-tego nanodysku w macierzy", "si_unit": "$\\mathrm{m}$"},
+    {"id": "MSD_com", "latex": "$\\mathrm{MSD}_{\\mathrm{com}}$", "meaning": "Średnie przemieszczenie kwadratowe w układzie współporuszającym się", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "tau_lag", "latex": "$\\tau$", "meaning": "Opóźnienie czasowe w estymatorze autokorelacji i MSD", "si_unit": "$\\mathrm{s}$"},
+    {"id": "N_val", "latex": "$N_{\\mathrm{val}}$", "meaning": "Liczba ważnych par próbek ciągłych dla opóźnienia $\\tau$", "si_unit": "$1$"},
+    {"id": "t_0", "latex": "$t_0$", "meaning": "Chwila początkowa okna opóźnienia w estymatorze MSD", "si_unit": "$\\mathrm{s}$"},
+    {"id": "D_eff", "latex": "$D_{\\mathrm{eff}}$", "meaning": "Efektywny współczynnik dyfuzji translacyjnej tekstur", "si_unit": "$\\mathrm{m^2\\,s^{-1}}$"},
+    {"id": "d_eff", "latex": "$d_{\\mathrm{eff}}$", "meaning": "Efektywny wymiar swobodnego ruchu dyfuzyjnego ($1$ lub $2$)", "si_unit": "$1$"},
+    {"id": "u_tilde_lambda", "latex": "$\\tilde{u}_\\lambda$", "meaning": "Zespolona amplituda Fouriera kolektywnego modu przemieszczeń sieci", "si_unit": "$\\mathrm{m}$"},
+    {"id": "q_vec", "latex": "$\\mathbf{q}$", "meaning": "Wektor falowy kolektywnego wzbudzenia fononowego sieci", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "omega_ang", "latex": "$\\omega$", "meaning": "Częstotliwość kątowa wzbudzenia kolektywnego", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "N_com", "latex": "$N_{\\mathrm{com}}$", "meaning": "Liczba rdzeni o ciągłej tożsamości we wspólnym oknie widmowym", "si_unit": "$1$"},
+    {"id": "N_t", "latex": "$N_t$", "meaning": "Liczba równomiernych próbek czasowych w oknie widmowym", "si_unit": "$1$"},
+    {"id": "n_step", "latex": "$n_t$", "meaning": "Dyskretny indeks próbki czasowej w transformacie Fouriera", "si_unit": "$1$"},
+    {"id": "e_hat_lambda", "latex": "$\\hat{\\mathbf{e}}_\\lambda$", "meaning": "Wersor polaryzacji podłużnej lub poprzecznej modu sieci", "si_unit": "$1$"},
+    {"id": "t_n", "latex": "$t_n$", "meaning": "Czas fizyczny $n$-tej równomiernej próbki w oknie widmowym", "si_unit": "$\\mathrm{s}$"},
+    {"id": "r_sync", "latex": "$r_{\\mathrm{sync}}$", "meaning": "Parametr synchronizacji fazowej Kuramoto populacji oscylatorów", "si_unit": "$1$"},
+    {"id": "Phi_j", "latex": "$\\Phi_j$", "meaning": "Chwilowa faza oscylacji lub orbity żyroskopowej $j$-tego rdzenia", "si_unit": "$\\mathrm{rad}$"}
+  ],
+  "sources": [
+    {"id": "src-skyrmion-lattice", "path": "packages/fullmag-py/src/fullmag/init/textures.py", "symbol": "skyrmion_lattice", "responsibility": "Generator stanu poczatkowego heksagonalnej i kwadratowej sieci skyrmionow (PresetTexture v2)."},
+    {"id": "src-orbit-metrics", "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py", "symbol": "compute_orbit_metrics", "responsibility": "Ekstrakcja fazy, promienia i czestosci lokalnych orbit rdzeni vorteksow."},
+    {"id": "src-spatial-fft", "path": "packages/fullmag-py/src/fullmag/analysis/spatial_fft.py", "symbol": "compute_spatial_fft_mode_map", "responsibility": "Przestrzenne mapy amplitudy i fazy FFT pol magnetyzacji.", "evidence_status": "implemented"},
+    {"id": "src-py-lattice", "path": "packages/fullmag-py/src/fullmag/analysis/textures/lattice.py", "symbol": "analyze_lattice", "responsibility": "Graf Voronoia/Delaunaya z PBC, wylaczenie brzegu, filtr kwadratu oraz psi_6, psi_4, g(r), S_R(k).", "evidence_status": "implemented"},
+    {"id": "src-py-burgers", "path": "packages/fullmag-py/src/fullmag/analysis/textures/lattice.py", "symbol": "compute_burgers_circuit", "responsibility": "Zamkniety obwod Burgersa wokol par dysklinacji 5-7 w sieci tekstur.", "evidence_status": "implemented"},
+    {"id": "src-py-motion-decomp", "path": "packages/fullmag-py/src/fullmag/analysis/textures/collective.py", "symbol": "decompose_population_motion", "responsibility": "Separacja dryfu, obrotu sztywnego i odksztalcenia afinicznego populacji.", "evidence_status": "implemented"},
+    {"id": "src-py-msd", "path": "packages/fullmag-py/src/fullmag/analysis/textures/collective.py", "symbol": "compute_msd_and_diffusion", "responsibility": "Srednie przemieszczenie kwadratowe MSD_com(tau) i bramka kwalifikacji dyfuzji D_eff.", "evidence_status": "implemented"},
+    {"id": "src-py-collective", "path": "packages/fullmag-py/src/fullmag/analysis/textures/collective.py", "symbol": "analyze_collective_modes", "responsibility": "Czasowo-przestrzenne widma fononowe i koherencja fazowa sieci/macierzy vorteksow.", "evidence_status": "implemented"},
+    {"id": "src-ui-plugin", "path": "apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx", "symbol": "magneticTexturesPlugin", "responsibility": "Zakladka Lattice w module core analysis.magnetic-textures (order 58).", "evidence_status": "implemented"}
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`skyrmion_lattice.lattice_constant`",
+        "type": "`float`",
+        "default": "`required`",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "`lattice_constant > 2 * radius`",
+        "meaning": "Stała sieci stanu początkowego kryształu skyrmionów",
+        "backend_support": "FDM/FEM CPU/GPU",
+        "problem_ir": "`objects[].initial_magnetization.preset.params.lattice_constant`"
+      },
+      {
+        "python": "`skyrmion_lattice.lattice`",
+        "type": "`str`",
+        "default": "`\"hexagonal\"`",
+        "si_unit": "$1$",
+        "validation": "`\"hexagonal\"` lub `\"square\"`",
+        "meaning": "Typ symetrii sieci początkowej (trójkątna lub kwadratowa)",
+        "backend_support": "FDM/FEM CPU/GPU",
+        "problem_ir": "`objects[].initial_magnetization.preset.params.lattice`"
+      },
+      {
+        "python": "`LatticeAnalysisConfig.symmetry`",
+        "type": "`str`",
+        "default": "`\"auto\"`",
+        "si_unit": "$1$",
+        "validation": "`\"auto\"`, `\"hexagonal\"`, `\"square\"` lub `\"chain_1d\"`",
+        "meaning": "Wybór symetrii odniesienia dla pierwszej powłoki i parametrów $\\psi_n$",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.lattice.symmetry`"
+      },
+      {
+        "python": "`LatticeAnalysisConfig.square_shell_cutoff_ratio`",
+        "type": "`float`",
+        "default": "`1.22`",
+        "si_unit": "$1$",
+        "validation": "`1.05 <= square_shell_cutoff_ratio < 1.40`",
+        "meaning": "Względny próg odcięcia przekątnych $\\sqrt{2}a_0$ w pierwszej powłoce kwadratu",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.lattice.square_shell_cutoff_ratio`"
+      },
+      {
+        "python": "`LatticeAnalysisConfig.exclude_boundary_cells`",
+        "type": "`bool`",
+        "default": "`True`",
+        "si_unit": "$1$",
+        "validation": "Wartość logiczna `bool`",
+        "meaning": "Wyłączenie komórek brzegowych z klasyfikacji dysklinacji i średnich $\\Psi_n$",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.lattice.exclude_boundary_cells`"
+      },
+      {
+        "python": "`LatticeAnalysisConfig.gr_bin_width_m`",
+        "type": "`float`",
+        "default": "`2.0e-9`",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "`gr_bin_width_m > 0.0`",
+        "meaning": "Szerokość przedziału radialnego $\\Delta r$ w estymatorze korelacji par $g(r)$",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.lattice.gr_bin_width_m`"
+      },
+      {
+        "python": "`CollectiveAnalysisConfig.remove_motion`",
+        "type": "`str`",
+        "default": "`\"affine\"`",
+        "si_unit": "$1$",
+        "validation": "`\"none\"`, `\"drift\"`, `\"rigid\"` lub `\"affine\"`",
+        "meaning": "Metoda wydzielania ruchu populacji przed wyznaczeniem $\\tilde{\\mathbf{u}}_j(t)$ i MSD",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.collective.remove_motion`"
+      },
+      {
+        "python": "`CollectiveAnalysisConfig.msd_min_independent_windows`",
+        "type": "`int`",
+        "default": "`16`",
+        "si_unit": "$1$",
+        "validation": "`msd_min_independent_windows >= 8`",
+        "meaning": "Minimalna liczba niezależnych okien wymagana do publikacji dyfuzji $D_{\\mathrm{eff}}$",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.collective.msd_min_independent_windows`"
+      }
+    ]
+  }
+}

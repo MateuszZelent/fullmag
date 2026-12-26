@@ -32,32 +32,37 @@
     {
       "id": "eq-1080-topological-invariants",
       "symbols": ["Q", "Sigma", "m_0", "x", "y", "W", "Gamma", "phi_0", "dl", "P", "R_0", "gamma_hel", "varphi"],
-      "sources": ["src-skyrmion", "src-vortex", "src-api-topo", "plan-classifier"]
+      "sources": ["src-skyrmion", "src-vortex", "src-api-topo", "src-py-topo-modes"]
+    },
+    {
+      "id": "eq-1080-spherical-stereographic-basis",
+      "symbols": ["e_theta", "theta_0", "phi_0", "e_phi", "e_1", "P", "e_2", "chi_pole", "r_vec", "Theta_step", "eps_pole"],
+      "sources": ["src-ts-scalar", "src-py-tangent-basis", "src-ui-polar-modes"]
     },
     {
       "id": "eq-1080-tangent-azimuthal-projection",
-      "symbols": ["psi_tilde", "r_vec", "e_1", "e_2", "m_tilde", "c_m", "r", "z", "varphi", "m", "m_lab_pm", "W"],
-      "sources": ["src-ts-scalar", "src-eigenmodes", "plan-classifier", "plan-spec35-viz"]
+      "symbols": ["psi_tilde_sph", "r_vec", "chi_pole", "e_theta", "e_phi", "m_tilde", "psi_tilde", "e_1", "e_2", "c_m", "r", "z", "varphi", "m", "m_lab_pm", "W"],
+      "sources": ["src-ts-scalar", "src-eigenmodes", "src-py-tangent-basis", "src-py-topo-modes", "src-ui-polar-modes"]
     },
     {
       "id": "eq-1080-azimuthal-purity-and-rotary-sense",
       "symbols": ["w_m", "R_min", "R_max", "c_m", "r", "k_idx", "M_max", "Pi_m", "one_st", "A_rot", "eta_core", "r_ap", "m_tilde", "Omega", "dV"],
-      "sources": ["src-spatial-fft", "src-core-energy", "src-ts-vk", "plan-classifier"]
+      "sources": ["src-spatial-fft", "src-core-energy", "src-ts-vk", "src-py-topo-modes", "src-ui-polar-modes"]
     },
     {
       "id": "eq-1080-gyroscopic-doublet-splitting",
       "symbols": ["df_doublet", "f_plus_m", "f_minus_m", "f_G0", "kappa", "G_z", "mu_0", "M_s", "L_z", "gamma_0", "Q"],
-      "sources": ["src-ts-symp", "src-eigen-ctx", "plan-classifier", "plan-spec35-viz"]
+      "sources": ["src-ts-symp", "src-eigen-ctx", "src-py-topo-modes", "src-ui-plugin"]
     },
     {
       "id": "eq-1080-circular-dichroism-susceptibility",
       "symbols": ["chi_pm", "chi_pm_imag", "omega", "chi_xx", "chi_yy", "chi_xy", "chi_yx", "D_CD"],
-      "sources": ["src-freq-response", "plan-classifier", "plan-spec35-api"]
+      "sources": ["src-freq-response", "src-py-cd", "src-api-submit-job"]
     },
     {
       "id": "eq-1080-massive-thiele-dynamics",
       "symbols": ["M_eff", "R_c", "G_vec", "u_s", "alpha", "D_tensor", "kappa_hat", "F_ext", "t", "theta_SkHE", "v_perp", "v_par"],
-      "sources": ["src-vortex-subpixel", "src-orbit-metrics", "src-skyrmion", "plan-thiele"]
+      "sources": ["src-vortex-subpixel", "src-orbit-metrics", "src-skyrmion", "src-py-thiele"]
     },
     {
       "id": "eq-1080-nonlinear-backbone-and-hilbert",
@@ -67,7 +72,7 @@
     {
       "id": "eq-1080-three-magnon-bicoherence",
       "symbols": ["f_p", "f_1", "f_2", "m_0_idx", "m_1", "m_2", "b_sq", "S_spec"],
-      "sources": ["src-suhl", "src-pp-spec", "src-pp-res", "plan-bicoherence"]
+      "sources": ["src-suhl", "src-pp-spec", "src-pp-res", "src-py-bicoherence", "src-py-pptx", "src-api-pptx"]
     }
   ],
   "symbols": [
@@ -88,10 +93,16 @@
     {"id": "P", "latex": "$P$", "meaning": "Polaryzacja rdzenia tekstury", "si_unit": "$1$"},
     {"id": "gamma_hel", "latex": "$\\gamma_{\\mathrm{hel}}$", "meaning": "Helikalność tekstury magnetycznej", "si_unit": "$\\mathrm{rad}$"},
     {"id": "R_0", "latex": "$\\mathbf{R}_0$", "meaning": "Położenie statycznego środka rdzenia tekstury", "si_unit": "$\\mathrm{m}$"},
-    {"id": "e_1", "latex": "$\\mathbf{e}_1$", "meaning": "Pierwszy wektor lokalnej bazy stycznej", "si_unit": "$1$"},
-    {"id": "e_2", "latex": "$\\mathbf{e}_2$", "meaning": "Drugi wektor lokalnej bazy stycznej", "si_unit": "$1$"},
+    {"id": "e_theta", "latex": "$\\mathbf{e}_\\theta$", "meaning": "Południkowy wektor sferycznej bazy stycznej poza biegunami", "si_unit": "$1$"},
+    {"id": "e_phi", "latex": "$\\mathbf{e}_\\phi$", "meaning": "Równoleżnikowy wektor sferycznej bazy stycznej poza biegunami", "si_unit": "$1$"},
+    {"id": "e_1", "latex": "$\\mathbf{e}_1$", "meaning": "Pierwszy wektor ciągłej stereograficznej bazy stycznej", "si_unit": "$1$"},
+    {"id": "e_2", "latex": "$\\mathbf{e}_2$", "meaning": "Drugi wektor ciągłej stereograficznej bazy stycznej", "si_unit": "$1$"},
+    {"id": "chi_pole", "latex": "$\\chi_{\\mathrm{pole}}$", "meaning": "Maska wycinająca osobliwości biegunowe sferycznej bazy stycznej", "si_unit": "$1$"},
+    {"id": "Theta_step", "latex": "$\\Theta$", "meaning": "Funkcja skokowa Heaviside'a maskowania biegunowego", "si_unit": "$1$"},
+    {"id": "eps_pole", "latex": "$\\varepsilon_{\\mathrm{pole}}$", "meaning": "Próg odcięcia kąta polarnego wokół biegunów $\\theta_0 \\in \\{0, \\pi\\}$", "si_unit": "$1$"},
     {"id": "m_tilde", "latex": "$\\tilde{\\mathbf{m}}$", "meaning": "Zespolona amplituda dynamicznego modu magnetyzacji", "si_unit": "$1$"},
-    {"id": "psi_tilde", "latex": "$\\tilde{\\psi}$", "meaning": "Zespolona projekcja modu na lokalną płaszczyznę styczną", "si_unit": "$1$"},
+    {"id": "psi_tilde_sph", "latex": "$\\tilde{\\psi}_{\\mathrm{sph}}$", "meaning": "Zespolona projekcja modu na maskowaną sferyczną bazę styczną", "si_unit": "$1$"},
+    {"id": "psi_tilde", "latex": "$\\tilde{\\psi}$", "meaning": "Zespolona projekcja modu na ciągłą stereograficzną bazę styczną", "si_unit": "$1$"},
     {"id": "c_m", "latex": "$c_m$", "meaning": "Radialna amplituda harmonicznej cylindrycznej rzędu $m$", "si_unit": "$1$"},
     {"id": "m", "latex": "$m$", "meaning": "Lokalna azymutalna liczba kwantowa modu", "si_unit": "$1$"},
     {"id": "k_idx", "latex": "$k$", "meaning": "Pomocniczy indeks sumowania harmonicznych azymutalnych", "si_unit": "$1$"},
@@ -174,14 +185,17 @@
     {"id": "src-ts-scalar", "path": "apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts", "symbol": "function computeModeScalarField", "responsibility": "Projekcje skalarne zespolonego modu (amplituda, faza, fazor, Stokes s_3)."},
     {"id": "src-ts-vk", "path": "apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts", "symbol": "function computeVerbaKorberEllipticity", "responsibility": "Wspolczynnik eliptycznosci Verby-Korbera E_nu."},
     {"id": "src-ts-symp", "path": "apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts", "symbol": "function computeSymplecticInnerProduct", "responsibility": "Iloczyn symplektyczny Kreina dla modow LLG."},
-    {"id": "src-eigen-ctx", "path": "apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts", "symbol": "function resolveEigenSpectrumContext", "responsibility": "Klasyfikacja kontekstu widma wlasnego."},
-    {"id": "plan-classifier", "path": "docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md", "symbol": "DOC-ANCHOR:contract-1080-angular-harmonic-classifier", "responsibility": "Planowany kontrakt klasyfikatora harmonicznych cylindrycznych.", "evidence_status": "planned_contract"},
-    {"id": "plan-thiele", "path": "docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md", "symbol": "DOC-ANCHOR:contract-1080-thiele-inverse-fit", "responsibility": "Planowany kontrakt odwrotnego dopasowania rownania Thielego.", "evidence_status": "planned_contract"},
-    {"id": "plan-bicoherence", "path": "docs/physics/1080-topological-spin-texture-excitation-spectroscopy.md", "symbol": "DOC-ANCHOR:contract-1080-bicoherence-3ms", "responsibility": "Planowany kontrakt estymatora bikoherencji trojmagnonowej 3MS.", "evidence_status": "planned_contract"},
-    {"id": "plan-spec35-manifest", "path": "docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md", "symbol": "DOC-ANCHOR:spec35-analyze-plugin-manifest", "responsibility": "Planowany manifest wtyczki analysis.topological-modes.", "evidence_status": "planned_contract"},
-    {"id": "plan-spec35-viz", "path": "docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md", "symbol": "DOC-ANCHOR:spec35-polar-and-multiplet-visualizations", "responsibility": "Planowana specyfikacja wizualizacji biegunowych i multipletowych.", "evidence_status": "planned_contract"},
-    {"id": "plan-spec35-api", "path": "docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md", "symbol": "DOC-ANCHOR:spec35-openapi-v2-endpoints", "responsibility": "Planowane trasy i schematy OpenAPI v2.", "evidence_status": "planned_contract"},
-    {"id": "plan-spec35-pptx", "path": "docs/specs/frontend-v2/35-topological-excitation-analysis-and-pptx-export.md", "symbol": "DOC-ANCHOR:spec35-pptx-presentation-exporter", "responsibility": "Planowany kontrakt wieloplatformowego eksportera OOXML .pptx.", "evidence_status": "planned_contract"}
+    {"id": "src-eigen-ctx", "path": "apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts", "symbol": "function resolveEigenSpectrumContext", "responsibility": "Klasyfikacja kontekstu widma wlasnego.", "evidence_status": "implemented"},
+    {"id": "src-py-tangent-basis", "path": "packages/fullmag-py/src/fullmag/analysis/topological_modes.py", "symbol": "build_local_tangent_basis", "responsibility": "Ciagla sferyczno-stereograficzna baza styczna z maskowaniem biegunow theta_0 in {0, pi}.", "evidence_status": "implemented"},
+    {"id": "src-py-topo-modes", "path": "packages/fullmag-py/src/fullmag/analysis/topological_modes.py", "symbol": "classify_topological_modes", "responsibility": "Klasyfikator harmonicznych cylindrycznych (n_r, m, n_z), czystosci Pi_m i dubletow.", "evidence_status": "implemented"},
+    {"id": "src-py-cd", "path": "packages/fullmag-py/src/fullmag/analysis/textures_driven.py", "symbol": "compute_circular_dichroism_spectrum", "responsibility": "Dekompozycja helikalna podatnosci i magnetyczny dychroizm kolowy D_CD.", "evidence_status": "implemented"},
+    {"id": "src-py-thiele", "path": "packages/fullmag-py/src/fullmag/analysis/thiele.py", "symbol": "fit_thiele_trajectory", "responsibility": "Odwrotne dopasowanie rownania Thielego z bramka identyfikowalnosci skali sily.", "evidence_status": "implemented"},
+    {"id": "src-py-bicoherence", "path": "packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py", "symbol": "compute_three_magnon_bicoherence", "responsibility": "Estymator bikoherencji trojmagnonowej 3MS ze straznikiem wspolnego napedu.", "evidence_status": "implemented"},
+    {"id": "src-py-pptx", "path": "packages/fullmag-py/src/fullmag/analysis/pptx_report.py", "symbol": "export_topological_excitation_pptx", "responsibility": "Bez-zaleznosciowy eksporter prezentacji ECMA-376 OOXML .pptx 16:9.", "evidence_status": "implemented"},
+    {"id": "src-api-submit-job", "path": "crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs", "symbol": "submit_texture_analysis_job", "responsibility": "Endpoint OpenAPI v2 asynchronicznych zadan analizy tekstur (202 Accepted).", "evidence_status": "implemented"},
+    {"id": "src-api-pptx", "path": "crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs", "symbol": "export_topological_pptx_report", "responsibility": "Endpoint OpenAPI v2 atomowej generacji i weryfikacji raportu .pptx.", "evidence_status": "implemented"},
+    {"id": "src-ui-polar-modes", "path": "apps/control-room/src/shared/domain/analysis/topologicalModes.ts", "symbol": "function classifyTopologicalModeSlice", "responsibility": "Interaktywna projekcja biegunowa (r, phi) i klasyfikacja harmonicznych w Control Room.", "evidence_status": "implemented"},
+    {"id": "src-ui-plugin", "path": "apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx", "symbol": "magneticTexturesPlugin", "responsibility": "Osmy modul core analysis.magnetic-textures (order 58) w Analyze Studio.", "evidence_status": "implemented"}
   ],
   "public_api": {
     "parameters": [
