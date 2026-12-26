@@ -19,6 +19,8 @@ fn problem(
         m.exchange_stiffness = 1e-11;
         m.damping = 0.;
     }
+    // Rebuild the v3 certificate with the synthetic material data.
+    super::super::rkky_refresh(&mut p);
     if !fem {
         // Two equal-area cells along X, one along Y and Z in each layer.
         let hints = p

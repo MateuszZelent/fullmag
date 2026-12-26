@@ -287,6 +287,11 @@
       ]
     },
     {
+      "id": "eq-1010-iec-map",
+      "symbols": ["E_iec", "J1", "J2", "d_iec", "m_pair", "Gamma12"],
+      "sources": ["iec-spatial", "iec-sampling", "iec-table", "iec-table-test", "fem-gpu-iec"]
+    },
+    {
       "id": "eq-1010-iec-energy",
       "symbols": ["E_iec", "J1", "J2", "m_pair", "Gamma12", "dSdV"],
       "sources": ["py-interlayer-exchange", "ir-coupling-kind", "fem-gpu-iec", "test-fem-b1-gpu-parity", "contract-iec"]

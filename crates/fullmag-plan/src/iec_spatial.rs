@@ -89,15 +89,13 @@ pub(super) fn resolve_spatial(
                 let mut tri = [[0.; 2]; 3];
                 for a in 0..3 {
                     let (u, v) = (node(m[a])?, node(p[a])?);
-                    for k in 0..2 {
-                        if !u[k].is_finite() || !v[k].is_finite() || (u[k] - v[k]).abs() > 1e-15 {
-                            return Err(
-                                "Ru map requires paired FEM traces with matching XY nodes".into()
-                            );
-                        }
-                        tri[a][k] = (u[k] + v[k]) * 0.5;
-                    }
-                    thickness(tri[a])?;
+                    // A certified swept prism can taper. The v3 pairing already
+                    // orders the vertices. Use the same barycentric weights on
+                    // both traces and sample at their midpoint, with the original
+                    // mean-area weight. Require coverage of both entire faces.
+                    thickness([u[0], u[1]])?;
+                    thickness([v[0], v[1]])?;
+                    tri[a] = std::array::from_fn(|k| (u[k] + v[k]) * 0.5);
                 }
                 for w in BARYCENTRIC {
                     sample(std::array::from_fn(|k| {

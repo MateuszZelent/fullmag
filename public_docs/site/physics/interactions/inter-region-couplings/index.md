@@ -156,7 +156,10 @@ $J_2$ directly on the spatial grid would miss knots crossed inside a cell.
 
 FDM samples at the centre of each active overlap and weights by its area.
 FEM samples at six [Dunavant points](https://doi.org/10.1002/nme.1620210612)
-on each paired triangle. At each point the local energy density is
+per certified triangle pair. At each set of barycentric coordinates use the
+XY midpoint between the two traces, retaining the mean face area as weight.
+This also covers tapered spacers. Both faces must lie inside the map.
+At each point the local energy density is
 $-J_1(d)c-J_2(d)c^2$ with $c=\mathbf m_1\cdot\mathbf m_2$. Both traces use
 the same $J_1(d)+2J_2(d)c$ in the field. The modal operator also uses the
 local second derivative. Refine the interface mesh near abrupt steps or

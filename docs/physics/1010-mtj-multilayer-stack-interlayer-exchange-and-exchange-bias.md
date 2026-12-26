@@ -247,8 +247,12 @@ c_{pq}=\mathbf m^-_{pq}\cdot\mathbf m^+_{pq}.
 ```
 
 FDM samples each active overlap rectangle at its centre with unit weight.
-FEM samples each matching pair of projected triangles at the six points of
-the existing degree-four [Dunavant rule](https://doi.org/10.1002/nme.1620210612).
+FEM uses six points of the degree-four [Dunavant rule](https://doi.org/10.1002/nme.1620210612)
+per certified triangle pair. At the same barycentric coordinates on each
+trace, project the midpoint of the two corresponding points into XY.
+This is symmetric under exchange of the traces and includes tapered
+spacers. The map must contain the projected vertices of both faces.
+Keep the certified mean of the two triangle areas as the integration area.
 The local field uses the same weighted $J_1+2J_2 c$ at each point on both
 traces. Linearization also retains the local $2J_2\,\delta c$ term.
 Quadrature with a spatial coefficient is an approximation. Align steps with

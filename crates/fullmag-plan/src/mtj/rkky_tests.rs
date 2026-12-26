@@ -723,6 +723,20 @@ fn c03_fem_integrates_xy_in_dunavant_order_and_checks_both_traces() {
     let mut clipped = map.clone();
     clipped.y_m[1] = 0.95e-9;
     assert!(resolve(&mesh, &clipped).is_err());
-    mesh.nodes[4][0] -= 0.01e-9;
+    // Contract one face along X to 80%. The midpoint has a 90% X scale.
+    mesh.nodes[4][0] = 0.8e-9;
+    let (_, tapered) = resolve(&mesh, &map).unwrap();
+    for (a, b) in v.iter().zip(&tapered) {
+        let expected = 0.8e-9 + 0.9 * (a.thickness_m - 0.8e-9);
+        assert!((b.thickness_m - expected).abs() < 1e-23);
+    }
+    for i in 0..3 {
+        mesh.nodes.swap(i, i + 3);
+    }
+    assert_eq!(resolve(&mesh, &map).unwrap().1, tapered);
+    clipped = map.clone();
+    clipped.x_m[1] = 0.95e-9; // Contains the midpoint triangle but not both traces.
+    assert!(resolve(&mesh, &clipped).is_err());
+    mesh.nodes[4][0] = f64::NAN;
     assert!(resolve(&mesh, &map).is_err());
 }
