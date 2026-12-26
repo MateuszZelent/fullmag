@@ -939,3 +939,145 @@ fn mapped_dg0_response_matches_dense_gilbert_fields_and_absorption() {
         }
     }
 }
+
+#[test]
+fn bernstein_two_level_requires_a_single_open_mapped_cpu_p2_point() {
+    use fullmag_ir::{FrequencyResponsePreconditionerIR as Pc, FrequencyResponseSolverMethodIR as Method};
+    let mut p = one_tet();
+    p.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+        method: Some(Method::Auto),
+        preconditioner: Some(Pc::BernsteinTwoLevel),
+        rtol: Some(1.0e-10),
+        max_iterations: Some(56),
+        restart_iterations: Some(16),
+    });
+    let flags = super::native_driven_response_solver_abi_options(p.solver_policy.as_ref(), None);
+    assert_eq!(flags.preconditioner_variant, Some(6));
+    assert_eq!(flags.solver_max_iterations, Some(56));
+    assert_eq!(flags.solver_restart_iterations, Some(16));
+    let reason = super::frequency_response_solver_method_rejection_reason(&p).unwrap();
+    assert!(reason.contains("bernstein_two_level") && reason.contains("fallback=none"));
+    p.solver_policy.as_mut().unwrap().preconditioner = Some(Pc::Auto);
+    assert!(super::frequency_response_solver_method_rejection_reason(&p).is_none());
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn bernstein_two_level_carries_mfem_edges_and_real_gmres_proof() {
+    use fullmag_ir::{BackendPlanIR, FrequencyResponsePreconditionerIR as Pc};
+    use num_complex::Complex64 as C;
+    let fixture = dg0_reference(2);
+    let execution = crate::materialize_study_magnetization_input(
+        &fixture.target, &fixture.source_layout, &fixture.m0,
+    ).unwrap();
+    let BackendPlanIR::FemFrequencyResponse(mut plan) = execution.backend_plan else {
+        unreachable!()
+    };
+    let default = super::build_native_production_cpu_payload(&plan).unwrap();
+    assert!(default.bernstein_transfer.is_none());
+    plan.solver_policy.as_mut().unwrap().preconditioner = Some(Pc::BernsteinTwoLevel);
+    assert!(super::frequency_response_solver_method_rejection_reason(&plan).is_none());
+    let payload = super::build_native_production_cpu_payload(&plan).unwrap();
+    let map = payload.bernstein_transfer.as_ref().unwrap();
+    let edges = &map.edges;
+    assert_eq!(edges.len(), 9);
+    assert_eq!(payload.magnetic_node_indices, default.magnetic_node_indices);
+    let space = crate::native_fem::p2_magnetization_space(&plan.mesh).unwrap();
+    assert_eq!(map.map_sha256, space.map_sha256);
+    for (&[a,b], &global) in edges.iter().zip(&payload.magnetic_node_indices[5..]) {
+        let expected = space.edge_vertices[global - space.vertex_count];
+        assert_eq!([payload.magnetic_node_indices[a as usize] as u32,
+                    payload.magnetic_node_indices[b as usize] as u32], expected);
+    }
+    let mut unsupported = plan.clone();
+    unsupported.fe_order = 1;
+    assert!(super::frequency_response_solver_method_rejection_reason(&unsupported).is_some());
+    unsupported = plan.clone();
+    unsupported.requested_device = fullmag_ir::ExecutionDevice::Gpu;
+    assert!(super::frequency_response_solver_method_rejection_reason(&unsupported).is_some());
+    unsupported = plan.clone();
+    unsupported.frequencies_hz.values_hz.push(15e9);
+    assert!(super::frequency_response_solver_method_rejection_reason(&unsupported).is_some());
+
+    // Exercise the same independently validated 13-cell reference before
+    // changing any public DG0 admission policy.
+    let root = tempfile::tempdir().unwrap();
+    let run = super::try_execute_fem_frequency_response_native_production_cpu(
+        &plan, None, Some(false), root.path(), None, &mut None, &None,
+    ).expect("explicit Bernstein two-level native solve");
+    assert_eq!(run.result.status, crate::types::RunStatus::Completed);
+    let read = |file: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.path().join(file)).unwrap()).unwrap()
+    };
+    let diagnostics = read("response/diagnostics/solver.v1.json");
+    assert_eq!(diagnostics["requested_solver_preconditioner"], "bernstein_two_level");
+    assert_eq!(diagnostics["resolved_solver_preconditioner"], "bernstein_p2_p1_gs_right");
+    assert_eq!(diagnostics["preconditioning_side"], "right");
+    assert_eq!(diagnostics["bernstein_coarse_vertices"], 5);
+    assert_eq!(diagnostics["bernstein_active_edges"], 9);
+    assert!(diagnostics["right_preconditioner_apply_count"].as_u64().unwrap() > 0);
+    let point = read("response/frequency_points/frequency_0000.json");
+    assert!(point["relative_residual_l2_norm"].as_f64().unwrap() <= 1e-11);
+    let chi = &point["susceptibility_tensor"][0];
+    let actual = C::new(chi[0].as_f64().unwrap(), chi[1].as_f64().unwrap());
+    let expected = C::new(fixture.chi[0], fixture.chi[1]);
+    assert!((actual-expected).norm() <= 2e-7*expected.norm());
+    let power = point["absorbed_power_density"].as_f64().unwrap();
+    assert!((power/fixture.power - 1.).abs() <= 5e-6);
+}
+
+#[test]
+fn bernstein_two_level_rejects_missing_or_inconsistent_execution_proof() {
+    let mut d = serde_json::json!({
+        "requested_execution_lane": "production_cpu",
+        "krylov_solver": "gmres",
+        "requested_solver_preconditioner": "bernstein_two_level",
+        "krylov_preconditioner_kind": "bernstein_p2_p1_gs_right",
+        "krylov_preconditioner_setup_status": "ok",
+        "krylov_preconditioner_applied": true,
+        "right_preconditioner_apply_count": 8,
+        "preconditioning_side": "right",
+        "bernstein_coarse_vertices": 4,
+        "bernstein_active_edges": 6,
+        "validation_fallback_used": false,
+    });
+    let check = |value: &serde_json::Value| {
+        let json = value.to_string();
+        let mut runtime = super::resolve_native_frequency_response_solver_provenance(
+            &json, "production_cpu_host_gmres",
+        );
+        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6)
+    };
+    assert!(check(&d).is_ok());
+    assert!(check(&serde_json::json!({})).is_err());
+    d["bernstein_active_edges"] = 5.into();
+    assert!(check(&d).is_err());
+    d["bernstein_active_edges"] = 6.into();
+    d["krylov_preconditioner_applied"] = false.into();
+    assert!(check(&d).is_err());
+    d["krylov_preconditioner_applied"] = true.into();
+    d["right_preconditioner_apply_count"] = 0.into();
+    assert!(check(&d).is_err());
+    d["right_preconditioner_apply_count"] = 8.into();
+    d["validation_fallback_used"] = true.into();
+    assert!(check(&d).is_err());
+}
+
+#[test]
+fn bernstein_two_level_compacts_air_holes_without_reordering_mfem_edges() {
+    // Air-only index 1 and edge (0,1) are both absent from the active rows.
+    let mut space = crate::native_fem::P2MagnetizationSpace {
+        vertex_count: 5,
+        edge_vertices: vec![[2,4], [0,1], [0,3], [0,4], [3,4], [0,2], [2,3]],
+        edge_dofs: Vec::new(),
+        coordinates: Vec::new(),
+        active: Vec::new(),
+        map_sha256: String::new(),
+    };
+    let ids = [0,2,3,4,5,7,8,9,10,11];
+    let compact = super::compact_node_index_map(12, &ids).unwrap();
+    let pairs = super::open_p2::compact_bernstein_edges(&space, &ids, &compact).unwrap();
+    assert_eq!(pairs, [[1,3], [0,2], [0,3], [2,3], [0,1], [1,2]]);
+    space.edge_vertices[0][0] = 1;
+    assert!(super::open_p2::compact_bernstein_edges(&space, &ids, &compact).is_none());
+}

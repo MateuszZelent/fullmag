@@ -2089,6 +2089,7 @@ pub enum FrequencyResponseSolverMethodIR {
 pub enum FrequencyResponsePreconditionerIR {
     Auto,
     GraphDemagCoarse,
+    BernsteinTwoLevel,
     DemagCoarse,
     BlockJacobi,
     None,
@@ -3681,6 +3682,24 @@ pub(crate) fn default_branch_mode() -> String {
 
 fn default_field_segment_endpoint_policy() -> String {
     "include_stop".to_string()
+}
+
+#[cfg(test)]
+mod frequency_preconditioner_tests {
+    use super::{FrequencyResponsePreconditionerIR, FrequencyResponseSolverPolicyIR};
+
+    #[test]
+    fn frequency_response_two_level_preconditioner_is_explicit() {
+        let choice = FrequencyResponsePreconditionerIR::BernsteinTwoLevel;
+        let key = serde_json::json!("bernstein_two_level");
+        assert_eq!(serde_json::to_value(choice).unwrap(), key);
+        assert_eq!(
+            serde_json::from_value::<FrequencyResponsePreconditionerIR>(key).unwrap(),
+            choice
+        );
+        let absent: FrequencyResponseSolverPolicyIR = serde_json::from_str("{}").unwrap();
+        assert!(absent.preconditioner.is_none());
+    }
 }
 
 #[cfg(test)]

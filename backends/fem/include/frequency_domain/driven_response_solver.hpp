@@ -233,11 +233,19 @@ struct AppliedFieldProjection {
     double field_norm_sq_a2_m;
     double excitation_phase_rad;
     bool calibrated = true;
-    // Optional, borrowed for this synchronous v3 call only. Use W directly
+    // Optional, borrowed for this synchronous v3/v4 call only. Use W directly
     // in the numerator even when a node belongs to two different materials.
     const double *control_moments_am2 = nullptr;
     std::uint64_t control_moment_count = 0;
 };
+
+class BernsteinTangentTransfer;
+
+FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
+    const DrivenFrequencyResponseSolveRequest &request,
+    DrivenFrequencyResponseSolveResult *out_result,
+    const AppliedFieldProjection *projection,
+    const BernsteinTangentTransfer *transfer) noexcept;
 
 FrequencyDomainStatus solve_driven_frequency_response_with_projection(
     const DrivenFrequencyResponseSolveRequest &request,

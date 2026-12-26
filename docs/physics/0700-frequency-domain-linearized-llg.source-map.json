@@ -333,6 +333,36 @@
         "q2t-coarse",
         "q2t-test"
       ]
+    },
+    {
+      "id": "eq-rf-v4-control-measures",
+      "symbols": [
+        "q2adapter_1",
+        "q2adapter_2",
+        "q2adapter_3",
+        "q2adapter_4",
+        "q2adapter_5"
+      ],
+      "sources": [
+        "q2a-stack",
+        "q2a-mask",
+        "q2a-abi",
+        "q2a-check"
+      ]
+    },
+    {
+      "id": "eq-rf-v4-control-response",
+      "symbols": [
+        "q2adapter_6",
+        "q2adapter_7",
+        "q2adapter_8",
+        "q2adapter_9",
+        "q2adapter_10"
+      ],
+      "sources": [
+        "q2a-model",
+        "q2a-check"
+      ]
     }
   ],
   "symbols": [
@@ -707,6 +737,66 @@
       "latex": "B",
       "meaning": "Odwzorowanie reszty na poprawkę",
       "si_unit": "\\mathrm{s}"
+    },
+    {
+      "id": "q2adapter_1",
+      "latex": "V_i",
+      "meaning": "Objętość przypisana do współczynnika",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2adapter_2",
+      "latex": "W_i",
+      "meaning": "Moment przypisany do współczynnika",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "q2adapter_3",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "q2adapter_4",
+      "latex": "s_i",
+      "meaning": "Skalowanie wiersza wymiany",
+      "si_unit": "\\mathrm{A/(J\\,m)}"
+    },
+    {
+      "id": "q2adapter_5",
+      "latex": "M_{s,i}^{\\mathrm{obs}}",
+      "meaning": "Lokalna magnetyzacja nasycenia do obserwacji",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2adapter_6",
+      "latex": "\\gamma_0",
+      "meaning": "Współczynnik żyromagnetyczny dla pola H",
+      "si_unit": "\\mathrm{m/(A\\,s)}"
+    },
+    {
+      "id": "q2adapter_7",
+      "latex": "h",
+      "meaning": "Amplituda wymuszenia poprzecznego",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2adapter_8",
+      "latex": "z",
+      "meaning": "Częstość zespolona ze składnikiem tłumienia",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "q2adapter_9",
+      "latex": "\\omega",
+      "meaning": "Częstość kołowa",
+      "si_unit": "\\mathrm{rad/s}"
+    },
+    {
+      "id": "q2adapter_10",
+      "latex": "x,y",
+      "meaning": "Zespolone składowe poprzeczne",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -949,6 +1039,71 @@
       "symbol": "void two_level_contract",
       "responsibility": "Sprawdzenie korekty i reszty",
       "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-stack",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "build_native_production_payload_for_rows",
+      "responsibility": "Wybór wariantu, miary i diagnostyka",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-mask",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p2.rs",
+      "symbol": "compact_bernstein_edges",
+      "responsibility": "Maska i kolejność aktywnych par",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-abi",
+      "path": "crates/fullmag-runner/src/native_fem/frequency_domain.rs",
+      "symbol": "solve_native_driven_frequency_response",
+      "responsibility": "Sprawdzenie buforów i wybór ABI",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-check",
+      "path": "backends/fem/src/api.cpp",
+      "symbol": "solve_open_cpu_response",
+      "responsibility": "Kontrola skali, ramek i transferu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2a-model",
+      "path": "backends/fem/src/frequency_domain/driven_response_solver.cpp",
+      "symbol": "solve_mfem_production_cpu_problem",
+      "responsibility": "Rzeczywisty operator i prawostronny GMRES",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-2l-python",
+      "path": "packages/fullmag-py/src/fullmag/model/study.py",
+      "symbol": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+      "responsibility": "Wybór jawny w DSL"
+    },
+    {
+      "id": "rf-2l-ir",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "FrequencyResponsePreconditionerIR",
+      "responsibility": "Zapis w opcji etapu RF"
+    },
+    {
+      "id": "rf-2l-plan",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "plan_fem_frequency_response",
+      "responsibility": "Odmowa niezgodnego urządzenia, rzędu lub geometrii"
+    },
+    {
+      "id": "rf-2l-ui",
+      "path": "apps/control-room/src/modules/inspector/panels/StudyStageAuthoringModel.ts",
+      "symbol": "studyStageDraftToSceneStage",
+      "responsibility": "Zapis ustawień etapu z Inspectora"
+    },
+    {
+      "id": "rf-2l-python-test",
+      "path": "packages/fullmag-py/tests/test_fem_geometry_order.py",
+      "symbol": "test_two_level_preconditioner_survives_scene_and_script",
+      "responsibility": "Przekazanie do skryptu i ponowne obniżenie do ProblemIR"
     }
   ],
   "public_api": {
@@ -972,6 +1127,16 @@
         "meaning": "polynomial order of magnetization",
         "backend_support": "P1 as before, P2 for PG-BB and forced LLG",
         "problem_ir": "backend_policy.discretization_hints.fem.order"
+      },
+      {
+        "python": "study.stages.add_frequency_response.solver_preconditioner",
+        "type": "`str | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse` and `bernstein_two_level`. The latter requires one open, uniform drive at Γ with solver method auto.",
+        "meaning": "Explicit preconditioner choice for the driven linear system.",
+        "backend_support": "Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra.",
+        "problem_ir": "`study.solver_policy.preconditioner`"
       }
     ]
   }

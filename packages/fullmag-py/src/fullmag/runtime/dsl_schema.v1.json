@@ -14707,6 +14707,7 @@
           "annotation": "str | None",
           "choices": [
             "auto",
+            "bernstein_two_level",
             "block_jacobi",
             "demag_coarse",
             "graph_demag_coarse",
@@ -36830,7 +36831,16 @@
         },
         {
           "annotation": "str | None",
-          "control": "text",
+          "choices": [
+            "auto",
+            "bernstein_two_level",
+            "block_jacobi",
+            "demag_coarse",
+            "graph_demag_coarse",
+            "none"
+          ],
+          "choices_ref": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+          "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for fm.frequency_response (str | None).",
@@ -37089,7 +37099,16 @@
         },
         {
           "annotation": "str | None",
-          "control": "text",
+          "choices": [
+            "auto",
+            "bernstein_two_level",
+            "block_jacobi",
+            "demag_coarse",
+            "graph_demag_coarse",
+            "none"
+          ],
+          "choices_ref": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+          "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for fm.frequency_response_stage (str | None).",
@@ -48839,7 +48858,16 @@
         },
         {
           "annotation": "str | None",
-          "control": "text",
+          "choices": [
+            "auto",
+            "bernstein_two_level",
+            "block_jacobi",
+            "demag_coarse",
+            "graph_demag_coarse",
+            "none"
+          ],
+          "choices_ref": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+          "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for study.frequency_response (str | None).",
@@ -52629,7 +52657,16 @@
         },
         {
           "annotation": "str | None",
-          "control": "text",
+          "choices": [
+            "auto",
+            "bernstein_two_level",
+            "block_jacobi",
+            "demag_coarse",
+            "graph_demag_coarse",
+            "none"
+          ],
+          "choices_ref": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
+          "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "Solver preconditioner parameter for study.stages.add_frequency_response (str | None).",
@@ -55828,7 +55865,7 @@
   },
   "enums": {
     "BackendTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2167",
+      "description": "Enum choices from fullmag/model/problem.py:2172",
       "id": "BackendTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55884,7 +55921,7 @@
       ]
     },
     "DeviceTarget": {
-      "description": "Enum choices from fullmag/model/problem.py:2361",
+      "description": "Enum choices from fullmag/model/problem.py:2366",
       "id": "DeviceTarget",
       "labels": {
         "auto": "Auto (recommended)",
@@ -55914,7 +55951,7 @@
       ]
     },
     "ExecutionMode": {
-      "description": "Enum choices from fullmag/model/problem.py:2161",
+      "description": "Enum choices from fullmag/model/problem.py:2166",
       "id": "ExecutionMode",
       "labels": {
         "extended": "Extended",
@@ -55928,7 +55965,7 @@
       ]
     },
     "ExecutionPrecision": {
-      "description": "Enum choices from fullmag/model/problem.py:2174",
+      "description": "Enum choices from fullmag/model/problem.py:2179",
       "id": "ExecutionPrecision",
       "labels": {
         "double": "Double (FP64)",
@@ -55956,7 +55993,7 @@
       ]
     },
     "FdmPrecisionPolicy": {
-      "description": "Enum choices from fullmag/model/problem.py:2179",
+      "description": "Enum choices from fullmag/model/problem.py:2184",
       "id": "FdmPrecisionPolicy",
       "labels": {
         "full_double": "Full Double (FP64)",
@@ -55996,7 +56033,7 @@
       ]
     },
     "MESH_SIZE_CALIBRATIONS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:515",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:516",
       "id": "MESH_SIZE_CALIBRATIONS",
       "labels": {
         "general_physics": "General Physics",
@@ -56016,7 +56053,7 @@
       ]
     },
     "MESH_SIZE_PRESETS": {
-      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:523",
+      "description": "Promoted choices from fullmag/meshing/_gmsh_types.py:524",
       "id": "MESH_SIZE_PRESETS",
       "labels": {
         "coarse": "Coarse",
@@ -56062,7 +56099,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:501",
+      "description": "Promoted choices from fullmag/model/study.py:502",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "labels": {
         "hdf5": "HDF5 Archive",
@@ -56076,7 +56113,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:500",
+      "description": "Promoted choices from fullmag/model/study.py:501",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "labels": {
         "continuous": "Continuous Timeline",
@@ -56088,7 +56125,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3780",
+      "description": "Promoted choices from fullmag/model/study.py:3791",
       "id": "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES",
       "labels": {
         "per_variant": "Per Variant",
@@ -56100,7 +56137,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3779",
+      "description": "Promoted choices from fullmag/model/study.py:3790",
       "id": "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES",
       "labels": {
         "physics_and_probe": "Physics And Probe",
@@ -56266,7 +56303,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:386",
+      "description": "Promoted choices from fullmag/model/study.py:387",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "labels": {
         "in_plane_x": "In-Plane (+x)",
@@ -56300,6 +56337,7 @@
       "id": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
       "labels": {
         "auto": "Auto (recommended)",
+        "bernstein_two_level": "Bernstein P2/P1 (FEM CPU)",
         "block_jacobi": "Block Jacobi",
         "demag_coarse": "Demag Coarse-Grid",
         "graph_demag_coarse": "Graph Demag Coarse-Grid",
@@ -56307,6 +56345,7 @@
       },
       "values": [
         "auto",
+        "bernstein_two_level",
         "block_jacobi",
         "demag_coarse",
         "graph_demag_coarse",
@@ -56340,7 +56379,7 @@
       ]
     },
     "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:3892",
+      "description": "Promoted choices from fullmag/model/study.py:3903",
       "id": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
       "labels": {
         "cone": "Cone",
@@ -56358,7 +56397,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:404",
+      "description": "Promoted choices from fullmag/model/study.py:405",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "labels": {
         "major_loop": "Major Hysteresis Loop",
@@ -56374,7 +56413,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:397",
+      "description": "Promoted choices from fullmag/model/study.py:398",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "labels": {
         "as_authored": "As Authored",
@@ -56392,7 +56431,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:392",
+      "description": "Promoted choices from fullmag/model/study.py:393",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "labels": {
         "easy_axis": "Easy Axis",
@@ -56406,7 +56445,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:410",
+      "description": "Promoted choices from fullmag/model/study.py:411",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "labels": {
         "branch_only": "Branch Only",
@@ -56420,7 +56459,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:415",
+      "description": "Promoted choices from fullmag/model/study.py:416",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "labels": {
         "every_n": "Every N",
@@ -56438,7 +56477,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3878",
+      "description": "Promoted choices from fullmag/model/study.py:3889",
       "id": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56596,7 +56635,7 @@
       ]
     },
     "SUPPORTED_NUCLEATION_SPOT_PARAMETERS": {
-      "description": "Promoted choices from fullmag/model/study.py:3899",
+      "description": "Promoted choices from fullmag/model/study.py:3910",
       "id": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56790,7 +56829,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_REALISM_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3886",
+      "description": "Promoted choices from fullmag/model/study.py:3897",
       "id": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -56806,7 +56845,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_TOOL_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3885",
+      "description": "Promoted choices from fullmag/model/study.py:3896",
       "id": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -56820,7 +56859,7 @@
       ]
     },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:440",
+      "description": "Promoted choices from fullmag/model/study.py:441",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "labels": {
         "dt": "Dt",
@@ -57287,6 +57326,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "ef675aaf313ab15726ad8e0f5219eae9580f6d98a4c660a5ec86ec48771a5b93",
+  "schema_sha256": "286e76a295cf51751096eb27272e137a4ea785eaf99f2a5b785ee21db78144eb",
   "schema_version": "dsl_schema.v1"
 }

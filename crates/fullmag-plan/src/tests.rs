@@ -16226,6 +16226,23 @@ fn fem_frequency_response_carries_m5_equilibrium_provenance_from_runtime_metadat
 }
 
 #[test]
+fn two_level_response_refuses_a_linear_fem_plan() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut ir.study else {
+        unreachable!()
+    };
+    *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+        method: None,
+        preconditioner: Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel),
+        rtol: None,
+        max_iterations: None,
+        restart_iterations: None,
+    });
+    let err = plan(&ir).expect_err("the two-level transfer requires curved P2");
+    assert!(err.reasons.iter().any(|r| r.contains("bernstein_two_level")), "{err:?}");
+}
+
+#[test]
 fn fem_frequency_response_carries_solver_policy_into_backend_plan() {
     let mut ir = fem_frequency_response_mesh_asset_problem();
     if let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut ir.study {

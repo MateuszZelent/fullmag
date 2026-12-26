@@ -42,6 +42,7 @@
 #include "cpu/mfem/runtime/stage_completion.hpp"
 #include "cpu/mfem/runtime/state_io.hpp"
 #include "frequency_domain/driven_response_solver.hpp"
+#include "cpu/frequency_domain/operators/bernstein_tangent_transfer.hpp"
 #include "frequency_domain/artifact_identity.hpp"
 #include "frequency_domain/frequency_domain_contract.hpp"
 #include "frequency_domain/linearization_state.hpp"
@@ -2782,6 +2783,8 @@ struct DrivenResponseP1CpuRows {
     const fullmag::fem::frequency_domain::AppliedFieldProjection *projection = nullptr;
     const double *volumes_m3 = nullptr;
     const double *moments_am2 = nullptr;
+    const uint32_t *edge_vertices = nullptr;
+    uint64_t edge_vertices_len = 0;
 };
 
 static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
@@ -2878,6 +2881,16 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         fullmag_fem_clear_global_error();
         return FULLMAG_FEM_OK;
     }
+    const bool with_transfer = p1_rows && p1_rows->edge_vertices;
+    const auto preconditioner = (request->reserved_contract_flags &
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+    if (with_transfer !=
+        (preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL)) {
+        fullmag_fem_set_global_error(
+            "bernstein_two_level requires open_cpu_v4 and its compact P2 map, fallback=none");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
     fd::DrivenFrequencyResponseSolveRequest native_request{};
     native_request.artifact_identity = artifact_identity;
     fd::DrivenFrequencyResponseLinearizationPhysics native_linearization_physics{};
@@ -2914,9 +2927,10 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
             fullmag_fem_set_global_error("Open CPU RF requires one Ms value per magnetic coefficient");
             return FULLMAG_FEM_ERR_INVALID;
         }
-        const bool dg0 = p1_rows->moments_am2 != nullptr;
-        if (dg0 != (p1_rows->volumes_m3 != nullptr) ||
-            (dg0 && (!p1_rows->projection || !request->mfem_observable_ms_field))) {
+        const bool explicit_measures = p1_rows->moments_am2 != nullptr;
+        if (explicit_measures != (p1_rows->volumes_m3 != nullptr) ||
+            (explicit_measures && (!p1_rows->projection ||
+                                  (!with_transfer && !request->mfem_observable_ms_field)))) {
             fullmag_fem_set_global_error("DG0 RF requires both measures and the complete observable Ms field");
             return FULLMAG_FEM_ERR_INVALID;
         }
@@ -2928,7 +2942,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
                     fullmag_fem_set_global_error("Open CPU RF requires positive finite magnetic Ms");
                     return FULLMAG_FEM_ERR_INVALID;
                 }
-                if (dg0) {
+                if (explicit_measures) {
                     const double v = p1_rows->volumes_m3[i];
                     const double w = p1_rows->moments_am2[i];
                     constexpr double tolerance = 64.0 * std::numeric_limits<double>::epsilon();
@@ -2936,7 +2950,9 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
                     if (!(v > 0.) || !(w > 0.) || !std::isfinite(v) || !std::isfinite(w) ||
                         !(std::abs(ms * v / w - 1.) <= tolerance) ||
                         !(std::abs(0.5 * p1_rows->exchange_row_scale[i] * (mu0 * w) - 1.) <= tolerance)) {
-                        fullmag_fem_set_global_error("DG0 RF volume, moment, observable Ms or exchange scale mismatch");
+                        fullmag_fem_set_global_error(with_transfer
+                            ? "Open CPU RF v4 volume, moment, observable Ms or exchange scale mismatch"
+                            : "DG0 RF volume, moment, observable Ms or exchange scale mismatch");
                         return FULLMAG_FEM_ERR_INVALID;
                     }
                 }
@@ -2954,7 +2970,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         open_inverse_mass.resize(p1_rows->count);
         // Only v2 lacks explicit volumes. Never reconstruct a DG0 volume
         // from the uniform material template.
-        if (p1_rows->projection != nullptr && !dg0) open_volumes.resize(p1_rows->count);
+        if (p1_rows->projection != nullptr && !explicit_measures) open_volumes.resize(p1_rows->count);
         for (std::uint64_t i = 0; i < p1_rows->count; ++i) {
             open_inverse_mass[i] = 0.5 * p1_rows->exchange_row_scale[i];
             if (!open_volumes.empty()) {
@@ -2967,9 +2983,9 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         native_linearization_physics.exchange_inv_mu0_ms_volume_len = p1_rows->count;
         native_linearization_physics.static_h_eff_parallel_a_per_m = p1_rows->internal_longitudinal_a_per_m;
         native_linearization_physics.static_h_eff_parallel_a_per_m_len = p1_rows->count;
-        if (dg0 || !open_volumes.empty()) {
+        if (explicit_measures || !open_volumes.empty()) {
             native_linearization_physics.observable_node_volumes_m3 =
-                dg0 ? p1_rows->volumes_m3 : open_volumes.data();
+                explicit_measures ? p1_rows->volumes_m3 : open_volumes.data();
             native_linearization_physics.observable_node_volumes_m3_len = p1_rows->count;
         }
         native_request.linearization_physics = &native_linearization_physics;
@@ -3535,10 +3551,29 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
 
     fd::DrivenFrequencyResponseSolveResult native_result{};
     if (p1_rows != nullptr) {
+        fd::BernsteinTangentTransfer transfer;
+        if (with_transfer) {
+            std::vector<fd::BernsteinTangentTransfer::Endpoints> pairs;
+            pairs.reserve(p1_rows->edge_vertices_len / 2);
+            for (std::uint64_t j = 0; j < p1_rows->edge_vertices_len; j += 2) {
+                pairs.push_back({p1_rows->edge_vertices[j], p1_rows->edge_vertices[j + 1]});
+            }
+            const auto v = p1_rows->volumes_m3;
+            const auto w = p1_rows->moments_am2;
+            char reason[128]{};
+            if (transfer.prepare(pairs, frequency_domain_tangent_nodes,
+                    std::vector<double>(v, v + p1_rows->count),
+                    std::vector<double>(w, w + p1_rows->count), reason) !=
+                fd::FrequencyDomainStatus::ok) {
+                fullmag_fem_set_global_error(reason);
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+        }
         const fd::AppliedFieldProjection uncalibrated{0.0, 0.0, false};
-        fd::solve_driven_frequency_response_with_projection(
+        fd::solve_driven_frequency_response_with_transfer(
             native_request, &native_result,
-            p1_rows->projection != nullptr ? p1_rows->projection : &uncalibrated);
+            p1_rows->projection != nullptr ? p1_rows->projection : &uncalibrated,
+            with_transfer ? &transfer : nullptr);
     } else {
         fd::solve_driven_frequency_response(native_request, &native_result);
     }
@@ -3657,7 +3692,9 @@ static int solve_open_cpu_response(
     uint64_t row_count,
     double field_norm_sq_a2_m,
     double excitation_phase_rad,
-    fullmag_fem_frequency_domain_solve_result *out_result)
+    fullmag_fem_frequency_domain_solve_result *out_result,
+    const uint32_t *edge_vertices = nullptr,
+    uint64_t edge_vertices_len = 0)
 {
     if (identity != nullptr &&
         fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
@@ -3676,7 +3713,7 @@ static int solve_open_cpu_response(
         node_moments_am2, node_moments_am2 ? row_count : 0u};
     const DrivenResponseP1CpuRows rows{
         exchange_row_scale, internal_longitudinal_a_per_m, row_count, &projection,
-        node_volumes_m3, node_moments_am2};
+        node_volumes_m3, node_moments_am2, edge_vertices, edge_vertices_len};
     return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         request, mfem_apply_demag_tangent_with_potential, out_result, identity, direct_options, nullptr, &rows);
 }
@@ -3721,6 +3758,46 @@ int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
     return solve_open_cpu_response(request, identity, mfem_apply_demag_tangent_with_potential,
         direct_options, exchange_row_scale, internal_longitudinal_a_per_m, node_volumes_m3,
         node_moments_am2, row_count, field_norm_sq_a2_m, excitation_phase_rad, out_result);
+}
+
+int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    uint32_t magnetic_order,
+    uint32_t geometry_order,
+    uint64_t active_vertex_count,
+    const uint32_t *edge_vertices,
+    uint64_t edge_vertices_len,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (out_result) *out_result = {};
+    if (!request || request->abi_version != FULLMAG_FEM_FREQUENCY_DOMAIN_ABI_VERSION ||
+        request->struct_size != sizeof(*request) || request->frequency_count != 1 ||
+        !request->mfem_include_zeeman || !request->mfem_exchange_edge_count ||
+        request->mfem_uniaxial_anisotropy_axis || request->mfem_uniaxial_anisotropy_axis_value_count ||
+        request->mfem_uniaxial_anisotropy_field_a_per_m != 0.0 ||
+        magnetic_order != 2 || geometry_order != 2 || !node_volumes_m3 || !node_moments_am2 ||
+        !edge_vertices || row_count > std::numeric_limits<int>::max() ||
+        active_vertex_count < 4 || active_vertex_count > row_count ||
+        row_count - active_vertex_count < 6 ||
+        edge_vertices_len != 2 * (row_count - active_vertex_count)) {
+        fullmag_fem_set_global_error(
+            "Open CPU RF v4 requires one P2/Q2 exchange and field problem, V, W and the compact MFEM map, fallback=none");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return solve_open_cpu_response(request, identity, mfem_apply_demag_tangent_with_potential,
+        direct_options, exchange_row_scale, internal_longitudinal_a_per_m, node_volumes_m3,
+        node_moments_am2, row_count, field_norm_sq_a2_m, excitation_phase_rad, out_result,
+        edge_vertices, edge_vertices_len);
 }
 
 int fullmag_fem_frequency_domain_solve_driven_response(

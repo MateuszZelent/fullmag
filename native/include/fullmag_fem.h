@@ -2584,6 +2584,7 @@ typedef struct {
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_DEMAG_COARSE 3u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI 4u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE 5u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL 6u
 
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK 0x000000F0u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT 4u
@@ -4472,6 +4473,33 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_
     const double *node_volumes_m3,
     const double *node_moments_am2,
     uint64_t row_count,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* Explicit Bernstein two-level CPU preconditioner (code 6), P2/Q2 only.
+ * V, W, exchange scales and longitudinal fields have row_count entries.
+ * Use scalar Ms or a full W/V array. In the compact magnetic order the
+ * first active_vertex_count rows are vertices. For each following row
+ * pass its two compact endpoints a<b in MFEM row order. edge_vertices_len
+ * counts u32 scalars (2 per edge). All pointers are borrowed synchronously.
+ * The caller must bind the map and all arrays to the same validated space. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    const double *node_volumes_m3,
+    const double *node_moments_am2,
+    uint64_t row_count,
+    uint32_t magnetic_order,
+    uint32_t geometry_order,
+    uint64_t active_vertex_count,
+    const uint32_t *edge_vertices,
+    uint64_t edge_vertices_len,
     double field_norm_sq_a2_m,
     double excitation_phase_rad,
     fullmag_fem_frequency_domain_solve_result *out_result

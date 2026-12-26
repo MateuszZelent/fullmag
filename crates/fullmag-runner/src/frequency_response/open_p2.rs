@@ -128,13 +128,42 @@ pub(super) fn validated_space(plan: &Plan) -> Option<crate::native_fem::P2Magnet
 }
 
 pub(super) fn active(plan: &Plan) -> Option<Vec<usize>> {
-    let space = validated_space(plan)?;
+    active_in_space(plan, &validated_space(plan)?)
+}
+
+pub(super) fn active_in_space(
+    plan: &Plan,
+    space: &crate::native_fem::P2MagnetizationSpace,
+) -> Option<Vec<usize>> {
     let ids: Vec<_> = space.active.iter().enumerate()
         .filter_map(|(i, &enabled)| enabled.then_some(i)).collect();
     if ids.is_empty() || !plan.magnetic_response_nodes().eq(ids.iter().copied()) {
         return None;
     }
     Some(ids)
+}
+
+// Only the two endpoints of one edge are sorted. Ordering the table by
+// vertex pairs would detach the exchange rows and m0 from their MFEM DOFs.
+#[cfg(any(feature = "fem-gpu", test))]
+pub(super) fn compact_bernstein_edges(
+    space: &crate::native_fem::P2MagnetizationSpace,
+    ids: &[usize],
+    compact: &[Option<u64>],
+) -> Option<Vec<[u32; 2]>> {
+    let nv = ids.partition_point(|&id| id < space.vertex_count);
+    if nv < 4 || ids.len() - nv < 6 {
+        return None;
+    }
+    let endpoint = |global: u32| {
+        let local = compact.get(global as usize).copied().flatten()?;
+        u32::try_from(local).ok().filter(|&v| (v as usize) < nv)
+    };
+    ids[nv..].iter().map(|&id| {
+        let &[a, b] = space.edge_vertices.get(id.checked_sub(space.vertex_count)?)?;
+        let pair = [endpoint(a)?, endpoint(b)?];
+        (pair[0] < pair[1]).then_some(pair)
+    }).collect()
 }
 
 #[cfg(feature = "fem-gpu")]

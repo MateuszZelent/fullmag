@@ -885,6 +885,169 @@ pojemności, a pomiar szczytu RSS pozostaje osobną bramką.
 | $D_f,L,D,U$ | Bloki przekątne oraz dolna, diagonalna i górna część operatora zgrubnego | $\mathrm{s^{-1}}$ |
 | $B$ | Odwzorowanie reszty na poprawkę | $\mathrm{s}$ |
 
+### Jawny wybór transferu P2–P1 w odpowiedzi wymuszonej CPU
+
+**Konfiguracja i zakres.** Istniejące pole `solver_preconditioner`
+studium odpowiedzi częstotliwościowej mapuje się na
+`FrequencyResponseSolverPolicyIR.preconditioner`. Wartość
+`bernstein_two_level` odpowiada
+`FrequencyResponsePreconditionerIR::BernsteinTwoLevel`. Żadna wartość
+domyślna ani mechanizm wyboru sprzętu nie aktywują nowej metody.
+`solver_method` pozostaje pominięte albo `auto`. Na otwartym
+problemie FEM CPU jest to `production_cpu_host_gmres`. Jawne
+`schur_reduced` dotyczy obecnie domen periodycznych.
+Preconditioner działa po prawej stronie, bez dodatkowego pola w IR.
+Nie zmienia względnego ani bezwzględnego progu reszty, limitu iteracji
+ani długości restartu.
+
+Obowiązują warunki otwartej ścieżki mapowanej CPU. Wymaga ona jawnie
+CPU w podwójnej precyzji, magnetyzacji P2 Bernsteina i zakrzywionej
+geometrii Q2 na Tet4, liniowego LLG, dodatniej wymiany ze swobodną
+granicą, stałego pola i jednorodnego wymuszenia oraz wspólnego
+obszaru z powietrzem i otwartym Poissonem. Tylko jeden punkt
+$f>0$ w Hz, $\omega=2\pi f$ w rad/s, faza $\exp(+i\omega t)$,
+bez periodyczności, DMI, anizotropii i mechaniki. Składanie obsługuje
+jednorodną wartość $M_s$ i wiersze z momentami DG0. Dopuszczenie
+publicznego obliczenia wielomateriałowego DG0 nadal zależy od
+odrębnej kwalifikacji stanu równowagi i dynamiki. Syntetyczny test
+ABI z samą wymianą i polem sprawdza przeniesienie danych, a test
+Rust z dostawcą Poissona obejmuje rzeczywisty operator.
+
+**Przeniesienie przez ABI.** W `reserved_contract_flags` kod 6 w polu
+`FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK` jest dostępny
+wyłącznie w nowym wywołaniu `open_cpu_v4`. Rozmiary obowiązujących
+żądań C i C++, poprzednie wersje i wartości kodów 0–5 pozostają
+niezmienione. Wymagamy wersji bieżącej żądania i jego pełnego rozmiaru.
+Sama flaga 6 bez mapy oraz mapa bez flagi 6 są błędami. Zmienne
+środowiska starszej ścieżki nie mogą utworzyć tej mapy.
+
+Dla $n$ aktywnych wierzchołków i $e$ aktywnych krawędzi w obszarze
+magnetycznym mamy $N=n+e$. Aktywne współczynniki są uporządkowane
+rosnąco według globalnego numeru MFEM. Po usunięciu powietrza
+pierwsze $n$ tworzy poziom P1. Wejście `edge_vertices` zawiera
+$2e$ liczb u32, dwa indeksy zwarte dla każdej kolejnej krawędzi
+w tej samej kolejności, w której przekazujemy $m_0$, pola i masy.
+Wymagamy $0\le a_k<b_k<n$. Pozycja pary odpowiada współczynnikowi
+$n+k$ przy numeracji od zera. Układ par pochodzi z
+`P2MagnetizationSpace.edge_vertices` i jawnej maski aktywnych
+współczynników. Wykorzystujemy tę samą numerację MFEM przy tworzeniu
+wierszy i wyborze aktywnych wierzchołków. Nie sortujemy listy globalnie
+po parach. Kolejność `MeshIR.quadratic_geometry.edges` opisuje
+geometrię Lagrange’a i może być inna.
+
+Dla wierszy w tej samej kolejności obowiązuje
+
+```{math}
+:label: eq-rf-v4-control-measures
+
+V_i=\int_{\Omega_m}B_i\,dV,\qquad
+W_i=\int_{\Omega_m}M_s B_i\,dV,\qquad
+s_i=\frac{2}{\mu_0 W_i},\qquad
+M_{s,i}^{\mathrm{obs}}=\frac{W_i}{V_i}.
+```
+
+$V_i$ w $\mathrm{m^3}$ jest sumą wiersza masy MFEM na faktycznej
+mapie Q2. Dla jednego materiału $W_i=M_s V_i$ w $\mathrm{A\,m^2}$.
+Dla DG0 wchodzą oryginalne momenty z kwadratury i obserwacyjne
+$W_i/V_i$ w $\mathrm{A/m}$. Mnożnik wiersza $s_i$ działa na
+współczynniki wymiany w J i daje pole w A/m. Zapisane skalowanie
+weryfikujemy z dokładnością $64\,\epsilon_\mathrm{double}$
+względem jedności dla obu iloczynów $s_i\mu_0 W_i/2$ i
+$M_{s,i}^{\mathrm{obs}}V_i/W_i$. Po zbudowaniu ortonormalnych
+ramek z tego samego stanu inicjalizujemy transfer. Obowiązuje
+$R=-J_1D_1^{-1}P^\ast D_2 J_2$ dla $D_\ell=\mathrm{diag}(W_{\ell i}I_2)$
+i $J(x,y)=(-y,x)$, zgodnie z równaniem
+{eq}`eq-rf-native-dual-restriction`. Wektory pozostają w formacie
+rozdzielonych części Re i Im. Wektor odpowiedzi opisuje
+bezwymiarową amplitudę przyrostu magnetyzacji. Właściwa reszta
+jest zawsze liczona ze wszystkich składników operatora P2.
+
+**Własność i dowody.** Wywołanie jest synchroniczne. Rust utrzymuje
+pożyczone bufory aż do jego powrotu. C++ przygotowuje transfer na czas
+jednego rozwiązania. Nie ma globalnego stanu, drugiego odczytu pliku
+ani wnioskowania o numeracji z grafu wymiany. Jawny klient C przekazuje
+pary i wiersze należące do tej samej siatki. Natywna kontrola
+liczebności, zakresów, unikalności, incydencji, wag i grafu nie
+odtworzy z samych tablic niezależnej tożsamości siatki. Dla ścieżki
+Rust pełny układ wiąże istniejący skrót mapy MFEM i preflight źródła.
+Przed wejściem do ABI porównujemy skrót `coefficient_map_sha256` oraz
+liczbę aktywnych współczynników z układem użytym przy budowie transferu.
+
+Natywny solver raportuje `bernstein_p2_p1_gs_right`, stronę prawą
+i liczby aktywnych wierzchołków i krawędzi. Sukces bez dowodu
+zastosowania wybranego preconditionera jest błędem. Wymagamy także
+dodatniego licznika wywołań `right_preconditioner_apply_count`.
+Licznik uwzględnia próbę wstępną oraz wywołania w GMRES. Używamy istniejącej
+ścieżki diagnostyki wyniku i manifestu, bez dodatkowego pliku.
+Brak mapy, błędna numeracja, inne urządzenie lub niespójny stan
+zatrzymują ścieżkę bez przejścia na starsze ABI lub inny solver.
+
+**Rozwiązanie kontrolne.** W małym teście ABI równowaga jest
+współliniowa z polem $H_0=6\cdot10^5\,\mathrm{A/m}$,
+$\gamma_0=2.211\cdot10^5\,\mathrm{m/(A\,s)}$,
+$\alpha=0.02$, $f=14.263\,\mathrm{GHz}$.
+Stały przyrost leży w jądrze wymiany, nawet przy różnych
+$V_i$. Dla wymuszenia $h=1\,\mathrm{A/m}$ z prawą stroną
+$(0,-\gamma_0 h)$ i $z=\gamma_0 H_0+i\omega\alpha$ mamy
+
+```{math}
+:label: eq-rf-v4-control-response
+
+\begin{pmatrix}i\omega & z \\ -z & i\omega\end{pmatrix}
+\binom{x}{y}=\binom{0}{-\gamma_0 h},
+\qquad \max(|x|,|y|)=\frac{\gamma_0 h\,|z|}{|z^2-\omega^2|}.
+```
+
+Ostatnia równość wykorzystuje $|z|>\omega$ w tym punkcie.
+Porównać maksimum zespolonej odpowiedzi z tolerancją względną
+$10^{-9}$ i rzeczywistą resztę z zadanym progiem $10^{-11}$.
+
+**Bramki.** Sprawdzić przepływ od jawnej wartości IR do kodu 6,
+odrzucenie P1, geometrii liniowej, GPU, wielu częstotliwości
+i niespójnej mapy. Potwierdzić przekazanie nieleksykograficznej
+kolejności par z pominięciem stopni powietrza. Bezpośrednio przez
+ABI porównać pole i prawdziwą resztę, status konfiguracji
+oraz zgłoszenie błędu bez przyjętego rozwiązania. W teście
+13 komórek porównać odpowiedź i absorpcję z niezależnym, gęstym
+wzorcem na tej samej geometrii. Testy nie zastępują pomiaru czasu,
+liczby zastosowań Poissona ani faz w pełnym woodpile.
+
+
+| Symbol | Znaczenie w tej części | Jednostka SI |
+|---|---|---|
+| $V_i$ | Objętość przypisana do współczynnika | $\mathrm{m^3}$ |
+| $W_i$ | Moment przypisany do współczynnika | $\mathrm{A\,m^2}$ |
+| $\mu_0$ | Przenikalność magnetyczna próżni | $\mathrm{N/A^2}$ |
+| $s_i$ | Skalowanie wiersza wymiany | $\mathrm{A/(J\,m)}$ |
+| $M_{s,i}^{\mathrm{obs}}$ | Lokalna magnetyzacja nasycenia do obserwacji | $\mathrm{A/m}$ |
+| $\gamma_0$ | Współczynnik żyromagnetyczny dla pola H | $\mathrm{m/(A\,s)}$ |
+| $h$ | Amplituda wymuszenia poprzecznego | $\mathrm{A/m}$ |
+| $z$ | Częstość zespolona ze składnikiem tłumienia | $\mathrm{s^{-1}}$ |
+| $\omega$ | Częstość kołowa | $\mathrm{rad/s}$ |
+| $x,y$ | Zespolone składowe poprzeczne | $1$ |
+
+#### Jawny wybór korekty w badaniu RF
+
+W Pythonie `study.stages.add_frequency_response(..., solver_preconditioner="bernstein_two_level")`
+zapisuje wybór w `study.solver_policy.preconditioner`. Ten sam parametr znajduje się w
+zakładce **Solver** etapu **Frequency Response**. Brak wartości pozwala użyć
+dotychczasowego wyboru. Wartość `auto` jest zachowywana jako jawna intencja.
+Zmiana ustawienia nie zmienia rzędu geometrii, bazy magnetyzacji, tłumienia,
+kryterium zbieżności ani punktu częstotliwości. Pole należy do etapu,
+a skróty zależne od jego treści muszą rozróżniać jawne wybory.
+
+Dla tego wariantu wymagamy FEM CPU w podwójnej precyzji, mapy kwadratowej,
+magnetyzacji P2, wymiany z warunkiem naturalnym, jednorodnego wymuszenia
+i rozwiązania Poissona na wspólnej domenie z powietrzem.
+Dopuszczamy jedną częstotliwość dodatnią w hercach, punkt Γ, swobodne
+warunki spinowe i otwartą magnetostatykę. Metoda solvera ma być pominięta
+albo ustawiona na `auto`. Zastosowanie jest prawostronne.
+Testy źródłowe obejmują zapis, ponowne otwarcie i odmowę konfiguracji poza
+zakresem. Odrębne potwierdzenie natywne musi porównać pole zespolone,
+moc i normę reszty obliczoną pełnym operatorem P2 przy tych samych progach.
+Dla FEM GPU i obu realizacji FDM ta korekta jest niedostępna.
+Żądanie urządzenia nie może zostać zmienione w celu wykonania korekty.
+
 ## Boundary conditions
 
 Periodic and Floquet studies use the convention in
@@ -1134,6 +1297,7 @@ be treated as an open-space or zero-wave-vector substitute.
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `study.fem_magnetization_order` | `Literal[1, 2]` | `1` | $1$ | P2 requires explicit FEM CPU double on linear Tet4 | polynomial order of magnetization | P1 as before, P2 for PG-BB and forced LLG | `backend_policy.discretization_hints.fem.order` |
+| `study.stages.add_frequency_response.solver_preconditioner` | `str \| None` | `None` | $1$ | Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse` and `bernstein_two_level`. The latter requires one open, uniform drive at Γ with solver method auto. | Explicit preconditioner choice for the driven linear system. | Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner` |
 | `study.stages.add_frequency_response.frequencies_hz` | `Sequence[float]` | `required` | $\mathrm{Hz}$ | finite non-empty positive sequence | driven-frequency samples | FEM CPU/GPU authoring; runtime gated | `studies[].frequency_response.frequencies_hz` |
 
 ```python
@@ -1224,6 +1388,16 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `backends/fem/cpu/frequency_domain/bernstein_two_level.cpp` | `solve_bernstein_two_level_cpu` | Przygotowanie przybliżonej korekty zgrubnej. Test `fem_bernstein_two_level_contract`. |
 | `backends/fem/tests/frequency_domain/bernstein_tangent_transfer_contract.cpp` | `void tangent_contract` | Weryfikacja dualności i obrotu. Test `fem_bernstein_tangent_transfer_contract`. |
 | `backends/fem/tests/frequency_domain/bernstein_two_level_contract.cpp` | `void two_level_contract` | Sprawdzenie korekty i reszty. Test `fem_bernstein_two_level_contract`. |
+| `crates/fullmag-runner/src/frequency_response.rs` | `build_native_production_payload_for_rows` | Wybór wariantu, miary i diagnostyka. Test `bernstein_two_level_carries_mfem_edges_and_real_gmres_proof`. |
+| `crates/fullmag-runner/src/frequency_response/open_p2.rs` | `compact_bernstein_edges` | Maska i kolejność aktywnych par. Test `bernstein_two_level_compacts_air_holes_without_reordering_mfem_edges`. |
+| `crates/fullmag-runner/src/native_fem/frequency_domain.rs` | `solve_native_driven_frequency_response` | Sprawdzenie buforów i wybór ABI. Test `bernstein_two_level_requires_a_single_open_mapped_cpu_p2_point`. |
+| `backends/fem/src/api.cpp` | `solve_open_cpu_response` | Kontrola skali, ramek i transferu. Test `fem_bernstein_two_level_contract`. |
+| `backends/fem/src/frequency_domain/driven_response_solver.cpp` | `solve_mfem_production_cpu_problem` | Rzeczywisty operator i prawostronny GMRES. Test `fem_bernstein_two_level_contract`. |
+| `packages/fullmag-py/src/fullmag/model/study.py` | `SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS` | Wybór jawny w DSL. |
+| `crates/fullmag-ir/src/study.rs` | `FrequencyResponsePreconditionerIR` | Zapis w opcji etapu RF. |
+| `crates/fullmag-plan/src/fem.rs` | `plan_fem_frequency_response` | Odmowa niezgodnego urządzenia, rzędu lub geometrii. |
+| `apps/control-room/src/modules/inspector/panels/StudyStageAuthoringModel.ts` | `studyStageDraftToSceneStage` | Zapis ustawień etapu z Inspectora. |
+| `packages/fullmag-py/tests/test_fem_geometry_order.py` | `test_two_level_preconditioner_survives_scene_and_script` | Przekazanie do skryptu i ponowne obniżenie do ProblemIR. |
 | `packages/fullmag-py/src/fullmag/model/discretization.py` | `validate_fem_magnetization_order` | Select the order of the magnetic field independently of the geometry. |
 | `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Reject unsupported quadratic magnetic workloads. |
 | `crates/fullmag-runner/src/native_fem/p2_magnetization.rs` | `p2_magnetization_space` | Bind edge coefficients and distinguish the active support from air. |

@@ -1,4 +1,5 @@
 #include "cpu/frequency_domain/bernstein_two_level.hpp"
+#include "fullmag_fem.h"
 
 #include <cmath>
 #include <cstdio>
@@ -211,11 +212,132 @@ void two_level_contract()
           "singular block must stop before GMRES");
 }
 
+// Exercise the C boundary, including the actual right-preconditioner
+// dispatch and setup, with one active Bernstein tetrahedron.
+void open_cpu_v4_contract()
+{
+    const double frequency = 14.263e9;
+    const double field[] = {0.,0.,6.e5};
+    Vec m(3*n), v(n), w(n), scale(n), longitudinal(n), drive(nt);
+    std::vector<fullmag_fem_frequency_domain_exchange_edge> exchange;
+    for (int i = 0; i < n; ++i) {
+        m[3*i+2] = 1.;
+        v[i] = (1.+.1*i)*1.e-25;
+        w[i] = v[i]*4.e5;
+        scale[i] = 2./(mu0*w[i]);
+        drive[2*i+1] = -gamma0;
+        for (int j = 0; j < i; ++j) {
+            fullmag_fem_frequency_domain_exchange_edge edge{};
+            edge.node_i = j;
+            edge.node_j = i;
+            edge.stiffness = -3.e-23;
+            exchange.push_back(edge);
+        }
+    }
+    fullmag_fem_frequency_domain_driven_response_request req{};
+    req.abi_version = FULLMAG_FEM_FREQUENCY_DOMAIN_ABI_VERSION;
+    req.struct_size = sizeof(req);
+    req.requested_execution_lane = FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_CPU;
+    req.phase_convention = FULLMAG_FEM_FREQUENCY_DOMAIN_PHASE_EXP_I_OMEGA_T;
+    req.node_count = n;
+    req.tangent_dof_count = nt;
+    req.gamma0 = gamma0;
+    req.alpha = .02;
+    req.frequencies_hz = &frequency;
+    req.frequency_count = 1;
+    req.mfem_operator_enabled = 1;
+    req.mfem_include_zeeman = 1;
+    req.mfem_equilibrium_m = m.data();
+    req.mfem_equilibrium_m_value_count = m.size();
+    req.mfem_h_ext_a_per_m = field;
+    req.mfem_h_ext_value_count = 3;
+    req.drive_kind = FULLMAG_FEM_FREQUENCY_DOMAIN_DRIVE_TANGENT_RHS;
+    req.require_nonzero_rhs = 1;
+    req.mfem_drive_real = drive.data();
+    req.mfem_drive_real_value_count = nt;
+    req.mfem_exchange_edges = exchange.data();
+    req.mfem_exchange_edge_count = exchange.size();
+    req.mfem_observable_uniform_ms = 4.e5;
+    req.solver_relative_tolerance = 1.e-11;
+    req.solver_max_iterations = 80;
+    req.solver_restart_iterations = 40;
+    req.reserved_contract_flags =
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL <<
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+    std::uint32_t pairs[] = {1,3, 0,2, 0,3, 2,3, 0,1, 1,2};
+    fullmag_fem_frequency_domain_solve_result result{};
+    auto solve = [&](const std::uint32_t *ends, std::uint64_t len, std::uint32_t order = 2) {
+        return fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
+            &req,nullptr,nullptr,nullptr,scale.data(),longitudinal.data(),v.data(),w.data(),n,
+            order,2u,4u,ends,len,1.e-24,0.,&result);
+    };
+    const auto rejected = [&](int rc) {
+        check(rc == FULLMAG_FEM_ERR_INVALID && result.completed_frequency_count == 0 &&
+              fullmag_fem_backend_last_error(nullptr) != nullptr,
+              "invalid open v4 call must stop before GMRES");
+        fullmag_fem_frequency_domain_solve_result_release(&result);
+    };
+    rejected(solve(nullptr,12));
+    rejected(solve(pairs,11));
+    rejected(solve(pairs,12,1u));
+    req.frequency_count = 2;
+    rejected(solve(pairs,12));
+    req.frequency_count = 1;
+    req.requested_execution_lane = FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_GPU;
+    rejected(solve(pairs,12));
+    req.requested_execution_lane = FULLMAG_FEM_FREQUENCY_DOMAIN_EXECUTION_PRODUCTION_CPU;
+    pairs[0] = 0;
+    rejected(solve(pairs,12)); // aliases (0,3)
+    pairs[0] = 1;
+    w[4] *= 2.;
+    rejected(solve(pairs,12));
+    w[4] *= .5;
+    rejected(fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
+        &req,nullptr,nullptr,nullptr,scale.data(),longitudinal.data(),n,1.e-24,0.,&result));
+    const auto flags = req.reserved_contract_flags;
+    req.reserved_contract_flags = 0u;
+    rejected(solve(pairs,12));
+    req.reserved_contract_flags = flags;
+    const auto rc = solve(pairs,12);
+    check(rc == FULLMAG_FEM_OK && result.status == FULLMAG_FEM_FREQUENCY_DOMAIN_STATUS_OK &&
+          result.completed_frequency_count == 1 && result.diagnostics_json != nullptr,
+          result.error_message ? result.error_message : "open CPU v4 solve");
+    // Uniform tangent drive lies in the exchange nullspace, independent
+    // of W_i. Check the physical solution rather than just the status.
+    const auto number = [&](const char *key) {
+        const auto *p = result.result_json ? std::strstr(result.result_json, key) : nullptr;
+        check(p != nullptr, key);
+        const auto *start = p + std::strlen(key);
+        char *end = nullptr;
+        const double value = std::strtod(start, &end);
+        check(end != start && std::isfinite(value), key);
+        return value;
+    };
+    const double omega = 2.*std::acos(-1.)*frequency;
+    const double a = gamma0 * field[2], b = omega * req.alpha;
+    const double expected = gamma0*std::hypot(a,b) /
+        std::hypot(a*a-b*b-omega*omega,2.*a*b);
+    const auto residual = number("\"relative_residual_l2_norm\":");
+    check(std::abs(number("\"max_abs_response\":")/expected - 1.) <= 1.e-9 &&
+          residual >= 0. && residual <= req.solver_relative_tolerance, "v4 macrospin and residual");
+    const auto has = [&](const char *phrase) { return std::strstr(result.diagnostics_json,phrase); };
+    check(has("\"krylov_preconditioner_kind\":\"bernstein_p2_p1_gs_right\"") &&
+          has("\"krylov_preconditioner_applied\":true") &&
+          has("\"right_preconditioner_apply_count\":") &&
+          !has("\"right_preconditioner_apply_count\":0") &&
+          has("\"preconditioning_side\":\"right\"") &&
+          has("\"bernstein_coarse_vertices\":4") &&
+          has("\"bernstein_active_edges\":6") &&
+          has("\"validation_fallback_used\":false"),"open CPU v4 metadata");
+    fullmag_fem_frequency_domain_solve_result_release(&result);
+}
+
 } // namespace
 
 int main()
 {
     two_level_contract();
+    open_cpu_v4_contract();
     std::puts("PASS: fem_bernstein_two_level_contract");
     return EXIT_SUCCESS;
 }
