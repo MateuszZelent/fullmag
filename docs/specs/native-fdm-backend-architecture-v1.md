@@ -267,6 +267,7 @@ native/backends/fdm/
     demag/
       newell_gpu_fp64.cu
       newell_gpu_fp32.cu
+      newell_tensor_fp64.cuh
       multilayer_transfer.cu
       multilayer_multiply.cu
   api/

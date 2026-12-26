@@ -2,11 +2,13 @@
  * Exchange legacy GPU upload source contract.
  *
  * This source owns validation and publication of assembled legacy sparse
- * exchange CSR data, lumped mass, and inverse mass into GPU state. It does not assemble exchange operators or compute H_ex.
+ * exchange CSR data, lumped mass, inverse mass, and the lumped magnetic moment
+ * of periodic classes into GPU state. It does not assemble exchange operators or compute H_ex.
  */
 #include "cpu/mfem/interactions/exchange_legacy_gpu_upload.hpp"
 
 #include "context.hpp"
+#include "fem_common.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -176,6 +178,36 @@ bool upload_legacy_sparse_exchange_to_gpu_state(
         inv_lumped[i] = mass > 0.0 ? 1.0 / mass : 0.0;
     }
 
+    // Same lumped moment as exchange_mass_projection.cpp: the element-wise
+    // integral of Ms for DG0 materials, otherwise the class Ms times the volume.
+    std::vector<double> lumped_moment;
+    if (ctx.mesh.periodic_reduced_node_count > 0u) {
+        const auto &volumes = ctx.integration_weights.mfem_lumped_mass;
+        if (ctx.material_fields.runtime &&
+            ctx.material_fields.runtime->has_elementwise_ms() &&
+            !ctx.exchange.mfem.use_consistent_mass) {
+            lumped_moment = ctx.material_fields.runtime->ms_weighted_nodal_mass();
+        } else if (ctx.mesh.periodic_reduced_node.size() == volumes.size()) {
+            lumped_moment.resize(volumes.size());
+            for (size_t i = 0; i < volumes.size(); ++i) {
+                const uint32_t reduced = ctx.mesh.periodic_reduced_node[i];
+                if (reduced >= ctx.mesh.periodic_representative_nodes.size()) {
+                    error = "legacy sparse exchange periodic class map is invalid";
+                    return false;
+                }
+                const double ms = scalar_field_value(
+                    ctx.material_fields.Ms_field,
+                    ctx.mesh.periodic_representative_nodes[reduced],
+                    ctx.material_fields.material.saturation_magnetisation);
+                lumped_moment[i] = ms > 0.0 ? ms * volumes[i] : 0.0;
+            }
+        }
+        if (lumped_moment.size() != volumes.size()) {
+            error = "legacy sparse exchange periodic moment does not match lumped mass";
+            return false;
+        }
+    }
+
     return gpu_state_upload_exchange_legacy_sparse(
         ctx.gpu_state.device,
         static_cast<uint64_t>(height),
@@ -196,7 +228,9 @@ bool upload_legacy_sparse_exchange_to_gpu_state(
         static_cast<uint64_t>(ctx.mesh.periodic_reduced_node.size()),
         ctx.mesh.periodic_representative_nodes.data(),
         static_cast<uint64_t>(ctx.mesh.periodic_representative_nodes.size()),
-        static_cast<uint64_t>(ctx.mesh.periodic_reduced_node_count));
+        static_cast<uint64_t>(ctx.mesh.periodic_reduced_node_count),
+        lumped_moment.data(),
+        static_cast<uint64_t>(lumped_moment.size()));
 }
 #else
 bool upload_legacy_sparse_exchange_to_gpu_state(
