@@ -1012,6 +1012,20 @@
       "evidence_status": "implemented"
     },
     {
+      "id": "fem-cuda-periodic-class-moment",
+      "path": "backends/fem/gpu/cuda/exchange/exchange_operator.cpp",
+      "symbol": "build_gpu_exchange_periodic_reduced_csr",
+      "responsibility": "Sums the exchange stiffness and the lumped magnetic moment over periodic node classes.",
+      "evidence_status": "implemented"
+    },
+    {
+      "id": "fem-cuda-periodic-exchange-field",
+      "path": "backends/fem/gpu/cuda/exchange/exchange_kernels.cu",
+      "symbol": "periodic_reduced_exchange_kernel",
+      "responsibility": "Divides the class residual by the class moment in A m^2.",
+      "evidence_status": "implemented"
+    },
+    {
       "id": "fdm-exchange-field",
       "path": "crates/fullmag-engine/src/fdm/cpu/fields/exchange.rs",
       "symbol": "cell_exchange_field",

@@ -23,6 +23,16 @@
       "id": "eq-fdm-gpu-precision-reduction",
       "symbols": ["reduction-value", "reduction-term", "reduction-count"],
       "sources": ["precision-ir", "native-policy-projection", "qualification-fixture"]
+    },
+    {
+      "id": "eq-fdm-gpu-precision-newell-stencil",
+      "symbols": ["demag-tensor", "newell-base", "second-difference", "cell-edge", "cell-distance"],
+      "sources": ["newell-tensor-assembly", "full-grid-demag-output-fp32"]
+    },
+    {
+      "id": "eq-fdm-gpu-precision-newell-cancellation",
+      "symbols": ["demag-tensor", "arithmetic-epsilon", "cell-edge", "cell-distance"],
+      "sources": ["newell-tensor-assembly", "sphere-precision-check"]
     }
   ],
   "symbols": [
@@ -37,7 +47,13 @@
     {"id": "alpha", "latex": "\\alpha", "meaning": "tłumienie Gilberta", "si_unit": "1"},
     {"id": "reduction-term", "latex": "q_i", "meaning": "lokalny składnik sumowanej wielkości skalarnej", "si_unit": "zależna od obserwabli"},
     {"id": "reduction-value", "latex": "S", "meaning": "wynik redukcji skalarnej", "si_unit": "taka jak `q_i`"},
-    {"id": "reduction-count", "latex": "N", "meaning": "liczba składników redukcji", "si_unit": "1"}
+    {"id": "reduction-count", "latex": "N", "meaning": "liczba składników redukcji", "si_unit": "1"},
+    {"id": "demag-tensor", "latex": "N_{ij}", "meaning": "współczynnik tensora demagnetyzacji uśredniony po komórce", "si_unit": "1"},
+    {"id": "newell-base", "latex": "\\phi", "meaning": "funkcja bazowa Newella `f` albo `g`", "si_unit": "\\mathrm{m^{3}}"},
+    {"id": "second-difference", "latex": "\\delta_k^2", "meaning": "druga różnica centralna wzdłuż osi `k`", "si_unit": "1"},
+    {"id": "cell-edge", "latex": "h", "meaning": "bok komórki sześciennej", "si_unit": "\\mathrm{m}"},
+    {"id": "cell-distance", "latex": "r", "meaning": "odległość środków komórek źródła i celu", "si_unit": "\\mathrm{m}"},
+    {"id": "arithmetic-epsilon", "latex": "\\varepsilon", "meaning": "względna dokładność arytmetyki budowy jądra", "si_unit": "1"}
   ],
   "sources": [
     {"id": "python-policy", "path": "packages/fullmag-py/src/fullmag/model/problem.py", "symbol": "class FdmPrecisionPolicy", "responsibility": "Definiuje dwie publiczne, wersjonowane polityki FDM."},
@@ -57,6 +73,10 @@
     {"id": "open-fp64-fft-memory-retry", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native/demag_fft.rs", "symbol": "try_preferred_shape", "responsibility": "Ponawia konstrukcję z rozmiarem bazowym po błędzie pamięci dodatkowego dopełnienia."},
     {"id": "single-grid-fft-provenance", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "symbol": "fft_execution_provenance", "responsibility": "Zapisuje używany rozmiar FFT po odczycie tożsamości natywnego kontekstu."},
     {"id": "single-grid-fft-native-identity", "path": "backends/fdm/api/c_api.cpp", "symbol": "fullmag_fdm_backend_get_workspace_dependency_identity_v1", "responsibility": "Udostępnia wykonaną siatkę FFT wraz z tożsamością zależności przestrzeni roboczej."},
+    {"id": "newell-tensor-assembly", "path": "backends/fdm/gpu/cuda/demag/newell_tensor_fp64.cuh", "symbol": "newell_stencil_and_place_kernel", "responsibility": "Liczy 27-punktową różnicę Newella w FP64 i zapisuje gotowe współczynniki jako FP64 albo FP32."},
+    {"id": "full-grid-demag-output-fp32", "path": "backends/fdm/gpu/cuda/demag/newell_gpu_fp32.cu", "symbol": "launch_demag_visual_full_grid_fp32", "responsibility": "Odtwarza wyjściowe H_demag na pełnej siatce z tensora zbudowanego w FP64 i FFT w FP32."},
+    {"id": "solver-spectra-upload", "path": "backends/fdm/gpu/cuda/runtime/context.cu", "symbol": "context_upload_demag_kernel_spectra", "responsibility": "Zamienia gotowe widma FP64 pola solvera na FP32 podczas przesyłania."},
+    {"id": "sphere-precision-check", "path": "scripts/benchmarks/fdm_gpu_visual_demag_precision.py", "symbol": "measure", "responsibility": "Porównuje wyjściowe H_demag jednorodnej sfery w FP32 i FP64 z rozwiązaniem analitycznym."},
     {"id": "newell-thin-film", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "symbol": "native_fdm_thin_film_demag_matches_cpu_reference_when_cuda_is_available", "responsibility": "Porównuje fizyczny tensor Newella thin-film CPU i CUDA."},
     {"id": "newell-periodic", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "symbol": "native_fdm_periodic_truncated_demag_matches_cpu_reference_when_cuda_is_available", "responsibility": "Porównuje periodyczny tensor Newella truncated-images CPU i CUDA."}
   ],
