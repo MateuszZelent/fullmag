@@ -989,9 +989,16 @@ export function ModesDomainView(): JSX.Element {
                 return (
                   <tr
                     key={mode.modeId}
+                    tabIndex={0}
                     data-selected={isSelected ? "true" : "false"}
                     style={{ cursor: "pointer" }}
                     onClick={() => magneticTexturesStore.selectMode(mode.modeId, analysisContext)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        magneticTexturesStore.selectMode(mode.modeId, analysisContext);
+                      }
+                    }}
                   >
                     <th scope="row">{mode.modeId}</th>
                     <td className="fm-magtex-mono">{(mode.frequencyHz * 1e-9).toFixed(3)}</td>

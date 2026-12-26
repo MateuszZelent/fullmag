@@ -332,6 +332,7 @@ export function CoreDomainView(): JSX.Element {
                   return (
                     <tr
                       key={`${pt.trackId}-${pt.sampleIndex}`}
+                      tabIndex={0}
                       data-selected={isSelected ? "true" : "false"}
                       style={{ cursor: "pointer" }}
                       onClick={() =>
@@ -340,6 +341,15 @@ export function CoreDomainView(): JSX.Element {
                           analysisContext,
                         )
                       }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          magneticTexturesStore.selectTrackAndFrame(
+                            { trackId: pt.trackId, frameIndex: pt.sampleIndex },
+                            analysisContext,
+                          );
+                        }
+                      }}
                     >
                       <th scope="row">{pt.trackId}</th>
                       <td className="fm-magtex-mono">#{pt.sampleIndex}</td>

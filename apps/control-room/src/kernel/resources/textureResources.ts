@@ -738,13 +738,21 @@ export function useActiveLiveTextureOverlay(options: {
 
   // Ensure `magnetic-textures.toggle-live-tracks` ("Show texture tracks") is always available in Live 2D & 3D
   useEffect(() => {
-    if (!commands || typeof commands.get !== "function") return;
+    if (!commands || typeof commands.get !== "function") return undefined;
+    let didRegister = false;
     if (!commands.get(TOGGLE_LIVE_TEXTURE_TRACKS_COMMAND_ID)) {
       commands.register(createToggleLiveTextureTracksCommand(presentationStore));
+      didRegister = true;
     }
-    return presentationStore.subscribe(() => {
+    const unsubscribe = presentationStore.subscribe(() => {
       commands.refresh();
     });
+    return () => {
+      unsubscribe();
+      if (didRegister && typeof commands.unregister === "function") {
+        commands.unregister(TOGGLE_LIVE_TEXTURE_TRACKS_COMMAND_ID);
+      }
+    };
   }, [commands, presentationStore]);
 
   const rawCacheScope =

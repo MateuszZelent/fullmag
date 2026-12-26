@@ -9,7 +9,6 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
-import zarr
 
 from .detectors import detect_textures
 from .models import (
@@ -538,6 +537,8 @@ def open_textures(
         if p.is_dir():
             # Check if it's already a persisted fullmag.magnetic_textures.v1 Zarr store
             try:
+                import zarr
+
                 grp = zarr.open_group(str(p), mode="r")
                 if grp.attrs.get("schema") == TEXTURE_SCHEMA_V1:
                     return load_texture_result(p)

@@ -10,7 +10,6 @@ import shutil
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-import zarr
 
 from .models import (
     ALGORITHM_VERSION_V1,
@@ -26,6 +25,16 @@ from .models import (
     canonical_sha256,
 )
 from .tracking import TextureTrackerState
+
+
+def _require_zarr() -> Any:
+    try:
+        import zarr
+    except ImportError as exc:
+        raise ImportError(
+            "Texture Zarr persistence requires zarr (`pip install fullmag[textures]`)."
+        ) from exc
+    return zarr
 
 
 def _validate_safe_path(path: str | Path, *, role: str) -> Path:
@@ -141,7 +150,7 @@ class IncrementalTextureStore:
         has_existing_complete = False
         if self.final_path.exists():
             try:
-                existing_grp = zarr.open_group(str(self.final_path), mode="r")
+                existing_grp = _require_zarr().open_group(str(self.final_path), mode="r")
                 has_existing_complete = bool(existing_grp.attrs.get("complete") is True)
             except Exception:
                 has_existing_complete = False
@@ -165,7 +174,7 @@ class IncrementalTextureStore:
             self._init_store()
 
     def _init_store(self) -> None:
-        root = zarr.open_group(str(self._work_path), mode="w")
+        root = _require_zarr().open_group(str(self._work_path), mode="w")
         root.attrs.update(
             {
                 "schema": TEXTURE_SCHEMA_V1,
@@ -191,7 +200,7 @@ class IncrementalTextureStore:
             topo.create_dataset("triangles", data=self.support.triangles, dtype="<i8")
 
     def _load_checkpoint(self) -> None:
-        root = zarr.open_group(str(self._work_path), mode="r")
+        root = _require_zarr().open_group(str(self._work_path), mode="r")
         if root.attrs.get("schema") != TEXTURE_SCHEMA_V1:
             raise ValueError(f"Invalid checkpoint store schema in {self._work_path}")
         stored_src = TextureSourceV1.from_dict(root.attrs["source"])
@@ -266,7 +275,7 @@ class IncrementalTextureStore:
         """Publish an incomplete checkpoint store when no completed result exists (for resume tests/jobs)."""
         if self._using_staging:
             if self.final_path.exists():
-                existing = zarr.open_group(str(self.final_path), mode="r")
+                existing = _require_zarr().open_group(str(self.final_path), mode="r")
                 if existing.attrs.get("complete") is True:
                     # Never overwrite an already completed result with a partial checkpoint!
                     self.abort_staging()
@@ -283,7 +292,7 @@ class IncrementalTextureStore:
         tracker_state: TextureTrackerState | None,
         complete: bool,
     ) -> TextureResultV1:
-        root = zarr.open_group(str(self._work_path), mode="a")
+        root = _require_zarr().open_group(str(self._work_path), mode="a")
 
         # 1. Frames table
         f_grp = root.require_group("frames")
@@ -584,5 +593,5 @@ def load_texture_result(path: str | Path) -> TextureResultV1:
     resolved = _validate_safe_path(path, role="result")
     if not resolved.exists():
         raise FileNotFoundError(f"Texture result store does not exist: {resolved}")
-    root = zarr.open_group(str(resolved), mode="r")
+    root = _require_zarr().open_group(str(resolved), mode="r")
     return _read_store_records(root, store_path=resolved)

@@ -38,13 +38,34 @@ import uuid
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
 import numpy as np
 from numpy.typing import NDArray
-from PIL import Image
+
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
+
+
+def _require_matplotlib() -> tuple[Any, Any]:
+    try:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+    except ImportError as exc:
+        raise ImportError(
+            "PPTX figure rendering requires matplotlib (`pip install fullmag[reports]`)."
+        ) from exc
+    return Figure, FigureCanvasAgg
+
+
+def _require_pil_image() -> Any:
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise ImportError(
+            "PPTX PNG verification requires Pillow (`pip install fullmag[reports]`)."
+        ) from exc
+    return Image
 
 SLIDE_WIDTH_EMU: int = 12_192_000   # 13.3333333333 in * 914400 EMU/in (exact 16:9)
 SLIDE_HEIGHT_EMU: int = 6_858_000   # 7.5 in * 914400 EMU/in
@@ -226,9 +247,10 @@ class UiCaptureAttachment:
                 f"UiCaptureAttachment {self.slot_id!r} SHA-256 mismatch: "
                 f"expected {self.sha256!r}, got {actual_sha!r}"
             )
-        with Image.open(io.BytesIO(raw)) as im:
+        image_mod = _require_pil_image()
+        with image_mod.open(io.BytesIO(raw)) as im:
             im.verify()
-        with Image.open(io.BytesIO(raw)) as im2:
+        with image_mod.open(io.BytesIO(raw)) as im2:
             w, h = im2.size
         if w < 16 or h < 16:
             raise ValueError(
@@ -533,7 +555,9 @@ def _style_ax(ax: Any, pal: _ThemePalette) -> None:
 
 
 def _finalize_png(fig: Figure, pal: _ThemePalette, dpi: int) -> tuple[bytes, str, int, int]:
-    FigureCanvasAgg(fig)
+    _, figure_canvas_agg = _require_matplotlib()
+    image_mod = _require_pil_image()
+    figure_canvas_agg(fig)
     buf = io.BytesIO()
     fig.savefig(
         buf,
@@ -546,7 +570,7 @@ def _finalize_png(fig: Figure, pal: _ThemePalette, dpi: int) -> tuple[bytes, str
     )
     raw = buf.getvalue()
     sha = hashlib.sha256(raw).hexdigest()
-    with Image.open(io.BytesIO(raw)) as im:
+    with image_mod.open(io.BytesIO(raw)) as im:
         w, h = im.size
     return raw, sha, int(w), int(h)
 
@@ -560,7 +584,8 @@ def _render_equilibrium_figure(
     pal: _ThemePalette,
     dpi: int,
 ) -> tuple[bytes, str, int, int]:
-    fig = Figure(figsize=(7.6, 3.8), dpi=dpi, facecolor=pal.mpl_bg)
+    figure_cls, _ = _require_matplotlib()
+    fig = figure_cls(figsize=(7.6, 3.8), dpi=dpi, facecolor=pal.mpl_bg)
     ax1, ax2 = fig.subplots(1, 2)
     _style_ax(ax1, pal)
     _style_ax(ax2, pal)
@@ -658,7 +683,8 @@ def _render_spectrum_and_multiplets_figure(
     pal: _ThemePalette,
     dpi: int,
 ) -> tuple[bytes, str, int, int]:
-    fig = Figure(figsize=(11.4, 4.3), dpi=dpi, facecolor=pal.mpl_bg)
+    figure_cls, _ = _require_matplotlib()
+    fig = figure_cls(figsize=(11.4, 4.3), dpi=dpi, facecolor=pal.mpl_bg)
     ax1, ax2 = fig.subplots(1, 2)
     _style_ax(ax1, pal)
     _style_ax(ax2, pal)
@@ -750,8 +776,9 @@ def _render_mode_deep_dive_2x2_figure(
     *,
     compact_width: bool = False,
 ) -> tuple[bytes, str, int, int]:
+    figure_cls, _ = _require_matplotlib()
     fig_w = 7.4 if compact_width else 11.4
-    fig = Figure(figsize=(fig_w, 4.4), dpi=dpi, facecolor=pal.mpl_bg)
+    fig = figure_cls(figsize=(fig_w, 4.4), dpi=dpi, facecolor=pal.mpl_bg)
     axes = fig.subplots(2, 2)
     for row in axes:
         for ax in row:
@@ -857,7 +884,8 @@ def _render_nonlinear_dynamics_figure(
     pal: _ThemePalette,
     dpi: int,
 ) -> tuple[bytes, str, int, int]:
-    fig = Figure(figsize=(11.4, 4.3), dpi=dpi, facecolor=pal.mpl_bg)
+    figure_cls, _ = _require_matplotlib()
+    fig = figure_cls(figsize=(11.4, 4.3), dpi=dpi, facecolor=pal.mpl_bg)
     ax1, ax2 = fig.subplots(1, 2)
     _style_ax(ax1, pal)
     _style_ax(ax2, pal)
@@ -1550,7 +1578,8 @@ def verify_pptx_integrity(
                 raise ValueError(f"Embedded media {m_part!r} lacks PNG signature")
             sha = hashlib.sha256(blob).hexdigest()
             img_shas[m_part] = sha
-            with Image.open(io.BytesIO(blob)) as im:
+            image_mod = _require_pil_image()
+            with image_mod.open(io.BytesIO(blob)) as im:
                 w, h = im.size
                 arr = np.asarray(im.convert("RGB"), dtype=np.float64)
             if w < 16 or h < 16:
