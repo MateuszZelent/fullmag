@@ -27,6 +27,10 @@ struct Errors {
     constant: f64,
 }
 
+#[path = "material.rs"]
+mod material;
+pub use material::suite as material_suite;
+
 fn synthetic() -> Value {
     json!({
         "version": "iec_table.v1", "material": "Ru",
@@ -45,6 +49,11 @@ fn synthetic() -> Value {
 
 fn table_problem(make: Make, d: f64, law: &Value) -> ProblemIR {
     let mut p = make(d, T1, T2, true);
+    bind_table(&mut p, law);
+    p
+}
+
+fn bind_table(p: &mut ProblemIR, law: &Value) {
     let old = serde_json::to_value(&p.couplings[0].parameters).unwrap();
     let mut binding = old["binding"].clone();
     assert_eq!(binding["requested_kind"], "interlayer_exchange");
@@ -54,7 +63,6 @@ fn table_problem(make: Make, d: f64, law: &Value) -> ProblemIR {
         "kind": "interlayer_exchange_table", "binding": binding, "law": law
     }))
     .expect("typed table IEC");
-    p
 }
 
 fn table_sample(
@@ -84,7 +92,14 @@ fn check_error(label: &str, actual: f64, expected: f64, scale: f64) -> f64 {
 
 // The reference uses the interface energy directly and its analytic gradient.
 // FEM reports the maximum P1 trace field at a half-mass surface node.
-fn measure(make: Make, fem: bool, device: &str, law: &Value, point: Point, errors: &mut Errors) {
+fn measure(
+    make: Make,
+    fem: bool,
+    device: &str,
+    law: &Value,
+    point: Point,
+    errors: &mut Errors,
+) -> [f64; 3] {
     let p = table_problem(make, point.d, law);
     let control = make(point.d, T1, T2, true);
     let mut energies = [0.; 3];
@@ -168,6 +183,7 @@ fn measure(make: Make, fem: bool, device: &str, law: &Value, point: Point, error
         point.j2,
         1e-3,
     ));
+    energies
 }
 
 fn report(label: &str, fem: bool, device: &str, n: usize, e: &Errors) {

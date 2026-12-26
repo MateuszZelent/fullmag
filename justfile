@@ -2233,7 +2233,10 @@ capture-mtj-source-identity output="artifacts/qualification/mtj/source-baseline.
 verify-mtj-clean-source:
     if command -v python3 >/dev/null 2>&1; then python3 scripts/capture_mtj_source_identity.py --repo-root . --output artifacts/qualification/mtj/source-baseline.json --require-clean; else python scripts/capture_mtj_source_identity.py --repo-root . --output artifacts/qualification/mtj/source-baseline.json --require-clean; fi
 
-# Scoped IEC A/B, uniform Ru and C03 spatial gates. Use snapshot for development or a clean full revision.
+# Scoped IEC A/B, uniform Ru, C03 spatial and C04 material gates. Use snapshot for development or a clean full revision.
+verify-rkky-c04 source suite="all":
+    @{{storage_python}} -B "{{repo_root}}/scripts/run_rkky_qualification.py" --source {{quote(source)}} --suite {{quote(suite)}}
+
 verify-rkky-c03 source suite="all":
     @{{storage_python}} -B "{{repo_root}}/scripts/run_rkky_qualification.py" --source {{quote(source)}} --suite {{quote(suite)}}
 

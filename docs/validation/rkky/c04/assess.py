@@ -156,6 +156,36 @@ def check_coefficients(row, expected):
     )
 
 
+def static_balance(row):
+    """Independent in-plane energy derivative at each magnetic depth."""
+    eq = row["equilibrium"]
+    planes = row["planes_xy"]
+    fem = row["solver"] == "fem"
+    require(len(planes) == (4 if fem else 2), "layer resolution")
+    angles = []
+    for x, y, z in planes:
+        near(math.hypot(x, y), 1, 1e-8, "uniform plane")
+        near(z, 0, 1e-9, "in-plane state")
+        angles.append(math.atan2(y, x))
+    n = len(angles) // 2
+    for part, label in [(planes[:n], "mean_a"), (planes[n:], "mean_b")]:
+        for k, values in enumerate(zip(*part)):
+            near(mean(values), eq[label][k], 1e-9, "layer vs plane average")
+    t, ms = PY["t_m"], PY["ms_A_m"]
+    fields = []
+    for i, angle in enumerate(angles):
+        field = 1e-4 * (eq["H_Oe"] + PY["mode_anisotropy_Oe"] * math.cos(angle)) * math.sin(angle)
+        if i in (n - 1, n):
+            diff = angle - angles[2 * n - 1 - i]
+            field += (row["j1"] + 2 * row["j2"] * math.cos(diff)) * math.sin(diff) * n / (ms * t)
+        if fem:
+            field += 4 * PY["exchange_J_m"] * math.sin(angle - angles[i ^ 1]) / (ms * t * t)
+        fields.append(abs(field) / (4e-7 * math.pi))
+    require(max(fields) <= NUM["relaxation_torque_A_m"] + 1e-6, "unbalanced angular derivative")
+    twist = max(abs(math.degrees(angles[i] - angles[i + 1])) for i in [0, 2]) if fem else 0.0
+    return dict(h_Oe=eq["H_Oe"], max_residual_A_m=max(fields), twist_deg=twist)
+
+
 def mode_frequency(row):
     m = row["mode"]
     bias = (m["input"]["H_Oe"] + PY["mode_anisotropy_Oe"]) * 1e-4
@@ -198,7 +228,7 @@ def score(receipt):
     )
     results = {}
     for (solver, device), rows in found.items():
-        summary = {}
+        summary = {"balance": []}
         for k, r in rows.items():
             if k[0] == "coupling":
                 check_coefficients(r, references[k[1:]])
@@ -212,9 +242,12 @@ def score(receipt):
                     eq["M_over_Ms"], (eq["mean_a"][0] + eq["mean_b"][0]) / 2, 1e-13, "layer average"
                 )
                 require(
-                    0 <= r["steps"] < 2000 and abs(eq["M_over_Ms"]) <= 1 + 1e-9,
+                    0 < r["steps"] < 2000
+                    and 0 <= r["last_torque_A_m"] <= NUM["relaxation_torque_A_m"]
+                    and abs(eq["M_over_Ms"]) <= 1 + 1e-9,
                     "unsettled loop point",
                 )
+                summary["balance"].append(static_balance(r))
         summary["max_normalized_iec"] = max(
             max(r["normalized"].values()) for r in rows.values() if "series" in r
         )
