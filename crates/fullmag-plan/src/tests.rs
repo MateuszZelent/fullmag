@@ -16227,19 +16227,29 @@ fn fem_frequency_response_carries_m5_equilibrium_provenance_from_runtime_metadat
 
 #[test]
 fn two_level_response_refuses_a_linear_fem_plan() {
+    use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
+    for (choice, key) in [
+        (Pc::BernsteinTwoLevel, "bernstein_two_level"),
+        (Pc::BernsteinPoisson, "bernstein_poisson"),
+    ] {
+        check_two_level_rejection(choice, key);
+    }
+}
+
+fn check_two_level_rejection(choice: fullmag_ir::FrequencyResponsePreconditionerIR, key: &str) {
     let mut ir = fem_frequency_response_mesh_asset_problem();
     let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut ir.study else {
         unreachable!()
     };
     *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
         method: None,
-        preconditioner: Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel),
+        preconditioner: Some(choice),
         rtol: None,
         max_iterations: None,
         restart_iterations: None,
     });
     let err = plan(&ir).expect_err("the two-level transfer requires curved P2");
-    assert!(err.reasons.iter().any(|r| r.contains("bernstein_two_level")), "{err:?}");
+    assert!(err.reasons.iter().any(|r| r.contains(key)), "{err:?}");
 }
 
 #[test]

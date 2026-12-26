@@ -564,6 +564,7 @@ def _relaxation_contracts_passed(output):
         "PASS: fem_mesh_space_preparation_contract", "PASS: fem_plan_fields_contract",
         "PASS: fem_contract_validation", "PASS: fem_relaxation_operator_contract",
         "PASS: fem_bernstein_tangent_transfer_contract", "PASS: fem_bernstein_two_level_contract",
+        "PASS: fem_bernstein_mixed_cycle_contract",
         "PASS: fem_stage_completion_contract", "PASS: fem_rk_explicit_contract",
         "PASS: fem_pgbb_sphere_chord_contract",
         "PASS: fem_ni_prism_pgbb_contract", "PASS: fem_ni_prism_poisson_probe",

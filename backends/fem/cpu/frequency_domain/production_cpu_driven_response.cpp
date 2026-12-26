@@ -768,6 +768,44 @@ FrequencyDomainStatus compute_right_preconditioner_probe(
     return FrequencyDomainStatus::ok;
 }
 
+// The operator owns the compact tangent layout, [u0,v0,...] for each
+// real/imaginary half. Consume its b - A*x workspace before it is reused.
+// This diagnostic never applies the operator or changes an acceptance test.
+void record_moment_residual(
+    ProductionCpuMomentDiagnostics &metrics,
+    std::uint64_t index,
+    const std::vector<double> &rhs,
+    const std::vector<double> &residual,
+    std::uint64_t before,
+    bool accepted) noexcept
+{
+    const auto n = rhs.size() / 2;
+    if (metrics.node_volumes_m3 &&
+        (!std::isfinite(metrics.uniform_ms) || metrics.uniform_ms <= 0.)) return;
+    if (metrics.node_count != n / 2 || n % 2 || rhs.size() % 2 ||
+        residual.size() != rhs.size() || index >= metrics.points.size() ||
+        !metrics.dynamic_demag_apply_count || *metrics.dynamic_demag_apply_count < before ||
+        (metrics.control_moments_am2 == nullptr) == (metrics.node_volumes_m3 == nullptr)) {
+        return;
+    }
+    long double b2 = 0., r2 = 0.;
+    for (std::size_t i = 0; i < metrics.node_count; ++i) {
+        const double w = metrics.control_moments_am2
+            ? metrics.control_moments_am2[i] : metrics.uniform_ms * metrics.node_volumes_m3[i];
+        if (!std::isfinite(w) || w <= 0.) return;
+        for (std::size_t k = 2*i; k < 2*i+2; ++k) {
+            const long double br = rhs[k], bi = rhs[n+k];
+            const long double rr = residual[k], ri = residual[n+k];
+            b2 += w * (br*br + bi*bi);
+            r2 += w * (rr*rr + ri*ri);
+        }
+    }
+    const double b = static_cast<double>(std::sqrt(b2));
+    const double r = static_cast<double>(std::sqrt(r2));
+    if (!(b > 0.) || !std::isfinite(b) || !std::isfinite(r) || !std::isfinite(r/b)) return;
+    metrics.points[index] = {b, r, r/b, *metrics.dynamic_demag_apply_count - before, true, accepted};
+}
+
 FrequencyDomainStatus solve_frequency_gmres(
     const ProductionCpuDrivenResponseProblem &problem,
     ProductionCpuDrivenResponseResult *result,
@@ -792,8 +830,10 @@ FrequencyDomainStatus solve_frequency_gmres(
     double &last_recomputed_relative_residual_l2,
     std::uint64_t &iteration_count,
     std::vector<double> &relative_residual_history,
-    char error_message[128]) noexcept
+    char error_message[128],
+    bool *final_residual_recomputed = nullptr) noexcept
 {
+    if (final_residual_recomputed) *final_residual_recomputed = false;
     const std::uint64_t n = problem.tangent_dof_count;
     const std::uint64_t restart = std::max<std::uint64_t>(
         1,
@@ -898,6 +938,7 @@ FrequencyDomainStatus solve_frequency_gmres(
         relative_residual_l2,
         gmres_converged(problem, residual_l2, relative_residual_l2));
     if (gmres_converged(problem, residual_l2, relative_residual_l2)) {
+        if (final_residual_recomputed) *final_residual_recomputed = true;
         return FrequencyDomainStatus::ok;
     }
 
@@ -921,6 +962,9 @@ FrequencyDomainStatus solve_frequency_gmres(
     std::vector<double> &preconditioner_workspace = krylov_workspace.preconditioner_workspace;
 
     while (iteration_count < problem.max_iterations) {
+        // On interruption, a singular basis or a failed callback, a previous
+        // restart's residual cannot certify this point.
+        if (final_residual_recomputed) *final_residual_recomputed = false;
         if (problem.cancel_requested != nullptr &&
             problem.cancel_requested(problem.cancel_user_data)) {
             copy_error(error_message, "production CPU frequency response was interrupted");
@@ -1108,6 +1152,7 @@ FrequencyDomainStatus solve_frequency_gmres(
         }
         relative_residual_l2 = residual_l2 / rhs_l2;
         last_recomputed_relative_residual_l2 = relative_residual_l2;
+        if (final_residual_recomputed) *final_residual_recomputed = true;
         append_residual_history(relative_residual_history, relative_residual_l2);
         if (relative_residual_l2 < minimum_relative_residual_l2) {
             minimum_relative_residual_l2 = relative_residual_l2;
@@ -1317,6 +1362,8 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
         return FrequencyDomainStatus::validation_error;
     }
     *out_result = ProductionCpuDrivenResponseResult{};
+    auto *metrics = problem.moment_diagnostics;
+    if (metrics) metrics->points.clear();
     const std::uint64_t n = problem.tangent_dof_count;
     const bool has_real_operator =
         problem.apply_stiffness != nullptr &&
@@ -1491,6 +1538,16 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
     }
 
     out_result->response_dof_count = n;
+    if (metrics) {
+        std::size_t bytes = 0;
+        if (!metrics->dynamic_demag_apply_count ||
+            checked_bytes_limited(problem.frequency_count, sizeof(ProductionCpuMomentResidual),
+                                  kMaxFrequencyDomainWorkspaceBytes, bytes) != CheckedExtentStatus::ok) {
+            metrics = nullptr;
+        } else {
+            metrics->points.resize(static_cast<std::size_t>(problem.frequency_count));
+        }
+    }
     ProductionCpuDrivenResponseProblem effective_problem = problem;
     effective_problem.progress_interval_iterations =
         out_result->progress_interval_iterations;
@@ -1518,6 +1575,9 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
             copy_error(out_result->error_message, "production CPU frequency response was interrupted");
             return FrequencyDomainStatus::interrupted;
         }
+        // Count actual real-vector callback applications, including a
+        // first-frequency preconditioner probe and any restart verification.
+        const auto demag_before = metrics ? *metrics->dynamic_demag_apply_count : 0;
         if (frequency_index == 0 && problem.apply_right_preconditioner != nullptr) {
             const double omega =
                 problem.angular_frequency_sign * kTwoPi * frequency_hz;
@@ -1772,6 +1832,7 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
         double last_recomputed_relative_residual_l2 = 0.0;
         std::uint64_t iteration_count = 0;
         relative_residual_history.clear();
+        bool recomputed = false;
         const FrequencyDomainStatus status = solve_frequency_gmres(
             effective_problem,
             out_result,
@@ -1796,7 +1857,13 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
             last_recomputed_relative_residual_l2,
             iteration_count,
             relative_residual_history,
-            out_result->error_message);
+            out_result->error_message,
+            metrics ? &recomputed : nullptr);
+        if (metrics && recomputed &&
+            (status == FrequencyDomainStatus::ok || status == FrequencyDomainStatus::solve_error)) {
+            record_moment_residual(*metrics, frequency_index, rhs, residual, demag_before,
+                                   status == FrequencyDomainStatus::ok);
+        }
         if (status != FrequencyDomainStatus::ok) {
             if (status == FrequencyDomainStatus::solve_error &&
                 problem.out_response_real != nullptr) {

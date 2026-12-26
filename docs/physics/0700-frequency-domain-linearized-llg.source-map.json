@@ -389,6 +389,87 @@
         "curved-ref-matrices",
         "curved-ref-input"
       ]
+    },
+    {
+      "id": "eq-rf-moment-residual",
+      "symbols": [
+        "rf_norm_1",
+        "rf_norm_2",
+        "rf_norm_3",
+        "rf_norm_4",
+        "rf_norm_5"
+      ],
+      "sources": [
+        "rf-gmres-norm",
+        "rf-weighted",
+        "rf-w-counter",
+        "q2a-model",
+        "q2a-stack"
+      ]
+    },
+    {
+      "id": "eq-rf-poisson-mixed",
+      "symbols": [
+        "rf_mixed_1",
+        "rf_mixed_2",
+        "rf_mixed_3",
+        "rf_mixed_4",
+        "rf_mixed_5",
+        "rf_mixed_6",
+        "rf_mixed_7",
+        "rf_mixed_8",
+        "rf_mixed_9",
+        "rf_mixed_10",
+        "rf_mixed_11",
+        "rf_mixed_12",
+        "rf_mixed_13",
+        "rf_mixed_14",
+        "rf_mixed_15",
+        "rf_mixed_16",
+        "rf_mixed_17",
+        "rf_mixed_18",
+        "rf_mixed_19",
+        "rf_mixed_20",
+        "rf_mixed_21"
+      ],
+      "sources": [
+        "rf-mixed-assembly",
+        "rf-mixed-operator",
+        "q2t-pencil",
+        "q2a-model"
+      ]
+    },
+    {
+      "id": "eq-rf-mixed-defect",
+      "symbols": [
+        "rf_mixed_1",
+        "rf_mixed_2",
+        "rf_mixed_3",
+        "rf_mixed_4",
+        "rf_mixed_5",
+        "rf_mixed_6",
+        "rf_mixed_7",
+        "rf_mixed_8",
+        "rf_mixed_9",
+        "rf_mixed_10",
+        "rf_mixed_11",
+        "rf_mixed_12",
+        "rf_mixed_13",
+        "rf_mixed_14",
+        "rf_mixed_15",
+        "rf_mixed_16",
+        "rf_mixed_17",
+        "rf_mixed_18",
+        "rf_mixed_19",
+        "rf_mixed_20",
+        "rf_mixed_21"
+      ],
+      "sources": [
+        "rf-mixed-sweep",
+        "rf-mixed-test",
+        "rf-mixed-assembly",
+        "q2t-project"
+      ]
     }
   ],
   "symbols": [
@@ -919,6 +1000,162 @@
       "latex": "u",
       "meaning": "Współczynniki styczne odpowiedzi zespolonej",
       "si_unit": "1"
+    },
+    {
+      "id": "rf_norm_1",
+      "latex": "r_i",
+      "meaning": "Para zespolonych składowych natywnej reszty w węźle",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_norm_2",
+      "latex": "b_i",
+      "meaning": "Para składowych prawej strony po obrocie LLG",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_norm_3",
+      "latex": "W_i",
+      "meaning": "Moment magnetyczny przypisany współczynnikowi",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "rf_norm_4",
+      "latex": "\\rho_W",
+      "meaning": "Reszta względna ważona momentami",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_norm_5",
+      "latex": "\\lVert r\\rVert_W",
+      "meaning": "Norma bezwzględna reszty z wagami momentu",
+      "si_unit": "\\mathrm{A^{1/2}\\,m\\,s^{-1}}"
+    },
+    {
+      "id": "rf_mixed_1",
+      "latex": "S",
+      "meaning": "Macierz źródła potencjału z amplitud stycznych",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "rf_mixed_2",
+      "latex": "N_i",
+      "meaning": "Magnetyczna funkcja bazowa Bernsteina",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_3",
+      "latex": "\\psi_k",
+      "meaning": "Funkcja bazowa swobodnego potencjału Lagrange’a",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_4",
+      "latex": "e_{ia}",
+      "meaning": "Wektor lokalnej ramki stycznej",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_5",
+      "latex": "K",
+      "meaning": "Macierz Poissona po warunkach brzegowych",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "rf_mixed_6",
+      "latex": "\\phi",
+      "meaning": "Zaburzenie potencjału magnetycznego",
+      "si_unit": "\\mathrm{A}"
+    },
+    {
+      "id": "rf_mixed_7",
+      "latex": "I_*",
+      "meaning": "Stała skala potencjału ustalona przed iteracjami",
+      "si_unit": "\\mathrm{A}"
+    },
+    {
+      "id": "rf_mixed_8",
+      "latex": "W",
+      "meaning": "Diagonalna macierz momentów powtórzonych dla obu składowych",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "rf_mixed_9",
+      "latex": "J",
+      "meaning": "Obrót pary stycznej o dodatnie ćwierć obrotu",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_10",
+      "latex": "\\gamma_0",
+      "meaning": "Współczynnik żyromagnetyczny dla pola H",
+      "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}"
+    },
+    {
+      "id": "rf_mixed_11",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{H/m}"
+    },
+    {
+      "id": "rf_mixed_12",
+      "latex": "T",
+      "meaning": "Przeliczenie silnej reszty LLG na formę słabą",
+      "si_unit": "\\mathrm{J\\,s}"
+    },
+    {
+      "id": "rf_mixed_13",
+      "latex": "A_0",
+      "meaning": "Operator RF bez dynamicznego pola demagnetyzacji",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_mixed_14",
+      "latex": "\\mathcal M",
+      "meaning": "Sprzężona macierz w postaci słabej",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "rf_mixed_15",
+      "latex": "P",
+      "meaning": "Przedłużenie styczne P1 do P2",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_16",
+      "latex": "Q",
+      "meaning": "Przedłużenie potencjału na swobodnych stopniach",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_17",
+      "latex": "L",
+      "meaning": "Przedłużenie obu części układu",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_18",
+      "latex": "y",
+      "meaning": "Wspólny wektor korekty amplitudy i skalowanego potencjału",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_19",
+      "latex": "g",
+      "meaning": "Słaba prawa strona korekty",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "rf_mixed_20",
+      "latex": "u",
+      "meaning": "Wektor współczynników stycznych magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_mixed_21",
+      "latex": "r",
+      "meaning": "Silna reszta operatora na płaszczyznach stycznych",
+      "si_unit": "\\mathrm{s^{-1}}"
     }
   ],
   "sources": [
@@ -1296,6 +1533,55 @@
       "symbol": "needs_modal_relaxation_certificate",
       "responsibility": "Oddzielenie wymagań modalnych od kontroli przed RF",
       "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-mixed-assembly",
+      "path": "backends/fem/cpu/frequency_domain/bernstein_poisson.cpp",
+      "symbol": "solve_bernstein_poisson_cpu",
+      "responsibility": "Złożenie macierzy sprzężonej i jawne wywołanie korekcji po prawej stronie",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-mixed-sweep",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_mixed_cycle.cpp",
+      "symbol": "BernsteinMixedCycle::prepare",
+      "responsibility": "Budowa macierzy Galerkina i rozkładów blokowych",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-mixed-operator",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_rf_blocks.cpp",
+      "symbol": "extract_demag_poisson_rf_blocks",
+      "responsibility": "Odczyt macierzy z warunkami brzegowymi i całkowanie sprzężenia",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-mixed-test",
+      "path": "backends/fem/tests/frequency_domain/bernstein_mixed_cycle_contract.cpp",
+      "symbol": "void reference_cycle",
+      "responsibility": "Porównanie pełnego cyklu z obliczeniem gęstym",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-weighted",
+      "path": "backends/fem/cpu/frequency_domain/production_cpu_driven_response.cpp",
+      "symbol": "void record_moment_residual",
+      "responsibility": "Kontrola reszty w normie ważonej momentem",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-w-counter",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "qualify_poisson_apply_count",
+      "responsibility": "Powiązanie liczby zastosowań pola z realizacją Poissona",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-gmres-norm",
+      "path": "backends/fem/cpu/frequency_domain/production_cpu_driven_response.cpp",
+      "symbol": "solve_frequency_gmres",
+      "responsibility": "Ponowne zastosowanie operatora i pomiar rzeczywistej reszty",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {
@@ -1315,7 +1601,7 @@
         "type": "Literal[1, 2]",
         "default": "1",
         "si_unit": "$1$",
-        "validation": "P2 requires explicit FEM CPU double on linear Tet4",
+        "validation": "P2 requires explicit FEM CPU double on Tet4 connectivity with a linear or supported quadratic geometry map",
         "meaning": "polynomial order of magnetization",
         "backend_support": "P1 as before, P2 for PG-BB and forced LLG",
         "problem_ir": "backend_policy.discretization_hints.fem.order"
@@ -1325,7 +1611,7 @@
         "type": "`str | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse` and `bernstein_two_level`. The latter requires one open, uniform drive at Γ with solver method auto.",
+        "validation": "Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level` and `bernstein_poisson`. Both Bernstein options require one open, uniform drive at Γ with solver method auto.",
         "meaning": "Explicit preconditioner choice for the driven linear system.",
         "backend_support": "Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra.",
         "problem_ir": "`study.solver_policy.preconditioner`"

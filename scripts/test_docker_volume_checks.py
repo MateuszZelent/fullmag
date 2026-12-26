@@ -1026,6 +1026,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
                  "PASS: fem_rk_explicit_contract\n", "PASS: fem_ni_prism_pgbb_contract\n",
                  "PASS: fem_pgbb_sphere_chord_contract\n",
                  "PASS: fem_bernstein_tangent_transfer_contract\n", "PASS: fem_bernstein_two_level_contract\n",
+                 "PASS: fem_bernstein_mixed_cycle_contract\n",
                  "PASS: fem_ni_prism_poisson_probe\n")
         suite += "".join(extra)
         self.assertTrue(authoring._relaxation_contracts_passed(suite))

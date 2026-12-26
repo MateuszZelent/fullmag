@@ -79,6 +79,69 @@ bool fits(std::uint64_t count) noexcept
 
 } // namespace
 
+FrequencyDomainStatus validate_bernstein_rf_space(
+    const ProductionCpuDrivenResponseProblem &problem,
+    const DrivenFrequencyResponseSolveRequest &request,
+    const std::vector<double> &diagonal,
+    const BernsteinTangentTransfer &transfer,
+    double &omega, char error[128]) noexcept
+{
+    const auto n = transfer.fine().volume_m3.size();
+    const auto nv = transfer.coarse().volume_m3.size();
+    const auto &m = request.mfem_validation_problem;
+    const auto &spec = request.solve_request;
+    const auto &op = spec.operator_request;
+    const auto *phys = request.linearization_physics;
+    const auto *pencil = problem.linearized_dynamic_pencil;
+    if (request.abi_version != kDrivenFrequencyResponseSolveRequestAbiVersion ||
+        request.execution_lane != DrivenFrequencyResponseExecutionLane::production_cpu ||
+        op.strict_gpu || !m.enabled || m.descriptor.periodic_reduced_mesh ||
+        m.descriptor.boundary_kind != FrequencyDomainBoundaryKind::open_boundary ||
+        op.boundary_kind != FrequencyDomainBoundaryKind::open_boundary ||
+        request.has_floquet_k_vector || request.floquet_periodic_pair_count ||
+        request.magnetic_periodic_constraint_set_count ||
+        request.magnetostatic_periodic_constraint_set_count || m.static_periodic_node_pair_count ||
+        request.requires_periodic_airbox_dynamic_demag ||
+        request.requires_floquet_airbox_dynamic_demag ||
+        request.periodic_airbox_coupled_block_problem.enabled ||
+        problem.project_block || problem.logical_delta_phi_dof_count ||
+        problem.apply_complex_stiffness || problem.apply_complex_mass ||
+        problem.apply_right_preconditioner || problem.fallback_apply_right_preconditioner ||
+        problem.auto_disable_harmful_right_preconditioner) {
+        return fail(error,"Bernstein two-level requires explicit open CPU GMRES without fallback");
+    }
+    if (!nv || n <= nv ||
+        problem.tangent_dof_count != 2*n || op.tangent_dof_count != 2*n ||
+        op.node_count != n || m.node_count != n || m.descriptor.node_count != n ||
+        m.descriptor.tangent_dof_count != 2*n || !m.nodes || diagonal.size() != 4*n ||
+        !m.descriptor.exchange_enabled ||
+        !m.exchange_edges || !m.exchange_edge_count ||
+        !fits<TangentOperatorEdgeBlock>(m.exchange_edge_count) ||
+        !phys || !phys->exchange_inv_mu0_ms_volume ||
+        phys->exchange_inv_mu0_ms_volume_len != n ||
+        !phys->observable_node_volumes_m3 || phys->observable_node_volumes_m3_len != n ||
+        !phys->static_h_eff_parallel_a_per_m || phys->static_h_eff_parallel_a_per_m_len != n ||
+        m.alpha_value_count != (m.alpha_per_node ? n : 0)) {
+        return fail(error,"Incomplete Bernstein two-level space, magnetic rows or local blocks");
+    }
+    if (!pencil || pencil->dimension() != 2*n ||
+        !problem.apply_mass || !problem.apply_stiffness || !problem.drive_real ||
+        request.phase_convention != FrequencyDomainPhaseConvention::exp_i_omega_t ||
+        pencil->metadata().phase_convention != request.phase_convention ||
+        spec.phase_convention != request.phase_convention ||
+        !(op.gamma0 > 0.) || !std::isfinite(op.gamma0) ||
+        !std::isfinite(op.alpha) || op.alpha < 0. ||
+        pencil->metadata().gamma0_m_per_a_s != op.gamma0 ||
+        problem.angular_frequency_sign != 1. || problem.frequency_count != 1 ||
+        spec.frequency_count != 1 || !problem.frequencies_hz || !spec.frequencies_hz ||
+        problem.frequencies_hz[0] != spec.frequencies_hz[0]) {
+        return fail(error,"Bernstein two-level requires one matching canonical physical RF pencil");
+    }
+    omega = omega_rad_s_from_frequency_hz(problem.frequencies_hz[0]);
+    if (!(omega > 0.) || !std::isfinite(omega)) return fail(error,"Invalid two-level frequency");
+    return Status::ok;
+}
+
 // Lifetime is confined to one call of solve_production_cpu_driven_response.
 // The original fine operator remains responsible for all true residuals.
 class BernsteinRfTwoLevel {
@@ -102,58 +165,16 @@ public:
     Status prepare(const ProductionCpuDrivenResponseProblem &problem,
                    const std::vector<double> &diagonal, char error[128])
     {
+        const auto validation = validate_bernstein_rf_space(
+            problem,request_,diagonal,transfer_,omega_,error);
+        if (validation != Status::ok) return validation;
+        if (transfer_.edges_.size() != n_-nv_ || !fits<Row>(nv_) ||
+            !fits<Block>(n_) || !fits<Neighbor>(2ull*(n_-nv_))) {
+            return fail(error,"Incomplete Bernstein two-level space or unsupported extent");
+        }
         const auto &m = request_.mfem_validation_problem;
-        const auto &spec = request_.solve_request;
-        const auto &op = spec.operator_request;
+        const auto &op = request_.solve_request.operator_request;
         const auto *phys = request_.linearization_physics;
-        const auto *pencil = problem.linearized_dynamic_pencil;
-        if (request_.abi_version != kDrivenFrequencyResponseSolveRequestAbiVersion ||
-            request_.execution_lane != DrivenFrequencyResponseExecutionLane::production_cpu ||
-            op.strict_gpu || !m.enabled || m.descriptor.periodic_reduced_mesh ||
-            m.descriptor.boundary_kind != FrequencyDomainBoundaryKind::open_boundary ||
-            op.boundary_kind != FrequencyDomainBoundaryKind::open_boundary ||
-            request_.has_floquet_k_vector || request_.floquet_periodic_pair_count ||
-            request_.magnetic_periodic_constraint_set_count ||
-            request_.magnetostatic_periodic_constraint_set_count || m.static_periodic_node_pair_count ||
-            request_.requires_periodic_airbox_dynamic_demag ||
-            request_.requires_floquet_airbox_dynamic_demag ||
-            request_.periodic_airbox_coupled_block_problem.enabled ||
-            problem.project_block || problem.logical_delta_phi_dof_count ||
-            problem.apply_complex_stiffness || problem.apply_complex_mass ||
-            problem.apply_right_preconditioner || problem.fallback_apply_right_preconditioner ||
-            problem.auto_disable_harmful_right_preconditioner) {
-            return fail(error,"Bernstein two-level requires explicit open CPU GMRES without fallback");
-        }
-        if (!nv_ || n_ <= nv_ || transfer_.edges_.size() != n_-nv_ ||
-            problem.tangent_dof_count != 2*n_ || op.tangent_dof_count != 2*n_ ||
-            op.node_count != n_ || m.node_count != n_ || m.descriptor.node_count != n_ ||
-            m.descriptor.tangent_dof_count != 2*n_ || !m.nodes || diagonal.size() != 4*n_ ||
-            !m.descriptor.exchange_enabled ||
-            !m.exchange_edges || !m.exchange_edge_count ||
-            !fits<TangentOperatorEdgeBlock>(m.exchange_edge_count) ||
-            !phys || !phys->exchange_inv_mu0_ms_volume ||
-            phys->exchange_inv_mu0_ms_volume_len != n_ ||
-            !phys->observable_node_volumes_m3 || phys->observable_node_volumes_m3_len != n_ ||
-            !phys->static_h_eff_parallel_a_per_m || phys->static_h_eff_parallel_a_per_m_len != n_ ||
-            m.alpha_value_count != (m.alpha_per_node ? n_ : 0) ||
-            !fits<Row>(nv_) || !fits<Block>(n_) || !fits<Neighbor>(2ull*(n_-nv_))) {
-            return fail(error,"Incomplete Bernstein two-level space, magnetic rows or local blocks");
-        }
-        if (!pencil || pencil->dimension() != 2*n_ ||
-            !problem.apply_mass || !problem.apply_stiffness || !problem.drive_real ||
-            request_.phase_convention != FrequencyDomainPhaseConvention::exp_i_omega_t ||
-            pencil->metadata().phase_convention != request_.phase_convention ||
-            spec.phase_convention != request_.phase_convention ||
-            !(op.gamma0 > 0.) || !std::isfinite(op.gamma0) ||
-            !std::isfinite(op.alpha) || op.alpha < 0. ||
-            pencil->metadata().gamma0_m_per_a_s != op.gamma0 ||
-            problem.angular_frequency_sign != 1. || problem.frequency_count != 1 ||
-            spec.frequency_count != 1 || !problem.frequencies_hz || !spec.frequencies_hz ||
-            problem.frequencies_hz[0] != spec.frequencies_hz[0]) {
-            return fail(error,"Bernstein two-level requires one matching canonical physical RF pencil");
-        }
-        omega_ = omega_rad_s_from_frequency_hz(problem.frequencies_hz[0]);
-        if (!(omega_ > 0.) || !std::isfinite(omega_)) return fail(error,"Invalid two-level frequency");
 
         // A P2 element couples only endpoints belonging to the same tet.
         // Its coarse entries therefore fit on the original P1 adjacency.

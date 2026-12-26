@@ -557,7 +557,7 @@ pole w planie natywnym w A/m. Skrypt podaje indukcję zewnętrzną w teslach.
    zmianę $M_s$ z 480 na 400 kA/m, zmianę $A$ z 13 na 8 pJ/m, zmianę
    warunku Poissona oraz jednorodny stan równoległy do pola bez relaksacji.
    Ostatnia próba wymaga również kontroli na uchwycie natywnym, nawet przy
-   zgodnych metadanych. W pięciu małych przypadkach przyjmujemy
+   zgodnych metadanych. W sześciu małych przypadkach przyjmujemy
    `study.fem_demag_solver(rtol=1e-12)` i weryfikujemy zewnętrzną resztę
    RF do $10^{-9}$. Sprawdzamy każdy aktywny wiersz masy RF z niezależną
    całką funkcji kształtu z błędem względnym do $10^{-12}$. Dla najwyżej
@@ -1152,8 +1152,15 @@ Warunek na $\rho$ dotyczy reszty ponownie obliczonej w układzie natywnym
 po ostatniej iteracji. Oceniamy go oddzielnie od różnicy względem rozwiązania
 bezpośredniego. Dodatkowo rozkładamy tę samą geometrię z cięciwami
 wyłącznie w macierzy sztywności Poissona, aby sprawdzić czułość testu.
-Piąty przypadek wymusza `solver_preconditioner="bernstein_two_level"`
-na wycinku P2. Wszystkie przypadki wymagają FEM CPU w podwójnej precyzji.
+Na identycznym wycinku P2 porównujemy przebieg podstawowy z dwoma
+wariantami `solver_preconditioner` o wartościach `bernstein_two_level`
+i `bernstein_poisson`. Warunkiem porównania jest ten sam odcisk siatki,
+mapy współczynników i stanu początkowego RF. Dla sprzężonej korekcji
+pozostaje 225 stopni potencjału po odjęciu brzegu Dirichleta, w tym
+16 stopni wierzchołkowych. Liczymy obie reszty względne do $10^{-9}$,
+liczbę iteracji i wywołań pola. Czas CLI i maksimum pamięci rezydentnej
+procesu z `wait4` obejmują całą próbę z relaksacją.
+Wszystkie przypadki wymagają FEM CPU w podwójnej precyzji.
 Są to testy małych zadań, bez kwalifikacji wydajności, innych oddziaływań,
 FEM GPU, obu realizacji FDM i pełnego modelu woodpile.
 
@@ -1187,6 +1194,155 @@ i stycznego oraz rzeczywistej reszty. Test dwupoziomowy wymaga
 co najmniej jednego zastosowania operatora z 16 wierzchołkami i 47 krawędziami
 próbki magnetycznej. Brak lub niespójność danych oznacza brak potwierdzenia.
 Raport z niezależnych obliczeń bez wykonania CLI nie spełnia tej bramki.
+
+### Pomiar reszty z uwzględnieniem momentu
+
+Po ponownym zastosowaniu pełnego operatora obliczamy obie normy z tego
+samego wektora. Dla aktywnych współczynników magnetycznych i obu
+składowych ramki stycznej przyjmujemy
+
+```{math}
+:label: eq-rf-moment-residual
+
+\lVert r\rVert_W^2 = \sum_i W_i \sum_{a=1}^2 |r_{ia}|^2,\qquad
+\rho_W = \frac{\lVert r\rVert_W}{\sqrt{\sum_i W_i \sum_{a=1}^2 |b_{ia}|^2}} .
+```
+
+| Symbol | Znaczenie w tej części | Jednostka SI |
+|---|---|---|
+| $r_i$ | Para zespolonych składowych natywnej reszty w węźle | $\mathrm{s^{-1}}$ |
+| $b_i$ | Para składowych prawej strony po obrocie LLG | $\mathrm{s^{-1}}$ |
+| $W_i$ | Moment magnetyczny przypisany współczynnikowi | $\mathrm{A\,m^2}$ |
+| $\rho_W$ | Reszta względna ważona momentami | $1$ |
+| $\lVert r\rVert_W$ | Norma bezwzględna reszty z wagami momentu | $\mathrm{A^{1/2}\,m\,s^{-1}}$ |
+
+Wagi są całkami z iloczynu nasycenia i funkcji bazowej. Dla stałego
+nasycenia wystarcza iloczyn nasycenia i objętości współczynnika.
+Powietrze nie uczestniczy w sumie. Dodatnia norma wymuszenia oraz
+skończone wagi i składowe są konieczne do publikacji liczby względnej.
+Zachowujemy kryterium GMRES w normie euklidesowej. Druga norma służy
+do kontroli błędu na siatkach o zróżnicowanej objętości i nasyceniu.
+
+Dla otwartego problemu FEM CPU pole `moment_residual` w danych punktu
+RF zawiera `relative_residual_w_norm`, `rhs_w_norm`, `residual_w_norm`
+i źródło wag. W razie odrzucenia próby z dostępną resztą metryka należy
+do diagnostyki. Odrzucony punkt nie dostarcza fali. Licznik
+`dynamic_demag_apply_count` obejmuje pomyślne działania na rzeczywistych
+wektorach od próby wstępnej GMRES do sprawdzenia reszty. Części rzeczywista
+i urojona są liczone osobno. Przy zweryfikowanym Poissonie na geometrii
+kwadratowej podajemy też `dynamic_poisson_apply_count`. Przygotowanie
+równowagi i eksport nie wchodzą do tego pomiaru. Nie zmieniamy skryptu,
+ProblemIR ani kryteriów pozostałych realizacji.
+
+### Sprzężona korekta magnetyzacji i potencjału
+
+Użytkownik może osobno zlecić `solver_preconditioner="bernstein_poisson"`.
+Inspektor Frequency Response przekazuje tę samą wartość pola
+`study.solver_policy.preconditioner` do `FrequencyResponsePreconditionerIR`.
+To doświadczalny wariant dla jednej dodatniej częstotliwości,
+P2 na geometrii kwadratowej, CPU FP64, jednego materiału i wspólnej domeny
+z powietrzem. Obowiązują warunki wyboru `bernstein_two_level` oraz
+potwierdzenie bieżącej równowagi. Bezpośrednie wywołanie ABI
+`open_cpu_v5` wymaga kodu 7, poprawnego kontekstu MFEM i jawnej mapy
+aktywnych współczynników. Kod 6 zachowuje algorytm v4.
+Automatyczny wybór pozostaje bez zmian. Brak danych, obsługi urządzenia
+lub budżetu oznacza odmowę wykonania wybranego wariantu.
+
+W całej domenie zachowujemy potencjał P2 i tę samą macierz po nałożeniu
+warunków Dirichleta albo Robina. Kolumny magnetyczne występują tylko
+w materiale. Dla zespolonej amplitudy z dodatnim znakiem częstości
+zachodzi
+
+```{math}
+:label: eq-rf-poisson-mixed
+
+S_{k,ia}=\int_{\Omega_m} M_s N_i e_{ia}\cdot\nabla\psi_k\,dV,
+\qquad K\phi=Su,\qquad T=\frac{\mu_0}{\gamma_0}WJ,
+\qquad
+\mathcal M=\begin{bmatrix}
+ T A_0 & \mu_0 I_* S^* \\
+ \mu_0 I_* S & -\mu_0 I_*^2 K
+\end{bmatrix},\qquad
+g=\begin{bmatrix}Tr\\ 0\end{bmatrix}.
+```
+
+Współrzędne potencjału w wektorze poprawki to $\phi/I_*$.
+Dla jednorodnego materiału wybieramy jako skalę prądową iloczyn
+nasycenia i pierwiastka sześciennego ze średniej objętości przypisanej
+do współczynnika. Eliminacja
+tej części i cofnięcie mnożnika $T$ daje w silnym równaniu człon
+$-\gamma_0 J W^{-1} S^* K^{-1} S$. Statyczna składowa podłużna
+pozostaje w $A_0$. Ponowne mnożenie odzyskanego pola przez nasycenie
+zmieniłoby skalę operatora. Całki i macierz wynikają z tej samej
+transformacji geometrii i układu stopni co dynamiczny Poisson.
+
+```{math}
+:label: eq-rf-mixed-defect
+
+L=\operatorname{diag}(P,Q),\qquad
+\mathcal M_c=L^*\mathcal M L,\qquad
+g_c=L^*(g-\mathcal M y).
+```
+
+| Symbol | Znaczenie w tej części | Jednostka SI |
+|---|---|---|
+| $S$ | Macierz źródła potencjału z amplitud stycznych | $\mathrm{A\,m}$ |
+| $N_i$ | Magnetyczna funkcja bazowa Bernsteina | $1$ |
+| $\psi_k$ | Funkcja bazowa swobodnego potencjału Lagrange’a | $1$ |
+| $e_{ia}$ | Wektor lokalnej ramki stycznej | $1$ |
+| $K$ | Macierz Poissona po warunkach brzegowych | $\mathrm{m}$ |
+| $\phi$ | Zaburzenie potencjału magnetycznego | $\mathrm{A}$ |
+| $I_*$ | Stała skala potencjału ustalona przed iteracjami | $\mathrm{A}$ |
+| $W$ | Diagonalna macierz momentów powtórzonych dla obu składowych | $\mathrm{A\,m^2}$ |
+| $J$ | Obrót pary stycznej o dodatnie ćwierć obrotu | $1$ |
+| $\gamma_0$ | Współczynnik żyromagnetyczny dla pola H | $\mathrm{m\,A^{-1}\,s^{-1}}$ |
+| $\mu_0$ | Przenikalność magnetyczna próżni | $\mathrm{H/m}$ |
+| $T$ | Przeliczenie silnej reszty LLG na formę słabą | $\mathrm{J\,s}$ |
+| $A_0$ | Operator RF bez dynamicznego pola demagnetyzacji | $\mathrm{s^{-1}}$ |
+| $\mathcal M$ | Sprzężona macierz w postaci słabej | $\mathrm{J}$ |
+| $P$ | Przedłużenie styczne P1 do P2 | $1$ |
+| $Q$ | Przedłużenie potencjału na swobodnych stopniach | $1$ |
+| $L$ | Przedłużenie obu części układu | $1$ |
+| $y$ | Wspólny wektor korekty amplitudy i skalowanego potencjału | $1$ |
+| $g$ | Słaba prawa strona korekty | $\mathrm{J}$ |
+| $u$ | Wektor współczynników stycznych magnetyzacji | $1$ |
+| $r$ | Silna reszta operatora na płaszczyznach stycznych | $\mathrm{s^{-1}}$ |
+
+W potencjale P1 przedłużenie przypisuje krawędzi średnią końców
+w numeracji przestrzeni potencjału. Ustalone stopnie są zerowe.
+W magnetyzacji przedłużenie uwzględnia rzut ramki stycznej.
+Początkowe przybliżenie jest zerowe przy każdej aplikacji.
+
+1. Na poziomie dokładnym wykonujemy jeden przebieg blokowy w przód.
+   Blok obejmuje wierzchołek magnetyczny, incydentne krawędzie, obie
+   składowe styczne i swobodne współczynniki potencjału w tych punktach.
+   Pozostałe stopnie potencjału dostają pojedyncze wiersze.
+2. Ograniczamy pełny defekt po tym przebiegu, także jego część potencjałową.
+   Pominięcie źródła od dotychczasowej poprawki zmienia operator. Na poziomie
+   zgrubnym łączymy wierzchołkowe pary styczne z odpowiadającym im
+   potencjałem. Wykonujemy przebieg w przód i w tył od zera.
+3. Po przedłużeniu i dodaniu poprawki kończymy przebiegiem odwrotnym
+   na poziomie dokładnym. Do GMRES wraca tylko część magnetyczna,
+   już w natywnej normalizacji.
+
+Kolejność i liczba przebiegów są stałe. Lokalne rozkłady LU służą
+wszystkim iteracjom jednego punktu. Macierz globalna pozostaje rzadka.
+Nie przenosimy rozwiązania poprzedniej aplikacji. Budżet zasobów
+obejmuje obie przestrzenie, współczynniki rozkładów i przygotowanie.
+Pojedynczy blok ma najwyżej 192 składowe zespolone. Limit 5 GiB
+dotyczy pamięci korekcji, w tym eksportu macierzy. Baza Kryłowa
+i pełny operator mają osobne limity. Pole `bernstein_poisson_workspace_bytes`
+podaje zachowany rozmiar danych korekcji bez narzutu alokatora.
+Przygotowanie zgłasza zbyt duży albo osobliwy blok. Rzeczywista reszta
+korzysta z pełnego operatora wraz z rozwiązaniem Poissona.
+
+Kontrola wymaga liniowości zespolonej, powtarzalności, poprawnego znaku
+po eliminacji, zgodności z bezpośrednim wzorcem powłoki i odrzucenia
+nieaktualnej mapy oraz braku pamięci. Miarą wydajności dla wycinka
+o promieniu 1200 nm jest osiągnięcie obu reszt względnych najwyżej
+$10^{-5}$ w co najwyżej 30 iteracjach przy pomiarze czasu, szczytu
+pamięci oraz liczby wywołań Poissona. Jest to cel eksperymentu.
+Mały test powłoki nie rozstrzyga wyników na pełnej strukturze.
 
 ## Boundary conditions
 
@@ -1436,8 +1592,8 @@ be treated as an open-space or zero-wave-vector substitute.
 (python-api)=
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `study.fem_magnetization_order` | `Literal[1, 2]` | `1` | $1$ | P2 requires explicit FEM CPU double on linear Tet4 | polynomial order of magnetization | P1 as before, P2 for PG-BB and forced LLG | `backend_policy.discretization_hints.fem.order` |
-| `study.stages.add_frequency_response.solver_preconditioner` | `str \| None` | `None` | $1$ | Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse` and `bernstein_two_level`. The latter requires one open, uniform drive at Γ with solver method auto. | Explicit preconditioner choice for the driven linear system. | Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner` |
+| `study.fem_magnetization_order` | `Literal[1, 2]` | `1` | $1$ | P2 requires explicit FEM CPU double on Tet4 connectivity with a linear or supported quadratic geometry map | polynomial order of magnetization | P1 as before, P2 for PG-BB and forced LLG | `backend_policy.discretization_hints.fem.order` |
+| `study.stages.add_frequency_response.solver_preconditioner` | `str \| None` | `None` | $1$ | Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level` and `bernstein_poisson`. Both Bernstein options require one open, uniform drive at Γ with solver method auto. | Explicit preconditioner choice for the driven linear system. | Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner` |
 | `study.stages.add_frequency_response.frequencies_hz` | `Sequence[float]` | `required` | $\mathrm{Hz}$ | finite non-empty positive sequence | driven-frequency samples | FEM CPU/GPU authoring; runtime gated | `studies[].frequency_response.frequencies_hz` |
 
 ```python
@@ -1516,6 +1672,7 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `crates/fullmag-plan/src/fem.rs` | `validate_magnetic_response_material_transfer` | Guard against losing element coefficients when converting a modal proxy. |
 | `crates/fullmag-ir/src/plan.rs` | `uniaxial_response_ms` | Select uniform magnetic Ms for the scalar anisotropy field or report incompatible material data. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `production_rf_uniaxial_field_uses_only_uniform_magnetic_ms` | Test signed Ku1, an air node and a nonuniform Ms refusal with and without exchange. |
+| `backends/fem/cpu/frequency_domain/production_cpu_driven_response.cpp` | `solve_frequency_gmres` | Pomiar reszty po zastosowaniu operatora. |
 | `crates/fullmag-runner/src/artifacts.rs` | `bind_mapped_equilibrium_layout` | Wspólny opis materiału i pola etapów PG-BB i RF. Test `mapped_uniform_requires_matching_pg_bb_for_both_orders`. |
 | `crates/fullmag-runner/src/frequency_response/accepted_input.rs` | `mapped_uniform_handoff_sha256` | Wiązanie stanu jednorodnego materiału i parametrów statycznych. Test `mapped_uniform_requires_matching_pg_bb_for_both_orders`. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `verify_mapped_equilibrium` | Pomiar momentu z błędem Poissona i kontrola wymiany w modelu RF. Test `mapped_uniform_rejects_nonstationary_field_aligned_input`. |
@@ -1530,6 +1687,12 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp` | `assemble_bernstein_transfer_rf_rows` | Numeracja par i momenty z jednego złożenia MFEM. Test `fem_bernstein_tangent_transfer_contract`. |
 | `backends/fem/cpu/frequency_domain/operators/bernstein_tangent_transfer.cpp` | `restrict_residual` | Sprzężenie i obrót w lokalnych ramach. Test `fem_bernstein_tangent_transfer_contract`. |
 | `backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp` | `apply_Aomega_real_split` | Znak częstości i układ zespolony. Test `fem_bernstein_tangent_transfer_contract`. |
+| `backends/fem/cpu/frequency_domain/bernstein_poisson.cpp` | `solve_bernstein_poisson_cpu` | Złożenie macierzy sprzężonej i jawne wywołanie korekcji po prawej stronie. |
+| `backends/fem/cpu/frequency_domain/operators/bernstein_mixed_cycle.cpp` | `BernsteinMixedCycle::prepare` | Budowa macierzy Galerkina i rozkładów blokowych. |
+| `backends/fem/cpu/mfem/interactions/demag_poisson_rf_blocks.cpp` | `extract_demag_poisson_rf_blocks` | Odczyt macierzy z warunkami brzegowymi i całkowanie sprzężenia. |
+| `backends/fem/tests/frequency_domain/bernstein_mixed_cycle_contract.cpp` | `void reference_cycle` | Porównanie pełnego cyklu z obliczeniem gęstym. |
+| `backends/fem/cpu/frequency_domain/production_cpu_driven_response.cpp` | `void record_moment_residual` | Kontrola reszty w normie ważonej momentem. |
+| `crates/fullmag-runner/src/frequency_response.rs` | `qualify_poisson_apply_count` | Powiązanie liczby zastosowań pola z realizacją Poissona. |
 | `backends/fem/cpu/frequency_domain/bernstein_two_level.cpp` | `solve_bernstein_two_level_cpu` | Przygotowanie przybliżonej korekty zgrubnej. Test `fem_bernstein_two_level_contract`. |
 | `backends/fem/tests/frequency_domain/bernstein_tangent_transfer_contract.cpp` | `void tangent_contract` | Weryfikacja dualności i obrotu. Test `fem_bernstein_tangent_transfer_contract`. |
 | `backends/fem/tests/frequency_domain/bernstein_two_level_contract.cpp` | `void two_level_contract` | Sprawdzenie korekty i reszty. Test `fem_bernstein_two_level_contract`. |

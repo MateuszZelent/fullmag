@@ -230,6 +230,22 @@ def response(root, point, m):
     return z
 
 
+def moment_residual(metric):
+    fields(metric, "moment residual", schema_version="fullmag.fem.frequency_response_moment_residual.v1",
+           frequency_index=0, frequency_hz=ref.freq, accepted=True)
+    check(metric["weight_source"] in ("control_moments_am2", "uniform_ms_times_volume"),
+          "unidentified moment weights")
+    count = metric["dynamic_poisson_apply_count"]
+    check(type(count) is int and count > 0 and metric["dynamic_demag_apply_count"] == count,
+          "unverified Poisson application count")
+    rhs = number(metric["rhs_w_norm"], "weighted rhs")
+    res = number(metric["residual_w_norm"], "weighted residual")
+    rel = number(metric["relative_residual_w_norm"], "relative weighted residual")
+    check(rhs > 0 and res >= 0 and 0 <= rel <= RESIDUAL_REL
+          and math.isclose(res / rhs, rel, rel_tol=2e-13), "inconsistent or excessive moment residual")
+    return dict(moment_residual=rel, rhs_w_norm=rhs, dynamic_poisson_applies=count)
+
+
 def residual(solver, point):
     """Single frequency. production_cpu_driven_response.cpp recomputes b - A*x."""
     fields(solver, "solver", status="ready", stop_reason="converged",
@@ -373,7 +389,11 @@ def validate_native(path, case, order):
            stage_kind="frequency_response", study_product="driven_response",
            status="ready", complete=True)
     point = read(root / "response/frequency_points/frequency_0000.json")
-    true = residual(read(root / "response/diagnostics/solver.v1.json"), point)
+    solver = read(root / "response/diagnostics/solver.v1.json")
+    true = residual(solver, point)
+    weighted = moment_residual(point["moment_residual"])
+    iterations = solver["total_iteration_count"]
+    check(type(iterations) is int and 0 < iterations <= 512, "invalid GMRES iteration count")
     m = m_full[mask]
     z = response(root, point, m)
 
@@ -395,6 +415,9 @@ def validate_native(path, case, order):
     expected = ref.energy(data, m)
     err_energy = abs(energy / expected - 1)
     check(err_energy <= DEMAG_REL, f"relative demag error = {err_energy:.9g}")
+    drive_sq = np.sum(v * np.sum(np.cross(m, [0., 0., 1e-3])**2, axis=1))
+    check(math.isclose(weighted["rhs_w_norm"], ref.gamma * math.sqrt(ref.Ms * drive_sq), rel_tol=1e-10),
+          "RF moment norm disagrees with independently integrated drive")
     target, diag = ref.RF(operator, m, h, v, False)
     err_z = float(norm(z - target) / norm(target))
     check(err_z <= RESPONSE_REL, f"relative complex response error = {err_z:.9g}")
@@ -405,7 +428,7 @@ def validate_native(path, case, order):
                 reference_demag_at_native_m_J=expected, demag_relative=err_energy,
                 complex_relative=err_z, true_residual=true,
                 reference_residual=diag["true_residual"], reference_volume_m3=float(volume),
-                **rf_check, **relax_check)
+                iterations=iterations, **weighted, **rf_check, **relax_check)
 
 
 if __name__ == "__main__":

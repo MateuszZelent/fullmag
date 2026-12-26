@@ -42,6 +42,10 @@ class QuadraticReferenceTests(unittest.TestCase):
                         self.assertEqual(evidence["interface_faces"], interface)
                         self.assertFalse(script.with_suffix(".zarr").exists())
             prepare(Path(name), "shell", 2, two_level=True)
+            script, _ = prepare(Path(name), "shell", 2, coupled=True)
+            self.assertIn('solver_preconditioner="bernstein_poisson"', script.read_text())
+            with self.assertRaises(ValueError):
+                prepare(Path(name), "shell", 1, coupled=True)
             with self.assertRaises(ValueError):
                 prepare(Path(name), "shell", 1, two_level=True)
 
@@ -64,6 +68,32 @@ class QuadraticReferenceTests(unittest.TestCase):
         ):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 check_two_level({**record, key: wrong})
+
+        mixed = dict(record, requested_solver_preconditioner="bernstein_poisson",
+                     resolved_solver_preconditioner="bernstein_poisson_right",
+                     bernstein_poisson_free_dofs=225, bernstein_poisson_coarse_dofs=16,
+                     bernstein_poisson_workspace_bytes=46080)
+        self.assertEqual(check_two_level(mixed, coupled=True), 7)
+        for key in ("bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
+                    "bernstein_poisson_workspace_bytes"):
+            with self.assertRaises(ValueError):
+                check_two_level({**mixed, key: 0}, coupled=True)
+        with self.assertRaises(ValueError):
+            check_two_level(record, coupled=True)
+
+    def test_moment_residual_requires_an_actual_poisson_count_and_consistent_norms(self):
+        from validate_quadratic_response import moment_residual
+        metric = dict(schema_version="fullmag.fem.frequency_response_moment_residual.v1",
+                      frequency_index=0, frequency_hz=14.263e9, accepted=True,
+                      weight_source="control_moments_am2", dynamic_demag_apply_count=12,
+                      dynamic_poisson_apply_count=12, rhs_w_norm=2., residual_w_norm=3e-10,
+                      relative_residual_w_norm=1.5e-10)
+        self.assertEqual(moment_residual(metric)["dynamic_poisson_applies"], 12)
+        for key, wrong in (("relative_residual_w_norm", 1.5e-12), ("accepted", False),
+                           ("dynamic_poisson_apply_count", 0), ("dynamic_demag_apply_count", 10),
+                           ("rhs_w_norm", float("inf")), ("weight_source", "unit")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                moment_residual({**metric, key: wrong})
 
     def test_native_map_is_a_permutation_on_magnetic_coefficients_only(self):
         from validate_quadratic_response import coefficient_map

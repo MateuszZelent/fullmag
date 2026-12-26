@@ -2090,6 +2090,7 @@ pub enum FrequencyResponsePreconditionerIR {
     Auto,
     GraphDemagCoarse,
     BernsteinTwoLevel,
+    BernsteinPoisson,
     DemagCoarse,
     BlockJacobi,
     None,
@@ -3697,6 +3698,10 @@ mod frequency_preconditioner_tests {
             serde_json::from_value::<FrequencyResponsePreconditionerIR>(key).unwrap(),
             choice
         );
+        let mixed: FrequencyResponsePreconditionerIR = serde_json::from_str(r#""bernstein_poisson""#).unwrap();
+        assert_eq!(mixed, FrequencyResponsePreconditionerIR::BernsteinPoisson);
+        assert_ne!(mixed, choice);
+        assert_eq!(serde_json::to_value(mixed).unwrap(), "bernstein_poisson");
         let absent: FrequencyResponseSolverPolicyIR = serde_json::from_str("{}").unwrap();
         assert!(absent.preconditioner.is_none());
     }

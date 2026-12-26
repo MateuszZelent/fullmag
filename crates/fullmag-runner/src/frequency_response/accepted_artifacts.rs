@@ -601,6 +601,13 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         if !residual.is_finite() || residual < 0.0 || residual > solver_relative_tolerance {
             return Err(invalid(format!("native point relative residual gate failed at index {index}")));
         }
+        let moment = native_point.moment_residual.as_ref();
+        if moment.is_some_and(|m| !m.valid_for(plan, frequency_index, expected_frequency))
+            || sweep_v1.points[index].moment_residual.as_ref() != moment
+            || sweep_v2.points[index].moment_residual.as_ref() != moment
+        {
+            return Err(invalid(format!("native moment residual metadata mismatch at index {index}")));
+        }
         validate_native_observables(&native_point, index)?;
         if sweep_v1.points[index].susceptibility_tensor != native_point.susceptibility_tensor
             || sweep_v2.points[index].susceptibility_tensor != native_point.susceptibility_tensor
@@ -633,6 +640,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             response_amplitude: native_point.response_amplitude,
             response_phase: native_point.response_phase,
             residual_l2_norm: native_point.residual_l2_norm,
+            moment_residual: moment,
             susceptibility_tensor: native_point.susceptibility_tensor,
             susceptibility_tensor_provenance: native_point.susceptibility_tensor_provenance.as_ref(),
             absorbed_power_density: native_point.absorbed_power_density,
@@ -1254,6 +1262,47 @@ struct NativeSweepV2 {
     points: Vec<NativePoint>,
 }
 
+// Only compact per-point metadata owns this optional record. Duplicating
+// it into the v3 index would shrink the available 4 KiB row budget.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeMomentResidual {
+    schema_version: String,
+    frequency_index: u64,
+    frequency_hz: f64,
+    accepted: bool,
+    weight_source: String,
+    rhs_w_norm: f64,
+    residual_w_norm: f64,
+    relative_residual_w_norm: f64,
+    dynamic_demag_apply_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dynamic_poisson_apply_count: Option<u64>,
+}
+
+impl NativeMomentResidual {
+    fn valid_for(&self, plan: &FemFrequencyResponsePlanIR, index: u64, hz: f64) -> bool {
+        let valid_source = match self.weight_source.as_str() {
+            "control_moments_am2" => true,
+            "uniform_ms_times_volume" => plan.dg0_material.is_none() && plan.material.ms_field.is_none(),
+            _ => false,
+        };
+        let poisson = plan.mesh.quadratic_geometry.is_some() && plan.enable_demag
+            && plan.demag_realization.is_some_and(|d| d.is_poisson());
+        let ratio = self.residual_w_norm / self.rhs_w_norm;
+        self.schema_version == "fullmag.fem.frequency_response_moment_residual.v1"
+            && plan.requested_device != fullmag_ir::ExecutionDevice::Gpu
+            && self.frequency_index == index && self.frequency_hz == hz && self.accepted
+            && valid_source
+            && self.rhs_w_norm.is_finite() && self.rhs_w_norm > 0.
+            && self.residual_w_norm.is_finite() && self.residual_w_norm >= 0.
+            && self.relative_residual_w_norm.is_finite() && self.relative_residual_w_norm >= 0.
+            && ratio.is_finite()
+            && (ratio - self.relative_residual_w_norm).abs() <= 16. * f64::EPSILON * ratio
+            && self.dynamic_poisson_apply_count == poisson.then_some(self.dynamic_demag_apply_count)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct NativePoint {
     #[serde(default)]
@@ -1270,6 +1319,8 @@ struct NativePoint {
     response_phase: Option<f64>,
     #[serde(default)]
     residual_l2_norm: Option<f64>,
+    #[serde(default)]
+    moment_residual: Option<NativeMomentResidual>,
     relative_residual_l2_norm: f64,
     #[serde(default)]
     susceptibility_tensor: Option<[[f64; 2]; 1]>,
@@ -1406,6 +1457,8 @@ struct CompactPointMetadata<'a> {
     response_phase: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     residual_l2_norm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moment_residual: Option<&'a NativeMomentResidual>,
     #[serde(skip_serializing_if = "Option::is_none")]
     susceptibility_tensor: Option<[[f64; 2]; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3186,6 +3239,37 @@ mod output_publication_tests {
             manifest["run_id"] = json!("run:other");
         });
         expect_error_contains(&native, &published, "run_id", default_limits());
+    }
+
+    #[test]
+    fn optional_moment_residual_cannot_replace_the_l2_gate_or_claim_poisson() {
+        let metric = json!({
+            "schema_version": "fullmag.fem.frequency_response_moment_residual.v1",
+            "frequency_index": 0, "frequency_hz": 1.0e9, "accepted": true,
+            "weight_source": "uniform_ms_times_volume",
+            "rhs_w_norm": 2., "residual_w_norm": 0.02, "relative_residual_w_norm": 0.01,
+            "dynamic_demag_apply_count": 12,
+        });
+        let mut plan = fixture_plan();
+        plan.requested_device = fullmag_ir::ExecutionDevice::Cpu;
+        let check = |value: &Value| {
+            let item: NativeMomentResidual = serde_json::from_value(value.clone()).unwrap();
+            item.valid_for(&plan, 0, 1.0e9)
+        };
+        // Its magnitude is diagnostic, not another convergence tolerance.
+        assert!(check(&metric));
+        for (key, wrong) in [
+            ("frequency_index", json!(1)), ("accepted", json!(false)),
+            ("dynamic_poisson_apply_count", json!(12)), ("rhs_w_norm", json!(0.)),
+            ("relative_residual_w_norm", json!(1e-14)),
+        ] {
+            let mut bad = metric.clone();
+            bad[key] = wrong;
+            assert!(!check(&bad));
+        }
+        let (_temp, native, published) = temp_roots();
+        rewrite_json(&native.join(POINT_PATHS[0]), |point| point["moment_residual"] = metric);
+        expect_error_contains(&native, &published, "moment residual", default_limits());
     }
 
     #[test]

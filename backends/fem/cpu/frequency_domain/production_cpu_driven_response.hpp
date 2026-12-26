@@ -4,6 +4,7 @@
 #include "frequency_domain/linearized_dynamic_pencil.hpp"
 
 #include <cstdint>
+#include <vector>
 
 namespace fullmag::fem::frequency_domain {
 
@@ -62,6 +63,26 @@ struct ProductionCpuDrivenResponseProgress {
 using ProductionCpuFrequencyDomainProgress =
     void (*)(void *user_data, const ProductionCpuDrivenResponseProgress &progress);
 
+// Private CPU diagnostic. Borrow the exact compact control order during
+// this synchronous call. The public frequency-domain C ABI is unchanged.
+struct ProductionCpuMomentResidual {
+    double rhs_w_norm = 0.;
+    double residual_w_norm = 0.;
+    double relative_residual_w_norm = 0.;
+    std::uint64_t dynamic_demag_apply_count = 0;
+    bool available = false;
+    bool accepted = false;
+};
+
+struct ProductionCpuMomentDiagnostics {
+    const double *control_moments_am2 = nullptr;
+    const double *node_volumes_m3 = nullptr;
+    double uniform_ms = 0.;
+    std::uint64_t node_count = 0;
+    const std::uint64_t *dynamic_demag_apply_count = nullptr;
+    std::vector<ProductionCpuMomentResidual> points;
+};
+
 struct ProductionCpuDrivenResponseProblem {
     std::uint64_t tangent_dof_count = 0;
     const double *frequencies_hz = nullptr;
@@ -107,6 +128,7 @@ struct ProductionCpuDrivenResponseProblem {
     // Optional canonical reference action.  When present, GMRES and every
     // recomputed residual consume this same Aomega owner.
     const LinearizedDynamicPencil *linearized_dynamic_pencil = nullptr;
+    ProductionCpuMomentDiagnostics *moment_diagnostics = nullptr;
 
     ProductionCpuDrivenResponseProblem() = default;
 

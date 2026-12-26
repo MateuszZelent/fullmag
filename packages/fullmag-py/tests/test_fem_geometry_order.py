@@ -1,5 +1,6 @@
 """Study-wide CAD geometry order survives Python, scene and IR round trips."""
 
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -86,9 +87,9 @@ class FemGeometryOrderTest(unittest.TestCase):
                 self.assertCountEqual(config["ir"]["energy_terms"], expected)
 
     def test_two_level_preconditioner_survives_scene_and_script(self):
-        for method in (None, "auto"):
-            with self.subTest(method=method):
-                request = 'solver_preconditioner="bernstein_two_level", '
+        for method, choice in product((None, "auto"), ("bernstein_two_level", "bernstein_poisson")):
+            with self.subTest(method=method, choice=choice):
+                request = f'solver_preconditioner="{choice}", '
                 if method:
                     request += 'solver_method="auto", '
                 source = SCRIPT.format(
@@ -97,20 +98,20 @@ class FemGeometryOrderTest(unittest.TestCase):
                 loaded = self.load(source)
                 scene = build_scene_document_from_builder(export_builder_draft(loaded))
                 self.assertEqual(scene["study"]["stages"][-1]["frequency_solver_preconditioner"],
-                                 "bernstein_two_level")
+                                 choice)
                 for i, script in enumerate((render_loaded_problem_as_script(loaded),
                                             render_scene_document_as_script(scene))):
                     stage = self.load(script, f"two_level_{i}.py").stages[-1]
                     ir = stage.problem.to_ir(include_geometry_assets=False)
                     self.check_ir(ir, "quadratic", 2)
                     policy = ir["study"]["solver_policy"]
-                    self.assertEqual(policy["preconditioner"], "bernstein_two_level")
+                    self.assertEqual(policy["preconditioner"], choice)
                     self.assertEqual(policy.get("method"), method)
                 for bad in ('frequencies_hz=[14.26e9, 14.27e9]', 'frequencies_hz=[14.26e9]'):
                     invalid = source.replace('frequencies_hz=[14.263e9]', bad)
                     if '14.27e9' not in bad:
                         invalid = invalid.replace('include_demag=True', 'include_demag=False')
-                    with self.assertRaisesRegex(ValueError, "bernstein_two_level"):
+                    with self.assertRaisesRegex(ValueError, choice):
                         self.load(invalid, "unsupported.py")
 
     def test_choice_is_not_coerced_or_changed_between_stages(self):

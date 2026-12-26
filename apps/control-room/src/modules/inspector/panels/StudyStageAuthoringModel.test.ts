@@ -22,7 +22,7 @@ import {
 } from "./StudyStageAuthoringModel";
 
 describe("frequency response preconditioner", () => {
-  it.each(["auto", "block_jacobi", "none", "bernstein_two_level"])(
+  it.each(["auto", "block_jacobi", "none", "bernstein_two_level", "bernstein_poisson"])(
     "preserves and edits the %s request independently of the method and restart",
     (choice) => {
       const loaded = createStudyStageDraft({
@@ -49,10 +49,10 @@ describe("frequency response preconditioner", () => {
     },
   );
 
-  it("reports incompatible two-level requests without silently changing them", () => {
+  it.each(["bernstein_two_level", "bernstein_poisson"])("reports incompatible %s requests", (solverPreconditioner) => {
     const draft = {
       ...createDefaultStudyStageDraft("frequency_response", 0),
-      includeDemag: true, solverPreconditioner: "bernstein_two_level", frequenciesHz: "14.263GHz",
+      includeDemag: true, solverPreconditioner, frequenciesHz: "14.263GHz",
       magnetostaticBc: "open", bc: "free", solverMethod: "auto",
     };
     const errors = (value: typeof draft, device = "cpu") =>

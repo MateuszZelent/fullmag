@@ -175,6 +175,7 @@ const SUPPORTED_FREQUENCY_MAGNETOSTATIC_BCS = [
 export const FREQUENCY_PRECONDITIONERS = [
   { value: "auto", label: "Auto" },
   { value: "bernstein_two_level", label: "Bernstein P2/P1 (FEM CPU)" },
+  { value: "bernstein_poisson", label: "Bernstein P2/P1 + Poisson (FEM CPU)" },
   { value: "block_jacobi", label: "Block Jacobi" },
   { value: "graph_demag_coarse", label: "Graph demag coarse grid" },
   { value: "demag_coarse", label: "Demag coarse grid" },
@@ -2279,7 +2280,7 @@ export function validateStudyStageDraft(
         FREQUENCY_PRECONDITIONERS.map(({ value }) => value), "Preconditioner",
       );
     }
-    if (draft.solverPreconditioner === "bernstein_two_level" && (
+    if ((draft.solverPreconditioner === "bernstein_two_level" || draft.solverPreconditioner === "bernstein_poisson") && (
       (execution && (execution.backend !== "fem" || execution.device !== "cpu" || execution.precision === "single")) ||
       draft.solverMethod !== "auto" || !draft.includeDemag || draft.magnetostaticBc !== "open" ||
       positiveDraftNumberList(draft.frequenciesHz, "frequency").values.length !== 1 ||

@@ -969,10 +969,60 @@ fn mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response() {
         assert_eq!(published.points.len(), 1);
         assert!(published.points[0].converged);
         assert_eq!(published.points[0].frequency_hz, 14.26e9);
+        let point = published.points[0].files.iter()
+            .find(|f| f.relative_path == "response/frequency_points/frequency_0000.json").unwrap();
+        let compact: serde_json::Value = serde_json::from_slice(&point.bytes).unwrap();
+        assert_eq!(compact["moment_residual"], result["moment_residual"]);
+        assert_eq!(compact["moment_residual"]["weight_source"], "control_moments_am2");
         // This was an independently checked provided state. No periodic
         // RelaxedInitialState provenance certificate has been issued.
         assert!(!published.equilibrium_verified);
     }
+}
+
+#[cfg(feature = "fem-gpu")]
+fn check_dg0_moment_residual(
+    p: &fullmag_ir::FemFrequencyResponsePlanIR,
+    root: &std::path::Path,
+    accepted: bool,
+) {
+    let read = |file: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(file)).unwrap()).unwrap()
+    };
+    let solver = read("response/diagnostics/solver.v1.json");
+    let file = "response/frequency_points/frequency_0000.json";
+    let record = if accepted {
+        read(file)
+    } else {
+        assert!(!root.join(file).exists(), "no field for an unconverged point");
+        assert!(!root.join("response/field_payloads.zarr/frequency_0000").exists());
+        solver.clone()
+    };
+    let metric = &record["moment_residual"];
+    assert_eq!(metric["schema_version"], "fullmag.fem.frequency_response_moment_residual.v1");
+    assert_eq!(metric["weight_source"], "control_moments_am2");
+    assert_eq!(metric["frequency_index"], 0);
+    assert_eq!(metric["frequency_hz"], p.frequencies_hz.values_hz[0]);
+    assert_eq!(metric["accepted"], accepted);
+    let count = metric["dynamic_poisson_apply_count"].as_u64().unwrap();
+    // This single open point uses the fused real-split pencil, no pilot.
+    assert!(count > 0);
+    assert_eq!(metric["dynamic_demag_apply_count"], count);
+    assert_eq!(count, 2 * solver["operator_apply_count"].as_u64().unwrap());
+    let payload = super::build_native_production_cpu_payload(p).unwrap();
+    let w = payload.magnetic_moments_am2.as_ref().unwrap();
+    let expected = payload.drive_tangent_real.iter().zip(&payload.drive_tangent_imag)
+        .enumerate().map(|(i, (&a, &b))| w[i / 2] * (a*a + b*b)).sum::<f64>().sqrt();
+    let rhs = metric["rhs_w_norm"].as_f64().unwrap();
+    let r = metric["residual_w_norm"].as_f64().unwrap();
+    let ratio = metric["relative_residual_w_norm"].as_f64().unwrap();
+    assert!((rhs / expected - 1.).abs() < 1e-13);
+    assert!(ratio >= 0. && (r / rhs - ratio).abs() <= 2e-15 * ratio);
+    let euclidean = record["relative_residual_l2_norm"].as_f64().unwrap();
+    let condition = (w.iter().copied().fold(0., f64::max)
+        / w.iter().copied().fold(f64::INFINITY, f64::min)).sqrt();
+    assert!(ratio <= euclidean * condition * (1. + 1e-12));
+    assert!(euclidean <= ratio * condition * (1. + 1e-12));
 }
 
 #[cfg(feature = "fem-gpu")]
@@ -1010,6 +1060,7 @@ fn mapped_dg0_response_matches_dense_gilbert_fields_and_absorption() {
             ).expect("mapped two-material native RF");
             assert_eq!(run.result.status, crate::types::RunStatus::Completed);
             assert_eq!(run.provenance.execution_engine, "native_fem.frequency_domain.production_cpu");
+            check_dg0_moment_residual(&p, root.path(), true);
             let point: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(root.path().join("response/frequency_points/frequency_0000.json")).unwrap(),
             ).unwrap();
@@ -1040,6 +1091,17 @@ fn mapped_dg0_response_matches_dense_gilbert_fields_and_absorption() {
             }
             assert!((error/norm).sqrt() < 2e-7, "P{order} error {}", (error/norm).sqrt());
         }
+
+        // Exhaust the budget after one step. The solver must report the
+        // true residual of the rejected point without publishing a wave.
+        let policy = p.solver_policy.as_mut().unwrap();
+        policy.max_iterations = Some(1);
+        policy.restart_iterations = Some(1);
+        let root = tempfile::tempdir().unwrap();
+        assert!(super::try_execute_fem_frequency_response_native_production_cpu(
+            &p, None, Some(false), root.path(), None, &mut None, &None,
+        ).is_err());
+        check_dg0_moment_residual(&p, root.path(), false);
     }
 }
 
@@ -1093,6 +1155,10 @@ fn bernstein_two_level_carries_mfem_edges_and_real_gmres_proof() {
                     payload.magnetic_node_indices[b as usize] as u32], expected);
     }
     let mut unsupported = plan.clone();
+    unsupported.solver_policy.as_mut().unwrap().preconditioner = Some(Pc::BernsteinPoisson);
+    assert!(super::frequency_response_solver_method_rejection_reason(&unsupported)
+        .unwrap().contains("one uniform magnetic material"));
+    unsupported = plan.clone();
     unsupported.fe_order = 1;
     assert!(super::frequency_response_solver_method_rejection_reason(&unsupported).is_some());
     unsupported = plan.clone();
@@ -1149,9 +1215,28 @@ fn bernstein_two_level_rejects_missing_or_inconsistent_execution_proof() {
         let mut runtime = super::resolve_native_frequency_response_solver_provenance(
             &json, "production_cpu_host_gmres",
         );
-        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6)
+        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, false)
+    };
+    let coupled = |value: &serde_json::Value| {
+        let json = value.to_string();
+        let mut runtime = super::resolve_native_frequency_response_solver_provenance(
+            &json, "production_cpu_host_gmres",
+        );
+        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, true)
     };
     assert!(check(&d).is_ok());
+    assert!(coupled(&d).is_err());
+    let mut v5 = d.clone();
+    v5["requested_solver_preconditioner"] = "bernstein_poisson".into();
+    v5["krylov_preconditioner_kind"] = "bernstein_poisson_right".into();
+    assert!(coupled(&v5).is_err());
+    v5["bernstein_poisson_free_dofs"] = 20.into();
+    v5["bernstein_poisson_coarse_dofs"] = 7.into();
+    v5["bernstein_poisson_workspace_bytes"] = 16384.into();
+    assert!(coupled(&v5).is_ok());
+    assert!(check(&v5).is_err());
+    v5["bernstein_poisson_coarse_dofs"] = 21.into();
+    assert!(coupled(&v5).is_err());
     assert!(check(&serde_json::json!({})).is_err());
     d["bernstein_active_edges"] = 5.into();
     assert!(check(&d).is_err());

@@ -7,6 +7,14 @@
 
 namespace fullmag::fem::frequency_domain {
 
+// Common admission for both explicit open Bernstein RF variants.
+FrequencyDomainStatus validate_bernstein_rf_space(
+    const ProductionCpuDrivenResponseProblem &problem,
+    const DrivenFrequencyResponseSolveRequest &request,
+    const std::vector<double> &diagonal,
+    const BernsteinTangentTransfer &transfer,
+    double &omega, char error[128]) noexcept;
+
 // Explicit one-point open magnetic CPU solve. The problem must already
 // carry its physical LinearizedDynamicPencil. Pass the diagonal of the
 // native effective-field model (including local longitudinal and exchange

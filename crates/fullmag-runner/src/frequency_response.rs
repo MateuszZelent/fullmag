@@ -85,6 +85,8 @@ const ABI_PRECONDITIONER_BLOCK_JACOBI: u32 = 4;
 const ABI_PRECONDITIONER_NONE: u32 = 5;
 #[cfg(any(feature = "fem-gpu", test))]
 const ABI_PRECONDITIONER_BERNSTEIN_TWO_LEVEL: u32 = 6;
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_PRECONDITIONER_BERNSTEIN_POISSON: u32 = 7;
 
 #[cfg(any(feature = "fem-gpu", test))]
 const ABI_GPU_DEMAG_MODE_DEVICE: u32 = 1;
@@ -109,6 +111,8 @@ const _: () = {
     assert!(ABI_PRECONDITIONER_NONE == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE);
     assert!(ABI_PRECONDITIONER_BERNSTEIN_TWO_LEVEL
         == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL);
+    assert!(ABI_PRECONDITIONER_BERNSTEIN_POISSON
+        == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON);
     assert!(ABI_GPU_DEMAG_MODE_DEVICE == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE);
     assert!(
         ABI_GPU_DEMAG_MODE_HYBRID_CPU_POISSON
@@ -144,6 +148,9 @@ fn frequency_response_preconditioner_abi_code(
         fullmag_ir::FrequencyResponsePreconditionerIR::None => ABI_PRECONDITIONER_NONE,
         fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel => {
             ABI_PRECONDITIONER_BERNSTEIN_TWO_LEVEL
+        }
+        fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson => {
+            ABI_PRECONDITIONER_BERNSTEIN_POISSON
         }
     }
 }
@@ -239,6 +246,7 @@ fn frequency_response_preconditioner_name(
         fullmag_ir::FrequencyResponsePreconditionerIR::BlockJacobi => "block_jacobi",
         fullmag_ir::FrequencyResponsePreconditionerIR::None => "none",
         fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel => "bernstein_two_level",
+        fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson => "bernstein_poisson",
     }
 }
 
@@ -284,8 +292,14 @@ fn resolved_frequency_response_solver_method_name(
 }
 
 fn requests_bernstein_two_level(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> bool {
+    use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
+    matches!(plan.solver_policy.as_ref().and_then(|p| p.preconditioner),
+             Some(Pc::BernsteinTwoLevel | Pc::BernsteinPoisson))
+}
+
+fn requests_bernstein_poisson(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> bool {
     plan.solver_policy.as_ref().and_then(|p| p.preconditioner)
-        == Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel)
+        == Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson)
 }
 
 // Run before the coupled/periodic/GPU dispatch too. The full mapped-P2
@@ -297,7 +311,11 @@ fn bernstein_two_level_rejection(
     if !requests_bernstein_two_level(plan) {
         return None;
     }
-    let reason = if plan.solver_policy.as_ref().and_then(|p| p.method)
+    let coupled = requests_bernstein_poisson(plan);
+    let kind = if coupled { "bernstein_poisson" } else { "bernstein_two_level" };
+    let reason = if coupled && plan.dg0_material.is_some() {
+        "requires one uniform magnetic material"
+    } else if plan.solver_policy.as_ref().and_then(|p| p.method)
         .is_some_and(|m| m != fullmag_ir::FrequencyResponseSolverMethodIR::Auto)
     {
         "requires solver_method=auto for production_cpu_host_gmres"
@@ -328,7 +346,7 @@ fn bernstein_two_level_rejection(
     } else {
         return None;
     };
-    Some(format!("solver_preconditioner=bernstein_two_level {reason}. fallback=none"))
+    Some(format!("solver_preconditioner={kind} {reason}. fallback=none"))
 }
 
 fn frequency_response_solver_method_rejection_reason(
@@ -1863,9 +1881,15 @@ fn verify_bernstein_two_level_provenance(
     native_diagnostics: &str,
     rows: usize,
     edges: usize,
+    coupled: bool,
 ) -> Result<(), RunError> {
+    let (requested, resolved) = if coupled {
+        ("bernstein_poisson", "bernstein_poisson_right")
+    } else {
+        ("bernstein_two_level", "bernstein_p2_p1_gs_right")
+    };
     let invalid = || RunError {
-        message: "Missing or inconsistent native proof of bernstein_two_level right GMRES. fallback=none".into(),
+        message: format!("Missing or inconsistent native proof of {requested} right GMRES. fallback=none"),
     };
     let vertices = rows.checked_sub(edges).ok_or_else(invalid)?;
     let d: serde_json::Value = serde_json::from_str(native_diagnostics).map_err(|_| invalid())?;
@@ -1873,8 +1897,8 @@ fn verify_bernstein_two_level_provenance(
         || runtime.resolved_solver_method != "production_cpu_host_gmres"
         || d["requested_execution_lane"] != "production_cpu"
         || d["krylov_solver"] != "gmres"
-        || d["requested_solver_preconditioner"] != "bernstein_two_level"
-        || d["krylov_preconditioner_kind"] != "bernstein_p2_p1_gs_right"
+        || d["requested_solver_preconditioner"] != requested
+        || d["krylov_preconditioner_kind"] != resolved
         || d["preconditioning_side"] != "right"
         || d["krylov_preconditioner_applied"] != true
         || d["right_preconditioner_apply_count"].as_u64().unwrap_or(0) == 0
@@ -1884,6 +1908,19 @@ fn verify_bernstein_two_level_provenance(
         || d["bernstein_active_edges"].as_u64() != Some(edges as u64)
     {
         return Err(invalid());
+    }
+    if coupled {
+        for key in ["bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
+                    "bernstein_poisson_workspace_bytes"] {
+            if d[key].as_u64().unwrap_or(0) == 0 { return Err(invalid()); }
+        }
+        if d["bernstein_poisson_free_dofs"].as_u64() < d["bernstein_poisson_coarse_dofs"].as_u64() {
+            return Err(invalid());
+        }
+        for key in ["bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
+                    "bernstein_poisson_workspace_bytes"] {
+            runtime.extra_fields.insert(key.to_owned(), d[key].clone());
+        }
     }
     for key in ["requested_solver_preconditioner", "preconditioning_side",
                 "bernstein_coarse_vertices", "bernstein_active_edges",
@@ -1960,6 +1997,34 @@ fn patch_frequency_response_solver_diagnostics(
     )
 }
 
+// The C++ callback is generic. Give its real-vector count Poisson
+// semantics only after the mapped backend has verified the realization.
+#[cfg(any(feature = "fem-gpu", test))]
+fn qualify_poisson_apply_count(
+    document: &mut serde_json::Value,
+    preflight: Option<&serde_json::Value>,
+) -> bool {
+    let realization = preflight
+        .and_then(|v| v.pointer("/mapped_equilibrium/demag_realization"))
+        .and_then(serde_json::Value::as_str);
+    if !matches!(realization, Some("poisson_dirichlet" | "poisson_robin")) {
+        return false;
+    }
+    let Some(metric) = document.get_mut("moment_residual").and_then(serde_json::Value::as_object_mut) else {
+        return false;
+    };
+    if metric.get("schema_version").and_then(serde_json::Value::as_str)
+        != Some("fullmag.fem.frequency_response_moment_residual.v1")
+    {
+        return false;
+    }
+    let Some(count) = metric.get("dynamic_demag_apply_count").and_then(serde_json::Value::as_u64) else {
+        return false;
+    };
+    metric.insert("dynamic_poisson_apply_count".into(), serde_json::Value::from(count));
+    true
+}
+
 #[cfg(any(feature = "fem-gpu", test))]
 fn patch_frequency_response_solver_diagnostics_with_native_provenance(
     output_dir: &Path,
@@ -1996,6 +2061,7 @@ fn patch_frequency_response_solver_diagnostics_with_native_provenance(
         let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let mut changed = patch_residual_consistency_fields(&mut value);
+        changed |= qualify_poisson_apply_count(&mut value, input_preflight);
         if let Some(input_preflight) = input_preflight {
             if path.ends_with("response/diagnostics/solver.v1.json")
                 || path.ends_with("response/diagnostics.v1.json")
@@ -2182,6 +2248,7 @@ fn patch_frequency_response_sweep_point_consistency(output_dir: &Path) -> std::i
                 "residual_l2_norm",
                 "relative_residual_l2_norm",
                 "residual_source",
+                "moment_residual",
             ] {
                 let Some(point_value) = point_artifact.get(key) else {
                     continue;
@@ -2676,6 +2743,23 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     } else {
         None
     };
+    // Prepare the compact map before lending the provider to the native callbacks.
+    // V5 only borrows its backend during synchronous matrix extraction.
+    let coupled_backend = if requests_bernstein_poisson(plan) {
+        let provider = demag_tangent_provider.as_mut().ok_or_else(|| RunError {
+            message: "bernstein_poisson requires the mapped Poisson provider. fallback=none".into(),
+        })?;
+        if provider.mapped_equilibrium.is_none() ||
+            provider.magnetic_node_indices != payload.magnetic_node_indices {
+            return Err(RunError {
+                message: "Unverified Poisson state or mismatched compact support. fallback=none".into(),
+            });
+        }
+        Some((provider.backend.borrowed_rf_poisson_handle(),
+              provider.magnetic_node_indices.iter().map(|&i| i as u64).collect::<Vec<_>>()))
+    } else {
+        None
+    };
     let demag_tangent_provider_user_data = demag_tangent_provider
         .as_mut()
         .map_or(std::ptr::null_mut(), |provider| {
@@ -2801,6 +2885,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 p1_cpu_rows: payload.p1_cpu_rows.as_ref().zip(static_h_eff_parallel_a_per_m.as_deref())
                     .map(|(rows, field)| OpenCpuResponseRows {
                         bernstein_edges: payload.bernstein_transfer.as_ref().map(|m| m.edges.as_slice()),
+                        poisson_backend: coupled_backend.as_ref().map(|(h, map)| (*h, map.as_slice())),
                         moments_am2: payload.magnetic_moments_am2.as_deref(),
                         scales: &rows.exchange_row_scale,
                         longitudinal: field,
@@ -2855,6 +2940,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
             &native_result.diagnostics_json,
             payload.magnetic_node_indices.len(),
             map.edges.len(),
+            requests_bernstein_poisson(plan),
         )?;
     }
     patch_frequency_response_solver_diagnostics_with_native_provenance(
@@ -3130,6 +3216,8 @@ fn frequency_domain_json_f64(json: &str, key: &str) -> Option<f64> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OpenCpuResponseRows<'a> {
     pub bernstein_edges: Option<&'a [[u32; 2]]>,
+    #[cfg(feature = "fem-gpu")]
+    pub poisson_backend: Option<(*mut ffi::fullmag_fem_backend, &'a [u64])>,
     pub moments_am2: Option<&'a [f64]>,
     pub scales: &'a [f64],
     pub longitudinal: &'a [f64],
@@ -3252,6 +3340,7 @@ fn verify_mapped_equilibrium(
         })?;
     Ok(serde_json::json!({
         "max_torque_apm": measured,
+        "demag_realization": plan.demag_realization,
         "poisson_upper_apm": upper,
         "exchange_discrepancy_apm": discrepancy,
         "upper_apm": upper + discrepancy,
@@ -7349,6 +7438,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(output_dir);
+    }
+
+    #[test]
+    fn mapped_poisson_counter_requires_verified_operator_and_native_measurement() {
+        let mut point = serde_json::json!({"moment_residual": {
+            "schema_version": "fullmag.fem.frequency_response_moment_residual.v1",
+            "dynamic_demag_apply_count": 16,
+        }});
+        let mut preflight = serde_json::json!({});
+        assert!(!super::qualify_poisson_apply_count(&mut point, Some(&preflight)));
+        preflight["mapped_equilibrium"] = serde_json::json!({"demag_realization": "fredkin_koehler"});
+        assert!(!super::qualify_poisson_apply_count(&mut point, Some(&preflight)));
+        assert!(point["moment_residual"].get("dynamic_poisson_apply_count").is_none());
+        preflight["mapped_equilibrium"]["demag_realization"] = serde_json::json!("poisson_dirichlet");
+        let mut legacy = serde_json::json!({"operator_apply_count": 19});
+        assert!(!super::qualify_poisson_apply_count(&mut legacy, Some(&preflight)));
+        assert!(super::qualify_poisson_apply_count(&mut point, Some(&preflight)));
+        assert_eq!(point["moment_residual"]["dynamic_poisson_apply_count"], 16);
+        assert!(legacy.get("moment_residual").is_none());
     }
 
     #[test]

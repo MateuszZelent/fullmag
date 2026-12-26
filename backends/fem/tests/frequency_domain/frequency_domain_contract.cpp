@@ -7271,6 +7271,77 @@ void full_coupled_field_split_prototype_improves_residual_and_reuses_poisson_set
         "256-iteration field-split solve reports Poisson reuse applications");
 }
 
+void production_cpu_reports_per_point_moment_norm_without_changing_gmres()
+{
+    // One GMRES step for diag(1,1,2,2), M=0 gives x=0.6 b and
+    // r=(0.4 b_0, -0.2 b_1) in node blocks. Each |b_i|^2 is 2.
+    const double frequencies[] = {1., 2.};
+    const double stiffness[] = {1., 1., 2., 2.};
+    const double mass[] = {0., 0., 0., 0.};
+    double real[] = {1., 0., 1., 0.};
+    double imag[] = {0., 1., 0., -1.};
+    double moments[] = {1.e-22, 9.e-22};
+    DiagonalProductionOperator op{stiffness, mass, 4};
+    op.stiffness_call_count = 11; // unrelated work before the sweep
+    fd::ProductionCpuMomentDiagnostics metrics{};
+    metrics.control_moments_am2 = moments;
+    metrics.node_count = 2;
+    metrics.dynamic_demag_apply_count = &op.stiffness_call_count;
+    fd::ProductionCpuDrivenResponseProblem problem{};
+    problem.tangent_dof_count = 4;
+    problem.frequencies_hz = frequencies;
+    problem.frequency_count = 2;
+    problem.drive_real = real;
+    problem.drive_imag = imag;
+    problem.apply_stiffness = apply_diagonal_stiffness;
+    problem.apply_mass = apply_diagonal_mass;
+    problem.operator_user_data = &op;
+    problem.max_iterations = problem.restart_iterations = 1;
+    problem.relative_tolerance = .25;
+    problem.moment_diagnostics = &metrics;
+    fd::ProductionCpuDrivenResponseResult result{};
+    const auto solve = [&]() { return fd::solve_production_cpu_driven_response(problem, &result); };
+    check(solve() == fd::FrequencyDomainStatus::solve_error && !result.completed_frequency_count,
+          "a small W residual must not accept a point rejected in L2");
+    const auto first = metrics.points.at(0);
+    check(first.available && !first.accepted && first.dynamic_demag_apply_count == 4 &&
+          !metrics.points.at(1).available && op.stiffness_call_count == 15 &&
+          std::abs(first.rhs_w_norm / std::sqrt(20.e-22) - 1.) < 1.e-14 &&
+          std::abs(first.residual_w_norm / std::sqrt(1.04e-22) - 1.) < 1.e-14 &&
+          std::abs(first.relative_residual_w_norm - std::sqrt(.052)) < 1.e-14,
+          "the rejected point reports its recomputed complex moment norm without an extra apply");
+
+    for (double &x : real) x *= -3.;
+    for (double &x : imag) x *= -3.;
+    check(solve() == fd::FrequencyDomainStatus::solve_error &&
+          std::abs(metrics.points.at(0).residual_w_norm / first.residual_w_norm - 3.) < 1.e-14 &&
+          std::abs(metrics.points.at(0).relative_residual_w_norm - first.relative_residual_w_norm) < 1.e-14,
+          "rescaling the complex drive scales the absolute norm but not its relative error");
+    const auto before = op.stiffness_call_count;
+    const double volumes[] = {9.e-28, 1.e-28};
+    metrics.control_moments_am2 = nullptr;
+    metrics.node_volumes_m3 = volumes;
+    metrics.uniform_ms = 1.e6;
+    problem.relative_tolerance = .33;
+    check(solve() == fd::FrequencyDomainStatus::ok && result.completed_frequency_count == 2,
+          "a larger W residual must not reject a point accepted in L2");
+    for (const auto &point : metrics.points) {
+        check(point.available && point.accepted &&
+              std::abs(point.rhs_w_norm / first.rhs_w_norm - 3.) < 1.e-14 &&
+              std::abs(point.relative_residual_w_norm - std::sqrt(.148)) < 1.e-14,
+              "uniform Ms times V weights both components of the scaled complex drive");
+    }
+    check(metrics.points.at(0).dynamic_demag_apply_count == 4 &&
+          metrics.points.at(1).dynamic_demag_apply_count == 2 && op.stiffness_call_count == before + 6,
+          "the second point verifies the warm start without charging earlier applications");
+    metrics.uniform_ms = 0.;
+    check(solve() == fd::FrequencyDomainStatus::ok && !metrics.points.at(0).available,
+          "invalid moments cannot reuse a previous metric or fall back to Euclidean weights");
+    problem.moment_diagnostics = nullptr;
+    check(solve() == fd::FrequencyDomainStatus::ok && result.total_iteration_count == 1,
+          "the original solver path is unchanged without a diagnostic request");
+}
+
 void production_cpu_matrix_free_solver_skips_zero_initial_residual_operator()
 {
     constexpr double one_over_two_pi_hz = 0.15915494309189535;
@@ -18568,6 +18639,7 @@ int main()
     modal_basis_completeness_certificate_gates_modal_response_use();
     full_coupled_field_split_prototype_improves_residual_and_reuses_poisson_setup();
     production_cpu_matrix_free_solver_solves_diagonal_harmonic_response();
+    production_cpu_reports_per_point_moment_norm_without_changing_gmres();
     production_cpu_matrix_free_solver_skips_zero_initial_residual_operator();
     production_cpu_matrix_free_solver_solves_complex_drive();
     production_cpu_matrix_free_solver_counts_complex_operator_path();
@@ -18708,5 +18780,6 @@ int main()
     dynamic_field_drive_projection_accepts_zero_physical_drive_with_warning();
     dynamic_field_drive_projection_treats_missing_imaginary_buffers_as_zero();
     excitation_rejects_zero_tangent_drive();
+    std::puts("PASS: fem_frequency_domain_contract");
     return 0;
 }

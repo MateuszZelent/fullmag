@@ -9516,17 +9516,19 @@ pub(crate) fn plan_fem_frequency_response(
                 .to_string(),
         );
     }
-    let bernstein_two_level = solver_policy.as_ref().is_some_and(|policy| {
-        policy.preconditioner == Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel)
-    });
-    if bernstein_two_level
+    let bernstein_kind = match solver_policy.as_ref().and_then(|p| p.preconditioner) {
+        Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel) => Some("bernstein_two_level"),
+        Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson) => Some("bernstein_poisson"),
+        _ => None,
+    };
+    if bernstein_kind.is_some()
         && (!magnetic_p2 || frequencies_hz.values_hz.len() != 1 || !operator.include_demag
             || solver_policy.as_ref().and_then(|policy| policy.method)
                 .is_some_and(|method| method != fullmag_ir::FrequencyResponseSolverMethodIR::Auto))
     {
         errors.push(
-            "bernstein_two_level requires CPU double P2, auto, one frequency and open demagnetization. fallback=none"
-                .into(),
+            format!("{} requires CPU double P2, auto, one frequency and open demagnetization. fallback=none",
+                bernstein_kind.unwrap_or_default()),
         );
     }
     if let Some(method) = solver_policy.as_ref().and_then(|policy| policy.method) {
@@ -9730,7 +9732,12 @@ pub(crate) fn plan_fem_frequency_response(
     let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
     };
-    if bernstein_two_level
+    if bernstein_kind == Some("bernstein_poisson") && problem.magnets.len() != 1 {
+        return Err(PlanError { reasons: vec![
+            "bernstein_poisson requires one uniform magnetic material. fallback=none".into(),
+        ] });
+    }
+    if bernstein_kind.is_some()
         && (eigen.mesh.quadratic_geometry.is_none()
             || !eigen.enable_exchange
             || !eigen.enable_demag
@@ -9738,8 +9745,8 @@ pub(crate) fn plan_fem_frequency_response(
             || !eigen.mesh.element_markers.contains(&0))
     {
         return Err(PlanError { reasons: vec![
-            "bernstein_two_level requires mapped tetrahedra, exchange and a shared Poisson airbox. fallback=none"
-                .into(),
+            format!("{} requires mapped tetrahedra, exchange and a shared Poisson airbox. fallback=none",
+                bernstein_kind.unwrap_or_default()),
         ] });
     }
     let dg0_material = if eigen.mesh.quadratic_geometry.is_some() && problem.magnets.len() > 1 {

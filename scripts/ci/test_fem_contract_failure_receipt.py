@@ -78,6 +78,8 @@ class FemContractFailureReceiptTests(unittest.TestCase):
             "fem_relaxation_operator_contract",
             "fem_bernstein_tangent_transfer_contract",
             "fem_bernstein_two_level_contract",
+            "fem_bernstein_mixed_cycle_contract",
+            "fem_frequency_domain_contract",
             "fem_pgbb_sphere_chord_contract",
             "fem_ni_prism_pgbb_contract",
             "fem_stage_completion_contract",

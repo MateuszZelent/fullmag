@@ -1490,12 +1490,17 @@ fn solve_native_driven_frequency_response_impl(
     } else {
         None
     };
-    let two_level = request.preconditioner_variant
+    let coupled = request.preconditioner_variant
+        == Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON);
+    let two_level = coupled || request.preconditioner_variant
         == Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL);
+    if coupled != p1_cpu_rows.is_some_and(|r| r.poisson_backend.is_some()) {
+        return Err("Poisson backend and explicit P2 correction request must agree. fallback=none".into());
+    }
     if two_level != p1_cpu_rows.is_some_and(|r| r.bernstein_edges.is_some()) {
         return Err("bernstein_two_level requires its compact MFEM map and explicit selection. fallback=none".into());
     }
-    // Keep uniform W owned here until the synchronous v4 call returns. DG0
+    // Keep uniform W owned here until the synchronous v4/v5 call returns. DG0
     // borrows the actual quadrature moments, never W reconstructed from W/V.
     let transfer = if two_level {
         use std::borrow::Cow;
@@ -1993,12 +1998,26 @@ fn solve_native_driven_frequency_response_impl(
         if let Some(rows) = p1_cpu_rows {
             if let Some((nv, edges, volumes, moments, norm_sq)) = transfer {
                 // [u32; 2] has no padding. The ABI counts u32 scalars.
-                ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
-                    &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
-                    rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
-                    rows.scales.len() as u64, 2, 2, nv, edges.as_ptr().cast::<u32>(),
-                    2 * edges.len() as u64, norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
-                )
+                if let Some((backend, indices)) = rows.poisson_backend {
+                    if backend.is_null() || indices.len() != rows.scales.len() ||
+                        indices.windows(2).any(|p| p[0] >= p[1]) || dg0_measures.is_some() {
+                        return Err("Invalid mapped RF Poisson backend or support. fallback=none".into());
+                    }
+                    ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v5(
+                        &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                        rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
+                        rows.scales.len() as u64, 2, 2, nv, edges.as_ptr().cast::<u32>(),
+                        2 * edges.len() as u64, backend, indices.as_ptr(), indices.len() as u64,
+                        norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                    )
+                } else {
+                    ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
+                        &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                        rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
+                        rows.scales.len() as u64, 2, 2, nv, edges.as_ptr().cast::<u32>(),
+                        2 * edges.len() as u64, norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                    )
+                }
             } else if let (Some((volumes, moments)), Some(norm_sq)) = (dg0_measures, rows.field_norm_sq_a2_m) {
                 ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
                     &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
@@ -2043,6 +2062,11 @@ fn solve_native_driven_frequency_response_impl(
 
 #[cfg(feature = "fem-gpu")]
 impl super::NativeFemBackend {
+    /// Borrowed for the current synchronous driven response call only.
+    pub(crate) fn borrowed_rf_poisson_handle(&mut self) -> *mut ffi::fullmag_fem_backend {
+        self.handle
+    }
+
     pub(crate) fn export_demag_poisson_sparse_blocks_raw(
         &mut self,
     ) -> Result<ffi::fullmag_fem_demag_poisson_sparse_blocks, crate::types::RunError> {

@@ -84,12 +84,12 @@ def file_hash(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def prepare(directory: Path, case: str, order: int, *, two_level=False):
+def prepare(directory: Path, case: str, order: int, *, two_level=False, coupled=False):
     from fullmag.meshing.gmsh_bridge import MeshData
     from fullmag.meshing._quadratic_mesh import QuadraticGeometry
     from fullmag.meshing.persistence import load_mesh_artifact, save_mesh_artifact
 
-    if order not in (1, 2) or (two_level and order != 2):
+    if order not in (1, 2) or ((two_level or coupled) and order != 2) or (two_level and coupled):
         raise ValueError("The two-level control is specific to P2")
     x, cells, nt, edges = grid(case)
     f, interfaces = surfaces(cells, nt)
@@ -101,7 +101,8 @@ def prepare(directory: Path, case: str, order: int, *, two_level=False):
         facet_roles=["exterior"]*len(f) + ["material_interface"]*len(interfaces),
         quadratic_geometry=shape,
     )
-    stem = f"{case}_q2_fixed_p{order}" + ("_two_level" if two_level else "")
+    choice = "bernstein_poisson" if coupled else "bernstein_two_level" if two_level else ""
+    stem = f"{case}_q2_fixed_p{order}" + ("_poisson" if coupled else "_two_level" if two_level else "")
     target = directory / stem
     target.mkdir()
     artifact = target / f"{case}-q2.fullmag-mesh"
@@ -123,7 +124,7 @@ def prepare(directory: Path, case: str, order: int, *, two_level=False):
     script.write_text(SCRIPT.format(
         case=case, angle=0. if case == "ball" else 45., order=order, digest=file_hash(artifact),
         mesh_name=artifact.name, stem=stem, shape=BALL_SHAPE if case == "ball" else SHELL_SHAPE,
-        preconditioner='\n    solver_preconditioner="bernstein_two_level",' if two_level else "",
+        preconditioner=f'\n    solver_preconditioner="{choice}",' if choice else "",
     ), encoding="utf-8")
     # Exercise both public IR stages before submitting to the separate CLI process.
     study = runpy.run_path(str(script))["study"]

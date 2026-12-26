@@ -139,7 +139,7 @@ study.stages.add_frequency_response(
 | `FrequencyResponse.mechanical_damping_policy` | `str \| None` | `None` | $1$ | `ignore` or `include` with `include_mechanics=True` | Treatment of mechanical damping | Coupled FEM | `mechanical_damping_policy` |
 | `FrequencyResponse.dynamics` | `LLG` | `LLG()` | mixed | Typed `LLG` dynamics contract | Gyromagnetic ratio and reference dynamics contract | FEM CPU/GPU | `dynamics` |
 | `FrequencyResponseSolverPolicy.method` | `str \| None` | `None` | $1$ | One of `auto`, `dense_reference`, `schur_reduced`, `cpu_sparse_direct`, `gpu_sparse_direct`, `full_coupled_field_split`, `modal_reduced`, `gpu_operator_host_krylov`, `gpu_device_krylov` | Requested linear solver lane (`gpu_sparse_direct` selects factor-once GPU `cuDSS`) | FEM CPU/GPU | `solver_policy.method` |
-| `FrequencyResponseSolverPolicy.preconditioner` | `str \| None` | `None` | $1$ | One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level` (FEM CPU only) | Requested Krylov preconditioner | FEM CPU/GPU | `solver_policy.preconditioner` |
+| `FrequencyResponseSolverPolicy.preconditioner` | `str \| None` | `None` | $1$ | One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson` (Bernstein options on FEM CPU only) | Requested Krylov preconditioner | FEM CPU/GPU | `solver_policy.preconditioner` |
 | `FrequencyResponseSolverPolicy.rtol` | `float \| None` | `None` | $1$ | Finite and positive | Relative algebraic residual tolerance | FEM CPU/GPU | `solver_policy.rtol` |
 | `FrequencyResponseSolverPolicy.max_iterations` | `int \| None` | `None` | $1$ | Positive integer | Maximum Krylov iterations per frequency | FEM CPU/GPU | `solver_policy.max_iterations` |
 | `FrequencyResponseSolverPolicy.restart_iterations` | `int \| None` | `None` | $1$ | Positive integer $\le$ `max_iterations` | GMRES/FGMRES restart subspace dimension | FEM CPU/GPU | `solver_policy.restart_iterations` |
@@ -164,8 +164,24 @@ stop before accepting a solution.
 The right preconditioner combines a local correction with a correction
 on the P1 tangent space. GMRES checks the residual of the full P2
 operator. Keep the original residual target when comparing runs.
-Check for `bernstein_p2_p1_gs_right`, a positive
-`right_preconditioner_apply_count` and a converged residual.
+To include the dynamic scalar potential in the correction, select
+**Bernstein P2/P1 + Poisson (FEM CPU)** or set
+`solver_preconditioner="bernstein_poisson"` on the same stage.
+This experimental variant solves overlapping local systems on each
+magnetic vertex and its incident edges. The coarse correction also
+includes the potential in air. The two options use the same physical
+operator. The coupled variant needs additional memory for the sparse
+matrices and local factors. It rejects a missing or inconsistent
+Poisson operator and does not change the solver on failure.
+
+Check the recorded `resolved_solver_preconditioner` for
+`bernstein_p2_p1_gs_right` or `bernstein_poisson_right`, respectively.
+Require a positive `right_preconditioner_apply_count` and a converged
+residual. For mapped CPU solves inspect `moment_residual` in the
+frequency point. Its `relative_residual_w_norm` weights each pair of
+tangent components by the nodal magnetic moment. Its
+`dynamic_poisson_apply_count` counts real operator calls, including
+the final residual check. A rejected point provides diagnostics only.
 Measure run time, memory and phase at the same frequency on the same
 mesh before drawing conclusions about performance or accuracy.
 

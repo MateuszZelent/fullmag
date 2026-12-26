@@ -249,6 +249,7 @@ SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS = {
     "auto",
     "graph_demag_coarse",
     "bernstein_two_level",
+    "bernstein_poisson",
     "demag_coarse",
     "block_jacobi",
     "none",
@@ -3226,13 +3227,13 @@ class FrequencyResponse:
         ):
             raise TypeError("solver_policy must be FrequencyResponseSolverPolicy")
         if (self.solver_policy is not None
-                and self.solver_policy.preconditioner == "bernstein_two_level"
+                and self.solver_policy.preconditioner in ("bernstein_two_level", "bernstein_poisson")
                 and (self.solver_policy.method not in (None, "auto")
                      or len(normalized_freqs) != 1 or not self.include_demag
                      or self.include_mechanics or self.excitation_spatial_profile is not None
                      or sw_bc_kind != "free" or magnetostatic_bc != "open")):
             raise ValueError(
-                "bernstein_two_level requires auto solver, a single frequency, uniform drive, "
+                f"{self.solver_policy.preconditioner} requires auto solver, a single frequency, uniform drive, "
                 "free spin boundaries and open demagnetization without mechanics"
             )
         if not isinstance(self.include_mechanics, bool):

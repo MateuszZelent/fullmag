@@ -4,6 +4,7 @@
 #include "cpu/frequency_domain/dense_driven_response.hpp"
 #include "cpu/frequency_domain/production_cpu_driven_response.hpp"
 #include "cpu/frequency_domain/bernstein_two_level.hpp"
+#include "cpu/frequency_domain/bernstein_poisson.hpp"
 #include "frequency_domain/canonical_digest.hpp"
 #include "frequency_domain/linearized_dynamic_pencil.hpp"
 #include "gpu/frequency_domain/driven_response_cudss.hpp"
@@ -1137,7 +1138,7 @@ bool validate_driven_response_request_header(
     const std::uint32_t precond_code =
         (request.reserved_contract_flags & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
-    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL) {
+    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON) {
         std::snprintf(error_message, 128, "invalid driven response preconditioner_variant flag");
         return false;
     }
@@ -1603,6 +1604,7 @@ MfemTangentPreconditionerVariantRequest requested_mfem_tangent_preconditioner_va
                 return MfemTangentPreconditionerVariantRequest::demag_coarse;
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI:
                 return MfemTangentPreconditionerVariantRequest::block_jacobi;
+            case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON:
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL:
                 return MfemTangentPreconditionerVariantRequest::bernstein_two_level;
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE:
@@ -1658,6 +1660,7 @@ const char *mfem_tangent_preconditioner_variant_request_name(
 
 struct MfemProductionCpuOperatorAdapter {
     const DrivenFrequencyResponseSolveRequest *request = nullptr;
+    std::uint64_t dynamic_demag_apply_count = 0;
     std::vector<TangentOperatorLocalBlock> zeeman_blocks;
     std::vector<TangentOperatorLocalBlock> uniaxial_anisotropy_blocks;
     std::vector<double> exchange_tangent;
@@ -4823,6 +4826,11 @@ FrequencyDomainStatus apply_mfem_production_cpu_operator(
         }
         demag_tangent = adapter->demag_tangent.data();
     }
+    // Count successful real callback actions here, not estimates from the
+    // iteration count. Matrix demag and field export are separate paths.
+    if (problem.apply_demag_tangent || problem.apply_demag_tangent_with_potential) {
+        ++adapter->dynamic_demag_apply_count;
+    }
     const DrivenFrequencyResponseLinearizationPhysics *lin_phys =
         request.abi_version >= kDrivenFrequencyResponseSolveRequestAbiVersion
             ? request.linearization_physics
@@ -7587,6 +7595,36 @@ const char *mfem_demag_tangent_operator_source(
     return "none";
 }
 
+bool append_moment_residual(
+    std::string &json,
+    const ProductionCpuMomentDiagnostics *metrics,
+    const DrivenFrequencyResponseRequest &request,
+    std::uint64_t index,
+    bool accepted,
+    char error_message[128])
+{
+    if (!metrics || index >= metrics->points.size() || index >= request.frequency_count) return true;
+    const auto &point = metrics->points[index];
+    if (!point.available || point.accepted != accepted) return true;
+    if (json.empty() || json.back() != '}') {
+        std::snprintf(error_message, 128, "Expected an object for the CPU residual diagnostic");
+        return false;
+    }
+    json.pop_back();
+    return append_format(
+        json, error_message,
+        ",\"moment_residual\":{"
+        "\"schema_version\":\"fullmag.fem.frequency_response_moment_residual.v1\","
+        "\"frequency_index\":%llu,\"frequency_hz\":%.16e,\"accepted\":%s,"
+        "\"weight_source\":\"%s\",\"rhs_w_norm\":%.17g,\"residual_w_norm\":%.17g,"
+        "\"relative_residual_w_norm\":%.17g,\"dynamic_demag_apply_count\":%llu}}",
+        static_cast<unsigned long long>(index), request.frequencies_hz[index],
+        accepted ? "true" : "false",
+        metrics->control_moments_am2 ? "control_moments_am2" : "uniform_ms_times_volume",
+        point.rhs_w_norm, point.residual_w_norm, point.relative_residual_w_norm,
+        static_cast<unsigned long long>(point.dynamic_demag_apply_count));
+}
+
 FrequencyDomainStatus write_mfem_validation_artifacts(
     const DrivenFrequencyResponseSolveRequest &request,
     const MfemDrivenResponseValidationResult &validation_result,
@@ -7601,7 +7639,8 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
     bool gpu_direct_cudss = false,
     const char *extra_diagnostics_json = nullptr,
     const char *demag_tangent_operator_source_override = nullptr,
-    const AppliedFieldProjection *projection = nullptr) noexcept
+    const AppliedFieldProjection *projection = nullptr,
+    const ProductionCpuMomentDiagnostics *metrics = nullptr) noexcept
 {
     if (!has_output_directory(request.output_directory)) {
         manifest_path[0] = '\0';
@@ -8925,6 +8964,13 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
         validation_result.relative_residual_l2_norm)) {
         return FrequencyDomainStatus::artifact_error;
     }
+    // An exhausted GMRES budget may leave a valid b - A*x, but no
+    // accepted solution. Report it only on the failed solver record.
+    if (!complete && !append_moment_residual(
+            diagnostics_json, metrics, request.solve_request,
+            validation_result.completed_frequency_count, false, error_message)) {
+        return FrequencyDomainStatus::artifact_error;
+    }
 
     FrequencyDomainStatus status = ensure_directory(request.output_directory, error_message);
     if (status != FrequencyDomainStatus::ok) {
@@ -9487,6 +9533,10 @@ FrequencyDomainStatus write_mfem_validation_artifacts(
                 sweep_reuse_json)) {
                 return FrequencyDomainStatus::artifact_error;
             }
+        }
+        if (!append_moment_residual(frequency_point_json, metrics, request.solve_request,
+                                    frequency_index, true, error_message)) {
+            return FrequencyDomainStatus::artifact_error;
         }
         status = write_text_artifact(frequency_point, frequency_point_json.c_str(), error_message);
         if (status != FrequencyDomainStatus::ok) {
@@ -11735,7 +11785,8 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
     const DrivenFrequencyResponseSolveRequest &request,
     DrivenFrequencyResponseSolveResult &result,
     const AppliedFieldProjection *projection,
-    const BernsteinTangentTransfer *transfer) noexcept
+    const BernsteinTangentTransfer *transfer,
+    const BernsteinPoissonBlocks *poisson) noexcept
 {
     const DrivenFrequencyResponseMfemValidationProblem &problem =
         request.mfem_validation_problem;
@@ -12022,21 +12073,58 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             solver_absolute_tolerance,
         };
     production_problem.linearized_dynamic_pencil = &mfem_pencil;
-    char transfer_metadata[256]{};
+    ProductionCpuMomentDiagnostics metrics{};
+    if (projection && projection->calibrated && cpu_lin_phys &&
+        !periodic_airbox_dynamic_demag && !static_periodic_projection && !floquet_phase_projection &&
+        cpu_lin_phys->observable_node_volumes_m3 &&
+        cpu_lin_phys->observable_node_volumes_m3_len == problem.node_count &&
+        tangent_dof_count % 2 == 0 && tangent_dof_count / 2 == problem.node_count) {
+        metrics.dynamic_demag_apply_count = &adapter.dynamic_demag_apply_count;
+        metrics.node_count = problem.node_count;
+        if (projection->control_moments_am2) {
+            // v3/v4 retain the original one-sided integrals, including
+            // interface contributions. Never reconstruct those via W/V.
+            if (projection->control_moment_count == metrics.node_count) {
+                metrics.control_moments_am2 = projection->control_moments_am2;
+                production_problem.moment_diagnostics = &metrics;
+            }
+        } else if (!problem.observable_ms_field && problem.observable_uniform_ms > 0. &&
+                   std::isfinite(problem.observable_uniform_ms)) {
+            // v2 carries the uniform physical volume through the open row.
+            metrics.node_volumes_m3 = cpu_lin_phys->observable_node_volumes_m3;
+            metrics.uniform_ms = problem.observable_uniform_ms;
+            production_problem.moment_diagnostics = &metrics;
+        }
+    }
+    char transfer_metadata[640]{};
+    std::uint64_t coupled_workspace = 0;
     if (transfer) {
         const auto vertices = transfer->coarse().volume_m3.size();
         const auto rows = transfer->fine().volume_m3.size();
         std::snprintf(transfer_metadata, sizeof(transfer_metadata),
-            "\"requested_solver_preconditioner\":\"bernstein_two_level\","
+            "\"requested_solver_preconditioner\":\"%s\","
             "\"preconditioning_side\":\"right\","
             "\"bernstein_coarse_vertices\":%llu,\"bernstein_active_edges\":%llu,",
+            poisson ? "bernstein_poisson" : "bernstein_two_level",
             static_cast<unsigned long long>(vertices),
             static_cast<unsigned long long>(rows - vertices));
     }
-    const FrequencyDomainStatus solve_status = transfer
-        ? solve_bernstein_two_level_cpu(production_problem, request,
+    const FrequencyDomainStatus solve_status = poisson
+        ? solve_bernstein_poisson_cpu(production_problem, request,
+              adapter.block_jacobi_effective_field_blocks, *transfer, *poisson,
+              coupled_workspace, &production_result)
+        : transfer ? solve_bernstein_two_level_cpu(production_problem, request,
               adapter.block_jacobi_effective_field_blocks, *transfer, &production_result)
         : solve_production_cpu_driven_response(production_problem, &production_result);
+    if (poisson) {
+        const auto used = std::strlen(transfer_metadata);
+        std::snprintf(transfer_metadata + used, sizeof(transfer_metadata) - used,
+            "\"bernstein_poisson_free_dofs\":%llu,\"bernstein_poisson_coarse_dofs\":%u,"
+            "\"bernstein_poisson_workspace_bytes\":%llu,",
+            static_cast<unsigned long long>(poisson->q_vertices.size()),
+            static_cast<unsigned>(poisson->coarse_count),
+            static_cast<unsigned long long>(coupled_workspace));
+    }
     if (transfer && solve_status == FrequencyDomainStatus::ok) {
         const auto count = production_result.right_preconditioner_apply_count;
         if (!production_result.right_preconditioner_applied || !count) {
@@ -12106,7 +12194,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             "interrupted",
             false,
             manifest_path,
-            artifact_error, false, nullptr, nullptr, projection);
+            artifact_error, false, nullptr, nullptr, projection, production_problem.moment_diagnostics);
         if (artifact_status != FrequencyDomainStatus::ok) {
             result.status = artifact_status;
             assign_result_strings(
@@ -12295,7 +12383,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             status_to_string(solve_status),
             false,
             manifest_path,
-            artifact_error, false, nullptr, nullptr, projection);
+            artifact_error, false, nullptr, nullptr, projection, production_problem.moment_diagnostics);
         if (artifact_status != FrequencyDomainStatus::ok) {
             result.status = artifact_status;
             assign_result_strings(
@@ -12524,7 +12612,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         "ok",
         true,
         manifest_path,
-        artifact_error, false, nullptr, nullptr, projection);
+        artifact_error, false, nullptr, nullptr, projection, production_problem.moment_diagnostics);
     if (artifact_status != FrequencyDomainStatus::ok) {
         result.status = artifact_status;
         assign_result_strings(
@@ -18716,7 +18804,8 @@ FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
     const DrivenFrequencyResponseSolveRequest &incoming_request,
     DrivenFrequencyResponseSolveResult *out_result,
     const AppliedFieldProjection *projection,
-    const BernsteinTangentTransfer *transfer) noexcept
+    const BernsteinTangentTransfer *transfer,
+    const BernsteinPoissonBlocks *poisson) noexcept
 {
     if (out_result == nullptr) {
         return FrequencyDomainStatus::validation_error;
@@ -18764,9 +18853,12 @@ FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
     const std::uint32_t encoded = (request.reserved_contract_flags &
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
-    const bool two_level =
+    const bool coupled = encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON;
+    const bool two_level = coupled ||
         encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL;
-    if (two_level != (transfer != nullptr) ||
+    if (coupled != (poisson != nullptr) ||
+        (coupled && !request.mfem_validation_problem.descriptor.demag_enabled) ||
+        two_level != (transfer != nullptr) ||
         (two_level && (!projection || !projection->calibrated ||
             request.execution_lane != DrivenFrequencyResponseExecutionLane::production_cpu ||
             request.solve_request.operator_request.strict_gpu ||
@@ -18786,7 +18878,8 @@ FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
             request.periodic_airbox_coupled_block_problem.enabled))) {
         out_result->status = FrequencyDomainStatus::validation_error;
         assign_result_strings(*out_result,
-            "bernstein_two_level requires one open P2/Q2 MFEM CPU point and its transfer, fallback=none",
+            coupled ? "bernstein_poisson requires the matching open P2/Q2 CPU transfer and Poisson blocks, fallback=none"
+                    : "bernstein_two_level requires one open P2/Q2 MFEM CPU point and its transfer, fallback=none",
             status_diagnostics_json(out_result->status), status_result_json(out_result->status), "");
         return out_result->status;
     }
@@ -19114,7 +19207,7 @@ FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_cpu) {
-        return solve_mfem_production_cpu_problem(execution_request, *out_result, projection, transfer);
+        return solve_mfem_production_cpu_problem(execution_request, *out_result, projection, transfer, poisson);
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu) {

@@ -7,6 +7,7 @@
 #include "cpu/frequency_domain/operators/bernstein_exchange_rows.hpp"
 #include "cpu/mfem/interactions/demag_poisson_recovery.hpp"
 #include "cpu/mfem/interactions/demag_poisson_rhs.hpp"
+#include "cpu/mfem/interactions/demag_poisson_rf_blocks.hpp"
 #include "cpu/mfem/interactions/zeeman.hpp"
 #include "cpu/mfem/relaxation/projected_gradient_bb.hpp"
 #include "cpu/mfem/runtime/snapshot.hpp"
@@ -796,6 +797,205 @@ void curved_two_material_contract(fullmag_fem_mesh_desc descriptor, double h)
     }
 }
 
+// Independent live MFEM actions on the 13-cell airbox, including a
+// nonconstant potential and a different tangent basis at every coefficient.
+void curved_rf_poisson_blocks_contract(fullmag::fem::Context &ctx)
+{
+    using namespace fullmag::fem;
+    namespace fd = fullmag::fem::frequency_domain;
+    using Blocks = fd::BernsteinPoissonBlocks;
+    using Pair = fd::BernsteinTangentTransfer::Endpoints;
+    auto &mesh = *ctx.mfem_context.mesh;
+    auto &poisson = ctx.poisson_demag;
+    auto &phi = *poisson.potential_fes;
+    const bool robin = ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+    std::vector<uint64_t> map;
+    std::vector<uint32_t> compact(ctx.mesh.magnetic_node_mask.size(), Blocks::fixed);
+    std::vector<Pair> edges;
+    std::vector<fd::TangentFrameNode> frames;
+    fd::BernsteinTangentTransfer::Measures fine;
+    mfem::Array<int> ends;
+    for (size_t raw = 0; raw < compact.size(); ++raw) {
+        if (!ctx.mesh.magnetic_node_mask[raw]) continue;
+        compact[raw] = static_cast<uint32_t>(map.size());
+        map.push_back(raw);
+        if (raw >= static_cast<size_t>(mesh.GetNV())) {
+            mesh.GetEdgeVertices(static_cast<int>(raw)-mesh.GetNV(), ends);
+            Pair pair{compact.at(ends[0]), compact.at(ends[1])};
+            std::sort(pair.begin(), pair.end());
+            edges.push_back(pair);
+        }
+        const double a = .17 * map.size();
+        frames.push_back({{1.,0.,0.}, {0.,std::cos(a),std::sin(a)}, {0.,-std::sin(a),std::cos(a)}});
+        const double v = ctx.integration_weights.mfem_lumped_mass.at(raw);
+        fine.volume_m3.push_back(v);
+        fine.moment_am2.push_back(v * ctx.material_fields.material.saturation_magnetisation);
+    }
+    Blocks blocks;
+    std::string error;
+    const auto extract = [&](size_t budget) {
+        return extract_demag_poisson_rf_blocks(
+            ctx, map.data(), map.size(), frames, edges, fine, blocks, error, budget);
+    };
+    constexpr size_t budget = 1024u * 1024u;
+    // The Rust response provider deliberately skips the eager field.
+    poisson.cpu_transfer_persistent_limit_bytes = 0;
+    const auto applies = poisson.operator_lifecycle.apply_count;
+    const auto rhs_builds = poisson.rhs_transfer.build_count;
+    const auto recovery_builds = poisson.recovery_transfer.build_count;
+    if (!extract(budget)) {
+        check(false, error.c_str());
+        return;
+    }
+    check(rhs_builds == 0 && recovery_builds == 0 &&
+          poisson.operator_lifecycle.apply_count == applies &&
+          poisson.rhs_transfer.build_count == rhs_builds &&
+          poisson.recovery_transfer.build_count == recovery_builds,
+          "RF block setup may not solve or initialize the transfer caches");
+    const auto n = blocks.q_vertices.size();
+    if (map.size() != 10 || edges.size() != 6 || n != (robin ? 30u : 20u) ||
+        blocks.coarse_count != (robin ? 8u : 4u) || blocks.k_row_ptr.size() != n+1 ||
+        blocks.s_row_ptr.size() != n+1 || blocks.k_row_ptr.back() != blocks.k_value.size() ||
+        blocks.s_row_ptr.back() != blocks.s_value.size() || blocks.s_value.size() != 100 ||
+        blocks.storage_bytes == 0 || blocks.storage_bytes >= budget) {
+        check(false, "complete free K, S and Q dimensions on the curved P2 airbox");
+        return;
+    }
+
+    // Obtain Q independently by interpolating a P1 grid function into the
+    // actual Lagrange space on the reference cell, including air-only edges.
+    mfem::H1_FECollection p1(1, 3);
+    mfem::FiniteElementSpace coarse(&mesh, &p1);
+    mfem::GridFunction linear(&coarse), interpolated(&phi);
+    linear = 0.;
+    std::vector<int> raw_potential;
+    std::vector<double> coarse_values;
+    std::vector<uint32_t> row(compact.size(), Blocks::fixed);
+    mfem::Array<int> dofs;
+    for (size_t i = 0; i < compact.size(); ++i) {
+        const int v = static_cast<int>(i);
+        if (v < mesh.GetNV()) phi.GetVertexDofs(v, dofs);
+        else phi.GetEdgeInteriorDofs(v-mesh.GetNV(), dofs);
+        const int raw = dofs[0];
+        const auto &fixed = poisson.ess_tdof_list;
+        if (std::find(fixed.begin(), fixed.end(), raw) != fixed.end()) continue;
+        row[i] = static_cast<uint32_t>(raw_potential.size());
+        raw_potential.push_back(raw);
+        if (v < mesh.GetNV()) {
+            coarse.GetVertexDofs(v, dofs);
+            const double value = std::sin(.37*(v+1));
+            linear[dofs[0]] = value;
+            coarse_values.push_back(value);
+        }
+    }
+    mfem::GridFunctionCoefficient coefficient(&linear);
+    interpolated.ProjectCoefficient(coefficient);
+    check(raw_potential.size() == n, "free P2 numbering");
+    for (size_t i = 0; i < n; ++i) {
+        double q = 0.;
+        for (auto v : blocks.q_vertices.at(i)) {
+            if (v == Blocks::fixed) continue;
+            check(v < blocks.coarse_count, "Q columns are free vertices");
+            q += .5 * coarse_values.at(v);
+        }
+        check(std::abs(q - interpolated[raw_potential.at(i)]) < 2.e-13, "Q agrees with MFEM P1 interpolation");
+    }
+    for (size_t j = 0; j < map.size(); ++j) {
+        check(blocks.magnetic_to_potential.at(j) == row.at(map[j]),
+              "magnetic control is paired to the same potential entity");
+    }
+
+    std::vector<double> dm(ctx.state.m_xyz.size(), 0.);
+    std::vector<std::array<double,2>> u(map.size()), adjoint(map.size());
+    for (size_t j = 0; j < map.size(); ++j) {
+        u[j] = {std::cos(.7*(j+1)), std::sin(.23*(j+2))};
+        for (size_t d = 0; d < 3; ++d) {
+            dm[3*map[j]+d] = u[j][0]*frames[j].e1[d] + u[j][1]*frames[j].e2[d];
+        }
+    }
+    mfem::Vector potential(phi.GetNDofs()), applied(phi.GetNDofs());
+    potential = 0.;
+    for (size_t i = 0; i < n; ++i) potential[raw_potential.at(i)] = .001*std::cos(.51*(i+3));
+    poisson.poisson_bc_op->Mult(potential, applied);
+    mfem::Vector *rhs = nullptr;
+    if (!assemble_demag_poisson_rhs_quadrature(ctx, dm, rhs, error) || !rhs) {
+        check(false, error.c_str());
+        return;
+    }
+    double kd = 0., ks = 0., sd = 0., ss = 0.;
+    for (size_t i = 0; i < n; ++i) {
+        double k = 0., s = 0.;
+        for (size_t p = blocks.k_row_ptr[i]; p < blocks.k_row_ptr[i+1]; ++p) {
+            const auto col = blocks.k_col.at(p);
+            check(p == blocks.k_row_ptr[i] || col > blocks.k_col[p-1], "K ordered CSR");
+            k += blocks.k_value[p] * potential[raw_potential.at(col)];
+        }
+        for (size_t p = blocks.s_row_ptr[i]; p < blocks.s_row_ptr[i+1]; ++p) {
+            const auto j = blocks.s_col.at(p);
+            check(p == blocks.s_row_ptr[i] || j > blocks.s_col[p-1], "S ordered CSR");
+            for (size_t d = 0; d < 2; ++d) {
+                s += blocks.s_value[p][d] * u.at(j)[d];
+                adjoint.at(j)[d] -= blocks.s_value[p][d] * potential[raw_potential.at(i)];
+            }
+        }
+        const int r = raw_potential.at(i);
+        kd += std::abs(k - applied[r]);
+        ks += std::abs(applied[r]);
+        sd += std::abs(s - (*rhs)[r]);
+        ss += std::abs((*rhs)[r]);
+    }
+    check(ks > 0. && kd < 2.e-12*ks, "K equals the conditioned MFEM action");
+    check(ss > 0. && sd < 2.e-12*ss, "S equals the curved MFEM source action");
+    std::vector<double> field;
+    double energy = 0.;
+    if (!recover_demag_poisson_field_quadrature(
+            ctx, potential, field, energy, dm, nullptr, error, rhs)) {
+        check(false, error.c_str());
+        return;
+    }
+    double hd = 0., hs = 0.;
+    for (size_t j = 0; j < map.size(); ++j) {
+        for (size_t d = 0; d < 2; ++d) {
+            const double *axis = d == 0 ? frames[j].e1 : frames[j].e2;
+            double projected = 0.;
+            for (size_t k = 0; k < 3; ++k) projected += axis[k]*field.at(3*map[j]+k);
+            hd += std::abs(adjoint[j][d]/fine.moment_am2[j] - projected);
+            hs += std::abs(projected);
+        }
+    }
+    check(hs > 0. && hd < 2.e-12*hs, "-W^-1 S^T equals physical demag recovery");
+
+    const auto reject = [&](size_t limit, const char *why) {
+        check(!extract(limit) && !error.empty() && blocks.k_value.empty() &&
+              blocks.s_value.empty() && blocks.storage_bytes == 0, why);
+    };
+    reject(blocks.storage_bytes - 1, "reject insufficient workspace without stale output");
+    std::swap(map[0], map[1]);
+    reject(budget, "reject a reordered active map");
+    std::swap(map[0], map[1]);
+    const auto last = map.back();
+    map.back() = map.front();
+    reject(budget, "reject duplicate compact indices");
+    map.back() = last;
+    std::swap(edges[0], edges[1]);
+    reject(budget, "reject a different edge ordering");
+    std::swap(edges[0], edges[1]);
+    const double v = fine.volume_m3[0], w = fine.moment_am2[0];
+    fine.volume_m3[0] *= 2.;
+    fine.moment_am2[0] *= 2.;
+    reject(budget, "reject a stale volume even when W/V agrees");
+    fine.volume_m3[0] = v;
+    reject(budget, "reject a stale magnetic moment");
+    fine.moment_am2[0] = w;
+    std::swap(frames[0].e1, frames[0].e2);
+    reject(budget, "reject a reversed tangent frame");
+    std::swap(frames[0].e1, frames[0].e2);
+    ++poisson.boundary_marker;
+    reject(budget, "reject a stale Poisson operator");
+    --poisson.boundary_marker;
+    check(poisson.ready && extract(budget), "a rejected read does not invalidate the live operator");
+}
+
 void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
 {
     // Four successive barycentric splits leave the last tetrahedron
@@ -1446,6 +1646,21 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
         fullmag_fem_backend_destroy(handle);
 
         if (order == 2u) {
+            for (bool robin : {true, false}) {
+                auto trial = request;
+                auto &bc = trial.base.base.base;
+                bc.demag_realization = robin ? FULLMAG_FEM_DEMAG_AIRBOX_ROBIN
+                                             : FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET;
+                bc.robin_beta_mode = robin ? 2 : 0;
+                bc.eager_initial_effective_field = 0;
+                auto *subject = fullmag_fem_backend_create_v5(&trial, nullptr);
+                if (!subject) {
+                    check(false, fullmag_fem_backend_last_error(nullptr));
+                } else {
+                    curved_rf_poisson_blocks_contract(subject->context);
+                    fullmag_fem_backend_destroy(subject);
+                }
+            }
             // Accepted by the layout loader (1e-8), outside the sphere
             // roundoff budget. It must not be silently renormalized.
             m[3*4] += 3.e-9;

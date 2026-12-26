@@ -1002,6 +1002,7 @@ _CURATED_ENUM_LABELS: dict[str, str] = {
     "demag_coarse": "Demag Coarse-Grid",
     "graph_demag_coarse": "Graph Demag Coarse-Grid",
     "bernstein_two_level": "Bernstein P2/P1 (FEM CPU)",
+    "bernstein_poisson": "Bernstein P2/P1 + Poisson (FEM CPU)",
     "zarr": "Zarr v3 Store",
     "hdf5": "HDF5 Archive",
     "txt": "Plain Text Table",

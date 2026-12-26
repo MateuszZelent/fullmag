@@ -49,6 +49,7 @@ public:
 
 private:
     friend class BernsteinRfTwoLevel;
+    friend class BernsteinRfPoisson;
     struct Edge {
         Endpoints vertices;
         double block[2][4]; // row-major E_edge^T E_vertex / 2

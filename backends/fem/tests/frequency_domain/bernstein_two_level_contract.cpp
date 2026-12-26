@@ -1,4 +1,5 @@
 #include "cpu/frequency_domain/bernstein_two_level.hpp"
+#include "cpu/frequency_domain/bernstein_poisson.hpp"
 #include "fullmag_fem.h"
 
 #include <cmath>
@@ -191,6 +192,49 @@ void two_level_contract()
         check(std::abs(x[i]-x0[i]) < 1.e-20 && std::abs(y[i]-y0[i]) < 1.e-20,
               "preconditioned and original response agree");
     }
+    // Synthetic free K, S and Q. Deliberately keep the physical rank-one
+    // operator above independent so the preconditioner cannot replace it.
+    fd::BernsteinPoissonBlocks blocks;
+    blocks.coarse_count = 4;
+    blocks.k_row_ptr.push_back(0);
+    blocks.s_row_ptr.push_back(0);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        blocks.q_vertices.push_back(i < 4 ? Transfer::Endpoints{i,i} : pairs[i-4]);
+        blocks.magnetic_to_potential.push_back(i);
+        blocks.k_col.push_back(i);
+        blocks.k_value.push_back(1.e-8);
+        blocks.k_row_ptr.push_back(i+1);
+        for (std::uint32_t j = 0; j < n; ++j) {
+            blocks.s_col.push_back(j);
+            const auto c = 1.e-12*std::cos(.609*i);
+            blocks.s_value.push_back({c*std::sin(.7*j+.1),c*std::sin(.7*j+.45)});
+        }
+        blocks.s_row_ptr.push_back(blocks.s_col.size());
+    }
+    blocks.storage_bytes = 4096;
+    m.descriptor.demag_enabled = true;
+    std::uint64_t workspace = 0;
+    const auto mixed = [&]() {
+        return fd::solve_bernstein_poisson_cpu(
+            problem,request,diag,transfer,blocks,workspace,&result);
+    };
+    check(mixed() == Status::ok,result.error_message);
+    // Independent dense block solves on [T A0, mu0 S*; mu0 S, -mu0 K].
+    // Compare the probe before GMRES can hide an incorrect S, T, P or Q.
+    check(workspace > blocks.storage_bytes && result.right_preconditioner_applied &&
+          !result.right_preconditioner_auto_disabled && result.right_preconditioner_probe_available &&
+          std::strcmp(result.krylov_preconditioner,"bernstein_poisson_right") == 0 &&
+          std::abs(result.right_preconditioner_probe_relative_residual_l2_norm
+                   - .22200197528317375) < 3.e-12,"coupled probe versus independent dense cycle");
+    for (int i = 0; i < nt; ++i)
+        check(std::abs(x[i]-x0[i]) < 1.e-20 && std::abs(y[i]-y0[i]) < 1.e-20,
+              "mixed cycle preserves original physical solution");
+    blocks.magnetic_to_potential[4] = 0;
+    check(mixed() == Status::validation_error && !workspace,"wrong potential support");
+    blocks.magnetic_to_potential[4] = 4;
+    blocks.storage_bytes = 5ull << 30;
+    check(mixed() == Status::validation_error && !workspace,"mixed memory budget");
+    m.descriptor.demag_enabled = false;
     problem.auto_disable_harmful_right_preconditioner = true;
     check(solve() == Status::validation_error, "no automatic fallback");
     problem.auto_disable_harmful_right_preconditioner = false;
@@ -297,7 +341,18 @@ void open_cpu_v4_contract()
     const auto flags = req.reserved_contract_flags;
     req.reserved_contract_flags = 0u;
     rejected(solve(pairs,12));
+    req.reserved_contract_flags =
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON <<
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+    rejected(solve(pairs,12)); // v4 has no Poisson context.
+    const auto missing_backend = [&]() {
+        return fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v5(
+            &req,nullptr,nullptr,nullptr,scale.data(),longitudinal.data(),v.data(),w.data(),n,
+            2u,2u,4u,pairs,12,nullptr,nullptr,0,1.e-24,0.,&result);
+    };
+    rejected(missing_backend());
     req.reserved_contract_flags = flags;
+    rejected(missing_backend()); // v5 must not infer the v4 policy.
     const auto rc = solve(pairs,12);
     check(rc == FULLMAG_FEM_OK && result.status == FULLMAG_FEM_FREQUENCY_DOMAIN_STATUS_OK &&
           result.completed_frequency_count == 1 && result.diagnostics_json != nullptr,

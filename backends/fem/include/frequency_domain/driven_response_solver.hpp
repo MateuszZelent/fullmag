@@ -240,12 +240,14 @@ struct AppliedFieldProjection {
 };
 
 class BernsteinTangentTransfer;
+struct BernsteinPoissonBlocks;
 
 FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
     const DrivenFrequencyResponseSolveRequest &request,
     DrivenFrequencyResponseSolveResult *out_result,
     const AppliedFieldProjection *projection,
-    const BernsteinTangentTransfer *transfer) noexcept;
+    const BernsteinTangentTransfer *transfer,
+    const BernsteinPoissonBlocks *poisson = nullptr) noexcept;
 
 FrequencyDomainStatus solve_driven_frequency_response_with_projection(
     const DrivenFrequencyResponseSolveRequest &request,
