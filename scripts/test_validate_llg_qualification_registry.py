@@ -55,12 +55,12 @@ def test_embedded_adaptive_cuda_single_has_distinct_unvalidated_identity() -> No
 def qualification_identity(**overrides: str) -> dict[str, str]:
     identity = {
         "capability_id": "llg_td_policy_v1",
-        "qualification_id": "explicit_fixed_fem_cpu_double",
+        "qualification_id": "explicit_adaptive_fem_cpu_double",
         "backend": "fem",
         "device": "cpu",
         "precision": "double",
         "integrator": "rk45",
-        "timestep_policy": "fixed",
+        "timestep_policy": "adaptive",
     }
     identity.update(overrides)
     return identity
@@ -76,7 +76,7 @@ def registry_entry(artifact: Path, **overrides: object) -> dict[str, object]:
         "runtime_dirty": False,
         "runtime_dirty_patch_sha256": None,
         "validated_scope": {
-            "fixtures": ["macrospin_constant_field", "exchange_eigenmode", "fast_mode", "relax_to_run"],
+            "fixtures": ["macrospin_constant_field", "fast_mode", "relax_to_run"],
             "energy_balance_kind": "undriven_dissipative",
             "energy_balance_validator": "undriven_dissipative_energy_balance.v1",
             "power_balance_observables_complete": True,
@@ -178,13 +178,21 @@ def test_accepts_valid_registry_and_resolves_exact_lane(tmp_path: Path) -> None:
     ) == "physics_validated"
 
 
+def test_fixed_exchange_cannot_borrow_adaptive_energy_evidence(tmp_path: Path) -> None:
+    artifact = write_artifact(tmp_path)
+    entry = registry_entry(artifact, key=qualification_identity(
+        qualification_id="explicit_fixed_fem_cpu_double", timestep_policy="fixed"))
+    with pytest.raises(registry_validator.RegistryError, match="adaptive"):
+        registry_validator.validate_registry(registry(entry), tmp_path)
+
+
 def test_missing_lane_resolves_unvalidated(tmp_path: Path) -> None:
     artifact = write_artifact(tmp_path)
     document = registry(registry_entry(artifact))
     assert registry_validator.resolve_validation_state(
         document,
         qualification_identity(
-            device="gpu", qualification_id="explicit_fixed_fem_gpu_double"
+            device="gpu", qualification_id="explicit_adaptive_fem_gpu_double"
         ),
         SOURCE_HASH,
         tmp_path,
@@ -233,7 +241,7 @@ def test_promoted_artifact_identity_must_match_registry_lane(tmp_path: Path) -> 
 def test_promoted_artifact_must_declare_the_registry_timestep_policy(tmp_path: Path) -> None:
     artifact = write_artifact(tmp_path)
     artifact.write_text(
-        artifact.read_text(encoding="utf-8").replace('["adaptive", "fixed"]', '["adaptive"]'),
+        artifact.read_text(encoding="utf-8").replace('["adaptive", "fixed"]', '["fixed"]'),
         encoding="utf-8",
     )
     entry = registry_entry(artifact)

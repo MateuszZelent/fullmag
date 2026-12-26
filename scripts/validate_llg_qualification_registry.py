@@ -198,7 +198,13 @@ def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path) -> None:
 
     balance = artifact_document["energy_balance"]
     fixtures = scope.get("fixtures")
-    required_fixtures = {"macrospin_constant_field", "exchange_eigenmode", "fast_mode", "relax_to_run"}
+    # The v1 producer measures energy and device execution in adaptive Relax → Run.
+    # The separate fixed-step exchange convergence study cannot borrow those results.
+    require(key["timestep_policy"] == "adaptive",
+            "the v1 energy fixture qualifies only the adaptive policy")
+    require(set(timestep_policies) == {"fixed", "adaptive"},
+            "the FEM v1 convergence study and energy fixture require both timestep policies")
+    required_fixtures = {"macrospin_constant_field", "fast_mode", "relax_to_run"}
     require(isinstance(fixtures, list) and all(isinstance(item, str) for item in fixtures)
             and len(fixtures) == len(required_fixtures) and set(fixtures) == required_fixtures,
             "qualification fixtures do not cover the exact FEM v1 scope")

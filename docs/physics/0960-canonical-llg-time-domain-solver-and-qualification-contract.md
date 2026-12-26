@@ -755,7 +755,10 @@ z pracy i energii w J według §4.6. Sprawdza osobno budżet fizyczny
 i zgodność deklaracji w granicach zaokrąglenia arytmetyki FP64.
 
 Zakres dowodu obejmuje makrospinę, mod wymiany, szybki mod i przejście
-Relax → Run. Promocja wymaga związania zakresu, bramek i tożsamości
+Relax → Run. W formacie v1 mod wymiany sprawdza stały krok i rząd
+zbieżności. Pozostałe trzy próby, w tym bilans energii po relaksacji,
+dotyczą kroku adaptacyjnego. Tego bilansu nie przenosimy na stały krok.
+Promocja wymaga związania zakresu, bramek i tożsamości
 wejść runtime z zawartością sprawdzonego artefaktu. Skrót snapshotu
 źródeł i skrót wejść runtime identyfikują odrębne zbiory danych.
 Sam nagłówek lub porównanie dwóch wyników nie stanowi kwalifikacji.
