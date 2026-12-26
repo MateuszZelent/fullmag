@@ -34,6 +34,8 @@ CONTRACT_TARGETS = {
     FEM_CUDA_ACTIVITY_TRACE: "fem_cuda_activity_trace_contract",
     "fem-cuda-pgbb-reuse": "fem_cuda_pgbb_reuse_contract",
     "fem-cuda-rk-guard": "fem_cuda_rk_guard_contract",
+    # The LLG suite runs its Rust and native checks in install-cli-dev first.
+    "llg-cpu-cuda": "fem_cuda_rk_guard_contract",
     "fem-cpu-pgbb-reuse": "fem_pgbb_accepted_cache_contract",
     "fem-cuda-object-average": "fem_cuda_object_average_contract",
     "fem-cpu-threads": "fem_cpu_threads_contract",

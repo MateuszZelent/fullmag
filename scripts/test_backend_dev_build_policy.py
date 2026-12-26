@@ -71,7 +71,7 @@ def test_direct_compose_keeps_native_fem_release_for_backend_dev():
 
 @pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None,
                     reason="The extracted Makefile recipe is a Linux-container regression")
-@pytest.mark.parametrize("contract_id", ["fem-demag-poisson", "fem-cuda-activity-trace",
+@pytest.mark.parametrize("contract_id", ["fem-demag-poisson", "fem-cuda-activity-trace", "llg-cpu-cuda",
                                         "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                         "fem-cpu-pgbb-reuse", "fem-cpu-nonlinear", "fem-gpu-nonlinear",
                                         "fem-cuda-bb-exchange-mass",
@@ -161,6 +161,8 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         "  [ \"$2\" = \"prepare\" ] || exit 8\n"
         "  \"$FULLMAG_CMAKE\" --build \"$FULLMAG_FEM_NATIVE_BUILD_ROOT\" "
         "--target $FAKE_CONTRACT_TARGET --parallel \"$CARGO_BUILD_JOBS\"\n"
+        'elif [ "$1" = "-B" ] && [ "$2" = "scripts/run_llg_dev_contract.py" ]; then\n'
+        '  printf "llg-driver" >> "$FAKE_CARGO_LOG"\n'
         "elif [ \"$1\" = \"scripts/select_managed_fem_library.py\" ]; then\n"
         "  printf '%s\\n' \"$FAKE_FEM_SELECTION\"\n"
         "else\n"
@@ -233,13 +235,20 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         f"--build {changed_root / 'native-root'} --target {contract_id.replace('-', '_')}_contract --parallel 3"
     )
 
-    if contract_id == "fem-cudss-poisson-budget":
+    if contract_id in {"fem-cudss-poisson-budget", "llg-cpu-cuda"}:
         cpu_root = tmp_path / "cpu"
         result, packaged, log = run_build(cpu_root, selector=contract_id, build_mode="fem-cpu")
         assert result.returncode == 2 and not packaged.exists() and not log.exists()
 
     cargo_log = changed_root / "cargo.log"
-    if contract_id == "fem-cudss-poisson-budget":
+    if contract_id == "llg-cpu-cuda":
+        cargo_command = cargo_log.read_text(encoding="utf-8")
+        assert "fullmag-runner/cuda fullmag-runner/fem-gpu" in cargo_command
+        assert "-p fullmag-engine" in cargo_command and "adaptive_cuda_" in cargo_command
+        assert cargo_command.endswith("llg-driver")
+        result, packaged, _ = run_build(tmp_path / "failed-rust", selector=contract_id, cargo_fail=True)
+        assert result.returncode == 6 and not packaged.exists()
+    elif contract_id == "fem-cudss-poisson-budget":
         cargo_command = cargo_log.read_text(encoding="utf-8")
         assert "+nightly test --locked --profile backend-dev" in cargo_command
         assert "-p fullmag-ir -p fullmag-plan -p fullmag-runner --lib" in cargo_command

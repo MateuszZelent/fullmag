@@ -2202,7 +2202,7 @@ def _native_contracts(values):
                    or value not in {"fem-demag-poisson", "fem-cuda-activity-trace",
                                     "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                     "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
-                                    "fem-cpu-nonlinear", "fem-gpu-nonlinear",
+                                    "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
                                     "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
                                     "fem-cudss-poisson-budget"}
                    for value in values)

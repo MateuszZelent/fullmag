@@ -113,6 +113,12 @@ class NativeContractIntegrationTests(unittest.TestCase):
     def test_nonlinear_gpu_contract_publishes_only_the_selected_suite(self):
         self._assert_native_contract_publication("fem-gpu-nonlinear")
 
+    def test_llg_contract_is_explicit_and_survives_publication(self):
+        for parser, action in ((docker_dev._parser(), "up"), (backend._parser(), "start")):
+            args = parser.parse_args([action, "--native-contract", "llg-cpu-cuda"])
+            self.assertEqual(volume._native_contracts(args.native_contract), ("llg-cpu-cuda",))
+        self._assert_native_contract_publication("llg-cpu-cuda")
+
     def _assert_native_contract_publication(self, gate):
         gates = (gate,)
         binary_path = Path("backends/fem") / native_contracts.CONTRACT_TARGETS[gate]

@@ -1,0 +1,76 @@
+"""Run the opt-in LLG native tests inside the managed backend build only."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+FDM_TARGETS = (
+    "adaptive_error_reduction_contract",
+    "fdm_llg_time_policy_contract",
+    "fdm_fsal_retry_transaction_contract",
+    "thermal_brown_contract",
+)
+FEM_TARGETS = (
+    "fem_adaptive_dt_contract",
+    "fem_zeeman_contract",
+    "fem_thermal_brown_contract",
+    "fem_llg_rhs_contract",
+    "fem_rk_explicit_contract",
+    "fem_snapshot_contract",
+    "fem_rk_transaction_fault_injection_contract",
+)
+
+
+def main() -> None:
+    env = os.environ
+    if (env.get("FULLMAG_DIRECT_COMPOSE") != "1"
+            or env.get("FULLMAG_BACKEND_CARGO_PROFILE") != "backend-dev"
+            or env.get("FULLMAG_INTERNAL_NATIVE_CONTRACTS") != "llg-cpu-cuda"):
+        raise SystemExit("Select llg-cpu-cuda through the managed Docker DEV launcher")
+    fem = Path(env["FULLMAG_FEM_NATIVE_BUILD_ROOT"])
+    fdm = Path(env["FULLMAG_FDM_NATIVE_BUILD_ROOT"])
+    for directory in (fem, fdm):
+        if not directory.is_absolute() or not (directory / "CMakeCache.txt").is_file():
+            raise SystemExit(f"Missing native build directory {directory}")
+    snapshot = env["FULLMAG_SOURCE_SNAPSHOT_SHA256"]
+    environment = dict(env, FULLMAG_FEM_QUALIFICATION_SOURCE_SNAPSHOT_SHA256=snapshot)
+
+    def run(*args: str | Path) -> None:
+        print("[llg-cpu-cuda]", *args, flush=True)
+        subprocess.run(args, check=True, env=environment)
+
+    cmake = env["FULLMAG_CMAKE"]
+    run(cmake, "--build", fdm, "--target", *FDM_TARGETS)
+    for target in FDM_TARGETS:
+        run(fdm / "backends/fdm" / target)
+    run(cmake, "--build", fem, "--target", *FEM_TARGETS, "fem_llg_time_domain_qualification")
+    binaries = fem / "backends/fem"
+    for target in FEM_TARGETS:
+        run(binaries / target)
+    scripts = Path(__file__).resolve().parent
+    # Preparation itself admits exactly one attested attempt.
+    evidence = Path(env["FULLMAG_INTERNAL_NATIVE_CONTRACT_PREPARATION_ROOT"]).parent
+    evidence.mkdir(parents=True, exist_ok=True)
+    results = Path(tempfile.mkdtemp(prefix="llg-", dir=evidence))
+    print(f"[llg-cpu-cuda] snapshot={snapshot} evidence={results}", flush=True)
+    for lane in ("cpu", "gpu"):
+        artifact = results / f"{lane}.json"
+        run(binaries / "fem_llg_time_domain_qualification", artifact, lane)
+        run(sys.executable, "-B", scripts / "validate_fem_llg_time_domain_qualification.py",
+            artifact, "--device", lane)
+        report = json.loads(artifact.read_bytes())
+        if report["source_identity"]["source_snapshot_sha256"] != snapshot:
+            raise SystemExit(f"Wrong source identity for {lane}")
+        print(f"[llg-cpu-cuda] {lane}: {json.dumps(report, separators=(',', ':'))}", flush=True)
+    run(sys.executable, "-B", scripts / "compare_fem_llg_time_domain_qualification.py",
+        "--cpu", results / "cpu.json", "--gpu", results / "gpu.json", "--output", results / "parity.json")
+    print("[llg-cpu-cuda] parity", (results / "parity.json").read_text(), flush=True)
+
+
+if __name__ == "__main__":
+    main()
