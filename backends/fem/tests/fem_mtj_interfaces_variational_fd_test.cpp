@@ -867,14 +867,25 @@ void test_cpu_variational_fd_direct()
             (j1[q] * dot + j2[q] * dot * dot);
     }
     check_near_rel(e_map, expected_energy, 1.0e-13, 1.0e-30, "mapped IEC quadrature energy");
-    const auto mapped_diff = fullmag::fem::interlayer_exchange_energy_difference(ctx, m_minus, m_plus);
+    // Normalizing m +/- h*dm rounds each component before energy differencing.
+    // Use larger symmetric steps and cancel the leading O(h^2) truncation error.
+    auto mapped_fd = [&](double h) {
+        const auto minus = perturb_normalized_state(m0, dm, -h);
+        const auto plus = perturb_normalized_state(m0, dm, h);
+        return fullmag::fem::interlayer_exchange_energy_difference(ctx, minus, plus).delta_joules / (2.0 * h);
+    };
+    const double coarse = mapped_fd(1.0e-4);
+    const double fine = mapped_fd(5.0e-5);
+    const double extrapolated = (4.0 * fine - coarse) / 3.0;
     double mapped_grad = 0.0;
     for (size_t i = 0; i < w_ms.size(); ++i) {
         const size_t b = 3u * i;
         mapped_grad -= kMu0 * w_ms[i] *
             (h_map[b] * dm[b] + h_map[b + 1u] * dm[b + 1u] + h_map[b + 2u] * dm[b + 2u]);
     }
-    check_near_rel(mapped_grad, mapped_diff.delta_joules / (2.0 * eps),
+    std::printf("RKKY mapped IEC derivative [J]: field=%.17g h=1e-4:%.17g h=5e-5:%.17g Richardson=%.17g\n",
+                mapped_grad, coarse, fine, extrapolated);
+    check_near_rel(mapped_grad, extrapolated,
                    1.0e-10, 1.0e-30, "mapped IEC directional derivative");
 
     // Flattening is descriptor-major, then pair-major, then quadrature-major.
