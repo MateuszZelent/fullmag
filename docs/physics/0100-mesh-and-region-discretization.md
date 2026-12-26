@@ -2,7 +2,7 @@
 
 - Status: implemented for FEM linear-mesh persistence, COMSOL MPHTXT v4, and Gmsh 4.1 interchange
 - Owners: Fullmag core
-- Last updated: 2026-12-18
+- Last updated: 2026-12-26
 - Related specs: `docs/specs/mesh-roundtrip-semantics-v1.md`, `docs/specs/geometry-policy-v0.md`, `docs/specs/material-assignment-and-spatial-fields-v0.md`
 - Governing ADR: `docs/adr/0027-canonical-fem-mesh-policy-and-quality-evidence.md`
 
@@ -48,6 +48,59 @@ boundary layer i swept layer. Curvature jest osobnym upper source
 $h_\kappa=\kappa R$ aktywnym wyłącznie przez jawną politykę; nie zmienia
 maximum, minimum ani growth. Konflikt lower $>$ upper w tej samej strefie
 blokuje budowę przed Gmsh.
+
+### Orientacja i objętość geometrii kwadratowej
+
+Kontrola geometrii powinna obejmować wszystkie elementy każdej domeny, w tym obszary
+bez magnetyzacji. Współrzędne punktów na krawędziach są danymi geometrycznymi.
+Rząd pola magnetyzacji ani wybór materiału nie wyznaczają tych współrzędnych.
+W lokalnej numeracji przyjmujemy cztery narożniki, a następnie punkty na
+krawędziach w kolejności 01, 02, 03, 12, 13, 23. Współrzędne barycentryczne
+są nieujemne i sumują się do jedności. Odwzorowanie Lagrange'a zapisujemy jako
+
+```{math}
+:label: eq-tet10-map
+
+\mathbf x(\lambda)=\sum_{i=0}^3 \lambda_i\mathbf{x}_i+
+ 4\sum_{0\le i<j\le3}\lambda_i\lambda_j
+ \left(\mathbf{x}_{ij}-\frac{\mathbf{x}_i+\mathbf{x}_j}{2}\right).
+```
+
+Niech $J$ będzie macierzą, której wiersze są pochodnymi po trzech niezależnych
+współrzędnych $\lambda_1,\lambda_2,\lambda_3$. Macierz jest afiniczna.
+Dla każdego z czterech narożników zapisujemy jej wartość $J_i$.
+Rozwijając wyznacznik kolejno po wierszach otrzymujemy
+
+```{math}
+:label: eq-tet10-bernstein
+
+c_\alpha=\frac{1}{|S_\alpha|}
+ \sum_{(i,j,k)\in S_\alpha}\det
+ \begin{pmatrix}(J_i)_{1,:}\\ (J_j)_{2,:}\\ (J_k)_{3,:}\end{pmatrix},
+\quad
+\min_\alpha c_\alpha\le\det J(\lambda)\le\max_\alpha c_\alpha,
+\quad
+V_e=\frac{1}{120}\sum_\alpha c_\alpha .
+```
+
+Każda grupa odpowiada jednemu z 20 jednomianów stopnia trzeciego w czterech
+zmiennych. Po uwzględnieniu liczności grup otrzymujemy bazę Bernsteina.
+Jej funkcje są nieujemne, sumują się do jedności, a całka każdej po
+czworościanie odniesienia wynosi $1/120$. Stąd ograniczenie w całej komórce
+i objętość ze znakiem. Stosunek do dodatniego wyznacznika $D_e$ elementu
+prostoliniowego pozwala porównać różne rozmiary. Dla punktów środkowych
+na prostych odcinkach wszystkie stosunki są równe jeden.
+
+W arytmetyce FP64 dla każdego z trzech wierszy wybieramy największą normę
+euklidesową po czterech narożnikach. Iloczyn trzech norm ogranicza moduł
+wyznacznika z góry. Mnożymy go przez 128 i epsilon maszynowe FP64,
+a następnie dzielimy przez $D_e$. Ograniczenie względne musi przekraczać ten
+zapas. Współczynnik 128 jest marginesem numerycznym dla różnic współrzędnych,
+iloczynów mieszanych i redukcji. Nie zapewnia gwarancji arytmetyki przedziałowej.
+Niepewne ograniczenie dolne wymaga dokładniejszej kontroli lub naprawy.
+Dowodem odwrócenia jest ujemna wartość wyznacznika w konkretnym punkcie.
+Dodatnia średnia lub dodatnie wartości w węzłach kwadratury są niewystarczające.
+Warunek lokalny nie rozstrzyga globalnej iniektywności ani odchyłki od CAD.
 
 ### Reguła lokalna i przedział przejścia
 
@@ -257,6 +310,15 @@ Operacja odczytuje gotową siatkę. Nie zmienia fizyki, sceny ani ProblemIR.
 | Symbol | Meaning | SI unit |
 |---|---|---|
 | $\mathbf{x}_i$ | Coordinate of mesh node i | $\mathrm{m}$ |
+| $\lambda_i$ | Współrzędna barycentryczna narożnika i | $1$ |
+| $\mathbf{x}_{ij}$ | Pozycja geometryczna na krawędzi ij przy parametrze odniesienia 1/2 | $\mathrm{m}$ |
+| $J$ | Macierz pochodnych odwzorowania elementu | $\mathrm{m}$ |
+| $J_i$ | Macierz pochodnych w narożniku i | $\mathrm{m}$ |
+| $\alpha$ | Cztery liczności indeksów narożników o sumie trzy | $1$ |
+| $S_\alpha$ | Zbiór uporządkowanych trójek indeksów i, j, k o licznościach α | $1$ |
+| $c_\alpha$ | Współczynnik Bernsteina wyznacznika | $\mathrm{m}^3$ |
+| $D_e$ | Wyznacznik afiniczny dla narożników elementu e | $\mathrm{m}^3$ |
+| $V_e$ | Objętość ze znakiem elementu e | $\mathrm{m}^3$ |
 | $h_S$ | Local upper constraint | $\mathrm{m}$ |
 | $h_0$ | Target size in the selected zone | $\mathrm{m}$ |
 | $b$ | Bulk target size | $\mathrm{m}$ |
@@ -511,6 +573,16 @@ odrębną funkcją numeryczną i nie jest deklarowany przez tę zmianę.
 (discrete-realization)=
 ## 8. Discrete realization
 
+Wewnętrzna funkcja `tet10_quality` służy do oceny kandydata geometrii
+FEM CPU lub GPU. Kontroluje lokalne położenia przekazane w metrach,
+zwraca ograniczenie dolne i minimum narożne względem afinicznego elementu
+odniesienia, objętość oraz oszacowanie zapasu arytmetycznego. Odrzuca błędny
+układ tablic, wartości nieskończone i NaN oraz osobliwe lub ujemnie zorientowane
+elementy odniesienia. Sama funkcja nie zmienia publicznego konstruktora,
+`ProblemIR`, pliku projektu ani dostępności solvera. Nie uprawnia do
+przekazania Tet10 do ABI dla Tet4. FDM CPU i GPU używają siatki
+kartezjańskiej, dla której ta kontrola nie ma zastosowania.
+
 ### 8.1 FDM CPU and GPU
 
 FDM continues to use its resolved Cartesian grid certificate. The FEM mesh API
@@ -686,6 +758,14 @@ zamiennikiem tej regresji ani dowodem zbieżności mikromagnetycznej.
 (validation)=
 ## 10. Validation
 
+Dla geometrii kwadratowej porównać analityczny przypadek afiniczny i
+przesunięcie jednego węzła z wartościami dokładnymi. Zweryfikować zmianę
+skali, obrót, translację, degenerację, ujemny wyznacznik przy dodatniej
+kwadraturze oraz dodatnie odwzorowanie z nierozstrzygającym ograniczeniem.
+Kryterium dla dobrze uwarunkowanych analitycznych stosunków to błąd
+bezwzględny do $10^{-12}$. Osobno zbadać wartości po obu stronach interfejsu,
+zgodność współrzędnych i błąd położenia na powierzchni.
+
 Tests prove native round-trip, digest rejection, authoring mismatch reporting,
 quality-report preservation, no-builder reuse, ProblemIR materialization,
 COMSOL and Gmsh export/import, explicit external-entity mapping, sidecar unit
@@ -745,6 +825,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 (scientific-bibliography)=
 ## 12. Scientific bibliography
 
+- A. Johnen, J.-F. Remacle, C. Geuzaine, [Geometrical validity of curvilinear finite elements](https://www.sciencedirect.com/science/article/pii/S0021999112005219), Journal of Computational Physics, 2013.
+
 - A. Jacobson, L. Kavan, O. Sorkine-Hornung, “Robust Inside-Outside Segmentation
   using Generalized Winding Numbers,” ACM Transactions on Graphics 32(4), 2013,
   <https://doi.org/10.1145/2461912.2461916>.
@@ -764,6 +846,7 @@ stany bezczynności, również bez opcjonalnych preconditions.
 
 | Claim | Path | Stable symbol | Responsibility | Lane | Evidence |
 |---|---|---|---|---|---|
+| tet10-quality | `packages/fullmag-py/src/fullmag/meshing/_quadratic_geometry.py` | `tet10_quality` | Ograniczenia wyznacznika i całka objętości | FEM CPU/GPU, przygotowanie | `test_quadratic_geometry.py` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-minimum-chord | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `minimum_chord` | Shortest complete sampled chord for one material marker. | FEM CPU/GPU | `test_mesh_section.py` |

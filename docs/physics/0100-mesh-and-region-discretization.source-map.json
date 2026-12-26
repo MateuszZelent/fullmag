@@ -118,6 +118,33 @@
         "local-field-selection",
         "local-field-installation"
       ]
+    },
+    {
+      "id": "eq-tet10-map",
+      "symbols": [
+        "x",
+        "x_i",
+        "tet10_lambda",
+        "tet10_edge"
+      ],
+      "sources": [
+        "tet10-quality"
+      ]
+    },
+    {
+      "id": "eq-tet10-bernstein",
+      "symbols": [
+        "tet10_j",
+        "tet10_vertex_j",
+        "tet10_multi",
+        "tet10_tuples",
+        "tet10_coeff",
+        "tet10_ref",
+        "tet10_volume"
+      ],
+      "sources": [
+        "tet10-quality"
+      ]
     }
   ],
   "symbols": [
@@ -336,6 +363,60 @@
       "latex": "g",
       "meaning": "Growth parameter",
       "si_unit": "1"
+    },
+    {
+      "id": "tet10_lambda",
+      "latex": "\\lambda_i",
+      "meaning": "Współrzędna barycentryczna narożnika i",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_edge",
+      "latex": "\\mathbf{x}_{ij}",
+      "meaning": "Pozycja geometryczna na krawędzi ij przy parametrze odniesienia 1/2",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_j",
+      "latex": "J",
+      "meaning": "Macierz pochodnych odwzorowania elementu",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_vertex_j",
+      "latex": "J_i",
+      "meaning": "Macierz pochodnych w narożniku i",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_multi",
+      "latex": "\\alpha",
+      "meaning": "Cztery liczności indeksów narożników o sumie trzy",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_tuples",
+      "latex": "S_\\alpha",
+      "meaning": "Zbiór uporządkowanych trójek indeksów i, j, k o licznościach α",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_coeff",
+      "latex": "c_\\alpha",
+      "meaning": "Współczynnik Bernsteina wyznacznika",
+      "si_unit": "\\mathrm{m}^3"
+    },
+    {
+      "id": "tet10_ref",
+      "latex": "D_e",
+      "meaning": "Wyznacznik afiniczny dla narożników elementu e",
+      "si_unit": "\\mathrm{m}^3"
+    },
+    {
+      "id": "tet10_volume",
+      "latex": "V_e",
+      "meaning": "Objętość ze znakiem elementu e",
+      "si_unit": "\\mathrm{m}^3"
     }
   ],
   "sources": [
@@ -574,6 +655,13 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
       "symbol": "periodic_images",
       "responsibility": "Translate targets across identified faces and corners"
+    },
+    {
+      "id": "tet10-quality",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_geometry.py",
+      "symbol": "tet10_quality",
+      "responsibility": "Bound the cubic determinant over a quadratic tetrahedron and integrate its signed volume.",
+      "backend": "FEM CPU/GPU"
     }
   ],
   "public_api": {
