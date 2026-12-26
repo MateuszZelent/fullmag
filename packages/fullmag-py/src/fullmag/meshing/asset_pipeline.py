@@ -2222,12 +2222,17 @@ def _element_metric_summary_for_mask(
     edge_span = np.concatenate(edge_lengths)
     if edge_span.size == 0:
         return None
-    p0 = points[:, 0]
-    p1 = points[:, 1]
-    p2 = points[:, 2]
-    p3 = points[:, 3]
-    triple = np.einsum("ij,ij->i", p1 - p0, np.cross(p2 - p0, p3 - p0))
-    volumes = np.abs(triple) / 6.0
+    if mesh.quadratic_geometry is not None:
+        from ._gmsh_types import _tetra_signed_volumes
+
+        volumes = _tetra_signed_volumes(mesh)[element_mask]
+    else:
+        p0 = points[:, 0]
+        p1 = points[:, 1]
+        p2 = points[:, 2]
+        p3 = points[:, 3]
+        triple = np.einsum("ij,ij->i", p1 - p0, np.cross(p2 - p0, p3 - p0))
+        volumes = np.abs(triple) / 6.0
     positive_volumes = volumes[volumes > 0.0]
     if positive_volumes.size == 0:
         return {

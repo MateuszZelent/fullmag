@@ -12,7 +12,7 @@ export function quadraticQualityNotice(
       String(currentMeshRevision) !== String(resource.revision)) {
     return "Waiting for quality data for the current mesh revision.";
   }
-  return "Tet10 Jacobian bounds are unavailable. Statistics describe straight corner tetrahedra only.";
+  return "Per-cell Tet10 Jacobian bounds are unavailable. SICN and gamma use corner tetrahedra. Edge lengths are chords.";
 }
 
 export type FamilyGateStatus = "pass" | "warn" | "failed";

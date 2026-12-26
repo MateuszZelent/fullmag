@@ -275,6 +275,7 @@ def _woodpile_commands():
              *cargo[1:], 'fullmag-api', '--features', 'fem-gpu', '--bin', 'fullmag-api', '-j1', '--',
              '--test-threads=1', '--exact', '--nocapture',
              'router_v2::handlers::meshing::mesh::tests::passing_corner_gates_are_not_a_tet10_jacobian_certificate',
+             'router_v2::handlers::meshing::mesh::tests::curved_volume_and_histogram_use_the_same_geometry',
              'router_v2::handlers::shared::tests::topology_etag_preserves_v2_and_prevents_v3_from_accepting_a_stale_304',
              'router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_keeps_native_order_separate_from_geometry_and_support',
              'router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_rejects_wrong_digest_or_incomplete_support',

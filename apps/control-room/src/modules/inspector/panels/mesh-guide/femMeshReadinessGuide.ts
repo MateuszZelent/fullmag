@@ -1264,7 +1264,7 @@ export function evaluateFemMeshReadinessGuide(
           tab: "mesh",
         },
         detail: quadratic
-          ? "Tet10 Jacobian bounds are unavailable. The quality histograms describe straight corner tetrahedra."
+          ? "Per-cell Tet10 Jacobian bounds are unavailable. SICN and gamma describe corner tetrahedra."
           : "Shared-domain mesh is built. Open Mesh Quality to inspect SICN, Gamma, and characteristic size histograms.",
         id: "quality-gates",
         optional: true,

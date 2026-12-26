@@ -443,6 +443,21 @@ class MeshQualityReport:
     quality_by_family: dict[str, dict[str, object]] | None = None
 
 
+def _quality_with_curved_volumes(
+    quality: MeshQualityReport, volumes: NDArray[np.float64],
+) -> MeshQualityReport:
+    """Keep the original SICN/gamma arrays and their source, update SI volumes."""
+    if quality.n_elements != len(volumes) or not len(volumes):
+        raise ValueError("Tet10 volume count does not match the quality scope")
+    # Keep optional per-element output optional. FMMQ only writes a volume
+    # column if one was requested for the original mesh.
+    return replace(
+        quality, volume_min=float(volumes.min()), volume_max=float(volumes.max()),
+        volume_mean=float(volumes.mean()), volume_std=float(volumes.std()),
+        element_volume=(volumes.tolist() if quality.element_volume is not None else None),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MeshStatisticsScope:
     """COMSOL-like statistics for one mesh scope."""
@@ -4034,7 +4049,8 @@ class MeshData:
     size_field_realization: Mapping[str, object] | None = None
     quadratic_geometry: QuadraticGeometry | None = None
     occ_build: OccGeometryBuild | None = None
-    _det_bounds: tuple[str, float, float] | None = field(
+    # One private cell measure (8 bytes) from validation, never a JSON column.
+    _det_bounds: tuple[str, float, float, NDArray[np.float64]] | None = field(
         default=None, init=False, repr=False, compare=False,
     )
 
@@ -4195,7 +4211,7 @@ class MeshData:
             if self._det_bounds[0] != key:
                 # The dataclass is frozen, but its NumPy inputs may be views.
                 self.validate()
-            _, physical, relative = self._det_bounds
+            _, physical, relative, _ = self._det_bounds
         elif self.quadratic_geometry is None and signed_volumes.size:
             physical, relative = float(np.min(signed_volumes)) * 6., 1.
         else:
@@ -5458,9 +5474,21 @@ class MeshData:
                     or np.any(self.facet_roles == "periodic_seam")):
                 raise ValueError("Quadratic geometry does not support periodic topology")
             quality = self.quadratic_geometry.validate(self.nodes, self.elements, self.element_markers)
+            # A view would retain the complete four-row quality workspace.
+            volumes = quality.volume_m3.copy()
+            if np.any(volumes <= 0.) or not np.isfinite(volumes).all():
+                raise ValueError("Tet10 volume must be positive and finite")
+            volumes.setflags(write=False)
+            if self.quality is not None:
+                object.__setattr__(self, "quality", _quality_with_curved_volumes(self.quality, volumes))
+            if self.per_domain_quality and _legacy_per_domain_quality_is_complete(self):
+                object.__setattr__(self, "per_domain_quality", {
+                    marker: _quality_with_curved_volumes(report, volumes[self.element_markers == marker])
+                    for marker, report in self.per_domain_quality.items()
+                })
             object.__setattr__(self, "_det_bounds", (
                 self._geometry_sha256(), quality.minimum_det_j_m3,
-                float(np.min(quality.lower_bound - quality.roundoff_margin)),
+                float(np.min(quality.lower_bound - quality.roundoff_margin)), volumes,
             ))
         if mixed_cells and (
             self.periodic_boundary_pairs
@@ -8371,6 +8399,14 @@ def _iter_cell_family_batches(
 
 
 def _tetra_signed_volumes(mesh: MeshData) -> NDArray[np.float64]:
+    if mesh.quadratic_geometry is not None:
+        # The geometry digest includes mutable NumPy inputs. Do not reuse
+        # cached measures after a displacement or a change in cell order.
+        if mesh._det_bounds is None or mesh._det_bounds[0] != mesh._geometry_sha256():
+            mesh.validate()
+        if mesh._det_bounds is None:
+            raise ValueError("Missing validated Tet10 cell measures")
+        return mesh._det_bounds[3]
     if mesh.elements.size == 0:
         return np.zeros(0, dtype=np.float64)
     p0 = mesh.nodes[mesh.elements[:, 0]]
@@ -8491,8 +8527,8 @@ def _tri_face_keys(*face_arrays: NDArray[np.integer]) -> list[NDArray[Any]]:
     return keys
 
 
-def _tetra_marker_face_statistics(mesh: MeshData) -> tuple[dict[int, int], int]:
-    """Boundary-face counts per marker and the marker-interface face count.
+def _tetra_marker_face_statistics(mesh: MeshData) -> tuple[dict[int, int], int, int]:
+    """Boundary counts by marker, interface count and explicit exterior count.
 
     Every distinct (face, marker) incidence of the tet4 cells is formed once with
     sorted arrays.  A boundary face counts once for each distinct marker that
@@ -8501,7 +8537,7 @@ def _tetra_marker_face_statistics(mesh: MeshData) -> tuple[dict[int, int], int]:
     """
     elements = np.asarray(mesh.elements, dtype=np.int64)
     if elements.size == 0:
-        return {}, 0
+        return {}, 0, 0
     faces = elements[:, np.asarray(_TET_FACE_NODE_INDICES, dtype=np.intp)]
     face_keys, boundary_keys = _tri_face_keys(faces, mesh.boundary_faces)
     markers = np.repeat(np.asarray(mesh.element_markers, dtype=np.int64), 4)
@@ -8527,22 +8563,29 @@ def _tetra_marker_face_statistics(mesh: MeshData) -> tuple[dict[int, int], int]:
     interface_count = int(len(pair_faces) - len(unique_faces))
 
     if boundary_keys.size == 0:
-        return {}, interface_count
+        return {}, interface_count, 0
     positions = np.searchsorted(unique_faces, boundary_keys)
     found = positions < len(unique_faces)
     found[found] = unique_faces[positions[found]] == boundary_keys[found]
     boundary_face_ids = positions[found]
+    # Count incidences before collapsing equal (face, marker) pairs.
+    # Shared sides can belong to distinct cells even with the same marker.
+    explicit = np.unique(boundary_face_ids)
+    starts = np.searchsorted(face_ids, explicit, side="left")
+    stops = np.searchsorted(face_ids, explicit, side="right")
+    exterior_count = int(np.count_nonzero(stops - starts == 1))
     first = np.searchsorted(pair_faces, boundary_face_ids, side="left")
     owner_counts = np.searchsorted(pair_faces, boundary_face_ids, side="right") - first
     total = int(owner_counts.sum())
     if total == 0:
-        return {}, interface_count
+        return {}, interface_count, 0
     run_starts = np.repeat(first - (np.cumsum(owner_counts) - owner_counts), owner_counts)
     owner_markers = pair_markers[run_starts + np.arange(total, dtype=np.int64)]
     marker_ids, counts = np.unique(owner_markers, return_counts=True)
     return (
         {int(marker): int(count) for marker, count in zip(marker_ids, counts, strict=True)},
         interface_count,
+        exterior_count,
     )
 
 
@@ -9190,8 +9233,9 @@ def _build_mesh_statistics_report(mesh: MeshData, mesh_name: str) -> MeshStatist
         absolute_volumes = np.abs(signed_volumes)
         inverted_mask = signed_volumes <= 0.0
         degenerate_mask = absolute_volumes <= 0.0
-        boundary_face_counts, interface_count = _tetra_marker_face_statistics(mesh)
-        exterior_face_count = mesh.n_boundary_faces
+        boundary_face_counts, interface_count, exterior_face_count = (
+            _tetra_marker_face_statistics(mesh)
+        )
     all_mask = np.ones(mesh.n_elements, dtype=np.bool_)
     global_scope = _mesh_scope_statistics(
         mesh,
@@ -9404,7 +9448,9 @@ def _mesh_statistics_public_scope_id(scope: MeshStatisticsScope) -> str:
     return scope.id
 
 
-def _mesh_statistics_scope_to_ir(scope: MeshStatisticsScope) -> dict[str, object]:
+def _mesh_statistics_scope_to_ir(
+    scope: MeshStatisticsScope, *, quadratic: bool,
+) -> dict[str, object]:
     result: dict[str, object] = {
         "id": scope.id,
         "scope_id": _mesh_statistics_public_scope_id(scope),
@@ -9416,7 +9462,8 @@ def _mesh_statistics_scope_to_ir(scope: MeshStatisticsScope) -> dict[str, object
         "element_count": scope.element_count,
         "boundary_face_count": scope.boundary_face_count,
         "volume": {
-            "definition": "absolute_canonical_tetrahedral_decomposition",
+            "definition": ("quadratic_tet10_jacobian_integral" if quadratic
+                           else "absolute_canonical_tetrahedral_decomposition"),
             "unit": "m^3",
             "min": scope.volume_min,
             "max": scope.volume_max,
@@ -9437,7 +9484,7 @@ def _mesh_statistics_scope_to_ir(scope: MeshStatisticsScope) -> dict[str, object
             "histogram": scope.characteristic_size_histogram,
         },
         "edge_length": {
-            "definition": "canonical_edges_per_cell",
+            "definition": "corner_chords_per_cell" if quadratic else "canonical_edges_per_cell",
             "unit": "m",
             "min": scope.edge_length_min,
             "max": scope.edge_length_max,
@@ -9457,13 +9504,14 @@ def _mesh_statistics_scope_to_ir(scope: MeshStatisticsScope) -> dict[str, object
 
 
 def _mesh_statistics_report_to_ir(report: MeshStatisticsReport) -> dict[str, object]:
+    quadratic = (report.geometry_diagnostics or {}).get("resolved_order") == 2
     return {
         **({"geometry_diagnostics": report.geometry_diagnostics}
            if report.geometry_diagnostics is not None else {}),
         "mesh_name": report.mesh_name,
         "quality_source": report.quality_source,
-        "global": _mesh_statistics_scope_to_ir(report.global_scope),
-        "scopes": [_mesh_statistics_scope_to_ir(scope) for scope in report.scopes],
+        "global": _mesh_statistics_scope_to_ir(report.global_scope, quadratic=quadratic),
+        "scopes": [_mesh_statistics_scope_to_ir(scope, quadratic=quadratic) for scope in report.scopes],
         "worst_elements": report.worst_elements,
         "worst_elements_by_metric": report.worst_elements_by_metric,
     }

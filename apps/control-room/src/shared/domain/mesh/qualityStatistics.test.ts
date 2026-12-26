@@ -4,6 +4,21 @@ import { normalizeMeshBuildHistory } from "./meshBuildHistory";
 import { normalizeMeshGeometryDiagnostics, normalizeMeshQualityStatistics } from "./qualityStatistics";
 
 describe("mesh quality statistics model", () => {
+  it("uses the volume definition to distinguish Tet10 integrals from old corner reports", () => {
+    const labels = (definition: string) => normalizeMeshQualityStatistics({
+      geometry_diagnostics: { resolved_order: 2 },
+      global: {
+        volume: { min: 2e-24, definition },
+        characteristic_size: { min: 2e-8 },
+        edge_length: { min: 1e-8, definition: "corner_chords_per_cell" },
+      },
+    })?.sizeDistributions.map(({ label }) => label);
+    expect(labels("quadratic_tet10_jacobian_integral"))
+      .toEqual(["Volume-equivalent size", "Edge chord length", "Tet10 volume"]);
+    expect(labels("absolute_canonical_tetrahedral_decomposition"))
+      .toEqual(["Corner tetra size", "Edge chord length", "Corner tetra volume"]);
+  });
+
   it("normalizes backend SICN/gamma histograms and worst elements", () => {
     const statistics = normalizeMeshQualityStatistics({
       global: {

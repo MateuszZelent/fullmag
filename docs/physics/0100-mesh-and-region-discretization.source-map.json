@@ -784,6 +784,23 @@
         "tet10-cuda-oracle",
         "tet10-cuda-fields"
       ]
+    },
+    {
+      "id": "occ-report-curved-measures",
+      "symbols": [
+        "q2measures_1",
+        "q2measures_2",
+        "q2measures_3",
+        "q2measures_4",
+        "q2measures_5",
+        "q2measures_6",
+        "q2measures_7",
+        "q2measures_8"
+      ],
+      "sources": [
+        "tet10-report-volume",
+        "tet10-report-lookup"
+      ]
     }
   ],
   "symbols": [
@@ -2058,6 +2075,54 @@
       "latex": "h",
       "meaning": "Skala modelu kontrolnego",
       "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "q2measures_1",
+      "latex": "V_K",
+      "meaning": "Objętość komórki po odwzorowaniu",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2measures_2",
+      "latex": "V_D",
+      "meaning": "Objętość domeny po przypisaniu markerów",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2measures_3",
+      "latex": "b_{K,r}",
+      "meaning": "Współczynnik Bernsteina wyznacznika",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2measures_4",
+      "latex": "h_K",
+      "meaning": "Długość boku czworościanu foremnego o tej samej objętości",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "q2measures_5",
+      "latex": "J_K",
+      "meaning": "Jakobian mapy ze współrzędnych odniesienia do fizycznych",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "q2measures_6",
+      "latex": "\\xi",
+      "meaning": "Współrzędne na czworościanie odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2measures_7",
+      "latex": "D",
+      "meaning": "Zbiór indeksów komórek domeny",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2measures_8",
+      "latex": "\\widehat K",
+      "meaning": "Czworościan odniesienia",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -2891,6 +2956,20 @@
       "symbol": "apply",
       "responsibility": "Obliczenie pola i energii",
       "backend": "FEM GPU"
+    },
+    {
+      "id": "tet10-report-volume",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
+      "symbol": "_build_mesh_statistics_report",
+      "responsibility": "Miary i zewnętrzne ściany po końcowej klasyfikacji",
+      "backend": "Python / FEM"
+    },
+    {
+      "id": "tet10-report-lookup",
+      "path": "crates/fullmag-api/src/router_v2/handlers/meshing/mesh_cell_geometry.rs",
+      "symbol": "cell_geometry",
+      "responsibility": "Odczyt miary geometrycznej z punktów Lagrange’a",
+      "backend": "Python / FEM"
     }
   ],
   "public_api": {

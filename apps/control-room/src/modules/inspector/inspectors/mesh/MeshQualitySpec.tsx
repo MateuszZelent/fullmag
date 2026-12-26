@@ -195,7 +195,8 @@ export function MeshQualityInspectorSpecPanel({
 
   const qualityStatistics = useMemo<MeshQualityStatistics | null>(() => {
     const normalizedPrimary = normalizeMeshQualityStatistics(primarySource);
-    if (normalizedPrimary && normalizedPrimary.metrics.length > 0) {
+    if (normalizedPrimary && (normalizedPrimary.metrics.length > 0 ||
+        normalizedPrimary.sizeDistributions.length > 0)) {
       return normalizedPrimary;
     }
     return (
@@ -359,7 +360,7 @@ export function MeshQualityInspectorSpecPanel({
         domain: "mesh",
         entityId: "model:mesh:quality",
         icon: Gauge,
-        kindLabel: quadraticNotice ? "Quadratic geometry · corner statistics" : "FEM quality certificate & distributions",
+        kindLabel: quadraticNotice ? "Quadratic geometry · mesh statistics" : "FEM quality certificate & distributions",
         statePill: () =>
           hasFailure
             ? { label: "Rejected", tone: "err" }
@@ -486,7 +487,7 @@ export function MeshQualityInspectorSpecPanel({
               wide: true,
             },
           ],
-          title: quadraticNotice ? "Corner tetrahedra · approximate statistics" : "Quality distributions, size bins & worst elements",
+          title: quadraticNotice ? "Size distributions and corner quality" : "Quality distributions, size bins & worst elements",
         },
       ],
       details: () => [

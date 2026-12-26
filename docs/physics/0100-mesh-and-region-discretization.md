@@ -1546,6 +1546,42 @@ Do kwalifikacji wymagamy testu CUDA na rzeczywistym urządzeniu dla P1 i P2 z je
 | $\mathbf m_i,u,c,\sigma$ | Zredukowana magnetyzacja, funkcja testowa, deformacja i znak | $1$ |
 | $h$ | Skala modelu kontrolnego | $\mathrm{m}$ |
 
+#### Objętość zakrzywionych komórek i liczba ścian zewnętrznych
+
+Wspólna siatka FEM korzysta z tej samej mapy geometrycznej dla P1 i P2 magnetyzacji. W raporcie po Build, w statystykach domen i regionów oraz przy wyborze przedziału histogramu potrzebna jest miara rzeczywistej komórki dyskretnej. Objętość analitycznej bryły CAD może się różnić. Dla Tet10 rozwijamy wyznacznik jakobianu w bazie Bernsteina stopnia trzeciego, tak jak przy kontroli regularności. Całka z każdej z 20 funkcji tej bazy po standardowym czworościanie odniesienia wynosi $1/120$.
+
+```{math}
+:label: occ-report-curved-measures
+
+\begin{aligned}
+V_K &= \int_{\widehat K} \det J_K(\xi)\,\mathrm d\xi
+     = \frac{1}{120}\sum_{r=1}^{20} b_{K,r},\\
+V_D &= \sum_{K\in D} V_K,\qquad
+h_K = \left(6\sqrt{2}\,V_K\right)^{1/3}.
+\end{aligned}
+```
+
+$V_K,V_D,b_{K,r}$ mają jednostkę $\mathrm{m^3}$, a $h_K$ oznacza długość boku czworościanu foremnego o tej samej objętości w metrach. Zbiór $D$ wybiera komórki po końcowym przypisaniu markerów. Wspólna ściana nie wnosi dodatkowej objętości. Wymagamy dodatniości wyznacznika z marginesem jak powyżej. Błąd orientacji lub brak punktu krawędzi unieważnia wyznaczenie miary. W przypadku liniowym pozostaje dotychczasowe $V_K=|\det J_K^0|/6$ wraz z osobną kontrolą orientacji.
+
+W raporcie siatki czworościennej zliczamy każdą oznaczoną ścianę zewnętrzną $\Gamma_{\mathrm{out}}$ raz, na podstawie pojedynczej incydencji z komórką całego obszaru. Do identyfikacji służy uporządkowana trójka identyfikatorów narożników. Ściana wspólna dla dwóch komórek liczy się do granic odpowiednich domen, a w przypadku różnych markerów także do statystyki interfejsów. Nie powiększa liczby ścian zewnętrznych. Liczność jest bezwymiarowa. Raport Tet10 nie publikuje miary pola powierzchni. Jej wyznaczenie wymagałoby całkowania normy iloczynu wektorowego pochodnych mapy powierzchniowej. Długości krawędzi w rozkładzie rozmiarów są długościami cięciw w metrach. Wskaźniki SICN i gamma dla narożników oraz ich rozkłady nie są dowodem regularności mapy kwadratowej.
+
+Python DSL zachowuje dotychczasowy wybór `geometry_order`. W `MeshData.statistics_ir` dane z `tet10_quality` zasilają `mesh_statistics.global.volume`, `scopes[].volume`, rozmiary równoważne i histogramy. Wartość `definition = quadratic_tet10_jacobian_integral` oznacza całkę z wyznacznika. Pole `boundary:gamma_out` zawiera liczbę wyłącznie ścian zewnętrznych. Statystyki odczytane ze starych raportów dla czworościanów liniowych zachowują poprzednią definicję. Do JSON nie dochodzi żadna tablica komórek. Odtworzenie statystyk na żądanie z geometrii oraz podzbiór komórek w API wykorzystują tę samą definicję. Przygotowanie miar dla FEM CPU i FEM GPU nie zmienia wag solvera ani jego kwalifikacji. FDM CPU i FDM GPU nie korzystają z tych wielkości.
+
+Dla $F_K(\xi,\eta,\zeta)=h(\xi(1+0{,}8\eta),\eta,\zeta)$ obowiązuje $V_K=h^3/5$. Testy obejmują zmianę skali, zamianę kierunku trójkąta, dwa czworościany we wspólnej domenie, rozkłady rozmiarów oraz niekompletną mapę krawędzi. Wymagana względna różnica objętości do $10^{-12}$ względem rozwiązania analitycznego lub niezależnej całki powierzchniowej na tej samej siatce. Liczby ścian i komórek muszą być identyczne. Dodatkowe wzorce kontrolne to mała kula o objętości niklu $1{,}371348588959331\cdot10^{-23}\,\mathrm{m^3}$ oraz wycinek powłoki o objętości $1{,}979184041497888\cdot10^{-22}\,\mathrm{m^3}$. Pierwszy ma 20 ścian zewnętrznych i 20 ścian styku, a drugi 156 i 28. Są to miary dyskretnych siatek o 140 i 270 komórkach, bez wnioskowania o błędzie względem CAD.
+
+
+
+| Symbol | Znaczenie w tej części | Jednostka SI |
+|---|---|---|
+| $V_K$ | Objętość komórki po odwzorowaniu | $\mathrm{m^3}$ |
+| $V_D$ | Objętość domeny po przypisaniu markerów | $\mathrm{m^3}$ |
+| $b_{K,r}$ | Współczynnik Bernsteina wyznacznika | $\mathrm{m^3}$ |
+| $h_K$ | Długość boku czworościanu foremnego o tej samej objętości | $\mathrm{m}$ |
+| $J_K$ | Jakobian mapy ze współrzędnych odniesienia do fizycznych | $\mathrm{m}$ |
+| $\xi$ | Współrzędne na czworościanie odniesienia | $1$ |
+| $D$ | Zbiór indeksów komórek domeny | $1$ |
+| $\widehat K$ | Czworościan odniesienia | $1$ |
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -2449,6 +2485,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-cuda-transfer | `backends/fem/cpu/mfem/interactions/exchange_legacy_gpu_upload.cpp` | `upload_mapped_exchange_csr` | Przekazanie wierszy wymiany z MFEM | FEM GPU | `fem_cuda_mapped_exchange_contract` |
 | tet10-cuda-oracle | `backends/fem/tests/cuda_mapped_exchange_contract.cpp` | `void make_mesh` | Dwie komórki z przesuniętymi punktami | FEM GPU | `fem_cuda_mapped_exchange_contract` |
 | tet10-cuda-fields | `backends/fem/gpu/cuda/exchange/mapped_exchange.cpp` | `apply` | Obliczenie pola i energii | FEM GPU | `fem_cuda_mapped_exchange_contract` |
+| tet10-report-volume | `packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py` | `_build_mesh_statistics_report` | Miary i zewnętrzne ściany po końcowej klasyfikacji | Python / FEM | `test_quadratic_measures_and_exterior_incidence` |
+| tet10-report-lookup | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh_cell_geometry.rs` | `cell_geometry` | Odczyt miary geometrycznej z punktów Lagrange’a | Python / FEM | `curved_volume_and_histogram_use_the_same_geometry` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |

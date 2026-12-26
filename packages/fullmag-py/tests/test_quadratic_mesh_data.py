@@ -42,7 +42,17 @@ class TestQuadraticMeshData(unittest.TestCase):
         geometry_report = ir["mesh_statistics"].pop("geometry_diagnostics")
         self.assertEqual(geometry_report["resolved_order"], 2)
         self.assertAlmostEqual(geometry_report["min_det_j_m3"], 0.5, places=12)
+        # Topology stays unchanged, while volume and edge reports identify
+        # their actual measure. This displacement only reparametrizes an edge.
+        curved = ir.pop("mesh_statistics")
+        linear = base.pop("mesh_statistics")
         self.assertEqual(ir, base)
+        self.assertEqual(linear["global"]["volume"]["definition"],
+                         "absolute_canonical_tetrahedral_decomposition")
+        self.assertEqual(curved["global"]["volume"]["definition"],
+                         "quadratic_tet10_jacobian_integral")
+        self.assertAlmostEqual(curved["global"]["volume"]["total"],
+                               linear["global"]["volume"]["total"], places=14)
         self.assertEqual(records["edges"][1], [0, 2])
         self.assertEqual(records["points_m"][0], [0.625, 0.0, 0.0])
         copy = QuadraticGeometry.from_ir(records)
@@ -50,6 +60,79 @@ class TestQuadraticMeshData(unittest.TestCase):
         for malformed in [[], {}, {**records, "extra": True}, {"edges": records["edges"]}]:
             with self.assertRaises(ValueError):
                 QuadraticGeometry.from_ir(malformed)
+
+    def test_quadratic_measures_and_exterior_incidence(self):
+        # The two maps have det J = h^3 (1 + 0.8 eta) in physical
+        # coordinates. The shared, explicitly labelled face is reversed.
+        for h in (1., 1.e-8):
+            nodes = h * np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0],
+                                  [0, 0, 1], [0, 0, -1]], dtype=float)
+            edges = [[i, j] for i in range(4) for j in range(i + 1, 5)
+                     if (i, j) != (3, 4)]
+            points = nodes[edges].mean(axis=1)
+            points[edges.index([1, 2]), 0] = 0.7 * h
+            mesh = MeshData.from_legacy_tet4(
+                nodes=nodes, elements=[[0, 1, 2, 3], [0, 2, 1, 4]],
+                element_markers=[13, 0],
+                boundary_faces=[[2, 1, 0], [0, 1, 3], [1, 2, 3], [0, 2, 3],
+                                [0, 1, 4], [1, 2, 4], [0, 2, 4]],
+                boundary_markers=[20] + [10] * 6,
+                facet_roles=["material_interface"] + ["exterior"] * 6,
+                quadratic_geometry=QuadraticGeometry(edges, points),
+            )
+            stats = mesh.to_ir("curved")["mesh_statistics"]
+            by_id = {scope["id"]: scope for scope in stats["scopes"]}
+            self.assertEqual(stats["global"]["boundary_face_count"], 6)
+            self.assertEqual(by_id["boundary:gamma_out"]["boundary_face_count"], 6)
+            self.assertEqual(by_id["boundary:mag_air_interface"]["boundary_face_count"], 1)
+            for marker in (0, 13):
+                scope = by_id[f"marker:{marker}"]
+                self.assertEqual(scope["boundary_face_count"], 4)
+                self.assertEqual(scope["volume"]["definition"],
+                                 "quadratic_tet10_jacobian_integral")
+                self.assertAlmostEqual(scope["volume"]["total"] / h**3, 1/5, places=13)
+                self.assertAlmostEqual(scope["characteristic_size"]["mean"] / h,
+                                       (6 * np.sqrt(2) / 5)**(1/3), places=13)
+                self.assertEqual(scope["edge_length"]["definition"], "corner_chords_per_cell")
+                self.assertEqual(sum(b["count"] for b in scope["volume"]["histogram"]), 1)
+            self.assertAlmostEqual(stats["global"]["volume"]["total"] / h**3, 2/5, places=13)
+
+            # A second incident cell with the same marker still makes an
+            # internal facet. The number of distinct owner markers is not enough.
+            same = replace(mesh, element_markers=[13, 13])
+            self.assertEqual(same.statistics_ir("curved")["global"]["boundary_face_count"], 6)
+
+    def test_tet10_volume_reaches_legacy_quality_and_size_reports(self):
+        from fullmag.meshing._gmsh_types import MeshQualityReport
+        from fullmag.meshing.asset_pipeline import _element_metric_summary_for_mask
+
+        original = MeshQualityReport(
+            n_elements=1, sicn_min=.6, sicn_max=.6, sicn_mean=.6, sicn_p5=.6,
+            sicn_histogram=[1], gamma_min=.5, gamma_mean=.5, gamma_histogram=[1],
+            avg_quality=.5, volume_min=1/6, volume_max=1/6, volume_mean=1/6,
+            volume_std=0., element_volume=[1/6], element_gamma=[.5],
+        )
+        points = geometry(.5).points_m.copy()
+        points[3, 0] = .7
+        mesh = replace(unit_tet(), quadratic_geometry=QuadraticGeometry(geometry().edges, points),
+                       quality=original, per_domain_quality={13: original})
+        self.assertEqual(original.element_volume, [1/6])
+        self.assertAlmostEqual(mesh.quality.element_volume[0], 1/5)
+        self.assertEqual(mesh.quality.element_gamma, [.5])
+        self.assertAlmostEqual(mesh.to_ir("tet")["per_domain_quality"]["13"]["volume_min"], 1/5)
+        self.assertAlmostEqual(mesh.statistics_ir("tet")["worst_elements"][0]["volume"], 1/5)
+        summary = _element_metric_summary_for_mask(mesh, np.array([True]))
+        self.assertAlmostEqual(summary["characteristic_size"][0], (6 * np.sqrt(2) / 5)**(1/3))
+
+    def test_measure_cache_tracks_mutated_input(self):
+        mesh = unit_tet(quadratic=True)
+        self.assertAlmostEqual(mesh.statistics_ir("tet")["global"]["volume"]["total"], 1/6)
+        # Coordinate arrays supplied by a caller can be mutable views.
+        mesh.nodes[:] *= 1.05
+        q = mesh.quadratic_geometry.validate(mesh.nodes, mesh.elements, mesh.element_markers)
+        self.assertNotAlmostEqual(q.volume_m3[0], 1/6)
+        self.assertAlmostEqual(mesh.statistics_ir("tet")["global"]["volume"]["total"],
+                               q.volume_m3[0], places=14)
 
     def test_digest_binds_every_point(self):
         flat = unit_tet()

@@ -1902,8 +1902,8 @@ pub async fn get_mesh_quality_gates(
     .map_err(|error| ApiError::internal(format!("mesh quality gate task failed: {error}")))?
 }
 
-// FMMQ and workspace statistics describe the corner mesh. Keep those checks
-// labelled and do not infer a Tet10 certificate from a successful mesh load.
+// SICN and gamma still refer to the corner mesh. Even exact Tet10 volumes
+// alone cannot certify the minimum Jacobian.
 fn quadratic_quality_gates(corner_gates: Option<Value>) -> Value {
     let mut result = json!({
         "source": "current_quadratic_geometry",
@@ -3924,6 +3924,8 @@ fn legacy_domain_quality_statistics(marker: u32, label: &str, quality: &Value) -
     }))
 }
 
+const TET10_VOLUME_DEFINITION: &str = "quadratic_tet10_jacobian_integral";
+
 fn merge_mesh_scope_size_statistics(
     quality: &mut Value,
     mesh: Option<&FemMeshPayload>,
@@ -3947,7 +3949,10 @@ fn merge_mesh_scope_size_statistics(
             && global.get("volume").and_then(|value| value.get("total"))
                 .and_then(Value::as_f64).is_some_and(f64::is_finite)
     });
-    if complete {
+    let curved = mesh.is_some_and(|mesh| mesh.quadratic_geometry.is_some());
+    if complete && (!curved || quality.pointer("/global/volume/definition")
+        .and_then(Value::as_str) == Some(TET10_VOLUME_DEFINITION))
+    {
         return;
     }
     let Some(size_statistics) = mesh.and_then(|mesh| mesh_scope_size_statistics(mesh, marker))
@@ -3960,6 +3965,23 @@ fn merge_mesh_scope_size_statistics(
     let Some(root) = quality.as_object_mut() else {
         return;
     };
+    if curved {
+        // Replace entire legacy size summaries. Combining chord quantiles
+        // with the curved total would silently mix two different measures.
+        let refresh = |scope: &mut Value| {
+            for key in ["volume", "characteristic_size", "edge_length", "geometry_source"] {
+                scope[key] = size_statistics[key].clone();
+            }
+        };
+        if let Some(global) = root.get_mut("global").filter(|s| s.is_object()) {
+            refresh(global);
+        }
+        if let Some(scopes) = root.get_mut("scopes").and_then(Value::as_array_mut) {
+            for scope in scopes.iter_mut().filter(|s| scope_marker(s) == Some(marker)) {
+                refresh(scope);
+            }
+        }
+    }
     match root.get_mut("global") {
         Some(Value::Object(global)) => {
             let Some(size_statistics) = size_statistics.as_object() else {
@@ -4025,13 +4047,22 @@ fn mesh_size_statistics(mesh: &FemMeshPayload, marker: Option<u32>) -> Option<Va
     let element_count = volumes.len();
     let mut volume_statistics = distribution_statistics(&volumes);
     volume_statistics["total"] = json!(volumes.iter().sum::<f64>());
-    volume_statistics["definition"] = json!("absolute_canonical_tetrahedral_decomposition");
+    let curved = mesh.quadratic_geometry.is_some();
+    volume_statistics["definition"] = if curved {
+        json!(TET10_VOLUME_DEFINITION)
+    } else {
+        json!("absolute_canonical_tetrahedral_decomposition")
+    };
     volume_statistics["unit"] = json!("m^3");
     let mut size_statistics = distribution_statistics(&characteristic_sizes);
     size_statistics["definition"] = json!("volume_equivalent_regular_tetrahedron");
     size_statistics["unit"] = json!("m");
     let mut edge_statistics = distribution_statistics(&edge_lengths);
-    edge_statistics["definition"] = json!("canonical_edges_per_cell");
+    edge_statistics["definition"] = if curved {
+        json!("corner_chords_per_cell")
+    } else {
+        json!("canonical_edges_per_cell")
+    };
     edge_statistics["unit"] = json!("m");
 
     Some(json!({
@@ -4041,7 +4072,7 @@ fn mesh_size_statistics(mesh: &FemMeshPayload, marker: Option<u32>) -> Option<Va
         "role": if marker == Some(0) { "air" } else { "domain" },
         "marker": marker,
         "element_count": element_count,
-        "geometry_source": "canonical_cell_decomposition",
+        "geometry_source": if curved { TET10_VOLUME_DEFINITION } else { "canonical_cell_decomposition" },
         "characteristic_size": size_statistics,
         "edge_length": edge_statistics,
         "volume": volume_statistics,
@@ -4186,37 +4217,21 @@ fn mesh_histogram_samples(
     let mut samples = Vec::new();
     for element_index in element_indices {
         match metric {
-            MeshHistogramMetric::CharacteristicSize => {
-                let element = elements.get(*element_index).ok_or_else(|| {
-                    ApiError::internal(format!(
-                        "mesh element index {element_index} is out of range"
-                    ))
-                })?;
-                let Some(tet) = element_nodes(mesh, element) else {
-                    continue;
-                };
-                let volume = tet_volume(tet).abs();
+            MeshHistogramMetric::CharacteristicSize | MeshHistogramMetric::Volume => {
+                let geometry = super::mesh_cell_geometry::cell_geometry(mesh, *element_index)
+                    .ok_or_else(|| ApiError::conflict(format!(
+                        "Cannot determine mesh volume for element {element_index}"
+                    )))?;
+                let volume = geometry.volume;
                 if volume > 0.0 && volume.is_finite() {
+                    let value = if metric == MeshHistogramMetric::CharacteristicSize {
+                        (volume * 6.0 * 2.0_f64.sqrt()).cbrt()
+                    } else {
+                        volume
+                    };
                     samples.push(MeshHistogramSample {
                         element_index: *element_index as u32,
-                        value: (volume * 6.0 * 2.0_f64.sqrt()).cbrt(),
-                    });
-                }
-            }
-            MeshHistogramMetric::Volume => {
-                let element = elements.get(*element_index).ok_or_else(|| {
-                    ApiError::internal(format!(
-                        "mesh element index {element_index} is out of range"
-                    ))
-                })?;
-                let Some(tet) = element_nodes(mesh, element) else {
-                    continue;
-                };
-                let volume = tet_volume(tet).abs();
-                if volume > 0.0 && volume.is_finite() {
-                    samples.push(MeshHistogramSample {
-                        element_index: *element_index as u32,
-                        value: volume,
+                        value,
                     });
                 }
             }
@@ -4305,15 +4320,15 @@ pub(super) fn tet_volume(tet: [[f64; 3]; 4]) -> f64 {
     dot(a, cross(b, c)) / 6.0
 }
 
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -4694,7 +4709,7 @@ fn mesh_region_size_statistics(
             continue;
         };
         edge_lengths.extend(tet_edge_lengths(tet));
-        let volume = tet_volume(tet).abs();
+        let volume = super::mesh_cell_geometry::tet_measure(mesh, element, tet)?;
         if volume > 0.0 && volume.is_finite() {
             volumes.push(volume);
             characteristic_sizes.push((volume * 6.0 * 2.0_f64.sqrt()).cbrt());
@@ -4705,7 +4720,7 @@ fn mesh_region_size_statistics(
         return None;
     }
 
-    Some(json!({
+    let mut result = json!({
         "scope_id": format!("region:{}", membership.region_id),
         "kind": "region",
         "label": membership.region_id.clone(),
@@ -4717,7 +4732,15 @@ fn mesh_region_size_statistics(
         "characteristic_size": distribution_statistics(&characteristic_sizes),
         "edge_length": distribution_statistics(&edge_lengths),
         "volume": distribution_statistics(&volumes),
-    }))
+    });
+    if mesh.quadratic_geometry.is_some() {
+        result["volume"]["total"] = json!(volumes.iter().sum::<f64>());
+        result["volume"]["definition"] = json!(TET10_VOLUME_DEFINITION);
+        result["volume"]["unit"] = json!("m^3");
+        result["edge_length"]["definition"] = json!("corner_chords_per_cell");
+        result["characteristic_size"]["definition"] = json!("volume_equivalent_regular_tetrahedron");
+    }
+    Some(result)
 }
 
 fn merge_region_quality_metric(
@@ -6183,6 +6206,44 @@ mod tests {
         assert_eq!(recorded_mesh_source_revision(&workspace), Some(10));
         workspace["last_build_summary"]["source_scene_revision"] = json!(9);
         assert_eq!(recorded_mesh_source_revision(&workspace), Some(9));
+    }
+
+    #[test]
+    fn curved_volume_and_histogram_use_the_same_geometry() {
+        let h = 1e-8_f64;
+        let mut mesh = mesh_for_size_field_tests();
+        mesh.nodes = vec![
+            [0., 0., 0.], [h, 0., 0.], [0., h, 0.], [0., 0., h],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        mesh.element_markers = vec![7];
+        mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 2, 1]]);
+        mesh.boundary_markers = vec![1];
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![
+                [h / 2., 0., 0.], [0., h / 2., 0.], [0., 0., h / 2.],
+                [0.7 * h, h / 2., 0.], [h / 2., 0., h / 2.], [0., h / 2., h / 2.],
+            ],
+        });
+        let expected = h.powi(3) / 5.;
+        let summary = mesh_scope_size_statistics(&mesh, 7).unwrap();
+        assert_eq!(summary["volume"]["definition"], "quadratic_tet10_jacobian_integral");
+        assert!((summary["volume"]["total"].as_f64().unwrap() / expected - 1.).abs() < 1e-12);
+        for (metric, value) in [
+            (MeshHistogramMetric::Volume, expected),
+            (MeshHistogramMetric::CharacteristicSize, (expected * 6. * 2_f64.sqrt()).cbrt()),
+        ] {
+            let samples = mesh_histogram_samples(&mesh, &[0], metric, &[]).unwrap();
+            assert_eq!(samples.len(), 1);
+            assert!((samples[0].value / value - 1.).abs() < 1e-12);
+        }
+        let mut legacy = json!({"global": {"volume": {"total": h.powi(3) / 6.}}});
+        merge_mesh_scope_size_statistics(&mut legacy, Some(&mesh), 7);
+        assert_eq!(legacy["global"]["volume"], summary["volume"]);
+        mesh.quadratic_geometry.as_mut().unwrap().edges.pop();
+        assert!(mesh_scope_size_statistics(&mesh, 7).is_none());
+        assert!(mesh_histogram_samples(&mesh, &[0], MeshHistogramMetric::Volume, &[]).is_err());
     }
 
     #[test]

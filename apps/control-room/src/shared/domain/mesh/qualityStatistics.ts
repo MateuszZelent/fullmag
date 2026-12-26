@@ -323,19 +323,24 @@ export function normalizeMeshQualityStatistics(
     normalizeMetric("sicn", global.sicn),
     normalizeMetric("gamma", global.gamma),
   ].filter((metric): metric is MeshQualityMetric => metric !== null);
+  // A geometry-order flag alone does not establish how an archived
+  // report integrated its volumes. Only the metric definition does.
+  const integrated = asRecord(global.volume)?.definition === "quadratic_tet10_jacobian_integral";
+  const legacyCurved = !integrated && asRecord(record.geometry_diagnostics)?.resolved_order === 2;
+  const chords = asRecord(global.edge_length)?.definition === "corner_chords_per_cell" || legacyCurved;
   const edgeLengthDistribution = normalizeSizeDistribution(
     "edge_length",
-    "Edge length",
+    chords ? "Edge chord length" : "Edge length",
     global.edge_length,
   );
   const tetraSizeDistribution = normalizeSizeDistribution(
     "tetra_size",
-    "Tetra size",
+    integrated ? "Volume-equivalent size" : legacyCurved ? "Corner tetra size" : "Tetra size",
     global.characteristic_size,
   );
   const volumeDistribution = normalizeSizeDistribution(
     "volume",
-    "Element volume",
+    integrated ? "Tet10 volume" : legacyCurved ? "Corner tetra volume" : "Element volume",
     global.volume,
   );
   const warnings = Array.isArray(global.warnings)
