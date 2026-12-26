@@ -86,6 +86,20 @@
   ],
   "sources": [
     {
+      "id": "iec-spatial",
+      "path": "crates/fullmag-ir/src/iec_map.rs",
+      "symbol": "IecThicknessMapIR",
+      "responsibility": "Validate world-space Ru thickness maps and sample piecewise constant or bilinear thickness in SI before resolving both signed coefficients.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "iec-sampling",
+      "path": "crates/fullmag-plan/src/iec_spatial.rs",
+      "symbol": "resolve_spatial",
+      "responsibility": "Resolve overlap centres in FDM and six Dunavant samples per paired triangular facet in FEM.",
+      "evidence_status": "implemented_partial"
+    },
+    {
       "id": "iec-table",
       "path": "crates/fullmag-ir/src/iec_table.rs",
       "symbol": "IecTableIR",
@@ -264,11 +278,18 @@
         "J2"
       ],
       "sources": [
+        "iec-spatial",
+        "iec-sampling",
         "iec-table",
         "iec-table-test",
         "iec-spacer-volume",
         "py-interlayer-exchange"
       ]
+    },
+    {
+      "id": "eq-1010-iec-map",
+      "symbols": ["E_iec", "J1", "J2", "d_iec", "m_pair", "Gamma12"],
+      "sources": ["iec-spatial", "iec-sampling", "iec-table", "iec-table-test", "fem-gpu-iec"]
     },
     {
       "id": "eq-1010-iec-energy",

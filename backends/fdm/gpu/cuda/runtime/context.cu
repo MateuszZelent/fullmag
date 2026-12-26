@@ -2470,6 +2470,8 @@ static bool free_multilayer_mtj(Context &ctx) {
         released = free_tracked_mtj_ptr(ctx, iec.lower_cells) && released;
         released = free_tracked_mtj_ptr(ctx, iec.upper_cells) && released;
         released = free_tracked_mtj_ptr(ctx, iec.face_areas) && released;
+        released = free_tracked_mtj_ptr(ctx, iec.pair_j1) && released;
+        released = free_tracked_mtj_ptr(ctx, iec.pair_j2) && released;
     }
     for (DeviceMultilayerMtjEbInterface &eb : ctx.mtj_eb_interfaces) {
         released = free_tracked_mtj_ptr(ctx, eb.target_cells) && released;
@@ -4945,7 +4947,9 @@ bool context_configure_multilayer_mtj_v1(
     uint32_t eb_count,
     const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
     uint32_t ipma_count,
-    bool &out_abi_error)
+    bool &out_abi_error,
+    const double *pair_j1,
+    const double *pair_j2)
 {
     out_abi_error = false;
     if (!ctx.has_multilayer_plan_v2 || ctx.multilayer_layers.empty()) {
@@ -5139,19 +5143,20 @@ bool context_configure_multilayer_mtj_v1(
     std::vector<std::map<uint32_t, std::vector<EbEntry>>> eb_csr(layer_count);
     std::vector<std::map<uint32_t, std::vector<IpmaEntry>>> ipma_csr(layer_count);
 
+    uint64_t iec_offset = 0;
     for (uint32_t i = 0; i < iec_count; ++i) {
         const auto &d = iecs[i];
-        if (d.base.j1_j_per_m2 == 0.0 && d.base.j2_j_per_m2 == 0.0) {
-            continue;
-        }
-        for (uint32_t p = 0; p < d.base.pair_count; ++p) {
+        for (uint32_t p = 0; p < d.base.pair_count; ++p, ++iec_offset) {
+            const double j1 = pair_j1 ? pair_j1[iec_offset] : d.base.j1_j_per_m2;
+            const double j2 = pair_j2 ? pair_j2[iec_offset] : d.base.j2_j_per_m2;
+            if (j1 == 0.0 && j2 == 0.0) continue;
             const uint32_t cl = d.base.lower_cell_or_node_ids[p];
             const uint32_t cu = d.base.upper_cell_or_node_ids[p];
             const double area = d.base.face_area_m2[p];
             iec_csr[d.lower_layer_index][cl].push_back(
-                {d.upper_layer_index, cu, area, d.base.j1_j_per_m2, d.base.j2_j_per_m2});
+                {d.upper_layer_index, cu, area, j1, j2});
             iec_csr[d.upper_layer_index][cu].push_back(
-                {d.lower_layer_index, cl, area, d.base.j1_j_per_m2, d.base.j2_j_per_m2});
+                {d.lower_layer_index, cl, area, j1, j2});
         }
     }
     for (uint32_t i = 0; i < eb_count; ++i) {
@@ -5339,9 +5344,21 @@ bool context_configure_multilayer_mtj_v1(
         }
     }
 
+    iec_offset = 0;
     for (uint32_t i = 0; i < iec_count; ++i) {
         const auto &d = iecs[i];
         DeviceMultilayerMtjIecInterface dev;
+        if (pair_j1 && d.base.pair_count > 0) {
+            const auto end = iec_offset + d.base.pair_count;
+            const std::vector<double> j1(pair_j1 + iec_offset, pair_j1 + end);
+            const std::vector<double> j2(pair_j2 + iec_offset, pair_j2 + end);
+            if (!alloc_and_upload_mtj_vec(ctx, dev.pair_j1, j1, "mtj_iec_pair_j1") ||
+                !alloc_and_upload_mtj_vec(ctx, dev.pair_j2, j2, "mtj_iec_pair_j2")) {
+                ctx.mtj_iec_interfaces.push_back(dev);
+                return rollback_mtj();
+            }
+            iec_offset = end;
+        }
         dev.lower_layer_index = d.lower_layer_index;
         dev.upper_layer_index = d.upper_layer_index;
         dev.pair_count = d.base.pair_count;

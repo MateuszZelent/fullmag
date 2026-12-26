@@ -1912,6 +1912,12 @@ def _apply_coupling(
     src = _resolve_endpoint(raw.get("source"))
     dst = _resolve_endpoint(raw.get("target"))
     params = dict(raw.get("parameters") or {})  # type: ignore[arg-type]
+    binding = params.get("binding")
+    volume = binding.get("spacer") if isinstance(binding, dict) else None
+    if isinstance(volume, dict) and "thickness_map" in volume and (
+        kind != "interlayer_exchange" or params.get("kind") != "interlayer_exchange_table"
+    ):
+        raise ValueError("thickness map requires a tabulated IEC law")
     common: dict[str, object] = {}
     if raw.get("coupling_id") or raw.get("id"):
         common["coupling_id"] = str(raw.get("coupling_id") or raw.get("id"))
@@ -1932,16 +1938,25 @@ def _apply_coupling(
         study.couplings.rkky(src, dst, J1=float(raw_j1), **common)  # type: ignore[arg-type]
     elif kind == "interlayer_exchange":
         binding = dict(params.get("binding") or {})
-        if binding.get("spacer"):
-            volume = binding["spacer"]
-            common.update(spacer=volume["object_id"], spacer_material=volume["material"],
-                          spacer_thickness_m=volume.get("thickness_m"))
         if params.get("kind") == "interlayer_exchange_table":
             if (set(params) != {"kind", "law", "binding"} or binding.get("version") != "table_iec.v1"
                     or binding.get("requested_kind") != "interlayer_exchange"):
                 raise ValueError("invalid tabulated IEC declaration")
-            study.couplings.interlayer_exchange(src, dst, law=params["law"], **common)
+            from fullmag.model.couplings import snapshot_table_binding
+
+            law, binding = snapshot_table_binding(binding, params["law"])
+            volume = binding["spacer"]
+            assert isinstance(volume, dict)
+            common.update(spacer=volume["object_id"], spacer_material=volume["material"],
+                          spacer_thickness_m=volume.get("thickness_m"))
+            if "thickness_map" in volume:
+                common["spacer_thickness_map"] = volume["thickness_map"]
+            study.couplings.interlayer_exchange(src, dst, law=law, **common)
             return
+        if binding.get("spacer"):
+            volume = binding["spacer"]
+            common.update(spacer=volume["object_id"], spacer_material=volume["material"],
+                          spacer_thickness_m=volume.get("thickness_m"))
         if "law" in params or (binding and binding.get("version") != "constant_iec.v1"):
             raise ValueError("invalid constant IEC declaration")
         raw_j1 = params["j1"] if "j1" in params else params["J1"]

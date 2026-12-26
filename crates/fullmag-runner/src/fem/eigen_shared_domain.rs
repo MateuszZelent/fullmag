@@ -21,6 +21,7 @@ pub(crate) const MODAL_LINEARIZATION_TERM_EXCHANGE_BIAS: u32 = 1 << 6;
 pub(crate) const MODAL_LINEARIZATION_TERM_INTERFACIAL_ANISOTROPY: u32 = 1 << 7;
 pub(crate) const MODAL_LINEARIZATION_TERM_LINEARIZED_STT: u32 = 1 << 8;
 pub(crate) const MODAL_MTJ_FLAG_LUMPED_MASS: u32 = 1 << 6;
+pub(crate) const MODAL_MTJ_FLAG_IEC_QUADRATURE: u32 = 1 << 7;
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 const _: () = {
@@ -41,6 +42,7 @@ const _: () = {
             == ffi::mtj_eigen::FULLMAG_FEM_MODAL_LINEARIZATION_TERM_LINEARIZED_STT
     );
     assert!(MODAL_MTJ_FLAG_LUMPED_MASS == ffi::mtj_eigen::FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS);
+    assert!(MODAL_MTJ_FLAG_IEC_QUADRATURE == ffi::mtj_eigen::FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE);
     assert!(
         MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE
             == ffi::FULLMAG_FEM_MODAL_INTERACTIONS_FLAG_CONSISTENT_STATIC_EXCHANGE
@@ -240,6 +242,15 @@ pub(crate) fn validate_shared_domain_mtj_interfaces(
                 ),
             });
         }
+        fullmag_ir::validate_iec_samples(
+            &iec.local_samples,
+            iec.spacer.as_ref(),
+            iec.facet_areas_m2.len(),
+            6,
+        )
+        .map_err(|why| RunError {
+            message: format!("MTJ RKKY coupling '{}' has invalid local samples: {why}", iec.coupling_id),
+        })?;
         if !iec.j1_j_per_m2.is_finite() || !iec.j2_j_per_m2.is_finite() {
             return Err(RunError {
                 message: format!(
@@ -456,6 +467,9 @@ pub(crate) fn validate_modal_mtj_extension_inputs(
     }
     if config.use_lumped_mass {
         mtj_flags |= FLAG_LUMPED_MASS;
+    }
+    if mtj.is_some_and(|m| m.interlayer_couplings.iter().any(|iec| !iec.local_samples.is_empty())) {
+        mtj_flags |= MODAL_MTJ_FLAG_IEC_QUADRATURE;
     }
 
     let term_mask = mtj_term_presence_mask(mtj, !config.stt_facets.is_empty());
@@ -2898,19 +2912,33 @@ mod mtj_ffi_bridge {
             let mut ipma_facets = Vec::new();
             if let Some(mtj) = mtj {
                 for iec in &mtj.interlayer_couplings {
-                    for ((&m_nodes, &p_nodes), &area) in iec
+                    for (facet, ((&m_nodes, &p_nodes), &area)) in iec
                         .minus_facet_nodes
                         .iter()
                         .zip(&iec.plus_facet_nodes)
                         .zip(&iec.facet_areas_m2)
+                        .enumerate()
                     {
-                        rkky_pairs.push(ffi::mtj_eigen::FullmagFemModalRkkyFacetPairV1 {
-                            minus_nodes: m_nodes,
-                            plus_nodes: p_nodes,
-                            area_m2: area,
-                            j1_j_per_m2: iec.j1_j_per_m2,
-                            j2_j_per_m2: iec.j2_j_per_m2,
-                        });
+                        let count = if mtj_flags & ffi::mtj_eigen::FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE != 0 {
+                            ffi::mtj_eigen::FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT
+                        } else {
+                            1
+                        };
+                        for q in 0..count {
+                            let (j1, j2) = if iec.local_samples.is_empty() {
+                                (iec.j1_j_per_m2, iec.j2_j_per_m2)
+                            } else {
+                                let sample = iec.local_samples[facet * count + q];
+                                (sample.j1_j_per_m2, sample.j2_j_per_m2)
+                            };
+                            rkky_pairs.push(ffi::mtj_eigen::FullmagFemModalRkkyFacetPairV1 {
+                                minus_nodes: m_nodes,
+                                plus_nodes: p_nodes,
+                                area_m2: area,
+                                j1_j_per_m2: j1,
+                                j2_j_per_m2: j2,
+                            });
+                        }
                     }
                 }
                 for eb in &mtj.exchange_bias_interfaces {
@@ -3479,6 +3507,7 @@ mod mtj_eigen_extension_tests {
             .collect();
         fullmag_ir::ResolvedFemMtjInterfacesIR {
             interlayer_couplings: vec![fullmag_ir::ResolvedFemInterlayerCouplingIR {
+                local_samples: Vec::new(),
                 spacer: None,
                 coupling_id: "rkky_ru".to_string(),
                 marker_name: "rkky_marker".to_string(),
@@ -3558,6 +3587,78 @@ mod mtj_eigen_extension_tests {
             .unwrap()
             .expect("updated MTJ signature should be populated");
         assert_ne!(sig_a, sig_b);
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn mtj_iec_quadrature_carrier_preserves_local_and_scalar_facets() {
+        let mut plan = crate::fem::eigen_tests::minimal_native_modal_plan();
+        let topology = MeshTopology::from_ir(&plan.mesh).expect("fixture topology is valid");
+        let mut mtj = sample_mtj_interfaces(&topology);
+        let scalar = mtj.interlayer_couplings[0].clone();
+        let mapped = &mut mtj.interlayer_couplings[0];
+        mapped.local_samples = (0..6)
+            .map(|q| fullmag_ir::IecSampleIR {
+                thickness_m: 0.8e-9 + q as f64 * 0.01e-9,
+                j1_j_per_m2: -1.0e-3 - q as f64 * 1.0e-4,
+                j2_j_per_m2: q as f64 * 1.0e-5,
+            })
+            .collect();
+        mapped.spacer = Some(fullmag_ir::ResolvedIecSpacerIR {
+            spatial: Some(fullmag_ir::ResolvedIecMapIR {
+                version: "ru_thickness_map.v1".into(),
+                interpolation: "bilinear".into(),
+                shape_yx: [2, 2],
+                series_id: "series".into(),
+                stack: "stack".into(),
+                source: "source".into(),
+                conditions: "conditions".into(),
+                temperature_k: None,
+                law_sha256: "law".into(),
+                map_sha256: "map".into(),
+                samples_sha256: "samples".into(),
+                sampling: "dunavant6".into(),
+                sample_count: 6,
+                thickness_range_m: [0.8e-9, 0.85e-9],
+                j1_range_j_per_m2: [-1.5e-3, -1.0e-3],
+                j2_range_j_per_m2: [0.0, 5.0e-5],
+            }),
+            table: None,
+            object_id: "ru".into(),
+            geometry_id: "ru".into(),
+            material: "Ru".into(),
+            lower_object_id: "pl".into(),
+            upper_object_id: "rl".into(),
+            z_bounds_m: [0.0, 0.8e-9],
+            thickness_m: 0.8e-9,
+            active_area_m2: 1.0e-18,
+            pair_count: 1,
+            prism_count: 1,
+        });
+        mtj.interlayer_couplings.push(scalar);
+        plan.mtj_interfaces = Some(mtj);
+        let h_eff0 = vec![0.0; topology.n_nodes * 3];
+        let config = ModalMtjEigenExtensionConfig {
+            h_eff0_excludes_surface: true,
+            use_lumped_mass: true,
+            ..Default::default()
+        };
+        let owned = mtj_ffi_bridge::OwnedModalMtjExtensionV1::from_inputs(
+            &plan, &topology, &h_eff0, &config,
+        ).expect("valid mapped and scalar IEC");
+        let ext = owned.as_ffi();
+        assert_ne!(ext.mtj_flags & MODAL_MTJ_FLAG_IEC_QUADRATURE, 0);
+        assert_eq!(ext.rkky_facet_pair_count, 12);
+        // The owned extension keeps the backing records alive.
+        let pairs = unsafe { std::slice::from_raw_parts(ext.rkky_facet_pairs, 12) };
+        for q in 0..6 {
+            assert_eq!(pairs[q].j1_j_per_m2, -1.0e-3 - q as f64 * 1.0e-4);
+            assert_eq!(pairs[q].j2_j_per_m2, q as f64 * 1.0e-5);
+            assert_eq!(pairs[6 + q].j1_j_per_m2, -7.0e-4);
+            assert_eq!(pairs[6 + q].j2_j_per_m2, 0.0);
+        }
+        plan.mtj_interfaces.as_mut().unwrap().interlayer_couplings[0].local_samples.pop();
+        assert!(validate_shared_domain_mtj_interfaces(&plan, &topology).is_err());
     }
 
     #[test]

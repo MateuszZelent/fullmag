@@ -195,7 +195,7 @@ fn plan_iec_tables(
     let fem = match &plan.backend_plan {
         BackendPlanIR::FdmMultilayer(ml) => {
             for c in &ml.interlayer_couplings {
-                if let Some(spacer) = c.spacer.as_ref().filter(|s| s.table.is_some()) {
+                if let Some(spacer) = c.spacer.as_ref().filter(|s| s.table.is_some() || s.spatial.is_some()) {
                     tables.insert(c.coupling_id.as_str(), spacer);
                 }
             }
@@ -207,7 +207,7 @@ fn plan_iec_tables(
     };
     if let Some(mtj) = fem {
         for c in &mtj.interlayer_couplings {
-            if let Some(spacer) = c.spacer.as_ref().filter(|s| s.table.is_some()) {
+            if let Some(spacer) = c.spacer.as_ref().filter(|s| s.table.is_some() || s.spatial.is_some()) {
                 tables.insert(c.coupling_id.as_str(), spacer);
             }
         }

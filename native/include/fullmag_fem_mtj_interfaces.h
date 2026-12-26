@@ -273,6 +273,24 @@ FULLMAG_FEM_API int fullmag_fem_mtj_configure_interfaces_v1(
     const fullmag_fem_mtj_interfaces_config_v1 *config
 );
 
+/*
+ * Configure IEC with spatially varying coefficients at the six Dunavant
+ * quadrature points. Arrays are required, finite, and have exactly
+ * 6 * sum(iec_terms[t].pair_count) entries in descriptor, pair, quadrature
+ * order. The scalar J1/J2 fields in the v1 descriptors are ignored.
+ * Quadrature barycentric order is (A1,B1,B1), (B1,A1,B1), (B1,B1,A1),
+ * (A2,B2,B2), (B2,A2,B2), (B2,B2,A2), with A1=0.8168475729804585,
+ * A2=0.10810301816807023, and B=(1-A)/2. At least one IEC pair is required.
+ * Configuration is copied during the call. Other fields retain v1 semantics.
+ */
+FULLMAG_FEM_API int fullmag_fem_mtj_configure_interfaces_v2(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mtj_interfaces_config_v1 *config,
+    uint64_t iec_quadrature_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2
+);
+
 FULLMAG_FEM_API int fullmag_fem_mtj_set_barrier_voltage_view_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_mtj_barrier_voltage_view_v1 *view

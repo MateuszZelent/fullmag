@@ -283,6 +283,9 @@ struct DeviceMultilayerLayer {
 };
 
 struct DeviceMultilayerMtjIecInterface {
+    // Optional resident per-overlap coefficients for the energy reduction.
+    double *pair_j1 = nullptr;
+    double *pair_j2 = nullptr;
     uint32_t lower_layer_index = 0;
     uint32_t upper_layer_index = 0;
     uint64_t pair_count = 0;
@@ -3767,7 +3770,9 @@ bool context_configure_multilayer_mtj_v1(
     uint32_t eb_count,
     const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
     uint32_t ipma_count,
-    bool &out_abi_error);
+    bool &out_abi_error,
+    const double *pair_j1 = nullptr,
+    const double *pair_j2 = nullptr);
 
 /// Slice M1.2A+B multilayer MTJ transport, circuit, STT, VCMA, and Oersted entrypoints.
 bool context_configure_multilayer_mtj_transport_v1(

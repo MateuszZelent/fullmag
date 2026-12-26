@@ -144,20 +144,25 @@ fn visit_mtj_interfaces(
         if li >= layers.len() || ui >= layers.len() || li == ui {
             continue;
         }
-        let j1 = iec.j1_j_per_m2;
-        let j2 = iec.j2_j_per_m2;
-        if j1 == 0.0 && j2 == 0.0 {
+        if iec.local_samples.is_empty() && iec.j1_j_per_m2 == 0.0 && iec.j2_j_per_m2 == 0.0 {
             continue;
         }
         let lower_view = &layers[li];
         let upper_view = &layers[ui];
         let mut pair_energy = 0.0;
-        for ((&cl_u32, &cu_u32), &area) in iec
+        for (i, ((&cl_u32, &cu_u32), &area)) in iec
             .lower_cell_ids
             .iter()
             .zip(iec.upper_cell_ids.iter())
             .zip(iec.face_areas_m2.iter())
+            .enumerate()
         {
+            let (j1, j2) = if iec.local_samples.is_empty() {
+                (iec.j1_j_per_m2, iec.j2_j_per_m2)
+            } else {
+                let s = &iec.local_samples[i];
+                (s.j1_j_per_m2, s.j2_j_per_m2)
+            };
             let cl = cl_u32 as usize;
             let cu = cu_u32 as usize;
             if cl >= lower_view.magnetization.len() || cu >= upper_view.magnetization.len() {
@@ -339,6 +344,7 @@ mod tests {
         let area = 25.0e-18;
 
         let iec = vec![ResolvedFdmInterlayerCouplingIR {
+            local_samples: Vec::new(),
             spacer: None,
             coupling_id: "iec".to_string(),
             lower_layer_index: 0,

@@ -653,6 +653,9 @@ pub struct VoronoiRealizationProvenanceIR {
 /// Resolved interlayer exchange coupling carrier inside `FdmMultilayerPlanIR`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResolvedFdmInterlayerCouplingIR {
+    /// Empty for a scalar law. Otherwise pair-major, one FDM sample or six FEM samples.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_samples: Vec<crate::IecSampleIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spacer: Option<crate::ResolvedIecSpacerIR>,
     pub coupling_id: String,
@@ -691,6 +694,9 @@ pub struct ResolvedFdmInterfacialAnisotropyIR {
 /// Resolved FEM interlayer exchange coupling (`J1, J2`) on packed 1-to-1 `tri3` facet pairs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResolvedFemInterlayerCouplingIR {
+    /// Empty for a scalar law. Otherwise pair-major, one FDM sample or six FEM samples.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_samples: Vec<crate::IecSampleIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spacer: Option<crate::ResolvedIecSpacerIR>,
     pub coupling_id: String,

@@ -36,6 +36,8 @@ pub mod mixed_certificate_v2;
 pub mod mixed_certificate_v3;
 pub mod native_indexed_geometry;
 pub mod model;
+mod iec_map;
+pub use iec_map::{validate_iec_samples, IecSampleIR, IecThicknessMapIR, ResolvedIecMapIR};
 mod iec_table;
 pub use iec_table::{IecTableIR, IecTablePointIR, ResolvedIecTableIR};
 pub mod mtj;

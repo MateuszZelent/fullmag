@@ -3,7 +3,7 @@
 **Raport techniczny i plan wdrożenia • 25.12.2026 • wersja 1.0**
 Zakres obejmuje statykę i dynamikę deterministyczną dwóch ferromagnetyków (FM) rozdzielonych niemagnetyczną warstwą (NM). IEC oznacza wymianę międzywarstwową. RKKY jest jednym z mikroskopowych mechanizmów IEC w metalach. Dokument jest załącznikiem do noty `docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md`. Nie zmienia statusu kwalifikacji ani publicznego API.
 
-> **Stan wdrożenia po audycie.** [Wyniki A i B oraz etapu C dla jednorodnej przekładki Ru](rkky/README.md) i [tabela Py/Ru/Py w SI](rkky/ru-py-2007.json) uzupełniają ten plan. Statusy w pierwotnych tabelach dotyczą rewizji audytowanej. Zakres C03 i niezależna kwalifikacja materiałowa C04 pozostają otwarte.
+> **Stan wdrożenia po audycie.** [Wyniki A i B oraz etapu C dla jednorodnej i przestrzennie zmiennej grubości Ru](rkky/README.md) i [tabela Py/Ru/Py w SI](rkky/ru-py-2007.json) uzupełniają ten plan. Statusy w pierwotnych tabelach dotyczą rewizji audytowanej. Etap C03 rozszerza statyczną wymianę o mapę grubości. Otwarta pozostaje niezależna kwalifikacja materiałowa C04.
 
 (problem-statement)=
 ## 1. Co wdrażać i w jakiej kolejności
@@ -424,6 +424,8 @@ Poniższe nazwy pól są **propozycją** dla nowej wersji schematu. Nie są goto
 
 **C.** Dla znanej serii wyznaczyć wartości na każdej parze. Jeżeli grubość jest stała, można użyć obecnego deskryptora i wersjonowanej informacji o pochodzeniu. Jeżeli zależy od położenia, potrzebny jest współczynnik na parę komórek lub punkt kwadratury i jego rozsyłanie do obu stron, z identycznym użyciem w energii, polu i hesjanie. Zmiana grubości w trakcie dynamiki mechanicznej wymaga dodatkowo pochodnej po geometrii. Pierwsze wydanie zakłada nieruchomy stos.
 
+**Wdrożenie C03.** [Opis mapy i pomiary](rkky/README.md#etap-c03-lokalna-grubość-ru) oraz [przykład dla Py/Ru/Py](../../examples/rkky_ru_map.py) uzupełniają projekt. Wprowadzona mapa efektywnej grubości w globalnych współrzędnych XY zmienia wymianę na nieruchomym styku. Planer interpoluje grubość, a następnie wyznacza osobno oba współczynniki z tej samej tabeli. FDM pobiera jedną próbkę w środku każdego aktywnego pola wspólnego. FEM stosuje sześć próbek kwadratury na parę trójkątów. Symulacja zachowuje zmierzoną grubość geometryczną do obliczeń magnetostatycznych. Szczegóły metody, ograniczenia i dane odtwarzalne podaje [macierz C03](rkky/Macierz-C03.csv).
+
 ```{math}
 :label: eq-iec-table
 u=\frac{d-d_k}{d_{k+1}-d_k},\qquad
@@ -550,7 +552,7 @@ W kolumnie stanu „wzorzec” oznacza oczekiwanie analityczne lub obliczenie ni
 | B07 | Transport opcjonalny | Przy zamrożonych FM odwrócić prąd, potem go wyzerować. Porównać profil potencjału z rezystancją warstwy d/(σel S) dla przewodnika jednorodnego. | Zadane IEC nie zależy od prądu. Przy braku źródeł nierównowagowych statyczny STT zanika. Bilans prądu i rezystancja do 0,1% po zbieżności. | do wykonania |
 | C01 | Interpolacja | Użyć hipotetycznej tabeli z sekcji 9.2, węzłów i środków przedziałów oraz 0,5 i 1,3 nm poza dziedziną. | Znak zmienia się przy 0,9 nm. Błąd absolutny w zerze ≤ 10⁻¹² J/m². Zakaz ekstrapolacji i powielonych węzłów. | wzorzec |
 | C02 | Pochodzenie | Zmienić jedno J w tabeli, próbkę, temperaturę, jednostki i wersję interpolacji. Wznowić poprzedni projekt. | Zmiana tożsamości prawa odświeża plan. Niekompatybilna seria odrzucona. Powtórzenie bez zmian daje te same wartości. | do wykonania |
-| C03 | Mapa lokalna | Po rozszerzeniu ABI podzielić obszar na dwie równe połowy z przeciwnymi J₁ i zerowym J₂. Ustawić stałe niekolinearne FM. | Całkowita energia i sumaryczny moment warstwy znoszą się. Lokalne pola mają przeciwne znaki i nie zanikają. | do wykonania |
+| C03 | Mapa lokalna | Podzielić obszar na równe połowy z przeciwnymi J₁ przy J₂ = 0. Powtórzyć dla samych J₂. Ustawić kąt 60°. | Energia IEC i wypadkowy moment warstwy znoszą się. Lokalne zmiany magnetyzacji mają przeciwne znaki i nie zanikają. | [wdrożenie i weryfikacja](rkky/README.md#etap-c03-lokalna-grubość-ru) |
 | C04 | Walidacja serii | Odłożyć całą niezależną serię lub bloki grubości z obu stron zmiany znaku. Sprawdzić znak, zera, amplitudę, pętle i dostępne mody. | Przed dopasowaniem ustalić niepewności. Trafność znaku poza pasmem niepewności i położenie zera w przedziale pomiarowym. Bez danych brak statusu materiałowego. | wymaga danych |
 | D01 | Łańcuch | Dla n od 1 do 16 zdiagonalizować Hamiltonian z sekcji 9.2, sprawdzić trzy kąty i cztery dodatkowe. | Porównać z lancuch_TB.csv, różnice energii ≤ 10⁻¹⁰ eV. Nie zastępować reszty dopasowania zerem. | wzorzec |
 | D02 | Symetria | Wyzerować Δ lub odłączyć wiązanie. Obrócić oba spiny wspólnie. Nie włączać sprzężenia spin–orbita. | Różnice odpowiednich potencjałów poniżej 10⁻¹² eV dla modelu kontrolnego. | wykonano · model |
