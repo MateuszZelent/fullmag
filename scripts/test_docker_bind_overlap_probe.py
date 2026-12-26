@@ -342,6 +342,26 @@ class BindOverlapProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "overlap"):
             overlap._classify_mountinfo(document, device)
 
+    def test_buildkit_driver_mounts_must_match_the_observed_wsl_devices(self):
+        device = os.makedev(8, 1)
+        def rows(root='/usr/lib/wsl', driver='0:36', extra=None):
+            data = [
+                _line(10, 1, "8:1", "/srv/fullmag/state", "/reference"),
+                _line(20, 1, "8:1", root, "/candidate"),
+                _line(21, 20, driver, "/", "/candidate/drivers"),
+                _line(22, 20, "0:57", "/", "/candidate/lib"),
+            ]
+            return _mountinfo(*data, *([extra] if extra else []))
+        devices = {"drivers": "0:36", "lib": "0:57"}
+        result = overlap._classify_mountinfo(rows(), device, devices)
+        self.assertEqual(result["decision"], "disjoint")
+        for raw in (rows(root='/srv/fullmag'), rows(driver='0:72'),
+                    rows(extra=_line(23, 21, "8:1", "/srv/fullmag/state", "/candidate/drivers/tmp"))):
+            with self.assertRaises(ValueError):
+                overlap._classify_mountinfo(raw, device, devices)
+        with self.assertRaisesRegex(ValueError, "device differs"):
+            overlap._classify_mountinfo(rows(), device)
+
     def test_any_different_candidate_device_is_unknown(self):
         device = os.makedev(8, 1)
         documents = (
@@ -851,6 +871,56 @@ class WorktreeForeignAliasProbeTests(unittest.TestCase):
             )
             overlap.validate_foreign_alias_disjoint_proof(
                 proof, alias=values["candidate_alias"], container_id=values["foreign"]["Id"])
+
+    def test_standalone_wsl_buildkit_still_requires_a_stable_kernel_proof(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            values = self._worktree_inputs(Path(temporary))
+            alias = WSL_ALIAS + 'Ubuntu2/' + hashlib.sha256(b'/usr/lib/wsl').hexdigest()
+            values['candidate_alias'] = alias
+            foreign = values['foreign']
+            volume = 'buildx_buildkit_default_state'
+            foreign.update(Name='/buildx_buildkit_default', Config={
+                'Labels': {'desktop.docker.io/wsl-distro': 'Ubuntu2'},
+                'Image': 'moby/buildkit:buildx-stable-1',
+                'Entrypoint': ['/usr/bin/buildkitd-entrypoint'],
+            }, HostConfig={'Binds': None, 'Mounts': [
+                {'Type':'volume', 'Source':volume, 'Target':'/var/lib/buildkit'},
+                {'Type':'bind', 'Source':alias, 'Target':'/usr/lib/wsl', 'ReadOnly':True}]},
+                Mounts=[{'Type':'bind', 'Source':alias, 'Destination':'/usr/lib/wsl', 'RW':False},
+                        {'Type':'volume', 'Name':volume, 'Destination':'/var/lib/buildkit', 'RW':True}])
+            observed = []
+            kernel = values['kernel_result']
+            device = kernel["reference_stat"]["device"]
+            kernel["candidate_mounts"] = [
+                dict(mount_id=20, parent_id=1, device=f"{os.major(device)}:{os.minor(device)}",
+                     root="/usr/lib/wsl", mountpoint="/candidate"),
+                dict(mount_id=21, parent_id=20, device="0:36", root="/", mountpoint="/candidate/drivers"),
+                dict(mount_id=22, parent_id=20, device="0:57", root="/", mountpoint="/candidate/lib"),
+            ]
+            topology = ({"drivers": "0:36", "lib": "0:57"}, {"": (device, 300)})
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(overlap, "_wsl_builder_topology", return_value=topology))
+                for patcher in self._patched_probe(values, probe_callback=lambda: observed.append(True)):
+                    stack.enter_context(patcher)
+                proof = overlap.prove_worktree_foreign_alias_disjoint(
+                    values['control'], values['backend'], foreign, alias, values['reference_root'],
+                    compose=values['compose'])
+                self.assertEqual(observed, [True])
+                self.assertEqual(proof['decision'], 'disjoint')
+            for mutate in (
+                lambda row: row.update(Name='/unverified'),
+                lambda row: row['Config'].update(Image='other'),
+                lambda row: row['Config']['Labels'].update({'org.fullmag.compose.project': 'own'}),
+                lambda row: row['Mounts'][0].update(RW=True),
+                lambda row: row['HostConfig']['Mounts'][1].update(ReadOnly=False),
+                lambda row: row['Mounts'].append(dict(row['Mounts'][0])),
+                lambda row: row['Mounts'][1].update(Name=values['control'].volume),
+                lambda row: row['Config']['Labels'].update({'desktop.docker.io/wsl-distro': 'other'}),
+            ):
+                changed = json.loads(json.dumps(foreign))
+                mutate(changed)
+                with self.assertRaises(BuildControlError):
+                    overlap._worktree_foreign_container_pin(changed, alias, values['control'].project)
 
     def test_worktree_probe_rejects_selected_project_container_before_launch(self):
         with tempfile.TemporaryDirectory() as temporary:
