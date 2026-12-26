@@ -1048,6 +1048,90 @@ moc i normę reszty obliczoną pełnym operatorem P2 przy tych samych progach.
 Dla FEM GPU i obu realizacji FDM ta korekta jest niedostępna.
 Żądanie urządzenia nie może zostać zmienione w celu wykonania korekty.
 
+### Dwa małe wzorce odpowiedzi na tej samej siatce
+
+Natywny test FEM CPU korzysta z niezależnego złożenia macierzy w NumPy i SciPy.
+Kula ma promień 15 nm i 20 komórek magnetycznych. Dwie otaczające warstwy
+powietrza tworzą 120 dodatkowych czworościanów. Druga próbka zajmuje
+wycinek walca o kącie 45°, promieniach 125 i 155 nm i wysokości 60 nm.
+Obejmuje 18 komórek niklu i 252 komórki powietrza. Każda siatka ma wspólną
+geometrię Lagrange’a stopnia dwa. Potencjał jest kwadratowy z zerowym śladem
+na zewnętrznej powierzchni powietrza, włącznie z jej krawędziami.
+Powierzchnia ta wynika z połączeń siatki. Rozmiar okna wizualizacji nie
+wyznacza warunku brzegowego. Rozkład na czworościany, ich krzywizna
+oraz oznaczenia materiału muszą być jednakowe w obu obliczeniach.
+
+Przyjęto $M_s=400000\,\mathrm{A/m}$, $A=8\cdot10^{-12}\,\mathrm{J/m}$,
+$\alpha=0{,}008$ i $\gamma_B=193{,}6\cdot10^9\,\mathrm{rad/(s\,T)}$.
+W Pythonie parametr żyromagnetyczny dla pola w A/m wynosi
+$\gamma_H=\mu_0\gamma_B$. Pole statyczne w płaszczyźnie ma indukcję
+$0{,}7734693876390623\,\mathrm{T}$ pod kątem 0° dla kuli i 45° dla wycinka.
+Początkowa magnetyzacja jest odchylona w tej płaszczyźnie o dalsze 25°.
+Relaksacja PG-BB musi wykonać pracę i spełnić limit $0{,}003\,\mathrm{A/m}$.
+Wymuszenie ma amplitudę 1 mT wzdłuż dodatniej osi $z$ i częstotliwość
+14,263 GHz. Przyjmujemy zależność $\exp(+i\omega t)$.
+Mierzymy surową zespoloną odpowiedź kartezjańską bez skalowania
+lub niezależnego obracania fazy w podobszarach.
+
+Zapis `study.fem_geometry_order("quadratic")` wraz z
+`study.fem_magnetization_order(1)` lub `study.fem_magnetization_order(2)`
+ustala w ProblemIR `backend_policy.discretization_hints.fem.geometry_order`
+i `backend_policy.discretization_hints.fem.order`. Geometrię przekazują
+`mesh.quadratic_geometry.edges` i `mesh.quadratic_geometry.points_m`.
+W kolejności leksykograficznej sąsiadów odniesienia porównujemy współczynniki
+po związaniu krawędzi rzeczywistymi parami wierzchołków MFEM.
+Współczynnik Bernsteina przy krawędzi nie jest wartością pola w jej środku.
+
+Wzorzec oblicza objętość dwiema drogami, przez całkę powierzchniową
+i całkę objętościową. Dla stanu przyjętego przez natywną relaksację
+rozwiązuje bezpośrednio układ Poissona oraz układ styczny opisany wyżej.
+Odpowiedź jednorodnej kuli może być mało wrażliwa na błąd geometrii,
+dlatego sprawdzamy również energię i niejednorodną odpowiedź wycinka.
+Próg błędu energii dotyczy układu na tej samej dyskretyzacji. Odniesienie do
+ciągłej kuli analitycznej mierzyłoby także błąd dyskretyzacji.
+
+```{math}
+:label: curved-fixture-acceptance
+
+\begin{aligned}
+E_{\mathrm d}^{\mathrm{ref}} &= \tfrac12\mu_0\,\phi^{\mathsf T}K_\phi\phi,\\
+\varepsilon_V &= \frac{|V_{\mathrm{Ni}}-V_{\partial}|}{V_{\partial}}\le 10^{-12},\\
+\varepsilon_E &= \frac{|E_{\mathrm d}-E_{\mathrm d}^{\mathrm{ref}}|}{E_{\mathrm d}^{\mathrm{ref}}}\le 10^{-8},\\
+\varepsilon_z &= \frac{\lVert z-z_{\mathrm{ref}}\rVert_2}{\lVert z_{\mathrm{ref}}\rVert_2}\le 10^{-4},\\
+\rho &= \frac{\lVert b-Lu\rVert_2}{\lVert b\rVert_2}\le 10^{-9}.
+\end{aligned}
+```
+
+Warunek na $\rho$ dotyczy reszty ponownie obliczonej w układzie natywnym
+po ostatniej iteracji. Oceniamy go oddzielnie od różnicy względem rozwiązania
+bezpośredniego. Dodatkowo rozkładamy tę samą geometrię z cięciwami
+wyłącznie w macierzy sztywności Poissona, aby sprawdzić czułość testu.
+Piąty przypadek wymusza `solver_preconditioner="bernstein_two_level"`
+na wycinku P2. Wszystkie przypadki wymagają FEM CPU w podwójnej precyzji.
+Są to testy małych zadań, bez kwalifikacji wydajności, innych oddziaływań,
+FEM GPU, obu realizacji FDM i pełnego modelu woodpile.
+
+
+
+| Symbol | Znaczenie w tej części | Jednostka SI |
+|---|---|---|
+| $E_{\mathrm d}^{\mathrm{ref}}$ | Energia demagnetyzacji z niezależnego rozwiązania | $\mathrm{J}$ |
+| $\mu_0$ | Przenikalność magnetyczna próżni | $\mathrm{H/m}$ |
+| $\phi$ | Potencjał skalarny w swobodnych stopniach Poissona | $\mathrm{A}$ |
+| $K_\phi$ | Macierz sztywności Poissona dla potencjału | $\mathrm{m}$ |
+| $\varepsilon_V$ | Błąd względny objętości | $1$ |
+| $V_{\mathrm{Ni}}$ | Objętość dyskretnych komórek niklu | $\mathrm{m^3}$ |
+| $V_{\partial}$ | Objętość z całki na powierzchni | $\mathrm{m^3}$ |
+| $\varepsilon_E$ | Błąd względny energii | $1$ |
+| $E_{\mathrm d}$ | Energia demagnetyzacji w przyjętym stanie | $\mathrm{J}$ |
+| $\varepsilon_z$ | Błąd względny odpowiedzi wektorowej | $1$ |
+| $z$ | Zespolona odpowiedź magnetyzacji znormalizowanej | $1$ |
+| $z_{\mathrm{ref}}$ | Odpowiedź bezpośrednia dla tego samego stanu | $1$ |
+| $\rho$ | Prawdziwa względna reszta rozwiązania natywnego | $1$ |
+| $b$ | Prawa strona po obrocie LLG | $\mathrm{s^{-1}}$ |
+| $L$ | Operator silny układu stycznego | $\mathrm{s^{-1}}$ |
+| $u$ | Współczynniki styczne odpowiedzi zespolonej | $1$ |
+
 ## Boundary conditions
 
 Periodic and Floquet studies use the convention in
@@ -1398,6 +1482,9 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `crates/fullmag-plan/src/fem.rs` | `plan_fem_frequency_response` | Odmowa niezgodnego urządzenia, rzędu lub geometrii. |
 | `apps/control-room/src/modules/inspector/panels/StudyStageAuthoringModel.ts` | `studyStageDraftToSceneStage` | Zapis ustawień etapu z Inspectora. |
 | `packages/fullmag-py/tests/test_fem_geometry_order.py` | `test_two_level_preconditioner_survives_scene_and_script` | Przekazanie do skryptu i ponowne obniżenie do ProblemIR. |
+| `scripts/ci/quadratic_reference.py` | `RF` | Bezpośrednie rozwiązanie odpowiedzi przy ustalonym stanie relaksacji. Test `test_strong_response_and_geometry_control`. |
+| `scripts/ci/quadratic_reference.py` | `integrate` | Niezależna całka objętości i macierze próbki oraz powietrza. Test `test_strong_response_and_geometry_control`. |
+| `scripts/ci/quadratic_fixture.py` | `prepare` | Skrypt i sprawdzenie objętości w obu etapach ProblemIR. Test `test_frozen_magnetic_volume_and_interface_counts`. |
 | `packages/fullmag-py/src/fullmag/model/discretization.py` | `validate_fem_magnetization_order` | Select the order of the magnetic field independently of the geometry. |
 | `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Reject unsupported quadratic magnetic workloads. |
 | `crates/fullmag-runner/src/native_fem/p2_magnetization.rs` | `p2_magnetization_space` | Bind edge coefficients and distinguish the active support from air. |

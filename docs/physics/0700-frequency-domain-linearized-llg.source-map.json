@@ -363,6 +363,32 @@
         "q2a-model",
         "q2a-check"
       ]
+    },
+    {
+      "id": "curved-fixture-acceptance",
+      "symbols": [
+        "curvedref_1",
+        "curvedref_2",
+        "curvedref_3",
+        "curvedref_4",
+        "curvedref_5",
+        "curvedref_6",
+        "curvedref_7",
+        "curvedref_8",
+        "curvedref_9",
+        "curvedref_10",
+        "curvedref_11",
+        "curvedref_12",
+        "curvedref_13",
+        "curvedref_14",
+        "curvedref_15",
+        "curvedref_16"
+      ],
+      "sources": [
+        "curved-ref-direct",
+        "curved-ref-matrices",
+        "curved-ref-input"
+      ]
     }
   ],
   "symbols": [
@@ -797,6 +823,102 @@
       "latex": "x,y",
       "meaning": "Zespolone składowe poprzeczne",
       "si_unit": "1"
+    },
+    {
+      "id": "curvedref_1",
+      "latex": "E_{\\mathrm d}^{\\mathrm{ref}}",
+      "meaning": "Energia demagnetyzacji z niezależnego rozwiązania",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "curvedref_2",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{H/m}"
+    },
+    {
+      "id": "curvedref_3",
+      "latex": "\\phi",
+      "meaning": "Potencjał skalarny w swobodnych stopniach Poissona",
+      "si_unit": "\\mathrm{A}"
+    },
+    {
+      "id": "curvedref_4",
+      "latex": "K_\\phi",
+      "meaning": "Macierz sztywności Poissona dla potencjału",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "curvedref_5",
+      "latex": "\\varepsilon_V",
+      "meaning": "Błąd względny objętości",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_6",
+      "latex": "V_{\\mathrm{Ni}}",
+      "meaning": "Objętość dyskretnych komórek niklu",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "curvedref_7",
+      "latex": "V_{\\partial}",
+      "meaning": "Objętość z całki na powierzchni",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "curvedref_8",
+      "latex": "\\varepsilon_E",
+      "meaning": "Błąd względny energii",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_9",
+      "latex": "E_{\\mathrm d}",
+      "meaning": "Energia demagnetyzacji w przyjętym stanie",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "curvedref_10",
+      "latex": "\\varepsilon_z",
+      "meaning": "Błąd względny odpowiedzi wektorowej",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_11",
+      "latex": "z",
+      "meaning": "Zespolona odpowiedź magnetyzacji znormalizowanej",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_12",
+      "latex": "z_{\\mathrm{ref}}",
+      "meaning": "Odpowiedź bezpośrednia dla tego samego stanu",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_13",
+      "latex": "\\rho",
+      "meaning": "Prawdziwa względna reszta rozwiązania natywnego",
+      "si_unit": "1"
+    },
+    {
+      "id": "curvedref_14",
+      "latex": "b",
+      "meaning": "Prawa strona po obrocie LLG",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "curvedref_15",
+      "latex": "L",
+      "meaning": "Operator silny układu stycznego",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "curvedref_16",
+      "latex": "u",
+      "meaning": "Współczynniki styczne odpowiedzi zespolonej",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -1104,6 +1226,27 @@
       "path": "packages/fullmag-py/tests/test_fem_geometry_order.py",
       "symbol": "test_two_level_preconditioner_survives_scene_and_script",
       "responsibility": "Przekazanie do skryptu i ponowne obniżenie do ProblemIR"
+    },
+    {
+      "id": "curved-ref-direct",
+      "path": "scripts/ci/quadratic_reference.py",
+      "symbol": "RF",
+      "responsibility": "Bezpośrednie rozwiązanie odpowiedzi przy ustalonym stanie relaksacji",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-matrices",
+      "path": "scripts/ci/quadratic_reference.py",
+      "symbol": "integrate",
+      "responsibility": "Niezależna całka objętości i macierze próbki oraz powietrza",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-input",
+      "path": "scripts/ci/quadratic_fixture.py",
+      "symbol": "prepare",
+      "responsibility": "Skrypt i sprawdzenie objętości w obu etapach ProblemIR",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {
