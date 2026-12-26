@@ -29,6 +29,7 @@ import { type Viewport3DTopologyFreshness } from "../viewport3dTopologyStaleness
 import type { Viewport3DBounds, Viewport3DFieldRenderModel, Viewport3DTopologyPartRenderModel, Viewport3DTopologyRenderModel } from "../viewport3dRenderModel";
 import { buildLineIndexGeometry } from "../viewport3dSurfaceEdges";
 import type { Viewport3DColors } from "../viewport3dTypes";
+import { cornerTriangle, quadraticDisplayColors, quadraticDisplayTopology } from "../viewport3dQuadraticDisplay";
 import type { FdmUniverseOutsideSupportOverlayModel } from "../model/fdmUniverseOverlay";
 import type { FdmMultilayerAirboxRenderView } from "../viewport3dDomainAdapter";
 import {
@@ -334,8 +335,12 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
     topologyModel.nodeCount,
     colors.mesh,
   );
+  const displayColors = useMemo(
+    () => quadraticDisplayColors(topologyModel, surfaceColorState.scalarColors),
+    [topologyModel, surfaceColorState.scalarColors],
+  );
   const visibleScalarColorsUpload = useViewport3DScalarColorUpload({
-    colorBuffer: surfaceColorState.scalarColors,
+    colorBuffer: displayColors,
     dirtyReason: "airbox-field-colors",
     enabled: Boolean(
       geometry && renderPlan.surface.visible && fieldColorLayersEnabled,
@@ -348,7 +353,7 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
       surfaceColorState.scalarColors?.buildKey ??
       `airbox-surface-colors:${part.id}:${topologyModel.nodeCount}`,
     vertexColorsEnabled: surfaceColorState.vertexColorsEnabled,
-    vertexCount: topologyModel.nodeCount,
+    vertexCount: topologyModel.positions.length / 3,
   });
   const visibleScalarColors = visibleScalarColorsUpload.buffer;
   const requestedFieldBufferId = resolveViewport3DTargetLayerRequestedSourceIdentity({
@@ -385,7 +390,7 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
 
   const hasScalarColors =
     surfaceColorState.hasScalarColors &&
-    visibleScalarColors === surfaceColorState.scalarColors;
+    visibleScalarColors === displayColors;
 
   const materialColor = surfaceMaterialColorFromSettings(
     renderSettings,
@@ -409,7 +414,7 @@ const AirboxMeshPartLayer = memo(function AirboxMeshPartLayer({
     event.stopPropagation();
     const identity = resolveAirboxMeshPartSurfacePickIdentity({
       expandedSurfaceFaces: false,
-      faceIndex: event.faceIndex,
+      faceIndex: cornerTriangle(topologyModel, event.faceIndex),
       part,
       surfaceHit: event.object.userData.viewportAirboxMeshPartSurface === true,
       surfaceTriangleCellTypes: partModel.surfaceTriangleCellTypes,
@@ -917,7 +922,7 @@ export function AirboxLayerContent({
   materialProfile,
   onSelectPart,
   settings,
-  topologyModel,
+  topologyModel: cornerModel,
   topologyFreshness,
   tracker,
   vectorStyle,
@@ -935,6 +940,7 @@ export function AirboxLayerContent({
   tracker: Viewport3DResourceTracker;
   vectorStyle: VectorFieldLayerVectorStyle;
 }) {
+  const topologyModel = useMemo(() => quadraticDisplayTopology(cornerModel), [cornerModel]);
   const runtimeSettings = resolveAirboxRuntimeVisualizationSettings(settings);
 
   const hasAnyVisibleRuntimeSubLayer =

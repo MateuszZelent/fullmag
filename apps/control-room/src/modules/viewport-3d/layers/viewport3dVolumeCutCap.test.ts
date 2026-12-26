@@ -108,6 +108,52 @@ describe("viewport3dVolumeCutCap", () => {
     expect(cylCap!.indices.length).toBeGreaterThan(20);
   });
 
+  it("cuts protruding geometry even when all parent corners miss the plane", () => {
+    const positions = new Float32Array([
+      -0.125, 0, 1, -0.125, 1, 0, -0.125, 0, 0, -1.125, 0, 0,
+    ]);
+    const topology = { indices: new Uint32Array([0, 1, 2, 3]), nodeCount: 4 };
+    const trim = applyViewport3DTrimPreset(DEFAULT_VIEWPORT_3D_TRIM_STATE, "half-x");
+    const bounds = {
+      center: [0, 0, 0] as [number, number, number],
+      radius: 2,
+      size: [4, 4, 4] as [number, number, number],
+    };
+    const scalarValues = new Float32Array([0, 2, 4, 6]);
+    const complexRealValues = new Float32Array([0, 0, 0, 2, 0, 0, 4, 0, 0, 6, 0, 0]);
+    const input = {
+      positions, trim, bounds, scalarValues, complexRealValues,
+      complexImagValues: complexRealValues.map(x => -2 * x),
+    };
+    expect(sliceFemVolumeByTrim({ ...input, topology })).toBeNull();
+    const curved = {
+      ...topology,
+      quadraticGeometry: {
+        edges: new Uint32Array([0, 1, 0, 2, 0, 3, 1, 2, 1, 3, 2, 3]),
+        pointsM: new Float64Array([
+          0.125, 0.5, 0.5, -0.125, 0, 0.5, -0.625, 0, 0.5,
+          -0.125, 0.5, 0, -0.625, 0.5, 0, -0.625, 0, 0,
+        ]),
+      },
+    };
+    const cap = sliceFemVolumeByTrim({ ...input, topology: curved });
+    expect(cap!.triangleCount).toBeGreaterThan(0);
+    // Plane x=0 intersects A--AB at t=1/2, i.e. (0, 1/4, 3/4).
+    const point = cap!.positions.findIndex((x, i, data) =>
+      i % 3 === 0 && x === 0 && data[i + 1] === 0.25 && data[i + 2] === 0.75);
+    expect(point).toBeGreaterThanOrEqual(0);
+    expect(cap!.scalarValues![point / 3]).toBe(0.5);
+    expect(cap!.complexRealValues![point]).toBe(0.5);
+    expect(cap!.complexImagValues![point]).toBe(-1);
+    expect(sliceFemVolumeByTrim({
+      ...input, topology: curved, allowedNodes: new Set([0, 1, 2]),
+    })).toBeNull();
+    expect(sliceFemVolumeByTrim({
+      ...input, topology: curved, elementRange: { start: 1, count: 1 },
+    })).toBeNull();
+    expect(sliceFemVolumeByTrim({ ...input, topology: curved, maxTriangles: 1 })!.triangleCount).toBe(1);
+  });
+
   it("slices a FEM volume element mesh and linearly interpolates nodal scalar and vector fields onto the cut plane", () => {
     // Unit cube hex8 from [0,0,0] to [1,1,1] with scalar = x and vector = (x, y, z)
     const positions = new Float32Array([

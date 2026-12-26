@@ -30,6 +30,7 @@ import type {
 } from "../viewport3dRenderModel";
 import type { ScalarColorBuffer } from "../viewport3dFieldMapping";
 import type { Viewport3DColors } from "../viewport3dTypes";
+import { quadraticDisplayTopology } from "../viewport3dQuadraticDisplay";
 import { MeshPartLayer } from "./MeshPartLayer";
 import {
   buildSharedFemInterfaceFaceKeys,
@@ -67,7 +68,7 @@ export function TopologyMeshLayer({
   renderableGeometryStageVisible = true,
   selectedObjectId = null,
   tracker,
-  topologyModel,
+  topologyModel: cornerModel,
   topologyFreshness,
   vectorStyle,
 }: {
@@ -103,6 +104,7 @@ export function TopologyMeshLayer({
   topologyFreshness: Viewport3DTopologyFreshness;
   vectorStyle: VectorFieldLayerVectorStyle;
 }) {
+  const topologyModel = useMemo(() => quadraticDisplayTopology(cornerModel), [cornerModel]);
   const topologyCurrent = isViewport3DTopologyCurrent(topologyFreshness);
   const resolvedFieldModel = topologyCurrent
     ? fieldModel

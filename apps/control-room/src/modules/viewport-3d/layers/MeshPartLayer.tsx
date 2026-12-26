@@ -29,6 +29,7 @@ import { canApplyScalarShaderColorBuffer, applyScalarSurfaceMaterialPolicy, scal
 import type { Viewport3DFieldRenderModel, Viewport3DTopologyPartRenderModel, Viewport3DTopologyRenderModel } from "../viewport3dRenderModel";
 import { buildViewport3DRenderableMeshPartKey } from "../viewport3dRenderModel";
 import type { Viewport3DColors } from "../viewport3dTypes";
+import { cornerTriangle, quadraticDisplayColors, warpQuadraticEdges } from "../viewport3dQuadraticDisplay";
 import { BoundsBox } from "./BoundsLayers";
 import type { LivePhaseUniform } from "@/kernel/visualization/livePhaseUniform";
 import { ComplexGlyphPassLayer, ComplexVectorGlyphLayer } from "./ComplexVectorGlyphLayer";
@@ -193,12 +194,12 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   const effectivePositions = useMemo(
     () =>
       topologyModel
-        ? applyMechanicalDisplacementWarp({
+        ? warpQuadraticEdges(topologyModel, applyMechanicalDisplacementWarp({
             basePositions: topologyModel.positions,
             displacementField: resolvedDisplacementField,
             warpScale: mechanicalWarpScale,
             isAirboxPart,
-          })
+          }))
         : null,
     [isAirboxPart, mechanicalWarpScale, resolvedDisplacementField, topologyModel],
   );
@@ -208,6 +209,8 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       : "";
   const topologyRevision = topologyModel?.meshRevision ?? null;
   const surfaceIndices = partModel.surfaceIndices;
+  const cornerPart = partModel.cornerPart ?? partModel;
+  const cornerIndices = cornerPart.surfaceIndices;
   const effectiveSurfaceIndices = useMemo(
     () =>
       surfaceIndices && suppressedInterfaceFaceKeys?.size
@@ -225,14 +228,15 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       topologyModel?.positions,
     ],
   );
-  const surfaceGeometryProjection = resolveMeshPartSurfaceGeometryProjection(
-    renderSettings,
-  );
+  const surfaceGeometryProjection = topologyModel?.quadraticGeometry && meshQualityColors
+    ? "indexed"
+    : resolveMeshPartSurfaceGeometryProjection(renderSettings);
   const expandSurfaceFaces = surfaceGeometryProjection !== "indexed";
   const surfaceVertexCount = expandSurfaceFaces
     ? surfaceIndices?.length ?? 0
-    : topologyModel?.nodeCount ?? 0;
+    : (effectivePositions?.length ?? 0) / 3;
   const topologyNodeCount = topologyModel?.nodeCount ?? 0;
+  const cornerVertexCount = expandSurfaceFaces ? cornerIndices?.length ?? 0 : topologyNodeCount;
   const surfaceOwners = useMemo(() => new WeakMap<BufferGeometry, {
     positions: Float32Array;
     indices: Uint32Array | null;
@@ -350,11 +354,11 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     const modal = modeRenderPlan?.surfacePass;
     if (modal?.owner !== "modal") return null;
     const requiredSurfaceNodeIndices =
-      partModel.surfaceNodeIndices ?? surfaceIndices;
+      partModel.surfaceNodeIndices ?? cornerIndices;
     if (!requiredSurfaceNodeIndices?.length) return null;
     return buildModeCompositionScalarColorBuffer({
       field: modal.buffer.field,
-      geometryNodeIndices: expandSurfaceFaces ? surfaceIndices : null,
+      geometryNodeIndices: expandSurfaceFaces ? cornerIndices : null,
       identity: modal.buffer.identity,
       layer: modal.buffer.layer,
       phase: modeCompositionPhase,
@@ -373,7 +377,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     part.id,
     partModel.surfaceNodeIndices,
     surfaceGeometryProjection,
-    surfaceIndices,
+    cornerIndices,
     topologyNodeCount,
     topologyRevision,
   ]);
@@ -449,7 +453,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     scalarColorMode,
     settings: renderSettings,
     topologyRevision,
-    vertexCount: surfaceVertexCount,
+    vertexCount: cornerVertexCount,
   });
   useEffect(() => {
     if (
@@ -459,7 +463,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
         scalarColorMode,
         renderSettings,
         topologyRevision,
-        surfaceVertexCount,
+        cornerVertexCount,
       )
     ) {
       retainedScalarColorsRef.current = scalarColorsCandidate;
@@ -478,10 +482,14 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     renderSettings,
     scalarColorMode,
     scalarColorsCandidate,
-    surfaceVertexCount,
+    cornerVertexCount,
     topologyRevision,
   ]);
-  const effectiveScalarColors = modeScalarColors ?? meshQualityColors ?? scalarColors;
+  const cornerColors = modeScalarColors ?? meshQualityColors ?? scalarColors;
+  const effectiveScalarColors = useMemo(
+    () => quadraticDisplayColors(topologyModel, cornerColors, expandSurfaceFaces ? cornerVertexCount : null),
+    [cornerColors, cornerVertexCount, expandSurfaceFaces, topologyModel],
+  );
   const vertexColorsEnabled =
     modalSurfaceActive ||
     Boolean(meshQualityColors) ||
@@ -852,10 +860,10 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   useLayoutEffect(() => {
     const owner = geometry ? surfaceOwners.get(geometry) : null;
     // Uploaded but suppressed fields cannot replace the field-free preview.
-    onGeometryReady?.(partModel, Boolean(hasAnyVisibleRenderableSubLayer && owner &&
+    onGeometryReady?.(cornerPart, Boolean(hasAnyVisibleRenderableSubLayer && owner &&
       owner.positions === topologyModel?.positions && owner.indices === surfaceIndices));
-    return () => onGeometryReady?.(partModel, false);
-  }, [geometry, hasAnyVisibleRenderableSubLayer, onGeometryReady, partModel,
+    return () => onGeometryReady?.(cornerPart, false);
+  }, [geometry, hasAnyVisibleRenderableSubLayer, onGeometryReady, cornerPart,
     surfaceIndices, surfaceOwners, topologyModel]);
   const hasRenderableSurfaceOrEdgeGeometry =
     renderableGeometryStageVisible &&
@@ -908,7 +916,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     event.stopPropagation();
     const identity = resolveMeshPartSurfacePickIdentity({
       expandedSurfaceFaces: expandSurfaceFaces,
-      faceIndex: event.faceIndex,
+      faceIndex: cornerTriangle(topologyModel, event.faceIndex),
       part,
       surfaceHit: event.object.userData.viewportMeshPartSurface === true,
       surfaceTriangleCellTypes: partModel.surfaceTriangleCellTypes,

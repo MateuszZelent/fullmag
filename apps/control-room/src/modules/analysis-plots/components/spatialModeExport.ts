@@ -237,7 +237,7 @@ export function buildSpatialMode3DExportTargets(
   }
 
   if (data.kind === "fem-surface" && geometry.kind === "fem-surface") {
-    const volumeCells =
+    const volumeCells = data.quadraticExport ? data.quadraticExport.volumeCells :
       data.tetIndices && data.tetIndices.length >= 4
         ? {
             cellNodes: data.tetIndices,
@@ -249,8 +249,9 @@ export function buildSpatialMode3DExportTargets(
         kind: "fem_mesh",
         id: "spatial-mode-fem",
         name: targetName,
-        positionsM: geometry.positions,
-        surfaceIndices: geometry.triangles,
+        positionsM: data.quadraticExport ? data.positions : geometry.positions,
+        surfaceIndices: data.quadraticExport ? data.triangles : geometry.triangles,
+        geometryEdgeVertices: data.quadraticExport?.geometryEdgeVertices,
         volumeCells,
         field,
         appearance: {
@@ -288,7 +289,9 @@ export function summarizeSpatialMode3DExport(
     hasVectors: caps.supportsVectors,
     canAnimate: caps.supportedAnimationModes.includes("phase_cycle"),
     discretizationLabel,
-    warnings: caps.warnings,
+    warnings: input.data.kind === "fem-surface" && input.data.quadraticExport
+      ? [...caps.warnings, "VTU preserves Tet10 cells. Edge values interpolate the complex vertex components."]
+      : caps.warnings,
   };
 }
 

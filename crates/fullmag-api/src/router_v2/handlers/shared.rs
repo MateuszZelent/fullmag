@@ -199,12 +199,24 @@ fn conditional_binary_bytes_response(
     response
 }
 
+// A pre-v3 client may have cached corner-only bytes for the same mesh revision.
+// Key both validators and the byte cache by representation before the 304 path.
+fn topology_representation_etag(etag: &str, quadratic: bool) -> std::borrow::Cow<'_, str> {
+    if quadratic {
+        std::borrow::Cow::Owned(format!("\"fmmt3:{}", etag.strip_prefix('"').unwrap_or(etag)))
+    } else {
+        std::borrow::Cow::Borrowed(etag)
+    }
+}
+
 pub(crate) fn conditional_fem_topology_response(
     state: &crate::types::AppState,
     headers: &HeaderMap,
     etag: &str,
     mesh: &FemMeshPayload,
 ) -> Result<Response, String> {
+    let representation = topology_representation_etag(etag, mesh.quadratic_geometry.is_some());
+    let etag = representation.as_ref();
     if if_none_match_matches(headers, etag) {
         return Ok(conditional_binary_bytes_response(
             headers,
@@ -328,6 +340,19 @@ pub(crate) fn conditional_preencoded_json_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topology_etag_preserves_v2_and_prevents_v3_from_accepting_a_stale_304() {
+        let v2 = stable_strong_etag("mesh:body:7");
+        let v3 = topology_representation_etag(&v2, true);
+        assert_eq!(topology_representation_etag(&v2, false), v2.as_str());
+        assert_eq!(v3, "\"fmmt3:mesh:body:7\"");
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_str(&v2).unwrap());
+        assert!(!if_none_match_matches(&headers, &v3));
+        headers.insert(IF_NONE_MATCH, HeaderValue::from_str(&v3).unwrap());
+        assert!(if_none_match_matches(&headers, &v3));
+    }
 
     #[test]
     fn facet_global_ordinal_index_resolves_reordered_ids() {

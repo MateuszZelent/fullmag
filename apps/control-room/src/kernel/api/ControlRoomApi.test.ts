@@ -1,4 +1,5 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { makeQuadraticBuffer } from "./codecs/topologyCodec.testFixtures";
 
 import {
   getBridgedDesktopOrigin,
@@ -4939,6 +4940,37 @@ describe("ControlRoomApi", () => {
     expect(result.data.boundaryFaces.length).toBe(3);
     expect(observedRanges[0]).toBe("bytes=0-63");
     expect(observedRanges.length).toBeGreaterThan(2);
+  });
+
+  it("loads both FMMT v3 geometry ranges under the same ETag as the CSR body", async () => {
+    const body = makeQuadraticBuffer(700_000);
+    const ranges: string[] = [];
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (_url, init) => {
+        const range = new Headers(init?.headers).get("range");
+        if (!range) throw new Error("Expected a bounded topology range");
+        ranges.push(range);
+        const [start, end] = parseByteRange(range);
+        return binaryResponse(body.slice(start, end + 1), {
+          headers: {
+            "content-range": `bytes ${start}-${end}/${body.byteLength}`,
+            etag: '"topology-curved"',
+            ...contractHeaders,
+          },
+          status: 206,
+        });
+      },
+      requestIdFactory: () => "req-topology-curved-chunked",
+    });
+    const result = await api.data.domain.topologyChunked();
+    if (result.status !== "ready") throw new Error("Expected ready curved topology");
+    expect(result.data.formatVersion).toBe(3);
+    expect(result.data.nodeCount).toBe(700_000);
+    expect(result.data.quadraticGeometry?.edges).toHaveLength(12);
+    expect(result.data.quadraticGeometry?.pointsM[2]).toBe(-0.125);
+    expect(ranges).toContain(`bytes=${body.byteLength - 192}-${body.byteLength - 145}`);
+    expect(ranges).toContain(`bytes=${body.byteLength - 144}-${body.byteLength - 1}`);
   });
 
   it("loads every FMMT v2 CSR section through chunked byte ranges", async () => {

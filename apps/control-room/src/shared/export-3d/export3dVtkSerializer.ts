@@ -39,6 +39,7 @@ import { createStoreZipArchive } from "./export3dZipArchive";
 const VTK_TRIANGLE = 5;
 const VTK_QUAD = 9;
 const VTK_TETRA = 10;
+const VTK_QUADRATIC_TETRA = 24;
 const VTK_HEXAHEDRON = 12;
 const VTK_WEDGE = 13;
 const VTK_PYRAMID = 14;
@@ -56,6 +57,7 @@ const FULLMAG_TO_VTK_CELL_TYPE: Readonly<Record<number, number>> = {
   12: VTK_HEXAHEDRON,
   13: VTK_WEDGE,
   14: VTK_PYRAMID,
+  24: VTK_QUADRATIC_TETRA,
 };
 
 export interface PvdDataSetEntry {
@@ -75,13 +77,14 @@ export interface SerializeVtkExportResult {
 
 interface VtkArraySpec {
   name: string;
-  dataType: "Float32" | "Float64" | "Int32" | "UInt8";
+  dataType: "Float32" | "Float64" | "Int32" | "UInt32" | "UInt8";
   components: number;
-  data: Float32Array | Float64Array | Int32Array | Uint8Array;
+  data: Float32Array | Float64Array | Int32Array | Uint32Array | Uint8Array;
 }
 
 interface ExtractedTargetVtkGeometry {
-  pointsM: Float32Array;
+  pointsM: Float32Array | Float64Array;
+  cellMarkers?: Uint32Array;
   pointCount: number;
   connectivity: Int32Array;
   offsets: Int32Array;
@@ -91,7 +94,7 @@ interface ExtractedTargetVtkGeometry {
   dataDomainEntryCount: number;
   dataTargetIndices: Uint32Array | null;
   compactActiveIndexMap: Map<number, number> | null;
-  allEntryPositionsM: Float32Array | null;
+  allEntryPositionsM: Float32Array | Float64Array | null;
 }
 
 function escapeXmlAttr(value: string): string {
@@ -320,7 +323,8 @@ function buildMeshVtkGeometry(
   target: Export3DFemMeshTargetInput | Export3DSurfaceGeometryTargetInput,
 ): ExtractedTargetVtkGeometry {
   const pointsM =
-    target.positionsM instanceof Float32Array
+    target.positionsM instanceof Float32Array ||
+    (target.kind === "fem_mesh" && target.geometryEdgeVertices && target.positionsM instanceof Float64Array)
       ? target.positionsM
       : Float32Array.from(target.positionsM);
   const pointCount = Math.floor(pointsM.length / 3);
@@ -333,7 +337,7 @@ function buildMeshVtkGeometry(
     const cellCount = hasCsr
       ? vc.cellTypes!.length
       : (vc.cellCount ?? Math.floor(vc.cellNodes.length / 4));
-    const connList: number[] = [];
+    const connectivity = new Int32Array(vc.cellNodes.length);
     const offsets = new Int32Array(cellCount);
     const types = new Uint8Array(cellCount);
 
@@ -342,10 +346,18 @@ function buildMeshVtkGeometry(
       const end = hasCsr ? (vc.cellOffsets![c + 1] ?? start) : start + 4;
       const rawType = hasCsr ? (vc.cellTypes![c] ?? 1) : 1;
       const vtkType = FULLMAG_TO_VTK_CELL_TYPE[rawType] ?? VTK_TETRA;
-      for (let k = start; k < end; k += 1) {
-        connList.push(Number(vc.cellNodes[k] ?? 0));
+      if (vtkType === VTK_QUADRATIC_TETRA &&
+          (end - start !== 10 || end > connectivity.length || start !== (c ? offsets[c - 1] : 0))) {
+        throw new Error("VTU requires ten points per Tet10 cell in VTK edge order");
       }
-      offsets[c] = connList.length;
+      for (let k = start; k < end; k += 1) {
+        const node = Number(vc.cellNodes[k] ?? 0);
+        if (vtkType === VTK_QUADRATIC_TETRA && (!Number.isInteger(node) || node < 0 || node >= pointCount)) {
+          throw new Error("Tet10 export connectivity references a missing point");
+        }
+        connectivity[k] = node;
+      }
+      offsets[c] = end;
       types[c] = vtkType;
     }
 
@@ -353,7 +365,8 @@ function buildMeshVtkGeometry(
     return {
       pointsM,
       pointCount,
-      connectivity: Int32Array.from(connList),
+      connectivity,
+      cellMarkers: vc.cellMarkers,
       offsets,
       types,
       cellCount,
@@ -519,7 +532,12 @@ function serializeSingleFrameVtuXml(params: {
     totalConnectivity += g.connectivity.length;
   }
 
-  const mergedPoints = new Float32Array(totalPoints * 3);
+  const mergedPoints = geoms.some(g => g.pointsM instanceof Float64Array)
+    ? new Float64Array(totalPoints * 3)
+    : new Float32Array(totalPoints * 3);
+  const cellMarkers = geoms.every(g => g.cellMarkers?.length === g.cellCount)
+    ? new Uint32Array(totalCells)
+    : null;
   const mergedConnectivity = new Int32Array(totalConnectivity);
   const mergedOffsets = new Int32Array(totalCells);
   const mergedTypes = new Uint8Array(totalCells);
@@ -546,6 +564,7 @@ function serializeSingleFrameVtuXml(params: {
     for (let k = 0; k < g.connectivity.length; k += 1) {
       mergedConnectivity[connCursor + k] = g.connectivity[k]! + pointCursor;
     }
+    if (cellMarkers && g.cellMarkers) cellMarkers.set(g.cellMarkers, cellCursor);
     for (let c = 0; c < g.cellCount; c += 1) {
       mergedOffsets[cellCursor + c] = g.offsets[c]! + connCursor;
       mergedTypes[cellCursor + c] = g.types[c]!;
@@ -678,6 +697,14 @@ function serializeSingleFrameVtuXml(params: {
       data: cellTextureRgb,
     });
   }
+  if (cellMarkers) {
+    cellArrays.push({
+      name: "material_marker",
+      dataType: "UInt32",
+      components: 1,
+      data: cellMarkers,
+    });
+  }
   if (targets.length > 1) {
     cellArrays.push({
       name: "target_id",
@@ -743,7 +770,7 @@ function serializeSingleFrameVtuXml(params: {
     `        ${formatDataArrayXml(
       {
         name: "Points",
-        dataType: "Float32",
+        dataType: mergedPoints instanceof Float64Array ? "Float64" : "Float32",
         components: 3,
         data: mergedPoints,
       },

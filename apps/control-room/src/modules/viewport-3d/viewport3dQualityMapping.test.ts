@@ -35,6 +35,15 @@ function qualityFixture(): DecodedMeshQualityData {
 }
 
 describe("buildMeshQualityVertexColors", () => {
+  it("withholds flat-cell FMMQ colors on curved geometry even for matching cell counts", () => {
+    const topology = topologyFixture();
+    topology.formatVersion = 3;
+    expect(buildMeshQualityVertexColors(topology, qualityFixture(), "gamma")).toBeNull();
+    delete topology.formatVersion;
+    topology.quadraticGeometry = { edges: new Uint32Array(2), pointsM: new Float64Array(3) };
+    expect(buildMeshQualityVertexColors(topology, qualityFixture(), "sicn")).toBeNull();
+  });
+
   it("averages per-element quality onto shared topology nodes", () => {
     const colors = buildMeshQualityVertexColors(
       topologyFixture(),

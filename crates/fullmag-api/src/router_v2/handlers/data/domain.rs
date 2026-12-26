@@ -1693,8 +1693,8 @@ fn fdm_grid_descriptor(snapshot: &SessionStateResponse) -> FdmGridLayout {
         ("Range" = Option<String>, Header, description = "Optional single byte range for chunked FMMT topology reads")
     ),
     responses(
-        (status = 200, description = "Binary FEM topology (FMMT v2)", content_type = "application/octet-stream"),
-        (status = 206, description = "Partial binary FEM topology range (FMMT v2)", content_type = "application/octet-stream"),
+        (status = 200, description = "Binary FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
+        (status = 206, description = "Partial binary FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
         (status = 304, description = "Domain topology not modified for the supplied ETag"),
         (status = 409, description = "Active FEM topology is malformed"),
         (status = 416, description = "Requested topology byte range is not satisfiable"),

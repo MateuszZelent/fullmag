@@ -222,7 +222,7 @@ pub async fn run_postprocessing_trajectory(
     path = "/v2/analysis/postprocessing/trajectories/fem-mode",
     request_body = TrajectoryPipelineSpec,
     responses(
-        (status = 200, description = "One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node.", content_type = "application/octet-stream"),
+        (status = 200, description = "One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 or FMMT v3 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node.", content_type = "application/octet-stream"),
         (status = 400, description = "A FEM magnetization trajectory and one focus frequency are required"),
         (status = 409, description = "FEM geometry or canonical node ordering could not be established")
     ),

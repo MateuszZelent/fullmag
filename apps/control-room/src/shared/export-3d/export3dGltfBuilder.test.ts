@@ -71,6 +71,30 @@ function parseGlbBytes(bytes: Uint8Array): ParsedGlb {
 describe("export3dGltfBuilder & export3DModel glTF/GLB", () => {
   useNodeBlobFileReader();
 
+  it("preserves a curved edge in both the Tri6 surface and wire without child diagonals", async () => {
+    const result = await export3DModel({
+      targets: [{
+        kind: "fem_mesh", id: "curved",
+        positionsM: new Float64Array([
+          0, 0, 0, 1, 0, 0, 0, 1, 0,
+          0.5, 0, -0.125, 0, 0.5, 0, 0.5, 0.5, 0,
+        ]),
+        geometryEdgeVertices: new Uint32Array([0, 1, 0, 2, 1, 2]),
+        surfaceIndices: new Uint32Array([0, 3, 4, 3, 1, 5, 4, 5, 2, 3, 5, 4]),
+      }],
+      options: { format: "glb", coordinateScale: "si_m", includeWireframe: true },
+    });
+    const glb = parseGlbBytes(result.bytes);
+    const primitives = glb.json.meshes.flatMap(m => m.primitives);
+    expect(result.stats.triangleCount).toBe(4);
+    for (const mode of [4, 1]) {
+      const primitive = primitives.find(p => (p.mode ?? 4) === mode)!;
+      const accessor = glb.json.accessors[primitive.attributes.POSITION];
+      expect(accessor.min[2]).toBeCloseTo(-0.125, 6);
+      if (mode === 1) expect(accessor).toMatchObject({ count: 12 });
+    }
+  });
+
   it("exports static FDM grid to GLB with KHR_materials_unlit, COLOR_0, auto_scene transform, wireframe, and static arrows", async () => {
     const targets: Export3DTargetInput[] = [
       {

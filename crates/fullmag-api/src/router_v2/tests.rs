@@ -14458,8 +14458,8 @@ fn openapi_documents_malformed_topology_without_claiming_fmmt_v1_limitations() {
         assert!(
             responses["200"]["description"]
                 .as_str()
-                .is_some_and(|description| description.contains("FMMT v2")),
-            "missing FMMT v2 success contract for {path}"
+                .is_some_and(|description| description.contains("FMMT v2") && description.contains("FMMT v3")),
+            "missing FMMT v2/v3 success contract for {path}"
         );
         assert!(
             !responses["409"]["description"]

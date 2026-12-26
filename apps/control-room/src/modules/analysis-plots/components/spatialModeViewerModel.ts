@@ -6,7 +6,7 @@
  *   - 0 WebGL contexts (100% pure Canvas2D)
  *   - Flat Catppuccin canvas rendering (no canvas shadow filters)
  *   - No array spread into Math.min or Math.max
- *   - Supports both regular FDM/Zarr grids and unstructured FEM `FMMT v2` / `FMVP v5` meshes
+ *   - Supports both regular FDM/Zarr grids and unstructured FEM `FMMT v2/v3` / `FMVP v5` meshes
  *   - Strict 1:1 aspect ratio viewport box for circular nanodisks
  */
 
@@ -22,7 +22,11 @@ import type {
   DecodedFieldVector,
   DecodedTopology,
 } from "@/kernel/api/codecs/types";
-import { buildTopologySurfaceIndicesForElements } from "@/modules/viewport-3d/public";
+import {
+  buildTopologySurfaceIndicesForElements,
+  prepareQuadraticSelection,
+  type QuadraticGeometryExport,
+} from "@/modules/viewport-3d/public";
 import {
   complexModeVectorFromInterleaved,
   computeModeScalarField,
@@ -128,7 +132,9 @@ export interface SpatialFemSurfaceFieldData {
   readonly positions: Float64Array | Float32Array | readonly number[];
   /** Interleaved surface triangle node indices `[a0, b0, c0, ...]`. */
   readonly triangles: Uint32Array | readonly number[];
-  /** Optional volume tet4 connectivity for exact 2D plane slicing. */
+  /** Original Tet10 geometry for VTU. The optional slice array below is display-only. */
+  readonly quadraticExport?: QuadraticGeometryExport;
+  /** Optional Tet4 connectivity for piecewise linear plane slicing. */
   readonly tetIndices?: Uint32Array | readonly number[] | null;
   readonly vector: ComplexModeVector;
   readonly m0Dir?: readonly [number, number, number];
@@ -602,7 +608,7 @@ export function resolveDominantVectorComponent(
 }
 
 /**
- * Extracts surface triangles from a `DecodedTopology` (`FMMT v2` CSR facets
+ * Extracts surface triangles from a `DecodedTopology` (`FMMT v2/v3` CSR facets
  * with `tri3`/`quad4` triangulation, preferring exterior role `1`, or `FMMT v1`
  * `boundaryFaces` fallback).
  */
@@ -647,6 +653,51 @@ export function extractSurfaceTrianglesFromTopology(topology: DecodedTopology): 
   return new Uint32Array(0);
 }
 
+/** Tessellate only after the active cells were chosen on the canonical mesh.
+ * Interpolate Re and Im before computing norms, phase or phasor rotation. */
+function quadraticModeSurface(
+  topology: DecodedTopology,
+  vector: ComplexModeVector,
+  cornerTriangles: Uint32Array,
+  cornerTets: Uint32Array,
+  compact: boolean,
+  markers?: Uint32Array,
+) {
+  const { nodeCount } = topology;
+  if (!cornerTets.length || !cornerTriangles.length) {
+    throw new Error("FMMT v3 requires active Tet4 cells and a surface to display the mode");
+  }
+  const selected = prepareQuadraticSelection(topology, cornerTets, cornerTriangles, markers, compact);
+  const { positionsM, nodeIndices, corners, quadraticExport } = selected;
+  const edges = quadraticExport.geometryEdgeVertices;
+  const count = positionsM.length / 3;
+  const values = {
+    reX: new Float64Array(count), imX: new Float64Array(count),
+    reY: new Float64Array(count), imY: new Float64Array(count),
+    reZ: new Float64Array(count), imZ: new Float64Array(count),
+  };
+  for (const key of ["reX", "imX", "reY", "imY", "reZ", "imZ"] as const) {
+    const source = vector[key];
+    const output = values[key];
+    if (source.length !== nodeCount) {
+      throw new Error("FMMT v3 requires vertex samples; a separate edge-DOF layout is unsupported");
+    }
+    if (nodeIndices) {
+      for (let i = 0; i < corners; i++) output[i] = source[nodeIndices[i]];
+    } else output.set(source);
+    for (let i = 0; i < edges.length; i += 2) {
+      output[corners + i / 2] = output[edges[i]] / 2 + output[edges[i + 1]] / 2;
+    }
+  }
+  return {
+    positions: positionsM,
+    triangles: selected.surfaceIndices,
+    vector: values,
+    quadraticExport,
+    get tetIndices() { return selected.tetIndices; },
+  };
+}
+
 /**
  * Extracts and compacts the active magnetic subdomain (surface triangles,
  * tetrahedra, vertex positions, and complex field vectors) when a shared-domain
@@ -662,6 +713,7 @@ function compactActiveMagneticSubdomain(
   readonly positions: Float64Array | Float32Array;
   readonly triangles: Uint32Array;
   readonly tetIndices: Uint32Array | null;
+  readonly quadraticExport?: QuadraticGeometryExport;
   readonly vector: ComplexModeVector;
 } | null {
   const nodeCount = topology.nodeCount;
@@ -701,16 +753,17 @@ function compactActiveMagneticSubdomain(
   const hasMixedMarkers = hasAirboxMarker && hasMagneticMarker;
 
   let activeNodeMask: Uint8Array | null = null;
-  if (
-    activeNodeIndices &&
-    activeNodeIndices.length > 0 &&
-    activeNodeIndices.length < nodeCount
-  ) {
-    activeNodeMask = new Uint8Array(nodeCount);
+  if (activeNodeIndices?.length && (topology.quadraticGeometry || activeNodeIndices.length < nodeCount)) {
+    const mask = new Uint8Array(nodeCount);
     for (let i = 0; i < activeNodeIndices.length; i += 1) {
       const idx = activeNodeIndices[i]!;
-      if (idx >= 0 && idx < nodeCount) activeNodeMask[idx] = 1;
+      if (topology.quadraticGeometry &&
+          (!Number.isInteger(idx) || idx < 0 || idx >= nodeCount || mask[idx])) {
+        throw new Error("FMMT v3 requires unique in-range vertex identities for a mode");
+      }
+      if (idx >= 0 && idx < nodeCount) mask[idx] = 1;
     }
+    if (activeNodeIndices.length < nodeCount) activeNodeMask = mask;
   }
 
   // If no explicit active node subset was provided, only filter out marker-0 airbox
@@ -778,9 +831,18 @@ function compactActiveMagneticSubdomain(
     }
   }
 
+  if (activeCells.size === 0 && topology.quadraticGeometry) {
+    throw new Error("FMMT v3 node subset does not cover any complete magnetic Tet4 cell");
+  }
   if (activeCells.size === 0 || activeCells.size >= cellCount) return null;
 
   const rawTriangles = buildTopologySurfaceIndicesForElements(topology, activeCells);
+  if (topology.quadraticGeometry) {
+    return quadraticModeSurface(
+      topology, vector, rawTriangles, Uint32Array.from(filteredTets), true,
+      cellMarkers ? Uint32Array.from(activeCells, c => cellMarkers[c]) : undefined,
+    );
+  }
   if (rawTriangles.length < 3) return null;
 
   // Compact node indices to only nodes referenced by active magnetic cells/triangles
@@ -840,7 +902,7 @@ function compactActiveMagneticSubdomain(
 }
 
 /**
- * Builds a `SpatialFemSurfaceFieldData` from a decoded `FMMT v2`/`v1` topology
+ * Builds a `SpatialFemSurfaceFieldData` from a decoded `FMMT v2/v3`/`v1` topology
  * and complex mode vector (e.g. `FMVP v5`).
  */
 export function spatialFemSurfaceFromTopology(
@@ -854,6 +916,9 @@ export function spatialFemSurfaceFromTopology(
     readonly activeNodeIndices?: Uint32Array | readonly number[] | null;
   } = {},
 ): SpatialFemSurfaceFieldData {
+  if (topology.formatVersion === 3 && !topology.quadraticGeometry) {
+    throw new Error("FMMT v3 geometry is missing");
+  }
   const compacted = compactActiveMagneticSubdomain(
     topology,
     vector,
@@ -864,7 +929,8 @@ export function spatialFemSurfaceFromTopology(
       kind: "fem-surface",
       positions: compacted.positions,
       triangles: compacted.triangles,
-      tetIndices: compacted.tetIndices,
+      get tetIndices() { return compacted.tetIndices; },
+      quadraticExport: compacted.quadraticExport,
       vector: compacted.vector,
       m0Dir: options.m0Dir ?? [0, 0, 1],
       circularDisk: options.circularDisk,
@@ -873,7 +939,10 @@ export function spatialFemSurfaceFromTopology(
     };
   }
 
-  const triangles = extractSurfaceTrianglesFromTopology(topology);
+  let triangles = extractSurfaceTrianglesFromTopology(topology);
+  if (!triangles.length && topology.quadraticGeometry) {
+    triangles = buildTopologySurfaceIndicesForElements(topology, null);
+  }
   const tetIndices =
     topology.cellNodes && topology.cellNodes.length >= 4
       ? topology.cellNodes
@@ -881,12 +950,19 @@ export function spatialFemSurfaceFromTopology(
         ? topology.indices
         : null;
 
+  const surface = topology.quadraticGeometry
+    ? quadraticModeSurface(
+        topology, vector, triangles, tetIndices ?? new Uint32Array(), false,
+        topology.cellMarkers?.length ? topology.cellMarkers : topology.elementMarkers,
+      )
+    : { positions: topology.positions, triangles, tetIndices, vector, quadraticExport: undefined };
   return {
     kind: "fem-surface",
-    positions: topology.positions,
-    triangles,
-    tetIndices,
-    vector,
+    positions: surface.positions,
+    triangles: surface.triangles,
+    get tetIndices() { return surface.tetIndices; },
+    quadraticExport: surface.quadraticExport,
+    vector: surface.vector,
     m0Dir: options.m0Dir ?? [0, 0, 1],
     circularDisk: options.circularDisk,
     label: options.label,
@@ -895,7 +971,7 @@ export function spatialFemSurfaceFromTopology(
 }
 
 /**
- * Unpacks a decoded `FMVP v5` complex field vector (+ optional `FMMT v2` topology)
+ * Unpacks a decoded `FMVP v5` complex field vector (+ optional `FMMT v2/v3` topology)
  * into a unified `SpatialModeFieldData` for 2D/3D Canvas2D rendering.
  */
 export function spatialFieldFromDecodedComplex(
@@ -908,6 +984,7 @@ export function spatialFieldFromDecodedComplex(
     readonly m0Dir?: readonly [number, number, number];
   } = {},
 ): SpatialModeFieldData {
+  if (topology?.quadraticGeometry) checkModeTopology(topology, decoded);
   const unpacked = complexModeVectorFromInterleaved(decoded);
 
   if (topology && topology.nodeCount > 0) {
@@ -962,12 +1039,29 @@ function isDecodedRealFieldViewKind(value: unknown): value is DecodedRealFieldVi
   return value === "real" || value === "imag" || value === "abs" || value === "phase";
 }
 
+function checkModeTopology(
+  topology: DecodedTopology,
+  field: DecodedComplexFieldVector | DecodedFieldVector,
+): void {
+  isValidFemTopologyForField(topology, field.pointCount, field.nodeIndices);
+  const expected = topology.topologyFingerprint?.replace(/^sha256:/, "");
+  const actual = field.meshTopologyHash?.replace(/^sha256:/, "");
+  if (expected && actual && expected !== actual) {
+    throw new Error("FMMT v3 and mode field have different topology fingerprints");
+  }
+}
+
 function isValidFemTopologyForField(
   topology: DecodedTopology | null | undefined,
   pointCount: number,
   nodeIndices?: readonly number[] | Uint32Array | null,
 ): topology is DecodedTopology {
   if (!topology || topology.nodeCount <= 0) return false;
+  if (topology.quadraticGeometry && (nodeIndices?.length
+    ? nodeIndices.length !== pointCount || pointCount > topology.nodeCount
+    : pointCount !== topology.nodeCount)) {
+    throw new Error("FMMT v3 requires a matching vertex field or an explicit vertex subset");
+  }
   if (nodeIndices && nodeIndices.length > 0) {
     return topology.nodeCount >= pointCount;
   }
@@ -1021,6 +1115,16 @@ export function spatialFieldFromDecodedRealImagPair(
     readonly m0Dir?: readonly [number, number, number];
   } = {},
 ): SpatialModeFieldData {
+  if (topology?.quadraticGeometry) {
+    checkModeTopology(topology, realField);
+    checkModeTopology(topology, imagField);
+  }
+  if (topology?.quadraticGeometry &&
+      (realField.pointCount !== imagField.pointCount ||
+       realField.nodeIndices?.length !== imagField.nodeIndices?.length ||
+       realField.nodeIndices?.some((id, i) => id !== imagField.nodeIndices?.[i]))) {
+    throw new Error("FMMT v3 real and imaginary samples have different vertex mappings");
+  }
   const n = Math.min(realField.pointCount, imagField.pointCount);
   const nCompRe = Math.max(1, realField.nComp);
   const nCompIm = Math.max(1, imagField.nComp);
@@ -1099,6 +1203,7 @@ export function spatialFieldFromDecodedRealVector(
   const reZ = new Float64Array(n);
   const imZ = new Float64Array(n);
 
+  if (topology?.quadraticGeometry) checkModeTopology(topology, decoded);
   if (options.fieldView === "phase") {
     for (let i = 0; i < n; i += 1) {
       const base = i * nComp;
@@ -1373,6 +1478,15 @@ export function spatialFieldFromSavedStudyResult(
       reZ[i] = magnetization[i * 3 + 2] ?? 0;
     }
 
+    if (topology.quadraticGeometry) {
+      const activeNodeIndices = support
+        ? Uint32Array.from({ length: n }, (_, i) => i).filter(i => savedSupportNodeIsActive(support, i))
+        : undefined;
+      if (activeNodeIndices?.length === 0) throw new Error("Saved FEM mode has no active nodes");
+      return spatialFemSurfaceFromTopology(topology, { reX, imX, reY, imY, reZ, imZ }, {
+        activeNodeIndices, label,
+      });
+    }
     let triangles: Uint32Array;
     if (support && topology.cellOffsets && topology.cellNodes) {
       const activeCells = new Set<number>();
@@ -2604,7 +2718,7 @@ interface ProjectedTriangle {
 /**
  * Pure Canvas2D Z-sorted (painter's algorithm) 3D renderer for `Analyze 3D`:
  *   - Supports regular FDM/Zarr grids (amplitude-relief surface mesh, capped to `<= 128×128`)
- *   - Supports unstructured FEM `FMMT v2` / `FMVP v5` surface triangles (decimated cleanly when large)
+ *   - Supports unstructured FEM `FMMT v2/v3` / `FMVP v5` surface triangles (decimated cleanly when large)
  *   - Supports 4 scalar views (`amplitude | phase (twilight masked) | phasor | chirality`),
  *     interactive orbit camera, clip plane, and subtle Lambertian shading
  *   - Zero WebGL contexts, flat shaded triangles
@@ -2831,7 +2945,7 @@ export function renderSpatialMode3DToCanvas(
       }
     }
   } else {
-    // Unstructured FEM FMMT v2 / FMVP v5 surface triangle projector
+    // Unstructured FEM FMMT v2/v3 / FMVP v5 surface triangle projector
     const nNodes = Math.floor(field.positions.length / 3);
     const triCount = Math.floor(field.triangles.length / 3);
     totalSourceTriangles = triCount;
@@ -2905,11 +3019,16 @@ export function renderSpatialMode3DToCanvas(
         const ny = uz * vx - ux * vz;
         const nz = ux * vy - uy * vx;
 
-        const avgVal =
-          ((scalarField.values[i0] ?? 0) +
-            (scalarField.values[i1] ?? 0) +
-            (scalarField.values[i2] ?? 0)) /
-          3;
+        const v0 = scalarField.values[i0] ?? 0;
+        const v1 = scalarField.values[i1] ?? 0;
+        const v2 = scalarField.values[i2] ?? 0;
+        // A face crossing the branch cut near ±π must not appear in phase.
+        const avgVal = options.representation === "phase"
+          ? Math.atan2(
+              Math.sin(v0) + Math.sin(v1) + Math.sin(v2),
+              Math.cos(v0) + Math.cos(v1) + Math.cos(v2),
+            )
+          : (v0 + v1 + v2) / 3;
         const avgMask =
           ((scalarField.amplitudeMask[i0] ?? 1) +
             (scalarField.amplitudeMask[i1] ?? 1) +

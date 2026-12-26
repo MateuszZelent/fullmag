@@ -81,7 +81,15 @@ export interface DecodedComplexFieldVector {
   values: Float64Array;
 }
 
+/** Geometry-only Lagrange points in SI, one row per sorted pair of corners. */
+export interface QuadraticGeometry {
+  readonly edges: Uint32Array;
+  readonly pointsM: Float64Array;
+}
+
 export interface DecodedTopology {
+  /** Absent on FMMT v1/v2. These edge points are not extra FMVP samples. */
+  quadraticGeometry?: QuadraticGeometry;
   /** Spatial identity from the response that supplied these topology bytes. */
   topologyFingerprint?: string | null;
   /** Canonical CSR cell count. */
@@ -104,7 +112,7 @@ export interface DecodedTopology {
   facetMarkers?: Uint32Array;
   /** Exact backend-owned facet identities. Empty for legacy FMMT payloads. */
   facetGlobalOrdinals?: BigUint64Array;
-  formatVersion?: 1 | 2;
+  formatVersion?: 1 | 2 | 3;
   /** @deprecated Use facetCount. Kept during the FMMT v1 migration window. */
   boundaryFaceCount: number;
   /** @deprecated Use facetNodes. Kept during the FMMT v1 migration window. */

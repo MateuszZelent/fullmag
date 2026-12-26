@@ -1883,6 +1883,15 @@ pub async fn get_mesh_quality_gates(
             ],
         )
         .or_else(|| Some(derive_mesh_quality_gates(&snapshot, mesh_workspace)));
+        let gates = if snapshot
+            .fem_mesh
+            .as_ref()
+            .is_some_and(|mesh| mesh.quadratic_geometry.is_some())
+        {
+            Some(quadratic_quality_gates(gates))
+        } else {
+            gates
+        };
         Ok(Json(MeshQualityGatesResource {
             revision: snapshot.mesh_revision,
             gates,
@@ -1891,6 +1900,21 @@ pub async fn get_mesh_quality_gates(
     })
     .await
     .map_err(|error| ApiError::internal(format!("mesh quality gate task failed: {error}")))?
+}
+
+// FMMQ and workspace statistics describe the corner mesh. Keep those checks
+// labelled and do not infer a Tet10 certificate from a successful mesh load.
+fn quadratic_quality_gates(corner_gates: Option<Value>) -> Value {
+    let mut result = json!({
+        "source": "current_quadratic_geometry",
+        "status": "unavailable",
+        "geometry_order": 2,
+        "tet10_jacobian_status": "unavailable",
+        "reason": "No signed Tet10 Jacobian bounds were published for this mesh.",
+        "checks": [],
+    });
+    result["corner_gates"] = corner_gates.unwrap_or(Value::Null);
+    result
 }
 
 // Both wire versions must supply the same complete numerical quality evidence.
@@ -2477,8 +2501,9 @@ pub async fn get_mesh_shared_domain_manifest(
             let validated_for_scene_revision = snapshot.scene_document.as_ref().and_then(|scene| {
                 (bound_mesh_is_current(&snapshot, scene) == Some(true)).then_some(scene.revision)
             });
+            let representation = if mesh.quadratic_geometry.is_some() { "fmmt3:" } else { "" };
             let etag = crate::router_v2::handlers::shared::stable_strong_etag(&format!(
-                "mesh-shared-domain-manifest:{generation_id}:{topology_hash}:{}:{}:{}:{validated_for_scene_revision:?}",
+                "{representation}mesh-shared-domain-manifest:{generation_id}:{topology_hash}:{}:{}:{}:{validated_for_scene_revision:?}",
                 snapshot.mesh_revision,
                 provenance
                     .source_scene_revision
@@ -2511,7 +2536,7 @@ pub async fn get_mesh_shared_domain_manifest(
                             mesh_name: mesh.mesh_name.clone(),
                             mesh_id: mesh.mesh_id.clone(),
                             topology_fingerprint: topology_hash.clone(),
-                            topology_schema_version: Some(2),
+                            topology_schema_version: Some(if mesh.quadratic_geometry.is_some() { 3 } else { 2 }),
                             topology_counts: Some(mesh_topology_counts(mesh)),
                             element_counts_by_type: topology_truth
                                 .as_ref()
@@ -2657,8 +2682,8 @@ fn mesh_part_family_counts(
         ("Range" = Option<String>, Header, description = "Optional single byte range for chunked FMMT topology reads")
     ),
     responses(
-        (status = 200, description = "Binary shared-domain FEM topology (FMMT v2)", content_type = "application/octet-stream"),
-        (status = 206, description = "Partial shared-domain FEM topology range (FMMT v2)", content_type = "application/octet-stream"),
+        (status = 200, description = "Binary shared-domain FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
+        (status = 206, description = "Partial shared-domain FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
         (status = 304, description = "Shared-domain topology not modified for the supplied ETag"),
         (status = 409, description = "Active FEM topology is malformed"),
         (status = 416, description = "Requested topology byte range is not satisfiable"),
@@ -3089,8 +3114,8 @@ pub async fn get_mesh_object_size_field(
         ("object_id" = String, Path, description = "Canonical scene object id")
     ),
     responses(
-        (status = 200, description = "Binary per-object FEM topology (FMMT v2)", content_type = "application/octet-stream"),
-        (status = 206, description = "Partial per-object FEM topology range (FMMT v2)", content_type = "application/octet-stream"),
+        (status = 200, description = "Binary per-object FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
+        (status = 206, description = "Partial per-object FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
         (status = 304, description = "Per-object topology not modified for the supplied ETag"),
         (status = 409, description = "Selected FEM topology is malformed"),
         (status = 416, description = "Requested topology byte range is not satisfiable"),
@@ -3154,8 +3179,8 @@ pub async fn get_mesh_object_topology(
         ("part_id" = String, Path, description = "Stable FEM mesh part id, for example an airbox part")
     ),
     responses(
-        (status = 200, description = "Binary per-part FEM topology (FMMT v2)", content_type = "application/octet-stream"),
-        (status = 206, description = "Partial per-part FEM topology range (FMMT v2)", content_type = "application/octet-stream"),
+        (status = 200, description = "Binary per-part FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
+        (status = 206, description = "Partial per-part FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
         (status = 304, description = "Per-part topology not modified for the supplied ETag"),
         (status = 409, description = "Selected FEM topology is malformed"),
         (status = 416, description = "Requested topology byte range is not satisfiable"),
@@ -6135,6 +6160,15 @@ fn collect_part_source_node_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passing_corner_gates_are_not_a_tet10_jacobian_certificate() {
+        let gates = quadratic_quality_gates(Some(json!({"status": "pass"})));
+        assert_eq!(gates["status"], "unavailable");
+        assert_eq!(gates["geometry_order"], 2);
+        assert_eq!(gates["tet10_jacobian_status"], "unavailable");
+        assert_eq!(gates["corner_gates"]["status"], "pass");
+    }
 
     #[test]
     fn automatic_mesh_settings_require_recorded_build_provenance() {

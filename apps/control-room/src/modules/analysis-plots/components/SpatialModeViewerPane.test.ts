@@ -35,6 +35,7 @@ import {
   resolveSpatialModeViewerRangeProps,
   sampleModeColorRgb,
   rotateModeVectorPhase,
+  spatialFemSurfaceFromTopology,
   spatialFieldFromDecodedComplex,
   spatialRegularGridFromModeSlice2D,
   spatialRegularGridFromModeVolume3D,
@@ -43,6 +44,70 @@ import {
   type SpatialFemSurfaceFieldData,
   type SpatialRegularGridFieldData,
 } from "./spatialModeViewerModel";
+
+describe("FMMT v3 spatial modes", () => {
+  it("keeps the active curved interface when compacting an airbox and interpolates across ±π", () => {
+    const topology: DecodedTopology = {
+      nodeCount: 5, formatVersion: 3,
+      positions: Float64Array.of(0,0,0, 1,0,0, 0,1,0, 0,0,1, 0,0,-1),
+      indices: Uint32Array.of(0,1,2,3, 0,2,1,4),
+      elementCount: 2, elementMarkers: Uint32Array.of(1,0),
+      boundaryFaceCount: 1, boundaryFaces: Uint32Array.of(0,1,2),
+      boundaryMarkers: Uint32Array.of(23),
+      quadraticGeometry: {
+        edges: Uint32Array.of(0,1, 0,2, 0,3, 0,4, 1,2, 1,3, 1,4, 2,3, 2,4),
+        pointsM: Float64Array.of(
+          0.5,-0.125,0, 0,0.5,0, 0,0,0.5, 0,0,-0.5,
+          0.5,0.5,0, 0.5,0,0.5, 0.5,0,-0.5, 0,0.5,0.5, 0,0.5,-0.5,
+        ),
+      },
+    };
+    const vector = {
+      reX: [-1, -1, 1, 1, 0], imX: [0.1, -0.1, 0, 0, 0],
+      reY: [0, 2, 3, 4, 0], imY: [0, 4, 6, 8, 0],
+      reZ: [0, 0, 0, 0, 0], imZ: [0, 0, 0, 0, 0],
+    };
+    const decoded: DecodedComplexFieldVector = {
+      componentCount: 3, dtype: "complex128", grid: [5, 1, 1], meshTopologyHash: "old",
+      pointCount: 5, quantityId: "mode", valueCount: 30, values: new Float64Array(30),
+    };
+    expect(() => spatialFieldFromDecodedComplex(decoded, { ...topology, topologyFingerprint: "new" }))
+      .toThrow(/different topology fingerprints/);
+    const field = spatialFemSurfaceFromTopology(topology, vector, { activeNodeIndices: [0, 1, 2, 3] });
+    expect(field.triangles).toHaveLength(48);
+    expect(field.quadraticExport?.volumeCells?.cellNodes)
+      .toEqual(Uint32Array.of(0, 1, 2, 3, 4, 7, 5, 6, 8, 9));
+    expect(field.quadraticExport?.volumeCells?.cellMarkers).toEqual(Uint32Array.of(1));
+    expect(field.tetIndices).toHaveLength(32);
+    expect(field.tetIndices).toBe(field.tetIndices);
+    expect(field.positions).toHaveLength(30);
+    const middle = Array.from(field.positions).indexOf(-0.125);
+    expect(middle % 3).toBe(1);
+    const sample = (middle - 1) / 3;
+    expect(field.vector.reX[sample]).toBe(-1);
+    expect(field.vector.imX[sample]).toBe(0);
+    expect(field.vector.reY[sample]).toBe(1);
+    expect(field.vector.imY[sample]).toBe(2);
+    expect(field.triangles.includes(sample)).toBe(true);
+    expect(field.tetIndices!.includes(sample)).toBe(true);
+    expect(Math.abs(Math.atan2(field.vector.imX[sample], field.vector.reX[sample]))).toBe(Math.PI);
+    const full = spatialFemSurfaceFromTopology(topology, { ...vector, reX: [-1, -1, 1, 1, 2] });
+    expect(full.positions).toHaveLength(42);
+    expect(full.quadraticExport?.volumeCells?.cellCount).toBe(2);
+    expect(full.quadraticExport?.volumeCells?.cellNodes).toHaveLength(20);
+    expect(full.tetIndices).toHaveLength(64);
+    expect(full.triangles).toHaveLength(12);
+    expect(full.positions[16]).toBe(-0.125);
+    expect(() => spatialFemSurfaceFromTopology(topology, vector, { activeNodeIndices: [0, 1, 2, 3, 3] }))
+      .toThrow(/unique in-range/);
+    expect(() => spatialFemSurfaceFromTopology(topology, vector, { activeNodeIndices: [0, 1, 2, 8] }))
+      .toThrow(/unique in-range/);
+    expect(() => spatialFemSurfaceFromTopology(topology, vector, { activeNodeIndices: [0, 1] }))
+      .toThrow(/complete magnetic Tet4/i);
+    expect(() => spatialFemSurfaceFromTopology(topology, { ...vector, reX: [1, 2, 3] }))
+      .toThrow(/vertex samples/i);
+  });
+});
 
 it("rotates the complex eigenmode to the Fourier phase reference without mutating the field", () => {
   const re = Float64Array.of(0, 3);

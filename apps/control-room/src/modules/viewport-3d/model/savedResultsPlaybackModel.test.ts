@@ -44,6 +44,28 @@ describe("saved FEM nodal surface adapter",()=>{
     expect(result.colors).toHaveLength(15);
     expect(result.colors.slice(0,3)).not.toEqual(result.colors.slice(3,6));
   });
+  it("keeps the curved magnetic surface in micrometres and maps interpolated samples through the palette", () => {
+    const geometry = savedSurfaceGeometry({
+      ...topology, formatVersion: 3,
+      quadraticGeometry: {
+        edges: Uint32Array.of(0,1, 0,2, 0,3, 0,4, 1,2, 1,3, 1,4, 2,3, 2,4),
+        pointsM: Float64Array.from([
+          0.5,-0.125,0, 0,0.5,0, 0,0,0.5, 0,0,-0.5,
+          0.5,0.5,0, 0.5,0,0.5, 0.5,0,-0.5, 0,0.5,0.5, 0,0.5,-0.5,
+        ], value => value * 1e-6),
+      },
+    }, { nodeCount: 5, bits: Uint8Array.of(15) });
+    expect(geometry.count).toBe(14);
+    expect(geometry.size[1]).toBe(1.125);
+    expect(geometry.positions[16]).toBe(-0.125);
+    expect(geometry.indices).toHaveLength(48);
+    expect(geometry.activeNodes).toHaveLength(5);
+    const values = Float64Array.of(1,0,0, -1,0,0, 0,0,0, 0,0,0, 1000,0,0);
+    const frame = savedFrameColors(values, 0, null, geometry.activeNodes, geometry.geometryEdges);
+    expect(frame.limit).toBe(1);
+    expect(frame.colors).toHaveLength(42);
+    expect(frame.colors.slice(15, 18)).toEqual(frame.colors.slice(6, 9));
+  });
   it("rejects support from a different mesh and an empty active surface",()=>{
     expect(()=>savedSurfaceGeometry(topology,{nodeCount:4,bits:new Uint8Array([15])})).toThrow(/differ/);
     expect(()=>savedSurfaceGeometry(topology,{nodeCount:5,bits:new Uint8Array([3])})).toThrow(/no fully active/);

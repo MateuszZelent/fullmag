@@ -1486,11 +1486,13 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
     [initialCameraFit.far, initialCameraFit.near],
   );
   const discretizationKind = sessionDiscretization?.toUpperCase() ?? null;
-  const meshQualityLegend = resolveViewport3DMeshQualityLegend(
-    sceneProps.meshQualityOverlayVisible,
-    meshQualityMetric,
-    meshQualityRange,
-  );
+  const meshQualityLegend = sceneProps.meshQualityOverlayVisible && sceneProps.topologyModel?.quadraticGeometry
+    ? "Quality map unavailable · no Tet10 Jacobian data"
+    : resolveViewport3DMeshQualityLegend(
+        sceneProps.meshQualityOverlayVisible,
+        meshQualityMetric,
+        meshQualityRange,
+      );
   const hudSampleSummary = artifactField.model
     ? `${artifactField.model.count} owned samples · ${ownUniverseInspection ? "accepted Universe" : "historical inspection"} · source ${artifactField.model.locator.owner.object_id} · run ${artifactField.model.locator.owner.run_id} · ${artifactField.model.unit}`
     : antennaFieldOverlay
@@ -2191,6 +2193,16 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
                 Last recorded frame window (may precede this observation): {idleInspection.lastFrameWindow}
               </p>
             ) : null}
+            {sceneProps.topologyModel?.quadraticGeometry ? (
+              <p aria-label="FEM geometry interpolation">
+                Quadratic geometry uses four display triangles per face. Fields use vertex
+                samples with linear interpolation at edge points. The viewer has no separate
+                field samples for quadratic edge degrees of freedom. Trim caps use eight
+                display tetrahedra per cell and stop at 48,000 triangles per part. Section
+                probes and size statistics use corner edges. A Tet4 quality map cannot
+                certify the curved cell orientation.
+              </p>
+            ) : null}
             {diagnostics}
           </PopoverContent>
         </Popover>
@@ -2295,6 +2307,12 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
           {meshQualityLegend ? <span title={meshQualityLegend}>{meshQualityLegend}</span> : null}
           {meshSizeHighlightSummary ? (
             <span title={meshSizeHighlightSummary}>{meshSizeHighlightSummary}</span>
+          ) : null}
+          {sceneProps.topologyModel?.quadraticGeometry ? (
+            <span title="See Render details for interpolation and section limits">
+              Quadratic geometry{viewportCommandState.widgets.trim.mode !== "off" &&
+                viewportCommandState.widgets.trim.showCap ? " · Tessellated trim caps" : ""}
+            </span>
           ) : null}
           <span title={status || undefined}>{status}</span>
         </div>

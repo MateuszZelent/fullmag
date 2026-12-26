@@ -39,6 +39,7 @@ import {
   normalizeExport3DScalarPalette,
 } from "@/shared/export-3d";
 
+import { buildQuadraticFemTarget, QUADRATIC_EXPORT_NOTE } from "./quadraticFemExport";
 import { resolveModeColorPalette, resolveModeCompositionExportRange } from "../model/modeCompositionViewportProjection";
 import { buildFdmMultilayerAirboxRegionIds } from "../model/viewport3DFdmMultilayerAirbox";
 import type { Viewport3DFdmTargetDefinition, Viewport3DFdmTargetRenderView } from "../model/viewport3DFdmTargetViews";
@@ -999,6 +1000,10 @@ export function buildFemTargetFromSelection(options: {
     appearance,
   } = options;
 
+  if (topology && (topology.quadraticGeometry || topology.formatVersion === 3)) {
+    if (nodeCount !== topology.nodeCount) throw new Error("Tet10 export topology changed");
+    return buildQuadraticFemTarget({ ...options, topology });
+  }
   if (nodeCount <= 0 || positionsM.length < nodeCount * 3) return null;
 
   const usedNodeMask = new Uint8Array(allowedNodes);
@@ -1185,6 +1190,10 @@ function extractFemTargets(
 ): Export3DFemMeshTargetInput[] {
   const topologyModel = input.topologyModel;
   const topology = input.topology;
+  if (topologyModel?.quadraticGeometry && !topology?.quadraticGeometry) {
+    throw new Error("Wait for the matching curved FEM topology before exporting.");
+  }
+  if (topology?.quadraticGeometry) warnings.push(QUADRATIC_EXPORT_NOTE);
   const positionsM: TypedOrNumericVector | null =
     topologyModel?.positions ?? topology?.positions ?? null;
   if (!positionsM || positionsM.length < 3) return [];

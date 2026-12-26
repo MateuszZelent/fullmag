@@ -47,6 +47,8 @@ export function topologySupportsTet4FmmqQuality(
 ): topology is DecodedTopology {
   return Boolean(
     topology &&
+      topology.formatVersion !== 3 &&
+      !topology.quadraticGeometry &&
       (!topology.cellTypes || topology.cellTypes.every((cellType) => cellType === 1)),
   );
 }

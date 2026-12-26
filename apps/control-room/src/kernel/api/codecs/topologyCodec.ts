@@ -1,8 +1,9 @@
-import type { DecodedTopology } from "./types";
+import type { DecodedTopology, QuadraticGeometry } from "./types";
+import { validateQuadraticGeometry } from "./quadraticGeometry";
 
 export const FMMT_V1_HEADER_LEN = 32;
 export const FMMT_V2_HEADER_LEN = 64;
-/** Initial range size large enough to decode either supported header. */
+/** FMMT v3 uses the same 64-byte header and reserves byte 48 for edge count. */
 export const FMMT_HEADER_LEN = FMMT_V2_HEADER_LEN;
 
 const KIND_F64_U32 = 1;
@@ -24,7 +25,8 @@ export interface TopologyHeader {
   facetMarkerCount: number;
   headerLength: number;
   nodeCount: number;
-  version: 1 | 2;
+  geometryEdgeCount?: number;
+  version: 1 | 2 | 3;
 }
 
 export interface TopologyByteLayout {
@@ -43,11 +45,14 @@ export interface TopologyByteLayout {
   facetOffsets: ByteRange | null;
   facetRoles: ByteRange | null;
   facetTypes: ByteRange | null;
+  geometryEdges?: ByteRange;
+  geometryPointsM?: ByteRange;
   indices: ByteRange;
   positions: ByteRange;
 }
 
 export interface TopologySections {
+  quadraticGeometry?: QuadraticGeometry;
   cellMarkers: Uint32Array;
   cellGlobalOrdinals: BigUint64Array;
   cellNodes: Uint32Array;
@@ -126,8 +131,13 @@ function sectionRange(
   };
 }
 
-export function expectedTopologyByteLength(header: TopologyHeader): number {
-  return topologyByteLayout(header).expectedByteLength;
+export function expectedTopologyByteLength(header: TopologyHeader, receivedBytes?: number): number {
+  const layout = topologyByteLayout(header);
+  // An old v2 producer may end exactly at the final u32 (no subsequent
+  // aligned section). Accept both historical forms, never a partial v3 tail.
+  if (header.version === 2 && !layout.cellGlobalOrdinals && !layout.facetGlobalOrdinals &&
+      receivedBytes === layout.facetMarkers.end + 1) return receivedBytes;
+  return layout.expectedByteLength;
 }
 
 export function topologyByteLayout(header: TopologyHeader): TopologyByteLayout {
@@ -250,7 +260,7 @@ export function topologyByteLayout(header: TopologyHeader): TopologyByteLayout {
   const facetGlobalOrdinalsSection = header.facetGlobalOrdinalCount > 0
     ? sectionRange(offset, header.facetGlobalOrdinalCount, 8, "facet global ordinals")
     : null;
-  const expectedByteLength = facetGlobalOrdinalsSection
+  const csrEnd = facetGlobalOrdinalsSection
     ? checkedAdd(
         "payload",
         facetGlobalOrdinalsSection.range.start,
@@ -264,7 +274,19 @@ export function topologyByteLayout(header: TopologyHeader): TopologyByteLayout {
         )
       : facetMarkerEnd;
 
+  const edgeCount = header.geometryEdgeCount ?? 0;
+  if ((header.version === 3) !== (edgeCount > 0)) {
+    throw new Error("FMMT v3 requires a nonempty geometry section");
+  }
+  const pairs = edgeCount > 0
+    ? sectionRange(alignToEight(csrEnd), checkedElementCount("edge pairs", edgeCount, 2), 4, "edge pairs")
+    : null;
+  const points = pairs
+    ? sectionRange(pairs.next, checkedElementCount("edge points", edgeCount, 3), 8, "edge points")
+    : null;
+  const expectedByteLength = points?.next ?? csrEnd;
   return {
+    ...(pairs && points ? { geometryEdges: pairs.range, geometryPointsM: points.range } : {}),
     boundaryFaces: facetNodesSection.range,
     boundaryMarkers: facetMarkersSection.range,
     cellMarkers: cellMarkersSection.range,
@@ -347,7 +369,7 @@ function sequentialOffsets(count: number, arity: number): Uint32Array {
 export function decodeTopology(buffer: ArrayBuffer): DecodedTopology {
   const header = decodeTopologyHeader(buffer);
   const layout = topologyByteLayout(header);
-  if (buffer.byteLength !== layout.expectedByteLength) {
+  if (buffer.byteLength !== expectedTopologyByteLength(header, buffer.byteLength)) {
     throw new Error(
       `FMMT buffer size mismatch: expected ${layout.expectedByteLength}, got ${buffer.byteLength}`,
     );
@@ -380,7 +402,13 @@ export function decodeTopology(buffer: ArrayBuffer): DecodedTopology {
     ? uint32View(buffer, layout.facetOffsets, header.facetCount + 1)
     : sequentialOffsets(header.facetCount, 3);
 
+  const edgeCount = header.geometryEdgeCount ?? 0;
+  const quadraticGeometry = layout.geometryEdges && layout.geometryPointsM ? {
+    edges: uint32View(buffer, layout.geometryEdges, edgeCount * 2),
+    pointsM: float64View(buffer, layout.geometryPointsM, edgeCount * 3),
+  } : undefined;
   return decodeTopologySections(header, {
+    quadraticGeometry,
     cellMarkers,
     cellGlobalOrdinals,
     cellNodes,
@@ -408,8 +436,8 @@ export function decodeTopologyHeader(buffer: ArrayBuffer): TopologyHeader {
     throw new Error(`Invalid FMMT magic: expected "${MAGIC}", got "${magic}"`);
   }
   const version = view.getUint8(4);
-  if (version !== 1 && version !== 2) {
-    throw new Error(`Unsupported FMMT version: expected 1 or 2, got ${version}`);
+  if (version !== 1 && version !== 2 && version !== 3) {
+    throw new Error(`Unsupported FMMT version: expected 1, 2 or 3, got ${version}`);
   }
   const kind = view.getUint8(5);
   if (kind !== KIND_F64_U32) {
@@ -443,13 +471,13 @@ export function decodeTopologyHeader(buffer: ArrayBuffer): TopologyHeader {
 
   if (buffer.byteLength < FMMT_V2_HEADER_LEN) {
     throw new Error(
-      `FMMT v2 buffer too short: ${buffer.byteLength} bytes, need at least ${FMMT_V2_HEADER_LEN}`,
+      `FMMT v${version} buffer too short: ${buffer.byteLength} bytes, need at least ${FMMT_V2_HEADER_LEN}`,
     );
   }
   const headerLength = view.getUint32(36, true);
   if (headerLength !== FMMT_V2_HEADER_LEN || headerLength % 8 !== 0) {
     throw new Error(
-      `FMMT v2 header length must be ${FMMT_V2_HEADER_LEN} and 8-byte aligned, got ${headerLength}`,
+      `FMMT v${version} header length must be ${FMMT_V2_HEADER_LEN} and 8-byte aligned, got ${headerLength}`,
     );
   }
   const nodeCount = view.getUint32(8, true);
@@ -461,18 +489,28 @@ export function decodeTopologyHeader(buffer: ArrayBuffer): TopologyHeader {
   const facetMarkerCount = view.getUint32(32, true);
   const cellGlobalOrdinalCount = view.getUint32(40, true);
   const facetGlobalOrdinalCount = view.getUint32(44, true);
+  const geometryEdgeCount = version === 3 ? view.getUint32(48, true) : 0;
+  if (version === 3 && (
+    geometryEdgeCount < 6 || geometryEdgeCount > 6 * cellCount ||
+    cellConnectivityCount !== 4 * cellCount || facetConnectivityCount !== 3 * facetCount ||
+    nodeCount < 4 || nodeCount + geometryEdgeCount > MAX_TYPED_ARRAY_ELEMENTS ||
+    view.getUint16(6, true) !== 0 || view.getUint32(52, true) !== 0 ||
+    view.getUint32(56, true) !== 0 || view.getUint32(60, true) !== 0
+  )) {
+    throw new Error("Invalid FMMT v3 Tet4/Tri3 geometry header");
+  }
   if (
     (cellMarkerCount !== 0 && cellMarkerCount !== cellCount) ||
     (facetMarkerCount !== 0 && facetMarkerCount !== facetCount)
   ) {
-    throw new Error("FMMT v2 marker counts must be zero or match cell and facet counts");
+    throw new Error(`FMMT v${version} marker counts must be zero or match cell and facet counts`);
   }
   if (
     (cellGlobalOrdinalCount !== 0 && cellGlobalOrdinalCount !== cellCount) ||
     (facetGlobalOrdinalCount !== 0 && facetGlobalOrdinalCount !== facetCount)
   ) {
     throw new Error(
-      "FMMT v2 global ordinal counts must be zero or match cell and facet counts",
+      `FMMT v${version} global ordinal counts must be zero or match cell and facet counts`,
     );
   }
   return {
@@ -488,6 +526,7 @@ export function decodeTopologyHeader(buffer: ArrayBuffer): TopologyHeader {
     facetCount,
     facetGlobalOrdinalCount,
     facetMarkerCount,
+    ...(version === 3 ? { geometryEdgeCount } : {}),
     headerLength,
     nodeCount,
     version,
@@ -546,6 +585,15 @@ export function decodeTopologySections(
     header.nodeCount,
   );
 
+  if (header.version === 3) {
+    if (!sections.quadraticGeometry) throw new Error("Missing FMMT v3 geometry sections");
+    validateQuadraticGeometry(
+      sections.quadraticGeometry, header.nodeCount, header.geometryEdgeCount ?? 0, sections,
+    );
+  } else if (sections.quadraticGeometry) {
+    throw new Error("Unexpected quadratic geometry on a linear FMMT topology");
+  }
+
   const legacyCellsRepresentable = sections.cellTypes.every((code) => code === 1);
   const legacyFacetsRepresentable = sections.facetTypes.every((code) => code === 1);
   const legacyCellNodes = legacyCellsRepresentable
@@ -578,6 +626,7 @@ export function decodeTopologySections(
     indices: legacyCellNodes,
     nodeCount: header.nodeCount,
     positions: sections.positions,
+    ...(sections.quadraticGeometry ? { quadraticGeometry: sections.quadraticGeometry } : {}),
   };
 }
 

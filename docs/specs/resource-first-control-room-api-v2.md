@@ -2157,7 +2157,9 @@ rodzica. Pierwsze jawne `true` może strumieniowo hashować historyczne CAS;
 nie należy go odpytywać cyklicznie. Potwierdzenie runtime pozostaje wymagane
 po każdym wdrożeniu tego kontraktu.
 
-`/saved-field-geometry/topology` zwraca istniejący FMMT v2;
+`/saved-field-geometry/topology` przenosi FMMT v2 dla geometrii liniowej
+lub FMMT v3 dla kwadratowej geometrii czworościanów.
+W obu przypadkach
 `/saved-field-geometry/support` zwraca FMSP v1 w canonical-node order.
 FMSP ma 24-bajtowy header: magic, u16 LE wersja 1, u16 LE flags 0,
 u64 LE liczba węzłów i u64 LE liczba bajtów bitsetu. Dalej znajdują się
@@ -2182,6 +2184,37 @@ FMMT jest projekcją MeshIR, bez pełnej semantyki periodic pairs. Nie wolno
 oraz `representation_evidence=not_verified` pozostają jawne. Kontrakt,
 ograniczenia cold decode i wymagane dalsze bramki opisuje
 [ADR 0041](../adr/0041-saved-field-geometry-root.md#transport-przypiętej-geometrii).
+
+### Geometria kwadratowa w FMMT v3
+
+Dla siatki z `MeshIR.quadratic_geometry` ten sam zasób topologii zwraca
+wersję 3. Zmiana samego położenia punktu krawędziowego zmienia tożsamość
+geometrii i ETag. Dotyczy to odczytu pełnego, pojedynczych zakresów,
+podglądu wyników zapisanych i topologii dołączonej do jednego modu.
+Import powierzchni bez komórek pozostaje przy v2. Wersja v1 nie potrafi
+przenieść zakrzywionego elementu i w takim przypadku zwraca błąd.
+
+Nagłówek ma 64 bajty. Bajt o indeksie 4 zawiera 3, a od indeksu 48
+znajduje się liczba krawędzi E zapisana jako u32 LE. Po dotychczasowych
+sekcjach CSR, od granicy 8 bajtów, następują wiersze dwóch tablic LE.
+
+| Tablica | Liczba bajtów | Zawartość |
+|---|---:|---|
+| `edges` | 8 E | pary u32 (i, j), i < j, leksykograficznie |
+| `points_m` | 24 E | trójki f64 (x, y, z) w metrach, w porządku par |
+
+Każda krawędź wszystkich komórek Tet4 ma jeden punkt, także na prostych
+odcinkach i granicach wspólnych materiałów. Ściany mają łączność Tri3.
+Nie dopuszcza się niepełnych tablic, powtórzeń, wartości NaN lub nieskończonych
+ani łączenia części z różnymi ETagami. Budżet obejmuje obie tablice.
+
+Punkty są danymi odwzorowania. Liczniki i identyfikatory węzłów, komórek
+i ścian pozostają w źródłowym układzie CSR. Pole w FMVP i maska FMSP
+zachowują swoją numerację. Dla każdej ściany podgląd tworzy cztery
+trójkąty z sześciu punktów i zachowuje identyfikator oryginalnej ściany.
+Wartość w połowie krawędzi pola wierzchołkowego pochodzi z interpolacji.
+Dla liczb zespolonych interpolujemy części rzeczywiste i urojone przed
+obliczeniem fazy. Sam odczyt FMMT v3 nie dostarcza próbek pola P2.
 
 ### Trwały skalar SolutionSet
 

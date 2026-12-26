@@ -8702,7 +8702,7 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
     Ok(resp)
 }
 
-/// Sessionless run/folder-scoped FMMT v2 binary mesh encoder.
+/// Sessionless run/folder-scoped FMMT binary mesh encoder.
 /// Validates mesh identity against the *run's* field metadata when applicable.
 #[allow(dead_code)]
 pub(crate) fn build_run_scoped_field_mesh_response(
@@ -8774,8 +8774,9 @@ pub(crate) fn build_run_scoped_field_mesh_response_with_fallback_mesh_and_source
     let binary = crate::field_store::serialize_fem_mesh_topology_binary_v2(&run_mesh.payload)
         .map_err(|error| ApiError::unprocessable(format!("run FEM topology is unsupported: {error}")))?;
     let digest_hex = format!("{:x}", Sha256::digest(&binary));
+    let version = binary[4];
     let etag = crate::router_v2::handlers::shared::stable_strong_etag(&format!(
-        "run-fmmt2:{run_id}:{}:{digest_hex}",
+        "run-fmmt{version}:{run_id}:{}:{digest_hex}",
         run_mesh.topology_fingerprint
     ));
     let mut resp =
@@ -8783,7 +8784,11 @@ pub(crate) fn build_run_scoped_field_mesh_response_with_fallback_mesh_and_source
     let h = resp.headers_mut();
     h.insert(
         HeaderName::from_static(HDR_ENCODING),
-        HeaderValue::from_static("FMMT;version=2"),
+        HeaderValue::from_static(if version == 3 {
+            "FMMT;version=3"
+        } else {
+            "FMMT;version=2"
+        }),
     );
     if let Ok(val) = HeaderValue::from_str(&run_mesh.topology_fingerprint) {
         h.insert(HeaderName::from_static("x-fullmag-mesh-topology-hash"), val);

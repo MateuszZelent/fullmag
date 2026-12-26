@@ -3,9 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   decodeTopology,
   decodeTopologyHeader,
+  decodeTopologySections,
+  type TopologySections,
   expectedTopologyByteLength,
   topologyByteLayout,
 } from "./topologyCodec";
+import { makeQuadraticBuffer } from "./topologyCodec.testFixtures";
 
 const FMMT_V2_HEADER_LEN = 64;
 
@@ -154,6 +157,71 @@ function makeMixedTopologyBuffer({
   ).set(facetGlobalOrdinals);
   return buffer;
 }
+
+describe("FMMT v3", () => {
+  it("keeps FMVP corner numbering, markers and exact owners on both body and Range reads", () => {
+    const body = makeQuadraticBuffer();
+    const header = decodeTopologyHeader(body.slice(0, 64));
+    const layout = topologyByteLayout(header);
+    expect(header.version).toBe(3);
+    expect(layout.expectedByteLength).toBe(456);
+    expect(layout.geometryEdges).toEqual({ start: 264, end: 311 });
+    expect(layout.geometryPointsM).toEqual({ start: 312, end: 455 });
+    const data = decodeTopology(body);
+    expect(data.nodeCount).toBe(4);
+    expect(data.positions).toHaveLength(12);
+    expect(data.facetMarkers).toEqual(Uint32Array.of(20));
+    expect(data.cellMarkers).toEqual(Uint32Array.of(10));
+    expect(data.cellGlobalOrdinals![0]).toBe(BigInt("18446744073709551615"));
+    expect(data.facetGlobalOrdinals![0]).toBe(BigInt("9007199254740995"));
+    expect(data.quadraticGeometry!.pointsM[2]).toBe(-0.125);
+    const sections = {
+      ...data,
+      quadraticGeometry: {
+        edges: new Uint32Array(body.slice(264, 312)),
+        pointsM: new Float64Array(body.slice(312)),
+      },
+    } as TopologySections;
+    expect(decodeTopologySections(header, sections)).toEqual(data);
+    expect(() => decodeTopologySections(header, {
+      ...sections, quadraticGeometry: undefined,
+    })).toThrow(/missing.*geometry/i);
+    expect(() => decodeTopologySections(header, {
+      ...sections, quadraticGeometry: { ...sections.quadraticGeometry!, pointsM: new Float64Array(0) },
+    })).toThrow(/point per geometry edge/i);
+    expect(decodeTopology(makeTopologyBuffer()).quadraticGeometry).toBeUndefined();
+    expect(decodeTopology(makeMixedTopologyBuffer()).quadraticGeometry).toBeUndefined();
+  });
+
+  it("keeps the original unpadded v2 terminal marker and the aligned variant readable", () => {
+    const body = makeQuadraticBuffer().slice(0, 248);
+    new DataView(body).setUint8(4, 2);
+    new Uint8Array(body, 40, 12).fill(0);
+    for (const length of [244, 248]) {
+      const header = decodeTopologyHeader(body.slice(0, 64));
+      expect(expectedTopologyByteLength(header, length)).toBe(length);
+      expect(decodeTopology(body.slice(0, length)).facetMarkers).toEqual(Uint32Array.of(20));
+    }
+    expect(() => decodeTopology(body.slice(0, 243))).toThrow(/size mismatch/i);
+  });
+
+  it("rejects malformed, truncated and unsupported geometry", () => {
+    const body = makeQuadraticBuffer();
+    expect(() => decodeTopology(body.slice(0, 448))).toThrow(/size mismatch/i);
+    for (const [offset, value, message] of [
+      [48, 0, /geometry header/i], [48, 0xffffffff, /geometry header/i],
+      [52, 1, /geometry header/i], [200, 3, /non-periodic/i],
+      [268, 4, /invalid.*edge/i], [276, 1, /unsorted/i],
+      [188, 2, /missing geometry edge/i],
+    ] as const) {
+      const bad = body.slice(0);
+      new DataView(bad).setUint32(offset, value, true);
+      expect(() => decodeTopology(bad)).toThrow(message);
+    }
+    new DataView(body).setFloat64(328, Number.NaN, true);
+    expect(() => decodeTopology(body)).toThrow(/non-finite/i);
+  });
+});
 
 describe("decodeTopology", () => {
   it("normalizes valid FMMT v1 tetra topology to canonical CSR", () => {

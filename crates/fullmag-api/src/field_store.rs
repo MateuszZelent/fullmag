@@ -18,6 +18,7 @@ const FEM_MESH_TOPOLOGY_BINARY_HEADER_LEN: usize = 32;
 const FEM_MESH_TOPOLOGY_BINARY_VERSION: u8 = 1;
 const FEM_MESH_TOPOLOGY_BINARY_V2_HEADER_LEN: usize = 64;
 const FEM_MESH_TOPOLOGY_BINARY_V2_VERSION: u8 = 2;
+const FEM_MESH_TOPOLOGY_BINARY_V3_VERSION: u8 = 3;
 const FEM_MESH_TOPOLOGY_BINARY_KIND_F64_U32: u8 = 1;
 const MAX_FEM_MESH_TOPOLOGY_BINARY_BYTES: usize = 512 * 1024 * 1024;
 
@@ -749,6 +750,9 @@ fn write_f64_values(out: &mut Vec<u8>, values: &[f64]) {
 pub(crate) fn serialize_fem_mesh_topology_binary_v1(
     mesh: &fullmag_runner::FemMeshPayload,
 ) -> Result<Vec<u8>, String> {
+    if mesh.quadratic_geometry.is_some() {
+        return Err("FMMT v1 cannot represent quadratic geometry; use FMMT v3".into());
+    }
     let elements = mesh.require_tet4_elements().map_err(|error| {
         format!("FMMT v1 requires tet4 topology; mixed topology is deferred to FMMT v2: {error}")
     })?;
@@ -940,6 +944,10 @@ fn fem_facet_role_code(role: fullmag_ir::FemFacetRoleIR) -> u32 {
     }
 }
 
+/// The CSR transport keeps the exact v2 layout for affine meshes. A curved
+/// mesh uses v3, with a nonzero edge count at byte 48 of the same 64-byte
+/// header, followed after the v2 sections by aligned [u32; 2] edge pairs and
+/// [f64; 3] points in metres. Neither array changes the FMVP node numbering.
 pub(crate) fn serialize_fem_mesh_topology_binary_v2(
     mesh: &fullmag_runner::FemMeshPayload,
 ) -> Result<Vec<u8>, String> {
@@ -1045,11 +1053,34 @@ pub(crate) fn serialize_fem_mesh_topology_binary_v2(
             std::mem::size_of::<u64>(),
         ));
     }
+    let geometry = mesh.quadratic_geometry.as_ref();
+    let edge_count = if let Some(geometry) = geometry {
+        section_lengths.push((geometry.edges.len(), std::mem::size_of::<[u32; 2]>()));
+        section_lengths.push((geometry.points_m.len(), std::mem::size_of::<[f64; 3]>()));
+        checked_u32_len(geometry.edges.len(), "geometry edge count")?
+    } else {
+        0
+    };
     let expected_byte_len = checked_fem_mesh_topology_binary_v2_len(&section_lengths)?;
+    if let Some(geometry) = geometry {
+        geometry
+            .validate_for_topology(
+                &mesh.nodes,
+                &mesh.cells,
+                &mesh.facets,
+                &mesh.periodic_boundary_pairs,
+                &mesh.periodic_node_pairs,
+            )
+            .map_err(|error| format!("FMMT v3: {error}"))?;
+    }
 
     let mut out = Vec::with_capacity(expected_byte_len);
     out.extend_from_slice(b"FMMT");
-    out.push(FEM_MESH_TOPOLOGY_BINARY_V2_VERSION);
+    out.push(if geometry.is_some() {
+        FEM_MESH_TOPOLOGY_BINARY_V3_VERSION
+    } else {
+        FEM_MESH_TOPOLOGY_BINARY_V2_VERSION
+    });
     out.push(FEM_MESH_TOPOLOGY_BINARY_KIND_F64_U32);
     out.extend_from_slice(&0u16.to_le_bytes());
     for count in [
@@ -1066,6 +1097,7 @@ pub(crate) fn serialize_fem_mesh_topology_binary_v2(
     out.extend_from_slice(&(FEM_MESH_TOPOLOGY_BINARY_V2_HEADER_LEN as u32).to_le_bytes());
     out.extend_from_slice(&cell_global_ordinal_count.to_le_bytes());
     out.extend_from_slice(&facet_global_ordinal_count.to_le_bytes());
+    out.extend_from_slice(&edge_count.to_le_bytes());
     out.resize(FEM_MESH_TOPOLOGY_BINARY_V2_HEADER_LEN, 0);
 
     pad_to_eight(&mut out);
@@ -1124,6 +1156,15 @@ pub(crate) fn serialize_fem_mesh_topology_binary_v2(
     if !mesh.facets.global_ordinals.is_empty() {
         pad_to_eight(&mut out);
         write_u64_values(&mut out, &mesh.facets.global_ordinals);
+    }
+    if let Some(geometry) = geometry {
+        pad_to_eight(&mut out);
+        for edge in &geometry.edges {
+            write_u32_values(&mut out, edge);
+        }
+        for point in &geometry.points_m {
+            write_f64_values(&mut out, point);
+        }
     }
 
     debug_assert_eq!(out.len(), expected_byte_len);
@@ -1293,6 +1334,57 @@ mod tests {
             u64::MAX,
         );
         assert_eq!(binary.len(), 568);
+    }
+
+    #[test]
+    fn fem_mesh_topology_v3_preserves_corner_numbering_and_rejects_geometry_loss() {
+        let mut mesh = mixed_topology_mesh();
+        mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        mesh.cells.nodes = vec![0, 1, 2, 3];
+        mesh.cells.offsets = vec![0, 4];
+        mesh.cells.types.truncate(1);
+        mesh.cells.global_ordinals = vec![u64::MAX];
+        mesh.element_markers = vec![10];
+        mesh.facets.nodes.truncate(3);
+        mesh.facets.types.truncate(1);
+        mesh.facets.offsets.truncate(2);
+        mesh.facets.roles.truncate(1);
+        mesh.facets.global_ordinals = vec![9_007_199_254_740_995];
+        mesh.boundary_markers = vec![20];
+        let linear = serialize_fem_mesh_topology_binary_v2(&mesh).unwrap();
+        assert_eq!(linear.len(), 264);
+        assert_eq!(linear[4], 2);
+        assert_eq!(linear[48..64], [0; 16]);
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![
+                [0.5, 0.0, -0.125],
+                [0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.5],
+                [0.5, 0.5, 0.0],
+                [0.5, 0.0, 0.5],
+                [0.0, 0.5, 0.5],
+            ],
+        });
+        let binary = serialize_fem_mesh_topology_binary_v2(&mesh).unwrap();
+        assert_eq!(binary.len(), linear.len() + 6 * 32);
+        assert_eq!(binary[4], 3);
+        assert_eq!(binary[48..52], 6u32.to_le_bytes());
+        assert_eq!(binary[5..48], linear[5..48]);
+        assert_eq!(binary[52..linear.len()], linear[52..]);
+        assert_eq!(binary[268..272], 1u32.to_le_bytes());
+        assert_eq!(binary[328..336], (-0.125_f64).to_le_bytes());
+        assert!(super::serialize_fem_mesh_topology_binary_v1(&mesh).is_err());
+        mesh.quadratic_geometry.as_mut().unwrap().edges.swap(0, 1);
+        let err = serialize_fem_mesh_topology_binary_v2(&mesh).unwrap_err();
+        assert!(err.contains("sorted"));
+        mesh.quadratic_geometry.as_mut().unwrap().edges.pop();
+        assert!(serialize_fem_mesh_topology_binary_v2(&mesh).is_err());
     }
 
     #[test]

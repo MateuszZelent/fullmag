@@ -6389,7 +6389,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           studyResultPath(state), undefined,
           (response) => verifyStudyResultBinary(response.headers, state),
         );
-        if (binary.status !== "ready" || binary.data.formatVersion !== 2 ||
+        if (binary.status !== "ready" || (binary.data.formatVersion !== 2 && binary.data.formatVersion !== 3) ||
             binary.data.nodeCount !== geometry.node_count || binary.data.elementCount !== geometry.element_count) {
           throw new Error("Saved FEM topology differs from the pinned Study state.");
         }
@@ -6687,7 +6687,8 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           signal: options?.signal,
         });
         this.requireApiInstanceCurrent();
-        if (topology.formatVersion !== 2 || String(topology.nodeCount) !== geometry.node_count ||
+        if (geometry.topology_binary_schema !== `fullmag.binary.fem_mesh_topology.v${topology.formatVersion}` ||
+            String(topology.nodeCount) !== geometry.node_count ||
             String(topology.cellCount) !== geometry.cell_count || String(topology.facetCount) !== geometry.facet_count) {
           throw new ControlRoomApiError("Pinned topology extents differ from saved geometry", 0);
         }
@@ -8096,7 +8097,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       );
     }
     const header = decodeTopologyHeader(headerResult.data);
-    const expectedByteLength = expectedTopologyByteLength(header);
+    const expectedByteLength = expectedTopologyByteLength(header, headerContentRange.total);
     if (expectedByteLength > MAX_TOPOLOGY_BYTES) {
       throw new ControlRoomApiError(
         `FMMT topology exceeds ${MAX_TOPOLOGY_BYTES} byte limit: ${expectedByteLength}`,
@@ -8152,7 +8153,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     pathParams?: PathParams,
   ): Promise<DecodedTopology> {
     const layout = topologyByteLayout(header);
+    const edgeCount = header.geometryEdgeCount ?? 0;
+    const geometryEdges = new Uint32Array(2 * edgeCount);
+    const geometryPointsM = new Float64Array(3 * edgeCount);
     const sections: TopologySections = {
+      quadraticGeometry: edgeCount ? { edges: geometryEdges, pointsM: geometryPointsM } : undefined,
       cellGlobalOrdinals: new BigUint64Array(header.cellGlobalOrdinalCount),
       cellMarkers: new Uint32Array(header.cellMarkerCount),
       cellNodes: new Uint32Array(header.cellConnectivityCount),
@@ -8186,6 +8191,8 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       [layout.facetTypes, sections.facetTypes],
       [layout.facetRoles, sections.facetRoles],
       [layout.facetOffsets, sections.facetOffsets],
+      [layout.geometryEdges, geometryEdges],
+      [layout.geometryPointsM, geometryPointsM],
     ] as const) {
       if (range) {
         await this.loadTopologySectionByRange(

@@ -64,6 +64,7 @@ export function useMeshSections(topology: Viewport3DTopologyRenderModel | null |
   }
   return { before, after, mode, show, pending, error, generation, build, cancel,
     clear: () => { cancel(); setA(undefined); setB(undefined); fail(""); },
+    quadratic: Boolean(topology?.quadraticGeometry),
     available: Boolean(generation && topology?.sectionCells) };
 }
 
@@ -91,6 +92,7 @@ export function SectionControls({ cuts, center, stale }: {
   const line = probe ? { start:coords.slice(0,3).map(v => v*1e-9), end:coords.slice(3).map(v => v*1e-9), scan } : undefined;
   const { before, after, pending, generation } = cuts;
   return <div className="flex flex-wrap items-center gap-2">
+    {cuts.quadratic && <span role="status">Sections and probes approximate curved elements with straight corner edges.</span>}
     <label>Section normal <select value={axis} onChange={e => setAxis(Number(e.target.value))}>
       {["X","Y","Z"].map((s,i) => <option key={s} value={i}>{s}</option>)}
     </select></label>

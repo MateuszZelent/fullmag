@@ -157,7 +157,10 @@ function SavedFolderPlayback({ source }: { source: SavedFolderPlaybackSelection 
     catch(error) {return {geometry:null,error:error instanceof Error ? error.message : "Saved geometry is invalid."};}
   },[manifest,mesh.data]);
   const geometry=geometryResult.geometry;
-  const presentation=useMemo(()=>frame.data && source && geometry ? savedFrameColors(frame.data,source.component,source.colorLimit,geometry.activeNodes):null,[frame.data,source,geometry]);
+  const presentation=useMemo(()=>frame.data && source && geometry ? savedFrameColors(
+    frame.data, source.component, source.colorLimit, geometry.activeNodes,
+    geometry.kind === "surface" ? geometry.geometryEdges : undefined,
+  ):null,[frame.data,source,geometry]);
   const error=metadata.error?.message ?? geometryResult.error ?? mesh.error?.message ?? frame.error?.message ?? (!stage && manifest ? "This saved stage is unavailable." : null);
   const currentReady=frame.status==="ready" && !error && Boolean(presentation);
   const getExportSource = async () => {
@@ -243,7 +246,10 @@ function StudyResultPlayback({ source }: { source: SavedStudyPlaybackSelection }
     }
   }, [descriptor, carrier]);
   const presentation = useMemo(() =>
-    samples && rendered.geometry ? savedFrameColors(samples, source.component, source.colorLimit, rendered.geometry.activeNodes) : null,
+    samples && rendered.geometry ? savedFrameColors(
+      samples, source.component, source.colorLimit, rendered.geometry.activeNodes,
+      rendered.geometry.kind === "surface" ? rendered.geometry.geometryEdges : undefined,
+    ) : null,
   [samples, rendered.geometry, source.component, source.colorLimit]);
   const error = state.error?.message ?? geometry.error?.message ?? magnetization.error?.message ?? rendered.error;
   const ready = Boolean(presentation && !error);

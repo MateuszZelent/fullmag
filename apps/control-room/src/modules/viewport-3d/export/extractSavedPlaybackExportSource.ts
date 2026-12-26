@@ -22,6 +22,7 @@ import {
   type Export3DTargetInput,
 } from "@/shared/export-3d";
 
+import { appendEdgeSamples, QUADRATIC_EXPORT_NOTE } from "./quadraticFemExport";
 import { buildTopologySurfaceIndicesForElements } from "../viewport3dTopologyIndexModel";
 import { cellEnd, cellStart, topologyCellCsr } from "../viewport3dTopologyCells";
 import {
@@ -39,6 +40,7 @@ export interface SavedPlaybackExportSource {
   readonly defaultColorMode: Export3DColorMode;
   readonly defaultPalette: Export3DScalarPalette;
   readonly femActiveNodeIndices: Uint32Array | null;
+  readonly femGeometryEdgeVertices?: Uint32Array;
   readonly itemId?: string;
   readonly manifest?: SavedPlaybackResource;
   readonly provenance: Record<string, unknown>;
@@ -79,6 +81,7 @@ export interface StudyResultPlaybackExportInput {
 
 export interface LoadSavedPlaybackFramesInput {
   readonly activeNodeIndices?: Uint32Array | readonly number[] | null;
+  readonly femGeometryEdgeVertices?: Uint32Array;
   readonly api: {
     readonly workspace: Pick<ControlRoomApi["workspace"], "playbackFrame">;
   };
@@ -105,6 +108,9 @@ function buildFemActiveNodesAndSurface(
 } {
   const count = topology.nodeCount;
   const activeNodes = new Uint8Array(count);
+  if (topology.quadraticGeometry && support && support.nodeCount !== count) {
+    throw new Error("Saved support does not match the curved FEM topology");
+  }
   if (support && support.nodeCount === count) {
     for (let node = 0; node < count; node += 1) {
       activeNodes[node] = Number(savedSupportNodeIsActive(support, node));
@@ -133,6 +139,7 @@ function buildFemActiveNodesAndSurface(
         );
         return { activeNodes, surfaceIndices };
       }
+      if (topology.quadraticGeometry) throw new Error("Saved support contains no complete Tet10 cells");
     }
   } else {
     activeNodes.fill(1);
@@ -192,12 +199,14 @@ export function extractSavedFolderPlaybackExportSource(
   const colorRange = input.colorLimit === undefined ? undefined : { min: -input.colorLimit, max: input.colorLimit };
   const targets: Export3DTargetInput[] = [];
   let femActiveNodeIndices: Uint32Array | null = null;
+  let femGeometryEdgeVertices: Uint32Array | undefined;
 
   if (manifest.fem_mesh) {
     if (!input.femTopology) {
       warnings.push("Saved FEM topology binary is not loaded yet.");
     } else {
       const topology = input.femTopology;
+      if (topology.quadraticGeometry) warnings.push(QUADRATIC_EXPORT_NOTE);
       const { activeNodes, surfaceIndices } = buildFemActiveNodesAndSurface(
         topology,
         input.femSupport,
@@ -219,7 +228,7 @@ export function extractSavedFolderPlaybackExportSource(
       const femTarget = buildFemTargetFromSelection({
         id: "saved-fem-mesh",
         name: input.name || manifest.name || "Saved FEM Result",
-        positionsM: Float32Array.from(topology.positions),
+        positionsM: topology.quadraticGeometry ? topology.positions : Float32Array.from(topology.positions),
         nodeCount: topology.nodeCount,
         surfaceIndices,
         topology,
@@ -241,6 +250,7 @@ export function extractSavedFolderPlaybackExportSource(
         ) {
           femActiveNodeIndices = femTarget.nodeIndices;
         }
+        femGeometryEdgeVertices = femTarget.geometryEdgeVertices;
         targets.push(femTarget);
       }
     }
@@ -302,6 +312,7 @@ export function extractSavedFolderPlaybackExportSource(
       : "monochrome",
     defaultPalette,
     femActiveNodeIndices,
+    ...(femGeometryEdgeVertices ? { femGeometryEdgeVertices } : {}),
     itemId: input.itemId,
     manifest,
     provenance: {
@@ -343,12 +354,14 @@ export function extractStudyResultPlaybackExportSource(
   const targets: Export3DTargetInput[] = [];
   const geom = descriptor.geometry;
   let femActiveNodeIndices: Uint32Array | null = null;
+  let femGeometryEdgeVertices: Uint32Array | undefined;
 
   if (geom.kind === "fem") {
     if (!input.topology) {
       warnings.push("Saved Study FEM topology is unavailable.");
     } else {
       const topology = input.topology;
+      if (topology.quadraticGeometry) warnings.push(QUADRATIC_EXPORT_NOTE);
       const { activeNodes, surfaceIndices } = buildFemActiveNodesAndSurface(
         topology,
         input.support,
@@ -365,7 +378,7 @@ export function extractStudyResultPlaybackExportSource(
       const femTarget = buildFemTargetFromSelection({
         id: `study-fem-${result.artifact_id}`,
         name: `${result.source.step_id} (FEM)`,
-        positionsM: Float32Array.from(topology.positions),
+        positionsM: topology.quadraticGeometry ? topology.positions : Float32Array.from(topology.positions),
         nodeCount: topology.nodeCount,
         surfaceIndices,
         topology,
@@ -387,6 +400,7 @@ export function extractStudyResultPlaybackExportSource(
         ) {
           femActiveNodeIndices = femTarget.nodeIndices;
         }
+        femGeometryEdgeVertices = femTarget.geometryEdgeVertices;
         targets.push(femTarget);
       }
     }
@@ -507,6 +521,7 @@ export function extractStudyResultPlaybackExportSource(
       : "monochrome",
     defaultPalette,
     femActiveNodeIndices,
+    ...(femGeometryEdgeVertices ? { femGeometryEdgeVertices } : {}),
     provenance: {
       source: "study-result-playback",
       projectId: descriptor.project_id,
@@ -584,12 +599,15 @@ export async function loadSavedPlaybackFramesForExport(
     }
 
     const decoded = decodeSavedPlaybackFrame(response.data, expectedNodeCount);
-    const values =
+    const vertices =
       input.activeNodeIndices &&
       input.activeNodeIndices.length < expectedNodeCount
         ? sliceFrameValuesForNodes(decoded, input.activeNodeIndices)
         : decoded;
 
+    const values = input.femGeometryEdgeVertices
+      ? appendEdgeSamples(vertices, input.femGeometryEdgeVertices, 3)
+      : vertices;
     const timeS = stage.times_s?.[frameIdx];
     frames.push({
       values,

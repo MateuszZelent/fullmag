@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { spatialFemSurfaceFromTopology } from "./spatialModeViewerModel";
 import { useNodeBlobFileReader } from "@/shared/export-3d/__tests__/useNodeBlobFileReader";
 
 import {
@@ -122,6 +123,34 @@ function makeFemComplexEigenInput(): SpatialMode3DExportInput {
 
 describe("spatialModeExport (Analyze 3D FDM & FEM GLB/glTF/VTU/VTU.zip export)", () => {
   useNodeBlobFileReader();
+
+  it("keeps the original quadratic mode cell without materializing the slice subdivision", () => {
+    const input = makeFemComplexEigenInput();
+    const data = spatialFemSurfaceFromTopology({
+      formatVersion: 3, nodeCount: 4, positions: Float64Array.of(0,0,0, 1,0,0, 0,1,0, 0,0,1),
+      indices: Uint32Array.of(0,1,2,3), elementCount: 1, elementMarkers: Uint32Array.of(7),
+      boundaryFaceCount: 0, boundaryFaces: new Uint32Array(), boundaryMarkers: new Uint32Array(),
+      quadraticGeometry: {
+        edges: Uint32Array.of(0,1, 0,2, 0,3, 1,2, 1,3, 2,3),
+        pointsM: Float64Array.of(0.5,-0.125,0, 0,0.5,0, 0,0,0.5, 0.5,0.5,0, 0.5,0,0.5, 0,0.5,0.5),
+      },
+    }, input.data.vector);
+    Object.defineProperty(data, "tetIndices", { get() { throw new Error("Unnecessary slice"); } });
+    const [target] = buildSpatialMode3DExportTargets({
+      ...input, data,
+      geometry: {
+        kind: "fem-surface", positions: data.positions, triangles: data.triangles,
+        vectorValues: new Float32Array(30), scalarValues: new Float32Array(10),
+      },
+    }, { includeVectors: true, includeWireframe: true });
+    if (target?.kind !== "fem_mesh") throw new Error("Missing FEM target");
+    expect(target.volumeCells?.cellCount).toBe(1);
+    expect(target.volumeCells?.cellNodes).toEqual(Uint32Array.of(0,1,2,3,4,7,5,6,8,9));
+    expect(target.volumeCells?.cellMarkers).toEqual(Uint32Array.of(7));
+    expect(target.positionsM[13]).toBe(-0.125);
+    expect(target.geometryEdgeVertices).toHaveLength(12);
+    expect(target.surfaceIndices).toHaveLength(48);
+  });
 
   it("exports real FDM spatial field to GLB and volumetric VTU with vector data", async () => {
     const input = makeFdmRealInput();

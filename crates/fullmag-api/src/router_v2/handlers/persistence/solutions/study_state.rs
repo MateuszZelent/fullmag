@@ -473,7 +473,12 @@ pub async fn get_study_result_topology(
         Ok((result.resource, body))
     })
     .await?;
-    binary_response(&headers, &resource, "topology-fmmt-v2", bytes)
+    let format = if bytes.get(4) == Some(&3) {
+        "topology-fmmt-v3"
+    } else {
+        "topology-fmmt-v2"
+    };
+    binary_response(&headers, &resource, format, bytes)
 }
 
 #[utoipa::path(get,
