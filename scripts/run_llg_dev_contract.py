@@ -22,6 +22,7 @@ FEM_TARGETS = (
     "fem_llg_rhs_contract",
     "fem_rk_explicit_contract",
     "fem_snapshot_contract",
+    "fem_source_facade_cuda_kernels_contract",
     "fem_rk_transaction_fault_injection_contract",
 )
 
@@ -38,38 +39,59 @@ def main() -> None:
         if not directory.is_absolute() or not (directory / "CMakeCache.txt").is_file():
             raise SystemExit(f"Missing native build directory {directory}")
     snapshot = env["FULLMAG_SOURCE_SNAPSHOT_SHA256"]
-    environment = dict(env, FULLMAG_FEM_QUALIFICATION_SOURCE_SNAPSHOT_SHA256=snapshot)
+    environment = dict(env, FULLMAG_FEM_QUALIFICATION_SOURCE_SNAPSHOT_SHA256=snapshot,
+                       FULLMAG_FEM_DIRECT_MINIMIZER_DIRECTION_POLICY="raw_tangent_gradient",
+                       FULLMAG_LLG_BENCHMARK="1")
 
-    def run(*args: str | Path) -> None:
+    failures = []
+
+    def run(*args: str | Path) -> bool:
         print("[llg-cpu-cuda]", *args, flush=True)
-        subprocess.run(args, check=True, env=environment)
+        result = subprocess.run(args, check=False, env=environment)
+        if result.returncode:
+            failures.append(" ".join(map(str, args)))
+            return False
+        return True
 
+    # Collect independent diagnostics, but never execute a stale target after a
+    # failed compile, compare missing artifacts or publish a partial success.
     cmake = env["FULLMAG_CMAKE"]
-    run(cmake, "--build", fdm, "--target", *FDM_TARGETS)
-    for target in FDM_TARGETS:
-        run(fdm / "backends/fdm" / target)
-    run(cmake, "--build", fem, "--target", *FEM_TARGETS, "fem_llg_time_domain_qualification")
+    if run(cmake, "--build", fdm, "--target", *FDM_TARGETS):
+        for target in FDM_TARGETS:
+            run(fdm / "backends/fdm" / target)
     binaries = fem / "backends/fem"
-    for target in FEM_TARGETS:
-        run(binaries / target)
+    if run(cmake, "--build", fem, "--target", *FEM_TARGETS):
+        for target in FEM_TARGETS:
+            run(binaries / target)
+    if not run(cmake, "--build", fem, "--target", "fem_llg_time_domain_qualification"):
+        raise SystemExit(f"LLG contracts failed: {failures}")
     scripts = Path(__file__).resolve().parent
     # Preparation itself admits exactly one attested attempt.
     evidence = Path(env["FULLMAG_INTERNAL_NATIVE_CONTRACT_PREPARATION_ROOT"]).parent
     evidence.mkdir(parents=True, exist_ok=True)
     results = Path(tempfile.mkdtemp(prefix="llg-", dir=evidence))
     print(f"[llg-cpu-cuda] snapshot={snapshot} evidence={results}", flush=True)
+    validated = []
     for lane in ("cpu", "gpu"):
         artifact = results / f"{lane}.json"
-        run(binaries / "fem_llg_time_domain_qualification", artifact, lane)
-        run(sys.executable, "-B", scripts / "validate_fem_llg_time_domain_qualification.py",
-            artifact, "--device", lane)
+        if not run(binaries / "fem_llg_time_domain_qualification", artifact, lane):
+            continue
+        if not run(sys.executable, "-B", scripts / "validate_fem_llg_time_domain_qualification.py",
+                   artifact, "--device", lane):
+            continue
         report = json.loads(artifact.read_bytes())
         if report["source_identity"]["source_snapshot_sha256"] != snapshot:
-            raise SystemExit(f"Wrong source identity for {lane}")
+            failures.append(f"Wrong source identity for {lane}")
+            continue
+        validated.append(lane)
         print(f"[llg-cpu-cuda] {lane}: {json.dumps(report, separators=(',', ':'))}", flush=True)
-    run(sys.executable, "-B", scripts / "compare_fem_llg_time_domain_qualification.py",
-        "--cpu", results / "cpu.json", "--gpu", results / "gpu.json", "--output", results / "parity.json")
-    print("[llg-cpu-cuda] parity", (results / "parity.json").read_text(), flush=True)
+    if validated == ["cpu", "gpu"] and run(
+        sys.executable, "-B", scripts / "compare_fem_llg_time_domain_qualification.py",
+        "--cpu", results / "cpu.json", "--gpu", results / "gpu.json", "--output", results / "parity.json",
+    ):
+        print("[llg-cpu-cuda] parity", (results / "parity.json").read_text(), flush=True)
+    if failures:
+        raise SystemExit(f"LLG contracts failed: {failures}")
 
 
 if __name__ == "__main__":

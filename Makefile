@@ -328,18 +328,21 @@ install-cli install-cli-dev install-cli-static:
 		fi; \
 		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "llg-cpu-cuda" ]; then \
 			if [ "$$build_mode" != "cuda-fem-gpu" ]; then echo "LLG requires both CPU and CUDA" >&2; exit 2; fi; \
-			echo "Testing explicit LLG CPU and CUDA paths before publication..."; \
+			echo "Testing explicit LLG CPU and CUDA paths before publication..."; llg_status=0; \
 			llg_libs="$$fem_native_root/backends/fem:$${FULLMAG_FDM_NATIVE_BUILD_ROOT:?}/backends/fdm:$${LD_LIBRARY_PATH:-}"; \
 			CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" \
 				FULLMAG_CMAKE="$$cmake_bin" CUDACXX="$$nvcc_bin" FULLMAG_USE_MFEM_STACK=ON \
 				LD_LIBRARY_PATH="$$llg_libs" FULLMAG_LLG_REQUIRE_CUDA=1 \
 				cargo +nightly test --locked $$cargo_profile_args --no-default-features \
-				-p fullmag-engine -p fullmag-runner -p fullmag-cli --lib --bin fullmag \
+				-p fullmag-engine -p fullmag-ir -p fullmag-runner -p fullmag-cli --lib --bin fullmag \
 				--features "fullmag-runner/cuda fullmag-runner/fem-gpu fullmag-cli/cuda fullmag-cli/fem-gpu" \
 				--no-fail-fast -- --test-threads=1 --nocapture \
 				rk23_ rk45_ llg_ relative_error_scaling_ adaptive_cuda_ adaptive_error_reporting_ spatial_damping_only_ \
-				abm3_ thermal_ brown_ step_toward_stage_end terminal_interval adaptive_batch_limits_work continuation_preserves_entropy; \
-			LD_LIBRARY_PATH="$$llg_libs" FULLMAG_CMAKE="$$cmake_bin" python3 -B scripts/run_llg_dev_contract.py; \
+				abm3_ thermal_ brown_ step_toward_stage_end terminal_interval adaptive_batch_limits_work continuation_preserves_entropy \
+				authored_data_cannot_override_a_fixed_seed prescribed_pulse_commits nonterminal_events_keep \
+				headless_adaptive_runner_batches public_cuda_step_rolls_back_after_every_integrator mechanical_batch_ || llg_status=$$?; \
+			LD_LIBRARY_PATH="$$llg_libs" FULLMAG_CMAKE="$$cmake_bin" python3 -B scripts/run_llg_dev_contract.py || llg_status=$$?; \
+			if [ "$$llg_status" != "0" ]; then exit "$$llg_status"; fi; \
 		fi; \
 		echo "Building selected FEM native contract target before packaging the FEM library..."; \
 		FULLMAG_CMAKE="$$cmake_bin" python3 "$$contract_helper" prepare; \
