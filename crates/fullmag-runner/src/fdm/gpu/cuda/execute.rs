@@ -1397,6 +1397,11 @@ fn adaptive_batch_limit(
         }
         latest = next;
         upper_dt = (upper_dt * policy.growth_limit).min(policy.dt_max.unwrap_or(f64::INFINITY));
+        // A later graph proposal is unknown. If it could cross the target,
+        // re-enter with the actual accepted clock and an explicit first dt.
+        if upper_dt > end - latest {
+            return count;
+        }
     }
     capacity
 }
@@ -2948,6 +2953,9 @@ fn execute_cuda_fdm_impl(
                     } else {
                         until_seconds
                     };
+                    // Even a one-ULP overshoot must be clipped before submission.
+                    // Both target choices above leave at least dt_min.
+                    let dt = dt.min(native_target - current_time);
                     let limit = adaptive_batch_limit(
                         output_clock, policy, current_time, dt, target_time, native_target,
                         requested_limit,
@@ -5224,6 +5232,49 @@ mod adaptive_batch_tests {
         plan.external_field = Some([0.0, 0.0, 8.0e5]);
         plan.relaxation = None;
         plan
+    }
+
+    #[test]
+    fn llg_adaptive_batch_clips_legal_one_ulp_endpoint_without_crossing_dt_min() {
+        if !super::super::native::is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "native CUDA is required for adaptive endpoint clipping");
+            return;
+        }
+        let h = 1.0e-15_f64;
+        let target = h.next_down();
+        for integrator in [IntegratorChoice::Rk23, IntegratorChoice::Rk45] {
+            for precision in [ExecutionPrecision::Single, ExecutionPrecision::Double] {
+                let mut plan = headless_adaptive_plan();
+                plan.integrator = Some(integrator);
+                plan.precision = precision;
+                plan.precision_policy = fullmag_ir::FdmPrecisionPolicyIR::resolve(precision);
+                let policy = plan.adaptive_timestep.as_mut().unwrap();
+                policy.dt_min = h / 2.0;
+                policy.dt_max = Some(h);
+                // The second full step would miss this target by one ULP.
+                let second = (2.0 * h).next_down();
+                assert_eq!(super::adaptive_batch_limit(
+                    super::FieldScheduleClock::Solver, policy, 0.0, h, second, second, 64,
+                ), 1);
+                for end in [target, second] {
+                    let outputs = [OutputIR::Scalar {
+                        name: "E_total".to_string(),
+                        every_seconds: end,
+                    }];
+                    let executed = execute_cuda_fdm(
+                        BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan,
+                        end, &outputs, None, None, None,
+                    ).expect("CUDA must receive an admissible interval at the stage end");
+                    let receipt = executed.provenance.fdm_gpu_execution_receipt.as_ref().unwrap();
+                    assert_eq!(receipt.executed, "cuda_fdm");
+                    assert_eq!(receipt.fallback_count, 0);
+                    let step = executed.result.steps.last().unwrap();
+                    assert_eq!(step.time, end);
+                    assert_eq!(step.dt, if end == target { end } else { end - h });
+                }
+            }
+        }
     }
 
     #[test]
