@@ -276,20 +276,7 @@ fn run_mesh_api_smoke_test(plan: &BackendPlanIR) -> Result<String> {
         );
     }
 
-    let object_segment = manifest
-        .object_segments
-        .iter()
-        .find(|segment| segment.object_id == object_id)
-        .ok_or_else(|| anyhow!("shared-domain manifest missing object segment for {object_id}"))?;
-    if object_segment.node_count == 0 || object_segment.element_count == 0 {
-        bail!(
-            "shared-domain manifest segment for {} is empty (nodes={}, elements={}, boundary_faces={})",
-            object_id,
-            object_segment.node_count,
-            object_segment.element_count,
-            object_segment.boundary_face_count
-        );
-    }
+    validate_smoke_object_membership(&manifest, &object_id)?;
 
     let pipeline_stage_count = active_build
         .mesh_pipeline_status
@@ -350,6 +337,42 @@ fn format_mesh_part_counts(part: &MeshPartResource) -> String {
         "{}:{}n/{}e/{}bf",
         part.id, part.node_count, part.element_count, part.boundary_face_count
     )
+}
+
+fn validate_smoke_object_membership(
+    manifest: &MeshSharedDomainManifestResource,
+    object_id: &str,
+) -> Result<()> {
+    // Match subset_object_mesh: named parts own membership. Diagnostic segments
+    // can still carry legacy magnet names distinct from the stable object ID.
+    let mut found = false;
+    for part in manifest.mesh_parts.iter().filter(|part| {
+        part.role == "magnetic_object" && part.object_id.as_deref() == Some(object_id)
+    }) {
+        if part.node_count == 0 || part.element_count == 0 {
+            bail!("shared-domain magnetic part {} for {object_id} is empty", part.id);
+        }
+        found = true;
+    }
+    if found {
+        return Ok(());
+    }
+    let object_segment = manifest
+        .object_segments
+        .iter()
+        .find(|segment| segment.object_id == object_id)
+        .ok_or_else(|| anyhow!("shared-domain manifest missing object segment for {object_id}"))?;
+    if object_segment.node_count == 0 || object_segment.element_count == 0 {
+        bail!(
+            "shared-domain manifest segment for {} is empty (nodes={}, elements={}, boundary_faces={})",
+            object_id,
+            object_segment.node_count,
+            object_segment.element_count,
+            object_segment.boundary_face_count
+        );
+    }
+
+    Ok(())
 }
 
 fn resolve_smoke_object_id(
@@ -1472,6 +1495,15 @@ mod tests {
         };
         let object_id = resolve_smoke_object_id(&scene_ids, &manifest).expect("object id");
         assert_eq!(object_id, "body");
+        let mut manifest = manifest;
+        manifest.object_segments[0].object_id = "Legacy name".into();
+        super::validate_smoke_object_membership(&manifest, &object_id).unwrap();
+        manifest.mesh_parts[0].element_count = 0;
+        assert!(super::validate_smoke_object_membership(&manifest, &object_id).is_err());
+        manifest.mesh_parts.clear();
+        assert!(super::validate_smoke_object_membership(&manifest, &object_id).is_err());
+        manifest.object_segments[0].object_id = object_id.clone();
+        super::validate_smoke_object_membership(&manifest, &object_id).unwrap();
     }
 
     #[test]

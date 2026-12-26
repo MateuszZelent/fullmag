@@ -499,6 +499,8 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "dev_smoke::tests::parse_fmmt_header_rejects_wrong_v3_edge_support_and_coordinates",
             "dev_smoke::tests::parse_fmmt_header_rejects_invalid_v3_surface_or_csr",
             "dev_smoke::tests::v3_topology_requires_same_generation_revision_and_hash",
+            "dev_smoke::tests::resolve_smoke_object_prefers_manifest_parts_and_scene_overlap",
+            "orchestrator::tests::remesh_uses_current_fem_orders_without_changing_tet4_connectivity",
             "orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer",
             "orchestrator::tests::mapped_p1_dg0_with_unavailable_modal_certificate_cannot_feed_eigenmodes",
             "orchestrator::tests::p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge",

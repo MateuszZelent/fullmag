@@ -4512,10 +4512,36 @@ fn apply_scene_discretization_patch(
         problem.backend_policy.requested_backend = BackendTarget::Fdm;
     }
     if let Some(runtime_selection) = patch.runtime_selection.as_ref() {
+        apply_remesh_fem_orders(problem, runtime_selection)?;
         problem
             .problem_meta
             .runtime_metadata
             .insert("runtime_selection".to_string(), runtime_selection.clone());
+    }
+    Ok(())
+}
+
+// The remesher and every staged solver must see the same authored orders.
+// Never infer magnetic order from the requested coordinate interpolation.
+fn apply_remesh_fem_orders(problem: &mut ProblemIR, selection: &serde_json::Value) -> Result<()> {
+    let geometry = selection.get("fem_geometry_order")
+        .map(|v| serde_json::from_value::<fullmag_ir::FemGeometryOrderIR>(v.clone()))
+        .transpose().context("invalid remesh FEM geometry order")?;
+    let magnetic = selection.get("fem_magnetization_order")
+        .map(|v| v.as_u64().filter(|n| matches!(*n, 1 | 2))
+            .ok_or_else(|| anyhow!("invalid remesh FEM magnetization order")))
+        .transpose()?;
+    if geometry.is_none() && magnetic.is_none() {
+        return Ok(());
+    }
+    let hints = problem.backend_policy.discretization_hints.as_mut()
+        .and_then(|hints| hints.fem.as_mut())
+        .context("explicit remesh FEM orders require an existing FEM discretization")?;
+    if let Some(order) = geometry {
+        hints.geometry_order = Some(order);
+    }
+    if let Some(order) = magnetic {
+        hints.order = order as u32;
     }
     Ok(())
 }
@@ -23369,6 +23395,38 @@ mod tests {
             problem.geometry_assets.unwrap().fem_mesh_assets,
             vec![asset("b", "right.mesh"), asset("a", "left.mesh")]
         );
+    }
+
+    #[test]
+    fn remesh_uses_current_fem_orders_without_changing_tet4_connectivity() {
+        use fullmag_ir::FemGeometryOrderIR::{Auto, Linear, Quadratic};
+        let mut problem = tiny_problem_with_shared_domain_asset();
+        let BackendPlanIR::Fem(plan) = tiny_fem_plan() else { unreachable!() };
+        problem.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
+            fdm: None, hybrid: None,
+            fem: Some(fullmag_ir::FemHintsIR {
+                order: 1, geometry_order: Some(Auto), hmax: 2e-9, mesh: None,
+                gpu_bb_preconditioner: None, demag_solver_policy: None,
+            }),
+        });
+        let mut patch: SceneProblemPatch = serde_json::from_value(serde_json::json!({})).unwrap();
+        for (intent, geometry, magnetic) in [
+            (serde_json::json!({"backend":"fem"}), Auto, 1),
+            (serde_json::json!({"fem_geometry_order":"linear"}), Linear, 1),
+            (serde_json::json!({"fem_magnetization_order":2}), Linear, 2),
+            (serde_json::json!({"fem_geometry_order":"quadratic"}), Quadratic, 2),
+        ] {
+            patch.runtime_selection = Some(intent);
+            super::apply_scene_discretization_patch(&mut problem, &patch).unwrap();
+            assert_eq!(super::remesh_geometry_request(&problem, &plan), (1, Some(geometry)));
+            assert_eq!(problem.backend_policy.discretization_hints.as_ref().unwrap()
+                .fem.as_ref().unwrap().order, magnetic);
+        }
+        let invalid = serde_json::json!({"fem_geometry_order":"linear", "fem_magnetization_order":3});
+        assert!(super::apply_remesh_fem_orders(&mut problem, &invalid).is_err());
+        assert_eq!(super::remesh_geometry_request(&problem, &plan), (1, Some(Quadratic)));
+        assert!(super::apply_remesh_fem_orders(&mut problem,
+            &serde_json::json!({"fem_geometry_order":"bad"})).is_err());
     }
 
     #[test]
