@@ -12862,7 +12862,7 @@
           "name": "magnetization_order",
           "problem_ir": "`backend_policy.discretization_hints.fem.order`",
           "required": false,
-          "validation": "`1` or `2` on linear geometry. Omit for legacy settings."
+          "validation": "`1` or `2` with Tet4 connectivity. Omit for legacy settings."
         },
         {
           "annotation": "FemGeometryOrder | None",
@@ -12874,9 +12874,11 @@
           "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Coordinate map for all FEM domains (auto, linear or quadratic).",
+          "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
           "name": "geometry_order",
-          "required": false
+          "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`",
+          "required": false,
+          "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1."
         }
       ],
       "summary": "FEM mesh controls and an optional study-wide magnetization space.",
@@ -14721,7 +14723,7 @@
           "name": "preconditioner",
           "problem_ir": "`solver_policy.preconditioner`",
           "required": false,
-          "validation": "One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`"
+          "validation": "One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level` (FEM CPU only)"
         },
         {
           "annotation": "float | None",
@@ -36072,10 +36074,12 @@
           ],
           "control": "select",
           "kind": "positional_or_keyword",
-          "meaning": "Use auto to inspect CAD, linear for chords or quadratic for a required curved map.",
+          "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
           "name": "order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`",
           "required": true,
-          "scene_field": "fem_geometry_order"
+          "scene_field": "fem_geometry_order",
+          "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1."
         }
       ],
       "summary": "Choose one geometry order for all FEM materials independently of field order.",
@@ -48570,10 +48574,12 @@
           ],
           "control": "select",
           "kind": "positional_or_keyword",
-          "meaning": "Use auto to inspect CAD, linear for chords or quadratic for a required curved map.",
+          "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
           "name": "order",
+          "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`",
           "required": true,
-          "scene_field": "fem_geometry_order"
+          "scene_field": "fem_geometry_order",
+          "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1."
         }
       ],
       "summary": "Choose the coordinate map for every FEM domain, including air.",
@@ -57326,6 +57332,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "286e76a295cf51751096eb27272e137a4ea785eaf99f2a5b785ee21db78144eb",
+  "schema_sha256": "50913fab49bb1336823ba62203c60b047e476cb6234383dc367ba8da1e6fb876",
   "schema_version": "dsl_schema.v1"
 }

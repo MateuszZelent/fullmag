@@ -18,9 +18,11 @@ Use `FEM(...)` for study defaults. Refine individual magnets, regions or the sur
 ## Governing equations
 
 Use `study.fem_magnetization_order(1)` or `study.fem_magnetization_order(2)`
-to select the magnetic field space for all objects. Keep linear mesh
-`order=1` in both cases. This choice leaves the scalar potential order
-unchanged. See {doc}`../../discretization/fem` for the two interpolants,
+to select the magnetic field space for all objects. Keep Tet4 connectivity
+with `order=1` in both cases. To detect curved CAD faces and edges, use
+`study.fem_geometry_order("auto")` before the first stage. This setting
+applies to the entire shared geometry, including the air. Neither choice
+sets the scalar potential order. See {doc}`../../discretization/fem` for the two interpolants,
 the nickel example and the support limits.
 
 (python-api-meshing-fem-symbols-and-si-units)=
@@ -42,7 +44,8 @@ subject to native validation. Element-family/device support is capability-gated.
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---:|---:|---|---|---|---|
 | `FEM.order` | `int` | required | $1$ | Positive integer. Use `1` with an explicit magnetization order. | Mesh order, also used as the legacy field order if no separate order is set. | FEM CPU and GPU | `problem_meta.runtime_metadata.mesh_workflow.fem.order` |
-| `FEM.magnetization_order` | `Literal[1, 2] \| None` | `None` | $1$ | `1` or `2` on linear geometry. Omit for legacy settings. | Polynomial order of reduced magnetization. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `FEM.magnetization_order` | `Literal[1, 2] \| None` | `None` | $1$ | `1` or `2` with Tet4 connectivity. Omit for legacy settings. | Polynomial order of reduced magnetization. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `FEM.geometry_order` | `Literal["auto", "linear", "quadratic"] \| None` | `None` | $1$ | Exact lowercase value. Select FEM before the first stage. Use connectivity order 1. | Coordinate map for materials and air. Omission preserves the previous recipe. | FEM Build. Curved Solve requires explicit operator and device support. | `backend_policy.discretization_hints.fem.geometry_order` |
 | `FEM.maximum_element_size` | `float \| None` | `None` | $\mathrm{m}$ | Finite and positive; required unless `hmax` is supplied. | Canonical study-level maximum-size target. | FEM | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.hmax` | `float \| None` | `None` | $\mathrm{m}$ | Finite positive alias; equal to `maximum_element_size` when both are supplied. | Compatibility spelling of the same target. | FEM | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.mesh` | `str \| None` | `None` | $1$ | Nonempty when present; asset is revalidated during extraction. | Imported or prebuilt FEM mesh reference. | FEM import/extraction path | `backend_policy.discretization_hints.fem.mesh` |
@@ -118,7 +121,7 @@ semantics.
 
 | Solver | Device | Contract |
 |---|---|---|
-| FEM | CPU | P1 by default. Experimental P2 uses linear Tet4, one uniform magnet, double precision, PG-BB relaxation and driven FMR. |
+| FEM | CPU | P1 by default. Experimental P2 uses Tet4 connectivity, one uniform magnetic material, double precision, PG-BB relaxation and driven FMR. Check operator support before using curved geometry. |
 | FEM | GPU | P1 magnetization. Quadratic scalar potential on certified pure prisms remains a separate choice. |
 | FDM | CPU | Cartesian cells have no magnetic FE order. |
 | FDM | GPU | Cartesian cells have no magnetic FE order. |
@@ -160,6 +163,7 @@ settings. Use Python for Gmsh options without a corresponding control.
 
 | Python/API surface | Control Room path | Status | Interaction |
 |---|---|---|---|
+| `study.fem_geometry_order(...)` | Study → Execution → Geometry order | Supported authoring | Choose Auto, Linear or Quadratic, apply and rebuild the mesh. |
 | `study.fem_magnetization_order(...)` | Study → Execution → Magnetization order | Supported authoring | Choose P1 or P2 and press Apply. The object and air sizes stay unchanged. |
 | `study.universe.mesh(...)` / Airbox sizing and grading | `Model Explorer -> Universe / Airbox -> Mesh` | `supported` | Apply airbox mesh draft and trigger mesh build in Airbox Mesh Parameters ({doc}`/frontend/meshing/airbox-mesh`) |
 | `Object.mesh(...)` / `ObjectRegion.mesh(...)` | `Model Explorer -> Mesh` / `Objects -> <object> -> Mesh` / `Regions` | `supported` | Apply `MeshRootInspectorSpecPanel`, `ObjectMeshInspectorSpecPanel`, or `ObjectRegionMeshInspectorPanel` draft and mark dependent mesh stale ({doc}`/frontend/meshing/object-mesh`, {doc}`/frontend/meshing/region-mesh`) |
