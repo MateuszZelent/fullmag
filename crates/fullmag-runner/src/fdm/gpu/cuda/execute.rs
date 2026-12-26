@@ -22,7 +22,8 @@ use crate::fdm::gpu::cuda::live_observations::{
 use crate::capabilities::GPU_M1_LIVE_PREVIEW_FIELDS;
 #[cfg(feature = "cuda")]
 use crate::fdm::gpu::cuda::native::{
-    single_grid_demag_operator_kind, NativeFdmBackend, NativeLlgCheckpointRecoveryV1,
+    adaptive_max_error, single_grid_demag_operator_kind,
+    NativeFdmBackend, NativeLlgCheckpointRecoveryV1,
     NativeStatsMode, NativeStatsPolicy,
 };
 #[cfg(feature = "cuda")]
@@ -1365,7 +1366,8 @@ fn resolve_observation_policy(
 }
 
 #[cfg(feature = "cuda")]
-fn mechanical_batch_limit(
+fn adaptive_batch_limit(
+    clock: FieldScheduleClock,
     policy: &fullmag_ir::AdaptiveTimeStepIR,
     time: f64,
     dt: f64,
@@ -1384,7 +1386,11 @@ fn mechanical_batch_limit(
             || next <= latest
             // The actual deadline uses each schedule's period. Stop early
             // for the largest possible rounding allowance across schedules.
-            || crate::schedules::elastic_due_through(next, f64::INFINITY) >= sample
+            || (if clock.is_mechanical() {
+                crate::schedules::elastic_due_through(next, f64::INFINITY)
+            } else {
+                next
+            }) >= sample
             || end - next < policy.dt_min
         {
             return count;
@@ -2425,7 +2431,7 @@ fn execute_cuda_fdm_impl(
     let desired_thermal_seed = plan
         .thermal_seed_config
         .as_ref()
-        .and_then(|cfg| cfg.seed)
+        .and_then(|cfg| cfg.resolved_seed())
         .unwrap_or(0);
     let mut backend = if let (Some(session), Some(key)) =
         (persistent_session.as_deref_mut(), persistent_key.as_ref())
@@ -2689,6 +2695,7 @@ fn execute_cuda_fdm_impl(
             executed_stride: backend.stats_policy().stride,
         }),
         fdm_fft_execution,
+        random_seed: backend.resolved_thermal_seed(),
         timestep_policy,
         executed_physics_kinds: if direct_minimizer_control(plan.relaxation.as_ref()).is_none()
             && (plan.zhang_li_formula_version.is_some()
@@ -2899,7 +2906,7 @@ fn execute_cuda_fdm_impl(
             let reached_end = match output_clock {
                 // Only an accepted step can round to a mechanical endpoint.
                 FieldScheduleClock::Mechanics(_) => false,
-                FieldScheduleClock::Solver if use_adaptive_batch => is_due(current_time, until_seconds),
+                FieldScheduleClock::Solver if use_adaptive_batch => false,
                 FieldScheduleClock::Solver => current_time > 0.0 && until_seconds - current_time
                     <= (until_seconds.abs() * 1.0e-12).min(OUTPUT_TIME_TOLERANCE),
             };
@@ -2921,25 +2928,31 @@ fn execute_cuda_fdm_impl(
                     target_time,
                     &drive_event_schedule,
                 );
-                let batch = if output_clock.is_mechanical() {
-                    let policy = plan.adaptive_timestep.as_ref().expect("adaptive batch policy");
-                    // Eligibility excludes dynamic drives. Use the deadline to
-                    // limit the number of advances, never to shorten an RK step.
-                    if until_seconds - current_time < policy.dt_min {
-                        if plan.integrator != Some(fullmag_ir::IntegratorChoice::Rk45) {
-                            return Err(RunError {
-                                message: "prescribed-strain RK23 interval is below dt_min".into(),
-                            });
-                        }
-                        backend.step_rk45_stage_end(dt, until_seconds)?
-                    } else {
-                        let limit = mechanical_batch_limit(
-                            policy, current_time, dt, target_time, until_seconds, requested_limit,
-                        );
-                        backend.step_adaptive_batch_interruptible(dt, until_seconds, limit, None)?
+                let policy = plan.adaptive_timestep.as_ref().expect("adaptive batch policy");
+                // Output deadlines limit batch size. Only the physical stage
+                // endpoint may shorten an RK45 attempt below dt_min.
+                let batch = if until_seconds - current_time < policy.dt_min {
+                    if plan.integrator != Some(fullmag_ir::IntegratorChoice::Rk45) {
+                        return Err(RunError {
+                            message: "FDM CUDA RK23 physical endpoint is below dt_min".into(),
+                        });
                     }
+                    backend.step_rk45_stage_end(dt, until_seconds)?
                 } else {
-                    backend.step_adaptive_batch_interruptible(dt, target_time, requested_limit, None)?
+                    // A nearby output deadline cannot authorize a subminimum
+                    // integration step. Advance to a legal accepted state and
+                    // publish the due output there. Otherwise target the output
+                    // boundary directly, keeping the final-stage exception separate.
+                    let native_target = if target_time - current_time >= policy.dt_min {
+                        target_time
+                    } else {
+                        until_seconds
+                    };
+                    let limit = adaptive_batch_limit(
+                        output_clock, policy, current_time, dt, target_time, native_target,
+                        requested_limit,
+                    );
+                    backend.step_adaptive_batch_interruptible(dt, native_target, limit, None)?
                 };
                 let Some(batch) = batch else {
                     continue;
@@ -2969,7 +2982,8 @@ fn execute_cuda_fdm_impl(
                 if output_clock.is_mechanical() {
                     stats.time = current_time;
                 }
-                stats.error_estimate = Some(terminal.normalized_error);
+                stats.max_error = adaptive_max_error(plan.adaptive_timestep.as_ref());
+                stats.error_estimate = Some(backend.reported_terminal_adaptive_error()?);
                 stats.rejected_attempts = terminal.rejected_attempts;
                 stats.dt_suggested = Some(terminal.suggested_next_dt);
                 ensure_single_object_scalars(&mut stats, "free");
@@ -3087,8 +3101,7 @@ fn execute_cuda_fdm_impl(
                 .and_then(|consumer| consumer.interrupt_requested);
             // Keep the original proposal and the physical endpoint separate.
             // A drive can disable batching even for a prescribed-strain run.
-            let short_endpoint = output_clock.is_mechanical()
-                && plan.elastodynamics.as_ref().is_none_or(|elasto| {
+            let short_endpoint = plan.elastodynamics.as_ref().is_none_or(|elasto| {
                     elasto.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain
                 })
                 && plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45)
@@ -4330,7 +4343,7 @@ mod adaptive_batch_tests {
         ));
         assert!(source.contains("RunStatus::Cancelled"));
         assert!(
-            source.contains("step_adaptive_batch_interruptible(dt, target_time, requested_limit, None)?")
+            source.contains("step_adaptive_batch_interruptible(dt, native_target, limit, None)?")
         );
         let batch_eligibility = source
             .split("fn adaptive_batch_execution_eligible(")
@@ -4524,6 +4537,27 @@ mod adaptive_batch_tests {
     }
 
     #[test]
+    fn adaptive_batch_limits_work_before_output_and_short_physical_end() {
+        let policy = fullmag_ir::AdaptiveTimeStepIR {
+            tolerance_mode: fullmag_ir::AdaptiveToleranceModeIR::MaxError,
+            atol: 1e-6,
+            rtol: 0.0,
+            dt_initial: Some(1.0),
+            dt_min: 1.0,
+            dt_max: Some(2.0),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.2,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        };
+        let clock = FieldScheduleClock::Solver;
+        assert_eq!(super::adaptive_batch_limit(clock, &policy, 0.0, 1.0, 0.5, 10.0, 64), 1);
+        assert_eq!(super::adaptive_batch_limit(clock, &policy, 0.0, 1.0, 10.0, 1.5, 64), 1);
+        assert_eq!(super::adaptive_batch_limit(clock, &policy, 0.0, 1.0, 1000.0, 1000.0, 64), 64);
+    }
+
+    #[test]
     fn batch_stops_at_earliest_future_output_boundary() {
         let scalar = schedule(8.0e-12);
         let field = schedule(5.0e-12);
@@ -4645,18 +4679,18 @@ mod adaptive_batch_tests {
             (2.0 * h, 2.5 * h, 1),
             (0.0, 128.0 * h, 64),
         ] {
-            assert_eq!(super::mechanical_batch_limit(&policy, start, h, target, target, 64), limit);
+            assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, start, h, target, target, 64), limit);
         }
         let end = 5.0 * h;
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, end, end, 1), 1);
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 0.005 * h, end, 64), 1);
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 2.01 * h, end, 64), 3);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, end, end, 1), 1);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, 0.005 * h, end, 64), 1);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, 2.01 * h, end, 64), 3);
         policy.dt_max = Some(8.0 * h);
         // A proposal can double after the first step. Do not combine a short
         // physical remainder with either of those accepted steps.
         let short_end = 3.01 * h;
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, short_end, short_end, 64), 2);
-        assert_eq!(super::mechanical_batch_limit(&policy, 0.0, h, 2.5 * h, end, 64), 2);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, short_end, short_end, 64), 2);
+        assert_eq!(super::adaptive_batch_limit(FieldScheduleClock::Mechanics(0.0), &policy, 0.0, h, 2.5 * h, end, 64), 2);
         let (time, due) = super::accepted_batch_clock(
             FieldScheduleClock::Mechanics(0.0), 0.0, 0.5 * h, 0.5 * h, h, h, std::iter::empty(),
         ).unwrap();
@@ -5154,12 +5188,7 @@ mod adaptive_batch_tests {
         );
     }
 
-    #[test]
-    fn headless_adaptive_runner_batches_between_output_boundaries() {
-        if !super::super::native::is_cuda_available() {
-            eprintln!("skipping CUDA adaptive runner batch contract: native CUDA unavailable");
-            return;
-        }
+    fn headless_adaptive_plan() -> FdmPlanIR {
         let mut plan = FdmPlanIR::default();
         plan.grid = GridDimensions { cells: [1, 1, 1] };
         plan.cell_size = [5.0e-9; 3];
@@ -5194,6 +5223,60 @@ mod adaptive_batch_tests {
         plan.enable_demag = false;
         plan.external_field = Some([0.0, 0.0, 8.0e5]);
         plan.relaxation = None;
+        plan
+    }
+
+    #[test]
+    fn llg_adaptive_batches_avoid_empty_graph_launches_at_output_boundaries() {
+        if !super::super::native::is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "native CUDA is required for adaptive launch accounting");
+            return;
+        }
+        let mut plan = headless_adaptive_plan();
+        plan.integrator = Some(IntegratorChoice::Rk45);
+        // All deadlines are exactly representable. No output requires interpolation.
+        let h = 2.0_f64.powi(-49);
+        let policy = plan.adaptive_timestep.as_mut().unwrap();
+        policy.dt_initial = Some(h);
+        policy.dt_max = Some(h);
+        policy.dt_min = h / 8.0;
+        let run = |cadence: u64| {
+            let outputs = [OutputIR::Scalar {
+                name: "E_total".to_string(),
+                every_seconds: cadence as f64 * h,
+            }];
+            let executed = execute_cuda_fdm(
+                BackendTarget::Fdm, "gpu", ExecutionMode::Strict, &plan,
+                32.0 * h, &outputs, None, None, None,
+            ).expect("bounded graph batches must reach the requested time");
+            let receipt = executed.provenance.fdm_gpu_execution_receipt.as_ref().unwrap();
+            assert_eq!(receipt.executed, "cuda_fdm");
+            assert_eq!(receipt.fallback_count, 0);
+            let controls = receipt.adaptive_execution.as_ref().unwrap();
+            assert_eq!(controls.realization, "cuda_conditional_graph_batched_v1");
+            assert!(controls.accounting_valid);
+            assert_eq!(controls.graph_launch_count, 32);
+            assert_eq!(executed.result.steps.last().unwrap().time, 32.0 * h);
+            eprintln!("LLG batches cadence={cadence} launches={} terminal_syncs={} control_d2h_bytes={}",
+                controls.graph_launch_count, controls.terminal_control_host_sync_count,
+                controls.terminal_control_d2h_bytes);
+            (executed.result.final_magnetization, controls.terminal_control_host_sync_count)
+        };
+        let (dense, dense_syncs) = run(1);
+        let (sparse, sparse_syncs) = run(16);
+        assert!(sparse_syncs < dense_syncs);
+        assert_eq!(dense.len(), 1);
+        assert_eq!(dense, sparse);
+    }
+
+    #[test]
+    fn headless_adaptive_runner_batches_between_output_boundaries() {
+        if !super::super::native::is_cuda_available() {
+            eprintln!("skipping CUDA adaptive runner batch contract: native CUDA unavailable");
+            return;
+        }
+        let plan = headless_adaptive_plan();
         let outputs = vec![
             OutputIR::Scalar {
                 name: "E_total".to_string(),
@@ -5261,5 +5344,69 @@ mod adaptive_batch_tests {
         assert!(endpoint.cache_identity_valid);
         assert!(endpoint.stats_snapshot_request_count > 0);
         assert_eq!(endpoint.demag_evaluation_count, 0);
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod thermal_replay_tests {
+    use super::execute_cuda_fdm;
+    use crate::fdm::gpu::cuda::native::is_cuda_available;
+    use fullmag_ir::{
+        BackendTarget, ExecutionMode, ExecutionPrecision, FdmMaterialIR, FdmPlanIR, GridDimensions,
+        IntegratorChoice, OutputIR, SeedPolicy, ThermalSeedConfig,
+    };
+
+    #[test]
+    fn cuda_thermal_entropy_replays_100_steps_independent_of_sampling() {
+        if !is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "CUDA is required for thermal replay qualification");
+            eprintln!("skipping thermal replay: native CUDA unavailable");
+            return;
+        }
+        let mut plan = FdmPlanIR {
+            grid: GridDimensions { cells: [1, 1, 1] },
+            cell_size: [5.0e-9; 3],
+            region_mask: vec![0],
+            initial_magnetization: vec![[0.8, 0.0, 0.6]],
+            material: FdmMaterialIR {
+                saturation_magnetisation: 8.0e5,
+                damping: 0.1,
+                ..Default::default()
+            },
+            gyromagnetic_ratio: 2.211e5,
+            precision: ExecutionPrecision::Double,
+            integrator: Some(IntegratorChoice::Heun),
+            fixed_timestep: Some(1.0e-14),
+            temperature: Some(300.0),
+            thermal_seed_config: Some(ThermalSeedConfig::default()),
+            enable_exchange: false,
+            enable_demag: false,
+            external_field: Some([0.0, 0.0, 8.0e5]),
+            ..Default::default()
+        };
+        let run = |plan: &FdmPlanIR, cadence: f64| {
+            let outputs = [OutputIR::Scalar { name: "E_total".into(), every_seconds: cadence }];
+            execute_cuda_fdm(BackendTarget::Fdm, "gpu", ExecutionMode::Strict, plan,
+                1.0e-12, &outputs, None, None, None).expect("strict thermal CUDA run")
+        };
+        let original = run(&plan, 5.0e-13);
+        let seed = original.provenance.random_seed.filter(|seed| *seed != 0)
+            .expect("entropy must resolve to a nonzero seed");
+        let original_telemetry = original.provenance.fdm_gpu_step_transaction_telemetry.as_ref()
+            .expect("original accepted interval telemetry");
+        assert!(original_telemetry.accounting_valid);
+        assert_eq!(original_telemetry.accepted_step_index, 100);
+        plan.thermal_seed_config = Some(ThermalSeedConfig {
+            policy: SeedPolicy::Fixed, seed: Some(seed), runtime_stream: None,
+        });
+        let replay = run(&plan, 1.0e-14);
+        let replay_telemetry = replay.provenance.fdm_gpu_step_transaction_telemetry.as_ref()
+            .expect("replayed accepted interval telemetry");
+        assert!(replay_telemetry.accounting_valid);
+        assert_eq!(replay_telemetry.accepted_step_index, 100);
+        assert_eq!(replay.provenance.random_seed, Some(seed));
+        assert_eq!(replay.result.final_magnetization, original.result.final_magnetization);
+        assert_ne!(replay.result.steps.len(), original.result.steps.len());
     }
 }
