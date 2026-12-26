@@ -379,10 +379,15 @@ lower bound on GMRES iteration memory. With $N$ active magnetic
 coefficients and restart dimension $r$, the two bases alone use
 $32N(2r+1)$ bytes. For example, 296,872 coefficients and a restart of
 512 require 9.07 GiB for these bases. The estimated minimum including
-the other iteration buffers is 9.16 GiB. An accepted run reserves at
-least the larger of that minimum and the publication budget. Before
-solving, the worker checks its lease and the Linux runner checks the
-current host and cgroup headroom when available. If this fails, inspect
+the other iteration buffers is 9.16 GiB. Both Poisson corrections
+reserve a further 5 GiB because their data coexist with these buffers.
+The combined reservation for this example is 14.16 GiB. The same
+correction allowance applies to small cases even if they use less RAM.
+An accepted run reserves the larger of the combined amount and the
+publication budget. Before solving, the worker checks its lease. The
+Linux runner checks host, cgroup and applicable Slurm headroom. It
+stops if it cannot verify the relevant limits. The physical operator and
+allocator overhead require additional RAM. If admission fails, inspect
 the required and available bytes. A smaller `solver_restart_iterations`
 reduces memory use but may require more iterations. The solver preserves
 your requested restart.

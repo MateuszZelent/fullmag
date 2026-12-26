@@ -445,10 +445,10 @@ pub(crate) fn prepare(
     let estimate =
         fullmag_runner::preflight_frequency_response_artifact_resources(plan, artifact_limits)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    if estimate.bernstein_gmres_min_bytes > memory_budget {
+    if estimate.bernstein_solver_reserved_bytes > memory_budget {
         bail!(
-            "Bernstein CPU GMRES needs at least {} bytes for iterations, accepted lease covers {} bytes. Reduce solver_restart_iterations or request more memory. fallback=none",
-            estimate.bernstein_gmres_min_bytes, memory_budget,
+            "Bernstein CPU GMRES reserves {} bytes including {} bytes for iterations, accepted lease covers {} bytes. Reduce solver_restart_iterations or request more memory. fallback=none",
+            estimate.bernstein_solver_reserved_bytes, estimate.bernstein_gmres_min_bytes, memory_budget,
         );
     }
     let required_free_storage_bytes = storage_reservation_bytes(estimate)

@@ -100,7 +100,8 @@ pub(crate) use frequency_domain::measured_modal_gpu_attestation_fixture;
 pub(crate) use frequency_domain::solve_native_modal_eigen_with_mtj_extension;
 #[allow(unused_imports)]
 pub(crate) use frequency_domain::{
-    bernstein_gmres_floor, solve_native_driven_frequency_response, solve_native_driven_response_contract,
+    bernstein_gmres_floor, bernstein_reservation, solve_native_driven_frequency_response,
+    solve_native_driven_response_contract,
     solve_native_modal_eigen, validate_planned_modal_execution_attestation,
     NativeDrivenFrequencyResponseDmiElement, NativeDrivenFrequencyResponseDmiKind,
     NativeDrivenFrequencyResponseExchangeEdge, NativeDrivenFrequencyResponseFloquetPeriodicPair,

@@ -3796,7 +3796,7 @@ fn prepare_live_accepted_with_session_dir(
                 .ok_or_else(|| unsupported("frequency response reserve overflow".into()));
             budget.memory_bytes = budget.memory_bytes.max(multiply(estimate.peak_working_bytes_upper_bound, 2)?)
                 .max(multiply(estimate.publisher_output_bytes_upper_bound, 8)?)
-                .max(estimate.bernstein_gmres_min_bytes);
+                .max(estimate.bernstein_solver_reserved_bytes);
             let staged_and_retained_bytes =
                 crate::accepted_fem_frequency_response_worker::storage_reservation_bytes(estimate)
                     .ok_or_else(|| unsupported("frequency response storage reserve overflow".into()))?;

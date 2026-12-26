@@ -1409,6 +1409,36 @@ pub(crate) fn bernstein_gmres_floor(
     check_bernstein_gmres_workspace(active, maximum, restart, None)
 }
 
+// Match the in-core correction cap in bernstein_poisson.cpp. Its retained
+// factors and scratch may coexist with both GMRES bases on each application.
+pub(crate) fn bernstein_reservation(iteration_bytes: u64, coupled: bool) -> Result<u64, String> {
+    let correction = if coupled { 5_u64 << 30 } else { 0 };
+    iteration_bytes.checked_add(correction)
+        .ok_or_else(|| "Bernstein CPU GMRES and correction reservation overflow".to_string())
+}
+
+#[cfg(any(feature = "fem-gpu", test))]
+fn admit_bernstein_iterations(
+    active: u64,
+    maximum: u64,
+    restart: u64,
+    coupled: bool,
+    headroom: Result<Option<u64>, String>,
+) -> Result<u64, String> {
+    let available = headroom.map_err(|error|
+        format!("Cannot verify CPU RAM before Bernstein GMRES: {error}. fallback=none"))?;
+    let iterations = check_bernstein_gmres_workspace(active, maximum, restart, available)?;
+    let required = bernstein_reservation(iterations, coupled)?;
+    if let Some(free) = available.filter(|&free| free < required) {
+        let (_, restart) = bernstein_iteration_limits(maximum, restart);
+        let correction = required - iterations;
+        return Err(format!(
+            "Insufficient RAM for Bernstein CPU GMRES N={active} restart={restart}. Reserve {required} bytes ({iterations} iteration + {correction} correction), {free} bytes available. Reduce solver_restart_iterations or increase available RAM. fallback=none"
+        ));
+    }
+    Ok(required)
+}
+
 fn bernstein_iteration_limits(maximum: u64, restart: u64) -> (u64, u64) {
     let limit = if maximum == 0 { 8192 } else { maximum };
     (limit, if restart == 0 { limit } else { restart.min(limit) })
@@ -2054,20 +2084,15 @@ fn solve_native_driven_frequency_response_impl(
     if two_level {
         let active = p1_cpu_rows.ok_or("Missing P2 RF rows")?.scales.len() as u64;
         #[cfg(target_os = "linux")]
-        let available = match crate::adaptive_resources::available_memory_bytes() {
-            Ok(free) => Some(free),
-            Err(error) => {
-                eprintln!("Bernstein CPU GMRES live memory check unavailable ({error}). Applying static limits.");
-                None
-            }
-        };
+        let headroom = crate::adaptive_resources::available_memory_bytes().map(Some);
         #[cfg(not(target_os = "linux"))]
-        let available = None;
-        check_bernstein_gmres_workspace(
+        let headroom = Ok(None);
+        admit_bernstein_iterations(
             active,
             ffi_request.solver_max_iterations,
             ffi_request.solver_restart_iterations,
-            available,
+            coupled,
+            headroom,
         )?;
     }
     let mut ffi_result = NativeDrivenFrequencyResponseFfiResult::default();
@@ -4699,6 +4724,21 @@ mod tests {
         let need = 9_834_518_792;
         let exact = check_bernstein_gmres_workspace(n, 512, 512, Some(need));
         assert_eq!(exact, Ok(need));
+        let reserve = need + (5_u64 << 30);
+        assert_eq!(reserve, 15_203_227_912);
+        assert_eq!(bernstein_reservation(need, false).unwrap(), need);
+        assert_eq!(bernstein_reservation(need, true).unwrap(), reserve);
+        assert!(bernstein_reservation(u64::MAX, true).is_err());
+        let check = |available| admit_bernstein_iterations(n, 512, 512, true, available);
+        assert_eq!(check(Ok(Some(reserve))), Ok(reserve));
+        assert!(check(Ok(Some(reserve - 1))).is_err());
+        // Ten GiB would admit the bases in isolation, but not the mixed solve.
+        let error = check(Ok(Some(10_u64 << 30))).unwrap_err();
+        for detail in ["N=296872", "restart=512", "15203227912", "5368709120", "fallback=none"] {
+            assert!(error.contains(detail), "{error}");
+        }
+        let error = check(Err("memory.current is missing".into())).unwrap_err();
+        assert!(error.contains("memory.current is missing") && error.contains("fallback=none"));
         let short = check_bernstein_gmres_workspace(n, 512, 512, Some(need - 1)).unwrap_err();
         for detail in ["N=296872", "restart=512", "9834518792", "9834518791", "fallback=none"] {
             assert!(short.contains(detail), "{short}");

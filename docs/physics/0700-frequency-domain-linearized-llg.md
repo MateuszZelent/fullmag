@@ -1427,14 +1427,21 @@ macierzy Hessenberga, obrotów, współczynników i historii reszt potrzeba
 co najmniej $(2r+11)B+8[r(r+1)+4r+65]$ bajtów podczas iteracji.
 Wartość $r$ uwzględnia limit iteracji i parametry wykonania.
 
-Przed wywołaniem natywnego solvera porównujemy tę dolną granicę
-z dostępną pamięcią w Linuksie. Uwzględniamy mniejszą z wartości
-hosta oraz wolnej pamięci w odczytanych ograniczeniach cgroup v2.
-Brak skończonego limitu grupy nie oznacza zerowej dostępnej pamięci.
-To odczyt chwilowy. Nie stanowi rezerwacji i nie obejmuje danych
-MFEM, rozkładów ani pamięci wyników. Gdy już same bufory iteracji
-przekraczają dostępną pamięć, zgłaszamy rozmiar i długość restartu.
-Nie skracamy restartu automatycznie.
+Warianty 7 i 8 zachowują dane korekcji podczas iteracji. Do dolnej
+granicy GMRES dodajemy zatem budżet korekcji 5 GiB. Jest to rezerwa
+na jednoczesne wykorzystanie obu obszarów pamięci. Mniejszy układ
+może faktycznie zająć znacznie mniej. Wykonanie zaakceptowane
+rezerwuje większą z otrzymanej sumy oraz oszacowania publikacji.
+Dla $N=296872$ i $r=512$ sama iteracja wymaga 9 834 518 792 bajtów,
+a wraz z rezerwą na korekcję wymagamy 15 203 227 912 bajtów.
+
+Przed wywołaniem natywnego solvera w Linuksie sprawdzamy dostępną
+pamięć hosta, odczytane ograniczenia cgroup v2 i limit zadania Slurm.
+Brak skończonego limitu zwykłej grupy pozwala użyć pamięci hosta.
+Błąd odczytu lub nieweryfikowalny zakres zadania Slurm zatrzymuje
+przygotowanie. To odczyt chwilowy. Poza sprawdzonym budżetem pozostają
+operator fizyczny i narzut alokatora. Komunikat o braku pamięci podaje
+rozmiar i długość restartu. Nie skracamy restartu automatycznie.
 
 ## Boundary conditions
 

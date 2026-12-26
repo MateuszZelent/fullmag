@@ -1151,7 +1151,21 @@ fn bernstein_two_level_carries_mfem_edges_and_real_gmres_proof() {
     policy.max_iterations = Some(56);
     policy.restart_iterations = Some(16);
     assert_eq!(default.magnetic_node_indices.len(), 14);
-    assert_eq!(size(&sized), 32 * 14 * 43 + 8 * (16 * 17 + 64 + 65));
+    let minimum = 32 * 14 * 43 + 8 * (16 * 17 + 64 + 65);
+    assert_eq!(size(&sized), minimum);
+    for correction in [Pc::BernsteinPoisson, Pc::BernsteinPoissonRas] {
+        let BackendPlanIR::FemFrequencyResponse(mut coupled) = uniform_handoff(2).1.backend_plan else {
+            unreachable!()
+        };
+        coupled.solver_policy = sized.solver_policy.clone();
+        coupled.solver_policy.as_mut().unwrap().preconditioner = Some(correction);
+        let estimate = super::accepted_artifacts::preflight_frequency_response_artifact_resources(
+            &coupled, Default::default(),
+        ).unwrap();
+        let mixed_minimum = 32 * 10 * 43 + 8 * (16 * 17 + 64 + 65);
+        assert_eq!(estimate.bernstein_gmres_min_bytes, mixed_minimum);
+        assert_eq!(estimate.bernstein_solver_reserved_bytes, mixed_minimum + (5_u64 << 30));
+    }
     assert!(super::frequency_response_solver_method_rejection_reason(&plan).is_none());
     let payload = super::build_native_production_cpu_payload(&plan).unwrap();
     let map = payload.bernstein_transfer.as_ref().unwrap();

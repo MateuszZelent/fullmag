@@ -103,6 +103,8 @@ pub struct AcceptedFrequencyResponsePoint {
 pub struct AcceptedFrequencyResponseResourceEstimate {
     /// Minimum simultaneous iteration buffers, independent of publication.
     pub bernstein_gmres_min_bytes: u64,
+    /// Iterations plus the simultaneous mixed correction allowance, if selected.
+    pub bernstein_solver_reserved_bytes: u64,
     pub native_output_bytes_upper_bound: u64,
     pub native_dense_json_peak_bytes_upper_bound: u64,
     pub publisher_output_bytes_upper_bound: u64,
@@ -286,8 +288,12 @@ pub fn preflight_frequency_response_artifact_resources(
     } else {
         0
     };
+    let bernstein_solver_reserved_bytes = crate::native_fem::bernstein_reservation(
+        bernstein_gmres_min_bytes, super::requests_bernstein_poisson(plan),
+    ).map_err(invalid)?;
     let estimate = AcceptedFrequencyResponseResourceEstimate {
         bernstein_gmres_min_bytes,
+        bernstein_solver_reserved_bytes,
         native_output_bytes_upper_bound: native_output_bytes,
         native_dense_json_peak_bytes_upper_bound: native_dense_json_peak_bytes,
         publisher_output_bytes_upper_bound: publisher_output_bytes,
