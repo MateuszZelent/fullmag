@@ -418,7 +418,8 @@ pub(super) fn execute_resident_bb(
                 .stop
                 .torque_tolerance_apm
                 .is_some_and(|limit| s.max_torque_Apm.is_finite() && s.max_torque_Apm <= limit);
-            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+            // The energy criterion is independent and must not veto torque.
+            if torque_below_threshold {
                 for _ in 0..3 {
                     if poll(observe, &s)? {
                         cancelled = true;
