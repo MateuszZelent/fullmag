@@ -21444,6 +21444,7 @@ mod tests {
             [1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1],
             [5, 6, 7], [4, 7, 6], [4, 5, 7], [4, 6, 5],
         ]);
+        mesh.facets.roles[4..].fill(fullmag_ir::FemFacetRoleIR::MaterialInterface);
         mesh.boundary_markers = vec![99, 99, 99, 99, 2, 2, 2, 2];
         let map = |[x, y, z]: [f64; 3]| [12e-9 * x * (1. + 0.2 * y), 12e-9 * y, 12e-9 * z];
         let points_m = edges.iter().map(|&[a, b]| map(std::array::from_fn(|i| {
@@ -21491,7 +21492,7 @@ mod tests {
             operator, excitation, frequencies_hz, magnetostatic_bc, ..
         } = &mut ir.study else { unreachable!() };
         operator.kind = EigenOperatorIR::LinearizedLlg;
-        *magnetostatic_bc = MagnetostaticBoundaryConditionIR::OpenAirboxK0;
+        *magnetostatic_bc = MagnetostaticBoundaryConditionIR::Open;
         frequencies_hz.values_hz = vec![14.263e9];
         excitation.field_au_per_m = [0., 0., 1e-3 / (4e-7 * std::f64::consts::PI)];
         stage.ir = ir;

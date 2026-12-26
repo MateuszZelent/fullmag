@@ -20937,6 +20937,7 @@ fn auto_backend_rejects_mixed_fem_topology_for_all_modes_and_devices() {
 #[test]
 fn mapped_rf_planner_preserves_two_objects_in_a_common_airbox() {
     let mut ir = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    ir.backend_policy.execution_precision = fullmag_ir::ExecutionPrecision::Double;
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
     );
@@ -21013,7 +21014,9 @@ fn mapped_rf_planner_preserves_two_objects_in_a_common_airbox() {
     mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![]);
     mesh.boundary_markers.clear();
     complete_test_airbox_boundaries(mesh);
-    let map = |[x,y,z]: [f64; 3]| [12e-9*x*(1.+0.2*y), 12e-9*y, 12e-9*z];
+    // Keep positive corner volumes for all 28 cells as well as a positive
+    // Jacobian of the quadratic map. A 20% warp inverts one air chord.
+    let map = |[x, y, z]: [f64; 3]| [12e-9 * x * (1. + 0.02 * y), 12e-9 * y, 12e-9 * z];
     let points_m = edges.iter().map(|&[a,b]| {
         map(std::array::from_fn(|i| (mesh.nodes[a as usize][i] + mesh.nodes[b as usize][i])*0.5))
     }).collect();
