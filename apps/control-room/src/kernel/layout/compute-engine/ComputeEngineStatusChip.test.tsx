@@ -41,6 +41,8 @@ it("labels only the active study's runner and distinguishes a locked account", a
     active.stage = "running";
     await refresh();
     expect(host.textContent).toBe("Computing · 0/1");
+    expect(host.querySelector("button")?.getAttribute("aria-label")).toBe("Compute Engine · Computing · 0/1");
+    expect(host.querySelector('[aria-live="polite"]')?.textContent).toBe("Computing · 0/1");
     active.sessionId = "B";
     await refresh();
     expect(host.textContent).toMatch(/^Local/);

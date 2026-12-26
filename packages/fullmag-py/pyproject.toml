@@ -54,6 +54,14 @@ jupyter = [
     "ipython>=8,<10",
     "matplotlib>=3.7,<4",
 ]
+textures = [
+    "scipy>=1.10,<2",
+]
+reports = [
+    "python-pptx>=1.0,<2",
+    "Pillow>=10,<13",
+    "matplotlib>=3.7,<4",
+]
 
 [dependency-groups]
 dev = [

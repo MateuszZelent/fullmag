@@ -3803,9 +3803,11 @@ bool assemble_mtj_surface_hessians(
 
     // 1. RKKY IEC (J1, J2) over matched tri3 facet pairs via 6-pt Dunavant rule (degree 4).
     if ((mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != 0u) {
-        for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; ++i) {
+        const bool mapped = (ext.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE) != 0u;
+        const std::uint64_t stride = mapped ? FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT : 1u;
+        for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; i += stride) {
             const auto &pair = ext.rkky_facet_pairs[i];
-            if (pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
+            if (!mapped && pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
                 continue;
             }
             std::uint32_t plus_paired[3]{};
@@ -3816,6 +3818,10 @@ bool assemble_mtj_surface_hessians(
                 return false;
             }
             for (int p = 0; p < 6; ++p) {
+                const auto &coeff = ext.rkky_facet_pairs[i + (mapped ? static_cast<std::uint64_t>(p) : 0u)];
+                if (coeff.j1_j_per_m2 == 0.0 && coeff.j2_j_per_m2 == 0.0) {
+                    continue;
+                }
                 const double *shape = kDunavant6Coords[p];
                 const double w_p = area * kDunavant6Weights[p];
                 double m10[3]{};
@@ -3827,8 +3833,8 @@ bool assemble_mtj_surface_hessians(
                     return false;
                 }
                 const double c0 = dot3(m10, m20);
-                const double j_eff = pair.j1_j_per_m2 + 2.0 * pair.j2_j_per_m2 * c0;
-                const double j2 = pair.j2_j_per_m2;
+                const double j_eff = coeff.j1_j_per_m2 + 2.0 * coeff.j2_j_per_m2 * c0;
+                const double j2 = coeff.j2_j_per_m2;
                 for (int a = 0; a < 3; ++a) {
                     const std::uint32_t n1_r = pair.minus_nodes[a];
                     const std::uint32_t n2_r = plus_paired[a];
@@ -5037,9 +5043,11 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                 return true;
             };
             if ((descriptor.term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != 0u) {
-                for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; ++i) {
+                const bool mapped = (ext.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE) != 0u;
+                const std::uint64_t stride = mapped ? FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT : 1u;
+                for (std::uint64_t i = 0u; i < ext.rkky_facet_pair_count; i += stride) {
                     const auto &pair = ext.rkky_facet_pairs[i];
-                    if (pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
+                    if (!mapped && pair.j1_j_per_m2 == 0.0 && pair.j2_j_per_m2 == 0.0) {
                         continue;
                     }
                     if (!valid_surface_tri(pair.minus_nodes) ||
@@ -5057,6 +5065,10 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                         return FrequencyDomainStatus::validation_error;
                     }
                     for (int p = 0; p < 6; ++p) {
+                        const auto &coeff = ext.rkky_facet_pairs[i + (mapped ? static_cast<std::uint64_t>(p) : 0u)];
+                        if (coeff.j1_j_per_m2 == 0.0 && coeff.j2_j_per_m2 == 0.0) {
+                            continue;
+                        }
                         const double *shape = kDunavant6Coords[p];
                         const double w_p = area * kDunavant6Weights[p];
                         double m10[3]{};
@@ -5069,7 +5081,7 @@ FrequencyDomainStatus assemble_native_magnetic_a_qq(
                             return FrequencyDomainStatus::validation_error;
                         }
                         const double c0 = dot3(m10, m20);
-                        const double j_eff = pair.j1_j_per_m2 + 2.0 * pair.j2_j_per_m2 * c0;
+                        const double j_eff = coeff.j1_j_per_m2 + 2.0 * coeff.j2_j_per_m2 * c0;
                         for (int a = 0; a < 3; ++a) {
                             const double coeff = w_p * shape[a] * j_eff;
                             for (int axis = 0; axis < 3; ++axis) {

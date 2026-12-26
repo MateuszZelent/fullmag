@@ -216,6 +216,16 @@ function TopLevelGuardedInspector() {
     setViewport3DInspectorContext("selection");
   }, []);
 
+  // Act on the accepted selection, including a delayed Apply/Discard.
+  // A cancelled transition must leave the pinned field untouched.
+  const cadRequest = effectiveSelection.kind === "object.mesh" &&
+    effectiveSelection.ref?.type === "scene-object" ? effectiveSelection.ref.cadRequest : undefined;
+  useEffect(() => {
+    if (!cadRequest) return;
+    kernel.visualization.clearSavedFieldPresentation();
+    restoreSelectionTab();
+  }, [cadRequest, kernel.visualization, restoreSelectionTab]);
+
   const effectiveContext: InspectorContextMode =
     isAnalyze && rightAnalyzeToolActive
       ? "analyze-tool"

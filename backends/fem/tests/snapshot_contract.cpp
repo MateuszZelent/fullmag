@@ -416,6 +416,9 @@ void gpu_snapshot_fallback_reads_full_domain_demag_instead_of_masked_device_fiel
     ctx.gpu_state.device.lifecycle.allocated = true;
     ctx.gpu_state.device.lifecycle.node_count = 2;
     ctx.demag.enabled = true;
+    // The hybrid lane keeps the full-domain visual field on the host. The
+    // device LLG field is material-masked and cannot serve this observable.
+    ctx.poisson_demag.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_HYBRID_CPU_POISSON;
     ctx.demag.h_xyz.assign(6, 0.0);
     ctx.demag.h_visual_xyz = {11.0, 12.0, 13.0, 14.0, 15.0, 16.0};
 
@@ -427,6 +430,16 @@ void gpu_snapshot_fallback_reads_full_domain_demag_instead_of_masked_device_fiel
     check(cudaMemset(masked.y, 0, 2 * sizeof(double)) == cudaSuccess, "zero masked H_demag y");
     check(cudaMemset(masked.z, 0, 2 * sizeof(double)) == cudaSuccess, "zero masked H_demag z");
 
+    // A provisional endpoint must never expose even a populated visual cache.
+    check(
+        fullmag_fem_backend_begin_preview_snapshot(
+            &backend, FULLMAG_FEM_OBSERVABLE_H_DEMAG) == nullptr,
+        "invalid accepted endpoint must reject full-domain H_demag snapshot");
+    check(
+        backend.last_error.find("accepted-endpoint observable cache is invalid") != std::string::npos,
+        "invalid endpoint must identify the snapshot cache guard");
+
+    ctx.gpu_state.device.fields.accepted_observables_valid = true;
     fullmag_fem_preview_snapshot *snapshot = fullmag_fem_backend_begin_preview_snapshot(
         &backend,
         FULLMAG_FEM_OBSERVABLE_H_DEMAG);

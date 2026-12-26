@@ -100,7 +100,9 @@ export function PhysicsCouplingsInspectorPanel({ selection }: InspectorPanelProp
               ? params.sigma
               : null;
       const strengthLabel =
-        j1 !== null && Number.isFinite(j1)
+        params.kind === "interlayer_exchange_table"
+          ? "Ru thickness table"
+          : j1 !== null && Number.isFinite(j1)
           ? `${Number((j1 * 1e3).toPrecision(3))} mJ/m\u00b2`
           : kind;
       return {

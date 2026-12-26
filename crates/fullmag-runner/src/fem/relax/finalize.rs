@@ -671,12 +671,8 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
     // legal driven/current/thermal run must still publish its accepted state.
     let certification_unavailable = if skip_m_download {
         Some("device-resident hysteresis supervisor candidate solve".into())
-    } else if plan.time_stage.static_field_probe.is_some() {
-        // A single prescribed-state measurement supplies no independent
-        // equilibrium recomputation and cannot certify a modal source.
-        Some("static field observation without equilibrium certification".into())
     } else {
-        crate::fem::equilibrium_identity::validate_supported_relax_source(plan)
+        crate::validate_fem_relaxation_producer_source_scope(plan)
             .err().map(|error| error.message)
     };
     let mut artifacts = artifacts;

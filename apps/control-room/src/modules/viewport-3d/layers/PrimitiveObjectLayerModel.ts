@@ -31,7 +31,7 @@ export function primitiveDraftOverlayObject(
   }
   const dimensions = draft.dimensions;
   const translation = draft.translation;
-  const kind = draft.kind.toLowerCase() as "box" | "cylinder" | "sphere";
+  const kind = draft.woodpile ? "composite" : draft.kind.toLowerCase() as "box" | "cylinder" | "sphere";
   const axisSuffix = draft.cylinder ? `:${draft.cylinder.axis.join(",")}` : "";
   return {
     bounds: {
@@ -50,7 +50,11 @@ export function primitiveDraftOverlayObject(
         }
       : {}),
     fallbackLabel: "draft preview",
-    geometryKey: `draft:${draft.kind}:${dimensions.join(",")}:${translation.join(",")}${axisSuffix}`,
+    geometryKey: `draft:${draft.kind}:${dimensions.join(",")}:${translation.join(",")}${axisSuffix}${draft.woodpile ? JSON.stringify(draft.woodpile) : ""}`,
+    ...(draft.woodpile ? {
+      rawGeometry: { geometry_kind: "Woodpile", geometry_params: draft.woodpile },
+      translation,
+    } : {}),
     kind,
     label: `New ${kind}`,
     magnetizationTexturePreview: null,

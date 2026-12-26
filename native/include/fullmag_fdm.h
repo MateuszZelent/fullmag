@@ -1415,6 +1415,7 @@ typedef enum {
 
 typedef enum {
     FULLMAG_FDM_NORM_DEFECT_POST_PROJECTION_ABS_UNIT = 1,
+    FULLMAG_FDM_NORM_DEFECT_PRE_PROJECTION_ABS_UNIT = 2,
 } fullmag_fdm_norm_defect_semantics_v1;
 
 typedef enum {
@@ -1783,6 +1784,22 @@ int fullmag_fdm_backend_set_multilayer_mtj_v1(
     const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
     uint32_t ipma_count);
 
+/** Per-overlap IEC in descriptor-major, pair-major order. Both host arrays
+ * contain exactly sum(iecs[i].base.pair_count) finite entries. The scalar
+ * coefficients are replaced on every pair. Non-IEC terms retain v1 semantics.
+ */
+int fullmag_fdm_backend_set_multilayer_mtj_v2(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count,
+    uint64_t iec_pair_count,
+    const double *iec_j1_j_per_m2,
+    const double *iec_j2_j_per_m2);
+
 /**
  * Configure multilayer MTJ FVM charge transport, MgO Robin tunnel barrier(s),
  * live VCMA bindings, InterfaceCppSTT, and dynamic multilayer Oersted kernels
@@ -1997,6 +2014,10 @@ int fullmag_fdm_backend_set_thermal_v1(
     fullmag_fdm_backend *handle,
     double temperature_k,
     uint64_t thermal_seed);
+
+/* Bind the first thermal interval before stepping, independently of local time. */
+int fullmag_fdm_backend_set_thermal_interval_offset_v1(
+    fullmag_fdm_backend *handle, uint64_t interval_offset);
 
 /* In-place integrator switch without reallocating stage buffers or cuFFT plans.
  * Always permits switching to FULLMAG_FDM_INTEGRATOR_HEUN (for fixed-step sLLG

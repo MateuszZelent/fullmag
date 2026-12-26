@@ -69,21 +69,22 @@ def test_compute_resources_wire_decoder_round_trips_canonical_fixture() -> None:
     assert fm.ComputeResources.from_ir(expected).to_ir() == expected
 
 
+@pytest.mark.parametrize("gpu_count", [2, 4])
 def test_compute_resources_survives_builder_scene_ir_and_script_round_trip(
-    tmp_path: Path,
+    tmp_path: Path, gpu_count: int,
 ) -> None:
     resources = fm.ComputeResources(
         target=fm.ComputeTarget(kind="pool", id="gpu-pool"),
         cpu=fm.CpuResources(threads=8, core_policy="physical_first"),
         gpu=fm.GpuResources(
             selector="allow_list",
-            device_uuids=("GPU-1", "GPU-2"),
-            devices_per_task=2,
+            device_uuids=tuple(f"GPU-{i + 1}" for i in range(gpu_count)),
+            devices_per_task=gpu_count,
             vram_per_device_bytes=2_147_483_648,
         ),
         ram=fm.MemoryReservation(reservation_bytes=8_589_934_592),
         parallelism=fm.DistributedResources(
-            ranks=2, threads_per_rank=8, ranks_per_node=2, gpus_per_rank=1
+            ranks=gpu_count, threads_per_rank=8, ranks_per_node=gpu_count, gpus_per_rank=1
         ),
         placement="throughput",
     )
@@ -109,10 +110,21 @@ def test_compute_resources_survives_builder_scene_ir_and_script_round_trip(
     assert projected_builder["compute_resources"] == expected
     assert builder_overrides_from_scene_document(scene)["compute_resources"] == expected
 
+    with pytest.raises(ValueError, match="GPU resources contradict runtime_selection.device=cpu"):
+        scene_document_to_problem_ir(
+            scene,
+            requested_backend="fdm",
+            requested_device="cpu",
+            requested_precision="double",
+            requested_mode="strict",
+            source_root=tmp_path,
+        )
+
+    # Keep the device unresolved while preserving the explicit distributed intent.
     scene_ir = scene_document_to_problem_ir(
         scene,
         requested_backend="fdm",
-        requested_device="cpu",
+        requested_device="auto",
         requested_precision="double",
         requested_mode="strict",
         source_root=tmp_path,

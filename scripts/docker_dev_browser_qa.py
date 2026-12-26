@@ -68,6 +68,17 @@ BROWSER_IMAGE_DIGESTS_BY_VERSION = {
 }
 RESULT_SCHEMA = "fullmag.docker-dev-browser-qa-result.v1"
 AIRBOX_INSPECTOR_RESULT_SCHEMA = "fullmag.docker-dev-airbox-inspector-result.v1"
+WOODPILE_RESULT_SCHEMA = "fullmag.docker-dev-woodpile-result.v2"
+WOODPILE_SOURCES = {
+    "runner": "apps/control-room/scripts/check-woodpile-browser.mjs",
+    "inspector": "apps/control-room/scripts/smoke-inspector.mjs",
+    "stage_recovery": "apps/control-room/scripts/lib/stage-recovery-browser.mjs",
+    "request_budget": "apps/control-room/scripts/lib/inspector-request-budget.mjs",
+    "microlab_fixture": "apps/control-room/scripts/lib/microlab-device-fixture.mjs",
+    "session_errors": "apps/control-room/scripts/lib/session-error-history-fixture.mjs",
+    "commit_trace": "apps/control-room/scripts/lib/inspector-commit-trace.mjs",
+    "loopback_proxy": "apps/control-room/scripts/lib/browser-qa-loopback-proxy.mjs",
+}
 INSPECTOR_ACK_RESULT_SCHEMA = "fullmag.docker-dev-inspector-ack-result.v1"
 INSPECTOR_ACK_SOURCES = {
     "runner": "apps/control-room/scripts/check-inspector-ack-browser.mjs",
@@ -451,6 +462,27 @@ def _script_bind_groups(selected: Path) -> list[str]:
         return []
     gid = (selected / "apps/control-room/scripts").stat().st_gid
     return [str(gid)] if gid not in (0, 65532) else []
+
+
+def _woodpile_source_sha256(selected: Path) -> dict[str, str]:
+    hashes = {}
+    for key, relative in WOODPILE_SOURCES.items():
+        path = selected / relative
+        try:
+            with path.open("rb") as source:
+                payload = source.read(2 * 1024 * 1024 + 1)
+        except OSError as error:
+            raise BuildControlError("Selected checkout is missing an Woodpile proof source") from error
+        if len(payload) > 2 * 1024 * 1024:
+            raise BuildControlError("Woodpile proof source exceeds its pin bound")
+        hashes[key] = hashlib.sha256(payload).hexdigest()
+    return hashes
+
+
+def _validate_woodpile_hashes(value) -> None:
+    if (not isinstance(value, Mapping) or set(value) != set(WOODPILE_SOURCES)
+            or any(not isinstance(digest, str) or not SHA256_RE.fullmatch(digest) for digest in value.values())):
+        raise BuildControlError("Woodpile proof source pins are malformed")
 
 
 def _inspector_ack_source_sha256(selected: Path) -> dict[str, str]:
@@ -1324,6 +1356,8 @@ def _compose_document(
     expect_planar_airbox: bool = False,
     control: BuildControl | None = None,
     private_group_storage: bool = False,
+    woodpile: bool = False,
+    woodpile_source_sha256: Mapping[str, str] | None = None,
     inspector_ack: bool = False,
     inspector_ack_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun: str | None = None,
@@ -1332,6 +1366,19 @@ def _compose_document(
     expect_fdm_cell_physics: bool = False,
     playwright_version: str = PLAYWRIGHT_VERSION,
 ) -> dict[str, object]:
+    if type(woodpile) is not bool:
+        raise BuildControlError("Woodpile scenario marker must be boolean")
+    if woodpile:
+        _validate_woodpile_hashes(woodpile_source_sha256)
+        if (prepare_viewport_fixture or canvas_only is not None or expect_live_field is not None
+                or expect_airbox_vectors is not None or expect_ambiguous_compute_fields is not None
+                or airbox_inspector or saved_playback_item_id is not None
+                or expect_fem_airbox_vectors is not None or expect_terminal_telemetry is True
+                or expect_run_performance is True or expect_planar_airbox or inspector_ack
+                or study_stage_rerun is not None or expect_fdm_cell_physics):
+            raise BuildControlError("Woodpile QA is a separate task-owned live-resource scenario")
+    elif woodpile_source_sha256 is not None:
+        raise BuildControlError("Woodpile source pins require their scenario")
     if type(inspector_ack) is not bool:
         raise BuildControlError("Inspector ACK scenario marker must be boolean")
     if inspector_ack:
@@ -1514,6 +1561,9 @@ def _compose_document(
     if inspector_ack:
         environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "inspector-ack"
         environment["CONTROL_ROOM_INSPECTOR_ACK_SOURCE_SHA256"] = canonical(dict(inspector_ack_source_sha256)).decode("utf-8")
+    elif woodpile:
+        environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "woodpile"
+        environment["CONTROL_ROOM_WOODPILE_SOURCE_SHA256"] = canonical(dict(woodpile_source_sha256)).decode("utf-8")
     elif study_stage_rerun is not None:
         environment["CONTROL_ROOM_BROWSER_QA_SCENARIO"] = "study-stage-rerun"
         environment["CONTROL_ROOM_STUDY_STAGE_RERUN_MODE"] = study_stage_rerun
@@ -1620,6 +1670,7 @@ def _compose_document(
                         "node",
                         "/state/development/workspace/apps/control-room/scripts/"
                         + ("check-inspector-ack-browser.mjs" if inspector_ack
+                           else "check-woodpile-browser.mjs" if woodpile
                            else "verify-airbox-inspector.mjs" if airbox_inspector else "docker-dev-browser-qa.mjs"),
                     ]
                 ),
@@ -1671,6 +1722,8 @@ def _validate_browser_helper(
     expect_run_performance: bool | None = None,
     expect_planar_airbox: bool = False,
     private_group_storage: bool = False,
+    woodpile: bool = False,
+    woodpile_source_sha256: Mapping[str, str] | None = None,
     inspector_ack: bool = False,
     inspector_ack_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun: str | None = None,
@@ -1736,6 +1789,22 @@ def _validate_browser_helper(
                                 if entry.startswith("CONTROL_ROOM_STUDY_STAGE_RERUN_RESUME_EVIDENCE=")]
     rerun_scenario = [entry for entry in raw_environment
                       if entry.startswith("CONTROL_ROOM_BROWSER_QA_SCENARIO=study-stage-rerun")]
+    woodpile_environment = [entry for entry in raw_environment
+                            if entry.startswith("CONTROL_ROOM_WOODPILE_SOURCE_SHA256=")]
+    if woodpile:
+        try:
+            _validate_woodpile_hashes(woodpile_source_sha256)
+        except BuildControlError as error:
+            raise ControlOutcomeUnknown(str(error)) from error
+        expected_pin = canonical(dict(woodpile_source_sha256)).decode("utf-8")
+        if (woodpile_environment != ["CONTROL_ROOM_WOODPILE_SOURCE_SHA256=" + expected_pin]
+                or ack_scenario != ["CONTROL_ROOM_BROWSER_QA_SCENARIO=woodpile"]
+                or config.get("Cmd") != [
+                    "node", "/state/development/workspace/apps/control-room/scripts/check-woodpile-browser.mjs",
+                ]):
+            raise ControlOutcomeUnknown("Browser helper Woodpile command or source pins differ")
+    elif woodpile_environment or "CONTROL_ROOM_BROWSER_QA_SCENARIO=woodpile" in environment:
+        raise ControlOutcomeUnknown("Browser helper reported an unrequested Woodpile scenario")
     if inspector_ack:
         try:
             _validate_inspector_ack_hashes(inspector_ack_source_sha256)
@@ -3010,6 +3079,192 @@ def _validate_startup_unmount_cancellation_probes(events_value: object, probes_v
     if set(failed_events) != set(probes_by_cancelled_id):
         raise BuildControlError("Airbox Inspector startup request failure was not resolved by an exact follow-up probe")
 
+
+def _woodpile_generation(value) -> bool:
+    # IDs are opaque. Both the numeric and string encodings occur in receipts.
+    return ((type(value) is int and value > 0) or
+            (isinstance(value, str) and 1 <= len(value.strip()) <= 512))
+
+
+def _woodpile_count(value) -> bool:
+    # The browser requires Number.isSafeInteger for each Tet4 census.
+    return type(value) is int and 0 < value < 2**53
+
+
+def _woodpile_length(value) -> bool:
+    try:
+        return type(value) in (int, float) and value > 0 and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _validate_woodpile_cad(cad):
+    # The pinned 3x3 single-material coupon has 36 intersection arcs and
+    # 54 other edges, including tangent joins. Periodic seams are excluded.
+    expected = dict(all=90, intersections=36, object_edges=90, sharp_179=0,
+                    sharp_160=36, material_interfaces=0, zones=2)
+    if (any(type(cad.get(k)) is not int or cad[k] != value for k, value in expected.items())
+            or any(not isinstance(cad.get(k), str) or not re.fullmatch(r"cad-edge-[0-9a-f]{32}", cad[k])
+                   for k in ("selected", "excluded"))
+            or cad["selected"] == cad["excluded"]
+            or canonical(cad.get("after_last_exclusion")) != canonical(dict(selected=0, zones=0))):
+        raise BuildControlError("Woodpile CAD filters, edge identities or exclusion preview differ")
+    patches = cad.get("pointer_patch_sha256")
+    if (not isinstance(patches, dict) or set(patches) != {"available", "hovered", "selected"}
+            or any(not isinstance(digest, str) or not SHA256_RE.fullmatch(digest) for digest in patches.values())
+            or len(set(patches.values())) != 3):
+        raise BuildControlError("Woodpile CAD pointer states need three distinct rendered patches")
+
+    returned = cad.get("after_tab_switch")
+    if (not isinstance(returned, dict) or returned.get("selected") != [cad["selected"]]
+            or type(returned.get("zones")) is not int or returned["zones"] != cad["zones"]
+            or returned.get("visible") is not True or returned.get("context_lost") is not False
+            or any(not _woodpile_count(returned.get(k)) for k in ("width", "height"))):
+        raise BuildControlError("Woodpile CAD selection or WebGL preview was lost on return to 3D")
+    # Both IDs must be accounted for. Only the included arc is sampled.
+    coverage = dict(expected=2, found=2, excluded=1, applied=1, measured=1, unmeasured=0, complete=True)
+    if (cad.get("measurement_status") != "measured" or canonical(cad.get("coverage")) != canonical(coverage)
+            or not all(_woodpile_count(cad.get(k)) for k in ("count", "magnetic_count", "air_count"))
+            or cad["count"] != cad["magnetic_count"] + cad["air_count"]
+            or not all(_woodpile_length(cad.get(k)) for k in ("median_m", "p95_m", "thickness_m"))
+            or cad["p95_m"] < cad["median_m"] or abs(cad["thickness_m"] - 4e-9) >= 1e-18):
+        raise BuildControlError("Woodpile CAD measurement or two-sided coverage is incomplete")
+    transition = cad.get("transition_by_side")
+    # Max of the requested 12 nm and the ramp needed for growth 1.6.
+    expected_m = {"material": 12e-9, "air": (30e-9 - 1.5e-9) / (1.6 - 1)}
+    if not isinstance(transition, dict) or any(
+        not _woodpile_length(transition.get(k)) or abs(transition[k] - value) >= 1e-18
+        for k, value in expected_m.items()
+    ):
+        raise BuildControlError("Woodpile CAD transitions differ on the material or air side")
+
+
+def _parse_woodpile_result(output, public_url, browser_url, expected_sources):
+    """Require the task-owned fixture, real WebGL, a selected hit and two distinct mesh generations."""
+    _validate_woodpile_hashes(expected_sources)
+    if not isinstance(output, bytes) or len(output) > MAX_RESULT_BYTES:
+        raise BuildControlError("Woodpile proof exceeds its evidence budget")
+    try:
+        payload = json.loads(output)
+    except (ValueError, UnicodeError) as error:
+        raise BuildControlError("Woodpile proof requires one JSON document") from error
+    if (not isinstance(payload, dict) or payload.get("schema") != WOODPILE_RESULT_SCHEMA
+            or payload.get("scenario") != "woodpile" or payload.get("state") != "passed"
+            or payload.get("failure") is not None or payload.get("violations") != []
+            or payload.get("errors") != [] or payload.get("proxy_failures", []) != []):
+        failure = payload.get("failure") if isinstance(payload, dict) else None
+        detail = str(failure).splitlines()[0][:400] if failure else "no diagnostic"
+        raise BuildControlError(f"Woodpile helper did not report a passing proof ({detail})")
+    if (payload.get("public_url") != public_url or payload.get("probe_url") != browser_url
+            or payload.get("playwright_version") != PLAYWRIGHT_VERSION
+            or payload.get("browser_gpu_mode") != "swiftshader-webgl-requested"
+            or payload.get("source_sha256_before") != expected_sources
+            or payload.get("source_sha256_after") != expected_sources):
+        raise BuildControlError("Woodpile helper URL, browser or source pins differ")
+    if canonical(payload.get("preparation_recovery")) != canonical({
+        "phase": "preparation", "stage_id": "relax", "cause": "host-ledger-busy",
+        "automatic_retries": 0, "retry_requests": 1, "command_requests": 0,
+        "scoped": True, "stale_kept": True, "cleared": True,
+    }):
+        raise BuildControlError("Woodpile preparation recovery proof is incomplete")
+    session = payload.get("session")
+    if (not isinstance(session, dict) or session.get("name") != "woodpile_mesh_qa"
+            or payload.get("session_after") != session or payload.get("object_id") != "woodpile-coupon"
+            or any(not isinstance(session.get(key), str) or not 1 <= len(session[key]) <= 512
+                   for key in ("session_id", "session_epoch", "request_scope_epoch"))):
+        raise BuildControlError("Woodpile helper session or object identity differs")
+    if not all(isinstance(payload.get(key), dict) for key in ("canvas", "selection", "rule", "build", "comparison")):
+        raise BuildControlError("Woodpile evidence is incomplete")
+    canvas, rule, build, comparison = (payload[key] for key in ("canvas", "rule", "build", "comparison"))
+    if (canvas.get("visible") is not True or canvas.get("context_lost") is not False
+            or any(type(canvas.get(k)) is not int or canvas[k] <= 0 for k in ("width", "height"))):
+        raise BuildControlError("Woodpile WebGL rendering was not confirmed")
+    generation = build.get("generation")
+    if (payload["selection"].get("hit_id") != "L0:R1/L1:R1"
+            or payload["selection"].get("method") != "canvas-pointer"
+            or not isinstance(rule.get("id"), str) or not 1 <= len(rule["id"].strip()) <= 512
+            or type(rule.get("hmax_m")) not in (int, float)
+            or not math.isclose(rule["hmax_m"], 2e-9, rel_tol=1e-12)
+            or not _woodpile_generation(generation)
+            or type(build.get("applied_hits")) is not int or build["applied_hits"] != 1):
+        raise BuildControlError("Woodpile central selection or realized local mesh field differs")
+    if (comparison.get("passed") is not True or comparison.get("before_sha256") == comparison.get("after_sha256")
+            or any(not isinstance(comparison.get(k), str) or not SHA256_RE.fullmatch(comparison[k])
+                   for k in ("before_sha256", "after_sha256"))):
+        raise BuildControlError("Woodpile comparison did not confirm two different meshes")
+    after = payload.get("canvas_after")
+    if (not isinstance(after, dict) or after.get("visible") is not True or after.get("context_lost") is not False
+            or any(type(after.get(k)) is not int or after[k] <= 0 for k in ("width", "height"))
+            or not _woodpile_count(build.get("count")) or not _woodpile_length(build.get("median_m"))):
+        raise BuildControlError("Woodpile reopened canvas or local measurement is missing")
+    policy, recovery = payload.get("policy"), payload.get("recovery")
+    if (payload.get("cancelled_before_submit") is not True or not isinstance(policy, dict)
+            or policy.get("conflict_status") != 409 or policy.get("draft_preserved") is not True
+            or policy.get("readback_after_loss") is not True or policy.get("writes") != 2
+            or not isinstance(recovery, dict) or recovery.get("submitted") != 2
+            or recovery.get("matched_intent") is not True or recovery.get("identical") is not True
+            or not isinstance(recovery.get("command_id"), str) or not recovery["command_id"].strip()
+            or not isinstance(recovery.get("body_sha256"), str) or not SHA256_RE.fullmatch(recovery["body_sha256"])):
+        raise BuildControlError("Woodpile conflict, cancellation or acknowledgement recovery is incomplete")
+    expected_themes = {"before": "dark", "draft": "dark", "comparison": "dark", "reopened": "light", "edges": "light"}
+    if "nickel" in payload:
+        nickel = payload["nickel"]
+        if not isinstance(nickel, dict):
+            raise BuildControlError("Missing nickel reference")
+        arcs, view = nickel.get("selected"), nickel.get("canvas")
+        if (nickel.get("name") != "woodpile_ni_cad_28" or nickel.get("object_id") != "woodpile-ni"
+                or not isinstance(nickel.get("session_id"), str) or not nickel["session_id"].strip()
+                or nickel["session_id"] == session["session_id"]
+                or nickel.get("rods") != 28 or nickel.get("sublayers") != 8 or nickel.get("rendered_tips") != 56
+                or nickel.get("unchanged") is not True
+                or any(type(nickel.get(k)) is not int or nickel[k] <= 0 for k in ("revision", "zones"))
+                or not isinstance(arcs, list) or len(arcs) != 4
+                or not all(isinstance(arc, str) and re.fullmatch(r"cad-edge-[0-9a-f]{32}", arc) for arc in arcs)
+                or len(set(arcs)) != 4
+                or any(type(nickel.get(k)) not in (int, float) or not math.isclose(nickel[k], value, rel_tol=1e-10)
+                       for k, value in (("thickness_m", 20e-9), ("preview_m", 25e-9)))
+                or not isinstance(view, dict) or view.get("visible") is not True
+                or view.get("context_lost") is not False
+                or any(type(view.get(k)) is not int or view[k] <= 0 for k in ("width", "height"))):
+            raise BuildControlError("Nickel shell, saved arcs or reversible zone preview differ")
+        expected_themes["nickel"] = "dark"
+    if (payload.get("themes") != expected_themes
+            or payload.get("retained_after_invalid_input") is not True):
+        raise BuildControlError("Woodpile theme or invalid draft recovery evidence is incomplete")
+    project = payload.get("project")
+    if (not isinstance(project, dict) or project.get("reopened") is not True
+            or not isinstance(project.get("project_id"), str) or not project["project_id"].strip()
+            or type(project.get("revision")) is not int or project["revision"] <= 0
+            or project.get("rule_id") != rule["id"]
+            or project.get("archive_sha256") != project.get("source_hash")
+            or any(not isinstance(project.get(k), str) or not SHA256_RE.fullmatch(project[k])
+                   for k in ("archive_sha256", "source_hash"))):
+        raise BuildControlError("Woodpile portable project round trip is incomplete")
+    cad = payload.get("cad")
+    if (not isinstance(cad, dict) or cad.get("method") != "canvas-pointer"
+            or cad.get("reopened") is not True
+            or not isinstance(cad.get("archive_sha256"), str) or not SHA256_RE.fullmatch(cad["archive_sha256"])
+            or cad["archive_sha256"] == project["archive_sha256"]
+            or not _woodpile_generation(cad.get("generation"))
+            or type(cad["generation"]) is not type(generation) or cad["generation"] == generation
+            or not isinstance(cad.get("canvas"), dict) or cad["canvas"].get("visible") is not True
+            or cad["canvas"].get("context_lost") is not False
+            or any(type(cad["canvas"].get(k)) is not int or cad["canvas"][k] <= 0 for k in ("width", "height"))):
+        raise BuildControlError("Woodpile CAD build, canvas or project restore is incomplete")
+    _validate_woodpile_cad(cad)
+    images, hashes = payload.get("images_jpeg"), payload.get("images_sha256")
+    stages = set(expected_themes)
+    if not all(isinstance(item, dict) and set(item) == stages for item in (images, hashes)):
+        raise BuildControlError("Woodpile screenshots are incomplete")
+    for stage in stages:
+        try:
+            image = base64.b64decode(images[stage], validate=True)
+        except (ValueError, TypeError, binascii.Error) as error:
+            raise BuildControlError("Invalid woodpile screenshot encoding") from error
+        if (len(image) >= 350_000 or not image.startswith(bytes.fromhex("ffd8ff"))
+                or not image.endswith(bytes.fromhex("ffd9")) or hashlib.sha256(image).hexdigest() != hashes[stage]):
+            raise BuildControlError("Invalid woodpile screenshot or digest")
+    return payload
 
 def _parse_inspector_ack_result(output, public_url, browser_url, expected_sources):
     _validate_inspector_ack_hashes(expected_sources)
@@ -6159,6 +6414,8 @@ def _run(
     expect_planar_airbox: bool = False,
     planar_airbox_harness_sha256: str | None = None,
     planar_field_evidence_sha256: str | None = None,
+    woodpile: bool = False,
+    woodpile_source_sha256: Mapping[str, str] | None = None,
     inspector_ack: bool = False,
     inspector_ack_source_sha256: Mapping[str, str] | None = None,
     study_stage_rerun: str | None = None,
@@ -6243,11 +6500,13 @@ def _run(
         expect_run_performance=(True if expect_run_performance else None),
         expect_ambiguous_compute_fields=(
             expect_ambiguous_compute_fields
-            if not airbox_inspector and not inspector_ack and saved_playback_item_id is None
+            if not airbox_inspector and not inspector_ack and not woodpile and saved_playback_item_id is None
             and study_stage_rerun is None
             else None
         ),
         airbox_inspector=airbox_inspector,
+        woodpile=woodpile,
+        woodpile_source_sha256=woodpile_source_sha256,
         inspector_ack=inspector_ack,
         inspector_ack_source_sha256=inspector_ack_source_sha256,
         study_stage_rerun=study_stage_rerun,
@@ -6269,6 +6528,10 @@ def _run(
             payload = _parse_saved_playback_result(
                 raw, public_url, browser_url, saved_playback_item_id, source_script_sha256,
             )
+        elif woodpile:
+            payload = _parse_woodpile_result(raw, public_url, browser_url, woodpile_source_sha256)
+            if _woodpile_source_sha256(selected) != woodpile_source_sha256:
+                raise BuildControlError("Woodpile proof sources changed during verification")
         elif inspector_ack:
             payload = _parse_inspector_ack_result(raw, public_url, browser_url, inspector_ack_source_sha256)
         elif study_stage_rerun is not None:
@@ -6312,6 +6575,7 @@ def _run(
             "stdout_tail": _text(result.stdout),
             "stderr_tail": _text(result.stderr),
             "error": str(error),
+            **({"woodpile_build": "unknown", "requires_object_readback": True} if woodpile else {}),
             **({"inspector_ack_restoration": "unknown", "requires_object_readback": True} if inspector_ack else {}),
             **({"study_stage_rerun_native_outcome": "not-dispatched"}
                if study_no_dispatch_proven else {}),
@@ -6458,6 +6722,9 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     )
     attempt = args.reconcile_attempt
     prestart = bool(getattr(args, "reconcile_prestart", False))
+    interrupted = bool(getattr(args, "reconcile_interrupted", False))
+    if interrupted and prestart:
+        raise BuildControlError("Interrupted QA must pin a launched browser")
     if prestart and (not isinstance(cache_project_id, str) or not cache_project_id):
         raise BuildControlError("Prestart reconciliation requires the resolver's cache project identity")
     if not re.fullmatch(r"[0-9a-f]{32}", attempt or ""):
@@ -6490,9 +6757,19 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
             or receipt.get("namespace_registry_sha256") != getattr(control, "namespace_registry_sha256", None)):
         raise BuildControlError("Prestart QA receipt schema/namespace differs")
     required = {"phase": "browser-qa", "attempt": attempt, "compose_project": control.project,
-                "control_volume": control.volume, "state": "starting" if prestart else "outcome-unknown-resources-retained"}
+                "control_volume": control.volume, "state": "starting" if prestart else ("running" if interrupted else "outcome-unknown-resources-retained")}
     if any(receipt.get(key) != value for key, value in required.items()):
         raise BuildControlError("QA reconciliation receipt identity/outcome differs")
+    def require_lost_capture():
+        # A terminated compose client can leave a running receipt even after the
+        # exact browser has stopped. Never consume a still-owned or captured run.
+        _assert_no_qa_controller(selected)
+        for name in ("runner-output.json", "result.json"):
+            if _control_bytes(control, root + "/" + name, optional=True) is not None:
+                raise BuildControlError("Interrupted QA already has captured output")
+
+    if interrupted:
+        require_lost_capture()
     inputs = receipt.get("inputs")
     if not isinstance(inputs, Mapping):
         raise BuildControlError("QA reconciliation inputs are missing")
@@ -6505,14 +6782,28 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     if private_group_storage and inputs.get("frontend_volume") != control.volume:
         raise BuildControlError("QA reconciliation frontend volume differs from its group profile")
     scenario = inputs.get("scenario", "standard")
-    if scenario not in {"standard", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "study-stage-rerun"}:
+    if scenario not in {"standard", "airbox-inspector", "saved-playback", "planar-airbox", "inspector-ack", "woodpile", "study-stage-rerun"}:
         raise BuildControlError("QA reconciliation scenario is unsupported")
+    woodpile = scenario == "woodpile"
     inspector_ack = scenario == "inspector-ack"
     study_stage_rerun = scenario == "study-stage-rerun"
+    woodpile_sources = inputs.get("woodpile_source_sha256")
     inspector_ack_sources = inputs.get("inspector_ack_source_sha256")
     study_stage_rerun_mode = inputs.get("study_stage_rerun")
     study_stage_rerun_sources = inputs.get("study_stage_rerun_source_sha256")
     study_stage_rerun_resume_evidence = None
+    if woodpile:
+        _validate_woodpile_hashes(woodpile_sources)
+        if _woodpile_source_sha256(selected) != woodpile_sources:
+            raise BuildControlError("QA reconciliation Woodpile proof sources changed")
+        if (inputs.get("prepare_viewport_fixture") is not False or inputs.get("canvas_only") is not False
+                or inputs.get("expect_live_field") is not None or inputs.get("expect_airbox_vectors") is not False
+                or inputs.get("expect_fem_airbox_vectors", False) is not False
+                or inputs.get("expect_terminal_telemetry") is not False or inputs.get("expect_run_performance") is not False
+                or inputs.get("expect_ambiguous_compute_fields") is not False):
+            raise BuildControlError("QA reconciliation Woodpile receipt includes another scenario")
+    elif woodpile_sources is not None:
+        raise BuildControlError("QA reconciliation Woodpile source pins have another scenario")
     if inspector_ack:
         _validate_inspector_ack_hashes(inspector_ack_sources)
         if _inspector_ack_source_sha256(selected) != inspector_ack_sources:
@@ -6760,7 +7051,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     expected_document = _compose_document(selected, identity, browser_image,
         inputs["frontend_volume"], args.port, inputs["browser_runtime_timeout"],
         prepare_viewport_fixture=prepare_viewport_fixture,
-        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack
+        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack or woodpile
                      or study_stage_rerun else canvas_only_compose_pin),
         expect_live_field=(None if scenario == "saved-playback" else expect_live_field_compose_pin),
         expect_airbox_vectors=(None if scenario == "saved-playback" else expect_airbox_compose_pin),
@@ -6772,10 +7063,12 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         expect_fdm_cell_physics=expect_fdm_cell_physics_input,
         expect_planar_airbox=expect_planar_airbox_input,
         expect_ambiguous_compute_fields=(
-            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or study_stage_rerun
+            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or woodpile or study_stage_rerun
             else expect_ambiguous_command_compose_pin
         ),
         airbox_inspector=airbox_inspector,
+        woodpile=woodpile,
+        woodpile_source_sha256=woodpile_sources,
         inspector_ack=inspector_ack,
         inspector_ack_source_sha256=inspector_ack_sources,
         study_stage_rerun=study_stage_rerun_mode if study_stage_rerun else None,
@@ -6837,7 +7130,7 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         raise BuildControlError("QA reconciliation browser image pin differs")
     _validate_browser_helper(observed, control, identity, inputs["frontend_volume"],
         image_id, state["ExitCode"], selected,
-        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack
+        canvas_only=(None if scenario == "saved-playback" or airbox_inspector or inspector_ack or woodpile
                      or study_stage_rerun else canvas_only_compose_pin),
         expect_live_field=(None if scenario == "saved-playback" else expect_live_field_compose_pin),
         expect_airbox_vectors=(None if scenario == "saved-playback" else expect_airbox_compose_pin),
@@ -6848,10 +7141,12 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         expect_run_performance=(True if expect_run_performance_input else None),
         expect_fdm_cell_physics=expect_fdm_cell_physics_input,
         expect_ambiguous_compute_fields=(
-            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or study_stage_rerun
+            None if scenario == "saved-playback" or airbox_inspector or inspector_ack or woodpile or study_stage_rerun
             else expect_ambiguous_command_compose_pin
         ),
         airbox_inspector=airbox_inspector,
+        woodpile=woodpile,
+        woodpile_source_sha256=woodpile_sources,
         inspector_ack=inspector_ack,
         inspector_ack_source_sha256=inspector_ack_sources,
         study_stage_rerun=study_stage_rerun_mode if study_stage_rerun else None,
@@ -6865,12 +7160,15 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
     if (observed["Config"].get("Cmd") != service["command"]
             or observed["Config"].get("Entrypoint") != image["Config"].get("Entrypoint")):
         raise BuildControlError("QA reconciliation browser command differs")
+    if interrupted:
+        require_lost_capture()
     evidence = {"schema": "fullmag.browser-qa-reconciliation.v1", "state": "failed-confirmed",
         "attempt": attempt, "compose_project": control.project, "output_lost": True,
         "observed_exit_code": state["ExitCode"], "browser_container_id": observed["Id"],
         "receipt_sha256": args.expected_receipt_sha256, "compose_sha256": args.expected_compose_sha256,
         "helper_id": helper_id, "helper_log": helper_log, "browser_inspect": observed,
         "verification": "NOT VERIFIED",
+        **({"woodpile_build": "unknown", "requires_object_readback": True} if woodpile else {}),
         **({"inspector_ack_restoration": "unknown", "requires_object_readback": True} if inspector_ack else {})}
     if retained_evidence is not None:
         stable = {key: value for key, value in retained_evidence.items() if key != "reconciled_at"}
@@ -6899,12 +7197,19 @@ def reconcile_browser_qa(control, selected, identity, args, *, cache_project_id=
         mirror_console(json.dumps({"state": "failed-confirmed", "attempt": attempt,
             "output_lost": True, "lease_released": True, "verification": "NOT VERIFIED"}) + "\n")
         return
+    no_output = ""
+    if interrupted:
+        _assert_no_qa_controller(selected)
+        no_output = "".join(
+            "test ! -e '" + control.path(root + "/" + name) + "'; "
+            for name in ("runner-output.json", "result.json")
+        )
     # Publish under the original lease, with CAS on all retained inputs. Only
     # the authenticated original helper may remove its own active marker.
     payload = canonical(terminal) + b"\n"
     terminal_path = control.path(root + "/terminal.json")
     script = (
-        "set -eu; test \"$(cat /control/active)\" = '" + attempt + "'; "
+        "set -eu; " + no_output + "test \"$(cat /control/active)\" = '" + attempt + "'; "
         "test \"$(sha256sum '" + control.path(root + "/receipt.json") + "' | cut -d' ' -f1)\" = '" + args.expected_receipt_sha256 + "'; "
         "test \"$(sha256sum '" + control.path(root + "/compose.json") + "' | cut -d' ' -f1)\" = '" + args.expected_compose_sha256 + "'; "
         "if test -e '" + terminal_path + "'; then test \"$(sha256sum '" + terminal_path + "' | cut -d' ' -f1)\" = '" + hashlib.sha256(payload).hexdigest() + "'; exit 0; fi; umask 027; "
@@ -6979,6 +7284,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exercise one real Compute Fields command with its accepted response dropped (canvas-only)",
     )
+    parser.add_argument("--woodpile", action="store_true",
+                        help="Measure the task-owned woodpile coupon before and after refining its central crossing")
     parser.add_argument("--inspector-ack", action="store_true",
                         help="Prove one task-owned reversible name PATCH pending/ACK and restoration")
     parser.add_argument(
@@ -7000,6 +7307,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Inspect one registered saved-results item through its read-only playback resource",
     )
     parser.add_argument("--reconcile-attempt")
+    parser.add_argument("--reconcile-interrupted", action="store_true",
+                        help="Verify a stopped browser whose host controller exited before recording output")
     parser.add_argument("--reconcile-prestart", action="store_true", help="Close an orphaned starting attempt only after proving its browser was never launched")
     parser.add_argument("--expected-receipt-sha256")
     parser.add_argument("--expected-compose-sha256")
@@ -7010,6 +7319,8 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("FULLMAG_BROWSER_QA_IMAGE", DEFAULT_BROWSER_IMAGE),
     )
     args = parser.parse_args(argv)
+    if args.reconcile_interrupted and (not args.reconcile_attempt or args.reconcile_prestart):
+        raise BuildControlError("--reconcile-interrupted requires a launched --reconcile-attempt")
     if args.reconcile_prestart and not args.reconcile_attempt:
         raise BuildControlError("--reconcile-prestart requires --reconcile-attempt and exact evidence pins")
     if args.resume_fdm_grid_attempt is not None:
@@ -7019,6 +7330,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.study_stage_rerun is not None:
             raise BuildControlError("--resume-fdm-grid-attempt cannot be combined with --study-stage-rerun")
         args.study_stage_rerun = "fdm-cell-study-resume"
+    if args.woodpile and (
+        args.reconcile_attempt or args.reconcile_prestart or args.inspector_ack or args.study_stage_rerun is not None
+        or args.prepare_viewport_fixture or args.canvas_only or args.expect_live_field is not None
+        or args.expect_airbox_vectors or args.expect_fem_airbox_vectors or args.expect_planar_airbox
+        or args.expect_terminal_telemetry or args.expect_run_performance or args.expect_ambiguous_compute_fields
+        or args.airbox_inspector or args.saved_playback_item_id is not None or args.expect_fdm_cell_physics
+    ):
+        raise BuildControlError("--woodpile cannot be combined with another browser QA scenario")
     if args.study_stage_rerun is not None and (
         args.reconcile_attempt or args.reconcile_prestart
         or args.prepare_viewport_fixture or args.canvas_only or args.expect_live_field is not None
@@ -7170,6 +7489,7 @@ def main(argv: list[str] | None = None) -> int:
         raise BuildControlError(f"Live development group validation failed: {error}") from error
     public_url = f"http://127.0.0.1:{args.port}"
     browser_url = "http://frontend:8080"
+    woodpile_sources = _woodpile_source_sha256(selected) if args.woodpile else None
     inspector_ack_sources = _inspector_ack_source_sha256(selected) if args.inspector_ack else None
     study_stage_rerun_sources = (
         _study_stage_rerun_source_sha256(selected, args.study_stage_rerun)
@@ -7216,7 +7536,7 @@ def main(argv: list[str] | None = None) -> int:
         args.port,
         args.timeout,
         prepare_viewport_fixture=args.prepare_viewport_fixture,
-        canvas_only=(None if args.airbox_inspector or args.inspector_ack or args.saved_playback_item_id is not None
+        canvas_only=(None if args.airbox_inspector or args.inspector_ack or args.woodpile or args.saved_playback_item_id is not None
                      or args.study_stage_rerun is not None else args.canvas_only),
         expect_live_field=args.expect_live_field,
         expect_airbox_vectors=(args.expect_airbox_vectors if args.expect_live_field is not None else None),
@@ -7226,11 +7546,13 @@ def main(argv: list[str] | None = None) -> int:
         expect_fdm_cell_physics=args.expect_fdm_cell_physics,
         expect_planar_airbox=args.expect_planar_airbox,
         expect_ambiguous_compute_fields=(
-            None if args.airbox_inspector or args.inspector_ack or args.saved_playback_item_id is not None
+            None if args.airbox_inspector or args.inspector_ack or args.woodpile or args.saved_playback_item_id is not None
             or args.study_stage_rerun is not None
             else args.expect_ambiguous_compute_fields
         ),
         airbox_inspector=args.airbox_inspector,
+        woodpile=args.woodpile,
+        woodpile_source_sha256=woodpile_sources,
         inspector_ack=args.inspector_ack,
         inspector_ack_source_sha256=inspector_ack_sources,
         study_stage_rerun=args.study_stage_rerun,
@@ -7276,6 +7598,7 @@ def main(argv: list[str] | None = None) -> int:
         "scenario": (
             "study-stage-rerun" if args.study_stage_rerun is not None
             else "saved-playback" if args.saved_playback_item_id is not None
+            else "woodpile" if args.woodpile
             else "inspector-ack" if args.inspector_ack
             else "airbox-inspector" if args.airbox_inspector
             else "planar-airbox" if args.expect_planar_airbox
@@ -7283,6 +7606,8 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "airbox_inspector_script_sha256": airbox_inspector_script_sha256,
     }
+    if args.woodpile:
+        inputs["woodpile_source_sha256"] = woodpile_sources
     if args.inspector_ack:
         inputs["inspector_ack_source_sha256"] = inspector_ack_sources
     if args.study_stage_rerun is not None:
@@ -7330,7 +7655,7 @@ def main(argv: list[str] | None = None) -> int:
             public_url,
             browser_url,
             args.timeout,
-            (None if args.airbox_inspector or args.inspector_ack or args.saved_playback_item_id is not None
+            (None if args.airbox_inspector or args.inspector_ack or args.woodpile or args.saved_playback_item_id is not None
              or args.study_stage_rerun is not None else args.canvas_only),
             args.expect_live_field,
             args.expect_airbox_vectors,
@@ -7348,6 +7673,8 @@ def main(argv: list[str] | None = None) -> int:
             args.expect_planar_airbox,
             planar_airbox_harness_sha256,
             planar_field_evidence_sha256,
+            woodpile=args.woodpile,
+            woodpile_source_sha256=woodpile_sources,
             inspector_ack=args.inspector_ack,
             inspector_ack_source_sha256=inspector_ack_sources,
             study_stage_rerun=args.study_stage_rerun,

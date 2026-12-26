@@ -1,0 +1,267 @@
+{
+  "document": {
+    "path": "docs/physics/1081-magnetic-texture-detection-and-tracking.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "implemented_partial",
+      "reason": "Istnieja referencyjne prymitywy pojedynczego rdzenia track_skyrmion i extract_vortex_core_state w FP64. Segmentacja wielordzeniowa watershed, szycie szwow PBC, sledzenie 1-do-1 i OutputIR::TextureMonitor stanowia wdrazany kontrakt postprocessora CPU FP64."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "implemented_partial",
+      "reason": "Natywny solver CUDA FDM dostarcza zaakceptowane pola na granicach harmonogramu bez kopiowania calej objetosci na kazdym kroku integratora; detekcja i sledzenie przekroju wykonuja sie na CPU FP64 bez cichego fallbacku solvera GPU."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented_partial",
+      "reason": "Istnieje kwalifikacja zorientowanej triangulacji compute_oriented_charge i qualify_support_topology (0940). Barycentryczne ciecie czworoscianow Tet4 P1 po object_id, laczenie tub 3D i sledzenie wielordzeniowe stanowia wdrazany kontrakt CPU FP64."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "implemented_partial",
+      "reason": "Natywny solver MFEM/CUDA FP64 publikuje zaakceptowane stany z dokladna mapa wezlow lokalnych; ekstrakcja przekroju Tet4 P1 i sledzenie wykonuja sie na CPU FP64 z zachowaniem provenance urzadzenia GPU."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-1081-support-frame-and-berg-luscher",
+      "symbols": ["n_vec", "e_u", "e_v", "Omega_k", "m_ak", "m_bk", "m_ck", "dQ_k", "Q_i", "k_tri", "N_tri", "w_ik", "Q_res", "Q_tot", "i_det", "N_det"],
+      "sources": ["src-topo-charge", "src-topo-qualify", "src-py-detector", "src-py-segmentation"]
+    },
+    {
+      "id": "eq-1081-signed-moment-and-vortex-winding",
+      "symbols": ["R_i", "k_tri", "N_tri", "w_ik", "dQ_k", "r_k", "Q_i", "W_i", "l_loop", "N_Gamma", "dphi_l", "P_i", "m_vec", "n_vec", "gamma_hel_i", "phi_l", "varphi_l"],
+      "sources": ["src-skyrmion", "src-vortex", "src-vortex-subpixel", "src-py-detector"]
+    },
+    {
+      "id": "eq-1081-morphology-and-wall-profile",
+      "symbols": ["r_eq_i", "A_i", "K_circ_i", "L_i", "I_geom_i", "Sigma_i", "r_perp", "R_geom_i", "dA", "Delta_w_i", "theta_prof", "r_rad"],
+      "sources": ["src-vortex", "src-py-detector"]
+    },
+    {
+      "id": "eq-1081-fem-tet4-barycentric-cut-and-depth",
+      "symbols": ["lambda_ab", "d_alpha", "d_beta", "m_ab", "M_alpha", "M_beta", "t_tilt_i", "R_i", "z_max", "z_min", "L_z", "B_bow_i", "z_coord", "R_lin_i", "dgamma_twist_i", "gamma_hel_i"],
+      "sources": ["src-topo-charge", "src-topo-qualify", "src-py-fem-cut", "src-py-depth"]
+    },
+    {
+      "id": "eq-1081-pbc-tracking-cost-and-velocity",
+      "symbols": ["R_unw_i", "t_n", "R_wrap_i", "n_1i", "L_1", "n_2i", "L_2", "v_i", "t_prev", "C_ij", "R_cand_j", "R_pred_i", "sigma_gate", "lambda_Q", "Q_j", "Q_i", "lambda_r", "r_eq_j", "r_eq_i", "dC_amb_i", "C_i2", "C_i1"],
+      "sources": ["src-skyrmion", "src-vortex-overlay", "src-py-monitor", "src-ir-monitor", "src-runner-monitor", "src-py-tracker", "src-py-pbc", "src-py-events", "src-ui-tracks-layer", "src-ui-overlay-model"]
+    }
+  ],
+  "symbols": [
+    {"id": "e_u", "latex": "$\\mathbf{e}_u$", "meaning": "Pierwszy wektor jednostkowy w płaszczyźnie zorientowanego przekroju", "si_unit": "$1$"},
+    {"id": "e_v", "latex": "$\\mathbf{e}_v$", "meaning": "Drugi wektor jednostkowy w płaszczyźnie zorientowanego przekroju", "si_unit": "$1$"},
+    {"id": "n_vec", "latex": "$\\mathbf{n}$", "meaning": "Jednostkowy wektor normalny zorientowanego przekroju", "si_unit": "$1$"},
+    {"id": "Omega_k", "latex": "$\\Omega_k$", "meaning": "Podpisany kąt bryłowy na sferze jednostkowej dla trójkąta $k$", "si_unit": "$\\mathrm{sr}$"},
+    {"id": "m_ak", "latex": "$\\mathbf{m}_{a,k}$", "meaning": "Unormowana magnetyzacja w pierwszym wierzchołku trójkąta $k$", "si_unit": "$1$"},
+    {"id": "m_bk", "latex": "$\\mathbf{m}_{b,k}$", "meaning": "Unormowana magnetyzacja w drugim wierzchołku trójkąta $k$", "si_unit": "$1$"},
+    {"id": "m_ck", "latex": "$\\mathbf{m}_{c,k}$", "meaning": "Unormowana magnetyzacja w trzecim wierzchołku trójkąta $k$", "si_unit": "$1$"},
+    {"id": "dQ_k", "latex": "$\\Delta Q_k$", "meaning": "Dyskretny wkład ładunku topologicznego trójkąta $k$", "si_unit": "$1$"},
+    {"id": "Q_i", "latex": "$Q_i$", "meaning": "Lokalny ładunek topologiczny przypisany do detekcji $i$", "si_unit": "$1$"},
+    {"id": "Q_tot", "latex": "$Q_{\\mathrm{tot}}$", "meaning": "Całkowity ładunek topologiczny na badanym przekroju obiektu", "si_unit": "$1$"},
+    {"id": "Q_res", "latex": "$Q_{\\mathrm{res}}$", "meaning": "Reszta bilansu ładunku topologicznego poza wydzielonymi detekcjami", "si_unit": "$1$"},
+    {"id": "k_tri", "latex": "$k$", "meaning": "Indeks zorientowanego trójkąta na przekroju", "si_unit": "$1$"},
+    {"id": "N_tri", "latex": "$N_\\triangle$", "meaning": "Całkowita liczba aktywnych trójkątów na przekroju", "si_unit": "$1$"},
+    {"id": "w_ik", "latex": "$w_{ik}$", "meaning": "Nieujemna waga przynależności trójkąta $k$ do detekcji $i$", "si_unit": "$1$"},
+    {"id": "i_det", "latex": "$i$", "meaning": "Indeks wydzielonej detekcji lub aktywnego śladu", "si_unit": "$1$"},
+    {"id": "N_det", "latex": "$N_{\\mathrm{det}}$", "meaning": "Liczba wydzielonych detekcji tekstur w bieżącej klatce", "si_unit": "$1$"},
+    {"id": "R_i", "latex": "$\\mathbf{R}_i$", "meaning": "Środek pierwszego momentu ładunku ze znakiem dla detekcji $i$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "r_k", "latex": "$\\mathbf{r}_k$", "meaning": "Środek geometryczny trójkąta $k$ w układzie świata lub przekroju", "si_unit": "$\\mathrm{m}$"},
+    {"id": "W_i", "latex": "$W_i$", "meaning": "Liczba nawinięcia fazy płaszczyznowej wokół rdzenia $i$", "si_unit": "$1$"},
+    {"id": "l_loop", "latex": "$l$", "meaning": "Indeks segmentu dyskretnego zamkniętego konturu $\\Gamma_i$", "si_unit": "$1$"},
+    {"id": "N_Gamma", "latex": "$N_\\Gamma$", "meaning": "Liczba segmentów zamkniętego konturu wokół rdzenia", "si_unit": "$1$"},
+    {"id": "dphi_l", "latex": "$\\Delta\\phi_l$", "meaning": "Główny przyrost kąta magnetyzacji płaszczyznowej na segmencie $l$", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "P_i", "latex": "$P_i$", "meaning": "Polaryzacja rdzenia detekcji $i$ względem normalnej $\\mathbf{n}$", "si_unit": "$1$"},
+    {"id": "m_vec", "latex": "$\\mathbf{m}$", "meaning": "Znormalizowany trójwymiarowy wektor pola magnetyzacji", "si_unit": "$1$"},
+    {"id": "gamma_hel_i", "latex": "$\\gamma_{\\mathrm{hel},i}$", "meaning": "Helikalność (śrubowość) detekcji $i$", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "phi_l", "latex": "$\\phi_l$", "meaning": "Azymut składowej płaszczyznowej magnetyzacji w punkcie $l$ konturu", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "varphi_l", "latex": "$\\varphi_l$", "meaning": "Kąt biegunowy położenia punktu $l$ konturu względem środka rdzenia", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "r_eq_i", "latex": "$r_{\\mathrm{eq},i}$", "meaning": "Promień koła o polu równym polu izokonturu detekcji $i$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "A_i", "latex": "$A_i$", "meaning": "Pole powierzchni zamkniętego izokonturu detekcji $i$", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "K_circ_i", "latex": "$\\mathcal{K}_i$", "meaning": "Bezwymiarowy współczynnik kolistości izokonturu detekcji $i$", "si_unit": "$1$"},
+    {"id": "L_i", "latex": "$L_i$", "meaning": "Obwód zamkniętego izokonturu detekcji $i$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "I_geom_i", "latex": "$\\mathbf{I}_{\\mathrm{geom},i}$", "meaning": "Tensor drugiego momentu geometrycznego obszaru $\\Sigma_i$", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "Sigma_i", "latex": "$\\Sigma_i$", "meaning": "Wnętrze zamkniętego izokonturu detekcji $i$", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "r_perp", "latex": "$\\mathbf{r}_\\perp$", "meaning": "Wektor położenia w płaszczyźnie przekroju", "si_unit": "$\\mathrm{m}$"},
+    {"id": "R_geom_i", "latex": "$\\mathbf{R}_{\\mathrm{geom},i}$", "meaning": "Środek geometryczny obszaru izokonturu $\\Sigma_i$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "dA", "latex": "$\\mathrm{d}A$", "meaning": "Element pola powierzchni na przekroju płaskim", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "Delta_w_i", "latex": "$\\Delta_{w,i}$", "meaning": "Szerokość ściany domenowej profilu radialnego tekstury $i$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "theta_prof", "latex": "$\\theta$", "meaning": "Kąt polarny magnetyzacji w profilu radialnym tekstury", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "r_rad", "latex": "$r$", "meaning": "Odległość radialna od środka tekstury w płaszczyźnie przekroju", "si_unit": "$\\mathrm{m}$"},
+    {"id": "lambda_ab", "latex": "$\\lambda_{\\alpha\\beta}$", "meaning": "Współczynnik barycentryczny przecięcia krawędzi $(\\alpha, \\beta)$ czworościanu", "si_unit": "$1$"},
+    {"id": "d_alpha", "latex": "$d_\\alpha$", "meaning": "Podpisana odległość wierzchołka $\\alpha$ od płaszczyzny przekroju", "si_unit": "$\\mathrm{m}$"},
+    {"id": "d_beta", "latex": "$d_\\beta$", "meaning": "Podpisana odległość wierzchołka $\\beta$ od płaszczyzny przekroju", "si_unit": "$\\mathrm{m}$"},
+    {"id": "m_ab", "latex": "$\\mathbf{m}_{\\alpha\\beta}$", "meaning": "Znormalizowana magnetyzacja w punkcie przecięcia krawędzi $(\\alpha, \\beta)$", "si_unit": "$1$"},
+    {"id": "M_alpha", "latex": "$\\mathbf{M}_\\alpha$", "meaning": "Wektor magnetyzacji węzłowej P1 w wierzchołku $\\alpha$", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "M_beta", "latex": "$\\mathbf{M}_\\beta$", "meaning": "Wektor magnetyzacji węzłowej P1 w wierzchołku $\\beta$", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "t_tilt_i", "latex": "$\\mathbf{t}_{\\mathrm{tilt},i}$", "meaning": "Bezjednostkowy wektor pochylenia osi tuby 3D między powierzchniami warstwy", "si_unit": "$1$"},
+    {"id": "z_max", "latex": "$z_{\\max}$", "meaning": "Górna współrzędna przekroju w stosie grubościowym", "si_unit": "$\\mathrm{m}$"},
+    {"id": "z_min", "latex": "$z_{\\min}$", "meaning": "Dolna współrzędna przekroju w stosie grubościowym", "si_unit": "$\\mathrm{m}$"},
+    {"id": "L_z", "latex": "$L_z$", "meaning": "Rozpiętość grubościowa analizowanego stosu przekrojów", "si_unit": "$\\mathrm{m}$"},
+    {"id": "B_bow_i", "latex": "$B_{\\mathrm{bow},i}$", "meaning": "Maksymalne boczne ugięcie łukowe osi tuby 3D względem cięciwy", "si_unit": "$\\mathrm{m}$"},
+    {"id": "z_coord", "latex": "$z$", "meaning": "Współrzędna wzdłuż osi grubościowej warstwy", "si_unit": "$\\mathrm{m}$"},
+    {"id": "R_lin_i", "latex": "$\\mathbf{R}_{\\mathrm{lin},i}$", "meaning": "Cięciwa liniowa łącząca położenia rdzenia w $z_{\\min}$ i $z_{\\max}$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "dgamma_twist_i", "latex": "$\\Delta\\gamma_{\\mathrm{twist},i}$", "meaning": "Różnica śrubowości tekstury pomiędzy górną i dolną powierzchnią", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "R_unw_i", "latex": "$\\mathbf{R}_i^{\\mathrm{unw}}$", "meaning": "Rozwinięte położenie rdzenia po uwzględnieniu przejść przez szwy PBC", "si_unit": "$\\mathrm{m}$"},
+    {"id": "R_wrap_i", "latex": "$\\mathbf{R}_i^{\\mathrm{wrap}}$", "meaning": "Położenie rdzenia zredukowane do podstawowej komórki obliczeniowej", "si_unit": "$\\mathrm{m}$"},
+    {"id": "t_n", "latex": "$t_n$", "meaning": "Czas fizyczny bieżącej zaakceptowanej próbki $n$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "t_prev", "latex": "$t_{n-1}$", "meaning": "Czas fizyczny poprzedniej ciągłej próbki w tym samym segmencie", "si_unit": "$\\mathrm{s}$"},
+    {"id": "n_1i", "latex": "$n_{1,i}$", "meaning": "Całkowita liczba przekroczeń pierwszego okresu sieci PBC", "si_unit": "$1$"},
+    {"id": "L_1", "latex": "$\\mathbf{L}_1$", "meaning": "Pierwszy wektor translacji komórki okresowej PBC", "si_unit": "$\\mathrm{m}$"},
+    {"id": "n_2i", "latex": "$n_{2,i}$", "meaning": "Całkowita liczba przekroczeń drugiego okresu sieci PBC", "si_unit": "$1$"},
+    {"id": "L_2", "latex": "$\\mathbf{L}_2$", "meaning": "Drugi wektor translacji komórki okresowej PBC", "si_unit": "$\\mathrm{m}$"},
+    {"id": "v_i", "latex": "$\\mathbf{v}_i$", "meaning": "Przyczynowy wektor prędkości chwilowej rdzenia $i$", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "C_ij", "latex": "$C_{ij}$", "meaning": "Bezwymiarowy koszt przypisania śladu $i$ do kandydata detekcji $j$", "si_unit": "$1$"},
+    {"id": "R_cand_j", "latex": "$\\mathbf{R}_j^{\\mathrm{cand}}$", "meaning": "Położenie kandydata detekcji $j$ w obrazie okresowym najbliższym predykcji", "si_unit": "$\\mathrm{m}$"},
+    {"id": "R_pred_i", "latex": "$\\hat{\\mathbf{R}}_i$", "meaning": "Przewidywane położenie śladu $i$ w chwili $t_n$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "sigma_gate", "latex": "$\\sigma_{\\mathrm{gate}}$", "meaning": "Promień przestrzennej bramki kojarzenia kandydatów", "si_unit": "$\\mathrm{m}$"},
+    {"id": "lambda_Q", "latex": "$\\lambda_Q$", "meaning": "Waga zgodności lokalnego ładunku topologicznego w koszcie przypisania", "si_unit": "$1$"},
+    {"id": "Q_j", "latex": "$Q_j$", "meaning": "Lokalny ładunek topologiczny kandydata detekcji $j$", "si_unit": "$1$"},
+    {"id": "lambda_r", "latex": "$\\lambda_r$", "meaning": "Waga zgodności promienia równoważnego w koszcie przypisania", "si_unit": "$1$"},
+    {"id": "r_eq_j", "latex": "$r_{\\mathrm{eq},j}$", "meaning": "Promień równoważny kandydata detekcji $j$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "dC_amb_i", "latex": "$\\Delta C_{\\mathrm{amb},i}$", "meaning": "Margines niejednoznaczności między drugą i pierwszą hipotezą przypisania", "si_unit": "$1$"},
+    {"id": "C_i2", "latex": "$C_{i,(2)}$", "meaning": "Koszt drugiej najlepszej hipotezy przypisania dla śladu $i$", "si_unit": "$1$"},
+    {"id": "C_i1", "latex": "$C_{i,(1)}$", "meaning": "Koszt najlepszej hipotezy przypisania dla śladu $i$", "si_unit": "$1$"}
+  ],
+  "sources": [
+    {"id": "src-skyrmion", "path": "packages/fullmag-py/src/fullmag/analysis/skyrmion.py", "symbol": "track_skyrmion", "responsibility": "Referencyjny moment ladunku ze znakiem na pojedynczej warstwie FDM (fullmag.skyrmion.v1)."},
+    {"id": "src-vortex", "path": "packages/fullmag-py/src/fullmag/analysis/vortex.py", "symbol": "extract_vortex_core_state", "responsibility": "Ekstrakcja stanu pojedynczego rdzenia vorteksu (x_m, y_m, P, C, r_core)."},
+    {"id": "src-vortex-subpixel", "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py", "symbol": "track_vortex_core_subpixel", "responsibility": "Subpikselowe dopasowanie lokalnego profilu rdzenia vorteksu."},
+    {"id": "src-topo-charge", "path": "crates/fullmag-api/src/analysis/topological_charge.rs", "symbol": "compute_oriented_charge", "responsibility": "Scisle sumowanie katow brylowych Berga-Luschera na zorientowanej triangulacji."},
+    {"id": "src-topo-qualify", "path": "crates/fullmag-api/src/analysis/topological_charge.rs", "symbol": "qualify_support_topology", "responsibility": "Kwalifikacja rozmaitosci i orientacji krawedzi siatki przekroju."},
+    {"id": "src-vortex-overlay", "path": "apps/control-room/src/modules/viewport-3d/layers/VortexCoreOverlayLayer.tsx", "symbol": "VortexCoreOverlayLayer", "responsibility": "Wzorzec zarzadzania cyklem zycia geometrii nakladek rdzenia w R3F/Three.js.", "evidence_status": "implemented"},
+    {"id": "src-py-monitor", "path": "packages/fullmag-py/src/fullmag/model/texture_monitor.py", "symbol": "class TextureMonitor", "responsibility": "Autoryzacja monitora study.monitors.add_textures(...) w Python DSL.", "evidence_status": "implemented"},
+    {"id": "src-ir-monitor", "path": "crates/fullmag-ir/src/texture_monitor.rs", "symbol": "TextureMonitorIR", "responsibility": "Kanoniczna reprezentacja OutputIR::TextureMonitor w ProblemIR.", "evidence_status": "implemented"},
+    {"id": "src-runner-monitor", "path": "crates/fullmag-runner/src/texture_monitor.rs", "symbol": "TextureMonitorObserver", "responsibility": "Obserwator zaakceptowanych krokow z politykami preview, tracks i replayable.", "evidence_status": "implemented"},
+    {"id": "src-py-detector", "path": "packages/fullmag-py/src/fullmag/analysis/textures/detectors.py", "symbol": "detect_textures", "responsibility": "Wielordzeniowa detekcja znakow topologicznych (Q, W, P, C, gamma_hel) i morfologii.", "evidence_status": "implemented"},
+    {"id": "src-py-segmentation", "path": "packages/fullmag-py/src/fullmag/analysis/textures/segmentation.py", "symbol": "segment_texture_basins", "responsibility": "Segmentacja watershed ze sledzeniem obszaru nieprzypisanego i reszty Q_res.", "evidence_status": "implemented"},
+    {"id": "src-py-tracker", "path": "packages/fullmag-py/src/fullmag/analysis/textures/tracking.py", "symbol": "class TextureTracker", "responsibility": "Sledzenie wielordzeniowe 1-do-1 z bramkowaniem i marginesem niejednoznacznosci.", "evidence_status": "implemented"},
+    {"id": "src-py-fem-cut", "path": "packages/fullmag-py/src/fullmag/analysis/textures/support.py", "symbol": "cut_fem_p1_plane", "responsibility": "Barycentryczne ciecie plaszczyznowe czworoscianow FEM Tet4 P1 po object_id.", "evidence_status": "implemented"},
+    {"id": "src-py-depth", "path": "packages/fullmag-py/src/fullmag/analysis/textures/depth.py", "symbol": "link_depth_tubes", "responsibility": "Laczenie przekrojow grubosciowych z w tuby 3D (pochylenie, ugiecie, skret).", "evidence_status": "implemented"},
+    {"id": "src-py-pbc", "path": "packages/fullmag-py/src/fullmag/analysis/textures/periodic.py", "symbol": "class PeriodicDomain2D", "responsibility": "Szycie skladowych na szwach PBC, obrazy okresowe i wspolrzedne rozwiniete.", "evidence_status": "implemented"},
+    {"id": "src-py-events", "path": "packages/fullmag-py/src/fullmag/analysis/textures/events.py", "symbol": "apply_event_assignment_override", "responsibility": "Audytowalna korekta powiazan w dzienniku zdarzen topologicznych bez mutacji zrodel.", "evidence_status": "implemented"},
+    {"id": "src-ui-tracks-layer", "path": "apps/control-room/src/modules/viewport-3d/layers/TextureTracksLayer.tsx", "symbol": "TextureTracksLayer", "responsibility": "Zywa warstwa R3F instancjonowanych znacznikow rdzeni i przyrostowych sladow 3D.", "evidence_status": "implemented"},
+    {"id": "src-ui-overlay-model", "path": "apps/control-room/src/shared/domain/analysis/textureOverlay.ts", "symbol": "function buildTextureOverlayModel", "responsibility": "Transformacja przekroj <-> swiat 3D/2D z przerwami na szwach PBC dla SpatialModeViewerPane.", "evidence_status": "implemented"}
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "`TextureMonitor.name`",
+        "type": "`str`",
+        "default": "`required`",
+        "si_unit": "$1$",
+        "validation": "Niepusty ciąg znaków ASCII/UTF-8",
+        "meaning": "Nazwa monitora tekstur w etapie badania",
+        "backend_support": "FDM/FEM CPU/GPU (źródło) + CPU (analiza)",
+        "problem_ir": "`study.sampling.outputs[].texture_monitor.name`"
+      },
+      {
+        "python": "`TextureMonitor.object_id`",
+        "type": "`str`",
+        "default": "`required`",
+        "si_unit": "$1$",
+        "validation": "Istniejący `object_id` obiektu magnetycznego",
+        "meaning": "Docelowy obiekt sceny podlegający maskowaniu przekroju",
+        "backend_support": "FDM/FEM CPU/GPU (źródło) + CPU (analiza)",
+        "problem_ir": "`study.sampling.outputs[].texture_monitor.object_id`"
+      },
+      {
+        "python": "`TextureMonitor.plane`",
+        "type": "`str`",
+        "default": "`\"xy\"`",
+        "si_unit": "$1$",
+        "validation": "`\"xy\"`, `\"xz\"`, `\"yz\"` lub `\"auto\"`",
+        "meaning": "Orientacja kanonicznej płaszczyzny przekroju $(\\mathbf{e}_u, \\mathbf{e}_v, \\mathbf{n})$",
+        "backend_support": "FDM/FEM CPU/GPU (źródło) + CPU (analiza)",
+        "problem_ir": "`study.sampling.outputs[].texture_monitor.support.plane`"
+      },
+      {
+        "python": "`TextureMonitor.every_s`",
+        "type": "`float`",
+        "default": "`required`",
+        "si_unit": "$\\mathrm{s}$",
+        "validation": "Skończona wartość `every_s > 0.0`",
+        "meaning": "Okres próbkowania zaakceptowanych stanów czasowych",
+        "backend_support": "FDM/FEM CPU/GPU (źródło) + CPU (analiza)",
+        "problem_ir": "`study.sampling.outputs[].texture_monitor.every_s`"
+      },
+      {
+        "python": "`TextureMonitor.storage_policy`",
+        "type": "`str`",
+        "default": "`\"replayable\"`",
+        "si_unit": "$1$",
+        "validation": "`\"preview\"`, `\"tracks\"` lub `\"replayable\"`",
+        "meaning": "Polityka trwałości oraz obsługi przeciążenia kolejki",
+        "backend_support": "FDM/FEM CPU/GPU (źródło) + CPU (analiza)",
+        "problem_ir": "`study.sampling.outputs[].texture_monitor.storage_policy`"
+      },
+      {
+        "python": "`TextureMonitor.texture_family`",
+        "type": "`str`",
+        "default": "`\"auto\"`",
+        "si_unit": "$1$",
+        "validation": "`\"auto\"`, `\"vortex\"`, `\"skyrmion\"` lub `\"lattice\"`",
+        "meaning": "Oczekiwana rodzina tekstur dla detektora i walidacji",
+        "backend_support": "FDM/FEM CPU/GPU (źródło) + CPU (analiza)",
+        "problem_ir": "`study.sampling.outputs[].texture_monitor.texture_family`"
+      },
+      {
+        "python": "`TextureMonitor.analysis_device`",
+        "type": "`str`",
+        "default": "`\"cpu\"`",
+        "si_unit": "$1$",
+        "validation": "`\"cpu\"` lub `\"auto\"` (`\"gpu\"` odrzucane fail-closed w v1)",
+        "meaning": "Żądane urządzenie wykonawcze procesu detekcji i śledzenia",
+        "backend_support": "Postprocesor CPU FP64",
+        "problem_ir": "`study.sampling.outputs[].texture_monitor.analysis_device`"
+      },
+      {
+        "python": "`TextureDetectionConfig.min_abs_charge`",
+        "type": "`float`",
+        "default": "`0.15`",
+        "si_unit": "$1$",
+        "validation": "`0.0 < min_abs_charge <= 1.0`",
+        "meaning": "Minimalny moduł ładunku $\\lvert Q_i\\rvert$ wymagany dla środka momentu",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.detection.min_abs_charge`"
+      },
+      {
+        "python": "`TextureDetectionConfig.iso_level`",
+        "type": "`float`",
+        "default": "`0.0`",
+        "si_unit": "$1$",
+        "validation": "`-1.0 < iso_level < 1.0`",
+        "meaning": "Poziom składowej normalnej $m_n$ definiujący zamknięty izokontur",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.detection.iso_level`"
+      },
+      {
+        "python": "`TextureTrackingConfig.max_speed_m_per_s`",
+        "type": "`float`",
+        "default": "`500.0`",
+        "si_unit": "$\\mathrm{m\\,s^{-1}}$",
+        "validation": "`max_speed_m_per_s > 0.0`",
+        "meaning": "Maksymalna fizyczna prędkość rdzenia wyznaczająca promień bramki $\\sigma_{\\mathrm{gate}}$",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.tracking.max_speed_m_per_s`"
+      },
+      {
+        "python": "`TextureTrackingConfig.ambiguity_margin_min`",
+        "type": "`float`",
+        "default": "`0.20`",
+        "si_unit": "$1$",
+        "validation": "`ambiguity_margin_min >= 0.0`",
+        "meaning": "Minimalny margines kosztu $\\Delta C_{\\mathrm{amb}}$ dla zachowania `track_id`",
+        "backend_support": "FDM/FEM CPU/GPU (postprocess)",
+        "problem_ir": "`postprocess_only:analysis.textures.tracking.ambiguity_margin_min`"
+      }
+    ]
+  }
+}

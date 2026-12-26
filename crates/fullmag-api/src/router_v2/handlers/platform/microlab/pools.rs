@@ -40,6 +40,13 @@ pub const SESSION_SCOPE_HEADER: &str = "x-fullmag-session-scope";
 
 const MAX_POOLS_IN_REGISTRY: usize = 128;
 const MAX_POOL_WORKERS: usize = 32;
+pub(super) const MIN_PCSS_CPUS: u32 = 10;
+pub(super) const MIN_PCSS_MEMORY_GB: u32 = 24;
+
+pub(super) fn meets_pcss_resource_minimum(num_cpus: u32, memory_gb: u32) -> bool {
+    num_cpus >= MIN_PCSS_CPUS && memory_gb >= MIN_PCSS_MEMORY_GB
+}
+
 pub(super) const MAX_POOL_TASKS: usize = 1000;
 pub(super) const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_INPUT_FILE_BYTES: usize = 128 * 1024 * 1024;
@@ -1405,9 +1412,12 @@ impl PoolManager {
                 "max_workers must be between 1 and 32.",
             ));
         }
-        if !(1..=256).contains(&req.num_cpus) || !(1..=2048).contains(&req.memory_gb) {
+        if !meets_pcss_resource_minimum(req.num_cpus, req.memory_gb)
+            || req.num_cpus > 256
+            || req.memory_gb > 2048
+        {
             return Err(invalid_pool_request(
-                "num_cpus (1..=256) or memory_gb (1..=2048) is out of range.",
+                "New PCSS pools require 10..=256 CPUs and 24..=2048 GB of memory.",
             ));
         }
         if !is_valid_slurm_time_limit(&req.time_limit) {
@@ -2951,6 +2961,9 @@ where
         return Err(invalid_artifact("Artifact SHA-256 mismatch"));
     }
     file.flush().await.map_err(failure)?;
+    let file = file.into_std().await;
+    super::result_access::publish(&file).map_err(failure)?;
+    let file = tokio::fs::File::from_std(file);
     file.sync_all().await.map_err(failure)?;
     drop(file);
     pending.persist(target).map_err(|e| failure(e.error))?;
@@ -3718,8 +3731,29 @@ pub(super) fn write_confined_output_atomic(
     file_name: &str,
     contents: &[u8],
 ) -> std::io::Result<()> {
+    persist_atomic(dest_dir, file_name, contents, false)
+}
+
+/// Only for user-facing results. Coordinator state stays private.
+pub(super) fn write_result_atomic(
+    dest_dir: &Path,
+    file_name: &str,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    persist_atomic(dest_dir, file_name, contents, true)
+}
+
+fn persist_atomic(
+    dest_dir: &Path,
+    file_name: &str,
+    contents: &[u8],
+    user_result: bool,
+) -> std::io::Result<()> {
     let (mut file, target) = prepare_output_file(dest_dir, file_name)?;
     file.write_all(contents)?;
+    if user_result {
+        super::result_access::publish(file.as_file())?;
+    }
     file.as_file().sync_all()?;
     file.persist(target).map_err(|e| e.error)?;
     sync_output_directory(dest_dir)
@@ -3834,6 +3868,15 @@ mod tests {
 
     const TEST_CLI_TOKEN: &str = "A_valid_cli_token-123";
     const TEST_USER_ID: i64 = 17;
+
+    #[test]
+    fn pcss_resource_minimum_accepts_the_boundary_and_rejects_smaller_requests() {
+        assert!(meets_pcss_resource_minimum(10, 24));
+        assert!(meets_pcss_resource_minimum(256, 2048));
+        assert!(!meets_pcss_resource_minimum(9, 24));
+        assert!(!meets_pcss_resource_minimum(10, 23));
+        assert!(!meets_pcss_resource_minimum(0, 0));
+    }
 
     #[tokio::test]
     async fn artifact_stream_verifies_length_and_digest_before_atomic_publish() {
@@ -4472,7 +4515,7 @@ mod tests {
                             "project_id": 44,
                             "partition": "proxima-cpu",
                             "max_workers": 2,
-                            "num_cpus": 8,
+                            "num_cpus": 10,
                             "memory_gb": 32,
                             "time_limit": "01:00:00",
                             "requested_device": "gpu",
@@ -4506,8 +4549,8 @@ mod tests {
                             "project_id": 44,
                             "partition": "proxima",
                             "max_workers": 1,
-                            "num_cpus": 4,
-                            "memory_gb": 16,
+                            "num_cpus": 10,
+                            "memory_gb": 24,
                             "time_limit": "01:00:00",
                             "requested_device": "gpu",
                             "output_directory": "/tmp/unconfined-outside-root",
@@ -4573,7 +4616,7 @@ mod tests {
                             "project_id": 44,
                             "partition": "proxima",
                             "max_workers": 2,
-                            "num_cpus": 8,
+                            "num_cpus": 10,
                             "memory_gb": 64,
                             "time_limit": "02:00:00",
                             "requested_device": "gpu",
@@ -4739,8 +4782,8 @@ mod tests {
                             "project_id": 44,
                             "partition": "proxima-cpu",
                             "max_workers": 1,
-                            "num_cpus": 4,
-                            "memory_gb": 16,
+                            "num_cpus": 10,
+                            "memory_gb": 24,
                             "time_limit": "01:00:00",
                             "requested_device": "cpu",
                             "tasks": [

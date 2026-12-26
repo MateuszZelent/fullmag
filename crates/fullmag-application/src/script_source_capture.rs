@@ -204,6 +204,9 @@ struct CaptureEnvelope {
     config: Option<ScriptExecutionConfig>,
     #[serde(default)]
     scene: Option<Value>,
+    // Capture-only references to the base IR's material assets.
+    #[serde(default)]
+    shared_material_field_asset_stages: Option<Vec<usize>>,
     capture: Capture,
 }
 
@@ -457,6 +460,61 @@ fn export_output_limit(options: &CaptureOptions<'_>) -> usize {
     }
 }
 
+// Bound the serialized size added by restoring capture-only references. The
+// public submit transport is bounded at 96 MiB as well, and still validates
+// the complete request independently.
+const MAX_SHARED_MATERIAL_FIELD_ASSET_EXPANSION_BYTES: usize = 96 * 1024 * 1024;
+
+struct CaptureSizeCounter {
+    bytes: usize,
+    limit: usize,
+}
+
+impl Write for CaptureSizeCounter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.checked_add(data.len())
+            .filter(|size| *size <= self.limit)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "capture expansion limit"))?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn restore_shared_material_field_assets(
+    config: Option<&mut ScriptExecutionConfig>,
+    indices: Option<Vec<usize>>,
+    maximum_expansion_bytes: usize,
+) -> Result<()> {
+    let Some(indices) = indices else { return Ok(()) };
+    let config = config.context("shared material assets require a capture config")?;
+    if indices.is_empty() || config.ir.material_field_assets.is_empty() {
+        bail!("shared material asset references require nonempty indices and base assets");
+    }
+    let mut previous = None;
+    for &index in &indices {
+        if previous.is_some_and(|last| index <= last) {
+            bail!("shared material asset stage indices must be strictly increasing");
+        }
+        let stage = config.stages.get(index).context("shared material asset stage index out of range")?;
+        if !stage.ir.material_field_assets.is_empty() {
+            bail!("shared material asset reference conflicts with explicit stage assets");
+        }
+        previous = Some(index);
+    }
+    // Count before cloning, stopping as soon as the aggregate bound is exceeded.
+    let mut counter = CaptureSizeCounter { bytes: 0, limit: maximum_expansion_bytes / indices.len() };
+    serde_json::to_writer(&mut counter, &config.ir.material_field_assets)
+        .context("shared material asset expansion exceeds capture limit")?;
+    let assets = &config.ir.material_field_assets;
+    for index in indices {
+        config.stages[index].ir.material_field_assets = assets.clone();
+    }
+    Ok(())
+}
+
 fn response(
     args: &[String],
     input: Option<File>,
@@ -491,7 +549,13 @@ fn response(
     let stdout=String::from_utf8(output.stdout)?;
     let value=stdout.lines().rev().find(|line| {let value=line.trim();value.starts_with('{') && value.ends_with('}')})
         .context("could not find valid JSON object in python helper stdout")?;
-    serde_json::from_str(value).context("invalid accepted source capture response")
+    let mut envelope: CaptureEnvelope =
+        serde_json::from_str(value).context("invalid accepted source capture response")?;
+    let shared = envelope.shared_material_field_asset_stages.take();
+    restore_shared_material_field_assets(
+        envelope.config.as_mut(), shared, MAX_SHARED_MATERIAL_FIELD_ASSET_EXPANSION_BYTES,
+    )?;
+    Ok(envelope)
 }
 pub fn capture_authored_script(script: &Path, fullmag: &Path, options: &CaptureOptions<'_>,
     mut run: impl FnMut(&[String], usize, Option<File>) -> Result<std::process::Output>) -> Result<CapturedScriptSource> {
@@ -620,6 +684,51 @@ fn record_identity(record: &FileRecord) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared_asset_config() -> ScriptExecutionConfig {
+        let mut ir = fullmag_ir::ProblemIR::bootstrap_example();
+        ir.material_field_assets = serde_json::from_value(json!([{
+            "asset_id":"ku", "parameter":"ku1", "owner_object_id":"track",
+            "location":"cell", "component_count":1, "unit":"J/m^3", "values":[0.0, 1.0]
+        }])).unwrap();
+        let mut empty = ir.clone();
+        empty.material_field_assets.clear();
+        serde_json::from_value(json!({
+            "ir": ir,
+            "stages": [
+                {"ir": empty, "entrypoint_kind":"run"},
+                {"ir": empty, "entrypoint_kind":"run"}
+            ]
+        })).unwrap()
+    }
+
+    #[test]
+    fn capture_restores_only_explicitly_shared_material_assets() {
+        let mut config = shared_asset_config();
+        restore_shared_material_field_assets(Some(&mut config), Some(vec![0]), 4096).unwrap();
+        assert_eq!(config.stages[0].ir.material_field_assets, config.ir.material_field_assets);
+        assert!(config.stages[1].ir.material_field_assets.is_empty());
+        restore_shared_material_field_assets(Some(&mut config), None, 0).unwrap();
+    }
+
+    #[test]
+    fn capture_rejects_bad_shared_material_asset_references_before_expanding() {
+        for indices in [vec![], vec![0, 0], vec![1, 0], vec![0, 2]] {
+            let mut config = shared_asset_config();
+            assert!(restore_shared_material_field_assets(Some(&mut config), Some(indices), 4096).is_err());
+            assert!(config.stages[0].ir.material_field_assets.is_empty());
+        }
+        let mut config = shared_asset_config();
+        config.stages[1].ir.material_field_assets = config.ir.material_field_assets.clone();
+        assert!(restore_shared_material_field_assets(Some(&mut config), Some(vec![0, 1]), 4096).is_err());
+        assert!(config.stages[0].ir.material_field_assets.is_empty());
+        let mut config = shared_asset_config();
+        assert!(restore_shared_material_field_assets(Some(&mut config), Some(vec![0, 1]), 1).is_err());
+        assert!(config.stages[0].ir.material_field_assets.is_empty());
+        config.ir.material_field_assets.clear();
+        assert!(restore_shared_material_field_assets(Some(&mut config), Some(vec![0]), 4096).is_err());
+        assert!(restore_shared_material_field_assets(None, Some(vec![0]), 4096).is_err());
+    }
     #[test]
     fn only_exports_with_run_config_accept_large_responses() {
         #[cfg(unix)]

@@ -36,6 +36,7 @@ pub(super) async fn receive(
 
 #[cfg(unix)]
 mod implementation {
+    use super::super::super::super::result_access;
     use super::super::super::PoolOutputFile;
     use super::super::Client;
     use serde_json::{json, Value};
@@ -1310,12 +1311,17 @@ mod implementation {
     fn sync_tree(root: &Path, manifest: &CheckedManifest) -> Result<(), String> {
         for record in &manifest.files {
             let file = open_beneath(root, &record.path)?;
+            result_access::publish(&file).map_err(io_error)?;
             file.sync_all().map_err(io_error)?;
         }
         for dir in manifest.directories.iter().rev() {
-            sync_dir(&anchored(root, dir, false)?)?;
+            let nested = anchored(root, dir, false)?;
+            result_access::publish(&nested.dir_fd).map_err(io_error)?;
+            sync_dir(&nested)?;
         }
-        sync_dir(&anchored(root, "", false)?)
+        let root = anchored(root, "", false)?;
+        result_access::publish(&root.dir_fd).map_err(io_error)?;
+        sync_dir(&root)
     }
 
     fn publish_payload(parent: &Path, payload: &Path, target_name: &str) -> Result<(), String> {
@@ -1396,7 +1402,10 @@ mod implementation {
             if kind != libc::S_IFDIR as u32 {
                 return Err("Runner stage target already exists and is not a directory.".into());
             }
-            verify_existing_result(target, &manifest, &manifest_value, &request)?
+            let verified = verify_existing_result(target, &manifest, &manifest_value, &request)?;
+            // Recovery may encounter a result published by an older client.
+            sync_tree(target, &manifest)?;
+            verified
         } else {
             let work_name = format!(
                 ".fullmag-delivery-{}-{}",
@@ -1475,9 +1484,27 @@ mod implementation {
                 verify_existing_result(target, &manifest, &manifest_value, &request)?
             } else {
                 publish_payload(parent, &payload, target_name)?;
-                verify_existing_result(target, &manifest, &manifest_value, &request)?
+                let verified =
+                    verify_existing_result(target, &manifest, &manifest_value, &request)?;
+                // No payload or blocks remain. Let the host traverse the empty
+                // staging directory on the next launch; keep the marker private.
+                result_access::publish(&work_anchor.dir_fd).map_err(io_error)?;
+                sync_dir(&work_anchor)?;
+                verified
             }
         };
+        let sidecar_name = sidecar
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or("Invalid runner manifest name.")?;
+        let file = open_at(
+            &anchored(parent, "", false)?,
+            sidecar_name,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )?;
+        result_access::publish(&file).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
         acknowledge(client, &request).await?;
         Ok((output_files, manifest.provenance))
     }

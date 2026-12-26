@@ -44,14 +44,22 @@ import {
   type AnalysisContextStore,
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
-import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
+import { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
 import { resolveSpatialModeFieldRequestIdentity, spatialModeFieldFetchKey } from "./spatialModeFieldIdentity";
-import { StandalonePlanarFieldViewer } from "@/modules/field-map/public";
+import {
+  PlanarTextureOverlay,
+  StandalonePlanarFieldViewer,
+} from "@/modules/field-map/public";
+import {
+  buildTextureOverlayModel,
+  renderTextureOverlay2DToCanvas,
+  type TextureOverlaySpec,
+  type TextureOverlayThemePalette,
+} from "@/shared/domain/analysis/textureOverlay";
 import {
   captureStandaloneViewport3DCanvas,
   captureStandaloneViewport3DPng,
   StandaloneFieldViewport3D,
-  type StandaloneField3DGeometry,
 } from "@/modules/viewport-3d/public";
 import { useThemeRevision } from "@/shared/charts/useThemeRevision";
 import { formatBlochWavevector } from "@/shared/domain/analysis/eigenWavevector";
@@ -88,9 +96,7 @@ import {
   DropdownMenuTrigger,
 } from "@/shared/ui/DropdownMenu";
 import {
-  computeModeScalarField,
   extractModeChordCut,
-  rotateComplexVectorsByPhasor,
   sliceComplexMode2D,
   type ModeComponentSelector,
   type ModeScalarRepresentation,
@@ -105,16 +111,24 @@ import { DIRECTION_COLORMAP } from "@/shared/visualization/directionColor";
 
 import { AnalyzeStateNotice } from "./AnalyzeStateNotice";
 import {
+  buildSpatialModeGeometry3D,
+  LivePhaseField3D,
+  LivePhasePlanarField,
+  LivePhaseSlider,
+  type SpatialModeProjection,
+  type SpatialModeRangeSelection,
+} from "./SpatialModeLivePhase";
+import {
   exportSpatialMode3DModelFile,
   suggestedSpatialModeFilenameStem,
   summarizeSpatialMode3DExport,
   type SpatialMode3DExportInput,
 } from "./spatialModeExport";
 import {
+  computeAspectFittedViewport,
   computeModeSliceDifference,
   computeSharedCompareColorRange,
   formatFrequencyGHz,
-  formatPhaseDegrees,
   isCircularNanodiskGeometry,
   mapCanvasDragToRoiBox,
   renderModeChordCutToCanvas,
@@ -122,7 +136,6 @@ import {
   renderSpatialMode2DToCanvas,
   resolveDominantVectorComponent,
   resolveSpatialFieldDataFromPayload,
-  resolveSpatialModeViewerRangeProps,
   resolveSpatialThemeColors,
   rotateModeVectorPhase,
   spatialFieldFromDecodedComplex,
@@ -186,6 +199,7 @@ export interface SpatialModeViewerPaneProps {
   readonly secondaryFieldRef?: ActiveResultFieldRef | null;
   readonly primaryData?: SpatialModeFieldData | null;
   readonly secondaryData?: SpatialModeFieldData | null;
+  readonly overlaySpec?: TextureOverlaySpec | null;
   readonly roiBrushingEnabled?: boolean;
   readonly onRoiBoxSelect?: (roiBox: [number, number, number, number] | null) => void;
   readonly className?: string;
@@ -511,11 +525,12 @@ export function SpatialModeViewerPane({
   mode,
   store: explicitStore,
   datasetRegistry: explicitDatasetRegistry,
-  phaseClock = null,
+  phaseClock: sharedPhaseClock = null,
   primaryFieldRef: primaryFieldRefProp,
   secondaryFieldRef: secondaryFieldRefProp,
   primaryData: primaryDataProp,
   secondaryData: secondaryDataProp,
+  overlaySpec: overlaySpecProp,
   roiBrushingEnabled = false,
   onRoiBoxSelect,
   className,
@@ -525,6 +540,9 @@ export function SpatialModeViewerPane({
   const kernel = useContext(KernelContext);
   const storePrimaryRef = useAnalysisContextSelector((s) => s.activeResultFieldRef, { store });
   const storeSecondaryRef = useAnalysisContextSelector((s) => s.secondaryResultFieldRef, { store });
+  const storeSpatialOverlay = useAnalysisContextSelector((s) => s.spatialOverlay ?? null, { store });
+  const effectiveOverlaySpec =
+    overlaySpecProp !== undefined ? overlaySpecProp : storeSpatialOverlay;
   const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice, { store });
   const analyticOnlyNoticeMessage = useAnalysisContextSelector(
     (s) => s.analyticOnlyNoticeMessage,
@@ -575,7 +593,18 @@ export function SpatialModeViewerPane({
   const [chordAxis, setChordAxis] = useState<"u" | "v">("u");
   const [chordFraction, setChordFraction] = useState<number>(0.5);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [phaseSliderRad, setPhaseSliderRad] = useState<number>(0);
+  // The clock owns the displayed phase. This component must not hold it in state:
+  // playback would then render the whole pane on every animation frame.
+  const [localPhaseClock] = useState(() => new AnalysisFieldOverlayPhaseClock());
+  // Saved fields and hysteresis steps are real. On the shared clock they would be
+  // scaled by cos(phase) left there by a previously viewed mode.
+  const [zeroPhaseClock] = useState(() => new AnalysisFieldOverlayPhaseClock());
+  const isSavedRealField = primaryRef?.sourceKind === "saved-field";
+  const phaseClock = isSavedRealField
+    ? zeroPhaseClock
+    : primaryRef?.sourceKind === "hysteresis-step"
+      ? localPhaseClock
+      : (sharedPhaseClock ?? localPhaseClock);
   const [cameraResetNonce, setCameraResetNonce] = useState<number>(0);
   const [roiBrushArmed, setRoiBrushArmed] = useState<boolean>(false);
   const [roiDragRect, setRoiDragRect] = useState<{
@@ -677,7 +706,6 @@ export function SpatialModeViewerPane({
   const compareACanvasRef = useRef<HTMLCanvasElement | null>(null);
   const compareBCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const compareDiffCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const phaseRadRef = useRef<number>(phaseClock?.uniform.value ?? phaseSliderRad);
 
   const primarySlice = useMemo(() => {
     if (!primaryResolved.data) return null;
@@ -701,211 +729,101 @@ export function SpatialModeViewerPane({
 
   const isSquareNanodisk = useMemo(
     () =>
+      Boolean(effectiveOverlaySpec?.enforceIsotropicAspect) ||
       isCircularNanodiskGeometry(primaryResolved.data, primarySlice) ||
       isCircularNanodiskGeometry(secondaryResolved.data, secondarySlice),
-    [primaryResolved.data, primarySlice, secondaryResolved.data, secondarySlice],
-  );
-
-  // Live 2D engine inputs (`StandalonePlanarFieldViewer`)
-  const planar2DInputs = useMemo(() => {
-    if (mode !== "2d" || !primarySlice) return null;
-    const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
-    const scalarField = computeModeScalarField(
-      primarySlice.vector,
-      effectiveRepresentation,
-      phaseSliderRad,
-      m0Dir,
-      {
-        component: effectiveComponent ?? "transverse_1",
-        phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
-      },
-    );
-    const pixelCount = primarySlice.nu * primarySlice.nv;
-    const scalar = new Float32Array(pixelCount);
-    for (let i = 0; i < pixelCount; i += 1) {
-      scalar[i] = scalarField.values[i] ?? 0;
-    }
-    const worldVectors = isScalarQuantity
-      ? null
-      : rotateComplexVectorsByPhasor(
-          primarySlice.vector,
-          pixelCount,
-          phaseSliderRad,
-          primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
-        );
-    // `modeDiagnostics` uses `1 = occupied, 0 = empty`, whereas `field-map`
-    // (`PLANAR_OCCUPANCY`) uses `0 = occupied, 1 = empty`.
-    const planarMask = Uint8Array.from(primarySlice.occupancyMask, (occ) =>
-      occ === 0 ? 1 : 0,
-    );
-    return {
-      bounds: [
-        primarySlice.uMin,
-        primarySlice.uMax,
-        primarySlice.vMin,
-        primarySlice.vMax,
-      ] as readonly [number, number, number, number],
-      sliceCoordinate: primarySlice.sliceCoordinate,
-      resolution: [primarySlice.nu, primarySlice.nv] as readonly [number, number],
-      scalar,
-      mask: planarMask,
-      worldVectors,
-      phasorEnvelopeMax: scalarField.componentMaxAmplitude,
-      sampleIdentity: `${primaryRef?.id ?? "field"}:${plane}:${sliceFraction.toFixed(3)}:${effectiveRepresentation}:${effectiveComponent ?? "auto"}:${Math.round(phaseSliderRad * 100)}`,
-    };
-  }, [
-    effectiveComponent,
-    effectiveRepresentation,
-    isScalarQuantity,
-    mode,
-    phaseSliderRad,
-    plane,
-    primaryRef?.id,
-    primaryRef?.phasorConvention,
-    primaryResolved.data?.m0Dir,
-    primarySlice,
-    sliceFraction,
-  ]);
-
-  // Live 3D engine inputs (`StandaloneFieldViewport3D`)
-  const geometry3DBundle = useMemo<{
-    readonly geometry: StandaloneField3DGeometry;
-    readonly phasorEnvelopeMax: number;
-  } | null>(() => {
-    if (mode !== "3d" || !primaryResolved.data) return null;
-    const field = primaryResolved.data;
-    const m0Dir = field.m0Dir ?? [0, 0, 1];
-    const scalarField = computeModeScalarField(
-      field.vector,
-      effectiveRepresentation,
-      phaseSliderRad,
-      m0Dir,
-      {
-        component: effectiveComponent ?? "transverse_1",
-        phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
-      },
-    );
-    const pointCount = scalarField.values.length;
-    const scalarValues = new Float32Array(pointCount);
-    for (let i = 0; i < pointCount; i += 1) {
-      scalarValues[i] = scalarField.values[i] ?? 0;
-    }
-    const alphaValues = new Float32Array(pointCount);
-    if (effectiveRepresentation === "phase") {
-      let maxAmp = 0;
-      for (let i = 0; i < pointCount; i += 1) {
-        const amp = Math.hypot(
-          field.vector.reX[i] ?? 0,
-          field.vector.imX[i] ?? 0,
-          field.vector.reY[i] ?? 0,
-          field.vector.imY[i] ?? 0,
-          field.vector.reZ[i] ?? 0,
-          field.vector.imZ[i] ?? 0,
-        );
-        alphaValues[i] = amp;
-        if (amp > maxAmp) maxAmp = amp;
-      }
-      if (maxAmp > 1e-30) {
-        const inv = 1 / maxAmp;
-        for (let i = 0; i < pointCount; i += 1) alphaValues[i] = Math.min(1, alphaValues[i]! * inv);
-      } else {
-        alphaValues.fill(1);
-      }
-    } else {
-      let maxAbs = 0;
-      for (let i = 0; i < pointCount; i += 1) {
-        const a = Math.abs(scalarValues[i]!);
-        alphaValues[i] = a;
-        if (Number.isFinite(a) && a > maxAbs) maxAbs = a;
-      }
-      const alphaScaleDenom =
-        effectiveRepresentation === "phasor" && scalarField.componentMaxAmplitude > 1e-30
-          ? scalarField.componentMaxAmplitude
-          : maxAbs;
-      if (alphaScaleDenom > 1e-30) {
-        const inv = 1 / alphaScaleDenom;
-        for (let i = 0; i < pointCount; i += 1) alphaValues[i] = Math.min(1, alphaValues[i]! * inv);
-      } else {
-        alphaValues.fill(1);
-      }
-    }
-    const vectorValues = isScalarQuantity
-      ? null
-      : rotateComplexVectorsByPhasor(
-          field.vector,
-          pointCount,
-          phaseSliderRad,
-          primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
-        );
-
-    if (field.kind === "fdm-grid") {
-      const bounds: readonly [number, number, number, number, number, number] =
-        field.bounds ?? [0, field.nx * 5e-9, 0, field.ny * 5e-9, 0, field.nz * 5e-9];
-      return {
-        geometry: {
-          kind: "fdm-grid",
-          nx: field.nx,
-          ny: field.ny,
-          nz: field.nz,
-          bounds,
-          scalarValues,
-          alphaValues,
-          vectorValues,
-        },
-        phasorEnvelopeMax: scalarField.componentMaxAmplitude,
-      };
-    }
-
-    return {
-      geometry: {
-        kind: "fem-surface",
-        positions: field.positions,
-        triangles: field.triangles,
-        scalarValues,
-        alphaValues,
-        vectorValues,
-      },
-      phasorEnvelopeMax: scalarField.componentMaxAmplitude,
-    };
-  }, [
-    effectiveComponent,
-    effectiveRepresentation,
-    isScalarQuantity,
-    mode,
-    phaseSliderRad,
-    primaryRef?.phasorConvention,
-    primaryResolved.data,
-  ]);
-  const geometry3D = geometry3DBundle?.geometry ?? null;
-
-  // Lock a phase-invariant symmetric envelope [-M, +M] in Phasor mode (and [-pi, +pi] in Phase mode)
-  // when rangeMode is not manual so standing waves breathe smoothly through zero instead of rescaling
-  // every animation frame.
-  const viewerRangeProps = useMemo(
-    () =>
-      resolveSpatialModeViewerRangeProps({
-        representation: effectiveRepresentation,
-        selectedMode: spatialViz.rangeMode,
-        selectedMin: spatialViz.rangeMin,
-        selectedMax: spatialViz.rangeMax,
-        phasorEnvelopeMax:
-          mode === "3d"
-            ? (geometry3DBundle?.phasorEnvelopeMax ?? null)
-            : (planar2DInputs?.phasorEnvelopeMax ?? null),
-      }),
     [
-      effectiveRepresentation,
-      geometry3DBundle?.phasorEnvelopeMax,
-      mode,
-      planar2DInputs?.phasorEnvelopeMax,
-      spatialViz.rangeMax,
-      spatialViz.rangeMin,
-      spatialViz.rangeMode,
+      effectiveOverlaySpec?.enforceIsotropicAspect,
+      primaryResolved.data,
+      primarySlice,
+      secondaryResolved.data,
+      secondarySlice,
     ],
   );
 
+  // Build validated 2D & 3D texture overlay models (strictly guarded against source/revision mismatch)
+  const overlayModel2D = useMemo(
+    () =>
+      effectiveOverlaySpec && effectiveOverlaySpec.support.plane === plane
+        ? buildTextureOverlayModel(effectiveOverlaySpec, {
+            activeSourceId: primaryRef?.sourceId ?? null,
+            activeRevision: primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null,
+            phaseTauRad: phaseClock.uniform.value,
+            modeSliceForDynamicContour: primarySlice,
+          })
+        : null,
+    [
+      effectiveOverlaySpec,
+      phaseClock.uniform.value,
+      plane,
+      primaryRef?.datasetRevision,
+      primaryRef?.fieldRevision,
+      primaryRef?.sourceId,
+      primarySlice,
+    ],
+  );
+
+  const overlayModel3D = useMemo(() => {
+    if (!effectiveOverlaySpec || mode !== "3d") return null;
+    const rawSpan =
+      primaryResolved.data?.kind === "fdm-grid" && primaryResolved.data.bounds
+        ? Math.max(
+            Math.abs(primaryResolved.data.bounds[1] - primaryResolved.data.bounds[0]),
+            Math.abs(primaryResolved.data.bounds[3] - primaryResolved.data.bounds[2]),
+            Math.abs(primaryResolved.data.bounds[5] - primaryResolved.data.bounds[4]),
+          )
+        : primarySlice
+          ? Math.max(
+              Math.abs(primarySlice.uMax - primarySlice.uMin),
+              Math.abs(primarySlice.vMax - primarySlice.vMin),
+            )
+          : 0;
+    const worldCoordScale = rawSpan > 0 && rawSpan <= 0.1 ? 1e6 : 1;
+    return buildTextureOverlayModel(
+      {
+        ...effectiveOverlaySpec,
+        support: {
+          ...effectiveOverlaySpec.support,
+          worldCoordScale,
+        },
+      },
+      {
+        activeSourceId: primaryRef?.sourceId ?? null,
+        activeRevision: primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null,
+        phaseTauRad: phaseClock.uniform.value,
+        modeSliceForDynamicContour: primarySlice,
+      },
+    );
+  }, [
+    effectiveOverlaySpec,
+    mode,
+    phaseClock.uniform.value,
+    primaryRef?.datasetRevision,
+    primaryRef?.fieldRevision,
+    primaryRef?.sourceId,
+    primaryResolved.data,
+    primarySlice,
+  ]);
+
+  const projection = useMemo<SpatialModeProjection>(
+    () => ({
+      representation: effectiveRepresentation,
+      component: effectiveComponent,
+      phasorConvention: primaryRef?.phasorConvention,
+      isScalarQuantity,
+    }),
+    [effectiveComponent, effectiveRepresentation, isScalarQuantity, primaryRef?.phasorConvention],
+  );
+  const rangeSelection: SpatialModeRangeSelection = {
+    mode: spatialViz.rangeMode,
+    min: spatialViz.rangeMin,
+    max: spatialViz.rangeMax,
+  };
+
   const [chordZeroCrossings, setChordZeroCrossings] = useState<number>(0);
 
+  // Only phase-independent metadata (compatibility, overlap, gauge) is read from
+  // this result; the canvas draws the difference at the displayed phase.
   const compareDifference = useMemo(() => {
     if (mode !== "compare-ab" || !primarySlice || !secondarySlice) return null;
     const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
@@ -915,7 +833,7 @@ export function SpatialModeViewerPane({
       primarySlice,
       secondarySlice,
       effectiveRepresentation,
-      phaseSliderRad,
+      0,
       m0Dir,
       {
         component: effectiveComponent ?? "transverse_1",
@@ -930,7 +848,6 @@ export function SpatialModeViewerPane({
     effectiveComponent,
     effectiveRepresentation,
     mode,
-    phaseSliderRad,
     primaryRef?.phasorConvention,
     primaryRef?.sourceKind,
     primaryResolved.data?.m0Dir,
@@ -1030,7 +947,7 @@ export function SpatialModeViewerPane({
 
   const drawAuxiliaryCanvases = useCallback(
     (phaseRad: number) => {
-      phaseRadRef.current = phaseRad;
+      if (mode === "3d") return;
       const m0Dir = primaryResolved.data?.m0Dir ?? [0, 0, 1];
       const themeColors = resolveSpatialThemeColors(
         chordCanvasRef.current ?? compareACanvasRef.current,
@@ -1106,6 +1023,28 @@ export function SpatialModeViewerPane({
         const effectiveCompareRangeMode = sharedCompareRange ? "manual" : spatialViz.rangeMode;
         const effectiveCompareRange = sharedCompareRange ?? explicitRange;
 
+        const overlayPalette: TextureOverlayThemePalette = {
+          accent: themeColors.roiStrokeCss,
+          polarityPositive: themeColors.roiStrokeCss,
+          polarityNegative: themeColors.chordImStrokeCss,
+          polarityNeutral: themeColors.arrowStrokeCss,
+          selectedStroke: themeColors.roiStrokeCss,
+          contourStroke: themeColors.chordReStrokeCss,
+          ringStroke: themeColors.wireframeStrokeCss,
+          labelBackground: themeColors.backdropCss,
+          labelText: themeColors.arrowStrokeCss,
+          labelBorder: themeColors.wireframeStrokeCss,
+        };
+        const liveCompareOverlayA =
+          effectiveOverlaySpec && effectiveOverlaySpec.support.plane === plane
+            ? buildTextureOverlayModel(effectiveOverlaySpec, {
+                activeSourceId: primaryRef?.sourceId ?? null,
+                activeRevision: primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null,
+                phaseTauRad: phaseRad,
+                modeSliceForDynamicContour: primarySlice,
+              })
+            : null;
+
         const canvasA = compareACanvasRef.current;
         const prepA = canvasA
           ? prepareHiDpiCanvas(canvasA, compareAHostRef.current, 220, 200)
@@ -1129,9 +1068,40 @@ export function SpatialModeViewerPane({
             forceSquare: isSquareNanodisk,
             theme: themeColors,
           });
+          if (liveCompareOverlayA) {
+            const fitBoxA = computeAspectFittedViewport(
+              prepA.width,
+              prepA.height,
+              primarySlice.uMax - primarySlice.uMin,
+              primarySlice.vMax - primarySlice.vMin,
+              isSquareNanodisk,
+              6,
+            );
+            renderTextureOverlay2DToCanvas(
+              prepA.ctx,
+              liveCompareOverlayA,
+              [primarySlice.uMin, primarySlice.uMax, primarySlice.vMin, primarySlice.vMax],
+              fitBoxA,
+              overlayPalette,
+            );
+          }
         }
 
         if (secondarySlice) {
+          const liveCompareOverlayB =
+            effectiveOverlaySpec && effectiveOverlaySpec.support.plane === plane
+              ? buildTextureOverlayModel(effectiveOverlaySpec, {
+                  activeSourceId: secondaryRef?.sourceId ?? primaryRef?.sourceId ?? null,
+                  activeRevision:
+                    secondaryRef?.fieldRevision ??
+                    secondaryRef?.datasetRevision ??
+                    primaryRef?.fieldRevision ??
+                    primaryRef?.datasetRevision ??
+                    null,
+                  phaseTauRad: phaseRad,
+                  modeSliceForDynamicContour: secondarySlice,
+                })
+              : null;
           const canvasB = compareBCanvasRef.current;
           const prepB = canvasB
             ? prepareHiDpiCanvas(canvasB, compareBHostRef.current, 220, 200)
@@ -1155,6 +1125,23 @@ export function SpatialModeViewerPane({
               forceSquare: isSquareNanodisk,
               theme: themeColors,
             });
+            if (liveCompareOverlayB) {
+              const fitBoxB = computeAspectFittedViewport(
+                prepB.width,
+                prepB.height,
+                secondarySlice.uMax - secondarySlice.uMin,
+                secondarySlice.vMax - secondarySlice.vMin,
+                isSquareNanodisk,
+                6,
+              );
+              renderTextureOverlay2DToCanvas(
+                prepB.ctx,
+                liveCompareOverlayB,
+                [secondarySlice.uMin, secondarySlice.uMax, secondarySlice.vMin, secondarySlice.vMax],
+                fitBoxB,
+                overlayPalette,
+              );
+            }
           }
 
           const diffCanvas = compareDiffCanvasRef.current;
@@ -1196,16 +1183,24 @@ export function SpatialModeViewerPane({
       chordFraction,
       effectiveColormap,
       effectiveComponent,
+      effectiveOverlaySpec,
       effectiveRepresentation,
       explicitRange,
       isSquareNanodisk,
       mode,
+      plane,
+      primaryRef?.datasetRevision,
+      primaryRef?.fieldRevision,
       primaryRef?.phasorConvention,
+      primaryRef?.sourceId,
       primaryRef?.sourceKind,
       primaryResolved.data?.m0Dir,
       primarySlice,
       secondaryRef?.component,
+      secondaryRef?.datasetRevision,
+      secondaryRef?.fieldRevision,
       secondaryRef?.phasorConvention,
+      secondaryRef?.sourceId,
       secondaryRef?.sourceKind,
       secondaryResolved.data?.m0Dir,
       secondarySlice,
@@ -1219,24 +1214,20 @@ export function SpatialModeViewerPane({
   useEffect(() => {
     void canvasResizeRevision;
     void themeRevision;
-    const initialPhase = phaseClock?.getLivePhaseRad() ?? phaseClock?.uniform.value ?? phaseSliderRad;
-    drawAuxiliaryCanvases(initialPhase);
-  }, [canvasResizeRevision, drawAuxiliaryCanvases, phaseClock, phaseSliderRad, themeRevision]);
+    drawAuxiliaryCanvases(phaseClock.uniform.value);
+  }, [canvasResizeRevision, drawAuxiliaryCanvases, phaseClock, themeRevision]);
 
-  useEffect(() => {
-    if (!phaseClock) return;
-    return phaseClock.subscribe(() => {
-      const next = phaseClock.uniform.value;
-      drawAuxiliaryCanvases(next);
-      setPhaseSliderRad(next);
-    });
-  }, [drawAuxiliaryCanvases, phaseClock]);
+  useEffect(
+    () => phaseClock.subscribe(() => drawAuxiliaryCanvases(phaseClock.uniform.value)),
+    [drawAuxiliaryCanvases, phaseClock],
+  );
 
   // Harmonic phase playback never auto-starts (`isPlaying` defaults to `false`).
   // When OS `(prefers-reduced-motion: reduce)` is active, an explicit user click
   // on Play still runs on demand at a gentler angular cadence.
   useEffect(() => {
     if (!isPlaying) return;
+    if (isSavedRealField) return;
 
     const reducedMotion =
       typeof window !== "undefined" &&
@@ -1249,22 +1240,18 @@ export function SpatialModeViewerPane({
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
       lastTime = now;
-      const nextPhase = (phaseRadRef.current + omegaRadPerSec * dt) % (Math.PI * 2);
-      if (phaseClock) {
-        phaseClock.setLivePhaseRad(nextPhase);
-      } else {
-        phaseRadRef.current = nextPhase;
-        setPhaseSliderRad(nextPhase);
-      }
+      phaseClock.setLivePhaseRad(
+        (phaseClock.uniform.value + omegaRadPerSec * dt) % (Math.PI * 2),
+      );
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(rafId);
-      phaseClock?.clearLivePhase(phaseRadRef.current);
+      phaseClock.clearLivePhase(phaseClock.uniform.value);
     };
-  }, [isPlaying, phaseClock]);
+  }, [isPlaying, isSavedRealField, phaseClock]);
 
   // Amplitude |m̃| and Stokes chirality s_3 are strictly phase-invariant, so
   // clicking Play or scrubbing φ automatically switches to the harmonic Phasor
@@ -1308,84 +1295,35 @@ export function SpatialModeViewerPane({
     (nextPhase: number) => {
       setIsPlaying(false);
       ensurePhaseAnimatedRepresentation();
-      phaseRadRef.current = nextPhase;
-      setPhaseSliderRad(nextPhase);
-      if (phaseClock) {
-        phaseClock.syncCommittedPhase(nextPhase);
-      } else {
-        drawAuxiliaryCanvases(nextPhase);
-      }
+      phaseClock.clearLivePhase(nextPhase);
     },
-    [drawAuxiliaryCanvases, ensurePhaseAnimatedRepresentation, phaseClock],
+    [ensurePhaseAnimatedRepresentation, phaseClock],
   );
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const [exportDialogMode, setExportDialogMode] = useState<PlotExportMode | null>(null);
+  const [exportPhaseRad, setExportPhaseRad] = useState(0);
+  // Export the phase that was displayed when the dialog opened.
+  const openExportDialog = useCallback(
+    (nextMode: PlotExportMode) => {
+      setExportPhaseRad(phaseClock.uniform.value);
+      setExportDialogMode(nextMode);
+    },
+    [phaseClock],
+  );
 
   const exportQuantityId = activeQuantity?.id ?? primaryRef?.quantityId ?? "m";
   const exportCanonicalUnit = activeQuantity?.unit ?? "1";
-  const exportIsSavedRealField = primaryRef?.sourceKind === "saved-field";
 
-  // Synthesize 3D export geometry lazily when opening the Export dialog from 2D / Compare A-B
-  // so animated GLB / 3D model export works from any spatial mode view without per-frame 2D cost.
-  const exportGeometry3D = useMemo<StandaloneField3DGeometry | null>(() => {
-    if (geometry3D) return geometry3D;
-    if (exportDialogMode === null || !primaryResolved.data) return null;
-    const field = primaryResolved.data;
-    const m0Dir = field.m0Dir ?? [0, 0, 1];
-    const scalarField = computeModeScalarField(
-      field.vector,
-      effectiveRepresentation,
-      phaseSliderRad,
-      m0Dir,
-      {
-        component: effectiveComponent ?? "transverse_1",
-        phasorConvention: primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
-      },
-    );
-    const pointCount = scalarField.values.length;
-    const scalarValues = new Float32Array(pointCount);
-    for (let i = 0; i < pointCount; i += 1) {
-      scalarValues[i] = scalarField.values[i] ?? 0;
-    }
-    const vectorValues = isScalarQuantity
-      ? null
-      : rotateComplexVectorsByPhasor(
-          field.vector,
-          pointCount,
-          phaseSliderRad,
-          primaryRef?.phasorConvention ?? "exp_minus_i_omega_t",
-        );
-    if (field.kind === "fdm-grid") {
-      const bounds: readonly [number, number, number, number, number, number] =
-        field.bounds ?? [0, field.nx * 5e-9, 0, field.ny * 5e-9, 0, field.nz * 5e-9];
-      return {
-        kind: "fdm-grid",
-        nx: field.nx,
-        ny: field.ny,
-        nz: field.nz,
-        bounds,
-        scalarValues,
-        vectorValues,
-      };
-    }
-    return {
-      kind: "fem-surface",
-      positions: field.positions,
-      triangles: field.triangles,
-      scalarValues,
-      vectorValues,
-    };
-  }, [
-    effectiveComponent,
-    effectiveRepresentation,
-    exportDialogMode,
-    geometry3D,
-    isScalarQuantity,
-    phaseSliderRad,
-    primaryRef?.phasorConvention,
-    primaryResolved.data,
-  ]);
+  // Build 3D export geometry only while the dialog is open, so browsing and
+  // playback never pay for it.
+  const exportGeometry3D = useMemo(
+    () =>
+      exportDialogMode !== null && primaryResolved.data
+        ? buildSpatialModeGeometry3D(primaryResolved.data, projection, exportPhaseRad).geometry
+        : null,
+    [exportDialogMode, exportPhaseRad, primaryResolved.data, projection],
+  );
 
   const spatial3DExportInput = useMemo<SpatialMode3DExportInput | null>(() => {
     if (!primaryResolved.data || !exportGeometry3D) return null;
@@ -1398,9 +1336,9 @@ export function SpatialModeViewerPane({
       component: isScalarQuantity ? "magnitude" : spatialViz.component,
       colormap: effectiveColormap,
       isScalarQuantity,
-      isSavedRealField: exportIsSavedRealField,
+      isSavedRealField,
       representation: effectiveRepresentation,
-      phaseRad: phaseSliderRad,
+      phaseRad: exportPhaseRad,
       explicitRange,
       showArrows,
       showWireframe,
@@ -1411,10 +1349,10 @@ export function SpatialModeViewerPane({
     explicitRange,
     exportCanonicalUnit,
     exportGeometry3D,
-    exportIsSavedRealField,
+    isSavedRealField,
+    exportPhaseRad,
     exportQuantityId,
     isScalarQuantity,
-    phaseSliderRad,
     primaryRef,
     primaryResolved.data,
     showArrows,
@@ -1474,7 +1412,7 @@ export function SpatialModeViewerPane({
   );
 
   const spatialAnimationExportConfig = useMemo<Plot3DExportDialogAnimationConfig | null>(() => {
-    if (exportIsSavedRealField) return null;
+    if (isSavedRealField) return null;
     const baseLabel = primaryRef?.label ?? primaryResolved.data?.label ?? exportQuantityId;
     const baseFreq = formatFrequencyGHz(primaryRef?.frequencyHz ?? primaryResolved.data?.frequencyHz);
     const titleOverlayText = baseFreq ? `${baseLabel} · ${baseFreq}` : baseLabel;
@@ -1500,7 +1438,7 @@ export function SpatialModeViewerPane({
         const prevPlaying = isPlaying;
         const prevRepresentation = representation;
         const prevComponent = spatialViz.component;
-        const prevPhase = phaseRadRef.current;
+        const prevPhase = phaseClock.uniform.value;
         let didChangeRepresentation = false;
         let didChangeComponent = false;
 
@@ -1528,9 +1466,7 @@ export function SpatialModeViewerPane({
             signal: animOptions.signal,
             onProgress: animOptions.onProgress,
             renderPhaseFrame: async (phaseRad, frameIndex) => {
-              phaseRadRef.current = phaseRad;
-              setPhaseSliderRad(phaseRad);
-              phaseClock?.syncCommittedPhase(phaseRad);
+              phaseClock.clearLivePhase(phaseRad);
               const settleFrames =
                 frameIndex === 0 && (didChangeRepresentation || didChangeComponent) ? 3 : 2;
               await waitForAnimationFrames(settleFrames, animOptions.signal);
@@ -1550,9 +1486,7 @@ export function SpatialModeViewerPane({
           });
           downloadBlob(result.blob, result.filename);
         } finally {
-          phaseRadRef.current = prevPhase;
-          setPhaseSliderRad(prevPhase);
-          phaseClock?.syncCommittedPhase(prevPhase);
+          phaseClock.clearLivePhase(prevPhase);
           if (didChangeRepresentation) {
             setRepresentation(prevRepresentation);
           }
@@ -1567,7 +1501,7 @@ export function SpatialModeViewerPane({
     };
   }, [
     effectiveRepresentation,
-    exportIsSavedRealField,
+    isSavedRealField,
     exportQuantityId,
     isPlaying,
     mode,
@@ -1727,7 +1661,6 @@ export function SpatialModeViewerPane({
 
   const quantityId = activeQuantity?.id ?? primaryRef?.quantityId ?? "m";
   const canonicalUnit = activeQuantity?.unit ?? "1";
-  const isSavedRealField = primaryRef?.sourceKind === "saved-field";
   const effectiveViewerComponent: "direction" | "x" | "y" | "z" | "magnitude" =
     isScalarQuantity || effectiveRepresentation === "amplitude"
       ? "magnitude"
@@ -2008,7 +1941,7 @@ export function SpatialModeViewerPane({
                     <button
                       aria-label="Export 3D spatial view"
                       className="fm-spatial-viewer__seg-btn fm-spatial-viewer__action-btn"
-                      disabled={!geometry3D}
+                      disabled={!primaryResolved.data}
                       title="Export PNG, MP4/GIF animation, or 3D model (animated GLB, glTF, VTK)"
                       type="button"
                     >
@@ -2019,17 +1952,17 @@ export function SpatialModeViewerPane({
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
                     <DropdownMenuLabel>Export 3D view</DropdownMenuLabel>
-                    <DropdownMenuItem onSelect={() => setExportDialogMode("png")}>
+                    <DropdownMenuItem onSelect={() => openExportDialog("png")}>
                       <Camera aria-hidden="true" size={13} />
                       Export PNG (2D)…
                     </DropdownMenuItem>
                     {!isSavedRealField ? (
-                      <DropdownMenuItem onSelect={() => setExportDialogMode("animation")}>
+                      <DropdownMenuItem onSelect={() => openExportDialog("animation")}>
                         <Film aria-hidden="true" size={13} />
                         Export Animation (MP4, GIF)…
                       </DropdownMenuItem>
                     ) : null}
-                    <DropdownMenuItem onSelect={() => setExportDialogMode("3d")}>
+                    <DropdownMenuItem onSelect={() => openExportDialog("3d")}>
                       <Box aria-hidden="true" size={13} />
                       Export 3D model (animated GLB, glTF, VTK)…
                     </DropdownMenuItem>
@@ -2078,18 +2011,18 @@ export function SpatialModeViewerPane({
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
                     <DropdownMenuLabel>Export spatial view</DropdownMenuLabel>
-                    <DropdownMenuItem onSelect={() => setExportDialogMode("png")}>
+                    <DropdownMenuItem onSelect={() => openExportDialog("png")}>
                       <Camera aria-hidden="true" size={13} />
                       Export PNG (2D)…
                     </DropdownMenuItem>
                     {!isSavedRealField ? (
-                      <DropdownMenuItem onSelect={() => setExportDialogMode("animation")}>
+                      <DropdownMenuItem onSelect={() => openExportDialog("animation")}>
                         <Film aria-hidden="true" size={13} />
                         Export Animation (MP4, GIF)…
                       </DropdownMenuItem>
                     ) : null}
                     {primaryResolved.data ? (
-                      <DropdownMenuItem onSelect={() => setExportDialogMode("3d")}>
+                      <DropdownMenuItem onSelect={() => openExportDialog("3d")}>
                         <Box aria-hidden="true" size={13} />
                         Export 3D model (animated GLB, glTF, VTK)…
                       </DropdownMenuItem>
@@ -2239,68 +2172,87 @@ export function SpatialModeViewerPane({
               )}
             </div>
           </div>
-        ) : mode === "2d" && planar2DInputs ? (
+        ) : mode === "2d" && primarySlice ? (
           <>
             <div
               className="fm-spatial-viewer__stage"
               ref={roiStageRef}
               style={{ position: "relative" }}
             >
-              <StandalonePlanarFieldViewer
-                bounds={planar2DInputs.bounds}
-                canonicalUnit={canonicalUnit}
-                colorbarFloatingCorner={spatialViz.colorbarFloatingCorner}
-                colorbarLayout={spatialViz.colorbarLayout}
-                colorbarVisible={spatialViz.colorbarVisible}
-                colormap={effectiveColormap}
-                component={effectiveViewerComponent}
-                mask={planar2DInputs.mask}
-                plane={plane}
-                quantityId={quantityId}
-                rangeMax={viewerRangeProps.rangeMax}
-                rangeMin={viewerRangeProps.rangeMin}
-                rangeMode={viewerRangeProps.rangeMode}
-                rangeOverride={viewerRangeProps.rangeOverride}
-                rasterOpacity={spatialViz.rasterOpacity}
-                resolution={planar2DInputs.resolution}
-                sampleIdentity={planar2DInputs.sampleIdentity}
-                scalar={planar2DInputs.scalar}
-                showArrows={showArrows}
-                showColor={spatialViz.showColor}
-                showContours={showNodes}
-                showStreamlines={!isScalarQuantity && spatialViz.showStreamlines}
-                sliceCoordinate={planar2DInputs.sliceCoordinate}
-                targetLabel={titleLabel}
-                vectorBudget={spatialViz.vectorBudget}
-                vectorScale={spatialViz.vectorScale}
-                vectorStyle={{
-                  color: spatialViz.vectorMonochromeColor,
-                  colorMode: spatialViz.vectorColorMode,
-                  lengthMode: spatialViz.vectorLengthMode,
-                  opacity: spatialViz.vectorOpacity,
-                  thickness: spatialViz.vectorThickness,
-                }}
-                worldVectors={planar2DInputs.worldVectors}
-                onColorbarHide={() =>
-                  store.patchSpatialVisualization({ colorbarVisible: false })
-                }
-                onColorbarLayoutChange={(nextLayout) =>
-                  store.patchSpatialVisualization({
-                    colorbarVisible: true,
-                    colorbarLayout: nextLayout,
-                  })
-                }
-                onColormapChange={(nextColormap) =>
-                  store.patchSpatialVisualization({ colormap: nextColormap })
-                }
-                onRangeChange={(next) =>
-                  store.patchSpatialVisualization({
-                    rangeMode: next.mode,
-                    rangeMin: next.min,
-                    rangeMax: next.max,
-                  })
-                }
-              />
+              <LivePhasePlanarField
+                clock={phaseClock}
+                m0Dir={primaryResolved.data.m0Dir}
+                projection={projection}
+                range={rangeSelection}
+                sampleKey={`${primaryRef?.id ?? "field"}:${plane}:${sliceFraction.toFixed(3)}:${effectiveRepresentation}:${effectiveComponent ?? "auto"}`}
+                slice={primarySlice}
+              >
+                {(inputs, viewerRangeProps) => (
+                  <StandalonePlanarFieldViewer
+                    bounds={inputs.bounds}
+                    canonicalUnit={canonicalUnit}
+                    colorbarFloatingCorner={spatialViz.colorbarFloatingCorner}
+                    colorbarLayout={spatialViz.colorbarLayout}
+                    colorbarVisible={spatialViz.colorbarVisible}
+                    colormap={effectiveColormap}
+                    component={effectiveViewerComponent}
+                    fieldOverlayContent={
+                      overlayModel2D ? (
+                        <PlanarTextureOverlay
+                          model={overlayModel2D}
+                          viewportBoundsUvM={inputs.bounds}
+                        />
+                      ) : null
+                    }
+                    mask={inputs.mask}
+                    plane={plane}
+                    quantityId={quantityId}
+                    rangeMax={viewerRangeProps.rangeMax}
+                    rangeMin={viewerRangeProps.rangeMin}
+                    rangeMode={viewerRangeProps.rangeMode}
+                    rangeOverride={viewerRangeProps.rangeOverride}
+                    rasterOpacity={spatialViz.rasterOpacity}
+                    resolution={inputs.resolution}
+                    sampleIdentity={inputs.sampleIdentity}
+                    scalar={inputs.scalar}
+                    showArrows={showArrows}
+                    showColor={spatialViz.showColor}
+                    showContours={showNodes}
+                    showStreamlines={!isScalarQuantity && spatialViz.showStreamlines}
+                    sliceCoordinate={inputs.sliceCoordinate}
+                    targetLabel={titleLabel}
+                    vectorBudget={spatialViz.vectorBudget}
+                    vectorScale={spatialViz.vectorScale}
+                    vectorStyle={{
+                      color: spatialViz.vectorMonochromeColor,
+                      colorMode: spatialViz.vectorColorMode,
+                      lengthMode: spatialViz.vectorLengthMode,
+                      opacity: spatialViz.vectorOpacity,
+                      thickness: spatialViz.vectorThickness,
+                    }}
+                    worldVectors={inputs.worldVectors}
+                    onColorbarHide={() =>
+                      store.patchSpatialVisualization({ colorbarVisible: false })
+                    }
+                    onColorbarLayoutChange={(nextLayout) =>
+                      store.patchSpatialVisualization({
+                        colorbarVisible: true,
+                        colorbarLayout: nextLayout,
+                      })
+                    }
+                    onColormapChange={(nextColormap) =>
+                      store.patchSpatialVisualization({ colormap: nextColormap })
+                    }
+                    onRangeChange={(next) =>
+                      store.patchSpatialVisualization({
+                        rangeMode: next.mode,
+                        rangeMin: next.min,
+                        rangeMax: next.max,
+                      })
+                    }
+                  />
+                )}
+              </LivePhasePlanarField>
               {roiBrushingEnabled &&
               roiBrushArmed &&
               onRoiBoxSelect &&
@@ -2430,77 +2382,87 @@ export function SpatialModeViewerPane({
               </div>
             ) : null}
           </>
-        ) : mode === "3d" && geometry3D ? (
+        ) : mode === "3d" ? (
           <ContextMenu modal={false}>
             <ContextMenuTrigger asChild>
               <Spatial3DContextStage className="fm-spatial-viewer__stage">
-                <StandaloneFieldViewport3D
-                  amplitudeAlpha={spatialViz.amplitudeAlpha3D}
-                  cameraResetNonce={cameraResetNonce}
-                  canonicalUnit={canonicalUnit}
-                  clipAxis={clipAxis}
-                  clipEnabled={clipEnabled}
-                  clipFlipped={spatialViz.clipFlipped}
-                  clipPositionPercent={spatialViz.clipPositionPercent}
-                  colorbarFloatingCorner={spatialViz.colorbarFloatingCorner}
-                  colorbarLayout={spatialViz.colorbarLayout}
-                  colorbarVisible={spatialViz.colorbarVisible}
-                  colormap={effectiveColormap}
-                  component={effectiveViewerComponent}
-                  geometry={geometry3D}
-                  qualityProfile={spatialViz.qualityProfile3D}
-                  quantityId={quantityId}
-                  rangeMax={viewerRangeProps.rangeMax}
-                  rangeMin={viewerRangeProps.rangeMin}
-                  rangeMode={viewerRangeProps.rangeMode}
-                  rangeOverride={viewerRangeProps.rangeOverride}
-                  rasterOpacity={spatialViz.rasterOpacity}
-                  renderMode={spatialViz.renderMode3D}
-                  showArrows={showArrows}
-                  showColor={spatialViz.showColor}
-                  surfaceRenderStyle={spatialViz.surfaceRenderStyle3D}
-                  targetLabel={titleLabel}
-                  vectorBudget={spatialViz.vectorBudget}
-                  vectorColorMode={spatialViz.vectorColorMode}
-                  vectorLengthMode={spatialViz.vectorLengthMode}
-                  vectorMonochromeColor={spatialViz.vectorMonochromeColor}
-                  vectorOpacity={spatialViz.vectorOpacity}
-                  vectorScale={spatialViz.vectorScale}
-                  vectorThickness={spatialViz.vectorThickness}
-                  onColorbarHide={() =>
-                    store.patchSpatialVisualization({ colorbarVisible: false })
-                  }
-                  onColorbarLayoutChange={(nextLayout) =>
-                    store.patchSpatialVisualization({
-                      colorbarVisible: true,
-                      colorbarLayout: nextLayout,
-                    })
-                  }
-                  onColormapChange={(nextColormap) =>
-                    store.patchSpatialVisualization({ colormap: nextColormap })
-                  }
-                  onRangeChange={(next) =>
-                    store.patchSpatialVisualization({
-                      rangeMode: next.mode,
-                      rangeMin: next.min,
-                      rangeMax: next.max,
-                    })
-                  }
-                />
+                <LivePhaseField3D
+                  clock={phaseClock}
+                  field={primaryResolved.data}
+                  projection={projection}
+                  range={rangeSelection}
+                >
+                  {(geometry, viewerRangeProps) => (
+                    <StandaloneFieldViewport3D
+                      amplitudeAlpha={spatialViz.amplitudeAlpha3D}
+                      cameraResetNonce={cameraResetNonce}
+                      canonicalUnit={canonicalUnit}
+                      clipAxis={clipAxis}
+                      clipEnabled={clipEnabled}
+                      clipFlipped={spatialViz.clipFlipped}
+                      clipPositionPercent={spatialViz.clipPositionPercent}
+                      colorbarFloatingCorner={spatialViz.colorbarFloatingCorner}
+                      colorbarLayout={spatialViz.colorbarLayout}
+                      colorbarVisible={spatialViz.colorbarVisible}
+                      colormap={effectiveColormap}
+                      component={effectiveViewerComponent}
+                      geometry={geometry}
+                      qualityProfile={spatialViz.qualityProfile3D}
+                      quantityId={quantityId}
+                      rangeMax={viewerRangeProps.rangeMax}
+                      rangeMin={viewerRangeProps.rangeMin}
+                      rangeMode={viewerRangeProps.rangeMode}
+                      rangeOverride={viewerRangeProps.rangeOverride}
+                      rasterOpacity={spatialViz.rasterOpacity}
+                      renderMode={spatialViz.renderMode3D}
+                      showArrows={showArrows}
+                      showColor={spatialViz.showColor}
+                      surfaceRenderStyle={spatialViz.surfaceRenderStyle3D}
+                      targetLabel={titleLabel}
+                      textureOverlay={overlayModel3D}
+                      vectorBudget={spatialViz.vectorBudget}
+                      vectorColorMode={spatialViz.vectorColorMode}
+                      vectorLengthMode={spatialViz.vectorLengthMode}
+                      vectorMonochromeColor={spatialViz.vectorMonochromeColor}
+                      vectorOpacity={spatialViz.vectorOpacity}
+                      vectorScale={spatialViz.vectorScale}
+                      vectorThickness={spatialViz.vectorThickness}
+                      onColorbarHide={() =>
+                        store.patchSpatialVisualization({ colorbarVisible: false })
+                      }
+                      onColorbarLayoutChange={(nextLayout) =>
+                        store.patchSpatialVisualization({
+                          colorbarVisible: true,
+                          colorbarLayout: nextLayout,
+                        })
+                      }
+                      onColormapChange={(nextColormap) =>
+                        store.patchSpatialVisualization({ colormap: nextColormap })
+                      }
+                      onRangeChange={(next) =>
+                        store.patchSpatialVisualization({
+                          rangeMode: next.mode,
+                          rangeMin: next.min,
+                          rangeMax: next.max,
+                        })
+                      }
+                    />
+                  )}
+                </LivePhaseField3D>
               </Spatial3DContextStage>
             </ContextMenuTrigger>
             <ContextMenuContent>
-              <ContextMenuItem onSelect={() => setExportDialogMode("png")}>
+              <ContextMenuItem onSelect={() => openExportDialog("png")}>
                 <Camera aria-hidden="true" size={14} />
                 Export PNG (2D)…
               </ContextMenuItem>
               {!isSavedRealField ? (
-                <ContextMenuItem onSelect={() => setExportDialogMode("animation")}>
+                <ContextMenuItem onSelect={() => openExportDialog("animation")}>
                   <Film aria-hidden="true" size={14} />
                   Export Animation (MP4, GIF)…
                 </ContextMenuItem>
               ) : null}
-              <ContextMenuItem onSelect={() => setExportDialogMode("3d")}>
+              <ContextMenuItem onSelect={() => openExportDialog("3d")}>
                 <Box aria-hidden="true" size={14} />
                 Export 3D model (animated GLB)…
               </ContextMenuItem>
@@ -2529,17 +2491,7 @@ export function SpatialModeViewerPane({
               {isPlaying ? <Pause aria-hidden="true" size={11} /> : <Play aria-hidden="true" size={11} />}
               <span>φ</span>
             </button>
-            <input
-              aria-label="Harmonic phase"
-              className="fm-spatial-viewer__slider"
-              max={Math.PI * 2}
-              min={0}
-              onChange={(e) => handlePhaseSliderChange(Number(e.target.value))}
-              step={0.05}
-              type="range"
-              value={phaseSliderRad}
-            />
-            <span>{formatPhaseDegrees(phaseSliderRad)}</span>
+            <LivePhaseSlider clock={phaseClock} onChange={handlePhaseSliderChange} />
           </div>
         ) : null}
 

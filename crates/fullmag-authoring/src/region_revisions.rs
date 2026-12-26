@@ -81,6 +81,15 @@ pub fn classify_region_realization_impact(
         impact.topology = true;
     }
 
+    // The same mesh carries a different set of magnetic coefficients.
+    if before.study.fem_magnetization_order.unwrap_or(1)
+        != after.study.fem_magnetization_order.unwrap_or(1)
+    {
+        impact.membership = true;
+        impact.coefficients = true;
+        impact.initial_state = true;
+    }
+
     if before.materials != after.materials {
         impact.coefficients = true;
     }
@@ -300,6 +309,24 @@ mod tests {
         let mut region_name = scene();
         region_name.objects[0].regions[0].name = "Renamed core".to_string();
         assert!(classify_region_realization_impact(&scene(), &region_name).is_empty());
+    }
+
+    #[test]
+    fn magnetic_order_invalidates_fields_but_reuses_geometry() {
+        let before = scene();
+        let mut after = before.clone();
+        after.study.fem_magnetization_order = Some(1);
+        assert!(classify_region_realization_impact(&before, &after).is_empty());
+        after.study.fem_magnetization_order = Some(2);
+        assert_eq!(
+            classify_region_realization_impact(&before, &after),
+            RegionRealizationImpact {
+                topology: false,
+                membership: true,
+                coefficients: true,
+                initial_state: true,
+            }
+        );
     }
 
     #[test]

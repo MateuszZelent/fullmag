@@ -128,6 +128,7 @@ struct ElastodynamicsDeviceWorkspace;
 } // namespace elastodynamics
 
 struct Context;
+struct DistributedFFT2D;
 
 enum class GpuTransportStageRole { Rhs, EndpointCandidate };
 
@@ -282,6 +283,9 @@ struct DeviceMultilayerLayer {
 };
 
 struct DeviceMultilayerMtjIecInterface {
+    // Optional resident per-overlap coefficients for the energy reduction.
+    double *pair_j1 = nullptr;
+    double *pair_j2 = nullptr;
     uint32_t lower_layer_index = 0;
     uint32_t upper_layer_index = 0;
     uint64_t pair_count = 0;
@@ -568,6 +572,10 @@ struct Context {
     bool has_region_mask = false;
     bool has_demag_tensor_kernel = false;
     bool thin_film_2d_demag = false;
+    // Private fixed-step Heun opt-in. Released before any primary FFT storage.
+    DistributedFFT2D *distributed_fft_2d = nullptr;
+    uint64_t distributed_fft_evaluations = 0;
+    int distributed_fft_peer_pairs = 0;
     // Active magnetic Z-slab [demag_z_min, demag_z_min + demag_z_span) when
     // all nonzero magnetic moments reside in a strict contiguous Z subset.
     bool demag_z_slab_active = false;
@@ -660,6 +668,7 @@ struct Context {
     double current_dt = 1e-13;   // Current timestep for thermal sigma computation
     double trial_dt = 0.0;       // Internal attempt dt; never authoritative/public
     uint64_t thermal_seed = 0;   // Resolved counter-based Brown-noise seed
+    uint64_t thermal_interval_offset = 0;
 
     // Zhang-Li STT (CIP)
     bool has_zhang_li_stt = false;
@@ -909,6 +918,9 @@ struct Context {
     DeviceVectorField gpu_transport_pre_step_abm_f_n;
     DeviceVectorField gpu_transport_pre_step_abm_f_n1;
     DeviceVectorField gpu_transport_pre_step_abm_f_n2;
+    // ABM history rotates field handles after a successful trial. Retain the
+    // original handles for rollback; the history data remains untouched.
+    DeviceVectorField gpu_transport_pre_step_abm_handles[4]{};
     bool gpu_transport_pre_step_m_valid = false;
     // The nonlinear/Verlet integrator owns this snapshot. Only the matching
     // transaction may restore it after a late failure.
@@ -1858,14 +1870,8 @@ inline bool context_step_transaction_payload_bytes(
             cell_count, scalar_bytes, payload_bytes)) {
         return false;
     }
-    if (include_abm_history) {
-        constexpr uint64_t captured_vector_fields = 4;
-        if (payload_bytes >
-            std::numeric_limits<uint64_t>::max() / captured_vector_fields) {
-            return false;
-        }
-        payload_bytes *= captured_vector_fields;
-    }
+    // ABM3 history is retained by handle rotation and requires no D2D copy.
+    (void)include_abm_history;
     out_bytes = payload_bytes;
     return true;
 }
@@ -3395,9 +3401,12 @@ inline void restore_m_from_tmp(Context &ctx) {
     const size_t bytes =
         static_cast<size_t>(ctx.cell_count) *
         (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE ? sizeof(double) : sizeof(float));
-    cudaMemcpy(ctx.m.x, ctx.tmp.x, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.m.y, ctx.tmp.y, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.m.z, ctx.tmp.z, bytes, cudaMemcpyDeviceToDevice);
+    const DeviceVectorField &original =
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3 && ctx.gpu_transport_pre_step_m_valid
+            ? ctx.gpu_transport_pre_step_m : ctx.tmp;
+    cudaMemcpy(ctx.m.x, original.x, bytes, cudaMemcpyDeviceToDevice);
+    cudaMemcpy(ctx.m.y, original.y, bytes, cudaMemcpyDeviceToDevice);
+    cudaMemcpy(ctx.m.z, original.z, bytes, cudaMemcpyDeviceToDevice);
 }
 
 namespace elastodynamics {
@@ -3762,7 +3771,9 @@ bool context_configure_multilayer_mtj_v1(
     uint32_t eb_count,
     const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
     uint32_t ipma_count,
-    bool &out_abi_error);
+    bool &out_abi_error,
+    const double *pair_j1 = nullptr,
+    const double *pair_j2 = nullptr);
 
 /// Slice M1.2A+B multilayer MTJ transport, circuit, STT, VCMA, and Oersted entrypoints.
 bool context_configure_multilayer_mtj_transport_v1(

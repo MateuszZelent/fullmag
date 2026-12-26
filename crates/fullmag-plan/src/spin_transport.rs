@@ -2146,15 +2146,21 @@ fn resolve_fem_tier2_broken_h1_spin_transport(
             .unwrap_or(ferromagnet_side.object_id.as_str());
         let n_sel = normal_surface
             .as_ref()
-            .map(|s| s.surface_id.as_str())
+            .map(mixing_pair_selector)
             .unwrap_or("auto");
         let f_sel = ferromagnet_surface
             .as_ref()
-            .map(|s| s.surface_id.as_str())
+            .map(mixing_pair_selector)
             .unwrap_or("auto");
-        let (marker, flipped) =
+        // A v3 certificate enumerates body pairs only among magnetic regions.
+        // Preserve the full contact check when the normal side is listed there.
+        let normal_is_magnetic = cert.magnetic_regions.iter().any(|r| r.object_id == n_obj);
+        let (marker, flipped) = if normal_is_magnetic || cert.body_pair_contact(n_obj, f_obj).is_some() {
             crate::mtj::resolve_v3_pair_interface(cert, n_obj, f_obj, n_sel, f_sel, id)
-                .map_err(|err| vec![err])?;
+        } else {
+            crate::mtj::resolve_v3_paired_marker(cert, n_obj, f_obj, n_sel, f_sel, id)
+        }
+        .map_err(|err| vec![err])?;
         if marker.pairing_kind != "split_coincident_pair" {
             return Err(vec![format!(
                 "{prefix} mixing interface '{id}' requires split_coincident_pair marker, got '{}'",
@@ -2499,6 +2505,19 @@ fn resolve_layer_z_facing_pair_cells(
         ));
     }
     Ok((lower_cells, upper_cells, face_areas))
+}
+
+// Spin transport also accepts signed axes. Keep the IEC selector vocabulary
+// strict and let the shared v3 resolver verify the outward cap directions.
+fn mixing_pair_selector(surface: &fullmag_ir::SurfaceRefIR) -> &str {
+    if surface.surface_id.trim().eq_ignore_ascii_case("auto") {
+        return "auto";
+    }
+    match resolve_surface_face_selector(surface) {
+        Some((2, true)) => "top",
+        Some((2, false)) => "bottom",
+        _ => surface.surface_id.as_str(),
+    }
 }
 
 fn resolve_surface_face_selector(surface: &fullmag_ir::SurfaceRefIR) -> Option<(u8, bool)> {

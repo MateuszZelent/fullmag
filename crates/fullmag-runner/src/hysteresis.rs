@@ -9336,6 +9336,7 @@ fn execute_settle_step_at_field_with_options(
                 if temp_k > 0.0 {
                     mutated_fdm.temperature = Some(temp_k);
                     mutated_fdm.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                        runtime_stream: None,
                         policy: fullmag_ir::SeedPolicy::Fixed,
                         seed: Some(seed),
                     });
@@ -9485,6 +9486,7 @@ fn execute_settle_step_at_field_with_options(
                 if temp_k > 0.0 {
                     mutated_fem.temperature = Some(temp_k);
                     mutated_fem.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                        runtime_stream: None,
                         policy: fullmag_ir::SeedPolicy::Fixed,
                         seed: Some(seed),
                     });
@@ -9687,6 +9689,7 @@ fn execute_settle_step_at_field_with_options(
                 if temp_k > 0.0 {
                     mutated_ml.temperature = Some(temp_k);
                     mutated_ml.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                        runtime_stream: None,
                         policy: fullmag_ir::SeedPolicy::Fixed,
                         seed: Some(seed),
                     });

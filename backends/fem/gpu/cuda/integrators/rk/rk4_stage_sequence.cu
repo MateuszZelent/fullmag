@@ -12,6 +12,7 @@
 #include "gpu/cuda/integrators/rk/rk4_stage_sequence.hpp"
 
 #include "context.hpp"
+#include "core/fem_rk_stage_time.hpp"
 #include "gpu/cuda/constraints/frozen_spins.cuh"
 #include "gpu/cuda/fields/vector_field_kernels.hpp"
 #include "gpu/cuda/integrators/rk/rk_rhs_runtime.hpp"
@@ -94,7 +95,7 @@ bool gpu_rk_run_rk4_stage_sequence(
             n,
             ctx.state.current_time + 0.5 * active_dt,
             "launch GPU RK stage-2 h_eff accumulation",
-            reason)) {
+            reason, false, rk_incoming_stage(ctx, active_dt, 0.5))) {
         gpu.rk.fsal_valid = false;
         return false;
     }
@@ -137,9 +138,9 @@ bool gpu_rk_run_rk4_stage_sequence(
             gpu.rk.k[3],
             stream,
             n,
-            ctx.state.current_time + active_dt,
+            rk_stage_time(ctx, active_dt),
             "launch GPU RK stage-3 h_eff accumulation",
-            reason)) {
+            reason, false, true)) {
         gpu.rk.fsal_valid = false;
         return false;
     }

@@ -88,6 +88,7 @@ _STUDY_FIELDS = frozenset(
         "execution_layers",
         "compute_resources",
         "fem_demag_solver_policy",
+        "fem_magnetization_order",
         "fem_bb_preconditioner",
         "fem_demag_accuracy_contract",
         "exchange_enabled",
@@ -595,10 +596,12 @@ def _reject_unlowered_scene_fields(scene: Mapping[str, object]) -> None:
         mesh_interfaces = study.get("mesh_interfaces", [])
         if not isinstance(mesh_interfaces, list):
             raise ValueError("SceneDocument.study.mesh_interfaces must be a list")
-        if mesh_interfaces:
+        if any(not isinstance(item, Mapping) or not all(item.get(k) for k in (
+            "interface_id", "owner_a", "owner_b", "config"
+        )) for item in mesh_interfaces):
             raise ValueError(
-                "scene_document_mesh_interfaces_not_supported: "
-                "study.mesh_interfaces cannot be lowered to canonical Python yet"
+                "scene_document_mesh_interfaces_not_supported: each interface requires "
+                "an ID, two owners and a sizing policy"
             )
 
         table_autosave = study.get("table_autosave")

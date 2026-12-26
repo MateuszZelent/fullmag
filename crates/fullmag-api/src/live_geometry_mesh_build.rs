@@ -21,7 +21,8 @@ use serde_json::{json, Map, Value};
 
 use crate::error::ApiError;
 use crate::router_v2::handlers::simulation::commands::{
-    scene_object_geometry_entry, scene_per_geometry_mesh_options, study_universe_for_problem_patch,
+    canonical_mesh_policy_snapshot, scene_object_geometry_entry, scene_per_geometry_mesh_options,
+    study_universe_for_problem_patch,
 };
 use crate::types::{
     ActiveGeometryMeshBuildHandle, AppState, CommandCompletionState, CommandLifecycleState,
@@ -273,6 +274,18 @@ fn shared_domain_mesh_options(
         ));
     };
     options.retain(|_, value| !matches!(value, Value::String(text) if text.trim().is_empty()));
+    // SceneDocument carries editable canonical values beside compatibility
+    // aliases. As in direct_problem._first_non_empty, use the authored value
+    // before lowering to a mesh workflow (where conflicting keys are illegal).
+    for (canonical, alias) in [
+        ("maximum_element_size", "hmax"),
+        ("minimum_element_size", "hmin"),
+        ("maximum_element_growth_rate", "growth_rate"),
+    ] {
+        if options.contains_key(canonical) {
+            options.remove(alias);
+        }
+    }
     for key in TEXT_NUMERIC_POLICY_KEYS {
         let Some(Value::String(text)) = options.get(key).cloned() else {
             continue;
@@ -429,15 +442,130 @@ fn automatic_mesh_scene_input(scene: &SceneDocument) -> Result<Value, ApiError> 
     Ok(Value::Object(out))
 }
 
-/// Scene lowering for the mesher; geometry names are the immutable object ids.
-pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value, ApiError> {
+pub(crate) fn cad_material_ids(scene: &SceneDocument) -> Value {
+    Value::Object(fullmag_authoring::scene_solve_objects(scene)
+        .map(|object| (object.id.clone(), json!(object.material_ref)))
+        .collect())
+}
+
+/// Only active CAD policies depend on interfaces between material owners.
+pub(crate) fn has_cad_selection(scene: &SceneDocument) -> bool {
+    fullmag_authoring::scene_solve_objects(scene).any(|object| {
+        object.object_mesh.as_ref().or(object.mesh_override.as_ref()).is_some_and(|policy| {
+            policy.size_fields.iter().any(|field| {
+                field.kind == "LocalRule" && field.params["enabled"] == true
+                    && field.params["target"]["kind"] == "cad"
+            })
+        })
+    })
+}
+
+/// The catalogue and Build share geometry, transforms, region ownership and lowering.
+struct SceneGeometryInputs {
+    geometries: Vec<fullmag_ir::GeometryEntryIR>,
+    geometry_object_ids: Map<String, Value>,
+    object_regions: Vec<Value>,
+}
+
+pub(crate) fn cad_region_material(region: &fullmag_authoring::SceneObjectRegion) -> bool {
+    region.enabled
+        && region.realization_policy == fullmag_authoring::SceneRegionRealizationPolicy::Conformal
+        && !region.material_overrides.is_empty()
+}
+
+fn scene_geometry_inputs(
+    scene: &SceneDocument,
+    include_cad_materials: bool,
+) -> Result<SceneGeometryInputs, ApiError> {
     let mut geometries = Vec::new();
     let mut geometry_object_ids = Map::new();
+    let mut object_regions = Vec::new();
     for object in fullmag_authoring::scene_solve_objects(scene) {
         geometries.push(scene_object_geometry_entry(object, &object.id)?);
-        geometry_object_ids.insert(object.id.clone(), Value::String(object.id.clone()));
+        if geometry_object_ids.insert(object.id.clone(), json!(object.id)).is_some() {
+            return Err(ApiError::bad_request(format!("Duplicate CAD owner '{}'", object.id)));
+        }
+        for region in &object.regions {
+            if !region.owner_object.is_empty() && region.owner_object != object.id {
+                return Err(ApiError::bad_request(format!(
+                    "Mesh region '{}' belongs to '{}', expected '{}'.",
+                    region.region_id, region.owner_object, object.id
+                )));
+            }
+            let mut input = json!({
+                "region_id": region.region_id,
+                "owner_object": object.id,
+                "owner_geometry_name": object.id,
+                "shape": region.shape,
+                "frame": region.frame,
+                "enabled": region.enabled,
+                "priority": region.priority,
+                "mesh_policy": region.mesh_policy,
+                "realization_policy": region.realization_policy,
+            });
+            if include_cad_materials && cad_region_material(region) {
+                input["material_overrides"] = json!(region.material_overrides);
+            }
+            object_regions.push(input);
+        }
     }
-    let mut options = shared_domain_mesh_options(&scene.study.shared_domain_mesh)?;
+    Ok(SceneGeometryInputs { geometries, geometry_object_ids, object_regions })
+}
+
+/// Inspection can proceed even when an existing mesh rule needs rebinding.
+pub(crate) fn cad_catalog_payload(
+    scene: &SceneDocument,
+    include_references: bool,
+) -> Result<Value, ApiError> {
+    let SceneGeometryInputs { geometries, geometry_object_ids, mut object_regions } =
+        scene_geometry_inputs(scene, true)?;
+    // Inspect each non-solver body in its own OCC model. Adding a carrier to the
+    // main fragment operation would create fictitious contacts and change IDs.
+    let mut references = Vec::new();
+    if include_references {
+        for object in scene.objects.iter().filter(|object| object.role != "magnet") {
+            let geometry = scene_object_geometry_entry(object, &object.id)?;
+            references.push(json!({
+                "geometries": [geometry],
+                "geometry_object_ids": BTreeMap::from([(&object.id, &object.id)]),
+                "geometry_material_ids": BTreeMap::from([(&object.id, &object.material_ref)]),
+            }));
+        }
+    }
+    if geometries.is_empty() && references.is_empty() {
+        return Err(ApiError::bad_request("The active scene contains no CAD bodies"));
+    }
+    object_regions.retain(|region| region["enabled"] == true && region["realization_policy"] == "conformal");
+    Ok(json!({
+        "geometries": geometries,
+        "geometry_object_ids": geometry_object_ids,
+        "geometry_material_ids": cad_material_ids(scene),
+        "reference_catalogs": references,
+        "object_regions": object_regions,
+        "declared_universe": study_universe_for_problem_patch(scene)?,
+    }))
+}
+
+/// Scene lowering for the mesher; geometry names are the immutable object ids.
+pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value, ApiError> {
+    fullmag_authoring::validate_local_mesh_rules(scene)
+        .map_err(|error| ApiError::bad_request(error.message))?;
+    let SceneGeometryInputs { geometries, geometry_object_ids, object_regions } =
+        scene_geometry_inputs(scene, has_cad_selection(scene))?;
+    let policy = scene.study.authored_shared_domain_mesh();
+    let mut options = shared_domain_mesh_options(&policy)?;
+    if policy.periodic_pair_ids.is_empty() {
+        if let Some(Some(pbc)) = &scene.study.pbc {
+            let pairs = ["x_faces", "y_faces", "z_faces"]
+                .into_iter()
+                .zip(pbc.axes)
+                .filter_map(|(id, axis)| (axis == fullmag_ir::AxisBoundary::Periodic).then_some(id))
+                .collect::<Vec<_>>();
+            if !pairs.is_empty() {
+                options.insert("periodic_pair_ids".into(), json!(pairs));
+            }
+        }
+    }
     let per_geometry = match scene_per_geometry_mesh_options(scene)? {
         Some(Value::Array(entries)) => entries,
         _ => Vec::new(),
@@ -453,21 +581,43 @@ pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value,
         "mesh_name": MESH_NAME,
         "mesh_options": options,
     });
+    if has_cad_selection(scene) {
+        payload["geometry_material_ids"] = cad_material_ids(scene);
+    }
     if scene_has_automatic_mesh(scene) {
         let automatic_scene = automatic_mesh_scene_input(scene)?;
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("automatic_scene".to_string(), automatic_scene);
+        }
+    } else {
+        if !object_regions.is_empty() {
+            payload["object_regions"] = Value::Array(object_regions);
+        }
+        if !scene.study.mesh_interfaces.is_empty() {
+            payload["mesh_interfaces"] = json!(scene.study.mesh_interfaces);
         }
     }
     Ok(payload)
 }
 
 fn mesh_input_sha256(scene: &SceneDocument, payload: &Value) -> String {
-    fullmag_session::canonical_json_sha256(&json!({
+    let mut input = json!({
         "schema_version": GEOMETRY_INPUT_BINDING_SCHEMA,
         "payload": payload,
         "authored_topology": crate::scene_mesh_signature(scene),
-    }))
+    });
+    // Match Python's _fem_shared_domain_cache_document for local CAD rules.
+    if has_cad_selection(scene) {
+        input["cad_selection_policy"] = json!("owner_sizing.v3");
+    }
+    // Keep this discriminator aligned with Python's _region_geometry_cache_contract.
+    if scene.objects.iter().flat_map(|object| &object.regions).any(|region| {
+        region.enabled && (region.mesh_policy.is_some()
+            || region.realization_policy == fullmag_authoring::SceneRegionRealizationPolicy::Conformal)
+    }) {
+        input["region_field_geometry"] = json!("rigid_finite.v1");
+    }
+    fullmag_session::canonical_json_sha256(&input)
 }
 
 fn geometry_input_binding(mesh: &fullmag_runner::FemMeshPayload, input_sha256: &str) -> Value {
@@ -823,7 +973,7 @@ pub(crate) fn bind_reused_geometry_to_inputs(
     Ok(true)
 }
 
-fn helper_error_message(stderr: &[u8]) -> String {
+pub(crate) fn helper_error_message(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     text.lines()
         .rev()
@@ -941,17 +1091,20 @@ struct GeometryMeshPublication {
 
 fn geometry_mesh_publication(
     output: GeometryMeshBuildOutput,
+    conformal_owners: &BTreeMap<String, String>,
     command_id: &str,
     source_scene_revision: u64,
     input_sha256: &str,
     previous_history: Vec<Value>,
     canonical_policy_snapshot: Value,
 ) -> Result<GeometryMeshPublication, ApiError> {
-    let (mesh, object_segments, mesh_parts) =
-        fullmag_plan::pack_geometry_only_shared_domain_mesh(&output.mesh, &output.region_markers)
-            .map_err(|reason| {
-            ApiError::unprocessable_with_code("geometry_mesh_packing_failed", reason)
-        })?;
+    let (mesh, object_segments, mesh_parts) = fullmag_plan::pack_geometry_only_domain_with_object_regions(
+        &output.mesh,
+        &output.region_markers,
+        &output.object_region_markers,
+        conformal_owners,
+    )
+    .map_err(|reason| ApiError::unprocessable_with_code("geometry_mesh_packing_failed", reason))?;
     let provenance = output.mesh_provenance.unwrap_or(Value::Null);
     let build_report = provenance
         .get("shared_domain_build_report")
@@ -967,12 +1120,26 @@ fn geometry_mesh_publication(
                 None
             }
         });
+    // Keep source-order evidence on the reusable asset. Only the displayed mesh
+    // and its workspace/history use packed indices.
+    let mut published_report = build_report.clone();
+    let mut statistics = output.mesh_statistics;
+    for stats in [
+        statistics.as_mut(),
+        published_report.as_mut().and_then(|report| report.mesh_statistics.as_mut()),
+    ].into_iter().flatten() {
+        fullmag_plan::rebind_ranked_cells(stats, &output.mesh, &mesh)
+            .map_err(|reason| ApiError::unprocessable_with_code("quality_index_mapping_failed", reason))?;
+    }
     let fem_mesh = fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(
         &mesh,
         &object_segments,
         &mesh_parts,
-        build_report.clone(),
+        published_report,
     );
+    if let Some(Value::Object(stats)) = statistics.as_mut() {
+        stats.insert("generation_id".into(), json!(fem_mesh.generation_id));
+    }
     let quality_summary = quality_summary(output.quality.as_ref());
     let (bounds_min, bounds_max) = mesh_bounds(&mesh);
     let build_id = format!("mesh:{command_id}");
@@ -991,6 +1158,8 @@ fn geometry_mesh_publication(
         "build_id": build_id,
         "status": "completed",
         "mesh_generation_id": fem_mesh.generation_id,
+        "size_field_count": provenance.pointer("/shared_domain_build_report/size_fields_realized")
+            .and_then(Value::as_array).map(Vec::len),
         "mesh_target": "study_domain",
         "mesh_reason": "geometry_only_build",
         "source_scene_revision": source_scene_revision,
@@ -1005,6 +1174,7 @@ fn geometry_mesh_publication(
     let mut history = previous_history;
     history.push(json!({
         "command_id": command_id,
+        "input_sha256": input_sha256,
         "build_id": build_id,
         "status": "completed",
         "mesh_generation_id": fem_mesh.generation_id,
@@ -1019,7 +1189,7 @@ fn geometry_mesh_publication(
         "source_scene_revision": source_scene_revision,
         "canonical_policy_snapshot": summary["canonical_policy_snapshot"],
         "mesh_provenance": provenance,
-        "mesh_statistics": output.mesh_statistics,
+        "mesh_statistics": statistics,
         "quality_data_artifact": output.quality_data_artifact,
     }));
     let mesh_workspace = json!({
@@ -1045,7 +1215,7 @@ fn geometry_mesh_publication(
         },
         "mesh_quality_summary": quality_summary,
         "quality_data_artifact": output.quality_data_artifact,
-        "mesh_statistics": output.mesh_statistics,
+        "mesh_statistics": statistics,
         "mesh_cost_report": {
             "node_count": mesh.nodes.len(),
             "element_count": mesh.cell_count(),
@@ -1486,17 +1656,7 @@ pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
     };
     let payload = geometry_only_mesh_payload(&scene)?;
     let input_sha256 = mesh_input_sha256(&scene, &payload);
-    let mut canonical_policy_snapshot = json!({
-        "universe": scene.study.universe_mesh.as_ref().or(scene.universe.as_ref()),
-        "shared_domain": scene.study.shared_domain_mesh,
-        "objects": payload["mesh_options"]["per_geometry"],
-    });
-    if let (Some(automatic), Some(snapshot_obj)) = (
-        scene.study.automatic_mesh.as_ref(),
-        canonical_policy_snapshot.as_object_mut(),
-    ) {
-        snapshot_obj.insert("automatic_mesh".to_string(), json!(automatic));
-    }
+    let canonical_policy_snapshot = canonical_mesh_policy_snapshot(&scene);
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::channel::<crate::script::PythonHelperProgress>(128);
     let progress_state = Arc::clone(state);
@@ -1567,8 +1727,17 @@ pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
             label: "Resource Publish".to_string(),
             message: "Publishing shared-domain mesh resource.".to_string(),
         });
+        let conformal_owners = fullmag_authoring::scene_solve_objects(&frozen_scene)
+            .flat_map(|object| {
+                object.regions.iter()
+                    .filter(|region| region.enabled && region.realization_policy
+                        == fullmag_authoring::SceneRegionRealizationPolicy::Conformal)
+                    .map(move |region| (region.region_id.clone(), object.id.clone()))
+            })
+            .collect();
         let mut publication = geometry_mesh_publication(
             output,
+            &conformal_owners,
             &build_command_id,
             source_scene_revision,
             &captured_input,
@@ -1823,13 +1992,234 @@ mod tests {
     }
 
     #[test]
+    fn geometry_mesh_publication_prefers_canonical_shared_limits_over_legacy_aliases() {
+        let policy = ScriptBuilderMeshState {
+            hmax: "1e-8".into(),
+            hmin: "5e-9".into(),
+            growth_rate: "2.0".into(),
+            maximum_element_size: Some("2e-9".into()),
+            minimum_element_size: Some("1e-9".into()),
+            maximum_element_growth_rate: Some("1.2".into()),
+            ..Default::default()
+        };
+        let options = shared_domain_mesh_options(&policy).unwrap();
+        assert_eq!(body_hmax(&options, &[], 1), Some(2e-9));
+        assert_eq!(options["minimum_element_size"], 1e-9);
+        assert_eq!(options["maximum_element_growth_rate"], 1.2);
+        for alias in ["hmax", "hmin", "growth_rate"] {
+            assert!(!options.contains_key(alias));
+        }
+    }
+
+    #[test]
+    fn cad_entities_payload_and_build_share_regions_transforms_and_material_bindings() {
+        let mut scene: SceneDocument = serde_json::from_value(json!({
+            "version":"scene.v2", "study":{"requested_backend":"fem"},
+            "objects":[{
+                "id":"a", "name":"Plate", "role":"magnet", "material_ref":"Ni",
+                "geometry":{"geometry_kind":"Box","geometry_params":{"size":[8e-8,6e-8,4e-8]}},
+                "regions":[{
+                    "owner_object":"a", "region_id":"core", "name":"Core", "frame":"object",
+                    "realization_policy":"conformal",
+                    "material_overrides":[{"parameter":"alpha", "value":{"kind":"constant", "value":0.04, "unit":"1"}}],
+                    "shape":{"kind":"box","size":[3e-8,3e-8,3e-8],"center":[0.,0.,0.]}
+                }],
+                "object_mesh":{"mode":"inherit","size_fields":[{"kind":"LocalRule","params":{
+                    "id":"near", "name":"Near", "frame":"object", "enabled":true,
+                    "hmax":2e-9, "transition":3e-9, "target":{
+                        "kind":"cad", "level":"boundary", "mode":"material",
+                        "include":[], "exclude":[], "angle_deg":30, "hmin":1e-9,
+                        "thickness":5e-9, "growth":1.2, "scope":"material"
+                    }
+                }}]}
+            }]
+        })).unwrap();
+        scene.objects[0].transform.translation = [1e-9, 0.0, 0.0];
+        let catalog = cad_catalog_payload(&scene, true).unwrap();
+        let build = geometry_only_mesh_payload(&scene).unwrap();
+        assert_eq!(catalog["object_regions"][0]["owner_geometry_name"], "a");
+        assert_eq!(catalog["geometry_material_ids"]["a"], "Ni");
+        assert_eq!(catalog["object_regions"][0]["material_overrides"][0]["parameter"], "alpha");
+        for key in ["geometries", "geometry_object_ids", "geometry_material_ids", "object_regions"] {
+            assert_eq!(catalog[key], build[key]);
+        }
+        // Reject older CAD bindings, including ones whose automatic
+        // selection omitted joins between distinct tangential faces.
+        let mut cad_only = scene.clone();
+        cad_only.objects[0].regions.clear();
+        for enabled in [true, false] {
+            cad_only.objects[0].object_mesh.as_mut().unwrap().size_fields[0].params["enabled"] =
+                json!(enabled);
+            let input = geometry_only_mesh_payload(&cad_only).unwrap();
+            let legacy = json!({
+                "schema_version": GEOMETRY_INPUT_BINDING_SCHEMA,
+                "payload": &input,
+                "authored_topology": crate::scene_mesh_signature(&cad_only),
+            });
+            let expected = if enabled {
+                let mut versioned = legacy.clone();
+                versioned["cad_selection_policy"] = json!("owner_sizing.v3");
+                versioned
+            } else {
+                legacy.clone()
+            };
+            let digest = mesh_input_sha256(&cad_only, &input);
+            assert_eq!(digest, fullmag_session::canonical_json_sha256(&expected));
+            assert_eq!(digest != fullmag_session::canonical_json_sha256(&legacy), enabled);
+            let mut previous = legacy;
+            if enabled {
+                previous["cad_selection_policy"] = json!("owner_sizing.v2");
+            }
+            assert_eq!(digest != fullmag_session::canonical_json_sha256(&previous), enabled);
+        }
+        let bound = crate::scene_mesh_signature(&scene);
+        let overrides = std::mem::take(&mut scene.objects[0].regions[0].material_overrides);
+        let signature = crate::scene_mesh_signature(&scene);
+        assert_ne!(bound, signature);
+        scene.objects[0].material_ref = "Py".into();
+        assert_ne!(signature, crate::scene_mesh_signature(&scene));
+        scene.objects[0].object_mesh = None;
+        let unbound = crate::scene_mesh_signature(&scene);
+        scene.objects[0].regions[0].material_overrides = overrides;
+        scene.objects[0].material_ref = "Ni".into();
+        assert!(geometry_only_mesh_payload(&scene).unwrap()["object_regions"][0]
+            .get("material_overrides").is_none());
+        assert_eq!(unbound, crate::scene_mesh_signature(&scene));
+    }
+
+    #[test]
+    fn geometry_mesh_publication_keeps_canonical_history_and_only_active_inherited_fields() {
+        let scene: SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "objects": [{
+                "id": "a", "name": "First", "role": "magnet", "material_ref": "",
+                "geometry": {"geometry_kind": "Sphere", "geometry_params": {"radius": 5e-8}},
+                "object_mesh": {
+                    "mode": "inherit", "maximum_element_size": "7e-9", "minimum_element_size": "3e-9",
+                    "size_fields": [{"kind": "LocalRule", "params": {
+                        "id": "tip", "name": "Tip", "frame": "object", "enabled": true,
+                        "hmax": 1e-9, "transition": 2e-9, "target": {"kind": "point", "center": [0., 0., 0.]}
+                    }}]
+                },
+                "regions": [{
+                    "region_id": "a:core", "name": "Core", "owner_object": "a",
+                    "shape": {"kind": "box", "size": [2e-8, 2e-8, 2e-8], "center": [0., 0., 0.]},
+                    "realization_policy": "conformal", "frame": "world",
+                    "mesh_policy": {"maximum_element_size": 5e-9},
+                    "material_transition": {"kind": "sharp"}
+                }]
+            }, {
+                "id": "b", "name": "Second", "role": "magnet", "material_ref": "",
+                "geometry": {"geometry_kind": "Sphere", "geometry_params": {"radius": 1e-8}}
+            }],
+            "study": {"mesh_interfaces": [{
+                "interface_id": "ab", "owner_a": "a", "owner_b": "b",
+                "config": {"interface_hmax": "2e-9", "interface_thickness": "4e-9"}
+            }]},
+            "universe": {"mode": "manual", "size": [3e-7, 3e-7, 3e-7]}
+        })).unwrap();
+        let payload = geometry_only_mesh_payload(&scene).unwrap();
+        let active = &payload["mesh_options"]["per_geometry"][0];
+        assert_eq!(active["object_id"], "a");
+        assert_eq!(active["size_fields"][0]["params"]["id"], "tip");
+        assert!(active.get("minimum_element_size").is_none());
+        assert!(active.get("maximum_element_size").is_none());
+        let snapshot = canonical_mesh_policy_snapshot(&scene);
+        assert_eq!(snapshot["objects"]["a"]["maximum_element_size"], "7e-9");
+        assert_eq!(snapshot["objects"]["a"]["size_fields"], active["size_fields"]);
+        assert_eq!(snapshot["regions"][0]["region_id"], "a:core");
+        assert_eq!(snapshot["mesh_interfaces"], payload["mesh_interfaces"]);
+        assert_eq!(snapshot["mesh_interfaces"][0]["interface_id"], "ab");
+    }
+
+    #[test]
+    fn geometry_mesh_publication_projects_periodic_pairs_from_defaults_or_axes() {
+        let mut scene: SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "objects": [{
+                "id": "a", "name": "First", "role": "magnet", "material_ref": "",
+                "geometry": {"geometry_kind": "Sphere", "geometry_params": {"radius": 5e-8}}
+            }],
+            "study": {"pbc": {"axes": ["periodic", "open", "periodic"], "demag": "open"}},
+            "universe": {"mode": "manual", "size": [3e-7, 3e-7, 3e-7]}
+        })).unwrap();
+        let pairs = |scene: &SceneDocument| {
+            geometry_only_mesh_payload(scene).unwrap()["mesh_options"]["periodic_pair_ids"].clone()
+        };
+        assert_eq!(pairs(&scene), json!(["x_faces", "z_faces"]));
+        scene.study.pbc = Some(None);
+        assert!(pairs(&scene).is_null());
+        scene.study.mesh_defaults.periodic_pair_ids = vec!["y_faces".into()];
+        assert_eq!(pairs(&scene), json!(["y_faces"]));
+        scene.study.shared_domain_mesh.periodic_pair_ids = vec!["x_faces".into()];
+        let restored = serde_json::from_value(serde_json::to_value(&scene).unwrap()).unwrap();
+        assert_eq!(pairs(&restored), json!(["x_faces"]));
+    }
+
+    #[test]
+    fn geometry_only_mesh_tracks_region_policy_without_material_or_display_state() {
+        let mut scene: SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "objects": [{
+                "id": "sphere-1", "name": "Sphere", "role": "magnet", "material_ref": "",
+                "geometry": {"geometry_kind": "Sphere", "geometry_params": {"radius": 5e-8}},
+                "regions": [{
+                    "region_id": "sphere-1:core", "name": "Core", "owner_object": "sphere-1",
+                    "shape": {"kind": "box", "size": [2e-8, 2e-8, 2e-8], "center": [0.0, 0.0, 0.0]},
+                    "realization_policy": "conformal", "frame": "world",
+                    "mesh_policy": {"maximum_element_size": 5e-9, "transition_distance": 2e-9},
+                    "material_transition": {"kind": "sharp"}
+                }]
+            }],
+            "universe": {"mode": "manual", "size": [3e-7, 3e-7, 3e-7]}
+        })).unwrap();
+        let payload = geometry_only_mesh_payload(&scene).unwrap();
+        let region = &payload["object_regions"][0];
+        assert_eq!(region["owner_geometry_name"], "sphere-1");
+        assert_eq!(region["owner_object"], "sphere-1");
+        assert_eq!(region["region_id"], "sphere-1:core");
+        assert_eq!(region["frame"], "world");
+        assert_eq!(region["realization_policy"], "conformal");
+        assert_eq!(region["mesh_policy"]["transition_distance"], 2e-9);
+        assert!(region.get("material_transition").is_none());
+        // A pre-fix publication may have used untranslated CAD or an unbounded
+        // cylinder. Only inputs that realize region geometry need a new digest.
+        let legacy = |scene: &SceneDocument, payload: &Value| {
+            fullmag_session::canonical_json_sha256(&json!({
+                "schema_version": GEOMETRY_INPUT_BINDING_SCHEMA,
+                "payload": payload,
+                "authored_topology": crate::scene_mesh_signature(scene),
+            }))
+        };
+        assert_ne!(mesh_input_sha256(&scene, &payload), legacy(&scene, &payload));
+        let mut no_policy = scene.clone();
+        no_policy.objects[0].regions[0].mesh_policy = None;
+        let conformal_only = geometry_only_mesh_payload(&no_policy).unwrap();
+        assert_ne!(mesh_input_sha256(&no_policy, &conformal_only), legacy(&no_policy, &conformal_only));
+        no_policy.objects[0].regions[0].enabled = false;
+        let inactive = geometry_only_mesh_payload(&no_policy).unwrap();
+        assert_eq!(mesh_input_sha256(&no_policy, &inactive), legacy(&no_policy, &inactive));
+        no_policy.objects[0].regions.clear();
+        let plain = geometry_only_mesh_payload(&no_policy).unwrap();
+        assert_eq!(mesh_input_sha256(&no_policy, &plain), legacy(&no_policy, &plain));
+        scene.objects[0].regions[0].name = "Renamed".into();
+        assert_eq!(geometry_only_mesh_payload(&scene).unwrap(), payload);
+        scene.objects[0].regions[0].mesh_policy.as_mut().unwrap().maximum_element_size = Some(3e-9);
+        let refined = geometry_only_mesh_payload(&scene).unwrap();
+        assert_eq!(refined["object_regions"][0]["mesh_policy"]["maximum_element_size"], 3e-9);
+        assert_ne!(refined, payload);
+        scene.objects[0].regions[0].owner_object = "another-sphere".into();
+        assert!(geometry_only_mesh_payload(&scene).is_err());
+    }
+
+    #[test]
     fn prepared_fields_bind_the_built_geometry_for_custom_object_mesh_sizes() {
         let disk_radius = 150.0_f64 * 1e-9;
         let airbox_x = 600.0_f64 * 1e-9;
         let scene: SceneDocument = serde_json::from_value(json!({
             "version":"scene.v2",
             "objects":[{
-                "id":"disk", "name":"Disk", "role":"magnet",
+                "id":"disk", "name":"Disk", "role":"magnet", "material_ref":"",
                 "geometry":{"geometry_kind":"Cylinder", "geometry_params":{
                     "radius":disk_radius,"height":1e-8,"axis":[0.0,0.0,1.0]
                 }},
@@ -2062,6 +2452,7 @@ mod tests {
             }],
             "magnetization_assets": [{
                 "id": "mag:uniform",
+                "name": "Uniform",
                 "kind": "preset_texture",
                 "preset_version": 2,
                 "preset_kind": "uniform",
@@ -2216,7 +2607,91 @@ mod tests {
     }
 
     #[test]
-    fn geometry_mesh_publication_emits_ten_canonical_completed_phases() {
+    fn geometry_mesh_publication_preserves_conformal_region_owner_and_marker() {
+        let output = || {
+            let mut mesh = MeshIR::default();
+            mesh.mesh_name = MESH_NAME.into();
+            mesh.nodes = vec![
+                [0.0, 0.0, 0.0],
+                [1e-8, 0.0, 0.0],
+                [0.0, 1e-8, 0.0],
+                [0.0, 0.0, 1e-8],
+                [0.0, 0.0, -1e-8],
+            ];
+            mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3], [0, 2, 1, 4]]);
+            mesh.element_markers = vec![1, 2];
+            GeometryMeshBuildOutput {
+                schema: GEOMETRY_MESH_BUILD_SCHEMA.into(),
+                mesh,
+                region_markers: vec![FemDomainRegionMarkerIR {
+                    geometry_name: "body".into(), marker: 1,
+                }],
+                object_region_markers: vec![FemDomainRegionMarkerIR {
+                    geometry_name: "stable-core".into(), marker: 2,
+                }],
+                quality: None,
+                quality_data_artifact: None,
+                mesh_statistics: None,
+                mesh_provenance: None,
+            }
+        };
+        let publish = |owners: &BTreeMap<String, String>| {
+            geometry_mesh_publication(output(), owners, "cmd", 4, "sha-input", Vec::new(), json!({}))
+        };
+        assert!(publish(&BTreeMap::new()).is_err());
+        assert!(publish(&BTreeMap::from([("stable-core".into(), "stale".into())])).is_err());
+        let published = publish(&BTreeMap::from([("stable-core".into(), "body".into())])).unwrap();
+        let segment = published.fem_mesh.object_segments.iter()
+            .find(|segment| segment.geometry_id.as_deref() == Some("stable-core")).unwrap();
+        assert_eq!(segment.object_id, "body");
+        assert_eq!(segment.element_count, 1);
+        assert_eq!(published.fem_mesh.element_markers[segment.element_start as usize], 2);
+        assert_eq!(published.mesh_asset.object_region_markers[0].marker, 2);
+    }
+
+    #[test]
+    fn geometry_mesh_publication_rebinds_worst_elements_after_air_moves_last() {
+        let mut mesh = MeshIR::default();
+        mesh.mesh_name = MESH_NAME.into();
+        mesh.nodes = vec![
+            [0., 0., 0.], [1e-8, 0., 0.], [0., 1e-8, 0.],
+            [0., 0., 1e-8], [0., 0., -1e-8],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3], [0, 2, 1, 4]]);
+        mesh.cells.global_ordinals = vec![47, 21];
+        mesh.element_markers = vec![0, 1];
+        let output = GeometryMeshBuildOutput {
+            schema: GEOMETRY_MESH_BUILD_SCHEMA.into(),
+            mesh,
+            region_markers: vec![FemDomainRegionMarkerIR {
+                geometry_name: "body".into(), marker: 1,
+            }],
+            object_region_markers: vec![],
+            quality: None,
+            quality_data_artifact: None,
+            mesh_statistics: Some(json!({
+                "worst_elements": [{"element_index": 0, "marker": 0}],
+                "worst_elements_by_metric": {
+                    "gamma": [{"element_index": 0}], "sicn": [{"element_index": 1}]
+                }
+            })),
+            mesh_provenance: None,
+        };
+        let published = geometry_mesh_publication(
+            output, &BTreeMap::new(), "cmd", 4, "sha-input", Vec::new(), json!({}),
+        ).unwrap();
+        let workspace = &published.mesh_workspace;
+        let stats = &workspace["mesh_statistics"];
+        assert_eq!(stats["generation_id"], json!(published.fem_mesh.generation_id));
+        assert_eq!(stats["worst_elements"][0]["element_index"], 1);
+        assert_eq!(stats["worst_elements_by_metric"]["gamma"][0]["element_index"], 1);
+        assert_eq!(stats["worst_elements_by_metric"]["sicn"][0]["element_index"], 0);
+        assert_eq!(workspace["mesh_history"][0]["mesh_statistics"], *stats);
+        assert_eq!(published.fem_mesh.element_markers, vec![1, 0]);
+        assert_eq!(published.mesh_asset.mesh.as_ref().unwrap().element_markers, vec![0, 1]);
+    }
+
+    fn completed_geometry_mesh_fixture() -> GeometryMeshPublication {
         let mut mesh = MeshIR::default();
         mesh.mesh_name = MESH_NAME.into();
         mesh.nodes = vec![
@@ -2238,18 +2713,26 @@ mod tests {
             quality: None,
             quality_data_artifact: None,
             mesh_statistics: None,
-            mesh_provenance: None,
+            mesh_provenance: Some(json!({
+                "shared_domain_build_report": {"build_mode":"manual", "size_fields_realized":[]}
+            })),
         };
-        let publication = geometry_mesh_publication(
+        geometry_mesh_publication(
             output,
+            &BTreeMap::new(),
             "cmd-canonical-1",
             4,
             "sha-input",
             Vec::new(),
             json!({}),
         )
-        .expect("geometry mesh publication should succeed");
+        .expect("geometry mesh publication should succeed")
+    }
 
+    #[test]
+    fn geometry_mesh_publication_emits_ten_canonical_completed_phases() {
+        let publication = completed_geometry_mesh_fixture();
+        assert_eq!(publication.mesh_workspace["last_build_summary"]["size_field_count"], 0);
         let stages = publication.mesh_workspace["mesh_pipeline_status"]
             .as_array()
             .expect("mesh_pipeline_status must be an array");
@@ -2459,7 +2942,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn geometry_mesh_build_failure_clears_active_build_and_marks_failed_phase() {
+    async fn geometry_mesh_publication_survives_failed_rebuild_and_marks_failed_phase() {
         let state = crate::router_v2::tests::test_app_state_with_live_session().await;
         let context = crate::capture_current_live_request_context(&state)
             .await
@@ -2490,6 +2973,16 @@ mod tests {
                 error: None,
             });
         }
+        let completed = completed_geometry_mesh_fixture();
+        let previous_mesh: crate::shared_mesh::SharedFemMesh = completed.fem_mesh.into();
+        let previous_workspace = completed.mesh_workspace;
+        let previous_revision = {
+            let mut guard = state.current_live_state.write().await;
+            let snapshot = guard.as_mut().unwrap();
+            snapshot.fem_mesh = Some(previous_mesh.clone());
+            snapshot.mesh_workspace = Some(previous_workspace.clone().into());
+            snapshot.mesh_revision
+        };
         let _handle = begin_geometry_mesh_build_under_transition(&state, &context, &command_id, 6)
             .await
             .unwrap();
@@ -2518,6 +3011,13 @@ mod tests {
         let guard = state.current_live_state.read().await;
         let snapshot = guard.as_ref().unwrap();
         let ws = snapshot.mesh_workspace.as_deref().unwrap();
+        assert_eq!(snapshot.mesh_revision, previous_revision);
+        let retained = snapshot.fem_mesh.as_ref().unwrap();
+        assert_eq!(retained.generation_id, previous_mesh.generation_id);
+        assert!(std::ptr::eq(&**retained, &*previous_mesh));
+        for key in ["last_build_summary", "mesh_history", "geometry_input_binding", "mesh_summary"] {
+            assert_eq!(ws[key], previous_workspace[key], "failed build replaced {key}");
+        }
         assert!(ws["active_build"].is_null());
         assert_eq!(ws["status"], "failed");
         assert_eq!(ws["last_build_error"], "Gmsh surface triangulation failed");

@@ -148,6 +148,57 @@ void update_bb_step_size(
 
 } // namespace
 
+void PgbbRawGradientRestart::record_changed_rejection(
+    const relaxation::EnergyDifference &difference,
+    double armijo_increment_rhs_j)
+{
+    saw_changed_ = true;
+    // A scaled zero is ambiguous. A later positive chord must never hide
+    // an invalid interval or a rejected trial that already predicted descent.
+    const double delta = difference.delta_joules;
+    const double bound = difference.roundoff_bound_joules;
+    eligible_ = eligible_ && std::isfinite(armijo_increment_rhs_j) &&
+        armijo_increment_rhs_j > 0.0 && std::isfinite(delta + bound) &&
+        std::isfinite(delta - bound) && bound >= 0.0 &&
+        std::isfinite(difference.absolute_term_sum_joules) &&
+        difference.absolute_term_sum_joules >= 0.0;
+}
+
+bool PgbbRawGradientRestart::try_raw_gradient_restart(
+    const Context &ctx,
+    const std::vector<double> &previous_m,
+    const std::vector<double> &gradient,
+    std::vector<double> &direction,
+    double &direction_dot_gradient,
+    double &trial_step,
+    uint32_t &backtracks)
+{
+    if (!eligible_ || !saw_changed_ || restarted_ ||
+        backtracks != relaxation::kProjectedGradientMaxBacktracks) {
+        return false;
+    }
+    auto raw = relaxation::negative_field(gradient);
+    if (raw == direction) {
+        return false;
+    }
+    const double slope = relaxation::energy_weighted_dot_fields(ctx, raw, gradient);
+    if (!std::isfinite(slope) || slope >= 0.0) {
+        return false;
+    }
+    // The last rejected trial may still be installed in ctx.state.
+    const double step = relaxation::pgbb_angle_limited_step(
+        ctx, previous_m, raw, initial_step_);
+    if (!std::isfinite(step) || step <= 0.0) {
+        return false;
+    }
+    direction.swap(raw);
+    direction_dot_gradient = slope;
+    trial_step = step;
+    backtracks = 0;
+    restarted_ = true;
+    return true;
+}
+
 int run_projected_gradient_bb_step(
     Context &ctx,
     fullmag_fem_step_stats &out_stats,
@@ -208,6 +259,7 @@ int run_projected_gradient_bb_step(
         previous_h_demag = ctx.demag.h_xyz;
         previous_h_eff = ctx.effective_field.h_xyz;
     }
+    const auto chord = cpu_minimizer_chord(ctx, previous_m);
     std::vector<double> previous_gradient;
     double g_norm_sq = 0.0;
     bool current_gradient_valid = false;
@@ -244,6 +296,7 @@ int run_projected_gradient_bb_step(
     double trial_step =
         relaxation::sanitized_relaxation_step_size(ctx.relaxation.step_size);
     std::vector<double> preconditioned_gradient;
+    bool used_exchange_preconditioner = false;
     if (!relaxation::exchange_mass_preconditioned_gradient(
             ctx,
             previous_m,
@@ -253,7 +306,8 @@ int run_projected_gradient_bb_step(
             error,
             &profile_stats.relaxation_preconditioner_wall_time_ns,
             &profile_stats.relaxation_preconditioner_cache_hits,
-            &profile_stats.relaxation_preconditioner_cache_misses)) {
+            &profile_stats.relaxation_preconditioner_cache_misses,
+            &used_exchange_preconditioner)) {
         return FULLMAG_FEM_ERR_INTERNAL;
     }
     std::vector<double> descent_direction =
@@ -265,6 +319,7 @@ int run_projected_gradient_bb_step(
             relaxation::energy_weighted_dot_fields(ctx, descent_direction, previous_gradient);
     }
     if (!std::isfinite(direction_dot_gradient) || direction_dot_gradient >= 0.0) {
+        used_exchange_preconditioner = false;
         descent_direction = relaxation::negative_field(previous_gradient);
         direction_dot_gradient =
             relaxation::energy_weighted_dot_fields(
@@ -275,6 +330,17 @@ int run_projected_gradient_bb_step(
     if (!std::isfinite(direction_dot_gradient) || direction_dot_gradient >= 0.0) {
         error =
             "projected-gradient BB relaxation produced a non-finite or non-descent direction";
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
+    // Keep the original proposal for a possible raw-gradient restart.
+    PgbbRawGradientRestart restart(used_exchange_preconditioner, trial_step);
+    {
+        ScopedPhaseTimer timer(&profile_stats.relaxation_metric_wall_time_ns);
+        trial_step = relaxation::pgbb_angle_limited_step(
+            ctx, previous_m, descent_direction, trial_step);
+    }
+    if (!std::isfinite(trial_step) || trial_step <= 0.0) {
+        error = "projected-gradient BB could not bound the trial rotation";
         return FULLMAG_FEM_ERR_INTERNAL;
     }
     fullmag_fem_step_stats trial_stats{};
@@ -296,7 +362,8 @@ int run_projected_gradient_bb_step(
                 previous_m,
                 descent_direction,
                 trial_step,
-                trial_m);
+                trial_m,
+                chord.unit_sphere());
             if (ctx.frozen_spins.enabled()) {
                 ctx.frozen_spins.project_onto_reference(trial_m);
             }
@@ -315,6 +382,7 @@ int run_projected_gradient_bb_step(
             every_permitted_trial_unchanged && trial_unchanged;
         bool armijo = false;
         if (!trial_unchanged) {
+            trial_stats = {};
             status = relaxation::upload_and_snapshot(
                 ctx,
                 trial_m,
@@ -351,7 +419,8 @@ int run_projected_gradient_bb_step(
                     last_direct_difference,
                     accepted_direct_difference,
                     last_armijo_increment_rhs_j,
-                    error);
+                    error,
+                    chord);
                 refined_evaluation = refined_evaluation ||
                     ctx.demag.call_count != demag_calls_before_armijo;
             }
@@ -372,13 +441,26 @@ int run_projected_gradient_bb_step(
             if (armijo) {
                 accepted_armijo_increment_rhs_j =
                     last_armijo_increment_rhs_j;
+            } else {
+                restart.record_changed_rejection(
+                    last_direct_difference, last_armijo_increment_rhs_j);
             }
         }
         if (armijo) {
             line_search_accepted = true;
             break;
         }
+        ++profile_stats.rejected_attempts;
         if (backtracks >= relaxation::kProjectedGradientMaxBacktracks) {
+            // Every trial retracts from previous_m and uses the saved accepted
+            // fields. upload_and_snapshot starts each Poisson solve from zero.
+            if (!ctx.interrupt.step_interrupted && restart.try_raw_gradient_restart(
+                    ctx, previous_m, previous_gradient, descent_direction, direction_dot_gradient,
+                    trial_step, backtracks)) {
+                last_direct_difference = {};
+                last_armijo_increment_rhs_j = 0.0;
+                continue;
+            }
             break;
         }
         trial_step *= 0.5;
@@ -392,15 +474,28 @@ int run_projected_gradient_bb_step(
             out_stats = current_stats;
             out_stats.dt_seconds = 0.0;
             out_stats.max_rhs_amplitude = 0.0;
-            out_stats.rejected_attempts = backtracks;
+            out_stats.rejected_attempts = profile_stats.rejected_attempts;
             out_stats.rhs_evaluations = profile_stats.rhs_evaluations;
             relaxation::publish_representability_stationary_completion(ctx);
             return FULLMAG_FEM_OK;
         }
+        const uint32_t total_backtracks = backtracks +
+            (restart.restarted() ? relaxation::kProjectedGradientMaxBacktracks : 0u);
+        auto failure = cpu_armijo_failure_summary(
+            ctx, previous_m, trial_m, last_direct_difference,
+            last_armijo_increment_rhs_j, current_stats.max_torque_Apm, trial_step);
+        if (restart.restarted()) {
+            failure.message += " raw_gradient_restart=1 rejected_attempts=" +
+                std::to_string(profile_stats.rejected_attempts);
+        }
+        if (!failure.evaluated) {
+            return relaxation::restore_after_failed_line_search(
+                ctx, previous_m, "projected-gradient BB", total_backtracks, failure.message, error);
+        }
         const double armijo_rhs =
             current_stats.total_energy_joules + last_armijo_increment_rhs_j;
         const std::string diagnostics =
-            "current_energy_j=" +
+            failure.message + " current_energy_j=" +
             format_projected_gradient_bb_scalar(current_stats.total_energy_joules) +
             " last_trial_energy_j=" +
             format_projected_gradient_bb_scalar(trial_stats.total_energy_joules) +
@@ -415,7 +510,6 @@ int run_projected_gradient_bb_step(
                 last_direct_difference.roundoff_bound_joules) +
             " armijo_increment_rhs_j=" + format_projected_gradient_bb_scalar(
                 last_armijo_increment_rhs_j) +
-            " last_trial_step=" + format_projected_gradient_bb_scalar(trial_step) +
             " direction_dot_gradient=" +
             format_projected_gradient_bb_scalar(direction_dot_gradient) +
             " gradient_norm_sq=" + format_projected_gradient_bb_scalar(g_norm_sq);
@@ -423,7 +517,7 @@ int run_projected_gradient_bb_step(
             ctx,
             previous_m,
             "projected-gradient BB",
-            backtracks,
+            total_backtracks,
             diagnostics,
             error);
     }

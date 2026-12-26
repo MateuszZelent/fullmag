@@ -6,6 +6,9 @@
 #include "cpu/mfem/integrators/llg_rhs.hpp"
 #include "cpu/mfem/integrators/rk_explicit.hpp"
 #include "cpu/mfem/integrators/rk_explicit_step.hpp"
+#include "cpu/mfem/integrators/rk_stage_rhs.hpp"
+#include "cpu/mfem/interactions/transport_stage.hpp"
+#include "cpu/mfem/runtime/snapshot.hpp"
 #include "cpu/mfem/integrators/rk_stepper_workspace.hpp"
 #include "cpu/mfem/runtime/backend_step.hpp"
 #include "cpu/mfem/runtime/state_io.hpp"
@@ -193,7 +196,7 @@ void rk_workspace_is_owned_by_integrator_module() {
             rk_explicit_step.find("ctx.mesh.node_volumes") != std::string::npos,
         "adaptive RK production path must consume canonical FEM measure weights");
     check(
-        rk_explicit_step.find("error_norm_type = 2u") != std::string::npos &&
+        rk_explicit_step.find("error_norm_type = FULLMAG_FEM_SOLVER_ERROR_NORM_MAX") != std::string::npos &&
             rk_explicit_step.find("active_node_count = norm_metrics.active_node_count") !=
                 std::string::npos &&
             rk_explicit_step.find("normalization_denominator") != std::string::npos,
@@ -551,16 +554,24 @@ void rk_rhs_passes_explicit_stage_and_endpoint_times() {
         read_text_file(root / "gpu" / "cuda" / "integrators" / "rk" / "rk_oersted_field.cu");
     const std::string gpu_final =
         read_text_file(root / "gpu" / "cuda" / "integrators" / "rk" / "rk_final_refresh.cu");
+    const std::string stage_time = read_text_file(root / "core" / "fem_rk_stage_time.hpp");
 
     check(
         cpu_stage.find("double evaluation_time_s") != std::string::npos,
         "CPU RK stage RHS must accept an explicit evaluation time");
     check(
-        cpu_step.find("ctx.state.current_time + tab.c[s] * dt") != std::string::npos,
+        cpu_step.find("rk_stage_time(ctx, dt, tab.c[s])") != std::string::npos,
         "CPU RK stages must use their tableau c_j times");
     check(
-        cpu_step.find("ctx.state.current_time + dt") != std::string::npos,
-        "CPU final effective-field refresh must use accepted endpoint time");
+        cpu_step.find("ws.m_candidate,\n                rk_stage_time(ctx, dt),") != std::string::npos &&
+            cpu_step.find("ctx.state.current_time = rk_stage_time(ctx, dt)") != std::string::npos,
+        "CPU final effective-field refresh and accepted clock must use the endpoint time");
+    check(
+        stage_time.find("c == 1.0 && dt > 0.0") != std::string::npos &&
+            stage_time.find("dt == on - start) return on") != std::string::npos &&
+            stage_time.find("dt == off - start) return off") != std::string::npos &&
+            stage_time.find("return start + c * dt") != std::string::npos,
+        "RK stage times must preserve exact pulse endpoints and ordinary tableau times");
     check(
         cpu_effective.find("double evaluation_time_s") != std::string::npos,
         "CPU effective-field assembly must carry explicit evaluation time");
@@ -568,7 +579,8 @@ void rk_rhs_passes_explicit_stage_and_endpoint_times() {
         gpu_oersted.find("double evaluation_time_s") != std::string::npos,
         "GPU Oersted accumulation must accept explicit evaluation time");
     check(
-        gpu_final.find("ctx.state.current_time + active_dt") != std::string::npos,
+        gpu_final.find("const double endpoint_time = rk_stage_time(ctx, active_dt)") != std::string::npos &&
+            gpu_final.find("ctx.state.current_time = endpoint_time") != std::string::npos,
         "GPU final refresh must use accepted endpoint time before commit");
 }
 
@@ -851,8 +863,8 @@ void cpu_stage_oersted_callback_rolls_back_adaptive_retries()
     check(!ctx.stepper.attempt_trace.records.empty(),
         "adaptive RK must retain an attempt record for the accepted retry");
     const auto &accepted_attempt = ctx.stepper.attempt_trace.records.back();
-    check(accepted_attempt.error_norm_type == 2u,
-        "adaptive RK attempt receipt must identify mass-weighted RMS");
+    check(accepted_attempt.error_norm_type == FULLMAG_FEM_SOLVER_ERROR_NORM_MAX,
+        "adaptive RK attempt receipt must identify maximum local error");
     check(accepted_attempt.active_node_count == 1u,
         "adaptive RK attempt receipt must publish active node count");
     check_near(accepted_attempt.active_measure, 1.0, 0.0,
@@ -1112,6 +1124,60 @@ std::vector<double> stage_transport_probe_rk_step(
     }
     fullmag::fem::normalize_aos_field(accepted);
     return accepted;
+}
+
+void cpu_snapshot_resamples_read_only_stage_rhs_without_changing_history()
+{
+    fullmag::fem::Context ctx;
+    configure_oersted_only_rk_context(ctx, FULLMAG_FEM_INTEGRATOR_RK4);
+    ctx.oersted = {};
+    StageTransportCallbackProbe history_probe;
+    StageTransportCallbackProbe snapshot_probe;
+    const auto callback = make_stage_transport_probe_callback(history_probe);
+    const auto snapshot_callback = make_stage_transport_probe_callback(snapshot_probe);
+    std::string error;
+    check(fullmag::fem::configure_transport_stage_callback(ctx, &callback, error), error.c_str());
+    check(fullmag::fem::materialize_transport_stage_rhs(
+        ctx, ctx.state.m_xyz, ctx.state.current_time - 0.5, 37u, error), error.c_str());
+    const auto saved_torque = ctx.stage_transport.torque_xyz_per_s;
+    const auto saved_revision = ctx.stage_transport.stage_source_state_revision;
+    fullmag_fem_step_stats stats{};
+    check(!fullmag::fem::context_snapshot_stats_mfem(ctx, stats, error),
+        "snapshot with a stage callback must require a read-only evaluator");
+    check(history_probe.evaluation_times.size() == 1u,
+        "missing snapshot evaluator must not invoke the history callback");
+    check_vector_near(ctx.stage_transport.torque_xyz_per_s, saved_torque, 0.0,
+        "missing snapshot evaluator preserves stage torque");
+    ctx.stage_transport.snapshot_callback = snapshot_callback;
+    error.clear();
+    check(fullmag::fem::context_snapshot_stats_mfem(ctx, stats, error), error.c_str());
+    const auto expected = stage_transport_probe_rhs(ctx, ctx.state.m_xyz, ctx.state.current_time);
+    double expected_max = 0.0;
+    for (size_t i = 0; i < expected.size(); i += 3u) {
+        expected_max = std::max(expected_max, std::sqrt(expected[i] * expected[i] +
+            expected[i + 1u] * expected[i + 1u] + expected[i + 2u] * expected[i + 2u]));
+    }
+    check_near(stats.max_rhs_amplitude, expected_max, 1e-14,
+        "snapshot uses current magnetization and time for transport torque");
+    check(snapshot_probe.evaluation_times.size() == 1u &&
+        snapshot_probe.evaluation_times[0] == ctx.state.current_time,
+        "snapshot evaluates the read-only callback at the observed time");
+    check(history_probe.evaluation_times.size() == 1u &&
+        history_probe.begin_count == 0u && history_probe.commit_count == 0u &&
+        history_probe.rollback_count == 0u,
+        "snapshot leaves the integration callback history unchanged");
+    check_vector_near(ctx.stage_transport.torque_xyz_per_s, saved_torque, 0.0,
+        "snapshot preserves cached stage torque");
+    check(ctx.stage_transport.stage_identity == 37u &&
+        ctx.stage_transport.stage_source_state_revision == saved_revision,
+        "snapshot preserves cached stage identity and revision");
+    const uint8_t mask[] = {1u};
+    check(ctx.frozen_spins.import_descriptor(mask, 1u, ctx.state.m_xyz.data(), 3u,
+        1u, 1u, "snapshot-frozen", error), error.c_str());
+    check(fullmag::fem::context_snapshot_stats_mfem(ctx, stats, error), error.c_str());
+    check_near(stats.max_rhs_amplitude, 0.0, 0.0, "snapshot excludes frozen spins");
+    check(history_probe.evaluation_times.size() == 1u,
+        "frozen snapshot leaves callback history unchanged");
 }
 
 void cpu_stage_transport_callback_samples_exact_stages_and_commits()
@@ -2271,18 +2337,18 @@ void gpu_rk_call_path_uses_each_tableau_time_and_invalidates_rejected_fsal() {
     check(setup.find("ctx.state.current_time,") != std::string::npos,
           "GPU RK stage 0 must use t_n");
     check(
-        setup.find("ctx.state.current_time + (is_heun ? 1.0 : (is_rk45 ? 0.2 : 0.5)) * active_dt") !=
+        setup.find("rk_stage_time(ctx, active_dt, is_heun ? 1.0 : (is_rk45 ? 0.2 : 0.5))") !=
             std::string::npos,
         "GPU Heun/RK4/RK23/RK45 common stage 1 must use its exact c_1");
     check(rk4.find("ctx.state.current_time + 0.5 * active_dt") != std::string::npos,
           "GPU RK4 stage 2 must use c=1/2");
-    check(rk4.find("ctx.state.current_time + active_dt") != std::string::npos,
+    check(rk4.find("rk_stage_time(ctx, active_dt)") != std::string::npos,
           "GPU RK4 stage 3 must use c=1");
     check(rk23.find("ctx.state.current_time + 0.75 * active_dt") != std::string::npos,
           "GPU RK23 stage 2 must use c=3/4");
     check(
         attempt_loop.find("ctx.adaptive_dt.current_dt = active_dt") != std::string::npos &&
-            rk23_k3.find("ctx.state.current_time + ctx.adaptive_dt.current_dt") !=
+            rk23_k3.find("rk_stage_time(ctx, ctx.adaptive_dt.current_dt)") !=
                 std::string::npos,
         "GPU adaptive RK23 endpoint/error stage must use the active retry endpoint");
     for (const char *time_expression : {
@@ -2294,13 +2360,14 @@ void gpu_rk_call_path_uses_each_tableau_time_and_invalidates_rejected_fsal() {
               "GPU RK45 internal stage must use its exact tableau abscissa");
     }
     check(
-        rk45.find("ctx.state.current_time + active_dt") != std::string::npos &&
-            rk45.find("ctx.state.current_time + active_dt", rk45.find("ctx.state.current_time + active_dt") + 1u) !=
-                std::string::npos,
+        rk45.find("gpu.rk.k[5], stream, n, rk_stage_time(ctx, active_dt)") != std::string::npos &&
+            rk45.find("gpu.rk.k[6], stream, n, rk_stage_time(ctx, active_dt)") != std::string::npos,
         "GPU RK45 must evaluate both c=1 endpoint stages at t_n+dt");
     check(
-        final_refresh.find("ctx.state.current_time + active_dt") != std::string::npos,
-        "GPU final H_eff refresh must precede accepted-time commit at t_n+dt");
+        final_refresh.find("const double endpoint_time = rk_stage_time(ctx, active_dt)") != std::string::npos &&
+            final_refresh.find("ctx.state.current_time = endpoint_time") != std::string::npos &&
+            stage_schedule.find("gpu.rk.endpoint_time_seconds = rk_stage_time(ctx, active_dt)") != std::string::npos,
+        "GPU final H_eff refresh and endpoint cache must use the accepted endpoint time");
     check(
         attempt_loop.find("gpu_rk_restore_adaptive_reject_magnetization_device") !=
                 std::string::npos &&
@@ -2360,6 +2427,7 @@ int main() {
     cpu_stage_oersted_callback_rolls_back_adaptive_retries();
     cpu_stage_oersted_callback_rolls_back_native_failure();
     gpu_requested_stage_oersted_callback_fails_closed();
+    cpu_snapshot_resamples_read_only_stage_rhs_without_changing_history();
     cpu_stage_transport_callback_samples_exact_stages_and_commits();
     cpu_stage_transport_callback_rolls_back_adaptive_retries();
     cpu_stage_transport_callback_rolls_back_native_failure();
@@ -2376,5 +2444,6 @@ int main() {
     profiler_off_does_not_collect_rk_transaction_telemetry();
     cpu_relaxation_energy_rejection_rolls_back_until_stagnation();
 #endif
+    std::puts("PASS: fem_rk_explicit_contract");
     return 0;
 }

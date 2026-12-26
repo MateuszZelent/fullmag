@@ -32,6 +32,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <algorithm>
@@ -269,13 +270,86 @@ void release_owned_mfem_device() noexcept
     delete owned;
 }
 
-bool context_initialize_mfem(Context &ctx, std::string &error)
+PreparedMfemMagnetization::PreparedMfemMagnetization() = default;
+PreparedMfemMagnetization::~PreparedMfemMagnetization() = default;
+
+bool prepare_quadratic_magnetization(
+    Context &ctx, PreparedMfemMagnetization &prepared, std::string &error)
+try
+{
+    if (mfem::Device::IsConfigured() && mfem::Device::Allows(mfem::Backend::CUDA_MASK)) {
+        error = "P2 magnetization requires CPU MFEM, but the process already uses CUDA";
+        return false;
+    }
+    if (!build_mfem_mesh(ctx.mesh, prepared.mesh, error, &prepared.marker_maps)) {
+        return false;
+    }
+    const auto &mesh = *prepared.mesh;
+    if (mesh.GetNV() > std::numeric_limits<int>::max() - mesh.GetNEdges() ||
+        ctx.mesh.magnetic_element_mask.size() != static_cast<size_t>(mesh.GetNE())) {
+        error = "P2 magnetization requires an MFEM-addressable mesh and a complete element mask";
+        return false;
+    }
+    // P2 is CPU-only. Its space is constructed before the common initializer,
+    // so establish the same host policy here, after pure mesh validation.
+    if (!configure_hypre_host_policy(error)) {
+        return false;
+    }
+    prepared.fec = std::make_unique<mfem::H1_FECollection>(2, mesh.Dimension(), mfem::BasisType::Positive);
+    prepared.fes = std::make_unique<mfem::FiniteElementSpace>(prepared.mesh.get(), prepared.fec.get());
+    if (!verify_mfem_magnetization_ordering(ctx.mesh, *prepared.fes, 2u, error)) {
+        return false;
+    }
+    // An air tetrahedron can share both vertices and edges with the magnet.
+    // Incidence with at least one magnetic cell activates a control.
+    std::vector<uint8_t> active(static_cast<size_t>(prepared.fes->GetNDofs()), 0u);
+    mfem::Array<int> dofs;
+    for (int e = 0; e < mesh.GetNE(); ++e) {
+        if (!ctx.mesh.magnetic_element_mask[e]) continue;
+        prepared.fes->GetElementDofs(e, dofs);
+        if (dofs.Size() != 10) {
+            error = "P2 magnetic element does not have ten control coefficients";
+            return false;
+        }
+        for (const int dof : dofs) {
+            if (dof < 0 || static_cast<size_t>(dof) >= active.size()) {
+                error = "P2 magnetic element has an invalid control index";
+                return false;
+            }
+            active[dof] = 1u;
+        }
+    }
+    ctx.mesh.magnetization_edge_dofs = static_cast<uint32_t>(mesh.GetNEdges());
+    ctx.mesh.magnetic_node_mask = std::move(active);
+    return true;
+} catch (const std::exception &exception) {
+    error = std::string("MFEM P2 space preparation failed: ") + exception.what();
+    return false;
+} catch (...) {
+    error = "MFEM P2 space preparation failed with an unknown error";
+    return false;
+}
+
+bool context_initialize_mfem(
+    Context &ctx, std::string &error, PreparedMfemMagnetization *prepared)
 {
     try {
         debug_checkpoint("context_initialize_mfem:enter");
         std::unique_ptr<mfem::Mesh> mesh_owner;
         FemMarkerMaps marker_maps;
-        if (!build_mfem_mesh(ctx.mesh, mesh_owner, error, &marker_maps)) {
+        std::unique_ptr<mfem::H1_FECollection> fec;
+        std::unique_ptr<mfem::FiniteElementSpace> fes;
+        if (prepared) {
+            mesh_owner = std::move(prepared->mesh);
+            marker_maps = std::move(prepared->marker_maps);
+            fec = std::move(prepared->fec);
+            fes = std::move(prepared->fes);
+            if (!mesh_owner || !fec || !fes || fes->GetMesh() != mesh_owner.get() ||
+                ctx.base_plan.fe_order != 2u) {
+                error = "invalid prepared MFEM magnetization space";
+                return false;
+            }
+        } else if (!build_mfem_mesh(ctx.mesh, mesh_owner, error, &marker_maps)) {
             return false;
         }
         auto *mesh = mesh_owner.get();
@@ -394,14 +468,18 @@ bool context_initialize_mfem(Context &ctx, std::string &error)
 #endif
 
         debug_checkpoint("context_initialize_mfem:device_ready");
-        auto fec = std::make_unique<mfem::H1_FECollection>(
-            static_cast<int>(ctx.base_plan.fe_order), mesh->Dimension());
-        auto fes = std::make_unique<mfem::FiniteElementSpace>(mesh, fec.get());
-        debug_checkpoint("context_initialize_mfem:fes_ready");
-
-        if (!verify_mfem_local_node_ordering(ctx.mesh, *fes, error)) {
+        if (!prepared && ctx.base_plan.fe_order == 1u) {
+            fec = std::make_unique<mfem::H1_FECollection>(1, mesh->Dimension());
+            fes = std::make_unique<mfem::FiniteElementSpace>(mesh, fec.get());
+            if (!verify_mfem_local_node_ordering(ctx.mesh, *fes, error)) {
+                return false;
+            }
+        }
+        if (!fes || fes->GetNDofs() != static_cast<int>(ctx.mesh.magnetization_dof_count())) {
+            error = "MFEM magnetization DOF count does not match node count";
             return false;
         }
+        debug_checkpoint("context_initialize_mfem:fes_ready");
 
         auto gf_mx = std::make_unique<mfem::GridFunction>(fes.get());
         auto gf_my = std::make_unique<mfem::GridFunction>(fes.get());

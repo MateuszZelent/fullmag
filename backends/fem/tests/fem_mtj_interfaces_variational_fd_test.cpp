@@ -827,6 +827,94 @@ void test_cpu_variational_fd_direct()
         1.0e-30,
         "factored direct energy difference");
 
+    // The v2 quadrature path broadcasts exactly like v1 for constant maps.
+    std::array<double, 6> j1{}, j2{};
+    j1.fill(iec.j1_j_per_m2);
+    j2.fill(iec.j2_j_per_m2);
+    std::vector<double> h_scalar, h_map;
+    double e_scalar = 0.0, e_map = 0.0;
+    check(fullmag::fem::compute_interlayer_exchange_field(ctx, m0, h_scalar, e_scalar, err), err.c_str());
+    check(fullmag::fem::configure_interlayer_exchange(
+              ctx, &iec, 1u, w_ms, err, 6u, j1.data(), j2.data()), err.c_str());
+    check(fullmag::fem::compute_interlayer_exchange_field(ctx, m0, h_map, e_map, err), err.c_str());
+    check_near_rel(e_map, e_scalar, 1.0e-14, 1.0e-30, "constant IEC map energy equals v1");
+    for (size_t i = 0; i < h_map.size(); ++i) {
+        check_near_rel(h_map[i], h_scalar[i], 1.0e-14, 1.0e-18, "constant IEC map field equals v1");
+    }
+
+    // Distinct values at every point exercise J1 and J2 without facet averaging.
+    j1 = {-0.3e-3, -1.7e-3, -2.4e-3, -0.8e-3, -3.1e-3, -1.2e-3};
+    j2 = {0.1e-3, -0.6e-3, 0.4e-3, -0.9e-3, 0.2e-3, -0.3e-3};
+    check(fullmag::fem::configure_interlayer_exchange(
+              ctx, &iec, 1u, w_ms, err, 6u, j1.data(), j2.data()), err.c_str());
+    check(fullmag::fem::compute_interlayer_exchange_field(ctx, m0, h_map, e_map, err), err.c_str());
+
+    // Independent quadrature evaluation checks the coefficient-to-point association.
+    const auto &pair = ctx.interlayer_exchange.facet_pairs[0];
+    double expected_energy = 0.0;
+    for (size_t q = 0; q < 6u; ++q) {
+        double dot = 0.0;
+        for (size_t c = 0; c < 3u; ++c) {
+            double u = 0.0, v = 0.0;
+            for (size_t a = 0; a < 3u; ++a) {
+                const double n = fullmag::fem::kMtjTri3Dunavant6Bary[q][a];
+                u += n * m0[3u * pair.minus_nodes[a] + c];
+                v += n * m0[3u * pair.plus_nodes[a] + c];
+            }
+            dot += u * v;
+        }
+        expected_energy -= pair.area_m2 * fullmag::fem::kMtjTri3Dunavant6Weights[q] *
+            (j1[q] * dot + j2[q] * dot * dot);
+    }
+    check_near_rel(e_map, expected_energy, 1.0e-13, 1.0e-30, "mapped IEC quadrature energy");
+    // Normalizing m +/- h*dm rounds each component before energy differencing.
+    // Use larger symmetric steps and cancel the leading O(h^2) truncation error.
+    auto mapped_fd = [&](double h) {
+        const auto minus = perturb_normalized_state(m0, dm, -h);
+        const auto plus = perturb_normalized_state(m0, dm, h);
+        return fullmag::fem::interlayer_exchange_energy_difference(ctx, minus, plus).delta_joules / (2.0 * h);
+    };
+    const double coarse = mapped_fd(1.0e-4);
+    const double fine = mapped_fd(5.0e-5);
+    const double extrapolated = (4.0 * fine - coarse) / 3.0;
+    double mapped_grad = 0.0;
+    for (size_t i = 0; i < w_ms.size(); ++i) {
+        const size_t b = 3u * i;
+        mapped_grad -= kMu0 * w_ms[i] *
+            (h_map[b] * dm[b] + h_map[b + 1u] * dm[b + 1u] + h_map[b + 2u] * dm[b + 2u]);
+    }
+    std::printf("RKKY mapped IEC derivative [J]: field=%.17g h=1e-4:%.17g h=5e-5:%.17g Richardson=%.17g\n",
+                mapped_grad, coarse, fine, extrapolated);
+    check_near_rel(mapped_grad, extrapolated,
+                   1.0e-10, 1.0e-30, "mapped IEC directional derivative");
+
+    // Flattening is descriptor-major, then pair-major, then quadrature-major.
+    std::array<uint32_t, 6> minus_twice{}, plus_twice{};
+    for (size_t i = 0; i < 6u; ++i) {
+        minus_twice[i] = iec.minus_nodes[i % 3u];
+        plus_twice[i] = iec.plus_nodes[i % 3u];
+    }
+    std::array<fullmag_fem_mtj_interlayer_coupling_desc_v1, 2> descriptors = {iec, iec};
+    descriptors[0].pair_count = 2u;
+    descriptors[0].minus_nodes = minus_twice.data();
+    descriptors[0].minus_nodes_len = minus_twice.size();
+    descriptors[0].plus_nodes = plus_twice.data();
+    descriptors[0].plus_nodes_len = plus_twice.size();
+    std::array<double, 18> flat_j1{}, flat_j2{};
+    for (size_t i = 0; i < flat_j1.size(); ++i) {
+        flat_j1[i] = -1.0e-4 * static_cast<double>(i + 1u);
+        flat_j2[i] = 2.0e-5 * static_cast<double>(i + 1u);
+    }
+    check(fullmag::fem::configure_interlayer_exchange(
+              ctx, descriptors.data(), descriptors.size(), w_ms, err,
+              flat_j1.size(), flat_j1.data(), flat_j2.data()), err.c_str());
+    check(ctx.interlayer_exchange.facet_pairs.size() == 3u, "three flattened IEC pairs");
+    for (size_t i = 0; i < flat_j1.size(); ++i) {
+        const auto &p = ctx.interlayer_exchange.facet_pairs[i / 6u];
+        check(p.j1_j_per_m2[i % 6u] == flat_j1[i] &&
+              p.j2_j_per_m2[i % 6u] == flat_j2[i], "IEC map flattening order");
+    }
+
     // Fail closed checks: Mauri/Granular AF rejected, conformal RKKY rejected.
     auto bad_eb = eb;
     bad_eb.af_model = FULLMAG_FEM_EXCHANGE_BIAS_AF_MAURI_DOMAIN_WALL;
@@ -879,8 +967,12 @@ bool read_all(int fd, void *buf, size_t len)
     return true;
 }
 
+constexpr std::array<double, 6> kParityMapJ1 = {-0.4e-3, -1.8e-3, -2.1e-3, -0.9e-3, -2.6e-3, -1.1e-3};
+constexpr std::array<double, 6> kParityMapJ2 = {0.1e-3, -0.7e-3, 0.3e-3, -0.8e-3, 0.2e-3, -0.4e-3};
+
 struct CpuParityReference {
     fullmag_fem_mtj_interfaces_state_v1 state{};
+    fullmag_fem_mtj_interfaces_state_v1 mapped_state{};
     double rk_total_energy_joules = 0.0;
     double relax_total_energy_joules = 0.0;
 };
@@ -1116,6 +1208,35 @@ void test_c_abi_cpu_and_gpu_parity()
                 FULLMAG_FEM_OK,
             "CPU variational PG-BB step 0");
 
+        // The v2 ABI rejects missing, mis-sized, and non-finite maps atomically.
+        const std::array<double, 6> map_j1 = {-0.4e-3, -1.8e-3, -2.1e-3, -0.9e-3, -2.6e-3, -1.1e-3};
+        const std::array<double, 6> map_j2 = {0.1e-3, -0.7e-3, 0.3e-3, -0.8e-3, 0.2e-3, -0.4e-3};
+        check(fullmag_fem_mtj_configure_interfaces_v2(cpu, &cfg, 6u, map_j1.data(), map_j2.data()) ==
+                  FULLMAG_FEM_OK, "CPU configure mapped IEC");
+        fullmag_fem_mtj_interfaces_state_v1 mapped_cpu{};
+        init_mtj_prefix(mapped_cpu);
+        check(fullmag_fem_mtj_query_interfaces_state_v1(cpu, &mapped_cpu) == FULLMAG_FEM_OK,
+              "query mapped CPU state");
+        auto invalid_map = map_j2;
+        invalid_map[4] = std::numeric_limits<double>::quiet_NaN();
+        check(fullmag_fem_mtj_configure_interfaces_v2(cpu, &cfg, 5u, map_j1.data(), map_j2.data()) !=
+                  FULLMAG_FEM_OK, "reject wrong IEC quadrature count");
+        check(fullmag_fem_mtj_configure_interfaces_v2(cpu, &cfg, 6u, nullptr, map_j2.data()) !=
+                  FULLMAG_FEM_OK, "reject missing IEC J1 map");
+        check(fullmag_fem_mtj_configure_interfaces_v2(cpu, &cfg, 6u, map_j1.data(), invalid_map.data()) !=
+                  FULLMAG_FEM_OK, "reject non-finite IEC J2 map");
+        check(fullmag_fem_mtj_compute_effective_fields_v1(cpu) == FULLMAG_FEM_OK,
+              "recompute after rejected mapped IEC");
+        fullmag_fem_mtj_interfaces_state_v1 after_map_reject{};
+        init_mtj_prefix(after_map_reject);
+        check(fullmag_fem_mtj_query_interfaces_state_v1(cpu, &after_map_reject) == FULLMAG_FEM_OK,
+              "query mapped CPU state after rejection");
+        check_near_rel(after_map_reject.iec_energy_j, mapped_cpu.iec_energy_j, 1.0e-14, 1.0e-30,
+                       "mapped IEC rollback energy");
+        check_near_rel(after_map_reject.max_iec_field_apm, mapped_cpu.max_iec_field_apm, 1.0e-14, 1.0e-18,
+                       "mapped IEC rollback field");
+        check(fullmag_fem_mtj_configure_interfaces_v1(cpu, &cfg) == FULLMAG_FEM_OK, "restore scalar IEC");
+
         // CPU atomic configure_interfaces_v1 rollback: valid IEC/EB followed by invalid iPMA
         // must fail cleanly and leave previously installed MTJ interfaces completely intact.
         check(fullmag_fem_mtj_configure_interfaces_v1(cpu, &cfg) == FULLMAG_FEM_OK, "CPU restore before atomic cfg test");
@@ -1179,6 +1300,14 @@ void test_c_abi_cpu_and_gpu_parity()
         init_mtj_prefix(ref.state);
         ref.rk_total_energy_joules = cpu_rk_step.total_energy_joules;
         check(fullmag_fem_mtj_query_interfaces_state_v1(cpu_ref, &ref.state) == FULLMAG_FEM_OK, "query cpu_ref");
+        init_mtj_prefix(ref.mapped_state);
+        check(fullmag_fem_mtj_configure_interfaces_v2(
+                  cpu_ref, &cfg, 6u, kParityMapJ1.data(), kParityMapJ2.data()) == FULLMAG_FEM_OK,
+              "CPU mapped parity configure");
+        check(fullmag_fem_mtj_query_interfaces_state_v1(cpu_ref, &ref.mapped_state) == FULLMAG_FEM_OK,
+              "query CPU mapped parity state");
+        check(fullmag_fem_mtj_configure_interfaces_v1(cpu_ref, &cfg) == FULLMAG_FEM_OK,
+              "restore CPU scalar parity state");
 
         fullmag_fem_step_stats cpu_relax{};
         fullmag_fem_step_stats cpu_relax_snap{};
@@ -1268,6 +1397,26 @@ void test_c_abi_cpu_and_gpu_parity()
         check_near_rel(s_gpu.max_iec_field_apm, cpu_ref_out.state.max_iec_field_apm, 1.0e-12, 1.0e-18, "GPU<->CPU max_H_iec");
         check_near_rel(s_gpu.max_eb_field_apm, cpu_ref_out.state.max_eb_field_apm, 1.0e-12, 1.0e-18, "GPU<->CPU max_H_eb");
         check_near_rel(s_gpu.max_ipma_field_apm, cpu_ref_out.state.max_ipma_field_apm, 1.0e-12, 1.0e-18, "GPU<->CPU max_H_ipma");
+
+        // Reconfigure an already resident interface twice to exercise coefficient reupload.
+        auto alternate_j1 = kParityMapJ1;
+        alternate_j1[0] *= 2.0;
+        check(fullmag_fem_mtj_configure_interfaces_v2(
+                  gpu, &cfg, 6u, alternate_j1.data(), kParityMapJ2.data()) == FULLMAG_FEM_OK,
+              "GPU alternate mapped configure");
+        check(fullmag_fem_mtj_configure_interfaces_v2(
+                  gpu, &cfg, 6u, kParityMapJ1.data(), kParityMapJ2.data()) == FULLMAG_FEM_OK,
+              "GPU mapped reconfigure");
+        fullmag_fem_mtj_interfaces_state_v1 mapped_gpu{};
+        init_mtj_prefix(mapped_gpu);
+        check(fullmag_fem_mtj_query_interfaces_state_v1(gpu, &mapped_gpu) == FULLMAG_FEM_OK,
+              "query GPU mapped state");
+        check_near_rel(mapped_gpu.iec_energy_j, cpu_ref_out.mapped_state.iec_energy_j,
+                       1.0e-12, 1.0e-30, "mapped GPU<->CPU E_iec");
+        check_near_rel(mapped_gpu.max_iec_field_apm, cpu_ref_out.mapped_state.max_iec_field_apm,
+                       1.0e-12, 1.0e-18, "mapped GPU<->CPU max_H_iec");
+        check(fullmag_fem_mtj_configure_interfaces_v1(gpu, &cfg) == FULLMAG_FEM_OK,
+              "restore GPU scalar parity state");
 
         // GPU atomic configure_interfaces_v1 rollback: valid altered IEC/EB/iPMA paired with
         // host-only dynamic BarrierVoltageView fails after CPU-side mutation and must roll back

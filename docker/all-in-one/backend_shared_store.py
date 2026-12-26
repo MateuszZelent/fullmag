@@ -29,7 +29,7 @@ class StoreError(RuntimeError):
 
 
 class StoreBusy(StoreError):
-    """A live claim currently prevents maintenance."""
+    """A live claim, changed inventory or expired recheck prevents maintenance."""
 
 
 def canonical(value):
@@ -132,6 +132,46 @@ def _verify(path, record, *, sealed):
         raise StoreError("shared artifact changed or failed its content hash")
 
 
+# The budget applies only to the non-destructive EX recheck. An individual
+# filesystem call cannot be preempted safely. Never start a partial eviction
+# just because a metadata comparison exceeded its admission budget.
+GC_RECHECK_SECONDS = 2.0
+
+
+def _gc_stamp(root, *, deadline=None):
+    """Fingerprint every input to the verified inventory, without reading payload.
+
+    Include ctime and link count even for sealed artifacts: a legitimate
+    restore/retirement invalidates this GC pass, not the package itself.
+    Ignore atime, which is changed by our own content verification.
+    """
+    stamp = {}
+
+    def record(path, info):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise StoreBusy("shared package metadata recheck exceeded its budget")
+        stamp[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                       info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    lock = root / ".gc.lock"
+    record(lock, safe_path(lock))
+    record(root / "staging", safe_path(root / "staging", directory=True))
+    pending = [root / "artifacts"]
+    while pending:
+        directory = pending.pop()
+        record(directory, safe_path(directory, directory=True))
+        with os.scandir(directory) as children:
+            for child in children:
+                path = Path(child.path)
+                info = child.stat(follow_symlinks=False)
+                record(path, info)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                elif not stat.S_ISREG(info.st_mode):
+                    raise StoreError("unsafe shared package inventory; retained")
+    return stamp
+
+
 class Store:
     def __init__(self, root=ROOT):
         self.root = Path(root)
@@ -165,34 +205,56 @@ class Store:
     def collect(self, *, max_entries=8, max_bytes=64 * 1024**3):
         if max_entries < 0 or max_bytes < 0:
             raise StoreError("cache limits must be nonnegative")
-        removed = []
-        # Explicit maintenance only. A busy build causes no partial cleanup.
-        with locked(self.root / ".gc.lock", timeout=0):
+        lock = self.root / ".gc.lock"
+        # Preserve early deferral for an already active build. Each section
+        # opens a fresh descriptor on the same legacy lock, never an upgrade.
+        with locked(lock, timeout=0):
+            pass
+        with locked(lock, exclusive=False, timeout=0):
+            before = _gc_stamp(self.root)
             entries = []
             for path in (self.root / "artifacts").iterdir():
                 if HEX.fullmatch(path.name) is None:
                     raise StoreError("unknown shared package entry; retained")
                 manifest = Entry(self, path.name).read()
+                if manifest is None:
+                    raise StoreBusy("shared package disappeared during verification")
                 entries.append((path.stat().st_mtime_ns, path, sum(r["size"] for r in manifest["receipt"]["artifacts"])))
             total = sum(item[2] for item in entries)
             entries.sort(key=lambda item: (item[0], item[1].name))
-            while entries and (len(entries) > max_entries or total > max_bytes):
-                _, path, size = entries.pop(0)
-                # Group current/rollback hardlinks remain valid after eviction;
-                # disk blocks disappear only when the final link is removed.
-                # Remove the key atomically before unlinking payload. A crash
-                # during rmtree must never expose a partially-deleted entry.
+            evictions = []
+            for index, (_, path, size) in enumerate(entries):
+                if len(entries) - index <= max_entries and total <= max_bytes:
+                    break
                 retired = self.root / "staging" / ("evicted-" + path.name + "-" + uuid.uuid4().hex)
+                evictions.append((path, retired))
+                total -= size
+
+        # A publisher may have appeared while SHA-256 verification was in
+        # progress. Defer the whole batch before the first rename on any change.
+        with locked(lock, timeout=0):
+            deadline = time.monotonic() + GC_RECHECK_SECONDS
+            try:
+                after = _gc_stamp(self.root, deadline=deadline)
+            except (FileNotFoundError, NotADirectoryError) as error:
+                raise StoreBusy("shared package inventory changed; retry maintenance") from error
+            if before != after or time.monotonic() >= deadline:
+                raise StoreBusy("shared package inventory changed or recheck expired")
+            # A ready candidate may be a hardlink to the cache payload.
+            # Legacy publishers compare ctime during recovery, so keep EX
+            # through the final unlink, not just the namespace detach.
+            for path, retired in evictions:
                 os.rename(path, retired)
                 fsync_dir(path.parent)
                 fsync_dir(retired.parent)
+                info = safe_path(retired, directory=True)
+                if (info.st_dev, info.st_ino) != before[path][:2]:
+                    raise StoreError("retired package identity changed; retained")
                 shutil.rmtree(retired)
                 fsync_dir(retired.parent)
-                removed.append(path.name)
-                total -= size
-            fsync_dir(self.root / "artifacts")
-        return {"schema": SCHEMA, "evicted": removed, "cache_logical_bytes": total,
-                "staging_retained": sorted(path.name for path in (self.root / "staging").iterdir())}
+            retained = sorted(path.name for path in (self.root / "staging").iterdir())
+        return {"schema": SCHEMA, "evicted": [path.name for path, _ in evictions],
+                "cache_logical_bytes": total, "staging_retained": retained}
 
 
 class Entry:

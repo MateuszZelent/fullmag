@@ -730,16 +730,19 @@ bool initialize_exchange_operator_mfem(
     const int *exchange_columns_raw = exchange_spmat.GetJ();
     double *exchange_values_raw = exchange_spmat.GetData();
     if (exchange_rows <= 0 || exchange_nnz < 0 ||
-        exchange_row_offsets_raw == nullptr || exchange_columns_raw == nullptr ||
-        exchange_values_raw == nullptr) {
+        exchange_row_offsets_raw == nullptr ||
+        (exchange_nnz > 0 && (!exchange_columns_raw || !exchange_values_raw))) {
         error = "assembled MFEM exchange CSR is unavailable for graph canonicalization";
         return false;
     }
     std::vector<uint32_t> exchange_row_offsets(
         static_cast<std::size_t>(exchange_rows) + 1u);
     std::vector<uint32_t> exchange_columns(static_cast<std::size_t>(exchange_nnz));
-    std::vector<double> exchange_values(
-        exchange_values_raw, exchange_values_raw + exchange_nnz);
+    // A pure Zeeman or demag plan can have A = 0 and an empty stiffness CSR.
+    std::vector<double> exchange_values;
+    if (exchange_nnz > 0) {
+        exchange_values.assign(exchange_values_raw, exchange_values_raw + exchange_nnz);
+    }
     for (int i = 0; i <= exchange_rows; ++i) {
         if (exchange_row_offsets_raw[i] < 0) {
             error = "assembled MFEM exchange CSR has a negative row offset";
@@ -764,7 +767,9 @@ bool initialize_exchange_operator_mfem(
             error)) {
         return false;
     }
-    std::copy(exchange_values.begin(), exchange_values.end(), exchange_values_raw);
+    if (exchange_nnz > 0) {
+        std::copy(exchange_values.begin(), exchange_values.end(), exchange_values_raw);
+    }
     legacy_sparse_metadata_ready = true;
     legacy_sparse_rows =
         static_cast<uint64_t>(std::max(0, exchange_spmat.Height()));
@@ -800,6 +805,18 @@ bool initialize_exchange_operator_mfem(
             [](double value) { return !std::isfinite(value) || value < 0.0; })) {
         error = "assembled MFEM magnetic volume mass row sums are invalid";
         return false;
+    }
+    if (ctx.base_plan.fe_order == 2u) {
+        if (ctx.mesh.magnetic_node_mask.size() != integration_weights.size()) {
+            error = "P2 magnetic mass and control mask have different sizes";
+            return false;
+        }
+        for (size_t i = 0; i < integration_weights.size(); ++i) {
+            if ((ctx.mesh.magnetic_node_mask[i] != 0u) != (integration_weights[i] > 0.0)) {
+                error = "P2 magnetic mass must be positive exactly on active Bernstein controls";
+                return false;
+            }
+        }
     }
     node_volumes = integration_weights;
 

@@ -5766,32 +5766,39 @@ void cpu_sparse_direct_engine_matches_dense_tiny_and_reports_true_residual()
     double sparse_real[2]{};
     double sparse_imag[2]{};
     fd::CpuSparseDirectSolveResult sparse_result{};
-    check(
-        fd::solve_cpu_sparse_direct_real_split(
-            fd::CpuSparseDirectRealSplitProblem{
-                2,
-                frequencies_hz[0],
-                stiffness,
-                4,
-                mass,
-                4,
-                drive_real,
-                2,
-                drive_imag,
-                2,
-                sparse_real,
-                sparse_imag,
-                2,
-            },
-            &sparse_result) == fd::FrequencyDomainStatus::ok,
-        "CPU sparse/direct real-split engine solves tiny problem");
+    const auto status = fd::solve_cpu_sparse_direct_real_split(
+        fd::CpuSparseDirectRealSplitProblem{
+            2,
+            frequencies_hz[0],
+            stiffness,
+            4,
+            mass,
+            4,
+            drive_real,
+            2,
+            drive_imag,
+            2,
+            sparse_real,
+            sparse_imag,
+            2,
+        },
+        &sparse_result);
+    check(sparse_result.nnz > 0, "CPU sparse/direct engine reports assembled CSR nnz");
+#if !FULLMAG_FEM_WITH_SLEPC
+    check(status == fd::FrequencyDomainStatus::unavailable &&
+              contains(sparse_result.error_message, "PETSc") &&
+              std::strcmp(sparse_result.solver_package, "unavailable") == 0,
+          "a build without PETSc must reject the sparse/direct request after assembly");
+    return;
+#endif
+    check(status == fd::FrequencyDomainStatus::ok,
+          "CPU sparse/direct real-split engine solves tiny problem");
     check(
         std::strcmp(sparse_result.solver_package, "petsc") == 0,
         "CPU sparse/direct engine uses PETSc when available in managed runtime");
     check(
         std::strcmp(sparse_result.linear_solver, "ksppreonly_pclu") == 0,
         "CPU sparse/direct engine reports PETSc KSPPREONLY/PCLU");
-    check(sparse_result.nnz > 0, "CPU sparse/direct engine reports assembled CSR nnz");
     check(
         sparse_result.relative_residual_l2_norm < 1.0e-12,
         "CPU sparse/direct engine reports true residual");
@@ -5861,33 +5868,40 @@ void modal_response_diagonal_validation_matches_dense_direct()
             fd::FrequencyDomainStatus::ok,
         "dense direct diagonal modal reference succeeds");
 
-    const fd::FrequencyDomainStatus status =
-        fd::solve_modal_response_diagonal_validation_problem(
-            fd::ModalResponseDiagonalValidationProblem{
-                2,
-                2,
-                frequencies_hz,
-                2,
-                mode_shapes_row_major,
-                4,
-                modal_stiffness_diagonal,
-                2,
-                modal_mass_diagonal,
-                2,
-                drive_real,
-                drive_imag,
-                modal_real,
-                modal_imag,
-                4,
-                frequencies_hz,
-                2,
-            },
-            &modal_result);
-
+    fd::ModalResponseDiagonalValidationProblem problem{
+        2,
+        2,
+        frequencies_hz,
+        2,
+        mode_shapes_row_major,
+        4,
+        modal_stiffness_diagonal,
+        2,
+        modal_mass_diagonal,
+        2,
+        drive_real,
+        drive_imag,
+        modal_real,
+        modal_imag,
+        4,
+        frequencies_hz,
+        2,
+    };
+#if !FULLMAG_FEM_WITH_SLEPC
+    check(fd::solve_modal_response_diagonal_validation_problem(problem, &modal_result) ==
+              fd::FrequencyDomainStatus::unavailable &&
+              contains(modal_result.error_message, "PETSc") &&
+              modal_result.sparse_direct_sample_count == 0,
+          "an explicit sparse sample must fail without PETSc");
+    // A separate modal-only request must still agree with the dense reference.
+    problem.sparse_direct_sample_frequencies_hz = nullptr;
+    problem.sparse_direct_sample_frequency_count = 0;
+#endif
+    const auto status = fd::solve_modal_response_diagonal_validation_problem(problem, &modal_result);
     check(status == fd::FrequencyDomainStatus::ok, "modal response validation succeeds");
     check(modal_result.completed_frequency_count == 2, "modal response completes sweep");
     check(
-        modal_result.sparse_direct_sample_count == 2,
+        modal_result.sparse_direct_sample_count == problem.sparse_direct_sample_frequency_count,
         "modal response validates every requested sparse/direct sample");
     check(modal_result.mode_count == 2, "modal response reports mode count");
     check(modal_result.max_sample_error_l2_norm < 1.0e-12, "modal response reports tiny sample error");
@@ -5902,6 +5916,9 @@ void modal_response_diagonal_validation_matches_dense_direct()
         check(std::abs(modal_imag[index] - dense_imag[index]) < 1.0e-12, "modal response imag matches dense direct");
     }
 
+#if !FULLMAG_FEM_WITH_SLEPC
+    return;
+#endif
     check(
         fd::solve_cpu_sparse_direct_real_split(
             fd::CpuSparseDirectRealSplitProblem{
@@ -17418,6 +17435,78 @@ void mfem_linearized_operator_combines_exchange_zeeman_precession_and_mass()
     check(std::abs(mass_rhs[3] - 4.3) < 1.0e-12, "MFEM linearized mass node1 e2");
 }
 
+void mfem_open_p1_rows_match_cartesian_torque_derivative()
+{
+    // One signed off-diagonal K_ij, different lumped masses, nonparallel local frames.
+    const double equilibrium[] = {0., 0., 1., 0.6, 0., 0.8};
+    fd::TangentFrameNode nodes[2]{};
+    fd::TangentFrameDiagnostics frame{};
+    check(fd::build_tangent_frame(equilibrium, 2, nodes, &frame) == fd::FrequencyDomainStatus::ok,
+          "P1 derivative frames");
+    fd::MfemOperatorContextDescriptor d{};
+    d.node_count = 2;
+    d.element_count = 1;
+    d.element_node_count = 2;
+    d.full_dof_count = 6;
+    d.tangent_dof_count = 4;
+    d.material_region_count = 1;
+    d.exchange_enabled = true;
+    d.zeeman_enabled = true;
+    d.mfem_mesh_available = true;
+    fd::MfemTangentSpaceLayout layout{};
+    fd::MfemTangentSpaceDiagnostics layout_info{};
+    check(fd::build_mfem_tangent_space_layout(d, &layout, &layout_info) == fd::FrequencyDomainStatus::ok,
+          "P1 derivative layout");
+    // ABI v15 stores -2 K_ij and 1/(mu0 Ms V_i); K_01 = -2 in this test.
+    const fd::TangentOperatorEdgeBlock edge{fd::FrequencyDomainOperatorTermKind::exchange, 0, 1, 4.};
+    const double inverse_mass[] = {1.5, 2.5};
+    const double scale[] = {3., 5.};
+    const double internal[] = {-1.2, -2.}; // -2 scale_i (1 - dot(m0, m1))
+    const double ext[] = {1., 2., 3.};
+    const double q[] = {0.25, -0.5, 0.75, 0.125};
+    fd::TangentOperatorLocalBlock zeeman[2]{}, ani[2]{};
+    double ex[4]{}, hz[4]{}, ha[4]{}, field[4]{}, l[4]{}, b[4]{};
+    fd::MfemLinearizedOperatorWorkspace w{zeeman, ani, ex, hz, ha, field};
+    w.exchange_inv_mu0_ms_volume = inverse_mass;
+    w.static_h_eff_parallel_a_per_m = internal;
+    fd::MfemLinearizedOperatorDiagnostics diagnostics{};
+    check(fd::apply_mfem_linearized_cpu_operator(d, layout, nodes, &edge, 1, ext, nullptr,
+          0., nullptr, 10., 0.1, w, q, l, b, &diagnostics) == fd::FrequencyDomainStatus::ok,
+          "open P1 operator applies row masses and longitudinal field");
+    // Difference the nonlinear Cartesian torque with the projection frame held fixed.
+    auto sample = [&](double epsilon, double *out) {
+        double m[2][3]{};
+        for (int i = 0; i < 2; ++i) {
+            double length2 = 0.;
+            for (int k = 0; k < 3; ++k) {
+                m[i][k] = equilibrium[3*i+k] + epsilon *
+                    (q[2*i] * nodes[i].e1[k] + q[2*i+1] * nodes[i].e2[k]);
+                length2 += m[i][k] * m[i][k];
+            }
+            for (double &v : m[i]) v /= std::sqrt(length2);
+        }
+        for (int i = 0; i < 2; ++i) {
+            double h[3]{};
+            for (int k = 0; k < 3; ++k)
+                h[k] = ext[k] + 2. * scale[i] * (m[1-i][k] - m[i][k]);
+            for (int k = 0; k < 3; ++k) {
+                const int a = (k+1)%3, c = (k+2)%3;
+                const double torque = -10. * (m[i][a]*h[c] - m[i][c]*h[a]);
+                out[2*i] += nodes[i].e1[k] * torque;
+                out[2*i+1] += nodes[i].e2[k] * torque;
+            }
+        }
+    };
+    constexpr double eps = 1.e-5;
+    double plus[4]{}, minus[4]{};
+    sample(eps, plus);
+    sample(-eps, minus);
+    for (int i = 0; i < 4; ++i) {
+        check(std::abs((plus[i] - minus[i]) / (2.*eps) - l[i]) < 5.e-8,
+              "open P1 JVP matches the independently differenced Cartesian torque");
+    }
+}
+
 void mfem_linearized_operator_adds_preassembled_dmi_field()
 {
     const double equilibrium[] = {0.0, 0.0, 1.0};
@@ -18592,6 +18681,7 @@ int main()
     mfem_dmi_element_tangent_operator_rejects_unknown_kind();
     mfem_dmi_element_tangent_operator_matches_interfacial_weak_action();
     mfem_linearized_operator_combines_exchange_zeeman_precession_and_mass();
+    mfem_open_p1_rows_match_cartesian_torque_derivative();
     mfem_linearized_operator_adds_preassembled_dmi_field();
     mfem_linearized_operator_adds_element_dmi_field();
     mfem_linearized_operator_adds_uniaxial_anisotropy_field();

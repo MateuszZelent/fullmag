@@ -84,6 +84,7 @@ bool gpu_rk_snapshot_current_state(
             "launch GPU snapshot h_eff accumulation",
             reason,
             /*compute_metric=*/true,
+            /*incoming=*/false,
             /*accept_converged_demag_guess=*/true)) {
         return false;
     }

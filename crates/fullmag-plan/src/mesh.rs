@@ -712,6 +712,114 @@ pub(crate) fn analyze_shared_domain_mesh(
     analyze_shared_domain_mesh_with_entries(mesh, ordered_regions)
 }
 
+/// Rebind quality rankings to published cell positions, using only O(ranked cells)
+/// additional memory. Global ordinals are stable even when packing renumbers nodes.
+pub fn rebind_ranked_cells(
+    statistics: &mut Value,
+    source: &MeshIR,
+    packed: &MeshIR,
+) -> Result<(), String> {
+    let Some(report) = statistics.as_object_mut() else { return Ok(()) };
+    let mut ranked = Vec::new();
+    for (name, value) in report {
+        match name.as_str() {
+            "worst_elements" => {
+                if let Some(rows) = value.as_array_mut() {
+                    ranked.extend(rows);
+                }
+            }
+            "worst_elements_by_metric" => {
+                if let Some(metrics) = value.as_object_mut() {
+                    for rows in metrics.values_mut().filter_map(Value::as_array_mut) {
+                        ranked.extend(rows);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if ranked.is_empty() || source.cells.global_ordinals == packed.cells.global_ordinals {
+        return Ok(());
+    }
+    let mut positions = HashMap::with_capacity(ranked.len());
+    let mut selected = Vec::with_capacity(ranked.len());
+    for row in ranked {
+        let Some(index) = row.get_mut("element_index") else { continue };
+        let ordinal = index.as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .and_then(|v| source.cells.global_ordinals.get(v))
+            .copied()
+            .ok_or("Quality ranking references an invalid source element")?;
+        positions.insert(ordinal, None);
+        selected.push((index, ordinal));
+    }
+    for (index, ordinal) in packed.cells.global_ordinals.iter().enumerate() {
+        if let Some(entry) = positions.get_mut(ordinal) {
+            if entry.replace(index).is_some() {
+                return Err("Ambiguous global ordinal in packed mesh".to_owned());
+            }
+        }
+    }
+    for (index, ordinal) in selected {
+        *index = Value::from(positions[&ordinal].ok_or("Ranked element lost during packing")?);
+    }
+    Ok(())
+}
+
+/// Pack the geometry-only publication using the same marker ownership as Compute.
+/// A conformal subvolume has its own geometry ID but shares the parent object ID.
+pub fn pack_geometry_only_domain_with_object_regions(
+    mesh: &MeshIR,
+    body_markers: &[FemDomainRegionMarkerIR],
+    region_markers: &[FemDomainRegionMarkerIR],
+    region_owners: &BTreeMap<String, String>,
+) -> Result<(MeshIR, Vec<FemObjectSegmentIR>, Vec<FemMeshPartIR>), String> {
+    if region_markers.is_empty() && region_owners.is_empty() {
+        return reorder_shared_domain_mesh(mesh, body_markers, true);
+    }
+    let mut entries = Vec::with_capacity(body_markers.len() + region_markers.len());
+    let mut used_markers = BTreeSet::from([AIR_REGION_MARKER]);
+    let mut body_ids = BTreeSet::new();
+    for body in body_markers {
+        if !used_markers.insert(body.marker) || !body_ids.insert(body.geometry_name.as_str()) {
+            return Err(format!(
+                "Invalid or duplicate body marker for '{}'",
+                body.geometry_name
+            ));
+        }
+        entries.push(SharedDomainRegionEntry {
+            object_id: body.geometry_name.clone(),
+            geometry_id: body.geometry_name.clone(),
+            marker: body.marker,
+        });
+    }
+    let present: BTreeSet<_> = mesh.element_markers.iter().copied().collect();
+    let mut seen = BTreeSet::new();
+    for region in region_markers {
+        let id = &region.geometry_name;
+        let owner = region_owners
+            .get(id)
+            .ok_or_else(|| format!("Unbound conformal region marker '{id}'"))?;
+        if !body_ids.contains(owner.as_str())
+            || !seen.insert(id)
+            || !used_markers.insert(region.marker)
+            || !present.contains(&region.marker)
+        {
+            return Err(format!("Invalid conformal region '{id}' for owner '{owner}'"));
+        }
+        entries.push(SharedDomainRegionEntry {
+            object_id: owner.clone(),
+            geometry_id: id.clone(),
+            marker: region.marker,
+        });
+    }
+    if seen.len() != region_owners.len() {
+        return Err("Missing conformal region markers in the generated mesh".into());
+    }
+    let analysis = analyze_shared_domain_mesh_with_entries(mesh, entries)?;
+    pack_mesh_by_analysis(mesh, &analysis)
+}
+
 fn analyze_shared_domain_mesh_with_entries(
     mesh: &MeshIR,
     ordered_regions: Vec<SharedDomainRegionEntry>,
@@ -3373,6 +3481,7 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
         solver_supports_conformal || !certified_conformal_pairs.is_empty(),
     )?;
     let keep_bonded_interfaces = crate::mechanics::problem_has_v2_mechanics(problem);
+    let source_mesh = &mesh;
     let (mesh, object_segments, mesh_parts, node_map_by_marker) =
         pack_mesh_by_analysis_with_options(
             &mesh,
@@ -3381,6 +3490,9 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
             keep_bonded_interfaces,
         )?;
     let mut build_report = asset.build_report.clone();
+    if let Some(stats) = build_report.as_mut().and_then(|report| report.mesh_statistics.as_mut()) {
+        rebind_ranked_cells(stats, source_mesh, &mesh)?;
+    }
     if source_certificate.is_some() {
         let report = build_report.as_mut().ok_or_else(|| {
             "fem_mixed_p1_certificate_required: shared-domain build report is missing; fallback=none"

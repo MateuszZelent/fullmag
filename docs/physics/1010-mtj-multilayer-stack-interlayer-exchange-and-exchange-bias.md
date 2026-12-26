@@ -2,7 +2,7 @@
 
 - **Status:** Draft — implementation-blocking normative physics contract (Phase 2 MTJ specification; M1.1 FDM and M2.1/M2.2e FEM FP64 `implemented_partial`)
 - **Owners:** Fullmag core
-- **Last updated:** 2026-12-04
+- **Last updated:** 2026-12-26
 - **Related physics notes:** `docs/physics/llg_conventions.md`, `docs/physics/0101-swept-mesh-through-thickness.md`, `docs/physics/0104-material-regions-parameter-fields-and-interface-couplings.md`, `docs/physics/0106-fem-mixed-prism-pyramid-shared-domain.md`, `docs/physics/0406-thermal-noise.md`, `docs/physics/0421-fdm-multilayer-convolution-demag.md`, `docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md`, `docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md`
 - **Related ADRs and specs:** `docs/adr/0088-mtj-tunnel-barrier-and-multilayer-interface-architecture.md`, `docs/specs/mtj-dynamics-runtime-contract-v1.md`, `docs/architecture/backend-golden-masterplan.md`
 - **Formula versions:** `interlayer_exchange_bilinear_biquadratic.fullmag.v1`, `exchange_bias_unidirectional.fullmag.v1`, `exchange_bias_rotatable_af.fullmag.v1`, `interfacial_pma_vcma.fullmag.v1`, `voronoi_granular_field.v1`
@@ -151,6 +151,8 @@ In finite-element discretization, interfacial magnetic couplings enter strictly 
 | $\bar{M}_s, M_{s,k}$ | Mean and grain-$k$ saturation magnetization in a Voronoi polycrystalline domain | $\mathrm{A\,m^{-1}}$ |
 | $\mu_0$ | Vacuum magnetic permeability ($4\pi \times 10^{-7}$) | $\mathrm{H\,m^{-1}}$ |
 | $\gamma_0$ | Reduced gyromagnetic ratio $\mu_0 \gamma_e$ | $\mathrm{m\,A^{-1}\,s^{-1}}$ |
+| $d, d_k, d_{k+1}$ | Measured spacer thickness and neighbouring calibration knots | $\mathrm{m}$ |
+| $u$ | Upper-knot weight in linear interpolation | $1$ |
 | $E_{\mathrm{IEC}}$ | Interlayer exchange coupling energy across spacer interface $\Gamma_{12}$ | $\mathrm{J}$ |
 | $J_1$ | Bilinear interlayer exchange coupling constant ($J_1 < 0$ AFM, $J_1 > 0$ FM) | $\mathrm{J\,m^{-2}}$ |
 | $J_2$ | Biquadratic interlayer exchange coupling constant ($J_2 < 0$ favors $90^\circ$) | $\mathrm{J\,m^{-2}}$ |
@@ -204,6 +206,83 @@ In finite-element discretization, interfacial magnetic couplings enter strictly 
 (assumptions-and-validity)=
 ## 4. Assumptions and Validity Domain
 
+**Uniform thickness law (RKKY C).** For a fixed, planar Ru spacer the
+interfacial energy of §2.1 is evaluated with two signed coefficients. The
+validated distance $d$ between facing FM surfaces, in metres, selects a
+segment of a single, ordered series. With $d_k\le d\le d_{k+1}$,
+
+```{math}
+:label: eq-1010-iec-table
+u = \frac{d-d_k}{d_{k+1}-d_k},\qquad
+J_b(d) = (1-u)J_{b,k}+uJ_{b,k+1},\qquad b\in\{1,2\}.
+```
+
+Each endpoint has units of $\mathrm{J\,m^{-2}}$. No extrapolation or
+superposition with constant coefficients is allowed. Only roundoff near
+a knot may be snapped to it. The physical spacer must pass the same
+geometry and FEM certificate checks as B. The planner records the bracket,
+weight, effective constants and SHA-256 of the inline series. Both solvers
+receive the ordinary constant pair for this fixed geometry. The energy,
+field and Hessian therefore use identical coefficients on CPU and GPU.
+
+**Spatial Ru thickness (C03).** The reference conductor still fills the measured
+gap and must satisfy the B checks. A static map describes local effective
+thickness for IEC only, in metres in the global XY frame. It does not move
+the mesh, the dipolar sources or a transport boundary. No derivative with
+respect to a moving boundary is included. A separate height-resolved geometry
+would be needed for such effects. A material name alone never selects a series.
+
+Use `ru_thickness_map.v1` with strictly increasing `x_m`, `y_m` and row-major
+`values_m[y][x]`. For `piecewise_constant`, coordinates are bin edges, with
+right ownership at an internal edge and the last edge included. For
+`bilinear`, coordinates are the sample nodes. Interpolate the thickness
+first, then apply Eq. {eq}`eq-1010-iec-table` to each coefficient. The
+calibration must cover every supplied thickness. The map must cover the
+entire active interface. Neither spatial nor thickness extrapolation is valid.
+
+```{math}
+:label: eq-1010-iec-map
+E = -\sum_{p,q} A_p w_q [J_1(d_{pq})c_{pq}+J_2(d_{pq})c_{pq}^2],\quad
+c_{pq}=\mathbf m^-_{pq}\cdot\mathbf m^+_{pq}.
+```
+
+FDM samples each active overlap rectangle at its centre with unit weight.
+FEM uses six points of the degree-four [Dunavant rule](https://doi.org/10.1002/nme.1620210612)
+per certified triangle pair. At the same barycentric coordinates on each
+trace, project the midpoint of the two corresponding points into XY.
+This is symmetric under exchange of the traces and includes tapered
+spacers. The map must contain the projected vertices of both faces.
+Keep the certified mean of the two triangle areas as the integration area.
+The local field uses the same weighted $J_1+2J_2 c$ at each point on both
+traces. Linearization also retains the local $2J_2\,\delta c$ term.
+Quadrature with a spatial coefficient is an approximation. Align steps with
+the mesh and check convergence on refinement. A symmetric sign-changing
+map can cancel the total energy and layer torque while local fields remain
+nonzero. Substituting spatial means would lose this response.
+
+An example of a specific room-temperature reference is the sputtered
+Ni81Fe19(30 nm)/Ru/Ni81Fe19(30 nm) series in
+[Belmeguenai et al., Phys. Rev. B 76, 104414 (2007), Eq. (1) and Fig. 1](https://doi.org/10.1103/PhysRevB.76.104414).
+Its sign convention agrees with §2.1. Do not transfer a fitted series
+between different stacks, temperatures or preparation conditions.
+
+
+**Constant IEC and a physical nonmagnetic spacer (RKKY A/B).** Both modes use
+the same signed areal constants and the energy and variational fields of §2.
+Count each physical interface once. Positive J1 favours parallel alignment.
+There is no inverse spacer-thickness factor in the IEC. Thickness is measured
+between the facing physical boundaries along z, independently of cell centres.
+In A, split coincident faces are allowed. In B, a named nonmagnetic conductor
+with relative permeability one fills a positive gap. It has no magnetic mass,
+bulk exchange, magnetization source or LLG degree of freedom. Shifted FDM
+kernels include its exact separation. FEM uses a certified volume and separate
+magnetic traces, with potential continuity across the internal boundaries.
+The binding identifies the material, without predicting its exchange constants.
+The [verification plan](../validation/Fullmag-RKKY.md) gives independent
+energy, torque, saturation and separation controls. Its audit refers to the
+pre-implementation revision. Passing a geometry check alone does not qualify
+a native solver.
+
 1. **Zero-thickness magnetic spacer approximation:** Sub-nanometer metallic spacers (`0.825 nm Ru`, `0.21 nm Ta`) and the `1.0 nm MgO` barrier are treated magnetically as zero-thickness surface couplings while their physical vertical offsets $\Delta z_{\mathrm{spacer}}$ are preserved **exactly** in magnetostatic (demagnetizing/stray-field) geometry. This eliminates $4760:1$ aspect-ratio cell explosion while retaining exact SAF dipolar stray fields onto the free layer.
 2. **Continuous vs granular exchange bias:** Level EB-1 (`static_unidirectional`) is valid at room temperature well below the IrMn blocking distribution ($T \ll T_N \approx 230^\circ\mathrm{C}$) for DC hysteresis and GHz RF dynamics. Reversible loop training, annealing relaxation, or elevated-temperature degradation require Level EB-2 (`mauri_domain_wall`) or Level EB-3 (`granular_thermal_af`).
 3. **Homogenized boundary-cell coupling vs volumetric thickness:** Equation `eq-1010-iec-field` applies **only** to the monolayer of finite-difference cells immediately adjoining $\Gamma_{12}$ (with $t_i = h_{z,i}^{\mathrm{face}}$, never the full $80\;\mathrm{nm}$ thickness of `CoFeSiB`!) and in FEM enters directly through the exact surface functional `eq-1010-fem-weak-iec`.
@@ -219,6 +298,7 @@ All magnetic stack interfaces and granular fields register explicitly on a stage
 
 | Public Parameter | Type | Default | SI Unit | Validation Domain and Errors | Physical Meaning | Backend Support | ProblemIR Mapping |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `study.couplings.interlayer_exchange.law` | `dict \| None` | `None` | $1$ | One Ru series in m and J/m2, excludes constant coefficients | Inline, fixed-geometry thickness law for both signed coefficients | implemented_partial FDM CPU/GPU and FEM CPU/GPU (FP64) | `couplings[].parameters.law` |
 | `InterlayerExchangeCoupling.J1` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | Finite float; `ValueError` if NaN/Inf | Bilinear interlayer exchange constant ($J_1 < 0$ AFM, $J_1 > 0$ FM) | implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64) | `couplings[].parameters.J1` |
 | `InterlayerExchangeCoupling.J2` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | Finite float or `None` (normalized to `0.0`); `ValueError` if NaN/Inf | Biquadratic interlayer exchange constant ($J_2 < 0$ favors $90^\circ$) | implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64) | `couplings[].parameters.J2` |
 | `InterlayerExchangeCoupling.surface_selector` | `str` | `"auto_facing"` | $1$ | Non-empty canonical selector (`top`, `bottom`, `auto_facing`, or `marker:<name>`); `ValueError` if empty/unknown | Selects paired planar or curved/conical interface surfaces across a spacer | implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64) | `couplings[].{source,target}.selector` |
@@ -485,6 +565,20 @@ Lowering the magnetic stack above emits additive versioned `ProblemIR` blocks pr
 (round-trip-and-failure-semantics)=
 ## 7. Round-Trip and Failure Semantics
 
+An unversioned active `rkky` remains unsupported. Explicit
+`study.couplings.rkky(..., execution="iec_v1")` requests the bilinear IEC
+operator with zero J2. The canonical parameter block retains
+`binding.version = constant_iec.v1` and `binding.requested_kind = rkky`.
+For B, supply `spacer` (the stable conductor object ID), `spacer_material`
+(material identity) and optionally `spacer_thickness_m` (nominal SI thickness)
+to the versioned call or to `interlayer_exchange`. The binding's `spacer`
+stores `object_id`, `material` and optional `thickness_m`. Geometry is owned by
+`physics_objects[].geometry_id`. Resolve the lower and upper magnets by
+position and check matching extent, positive thickness, unobstructed coverage
+and the v3 certificate for FEM. Reject ambiguous identities, incompatible
+selectors and duplicate pairs. Neither omission of the binding nor loading
+an older model opts into B. No transport source is implied.
+
 - **Requested intent vs resolved execution:** Every authored `engine`, `device` (including `"auto"`), `mode`, `af_model`, and `capability_policy` is stored verbatim under `requested_intent`; planner lowering writes the concrete backend lane, mesh certificate version (`mixed_certificate_v3` or `fdm_multilayer_v2`), and formula/operator versions into `resolved_execution`. `"auto"` never vanishes from provenance, and forced GPU requests never fall back silently to CPU.
 - **Validation errors (fail-closed at Python construction and IR validation):**
   - Non-finite `J1`, `J2`, `J_eb`, `K_rot`, `K_s`, `vcma_xi`, `ku1_mean`; negative `J_eb`, `K_rot`, `ms_std`, `ku1_std`, or non-positive `grain_size` / `barrier_thickness`.
@@ -492,7 +586,7 @@ Lowering the magnetic stack above emits additive versioned `ProblemIR` blocks pr
   - Zero-norm `direction` or `normal` ($\|\mathbf{v}\| \le 10^{-12}$); `gb_exchange_scale` outside $[0, 1]$; `ms_std` outside $[0, 0.5]$.
   - Self-coupling (`source == target` on the same surface), non-magnetic endpoint in `interlayer_exchange`, or ambiguous `surface_selector` matching zero or multiple disjoint faces.
 - **Unsupported combinations (fail-closed in `fullmag-plan`):**
-  - Currently (HEAD `29fbab9b9b`), all `Rkky`/`InterlayerExchange` couplings (`region_coupling_is_executable_for_backend`), `ExchangeBiasInterface`, `InterfacialAnisotropy`, `MaterialParameterFieldIR::Sampled`, spatial `Ku1`/`AnisotropyAxis`, and any `couplings`/`ThermalNoise`/spatial field inside `plan_fdm_multilayer` fail closed with typed planner diagnostics rather than silently ignoring the interaction.
+  - Legacy active `Rkky` is blocked. A constant `InterlayerExchange` is supported on eligible multilayer FDM and FEM plans. In addition to coupled 3D demagnetization, FP64 PG-BB admits a single IEC pair on identical open FDM grids without demagnetization. All existing masks, precision, material and conservative-torque constraints still apply.
   - Even after Milestone 1/2 land, `two_d_stack` ($n_z = 1$) on a layer with $L > 4\,\ell_{\mathrm{ex}}$ emits a strict-mode error unless overridden in `extended` mode; `af_model="granular_thermal_af"` without `ThermalNoise` ($T > 0$) fails closed; forced `device="gpu"` rejects any lane lacking device-resident CUDA kernels (`no hybrid_cpu_poisson`, zero CPU fallback).
 - **Script round-trip:** Every `SceneDocument` / `ProblemIR` containing these objects exports back to canonical `fm.study(...)` Python syntax preserving object IDs, coupling IDs, parameter values, and stage ordering.
 
@@ -577,8 +671,16 @@ All implementations strictly obey `docs/architecture/backend-golden-masterplan.m
 | `py-interlayer-exchange` | `packages/fullmag-py/src/fullmag/model/couplings.py` | `interlayer_exchange` | Python constructor for bilinear `J1` and biquadratic `J2` interlayer exchange | All 4 lanes (authoring) | `implemented_authoring_only` |
 | `ir-coupling-kind` | `crates/fullmag-ir/src/model.rs` | `CouplingKindIR` | `ProblemIR` enum holding `Exchange`, `Rkky`, and `InterlayerExchange` | All 4 lanes (IR) | `implemented_ir_only` |
 | `ir-material-field` | `crates/fullmag-ir/src/model.rs` | `MaterialParameterFieldIR` | `ProblemIR` enum for spatial material parameter fields (`Sampled` currently blocked) | All 4 lanes (IR) | `implemented_ir_only` |
-| `plan-coupling-gate` | `crates/fullmag-plan/src/validate.rs` | `region_coupling_is_executable_for_backend` | Fail-closed planner gate currently blocking `Rkky` and `InterlayerExchange` | All 4 lanes (planner) | `verified_fail_closed` |
-| `plan-fdm-multilayer` | `crates/fullmag-plan/src/fdm.rs` | `plan_fdm_multilayer` | Multilayer FDM planner gate (currently rejects couplings, spatial fields, STT, Oersted, thermal) | FDM CPU/GPU (planner) | `verified_fail_closed` |
+| `iec-binding-v1` | `crates/fullmag-ir/src/model.rs` | `IecBindingIR` | Validate the alias and conductor identity | FDM and FEM, CPU and GPU | `implemented_ir_only` |
+| `iec-spatial` | `crates/fullmag-ir/src/iec_map.rs` | `IecThicknessMapIR` | Validate the map and sample local Ru thickness in global XY | FDM and FEM, CPU and GPU | `implemented_partial` |
+| `iec-sampling` | `crates/fullmag-plan/src/iec_spatial.rs` | `resolve_spatial` | Evaluate the table at overlap centres or six facet quadrature points | FDM and FEM, CPU and GPU | `implemented_partial` |
+| `iec-table` | `crates/fullmag-ir/src/iec_table.rs` | `IecTableIR` | Validate a series, resolve the two coefficients and bound their signs | FDM and FEM, CPU and GPU | `implemented_partial` |
+| `iec-table-test` | `crates/fullmag-plan/src/mtj/rkky_tests.rs` | `c01_table_knots_uncertainty_and_domain` | Verify piecewise-linear interpolation and bounds | All 4 lanes (planner) | `contract_test` |
+| `iec-spacer-volume` | `crates/fullmag-plan/src/iec_spacer.rs` | `resolve` | Bind the physical gap, footprint and certified FEM volume | FDM and FEM, CPU and GPU | `implemented_partial` |
+| `iec-ab-runtime` | `crates/fullmag-runner/tests/rkky_ab/qualify.rs` | `suite` | Numerical checks of energy, derivative and gap invariance | FDM and FEM, CPU and GPU | `contract_test` |
+| `iec-ab-public` | `packages/fullmag-py/tests/test_rkky_ab.py` | `test_rkky_roundtrip` | Script and scene round-trip | FDM and FEM, CPU and GPU | `contract_test` |
+| `plan-coupling-gate` | `crates/fullmag-plan/src/validate.rs` | `region_coupling_is_executable_for_backend` | Block legacy Rkky and validate executable InterlayerExchange | All 4 lanes (planner) | `verified_fail_closed` |
+| `plan-fdm-multilayer` | `crates/fullmag-plan/src/fdm.rs` | `plan_fdm_multilayer` | Multilayer FDM operator admission and unsupported combinations | FDM CPU/GPU (planner) | `verified_fail_closed` |
 | `fdm-shifted-kernel` | `crates/fullmag-fdm-demag/src/shifted_kernel.rs` | `compute_shifted_kernel_pair` | Exact shifted Newell demag kernel for variable-$dz$ stacked magnetic layers | FDM CPU/GPU (demag) | `implemented_partial` |
 | `py-cone-geometry` | `packages/fullmag-py/src/fullmag/model/geometry.py` | `class Cone` | Tapered conical frustum geometry primitive for ion-milled MTJ pillars | All 4 lanes (geometry) | `implemented_partial` |
 | `fem-swept-classifier` | `packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py` | `classify_sweepability` | Thin-film swept-prism classifier to be extended to tapered `Cone` stacks | FEM CPU/GPU (meshing) | `implemented_partial` |

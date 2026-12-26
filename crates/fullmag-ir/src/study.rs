@@ -1267,6 +1267,39 @@ pub struct ThermalSeedConfig {
     /// Seed value; used only when policy = Fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// Runtime-only continuation binding. The requested policy and seed remain unchanged.
+    #[serde(skip)]
+    pub runtime_stream: Option<ThermalStreamState>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThermalStreamState {
+    pub resolved_seed: u64,
+    pub next_interval: u64,
+}
+
+impl ThermalSeedConfig {
+    fn matching_runtime_stream(&self) -> Option<ThermalStreamState> {
+        self.runtime_stream.filter(|stream| match self.policy {
+            SeedPolicy::Fixed => self.seed == Some(stream.resolved_seed),
+            SeedPolicy::SystemEntropy => true,
+        })
+    }
+
+    pub fn resolved_seed(&self) -> Option<u64> {
+        self.matching_runtime_stream().map(|stream| stream.resolved_seed).or(match self.policy {
+            SeedPolicy::Fixed => self.seed,
+            SeedPolicy::SystemEntropy => None,
+        })
+    }
+
+    pub fn has_invalid_fixed_seed(&self) -> bool {
+        self.policy == SeedPolicy::Fixed && !self.seed.is_some_and(|seed| seed != 0)
+    }
+
+    pub fn interval_offset(&self) -> u64 {
+        self.matching_runtime_stream().map_or(0, |stream| stream.next_interval)
+    }
 }
 
 impl Default for ThermalSeedConfig {
@@ -1274,6 +1307,7 @@ impl Default for ThermalSeedConfig {
         Self {
             policy: SeedPolicy::SystemEntropy,
             seed: None,
+            runtime_stream: None,
         }
     }
 }
@@ -3187,6 +3221,8 @@ pub enum OutputIR {
         #[serde(skip_serializing_if = "Option::is_none")]
         component: Option<String>,
     },
+    /// Planned magnetic-texture tracking and sectioning monitor.
+    TextureMonitor(crate::TextureMonitorIR),
 }
 
 impl OutputIR {

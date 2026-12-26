@@ -1,0 +1,26 @@
+"""Build the two reproducible Python downloads for the public FeGe tutorial."""
+
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+ROOT = Path(__file__).resolve().parents[2]
+REPORTS = ROOT / "public_docs/site/_static/tutorials/skyrmion-fege"
+PILOT = ("skyrmion_fege.py", "analyze_skyrmion_fege.py", "plot_skyrmion_fege.py")
+VALIDATION = ("prepare_fege_validation.py", "verify_fege_fields.py",
+              "digitize_fege.py", "compare_skyrmion_fege.py", "plot_fege_validation.py")
+
+
+def build(folder):
+    for name, scripts in (("fege-python", PILOT), ("fege-validation", PILOT + VALIDATION)):
+        with ZipFile(folder / f"{name}.zip", "w") as archive:
+            for filename in scripts:
+                archive.writestr(ZipInfo(filename), (ROOT / "examples" / filename).read_bytes(),
+                                 compress_type=ZIP_DEFLATED)
+            if name == "fege-validation":
+                for report in sorted(REPORTS.glob("*.json")):
+                    archive.writestr(ZipInfo("reports/" + report.name), report.read_bytes(),
+                                     compress_type=ZIP_DEFLATED)
+
+
+if __name__ == "__main__":
+    build(REPORTS)

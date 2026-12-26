@@ -96,14 +96,36 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Result<Json<LiveS
         command_completion_revision,
         connectivity,
     );
-    response.gpu_reservation =
-        crate::router_v2::handlers::sessions::gpu_reservation::session_gpu_reservation_summary(
-            &state,
-            &snapshot.session.session_id,
-            snapshot.scene_document.as_ref(),
-        );
+    let scene_revision = snapshot.scene_document.as_ref().map(|doc| doc.revision);
+    let authored_gpu = snapshot
+        .scene_document
+        .as_ref()
+        .and_then(|doc| doc.study.compute_resources.as_ref())
+        .and_then(|res| res.gpu.clone());
     drop(guard);
-    crate::validate_current_live_request_context(&state, &request_context).await?;
+
+    // Registry I/O must never hold a session snapshot read lock. A concurrent
+    // scene edit can invalidate the optional GPU summary without replacing the run.
+    let summary = super::gpu_reservation::session_gpu_reservation_summary(
+        &state,
+        &request_context.session_id,
+        &request_context.request_scope_epoch,
+        scene_revision.is_some(),
+        authored_gpu.as_ref(),
+    )
+    .await;
+    let guard = state.current_live_state.read().await;
+    let current = guard
+        .as_ref()
+        .ok_or_else(crate::missing_current_live_workspace_error)?;
+    crate::ensure_current_live_request_context(
+        current,
+        &request_context,
+        state.current_live_session_epoch.load(Ordering::Acquire),
+    )?;
+    if current.scene_document.as_ref().map(|doc| doc.revision) == scene_revision {
+        response.gpu_reservation = summary;
+    }
     Ok(Json(response))
 }
 

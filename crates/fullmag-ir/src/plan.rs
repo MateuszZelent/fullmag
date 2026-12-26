@@ -2962,6 +2962,11 @@ impl FdmFrequencyResponsePlanIR {
 }
 
 impl FemPlanIR {
+    /// Mechanical order two uses its own displacement space.
+    pub fn is_p2_magnetization(&self) -> bool {
+        self.fe_order == 2 && self.mechanics.is_none()
+    }
+
     pub fn is_elastic_only(&self) -> bool {
         self.mechanics.as_ref().is_some_and(|mech| {
             !mech.materials_voigt_lab.is_empty()
@@ -2984,6 +2989,61 @@ impl FemEigenPlanIR {
 }
 
 impl FemFrequencyResponsePlanIR {
+    /// Accepted P2 stages receive all coefficients through the Provided
+    /// port. Only P1 supports the relaxed-equilibrium certificate path.
+    pub fn supports_accepted_equilibrium(&self) -> bool {
+        matches!(
+            (self.fe_order, &self.equilibrium),
+            (1 | 2, EquilibriumSourceIR::Provided)
+                | (1, EquilibriumSourceIR::RelaxedInitialState)
+        )
+    }
+
+    /// Match the magnetic tangent layout, retaining original mesh indices.
+    pub fn magnetic_response_nodes(&self) -> impl Iterator<Item = usize> + '_ {
+        let with_air = self.domain_mesh_mode == FemDomainMeshModeIR::SharedDomainMeshWithAir;
+        self.equilibrium_magnetization.iter().enumerate().filter_map(move |(i, m)| {
+            (!with_air || (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt() > 1.0e-12)
+                .then_some(i)
+        })
+    }
+
+    /// The magnetic RF descriptor has one anisotropy field for all active nodes.
+    /// No restriction on nodal exchange coefficients follows when Ku1 is off.
+    pub fn uniaxial_response_ms(&self) -> Result<f64, &'static str> {
+        let material = &self.material;
+        let scalar = material.saturation_magnetisation;
+        let ku = material.uniaxial_anisotropy.unwrap_or_default();
+        if !ku.is_finite() {
+            return Err("FEM frequency response requires finite Ku1");
+        }
+        if ku.abs() <= 1.0e-30 {
+            return Ok(scalar);
+        }
+        if !scalar.is_finite() || scalar <= 0.0 {
+            return Err("FEM frequency response requires positive finite material Ms");
+        }
+        let Some(values) = material.ms_field.as_deref() else {
+            return Ok(scalar);
+        };
+        if values.len() != self.mesh.nodes.len()
+            || values.len() != self.equilibrium_magnetization.len()
+            || values.iter().any(|x| !x.is_finite() || *x < 0.0)
+        {
+            return Err("FEM frequency response requires one nonnegative finite Ms per mesh node");
+        }
+        let mut nodes = self.magnetic_response_nodes();
+        let first = nodes.next().ok_or("FEM frequency response has no active magnetic nodes")?;
+        let ms = values[first];
+        if ms <= 0.0 {
+            return Err("FEM frequency response requires positive Ms on magnetic nodes");
+        }
+        if nodes.any(|i| values[i] != ms) {
+            return Err("FEM frequency response with nonzero Ku1 requires uniform magnetic Ms (A/m). The driven operator cannot represent a different anisotropy field at each node.");
+        }
+        Ok(ms)
+    }
+
     pub fn is_elastic_only(&self) -> bool {
         self.mechanical_plan.as_ref().is_some_and(|mech| {
             !mech.materials_voigt_lab.is_empty()

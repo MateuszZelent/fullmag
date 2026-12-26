@@ -211,6 +211,20 @@ fn validate_native_adaptive_policy(
 }
 
 #[cfg(feature = "cuda")]
+pub(super) fn adaptive_max_error(
+    policy: Option<&fullmag_ir::AdaptiveTimeStepIR>,
+) -> Option<f64> {
+    policy
+        .filter(|policy| matches!(policy.tolerance_mode, fullmag_ir::AdaptiveToleranceModeIR::MaxError))
+        .map(|policy| policy.atol)
+}
+
+#[cfg(feature = "cuda")]
+pub(super) fn reported_adaptive_error(normalized: f64, max_error: Option<f64>) -> f64 {
+    max_error.map_or(normalized, |limit| normalized * limit)
+}
+
+#[cfg(feature = "cuda")]
 fn native_time_policy(
     adaptive: Option<&fullmag_ir::AdaptiveTimeStepIR>,
 ) -> Result<ffi::fullmag_fdm_time_policy_desc_v2, RunError> {
@@ -1104,6 +1118,7 @@ pub(crate) struct NativeFdmBackend {
     precession_enabled: bool,
     gpu_transport_bound: bool,
     adaptive_timestep_enabled: bool,
+    adaptive_max_error: Option<f64>,
     stats_policy: NativeStatsPolicy,
     rotated_dmi_only: bool,
     centered_aligned_multilayer: bool,
@@ -1736,6 +1751,14 @@ fn resolve_cuda_multilayer_thermal_seed(
     }
     if temp <= 0.0 {
         return Ok(None);
+    }
+    if let Some(stream) = seed_config.and_then(|config| {
+        config.runtime_stream.filter(|stream| config.resolved_seed() == Some(stream.resolved_seed))
+    }) {
+        if stream.resolved_seed == 0 {
+            return Err(RunError { message: "thermal continuation requires a nonzero resolved seed".into() });
+        }
+        return Ok(Some(stream.resolved_seed));
     }
     let seed = match seed_config.map(|cfg| (cfg.policy, cfg.seed)) {
         Some((fullmag_ir::SeedPolicy::Fixed, Some(seed))) if seed > 0 => seed,
@@ -2837,16 +2860,23 @@ impl NativeFdmBackend {
             } else {
                 ipma_descs.as_ptr()
             };
+            let samples = crate::iec_samples::pack(1, plan.interlayer_couplings.iter().map(|c| (
+                c.face_areas_m2.len(), c.j1_j_per_m2, c.j2_j_per_m2,
+                c.local_samples.as_slice(), c.spacer.as_ref(),
+            ))).inspect_err(|_| unsafe { ffi::fullmag_fdm_backend_destroy(handle) })?;
             let status = unsafe {
-                ffi::fullmag_fdm_backend_set_multilayer_mtj_v1(
-                    handle,
-                    iec_ptr,
-                    iec_descs.len() as u32,
-                    eb_ptr,
-                    eb_descs.len() as u32,
-                    ipma_ptr,
-                    ipma_descs.len() as u32,
-                )
+                if let Some(local) = &samples {
+                    ffi::fullmag_fdm_backend_set_multilayer_mtj_v2(
+                        handle, iec_ptr, iec_descs.len() as u32, eb_ptr, eb_descs.len() as u32,
+                        ipma_ptr, ipma_descs.len() as u32, local.j1.len() as u64,
+                        local.j1.as_ptr(), local.j2.as_ptr(),
+                    )
+                } else {
+                    ffi::fullmag_fdm_backend_set_multilayer_mtj_v1(
+                        handle, iec_ptr, iec_descs.len() as u32, eb_ptr, eb_descs.len() as u32,
+                        ipma_ptr, ipma_descs.len() as u32,
+                    )
+                }
             };
             if status != ffi::FULLMAG_FDM_OK {
                 let message = unsafe {
@@ -2960,6 +2990,7 @@ impl NativeFdmBackend {
             precession_enabled: !llg_overdamped_uses_pure_damping(plan.relaxation.as_ref()),
             gpu_transport_bound: false,
             adaptive_timestep_enabled: false,
+            adaptive_max_error: None,
             stats_policy: NativeStatsPolicy::full(1),
             rotated_dmi_only: (plan.rotated_interfacial_dmi.is_some()
                 || plan.layers.iter().any(|layer| layer.rotated_interfacial_dmi.is_some()))
@@ -3047,6 +3078,9 @@ impl NativeFdmBackend {
         crate::antenna_fields::validate_fdm_antenna_sample_counts(
             plan,
             plan.initial_magnetization.len(),
+        )?;
+        let resolved_thermal_seed = resolve_cuda_multilayer_thermal_seed(
+            plan.temperature, plan.thermal_seed_config.as_ref(),
         )?;
         let integrator_choice = plan
             .integrator
@@ -3484,11 +3518,7 @@ impl NativeFdmBackend {
             mel_strain: plan.mel_uniform_strain.unwrap_or([0.0; 6]),
 
             temperature: plan.temperature.unwrap_or(0.0),
-            thermal_seed: plan
-                .thermal_seed_config
-                .as_ref()
-                .and_then(|config| config.seed)
-                .unwrap_or(0),
+            thermal_seed: resolved_thermal_seed.unwrap_or(0),
 
             demag_kernel_xx_spectrum: std::ptr::null(),
             demag_kernel_yy_spectrum: std::ptr::null(),
@@ -3752,6 +3782,14 @@ impl NativeFdmBackend {
             enable_async_preview_pool,
         )?;
 
+        if let Some(offset) = plan.thermal_seed_config.as_ref().map(|config| config.interval_offset()).filter(|offset| *offset != 0) {
+            let rc = unsafe { ffi::fullmag_fdm_backend_set_thermal_interval_offset_v1(handle, offset) };
+            if rc != ffi::FULLMAG_FDM_OK {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError { message: "FDM CUDA thermal interval binding failed".into() });
+            }
+        }
+
         let native_stats_policy = ffi::fullmag_fdm_stats_policy_v1 {
             abi_version: ffi::FULLMAG_FDM_STATS_POLICY_ABI_V1,
             struct_size: std::mem::size_of::<ffi::fullmag_fdm_stats_policy_v1>() as u32,
@@ -3941,13 +3979,14 @@ impl NativeFdmBackend {
             precession_enabled: !llg_overdamped_uses_pure_damping(plan.relaxation.as_ref()),
             gpu_transport_bound: false,
             adaptive_timestep_enabled: adaptive.is_some(),
+            adaptive_max_error: adaptive_max_error(adaptive),
             stats_policy,
             rotated_dmi_only: plan.rotated_interfacial_dmi.is_some()
                 && plan.interfacial_dmi.is_none()
                 && plan.bulk_dmi.is_none(),
             centered_aligned_multilayer: false,
             has_elastodynamics,
-            resolved_thermal_seed: None,
+            resolved_thermal_seed,
         })
     }
 
@@ -4132,6 +4171,7 @@ impl NativeFdmBackend {
             precession_enabled: false,
             gpu_transport_bound: false,
             adaptive_timestep_enabled: false,
+            adaptive_max_error: None,
             stats_policy: NativeStatsPolicy::none(1),
             rotated_dmi_only: false,
             centered_aligned_multilayer: false,
@@ -4276,7 +4316,7 @@ impl NativeFdmBackend {
         self.step_single(dt, None, interrupt_signal)
     }
 
-    pub(super) fn step_single(
+    pub(crate) fn step_single(
         &mut self,
         dt: f64,
         stage_end: Option<f64>,
@@ -4367,7 +4407,12 @@ impl NativeFdmBackend {
             hot_loop_host_sync_count: stats.hot_loop_host_sync_count,
             hot_loop_control_scalar_d2h_bytes: stats.hot_loop_control_scalar_d2h_bytes,
             hot_loop_control_scalar_host_sync_count: stats.hot_loop_control_scalar_host_sync_count,
-            error_estimate: adaptive_summary.map(|(_, error)| error),
+            error_estimate: if adaptive_summary.is_some() {
+                Some(self.reported_terminal_adaptive_error()?)
+            } else {
+                None
+            },
+            max_error: self.adaptive_max_error,
             rejected_attempts: adaptive_summary.map_or(0, |(rejected, _)| rejected),
             dt_suggested: if stats.suggested_next_dt > 0.0 {
                 Some(stats.suggested_next_dt)
@@ -4555,6 +4600,31 @@ impl NativeFdmBackend {
             });
         }
         Ok(Some(batch))
+    }
+
+    /// Read the terminal embedded error independently of the controller's
+    /// combined error. The native telemetry is host-owned after step commit.
+    pub(crate) fn reported_terminal_adaptive_error(&self) -> Result<f64, RunError> {
+        let mut telemetry = ffi::fullmag_fdm_adaptive_numerics_telemetry_v1 {
+            abi_version: ffi::FULLMAG_FDM_ADAPTIVE_NUMERICS_TELEMETRY_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_adaptive_numerics_telemetry_v1>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_get_adaptive_numerics_telemetry_v1(self.handle, &mut telemetry)
+        };
+        if rc != ffi::FULLMAG_FDM_OK
+            || telemetry.accounting_valid == 0
+            || telemetry.terminal_observation_count == 0
+            || telemetry.embedded_error_semantics != ffi::FULLMAG_FDM_EMBEDDED_ERROR_PRE_PROJECTION_DIFFERENCE
+            || !telemetry.last_terminal_normalized_error.is_finite()
+            || telemetry.last_terminal_normalized_error < 0.0
+        {
+            return Err(self.last_error_or("native FDM embedded error telemetry is invalid"));
+        }
+        Ok(reported_adaptive_error(
+            telemetry.last_terminal_normalized_error, self.adaptive_max_error,
+        ))
     }
 
     fn copy_adaptive_attempt_summary(&self) -> Result<Option<(u32, f64)>, RunError> {
@@ -5552,6 +5622,7 @@ impl NativeFdmBackend {
         }
         self.precession_enabled = !disable_precession;
         self.adaptive_timestep_enabled = plan.adaptive_timestep.is_some();
+        self.adaptive_max_error = adaptive_max_error(plan.adaptive_timestep.as_ref());
         self.set_stats_policy(stats_policy)?;
         Ok(())
     }
@@ -5732,6 +5803,7 @@ impl NativeFdmBackend {
         }
         self.precession_enabled = !disable_precession;
         self.adaptive_timestep_enabled = false;
+        self.adaptive_max_error = None;
         Ok(())
     }
 
@@ -6905,6 +6977,7 @@ mod tests {
             precession_enabled: true,
             gpu_transport_bound: false,
             adaptive_timestep_enabled: false,
+            adaptive_max_error: None,
             stats_policy: NativeStatsPolicy::full(1),
             rotated_dmi_only: false,
             centered_aligned_multilayer: false,
@@ -7223,6 +7296,128 @@ mod tests {
             norm_tolerance: None,
         });
         plan
+    }
+
+    #[test]
+    fn llg_macrospin_cpu_cuda_five_repetitions() {
+        use fullmag_engine::{constant_z_field_llg_from_positive_x, EvaluationRequest};
+        use std::time::Instant;
+
+        if !is_cuda_available() {
+            assert_ne!(
+                std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(),
+                Ok("1"),
+                "LLG macrospin qualification requires native CUDA"
+            );
+            eprintln!("skipping LLG CPU/CUDA comparison: CUDA unavailable");
+            return;
+        }
+
+        // Independent, identical copies of one macrospin keep exchange and demag out
+        // of the analytical trajectory while exercising the same grid on both lanes.
+        const DT: f64 = 1.0e-12;
+        const STEPS: usize = 100;
+        const HZ: f64 = 1.0e5;
+        let mut plan = prescribed_adaptive_plan(ExecutionPrecision::Double, 1.0e-14);
+        plan.external_field = Some([0.0, 0.0, HZ]);
+        plan.static_external_field_xyz = None;
+        plan.mel_b1 = None;
+        plan.mel_b2 = None;
+        plan.mel_uniform_strain = None;
+        let adaptive = plan.adaptive_timestep.as_mut().unwrap();
+        adaptive.dt_initial = Some(DT);
+        adaptive.dt_max = Some(DT);
+        adaptive.max_spin_rotation = None;
+
+        let mut cpu_times = Vec::new();
+        let mut gpu_times = Vec::new();
+        // One warm-up followed by five independent sessions. Setup, final field
+        // copies and receipt validation are outside the timed step loops.
+        for repetition in 0..=5 {
+            let (problem, initial) =
+                crate::fdm::cpu::reference::build_snapshot_problem_and_state(&plan).unwrap();
+            assert!(problem.soa_fast_path_supported());
+            let mut state = initial.to_soa();
+            let mut workspace = problem.create_workspace();
+            let mut buffers = problem.create_integrator_buffers();
+            let mut cpu_rhs = 0u64;
+            let mut cpu_retries = 0u64;
+            let start = Instant::now();
+            for step in 1..=STEPS {
+                let report = problem
+                    .step_soa_with_buffers_evaluation(
+                        &mut state, DT, &mut workspace, &mut buffers, EvaluationRequest::Full,
+                    )
+                    .unwrap();
+                assert!((report.time_seconds - step as f64 * DT).abs() < 1.0e-23);
+                assert!((report.dt_used - DT).abs() < 1.0e-25);
+                for attempt in buffers.adaptive_attempts() {
+                    cpu_rhs += u64::from(attempt.rhs_evals);
+                }
+                cpu_retries += buffers.adaptive_attempts().len().saturating_sub(1) as u64;
+            }
+            let cpu_elapsed = start.elapsed().as_secs_f64();
+            let cpu = state.to_aos();
+
+            let mut gpu = NativeFdmBackend::create(&plan).unwrap();
+            let mut gpu_retries = 0u64;
+            let start = Instant::now();
+            for step in 1..=STEPS {
+                let report = gpu.step(DT).unwrap();
+                assert_eq!(report.step, step as u64);
+                assert!((report.time - step as f64 * DT).abs() < 1.0e-23);
+                assert!((report.dt - DT).abs() < 1.0e-25);
+                gpu_retries += u64::from(report.rejected_attempts);
+            }
+            let gpu_elapsed = start.elapsed().as_secs_f64();
+            let gpu_m = gpu.copy_m(plan.initial_magnetization.len()).unwrap();
+            let receipt = gpu.execution_receipt("gpu", fullmag_ir::ExecutionMode::Strict).unwrap();
+            assert_eq!(receipt.executed, "cuda_fdm");
+            assert_eq!(receipt.fallback_count, 0);
+            assert!(receipt.accounting_valid);
+            assert_eq!(receipt.executed_device_operator_mask, receipt.required_operator_mask);
+            assert_eq!(receipt.executed_unknown_operator_mask | receipt.executed_host_operator_mask, 0);
+            let numerics = receipt.adaptive_numerics.as_ref().unwrap();
+            assert!(numerics.accounting_valid);
+            assert_eq!(numerics.decision_divergence_count, 0);
+
+            let exact = constant_z_field_llg_from_positive_x(
+                plan.gyromagnetic_ratio, plan.material.damping, HZ, state.time_seconds,
+            );
+            let error = |field: &[[f64; 3]]| {
+                field.iter().map(|m| {
+                    (0..3).map(|axis| (m[axis] - exact[axis]).powi(2)).sum::<f64>().sqrt()
+                }).fold(0.0_f64, f64::max)
+            };
+            let cpu_error = error(cpu.magnetization());
+            let gpu_error = error(&gpu_m);
+            assert!(cpu_error < 1.0e-8, "CPU analytical error {cpu_error:e}");
+            assert!(gpu_error < 1.0e-8, "CUDA analytical error {gpu_error:e}");
+            let parity = cpu.magnetization().iter().zip(&gpu_m).map(|(a, b)| {
+                (0..3).map(|axis| (a[axis] - b[axis]).powi(2)).sum::<f64>().sqrt()
+            }).fold(0.0_f64, f64::max);
+            assert!(parity < 1.0e-8, "CPU/CUDA difference {parity:e}");
+            if repetition > 0 {
+                eprintln!(
+                    "LLG repetition={repetition} time_s={:e} steps={STEPS} \
+                     cpu_s={cpu_elapsed:e} cuda_s={gpu_elapsed:e} \
+                     cpu_rhs={cpu_rhs} cpu_retries={cpu_retries} \
+                     cuda_retries={gpu_retries} cuda_fsal_saved={} \
+                     cpu_error={cpu_error:e} cuda_error={gpu_error:e} parity={parity:e}",
+                    state.time_seconds, gpu.fsal_rhs_evaluations_saved(),
+                );
+                cpu_times.push(cpu_elapsed);
+                gpu_times.push(gpu_elapsed);
+            }
+        }
+        cpu_times.sort_by(f64::total_cmp);
+        gpu_times.sort_by(f64::total_cmp);
+        eprintln!(
+            "LLG five-run step-loop seconds CPU min/median/max={:?} CUDA min/median/max={:?} speedup={:.3}",
+            (cpu_times[0], cpu_times[2], cpu_times[4]),
+            (gpu_times[0], gpu_times[2], gpu_times[4]),
+            cpu_times[2] / gpu_times[2],
+        );
     }
 
     #[test]
@@ -7728,6 +7923,268 @@ mod tests {
     }
 
     #[test]
+    fn abm3_cuda_rejects_thermal_at_create_and_reconfiguration() {
+        if !single_layer_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "ABM3 thermal CUDA regression requires CUDA");
+            eprintln!("skipping ABM3 thermal CUDA regression: CUDA is unavailable");
+            return;
+        }
+        let h = 1.0e-14;
+        let mut plan = prescribed_adaptive_plan(ExecutionPrecision::Double, h);
+        plan.integrator = Some(IntegratorChoice::Abm3);
+        plan.fixed_timestep = Some(h);
+        plan.adaptive_timestep = None;
+        plan.mel_b1 = None;
+        plan.mel_b2 = None;
+        plan.mel_uniform_strain = None;
+        plan.temperature = None;
+        let mut solver = NativeFdmBackend::create(&plan).unwrap();
+        solver.step(h).unwrap();
+        let before = solver.copy_m(9).unwrap();
+        let rc = unsafe { ffi::fullmag_fdm_backend_set_thermal_v1(solver.handle, 300.0, 7) };
+        assert_eq!(rc, ffi::FULLMAG_FDM_ERR_UNSUPPORTED);
+        assert_eq!(solver.copy_m(9).unwrap(), before);
+        solver.set_thermal(0.0, 0).unwrap();
+        solver.step(h).unwrap();
+        plan.temperature = Some(300.0);
+        match NativeFdmBackend::create(&plan) {
+            Err(error) => assert!(error.message.contains("abm3_thermal"), "{error:?}"),
+            Ok(_) => panic!("ABM3 must reject a thermal bath at creation"),
+        }
+    }
+
+    #[test]
+    fn abm3_cuda_late_failure_preserves_history() {
+        if !single_layer_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "ABM3 rollback regression requires CUDA");
+            eprintln!("skipping ABM3 rollback regression: CUDA is unavailable");
+            return;
+        }
+        unsafe extern "C" {
+            fn fullmag_fdm_test_inject_step_transaction_failure_once(
+                handle: *mut ffi::fullmag_fdm_backend, phase: u32,
+            ) -> i32;
+        }
+        let h = 1.0e-14;
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            for accepted in [1, 3, 4] {
+                let mut plan = prescribed_adaptive_plan(precision, h);
+                plan.integrator = Some(IntegratorChoice::Abm3);
+                plan.fixed_timestep = Some(h);
+                plan.adaptive_timestep = None;
+                plan.mel_b1 = None;
+                plan.mel_b2 = None;
+                plan.mel_uniform_strain = None;
+                let mut solver = NativeFdmBackend::create(&plan).unwrap();
+                let mut clean = NativeFdmBackend::create(&plan).unwrap();
+                for _ in 0..accepted {
+                    solver.step(h).unwrap();
+                    clean.step(h).unwrap();
+                }
+                let before = solver.copy_m(9).unwrap();
+                let rc = unsafe {
+                    fullmag_fdm_test_inject_step_transaction_failure_once(solver.handle, 3)
+                };
+                assert_eq!(rc, ffi::FULLMAG_FDM_OK);
+                assert!(solver.step(h).is_err());
+                assert_eq!(solver.copy_m(9).unwrap(), before);
+                solver.step(h).unwrap();
+                clean.step(h).unwrap();
+                assert_eq!(solver.copy_m(9).unwrap(), clean.copy_m(9).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn abm3_cuda_restarts_on_short_step_and_field_change() {
+        if !single_layer_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "ABM3 history CUDA regression requires CUDA");
+            eprintln!("skipping ABM3 history CUDA regression: CUDA is unavailable");
+            return;
+        }
+        let h = 1.0e-14;
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            for change_field in [false, true] {
+                let mut plan = prescribed_adaptive_plan(precision, h);
+                plan.integrator = Some(IntegratorChoice::Abm3);
+                plan.fixed_timestep = Some(h);
+                plan.adaptive_timestep = None;
+                plan.mel_b1 = None;
+                plan.mel_b2 = None;
+                plan.mel_uniform_strain = None;
+                let mut solver = NativeFdmBackend::create(&plan).unwrap();
+                for _ in 0..3 {
+                    solver.step(h).unwrap();
+                }
+                let m = solver.copy_m(9).unwrap();
+                let mut reference_plan = plan.clone();
+                reference_plan.initial_magnetization = m;
+                if change_field {
+                    let field = [0.0, 0.0, 2.0e5].repeat(9);
+                    let rc = unsafe {
+                        ffi::fullmag_fdm_backend_set_static_external_field_f64(
+                            solver.handle, field.as_ptr(), field.len() as u64,
+                        )
+                    };
+                    assert_eq!(rc, ffi::FULLMAG_FDM_OK);
+                    reference_plan.static_external_field_xyz = Some(vec![[0.0, 0.0, 2.0e5]; 9]);
+                }
+                let mut fresh = NativeFdmBackend::create(&reference_plan).unwrap();
+                let dt = if change_field { h } else { 0.95 * h };
+                solver.step(dt).unwrap();
+                fresh.step(dt).unwrap();
+                let actual = solver.copy_m(9).unwrap();
+                let expected = fresh.copy_m(9).unwrap();
+                let tolerance = if precision == ExecutionPrecision::Single { 2e-7 } else { 2e-14 };
+                for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                    assert!((a - b).abs() <= tolerance, "{precision:?} field_change={change_field}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_error_reporting_preserves_absolute_and_advanced_units() {
+        assert_eq!(reported_adaptive_error(0.25, Some(1.0e-6)), 2.5e-7);
+        assert_eq!(reported_adaptive_error(0.25, None), 0.25);
+        assert_eq!(reported_adaptive_error(0.0, Some(1.0e-6)), 0.0);
+    }
+
+    #[test]
+    fn adaptive_cuda_reports_embedded_error_when_rotation_controls() {
+        if !single_layer_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "adaptive error reporting CUDA regression requires CUDA");
+            return;
+        }
+        let h = 1.0e-14;
+        for mode in [
+            fullmag_ir::AdaptiveToleranceModeIR::MaxError,
+            fullmag_ir::AdaptiveToleranceModeIR::Advanced,
+        ] {
+            for guarded in [false, true] {
+                for batched in [false, true] {
+                    let mut plan = prescribed_adaptive_plan(ExecutionPrecision::Double, h);
+                    plan.integrator = Some(IntegratorChoice::Rk45);
+                    plan.material.damping = 0.1;
+                    plan.gyromagnetic_ratio = 221100.0;
+                    plan.mel_b1 = None;
+                    plan.mel_b2 = None;
+                    plan.mel_uniform_strain = None;
+                    plan.static_external_field_xyz = Some(vec![[0.0, 0.0, 2.0e5]; 9]);
+                    let policy = plan.adaptive_timestep.as_mut().unwrap();
+                    policy.tolerance_mode = mode.clone();
+                    policy.dt_initial = Some(h);
+                    policy.dt_min = h;
+                    policy.dt_max = Some(h);
+                    policy.atol = 1.0e-4;
+                    policy.rtol = if matches!(mode, fullmag_ir::AdaptiveToleranceModeIR::Advanced) {
+                        1.0e-4
+                    } else { 0.0 };
+                    policy.max_spin_rotation = guarded.then_some(1.0e-3);
+                    policy.norm_tolerance = None;
+                    let mut solver = if batched {
+                        NativeFdmBackend::create_for_adaptive_batch(&plan).unwrap()
+                    } else {
+                        NativeFdmBackend::create(&plan).unwrap()
+                    };
+                    let mut ordinary_error = None;
+                    let control_error = if batched {
+                        solver.step_adaptive_batch_interruptible(h, h, 1, None)
+                            .unwrap().unwrap()[0].normalized_error
+                    } else {
+                        ordinary_error = solver.step(h).unwrap().error_estimate;
+                        let mut record = std::mem::MaybeUninit::uninit();
+                        let mut count = 0;
+                        let rc = unsafe {
+                            ffi::fullmag_fdm_backend_copy_adaptive_attempts_v1(
+                                solver.handle, record.as_mut_ptr(), 1, &mut count)
+                        };
+                        assert_eq!((rc, count), (ffi::FULLMAG_FDM_OK, 1));
+                        unsafe { record.assume_init() }.normalized_error
+                    };
+                    let mut telemetry = std::mem::MaybeUninit::new(
+                        ffi::fullmag_fdm_adaptive_numerics_telemetry_v1 {
+                            abi_version: ffi::FULLMAG_FDM_ADAPTIVE_NUMERICS_TELEMETRY_ABI_V1,
+                            struct_size: std::mem::size_of::<ffi::fullmag_fdm_adaptive_numerics_telemetry_v1>() as u32,
+                            ..unsafe { std::mem::zeroed() }
+                        });
+                    assert_eq!(unsafe {
+                        ffi::fullmag_fdm_backend_get_adaptive_numerics_telemetry_v1(
+                            solver.handle, telemetry.as_mut_ptr())
+                    }, ffi::FULLMAG_FDM_OK);
+                    let embedded = unsafe { telemetry.assume_init() }.last_terminal_normalized_error;
+                    let expected = reported_adaptive_error(embedded, solver.adaptive_max_error);
+                    assert_eq!(solver.reported_terminal_adaptive_error().unwrap(), expected);
+                    if !batched {
+                        assert_eq!(ordinary_error, Some(expected));
+                    }
+                    if guarded {
+                        assert!(control_error > embedded, "guard must dominate: {control_error} {embedded}");
+                    } else {
+                        assert_eq!(control_error, embedded);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_cuda_rejects_raw_norm_defect_before_projection() {
+        if !single_layer_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "raw norm CUDA regression requires CUDA");
+            eprintln!("skipping raw norm CUDA regression: CUDA is unavailable");
+            return;
+        }
+        let h = 3.0e-12;
+        for precision in [ExecutionPrecision::Double, ExecutionPrecision::Single] {
+            for method in [IntegratorChoice::Rk23, IntegratorChoice::Rk45] {
+                for batched in [false, true] {
+                    let mut plan = prescribed_adaptive_plan(precision, h);
+                    plan.integrator = Some(method);
+                    plan.material.damping = 0.1;
+                    plan.gyromagnetic_ratio = 221100.0;
+                    plan.mel_b1 = None;
+                    plan.mel_b2 = None;
+                    plan.mel_uniform_strain = None;
+                    plan.static_external_field_xyz = Some(vec![[0.0, 0.0, 2.0e5]; 9]);
+                    let policy = plan.adaptive_timestep.as_mut().unwrap();
+                    policy.dt_initial = Some(h);
+                    policy.dt_min = h;
+                    policy.dt_max = Some(h);
+                    policy.atol = 1.0e-4;
+                    policy.rtol = 0.0;
+                    policy.max_spin_rotation = None;
+                    policy.norm_tolerance = Some(if method == IntegratorChoice::Rk23 {
+                        1.0e-6
+                    } else {
+                        1.0e-14
+                    });
+                    let mut solver = if batched {
+                        NativeFdmBackend::create_for_adaptive_batch(&plan).unwrap()
+                    } else {
+                        NativeFdmBackend::create(&plan).unwrap()
+                    };
+                    let before = solver.copy_m(9).unwrap();
+                    let result = if batched {
+                        solver.step_adaptive_batch_interruptible(h, h, 1, None).map(|_| ())
+                    } else {
+                        solver.step(h).map(|_| ())
+                    };
+                    assert!(result.is_err(), "{precision:?} {method:?} batch={batched}");
+                    assert_eq!(solver.copy_m(9).unwrap(), before);
+                    let stats = solver.snapshot_step_stats(plan.grid.cells).unwrap();
+                    assert_eq!((stats.step, stats.time), (0, 0.0));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn prescribed_rk45_stage_end_keeps_policy_and_committed_prefix_on_cuda() {
         if !single_layer_cuda_available() {
             eprintln!("skipping prescribed RK45 endpoint test: CUDA is unavailable");
@@ -7955,6 +8412,105 @@ mod tests {
     }
 
     #[test]
+    fn thermal_cuda_interval_exhaustion_preserves_state_and_allows_retry() {
+        if !single_layer_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "thermal interval exhaustion regression requires CUDA");
+            eprintln!("skipping thermal interval exhaustion regression: CUDA is unavailable");
+            return;
+        }
+        let h = 1.0e-15;
+        let mut plan = make_masked_test_plan(false, ExecutionPrecision::Double);
+        plan.enable_exchange = false;
+        plan.fixed_timestep = Some(h);
+        plan.adaptive_timestep = None;
+        plan.temperature = Some(300.0);
+        plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed, seed: Some(42),
+            runtime_stream: Some(fullmag_ir::ThermalStreamState {
+                resolved_seed: 42, next_interval: u64::MAX - 1,
+            }),
+        });
+        let mut solver = NativeFdmBackend::create(&plan).unwrap();
+        let mut clean = NativeFdmBackend::create(&plan).unwrap();
+        solver.step(h).unwrap();
+        clean.step(h).unwrap();
+        let before = solver.copy_m(plan.initial_magnetization.len()).unwrap();
+        let error = solver.step(h).unwrap_err();
+        assert!(error.message.contains("thermal_interval_exhausted"), "{error:?}");
+        assert_eq!(solver.copy_m(plan.initial_magnetization.len()).unwrap(), before);
+        solver.set_thermal(0.0, 0).unwrap();
+        clean.set_thermal(0.0, 0).unwrap();
+        solver.step(h).unwrap();
+        clean.step(h).unwrap();
+        assert_eq!(solver.copy_m(plan.initial_magnetization.len()).unwrap(),
+                   clean.copy_m(plan.initial_magnetization.len()).unwrap());
+
+        // The raw batch ABI must reject the entire request before any device
+        // work if its maximum accepted count would exhaust the interval.
+        let mut adaptive = prescribed_adaptive_plan(ExecutionPrecision::Double, h / 4.0);
+        adaptive.mel_b1 = None;
+        adaptive.mel_b2 = None;
+        adaptive.mel_uniform_strain = None;
+        let mut batch = NativeFdmBackend::create_for_adaptive_batch(&adaptive).unwrap();
+        batch.supervisor_prepare_thermal().unwrap();
+        batch.set_thermal(300.0, 42).unwrap();
+        assert_eq!(unsafe { ffi::fullmag_fdm_backend_set_thermal_interval_offset_v1(batch.handle, u64::MAX - 1) }, ffi::FULLMAG_FDM_OK);
+        let before = batch.copy_m(adaptive.initial_magnetization.len()).unwrap();
+        let error = batch.step_adaptive_batch_interruptible(h, 2.0 * h, 2, None).unwrap_err();
+        assert!(error.message.contains("thermal_interval_exhausted"), "{error:?}");
+        assert_eq!(batch.copy_m(adaptive.initial_magnetization.len()).unwrap(), before);
+        batch.set_thermal(0.0, 0).unwrap();
+        assert!(!batch.step_adaptive_batch_interruptible(h, 2.0 * h, 2, None).unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn llg_checkpoint_cuda_binds_thermal_interval_offset() {
+        if !single_layer_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                "thermal checkpoint CUDA regression requires CUDA");
+            eprintln!("skipping thermal checkpoint CUDA regression: CUDA is unavailable");
+            return;
+        }
+        let mut plan = make_masked_test_plan(false, ExecutionPrecision::Double);
+        plan.enable_exchange = false;
+        plan.integrator = Some(IntegratorChoice::Heun);
+        plan.fixed_timestep = Some(1.0e-15);
+        plan.adaptive_timestep = None;
+        plan.temperature = Some(300.0);
+        plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed,
+            seed: Some(0x5a17),
+            runtime_stream: Some(fullmag_ir::ThermalStreamState {
+                resolved_seed: 0x5a17, next_interval: 100,
+            }),
+        });
+        let create = |plan: &fullmag_ir::FdmPlanIR| {
+            let mut backend = NativeFdmBackend::create(plan).expect("thermal backend");
+            backend.set_checkpoint_execution_identity(
+                fullmag_ir::BackendTarget::Fdm, "gpu", fullmag_ir::ExecutionMode::Strict,
+                IntegratorChoice::Heun,
+            ).expect("checkpoint execution identity");
+            backend
+        };
+        let mut continuous = create(&plan);
+        for _ in 0..4 { continuous.step(1.0e-15).unwrap(); }
+        let checkpoint = continuous.export_llg_checkpoint().unwrap();
+        let mut wrong_plan = plan.clone();
+        wrong_plan.thermal_seed_config.as_mut().unwrap().runtime_stream = None;
+        let mut wrong_offset = create(&wrong_plan);
+        assert!(wrong_offset.restore_llg_checkpoint(&checkpoint).is_err());
+        let mut restored = create(&plan);
+        restored.restore_llg_checkpoint(&checkpoint).unwrap();
+        for _ in 0..3 {
+            continuous.step(1.0e-15).unwrap();
+            restored.step(1.0e-15).unwrap();
+        }
+        assert_eq!(continuous.copy_m(plan.initial_magnetization.len()).unwrap(),
+                   restored.copy_m(plan.initial_magnetization.len()).unwrap());
+    }
+
+    #[test]
     fn llg_checkpoint_wrapper_restores_bitwise_for_supported_integrators_and_seeded_thermal() {
         use fullmag_ir::IntegratorChoice::{Abm3, Heun, Rk23, Rk4, Rk45};
 
@@ -7998,6 +8554,7 @@ mod tests {
         if thermal {
             plan.temperature = Some(300.0);
             plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::Fixed,
                 seed: Some(0x5a17),
             });
@@ -8122,21 +8679,26 @@ mod tests {
     #[test]
     fn public_cuda_step_rolls_back_after_every_integrator_and_final_stats_poll() {
         for precision in [ExecutionPrecision::Single, ExecutionPrecision::Double] {
-            for integrator in [
-                IntegratorChoice::Heun,
-                IntegratorChoice::Rk4,
-                IntegratorChoice::Abm3,
-                IntegratorChoice::Rk23,
-                IntegratorChoice::Rk45,
+            for (integrator, warmup_steps) in [
+                (IntegratorChoice::Heun, 0),
+                (IntegratorChoice::Rk4, 0),
+                (IntegratorChoice::Abm3, 0),
+                // Exercise both the predictor and corrector with a full history.
+                (IntegratorChoice::Abm3, 3),
+                (IntegratorChoice::Rk23, 0),
+                (IntegratorChoice::Rk45, 0),
             ] {
                 let mut plan = make_masked_test_plan(false, precision);
                 plan.enable_exchange = false;
                 plan.external_field = Some([1.5e3, -2.0e3, 7.5e2]);
                 plan.integrator = Some(integrator);
-                plan.fixed_timestep = Some(1.0e-15);
+                plan.fixed_timestep = Some(if warmup_steps == 0 { 1.0e-15 } else { 1.0e-12 });
                 let dt = plan.fixed_timestep.expect("fault-matrix timestep");
 
                 let mut baseline = NativeFdmBackend::create(&plan).expect("baseline backend");
+                for _ in 0..warmup_steps {
+                    baseline.step(dt).expect("baseline ABM3 startup");
+                }
                 baseline.step(dt).expect("baseline accepted step");
                 let expected = baseline
                     .copy_m(plan.initial_magnetization.len())
@@ -8147,6 +8709,9 @@ mod tests {
                 for fail_at in 1..=32u32 {
                     let mut backend =
                         NativeFdmBackend::create(&plan).expect("fault-injected backend");
+                    for _ in 0..warmup_steps {
+                        backend.step(dt).expect("fault matrix ABM3 startup");
+                    }
                     let initial = backend
                         .copy_m(plan.initial_magnetization.len())
                         .expect("initial magnetization");
@@ -8203,6 +8768,9 @@ mod tests {
                     interrupted_polls >= 2,
                     "{integrator:?}/{precision:?} must expose integrator and final-stats polls"
                 );
+                if warmup_steps > 0 {
+                    assert!(interrupted_polls >= 4, "ABM3 must poll after both updates and RHS stages");
+                }
                 assert!(
                     completed_without_injection,
                     "fault poll matrix must terminate"

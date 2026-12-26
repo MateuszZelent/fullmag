@@ -173,7 +173,7 @@ int copy_torque_observable_f64(
     uint64_t out_len,
     std::string &error)
 {
-    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.n_nodes) * 3ull;
+    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.magnetization_dof_count()) * 3ull;
     if (ctx.state.m_xyz.size() != static_cast<size_t>(expected_len)) {
         error = "magnetization field has not been computed yet";
         return FULLMAG_FEM_ERR_INVALID;
@@ -217,7 +217,7 @@ int copy_torque_observable_f64(
     }
 
     constexpr double kMu0 = 1.2566370614359172953850573533118e-6;
-    for (uint64_t i = 0; i < ctx.mesh.n_nodes; ++i) {
+    for (uint64_t i = 0; i < ctx.mesh.magnetization_dof_count(); ++i) {
         const size_t base = static_cast<size_t>(3ull * i);
         const double alpha = scalar_field_value(
             ctx.material_fields.alpha_field,
@@ -343,7 +343,7 @@ int copy_demag_phi_observable_f64(
         error = "demag scalar potential requested but demag is disabled";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.n_nodes);
+    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.magnetization_dof_count());
     if (out_len != expected_len) {
         error = "demag scalar-potential output length mismatch";
         return FULLMAG_FEM_ERR_INVALID;
@@ -397,7 +397,7 @@ int copy_demag_phi_observable_f64(
         const double *source = audited_host_read(*potential);
         std::memcpy(out, source, static_cast<size_t>(sizeof(double) * out_len));
     } else {
-        // demag_phi is a mesh-vertex observable.  The nonperiodic production
+        // P1 demag_phi is a mesh-vertex observable. The nonperiodic production
         // solve may use a P2 scalar-potential space with edge DOFs, so export
         // its values at the P1 state/mesh vertices instead of leaking the
         // solver's true-DOF layout through the snapshot ABI.
@@ -470,7 +470,7 @@ int context_copy_field_f64(
 #endif
     }
 
-    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.n_nodes) * 3ull;
+    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.magnetization_dof_count()) * 3ull;
     if (out_len != expected_len) {
         error = "output field length mismatch";
         return FULLMAG_FEM_ERR_INVALID;
@@ -720,7 +720,7 @@ int context_copy_linearization_field_f64(
         error = "linearization field output buffer pointer is null";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.n_nodes) * 3ull;
+    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.magnetization_dof_count()) * 3ull;
     if (out_len != expected_len) {
         error = "linearization field output length mismatch";
         return FULLMAG_FEM_ERR_INVALID;
@@ -822,6 +822,10 @@ namespace {
 
 bool supports_accepted_state(const Context &ctx, std::string &error)
 {
+    if (ctx.base_plan.fe_order == 2u) {
+        error = "P2 magnetization does not support fixed-step LLG controller recovery";
+        return false;
+    }
     if (ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
         (ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_HEUN &&
          ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK4) ||
@@ -1038,7 +1042,7 @@ int context_upload_magnetization_f64(
         return FULLMAG_FEM_ERR_INVALID;
     }
 
-    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.n_nodes) * 3ull;
+    const uint64_t expected_len = static_cast<uint64_t>(ctx.mesh.magnetization_dof_count()) * 3ull;
     if (len != expected_len) {
         error = "input magnetization length mismatch";
         return FULLMAG_FEM_ERR_INVALID;
@@ -1049,7 +1053,10 @@ int context_upload_magnetization_f64(
         error = "upload_magnetization: periodic projection failed: " + error;
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (!normalize_active_magnetization_aos(ctx, uploaded_m, error)) {
+    const bool valid = ctx.base_plan.fe_order == 2u
+        ? validate_p2_magnetization_input(ctx, uploaded_m, error)
+        : normalize_active_magnetization_aos(ctx, uploaded_m, error);
+    if (!valid) {
         error = "upload_magnetization: " + error;
         return FULLMAG_FEM_ERR_INVALID;
     }
@@ -1118,8 +1125,8 @@ int context_upload_magnetization_f64(
             error = "upload_magnetization: MFEM context is not initialized for enabled field terms";
             return FULLMAG_FEM_ERR_INTERNAL;
         }
-        fill_zero_vector_field(ctx.exchange.h_xyz, ctx.mesh.n_nodes);
-        fill_zero_vector_field(ctx.demag.h_xyz, ctx.mesh.n_nodes);
+        fill_zero_vector_field(ctx.exchange.h_xyz, ctx.mesh.magnetization_dof_count());
+        fill_zero_vector_field(ctx.demag.h_xyz, ctx.mesh.magnetization_dof_count());
         if (ctx.zeeman.has_external_field) {
             if (ctx.zeeman.h_ext_xyz.size() != ctx.state.m_xyz.size()) {
                 error = "upload_magnetization: external field size mismatch";
@@ -1127,7 +1134,7 @@ int context_upload_magnetization_f64(
             }
             ctx.effective_field.h_xyz = ctx.zeeman.h_ext_xyz;
         } else {
-            fill_zero_vector_field(ctx.effective_field.h_xyz, ctx.mesh.n_nodes);
+            fill_zero_vector_field(ctx.effective_field.h_xyz, ctx.mesh.magnetization_dof_count());
         }
         if (!project_static_periodic_aos_checked(
                 ctx, ctx.effective_field.h_xyz, error)) {
@@ -1154,10 +1161,10 @@ int context_upload_magnetization_f64(
     }
 #else
     if (!ctx.exchange.enabled) {
-        fill_zero_vector_field(ctx.exchange.h_xyz, ctx.mesh.n_nodes);
+        fill_zero_vector_field(ctx.exchange.h_xyz, ctx.mesh.magnetization_dof_count());
     }
     if (!ctx.demag.enabled) {
-        fill_zero_vector_field(ctx.demag.h_xyz, ctx.mesh.n_nodes);
+        fill_zero_vector_field(ctx.demag.h_xyz, ctx.mesh.magnetization_dof_count());
     }
     // Non-MFEM fallback: compose H_eff from available cached fields.
     if (ctx.zeeman.has_external_field) {

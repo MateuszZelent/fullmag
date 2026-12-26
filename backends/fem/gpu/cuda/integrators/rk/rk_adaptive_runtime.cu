@@ -48,7 +48,9 @@ GpuAdaptiveResult gpu_rk_adaptive_pi_step(
         ctx.adaptive_dt.prev_error_norm,
         ctx.adaptive_dt.has_prev_error_norm,
     };
-    const auto decision = gpu_host_adaptive_step_decision(policy, input);
+    const auto decision = ctx.adaptive_dt.bounded_rk45_stage_end && dt_attempt < ctx.adaptive_dt.dt_min
+        ? adaptive::decide(policy, input, adaptive::AttemptInterval::bounded_rk45_stage_end)
+        : gpu_host_adaptive_step_decision(policy, input);
     if (decision.kind == adaptive::AdaptiveDecisionKind::accepted) {
         if (error_norm > 0.0) {
             ctx.adaptive_dt.prev_error_norm = error_norm;

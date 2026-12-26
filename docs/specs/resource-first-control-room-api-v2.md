@@ -606,6 +606,15 @@ and the most recent preceding completed stage. The failed attempt stays in
 the catalog. Control Room leaves the workspace open for an operator decision
 and shows retry availability from the backend.
 
+A native preparation exit can be recorded without advancing the run or
+artifact catalog. The live projection also checks the preparation attempt,
+exit receipt, released lease and retry decisions. A verified failure updates
+the stage and preparation resources and the solver warning. The command
+remains accepted while its task can be retried. A retry invalidates this
+observation for the previous attempt. Status and recovery reads do not
+publish a writer heartbeat. Retry submission still acquires the writer
+and revalidates the run, catalog revision and attempt before committing.
+
 `POST /v2/sessions/current/simulation/stage-recovery/retry` authorizes one new
 attempt for the selected stage. It requires the current run ID, the failure
 ID, and the catalog revision seen by the operator. Execution retry requires a
@@ -1012,6 +1021,35 @@ Capability resources have distinct scopes:
 - `sessions/current/gpu-reservation` (`GET`, `PUT`, `DELETE`, ADR 0090): active session GPU reservation resource (acquire/update/release exclusive session GPU lease, invalidating subscribers via WebSocket `resource.batch_changed`). `GET /v2/sessions/current/status` carries only a thin `gpu_reservation` summary and `run.resolved_gpu_*` fields, keeping full GPU telemetry and candidate evaluations in `platform/gpus`.
 - `sessions/current/status.capabilities`: the only UI gating source for the active session.
 - `meshing/capabilities`: meshing policy/build feature matrix only; it must not drive global UI gating.
+
+The GPU summary in session status is optional. Reading status for a scene
+without a session reservation skips the GPU ledger. Other status reads try
+the file lock once, outside the session snapshot lock. A missing summary
+does not establish that the device is free. The dedicated reservation
+resource owns recovery and renewal. It may report a lease as active only
+after confirming the observed reservation, owner generation and API instance.
+If the reservation registry is unavailable, the platform inventory reports
+`unavailable` and offers no devices. A reservation request waits up to 250 ms
+per file lock acquisition, including session teardown and its retry. If
+release cannot be confirmed or queued durably, the session stays open for
+retry. Only an absent ledger is initialized as empty. A truncated ledger is
+preserved and reported as unavailable. The lock budget excludes the rest of
+the HTTP exchange and solver admission. A disconnected GPU reservation
+request is cancelled while waiting to enter a session transition. An
+admitted transition keeps the original session target and both epochs
+until its update or rollback finishes, including blocking ledger work.
+After a lost response, read the session reservation before retrying.
+
+For a same-GPU `PUT` in the same session generation, the old deadline stays
+in effect while the scene is published. A scene failure returns its original
+error without a lease rollback. After publication, or if no scene write is
+needed, the registry renews only an exact match for the active record it
+observed before publication. A separate read must confirm exactly one active
+record in scope, equal to the full result including heartbeat and expiry.
+A missing or changed lease returns HTTP 409 (`gpu_reservation_conflict`).
+The message distinguishes a saved scene from an unchanged or absent scene.
+The API does not retry another device after publication. Read the current
+reservation before issuing a new request.
 
 `status.capabilities.active_lane` is the planner-owned operation snapshot for
 the current session. It carries authored ProblemIR intent, the effective
@@ -1768,11 +1806,18 @@ Current mesh build and object-mesh resource routes:
 | `/v2/sessions/current/meshing/builds` | `GET` | Read mesh build history. |
 | `/v2/sessions/current/meshing/builds/current` | `GET` | Read the active/current mesh build projection. |
 | `/v2/sessions/current/meshing/builds/latest-successful` | `GET` | Read the latest successful mesh build projection. |
+| `/v2/sessions/current/meshing/cad-entities.bin?revision=…` | `GET` | Read [FMCE v1 CAD entities](mesh-roundtrip-semantics-v1.md#cad-entity-selection) from the current geometric model for preview and selection before building a mesh. A superseded revision is unusable. |
+| `/v2/sessions/current/meshing/meshes/shared-domain/realized-size-fields` | `GET` | Reguły i pomiary bieżącej generacji. Pola opcjonalne `pair_components` oraz `pair_component_basis` określają liczbę składowych i sposób jej wyznaczenia przez wspólne trójkąty (`shared_triangles`) albo centroidy elementów Tet4 w szczelinie (`gap_tet4_centroids`). Brak pomiaru nie oznacza zera. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/quality-gates` | `GET` | Read revision-bound generic mesh gates plus typed mixed-certificate quality evidence. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/quality/per-element` | `GET` | Read binary `FMMQ` per-element quality arrays for heatmap overlays. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/cross-section` | `GET` | Read binary `FMCS` shared-domain cross-section geometry for statistics and advanced inspection. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/cross-section/quality` | `GET` | Read binary `FMQS` quality values for a shared-domain cross-section. |
 | `/v2/sessions/current/meshing/meshes/shared-domain/cross-section/image` | `GET` | Read a server-rendered PNG preview/export for a shared-domain cross-section. |
+| `/v2/sessions/current/meshing/meshes/universe/quality` | `GET` | Read universe/airbox mesh quality diagnostics; when the airbox scope exists, `quality.global` is the airbox quality scope. |
+| `/v2/sessions/current/meshing/meshes/objects/{object_id}/topology` | `GET` | Read object-scoped binary topology when available. |
+| `/v2/sessions/current/meshing/meshes/objects/{object_id}/report` | `GET` | Read object mesh report diagnostics. |
+| `/v2/sessions/current/meshing/meshes/objects/{object_id}/quality` | `GET` | Read object mesh quality diagnostics; when the object marker is known, `quality.global` is the object's mesh-quality scope. |
+| `/v2/sessions/current/meshing/meshes/objects/{object_id}/size-field` | `GET` | Read object realized size-field projection. |
 
 The three cross-section resources are currently tet4-only. When the active FEM
 mesh contains prism, pyramid, or another non-tetrahedral cell, they return HTTP
@@ -1780,11 +1825,19 @@ mesh contains prism, pyramid, or another non-tetrahedral cell, they return HTTP
 `mixed_topology_not_supported`. Clients must present that state explicitly and
 must not reinterpret the first four nodes as a tetrahedron or repeatedly retry
 the unsupported request at the same mesh revision.
-| `/v2/sessions/current/meshing/meshes/universe/quality` | `GET` | Read universe/airbox mesh quality diagnostics; when the airbox scope exists, `quality.global` is the airbox quality scope. |
-| `/v2/sessions/current/meshing/meshes/objects/{object_id}/topology` | `GET` | Read object-scoped binary topology when available. |
-| `/v2/sessions/current/meshing/meshes/objects/{object_id}/report` | `GET` | Read object mesh report diagnostics. |
-| `/v2/sessions/current/meshing/meshes/objects/{object_id}/quality` | `GET` | Read object mesh quality diagnostics; when the object marker is known, `quality.global` is the object's mesh-quality scope. |
-| `/v2/sessions/current/meshing/meshes/objects/{object_id}/size-field` | `GET` | Read object realized size-field projection. |
+
+Zasób `realized-size-fields` opisuje opublikowaną generację. Odpowiedź
+podaje `revision`, opcjonalne `mesh_generation_id` oraz `input_sha256`,
+jeżeli zapisane wejście należy do tej generacji. W obiekcie
+`realized_size_fields` wartość `source="unavailable"` i `reason` wskazują
+brak wiarygodnego raportu. Przy jawnie pustym wyniku serializator pomija
+`fields`, zachowując `source="shared_domain_build_report"` albo
+`source="workspace"`. Liczba reguł w edytowanej polityce nie określa
+liczby zastosowanych pól. Jedna reguła może objąć wiele skrzyżowań.
+Każdy wynik należy powiązać z właścicielem, regułą i trafieniem. Pole
+`coverage` opisuje kompletność, a `measurement` pomiar w ustalonym oknie.
+Brak pomiaru wymaga oddzielnego stanu także dla zastosowanego pola.
+Po zmianie generacji klient unieważnia powiązania grup słabych elementów.
 
 Zasób `universe/quality` opisuje marker `0`, a nie całą domenę. Pole
 `quality.airbox_quality_gates` zawiera `status` (`pass`, `fail`, `unknown`),

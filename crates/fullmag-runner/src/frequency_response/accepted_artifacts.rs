@@ -661,6 +661,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             equilibrium_sha256: &descriptor.equilibrium_sha256,
             magnetic_node_indices_sha256: &descriptor.magnetic_node_indices_sha256,
             source_mesh_topology_fingerprint: &source_mesh.topology_fingerprint,
+            p2_map_sha256: source_mesh.p2_map_sha256.as_deref(),
             field: field_spec.as_ref().map(|field| &field.compact),
         };
         let compact_point_bytes = serde_json::to_vec(&compact_metadata).map_err(json_error)?;
@@ -727,6 +728,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             equilibrium_sha256: &descriptor.equilibrium_sha256,
             magnetic_node_indices_sha256: &descriptor.magnetic_node_indices_sha256,
             source_mesh_topology_fingerprint: &source_mesh.topology_fingerprint,
+            p2_map_sha256: source_mesh.p2_map_sha256.as_deref(),
             source_point_sha256: source_point_sha256.clone(),
         };
         if serialized_len(&compact_sweep_point)? > MAX_COMPACT_SWEEP_POINT_BYTES {
@@ -867,20 +869,20 @@ fn validate_plan_contract(
     limits: AcceptedFrequencyResponseArtifactLimits,
 ) -> Result<(), RunError> {
     super::validate_accepted_frequency_response_physics(plan)?;
-    if plan.fe_order != 1 {
-        return Err(invalid("accepted frequency-response artifacts require first-order FEM"));
+    if plan.fe_order == 2 {
+        if let Some(reason) = super::production_cpu_frequency_response_rejection_reason(plan) {
+            return Err(invalid(reason));
+        }
+    } else if plan.fe_order != 1 {
+        return Err(invalid("accepted frequency-response artifacts require P1 or Bernstein P2"));
     }
     if plan.precision != fullmag_ir::ExecutionPrecision::Double {
         return Err(invalid("accepted frequency-response artifacts require double precision"));
     }
     validate_boundary_and_k_contract(plan)?;
-    if !matches!(
-        plan.equilibrium,
-        fullmag_ir::EquilibriumSourceIR::Provided
-            | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-    ) {
+    if !plan.supports_accepted_equilibrium() {
         return Err(invalid(
-            "accepted frequency-response artifact collector requires a provided or relaxed-initial-state equilibrium",
+            "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.",
         ));
     }
     if plan.frequencies_hz.values_hz.is_empty()
@@ -1005,6 +1007,16 @@ struct SourceMeshIdentity {
     topology_fingerprint: String,
     node_count: u64,
     indexing: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2_map_sha256: Option<String>,
+}
+
+fn source_indexing(plan: &FemFrequencyResponsePlanIR) -> Result<(&'static str, Option<String>), RunError> {
+    if plan.fe_order == 2 {
+        let map = crate::p2_magnetization_space(&plan.mesh)?;
+        return Ok(("bernstein_p2_vertices_then_mfem_edges", Some(map.map_sha256)));
+    }
+    Ok(("full_domain_node_order", None))
 }
 
 fn planned_source_mesh_identity(plan: &FemFrequencyResponsePlanIR) -> Result<SourceMeshIdentity, RunError> {
@@ -1012,24 +1024,28 @@ fn planned_source_mesh_identity(plan: &FemFrequencyResponsePlanIR) -> Result<Sou
         .mesh
         .mixed_topology_fingerprint_v3()
         .map_err(|reason| invalid(format!("source mesh topology fingerprint failed: {reason}")))?;
+    let (indexing, p2_map_sha256) = source_indexing(plan)?;
     Ok(SourceMeshIdentity {
         mesh_generation_id: crate::types::fem_frequency_response_mesh_generation_id(plan),
         topology_fingerprint,
         node_count: u64::try_from(plan.mesh.nodes.len())
             .map_err(|_| invalid("source mesh node count exceeds u64"))?,
-        indexing: "full_domain_node_order",
+        indexing,
+        p2_map_sha256,
     })
 }
 
 fn published_source_mesh_identity(plan: &FemFrequencyResponsePlanIR) -> Result<SourceMeshIdentity, RunError> {
     let asset = crate::types::StageFemMeshAsset::build_from_fem_frequency_response_plan(plan);
     let topology_fingerprint = crate::types::fem_mesh_topology_fingerprint(&asset.payload);
+    let (indexing, p2_map_sha256) = source_indexing(plan)?;
     Ok(SourceMeshIdentity {
         mesh_generation_id: asset.identity.generation_id().to_string(),
         topology_fingerprint,
         node_count: u64::try_from(asset.payload.nodes.len())
             .map_err(|_| invalid("published source mesh node count exceeds u64"))?,
-        indexing: "full_domain_node_order",
+        indexing,
+        p2_map_sha256,
     })
 }
 
@@ -1309,10 +1325,12 @@ struct NativeSusceptibilityTensorProvenance {
     requires_ms_for_chi_si: bool,
     ms_factor_applied: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    volume_weighted: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     ms_source: Option<String>,
     normalization: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_weighted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spatial_reduction: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1323,7 +1341,12 @@ struct NativeAbsorbedPowerDensityProvenance {
     physical_power_density: bool,
     units: String,
     requires_mu0_ms_factor: bool,
-    mu0_ms_factor_applied: bool,
+    // Older uncalibrated writers use ms_factor_applied=false. Keep the
+    // spelling on round-trip and reject mixed or contradictory claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mu0_ms_factor_applied: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ms_factor_applied: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phase_convention: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1423,6 +1446,8 @@ struct CompactPointMetadata<'a> {
     topology_fingerprint: &'a str,
     source_mesh_generation_id: &'a str,
     source_mesh_topology_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2_map_sha256: Option<&'a str>,
     equilibrium_sha256: &'a str,
     magnetic_node_indices_sha256: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1460,6 +1485,8 @@ struct CompactSweepPoint<'a> {
     topology_fingerprint: &'a str,
     source_mesh_generation_id: &'a str,
     source_mesh_topology_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2_map_sha256: Option<&'a str>,
     equilibrium_sha256: &'a str,
     magnetic_node_indices_sha256: &'a str,
     source_point_sha256: String,
@@ -1626,23 +1653,32 @@ fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), 
     if point.absorbed_power_density.is_some()
         != point.absorbed_power_density_provenance.is_some()
     {
-        return Err(invalid(format!("native absorption proxy value/provenance pair is incomplete at point {index}")));
+        return Err(invalid(format!("native absorption value/provenance pair is incomplete at point {index}")));
     }
     if point.absorbed_power_density.is_some_and(|value| !value.is_finite()) {
-        return Err(invalid(format!("native absorption proxy is non-finite at point {index}")));
+        return Err(invalid(format!("native absorption is non-finite at point {index}")));
     }
     if let Some(provenance) = &point.absorbed_power_density_provenance {
-        validate_absorption_proxy_provenance(provenance, index)?;
+        validate_absorption_provenance(provenance, index)?;
         if serialized_len(provenance)? > MAX_NATIVE_OBSERVABLE_PROVENANCE_BYTES {
-            return Err(invalid(format!("native absorption proxy provenance exceeds its bounded size at point {index}")));
+            return Err(invalid(format!("native absorption provenance exceeds its bounded size at point {index}")));
         }
+    }
+    let physical_chi = point.susceptibility_tensor_provenance.as_ref()
+        .filter(|p| matches!(p.basis.as_str(), "applied_field_a_per_m" | "local_tangent_h_rf"));
+    let physical_power = point.absorbed_power_density_provenance.as_ref()
+        .filter(|p| p.physical_power_density);
+    if physical_chi.map(|p| (&p.basis, p.volume_weighted, &p.ms_source))
+        != physical_power.map(|p| (&p.basis, p.volume_weighted, &p.ms_source))
+    {
+        return Err(invalid(format!("native RF projection and power use different measures at point {index}")));
     }
     if let (Some(susceptibility), Some(absorption)) = (
         &point.susceptibility_tensor_provenance,
         &point.absorbed_power_density_provenance,
     ) {
         if (susceptibility.kind == "drive_projected_si_susceptibility")
-            != absorption.mu0_ms_factor_applied
+            != (absorption.mu0_ms_factor_applied == Some(true))
         {
             return Err(invalid(format!("native observable provenance disagrees about the Ms factor at point {index}")));
         }
@@ -1670,7 +1706,12 @@ fn validate_susceptibility_tensor_provenance(
     if valid_physical_h_rf {
         return Ok(());
     }
-    let valid_common = provenance.basis == "local_tangent_drive"
+    let weighted = provenance.basis == "applied_field_a_per_m"
+        && provenance.volume_weighted == Some(true)
+        && provenance.spatial_reduction.as_deref() == Some("magnetic_lumped_mass");
+    let legacy = provenance.basis == "local_tangent_drive"
+        && provenance.volume_weighted.is_none() && provenance.spatial_reduction.is_none();
+    let valid_common = (legacy || (weighted && has_ms))
         && provenance.component_pair_count == 1
         && !provenance.full_tensor;
     let valid_ms = provenance.response_quantity == "delta_M_over_h_drive"
@@ -1679,7 +1720,11 @@ fn validate_susceptibility_tensor_provenance(
         && !provenance.requires_ms_for_chi_si
         && provenance.ms_factor_applied
         && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
-        && provenance.normalization == "sum(Ms*response*conj(drive))/sum(abs(drive)^2)";
+        && provenance.normalization == if weighted {
+            "sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))"
+        } else {
+            "sum(Ms*response*conj(drive))/sum(abs(drive)^2)"
+        };
     let valid_scalar = provenance.kind == "drive_projected_scalar"
         && provenance.response_quantity == "delta_m_over_h_drive"
         && provenance.response_units == "m/A"
@@ -1697,16 +1742,33 @@ fn validate_susceptibility_tensor_provenance(
     Ok(())
 }
 
-fn validate_absorption_proxy_provenance(
+fn validate_absorption_provenance(
     provenance: &NativeAbsorbedPowerDensityProvenance,
     index: usize,
 ) -> Result<(), RunError> {
+    let applied = match (provenance.mu0_ms_factor_applied, provenance.ms_factor_applied) {
+        (Some(value), None) => value,
+        (None, Some(false)) => false,
+        _ => return Err(invalid(format!("native absorption factor is ambiguous at point {index}"))),
+    };
+    if provenance.kind == "volume_averaged_absorbed_power_density"
+        && provenance.basis == "applied_field_a_per_m"
+        && provenance.physical_power_density && provenance.full_power_density
+        && provenance.units == "W/m^3" && !provenance.absolute_value_applied
+        && !provenance.requires_mu0_ms_factor && applied
+        && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
+        && provenance.volume_weighted == Some(true)
+        && provenance.spatial_reduction.as_deref() == Some("magnetic_lumped_mass")
+        && provenance.normalization == "-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)"
+    {
+        return Ok(());
+    }
     let valid_physical_power = provenance.kind == "physical_absorbed_power_density"
         && provenance.basis == "local_tangent_h_rf"
         && provenance.physical_power_density
         && provenance.units == "W/m^3"
         && !provenance.requires_mu0_ms_factor
-        && provenance.mu0_ms_factor_applied
+        && applied
         && matches!(
             provenance.phase_convention.as_deref(),
             Some("exp_i_omega_t" | "exp_minus_i_omega_t")
@@ -1731,7 +1793,7 @@ fn validate_absorption_proxy_provenance(
         && !provenance.absolute_value_applied
         && !provenance.full_power_density;
     let valid_ms = provenance.requires_mu0_ms_factor == false
-        && provenance.mu0_ms_factor_applied
+        && applied
         && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
         && matches!(
             provenance.normalization.as_str(),
@@ -1743,7 +1805,7 @@ fn validate_absorption_proxy_provenance(
             == Some("drive_projected_tangent_dof_average");
     let valid_without_ms = provenance.units == "proxy_not_W_per_m3"
         && provenance.requires_mu0_ms_factor
-        && !provenance.mu0_ms_factor_applied
+        && !applied
         && provenance.ms_source.is_none()
         && matches!(
             provenance.normalization.as_str(),
@@ -2724,6 +2786,64 @@ mod output_publication_tests {
         })
     }
 
+    #[test]
+    fn native_uncalibrated_power_keeps_its_original_factor_key() {
+        let mut v = point_json(0, 1e9);
+        v["susceptibility_tensor_provenance"] = json!({
+            "kind": "drive_projected_scalar", "basis": "local_tangent_drive",
+            "component_pair_count": 1, "full_tensor": false,
+            "response_quantity": "delta_m_over_h_drive", "response_units": "m/A",
+            "dimensionless_si_susceptibility": false, "requires_ms_for_chi_si": true,
+            "ms_factor_applied": false,
+            "normalization": "sum(response*conj(drive))/sum(abs(drive)^2)"
+        });
+        for key in ["ms_factor_applied", "mu0_ms_factor_applied"] {
+            let mut power = json!({
+                "kind": "drive_projected_absorption_proxy", "basis": "local_tangent_drive",
+                "physical_power_density": false, "units": "proxy_not_W_per_m3",
+                "requires_mu0_ms_factor": true,
+                "normalization": "0.5*omega*imag(sum(response*conj(drive)))/tangent_dof_count",
+                "absolute_value_applied": false, "full_power_density": false
+            });
+            power[key] = json!(false);
+            v["absorbed_power_density_provenance"] = power.clone();
+            let point = serde_json::from_value::<NativePoint>(v.clone()).unwrap();
+            validate_native_observables(&point, 0).unwrap();
+            assert_eq!(serde_json::to_value(point.absorbed_power_density_provenance).unwrap(), power);
+        }
+        v["absorbed_power_density_provenance"]["ms_factor_applied"] = json!(false);
+        let point = serde_json::from_value::<NativePoint>(v).unwrap();
+        assert!(validate_native_observables(&point, 0).is_err());
+    }
+
+    #[test]
+    fn native_rf_metadata_accepts_legacy_and_weighted_pairs_but_rejects_mixed_measures() {
+        let mut v = point_json(0, 1e9);
+        let validate = |v: &Value| {
+            let point = serde_json::from_value::<NativePoint>(v.clone()).unwrap();
+            validate_native_observables(&point, 0)
+        };
+        validate(&v).unwrap();
+        let chi = &mut v["susceptibility_tensor_provenance"];
+        chi["basis"] = json!("applied_field_a_per_m");
+        chi["volume_weighted"] = json!(true);
+        chi["spatial_reduction"] = json!("magnetic_lumped_mass");
+        chi["normalization"] = json!("sum(w*Ms*dot(q,conj(h)))/sum(w*dot(h,conj(h)))");
+        assert!(validate(&v).is_err());
+        let power = &mut v["absorbed_power_density_provenance"];
+        power["kind"] = json!("volume_averaged_absorbed_power_density");
+        power["basis"] = json!("applied_field_a_per_m");
+        power["normalization"] = json!("-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)");
+        power["physical_power_density"] = json!(true);
+        power["units"] = json!("W/m^3");
+        power["full_power_density"] = json!(true);
+        power["volume_weighted"] = json!(true);
+        power["spatial_reduction"] = json!("magnetic_lumped_mass");
+        validate(&v).unwrap();
+        v["absorbed_power_density_provenance"]["ms_source"] = json!("per_node_field");
+        assert!(validate(&v).is_err());
+    }
+
     fn fixture_susceptibility_provenance() -> Value {
         json!({
             "kind": "drive_projected_si_susceptibility",
@@ -2905,6 +3025,77 @@ mod output_publication_tests {
         )
         .expect_err("invalid native artifact must fail closed");
         assert!(error.message.contains(needle), "unexpected error: {}", error.message);
+    }
+
+    #[test]
+    fn patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound() {
+        // Two complex tangent components per magnetic node, plus amplitude and phase.
+        // Pretty-printing these arrays exhausted the Ni-28 budget after a successful solve.
+        let root = tempfile::tempdir().unwrap();
+        let native = root.path().canonicalize().unwrap();
+        let nodes = 2048_usize;
+        let point = json!({
+            "frequency_point_artifact_path": POINT_PATHS[0],
+            "m_complex": vec![[2.8922903647093807e-5, -0.0006204737962794289]; 2 * nodes],
+            "component_response_amplitude": vec![0.0006211475398202791; 2 * nodes],
+            "component_response_phase": vec![-1.5242158227222187; 2 * nodes],
+            "demag_contribution": {"delta_phi_flux_validation_status": "pending"},
+        });
+        let bound = native_dense_point_json_upper_bound(nodes as u64).unwrap();
+        assert!(serde_json::to_vec_pretty(&point).unwrap().len() as u64 > bound);
+        write_json(&native, POINT_PATHS[0], &point);
+        let sweeps = ["response/magnetic_response_sweep.v1.json", "response/magnetic_response_sweep.v2.json"];
+        for path in sweeps {
+            write_json(&native, path, &json!({"points": [{"frequency_point_artifact_path": POINT_PATHS[0]}]}));
+        }
+        let verify = || {
+            let paths = vec![POINT_PATHS[0].to_owned()];
+            let mut budget = SourceBudget::new(default_limits());
+            for path in [POINT_PATHS[0], sweeps[0], sweeps[1]] {
+                let bytes = fs::read(native.join(path)).unwrap();
+                budget.register(path, bytes.len() as u64, true).unwrap();
+                let doc: Value = serde_json::from_slice(&bytes).unwrap();
+                let updated = if path == POINT_PATHS[0] { &doc } else { &doc["points"][0] };
+                for key in ["m_complex", "component_response_amplitude", "component_response_phase"] {
+                    assert_eq!(updated[key], point[key]);
+                }
+            }
+            validate_native_dense_source_bounds(
+                &budget, &paths, sweeps[0], sweeps[1], nodes as u64, 1,
+            ).unwrap();
+        };
+        super::super::patch_frequency_response_solver_diagnostics(
+            &native, None, Some(&json!({"status": "ok"})), None, None,
+        ).unwrap();
+        verify();
+        super::super::patch_frequency_response_periodic_airbox_flux_diagnostics(
+            &native, super::super::PeriodicAirboxDynamicFluxDiagnostics { max_residual_t: 1.0e-12 },
+        ).unwrap();
+        verify();
+        let updated: Value = serde_json::from_slice(&fs::read(native.join(POINT_PATHS[0])).unwrap()).unwrap();
+        assert_eq!(updated["demag_contribution"]["input_preflight"]["status"], "ok");
+        assert_eq!(updated["demag_contribution"]["delta_phi_flux_validation_status"], "ok");
+
+        // A genuine overrun must still fail before parsing or publishing.
+        let (_temp, native, published) = temp_roots();
+        rewrite_json(&native.join(POINT_PATHS[0]), |point| {
+            point["unexpected"] = json!("x".repeat(JSON_OBJECT_SLOP_BYTES as usize + 2048));
+        });
+        expect_error_contains(&native, &published, "exceeds its estimated dense JSON bound", default_limits());
+
+        // Patching a complete writer fixture must preserve the compact accepted index.
+        let (_temp, native, published) = temp_roots();
+        super::super::patch_frequency_response_solver_diagnostics(
+            &native, None, Some(&json!({"status": "ok"})), None, None,
+        ).unwrap();
+        let artifacts = collect_publish_accepted_frequency_response_artifacts(
+            &fixture_plan(), &fixture_identity(), &native, &published, default_limits(),
+        ).unwrap();
+        let index = artifacts.global_files.iter()
+            .find(|file| file.relative_path.ends_with("magnetic_response_sweep.v3.json")).unwrap();
+        let v3: Value = serde_json::from_slice(&index.bytes).unwrap();
+        assert_eq!(v3["points"].as_array().unwrap().len(), 2);
+        assert!(v3["points"][0].get("m_complex").is_none());
     }
 
     #[test]

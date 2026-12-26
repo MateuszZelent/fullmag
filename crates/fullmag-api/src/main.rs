@@ -90,6 +90,7 @@ mod live_command_journal;
 mod live_compute_request;
 mod live_execution_binding;
 mod live_geometry_mesh_build;
+mod live_mesh_refinement;
 mod live_prepared_fields;
 mod accepted_field_materialization;
 mod accepted_field_materialization_worker;
@@ -6413,6 +6414,7 @@ async fn serve_api() {
         request_scope_instance_id: router_v2::middleware::version::instance_id().to_string(),
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
+        texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),
@@ -7914,7 +7916,7 @@ pub(crate) async fn release_or_persist_session_gpu_reservations_scoped_with_adop
     scope_epoch: Option<&str>,
     adopted_target: Option<&fullmag_runner::gpu_reservations::PendingReservationTarget>,
 ) -> SessionGpuReleaseOutcome {
-    let registry = state.gpu_reservations.clone();
+    let registry = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_id = session_id.to_string();
     let scope_epoch_owned = scope_epoch
         .map(str::trim)
@@ -7979,7 +7981,7 @@ pub(crate) async fn release_or_persist_session_gpu_reservations_scoped_with_adop
         }
     };
 
-    let registry_for_mark = state.gpu_reservations.clone();
+    let registry_for_mark = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_for_mark = session_id.to_string();
     let targets_for_mark = captured_targets.clone();
     let mark_result = tokio::task::spawn_blocking(move || {
@@ -8026,7 +8028,7 @@ pub(crate) async fn release_or_persist_session_gpu_targets(
     if targets.is_empty() {
         return SessionGpuReleaseOutcome::Released;
     }
-    let registry = state.gpu_reservations.clone();
+    let registry = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_id = session_id.to_string();
     let targets_vec = targets.to_vec();
     let release_result = tokio::task::spawn_blocking(move || {
@@ -8047,7 +8049,7 @@ pub(crate) async fn release_or_persist_session_gpu_targets(
         )),
     };
 
-    let registry_for_mark = state.gpu_reservations.clone();
+    let registry_for_mark = crate::router_v2::handlers::platform::gpus::session_gpu_registry(state);
     let owner_for_mark = session_id.to_string();
     let targets_for_mark = targets.to_vec();
     let mark_result = tokio::task::spawn_blocking(move || {
@@ -11841,6 +11843,17 @@ pub(crate) fn scene_mesh_signature(scene: &SceneDocument) -> Value {
     });
     if let Some(reference) = scene.study.fem_domain_mesh.as_ref() {
         signature["fem_domain_mesh"] = json!(reference);
+    }
+    if live_geometry_mesh_build::has_cad_selection(scene) {
+        signature["geometry_material_ids"] = live_geometry_mesh_build::cad_material_ids(scene);
+        // Only a CAD selection can depend on a material contrast at an internal CAD face.
+        signature["cad_region_materials"] = Value::Array(
+            fullmag_authoring::scene_solve_objects(scene)
+                .flat_map(|object| object.regions.iter().filter(|region| {
+                    live_geometry_mesh_build::cad_region_material(region)
+                }).map(move |region| json!([object.id, region.region_id, region.material_overrides])))
+                .collect(),
+        );
     }
     if let Some(automatic) = scene.study.automatic_mesh.as_ref() {
         // With field-guided sizing, the material and initial state also affect topology.

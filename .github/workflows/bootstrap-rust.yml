@@ -63,6 +63,11 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::run_intent_batch_requires_exact_objects_and_preserves_idempotent_replay -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_execution::applied_script_compute::single_capture_multi_stage_compute_runs_python_once_and_tracks_runtime_dependencies -- --exact
 
+      - name: Verify the CAD catalog and staged frequency response source
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::meshing::cad_entities::tests::cad_entities_reference_solids_are_visible_but_cannot_split_a_solver_domain -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_execution::tests::p2_relax_to_provided_rf_binds_only_the_preceding_equilibrium -- --exact
+
       - name: Verify coordinator journal append and recovery
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::coordinator_journal_is_contiguous_idempotent_and_terminal_fenced -- --exact
@@ -134,14 +139,91 @@ jobs:
           done
 
       - name: Check native harmonic susceptibility ABI
+        env:
+          FULLMAG_FEM_NATIVE_BUILD_ROOT: ${{ runner.temp }}/fem-response
         run: |
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fdm-sys --features build-native-cpu --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fem-sys --features build-native --lib tests::susceptibility_abi_v1_preserves_the_original_descriptor_for_existing_requests -- --exact
+
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-fem-sys --features build-native --lib tests::driven_response_p1_cpu_rejects_invalid_rows_and_incompatible_lanes -- --exact
+
+      - name: Check the forced CPU phase and the magnetic P1 torque derivative
+        run: |
+          cmake --build "$RUNNER_TEMP/fem-response" --parallel 2 --target fem_frequency_domain_contract fem_driven_response_contract
+          ctest --test-dir "$RUNNER_TEMP/fem-response/backends/fem" --no-tests=error --output-on-failure -R '^fem_(frequency_domain|driven_response)_contract$'
 
       - name: Run RT0 center refusal diagnostic contracts
         run: |
           cargo test --locked -p fullmag-runner --lib antenna_field_solution::closed_loop_identity_v2::affinity_tests
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-scheduler worker_failure_reason_
+
+      - name: Verify contended readers, terminal publication and GPU reservation ownership
+        env:
+          RUST_MIN_STACK: 16777216
+        run: |
+          set -o pipefail
+          failed=0
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::read_transaction_tests::journal_snapshot_shares_readers_and_pins_the_existing_writer_without_heartbeat -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib writer::tests::publication_barriers_for_writer_acquisition_and_release -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib writer::tests::nested_writers_pin_one_owner_and_preserve_data_and_release_barriers -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib host_resource_ledger::tests::publication_barriers_for_fresh_replayed_and_uncertain_host_proofs -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib host_resource_ledger::tests::publication_barriers_for_compute_node_snapshot -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::accepted_stage_replay_uses_shared_fence_but_first_publish_requires_writer -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::accepted_stage_replay_rejects_corrupt_pointer_and_task_under_shared_fence -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::accepted_stage_first_publish_preserves_uncertain_directory_barrier -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-session --lib store::tests::accepted_stage_receipt_rejects_fifo_and_symlink_task_sources -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib tests::no_spawn_genesis_recovers_only_exact_immutable_admission_and_replays -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib scheduler::accepted_start_tests::readiness_shares_readers_and_reuses_the_callers_writer_without_heartbeats -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib study_completion::tests::prepare_and_start_rehydration_share_readers_and_pin_owned_writer_without_heartbeat -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib study_completion::tests::prepare_and_start_rehydration_preserve_busy_and_bounded_wait_under_foreign_writer -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runtime-control --lib study_completion::tests::prepare_and_start_rehydration_refuse_completion_changed_after_publication -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-scheduler accepted_study_supervisor::tests::reaped_worker_waits_past_scheduler_poll_and_settles_without_replay -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::failed_native_preparation_surfaces_and_retries_without_a_catalog_change -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::live_view_continuity_busy_preparation_publication_keeps_m_but_invalid_proof_clears_it -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::live_view_continuity_keeps_chart_rows_until_the_new_accepted_sample -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::live_view_continuity_uses_verified_step_output_m0_for_serial_fdm_stt -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api session::tests::fem_material_expansion_reuses_dense_counts_and_only_expands_inline_singletons -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::live_view_continuity_rejected_final_fence_preserves_the_current_snapshot_and_receipt -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::accepted_commit_ignores_busy_live_journal_and_legacy_commit_still_uses_it -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::accepted_stage_rejects_a_self_consistent_event_from_another_resource_or_genesis -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::live_view_continuity_busy_commit_retains_candidate_without_holding_transition -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::live_view_continuity_busy_commit_requires_the_selected_step_and_its_task -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::live_view_continuity_busy_commit_rechecks_stop_snapshot_and_command -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::live_view_continuity_busy_commit_is_bounded_and_defers_to_the_projector -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::live_view_continuity_local_retry_requires_a_typed_writer_collision -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::task_failure_verified_journal_suppresses_private_worker_evidence -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::task_failure_pending_journal_uses_only_the_released_current_exit -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::task_failure_keeps_numeric_armijo_evidence_but_hides_unrelated_parameters -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::task_failure_preserves_each_native_armijo_reason_and_hides_unknown_values -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::prepared_fem_metadata_replaces_prior_plan_without_mutating_previous_snapshot -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_projection::tests::projected_problem_borrows_the_cached_run_and_exact_step -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib artifacts::tests::p2_magnetization_relaxation_export_requires_exact_nonmodal_marker -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::persistence::solutions::study_state::p2_display_trace_limits_saved_fmvp_and_fmsp_to_geometry_vertices -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::fields::tests::response_map_p2_run_scoped_fmvp_projects_only_authenticated_vertices -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::data::fields::tests::response_map_p1_run_scoped_fmvp_uses_verified_nonprefix_map -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::model::script_authoring::tests::script_authoring_routes::fem_order_patch_preserves_geometry_and_rebinds_after_commit -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::model::script_authoring::tests::script_authoring_routes::fem_order_patch_only_inserts_when_the_setting_is_absent -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::model::script_authoring::tests::script_authoring_routes::fem_order_patch_does_not_override_expressions_or_clear_explicit_intent -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::bounded_registry_read_is_non_mutating_and_excludes_expired_and_pending_leases -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::relative_gpu_ledger_observes_the_local_file -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::registry_rejects_non_regular_files_without_blocking_its_lock -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::create::tests::busy_gpu_handoff_rollback_is_bounded_and_restores_exact_lease -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_retirement::tests::busy_gpu_retirement_replay_keeps_the_commitment_for_retry -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::middleware::session_scope::tests::owned_session_task_retains_both_request_fences -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::session_scene_renewal_preserves_old_lease_on_abort_or_busy_and_commits_shorter_ttl -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::session_scene_renewal_rejects_changed_same_id_or_replaced_generation -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib gpu_reservations::tests::session_scene_renewal_does_not_revive_expired_or_pending_releases -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_failed_scene_with_busy_registry_preserves_original_error_and_ttl -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_preserves_concurrent_heartbeat_and_reports_committed_scene -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_reports_pending_release_as_a_conflict_after_saving_the_scene -- --exact || failed=1
+          cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::gpu_reservation::observation_tests:: -- --test-threads=1 --color never | tee "$RUNNER_TEMP/gpu-observation.log" || failed=1
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/gpu-observation.log" || failed=1
+          grep -Fxq 'test router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_failed_scene_with_busy_registry_preserves_original_error_and_ttl ... ok' "$RUNNER_TEMP/gpu-observation.log" || failed=1
+          grep -Fxq 'test router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_preserves_concurrent_heartbeat_and_reports_committed_scene ... ok' "$RUNNER_TEMP/gpu-observation.log" || failed=1
+          grep -Fxq 'test router_v2::handlers::sessions::gpu_reservation::observation_tests::gpu_put_rollback_respects_release_or_renewal_between_lookup_and_acquisition ... ok' "$RUNNER_TEMP/gpu-observation.log" || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::tests::gpu_reservation_put_same_gpu_cross_instance_commit_failure_restores_prior_lease -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::tests::gpu_reservation_put_and_delete_preserve_old_lease_across_failed_commit_under_concurrent_contention -- --exact || failed=1
+          exit "$failed"
 
       - name: Verify solver crash isolation and accepted step recovery
         env:
@@ -149,6 +231,10 @@ jobs:
         run: |
           # Exercise every recovery boundary even if an earlier scenario fails.
           failed=0
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::settlement_accepts_only_heartbeat_renewal_and_exact_release -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::settlement_reuses_locked_store_and_replays_proof_after_local_release -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::accepted_worker_exit_observation::tests::settlement_requires_four_exact_files_and_a_plain_nonzero_wait -- --exact || failed=1
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::observed_exit_settlement::tests::settlement_has_no_unpinned_or_launch_capable_cli_mode -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::signaled_solver_exit_stays_failed_until_an_explicit_retry -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor owned_worker_process::linux_cpu_affinity_tests::early_exit_proof_never_admits_a_live_child_or_consumes_its_wait_status -- --exact || failed=1
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api-accepted-supervisor accepted_study_supervisor::tests::started_solver_exit_137_does_not_schedule_automatic_retry -- --exact || failed=1
@@ -322,10 +408,24 @@ jobs:
       - name: Verify macrospin susceptibility from the production RF payload
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::tests::production_rf_payload_matches_macrospin_gyromagnetic_susceptibility -- --exact
 
+      - name: Check magnetic RF material fields before native execution
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::fem_frequency_response_rejects_nonuniform_ms_only_with_active_ku1 -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::mtj_m21_audit_plan_tests::fem_frequency_response_preserves_the_dg0_boundary -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::mtj_m21_audit_plan_tests::fem_plan_eigen_conformal_v3_remaps_mesh_parts_and_preserves_dg0_jump -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::tests::production_rf_uniaxial_field_uses_only_uniform_magnetic_ms -- --exact
+
+      - name: Check magnetic P1 exchange, air compaction and static projections
+        run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::tests::production_rf_p1_rows_scale_exchange_and_project_the_static_internal_field -- --exact
+
+      - name: Verify dense FEM response metadata against its preflight budget
+        run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::accepted_artifacts::output_publication_tests::patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound -- --exact
+
       - name: Verify FD18 frequency-response physics gates and accepted worker contracts
         run: |
           cargo test --locked -p fullmag-runner --test physics_validation frequency_domain::
           cargo test --locked -p fullmag-runner --lib frequency_response::accepted_
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib frequency_response::p2_tests::p2_accepted_response_requires_a_provided_state_even_with_all_coefficients -- --exact
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_fem_frequency_response_worker::tests::
 
       - name: Check FDM CUDA runner contracts
@@ -795,6 +895,7 @@ jobs:
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_accepted_execution::tests::accepted_compute_preparation_releases_transition_and_rejects_competing_scene_edit -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_scene_preparation::tests::accepted_compute_handoff_requires_the_run_command_and_live_scope -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api script::python_command_env_tests::applied_run_config_budget_admits_mesh_payload_without_loosening_authoring -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api live_geometry_mesh_build::tests::cad_entities_payload_and_build_share_regions_transforms_and_material_bindings -- --exact
           python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::simulation::commands::tests::live_command_submission_does_not_embed_mesh_preparation_future -- --exact
           env -u RUST_MIN_STACK python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api api_runtime_tests::production_api_worker_has_stack_headroom_for_accepted_commands -- --exact
 

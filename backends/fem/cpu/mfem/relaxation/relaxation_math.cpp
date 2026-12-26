@@ -1,6 +1,7 @@
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
 #include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "fem_common.hpp"
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
@@ -80,6 +81,32 @@ bool all_finite(const std::vector<double> &values)
         [](double value) { return std::isfinite(value); });
 }
 
+// Request the Poisson residual norm only for line-search snapshots.
+class ScopedPoissonErrorNorm {
+public:
+    explicit ScopedPoissonErrorNorm(Context &ctx)
+        : requested_(ctx.poisson_demag.residual_dual_norm_requested), previous_(requested_)
+    {
+        requested_ = true;
+    }
+
+    ~ScopedPoissonErrorNorm() { requested_ = previous_; }
+
+    ScopedPoissonErrorNorm(const ScopedPoissonErrorNorm &) = delete;
+    ScopedPoissonErrorNorm &operator=(const ScopedPoissonErrorNorm &) = delete;
+
+private:
+    bool &requested_;
+    bool previous_;
+};
+
+// The operator admits a bound, but the current field was solved without it.
+bool poisson_error_norm_missing(const Context &ctx)
+{
+    return ctx.demag.enabled && !ctx.poisson_demag.error_inverse_diagonal.empty() &&
+        !demag_poisson_error_norm_available(ctx);
+}
+
 int set_relaxation_magnetization_state(
     Context &ctx,
     const std::vector<double> &m_xyz,
@@ -91,7 +118,12 @@ int set_relaxation_magnetization_state(
         error = prefix + ": periodic projection failed: " + error;
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (!normalize_active_magnetization_aos(ctx, uploaded_m, error)) {
+    // An endpoint replay must evaluate the exact validated P2 controls used
+    // by the energy increment, including an admissible off-sphere handoff.
+    const bool valid = ctx.base_plan.fe_order == 2u
+        ? validate_p2_magnetization_input(ctx, uploaded_m, error)
+        : normalize_active_magnetization_aos(ctx, uploaded_m, error);
+    if (!valid) {
         error = prefix + ": " + error;
         return FULLMAG_FEM_ERR_INVALID;
     }
@@ -633,15 +665,11 @@ double metric_gradient_norm_sq(
     return metric_dot_fields(ctx, gradient, gradient);
 }
 
-EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
-    const Context &ctx,
-    const std::vector<double> &a,
-    const std::vector<double> &b)
+// Keep the direct minimizer load and its scalar product in the same moment metric.
+template <typename Visitor>
+static bool for_each_magnetic_moment_weight(
+    const Context &ctx, size_t nodes, Visitor visit)
 {
-    if (a.size() != b.size() || a.size() % 3u != 0u) {
-        return {invalid_metric_value(), invalid_metric_value()};
-    }
-    const size_t nodes = a.size() / 3u;
     const bool dg0_lumped = ctx.material_fields.runtime &&
         ctx.material_fields.runtime->has_elementwise_ms() &&
         !ctx.exchange.mfem.use_consistent_mass;
@@ -649,17 +677,16 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
     if (dg0_lumped) {
         dg0_w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
         if (dg0_w_ms.size() != nodes) {
-            return {invalid_metric_value(), invalid_metric_value()};
+            return false;
         }
     } else if (ctx.integration_weights.mfem_lumped_mass.size() != nodes) {
-        return {invalid_metric_value(), invalid_metric_value()};
+        return false;
     }
     if (!ctx.mesh.magnetic_node_mask.empty() &&
         ctx.mesh.magnetic_node_mask.size() != nodes) {
-        return {invalid_metric_value(), invalid_metric_value()};
+        return false;
     }
 
-    EnergyWeightedDotResult result;
     for (size_t node = 0; node < nodes; ++node) {
         if (!magnetic_node(ctx, node)) {
             continue;
@@ -669,7 +696,7 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
             moment_weight = dg0_w_ms[node];
             if (!std::isfinite(moment_weight) ||
                 (ctx.material_fields.allow_zero_ms ? moment_weight < 0.0 : moment_weight <= 0.0)) {
-                return {invalid_metric_value(), invalid_metric_value()};
+                return false;
             }
         } else {
             const double mass = ctx.integration_weights.mfem_lumped_mass[node];
@@ -680,10 +707,26 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
             const bool ms_invalid = !std::isfinite(ms) ||
                 (ctx.material_fields.allow_zero_ms ? ms < 0.0 : ms <= 0.0);
             if (!std::isfinite(mass) || mass <= 0.0 || ms_invalid) {
-                return {invalid_metric_value(), invalid_metric_value()};
+                return false;
             }
             moment_weight = ms * mass;
         }
+        visit(node, moment_weight);
+    }
+    return true;
+}
+
+EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
+    const Context &ctx,
+    const std::vector<double> &a,
+    const std::vector<double> &b)
+{
+    if (a.size() != b.size() || a.size() % 3u != 0u) {
+        return {invalid_metric_value(), invalid_metric_value()};
+    }
+    const size_t nodes = a.size() / 3u;
+    EnergyWeightedDotResult result;
+    const bool valid = for_each_magnetic_moment_weight(ctx, nodes, [&](size_t node, double moment_weight) {
         const size_t base = node * 3u;
         const double energy_weight = kMu0 * moment_weight;
         result.value += energy_weight * dot3(a, b, base);
@@ -691,6 +734,9 @@ EnergyWeightedDotResult energy_weighted_dot_fields_with_absolute_term_sum(
             result.absolute_term_sum +=
                 std::abs(energy_weight * a[base + component] * b[base + component]);
         }
+    });
+    if (!valid) {
+        return {invalid_metric_value(), invalid_metric_value()};
     }
     return result;
 }
@@ -875,6 +921,51 @@ bool transported_bb_secant(
         finite(transported_gradient_difference);
 }
 
+double pgbb_angle_limited_step(
+    const Context &ctx,
+    const std::vector<double> &accepted_m,
+    const std::vector<double> &direction,
+    double proposal)
+{
+    const size_t nodes = accepted_m.size() / 3u;
+    if (!std::isfinite(proposal) || proposal <= 0.0 ||
+        accepted_m.empty() || accepted_m.size() % 3u != 0u ||
+        direction.size() != accepted_m.size() ||
+        (!ctx.mesh.magnetic_node_mask.empty() && ctx.mesh.magnetic_node_mask.size() != nodes) ||
+        (ctx.frozen_spins.enabled() && ctx.frozen_spins.mask().size() != nodes)) {
+        return invalid_metric_value();
+    }
+
+    // Relative to |m|, the transverse increment is at most step * speed
+    // and the longitudinal component is at least 1 - step * inward.
+    // Include the small radial residual of the computed tangent projection.
+    double max_speed_sq = 0.0;
+    double max_inward = 0.0;
+    for (size_t node = 0; node < nodes; ++node) {
+        if (!magnetic_node(ctx, node) ||
+            (ctx.frozen_spins.enabled() && ctx.frozen_spins.mask()[node] != 0u)) {
+            continue;
+        }
+        const size_t base = 3u * node;
+        const double norm_sq = dot3(accepted_m, accepted_m, base);
+        if (!std::isfinite(norm_sq) || norm_sq <= 0.0) {
+            return invalid_metric_value();
+        }
+        const double inv = 1.0 / norm_sq;
+        const double speed_sq = dot3(direction, direction, base) * inv;
+        const double inward = -dot3(accepted_m, direction, base) * inv;
+        if (!std::isfinite(speed_sq) || !std::isfinite(inward)) {
+            return invalid_metric_value();
+        }
+        max_speed_sq = std::max(max_speed_sq, speed_sq);
+        max_inward = std::max(max_inward, inward);
+    }
+    constexpr double max_angle_rad = 0.25;
+    const double tangent = std::tan(max_angle_rad - 64.0 * std::numeric_limits<double>::epsilon());
+    const double rate = std::sqrt(max_speed_sq) + tangent * max_inward;
+    return rate * proposal <= tangent ? proposal : tangent / rate;
+}
+
 std::vector<double> negative_field(const std::vector<double> &field_xyz)
 {
     std::vector<double> result(field_xyz.size(), 0.0);
@@ -893,8 +984,12 @@ bool exchange_mass_preconditioned_gradient(
     std::string &error,
     uint64_t *preconditioner_wall_time_ns,
     uint32_t *preconditioner_cache_hits,
-    uint32_t *preconditioner_cache_misses)
+    uint32_t *preconditioner_cache_misses,
+    bool *used_exchange_preconditioner)
 {
+    if (used_exchange_preconditioner != nullptr) {
+        *used_exchange_preconditioner = false;
+    }
 #if FULLMAG_HAS_MFEM_STACK
     ScopedPhaseTimer preconditioner_timer(preconditioner_wall_time_ns);
     const char *direction_policy = std::getenv(
@@ -931,10 +1026,29 @@ bool exchange_mass_preconditioned_gradient(
         return false;
     }
 
-    std::vector<double> mass_gradient;
-    if (!apply_sparse_operator_to_field(mass_form->SpMat(), gradient_xyz, mass_gradient)) {
-        error = "direct FEM relaxation preconditioner mass-gradient RHS produced non-finite values";
+    if (m_xyz.size() % 3u != 0u || gradient_xyz.size() != m_xyz.size()) {
+        error = "direct FEM relaxation preconditioner gradient size mismatch";
         return false;
+    }
+    std::vector<double> mass_gradient;
+    if (ctx.exchange.mfem.use_consistent_mass) {
+        if (!apply_sparse_operator_to_field(mass_form->SpMat(), gradient_xyz, mass_gradient)) {
+            error = "direct FEM relaxation preconditioner mass-gradient RHS produced non-finite values";
+            return false;
+        }
+    } else {
+        // A = M_C + (2 alpha / mu0) K is unchanged. For lumped controls,
+        // A^-1 W is self-adjoint in W, whereas A^-1 M_C need not be.
+        mass_gradient.assign(gradient_xyz.size(), 0.0);
+        const bool valid = for_each_magnetic_moment_weight(ctx, nodes, [&](size_t node, double weight) {
+            for (size_t i = 3u * node; i < 3u * node + 3u; ++i) {
+                mass_gradient[i] = weight * gradient_xyz[i];
+            }
+        });
+        if (!valid || !all_finite(mass_gradient)) {
+            error = "direct FEM relaxation preconditioner has an invalid lumped magnetic load";
+            return false;
+        }
     }
     const double bounded_step_m_per_a = std::clamp(
         step_m_per_a,
@@ -972,6 +1086,9 @@ bool exchange_mass_preconditioned_gradient(
         error = "direct FEM relaxation preconditioned gradient contains non-finite values";
         return false;
     }
+    if (used_exchange_preconditioner != nullptr) {
+        *used_exchange_preconditioner = true;
+    }
     return true;
 #else
     (void)ctx;
@@ -1008,7 +1125,7 @@ bool validate_relaxation_state_fields(
     std::string &error)
 {
 #if FULLMAG_HAS_MFEM_STACK
-    const size_t nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t nodes = static_cast<size_t>(ctx.mesh.magnetization_dof_count());
     const size_t expected_len = nodes * 3u;
     const std::string prefix = std::string(algorithm_name) + " relaxation";
     if (nodes == 0u) {
@@ -1161,10 +1278,11 @@ std::vector<double> retracted_step(
     const Context &ctx,
     const std::vector<double> &m_xyz,
     const std::vector<double> &direction_xyz,
-    double step_size)
+    double step_size,
+    bool preserve_rounded_base)
 {
     std::vector<double> trial;
-    retracted_step_into(ctx, m_xyz, direction_xyz, step_size, trial);
+    retracted_step_into(ctx, m_xyz, direction_xyz, step_size, trial, preserve_rounded_base);
     return trial;
 }
 
@@ -1173,7 +1291,8 @@ void retracted_step_into(
     const std::vector<double> &m_xyz,
     const std::vector<double> &direction_xyz,
     double step_size,
-    std::vector<double> &trial_xyz)
+    std::vector<double> &trial_xyz,
+    bool preserve_rounded_base)
 {
     if (m_xyz.size() != direction_xyz.size() || m_xyz.size() % 3u != 0u) {
         trial_xyz.assign(
@@ -1192,6 +1311,12 @@ void retracted_step_into(
         const double x = m_xyz[base + 0] + step_size * direction_xyz[base + 0];
         const double y = m_xyz[base + 1] + step_size * direction_xyz[base + 1];
         const double z = m_xyz[base + 2] + step_size * direction_xyz[base + 2];
+        // A rounded zero update is the identity on this control. Normalizing
+        // it again can create a spurious chord even when the step is zero.
+        if (preserve_rounded_base && x == m_xyz[base] && y == m_xyz[base + 1] &&
+            z == m_xyz[base + 2]) {
+            continue;
+        }
         const double norm = std::sqrt(x * x + y * y + z * z);
         if (!std::isfinite(norm) || norm <= 0.0) {
             const double invalid = std::numeric_limits<double>::quiet_NaN();
@@ -1270,6 +1395,7 @@ int upload_and_snapshot(
     }
     stats.relaxation_state_upload_wall_time_ns += state_upload_wall_time_ns;
     reset_demag_poisson_hypre_initial_guess(ctx);
+    const ScopedPoissonErrorNorm error_norm(ctx);
     if (!context_snapshot_stats_mfem(ctx, stats, error)) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
@@ -1304,6 +1430,7 @@ int fresh_line_search_snapshot(
 {
 #if FULLMAG_HAS_MFEM_STACK
     reset_demag_poisson_hypre_initial_guess(ctx);
+    const ScopedPoissonErrorNorm error_norm(ctx);
     if (!context_snapshot_stats_mfem(ctx, stats, error)) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
@@ -1415,7 +1542,7 @@ bool take_pgbb_accepted_stats(Context &ctx, fullmag_fem_step_stats &stats)
     PoissonOperatorDependencyKey poisson_key{};
     OperatorDependencyKey exchange_key{};
     std::array<uint64_t, 32> scalars{};
-    if (!valid || !ctx.relaxation.cached_current_stats_valid ||
+    if (!valid || !ctx.relaxation.cached_current_stats_valid || poisson_error_norm_missing(ctx) ||
         !pgbb_accepted_guard_inputs(ctx, poisson_key, exchange_key, scalars) ||
         poisson_key != guard.poisson_key || exchange_key != guard.exchange_key ||
         scalars != guard.scalars ||
@@ -1516,6 +1643,8 @@ int restore_validated_relaxation_state(
     std::string &restore_error)
 {
 #if FULLMAG_HAS_MFEM_STACK
+    // Upload immediately recomputes H_eff. Do not seed that solve with a rejected trial.
+    reset_demag_poisson_hypre_initial_guess(ctx);
     const int restore_status = context_upload_magnetization_f64(
         ctx,
         previous_m_xyz.data(),

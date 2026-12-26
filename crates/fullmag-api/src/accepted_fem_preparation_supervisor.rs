@@ -33,9 +33,30 @@ pub(crate) struct TerminalPreparationFinalizationPending {
     source: anyhow::Error,
 }
 
-/// A temporary admission refusal before the durable launch barrier. The scheduler
-/// may repeat the complete preflight with its retained lease; this type must
-/// never be used after `commit_preparation_process_launch` succeeds.
+/// Only boundaries at which Stop can win before process creation carry
+/// this context. It requests proof verification, never permission to spawn.
+#[derive(Debug)]
+pub(crate) struct PreparationSpawnRefused;
+
+impl std::fmt::Display for PreparationSpawnRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FEM preparation stopped at the pre-spawn gate")
+    }
+}
+
+pub(crate) fn may_have_lost_launch_to_stop(error: &anyhow::Error) -> bool {
+    error.is::<PreparationSpawnRefused>()
+        && !error.is::<PrelaunchPreparationPending>()
+        && !error.is::<TerminalPreparationFinalizationPending>()
+        && !error.chain().any(|cause| {
+            cause.is::<fullmag_session::PublicationUncertain>()
+                || cause.is::<fullmag_session::StoreWriterBusy>()
+        })
+}
+
+/// A temporary refusal before consuming the host spawn permit. A retry may
+/// reuse an existing durable intent only after verifying the same lease and
+/// a Pending launch gate. Never defer after authorization or process spawn.
 pub(crate) struct PrelaunchPreparationPending {
     run_id: String,
     task_id: String,
@@ -101,16 +122,34 @@ impl PrelaunchPreparationPending {
     }
 }
 
-/// An age-only refusal can be retried under this lease while no launch intent
-/// exists. The scheduler repeats the full preflight and all admission checks.
+/// Expired telemetry is retryable only before a one-shot permit is consumed.
+/// This observation only schedules a full preflight. It cannot grant a launch.
+fn defer_host_sample_expiry<T>(
+    store: &SessionStore,
+    host: &fullmag_runtime_control::host_runtime::HostRuntimeAdmission,
+    lease: &FmsPreparationResourceLease,
+    has_intent: bool,
+    stage: &'static str,
+    result: Result<T>,
+) -> Result<T> {
+    let Err(error) = &result else { return result };
+    if !error.is::<ComputeNodeSampleExpired>() || error.is::<fullmag_session::PublicationUncertain>() {
+        return result;
+    }
+    let retryable = !has_intent || retry_store_writer_busy(|| {
+        host.preparation_intent_can_wait(store, lease)
+    })?;
+    defer_sample_expiry(lease, retryable, stage, result)
+}
+
 fn defer_sample_expiry<T>(
     lease: &FmsPreparationResourceLease,
-    has_launch_intent: bool,
+    retryable: bool,
     stage: &'static str,
     result: Result<T>,
 ) -> Result<T> {
     result.map_err(|error| {
-        if has_launch_intent || !error.is::<ComputeNodeSampleExpired>() {
+        if !retryable || !error.is::<ComputeNodeSampleExpired>() {
             return error;
         }
         anyhow::Error::new(PrelaunchPreparationPending {
@@ -137,9 +176,10 @@ pub(crate) fn defer_prelaunch_writer_contention<T>(
     result: Result<T>,
 ) -> Result<T> {
     result.map_err(|error| {
-        if error
-            .chain()
-            .any(|cause| cause.is::<PrelaunchPreparationPending>())
+        if error.is::<fullmag_session::PublicationUncertain>()
+            || error
+                .chain()
+                .any(|cause| cause.is::<PrelaunchPreparationPending>())
             || error
                 .chain()
                 .any(|cause| cause.is::<TerminalPreparationFinalizationPending>())
@@ -341,7 +381,10 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
                 }));
             }
             if active_lease.state != FmsResourceLeaseState::Active {
-                bail!("preparation supervisor found a released lease without a durable process exit");
+                return Err(anyhow::anyhow!(
+                    "preparation supervisor found a released lease without a durable process exit"
+                ))
+                .context(PreparationSpawnRefused);
             }
 
             stage = "read durable preparation process launch intents";
@@ -369,16 +412,26 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
                 let commitment = retry_store_writer_busy(|| {
                     host.ensure_preparation_lease_committed(store, &active_lease)
                 });
-                defer_sample_expiry(&active_lease, !related_launches.is_empty(), stage, commitment)
-                    .context("preflight: verify host preparation lease commitment")?;
+                defer_host_sample_expiry(
+                    store, host, &active_lease, !related_launches.is_empty(), stage, commitment,
+                )
+                    .context("preflight: verify host preparation lease commitment")
+                    .context(PreparationSpawnRefused)?;
                 stage = "verify pending host preparation launch gate";
-                if !retry_store_writer_busy(|| {
+                let pending = retry_store_writer_busy(|| {
                     host.ledger()
                         .preparation_lease_has_pending_launch(store, &active_lease)
-                })
-                .context("preflight: verify pending host preparation launch gate")?
+                });
+                if !defer_host_sample_expiry(
+                    store, host, &active_lease, !related_launches.is_empty(), stage, pending,
+                )
+                .context("preflight: verify pending host preparation launch gate")
+                .context(PreparationSpawnRefused)?
                 {
-                    bail!("host preparation launch gate is not Pending; explicit migration or recovery is required before publishing a launch record");
+                    return Err(anyhow::anyhow!(
+                        "host preparation launch gate is not Pending; explicit migration or recovery is required before publishing a launch record"
+                    ))
+                    .context(PreparationSpawnRefused);
                 }
             }
             stage = "resolve lease-bound CPU placement";
@@ -390,8 +443,8 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
             let thread_environment = preparation_thread_environment(&cpu_ids, host.is_some())?;
             stage = "read current compute-node CPU sample";
             let _cpu_capacity_millis = if let Some(host) = host {
-                let snapshot = defer_sample_expiry(
-                    &active_lease, !related_launches.is_empty(), stage,
+                let snapshot = defer_host_sample_expiry(
+                    store, host, &active_lease, !related_launches.is_empty(), stage,
                     host.required_current_compute_node_snapshot(),
                 )
                     .context("FEM preparation launch requires a current compute-node sample")?;
@@ -488,7 +541,8 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
         lease_token,
         "commit durable preparation process launch intent",
         retry_store_writer_busy(|| store.commit_preparation_process_launch(&prelaunch.launch)),
-    )?;
+    )
+    .context(PreparationSpawnRefused)?;
     if host.is_none() && launch_disposition != PreparationProcessLaunchCommitDisposition::Accepted {
         bail!("replayed legacy preparation launch does not authorize another process spawn");
     }
@@ -506,20 +560,36 @@ pub(crate) fn run_supervised_accepted_fem_preparation_with_host(
         .read_task_cancellation_intent(run_id, task_id)?
         .is_some()
     {
-        bail!("pending cancellation requires reconciliation before preparation spawn");
+        return Err(anyhow::anyhow!(
+            "pending cancellation requires reconciliation before preparation spawn"
+        ))
+        .context(PreparationSpawnRefused);
     }
-    let host_launch_token = host
+    let authorization = host
         .map(|host| {
-            retry_store_writer_busy(|| {
+            let permit = retry_store_writer_busy(|| {
                 host.ledger().authorize_preparation_launch(
                     store,
                     &active_lease,
                     &launch,
                     spawn_supervisor_start_token.clone(),
                 )
-            })
+            });
+            defer_host_sample_expiry(
+                store, host, &active_lease, true, "authorize existing preparation launch intent", permit,
+            )
         })
-        .transpose()?;
+        .transpose();
+    let host_launch_token = defer_prelaunch_writer_contention(
+        run_id,
+        task_id,
+        resource_id,
+        preparation_attempt_id,
+        lease_token,
+        "authorize existing preparation launch intent",
+        authorization,
+    )
+    .context(PreparationSpawnRefused)?;
     let spawn_lease = active_lease.clone();
     let observed = observe_preparer(
         preparer_executable,
@@ -960,6 +1030,36 @@ mod pre_spawn_store_writer_retry_tests {
     use fullmag_session::{FmsPreparationProcessLaunch, FMS_PREPARATION_PROCESS_LAUNCH_SCHEMA};
 
     #[test]
+    fn preparation_prelaunch_only_typed_refusals_can_request_no_spawn_proof() {
+        let released = anyhow::anyhow!(
+            "preparation supervisor found a released lease without a durable process exit"
+        );
+        assert!(!super::may_have_lost_launch_to_stop(&released));
+        assert!(super::may_have_lost_launch_to_stop(
+            &released.context(super::PreparationSpawnRefused)
+        ));
+        let ordinary = anyhow::anyhow!("preparation process observation failed");
+        assert!(!super::may_have_lost_launch_to_stop(&ordinary));
+        let busy = Error::new(fullmag_session::StoreWriterBusy)
+            .context(super::PreparationSpawnRefused);
+        assert!(!super::may_have_lost_launch_to_stop(&busy));
+    }
+
+    #[test]
+    fn preparation_prelaunch_defers_exhausted_authorization_with_the_same_lease() {
+        let err = super::defer_prelaunch_writer_contention::<String>(
+            "run", "task", "cpu", "attempt", "token",
+            "authorize existing preparation launch intent",
+            Err(Error::new(fullmag_session::StoreWriterBusy)),
+        ).unwrap_err().context(super::PreparationSpawnRefused);
+        assert!(!super::may_have_lost_launch_to_stop(&err));
+        let pending = err.downcast::<super::PrelaunchPreparationPending>().unwrap();
+        assert_eq!(pending.preparation_attempt_id, "attempt");
+        assert_eq!(pending.lease_token, "token");
+        assert_eq!(pending.stage(), "authorize existing preparation launch intent");
+    }
+
+    #[test]
     fn typed_writer_busy_retry_preserves_preparation_launch_identity() {
         let expected = FmsPreparationProcessLaunch {
             schema_version: FMS_PREPARATION_PROCESS_LAUNCH_SCHEMA.into(),
@@ -1261,7 +1361,7 @@ mod terminal_recovery_tests {
         let stage = "verify host preparation lease commitment";
         let expired = || anyhow::Error::new(ComputeNodeSampleNotCurrent)
             .context(ComputeNodeSampleExpired).context("host admission");
-        let pending = defer_sample_expiry::<()>(&lease, false, stage, Err(expired()))
+        let pending = defer_sample_expiry::<()>(&lease, true, stage, Err(expired()))
             .unwrap_err().downcast::<PrelaunchPreparationPending>().unwrap();
         assert!(pending.matches_lease(&lease));
         assert_eq!(pending.stage(), stage);
@@ -1269,10 +1369,11 @@ mod terminal_recovery_tests {
         assert!(!pending.matches_lease(&lease));
         for error in [anyhow::Error::new(ComputeNodeSampleNotCurrent),
                       anyhow::anyhow!("compute-node sample is stale")] {
-            assert!(!defer_sample_expiry::<()>(&lease, false, stage, Err(error))
+            assert!(!defer_sample_expiry::<()>(&lease, true, stage, Err(error))
                 .unwrap_err().is::<PrelaunchPreparationPending>());
         }
-        assert!(!defer_sample_expiry::<()>(&lease, true, stage, Err(expired()))
+        assert_eq!(pending.reason(), "matching compute-node sample expired before preparation launch");
+        assert!(!defer_sample_expiry::<()>(&lease, false, stage, Err(expired()))
             .unwrap_err().is::<PrelaunchPreparationPending>());
         assert_eq!(defer_sample_expiry(&lease, false, stage, Ok(42)).unwrap(), 42);
     }

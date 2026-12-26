@@ -26,6 +26,11 @@ int fullmag_fem_tier2_configure_spin_transport_v1(
     }
     handle->last_error.clear();
 
+    if (config && handle->context.base_plan.fe_order == 2u) {
+        fullmag_fem_set_handle_error(handle, "P2 magnetization does not support spin transport");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
+
     std::string msg;
     if (config != nullptr &&
         !fullmag::fem::validate_mtj_abi_prefix_v1(

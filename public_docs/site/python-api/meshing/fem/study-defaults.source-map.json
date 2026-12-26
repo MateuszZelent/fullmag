@@ -7,12 +7,14 @@
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "documented"
+      "status": "documented",
+      "reason": "FEM CPU defaults are supported. P2 magnetization is a restricted double-precision Tet4 request pending numerical qualification."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "documented"
+      "status": "documented",
+      "reason": "FEM GPU defaults are supported. This lane accepts P1 magnetization only."
     },
     {
       "solver": "FDM",
@@ -53,6 +55,30 @@
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "class StudyBuilder",
       "responsibility": "Stage-first FEM defaults, demag solver, and GPU BB preconditioner setters."
+    },
+    {
+      "id": "magnetic_order",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "_resolve_flat_fem_hint",
+      "responsibility": "Validate the study-wide choice and keep linear mesh geometry independent."
+    },
+    {
+      "id": "magnetic_order_ui",
+      "path": "apps/control-room/src/modules/inspector/panels/StudyGlobalAuthoringModel.ts",
+      "symbol": "buildStudyGlobalMergePatch",
+      "responsibility": "Write the global order to the scene when the user applies the draft."
+    },
+    {
+      "id": "magnetic_order_plan",
+      "path": "crates/fullmag-plan/src/fem/p2.rs",
+      "symbol": "validate_request",
+      "responsibility": "Restrict quadratic magnetization to the supported CPU double problem."
+    },
+    {
+      "id": "magnetic_order_test",
+      "path": "packages/fullmag-py/tests/test_fem_magnetization_order.py",
+      "symbol": "class FemMagnetizationOrderTest",
+      "responsibility": "Exercise script, scene, stage and mesh identity round trips."
     }
   ],
   "public_api": {
@@ -62,9 +88,29 @@
         "type": "`int`",
         "default": "required",
         "si_unit": "$1$",
-        "validation": "integer `>= 1`",
-        "meaning": "finite-element order",
-        "backend_support": "FEM CPU/GPU",
+        "validation": "Positive integer. Use `1` with an explicit magnetization order.",
+        "meaning": "Mesh order, also used as the legacy field order if no separate order is set.",
+        "backend_support": "FEM CPU and GPU",
+        "problem_ir": "`problem_meta.runtime_metadata.mesh_workflow.fem.order`"
+      },
+      {
+        "python": "FEM.magnetization_order",
+        "type": "`Literal[1, 2] | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "`1` or `2` on linear geometry. Omit for legacy settings.",
+        "meaning": "Polynomial order of reduced magnetization.",
+        "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.order`"
+      },
+      {
+        "python": "StudyBuilder.fem_magnetization_order.order",
+        "type": "`Literal[1, 2]`",
+        "default": "required when called",
+        "si_unit": "$1$",
+        "validation": "Integer `1` or `2`. Boolean, float and string values fail.",
+        "meaning": "Global magnetization order across the study. Omission retains P1 on linear meshes.",
+        "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
         "problem_ir": "`backend_policy.discretization_hints.fem.order`"
       },
       {
@@ -136,16 +182,6 @@
         "meaning": "stage-first GPU BB preconditioner setter (`fm.fem_bb_preconditioner` mirrors the same signature)",
         "backend_support": "FEM GPU `projected_gradient_bb` qualified",
         "problem_ir": "`backend_policy.discretization_hints.fem.gpu_bb_preconditioner`"
-      },
-      {
-        "python": "StudyBuilder.fem_order",
-        "type": "`(order_value: int) -> StudyBuilder`",
-        "default": "current state",
-        "si_unit": "$1$",
-        "validation": "delegated validation",
-        "meaning": "stage-first order setter",
-        "backend_support": "FEM CPU/GPU",
-        "problem_ir": "`backend_policy.discretization_hints.fem.order`"
       },
       {
         "python": "StudyBuilder.hmax",

@@ -16,9 +16,8 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use fullmag_application::{WorkerEvent, WorkerEventEnvelope};
 use fullmag_session::{
-    FmsCoordinatorJournalDirection, FmsTaskLifecycle, RunDeletionBlocked, SessionStore,
+    FmsTaskLifecycle, RunDeletionBlocked, SessionStore,
     StoreWriterBusy,
 };
 use serde::{Deserialize, Serialize};
@@ -374,80 +373,21 @@ fn extract_run_failure_reason(
     run_id: &str,
     tasks: &[fullmag_session::FmsTaskCatalogEntry],
 ) -> Option<String> {
-    if let Ok(mut receipts) = store.list_worker_process_exit_receipts(run_id) {
-        receipts.sort_by(|a, b| {
-            a.observed_at
-                .cmp(&b.observed_at)
-                .then_with(|| a.ownership_epoch.cmp(&b.ownership_epoch))
-                .then_with(|| a.receipt_id.cmp(&b.receipt_id))
-        });
-        for receipt in receipts.iter().rev() {
-            if let Some(reason) = receipt
-                .failure_reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(reason.to_string());
-            }
-            if !receipt.status_success {
-                if receipt.timed_out {
-                    return Some("worker process timed out".to_string());
-                }
-                if receipt.stop_requested {
-                    return Some("worker process stopped before completion".to_string());
-                }
-                if let Some(code) = receipt.exit_code {
-                    return Some(format!("worker exited with code {code}"));
-                }
-            }
-        }
+    use crate::live_accepted_projection::{verified_worker_failure, WorkerFailureSource};
+    // An unlabelled run-level message cannot disambiguate multiple failed
+    // stages. Do not mix a stale list snapshot with newer exit evidence.
+    let mut failed = tasks.iter().filter(|task| task.lifecycle == FmsTaskLifecycle::Failed);
+    let task = failed.next()?;
+    if failed.next().is_some() {
+        return None;
     }
-
-    let failed_task_ids: std::collections::HashSet<&str> = tasks
-        .iter()
-        .filter(|task| task.lifecycle == FmsTaskLifecycle::Failed)
-        .map(|task| task.task_id.as_str())
-        .collect();
-    if !failed_task_ids.is_empty() {
-        if let Ok(mut entries) = store.read_coordinator_journal(run_id) {
-            entries.sort_by(|a, b| {
-                a.created_at
-                    .cmp(&b.created_at)
-                    .then_with(|| a.ownership_epoch.cmp(&b.ownership_epoch))
-                    .then_with(|| a.sequence.cmp(&b.sequence))
-            });
-            for entry in entries.iter().rev() {
-                if !failed_task_ids.contains(entry.task_id.as_str())
-                    || entry.direction != FmsCoordinatorJournalDirection::Event
-                {
-                    continue;
-                }
-                if let Ok(envelope) = serde_json::from_value::<WorkerEventEnvelope>(entry.payload.clone()) {
-                    if let WorkerEvent::Failed { reason, .. } = envelope.event {
-                        let trimmed = reason.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
-                }
-            }
-        }
+    let _read = store.read_transaction().ok()?;
+    let current = store.read_run_catalog(run_id).ok()??;
+    if current.run_id != run_id || current.tasks.as_slice() != tasks {
+        return None;
     }
-
-    for task in tasks.iter().rev() {
-        if task.lifecycle != FmsTaskLifecycle::Failed {
-            continue;
-        }
-        if let fullmag_session::FmsTaskReadiness::Blocked { reason } = &task.readiness {
-            let trimmed = reason.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-
-    None
+    let receipts = store.list_worker_process_exit_receipts(run_id).ok()?;
+    verified_worker_failure(store, run_id, task, &receipts, WorkerFailureSource::History)
 }
 
 fn detect_run_tables_on_disk(run_dir: &Path) -> bool {
@@ -1602,6 +1542,35 @@ pub async fn get_sessionless_run_fmr_peaks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analysis_failure_never_uses_an_earlier_attempt_or_unfiltered_process_output() {
+        let fixture = crate::accepted_study_worker::recovered_modal_publication::tests::setup_failed_modal_attempt(false);
+        let store = &fixture.store;
+        let catalog = store.read_run_catalog(&fixture.run_id).unwrap().unwrap();
+        let summary = || extract_run_failure_reason(store, &fixture.run_id, &catalog.tasks);
+        let mut exit = store.list_worker_process_exit_receipts(&fixture.run_id).unwrap()
+            .into_iter().find(|exit| exit.task_id == fixture.task_id).unwrap();
+        let save = |receipt: &fullmag_session::FmsWorkerProcessExitReceipt| {
+            let path = store.root().join(receipt.relative_path().unwrap());
+            std::fs::write(path, serde_json::to_vec(receipt).unwrap()).unwrap();
+        };
+        let mut prior = exit.clone();
+        prior.receipt_id = "earlier-attempt-exit".into();
+        prior.attempt_id = "earlier-attempt".into();
+        prior.observed_at += chrono::Duration::seconds(1);
+        prior.failure_reason = Some("unrelated error".into());
+        save(&prior);
+        assert!(summary().unwrap().contains("modal completion"));
+        exit.failure_reason = Some(format!(
+            "worker: RunError: solver failed {} | stdout: unrelated output", fixture.lease_token,
+        ));
+        save(&exit);
+        assert_eq!(summary().as_deref(), Some("solver failed [redacted lease token]"));
+        exit.lease_heartbeat_sequence += 1;
+        save(&exit);
+        assert!(summary().is_none());
+    }
     use axum::{
         body::{to_bytes, Body},
         http::{Method, Request, StatusCode},

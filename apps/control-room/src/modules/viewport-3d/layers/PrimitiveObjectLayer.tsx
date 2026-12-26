@@ -485,6 +485,7 @@ function RenderablePrimitiveObject({
             userData={{
               fallbackLabel: object.fallbackLabel,
               objectId: object.objectId,
+              meshRuleSurfaceOwner: object.objectId,
               primitive: true,
             }}
           >
@@ -536,6 +537,7 @@ function RenderablePrimitiveObject({
               userData={{
                 fallbackLabel: object.fallbackLabel,
                 objectId: object.objectId,
+                meshRuleSurfaceOwner: object.objectId,
                 primitive: true,
               }}
             >

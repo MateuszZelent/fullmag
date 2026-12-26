@@ -121,7 +121,13 @@ function updateSnapshot(
   notifyAll();
 }
 
+let restoredAnalysisSession: string | null = null;
+
 export const homeView = {
+  restoreAnalysis: (sessionId: string): void => {
+    restoredAnalysisSession = sessionId;
+    updateSnapshot({ open: true, section: "analyze" });
+  },
   isOpen: (): boolean => open,
   getSection: (): HomeSection => section,
   setSection: (nextSection: HomeSection): void => {
@@ -156,6 +162,7 @@ export const homeView = {
   },
   close: (options?: HomeViewTransitionOptions): void => {
     const source = options?.source ?? "user";
+    if (source === "user") restoredAnalysisSession = null;
     updateSnapshot({ open: false }, { bumpGeneration: source === "user" });
   },
   /**
@@ -164,7 +171,13 @@ export const homeView = {
    * user-navigation generation so an import started from Home can finish
    * restoring its `ui_state`.
    */
-  closeForActiveSession: (): void => {
+  closeForActiveSession: (sessionId?: string): void => {
+    if (restoredAnalysisSession && sessionId === restoredAnalysisSession && section === "analyze") {
+      restoredAnalysisSession = null;
+      updateSnapshot({ open: true });
+      return;
+    }
+    if (sessionId) restoredAnalysisSession = null;
     updateSnapshot({ open: false }, { bumpGeneration: false });
   },
   toggle: (): void => {
@@ -187,6 +200,7 @@ export const homeView = {
     return () => docsListeners.delete(listener);
   },
   resetForTests: (): void => {
+    restoredAnalysisSession = null;
     open = false;
     section = "home";
     docPage = null;

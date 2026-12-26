@@ -65,6 +65,32 @@ describe("spectroscopyFitting", () => {
     expect(spec.powerAbs).toEqual([12.5, 25.0]);
   });
 
+  it("keeps an unwrapped phase supplied with a polar-only response", () => {
+    const spec = extractComplexSusceptibility({
+      points: [{ frequency_hz: 1e9, response_amplitude: 1, response_phase: 7 }],
+    });
+    expect(spec.phaseRad).toEqual([7]);
+  });
+
+  it("uses the phase of the selected complex susceptibility and the applied-field sign", () => {
+    const spec = extractComplexSusceptibility({
+      susceptibility_tensor_provenance: {
+        kind: "drive_projected_si_susceptibility",
+        basis: "applied_field_a_per_m",
+        volume_weighted: true,
+      },
+      points: [
+        { frequency_hz: 2e9, susceptibility_tensor: [[0, -3]], response_phase: 1.25 },
+        { frequency_hz: 3e9, susceptibility_tensor: [[-1, 1]], response_phase: 0 },
+      ],
+    });
+    expect(spec.phaseRad[0]).toBeCloseTo(-Math.PI / 2);
+    expect(spec.phaseRad[1]).toBeCloseTo(3 * Math.PI / 4);
+    expect(spec.powerAbsKind).toBe("relative_omega_chi_imag");
+    expect(spec.powerAbs[0]).toBeCloseTo(12 * Math.PI);
+    expect(spec.powerAbs[1]).toBeCloseTo(-6 * Math.PI);
+  });
+
   it("keeps the signed dominant component of a full Cartesian SI tensor", () => {
     const spec = extractComplexSusceptibility({
       points: [{ frequency_hz: 4e9, susceptibility_tensor: [

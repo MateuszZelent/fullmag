@@ -28,6 +28,7 @@ const CORE_PLUGIN_DIRS = [
   "analysis-eigensolve",
   "analysis-hysteresis",
   "analysis-time-tables",
+  "analysis-magnetic-textures",
   "analysis-postprocess",
 ] as const;
 
@@ -155,6 +156,7 @@ describe("Analyze Studio modularity and shell architecture boundaries", () => {
       "analysis.eigensolve",
       "analysis.hysteresis",
       "analysis.time-tables",
+      "analysis.magnetic-textures",
       "analysis.postprocess",
     ]);
   });

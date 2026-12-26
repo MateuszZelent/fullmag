@@ -167,6 +167,7 @@ export interface CouplingSpecDraft {
   endpointASurfaceSelector: string;
   endpointBKey: string;
   endpointBSurfaceSelector: string;
+  table: Extract<SceneCouplingLocal["parameters"], { kind: "interlayer_exchange_table" }> | null;
   jRkky: number;
   j1: number;
   j2: number;

@@ -1,3 +1,5 @@
+import { DEFAULT_WOODPILE } from "@/shared/domain/geometry/woodpile";
+
 import { ControlRoomApiError } from "../api/ControlRoomApi";
 import {
   MESHING_BUILDS_PATH,
@@ -100,9 +102,10 @@ import { deleteObjectDialogStore } from "./deleteObjectDialogStore";
 import { awaitMeshBuildConfirmation, type MeshBuildConfirmCommandId } from "./meshBuildConfirmation";
 import { studyComputeDraftBlockedReason } from "./studyComputeDraftGuard";
 import { SESSION_STATUS_RESOURCE_KEY } from "../resources/useSessionStatus";
+import { matchesQualityRefinementGeneration } from "@/shared/domain/mesh/meshQualityRefinement";
 import {
-  resolveActiveLaneOperation,
   resolveFdmGridBuildOperation,
+  resolveFemMeshBuildOperation,
 } from "../resources/useActiveLaneCapabilities";
 import { resolveSessionAuthoringDiscretization } from "../resources/sessionDiscretization";
 
@@ -315,12 +318,19 @@ function meshCommandLane(context: CommandContext): MeshCommandLane {
   return resolveMeshCommandLane(resolveSessionAuthoringDiscretization(payload));
 }
 
-function femMeshCommandDisabledReason(context: CommandContext): string | null {
+function femMeshLaneDisabledReason(context: CommandContext): string | null {
   const lane = meshCommandLane(context);
   if (lane === "fdm") return FDM_MESH_COMMAND_NOT_APPLICABLE_REASON;
   if (lane === "unknown") return UNKNOWN_MESH_COMMAND_LANE_REASON;
+  return null;
+}
+
+function femMeshCommandDisabledReason(context: CommandContext): string | null {
+  const laneReason = femMeshLaneDisabledReason(context);
+  if (laneReason) return laneReason;
   const status = resourceData(context, SESSION_STATUS_RESOURCE_KEY) as LiveStatusResource | null;
-  const operation = resolveActiveLaneOperation(status?.capabilities?.active_lane ?? null, "shared_mesh_build");
+  const queue = resourceData(context, SIMULATION_COMMANDS_PATH) as CommandQueueStatusResource | null;
+  const operation = resolveFemMeshBuildOperation(status?.capabilities?.active_lane ?? null, queue);
   return operation.enabled ? null : operation.reason;
 }
 
@@ -392,6 +402,7 @@ export type PrimitiveDraftAuthoringKind =
   | "cylinder"
   | "sphere"
   | "ellipsoid"
+  | "woodpile"
   | "cone"
   | "torus"
   | "polygon_prism";
@@ -408,6 +419,7 @@ export function primitiveCapabilityDisabled(
   const capabilities = resourceData(context, MODEL_GEOMETRY_CAPABILITIES_PATH);
   const primitiveKey = primitiveKind.toLowerCase();
   const lane = meshCommandLane(context);
+  if (primitiveKind === "woodpile" && lane === "fdm") return true;
   let disabled = false;
 
   const visit = (value: unknown, keyHint = ""): void => {
@@ -503,6 +515,7 @@ export function csgCapabilityDisabled(
 function primitiveCapabilityDisabledReason(
   primitiveKind: PrimitiveDraftAuthoringKind,
 ): string {
+  if (primitiveKind === "woodpile") return "Woodpile requires an FEM study with OCC support.";
   return `Backend does not expose ${primitiveKind} geometry authoring.`;
 }
 
@@ -1060,10 +1073,12 @@ function meshSubmissionRejection(
   context.bus?.emit("mesh:build-observed", { ...result, requestId: operation.requestId });
   return result;
 }
-function meshBuildPinChanged(context: CommandContext, requestId: string): CommandResult {
+function meshBuildPinChanged(context: CommandContext, requestId: string, quality = false): CommandResult {
   const result = {
     status: "failed" as const,
-    message: "The scene or mesh changed before confirming Build + Study. Review the current model and try again.",
+    message: quality
+      ? "The mesh changed before confirmation. Reopen Quality Gates to refresh the ranking."
+      : "The scene or mesh changed before confirming Build + Study. Review the current model and try again.",
   };
   context.bus?.emit("mesh:build-observed", { ...result, requestId });
   return result;
@@ -1123,6 +1138,12 @@ function runMeshBuildOperation(
     const obsoleteAfterConfirmation = obsoleteSessionResult(context);
     if (obsoleteAfterConfirmation) return obsoleteAfterConfirmation;
     if (!confirmation.confirmed) return { status: "cancelled" };
+    if (registryCommandId === "mesh.refine-worst-quality-element" &&
+        (!qualityRefinementMeshOptions(context) ||
+         (operation.baseMeshRevision != null && confirmation.precondition?.mesh_revision != null &&
+          operation.baseMeshRevision !== confirmation.precondition.mesh_revision))) {
+      return meshBuildPinChanged(context, confirmation.requestId, true);
+    }
     const draftBlocked = rejectCompoundMeshBuildDraft(context, confirmation.requestId);
     if (draftBlocked) return draftBlocked;
     const precondition = meshPreconditionAfterConfirmation(context, confirmation.precondition);
@@ -1290,10 +1311,13 @@ function jsonObject(value: unknown): JsonObject | null {
   return asRecord(converted) ? (converted as JsonObject) : null;
 }
 
-function qualityRefinementMeshOptions(input: unknown): JsonObject | null {
-  const inputRecord = asRecord(input);
-  if (!inputRecord) return null;
-  return jsonObject(inputRecord.meshOptions);
+function qualityRefinementMeshOptions(context: CommandContext): JsonObject | null {
+  const options = jsonObject(asRecord(context.input)?.meshOptions);
+  return matchesQualityRefinementGeneration(
+    options,
+    resourceData(context, SESSION_STATUS_RESOURCE_KEY),
+    resourceData(context, MESHING_SHARED_DOMAIN_MANIFEST_PATH),
+  ) ? options : null;
 }
 
 function openPrimitiveDraft(
@@ -1332,6 +1356,7 @@ function primitiveKindFromDraftSelection(
     suffix === "cylinder" ||
     suffix === "sphere" ||
     suffix === "ellipsoid" ||
+    suffix === "woodpile" ||
     suffix === "cone" ||
     suffix === "torus"
   ) {
@@ -1368,6 +1393,9 @@ function defaultPrimitiveGeometry(
       geometry_kind: "Sphere",
       geometry_params: geometryParams,
     };
+  }
+  if (primitiveKind === "woodpile") {
+    return { geometry_kind: "Woodpile", geometry_params: { ...DEFAULT_WOODPILE } };
   }
   if (primitiveKind === "ellipsoid") {
     const geometryParams: JsonObject = { radii: [6e-8, 4e-8, 2e-8] };
@@ -1937,6 +1965,7 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
   primitiveDraftCommand("geometry.add-thin-film", "Add Thin Film", "box", "thin-film"),
   primitiveDraftCommand("geometry.add-cylinder", "Add Cylinder", "cylinder"),
   primitiveDraftCommand("geometry.add-sphere", "Add Sphere", "sphere"),
+  primitiveDraftCommand("geometry.add-woodpile", "Add Woodpile", "woodpile"),
   primitiveDraftCommand("geometry.add-ellipsoid", "Add Ellipsoid", "ellipsoid"),
   primitiveDraftCommand("geometry.add-cone", "Add Cone", "cone"),
   primitiveDraftCommand("geometry.add-torus", "Add Torus", "torus"),
@@ -3110,7 +3139,7 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
   },
   {
     id: "mesh.build-selected",
-    title: "Build Selected Mesh",
+    title: "Build Shared Domain from Selection",
     category: "Mesh",
     group: "mesh",
     shortcut: "Ctrl+B",
@@ -3202,7 +3231,7 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
     isEnabled: (context) =>
       meshCapabilityDisabledReason(context, "fem") === null &&
       !isSharedDomainMeshBuildRunning(context) &&
-      qualityRefinementMeshOptions(context.input) !== null,
+      qualityRefinementMeshOptions(context) !== null,
     disabledReason: (context) => {
       const capabilityReason = meshCapabilityDisabledReason(context, "fem");
       if (capabilityReason) return capabilityReason;
@@ -3219,10 +3248,10 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
       if (!context.api) {
         return { message: "Control-room API is unavailable.", status: "failed" };
       }
-      const meshOptions = qualityRefinementMeshOptions(context.input);
+      const meshOptions = qualityRefinementMeshOptions(context);
       if (!meshOptions) {
         return {
-          message: "Mesh quality refinement requires a mesh-options payload.",
+          message: "Refresh Quality Gates and choose a ranking from the current mesh generation.",
           status: "failed",
         };
       }
@@ -3276,6 +3305,42 @@ export const GEOMETRY_LIFECYCLE_COMMANDS: CommandContribution[] = [
     "model:mesh:regions",
     "Regions And Mesh Parts",
   ),
+  {
+    id: "mesh.edge",
+    title: "Edge",
+    category: "Mesh",
+    group: "mesh",
+    scope: "workspace",
+    isEnabled: context => femMeshLaneDisabledReason(context) === null,
+    disabledReason: femMeshLaneDisabledReason,
+    run: async context => {
+      // Selecting CAD entities needs the authored scene, independent of solver readiness.
+      const blocked = femMeshLaneDisabledReason(context);
+      if (blocked) return { status: "failed", message: blocked };
+      const scene = resourceData(context, MODEL_SCENE_PATH) ??
+        await context.api?.model.scene(sessionRequestOptions(context));
+      const obsolete = obsoleteSessionResult(context);
+      if (obsolete) return obsolete;
+      const objects = sceneObjects(scene).filter(obj => asString(obj.id));
+      const owners = objects.filter(obj => obj.role === "magnet");
+      const owner = owners.find(obj => obj.id === selectedObjectId(context)) ?? owners[0] ??
+        objects.find(obj => obj.role === "solid" || obj.role === "carrier");
+      const objectId = asString(owner?.id);
+      if (!objectId || !context.selection) {
+        return { status: "failed", message: "Add an object before selecting CAD edges." };
+      }
+      const nodeId = `model:object:${objectId}:mesh`;
+      context.layout?.setActiveViewportMainModule("viewport-3d");
+      context.layout?.setPanelVisible("right", true);
+      context.selection.set({
+        kind: "object.mesh", label: asString(owner?.name) ?? objectId, nodeId, objectId,
+        ref: { type: "scene-object", kind: "object.mesh", objectId, nodeId,
+          initialMeshTab: "refinement", cadRequest: crypto.randomUUID(),
+          visualizationTargetId: `object:${objectId}` },
+      }, "mesh");
+      return { status: "completed" };
+    },
+  },
   {
     id: "mesh.open-object-report",
     title: "Open Object Mesh Report",

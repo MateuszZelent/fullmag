@@ -127,10 +127,13 @@ def _verified_group(args):
         raise DeviceError()
     group = _discover_group(args)
     if (not group or not group.backend_healthy or not group.frontend_running
-            or group.terminal.get("state") != "succeeded"
             or group.source_root != Path(args.source_root).resolve(strict=True)
-            or not re.fullmatch(r"[a-f0-9]{64}", group.backend_id)):
+            or not re.fullmatch(r"[a-f0-9]{64}", group.backend_id)
+            or not re.fullmatch(r"[a-f0-9]{64}", group.frontend_id)):
         raise DeviceError()
+    # A failed initial launch stays recorded after a successful resume. The
+    # launcher verifies either the original success or a linked successful
+    # operation for this exact backend/frontend pair before profile access.
     _qualify_running_runtime(group)
     return group
 

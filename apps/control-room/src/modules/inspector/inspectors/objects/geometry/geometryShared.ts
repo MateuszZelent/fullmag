@@ -15,11 +15,13 @@ import {
   type SceneGeometryBoundsMeters,
 } from "@/shared/domain/geometry/sceneGeometryBounds";
 
+import { validateWoodpile, type WoodpileParams } from "@/shared/domain/geometry/woodpile";
+
 import type { InspectorPanelProps } from "../../../inspectorTypes";
 import { formatLengthAuto } from "../../../panels/model-roots/SpecInspectorHost";
 import type { InspectorTone } from "../../../template";
 
-/* ── Canonical 10 Primitive Kinds & Polygon Vertex Row ── */
+/* ── Canonical Primitive Kinds & Polygon Vertex Row ── */
 
 export type CanonicalPrimitiveKind =
   | "Box"
@@ -30,6 +32,7 @@ export type CanonicalPrimitiveKind =
   | "Cone"
   | "Torus"
   | "ArchWaveguide"
+  | "Woodpile"
   | "WrinkleShell"
   | "PolygonExtrusion"
   | "ImportedMesh";
@@ -174,6 +177,7 @@ export interface ObjectGeometrySpecDraft {
   z0: number;
   archRadius: number;
   archAngleRad: number;
+  woodpile: WoodpileParams;
   // WrinkleShell (extruded curved vdW shell)
   wrinklePeriodY: number;
   wrinkleThickness: number;
@@ -286,6 +290,8 @@ export function normalizePrimitiveKind(raw: string | null | undefined): Canonica
       return "Torus";
     case "archwaveguide":
       return "ArchWaveguide";
+    case "woodpile":
+      return "Woodpile";
     case "wrinkleshell":
     case "wrinkle":
       return "WrinkleShell";
@@ -314,6 +320,7 @@ export function resolveDefaultDraftBaseName(
     slug === "sphere" ||
     slug === "thin-film" ||
     slug === "ellipsoid" ||
+    slug === "woodpile" ||
     slug === "cone" ||
     slug === "torus" ||
     slug === "polygon-prism" ||
@@ -515,6 +522,8 @@ export function hasValidPrimitiveMetricsDimensions(draft: ObjectGeometrySpecDraf
       return validateTorusRadii(draft.majorRadius, draft.minorRadius) === null;
     case "ArchWaveguide":
       return validateArchWaveguide(draft).valid;
+    case "Woodpile":
+      return !validateWoodpile(draft.woodpile);
     case "WrinkleShell":
       return validateWrinkleShell(draft).valid;
     default:
@@ -637,6 +646,9 @@ export function canBakeScaleIntoDraft(
       reason: "All scale factors must be strictly positive before baking.",
     };
   }
+  if (draft.primitiveKind === "Woodpile" && !isUniformPositiveScale(draft.scale)) {
+    return { ok: false, reason: "Woodpile preserves its shell and alternating rods only under uniform scaling." };
+  }
   if (draft.primitiveKind === "ImportedMesh" && !isUniformPositiveScale(draft.scale)) {
     return {
       ok: false,
@@ -710,6 +722,18 @@ export function bakeScaleIntoDraft(
         archRadius: draft.archRadius * Math.abs(sy),
         scale: resetScale,
       };
+    case "Woodpile": {
+      if (!isUniformPositiveScale(draft.scale)) return {};
+      const p = draft.woodpile;
+      return {
+        woodpile: {
+          ...p, length: p.length * sx, radius: p.radius * sx, half_height: p.half_height * sx,
+          pitch: p.pitch * sx, axis_spacing: p.axis_spacing * sx,
+          shell_thickness: p.shell_thickness * sx, stagger: p.stagger * sx,
+        },
+        scale: resetScale,
+      };
+    }
     case "WrinkleShell":
       return {
         width: draft.width * Math.abs(sx),

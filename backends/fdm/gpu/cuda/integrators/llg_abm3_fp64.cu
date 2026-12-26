@@ -2,7 +2,7 @@
  * llg_abm3_fp64.cu — GPU double-precision Adams–Bashforth–Moulton 3rd order.
  *
  * Matches CPU reference semantics from fullmag-engine::abm3_step.
- * After 3 Heun warmup steps, uses only 1 RHS evaluation per step:
+ * After 3 Heun warmup steps, uses 2 RHS evaluations per step:
  *   Predictor (AB3): m* = m + dt·(23/12·f_n - 16/12·f_{n-1} + 5/12·f_{n-2})
  *   Corrector (AM3): m  = m + dt·(5/12·f* + 8/12·f_n - 1/12·f_{n-1})
  */
@@ -113,13 +113,6 @@ __global__ void abm3_corrector_kernel(
 
 /* ── Helpers: async m backup & zero-copy ABM history rotation ── */
 
-static void abm3_copy_m_to_tmp_async(Context &ctx, size_t bytes) {
-    const cudaStream_t stream = context_orchestration_stream(ctx);
-    cudaMemcpyAsync(ctx.tmp.x, ctx.m.x, bytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(ctx.tmp.y, ctx.m.y, bytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(ctx.tmp.z, ctx.m.z, bytes, cudaMemcpyDeviceToDevice, stream);
-}
-
 static void abm3_rotate_history_swap(Context &ctx) {
     // Zero-copy pointer rotation across identically allocated device fields:
     //   abm_f_n2 <- abm_f_n1 <- abm_f_n <- k1 (accepted endpoint RHS)
@@ -214,26 +207,6 @@ static void abm3_fill_diagnostics(Context &ctx, double dt, fullmag_fdm_step_stat
     reduce_step_stats_fp64(ctx, dt, ctx.abm_f_n, stats);
 }
 
-static bool abm3_step_hits_slonczewski_event(
-    const Context &ctx,
-    double step_start_time,
-    double dt)
-{
-    if (ctx.slonczewski_time_program.empty() ||
-        ctx.slonczewski_time_events_s.empty()) {
-        return false;
-    }
-    const double t0 = ctx.slonczewski_time_origin_s + step_start_time;
-    const double t1 = ctx.slonczewski_time_origin_s + step_start_time + dt;
-    const double tol0 = 8.0 * std::numeric_limits<double>::epsilon() * std::abs(t0);
-    const double tol1 = 8.0 * std::numeric_limits<double>::epsilon() * std::abs(t1);
-    const auto it = std::lower_bound(
-        ctx.slonczewski_time_events_s.begin(),
-        ctx.slonczewski_time_events_s.end(),
-        t0 - tol0);
-    return it != ctx.slonczewski_time_events_s.end() && *it < t1 - tol1;
-}
-
 /* ── Full ABM3 step ── */
 
 void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats) {
@@ -245,18 +218,13 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     const double step_start_time = ctx.current_time;
     launch_project_frozen_fp64(ctx, nullptr);
 
-    // Check for dt change (> 10%) or Slonczewski event discontinuity — restart
-    // multistep history so AB3/AM3 never extrapolates across a jump.
-    if ((ctx.abm_last_dt > 0.0 && fabs(dt - ctx.abm_last_dt) / ctx.abm_last_dt > 0.1) ||
-        abm3_step_hits_slonczewski_event(ctx, step_start_time, dt)) {
-        ctx.abm_startup = 0;
+    if (context_abm3_step_size_changed(ctx.abm_last_dt, dt)) {
+        context_invalidate_abm3_history(ctx);
     }
 
     // During startup (first 3 steps), use Heun to build history
     if (ctx.abm_startup < 3) {
         // Save original m
-        size_t bytes = ctx.cell_count * sizeof(double);
-        abm3_copy_m_to_tmp_async(ctx, bytes);
 
         // k1 = RHS(m)
         if (!compute_abm3_rhs_fp64(
@@ -265,9 +233,9 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         // Predictor: m_pred = normalize(m + dt·k1)
         heun_predictor_fp64_kernel<<<grid, 256>>>(
-            static_cast<const double*>(ctx.tmp.x),
-            static_cast<const double*>(ctx.tmp.y),
-            static_cast<const double*>(ctx.tmp.z),
+            static_cast<const double*>(ctx.gpu_transport_pre_step_m.x),
+            static_cast<const double*>(ctx.gpu_transport_pre_step_m.y),
+            static_cast<const double*>(ctx.gpu_transport_pre_step_m.z),
             static_cast<const double*>(ctx.k1.x),
             static_cast<const double*>(ctx.k1.y),
             static_cast<const double*>(ctx.k1.z),
@@ -288,9 +256,9 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             static_cast<double*>(ctx.m.x),
             static_cast<double*>(ctx.m.y),
             static_cast<double*>(ctx.m.z),
-            static_cast<const double*>(ctx.tmp.x),
-            static_cast<const double*>(ctx.tmp.y),
-            static_cast<const double*>(ctx.tmp.z),
+            static_cast<const double*>(ctx.gpu_transport_pre_step_m.x),
+            static_cast<const double*>(ctx.gpu_transport_pre_step_m.y),
+            static_cast<const double*>(ctx.gpu_transport_pre_step_m.z),
             static_cast<const double*>(ctx.k1.x),
             static_cast<const double*>(ctx.k1.y),
             static_cast<const double*>(ctx.k1.z),
@@ -323,14 +291,12 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     // --- Full ABM3 step (startup complete) ---
 
     // Save original m
-    size_t bytes = ctx.cell_count * sizeof(double);
-    abm3_copy_m_to_tmp_async(ctx, bytes);
 
     // AB3 predictor: m* = normalize(m + dt·(23/12·f_n - 16/12·f_{n-1} + 5/12·f_{n-2}))
     abm3_predictor_kernel<<<grid, 256>>>(
-        static_cast<const double*>(ctx.m.x),
-        static_cast<const double*>(ctx.m.y),
-        static_cast<const double*>(ctx.m.z),
+        static_cast<const double*>(ctx.gpu_transport_pre_step_m.x),
+        static_cast<const double*>(ctx.gpu_transport_pre_step_m.y),
+        static_cast<const double*>(ctx.gpu_transport_pre_step_m.z),
         static_cast<const double*>(ctx.abm_f_n.x),
         static_cast<const double*>(ctx.abm_f_n.y),
         static_cast<const double*>(ctx.abm_f_n.z),
@@ -347,16 +313,16 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     launch_project_frozen_fp64(ctx, nullptr);
     if (abort_step_from_tmp(ctx, false)) return;
 
-    // Evaluate RHS at predicted point (the ONLY new RHS eval)
+    // Evaluate RHS at the predicted point.
     if (!compute_abm3_rhs_fp64(
             ctx, ctx.k1, n, grid, gamma_bar, alpha,
             context_step_end_time(ctx, step_start_time, dt), 1, SlonczewskiEventLimit::LeftLimit)) return;
 
     // AM3 corrector: m = normalize(m_orig + dt·(5/12·f* + 8/12·f_n - 1/12·f_{n-1}))
     abm3_corrector_kernel<<<grid, 256>>>(
-        static_cast<const double*>(ctx.tmp.x),
-        static_cast<const double*>(ctx.tmp.y),
-        static_cast<const double*>(ctx.tmp.z),
+        static_cast<const double*>(ctx.gpu_transport_pre_step_m.x),
+        static_cast<const double*>(ctx.gpu_transport_pre_step_m.y),
+        static_cast<const double*>(ctx.gpu_transport_pre_step_m.z),
         static_cast<const double*>(ctx.k1.x),
         static_cast<const double*>(ctx.k1.y),
         static_cast<const double*>(ctx.k1.z),

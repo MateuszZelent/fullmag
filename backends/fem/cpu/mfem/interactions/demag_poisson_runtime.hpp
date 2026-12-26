@@ -169,6 +169,13 @@ struct PoissonDemagRuntimeState {
     std::uint32_t cpu_transfer_test_finalized_matrices = 0;
     std::uint64_t cpu_transfer_test_peak_live_matrices = 0;
 
+    // Temporary, solve-only tightening. The configured policy stays in the operator key.
+    double armijo_relative_tolerance = 0.0;
+    // Inverse of a diagonal D with A >= D. Empty when no bound is available.
+    std::vector<double> error_inverse_diagonal;
+    // CPU line searches request ||b - A x||_(D^-1) of each solve (A m^1/2).
+    bool residual_dual_norm_requested = false;
+    double last_residual_dual_norm = std::numeric_limits<double>::quiet_NaN();
     int last_iterations = 0;
     double last_residual = 0.0;
     uint64_t last_setup_wall_time_ns = 0;

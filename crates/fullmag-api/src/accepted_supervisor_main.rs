@@ -23,6 +23,12 @@ pub(super) fn main() {
 }
 
 fn run() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--settle-observed-exit")) {
+        #[cfg(target_os = "linux")]
+        return accepted_study_supervisor::observed_exit_settlement::run(std::env::args_os().skip(2));
+        #[cfg(not(target_os = "linux"))]
+        bail!("observed worker exit settlement requires Linux");
+    }
     let args = parse_args()?;
     let store = fullmag_session::SessionStore::open_existing(&args.store_root)
         .with_context(|| format!("open session store `{}`", args.store_root.display()))?;

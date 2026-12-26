@@ -3789,6 +3789,58 @@ describe("ControlRoomApi", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
+  it.each(["disconnect", "gateway"] as const)("replays the same pinned mesh command once after %s", async (loss) => {
+    const sends: Array<{ key: string | null; body: BodyInit | null | undefined }> = [];
+    const command = {
+      kind: "mesh_build" as const, client_intent_id: "mesh-intent-42",
+      mesh_options: { quality_refinement: { generation_id: "g1", element_index: 42 } },
+      mesh_target: { kind: "study_domain" as const },
+    };
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765", retryDelayMs: 0,
+      fetchImpl: async (_, init) => {
+        sends.push({ key: new Headers(init?.headers).get("Idempotency-Key"), body: init?.body });
+        if (sends.length === 1) {
+          command.mesh_options.quality_refinement.generation_id = "g2";
+          if (loss === "disconnect") throw new TypeError("fetch failed");
+          return jsonResponse({ error: "lost reply" }, { status: 504 });
+        }
+        return jsonResponse({ accepted: true, command_id: "mesh-first" });
+      },
+    });
+    await expect(api.commands.submit(command)).resolves.toMatchObject({ command_id: "mesh-first" });
+    expect(sends).toHaveLength(2);
+    expect(sends[0].key).toBe("mesh-intent-42");
+    expect(sends[1]).toEqual(sends[0]);
+    expect(parseRequestBody(sends[1].body)).toMatchObject({
+      mesh_options: { quality_refinement: { generation_id: "g1" } },
+    });
+  });
+
+  it("does not replay a mesh request cancelled by the caller", async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async () => {
+      controller.abort();
+      throw controller.signal.reason;
+    });
+    const api = new ControlRoomApi({ baseUrl: "http://127.0.0.1:8765", retryDelayMs: 0, fetchImpl });
+    await expect(api.commands.submit(
+      { kind: "mesh_build", client_intent_id: "mesh-cancelled" }, { signal: controller.signal },
+    )).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it.each([409, 422, 504])("bounds mesh retries on HTTP %s", async (status) => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ error: "mesh failed" }, { status }));
+    const api = new ControlRoomApi({ baseUrl: "http://127.0.0.1:8765", retryDelayMs: 0, fetchImpl });
+    await expect(api.commands.submit({ kind: "mesh_build", client_intent_id: "mesh-a" }))
+      .rejects.toMatchObject({ status });
+    expect(fetchImpl).toHaveBeenCalledTimes(status === 504 ? 2 : 1);
+    fetchImpl.mockClear();
+    await expect(api.commands.submit({ kind: "mesh_build" })).rejects.toMatchObject({ status });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it("submits structured commands through the v2 simulation command resource", async () => {
     const diagnostics = new RequestDiagnosticsController();
     let observedInit: RequestInit | undefined;
@@ -5344,6 +5396,36 @@ describe("ControlRoomApi", () => {
     expect(result.data.elementCount).toBe(1);
     expect(Array.from(result.data.sicn ?? [])).toEqual([0.5]);
     expect(Array.from(result.data.gamma ?? [])).toEqual([0.25]);
+  });
+
+  it("loads only the requested CAD scene revision through the binary facade", async () => {
+    const header = new TextEncoder().encode(JSON.stringify({version: 1, revision: 3, entities: []}));
+    const bytes = new Uint8Array(8 + header.length);
+    bytes.set([70, 77, 67, 69]);
+    new DataView(bytes.buffer).setUint32(4, header.length, true);
+    bytes.set(header, 8);
+    let observed = "";
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async (url) => {
+        observed = String(url);
+        return binaryResponse(bytes.buffer.slice(0), { headers: contractHeaders });
+      },
+    });
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      await api.meshing.cadEntities(3);
+      expect(timeout).toHaveBeenCalledWith(375_000);
+      timeout.mockClear();
+      await api.meshing.cadEntities(3, { timeoutMs: 1_234 });
+      expect(timeout).toHaveBeenCalledWith(1_234);
+    } finally {
+      timeout.mockRestore();
+    }
+    const result = await api.meshing.cadEntities(3);
+    expect(observed).toMatch(/\/meshing\/cad-entities\.bin\?revision=3$/);
+    expect(result).toMatchObject({ status: "ready", data: { revision: 3, entities: [] } });
+    await expect(api.meshing.cadEntities(4)).rejects.toThrow(/revision/);
   });
 
   it("loads periodic face and node pairs through the v2 binary facade", async () => {
@@ -7495,6 +7577,7 @@ describe("ControlRoomApi", () => {
     const loaded = await api.meshing.objectPolicy("free layer");
     const replaced = await api.meshing.replaceObjectPolicy("free layer", {
       config: { maximum_element_size: 5e-9 },
+      expected_revision: loaded.revision,
     });
 
     expect(loaded.config).toEqual({ maximum_element_size: 5e-9 });
@@ -7506,11 +7589,50 @@ describe("ControlRoomApi", () => {
         url: "http://127.0.0.1:8765/v2/sessions/current/meshing/policies/objects/free%20layer",
       },
       {
-        body: { config: { maximum_element_size: "5e-9" } },
+        body: { config: { maximum_element_size: "5e-9" }, expected_revision: 1 },
         method: "PUT",
         url: "http://127.0.0.1:8765/v2/sessions/current/meshing/policies/objects/free%20layer",
       },
     ]);
+  });
+
+  it.each([
+    ["accepted_held_supersession_pending", 503, true, 2],
+    ["accepted_held_supersession_pending", 503, false, 1],
+    ["accepted_held_supersession_conflict", 409, true, 1],
+    ["service_unavailable", 503, true, 1],
+  ] as const)("retries only scoped mesh edits during retirement (%s, %i, scoped=%s)", async (
+    code, status, scoped, attempts,
+  ) => {
+    const writes: Array<{ scope: string | null; body: unknown }> = [];
+    const request = { expected_revision: 10, config: { maximum_element_size: 5e-9 } };
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      retryDelayMs: 0,
+      fetchImpl: async (_url, init) => {
+        writes.push({
+          scope: new Headers(init?.headers).get("x-fullmag-session-scope"),
+          body: parseRequestBody(init?.body),
+        });
+        request.config.maximum_element_size = 8e-9;
+        return writes.length === 1
+          ? jsonResponse({ code }, { status })
+          : jsonResponse({ revision: 11, object_id: "body" });
+      },
+    });
+    const sessionScopeKey = "session=A&epoch=1&request_scope_epoch=1";
+    const pending = api.meshing.replaceObjectPolicy("body", request, scoped ? { sessionScopeKey } : undefined);
+    if (attempts === 2) {
+      await expect(pending).resolves.toMatchObject({ revision: 11 });
+      expect(writes[0]).toEqual({
+        scope: sessionScopeKey,
+        body: { expected_revision: 10, config: { maximum_element_size: "5e-9" } },
+      });
+      expect(writes[1]).toEqual(writes[0]);
+    } else {
+      await expect(pending).rejects.toMatchObject({ code, status });
+    }
+    expect(writes).toHaveLength(attempts);
   });
 
   it("requests only an airbox estimate for the selected scene revision", async () => {

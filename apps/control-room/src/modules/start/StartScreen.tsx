@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { ANALYZE_VIEWPORT_MODULE_ID } from "@/kernel/analysis";
+import { openAndActivateServerProject } from "@/kernel/persistence/ScriptProjectActivation";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
 import { homeView } from "@/kernel/layout/homeView";
@@ -350,6 +351,10 @@ export function StartScreen({ kernel }: ModuleProps) {
     });
   };
 
+  const finishOpening = () => {
+    if (homeView.getSection() !== "analyze") homeView.close();
+  };
+
   const openArchive = async (
     archive: Awaited<ReturnType<typeof readProjectArchiveAtPath>>,
     failure: string,
@@ -359,12 +364,13 @@ export function StartScreen({ kernel }: ModuleProps) {
       ...context,
       input: archive.source,
     });
-    if (result.status === "completed") homeView.close();
+    if (result.status === "completed") finishOpening();
     return result.status === "failed" ? (result.message ?? `${failure}.`) : null;
   };
 
   const openFile = async (
     file: File,
+    sessionArchive = false,
   ): Promise<
     | string
     | null
@@ -374,6 +380,14 @@ export function StartScreen({ kernel }: ModuleProps) {
         readonly serverPath: string | null;
       }
   > => {
+    if (sessionArchive && typeof kernel.api.persistence.imports.uploadArchive === "function") {
+      const staged = await kernel.api.persistence.imports.uploadArchive(file).promise;
+      return {
+        message: "Review the saved session before opening it for viewing.",
+        stagedImportToken: staged.staged_import_token,
+        serverPath: null,
+      };
+    }
     if (
       runtimeContext.capabilities.server_project_io &&
       kernel.projectDocument &&
@@ -391,7 +405,7 @@ export function StartScreen({ kernel }: ModuleProps) {
               workspaceItemId: uploaded.workspace_item_id ?? undefined,
             },
           });
-          if (result.status === "completed") homeView.close();
+          if (result.status === "completed") finishOpening();
           if (result.sessionArchiveImport) {
             return { message: result.message || "This archive contains a session.", ...result.sessionArchiveImport };
           }
@@ -400,8 +414,8 @@ export function StartScreen({ kernel }: ModuleProps) {
             : null;
         }
         if (uploaded.project) {
-          await kernel.projectDocument.adoptServerProjectDocument(uploaded.project);
-          homeView.close();
+          await openAndActivateServerProject(context, { uploaded: uploaded.project });
+          finishOpening();
           return null;
         }
       } catch (error) {
@@ -442,7 +456,7 @@ export function StartScreen({ kernel }: ModuleProps) {
         input: { path },
       });
       if (result.status === "completed") {
-        homeView.close();
+        finishOpening();
         return null;
       }
       if (result.sessionArchiveImport) {
@@ -477,7 +491,7 @@ export function StartScreen({ kernel }: ModuleProps) {
   }): Promise<string | null> => {
     if (!sessionImportKey) return SESSION_UNCONFIRMED;
     const failure = await importSessionForViewing(kernel, importScope, target);
-    if (!failure) homeView.close();
+    if (!failure) finishOpening();
     return failure;
   };
 

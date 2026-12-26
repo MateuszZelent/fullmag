@@ -409,6 +409,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "parallel_execution": copy.deepcopy(intent.get("parallel_execution")),
         "fem_demag_solver_policy": copy.deepcopy(runtime.get("fem_demag_solver_policy")),
         "fem_bb_preconditioner": copy.deepcopy(runtime.get("fem_bb_preconditioner")),
+        "fem_magnetization_order": runtime.get("fem_magnetization_order"),
         "fem_demag_accuracy_contract": copy.deepcopy(runtime.get("fem_demag_accuracy_contract")),
         "exchange_enabled": runtime.get("exchange_enabled", True),
         "demag_enabled": runtime.get("demag_enabled", True),
@@ -584,6 +585,14 @@ def _build_shape(raw_object: Mapping[str, object], *, source_root: Path) -> obje
             if size is None:
                 raise ValueError("Box geometry requires three positive size values.")
             shape: object = geom.Box(size[0], size[1], size[2], **name_kw)
+        elif k_lower == "woodpile":
+            from fullmag.meshing._woodpile import WoodpileSpec
+
+            spec = WoodpileSpec.from_mapping({
+                key: value for key, value in spec_params.items()
+                if key not in {"name", "translation", "transform"}
+            })
+            shape = geom.Woodpile(**spec.to_dict(), **name_kw)
         elif k_lower == "cylinder":
             radius = _finite_number(spec_params.get("radius", spec_params.get("r")))
             height = _finite_number(spec_params.get("height", spec_params.get("h")))
@@ -1912,6 +1921,12 @@ def _apply_coupling(
     src = _resolve_endpoint(raw.get("source"))
     dst = _resolve_endpoint(raw.get("target"))
     params = dict(raw.get("parameters") or {})  # type: ignore[arg-type]
+    binding = params.get("binding")
+    volume = binding.get("spacer") if isinstance(binding, dict) else None
+    if isinstance(volume, dict) and "thickness_map" in volume and (
+        kind != "interlayer_exchange" or params.get("kind") != "interlayer_exchange_table"
+    ):
+        raise ValueError("thickness map requires a tabulated IEC law")
     common: dict[str, object] = {}
     if raw.get("coupling_id") or raw.get("id"):
         common["coupling_id"] = str(raw.get("coupling_id") or raw.get("id"))
@@ -1931,8 +1946,35 @@ def _apply_coupling(
         raw_j1 = params["j1"] if "j1" in params else params["J1"]
         study.couplings.rkky(src, dst, J1=float(raw_j1), **common)  # type: ignore[arg-type]
     elif kind == "interlayer_exchange":
+        binding = dict(params.get("binding") or {})
+        if params.get("kind") == "interlayer_exchange_table":
+            if (set(params) != {"kind", "law", "binding"} or binding.get("version") != "table_iec.v1"
+                    or binding.get("requested_kind") != "interlayer_exchange"):
+                raise ValueError("invalid tabulated IEC declaration")
+            from fullmag.model.couplings import snapshot_table_binding
+
+            law, binding = snapshot_table_binding(binding, params["law"])
+            volume = binding["spacer"]
+            assert isinstance(volume, dict)
+            common.update(spacer=volume["object_id"], spacer_material=volume["material"],
+                          spacer_thickness_m=volume.get("thickness_m"))
+            if "thickness_map" in volume:
+                common["spacer_thickness_map"] = volume["thickness_map"]
+            study.couplings.interlayer_exchange(src, dst, law=law, **common)
+            return
+        if binding.get("spacer"):
+            volume = binding["spacer"]
+            common.update(spacer=volume["object_id"], spacer_material=volume["material"],
+                          spacer_thickness_m=volume.get("thickness_m"))
+        if "law" in params or (binding and binding.get("version") != "constant_iec.v1"):
+            raise ValueError("invalid constant IEC declaration")
         raw_j1 = params["j1"] if "j1" in params else params["J1"]
         raw_j2 = params.get("j2") if "j2" in params else params.get("J2")
+        if binding.get("requested_kind") == "rkky":
+            if raw_j2 != 0.0:
+                raise ValueError("versioned RKKY requires zero J2")
+            study.couplings.rkky(src, dst, J1=float(raw_j1), execution="iec_v1", **common)
+            return
         if raw_j2 is not None:
             common["J2"] = float(raw_j2)  # type: ignore[arg-type]
         if params.get("surface_selector") is not None:
@@ -2398,6 +2440,10 @@ def _apply_mesh_workflow(
     if not isinstance(sanitized_mesh, Mapping):
         return False
 
+    fields = sanitized_mesh.get("size_fields") or []
+    has_local = any(isinstance(f, Mapping) and f.get("kind") == "LocalRule" for f in fields)
+    if has_local and (is_pure_fdm or sanitized_mesh.get("cell_size") is not None):
+        raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
     # Handle FDM cell_size exclusively; world.py forbids combining cell_size with FEM controls.
     cell = _vec3(sanitized_mesh.get("cell_size"))
     if cell is not None:
@@ -2410,10 +2456,12 @@ def _apply_mesh_workflow(
     raw_mode = sanitized_mesh.get("mode")
     build_requested = bool(sanitized_mesh.get("build_requested", False))
     if isinstance(raw_mode, str) and raw_mode.strip().lower() == "inherit":
-        if build_requested:
-            mesh_handle.build()
-            return True
-        return False
+        # Inheritance applies to the background, independently of local fields.
+        if not fields:
+            if build_requested:
+                mesh_handle.build()
+            return build_requested
+        sanitized_mesh = {"size_fields": fields}
 
     kwargs = _extract_filtered_mesh_kwargs(
         sanitized_mesh,
@@ -4791,6 +4839,8 @@ def materialize_loaded_problem(
         initial_intent = validate_execution_intent_fields(builder, context="builder")
         _apply_execution_intent(study, initial_intent)
 
+        if builder.get("fem_magnetization_order") is not None:
+            study.fem_magnetization_order(builder["fem_magnetization_order"])
         bb_policy = _validate_fem_bb_preconditioner(builder.get("fem_bb_preconditioner"))
         if bb_policy is not None:
             study.fem_bb_preconditioner(bb_policy)

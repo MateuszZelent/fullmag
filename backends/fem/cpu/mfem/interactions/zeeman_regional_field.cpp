@@ -582,7 +582,11 @@ bool copy_regional_field_drive_plan(
 bool project_regional_field_drive_bases(Context &ctx, std::string &error)
 {
     constexpr double mu0 = 1.2566370614359172953850573533118e-6;
-    const size_t nodes = ctx.mesh.n_nodes;
+    const size_t nodes = ctx.mesh.magnetization_dof_count();
+    if (ctx.base_plan.fe_order == 2u && !ctx.zeeman.regional_drives.empty()) {
+        error = "P2 magnetization requires a spatially uniform applied field";
+        return false;
+    }
     if (!ctx.zeeman.regional_drives.empty() && ctx.mesh.node_volumes.size() != nodes) {
         error = "regional field drive projection requires published nodal integration weights";
         return false;
@@ -709,9 +713,9 @@ bool project_regional_field_drive_bases(Context &ctx, std::string &error)
     return true;
 }
 
-void materialize_regional_field_drive(Context &ctx, double evaluation_time_s)
+void materialize_regional_field_drive(Context &ctx, double evaluation_time_s, bool incoming)
 {
-    const size_t expected = static_cast<size_t>(ctx.mesh.n_nodes) * 3u;
+    const size_t expected = static_cast<size_t>(ctx.mesh.magnetization_dof_count()) * 3u;
     if (ctx.zeeman.regional_drives.empty()) {
         if (ctx.zeeman.h_drive_xyz.size() != expected) {
             ctx.zeeman.h_drive_xyz.assign(expected, 0.0);
@@ -739,7 +743,7 @@ void materialize_regional_field_drive(Context &ctx, double evaluation_time_s)
         ctx.zeeman.h_drive_xyz.size() == expected &&
         ctx.zeeman.last_materialized_revision == ctx.zeeman.regional_drive_revision &&
         ctx.zeeman.last_materialized_stage_start_time_s == ctx.zeeman.stage_start_time_s &&
-        (all_constant || ctx.zeeman.last_evaluation_time_s == evaluation_time_s)) {
+        !incoming && (all_constant || ctx.zeeman.last_evaluation_time_s == evaluation_time_s)) {
         ctx.zeeman.last_evaluation_time_s = evaluation_time_s;
         return;
     }
@@ -755,9 +759,10 @@ void materialize_regional_field_drive(Context &ctx, double evaluation_time_s)
     bool all_finite = true;
     for (size_t index = 0; index < ctx.zeeman.regional_drives.size(); ++index) {
         const auto &drive = ctx.zeeman.regional_drives[index];
-        const double time = drive.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
-            ? evaluation_time_s - ctx.zeeman.stage_start_time_s : evaluation_time_s;
-        const double value = evaluate_time_dependence(drive.waveform, time);
+        const double origin = drive.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
+            ? ctx.zeeman.stage_start_time_s : 0.0;
+        const double time = evaluation_time_s - origin;
+        const double value = evaluate_time_dependence(drive.waveform, evaluation_time_s, origin, incoming);
         if (!std::isfinite(value)) {
             all_finite = false;
             if (ctx.zeeman.host_expression_error.empty()) {
@@ -803,7 +808,7 @@ void materialize_regional_field_drive(Context &ctx, double evaluation_time_s)
     ctx.zeeman.last_evaluation_time_s = evaluation_time_s;
     ctx.zeeman.last_materialized_revision = ctx.zeeman.regional_drive_revision;
     ctx.zeeman.last_materialized_stage_start_time_s = ctx.zeeman.stage_start_time_s;
-    ctx.zeeman.h_drive_materialized = all_finite;
+    ctx.zeeman.h_drive_materialized = all_finite && !incoming;
 }
 
 double regional_field_drive_energy(const Context &ctx, const std::vector<double> &m_xyz)

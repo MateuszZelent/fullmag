@@ -20,7 +20,9 @@ import type {
   AnalyzeSpatialVisualizationState,
   AnalyzeSplitMode,
   AnalyzeViewSurface,
+  TextureSelectionState,
 } from "./analysisContextTypes";
+import type { TextureOverlaySpec } from "@/shared/domain/analysis/textureOverlay";
 
 export const MAX_PINNED_COMPARE_SOURCES = 4;
 export const ANALYZE_SPATIAL_INSPECTOR_TOOL_ID = "__analyze-spatial-visualization__";
@@ -79,6 +81,8 @@ export const DEFAULT_ANALYSIS_CONTEXT_STATE: AnalysisContextState = {
   activeRightToolIdByModule: {},
   availableSpatialQuantities: [],
   spatialVisualization: { ...DEFAULT_ANALYZE_SPATIAL_VISUALIZATION },
+  spatialOverlay: null,
+  textureSelection: null,
   analyticOverlayEnabled: true,
   analyticOnlyNotice: false,
   analyticOnlyNoticeMessage: null,
@@ -101,6 +105,8 @@ export interface ApplyOpenTargetInput {
   readonly rightToolId?: string;
   readonly activeResultFieldRef?: ActiveResultFieldRef | null;
   readonly availableSpatialQuantities?: readonly AnalyzeSpatialQuantityOption[];
+  readonly spatialOverlay?: TextureOverlaySpec | null;
+  readonly textureSelection?: TextureSelectionState | null;
 }
 
 type AnalysisContextListener = () => void;
@@ -237,6 +243,8 @@ export class AnalysisContextStore {
             activeResultFieldRef: null,
             secondaryResultFieldRef: null,
             availableSpatialQuantities: [],
+            spatialOverlay: null,
+            textureSelection: null,
             spatialVisualization: {
               ...this.state.spatialVisualization,
               selectedQuantityId: null,
@@ -322,6 +330,27 @@ export class AnalysisContextStore {
 
   setSecondaryResultFieldRef(secondaryResultFieldRef: ActiveResultFieldRef | null): void {
     this.commit({ ...this.state, secondaryResultFieldRef });
+  }
+
+  setSpatialOverlay(spatialOverlay: TextureOverlaySpec | null): void {
+    if (this.state.spatialOverlay === spatialOverlay) return;
+    this.commit({ ...this.state, spatialOverlay });
+  }
+
+  setTextureSelection(textureSelection: TextureSelectionState | null): void {
+    if (this.state.textureSelection === textureSelection) return;
+    this.commit({ ...this.state, textureSelection });
+  }
+
+  patchTextureSelection(patch: Partial<TextureSelectionState>): void {
+    if (!this.state.textureSelection) return;
+    this.commit({
+      ...this.state,
+      textureSelection: {
+        ...this.state.textureSelection,
+        ...patch,
+      },
+    });
   }
 
   setComparisonFieldRefs(
@@ -521,6 +550,18 @@ export class AnalysisContextStore {
         ...this.state.spatialVisualization,
         selectedQuantityId: nextSelectedQty,
       },
+      spatialOverlay:
+        input.spatialOverlay !== undefined
+          ? input.spatialOverlay
+          : sourceChanged
+            ? null
+            : (this.state.spatialOverlay ?? null),
+      textureSelection:
+        input.textureSelection !== undefined
+          ? input.textureSelection
+          : sourceChanged
+            ? null
+            : (this.state.textureSelection ?? null),
       ...(sourceChanged || input.activeResultFieldRef !== undefined
         ? {
             secondaryResultFieldRef: null,

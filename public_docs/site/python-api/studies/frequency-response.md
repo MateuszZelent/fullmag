@@ -195,6 +195,18 @@ study.stages.add_frequency_response(
 
 `plan_fem_frequency_response` validates the equilibrium source, boundary constraints, magnetostatic closure, and solver policy before lowering into `FemFrequencyResponsePlanIR`.
 
+For a purely magnetic study with nonzero first-order uniaxial anisotropy,
+Fullmag uses one saturation magnetization in A/m for all magnetic nodes.
+A uniform nodal override supplies that value even when the material default
+differs. Air nodes do not participate in the uniformity comparison. If
+magnetic values differ, planning stops before the solve, even with exchange
+disabled.
+
+Mixed P1 v3 meshes do not support this study. Planning stops with
+`v3_unsupported_study` before the conversion of a modal plan. The conversion
+also checks that no elementwise (DG0) saturation magnetization or active
+DG0 exchange would be lost at a conformal interface.
+
 ### 8.2 Backend and device support matrix
 
 | Solver | Device | Status | Notes |
@@ -214,6 +226,15 @@ study.stages.add_frequency_response(
 
 (python-api-studies-frequency-response-validation)=
 ## 10. Validation and qualification
+
+A small algebraic residual establishes convergence for the supplied matrix.
+To check the physical response, compare the complex Cartesian field of one
+spin with the Gilbert solution for both phase conventions. On nonuniform
+meshes, reconstruct the full linearized equation and report both nodal and
+volume-weighted residuals. For a passive sample with positive damping and
+a nonzero response, absorbed power must be positive with the declared
+phasor convention. The open P1 CPU operator checks do not establish phase
+or field accuracy for GPU, periodic, Floquet or DMI calculations.
 
 | Validation layer | Required check | Evidence required |
 | --- | --- | --- |
