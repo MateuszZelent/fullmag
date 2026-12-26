@@ -16,16 +16,10 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import NDArray
 
-try:
-    from scipy.spatial import ConvexHull, Delaunay, QhullError, Voronoi
-except ImportError as exc:  # pragma: no cover - explicit dependency guard
-    ConvexHull = None  # type: ignore[assignment]
-    Delaunay = None  # type: ignore[assignment]
-    QhullError = RuntimeError  # type: ignore[assignment]
-    Voronoi = None  # type: ignore[assignment]
-    _SCIPY_IMPORT_ERROR: ImportError | None = exc
-else:
-    _SCIPY_IMPORT_ERROR = None
+ConvexHull: Any = None
+Delaunay: Any = None
+QhullError: Any = RuntimeError
+Voronoi: Any = None
 
 
 SymmetryKind = Literal["auto", "hexagonal", "square", "chain", "chain_1d"]
@@ -42,11 +36,25 @@ _UNCERTAIN_QUALITY_CODES = frozenset(
 
 
 def _require_scipy_spatial() -> None:
-    if _SCIPY_IMPORT_ERROR is not None:
+    global ConvexHull, Delaunay, QhullError, Voronoi
+    if Voronoi is not None and Delaunay is not None and ConvexHull is not None:
+        return
+    try:
+        from scipy.spatial import (
+            ConvexHull as _ConvexHull,
+            Delaunay as _Delaunay,
+            QhullError as _QhullError,
+            Voronoi as _Voronoi,
+        )
+    except ImportError as exc:
         raise RuntimeError(
             "fullmag.analysis.textures.lattice requires scipy (install optional "
             "dependency group 'fullmag[textures]')."
-        ) from _SCIPY_IMPORT_ERROR
+        ) from exc
+    ConvexHull = _ConvexHull
+    Delaunay = _Delaunay
+    QhullError = _QhullError
+    Voronoi = _Voronoi
 
 
 def _get_attr_or_key(item: Any, *names: str, default: Any = None) -> Any:

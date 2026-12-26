@@ -21,23 +21,24 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-try:
-    from scipy.ndimage import map_coordinates
-    from scipy.signal import hilbert
-except ImportError as exc:  # pragma: no cover - explicit dependency guard
-    map_coordinates = None  # type: ignore[assignment]
-    hilbert = None  # type: ignore[assignment]
-    _SCIPY_IMPORT_ERROR: ImportError | None = exc
-else:
-    _SCIPY_IMPORT_ERROR = None
+map_coordinates: Any = None
+hilbert: Any = None
 
 
 def _require_scipy() -> None:
-    if _SCIPY_IMPORT_ERROR is not None:
+    global map_coordinates, hilbert
+    if map_coordinates is not None and hilbert is not None:
+        return
+    try:
+        from scipy.ndimage import map_coordinates as _map_coordinates
+        from scipy.signal import hilbert as _hilbert
+    except ImportError as exc:
         raise RuntimeError(
             "fullmag.analysis.textures.backaction requires scipy (install optional "
             "dependency group 'fullmag[textures]')."
-        ) from _SCIPY_IMPORT_ERROR
+        ) from exc
+    map_coordinates = _map_coordinates
+    hilbert = _hilbert
 
 
 @dataclass(frozen=True)
