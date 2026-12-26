@@ -66,6 +66,7 @@ function Probe() {
 
 describe("usePrimitiveDraftOverlay", () => {
   afterEach(() => {
+    vi.useRealTimers();
     activeIdentity = SESSION_IDENTITY;
     primitiveDraftOverlayStore.clear();
     resetSharedResourceRuntimeStoreForTests();
@@ -73,6 +74,7 @@ describe("usePrimitiveDraftOverlay", () => {
   });
 
   it("pins domain requests to the active session and ignores an old FMMT response after a switch", async () => {
+    vi.useFakeTimers();
     const bus = new EventBus<KernelEventMap>();
     const topology = (fingerprint: string) => ({
       status: "ready", byteLength: 100, etag: fingerprint, data: { topologyFingerprint: fingerprint },
@@ -108,13 +110,22 @@ describe("usePrimitiveDraftOverlay", () => {
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");
     const root = createRoot(container as unknown as Element);
-    const render = async () => act(async () => {
-      root.render(<KernelContext.Provider value={kernel}><DomainProbe /></KernelContext.Provider>);
-    });
+    const render = async () => {
+      await act(async () => {
+        root.render(<KernelContext.Provider value={kernel}><DomainProbe /></KernelContext.Provider>);
+      });
+      // useResource defers the first load to a zero-delay timer in its effect.
+      // Flush it only after the commit, without reaching a retry or timeout.
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    };
     try {
       await render();
-      const previous = topologyChunked.mock.calls[0]?.[0].signal;
+      for (const request of [meta, scene, universe, qualityData, topologyChunked]) {
+        expect(request).toHaveBeenCalledTimes(1);
+      }
+      const previous = topologyChunked.mock.calls[0]![0].signal;
       expect(previous.aborted).toBe(false);
+      expect(probe(container).getAttribute("data-current")).toBe("pending");
       activeIdentity = { sessionId: "new", sessionEpoch: "new@1", requestScopeEpoch: "test-api:6" };
       await render();
       for (const request of [meta, scene, universe, qualityData, topologyChunked]) {

@@ -62,6 +62,29 @@ class FemGeometryOrderTest(unittest.TestCase):
                 )
                 self.check_ir(config["ir"], geometry, magnetic)
 
+    def test_browser_coupon_preserves_all_mapped_operators_across_order_edits(self):
+        source = Path(__file__).resolve().parents[3] / "examples" / "fem_quadratic_geometry_qa.py"
+        loaded = fm.load_problem_from_script(source, lightweight_assets=True)
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        self.assertTrue(scene["study"]["wait_for_solve"])
+        expected = [
+            {"kind": "exchange"},
+            {"kind": "zeeman", "B": [0.1, 0.0, 0.0]},
+            {"kind": "demag", "realization": "poisson_robin"},
+        ]
+        initial = loaded.stages[0].problem.to_ir(include_geometry_assets=False)
+        self.assertCountEqual(initial["energy_terms"], expected)
+        self.check_ir(initial, "auto", 1)
+        for geometry, magnetic in (("auto", 1), ("linear", 1), ("linear", 2), ("quadratic", 2)):
+            with self.subTest(geometry=geometry, magnetic=magnetic):
+                scene["study"].update(fem_geometry_order=geometry, fem_magnetization_order=magnetic)
+                config = scene_document_to_execution_config(
+                    scene, requested_backend="fem", requested_device="cpu",
+                    requested_precision="double", requested_mode="strict", source_root=self.root,
+                )
+                self.check_ir(config["ir"], geometry, magnetic)
+                self.assertCountEqual(config["ir"]["energy_terms"], expected)
+
     def test_two_level_preconditioner_survives_scene_and_script(self):
         for method in (None, "auto"):
             with self.subTest(method=method):

@@ -1455,15 +1455,45 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
         source = (ROOT / "apps/control-room/scripts/check-quadratic-geometry-browser.mjs").as_uri()
         javascript = """
 import assert from "node:assert/strict";
-const { cylinderSamples, assertCoupon } = await import(process.argv[1]);
+const { cylinderSamples, assertCoupon, observeTopology } = await import(process.argv[1]);
 const scene = { version: "scene.v2", objects: [{ id: "quadratic-cylinder", object_mesh: { order: 1 },
   geometry: { geometry_kind: "Cylinder", geometry_params: { radius: 20e-9, height: 40e-9 } } }],
   study: { fem_geometry_order: "auto", fem_magnetization_order: 1,
+    exchange_enabled: true, external_field: [0.1, 0, 0], demag_enabled: true, demag_realization: "poisson_robin",
     requested_backend: "fem", requested_device: "cpu", requested_precision: "double" } };
 assertCoupon(scene, "auto", 1);
+for (const missing of ["exchange_enabled", "external_field", "demag_enabled", "demag_realization"]) {
+  const changed = structuredClone(scene);
+  delete changed.study[missing];
+  assert.throws(() => assertCoupon(changed, "auto", 1));
+}
 assert.throws(() => assertCoupon(scene, "auto", 2));
 scene.objects[0].object_mesh.order = 2;
 assert.throws(() => assertCoupon(scene, "auto", 1));
+
+// A late body must not satisfy a fresh proof, even for an identical hash.
+const records = new Map();
+const response = (status, generation, data, scope="session-A", etag='"fmmt3:test"') => ({
+  headers: () => ({ etag, "x-fullmag-mesh-topology-hash": "sha256:identity",
+                    "x-fullmag-domain-generation-id": generation }),
+  request: () => ({ headers: () => ({ "x-fullmag-session-scope": scope, range: "bytes=0-63" }) }),
+  status: () => status, body: async () => data,
+});
+const observe = (...args) => observeTopology(records, "session-A", response(...args));
+await observe(206, "first");
+let release;
+const pending = observe(200, "first", new Promise(resolve => { release = resolve; }));
+records.clear();
+await observe(206, "second");
+await observe(200, "first", "wrong-generation");
+await observe(200, "second", "wrong-session", "session-B");
+await observe(200, "second", "wrong-tag", "session-A", '"fmmt3:other"');
+assert.equal(records.get("identity").bytes, undefined);
+await observe(200, "second", "fresh");
+release("superseded");
+await pending;
+assert.equal(records.get("identity").bytes, "fresh");
+assert.equal(records.get("identity").generation, "second");
 
 // An analytic regular octagon. Only the measured FMMT sections are populated.
 // The production decoder and complete mesh are exercised by the browser.

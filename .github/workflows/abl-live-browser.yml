@@ -125,7 +125,10 @@ jobs:
           pnpm --dir apps/control-room exec vitest run --pool=threads --maxWorkers=2 \
             src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.test.ts \
             src/modules/inspector/panels/StudyGlobalAuthoringModel.test.ts \
+            src/modules/inspector/panels/StudyStageAuthoringModel.test.ts \
             src/modules/inspector/panels/study/Wave6ConnectedRoutes.dom.test.tsx \
+            src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx \
+            src/shared/domain/mesh/qualityStatistics.test.ts \
             src/kernel/api/codecs/topologyCodec.test.ts \
             src/modules/viewport-3d/viewport3dResources.test.ts \
             src/modules/viewport-3d/hooks/usePrimitiveDraftOverlay.test.tsx

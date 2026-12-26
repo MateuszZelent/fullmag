@@ -27,6 +27,7 @@ coupon.alpha = 0.02
 coupon.m = fm.texture.uniform(1., 0., 0.)
 coupon.mesh(maximum_element_size=6e-9, order=1)
 study.exchange()
+study.b_ext(0.1, 0.0, 0.0)  # Uniform 100 mT bias along the initial magnetization.
 study.demag(realization="poisson_robin")
 study.build_domain_mesh()
 study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", max_steps=1)

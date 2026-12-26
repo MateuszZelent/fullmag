@@ -179,8 +179,36 @@ export function assertCoupon(scene, geometry, magnetization) {
   assert.equal(scene.study.requested_backend, "fem");
   assert.equal(scene.study.requested_device, "cpu");
   assert.equal(scene.study.requested_precision, "double");
+  assert.equal(scene.study.exchange_enabled, true);
+  assert.deepEqual(scene.study.external_field, [0.1, 0, 0]);
+  assert.equal(scene.study.demag_enabled, true);
+  assert.equal(scene.study.demag_realization, "poisson_robin");
   assert.equal(scene.study.fem_geometry_order, geometry);
   assert.equal(scene.study.fem_magnetization_order, magnetization);
+}
+
+// Keep the bytes on the exact header record that initiated their read.
+// Reloading a session can reuse a hash while a previous body is in flight.
+export async function observeTopology(records, scope, response) {
+  const headers = response.headers();
+  const request = response.request().headers();
+  const hash = headers["x-fullmag-mesh-topology-hash"];
+  const generation = headers["x-fullmag-domain-generation-id"];
+  const etag = headers.etag;
+  if (!hash || request["x-fullmag-session-scope"] !== scope
+      || !etag?.startsWith('"') || !etag.endsWith('"')) return;
+  const key = digest(hash);
+  const record = records.get(key);
+  const matches = record?.etag === etag && record.generation === generation;
+  if (response.status() === 206 && request.range === "bytes=0-63") {
+    if (!matches) records.set(key, { etag, generation });
+  } else if (response.status() === 200 && matches) {
+    try {
+      record.bytes = await response.body();
+    } catch {
+      // Playwright can lose a cancelled transfer during navigation.
+    }
+  }
 }
 
 async function run(result) {
@@ -253,8 +281,8 @@ async function run(result) {
           result.transactions++;
         } else {
           assert.equal(body.kind, "mesh_build");
-          assert(body.mesh_target?.kind === "study_domain"
-            || (body.mesh_target?.kind === "object_mesh" && body.mesh_target.object_id === objectId));
+          assert.equal(body.mesh_target?.kind, "study_domain");
+          assert.equal(body.mesh_reason, "shared-domain");
           assert.equal(body.precondition?.scene_revision, allowed.revision);
           assert(body.client_intent_id && body.client_intent_id === request.headers()["idempotency-key"]);
           result.builds++;
@@ -268,19 +296,9 @@ async function run(result) {
     });
 
     const received = new Map();
-    const eligible = new Map();
     page.on("response", response => {
       if (localPath(response) !== "/data/domain/topology") return;
-      const hash = response.headers()["x-fullmag-mesh-topology-hash"];
-      if (!hash || response.request().headers()["x-fullmag-session-scope"] !== scope) return;
-      const etag = response.headers().etag;
-      if (!etag?.startsWith('"') || !etag.endsWith('"')) return;
-      if (response.status() === 206 && response.request().headers().range === "bytes=0-63") {
-        eligible.set(digest(hash), etag);
-      }
-      if (response.status() !== 200 || eligible.get(digest(hash)) !== etag) return;
-      // Use the bytes fetched by Control Room. Cancelled superseded reads do not count.
-      void response.body().then(bytes => received.set(digest(hash), bytes)).catch(() => undefined);
+      void observeTopology(received, scope, response);
     });
     await page.goto(url("/session/" + sessionName), { waitUntil: "domcontentloaded", timeout: budget(120_000) });
     const panel = page.locator(".fm-inspector");
@@ -347,7 +365,7 @@ async function run(result) {
     async function build(current, previous) {
       await select("model:object:" + objectId, "model:object:" + objectId + ":mesh");
       await panel.getByText("Policy & Strategy", { exact: true }).first().click();
-      await panel.getByRole("button", { name: "Build Domain from Selection", exact: true }).click();
+      await panel.getByRole("button", { name: "Build Shared-Domain Mesh", exact: true }).click();
       const footer = page.locator(".fm-mesh-build-confirm__footer");
       const ack = await submit({ path: commands, revision: current.revision },
         footer.getByRole("button", { name: "Accept & Build", exact: true }));
@@ -370,10 +388,12 @@ async function run(result) {
       const hash = digest(current.topology_fingerprint);
       assert.match(hash, /^[a-f0-9]{64}$/);
       const until = Date.now() + budget();
-      while (!received.has(hash) && Date.now() < until) await sleep(100);
-      assert(received.has(hash), "Viewport did not fetch its current scoped FMMT bytes");
-      const bytes = received.get(hash);
-      assert.equal(eligible.get(hash)?.startsWith('"fmmt3:'), version === 3, "Stale topology ETag representation");
+      while (!received.get(hash)?.bytes && Date.now() < until) await sleep(100);
+      const evidence = received.get(hash);
+      assert(evidence?.bytes, "Viewport did not fetch its current scoped FMMT bytes");
+      const { bytes, etag, generation } = evidence;
+      assert.equal(etag.startsWith('"fmmt3:'), version === 3, "Stale topology ETag representation");
+      if (version === 3) assert.equal(generation, current.generation_id, "Stale FMMT v3 generation");
       const { samples, flatVertices, ...geometry } = cylinderSamples(bytes, version);
       const hud = page.getByText("Quadratic geometry", { exact: true });
       await hud.waitFor({ state: version === 3 ? "visible" : "hidden", timeout: budget() });
@@ -413,7 +433,6 @@ async function run(result) {
     assert.equal(preserved.generation_id, flat.generation_id);
     assert.equal(preserved.topology_fingerprint, flat.topology_fingerprint);
     received.clear();
-    eligible.clear();
     await page.reload({ waitUntil: "domcontentloaded", timeout: budget() });
     await execution("linear", 2);
     result.stages.push(await inspect(preserved, "linear", 2, 2));
@@ -443,9 +462,10 @@ async function run(result) {
     assert.equal(reopened.project_id, blank.project_id);
     assert(reopened.revision === saved.revision && reopened.revision > blank.revision);
     assert.equal(digest(reopened.source_hash), archive);
+    assert(reopened.authoring_scene_document, "The .fms archive did not expose a restorable scene");
     assertCoupon(reopened.authoring_scene_document, "quadratic", 2);
+    assert.deepEqual(reopened.authoring_scene_document.objects[0].geometry, source.objects[0].geometry);
     received.clear();
-    eligible.clear();
     await page.reload({ waitUntil: "domcontentloaded", timeout: budget() });
     await execution("quadratic", 2);
     result.session_after = await fixture();
