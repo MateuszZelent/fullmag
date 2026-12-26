@@ -63,6 +63,8 @@ fn rejected(status: StatusCode, body: &[u8]) -> ApiError {
         (StatusCode::UNAUTHORIZED, _) => "Sign in to MicroLab again to reconnect to this runner.",
         (StatusCode::FORBIDDEN, _) => "This account cannot access this project or runner.",
         (StatusCode::NOT_FOUND, _) => "This runner or step is no longer available.",
+        (_, Some("RUNNER_RELEASE_CHANGED")) => "The active image changed. Check availability again before reserving.",
+        (_, Some("RUNNER_REPLAY_NOT_FOUND")) => "MicroLab has no receipt for the previous request. Refresh the runner list before starting a new reservation.",
         (_, Some("RUNNER_PROFILE_IN_USE")) => "There is already a runner for this project and profile. Refresh the list.",
         (_, Some("RUNNER_INCOMPATIBLE_LANE")) => "This runner does not support the requested method, precision or device.",
         (_, Some("RUNNER_NOT_ACCEPTING")) => "This runner is no longer accepting new work.",

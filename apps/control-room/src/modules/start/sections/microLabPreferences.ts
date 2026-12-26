@@ -1,4 +1,10 @@
 import type { Enqueue } from "@/kernel/resources/microLabQueue";
+import {
+  PCSS_DEFAULT_MEMORY_GB,
+  PCSS_DEFAULT_NUM_CPUS,
+  PCSS_MINIMUM_MEMORY_GB,
+  PCSS_MINIMUM_NUM_CPUS,
+} from "@/shared/compute/pcssResourceLimits";
 import type { Catalog } from "./microLabActivity";
 
 export type Partition = NonNullable<Enqueue["partition"]>;
@@ -17,7 +23,10 @@ export const partitions = (catalog: Catalog): Partition[] => catalog.partitions 
 export function defaults(catalog: Catalog): Preferences {
   return {
     project: catalog.projects.length === 1 ? catalog.projects[0]!.id : null,
-    partition: partitions(catalog)[0] ?? null, cpus: 5, memory: 24, time: "01:00:00",
+    partition: partitions(catalog)[0] ?? null,
+    cpus: PCSS_DEFAULT_NUM_CPUS,
+    memory: PCSS_DEFAULT_MEMORY_GB,
+    time: "01:00:00",
   };
 }
 
@@ -27,9 +36,9 @@ export function validTime(value: string) {
   return seconds > 0 && seconds <= 7 * 86400;
 }
 
-function valid(mode: Mode, prefs: Preferences) {
-  return Number.isInteger(prefs.cpus) && prefs.cpus >= (mode === "headless" ? 1 : 4) && prefs.cpus <= 128 &&
-    Number.isInteger(prefs.memory) && prefs.memory >= 1 && prefs.memory <= 1024 && validTime(prefs.time);
+function valid(_mode: Mode, prefs: Preferences) {
+  return Number.isInteger(prefs.cpus) && prefs.cpus >= PCSS_MINIMUM_NUM_CPUS && prefs.cpus <= 128 &&
+    Number.isInteger(prefs.memory) && prefs.memory >= PCSS_MINIMUM_MEMORY_GB && prefs.memory <= 1024 && validTime(prefs.time);
 }
 
 export function readPreferences(user: number, mode: Mode, catalog: Catalog): Preferences {

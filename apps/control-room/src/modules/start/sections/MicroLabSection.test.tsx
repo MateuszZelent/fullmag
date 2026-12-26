@@ -444,6 +444,10 @@ it("offers both ways to queue work only after a supported catalog reply", async 
   });
   await launch();
   expect(host.textContent).toContain("Queue Remote session");
+  const cpu = host.querySelector<HTMLInputElement>('input[name="num_cpus"]')!;
+  const ram = host.querySelector<HTMLInputElement>('input[name="memory_gb"]')!;
+  expect(cpu).toMatchObject({ value: "10", min: "10" });
+  expect(ram).toMatchObject({ value: "24", min: "24" });
   expect(host.querySelector<HTMLAnchorElement>("a[target=_blank]")?.href).toBe(
     "https://amucontainers.orion.zfns.eu.org/dashboard/jobs/create?template=fullmag.template&project=8",
   );
@@ -538,8 +542,8 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
     requested_device: "gpu" as const,
     failure_policy: "continue_independent" as const,
     max_workers: 3,
-    num_cpus: 8,
-    memory_gb: 32,
+    num_cpus: 10,
+    memory_gb: 24,
     time_limit: "02:00:00",
     total_tasks: 3,
     completed_tasks: 1,
@@ -616,6 +620,8 @@ it("hides all parallel sweep pool controls when disabled, locks CPU partitions u
     partition: "proxima",
     requested_device: "gpu",
     max_workers: 3,
+    num_cpus: 10,
+    memory_gb: 24,
   });
   expect(submittedReq.tasks).toHaveLength(3);
   expect(submittedReq.tasks[1]?.script_source).toContain("0.275");

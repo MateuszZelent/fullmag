@@ -26,6 +26,12 @@ import {
   formatInvalidationScopeLabel,
   MAX_SWEEP_WORKERS,
 } from "@/shared/domain/study/sweepLoopModel";
+import {
+  PCSS_DEFAULT_MEMORY_GB,
+  PCSS_DEFAULT_NUM_CPUS,
+  PCSS_MINIMUM_MEMORY_GB,
+  PCSS_MINIMUM_NUM_CPUS,
+} from "@/shared/compute/pcssResourceLimits";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
 
@@ -99,8 +105,12 @@ export function StudySweepPoolSection({
   const [maxWorkers, setMaxWorkers] = useState<number>(
     sweep.defaultMaxWorkers || defaults.pool_max_workers || 4,
   );
-  const [numCpus, setNumCpus] = useState<number>(defaults.num_cpus);
-  const [memoryGb, setMemoryGb] = useState<number>(defaults.memory_gb);
+  const [numCpus, setNumCpus] = useState<number>(Number.isInteger(defaults.num_cpus)
+    ? Math.max(PCSS_MINIMUM_NUM_CPUS, defaults.num_cpus)
+    : PCSS_DEFAULT_NUM_CPUS);
+  const [memoryGb, setMemoryGb] = useState<number>(Number.isInteger(defaults.memory_gb)
+    ? Math.max(PCSS_MINIMUM_MEMORY_GB, defaults.memory_gb)
+    : PCSS_DEFAULT_MEMORY_GB);
   const [timeLimit, setTimeLimit] = useState<string>(defaults.per_compute_time_limit);
 
   const [serverPlanState, setServerPlanState] = useState<{
@@ -147,8 +157,10 @@ export function StudySweepPoolSection({
                   ? "Select an available PCSS partition."
                   : gpuPartitionProblem
                     ? gpuPartitionProblem
-                    : !Number.isInteger(numCpus) || numCpus < 1 || numCpus > 256
-                      ? "Allocate 1 to 256 CPUs per worker."
+                    : !Number.isInteger(numCpus) || numCpus < PCSS_MINIMUM_NUM_CPUS || numCpus > 256
+                      ? `Allocate ${PCSS_MINIMUM_NUM_CPUS} to 256 CPU cores per worker.`
+                      : !Number.isInteger(memoryGb) || memoryGb < PCSS_MINIMUM_MEMORY_GB || memoryGb > 2048
+                        ? `Choose ${PCSS_MINIMUM_MEMORY_GB} to 2048 GB RAM per worker.`
                       : retryResourceProblem;
 
   const planSweep = engine.planStudySweep;
@@ -348,7 +360,7 @@ export function StudySweepPoolSection({
   function applyPilotSizing() {
     const sizing = activeRun?.pilot_sizing;
     if (!sizing) return;
-    setMemoryGb(sizing.recommended_memory_gb);
+    setMemoryGb(Math.max(PCSS_MINIMUM_MEMORY_GB, sizing.recommended_memory_gb));
     setTimeLimit(sizing.recommended_time_limit);
     setMaxWorkers(Math.max(1, Math.min(MAX_SWEEP_WORKERS, sizing.recommended_workers)));
   }
@@ -501,7 +513,7 @@ export function StudySweepPoolSection({
                 aria-label="Sweep CPUs per worker"
                 disabled={busy}
                 max={256}
-                min={1}
+                min={PCSS_MINIMUM_NUM_CPUS}
                 onChange={(e) => setNumCpus(parseNumericInput(e.currentTarget.value))}
                 type="number"
                 value={numCpus || ""}
@@ -513,7 +525,7 @@ export function StudySweepPoolSection({
                 aria-label="Sweep RAM per worker"
                 disabled={busy}
                 max={2048}
-                min={1}
+                min={PCSS_MINIMUM_MEMORY_GB}
                 onChange={(e) => setMemoryGb(parseNumericInput(e.currentTarget.value))}
                 type="number"
                 value={memoryGb || ""}

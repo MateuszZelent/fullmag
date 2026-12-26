@@ -24110,6 +24110,8 @@ export interface components {
             /** Format: int32 */
             protocol: number;
             reasons: string[];
+            release?: string | null;
+            sif_sha256?: string | null;
         };
         RunnerReceipt: {
             /** Format: uuid */
@@ -24118,6 +24120,8 @@ export interface components {
             task_id: number;
         };
         RunnerReserve: {
+            expected_release?: string | null;
+            expected_sif_sha256?: string | null;
             /** Format: int32 */
             idle_seconds: number;
             /** Format: int32 */
@@ -36789,7 +36793,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Availability and qualified solver lanes */
+            /** @description Availability, qualified solver lanes and the selected image release and SHA-256 */
             200: {
                 headers: {
                     [name: string]: unknown;
