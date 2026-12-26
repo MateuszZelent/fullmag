@@ -358,6 +358,7 @@ if(FULLMAG_USE_MFEM_STACK)
         list(APPEND FEM_SOURCES
             gpu/cuda/constraints/frozen_spins.cu
             gpu/cuda/exchange/exchange_kernels.cu
+            gpu/cuda/exchange/mapped_exchange.cpp
             gpu/cuda/fields/vector_field_kernels.cu
             gpu/cuda/frequency_domain/driven_response_gpu.cu
             gpu/cuda/frequency_domain/modal_krylov.cu
@@ -1240,6 +1241,17 @@ target_include_directories(fem_cuda_slonczewski_contract PRIVATE
 add_test(NAME fem_cuda_slonczewski_contract COMMAND fem_cuda_slonczewski_contract)
 
 if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND FULLMAG_ENABLE_FEM_GPU)
+    add_executable(fem_cuda_mapped_exchange_contract tests/cuda_mapped_exchange_contract.cpp)
+    target_link_libraries(fem_cuda_mapped_exchange_contract PRIVATE fullmag_fem CUDA::cudart)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_cuda_mapped_exchange_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_cuda_mapped_exchange_contract PRIVATE mfem)
+    endif()
+    target_include_directories(fem_cuda_mapped_exchange_contract PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME fem_cuda_mapped_exchange_contract COMMAND fem_cuda_mapped_exchange_contract)
+
     add_executable(fem_cuda_bb_exchange_mass_contract tests/cuda_bb_exchange_mass_contract.cpp)
     target_link_libraries(fem_cuda_bb_exchange_mass_contract PRIVATE fullmag_fem CUDA::cudart)
     if(TARGET MFEM::mfem)

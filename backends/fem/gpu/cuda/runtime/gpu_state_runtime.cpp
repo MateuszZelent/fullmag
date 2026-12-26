@@ -48,6 +48,14 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
     allocate_gpu_state = ctx.mfem_device.device_info_cache.is_gpu_enabled != 0;
 #endif
     gpu_performance_reset(ctx.gpu_state.performance_counters);
+    // The operator-only CUDA qualification is independent of stage admission.
+    // In particular, P1 magnetization does not imply a straight-sided mesh.
+    if ((!ctx.mesh.geometry_edges.empty() || !ctx.mesh.geometry_points_m.empty()) &&
+        (ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
+         ctx.gpu_state.execution_request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE)) {
+        error = "Mapped FEM GPU stages are not qualified. fallback=none";
+        return gpu_bootstrap_failed(ctx, error);
+    }
     if (allocate_gpu_state && ctx.base_plan.fe_order == 2u) {
         error = "P2 magnetization is only available on the CPU";
         return gpu_bootstrap_failed(ctx, error);
@@ -110,27 +118,26 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
     std::vector<double> dg0_effective_ms;
     const double *upload_ms_ptr = ctx.material_fields.Ms_field.data();
     uint64_t upload_ms_len = static_cast<uint64_t>(ctx.material_fields.Ms_field.size());
-    if (ctx.material_fields.runtime &&
+    if (ctx.gpu_state.device.lifecycle.allocated && ctx.material_fields.runtime &&
         ctx.material_fields.runtime->has_elementwise_ms() &&
         !ctx.exchange.mfem.use_consistent_mass) {
         const auto w_ms = ctx.material_fields.runtime->ms_weighted_nodal_mass();
         const auto &volumes = !ctx.integration_weights.mfem_lumped_mass.empty()
             ? ctx.integration_weights.mfem_lumped_mass
             : ctx.mesh.node_volumes;
-        if (w_ms.size() == ctx.mesh.n_nodes && volumes.size() == ctx.mesh.n_nodes) {
-            dg0_effective_ms.assign(
-                static_cast<size_t>(ctx.mesh.n_nodes),
-                ctx.material_fields.material.saturation_magnetisation);
-            for (size_t i = 0; i < static_cast<size_t>(ctx.mesh.n_nodes); ++i) {
-                if (volumes[i] > 0.0) {
-                    dg0_effective_ms[i] = w_ms[i] > 0.0
-                        ? (w_ms[i] / volumes[i])
-                        : 0.0;
-                }
-            }
-            upload_ms_ptr = dg0_effective_ms.data();
-            upload_ms_len = static_cast<uint64_t>(dg0_effective_ms.size());
+        const auto controls = ctx.gpu_state.device.lifecycle.node_count;
+        if (!controls || w_ms.size() != controls || volumes.size() != controls) {
+            error = "FEM GPU DG0 moment and volume counts must match magnetic controls. fallback=none";
+            return gpu_bootstrap_failed(ctx, error);
         }
+        dg0_effective_ms.assign(controls, ctx.material_fields.material.saturation_magnetisation);
+        for (size_t i = 0; i < controls; ++i) {
+            if (volumes[i] > 0.0) {
+                dg0_effective_ms[i] = w_ms[i] > 0.0 ? (w_ms[i] / volumes[i]) : 0.0;
+            }
+        }
+        upload_ms_ptr = dg0_effective_ms.data();
+        upload_ms_len = controls;
     }
     if (!gpu_state_upload_runtime_coefficients(
             ctx.gpu_state.device,

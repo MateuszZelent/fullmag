@@ -738,6 +738,52 @@
         "tet10-playback-6",
         "tet10-playback-8"
       ]
+    },
+    {
+      "id": "eq-mapped-gpu-measures",
+      "symbols": [
+        "tet10cuda_1",
+        "tet10cuda_2",
+        "tet10cuda_3",
+        "tet10cuda_4",
+        "tet10cuda_5",
+        "tet10cuda_6",
+        "tet10cuda_7"
+      ],
+      "sources": [
+        "tet10-cuda-measure",
+        "tet10-cuda-transfer",
+        "tet10-cuda-oracle"
+      ]
+    },
+    {
+      "id": "eq-mapped-gpu-field",
+      "symbols": [
+        "tet10cuda_4",
+        "tet10cuda_5",
+        "tet10cuda_6",
+        "tet10cuda_8",
+        "tet10cuda_9"
+      ],
+      "sources": [
+        "tet10-cuda-fields",
+        "tet10-cuda-oracle"
+      ]
+    },
+    {
+      "id": "eq-mapped-gpu-oracle",
+      "symbols": [
+        "tet10cuda_2",
+        "tet10cuda_3",
+        "tet10cuda_6",
+        "tet10cuda_7",
+        "tet10cuda_9",
+        "tet10cuda_10"
+      ],
+      "sources": [
+        "tet10-cuda-oracle",
+        "tet10-cuda-fields"
+      ]
     }
   ],
   "symbols": [
@@ -1952,6 +1998,66 @@
       "latex": "u_\\theta",
       "meaning": "Rzut na chwilową składową rzeczywistą",
       "si_unit": "1"
+    },
+    {
+      "id": "tet10cuda_1",
+      "latex": "F_K,J_K",
+      "meaning": "Mapa fizyczna i jej pochodna",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10cuda_2",
+      "latex": "d_K,V_i",
+      "meaning": "Wyznacznik i objętość przypisana współczynnikowi",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10cuda_3",
+      "latex": "B_i,p,\\alpha,\\widehat K",
+      "meaning": "Baza, rząd, wielowskaźnik i dziedzina odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10cuda_4",
+      "latex": "M_{s,K},\\mathbf H_0,\\mathbf H_{\\mathrm{ex},i}",
+      "meaning": "Magnetyzacja nasycenia oraz pola",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10cuda_5",
+      "latex": "W_i",
+      "meaning": "Moment przypisany współczynnikowi",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10cuda_6",
+      "latex": "S_{ij},E_{\\mathrm{ex}},E_Z",
+      "meaning": "Wpis macierzy wymiany i energie",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "tet10cuda_7",
+      "latex": "A_K",
+      "meaning": "Stała wymiany",
+      "si_unit": "\\mathrm{J/m}"
+    },
+    {
+      "id": "tet10cuda_8",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "tet10cuda_9",
+      "latex": "\\mathbf m_i,u,c,\\sigma",
+      "meaning": "Zredukowana magnetyzacja, funkcja testowa, deformacja i znak",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10cuda_10",
+      "latex": "h",
+      "meaning": "Skala modelu kontrolnego",
+      "si_unit": "\\mathrm{m}"
     }
   ],
   "sources": [
@@ -2757,6 +2863,34 @@
       "symbol": "sampledSurface",
       "responsibility": "przypisanie próbek do powierzchni",
       "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-cuda-measure",
+      "path": "backends/fem/gpu/cuda/exchange/mapped_exchange.cpp",
+      "symbol": "mapped_measures",
+      "responsibility": "Miary na współczynnik",
+      "backend": "FEM GPU"
+    },
+    {
+      "id": "tet10-cuda-transfer",
+      "path": "backends/fem/cpu/mfem/interactions/exchange_legacy_gpu_upload.cpp",
+      "symbol": "upload_mapped_exchange_csr",
+      "responsibility": "Przekazanie wierszy wymiany z MFEM",
+      "backend": "FEM GPU"
+    },
+    {
+      "id": "tet10-cuda-oracle",
+      "path": "backends/fem/tests/cuda_mapped_exchange_contract.cpp",
+      "symbol": "void make_mesh",
+      "responsibility": "Dwie komórki z przesuniętymi punktami",
+      "backend": "FEM GPU"
+    },
+    {
+      "id": "tet10-cuda-fields",
+      "path": "backends/fem/gpu/cuda/exchange/mapped_exchange.cpp",
+      "symbol": "apply",
+      "responsibility": "Obliczenie pola i energii",
+      "backend": "FEM GPU"
     }
   ],
   "public_api": {

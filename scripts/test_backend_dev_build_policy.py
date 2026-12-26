@@ -74,7 +74,7 @@ def test_direct_compose_keeps_native_fem_release_for_backend_dev():
 @pytest.mark.parametrize("contract_id", ["fem-demag-poisson", "fem-cuda-activity-trace", "llg-cpu-cuda",
                                         "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                         "fem-cpu-pgbb-reuse", "fem-cpu-nonlinear", "fem-gpu-nonlinear",
-                                        "fem-cuda-bb-exchange-mass",
+                                        "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange",
                                         "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
                                         "fem-cudss-poisson-budget"])
 def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(tmp_path, contract_id):
@@ -235,7 +235,7 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
         f"--build {changed_root / 'native-root'} --target {contract_id.replace('-', '_')}_contract --parallel 3"
     )
 
-    if contract_id in {"fem-cudss-poisson-budget", "llg-cpu-cuda"}:
+    if contract_id in {"fem-cudss-poisson-budget", "llg-cpu-cuda", "fem-cuda-mapped-exchange"}:
         cpu_root = tmp_path / "cpu"
         result, packaged, log = run_build(cpu_root, selector=contract_id, build_mode="fem-cpu")
         assert result.returncode == 2 and not packaged.exists() and not log.exists()

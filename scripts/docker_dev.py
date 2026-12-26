@@ -2996,7 +2996,7 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                          "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
                                           "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
                                  help="require an allowlisted native contract before publishing the replacement backend package")
     recreate_volume.add_argument(
@@ -3183,7 +3183,7 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                          "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
                                           "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
                              help="qualify the package with this native contract before API startup")
         command.add_argument(

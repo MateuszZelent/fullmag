@@ -1462,6 +1462,90 @@ binarnego, WebGL i zgodność wyników fizycznych.
 | $\theta$ | Przesunięcie fazowe animacji | rad |
 | $u_\theta$ | Rzut na chwilową składową rzeczywistą | 1 |
 
+### Transport operatora wymiany do CUDA przy geometrii kwadratowej
+
+Jest to opis weryfikacji operatora. Publiczny Solve FEM GPU z geometrią drugiego rzędu nadal wymaga osobnego dopuszczenia. Obowiązują warunki dodatniości mapy i zbieżności kwadratury z noty 0100. Zbiór $\mathcal M$ obejmuje komórki magnetyczne wybrane maską fizyki.
+
+Niech $F_K$ będzie wspólną mapą Lagrange'a drugiego stopnia, $J_K$ jej macierzą pochodnych w układzie odniesienia, $d_K=\det J_K>0$. Przyjmujemy magnetyzację w liniowej lub kwadratowej bazie Bernsteina $B_i$ i masę skupioną. Dla skalarnych stałych lub materiałów DG0 definiujemy
+
+```{math}
+:label: eq-mapped-gpu-measures
+
+\begin{aligned}
+ V_i &=\sum_{K\in\mathcal M}\int_{\widehat K} B_i\,d_K\,d\hat x,
+ & W_i &=\sum_{K\in\mathcal M} M_{s,K}\int_{\widehat K} B_i\,d_K\,d\hat x,\\
+ S_{ij}&=\sum_{K\in\mathcal M} A_K\int_{\widehat K}
+ (J_K^{-T}\widehat\nabla B_i)\cdot(J_K^{-T}\widehat\nabla B_j)\,d_K\,d\hat x .
+\end{aligned}
+```
+
+Współrzędne geometrii są w metrach, $V_i$ w $\mathrm{m^3}$, $M_{s,K}$ w $\mathrm{A/m}$, $W_i$ w $\mathrm{A\,m^2}$, $A_K$ w $\mathrm{J/m}$, $S_{ij}$ w dżulach. Sterowania na granicy dwóch magnesów zbierają niezależne wkłady sąsiadujących komórek. Dla powietrza wkład wynosi zero. Na aktywnych sterowaniach $V_i,W_i>0$, oba muszą znikać na nieaktywnych.
+
+Dla pola jednorodnego $\mathbf H_0$ w $\mathrm{A/m}$ i bezwymiarowych współczynników $\mathbf m_i$ zachodzi
+
+```{math}
+:label: eq-mapped-gpu-field
+
+\begin{aligned}
+ \mathbf H_{\mathrm{ex},i}
+ &= -\frac{2}{\mu_0 W_i}\sum_{j\ne i} S_{ij}(\mathbf m_j-\mathbf m_i),\\
+ E_{\mathrm{ex}} &= -\frac12\sum_{i,j:i\ne j} S_{ij}\|\mathbf m_j-\mathbf m_i\|^2,\\
+ E_Z&=-\mu_0\sum_i W_i\,\mathbf m_i\cdot\mathbf H_0.
+\end{aligned}
+```
+
+Zerowe sumy wierszy i symetria $S$ wynikają z podziału jedności i naturalnego warunku brzegowego. Dlatego wymiana używa różnic i symetrycznych współczynników pozadiagonalnych CSR. Pole ma jednostkę $\mathrm{A/m}$, energie są w dżulach. Na nieaktywnym sterowaniu pole wynosi zero bez dzielenia. Iloraz $W_i/V_i$ odtwarza czynnik w już istniejących jądrach CUDA mnożących $M_{s,i}$ przez $V_i$. Dotyczy wyłącznie powyższych operacji. Nie wolno użyć ilorazu do rekonstrukcji skoku $A_K$, źródła Poissona lub lokalnej gęstości energii na granicy materiałów.
+
+#### Warunki transportu i granice zakresu
+
+W Pythonie `study.fem_geometry_order` oraz `study.fem_magnetization_order` oznaczają niezależne wybory. W ProblemIR `mesh.quadratic_geometry.edges` i `mesh.quadratic_geometry.points_m` definiują geometrię. Pole `fe_order` w planie wyznacza przestrzeń magnetyzacji. Dla `Zeeman(B=...)` przeliczenie w modelu do $\mathbf H_0$ dzieli indukcję w teslach przez $\mu_0$. Wewnętrzna weryfikacja nie dodaje pola DSL, ABI, opcji uruchamiania ani zgody na zmianę urządzenia.
+
+MFEM najpierw składa macierze FP64 na hoście z pełną mapą geometrii. Funkcja `initialize_exchange_operator_mfem` w `backends/fem/cpu/mfem/interactions/exchange_operator.cpp` wylicza $S,V$, a `compute_ms_weighted_nodal_mass` w `core/fem_material_runtime.cpp` zwraca $W$. Dla P2 wymagana jest rzeczywista numeracja stopni swobody MFEM na krawędziach. Liczba sterowań to liczba wierzchołków plus liczba krawędzi. Przed przekazaniem wymagamy zgodności klucza złożonego operatora z geometrią, topologią, rzędem, maską i materiałem. Do CUDA trafia wynik całkowania. Surowe współrzędne dziesięciu punktów nie są potrzebne przy mnożeniu macierzowym.
+
+Osobny, wewnętrzny stan CUDA przechowuje tylko operator, miary, maskę, dane pól i pamięć redukcji. Kryterium dotyczy rzeczywistych wywołań `gpu_rk_compute_legacy_sparse_exchange`, `fullmag_cuda_legacy_sparse_exchange_energy_blocks` i `fullmag_cuda_external_energy_blocks`. Przy braku CUDA, niepoprawnych miarach, utracie złożenia lub zmianie geometrii przed publikacją należy odrzucić próbę. Montaż na hoście jest częścią procedury przygotowania operatora. Obliczenie pola i redukcje energii mają odbywać się na urządzeniu.
+
+| Realizacja | Zakres |
+| --- | --- |
+| FEM GPU | Test wewnętrzny dwóch operatorów FP64. Brak kwalifikacji pełnego przebiegu, rozwiązania czasowego, relaksacji ani odpowiedzi RF. |
+| FEM CPU | Źródło zatwierdzonego złożenia MFEM, bez zmiany toru wykonania. |
+| FDM CPU | Metoda nie korzysta z mapy Tet10. |
+| FDM GPU | Metoda nie korzysta z mapy Tet10. |
+
+Droga GPU dla Zhang–Li pobiera wyłącznie współrzędne narożników. Projektor potencjału, identyfikacja geometrii w pamięci podręcznej Poissona, DMI, anizotropia, mechanika, współczynniki cieplne, operacje periodyczne i redukcje po obiektach wymagają oddzielnych dowodów. Utrzymujemy blokadę startu produkcyjnego GPU, również dla magnetyzacji P1 na geometrii kwadratowej. Deklaracja P2 dla pola sama nie ustawia geometrii.
+
+#### Niezależny wzorzec analityczny
+
+Dwa czworościany po przeciwnych stronach wspólnej ściany mają mapę $F_\pm=h(\xi(1+c\eta),\eta,\pm\zeta)$ dla $c=4/5$ i $h=12\,\mathrm{nm}$. W dolnej komórce zamieniamy lokalną kolejność narożników dla dodatniej orientacji. Współrzędne odniesienia w równaniach odnoszą się do globalnych osi, więc miara obu komórek wynosi $h^3(1+c\eta)$. Niech $p\in\{1,2\}$, $\alpha$ będzie lokalnym wielowskaźnikiem funkcji Bernsteina, $\alpha_y$ dotyczy narożnika na osi $y$, $\alpha_t$ wierzchołka poza wspólną ścianą, a $\alpha_0$ początku układu. Dla $u=z/h$ udział pojedynczej komórki o znaku $\sigma=\pm1$ wynosi
+
+```{math}
+:label: eq-mapped-gpu-oracle
+
+\begin{aligned}
+ V_{\alpha,K} &= h^3 \frac{p!}{(p+3)!}\left(1+c\frac{1+\alpha_y}{p+4}\right),\\
+ (Su)_{\alpha,K} &= \sigma A_K h\frac{p!}{(p+2)!}
+ \left(1+c\frac{1+\alpha_y}{p+3}\right)
+ \left(\mathbf1_{\alpha_t>0}-\mathbf1_{\alpha_0>0}\right).
+\end{aligned}
+```
+
+To wynika z całkowania jednomianów po sympleksie i różniczkowania $B_\alpha$ wzdłuż $\zeta$. Objętość wynosi $h^3/5$, pierwszy moment $u$ wynosi $\sigma h^3(1/24+c/120)$, a energia $u^\top S u$ wynosi $A_K h/5$ na komórkę magnetyczną. Liniowa próba $\mathbf m=(u,2u,1-u)$ bada wszystkie trzy osie operatora, więc energia wymiany jest sześć razy większa. To wektor testowy operatora. Fizyczna magnetyzacja w symulacji wymaga jednostkowej normy współczynników. Jednostkowy stały stan musi dać zerowe pole i energię wymiany.
+
+Do kwalifikacji wymagamy testu CUDA na rzeczywistym urządzeniu dla P1 i P2 z jednym materiałem i powietrzem, dwiema różnymi domenami DG0, wspólnymi krawędziami, zgodnością $V,W,\mathbf H_\mathrm{ex},E_\mathrm{ex},E_Z$, odmową błędnych danych i zachowaniem blokady wykonania pełnego etapu. Niezależnie trzeba sprawdzić pamięć i błędy CUDA, stan bez karty, odświeżanie geometrii oraz brak przesyłania buforów podczas mnożenia. Sprawdzenie wzoru analitycznego nie kwalifikuje GPU.
+
+
+| Symbol | Znaczenie w tej części | Jednostka SI |
+|---|---|---|
+| $F_K,J_K$ | Mapa fizyczna i jej pochodna | $\mathrm{m}$ |
+| $d_K,V_i$ | Wyznacznik i objętość przypisana współczynnikowi | $\mathrm{m^3}$ |
+| $B_i,p,\alpha,\widehat K$ | Baza, rząd, wielowskaźnik i dziedzina odniesienia | $1$ |
+| $M_{s,K},\mathbf H_0,\mathbf H_{\mathrm{ex},i}$ | Magnetyzacja nasycenia oraz pola | $\mathrm{A/m}$ |
+| $W_i$ | Moment przypisany współczynnikowi | $\mathrm{A\,m^2}$ |
+| $S_{ij},E_{\mathrm{ex}},E_Z$ | Wpis macierzy wymiany i energie | $\mathrm{J}$ |
+| $A_K$ | Stała wymiany | $\mathrm{J/m}$ |
+| $\mu_0$ | Przenikalność próżni | $\mathrm{N/A^2}$ |
+| $\mathbf m_i,u,c,\sigma$ | Zredukowana magnetyzacja, funkcja testowa, deformacja i znak | $1$ |
+| $h$ | Skala modelu kontrolnego | $\mathrm{m}$ |
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -2361,6 +2445,10 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-playback-6 | `crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs` | `source_indexing` | zapis skrótu MFEM w źródle RF | FEM / UI | `bernstein_rf_samples_complex_coefficients_before_amplitude_and_phase` |
 | tet10-playback-7 | `apps/control-room/src/modules/viewport-3d/viewport3dQuadraticSelection.ts` | `prepareBernsteinDisplay` | pełne pokrycie komórek przez nośnik | FEM / UI | `bernstein_trace_keeps_native_order_separate_from_geometry_and_support` |
 | tet10-playback-8 | `apps/control-room/src/modules/analysis-plots/components/spatialModeViewerModel.ts` | `sampledSurface` | przypisanie próbek do powierzchni | FEM / UI | `bernstein_rf_samples_complex_coefficients_before_amplitude_and_phase` |
+| tet10-cuda-measure | `backends/fem/gpu/cuda/exchange/mapped_exchange.cpp` | `mapped_measures` | Miary na współczynnik | FEM GPU | `fem_cuda_mapped_exchange_contract` |
+| tet10-cuda-transfer | `backends/fem/cpu/mfem/interactions/exchange_legacy_gpu_upload.cpp` | `upload_mapped_exchange_csr` | Przekazanie wierszy wymiany z MFEM | FEM GPU | `fem_cuda_mapped_exchange_contract` |
+| tet10-cuda-oracle | `backends/fem/tests/cuda_mapped_exchange_contract.cpp` | `void make_mesh` | Dwie komórki z przesuniętymi punktami | FEM GPU | `fem_cuda_mapped_exchange_contract` |
+| tet10-cuda-fields | `backends/fem/gpu/cuda/exchange/mapped_exchange.cpp` | `apply` | Obliczenie pola i energii | FEM GPU | `fem_cuda_mapped_exchange_contract` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |

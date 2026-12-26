@@ -544,6 +544,13 @@ bool validate_ctx_mfem_operator_mesh(
     const mfem::Mesh &mesh,
     std::string &error)
 {
+    // The P1 demag cache and source/recovery maps describe vertices only.
+    if (!ctx.mesh.geometry_edges.empty() || !ctx.mesh.geometry_points_m.empty() ||
+        (mesh.GetNodes() && static_cast<size_t>(mesh.GetNodes()->Size()) !=
+                                3u * static_cast<size_t>(ctx.mesh.n_nodes))) {
+        error = "FEM GPU Poisson does not support mapped geometry. fallback=none";
+        return false;
+    }
     if (mesh.SpaceDimension() != 3 ||
         mesh.GetNV() != static_cast<int>(ctx.mesh.n_nodes) ||
         mesh.GetNE() != static_cast<int>(ctx.mesh.n_elements)) {

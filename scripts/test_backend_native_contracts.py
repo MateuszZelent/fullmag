@@ -218,6 +218,44 @@ class BackendNativeContractsTests(unittest.TestCase):
         self._assert_performance_contract_binding(
             "fem-cuda-bb-exchange-mass", "fem_cuda_bb_exchange_mass_contract")
 
+    def test_mapped_exchange_qualifies_its_device_and_package_only(self):
+        name = "fem-cuda-mapped-exchange"
+        binary = self.build_fem / "fem_cuda_mapped_exchange_contract"
+        binary.write_bytes(b"mapped exchange executable")
+        self.environment["FULLMAG_CUDA_ARCHITECTURES"] = "86-real"
+        output = b"FULLMAG_MAPPED_CUDA_V1 1 " + b"a"*32 + b" 86-real\n"
+        runner, calls = self._runner(output=output)
+        with runner:
+            self._prepare([name])
+            report = self._run_prepared([name])
+        self.assertEqual(calls[0][0][4], binary.name)
+        self.assertEqual(calls[1][0], [str(binary)])
+        device = report["contracts"][name]["cuda_device"]
+        self.assertEqual(device, {"ordinal": 1, "uuid": "a"*32, "target": "86-real"})
+        pins = dict(source_snapshot_sha256=SNAPSHOT, package_root=self.package_root)
+        self.assertTrue(receipt_satisfies(report, requested=[name], **pins))
+        self.assertFalse(receipt_satisfies(report, requested=[FEM_DEMAG_POISSON], **pins))
+        for bad in (None, {**device, "uuid": "0"*32}, {**device, "ordinal": False},
+                    {**device, "target": "all"}):
+            report["contracts"][name]["cuda_device"] = bad
+            self.assertFalse(receipt_satisfies(report, requested=[name], **pins))
+
+    def test_mapped_exchange_rejects_missing_mismatched_skipped_or_ambiguous_device(self):
+        name = "fem-cuda-mapped-exchange"
+        (self.build_fem / "fem_cuda_mapped_exchange_contract").write_bytes(b"mapped exchange")
+        self.environment["FULLMAG_CUDA_ARCHITECTURES"] = "86-real"
+        marker = b"FULLMAG_MAPPED_CUDA_V1 0 " + b"1"*32 + b" 86-real\n"
+        for output, code in ((b"PASS\n", 0), (marker.replace(b"86-real", b"89-real"), 0),
+                             (marker*2, 0), (marker, 77), (marker, 1)):
+            with self.subTest(output=output, code=code):
+                processes = [FakeProcess(marker, 0), FakeProcess(output, code)]
+                with patch.object(native_contracts.subprocess, "Popen", side_effect=processes):
+                    with self.assertRaises(NativeContractError) as failed:
+                        self._run([name])
+                self.assertFalse(receipt_satisfies(
+                    failed.exception.report, requested=[name], source_snapshot_sha256=SNAPSHOT,
+                    package_root=self.package_root))
+
     def _assert_required_gpu_contract(self, name, target, required_flag):
         binary = self.build_fem / target
         binary.write_bytes(b"CUDA contract")
