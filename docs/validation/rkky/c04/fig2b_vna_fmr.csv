@@ -1,0 +1,9 @@
+ru_nm,mode,H_Oe,frequency_GHz,read_H_halfwidth_Oe,read_frequency_halfwidth_GHz,measurement_uncertainty,technique,source_figure,method,pdf_paint_op,doi,source_url
+1.48,acoustic,285.6,5.15,6.5,0.09,not_reported,VNA-FMR,2b,open_marker_bbox_centre,14693,10.1103/PhysRevB.76.104414,https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf
+1.48,optic,285.7,3.53,6.5,0.09,not_reported,VNA-FMR,2b,open_marker_bbox_centre,15228,10.1103/PhysRevB.76.104414,https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf
+1.48,acoustic,361.2,5.80,6.5,0.09,not_reported,VNA-FMR,2b,open_marker_bbox_centre,14788,10.1103/PhysRevB.76.104414,https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf
+1.48,optic,361.4,4.32,6.5,0.09,not_reported,VNA-FMR,2b,open_marker_bbox_centre,15333,10.1103/PhysRevB.76.104414,https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf
+1.48,acoustic,482.3,6.74,6.5,0.09,not_reported,VNA-FMR,2b,open_marker_bbox_centre,14940,10.1103/PhysRevB.76.104414,https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf
+1.48,optic,482.6,5.37,6.5,0.09,not_reported,VNA-FMR,2b,open_marker_bbox_centre,15501,10.1103/PhysRevB.76.104414,https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf
+1.48,acoustic,603.5,7.54,6.5,0.09,not_reported,VNA-FMR,2b,open_marker_bbox_centre,15092,10.1103/PhysRevB.76.104414,https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf
+1.48,optic,603.7,6.32,6.5,0.09,not_reported,VNA-FMR,2b,open_marker_bbox_centre,15669,10.1103/PhysRevB.76.104414,https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf
