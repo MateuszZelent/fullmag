@@ -381,7 +381,9 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
             d.kind === "rkky"
               ? "RKKY"
               : d.kind === "interlayer_exchange"
-                ? d.table ? "Ru thickness table" : "Interlayer J1 + J2"
+                ? d.table?.binding.spacer?.thickness_map
+                  ? "Ru thickness map"
+                  : d.table ? "Ru thickness table" : "Interlayer J1 + J2"
                 : "Direct exchange",
         },
         {
@@ -420,11 +422,14 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
         const list: InspectorNotice<CouplingSpecDraft>[] = [];
         if (d.table) {
           const law = d.table.law;
+          const map = d.table.binding.spacer?.thickness_map;
           list.push({
             id: "iec-table",
             tone: "info",
             title: law.stack,
-            text: `${law.points.length} thicknesses. J₁ and J₂ follow the physical Ru gap. Edit the calibration in the Python script.`,
+            text: map
+              ? `${map.values_m.length} × ${map.values_m[0]?.length ?? 0} (Y × X), ${map.interpolation}. Local Ru thickness sets J₁ and J₂ from ${law.points.length} calibration points. Edit the map in Python.`
+              : `${law.points.length} thicknesses. J₁ and J₂ follow the physical Ru gap. Edit the calibration in the Python script.`,
           });
         }
         if (

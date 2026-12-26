@@ -114,8 +114,10 @@ __global__ void multilayer_mtj_iec_energy_partials_kernel(
     const uint32_t * __restrict__ upper_cells,
     const double * __restrict__ face_areas,
     uint64_t pair_count,
-    double j1,
-    double j2,
+    double scalar_j1,
+    double scalar_j2,
+    const double * __restrict__ pair_j1,
+    const double * __restrict__ pair_j2,
     double * __restrict__ partials)
 {
     __shared__ double shared[MTJ_BLOCK_SIZE];
@@ -133,6 +135,8 @@ __global__ void multilayer_mtj_iec_energy_partials_kernel(
             static_cast<double>(ml_x[cl]) * static_cast<double>(mu_x[cu]) +
             static_cast<double>(ml_y[cl]) * static_cast<double>(mu_y[cu]) +
             static_cast<double>(ml_z[cl]) * static_cast<double>(mu_z[cu]);
+        const double j1 = pair_j1 ? pair_j1[p] : scalar_j1;
+        const double j2 = pair_j2 ? pair_j2[p] : scalar_j2;
         sum += -face_areas[p] * (j1 * m_dot + j2 * m_dot * m_dot);
     }
     shared[threadIdx.x] = sum;
@@ -291,7 +295,7 @@ bool launch_multilayer_mtj_energy_impl(Context &ctx, const char *operation) {
     }
 
     for (const DeviceMultilayerMtjIecInterface &iec : ctx.mtj_iec_interfaces) {
-        if (iec.pair_count == 0 || (iec.j1 == 0.0 && iec.j2 == 0.0)) {
+        if (iec.pair_count == 0 || (!iec.pair_j1 && iec.j1 == 0.0 && iec.j2 == 0.0)) {
             continue;
         }
         const uint64_t blocks = std::min<uint64_t>(
@@ -315,6 +319,8 @@ bool launch_multilayer_mtj_energy_impl(Context &ctx, const char *operation) {
                 iec.pair_count,
                 iec.j1,
                 iec.j2,
+                iec.pair_j1,
+                iec.pair_j2,
                 ctx.mtj_energy_partials);
         finish_mtj_iec_energy_kernel<<<1, MTJ_BLOCK_SIZE, 0, stream>>>(
             ctx.mtj_energy_partials,

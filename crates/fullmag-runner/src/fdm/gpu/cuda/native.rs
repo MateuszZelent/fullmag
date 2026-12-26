@@ -2860,16 +2860,23 @@ impl NativeFdmBackend {
             } else {
                 ipma_descs.as_ptr()
             };
+            let samples = crate::iec_samples::pack(1, plan.interlayer_couplings.iter().map(|c| (
+                c.face_areas_m2.len(), c.j1_j_per_m2, c.j2_j_per_m2,
+                c.local_samples.as_slice(), c.spacer.as_ref(),
+            ))).inspect_err(|_| unsafe { ffi::fullmag_fdm_backend_destroy(handle) })?;
             let status = unsafe {
-                ffi::fullmag_fdm_backend_set_multilayer_mtj_v1(
-                    handle,
-                    iec_ptr,
-                    iec_descs.len() as u32,
-                    eb_ptr,
-                    eb_descs.len() as u32,
-                    ipma_ptr,
-                    ipma_descs.len() as u32,
-                )
+                if let Some(local) = &samples {
+                    ffi::fullmag_fdm_backend_set_multilayer_mtj_v2(
+                        handle, iec_ptr, iec_descs.len() as u32, eb_ptr, eb_descs.len() as u32,
+                        ipma_ptr, ipma_descs.len() as u32, local.j1.len() as u64,
+                        local.j1.as_ptr(), local.j2.as_ptr(),
+                    )
+                } else {
+                    ffi::fullmag_fdm_backend_set_multilayer_mtj_v1(
+                        handle, iec_ptr, iec_descs.len() as u32, eb_ptr, eb_descs.len() as u32,
+                        ipma_ptr, ipma_descs.len() as u32,
+                    )
+                }
             };
             if status != ffi::FULLMAG_FDM_OK {
                 let message = unsafe {

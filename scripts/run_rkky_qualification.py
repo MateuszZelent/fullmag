@@ -40,7 +40,8 @@ INTEGRATION = {
 }
 TARGETS = ("mtj_m1_1_saf_b1", "mtj_m2_1_b1_fem_saf")
 NATIVE = ("rkky_ab_cpu_numerical_qualification", "rkky_ab_cuda_numerical_qualification",
-          "rkky_c_cpu_table_qualification", "rkky_c_cuda_table_qualification")
+          "rkky_c_cpu_table_qualification", "rkky_c_cuda_table_qualification",
+          "rkky_c03_cpu_map_qualification", "rkky_c03_cuda_map_qualification")
 
 
 def checked(*args: str) -> str:
@@ -106,7 +107,7 @@ def main() -> int:
             raise RuntimeError("a clean qualification requires a clean native package")
         # Rust targets below are compiled at the requested revision. Reuse an
         # older native package only when the FDM and FEM sources are identical.
-        checked("git", "diff", "--exit-code", "--quiet", package_sha, "HEAD", "--", "backends")
+        checked("git", "diff", "--exit-code", "--quiet", package_sha, "HEAD", "--", "backends", "native/include")
     receipt = {
         "schema": "fullmag.rkky.development.v1", "suite": args.suite,
         "source": identity, "project": project, "backend_image": inspect["Image"], "case": args.case,
@@ -224,9 +225,9 @@ def main() -> int:
                 for name in sorted(tests, key=lambda x: ("cuda" in x, x)):
                     if args.case and args.case not in target + "/" + name:
                         continue
-                    if args.suite == "operators" and not name.startswith(("rkky_ab_", "rkky_c_")):
+                    if args.suite == "operators" and not name.startswith(("rkky_ab_", "rkky_c_", "rkky_c03_")):
                         continue
-                    if args.suite == "regression" and name.startswith(("rkky_ab_", "rkky_c_")):
+                    if args.suite == "regression" and name.startswith(("rkky_ab_", "rkky_c_", "rkky_c03_")):
                         continue
                     execute(target + "/" + name, [binary, name, "--exact", "--nocapture"])
         if not args.case and args.suite in ("all", "regression"):

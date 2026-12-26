@@ -20,9 +20,12 @@ retain their original revision.
 
 ## Zależność sprzężenia od grubości Ru
 
-[Etap C](rkky/README.md) obejmuje liniową interpolację J₁ i J₂ dla stałej
-przestrzennie grubości Ru. Polecenie `just verify-rkky-c <full-commit>`
-sprawdza FDM i FEM na CPU i GPU w FP64 oraz powtarza regresje A/B.
+[Etap C](rkky/README.md) obejmuje jednorodną grubość Ru i statyczną
+[mapę lokalną C03](rkky/README.md#etap-c03-lokalna-grubość-ru).
+Polecenie `just verify-rkky-c03 <full-commit>` sprawdza FDM i FEM
+na CPU i GPU w FP64. Obejmuje przeciwne lokalne momenty, energię,
+regresje A/B i prawo jednorodne. Osobne skrypty CLI porównują pełne
+wektory i częstotliwości. Zobacz [macierz C03](rkky/Macierz-C03.csv).
 Do raportu materiałowego potrzebne są dodatkowo niezależne dane. Procedura
 rozwojowa pozostawia statusy wydawnicze w poniższej macierzy bez zmian.
 

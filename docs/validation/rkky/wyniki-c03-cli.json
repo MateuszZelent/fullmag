@@ -1,0 +1,2977 @@
+{
+  "cpu": "AMD Ryzen Threadripper 3960X 24-Core Processor",
+  "example": {
+    "engine": "cpu_reference_multilayer",
+    "fallback": false,
+    "m_final": [
+      [
+        0.7882421807598161,
+        0.6148497425824244,
+        -0.02518051860736803
+      ],
+      [
+        0.7960024874245664,
+        0.6049212770549548,
+        -0.02122000424377221
+      ],
+      [
+        0.8013731273871088,
+        0.5980033213384088,
+        -0.013897423143753038
+      ],
+      [
+        0.8039585242755504,
+        0.5946563686735582,
+        -0.005873196800447244
+      ],
+      [
+        0.7918104255216893,
+        0.6103304632248929,
+        -0.023086266368757873
+      ],
+      [
+        0.7976710496184204,
+        0.6027801113885901,
+        -0.0194173611751597
+      ],
+      [
+        0.8017197354127383,
+        0.597568743169148,
+        -0.012532479282809886
+      ],
+      [
+        0.8034953160074668,
+        0.5952906137854047,
+        -0.004935817364645879
+      ],
+      [
+        0.7955382823164319,
+        0.6055779819411349,
+        -0.01985319009942518
+      ],
+      [
+        0.7996643088767114,
+        0.6002185864793035,
+        -0.016572312859662597
+      ],
+      [
+        0.8020689674058962,
+        0.5971413404071226,
+        -0.010372613037439431
+      ],
+      [
+        0.802583991803293,
+        0.5965287895876109,
+        -0.0035127331569269255
+      ],
+      [
+        0.7979127521280186,
+        0.6025292746602638,
+        -0.017138061992759645
+      ],
+      [
+        0.8010399861911593,
+        0.5984434904168967,
+        -0.014153773366463328
+      ],
+      [
+        0.802228838624859,
+        0.596955569838045,
+        -0.008540381604170573
+      ],
+      [
+        0.8016129183671208,
+        0.5978387064082572,
+        -0.0023685917861619612
+      ],
+      [
+        0.7882421807598161,
+        -0.6148497425824244,
+        0.02518051860736803
+      ],
+      [
+        0.7960024874245664,
+        -0.6049212770549548,
+        0.02122000424377221
+      ],
+      [
+        0.8013731273871088,
+        -0.5980033213384088,
+        0.013897423143753038
+      ],
+      [
+        0.8039585242755504,
+        -0.5946563686735582,
+        0.005873196800447244
+      ],
+      [
+        0.7918104255216893,
+        -0.6103304632248929,
+        0.023086266368757873
+      ],
+      [
+        0.7976710496184204,
+        -0.6027801113885901,
+        0.0194173611751597
+      ],
+      [
+        0.8017197354127383,
+        -0.597568743169148,
+        0.012532479282809886
+      ],
+      [
+        0.8034953160074668,
+        -0.5952906137854047,
+        0.004935817364645879
+      ],
+      [
+        0.7955382823164319,
+        -0.6055779819411349,
+        0.01985319009942518
+      ],
+      [
+        0.7996643088767114,
+        -0.6002185864793035,
+        0.016572312859662597
+      ],
+      [
+        0.8020689674058962,
+        -0.5971413404071226,
+        0.010372613037439431
+      ],
+      [
+        0.802583991803293,
+        -0.5965287895876109,
+        0.0035127331569269255
+      ],
+      [
+        0.7979127521280186,
+        -0.6025292746602638,
+        0.017138061992759645
+      ],
+      [
+        0.8010399861911593,
+        -0.5984434904168967,
+        0.014153773366463328
+      ],
+      [
+        0.802228838624859,
+        -0.596955569838045,
+        0.008540381604170573
+      ],
+      [
+        0.8016129183671208,
+        -0.5978387064082572,
+        0.0023685917861619612
+      ]
+    ],
+    "precision": "double",
+    "reference_d_m": [
+      [
+        6.15e-10,
+        7.750000000000001e-10,
+        9.4e-10,
+        1.1099999999999999e-09
+      ],
+      [
+        6.45e-10,
+        8.050000000000001e-10,
+        9.7e-10,
+        1.14e-09
+      ],
+      [
+        6.749999999999999e-10,
+        8.35e-10,
+        9.999999999999999e-10,
+        1.17e-09
+      ],
+      [
+        7.05e-10,
+        8.65e-10,
+        1.0300000000000002e-09,
+        1.2e-09
+      ]
+    ],
+    "reference_j1_j_m2": [
+      [
+        -0.0006138333333333327,
+        -0.00011991666666666646,
+        -5.963157894736842e-05,
+        -5.3368421052631584e-05
+      ],
+      [
+        -0.00040449999999999964,
+        -9.256249999999993e-05,
+        -5.852631578947369e-05,
+        -5.762499999999999e-05
+      ],
+      [
+        -0.00030260000000000004,
+        -7.04375e-05,
+        -5.742105263157896e-05,
+        -6.456250000000002e-05
+      ],
+      [
+        -0.0002461999999999999,
+        -5.2571428571428565e-05,
+        -5.6315789473684206e-05,
+        -7.15e-05
+      ]
+    ],
+    "reference_j2_j_m2": [
+      [
+        -0.00034399999999999963,
+        -6.966666666666658e-05,
+        -2.789473684210527e-05,
+        -4.3105263157894715e-05
+      ],
+      [
+        -0.00023316666666666638,
+        -5.9749999999999975e-05,
+        -3.057894736842105e-05,
+        -4.2625000000000006e-05
+      ],
+      [
+        -0.00014960000000000003,
+        -5.225e-05,
+        -3.3263157894736826e-05,
+        -4.05625e-05
+      ],
+      [
+        -0.00012319999999999996,
+        -4.464285714285715e-05,
+        -3.5947368421052644e-05,
+        -3.85e-05
+      ]
+    ],
+    "script": "rkky_ru_map.py",
+    "spatial": {
+      "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+      "interpolation": "bilinear",
+      "j1_range_j_per_m2": [
+        -0.0006138333333333334,
+        -5.257142857142857e-05
+      ],
+      "j2_range_j_per_m2": [
+        -0.00034400000000000007,
+        -2.7894736842105266e-05
+      ],
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "map_sha256": "391d8d938d32b76084b5f1d47ebd1033a356fb1b73362e61ad8c6a448d9ee630",
+      "sample_count": 16,
+      "samples_sha256": "9ee8409806729b2cedbda07ad82f33d2406f7d64ae6d647ab779f2647b44c8c3",
+      "sampling": "fdm_overlap_center",
+      "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+      "shape_yx": [
+        2,
+        3
+      ],
+      "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+      "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+      "temperature_k": null,
+      "thickness_range_m": [
+        6.149999999999999e-10,
+        1.2e-09
+      ],
+      "version": "ru_thickness_map.v1"
+    },
+    "step": 1000,
+    "time": 1e-11
+  },
+  "gpu": "NVIDIA GeForce RTX 4080 SUPER, 617.42",
+  "libraries": {
+    "fdm": "9086400b4bfad5470d883f0dd6535d6c600a1b125a4684e0dbf1750213e0e593",
+    "fem": "99b7b9a67303f7dc3f9900e0a030ae1defd61676e8dd69788a666e97cfd39c8e"
+  },
+  "package_revision": "15bcdaa1daca8451c7be52b375a597111db46562",
+  "package_sha256": "6c1b4843593d4914aa53ff82bb30e4a61df3216b57de2b7411e82098a569fa49",
+  "parity": [
+    {
+      "cancellation": false,
+      "engine": "cpu_reference_multilayer",
+      "fallback": false,
+      "final_sha256_le_f64": "0fd8dae2b72bf4a62de98f39bd8509f485c89f34852cb2e236287f6dc11917ff",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-cpu",
+      "model": "table",
+      "precision": "double",
+      "spatial": {
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "cpu_reference_multilayer",
+      "fallback": false,
+      "final_sha256_le_f64": "9d3f64db5afec5f1aded9ba56aebe46942babc5bf0242ae285ed65d887400ac5",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-cpu",
+      "model": "constant",
+      "precision": "double",
+      "spatial": null,
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "cpu_reference_multilayer",
+      "fallback": false,
+      "final_sha256_le_f64": "9d3f64db5afec5f1aded9ba56aebe46942babc5bf0242ae285ed65d887400ac5",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-cpu",
+      "max_vector_delta_constant": 0.0,
+      "max_vector_delta_table": 5.421010862427522e-20,
+      "model": "uniform_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -5.742105263157894e-05,
+          -5.742105263157894e-05
+        ],
+        "j2_range_j_per_m2": [
+          -3.3263157894736846e-05,
+          -3.3263157894736846e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+        "sample_count": 100,
+        "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+        "sampling": "fdm_overlap_center",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          1e-09,
+          1e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "cpu_reference_multilayer",
+      "fallback": false,
+      "final_sha256_le_f64": "a5c6dbf6f2e693df870beae23bdf3e6c11586f4c3e6afe425c510a2009e41073",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-cpu",
+      "local_delta_rms_spread": 0.00015746938311059382,
+      "max_vector_delta_uniform": 0.0005537874981409938,
+      "model": "varying_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -0.00030942968749999997,
+          -5.210267857142858e-05
+        ],
+        "j2_range_j_per_m2": [
+          -0.000152796875,
+          -2.7233258928571382e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+        "sample_count": 100,
+        "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+        "sampling": "fdm_overlap_center",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          6.713671875e-10,
+          1.0464843750000002e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "cpu_reference_multilayer",
+      "fallback": false,
+      "final_sha256_le_f64": "c1eb890868a9cbf8829e712d265861ffb36c30590b4342187b40536e46940489",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-cpu",
+      "local_delta_rms_spread": 0.00031358501507199683,
+      "max_vector_delta_uniform": 0.0007696544084046711,
+      "model": "stepped_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "piecewise_constant",
+        "j1_range_j_per_m2": [
+          -0.00038599999999999973,
+          -5.657142857142858e-05
+        ],
+        "j2_range_j_per_m2": [
+          -0.0002173333333333331,
+          -3.5142857142857115e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+        "sample_count": 100,
+        "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+        "sampling": "fdm_overlap_center",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          2,
+          2
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          6.5e-10,
+          1.2e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "cuda_native_multilayer_convolution",
+      "fallback": false,
+      "final_sha256_le_f64": "0787c8aaee4f7ba8a1e4c4f2c91be7404b4a9390b26f70bc19927dbd1ae393c8",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-gpu",
+      "max_vector_delta_cpu_gpu": 1.5700925522685756e-16,
+      "model": "table",
+      "precision": "double",
+      "spatial": {
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "cuda_native_multilayer_convolution",
+      "fallback": false,
+      "final_sha256_le_f64": "10661e8a326a67744cbceaae9f5a3d287f1e861e3023ee197ad47f87a0249009",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-gpu",
+      "max_vector_delta_cpu_gpu": 1.5700924820799756e-16,
+      "model": "constant",
+      "precision": "double",
+      "spatial": null,
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "cuda_native_multilayer_convolution",
+      "fallback": false,
+      "final_sha256_le_f64": "3f5166bd86e8cb985c82a8b2045c7523c11bc00ac4fbe6c53274f3e23d10aaf1",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-gpu",
+      "max_vector_delta_constant": 2.710505431213761e-20,
+      "max_vector_delta_cpu_gpu": 1.5700924820799756e-16,
+      "max_vector_delta_table": 1.6940658945086007e-21,
+      "model": "uniform_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -5.742105263157894e-05,
+          -5.742105263157894e-05
+        ],
+        "j2_range_j_per_m2": [
+          -3.3263157894736846e-05,
+          -3.3263157894736846e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+        "sample_count": 100,
+        "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+        "sampling": "fdm_overlap_center",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          1e-09,
+          1e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "cuda_native_multilayer_convolution",
+      "fallback": false,
+      "final_sha256_le_f64": "29f84af3a4ebcde6ed349ce957398044ac77c9767d28bc6eba43214e9ca3954a",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-gpu",
+      "local_delta_rms_spread": 0.00015746938311059377,
+      "max_vector_delta_cpu_gpu": 3.5108390035517557e-16,
+      "max_vector_delta_uniform": 0.0005537874981409965,
+      "model": "varying_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -0.00030942968749999997,
+          -5.210267857142858e-05
+        ],
+        "j2_range_j_per_m2": [
+          -0.000152796875,
+          -2.7233258928571382e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+        "sample_count": 100,
+        "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+        "sampling": "fdm_overlap_center",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          6.713671875e-10,
+          1.0464843750000002e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "cuda_native_multilayer_convolution",
+      "fallback": false,
+      "final_sha256_le_f64": "5895cbf5d471740cd84e094e47deaaa098018c3a1ceefa348219de636aa38d7a",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "lane": "fdm-gpu",
+      "local_delta_rms_spread": 0.0003135850150719968,
+      "max_vector_delta_cpu_gpu": 3.510964715238442e-16,
+      "max_vector_delta_uniform": 0.0007696544084046765,
+      "model": "stepped_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "piecewise_constant",
+        "j1_range_j_per_m2": [
+          -0.00038599999999999973,
+          -5.657142857142858e-05
+        ],
+        "j2_range_j_per_m2": [
+          -0.0002173333333333331,
+          -3.5142857142857115e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+        "sample_count": 100,
+        "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+        "sampling": "fdm_overlap_center",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          2,
+          2
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          6.5e-10,
+          1.2e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_cpu_native",
+      "fallback": false,
+      "final_sha256_le_f64": "92dc8613a61524e6fe25223fa34b56f6ffa3d89bfe1917db1f96755eef3ffe02",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-cpu",
+      "model": "table",
+      "precision": "double",
+      "spatial": {
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_cpu_native",
+      "fallback": false,
+      "final_sha256_le_f64": "76754899a9c3a66f086793f60d063c7babfe066840eed607d669a287d5b0d700",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-cpu",
+      "model": "constant",
+      "precision": "double",
+      "spatial": null,
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_cpu_native",
+      "fallback": false,
+      "final_sha256_le_f64": "dc55831a8b7472fe8cb5f0c1b9e5d273b29cb94c1a5d6c7c8de6d18ed0b465e4",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-cpu",
+      "max_vector_delta_constant": 1.6653345369377348e-16,
+      "max_vector_delta_table": 1.1102314949223176e-16,
+      "model": "uniform_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -5.742105263157894e-05,
+          -5.742105263157894e-05
+        ],
+        "j2_range_j_per_m2": [
+          -3.3263157894736846e-05,
+          -3.3263157894736846e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+        "sample_count": 1272,
+        "samples_sha256": "076f3ea041b76a107ba42b866ecd95ef4a95623b433213ef079cc2542e3f5dbf",
+        "sampling": "fem_dunavant6",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          1e-09,
+          1e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_cpu_native",
+      "fallback": false,
+      "final_sha256_le_f64": "3a8fda7c5d601d61ee4e8907f591d610c9b4ec4229ce97b4a5f6a1079fca84c9",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-cpu",
+      "local_delta_rms_spread": 8.794908373307975e-05,
+      "max_vector_delta_uniform": 0.00038698994010208,
+      "model": "varying_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -0.00026626818458413797,
+          -5.201141519437088e-05
+        ],
+        "j2_range_j_per_m2": [
+          -0.00013259361831597947,
+          -2.7033040873225323e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+        "sample_count": 1272,
+        "samples_sha256": "0450cd4d409b46e1da1181e2d3e9d338b405e9dbeb54be8ed50625c34a3be21e",
+        "sampling": "fem_dunavant6",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          6.943254337318415e-10,
+          9.893512431597326e-10
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_cpu_native",
+      "fallback": false,
+      "final_sha256_le_f64": "b297ff5f00d1646f821ae5cffcfbdd22a07c8e4a7fdf0cd143d79d6be4598e03",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-cpu",
+      "local_delta_rms_spread": 0.00016628537496164662,
+      "max_vector_delta_uniform": 0.0006655978103498511,
+      "model": "stepped_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "piecewise_constant",
+        "j1_range_j_per_m2": [
+          -0.00038599999999999973,
+          -5.657142857142858e-05
+        ],
+        "j2_range_j_per_m2": [
+          -0.0002173333333333331,
+          -3.5142857142857115e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+        "sample_count": 1272,
+        "samples_sha256": "9c4ff1bd6174a2d916bf64fbfb0103c50d887a8a6580716f91472855093dd657",
+        "sampling": "fem_dunavant6",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          2,
+          2
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          6.5e-10,
+          1.2e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_native_gpu",
+      "fallback": false,
+      "final_sha256_le_f64": "c3d607d611a929f00a93293905c7c7d32b3f2615c7299e2f3913a756c3ab471e",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-gpu",
+      "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
+      "model": "table",
+      "precision": "double",
+      "spatial": {
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_native_gpu",
+      "fallback": false,
+      "final_sha256_le_f64": "07bcad13a4993ea6cb2d64cd1e299fc5211ceae33ce063f914e03bf84d6de8cd",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-gpu",
+      "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
+      "model": "constant",
+      "precision": "double",
+      "spatial": null,
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_native_gpu",
+      "fallback": false,
+      "final_sha256_le_f64": "5d300906af96d55b109f981ea24e1eb19884712b674eb4f4963ef642caac8d7d",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-gpu",
+      "max_vector_delta_constant": 2.2211276903411616e-16,
+      "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
+      "max_vector_delta_table": 1.2412670766236366e-16,
+      "model": "uniform_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -5.742105263157894e-05,
+          -5.742105263157894e-05
+        ],
+        "j2_range_j_per_m2": [
+          -3.3263157894736846e-05,
+          -3.3263157894736846e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+        "sample_count": 1272,
+        "samples_sha256": "076f3ea041b76a107ba42b866ecd95ef4a95623b433213ef079cc2542e3f5dbf",
+        "sampling": "fem_dunavant6",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          1e-09,
+          1e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_native_gpu",
+      "fallback": false,
+      "final_sha256_le_f64": "79d3bc311ba25db8a729a68a96e9448f48cb1e16a43fb6c379df1171d8f065bf",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-gpu",
+      "local_delta_rms_spread": 8.794908373222259e-05,
+      "max_vector_delta_cpu_gpu": 3.4498865257269584e-13,
+      "max_vector_delta_uniform": 0.0003869899400940838,
+      "model": "varying_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -0.00026626818458413797,
+          -5.201141519437088e-05
+        ],
+        "j2_range_j_per_m2": [
+          -0.00013259361831597947,
+          -2.7033040873225323e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+        "sample_count": 1272,
+        "samples_sha256": "0450cd4d409b46e1da1181e2d3e9d338b405e9dbeb54be8ed50625c34a3be21e",
+        "sampling": "fem_dunavant6",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          6.943254337318415e-10,
+          9.893512431597326e-10
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": false,
+      "engine": "fem_native_gpu",
+      "fallback": false,
+      "final_sha256_le_f64": "b8e5b0f30be63edb1e5605d2634ea94fc9648970d6fdfa38d7c7829c3a1d69e9",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "lane": "fem-gpu",
+      "local_delta_rms_spread": 0.0001662853749604515,
+      "max_vector_delta_cpu_gpu": 3.4293552831820185e-13,
+      "max_vector_delta_uniform": 0.0006655978103384235,
+      "model": "stepped_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "piecewise_constant",
+        "j1_range_j_per_m2": [
+          -0.00038599999999999973,
+          -5.657142857142858e-05
+        ],
+        "j2_range_j_per_m2": [
+          -0.0002173333333333331,
+          -3.5142857142857115e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+        "sample_count": 1272,
+        "samples_sha256": "9c4ff1bd6174a2d916bf64fbfb0103c50d887a8a6580716f91472855093dd657",
+        "sampling": "fem_dunavant6",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          2,
+          2
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          6.5e-10,
+          1.2e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 6424
+    },
+    {
+      "cancellation": true,
+      "engine": "cpu_reference_multilayer",
+      "fallback": false,
+      "final_sha256_le_f64": "cacb2e76da466493b3f0b67aeaec26719101a1d1dd58394383c3c331b80ecef1",
+      "initial_sha256_le_f64": "93ad5c87d6f65e71b8e77ab1f01f43ec0bb353d31a042267ca4b52b515b2067a",
+      "lane": "fdm-cpu",
+      "max_vector_delta_zero_iec": 1.1981464662162383e-20,
+      "model": "uniform_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -5.742105263157894e-05,
+          -5.742105263157894e-05
+        ],
+        "j2_range_j_per_m2": [
+          -3.3263157894736846e-05,
+          -3.3263157894736846e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+        "sample_count": 100,
+        "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+        "sampling": "fdm_overlap_center",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          1e-09,
+          1e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    },
+    {
+      "cancellation": true,
+      "engine": "cuda_native_multilayer_convolution",
+      "fallback": false,
+      "final_sha256_le_f64": "9761781b19df421a8816a2ff0c1d53109cd497379bf4e7026deb773d581f2d13",
+      "initial_sha256_le_f64": "93ad5c87d6f65e71b8e77ab1f01f43ec0bb353d31a042267ca4b52b515b2067a",
+      "lane": "fdm-gpu",
+      "max_vector_delta_zero_iec": 1.2440922237927577e-20,
+      "model": "uniform_map",
+      "precision": "double",
+      "spatial": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "interpolation": "bilinear",
+        "j1_range_j_per_m2": [
+          -5.742105263157894e-05,
+          -5.742105263157894e-05
+        ],
+        "j2_range_j_per_m2": [
+          -3.3263157894736846e-05,
+          -3.3263157894736846e-05
+        ],
+        "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+        "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+        "sample_count": 100,
+        "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+        "sampling": "fdm_overlap_center",
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+        "shape_yx": [
+          3,
+          3
+        ],
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "temperature_k": null,
+        "thickness_range_m": [
+          1e-09,
+          1e-09
+        ],
+        "version": "ru_thickness_map.v1"
+      },
+      "steps": 2,
+      "time_s": 2e-14,
+      "vectors": 200
+    }
+  ],
+  "qualified_revision": "15bcdaa1daca8451c7be52b375a597111db46562",
+  "repeat_check": {
+    "example_identical": true,
+    "frequency_max_relative_difference": {
+      "fdm": 0.0,
+      "fem": 1.057622929234725e-07
+    },
+    "previous_dynamics": [
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "0fd8dae2b72bf4a62de98f39bd8509f485c89f34852cb2e236287f6dc11917ff",
+        "lane": "fdm-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "table",
+        "previous_samples_sha256": null
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "9d3f64db5afec5f1aded9ba56aebe46942babc5bf0242ae285ed65d887400ac5",
+        "lane": "fdm-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "constant",
+        "previous_samples_sha256": null
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "9d3f64db5afec5f1aded9ba56aebe46942babc5bf0242ae285ed65d887400ac5",
+        "lane": "fdm-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "uniform_map",
+        "previous_samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577"
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "a5c6dbf6f2e693df870beae23bdf3e6c11586f4c3e6afe425c510a2009e41073",
+        "lane": "fdm-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "varying_map",
+        "previous_samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410"
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "c1eb890868a9cbf8829e712d265861ffb36c30590b4342187b40536e46940489",
+        "lane": "fdm-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "stepped_map",
+        "previous_samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9"
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "0787c8aaee4f7ba8a1e4c4f2c91be7404b4a9390b26f70bc19927dbd1ae393c8",
+        "lane": "fdm-gpu",
+        "max_vector_delta_cpu_gpu": 1.5700925522685756e-16,
+        "model": "table",
+        "previous_samples_sha256": null
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "10661e8a326a67744cbceaae9f5a3d287f1e861e3023ee197ad47f87a0249009",
+        "lane": "fdm-gpu",
+        "max_vector_delta_cpu_gpu": 1.5700924820799756e-16,
+        "model": "constant",
+        "previous_samples_sha256": null
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "3f5166bd86e8cb985c82a8b2045c7523c11bc00ac4fbe6c53274f3e23d10aaf1",
+        "lane": "fdm-gpu",
+        "max_vector_delta_cpu_gpu": 1.5700924820799756e-16,
+        "model": "uniform_map",
+        "previous_samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577"
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "29f84af3a4ebcde6ed349ce957398044ac77c9767d28bc6eba43214e9ca3954a",
+        "lane": "fdm-gpu",
+        "max_vector_delta_cpu_gpu": 3.5108390035517557e-16,
+        "model": "varying_map",
+        "previous_samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410"
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "5895cbf5d471740cd84e094e47deaaa098018c3a1ceefa348219de636aa38d7a",
+        "lane": "fdm-gpu",
+        "max_vector_delta_cpu_gpu": 3.510964715238442e-16,
+        "model": "stepped_map",
+        "previous_samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9"
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "92dc8613a61524e6fe25223fa34b56f6ffa3d89bfe1917db1f96755eef3ffe02",
+        "lane": "fem-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "table",
+        "previous_samples_sha256": null
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "76754899a9c3a66f086793f60d063c7babfe066840eed607d669a287d5b0d700",
+        "lane": "fem-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "constant",
+        "previous_samples_sha256": null
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "dc55831a8b7472fe8cb5f0c1b9e5d273b29cb94c1a5d6c7c8de6d18ed0b465e4",
+        "lane": "fem-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "uniform_map",
+        "previous_samples_sha256": "076f3ea041b76a107ba42b866ecd95ef4a95623b433213ef079cc2542e3f5dbf"
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "3a8fda7c5d601d61ee4e8907f591d610c9b4ec4229ce97b4a5f6a1079fca84c9",
+        "lane": "fem-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "varying_map",
+        "previous_samples_sha256": "0450cd4d409b46e1da1181e2d3e9d338b405e9dbeb54be8ed50625c34a3be21e"
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "b297ff5f00d1646f821ae5cffcfbdd22a07c8e4a7fdf0cd143d79d6be4598e03",
+        "lane": "fem-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "stepped_map",
+        "previous_samples_sha256": "9c4ff1bd6174a2d916bf64fbfb0103c50d887a8a6580716f91472855093dd657"
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "90521caf014095530e890a4e538c830f15e422e52296c6110d81e2aadc80a5ec",
+        "lane": "fem-gpu",
+        "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
+        "model": "table",
+        "previous_samples_sha256": null,
+        "triangle_bound": 6.8774286658655e-13
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "b06e058b422d8c424a267cb7816963d29fd3ac531b193cdfbaa70f5dcd343058",
+        "lane": "fem-gpu",
+        "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
+        "model": "constant",
+        "previous_samples_sha256": null,
+        "triangle_bound": 6.8774286658655e-13
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "51fddef9637ca166755ee6a671a4f8bcde4080aa862513b2f455ad67a811f3c2",
+        "lane": "fem-gpu",
+        "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
+        "model": "uniform_map",
+        "previous_samples_sha256": "076f3ea041b76a107ba42b866ecd95ef4a95623b433213ef079cc2542e3f5dbf",
+        "triangle_bound": 6.8774286658655e-13
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "fff9bb29a4e2e1ffacbfc20dcb5d1cab97c3a5eb2d8b6edd9d543f213b9f7c82",
+        "lane": "fem-gpu",
+        "max_vector_delta_cpu_gpu": 3.4498865257269584e-13,
+        "model": "varying_map",
+        "previous_samples_sha256": "0450cd4d409b46e1da1181e2d3e9d338b405e9dbeb54be8ed50625c34a3be21e",
+        "triangle_bound": 6.899773051453917e-13
+      },
+      {
+        "cancellation": false,
+        "final_sha256_le_f64": "749eb7e0708647b4a411ec25ed9095c8aa0a58efe0ad156d25cb2cbbb1f7ecae",
+        "lane": "fem-gpu",
+        "max_vector_delta_cpu_gpu": 3.4293552831820185e-13,
+        "model": "stepped_map",
+        "previous_samples_sha256": "9c4ff1bd6174a2d916bf64fbfb0103c50d887a8a6580716f91472855093dd657",
+        "triangle_bound": 6.858710566364037e-13
+      },
+      {
+        "cancellation": true,
+        "final_sha256_le_f64": "cacb2e76da466493b3f0b67aeaec26719101a1d1dd58394383c3c331b80ecef1",
+        "lane": "fdm-cpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "uniform_map",
+        "previous_samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577"
+      },
+      {
+        "cancellation": true,
+        "final_sha256_le_f64": "9761781b19df421a8816a2ff0c1d53109cd497379bf4e7026deb773d581f2d13",
+        "lane": "fdm-gpu",
+        "max_vector_delta_cpu_gpu": null,
+        "model": "uniform_map",
+        "previous_samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577"
+      }
+    ],
+    "previous_package_revision": "15bcdaa1daca8451c7be52b375a597111db46562",
+    "previous_spectrum": {
+      "fdm": [
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": 8400000000.0,
+          "fallback": false,
+          "frequency_hz": 8399999999.994325,
+          "model": "table",
+          "precision": "double",
+          "sign": 1,
+          "spatial": {
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": 4929473684.2105255,
+          "fallback": false,
+          "frequency_hz": 4929473697.861971,
+          "model": "table",
+          "precision": "double",
+          "sign": -1,
+          "spatial": {
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": 8400000000.0,
+          "fallback": false,
+          "frequency_hz": 8399999999.994325,
+          "model": "constant",
+          "precision": "double",
+          "sign": 1,
+          "spatial": null
+        },
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": 4929473684.2105255,
+          "fallback": false,
+          "frequency_hz": 4929473697.861971,
+          "model": "constant",
+          "precision": "double",
+          "sign": -1,
+          "spatial": null
+        },
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": 8400000000.0,
+          "fallback": false,
+          "frequency_hz": 8399999999.994325,
+          "model": "uniform_map",
+          "precision": "double",
+          "sign": 1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -5.742105263157894e-05,
+              -5.742105263157894e-05
+            ],
+            "j2_range_j_per_m2": [
+              -3.3263157894736846e-05,
+              -3.3263157894736846e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+            "sample_count": 100,
+            "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              1e-09,
+              1e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": 4929473684.2105255,
+          "fallback": false,
+          "frequency_hz": 4929473697.861971,
+          "model": "uniform_map",
+          "precision": "double",
+          "sign": -1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -5.742105263157894e-05,
+              -5.742105263157894e-05
+            ],
+            "j2_range_j_per_m2": [
+              -3.3263157894736846e-05,
+              -3.3263157894736846e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+            "sample_count": 100,
+            "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              1e-09,
+              1e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": null,
+          "fallback": false,
+          "frequency_hz": 8399999999.99432,
+          "model": "varying_map",
+          "precision": "double",
+          "sign": 1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -0.00030942968749999997,
+              -5.210267857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.000152796875,
+              -2.7233258928571382e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+            "sample_count": 100,
+            "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.713671875e-10,
+              1.0464843750000002e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": null,
+          "fallback": false,
+          "frequency_hz": 965309583.5870513,
+          "model": "varying_map",
+          "precision": "double",
+          "relative_shift_uniform": 0.8041759338312873,
+          "sign": -1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -0.00030942968749999997,
+              -5.210267857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.000152796875,
+              -2.7233258928571382e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+            "sample_count": 100,
+            "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.713671875e-10,
+              1.0464843750000002e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": null,
+          "fallback": false,
+          "frequency_hz": 8399999999.994322,
+          "model": "stepped_map",
+          "precision": "double",
+          "sign": 1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "piecewise_constant",
+            "j1_range_j_per_m2": [
+              -0.00038599999999999973,
+              -5.657142857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.0002173333333333331,
+              -3.5142857142857115e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+            "sample_count": 100,
+            "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              2,
+              2
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.5e-10,
+              1.2e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "cpu_reference_multilayer",
+          "expected_hz": null,
+          "fallback": false,
+          "frequency_hz": 1230136375.624655,
+          "model": "stepped_map",
+          "precision": "double",
+          "relative_shift_uniform": 0.7504527965818757,
+          "sign": -1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "piecewise_constant",
+            "j1_range_j_per_m2": [
+              -0.00038599999999999973,
+              -5.657142857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.0002173333333333331,
+              -3.5142857142857115e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+            "sample_count": 100,
+            "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              2,
+              2
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.5e-10,
+              1.2e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": 8400000000.0,
+          "fallback": false,
+          "frequency_hz": 8399999999.99432,
+          "model": "table",
+          "precision": "double",
+          "sign": 1,
+          "spatial": {
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": 4929473684.2105255,
+          "fallback": false,
+          "frequency_hz": 4929473697.861977,
+          "model": "table",
+          "precision": "double",
+          "sign": -1,
+          "spatial": {
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": 8400000000.0,
+          "fallback": false,
+          "frequency_hz": 8399999999.99432,
+          "model": "constant",
+          "precision": "double",
+          "sign": 1,
+          "spatial": null
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": 4929473684.2105255,
+          "fallback": false,
+          "frequency_hz": 4929473697.861977,
+          "model": "constant",
+          "precision": "double",
+          "sign": -1,
+          "spatial": null
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": 8400000000.0,
+          "fallback": false,
+          "frequency_hz": 8399999999.99432,
+          "model": "uniform_map",
+          "precision": "double",
+          "sign": 1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -5.742105263157894e-05,
+              -5.742105263157894e-05
+            ],
+            "j2_range_j_per_m2": [
+              -3.3263157894736846e-05,
+              -3.3263157894736846e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+            "sample_count": 100,
+            "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              1e-09,
+              1e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": 4929473684.2105255,
+          "fallback": false,
+          "frequency_hz": 4929473697.861977,
+          "model": "uniform_map",
+          "precision": "double",
+          "sign": -1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -5.742105263157894e-05,
+              -5.742105263157894e-05
+            ],
+            "j2_range_j_per_m2": [
+              -3.3263157894736846e-05,
+              -3.3263157894736846e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+            "sample_count": 100,
+            "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              1e-09,
+              1e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": null,
+          "fallback": false,
+          "frequency_hz": 8399999999.99432,
+          "model": "varying_map",
+          "precision": "double",
+          "sign": 1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -0.00030942968749999997,
+              -5.210267857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.000152796875,
+              -2.7233258928571382e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+            "sample_count": 100,
+            "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.713671875e-10,
+              1.0464843750000002e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": null,
+          "fallback": false,
+          "frequency_hz": 965309583.5870496,
+          "model": "varying_map",
+          "precision": "double",
+          "relative_shift_uniform": 0.8041759338312879,
+          "sign": -1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -0.00030942968749999997,
+              -5.210267857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.000152796875,
+              -2.7233258928571382e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+            "sample_count": 100,
+            "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.713671875e-10,
+              1.0464843750000002e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": null,
+          "fallback": false,
+          "frequency_hz": 8399999999.994319,
+          "model": "stepped_map",
+          "precision": "double",
+          "sign": 1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "piecewise_constant",
+            "j1_range_j_per_m2": [
+              -0.00038599999999999973,
+              -5.657142857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.0002173333333333331,
+              -3.5142857142857115e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+            "sample_count": 100,
+            "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              2,
+              2
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.5e-10,
+              1.2e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "cuda_native_multilayer_convolution",
+          "expected_hz": null,
+          "fallback": false,
+          "frequency_hz": 1230136375.6246538,
+          "model": "stepped_map",
+          "precision": "double",
+          "relative_shift_uniform": 0.7504527965818761,
+          "sign": -1,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "piecewise_constant",
+            "j1_range_j_per_m2": [
+              -0.00038599999999999973,
+              -5.657142857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.0002173333333333331,
+              -3.5142857142857115e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+            "sample_count": 100,
+            "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+            "sampling": "fdm_overlap_center",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              2,
+              2
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.5e-10,
+              1.2e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        }
+      ],
+      "fem": [
+        {
+          "device": "cpu",
+          "engine": "fem_eigen_cpu_baseline",
+          "fallback": false,
+          "frequency_hz": 1696505145.5500488,
+          "lane": "production_cpu",
+          "model": "table",
+          "precision": "double",
+          "spatial": {
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "fem_eigen_cpu_baseline",
+          "fallback": false,
+          "frequency_hz": 1696505145.1804774,
+          "lane": "production_cpu",
+          "model": "constant",
+          "precision": "double",
+          "spatial": null
+        },
+        {
+          "device": "cpu",
+          "engine": "fem_eigen_cpu_baseline",
+          "fallback": false,
+          "frequency_hz": 1696505058.192059,
+          "lane": "production_cpu",
+          "model": "uniform_map",
+          "precision": "double",
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -5.742105263157894e-05,
+              -5.742105263157894e-05
+            ],
+            "j2_range_j_per_m2": [
+              -3.3263157894736846e-05,
+              -3.3263157894736846e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+            "sample_count": 1272,
+            "samples_sha256": "076f3ea041b76a107ba42b866ecd95ef4a95623b433213ef079cc2542e3f5dbf",
+            "sampling": "fem_dunavant6",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              1e-09,
+              1e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "fem_eigen_cpu_baseline",
+          "fallback": false,
+          "frequency_hz": 1692781369.910988,
+          "lane": "production_cpu",
+          "model": "varying_map",
+          "precision": "double",
+          "relative_shift_uniform": 0.002194917287802978,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -0.00026626818458413797,
+              -5.201141519437088e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.00013259361831597947,
+              -2.7033040873225323e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+            "sample_count": 1272,
+            "samples_sha256": "0450cd4d409b46e1da1181e2d3e9d338b405e9dbeb54be8ed50625c34a3be21e",
+            "sampling": "fem_dunavant6",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.943254337318415e-10,
+              9.893512431597326e-10
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "cpu",
+          "engine": "fem_eigen_cpu_baseline",
+          "fallback": false,
+          "frequency_hz": 1684459216.6257896,
+          "lane": "production_cpu",
+          "model": "stepped_map",
+          "precision": "double",
+          "relative_shift_uniform": 0.007100386472826952,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "piecewise_constant",
+            "j1_range_j_per_m2": [
+              -0.00038599999999999973,
+              -5.657142857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.0002173333333333331,
+              -3.5142857142857115e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+            "sample_count": 1272,
+            "samples_sha256": "9c4ff1bd6174a2d916bf64fbfb0103c50d887a8a6580716f91472855093dd657",
+            "sampling": "fem_dunavant6",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              2,
+              2
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.5e-10,
+              1.2e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "fem_eigen_native_gpu",
+          "fallback": false,
+          "frequency_hz": 1696505107.2258453,
+          "lane": "production_gpu",
+          "model": "table",
+          "precision": "double",
+          "spatial": {
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "fem_eigen_native_gpu",
+          "fallback": false,
+          "frequency_hz": 1696505102.1434193,
+          "lane": "production_gpu",
+          "model": "constant",
+          "precision": "double",
+          "spatial": null
+        },
+        {
+          "device": "gpu",
+          "engine": "fem_eigen_native_gpu",
+          "fallback": false,
+          "frequency_hz": 1696505026.1267602,
+          "lane": "production_gpu",
+          "model": "uniform_map",
+          "precision": "double",
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -5.742105263157894e-05,
+              -5.742105263157894e-05
+            ],
+            "j2_range_j_per_m2": [
+              -3.3263157894736846e-05,
+              -3.3263157894736846e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+            "sample_count": 1272,
+            "samples_sha256": "076f3ea041b76a107ba42b866ecd95ef4a95623b433213ef079cc2542e3f5dbf",
+            "sampling": "fem_dunavant6",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              1e-09,
+              1e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "fem_eigen_native_gpu",
+          "fallback": false,
+          "frequency_hz": 1692781383.2444072,
+          "lane": "production_gpu",
+          "model": "varying_map",
+          "precision": "double",
+          "relative_shift_uniform": 0.002194890569145206,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "bilinear",
+            "j1_range_j_per_m2": [
+              -0.00026626818458413797,
+              -5.201141519437088e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.00013259361831597947,
+              -2.7033040873225323e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+            "sample_count": 1272,
+            "samples_sha256": "0450cd4d409b46e1da1181e2d3e9d338b405e9dbeb54be8ed50625c34a3be21e",
+            "sampling": "fem_dunavant6",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              3,
+              3
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.943254337318415e-10,
+              9.893512431597326e-10
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        },
+        {
+          "device": "gpu",
+          "engine": "fem_eigen_native_gpu",
+          "fallback": false,
+          "frequency_hz": 1684459272.0255654,
+          "lane": "production_gpu",
+          "model": "stepped_map",
+          "precision": "double",
+          "relative_shift_uniform": 0.007100335050993723,
+          "spatial": {
+            "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+            "interpolation": "piecewise_constant",
+            "j1_range_j_per_m2": [
+              -0.00038599999999999973,
+              -5.657142857142858e-05
+            ],
+            "j2_range_j_per_m2": [
+              -0.0002173333333333331,
+              -3.5142857142857115e-05
+            ],
+            "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+            "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+            "sample_count": 1272,
+            "samples_sha256": "9c4ff1bd6174a2d916bf64fbfb0103c50d887a8a6580716f91472855093dd657",
+            "sampling": "fem_dunavant6",
+            "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+            "shape_yx": [
+              2,
+              2
+            ],
+            "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+            "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+            "temperature_k": null,
+            "thickness_range_m": [
+              6.5e-10,
+              1.2e-09
+            ],
+            "version": "ru_thickness_map.v1"
+          }
+        }
+      ]
+    }
+  },
+  "schema": "fullmag.rkky.c03.cli.v1",
+  "spectrum": {
+    "fdm": [
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": 8400000000.0,
+        "fallback": false,
+        "frequency_hz": 8399999999.994325,
+        "model": "table",
+        "precision": "double",
+        "sign": 1,
+        "spatial": {
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": 4929473684.2105255,
+        "fallback": false,
+        "frequency_hz": 4929473697.861971,
+        "model": "table",
+        "precision": "double",
+        "sign": -1,
+        "spatial": {
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": 8400000000.0,
+        "fallback": false,
+        "frequency_hz": 8399999999.994325,
+        "model": "constant",
+        "precision": "double",
+        "sign": 1,
+        "spatial": null
+      },
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": 4929473684.2105255,
+        "fallback": false,
+        "frequency_hz": 4929473697.861971,
+        "model": "constant",
+        "precision": "double",
+        "sign": -1,
+        "spatial": null
+      },
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": 8400000000.0,
+        "fallback": false,
+        "frequency_hz": 8399999999.994325,
+        "model": "uniform_map",
+        "precision": "double",
+        "sign": 1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -5.742105263157894e-05,
+            -5.742105263157894e-05
+          ],
+          "j2_range_j_per_m2": [
+            -3.3263157894736846e-05,
+            -3.3263157894736846e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+          "sample_count": 100,
+          "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            1e-09,
+            1e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": 4929473684.2105255,
+        "fallback": false,
+        "frequency_hz": 4929473697.861971,
+        "model": "uniform_map",
+        "precision": "double",
+        "sign": -1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -5.742105263157894e-05,
+            -5.742105263157894e-05
+          ],
+          "j2_range_j_per_m2": [
+            -3.3263157894736846e-05,
+            -3.3263157894736846e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+          "sample_count": 100,
+          "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            1e-09,
+            1e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": null,
+        "fallback": false,
+        "frequency_hz": 8399999999.99432,
+        "model": "varying_map",
+        "precision": "double",
+        "sign": 1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -0.00030942968749999997,
+            -5.210267857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.000152796875,
+            -2.7233258928571382e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+          "sample_count": 100,
+          "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.713671875e-10,
+            1.0464843750000002e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": null,
+        "fallback": false,
+        "frequency_hz": 965309583.5870513,
+        "model": "varying_map",
+        "precision": "double",
+        "relative_shift_uniform": 0.8041759338312873,
+        "sign": -1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -0.00030942968749999997,
+            -5.210267857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.000152796875,
+            -2.7233258928571382e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+          "sample_count": 100,
+          "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.713671875e-10,
+            1.0464843750000002e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": null,
+        "fallback": false,
+        "frequency_hz": 8399999999.994322,
+        "model": "stepped_map",
+        "precision": "double",
+        "sign": 1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "piecewise_constant",
+          "j1_range_j_per_m2": [
+            -0.00038599999999999973,
+            -5.657142857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.0002173333333333331,
+            -3.5142857142857115e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+          "sample_count": 100,
+          "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            2,
+            2
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.5e-10,
+            1.2e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "cpu_reference_multilayer",
+        "expected_hz": null,
+        "fallback": false,
+        "frequency_hz": 1230136375.624655,
+        "model": "stepped_map",
+        "precision": "double",
+        "relative_shift_uniform": 0.7504527965818757,
+        "sign": -1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "piecewise_constant",
+          "j1_range_j_per_m2": [
+            -0.00038599999999999973,
+            -5.657142857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.0002173333333333331,
+            -3.5142857142857115e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+          "sample_count": 100,
+          "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            2,
+            2
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.5e-10,
+            1.2e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": 8400000000.0,
+        "fallback": false,
+        "frequency_hz": 8399999999.99432,
+        "model": "table",
+        "precision": "double",
+        "sign": 1,
+        "spatial": {
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": 4929473684.2105255,
+        "fallback": false,
+        "frequency_hz": 4929473697.861977,
+        "model": "table",
+        "precision": "double",
+        "sign": -1,
+        "spatial": {
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": 8400000000.0,
+        "fallback": false,
+        "frequency_hz": 8399999999.99432,
+        "model": "constant",
+        "precision": "double",
+        "sign": 1,
+        "spatial": null
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": 4929473684.2105255,
+        "fallback": false,
+        "frequency_hz": 4929473697.861977,
+        "model": "constant",
+        "precision": "double",
+        "sign": -1,
+        "spatial": null
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": 8400000000.0,
+        "fallback": false,
+        "frequency_hz": 8399999999.99432,
+        "model": "uniform_map",
+        "precision": "double",
+        "sign": 1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -5.742105263157894e-05,
+            -5.742105263157894e-05
+          ],
+          "j2_range_j_per_m2": [
+            -3.3263157894736846e-05,
+            -3.3263157894736846e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+          "sample_count": 100,
+          "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            1e-09,
+            1e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": 4929473684.2105255,
+        "fallback": false,
+        "frequency_hz": 4929473697.861977,
+        "model": "uniform_map",
+        "precision": "double",
+        "sign": -1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -5.742105263157894e-05,
+            -5.742105263157894e-05
+          ],
+          "j2_range_j_per_m2": [
+            -3.3263157894736846e-05,
+            -3.3263157894736846e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+          "sample_count": 100,
+          "samples_sha256": "e880b8fb93263cd36c8db02281edf279f71778c83d9e2d85a2ecf2f2fcf19577",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            1e-09,
+            1e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": null,
+        "fallback": false,
+        "frequency_hz": 8399999999.99432,
+        "model": "varying_map",
+        "precision": "double",
+        "sign": 1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -0.00030942968749999997,
+            -5.210267857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.000152796875,
+            -2.7233258928571382e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+          "sample_count": 100,
+          "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.713671875e-10,
+            1.0464843750000002e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": null,
+        "fallback": false,
+        "frequency_hz": 965309583.5870496,
+        "model": "varying_map",
+        "precision": "double",
+        "relative_shift_uniform": 0.8041759338312879,
+        "sign": -1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -0.00030942968749999997,
+            -5.210267857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.000152796875,
+            -2.7233258928571382e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+          "sample_count": 100,
+          "samples_sha256": "e7c7ec10cb13b25b35821f7e41c6a05fa2b235e8d1a72849b1bd081078296410",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.713671875e-10,
+            1.0464843750000002e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": null,
+        "fallback": false,
+        "frequency_hz": 8399999999.994319,
+        "model": "stepped_map",
+        "precision": "double",
+        "sign": 1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "piecewise_constant",
+          "j1_range_j_per_m2": [
+            -0.00038599999999999973,
+            -5.657142857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.0002173333333333331,
+            -3.5142857142857115e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+          "sample_count": 100,
+          "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            2,
+            2
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.5e-10,
+            1.2e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "cuda_native_multilayer_convolution",
+        "expected_hz": null,
+        "fallback": false,
+        "frequency_hz": 1230136375.6246538,
+        "model": "stepped_map",
+        "precision": "double",
+        "relative_shift_uniform": 0.7504527965818761,
+        "sign": -1,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "piecewise_constant",
+          "j1_range_j_per_m2": [
+            -0.00038599999999999973,
+            -5.657142857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.0002173333333333331,
+            -3.5142857142857115e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+          "sample_count": 100,
+          "samples_sha256": "232f9d0021c496c317234021f7e86f0d81b0cd931d778595fa77740cb9ff0ea9",
+          "sampling": "fdm_overlap_center",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            2,
+            2
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.5e-10,
+            1.2e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      }
+    ],
+    "fem": [
+      {
+        "device": "cpu",
+        "engine": "fem_eigen_cpu_baseline",
+        "fallback": false,
+        "frequency_hz": 1696505145.5500488,
+        "lane": "production_cpu",
+        "model": "table",
+        "precision": "double",
+        "spatial": {
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "fem_eigen_cpu_baseline",
+        "fallback": false,
+        "frequency_hz": 1696505145.1804774,
+        "lane": "production_cpu",
+        "model": "constant",
+        "precision": "double",
+        "spatial": null
+      },
+      {
+        "device": "cpu",
+        "engine": "fem_eigen_cpu_baseline",
+        "fallback": false,
+        "frequency_hz": 1696505058.192059,
+        "lane": "production_cpu",
+        "model": "uniform_map",
+        "precision": "double",
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -5.742105263157894e-05,
+            -5.742105263157894e-05
+          ],
+          "j2_range_j_per_m2": [
+            -3.3263157894736846e-05,
+            -3.3263157894736846e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+          "sample_count": 1272,
+          "samples_sha256": "076f3ea041b76a107ba42b866ecd95ef4a95623b433213ef079cc2542e3f5dbf",
+          "sampling": "fem_dunavant6",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            1e-09,
+            1e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "fem_eigen_cpu_baseline",
+        "fallback": false,
+        "frequency_hz": 1692781369.910988,
+        "lane": "production_cpu",
+        "model": "varying_map",
+        "precision": "double",
+        "relative_shift_uniform": 0.002194917287802978,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -0.00026626818458413797,
+            -5.201141519437088e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.00013259361831597947,
+            -2.7033040873225323e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+          "sample_count": 1272,
+          "samples_sha256": "0450cd4d409b46e1da1181e2d3e9d338b405e9dbeb54be8ed50625c34a3be21e",
+          "sampling": "fem_dunavant6",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.943254337318415e-10,
+            9.893512431597326e-10
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "cpu",
+        "engine": "fem_eigen_cpu_baseline",
+        "fallback": false,
+        "frequency_hz": 1684459216.6257896,
+        "lane": "production_cpu",
+        "model": "stepped_map",
+        "precision": "double",
+        "relative_shift_uniform": 0.007100386472826952,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "piecewise_constant",
+          "j1_range_j_per_m2": [
+            -0.00038599999999999973,
+            -5.657142857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.0002173333333333331,
+            -3.5142857142857115e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+          "sample_count": 1272,
+          "samples_sha256": "9c4ff1bd6174a2d916bf64fbfb0103c50d887a8a6580716f91472855093dd657",
+          "sampling": "fem_dunavant6",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            2,
+            2
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.5e-10,
+            1.2e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "fem_eigen_native_gpu",
+        "fallback": false,
+        "frequency_hz": 1696505099.3456156,
+        "lane": "production_gpu",
+        "model": "table",
+        "precision": "double",
+        "spatial": {
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "fem_eigen_native_gpu",
+        "fallback": false,
+        "frequency_hz": 1696505169.3729887,
+        "lane": "production_gpu",
+        "model": "constant",
+        "precision": "double",
+        "spatial": null
+      },
+      {
+        "device": "gpu",
+        "engine": "fem_eigen_native_gpu",
+        "fallback": false,
+        "frequency_hz": 1696505205.5530407,
+        "lane": "production_gpu",
+        "model": "uniform_map",
+        "precision": "double",
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -5.742105263157894e-05,
+            -5.742105263157894e-05
+          ],
+          "j2_range_j_per_m2": [
+            -3.3263157894736846e-05,
+            -3.3263157894736846e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "b267942e7d1c5d242718e11df5fa5cf7a6d49c0a3e5d4eeafda7d3ffa4deeb6c",
+          "sample_count": 1272,
+          "samples_sha256": "076f3ea041b76a107ba42b866ecd95ef4a95623b433213ef079cc2542e3f5dbf",
+          "sampling": "fem_dunavant6",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            1e-09,
+            1e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "fem_eigen_native_gpu",
+        "fallback": false,
+        "frequency_hz": 1692781325.2139826,
+        "lane": "production_gpu",
+        "model": "varying_map",
+        "precision": "double",
+        "relative_shift_uniform": 0.002195030305164445,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "bilinear",
+          "j1_range_j_per_m2": [
+            -0.00026626818458413797,
+            -5.201141519437088e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.00013259361831597947,
+            -2.7033040873225323e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "cc1184d508e64c75bc174c9eae16449472b12edbca422715588ef86b377ef8b8",
+          "sample_count": 1272,
+          "samples_sha256": "0450cd4d409b46e1da1181e2d3e9d338b405e9dbeb54be8ed50625c34a3be21e",
+          "sampling": "fem_dunavant6",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            3,
+            3
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.943254337318415e-10,
+            9.893512431597326e-10
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      },
+      {
+        "device": "gpu",
+        "engine": "fem_eigen_native_gpu",
+        "fallback": false,
+        "frequency_hz": 1684459268.0848596,
+        "lane": "production_gpu",
+        "model": "stepped_map",
+        "precision": "double",
+        "relative_shift_uniform": 0.007100442385176354,
+        "spatial": {
+          "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+          "interpolation": "piecewise_constant",
+          "j1_range_j_per_m2": [
+            -0.00038599999999999973,
+            -5.657142857142858e-05
+          ],
+          "j2_range_j_per_m2": [
+            -0.0002173333333333331,
+            -3.5142857142857115e-05
+          ],
+          "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+          "map_sha256": "0e63d1d96c7a004758c3ebd47d3f9ade77f5e233a56c83033da839ff2de1cecd",
+          "sample_count": 1272,
+          "samples_sha256": "9c4ff1bd6174a2d916bf64fbfb0103c50d887a8a6580716f91472855093dd657",
+          "sampling": "fem_dunavant6",
+          "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+          "shape_yx": [
+            2,
+            2
+          ],
+          "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+          "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+          "temperature_k": null,
+          "thickness_range_m": [
+            6.5e-10,
+            1.2e-09
+          ],
+          "version": "ru_thickness_map.v1"
+        }
+      }
+    ]
+  }
+}

@@ -88,7 +88,10 @@ impl IecTableIR {
             return Err("IEC series material must match the spacer material".into());
         }
         spacer.validate(is_unique_conductor)?;
-        self.validate()
+        match &spacer.thickness_map {
+            Some(map) => map.validate(self),
+            None => self.validate(),
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -172,6 +175,20 @@ impl IecTableIR {
             j2_bounds_j_per_m2: bounds2,
             j1_sign: sign(bounds1).into(),
             j2_sign: sign(bounds2).into(),
+        })
+    }
+
+    /// Interpolate one sample of an already validated series without rehashing the law.
+    pub fn sample(&self, d: f64) -> Option<crate::IecSampleIR> {
+        let (lo, hi, u) = self.bracket(d)?;
+        let a = &self.points[lo];
+        let b = &self.points[hi];
+        let j1 = lerp(a.j1, b.j1, u);
+        let j2 = lerp(a.j2, b.j2, u);
+        (j1.is_finite() && j2.is_finite()).then_some(crate::IecSampleIR {
+            thickness_m: d,
+            j1_j_per_m2: j1,
+            j2_j_per_m2: j2,
         })
     }
 

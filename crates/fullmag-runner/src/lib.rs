@@ -94,6 +94,7 @@ mod antenna_fields;
 pub mod artifact_pipeline;
 mod artifact_json;
 mod artifacts;
+mod iec_samples;
 pub use artifacts::fem_p1_magnetization_field_semantics;
 #[cfg(feature = "stage-autosave-hdf5")]
 pub mod autosave_hdf5;

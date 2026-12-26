@@ -98,7 +98,7 @@ Panel (a) shows adjacent-cell exchange. Panel (b) shows an illustrative oscillat
 | `study.couplings.exchange.inter_exchange` | `float \| None` | `None` | $\mathrm{J\,m^{-1}}$ | required non-negative float when `mode="explicit"` | explicit interface exchange stiffness $A_{ab}$ | FDM CPU/GPU (single-layer), FEM unsupported | `couplings[].parameters.inter_exchange` |
 | `study.couplings.rkky.J1` | `float` | required | $\mathrm{J\,m^{-2}}$ | Finite signed coefficient | bilinear surface RKKY coupling constant $J_1$ | Constant IEC on eligible FDM and FEM pairs on CPU and GPU | `couplings[].parameters.j1` |
 | `study.couplings.interlayer_exchange.J1` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | Required for constant IEC and for rkky. Omit for a table. | bilinear interlayer coupling constant $J_1$ | Constant IEC on eligible FDM and FEM pairs on CPU and GPU | `couplings[].parameters.j1` |
-| `study.couplings.interlayer_exchange.law` | `dict \| None` | `None` | $1$ | One iec_table.v1 Ru series. Excludes J1 and J2. | Thickness-dependent bilinear and biquadratic exchange | Uniform physical Ru spacer in FDM and FEM on CPU and GPU | `couplings[].parameters.law` |
+| `study.couplings.interlayer_exchange.law` | `dict \| None` | `None` | $1$ | One iec_table.v1 Ru series. Excludes J1 and J2. | Thickness-dependent bilinear and biquadratic exchange | Physical Ru spacer in FDM and FEM on CPU and GPU | `couplings[].parameters.law` |
 | `study.couplings.interlayer_exchange.J2` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | Finite value when supplied | biquadratic interlayer coupling constant $J_2$ | Constant IEC on eligible FDM and FEM pairs on CPU and GPU | `couplings[].parameters.j2` |
 | `study.couplings.rkky.execution` | `str \| None` | `None` | $1$ | Use `"iec_v1"` for `rkky` only | Explicitly lower bilinear RKKY to constant IEC with J2 = 0 | FDM and FEM on CPU and GPU with an eligible pair | `couplings[].parameters.binding.requested_kind` |
 | `study.couplings.rkky.spacer` | `str \| None` | `None` | $1$ | Requires `spacer_material` | Object ID of the nonmagnetic conductor filling the gap | FDM and FEM on CPU and GPU with an eligible pair | `couplings[].parameters.binding.spacer.object_id` |
@@ -107,6 +107,7 @@ Panel (a) shows adjacent-cell exchange. Panel (b) shows an illustrative oscillat
 | `study.couplings.interlayer_exchange.spacer` | `str \| None` | `None` | $1$ | Requires `spacer_material` | Object ID of the nonmagnetic conductor filling the gap | FDM and FEM on CPU and GPU with an eligible pair | `couplings[].parameters.binding.spacer.object_id` |
 | `study.couplings.interlayer_exchange.spacer_material` | `str \| None` | `None` | $1$ | Requires `spacer` | Nonmagnetic material label for the spacer | FDM and FEM on CPU and GPU with an eligible pair | `couplings[].parameters.binding.spacer.material` |
 | `study.couplings.interlayer_exchange.spacer_thickness_m` | `float \| None` | `None` | $\mathrm{m}$ | Positive and consistent with the physical gap | Optional nominal spacer thickness in metres | FDM and FEM on CPU and GPU with an eligible pair | `couplings[].parameters.binding.spacer.thickness_m` |
+| `study.couplings.interlayer_exchange.spacer_thickness_map` | `dict \| None` | `None` | $\mathrm{m}$ | Requires law and an explicit Ru spacer. Cover the full active interface. | Local effective thickness in global XY | Planar FDM and certified FEM on CPU and GPU | `couplings[].parameters.binding.spacer.thickness_map` |
 | `study.couplings.interlayer_exchange.surface_selector` | `object \| None` | `None` | $1$ | For `interlayer_exchange` with two objects | Select facing surfaces with `auto_facing` or specify the surface endpoints separately | FDM and FEM on CPU and GPU with an eligible pair | `couplings[].source.selector and target.selector` |
 | `Coupling.capability_policy` | `str` | `"require_runtime"` | — | `"require_runtime"` or `"authored_only"` | controls whether non-executable IR entries reject at planning or remain schema-only | all lanes (planner gate) | `couplings[].capability_policy` |
 
@@ -146,14 +147,31 @@ An explicit conductor can fill the gap. Its object identifier, material label an
 ### Thickness dependence in a fixed Ru layer
 
 Use `study.couplings.interlayer_exchange(..., law=...)` with a physical
-conductor. Both signed coefficients are interpolated linearly in the
-measured gap between the facing FM surfaces. The planner passes a single
-resolved pair to the existing surface operator, so its energy and
-variational field retain their definitions on both devices. Thickness
-variation across the interface and extrapolation are unsupported.
+conductor. With no map, the measured gap between the facing surfaces
+selects a single pair of signed coefficients. A static
+`spacer_thickness_map` supplies an effective thickness $d(x,y)$ for
+interlayer exchange. First interpolate thickness, then evaluate the
+piecewise-linear series for each coefficient. Interpolating $J_1$ and
+$J_2$ directly on the spatial grid would miss knots crossed inside a cell.
+
+FDM samples at the centre of each active overlap and weights by its area.
+FEM samples at six [Dunavant points](https://doi.org/10.1002/nme.1620210612)
+per certified triangle pair. At each set of barycentric coordinates use the
+XY midpoint between the two traces, retaining the mean face area as weight.
+This also covers tapered spacers. Both faces must lie inside the map.
+At each point the local energy density is
+$-J_1(d)c-J_2(d)c^2$ with $c=\mathbf m_1\cdot\mathbf m_2$. Both traces use
+the same $J_1(d)+2J_2(d)c$ in the field. The modal operator also uses the
+local second derivative. Refine the interface mesh near abrupt steps or
+align element edges with them. A subcell step can otherwise be missed.
+
+A useful check splits a uniform pair of noncollinear films into equal
+halves with opposite $J_1$ and zero $J_2$. The integrated IEC energy and
+net torque vanish, while the two halves start to precess in opposite
+directions. Replacing the map by its spatial mean loses this response.
 
 For a concrete calibration, see [Belmeguenai et al., Fig. 1(b)](https://doi.org/10.1103/PhysRevB.76.104414)
-and the [Py/Ru/Py dynamics example](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/examples/rkky_ru.py).
+and the [Py/Ru/Py dynamics example](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/examples/rkky_ru.py).
 This room-temperature series covers Ni81Fe19(30 nm)/Ru/Ni81Fe19(30 nm).
 The two fitted coefficients were digitized separately. Effective coupling
 from ferromagnetic resonance alone cannot determine both coefficients.
@@ -213,11 +231,11 @@ For each of the four FP64 implementations the constant-IEC tests compare 54 angu
 (physics-inter-region-couplings-limitations)=
 ## Limitations and roadmap
 
-Both constants and one tabulated pair per fixed planar interface are
-supported. A spacer label alone cannot determine a thickness law. Local
-thickness maps, motion of the interface, charge transport and electronic
-structure require separate models. A fit for one stack does not validate
-a different material system.
+A static map changes only the interlayer exchange. Geometry, volume mesh,
+magnetostatic separation and transport retain the reference gap. Moving
+boundaries and an electronic-structure calculation of the coupling are
+outside this model. Supply a series for the actual stack. No extrapolation
+is allowed. Laterally uniform dynamic-matrix reductions reject maps.
 
 (physics-inter-region-couplings-scientific-bibliography)=
 ## Scientific bibliography
@@ -260,19 +278,22 @@ AoS reference and CUDA `face_xp/yp/zp` buffers) own numerical evaluation. The in
 
 | Repository path | Stable symbol / area | Responsibility |
 |---|---|---|
-| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/packages/fullmag-py/src/fullmag/model/couplings.py) | `class CouplingEndpoint` | typed region or surface endpoint descriptor |
-| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/packages/fullmag-py/src/fullmag/model/couplings.py) | `class Coupling` | validated coupling record and `to_ir()` lowering |
-| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/packages/fullmag-py/src/fullmag/model/couplings.py) | `class CouplingRegistry` | public `exchange`, `rkky`, and `interlayer_exchange` registry |
-| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/packages/fullmag-py/src/fullmag/world.py) | `class StudyCouplingsHandle` | stage-first `study.couplings` facade |
-| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-ir/src/model.rs) | `CouplingIR` | canonical tagged coupling record |
-| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-ir/src/model.rs) | `CouplingKindIR` | canonical coupling-kind enum (`Exchange`, `Rkky`, `InterlayerExchange`) |
-| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-ir/src/model.rs) | `CouplingEndpointIR` | canonical region/surface endpoint IR enum |
-| [`crates/fullmag-plan/src/fdm.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-plan/src/fdm.rs) | `materialize_region_exchange_couplings` | FDM region-to-region exchange face materialization and capability gate |
-| [`crates/fullmag-engine/src/fdm/cpu/fields.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-engine/src/fdm/cpu/fields.rs) | `soa_fast_path_rejection_reason` | routes `exchange_faces` overrides to AoS CPU reference path |
-| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-ir/src/model.rs) | `IecBindingIR` | Versioned request for a single surface operator and its optional spacer. |
-| [`crates/fullmag-plan/src/iec_spacer.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-plan/src/iec_spacer.rs) | `resolve` | Checks the nonmagnetic object and physical gap against the facing surfaces. |
-| [`crates/fullmag-plan/src/mtj.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-plan/src/mtj.rs) | `resolve_v3_pair_interface` | Validates magnetic body contacts, marker ownership and orientation. |
-| [`scripts/run_rkky_qualification.py`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/scripts/run_rkky_qualification.py) | `main` | Runs the CPU and GPU checks for constant and tabulated coupling. |
-| [`crates/fullmag-ir/src/iec_table.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-ir/src/iec_table.rs) | `IecTableIR` | Validate one signed Ru series and resolve both coefficients and their bounds. |
-| [`packages/fullmag-py/src/fullmag/model/iec_table.py`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/packages/fullmag-py/src/fullmag/model/iec_table.py) | `snapshot_iec_table` | Copy and check a complete calibration in SI units. |
-| [`crates/fullmag-runner/tests/rkky_ab/table.rs`](https://github.com/MateuszZelent/fullmag/blob/d8e7de57d67306d246bc192940218d523c6d7d71/crates/fullmag-runner/tests/rkky_ab/table.rs) | `suite` | Compare the native energy, field and torque with an independent angular reference. |
+| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/packages/fullmag-py/src/fullmag/model/couplings.py) | `class CouplingEndpoint` | typed region or surface endpoint descriptor |
+| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/packages/fullmag-py/src/fullmag/model/couplings.py) | `class Coupling` | validated coupling record and `to_ir()` lowering |
+| [`packages/fullmag-py/src/fullmag/model/couplings.py`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/packages/fullmag-py/src/fullmag/model/couplings.py) | `class CouplingRegistry` | public `exchange`, `rkky`, and `interlayer_exchange` registry |
+| [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/packages/fullmag-py/src/fullmag/world.py) | `class StudyCouplingsHandle` | stage-first `study.couplings` facade |
+| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-ir/src/model.rs) | `CouplingIR` | canonical tagged coupling record |
+| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-ir/src/model.rs) | `CouplingKindIR` | canonical coupling-kind enum (`Exchange`, `Rkky`, `InterlayerExchange`) |
+| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-ir/src/model.rs) | `CouplingEndpointIR` | canonical region/surface endpoint IR enum |
+| [`crates/fullmag-plan/src/fdm.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-plan/src/fdm.rs) | `materialize_region_exchange_couplings` | FDM region-to-region exchange face materialization and capability gate |
+| [`crates/fullmag-engine/src/fdm/cpu/fields.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-engine/src/fdm/cpu/fields.rs) | `soa_fast_path_rejection_reason` | routes `exchange_faces` overrides to AoS CPU reference path |
+| [`crates/fullmag-ir/src/model.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-ir/src/model.rs) | `IecBindingIR` | Versioned request for a single surface operator and its optional spacer. |
+| [`crates/fullmag-plan/src/iec_spacer.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-plan/src/iec_spacer.rs) | `resolve` | Checks the nonmagnetic object and physical gap against the facing surfaces. |
+| [`crates/fullmag-plan/src/mtj.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-plan/src/mtj.rs) | `resolve_v3_pair_interface` | Validates magnetic body contacts, marker ownership and orientation. |
+| [`scripts/run_rkky_qualification.py`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/scripts/run_rkky_qualification.py) | `main` | Runs the CPU and GPU checks for constant and tabulated coupling. |
+| [`crates/fullmag-ir/src/iec_map.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-ir/src/iec_map.rs) | `IecThicknessMapIR` | Validate the spatial grid and interpolate local thickness. |
+| [`crates/fullmag-plan/src/iec_spatial.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-plan/src/iec_spatial.rs) | `resolve_spatial` | Sample each overlap or quadrature point and record the coefficient ranges. |
+| [`examples/rkky_ru_map.py`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/examples/rkky_ru_map.py) | `ru_map` | Set up a varying Ru spacer in a Py bilayer. |
+| [`crates/fullmag-ir/src/iec_table.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-ir/src/iec_table.rs) | `IecTableIR` | Validate one signed Ru series and resolve both coefficients and their bounds. |
+| [`packages/fullmag-py/src/fullmag/model/iec_table.py`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/packages/fullmag-py/src/fullmag/model/iec_table.py) | `snapshot_iec_table` | Copy and check a complete calibration in SI units. |
+| [`crates/fullmag-runner/tests/rkky_ab/table.rs`](https://github.com/MateuszZelent/fullmag/blob/15bcdaa1daca8451c7be52b375a597111db46562/crates/fullmag-runner/tests/rkky_ab/table.rs) | `suite` | Compare the native energy, field and torque with an independent angular reference. |

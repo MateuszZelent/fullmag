@@ -213,6 +213,9 @@ fn flatten_stack(
     for coupling in &stack.interlayer_couplings {
         let lo = coupling.lower_layer_index as usize;
         let hi = coupling.upper_layer_index as usize;
+        if !coupling.local_samples.is_empty() {
+            return Err(unsupported("BDMM requires laterally uniform IEC"));
+        }
         if !adjacent.contains(&(lo, hi))
             || !coupling.j1_j_per_m2.is_finite()
             || !coupling.j2_j_per_m2.is_finite()

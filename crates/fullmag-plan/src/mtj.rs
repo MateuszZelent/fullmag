@@ -2059,12 +2059,17 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                     continue;
                 }
                 seen_iec_pairs.insert(pair_key, coupling.coupling_id.clone());
-                let (j1, j2, spacer) = crate::iec_spacer::coefficients(
+                let (j1, j2, spacer, local_samples) = crate::iec_spacer::coefficients(
                     problem, coupling, &face_areas_m2, None,
+                    crate::iec_spatial::Interface::Fdm {
+                        layers: [&layers[lower_idx], &layers[upper_idx]],
+                        ids: [&lower_cell_ids, &upper_cell_ids],
+                    },
                 )?;
                 resolved
                     .interlayer_couplings
                     .push(ResolvedFdmInterlayerCouplingIR {
+                        local_samples,
                         spacer,
                         coupling_id: coupling.coupling_id.clone(),
                         lower_layer_index: lower_idx as u32,
@@ -3291,12 +3296,16 @@ pub fn resolve_fem_mtj_interfaces(
                         .iter()
                         .map(|p| p.area_m2)
                         .collect::<Vec<_>>();
-                    let (j1, j2, spacer) = crate::iec_spacer::coefficients(
+                    let (j1, j2, spacer, local_samples) = crate::iec_spacer::coefficients(
                         problem, coupling, &facet_areas_m2, Some((cert, &marker.marker_name)),
+                        crate::iec_spatial::Interface::Fem {
+                            mesh, minus: &minus_facet_nodes, plus: &plus_facet_nodes,
+                        },
                     )?;
                     resolved
                         .interlayer_couplings
                         .push(ResolvedFemInterlayerCouplingIR {
+                            local_samples,
                             spacer,
                             coupling_id: coupling.coupling_id.clone(),
                             marker_name: marker.marker_name.clone(),

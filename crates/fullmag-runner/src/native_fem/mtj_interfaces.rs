@@ -793,6 +793,11 @@ pub(super) fn session_key_signature(plan: &FemPlanIR) -> u64 {
         for c in &mtj.interlayer_couplings {
             mix(&mut h, c.j1_j_per_m2.to_bits());
             mix(&mut h, c.j2_j_per_m2.to_bits());
+            if let Some(map) = c.spacer.as_ref().and_then(|s| s.spatial.as_ref()) {
+                for b in map.map_sha256.bytes().chain(map.law_sha256.bytes()).chain(map.samples_sha256.bytes()) {
+                    mix(&mut h, u64::from(b));
+                }
+            }
             for area in &c.facet_areas_m2 {
                 mix(&mut h, area.to_bits());
             }
@@ -1068,14 +1073,28 @@ pub(super) fn configure_from_plan(
         reserved: 0,
     };
 
-    let rc = unsafe { ffi::fullmag_fem_mtj_configure_interfaces_v1(handle, &cfg) };
+    let terms = plan.mtj_interfaces.as_ref()
+        .map_or(&[][..], |m| m.interlayer_couplings.as_slice());
+    let samples = crate::iec_samples::pack(6, terms.iter().map(|c| (
+        c.facet_areas_m2.len(), c.j1_j_per_m2, c.j2_j_per_m2,
+        c.local_samples.as_slice(), c.spacer.as_ref(),
+    )))?;
+    let rc = unsafe {
+        if let Some(local) = &samples {
+            ffi::fullmag_fem_mtj_configure_interfaces_v2(
+                handle, &cfg, local.j1.len() as u64, local.j1.as_ptr(), local.j2.as_ptr(),
+            )
+        } else {
+            ffi::fullmag_fem_mtj_configure_interfaces_v1(handle, &cfg)
+        }
+    };
     if rc != ffi::FULLMAG_FEM_OK {
         let msg = unsafe {
             let err = ffi::fullmag_fem_backend_last_error(handle);
             if !err.is_null() {
                 CStr::from_ptr(err).to_string_lossy().to_string()
             } else {
-                "fullmag_fem_mtj_configure_interfaces_v1 failed".to_string()
+                "FEM MTJ interface configuration failed".to_string()
             }
         };
         return Err(RunError { message: msg });

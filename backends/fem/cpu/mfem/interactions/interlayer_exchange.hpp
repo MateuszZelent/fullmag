@@ -70,8 +70,8 @@ inline bool validate_mtj_abi_prefix_v1(
 struct InterlayerExchangeFacetPair {
     std::array<uint32_t, 3> minus_nodes{};
     std::array<uint32_t, 3> plus_nodes{};
-    double j1_j_per_m2 = 0.0;
-    double j2_j_per_m2 = 0.0;
+    std::array<double, 6> j1_j_per_m2{};
+    std::array<double, 6> j2_j_per_m2{};
     double area_m2 = 0.0;
 };
 
@@ -93,6 +93,7 @@ struct InterlayerExchangeRuntimeState {
     double energy_joules = 0.0;
     double max_field_apm = 0.0;
     uint64_t config_revision = 0;
+    uint64_t coefficient_fingerprint = 0;
 
     std::shared_ptr<MtjSharedGpuResources> gpu;
 };
@@ -119,7 +120,10 @@ bool configure_interlayer_exchange(
     const fullmag_fem_mtj_interlayer_coupling_desc_v1 *terms,
     uint64_t term_count,
     const std::vector<double> &ms_weighted_node_volumes,
-    std::string &error);
+    std::string &error,
+    uint64_t quadrature_count = 0u,
+    const double *quadrature_j1 = nullptr,
+    const double *quadrature_j2 = nullptr);
 
 bool compute_interlayer_exchange_field(
     Context &ctx,
