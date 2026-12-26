@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from dataclasses import replace as _dc_replace
+from enum import Enum
 import math
 import tempfile
 from pathlib import Path
@@ -1535,11 +1536,45 @@ def _surface_preview_to_mesh_data(preview: dict[str, object]) -> MeshData:
     )
 
 
+class _GeometryOrderDefault(Enum):
+    FROM_HINTS = "from_hints"
+
+
+_GeometryOrderInput = GeometryOrder | _GeometryOrderDefault
+
+
+def _asset_geometry_request(
+    hints: FEM, order: _GeometryOrderInput,
+) -> tuple[_GeometryOrderInput, dict[str, GeometryOrder]]:
+    """Reconcile FEM hints and the optional keyword before meshing.
+
+    An omitted order preserves legacy generator calls and any saved coordinate
+    map. Explicit linear uses the same generator defaults but rejects saved
+    quadratic maps. A supplied keyword must be a valid order, including when
+    the hints already specify one.
+    """
+    if isinstance(order, _GeometryOrderDefault):
+        if hints.geometry_order is None:
+            return order, {}
+        order = hints.geometry_order
+    options = geometry_order_options(order)
+    if hints.geometry_order is not None and order != hints.geometry_order:
+        raise ValueError(
+            f"geometry_order={order!r} conflicts with FEM.geometry_order={hints.geometry_order!r}"
+        )
+    return order, options
+
+
+def _check_linear_geometry(mesh: MeshData, order: _GeometryOrderInput) -> None:
+    if order == "linear" and mesh.quadratic_geometry is not None:
+        raise ValueError("Mesh geometry conflicts with fem_geometry_order='linear'")
+
+
 def realize_fem_mesh_asset(
     geometry: Geometry,
     hints: FEM,
     *,
-    geometry_order: GeometryOrder = "linear",
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,
@@ -1552,6 +1587,9 @@ def realize_fem_mesh_asset(
     The effective ``hmax`` and ``order`` are determined by
     :func:`resolve_object_preview_target` which implements the standard
     precedence chain: recipe > per_geometry > default_mesh > FEM.
+
+    If supplied, ``geometry_order`` must agree with any ``FEM.geometry_order``.
+    With neither set, retain legacy generator defaults and saved coordinates.
     """
     if study_universe is not None:
         # This API is the standalone object/surface preview path.  Accepting a
@@ -1563,7 +1601,7 @@ def realize_fem_mesh_asset(
             "realize_fem_domain_mesh_asset_from_components for a solver mesh "
             "with an airbox/study universe"
         )
-    geometry_options = geometry_order_options(geometry_order)
+    geometry_order, geometry_options = _asset_geometry_request(hints, geometry_order)
     _validate_per_object_recipe_operations(per_object_recipes)
 
     target = resolve_object_preview_target(
@@ -1643,6 +1681,7 @@ def realize_fem_mesh_asset(
             **geometry_options,
         )
 
+    _check_linear_geometry(mesh, geometry_order)
     if mesh.n_elements == 0:
         raise ValueError(
             f"FEM mesh for '{geometry.geometry_name}' contains 0 tetrahedral elements. "
@@ -2722,13 +2761,14 @@ def realize_fem_domain_mesh_asset(
     geometries: list[Geometry],
     hints: FEM,
     *,
-    geometry_order: GeometryOrder = "linear",
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,
     assembly_policy: SharedMeshAssemblyPolicy | None = None,
     object_regions: list[dict[str, object]] | None = None,
 ) -> tuple[MeshData, list[dict[str, object]]]:
+    """Build a shared mesh using the geometry order contract of :func:`realize_fem_mesh_asset`."""
     mesh, region_markers, _report = _realize_fem_domain_mesh_asset_from_components_impl(
         geometries,
         hints,
@@ -3272,7 +3312,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     geometries: list[Geometry],
     hints: FEM,
     *,
-    geometry_order: GeometryOrder = "linear",
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,
@@ -3293,7 +3333,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
     The legacy linear route may retry using STL. An explicit CAD geometry
     request must never replace a failed OCC projection with a faceted mesh.
     """
-    geometry_options = geometry_order_options(geometry_order)
+    geometry_order, geometry_options = _asset_geometry_request(hints, geometry_order)
     if not geometries:
         raise ValueError("shared FEM domain mesh requires at least one geometry")
     # Do this before study-universe resolution or any cache/Gmsh work.  A
@@ -3325,6 +3365,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
         )
 
     if frozen_payload is not None:
+        _check_linear_geometry(frozen_payload.mesh, geometry_order)
         air_mesh_source = _frozen_magnetic_submesh_air_mesh_source(mesh_workflow)
         if geometry_options and air_mesh_source is None:
             raise ValueError(
@@ -3343,6 +3384,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             )
         else:
             air_mesh = MeshData.load(Path(air_mesh_source).expanduser())
+        _check_linear_geometry(air_mesh, geometry_order)
         if geometry_order == "quadratic" and (
             frozen_payload.mesh.quadratic_geometry is None or air_mesh.quadratic_geometry is None
         ):
@@ -4743,6 +4785,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
 
     latest_mesh_phase = "postprocessing"
     try:
+        _check_linear_geometry(mesh, geometry_order)
         emit_progress_event(
             {
                 "kind": "mesh_build_phase",
@@ -5030,7 +5073,7 @@ def realize_fem_domain_mesh_asset_from_components(
     geometries: list[Geometry],
     hints: FEM,
     *,
-    geometry_order: GeometryOrder = "linear",
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,
@@ -5042,6 +5085,7 @@ def realize_fem_domain_mesh_asset_from_components(
     spacer_kinds_by_pair: Mapping[tuple[str, str], str] | None = None,
     vcma_interface_hints: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[MeshData, list[dict[str, object]]]:
+    """Build a shared mesh using the geometry order contract of :func:`realize_fem_mesh_asset`."""
     mesh, region_markers, _report = _realize_fem_domain_mesh_asset_from_components_impl(
         geometries,
         hints,
@@ -5064,7 +5108,7 @@ def realize_fem_domain_mesh_asset_from_components_with_report(
     geometries: list[Geometry],
     hints: FEM,
     *,
-    geometry_order: GeometryOrder = "linear",
+    geometry_order: _GeometryOrderInput = _GeometryOrderDefault.FROM_HINTS,
     study_universe: Mapping[str, object] | None = None,
     mesh_workflow: Mapping[str, object] | None = None,
     per_object_recipes: dict[str, PerObjectMeshRecipe] | None = None,

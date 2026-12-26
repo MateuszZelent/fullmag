@@ -2112,6 +2112,15 @@ topologii periodycznej i zakrzywionych elementów wymagają błędu.
 
 Użytkownik ustawia parametr przed etapami badania. Parametry `fem_geometry_order` i `fem_magnetization_order`
 można zmieniać niezależnie. Brak wyboru zachowuje dotychczasowe zachowanie.
+
+W wywołaniach budowy siatki obiektu i wspólnej domeny parametr
+`FEM.geometry_order` obowiązuje także przy pominięciu argumentu
+`geometry_order`. Sprzeczne wartości przerywają budowę przed uruchomieniem
+generatora. Przy braku obu ustawień gotowa siatka zachowuje swoją mapę.
+Jawny wybór `linear` i zapisana mapa kwadratowa w materiale lub w powietrzu
+oznaczają konflikt. Warunek dotyczy także zamrożonej siatki magnetyka.
+Obejmują go testy `test_asset_*` w `test_gmsh_quadratic.py`.
+
 Zapis wyboru w `problem_meta.runtime_metadata.mesh_workflow.fem.geometry_order`
 określa żądanie przebudowy. Pole siatki `quadratic_geometry` określa
 faktyczne odwzorowanie. Sam wybór rzędu geometrii nie kwalifikuje solvera.
@@ -2495,6 +2504,7 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-cuda-fields | `backends/fem/gpu/cuda/exchange/mapped_exchange.cpp` | `apply` | Obliczenie pola i energii | FEM GPU | `fem_cuda_mapped_exchange_contract` |
 | tet10-report-volume | `packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py` | `_build_mesh_statistics_report` | Miary i zewnętrzne ściany po końcowej klasyfikacji | Python / FEM | `test_quadratic_measures_and_exterior_incidence` |
 | tet10-report-lookup | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh_cell_geometry.rs` | `cell_geometry` | Odczyt miary geometrycznej z punktów Lagrange’a | Python / FEM | `curved_volume_and_histogram_use_the_same_geometry` |
+| tet10-asset-choice | `packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py` | `_asset_geometry_request` | Zgodność żądania geometrii obiektu i domeny z ustawieniami FEM | FEM CPU/GPU geometry input | `test_asset_hints_reach_every_shared_occ_entry_point` |
 | tet10-poisson-guard | `backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp` | `mapped_dg0_stationarity` | Zakres pomiaru normy reszty DG0 i przywrócenie poprzedniego żądania | FEM CPU | `curved_cpu_admission_contract` |
 | tet10-poisson-norm | `backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp` | `solve_demag_poisson_hypre` | Wyznaczenie normy reszty rozwiązania bieżącego zadania | FEM CPU | `curved_cpu_admission_contract` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |

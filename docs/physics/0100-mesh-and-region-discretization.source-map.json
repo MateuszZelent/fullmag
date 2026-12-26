@@ -2984,6 +2984,13 @@
       "symbol": "solve_demag_poisson_hypre",
       "responsibility": "Wyznaczenie normy reszty rozwiązania bieżącego zadania",
       "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-asset-choice",
+      "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
+      "symbol": "_asset_geometry_request",
+      "responsibility": "Zgodność żądania geometrii obiektu i domeny z ustawieniami FEM",
+      "backend": "FEM CPU/GPU geometry input"
     }
   ],
   "public_api": {

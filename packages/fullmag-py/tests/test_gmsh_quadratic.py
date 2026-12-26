@@ -5,12 +5,13 @@ from __future__ import annotations
 import importlib.util
 import unittest
 from dataclasses import replace
-from itertools import combinations
+from itertools import combinations, permutations
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 
+from fullmag.meshing import asset_pipeline as assets
 from fullmag.meshing._gmsh_extraction import _extract_mesh_data
 from fullmag.meshing._gmsh_generators import (
     generate_mesh, generate_mesh_from_file, generate_shared_domain_mesh_from_components,
@@ -343,6 +344,92 @@ class TestGmshQuadratic(unittest.TestCase):
         for edge, point in zip(mesh.quadratic_geometry.edges, mesh.quadratic_geometry.points_m):
             expected = gmsh.points[gmsh.edge_tags[tuple(edge)]] * scale + offset
             np.testing.assert_array_equal(point, expected)
+
+    def test_asset_hints_reach_every_shared_occ_entry_point(self):
+        for build in (
+            assets.realize_fem_domain_mesh_asset,
+            assets.realize_fem_domain_mesh_asset_from_components,
+            realize_fem_domain_mesh_asset_from_components_with_report,
+        ):
+            for order in ("auto", "quadratic"):
+                with self.subTest(build=build.__name__, order=order), patch(
+                    "fullmag.meshing._gmsh_occ.generate_shared_domain_mesh_via_occ",
+                    side_effect=ValueError("rejected Tet10"),
+                ) as occ, patch.object(assets, "_import_trimesh") as stl:
+                    with self.assertRaisesRegex(ValueError, "rejected Tet10"):
+                        build(
+                            [Cylinder(2e-7, 5e-7, name="body")],
+                            FEM(order=1, hmax=1e-7, geometry_order=order),
+                            study_universe=dict(mode="manual", size=[3e-6] * 3, airbox_hmax=4e-7),
+                        )
+                    self.assertEqual(occ.call_args.kwargs["geometry_order"], order)
+                    stl.assert_not_called()
+
+    def test_asset_preview_resolves_geometry_without_changing_legacy_calls(self):
+        body = Box((1e-6,) * 3, name="body")
+        flat = linear_mesh()
+        mapped = replace(
+            flat, quadratic_geometry=occ_quadratic_candidate(FakeGmsh(), flat, scale_to_m=1e-6),
+        )
+        for hint, kwargs, expected in (
+            (None, {}, None),
+            ("linear", {}, None),
+            (None, {"geometry_order": "linear"}, None),
+            ("auto", {}, "auto"),
+            ("quadratic", {}, "quadratic"),
+            ("auto", {"geometry_order": "auto"}, "auto"),
+            (None, {"geometry_order": "quadratic"}, "quadratic"),
+        ):
+            with self.subTest(hint=hint, kwargs=kwargs), patch.object(
+                assets, "generate_mesh", return_value=mapped if expected else flat,
+            ) as generate, patch.object(assets, "build_surface_preview_payload", return_value=None):
+                hints = FEM(order=1, hmax=1e-7, geometry_order=hint)
+                assets.realize_fem_mesh_asset(body, hints, **kwargs)
+                if expected is None:
+                    self.assertNotIn("geometry_order", generate.call_args.kwargs)
+                else:
+                    self.assertEqual(generate.call_args.kwargs["geometry_order"], expected)
+
+    def test_asset_geometry_conflicts_fail_before_generation(self):
+        body = Box((1e-6,) * 3)
+        for hint, order in permutations(("linear", "auto", "quadratic"), 2):
+            hints = FEM(order=1, hmax=1e-7, geometry_order=hint)
+            with self.subTest(hint=hint, order=order), patch.object(assets, "generate_mesh") as generate:
+                with self.assertRaisesRegex(ValueError, "conflicts with FEM.geometry_order"):
+                    assets.realize_fem_mesh_asset(body, hints, geometry_order=order)
+                with self.assertRaisesRegex(ValueError, "conflicts with FEM.geometry_order"):
+                    assets.realize_fem_domain_mesh_asset([body], hints, geometry_order=order)
+                generate.assert_not_called()
+        for order in ("", None, "P2"):
+            with self.subTest(order=order), self.assertRaisesRegex(ValueError, "geometry_order"):
+                assets.realize_fem_mesh_asset(body, FEM(order=1, hmax=1e-7), geometry_order=order)
+
+    def test_asset_saved_map_distinguishes_unset_from_explicit_linear(self):
+        mesh = linear_mesh()
+        curved = replace(
+            mesh, quadratic_geometry=occ_quadratic_candidate(FakeGmsh(), mesh, scale_to_m=1e-6),
+        )
+        body = Box((1e-6,) * 3)
+        legacy = FEM(order=1, hmax=1e-7, mesh="saved.npz")
+        linear = replace(legacy, geometry_order="linear")
+        with patch.object(MeshData, "load", return_value=curved), patch.object(
+            assets, "build_surface_preview_payload", return_value=None,
+        ):
+            self.assertIsNotNone(assets.realize_fem_mesh_asset(body, legacy).quadratic_geometry)
+            for hints, kwargs in ((linear, {}), (legacy, {"geometry_order": "linear"})):
+                with self.assertRaisesRegex(ValueError, "conflicts with fem_geometry_order"):
+                    assets.realize_fem_mesh_asset(body, hints, **kwargs)
+        workflow = {"frozen_magnetic_submesh_source": {"air_mesh_source": "air.npz"}}
+        for magnet, air in ((mesh, curved), (curved, mesh)):
+            with self.subTest(curved_air=air is curved), patch.object(
+                assets, "_validate_domain_mesh_workflow", return_value=SimpleNamespace(mesh=magnet),
+            ), patch.object(MeshData, "load", return_value=air):
+                with self.assertRaisesRegex(ValueError, "conflicts with fem_geometry_order"):
+                    assets.realize_fem_domain_mesh_asset(
+                        [body], FEM(order=1, hmax=1e-7, geometry_order="linear"),
+                        study_universe=dict(mode="manual", size=[3e-6] * 3, airbox_hmax=4e-7),
+                        mesh_workflow=workflow,
+                    )
 
     def test_curved_occ_failure_cannot_retry_with_stl(self):
         for order, field_order in (("auto", 1), ("quadratic", 2)):
