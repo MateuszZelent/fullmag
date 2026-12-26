@@ -82,6 +82,7 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/integrators/multilayer_heun.cu
         gpu/cuda/integrators/multilayer_explicit_rk.cu
         gpu/cuda/observables/mtj_observables.cu
+        gpu/cuda/demag/distributed_fft.cu
         gpu/cuda/demag/multilayer_convolution.cu
         gpu/cuda/demag/newell_gpu_fp64.cu
         gpu/cuda/demag/newell_gpu_fp32.cu
@@ -1259,6 +1260,12 @@ if(FULLMAG_ENABLE_CUDA)
     target_link_libraries(endpoint_cache_cuda_runtime PRIVATE fullmag_fdm)
     add_test(NAME fdm_endpoint_cache_cuda_runtime
         COMMAND endpoint_cache_cuda_runtime)
+
+    add_executable(fdm_distributed_demag_fft_runtime
+        tests/distributed_demag_fft_runtime.cpp)
+    target_link_libraries(fdm_distributed_demag_fft_runtime PRIVATE fullmag_fdm)
+    add_test(NAME fdm_distributed_demag_fft_runtime
+        COMMAND fdm_distributed_demag_fft_runtime)
 
     add_executable(fdm_stats_dt_cuda_runtime_contract
         tests/stats_dt_cuda_runtime.cpp)
