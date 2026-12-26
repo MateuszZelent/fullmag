@@ -543,6 +543,17 @@ prekondycjonera również wymagała mnożenia przez węzłowe $M_s V$.
 Wariant z macierzą spójną zachowuje działanie pełnej macierzy.
 Test porównuje wynik obu implementacji przy oryginalnej tolerancji.
 
+**Znoszenie pola IEC w FDM.** Przy $J_1=-J_2=0{,}2$ mJ/m² i kącie
+$60^\circ$ pochodna $J_1+2J_2c$ powinna zniknąć. W teście $c$ jest jednak
+najbliższą liczbą FP64 powyżej $1/2$. Przy $M_s=10^6$ A/m i $t=4$ nm
+oddzielne zaokrąglenia mnożenia i dodawania dały
+$-1{,}078476\cdot10^{-11}$ A/m. Jedno zaokrąglenie FMA dało
+$-8{,}834874\cdot10^{-12}$ A/m, zgodnie z niezależnym obliczeniem
+$-2J_1(c-1/2)/(\mu_0 M_s t)$. Dla iloczynu skalarnego i pochodnej
+FDM stosuje tę samą kolejność działań na CPU i CUDA. Test obejmuje
+$1/2$ i sąsiednie liczby FP64. Kontrola sumy pól zachowuje próg
+64 epsilonów maszynowych pomnożonych przez skalę składników.
+
 [Mapa zweryfikowanych źródeł](review-source-map.json) obejmuje bieżące
 deklaracje, kod numeryczny, warstwę aplikacji i testy. Dawne
 [odsyłacze do kodu](../Fullmag-RKKY.source-map.json) wskazują stan z dnia

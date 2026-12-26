@@ -89,8 +89,10 @@ __global__ void multilayer_mtj_iec_field_kernel(
         const double p0 = static_cast<double>(pmx[pc]);
         const double p1 = static_cast<double>(pmy[pc]);
         const double p2 = static_cast<double>(pmz[pc]);
-        const double m_dot = m0 * p0 + m1 * p1 + m2 * p2;
-        const double scale = areas[e] * (j1s[e] + 2.0 * j2s[e] * m_dot) * cell_inv_mu0_ms_vol;
+        // Preserve the host evaluation order even when J1 and 2 J2 c cancel.
+        const double m_dot = __fma_rn(m2, p2, __fma_rn(m1, p1, m0 * p0));
+        const double derivative = __fma_rn(2.0 * j2s[e], m_dot, j1s[e]);
+        const double scale = areas[e] * derivative * cell_inv_mu0_ms_vol;
         acc_x += scale * p0;
         acc_y += scale * p1;
         acc_z += scale * p2;
@@ -132,10 +134,10 @@ __global__ void multilayer_mtj_iec_energy_partials_kernel(
         if ((mask_l && mask_l[cl] == 0) || (mask_u && mask_u[cu] == 0)) {
             continue;
         }
-        const double m_dot =
-            static_cast<double>(ml_x[cl]) * static_cast<double>(mu_x[cu]) +
-            static_cast<double>(ml_y[cl]) * static_cast<double>(mu_y[cu]) +
-            static_cast<double>(ml_z[cl]) * static_cast<double>(mu_z[cu]);
+        const double m_dot = __fma_rn(
+            ml_z[cl], mu_z[cu],
+            __fma_rn(ml_y[cl], mu_y[cu],
+                     static_cast<double>(ml_x[cl]) * static_cast<double>(mu_x[cu])));
         const double j1 = pair_j1 ? pair_j1[p] : scalar_j1;
         const double j2 = pair_j2 ? pair_j2[p] : scalar_j2;
         sum += -face_areas[p] * (j1 * m_dot + j2 * m_dot * m_dot);
