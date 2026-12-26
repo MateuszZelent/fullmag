@@ -19,6 +19,12 @@ import {
 } from "../magneticTexturesModel";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
 
+function parseFiniteNumber(raw: string, fallback: number): number {
+  if (raw.trim().length === 0) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
   const analysisContext = useAnalysisContextStore();
   const cfg = useMagneticTexturesSelector((s) => s.classifierConfig);
@@ -88,11 +94,12 @@ function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
               className="fm-magtex-input"
               style={{ inlineSize: "64px" }}
               value={Number((cfg.rMinM * 1e9).toFixed(1))}
-              onChange={(e) =>
+              onChange={(e) => {
+                const nm = parseFiniteNumber(e.target.value, cfg.rMinM * 1e9);
                 magneticTexturesStore.patchClassifierConfig({
-                  rMinM: Math.max(0, Number(e.target.value)) * 1e-9,
-                })
-              }
+                  rMinM: Math.max(0, nm) * 1e-9,
+                });
+              }}
             />
             <input
               type="number"
@@ -100,11 +107,12 @@ function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
               style={{ inlineSize: "64px" }}
               aria-label="R_max in nanometers"
               value={Number((cfg.rMaxM * 1e9).toFixed(1))}
-              onChange={(e) =>
+              onChange={(e) => {
+                const nm = parseFiniteNumber(e.target.value, cfg.rMaxM * 1e9);
                 magneticTexturesStore.patchClassifierConfig({
-                  rMaxM: Math.max(10, Number(e.target.value)) * 1e-9,
-                })
-              }
+                  rMaxM: Math.max(10, nm) * 1e-9,
+                });
+              }}
             />
           </div>
         </div>
@@ -119,11 +127,12 @@ function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
             className="fm-magtex-input"
             style={{ inlineSize: "68px" }}
             value={cfg.mMax}
-            onChange={(e) =>
+            onChange={(e) => {
+              const val = parseFiniteNumber(e.target.value, cfg.mMax);
               magneticTexturesStore.patchClassifierConfig({
-                mMax: Math.max(2, Math.min(16, Math.trunc(Number(e.target.value)))),
-              })
-            }
+                mMax: Math.max(2, Math.min(16, Math.trunc(val))),
+              });
+            }}
           />
         </div>
 
@@ -138,11 +147,12 @@ function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
               className="fm-magtex-input"
               style={{ inlineSize: "64px" }}
               value={cfg.nR}
-              onChange={(e) =>
+              onChange={(e) => {
+                const val = parseFiniteNumber(e.target.value, cfg.nR);
                 magneticTexturesStore.patchClassifierConfig({
-                  nR: Math.max(24, Math.min(256, Math.trunc(Number(e.target.value)))),
-                })
-              }
+                  nR: Math.max(24, Math.min(256, Math.trunc(val))),
+                });
+              }}
             />
             <input
               type="number"
@@ -152,11 +162,12 @@ function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
               style={{ inlineSize: "64px" }}
               aria-label="Azimuthal grid N_phi"
               value={cfg.nPhi}
-              onChange={(e) =>
+              onChange={(e) => {
+                const val = parseFiniteNumber(e.target.value, cfg.nPhi);
                 magneticTexturesStore.patchClassifierConfig({
-                  nPhi: Math.max(32, Math.min(512, Math.trunc(Number(e.target.value)))),
-                })
-              }
+                  nPhi: Math.max(32, Math.min(512, Math.trunc(val))),
+                });
+              }}
             />
           </div>
         </div>
@@ -193,11 +204,12 @@ function DynamicsRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             className="fm-magtex-input"
             style={{ inlineSize: "68px" }}
             value={cfg.savgolWindow}
-            onChange={(e) =>
+            onChange={(e) => {
+              const val = parseFiniteNumber(e.target.value, cfg.savgolWindow);
               magneticTexturesStore.patchDynamicsConfig({
-                savgolWindow: Math.max(5, Number(e.target.value) | 1),
-              })
-            }
+                savgolWindow: Math.max(5, Math.trunc(val) | 1),
+              });
+            }}
           />
         </div>
 
@@ -218,11 +230,12 @@ function DynamicsRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
             id="magtex-welch-len"
             className="fm-magtex-select"
             value={cfg.welchSegmentLength}
-            onChange={(e) =>
+            onChange={(e) => {
+              const val = parseFiniteNumber(e.target.value, cfg.welchSegmentLength);
               magneticTexturesStore.patchDynamicsConfig({
-                welchSegmentLength: Number(e.target.value),
-              })
-            }
+                welchSegmentLength: Math.trunc(val),
+              });
+            }}
           >
             <option value={128}>128 samples</option>
             <option value={256}>256 samples</option>

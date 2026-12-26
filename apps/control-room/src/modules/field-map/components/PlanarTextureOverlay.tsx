@@ -137,7 +137,7 @@ export function PlanarTextureOverlay({
         ) : null}
 
         {/* Disjoint PBC-safe & gap-safe track polylines */}
-        {model.trackSegments.map((seg, idx) => {
+        {model.trackSegments.map((seg) => {
           if (seg.pointsUvM.length < 2) return null;
           const pts = seg.pointsUvM
             .map(([u, v]) => {
@@ -150,7 +150,7 @@ export function PlanarTextureOverlay({
               data-texture-segment={seg.segmentId}
               data-track-id={seg.trackId}
               fill="none"
-              key={`${seg.segmentId}-${idx}`}
+              key={`${seg.trackId}:${seg.segmentId}:${pts.slice(0, 32)}`}
               points={pts}
               stroke={polarityStrokeVar(seg.polarity, seg.selected)}
               strokeWidth={seg.selected ? 2.2 : 1.5}

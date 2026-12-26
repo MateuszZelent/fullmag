@@ -911,8 +911,10 @@ export function ModesDomainView(): JSX.Element {
                       </tr>
                     </thead>
                     <tbody>
-                      {spectroscopy.bicoherence.detected_channels.map((ch, idx) => (
-                        <tr key={idx}>
+                      {spectroscopy.bicoherence.detected_channels.map((ch) => (
+                        <tr
+                          key={`3ms-${ch.f_pump_hz}-${ch.f_1_hz}-${ch.f_2_hz}-${ch.m_1 ?? "na"}-${ch.m_2 ?? "na"}`}
+                        >
                           <th scope="row">{(ch.f_pump_hz * 1e-9).toFixed(2)}</th>
                           <td className="fm-magtex-mono">
                             {(ch.f_1_hz * 1e-9).toFixed(2)} + {(ch.f_2_hz * 1e-9).toFixed(2)}

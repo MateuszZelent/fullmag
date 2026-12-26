@@ -447,8 +447,9 @@ export function LatticeDomainView(): JSX.Element {
                 {lattice.structureFactorS.map((sVal, idx) => {
                   const kx = (lattice.structureFactorKxRadPerM[idx] ?? 0) * 1e-6;
                   const ky = (lattice.structureFactorKyRadPerM[idx] ?? 0) * 1e-6;
+                  const peakKey = `bragg-${kx.toFixed(4)}-${ky.toFixed(4)}-${sVal.toFixed(4)}`;
                   return (
-                    <tr key={idx}>
+                    <tr key={peakKey}>
                       <th scope="row">G_{idx + 1}</th>
                       <td className="fm-magtex-mono">{kx.toFixed(2)}</td>
                       <td className="fm-magtex-mono">{ky.toFixed(2)}</td>
