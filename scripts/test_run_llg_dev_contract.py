@@ -9,7 +9,10 @@ import pytest
 import run_llg_dev_contract as driver
 
 
-@pytest.mark.parametrize("failure", [None, "fdm_llg_time_policy_contract", "cpu", "gpu", "parity"])
+@pytest.mark.parametrize("failure", [
+    None, "fdm_llg_time_policy_contract", "fdm_p0_audit_regression_cuda_runtime",
+    "fem_tier2_spin_transport_contract", "cpu", "gpu", "parity",
+])
 def test_managed_llg_requires_all_suites_and_both_lanes(monkeypatch, tmp_path, failure):
     snapshot = "b" * 64
     for family in ("fdm", "fem"):

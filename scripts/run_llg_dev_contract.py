@@ -14,6 +14,7 @@ FDM_TARGETS = (
     "fdm_llg_time_policy_contract",
     "fdm_fsal_retry_transaction_contract",
     "thermal_brown_contract",
+    "fdm_p0_audit_regression_cuda_runtime",
 )
 FEM_TARGETS = (
     "fem_adaptive_dt_contract",
@@ -21,6 +22,7 @@ FEM_TARGETS = (
     "fem_thermal_brown_contract",
     "fem_llg_rhs_contract",
     "fem_rk_explicit_contract",
+    "fem_tier2_spin_transport_contract",
     "fem_snapshot_contract",
     "fem_source_facade_cuda_kernels_contract",
     "fem_rk_transaction_fault_injection_contract",
