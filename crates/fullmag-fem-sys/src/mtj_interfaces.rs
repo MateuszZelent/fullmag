@@ -234,6 +234,14 @@ extern "C" {
         config: *const fullmag_fem_mtj_interfaces_config_v1,
     ) -> c_int;
 
+    pub fn fullmag_fem_mtj_configure_interfaces_v2(
+        handle: *mut fullmag_fem_backend,
+        config: *const fullmag_fem_mtj_interfaces_config_v1,
+        iec_quadrature_count: u64,
+        iec_j1_j_per_m2: *const f64,
+        iec_j2_j_per_m2: *const f64,
+    ) -> c_int;
+
     pub fn fullmag_fem_mtj_set_barrier_voltage_view_v1(
         handle: *mut fullmag_fem_backend,
         view: *const fullmag_fem_mtj_barrier_voltage_view_v1,

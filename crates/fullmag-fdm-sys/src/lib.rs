@@ -2682,6 +2682,19 @@ extern "C" {
         ipma_count: u32,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_set_multilayer_mtj_v2(
+        handle: *mut fullmag_fdm_backend,
+        iecs: *const fullmag_fdm_mtj_iec_desc_v1,
+        iec_count: u32,
+        ebs: *const fullmag_fdm_mtj_eb_desc_v1,
+        eb_count: u32,
+        ipmas: *const fullmag_fdm_mtj_ipma_desc_v1,
+        ipma_count: u32,
+        iec_pair_count: u64,
+        iec_j1_j_per_m2: *const f64,
+        iec_j2_j_per_m2: *const f64,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_set_multilayer_mtj_transport_v1(
         handle: *mut fullmag_fdm_backend,
         desc: *const fullmag_fdm_mtj_transport_stack_desc_v1,

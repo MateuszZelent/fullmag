@@ -242,6 +242,7 @@ fn physical_spacer() -> ProblemIR {
             version: "constant_iec.v1".into(),
             requested_kind: "rkky".into(),
             spacer: Some(IecSpacerIR {
+                thickness_map: None,
                 object_id: "physical_ru".into(),
                 material: "Ru".into(),
                 thickness_m: Some(0.825e-9),

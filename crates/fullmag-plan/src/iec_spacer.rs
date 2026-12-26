@@ -109,17 +109,30 @@ pub(super) fn coefficients(
     coupling: &CouplingIR,
     areas: &[f64],
     fem: Option<Certificate<'_>>,
-) -> Result<(f64, f64, Option<ResolvedIecSpacerIR>), PlanError> {
-    let spacer = resolve(problem, coupling, areas, fem)?;
+    interface: crate::iec_spatial::Interface<'_>,
+) -> Result<(f64, f64, Option<ResolvedIecSpacerIR>, Vec<fullmag_ir::IecSampleIR>), PlanError> {
+    let mut spacer = resolve(problem, coupling, areas, fem)?;
+    if let CouplingParametersIR::InterlayerExchangeTable { binding, law } = &coupling.parameters {
+        if let Some(map) = binding.spacer.as_ref().and_then(|s| s.thickness_map.as_ref()) {
+            let (summary, samples) = crate::iec_spatial::resolve_spatial(law, map, interface)
+                .map_err(|why| PlanError { reasons: vec![format!("IEC '{}': {why}", coupling.coupling_id)] })?;
+            let physical = spacer.as_mut().ok_or_else(|| PlanError {
+                reasons: vec!["local IEC requires a physical Ru volume".into()],
+            })?;
+            physical.spatial = Some(summary);
+            // The local carrier replaces both scalar constants, even for an all-zero law.
+            return Ok((0., 0., spacer, samples));
+        }
+    }
     match (
         &coupling.parameters,
         spacer.as_ref().and_then(|s| s.table.as_ref()),
     ) {
         (CouplingParametersIR::InterlayerExchange { j1, j2, .. }, None) => {
-            Ok((*j1, j2.unwrap_or(0.), spacer))
+            Ok((*j1, j2.unwrap_or(0.), spacer, Vec::new()))
         }
         (CouplingParametersIR::InterlayerExchangeTable { .. }, Some(t)) => {
-            Ok((t.j1_j_per_m2, t.j2_j_per_m2, spacer))
+            Ok((t.j1_j_per_m2, t.j2_j_per_m2, spacer, Vec::new()))
         }
         _ => Err(PlanError {
             reasons: vec![format!(
@@ -278,8 +291,10 @@ pub(super) fn resolve(
     } else {
         0
     };
-    let table = table.map(|law| law.resolve(d)).transpose().map_err(err)?;
+    let table = table.filter(|_| spacer.thickness_map.is_none())
+        .map(|law| law.resolve(d)).transpose().map_err(err)?;
     Ok(Some(ResolvedIecSpacerIR {
+        spatial: None,
         table,
         object_id: obj.object_id.clone(),
         geometry_id: obj.geometry_id.clone(),
