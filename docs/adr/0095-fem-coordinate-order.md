@@ -57,6 +57,19 @@ brak obsługi zamiast pokazywać przybliżony widok jako wynik. Wycofanie zmiany
 wymaga zachowania odczytu nowych projektów i odmowy wznowienia na niezgodnym
 runtime. Zmiana geometrii unieważnia stary stan równowagi dla kolejnego Solve.
 
+### Zapis dużej siatki w obu profilach projektu
+
+Jeżeli migawka przekracza 16 MiB, zapis przenosi rozpoznane tablice FEM
+od 64 KiB do obiektów CAS. Powtarzające się tablice o identycznych bajtach
+JSON mają jeden obiekt. Rekord `fullmag.fem_snapshot_array.v1` zawiera typ,
+odcisk SHA-256, liczbę bajtów i liczbę wierszy. Otwarcie projektu weryfikuje
+te informacje przed odtworzeniem tablic. Aplikacja zachowuje limit 16 MiB
+dokumentu sterującego oraz odmawia zapisu lub odczytu po przekroczeniu
+256 MiB na tablicę, 512 MiB na rozwiniętą migawkę lub 67 108 864 wartości
+w wydzielonych tablicach z uwzględnieniem powtórzeń. Archiwa z takim
+rekordem wymagają czytnika obsługującego ten schemat. Drobne migawki
+pozostają czytelne w dotychczasowym formacie.
+
 ## Walidacja
 
 1. Zweryfikować niezależność obu rzędów, skrypt, scenę, Inspector, zmianę

@@ -92,7 +92,8 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
 
         scope = 'woodpile-quadratic-geometry-rust'
         commands = authoring.WOODPILE_COMMANDS[scope]
-        ir, runner, scene, plan, api = commands
+        ir, runner, session, scene, plan, api = commands
+        self.assertIn('fullmag-session', session)
         self.assertIn('fullmag-authoring', scene)
         self.assertIn('fullmag-plan', plan)
         self.assertIn('fullmag-api', api)

@@ -3634,7 +3634,7 @@ pub(crate) async fn export_session_with_context(
         };
         Some((run_manifest, crate::session::current_artifact_dir(&snapshot)))
     };
-    let docs = if req.accepted_run.is_some() {
+    let mut docs = if req.accepted_run.is_some() {
         historical_project_documents(&snapshot, script)?
     } else {
         collect_project_documents(&state, &snapshot, req.ui_state.as_ref(), script, req.profile).await?
@@ -3661,6 +3661,12 @@ pub(crate) async fn export_session_with_context(
     let _transaction = store
         .write_transaction()
         .map_err(|error| ApiError::conflict(error.to_string()))?;
+    // Keep these objects pinned through both publication paths and all profiles.
+    let mut mesh_pins = store.cas().pin_scope();
+    if let Some(bytes) = docs.get_mut("current_live_snapshot.json") {
+        fullmag_session::fms::compact_fem_snapshot(bytes, &mut mesh_pins)
+            .map_err(|error| ApiError::internal(format!("staging FEM snapshot: {error}")))?;
+    }
     if export_profile.include_artifacts() && accepted_capture.is_none() {
         let (run_manifest, artifact_source) = run_capture.as_ref().ok_or_else(|| {
             ApiError::conflict("solved session export requires an active run artifact directory")
@@ -3869,7 +3875,7 @@ fn inspect_session_archive_from_reader<R: std::io::Read + std::io::Seek>(
     let mut inspection = staged.inspection.clone();
     if staged.session.accepted_provenance_ref.is_some() {
         let snapshot_bytes = staged
-            .read_document("project/current_live_snapshot.json")
+            .read_live_snapshot()
             .map_err(|error| {
                 ApiError::bad_request(format!(
                     "invalid_fms_accepted_provenance: persisted snapshot is missing: {error}"
@@ -4293,21 +4299,21 @@ fn publish_imported_session(
             ));
         }
         validate_imported_snapshot_run(preflight, persisted)?;
+        let mut bytes = serde_json::to_vec(persisted).map_err(|error| {
+            ApiError::internal(format!("serializing rebased imported session snapshot: {error}"))
+        })?;
+        let mut mesh_pins = staging_store.cas().pin_scope();
+        fullmag_session::fms::compact_fem_snapshot(&mut bytes, &mut mesh_pins)
+            .map_err(|error| ApiError::internal(format!("rebasing FEM snapshot: {error}")))?;
         staging_store
-            .write_document(
-                "project/current_live_snapshot.json",
-                &serde_json::to_vec_pretty(persisted).map_err(|error| {
-                    ApiError::internal(format!(
-                        "serializing rebased imported session snapshot: {error}"
-                    ))
-                })?,
-            )
+            .write_document("project/current_live_snapshot.json", &bytes)
             .map_err(|error| {
                 retain_staging = error.downcast_ref::<fullmag_session::PublicationUncertain>().is_some();
                 ApiError::internal(format!(
                     "persisting rebased imported session snapshot at {}: {error}", staging.display()
                 ))
             })?;
+        drop(mesh_pins);
         // Release writer ownership through its original path before moving
         // the private root. All handles are closed at the publication boundary.
         drop(staging_store);
@@ -4449,10 +4455,11 @@ async fn import_session_commit_preflighted(
     if let Some(context) = request_context {
         crate::validate_current_live_request_context(&state, context).await?;
     }
-    let snapshot_bytes = preflight.read_document("project/current_live_snapshot.json")
+    let snapshot_bytes = preflight.read_live_snapshot()
         .map_err(|error| ApiError::bad_request(format!("invalid_fms_snapshot: {error}")))?;
     let mut persisted: PersistedCurrentLiveSnapshot = serde_json::from_slice(&snapshot_bytes)
         .map_err(|error| ApiError::bad_request(format!("invalid_fms_snapshot: {error}")))?;
+    drop(snapshot_bytes);
     let restored_display_presentation = restore_display_presentation(
         persisted.display_presentation_schema_version,
         &persisted.display_presentation,
