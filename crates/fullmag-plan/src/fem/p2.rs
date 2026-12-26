@@ -88,6 +88,9 @@ fn validate_uniform_request(problem: &ProblemIR) -> Result<(), PlanError> {
     match problem.magnets[0].initial_magnetization.as_ref() {
         Some(InitialMagnetizationIR::Uniform { .. }) => {}
         Some(InitialMagnetizationIR::PresetTexture { preset_kind, .. }) if preset_kind == "uniform" => {}
+        Some(InitialMagnetizationIR::SampledField { .. }) if !requested(problem) => return Err(reject(
+            "sampled_field has no mapped P1 support mask or curved topology identity. Use a uniform initializer and a mapped study handoff",
+        )),
         Some(InitialMagnetizationIR::SampledField { .. }) => return Err(reject(
             "sampled_field has no Bernstein coefficient map; use a uniform initializer and a mapped study handoff",
         )),

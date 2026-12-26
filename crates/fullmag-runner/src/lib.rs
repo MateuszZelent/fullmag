@@ -4746,7 +4746,9 @@ pub fn materialize_study_magnetization_input_with_overlay(
     if magnetic_p2 && overlay.is_some() {
         return Err(RunError { message: "P2 study magnetization overlays require coefficient-aware support".into() });
     }
-    if magnetic_p2 || matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_)) {
+    let mapped_p1 = matches!(&plan.backend_plan, BackendPlanIR::Fem(fem)
+        if fem.fe_order == 1 && fem.mesh.quadratic_geometry.is_some());
+    if magnetic_p2 || mapped_p1 || matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_)) {
         let support = if magnetic_p2 { "p2_magnetization" } else { "field_semantics" };
         let active_mask = expected_layout[support]["active_node_mask"]
             .as_array()
