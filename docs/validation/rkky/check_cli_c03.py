@@ -75,7 +75,11 @@ def check_provenance(prov, lane, model, *, expected_engine=None):
     law = json.loads(c01.TABLE.read_text(encoding="utf-8"))
     assert spatial["version"] == mapping["version"] and spatial["interpolation"] == mapping["interpolation"]
     assert spatial["shape_yx"] == [len(mapping["values_m"]), len(mapping["values_m"][0])]
-    for field in ("series_id", "stack", "source", "conditions", "temperature_k"):
+    # "Room temperature" in the source is textual. Never invent a kelvin setpoint.
+    assert spatial.get("temperature_k") == law.get("temperature_k")
+    expected = volume["pair_count"] * (6 if engine == "fem" else 1)
+    assert spatial["sample_count"] == expected
+    for field in ("series_id", "stack", "source", "conditions"):
         assert spatial[field] == law[field], (field, spatial[field], law[field])
     for field in ("law_sha256", "map_sha256", "samples_sha256"):
         assert len(bytes.fromhex(spatial[field])) == 32
