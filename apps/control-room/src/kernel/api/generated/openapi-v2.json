@@ -23248,6 +23248,16 @@
               "number",
               "null"
             ]
+          },
+          "thickness_map": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IecThicknessMapIR"
+              }
+            ]
           }
         },
         "required": [
@@ -23357,6 +23367,50 @@
           "d_m",
           "j1",
           "j2"
+        ],
+        "type": "object"
+      },
+      "IecThicknessMapIR": {
+        "additionalProperties": false,
+        "properties": {
+          "interpolation": {
+            "type": "string"
+          },
+          "values_m": {
+            "description": "Global XY, one row per Y interval (piecewise_constant) or node (bilinear).",
+            "items": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          },
+          "x_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "y_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "version",
+          "interpolation",
+          "x_m",
+          "y_m",
+          "values_m"
         ],
         "type": "object"
       },
