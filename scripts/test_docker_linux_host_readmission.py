@@ -449,6 +449,37 @@ class DockerLinuxHostReadmissionTests(unittest.TestCase):
                     ledger_mounts={("volume", "ledger-vol")}, allowed_ids=set(),
                 )
 
+    def test_inventory_restarts_from_scratch_after_a_short_lived_helper_exits(self):
+        def listed(identifier):
+            return SimpleNamespace(stdout=identifier.encode())
+
+        def inspect(identifier, live=True):
+            return SimpleNamespace(stdout=json.dumps([{
+                "Id": identifier, "State": {"Running": live, "Pid": 42 if live else 0},
+            }]).encode())
+
+        old, new = "a" * 64, "b" * 64
+        for change in ([listed(old), inspect(old), listed(new)],
+                       [listed(old), inspect(old, False)],
+                       [listed(old), readmission.BuildControlError("Error: No such object: " + old)]):
+            calls = change + [listed(new), inspect(new), listed(new)]
+            with self.subTest(change=change), patch.object(readmission, "docker_capture", side_effect=calls):
+                self.assertEqual([item["Id"] for item in readmission._running_inventory()], [new])
+
+    def test_unstable_or_malformed_inventory_never_grants_readmission(self):
+        live = SimpleNamespace(stdout=("a" * 64).encode())
+        gone = SimpleNamespace(stdout=json.dumps([{
+            "Id": "a" * 64, "State": {"Running": False, "Pid": 0},
+        }]).encode())
+        with patch.object(readmission, "docker_capture", side_effect=[live, gone] * 10) as capture:
+            with self.assertRaisesRegex(ValueError, "disagrees"):
+                readmission._running_inventory()
+            self.assertLessEqual(capture.call_count, 12)
+        with patch.object(readmission, "docker_capture", return_value=SimpleNamespace(stdout=b"short")) as capture:
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                readmission._running_inventory()
+            capture.assert_called_once()
+
     def test_owner_image_checks_digest_reference_against_local_image_id(self):
         image = "sha256:" + "d" * 64
         ref = "nvidia/cuda:12.6.3@" + "sha256:" + "e" * 64

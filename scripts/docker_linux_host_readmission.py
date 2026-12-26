@@ -547,26 +547,46 @@ def _protected_resource_mounts(actual, control_volume):
     return protected, protected_paths
 
 
+class _InventoryChanged(ValueError):
+    """Discard the whole observation when a container starts or exits mid-read."""
+
+
 def _running_inventory():
+    for index in range(5):
+        try:
+            return _observe_running_inventory()
+        except _InventoryChanged:
+            if index == 4:
+                raise
+
+
+def _observe_running_inventory():
     listed = docker_capture("ps", "--quiet", "--no-trunc", timeout=60).stdout.decode("utf-8", "strict").split()
     if len(listed) > MAX_RUNNING_CONTAINERS or len(set(listed)) != len(listed):
         raise ValueError("running Docker inventory is duplicated or exceeds its bound")
     if any(_CONTAINER_ID.fullmatch(item) is None for item in listed):
         raise ValueError("running Docker inventory contains an incomplete container ID")
-    if not listed:
-        return []
-    observed = _parse_json_list(docker_capture("inspect", *listed, timeout=90).stdout,
-                                "running Docker inspect inventory")
+    try:
+        observed = (_parse_json_list(docker_capture("inspect", *listed, timeout=90).stdout,
+                                     "running Docker inspect inventory") if listed else [])
+    except BuildControlError as error:
+        lines = str(error).strip().lower().splitlines()
+        if lines and all(re.fullmatch(r"error: no such object: [a-f0-9]{64}", line)
+                         and line.split()[-1] in listed for line in lines):
+            raise _InventoryChanged("running Docker container exited during inspect") from error
+        raise
     if len(observed) != len(listed) or {item.get("Id") for item in observed} != set(listed):
         raise ValueError("running Docker inspect inventory changed during observation")
     for item in observed:
         state = item.get("State")
+        if isinstance(state, dict) and state.get("Running") is False:
+            raise _InventoryChanged("running Docker inspect inventory disagrees with docker ps")
         if (not isinstance(state, dict) or state.get("Running") is not True
                 or type(state.get("Pid")) is not int or state["Pid"] <= 0):
             raise ValueError("running Docker inspect inventory disagrees with docker ps")
     after = docker_capture("ps", "--quiet", "--no-trunc", timeout=60).stdout.decode("utf-8", "strict").split()
-    if set(after) != set(listed):
-        raise ValueError("running Docker container inventory changed during consumer audit")
+    if len(after) != len(listed) or set(after) != set(listed):
+        raise _InventoryChanged("running Docker container inventory changed during consumer audit")
     return observed
 
 
