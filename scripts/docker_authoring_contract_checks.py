@@ -293,6 +293,7 @@ def _woodpile_commands():
              'router_v2::middleware::cors::tests::default_cors_preflight_explicitly_allows_authentication_and_operator_headers',
              'router_v2::middleware::cors::tests::configured_and_default_cors_branches_allow_idempotency_key_and_exclude_authoring_pin',
              'field_store::tests::fem_mesh_topology_v3_preserves_corner_numbering_and_rejects_geometry_loss',
+             'session_persistence::accepted_fms_persistence_tests::compact_fms_restores_identical_curved_topology_in_a_fresh_session',
              'router_v2::tests::openapi_documents_malformed_topology_without_claiming_fmmt_v1_limitations',
              'router_v2::handlers::persistence::solutions::saved_geometry::tests::fmmt_preflight_counts_geometry_after_unaligned_final_marker',
              'live_geometry_mesh_build::tests::geometry_mesh_publication_rebinds_worst_elements_after_air_moves_last',

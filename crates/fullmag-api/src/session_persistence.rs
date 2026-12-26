@@ -2369,6 +2369,94 @@ mod accepted_fms_persistence_tests {
         state
     }
 
+    #[tokio::test]
+    async fn compact_fms_restores_identical_curved_topology_in_a_fresh_session() {
+        use crate::field_store::serialize_fem_mesh_topology_binary_v2;
+        use fullmag_ir::{FemConnectivityIR, FemFacetConnectivityIR, MeshIR, QuadraticGeometryIR};
+
+        // Magnetic and air cells share a curved interface. Make a change of
+        // vertex, edge, or marker order observable in the FMMT bytes.
+        let mut mesh = MeshIR::default();
+        mesh.mesh_name = "curved-interface".into();
+        mesh.nodes = vec![
+            [0., 0., 0.], [1e-8, 0., 0.], [0., 1e-8, 0.],
+            [0., 0., 1e-8], [0., 0., -1e-8],
+        ];
+        mesh.cells = FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3], [0, 2, 1, 4]]);
+        mesh.cells.global_ordinals = vec![47, 21];
+        mesh.element_markers = vec![7, 0];
+        mesh.facets = FemFacetConnectivityIR::from_tri3(vec![[0, 2, 1]]);
+        mesh.facets.global_ordinals = vec![9_007_199_254_740_995];
+        mesh.boundary_markers = vec![11];
+        mesh.quadratic_geometry = Some(QuadraticGeometryIR {
+            edges: vec![
+                [0, 1], [0, 2], [0, 3], [0, 4], [1, 2],
+                [1, 3], [1, 4], [2, 3], [2, 4],
+            ],
+            points_m: vec![
+                [5e-9, 0., -7.123456789012345e-10], [0., 5e-9, 0.],
+                [0., 0., 5e-9], [0., 0., -5e-9], [5e-9, 5e-9, 0.],
+                [5e-9, 0., 5e-9], [5e-9, 0., -5e-9],
+                [0., 5e-9, 5e-9], [0., 5e-9, -5e-9],
+            ],
+        });
+        let payload = fullmag_runner::FemMeshPayload::from_geometry_only_domain_mesh(
+            &mesh, &[], &[], None,
+        );
+        let expected = serialize_fem_mesh_topology_binary_v2(&payload).unwrap();
+        assert_eq!(&expected[..5], b"FMMT\x03");
+        let fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+        let generation = payload.generation_id.clone();
+        let archive = {
+            let root = tempfile::tempdir().unwrap();
+            let state = destination_state(root.path()).await;
+            {
+                let mut live = state.current_live_state.write().await;
+                let snapshot = live.as_mut().unwrap();
+                snapshot.session.requested_backend = "cpu-fem".into();
+                snapshot.session.resolved_backend = Some("cpu-fem".into());
+                snapshot.fem_mesh = Some(payload.into());
+            }
+            export_session(
+                State(state),
+                Json(SessionExportRequest {
+                    profile: SaveProfile::Compact,
+                    name: Some("Curved interface".into()),
+                    compression: None,
+                    ui_state: None,
+                    target_path: None,
+                    save_to_source: None,
+                    accepted_run: None,
+                }),
+            )
+            .await
+            .expect("export curved live session")
+            .0
+            .fms_base64
+        };
+
+        // No original state, project path, or in-memory topology cache remains.
+        let root = tempfile::tempdir().unwrap();
+        let destination = destination_state(root.path()).await;
+        assert!(destination.current_live_state.read().await.as_ref().unwrap().fem_mesh.is_none());
+        let imported = import_session_commit(
+            State(destination.clone()),
+            Json(SessionImportCommitRequest {
+                fms_base64: archive,
+                restore_mode: SessionRestoreMode::VisualizationOnly,
+            }),
+        )
+        .await
+        .expect("open the exported FMS in an independent workspace")
+        .0;
+        assert_eq!(imported.restore_mode, SessionRestoreMode::VisualizationOnly);
+        let live = destination.current_live_state.read().await;
+        let restored = live.as_ref().unwrap().fem_mesh.as_ref().unwrap();
+        assert_eq!(restored.generation_id, generation);
+        assert_eq!(restored.topology_fingerprint(), fingerprint.as_str());
+        assert_eq!(serialize_fem_mesh_topology_binary_v2(restored).unwrap(), expected);
+    }
+
     fn captured_export_source_fixture(store: &SessionStore) -> (serde_json::Value, Vec<u8>) {
         let script = b"# Exact admitted bytes, including CRLF.\r\nimport fullmag\r\nstudy = fullmag.Study()\r\n".to_vec();
         let digest = store.cas().put(&script).expect("captured Python entry CAS");

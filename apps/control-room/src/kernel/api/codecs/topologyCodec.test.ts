@@ -193,6 +193,45 @@ describe("FMMT v3", () => {
     expect(decodeTopology(makeMixedTopologyBuffer()).quadraticGeometry).toBeUndefined();
   });
 
+  it("requires a real Tet4 face and rejects duplicate facet records in any orientation", () => {
+    // Three cells around edge 3-4. All three sides of 0-1-2 exist,
+    // but that triangle would cut through the cells.
+    const body = makeQuadraticBuffer();
+    const header = {
+      ...decodeTopologyHeader(body.slice(0, 64)),
+      nodeCount: 5, cellCount: 3, elementCount: 3, cellConnectivityCount: 12,
+      cellMarkerCount: 3, elementMarkerCount: 3, cellGlobalOrdinalCount: 3,
+      geometryEdgeCount: 10,
+    };
+    const positions = Float64Array.of(1,0,0, 0,1,0, -1,-1,0, 0,0,1, 0,0,-1);
+    const edges = Uint32Array.of(0,1, 0,2, 0,3, 0,4, 1,2, 1,3, 1,4, 2,3, 2,4, 3,4);
+    const pointsM = Float64Array.from({ length: 30 }, (_, i) => {
+      const row = 2 * Math.floor(i / 3), axis = i % 3;
+      return (positions[3 * edges[row] + axis] + positions[3 * edges[row + 1] + axis]) / 2;
+    });
+    const data: TopologySections = {
+      ...(decodeTopology(body) as TopologySections),
+      positions, quadraticGeometry: { edges, pointsM },
+      cellTypes: Uint32Array.of(1, 1, 1), cellOffsets: Uint32Array.of(0, 4, 8, 12),
+      cellNodes: Uint32Array.of(0,1,4,3, 1,2,4,3, 2,0,4,3),
+      cellMarkers: Uint32Array.of(1,2,3),
+      cellGlobalOrdinals: BigUint64Array.of(BigInt(11), BigInt(12), BigInt(13)),
+    };
+    expect(() => decodeTopologySections(header, data)).toThrow(/not a Tet4 face/);
+    const face = Uint32Array.of(4, 1, 3);
+    const valid = decodeTopologySections(header, { ...data, facetNodes: face });
+    expect(valid.facetNodes).toEqual(face);
+    expect(() => decodeTopologySections({
+      ...header, facetCount: 2, boundaryFaceCount: 2, facetConnectivityCount: 6,
+      facetMarkerCount: 2, boundaryMarkerCount: 2, facetGlobalOrdinalCount: 2,
+    }, {
+      ...data, facetNodes: Uint32Array.of(4,1,3, 3,4,1),
+      facetTypes: Uint32Array.of(1,1), facetRoles: Uint32Array.of(1,1),
+      facetOffsets: Uint32Array.of(0,3,6), facetMarkers: Uint32Array.of(2,7),
+      facetGlobalOrdinals: BigUint64Array.of(BigInt(23), BigInt(24)),
+    })).toThrow(/repeated Tri3 facet/);
+  });
+
   it("keeps the original unpadded v2 terminal marker and the aligned variant readable", () => {
     const body = makeQuadraticBuffer().slice(0, 248);
     new DataView(body).setUint8(4, 2);
