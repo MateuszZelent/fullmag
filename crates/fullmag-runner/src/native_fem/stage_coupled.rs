@@ -131,6 +131,20 @@ impl StageM2CoupledProvider {
         }))
     }
 
+    /// A snapshot may share one solve between its two sources, never with an RK attempt.
+    pub(super) fn for_observation(&self) -> Self {
+        Self {
+            inner: Arc::new(StageM2CoupledInner {
+                request_template: self.inner.request_template.clone(),
+                charge_element_mask: self.inner.charge_element_mask.clone(),
+                magnetic_node_mask: self.inner.magnetic_node_mask.clone(),
+                spin_dirichlet_is_homogeneous: self.inner.spin_dirichlet_is_homogeneous,
+                time_envelope: self.inner.time_envelope.clone(),
+                cache: Mutex::new(StageM2Cache::default()),
+            }),
+        }
+    }
+
     pub(crate) fn evaluate(
         &self,
         magnetization: &[[f64; 3]],
