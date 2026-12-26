@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run bounded CPU MFEM source-contract profiles in GitHub Actions.
 
-This is a bounded CI container route for explicitly selected CTest targets. It does not build or
-publish a Fullmag runtime and is not production FEM qualification.
+The accepted-control CPU profile also tests the Rust adapter against that same
+MFEM build. No Fullmag runtime is published or qualified by this source gate.
 """
 
 from __future__ import annotations
@@ -460,6 +460,47 @@ CONTRACT_PROFILES["floquet-source-moments"] = {
 
 CONTRACT_PROFILES["accepted-control-cpu"] = {
     **CONTRACT_PROFILES["positive-mass"],
+    # The Rust RF adapter and CLI tests currently require the fem-gpu feature.
+    # fullmag-fem-sys/build.rs links FULLMAG_FEM_LIB_DIR before considering CUDA.
+    # Select only CPU tests and the CPU library from this exact CMake execution.
+    "rust_targets": (
+        (("fullmag-fem-sys", "--lib"), (
+            "tests::typed_mesh_v3_abi_layout_and_wire_codes_are_frozen",
+            "tests::frequency_domain_runtime_abi_layout_matches_rust_bindings",
+            "tests::frequency_domain_driven_response_solver_option_abi_fields_and_flags_layout",
+        )),
+        (("fullmag-runner", "--features", "fem-gpu", "--lib"), (
+            "native_fem::mesh_preparation::tests::runner_preparation_exercises_native_mesh_space_abi",
+            "native_fem::mesh_preparation::tests::runner_preparation_tracks_geometry_independently_of_field_order",
+            "native_fem::tests::runner_mesh_pack_borrows_complete_lagrange_geometry_in_si",
+            "native_fem::p2_magnetization::tests::p2_support_positions_follow_global_geometry",
+            "native_fem::task5_energy_density_tests::curved_dg0_projection_uses_cell_moments",
+            "native_fem::tests::mapped_dg0_handoff_requires_independent_finite_upper_bound",
+            "tests::curved_rf_handoff_rejects_moved_support_with_the_same_dof_map",
+            "frequency_response::p2_tests::curved_rf_p1_and_p2_preserve_native_weights",
+            "frequency_response::p2_tests::mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity",
+            "frequency_response::p2_tests::mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment",
+            "frequency_response::p2_tests::mapped_rf_v3_rejects_stale_geometry_missing_cells_and_nonpositive_moments",
+            "frequency_response::p2_tests::mapped_rf_excludes_conductor_cells_from_mass_and_drive",
+            "frequency_response::p2_tests::p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode",
+            "frequency_response::p2_tests::bernstein_two_level_requires_a_single_open_mapped_cpu_p2_point",
+            "frequency_response::p2_tests::bernstein_two_level_rejects_missing_or_inconsistent_execution_proof",
+            "frequency_response::p2_tests::bernstein_two_level_compacts_air_holes_without_reordering_mfem_edges",
+            "frequency_response::p2_tests::bernstein_two_level_carries_mfem_edges_and_real_gmres_proof",
+            "frequency_response::p2_tests::mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf",
+            "frequency_response::p2_tests::mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response",
+            "frequency_response::p2_tests::mapped_dg0_response_matches_dense_gilbert_fields_and_absorption",
+        )),
+        (("fullmag-cli", "--features", "fem-gpu", "--bin", "fullmag"), (
+            "orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer",
+            "orchestrator::tests::mapped_p1_dg0_with_unavailable_modal_certificate_cannot_feed_eigenmodes",
+            "orchestrator::tests::p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge",
+            "orchestrator::tests::p2_continuation_checks_named_state_before_restoring_the_map",
+        )),
+        (("fullmag-api", "--features", "fem-native", "--bin", "fullmag-api"), (
+            "router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_reads_real_mfem_layout_and_preserves_the_restart",
+        )),
+    ),
     "slug": "fem-accepted-control-cpu-contract",
     "schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_contract.v1",
     "preflight_schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_preflight.v1",
@@ -515,6 +556,41 @@ def _contract_profile(profile_id: str) -> dict[str, Any]:
         return CONTRACT_PROFILES[profile_id]
     except KeyError as error:
         raise ContractRunError(f"Unsupported CPU FEM source-contract profile: {profile_id}") from error
+
+
+def _native_rust_checks(profile: dict[str, Any]) -> list[str]:
+    if not profile.get("rust_targets"):
+        return []
+    # Keep CMake and Cargo under the same lock, image and read-only source bind.
+    # Invoke each exact test in its own process (including MFEM/MPI lifetime).
+    return [
+        'test "$FULLMAG_MANAGED_FEM_DEVICE" = cpu',
+        'grep -Fxq "FULLMAG_ENABLE_CUDA:BOOL=OFF" "$FM_BUILD_DIR/CMakeCache.txt"',
+        'grep -Fxq "FULLMAG_ENABLE_FEM_GPU:BOOL=OFF" "$FM_BUILD_DIR/CMakeCache.txt"',
+        'grep -Fxq "FULLMAG_USE_MFEM_STACK:BOOL=ON" "$FM_BUILD_DIR/CMakeCache.txt"',
+        'export CUDA_VISIBLE_DEVICES="" FULLMAG_FEM_LIB_DIR="$FM_BUILD_DIR/backends/fem"',
+        'test -s "$FULLMAG_FEM_LIB_DIR/libfullmag_fem.so"',
+        'export CARGO_TARGET_DIR="$FM_BUILD_DIR/cargo-test" CARGO_HOME="$FM_TEMP_DIR/cargo-home"',
+        'export PATH="/root/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=stable RUST_MIN_STACK=16777216',
+        'export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never',
+        'export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1',
+        'rustc -Vv && cargo -V',
+        *(
+            shlex.join((
+                "python3", "-B", "scripts/ci/run_exact_cargo_test.py", "--locked", "--profile", "test",
+                "--no-default-features", "-j1", "-p", *target, case, "--", "--exact",
+            ))
+            for target, cases in profile["rust_targets"] for case in cases
+        ),
+    ]
+
+
+def _rust_passes(profile: dict[str, Any], log: str) -> list[str]:
+    lines = log.splitlines()
+    return [
+        case for _, cases in profile.get("rust_targets", ()) for case in cases
+        if lines.count(f"test {case} ... ok") == 1
+    ]
 
 
 def _ctest_regex(profile: dict[str, Any]) -> str:
@@ -1055,6 +1131,8 @@ def _record_failure_observation(
             "qualification_claimed": False,
         },
     }
+    if profile.get("rust_targets"):
+        observation["execution"]["scope"] += ", followed by the CPU Rust contracts"
     receipt["failure_observation"] = observation
 
     try:
@@ -1076,6 +1154,8 @@ def _record_failure_observation(
     try:
         if ctest_log.is_file():
             test_log = ctest_log.read_text(encoding="utf-8", errors="replace")
+            if profile.get("rust_targets"):
+                observation["rust_exact_passes"] = _rust_passes(profile, test_log)
             parsed = _parse_ctest_failure_log(test_log, tests=profile["tests"])
             if not parsed["activity_observed"]:
                 parsed["reason"] = "No CTest start, terminal test row, or summary was observed"
@@ -1594,6 +1674,7 @@ def _execute_contract(args: Any) -> int:
                 f'cmake --build "$FM_BUILD_DIR" --target {target_arguments} --parallel {NATIVE_BUILD_JOBS}',
                 f'export LD_LIBRARY_PATH="$FM_BUILD_DIR/backends/fem:{library_dir}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"',
                 f'ctest --test-dir "$FM_BUILD_DIR/backends/fem" --output-on-failure --verbose --no-tests=error -R {shlex.quote(test_regex)}',
+                *_native_rust_checks(profile),
                 "",
             ]
         )
@@ -1671,6 +1752,18 @@ def _execute_contract(args: Any) -> int:
             raise ContractRunError(
                 f"CTest output does not report exactly {expected_test_count} passing contracts"
             )
+        if profile.get("rust_targets"):
+            expected = [case for _, cases in profile["rust_targets"] for case in cases]
+            observed = _rust_passes(profile, test_log)
+            if observed != expected:
+                raise ContractRunError("Missing or repeated native Rust CPU tests: " +
+                                       ", ".join(case for case in expected if case not in observed))
+            receipt["test"]["rust_native_cpu"] = {
+                "profile": "test",
+                "targets": [target for target, _ in profile["rust_targets"]],
+                "library_sha256": _sha256_file(native_build_dir / "backends/fem/libfullmag_fem.so"),
+                "exact_passes": observed,
+            }
         _assert_source_identity(
             args.git_head, args.github_sha, env=env, stage="after native build and CTest"
         )
