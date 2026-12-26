@@ -130,6 +130,8 @@ jobs:
             src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx \
             src/shared/domain/mesh/qualityStatistics.test.ts \
             src/kernel/api/codecs/topologyCodec.test.ts \
+            src/modules/viewport-3d/layers/BoundsLayers.test.tsx \
+            src/modules/viewport-3d/viewport3dTopologyIndexModel.test.ts \
             src/modules/viewport-3d/viewport3dResources.test.ts \
             src/modules/viewport-3d/hooks/usePrimitiveDraftOverlay.test.tsx
       - name: Verify that the shared-domain report follows the remesh

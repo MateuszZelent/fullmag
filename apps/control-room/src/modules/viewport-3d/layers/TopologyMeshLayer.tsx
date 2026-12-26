@@ -104,7 +104,7 @@ export function TopologyMeshLayer({
   topologyFreshness: Viewport3DTopologyFreshness;
   vectorStyle: VectorFieldLayerVectorStyle;
 }) {
-  const topologyModel = useMemo(() => quadraticDisplayTopology(cornerModel), [cornerModel]);
+  const topologyModel = quadraticDisplayTopology(cornerModel);
   const topologyCurrent = isViewport3DTopologyCurrent(topologyFreshness);
   const resolvedFieldModel = topologyCurrent
     ? fieldModel

@@ -10,6 +10,8 @@ import { quadraticSurfaceIndices, quadraticWireIndices } from "./viewport3dTopol
 type Model = Viewport3DTopologyRenderModel;
 type CornerSource = Pick<Model, "quadraticGeometry" | "nodeCount">;
 
+// All layers share a projection for the lifetime of one immutable source.
+const displayTopologies = new WeakMap<Model, Model>();
 const displayPositions = new WeakMap<QuadraticGeometry, WeakMap<Float32Array, Float32Array>>();
 const displaySurfaces = new WeakMap<QuadraticGeometry, WeakMap<Uint32Array, Uint32Array>>();
 const displayWires = new WeakMap<QuadraticGeometry, WeakMap<Uint32Array, Uint32Array>>();
@@ -57,6 +59,8 @@ export function quadraticDisplayTopology<T extends Viewport3DRenderablePart>(
   model: Viewport3DTopologyRenderModel<T> | null,
 ): Viewport3DTopologyRenderModel<T> | null {
   if (!model?.quadraticGeometry) return model;
+  const existing = displayTopologies.get(model);
+  if (existing) return existing as Viewport3DTopologyRenderModel<T>;
   const { quadraticGeometry: geometry, positions, nodeCount } = model;
   const { edges } = geometry;
   const surface = (source: Uint32Array) => cached(displaySurfaces, geometry, source,
@@ -78,7 +82,7 @@ export function quadraticDisplayTopology<T extends Viewport3DRenderablePart>(
     get surfaceTriangleFacetIndices() { return part.surfaceTriangleFacetIndices; },
     get surfaceTriangleGlobalCellOrdinals() { return part.surfaceTriangleGlobalCellOrdinals; },
   });
-  return {
+  const result: Viewport3DTopologyRenderModel<T> = {
     meshGenerationId: model.meshGenerationId,
     meshRevision: model.meshRevision,
     meshTopologyHash: model.meshTopologyHash,
@@ -94,6 +98,8 @@ export function quadraticDisplayTopology<T extends Viewport3DRenderablePart>(
     get fallbackVolumeEdgeIndices() { return wire(model.fallbackVolumeEdgeIndices); },
     get fallbackSurfaceNodeIndices() { return model.fallbackSurfaceNodeIndices; },
   };
+  displayTopologies.set(model, result);
+  return result;
 }
 
 export function cornerTriangle(

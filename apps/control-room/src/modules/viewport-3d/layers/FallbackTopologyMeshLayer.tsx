@@ -133,7 +133,7 @@ export function FallbackTopologyMeshLayer({
   );
   useEffect(() => () => topologyUploadManager.dispose(), [topologyUploadManager]);
 
-  const topologyModel = useMemo(() => quadraticDisplayTopology(cornerModel), [cornerModel]);
+  const topologyModel = quadraticDisplayTopology(cornerModel);
   const topologyRevision = topologyModel?.meshRevision ?? null;
   const createSurfaceGeometry = useCallback(() => {
     if (!topologyModel) return null;

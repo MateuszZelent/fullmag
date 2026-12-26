@@ -940,7 +940,7 @@ export function AirboxLayerContent({
   tracker: Viewport3DResourceTracker;
   vectorStyle: VectorFieldLayerVectorStyle;
 }) {
-  const topologyModel = useMemo(() => quadraticDisplayTopology(cornerModel), [cornerModel]);
+  const topologyModel = quadraticDisplayTopology(cornerModel);
   const runtimeSettings = resolveAirboxRuntimeVisualizationSettings(settings);
 
   const hasAnyVisibleRuntimeSubLayer =

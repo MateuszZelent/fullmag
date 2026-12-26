@@ -80,6 +80,8 @@ describe("quadratic geometry at the rendering boundary", () => {
       }],
     };
     const view = quadraticDisplayTopology(source)!;
+    expect(quadraticDisplayTopology(source)).toBe(view);
+    expect(quadraticDisplayTopology({ ...source })).not.toBe(view);
     expect(view.nodeCount).toBe(4);
     expect(view.positions).toHaveLength(30);
     expect(view.positions[14]).toBe(-0.125);

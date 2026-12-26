@@ -68,9 +68,12 @@ export function cylinderSamples(bytes, version) {
 // not prove that the index buffer references the new edge points.
 function instrumentDraw() {
   let pending = null, proof = null, failure = null, flat = null;
+  let diagnostics;
+  window.__cylinderDebug = () => diagnostics;
   window.__armCylinder = ({ samples, flatVertices }) => {
     proof = null;
     failure = null;
+    diagnostics = { draws: 0, triangles: 0, visible: 0, positions: 0, maxMatches: 0, buffers: [] };
     pending = new Set(samples);
     flat = flatVertices && new Set(flatVertices);
     window.__cylinderProof = () => {
@@ -99,6 +102,7 @@ function instrumentDraw() {
     if (!canvas.isConnected || !canvas.matches(".fm-viewport-3d canvas") || !canvas.checkVisibility()
         || canvas.clientWidth < 160 || canvas.clientHeight < 120
         || !gl.getParameter(gl.COLOR_WRITEMASK).some(Boolean) || gl.getParameter(gl.DRAW_BUFFER0) === gl.NONE) return 0;
+    diagnostics.visible++;
     const count = args[indexed ? 1 : 2];
     if (count < 9 || count > 300_000) return 0;
     const program = gl.getParameter(gl.CURRENT_PROGRAM);
@@ -126,6 +130,12 @@ function instrumentDraw() {
       indices = args[2] === gl.UNSIGNED_INT ? new Uint32Array(count) : new Uint16Array(count);
       gl.getBufferSubData(gl.ELEMENT_ARRAY_BUFFER, args[3], indices);
     }
+    diagnostics.positions++;
+    if (diagnostics.buffers.length < 10 && !diagnostics.buffers.some(b => b.count === count)) {
+      const first = indexed ? indices[0] : args[1];
+      diagnostics.buffers.push({ indexed, count, vertices: positions.length / 3,
+        xyz: Array.from(positions.subarray(first * 3, first * 3 + 3)) });
+    }
     const seen = new Set();
     for (let i = 0; i < count; i++) {
       const j = (indexed ? indices[i] : args[1] + i) * 3;
@@ -141,9 +151,12 @@ function instrumentDraw() {
   for (const name of ["drawElements", "drawArrays"]) {
     const original = proto[name];
     proto[name] = function (...args) {
+      if (pending && !proof && !failure) diagnostics.draws++;
       if (pending && !proof && !failure && args[0] === this.TRIANGLES && !this.isContextLost()) {
+        diagnostics.triangles++;
         try {
           const matched = match(this, name === "drawElements", args);
+          diagnostics.maxMatches = Math.max(diagnostics.maxMatches, matched);
           if (matched >= 8 && !this.getQuery(this.ANY_SAMPLES_PASSED, this.CURRENT_QUERY)) {
             const query = this.createQuery();
             if (!query) throw new Error("Cannot create WebGL occlusion query");
@@ -382,6 +395,23 @@ async function run(result) {
       }
       throw new Error("No replacement geometry was published before the timeout");
     }
+    async function showMeshSurface() {
+      // The default magnetization preview may own the authored CAD surface.
+      // Select the solid FEM surface through the same controls as the user.
+      const tab = page.getByRole("tablist", { name: "Ribbon tabs" }).getByRole("tab", { name: "View", exact: true });
+      if (await tab.getAttribute("aria-selected") !== "true") await tab.click();
+      for (const [action, role, name] of [
+        ["view-texture", "menuitemradio", "Solid"],
+        ["view-surface", "menuitemcheckbox", "Surface on/off"],
+      ]) {
+        await page.locator('[data-ribbon-action-id="' + action + '"]').click();
+        const option = page.getByRole(role, { name, exact: true });
+        await option.waitFor({ state: "visible", timeout: budget(10_000) });
+        if (await option.getAttribute("aria-checked") !== "true") await option.click();
+        if (await option.isVisible()) await page.keyboard.press("Escape");
+        await option.waitFor({ state: "hidden", timeout: budget(10_000) });
+      }
+    }
     async function inspect(current, order, basis, version) {
       assertCoupon(await scene(), order, basis);
       assert.equal(current.topology_schema_version, version);
@@ -397,12 +427,20 @@ async function run(result) {
       const { samples, flatVertices, ...geometry } = cylinderSamples(bytes, version);
       const hud = page.getByText("Quadratic geometry", { exact: true });
       await hud.waitFor({ state: version === 3 ? "visible" : "hidden", timeout: budget() });
-      await page.evaluate(data => window.__armCylinder(data), { samples, flatVertices });
-      // Request a real frame even when requestAnimationFrame is idle.
-      await page.setViewportSize({ width: page.viewportSize().width + 8, height: 1100 });
-      const draw = await page.waitForFunction(() => window.__cylinderProof(), null, { timeout: budget() });
-      const rendered = await draw.jsonValue();
-      await draw.dispose();
+      let rendered;
+      try {
+        await showMeshSurface();
+        await page.evaluate(data => window.__armCylinder(data), { samples, flatVertices });
+        // Request a real frame even when requestAnimationFrame is idle.
+        await page.setViewportSize({ width: page.viewportSize().width + 30, height: 1100 });
+        const draw = await page.waitForFunction(() => window.__cylinderProof(), null, { timeout: budget() });
+        rendered = await draw.jsonValue();
+        await draw.dispose();
+      } catch (error) {
+        result.draw_diagnostics = await page.evaluate(() => window.__cylinderDebug()).catch(() => null);
+        result.failed_canvas = await screenshot().catch(() => null);
+        throw error;
+      }
       assert(rendered.fragments && rendered.matched >= 8 && rendered.canvas.visible);
       return { geometry: order, magnetization: basis, generation: current.generation_id, version,
         topology_sha256: hash, wire_sha256: sha(bytes), samples: samples.length, ...geometry, ...rendered };
