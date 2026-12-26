@@ -389,6 +389,67 @@ def reference_residuals_at_native_z(operator, m, h, volumes, z):
             relative(weights * residual, weights * rhs, "moment"))
 
 
+def verify_stage_provenance(run, static, rf):
+    digest = run["source"]["sha256"]
+    check(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest), "source digest")
+    check(isinstance(run["run_id"], str) and run["run_id"], "producer run id")
+    for metadata, active, kind in ((static, "relax", "flat_relax"), (rf, "rf", "flat_frequency_response")):
+        fields(metadata, active, source_hash=digest)
+        fields(metadata["problem_meta"], active, source_hash=digest)
+        fields(metadata["problem_meta"]["runtime_metadata"], active,
+               active_stage_id=active, producer_run_id=run["run_id"], producer_stage_kind=kind)
+    fields(rf["problem_meta"]["runtime_metadata"], "RF intent",
+           frequency_response_equilibrium_request="relaxed_initial_state")
+    fields(rf, "RF", build_identity=static["build_identity"])
+
+
+def verify_poisson_count(solver, diagnostics, count):
+    # This one-point CPU lane uses the real matrix-free demag callback once
+    # per stiffness action. There is no assumption about GMRES iteration cost.
+    for record in (solver, diagnostics):
+        fields(record, "Poisson count", demag_tangent_operator_source="matrix_free_demag_tangent_provider",
+               completed_frequency_point_count=1, complex_stiffness_apply_count=0, stiffness_apply_count=count)
+        check(type(record["stiffness_apply_count"]) is int, "invalid stiffness action count")
+
+
+def topology_v3(mesh):
+    # Only the nonperiodic, all-Tet4, all-Tri3 topology checked by topology().
+    def pack(rows, dtype):
+        return len(rows).to_bytes(8, "little") + np.asarray(rows, dtype=dtype).tobytes()
+
+    def connectivity(block, roles=False):
+        kinds = pack([1] * len(block["types"]), "u1")
+        if roles:
+            kinds += pack([{"exterior": 1, "material_interface": 2}[r] for r in block["roles"]], "u1")
+        return (kinds + pack(block["offsets"], "<u4") + pack(block["nodes"], "<u4")
+                + pack(block["global_ordinals"], "<u8"))
+
+    linear = hashlib.sha256(
+        b"fullmag:fem-mesh-topology-fingerprint:v3" + pack(mesh["nodes"], "<f8")
+        + connectivity(mesh["cells"]) + bytes(8) + pack(mesh["element_markers"], "<u4")
+        + connectivity(mesh["facets"], True) + pack(mesh["boundary_markers"], "<u4")
+        + bytes(16)).digest()
+    q2 = mesh["quadratic_geometry"]
+    return sha(b"fullmag.quadratic_geometry.v1\0" + linear + pack(q2["edges"], "<u4")
+               + np.asarray(q2["points_m"], dtype="<f8").tobytes())
+
+
+def static_digest(plan, state_sha256, mask, fingerprint):
+    # The static identity in frequency_response/accepted_input.rs does not bind the drive.
+    magnetic_ids = hashlib.sha256(np.flatnonzero(mask).astype("<u8").tobytes()).hexdigest()
+    keys = ("factor", "grading", "boundary_marker", "bc_kind", "shape", "factor_source", "boundary_marker_source")
+    check(set(plan["air_box_config"]) == set(keys), "unsupported air box descriptor")
+    air_box = {key: plan["air_box_config"][key] for key in keys}
+    payload = ["fullmag.fem.cpu.pg_bb.mapped_uniform.v1", topology_v3(plan["mesh"]),
+               state_sha256.removeprefix("sha256:"), magnetic_ids,
+               plan["fe_order"], fingerprint, plan["hmax"], plan["material"]["saturation_magnetisation"],
+               plan["material"]["exchange_stiffness"], plan["external_field"], plan["demag_realization"],
+               air_box, plan["exchange_bc"]]
+    # For these fixtures serde_json writes exponents such as e-9, Python e-09.
+    packed = json.dumps(payload, separators=(",", ":"), allow_nan=False)
+    return sha(re.sub(r"(?<=\d)e-0(\d)\b", r"e-\1", packed).encode())
+
+
 def verify_handoff(preflight, plan):
     proof = preflight["mapped_equilibrium"]
     fingerprint = plan["mapped_uniform_handoff_sha256"]
@@ -438,6 +499,7 @@ def validate_native(path, case, order):
     m_full = native_snapshot(stage, final, fingerprint, indexed, mask, terminal["step"])
 
     rf = read(root / "metadata.json")
+    verify_stage_provenance(run, static, rf)
     initial = read(root / "m_initial.json")
     plan, _ = check_stage(rf, initial, grid, case, order, mask, fingerprint, True)
     mesh_id = static["mesh"]["topology_fingerprint"]
@@ -447,7 +509,12 @@ def validate_native(path, case, order):
         actual = real(copy, m_full.shape, "RF equilibrium")
         check(actual.tobytes() == m_full.tobytes(), "RF changed the native equilibrium")
     pre = read(root / "response/diagnostics/input_preflight.v1.json")
+    fields(plan, "RF static inputs", air_box_config=relax["air_box_config"],
+           hmax=relax["hmax"], external_field=relax["external_field"])
     handoff_bound = verify_handoff(pre, plan)
+    state_digest = sha(m_full.tobytes())
+    check(plan["mapped_uniform_handoff_sha256"] == static_digest(plan, state_digest, mask, fingerprint),
+          "RF handoff digest does not bind the measured static state and inputs")
     fields(pre, "RF preflight", schema_version="frequency_response_input_preflight.v1",
            status="ok", magnetization_order=order, magnetostatic_bc="Open",
            magnetization_basis="bernstein" if order == 2 else "lagrange",
@@ -457,13 +524,16 @@ def validate_native(path, case, order):
            expected_magnetic_node_count=len(native_ids), airbox_or_zero_m_node_count=len(mask) - len(native_ids),
            expected_magnetic_nodes_missing_from_dynamic_slice_count=0,
            unexpected_dynamic_magnetic_node_count=0)
-    fields(read(root / "frequency_domain/manifest.v1.json"), "manifest",
+    manifest = read(root / "frequency_domain/manifest.v1.json")
+    fields(manifest, "manifest",
            stage_kind="frequency_response", study_product="driven_response",
            status="ready", complete=True)
     point = read(root / "response/frequency_points/frequency_0000.json")
     solver = read(root / "response/diagnostics/solver.v1.json")
     true = residual(solver, point)
     weighted = moment_residual(point["moment_residual"])
+    fields(manifest["diagnostics"], "manifest diagnostics", input_preflight=pre)
+    verify_poisson_count(solver, manifest["diagnostics"], weighted["dynamic_poisson_applies"])
     iterations = solver["total_iteration_count"]
     check(type(iterations) is int and 0 < iterations <= 512, "invalid GMRES iteration count")
     m = m_full[mask]
@@ -496,7 +566,7 @@ def validate_native(path, case, order):
     check(err_z <= RESPONSE_REL, f"relative complex response error = {err_z:.9g}")
     return dict(case=case, order=order, geometry_order=2, topology_fingerprint=mesh_id,
                 p2_map_sha256=fingerprint, active_dofs=len(ids), phi_dofs=len(x),
-                m_sha256=sha(m_full.tobytes()), torque_A_m=torque,
+                m_sha256=state_digest, torque_A_m=torque,
                 handoff_upper_A_m=handoff_bound, reference_torque_at_native_m_A_m=ref_torque, demag_J=energy,
                 reference_demag_at_native_m_J=expected, demag_relative=err_energy,
                 complex_relative=err_z, true_residual=true,

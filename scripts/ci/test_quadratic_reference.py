@@ -15,6 +15,47 @@ from quadratic_fixture import prepare
 
 
 class QuadraticReferenceTests(unittest.TestCase):
+    def test_stage_provenance_matches_script_run_and_requested_equilibrium(self):
+        from validate_quadratic_response import verify_stage_provenance
+
+        digest = "a" * 64
+        run = dict(run_id="r", source=dict(sha256=digest))
+
+        def metadata(active, kind, **intent):
+            runtime = dict(active_stage_id=active, producer_stage_kind=kind, producer_run_id="r", **intent)
+            return dict(source_hash=digest, build_identity={"git_commit": "b" * 40},
+                        problem_meta=dict(source_hash=digest, runtime_metadata=runtime))
+
+        relax = metadata("relax", "flat_relax")
+        rf = metadata("rf", "flat_frequency_response", frequency_response_equilibrium_request="relaxed_initial_state")
+        verify_stage_provenance(run, relax, rf)
+        for obj, change in (
+                (relax, dict(source_hash="0" * 64)),
+                (rf, dict(build_identity={"git_commit": "c" * 40})),
+                (rf["problem_meta"], dict(source_hash="0" * 64)),
+                (relax["problem_meta"]["runtime_metadata"], dict(producer_run_id="other")),
+                (rf["problem_meta"]["runtime_metadata"], dict(producer_stage_kind="flat_relax")),
+                (rf["problem_meta"]["runtime_metadata"], dict(frequency_response_equilibrium_request="provided"))):
+            with self.subTest(change=change), mock.patch.dict(obj, change), self.assertRaises(ValueError):
+                verify_stage_provenance(run, relax, rf)
+
+    def test_poisson_counter_matches_real_stiffness_actions_for_one_point(self):
+        from validate_quadratic_response import verify_poisson_count
+
+        metrics = dict(demag_tangent_operator_source="matrix_free_demag_tangent_provider",
+                       completed_frequency_point_count=1, complex_stiffness_apply_count=0,
+                       stiffness_apply_count=11)
+        verify_poisson_count(metrics, metrics, 11)
+        with self.assertRaises(ValueError):
+            verify_poisson_count(metrics, metrics, 1)
+        for change in (dict(stiffness_apply_count=10), dict(stiffness_apply_count=11.0),
+                       dict(complex_stiffness_apply_count=1), dict(completed_frequency_point_count=2),
+                       dict(demag_tangent_operator_source="none")):
+            other = {**metrics, **change}
+            for pair in ((metrics, other), (other, metrics)):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    verify_poisson_count(*pair, 11)
+
     def test_rf_handoff_requires_the_measured_bound_for_this_state(self):
         from validate_quadratic_response import verify_handoff
 
@@ -344,6 +385,25 @@ class QuadraticReferenceTests(unittest.TestCase):
                         nodes=inverse[faces].ravel().tolist(), global_ordinals=list(range(156, 184))+list(range(156)),
                         roles=["material_interface"]*28+["exterior"]*156),
             element_markers=[1]*18+[0]*252, boundary_markers=[20]*28+[10]*156)
+        # Frozen CPU shell P2 handoff. Its digest is recomputed from the actual
+        # static inputs, so two stale copies of the receipt cannot cross-certify.
+        from validate_quadratic_response import static_digest
+        mask, _, fingerprint = coefficient_map(grid, 2)
+        plan = dict(mesh=mesh, fe_order=2, hmax=5e-9,
+                    material=dict(saturation_magnetisation=400000., exchange_stiffness=8e-12),
+                    external_field=[435229.4435871833, 435229.4435871832, 0.],
+                    air_box_config=dict(factor=13.092771309908242, grading=1.4, boundary_marker=10,
+                                        bc_kind="dirichlet", shape="bbox", factor_source="study_universe",
+                                        boundary_marker_source="certified_gamma_out"),
+                    demag_realization="poisson_dirichlet", exchange_bc="neumann")
+        state = "sha256:882ff68cf1d8b972a1312c5853396d86aeb4369b334fe45709797e836fca451e"
+        bound = "sha256:0370376bb461ee52ce82118dfc8cd8e7643334173cbc639f3797208a833bcb5f"
+        self.assertEqual(static_digest(plan, state, mask, fingerprint), bound)
+        self.assertNotEqual(static_digest(plan, "sha256:" + "f" * 64, mask, fingerprint), bound)
+        self.assertNotEqual(static_digest(plan, state, mask[::-1], fingerprint), bound)
+        self.assertNotEqual(static_digest(plan, state, mask, None), bound)
+        self.assertNotEqual(static_digest({**plan, "hmax": 7e-9}, state, mask, fingerprint), bound)
+
         # Native geometry and edge-map receipts from the 45 degree shell.
         self.assertEqual(topology(mesh, grid),
                          "sha256:e5df23cfabdf13c93fa9638e731113255b9a018bbec042d9f0344c47669d1cf0")

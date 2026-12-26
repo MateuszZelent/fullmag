@@ -1230,7 +1230,13 @@ rozwiązania bezpośredniego pozostają obowiązkowe.
 Przypadki wykonuje profil CI `accepted-control-cpu` na zbudowanym programie
 `fullmag` po sprawdzeniu linkowanej biblioteki i adapterów. Dla każdej próby
 zachowujemy źródło, sumę kontrolną siatki, końcowy stan, zapis wektorów
-i porównanie `curved-geometry/comparison.json`. Kontrola wymaga tożsamości
+i porównanie `curved-geometry/comparison.json`. Oba etapy muszą wskazywać
+ten sam skrypt, przebieg i kompilację. Pole `frequency_response_equilibrium_request`
+potwierdza żądanie stanu po relaksacji. Z wartości końcowych, topologii v3,
+punktów geometrii Q2, maski magnetycznej, mapy P2 i parametrów modelu
+statycznego odtwarzamy niezależnie `mapped_uniform_handoff_sha256`.
+Sprawdzamy też zgodność danych wejściowych zachowanych w manifeście
+i oddzielnym raporcie przed Solve. Kontrola wymaga tożsamości
 stanu końcowego relaksacji i początkowego RF, kontroli obu kopii pola XYZ
 i stycznego oraz rzeczywistej reszty. Test dwupoziomowy wymaga
 co najmniej jednego zastosowania operatora z 16 wierzchołkami i 47 krawędziami
@@ -1273,7 +1279,13 @@ do diagnostyki. Odrzucony punkt nie dostarcza fali. Licznik
 wektorach od próby wstępnej GMRES do sprawdzenia reszty. Części rzeczywista
 i urojona są liczone osobno. Przy zweryfikowanym Poissonie na geometrii
 kwadratowej podajemy też `dynamic_poisson_apply_count`. Przygotowanie
-równowagi i eksport nie wchodzą do tego pomiaru. Nie zmieniamy skryptu,
+równowagi i eksport nie wchodzą do tego pomiaru. W jednopunktowych
+próbach CPU na kuli i powłoce dostawca pola
+`matrix_free_demag_tangent_provider` wykonuje po jednym rozwiązaniu
+Poissona na każde rzeczywiste działanie sztywności. Sprawdzamy równość
+obu liczników z `stiffness_apply_count` dla zerowej liczby działań
+`complex_stiffness_apply_count`. Nie wyprowadzamy kosztu Poissona
+z liczby iteracji GMRES. Nie zmieniamy skryptu,
 ProblemIR ani kryteriów pozostałych realizacji.
 
 ### Niezależne sprawdzenie zapisanej odpowiedzi w osiach xyz
