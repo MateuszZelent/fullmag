@@ -2063,6 +2063,7 @@ pub(crate) struct NativeFemBackend {
     frozen_mask: Option<Arc<[bool]>>,
     saturation_magnetisation_by_node: Arc<[f64]>,
     dg0_energy_projection: Option<Arc<Dg0EnergyProjection>>,
+    iec_density_projection: Option<Arc<crate::fem::iec_density::IecDensityProjection>>,
     energy_density_terms: NativeFemEnergyDensityTerms,
     cubic_energy_density: Option<Arc<NativeFemCubicEnergyDensity>>,
     object_weights: Vec<(String, f64)>,
@@ -3789,6 +3790,7 @@ fn copy_energy_density_values_from_source<Source: NativeFemPreviewFieldSource>(
     magnetic_node_mask: &[bool],
     dg0_energy_projection: Option<&Dg0EnergyProjection>,
     cubic_energy_density: Option<&NativeFemCubicEnergyDensity>,
+    iec_projection: Option<&crate::fem::iec_density::IecDensityProjection>,
 ) -> Result<Option<Vec<f64>>, RunError> {
     let quantity = crate::quantities::normalized_quantity_name(quantity)?;
     let Some(energy_terms) = terms.observables_for(quantity) else {
@@ -3828,6 +3830,11 @@ fn copy_energy_density_values_from_source<Source: NativeFemPreviewFieldSource>(
             magnetic_node_mask,
         )?;
     }
+    if matches!(quantity, "eden_ex" | "eden_total") {
+        if let Some(projection) = iec_projection {
+            projection.accumulate(&mut values, magnetization.as_slice())?;
+        }
+    }
     Ok(Some(values))
 }
 
@@ -3841,6 +3848,7 @@ fn copy_capture_quantity_value<Source: NativeFemPreviewFieldSource>(
     magnetic_node_mask: &[bool],
     dg0_energy_projection: Option<&Dg0EnergyProjection>,
     cubic_energy_density: Option<&NativeFemCubicEnergyDensity>,
+    iec_projection: Option<&crate::fem::iec_density::IecDensityProjection>,
 ) -> Result<Option<NativeFemCaptureQuantityValue>, RunError> {
     if let Some(values) = copy_energy_density_values_from_source(
         quantity,
@@ -3851,6 +3859,7 @@ fn copy_capture_quantity_value<Source: NativeFemPreviewFieldSource>(
         magnetic_node_mask,
         dg0_energy_projection,
         cubic_energy_density,
+        iec_projection,
     )? {
         let quantity = crate::quantities::normalized_quantity_name(quantity)?;
         let conservative_dg0 = dg0_energy_projection.is_some()
@@ -4162,6 +4171,7 @@ mod live_observation_copy_cache_tests {
                 &[2.0, 3.0, 4.0, 5.0, 6.0],
                 mask,
                 projection,
+                None,
                 None,
             )?
             .ok_or_else(|| RunError {
@@ -4662,6 +4672,7 @@ pub(crate) struct NativeFemEnergyDensitySnapshot {
     cubic_energy_density: Option<Arc<NativeFemCubicEnergyDensity>>,
     saturation_magnetisation_by_node: Arc<[f64]>,
     dg0_energy_projection: Option<Arc<Dg0EnergyProjection>>,
+    iec_density_projection: Option<Arc<crate::fem::iec_density::IecDensityProjection>>,
     active_mask: Arc<[bool]>,
     node_count: usize,
 }
@@ -5575,6 +5586,9 @@ impl NativeFemBackend {
             None
         };
         let cubic_energy_density = resolved_cubic_energy_density(plan)?;
+        let iec_density_projection = crate::fem::iec_density::IecDensityProjection::from_plan(
+            plan, &non_magnetic_solid_markers_and_objects(plan).0,
+        )?.map(Arc::new);
         let mut packed_mesh = PackedNativeMesh::new(&plan.mesh);
         if plan
             .mesh_build_report
@@ -6462,6 +6476,7 @@ impl NativeFemBackend {
                 .map(|frozen_spins| Arc::<[bool]>::from(frozen_spins.frozen_mask.clone())),
             saturation_magnetisation_by_node: saturation_magnetisation_by_node.into(),
             dg0_energy_projection,
+            iec_density_projection,
             energy_density_terms: NativeFemEnergyDensityTerms::from_plan(plan),
             cubic_energy_density,
             object_weights: if plan.object_segments.is_empty() {
@@ -11022,6 +11037,8 @@ impl NativeFemBackend {
                 .flatten(),
             saturation_magnetisation_by_node: self.saturation_magnetisation_by_node.clone(),
             dg0_energy_projection: self.dg0_energy_projection.clone(),
+            iec_density_projection: matches!(quantity, "eden_ex" | "eden_total")
+                .then(|| self.iec_density_projection.clone()).flatten(),
             active_mask: self.magnetic_node_mask.clone(),
             node_count,
         }))
@@ -11168,6 +11185,7 @@ impl NativeFemBackend {
             &self.magnetic_node_mask,
             self.dg0_energy_projection.as_deref(),
             self.cubic_energy_density.as_deref(),
+            self.iec_density_projection.as_deref(),
         )? {
             return Ok(match value {
                 NativeFemCaptureQuantityValue::Vector(values) => {
@@ -11634,6 +11652,16 @@ fn accumulate_cubic_energy_density(
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 impl NativeFemEnergyDensitySnapshot {
     pub fn into_live_preview_field(self) -> Result<LivePreviewField, RunError> {
+        let request = self.request.clone();
+        let mask = self.active_mask.clone();
+        let conservative = self.terms.iter().any(|(dg0, _, _)| *dg0);
+        let values = self.into_density_values()?;
+        Ok(build_native_fem_energy_density_preview_field(
+            &request, &values, mask.as_ref().to_vec(), conservative,
+        ))
+    }
+
+    pub(crate) fn into_density_values(self) -> Result<Vec<f64>, RunError> {
         let magnetization = self.magnetization.into_vector_field()?;
         if magnetization.len() != self.node_count
             || self.saturation_magnetisation_by_node.len() != self.node_count
@@ -11644,7 +11672,6 @@ impl NativeFemEnergyDensitySnapshot {
             });
         }
         let mut values = vec![0.0; self.node_count];
-        let conservative_dg0_energy = self.terms.iter().any(|(conservative, _, _)| *conservative);
         for (conservative, prefactor, snapshot) in self.terms {
             let field = snapshot.into_vector_field()?;
             if conservative {
@@ -11675,12 +11702,10 @@ impl NativeFemEnergyDensitySnapshot {
         if let Some(cubic) = self.cubic_energy_density.as_deref() {
             accumulate_cubic_energy_density(&mut values, &magnetization, cubic, &self.active_mask)?;
         }
-        Ok(build_native_fem_energy_density_preview_field(
-            &self.request,
-            &values,
-            self.active_mask.as_ref().to_vec(),
-            conservative_dg0_energy,
-        ))
+        if let Some(projection) = self.iec_density_projection.as_deref() {
+            projection.accumulate(&mut values, &magnetization)?;
+        }
+        Ok(values)
     }
 }
 

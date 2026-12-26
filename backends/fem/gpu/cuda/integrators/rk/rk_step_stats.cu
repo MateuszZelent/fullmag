@@ -533,7 +533,8 @@ bool finalize_step_stats_impl(
     }
     if (gpu_mtj_any_variational_active(ctx)) {
         gpu_rk_publish_final_step_stats_with_mtj(
-            ctx, scalars, scalar_storage[kGpuFinalMtjVariationalEnergySlot], stats);
+            ctx, scalars, scalar_storage[kGpuFinalMtjVariationalEnergySlot],
+            scalar_storage[kGpuMtjIecEnergySlot], stats);
     } else {
         gpu_rk_publish_final_step_stats(ctx, scalars, stats);
     }

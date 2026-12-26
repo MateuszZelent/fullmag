@@ -960,10 +960,7 @@ double pgbb_angle_limited_step(
         max_speed_sq = std::max(max_speed_sq, speed_sq);
         max_inward = std::max(max_inward, inward);
     }
-    constexpr double max_angle_rad = 0.25;
-    const double tangent = std::tan(max_angle_rad - 64.0 * std::numeric_limits<double>::epsilon());
-    const double rate = std::sqrt(max_speed_sq) + tangent * max_inward;
-    return rate * proposal <= tangent ? proposal : tangent / rate;
+    return relaxation::pgbb_step_from_maxima(proposal, max_speed_sq, max_inward);
 }
 
 std::vector<double> negative_field(const std::vector<double> &field_xyz)

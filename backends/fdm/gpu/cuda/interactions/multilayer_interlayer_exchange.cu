@@ -62,7 +62,8 @@ __global__ void multilayer_mtj_iec_field_kernel(
     if (active_mask_target && active_mask_target[ci] == 0) return;
 
     double cell_inv_mu0_ms_vol = inv_mu0_ms_vol;
-    if (sizeof(Scalar) == sizeof(double) && ms_field != nullptr) {
+    // The per-cell material buffer is uploaded as f64 for either spin storage type.
+    if (ms_field != nullptr) {
         const double ms_i = ms_field[ci];
         if (!(ms_i > 0.0)) return;
         cell_inv_mu0_ms_vol = inv_mu0_vol / ms_i;
@@ -241,7 +242,7 @@ bool launch_multilayer_mtj_field_impl(Context &ctx, const char *operation) {
                     layer.mtj_iec_j2,
                     layer.mtj_iec_row_count,
                     inv_mu0_ms_vol,
-                    sizeof(Scalar) == sizeof(double) ? layer.ms_field : nullptr,
+                    layer.ms_field,
                     inv_mu0_vol,
                     static_cast<Scalar *>(layer.h_mtj.x),
                     static_cast<Scalar *>(layer.h_mtj.y),

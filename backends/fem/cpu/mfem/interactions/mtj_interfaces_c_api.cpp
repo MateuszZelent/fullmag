@@ -29,6 +29,27 @@ namespace fullmag::fem {
 
 namespace {
 
+// Only call after a successful change. The retained spin state and exchange
+// matrix are still valid, but descent directions, secant information and
+// cached observables were computed for a different objective.
+void invalidate_mtj_objective_history(Context &ctx) noexcept
+{
+    auto &cpu = ctx.relaxation;
+    cpu.nonlinear_cg_direction.clear();
+    cpu.tangent_plane_prev_direction_xyz.clear();
+    cpu.cached_current_stats_valid = false;
+    cpu.pgbb_accepted_guard.valid = false;
+    cpu.accepted_energy_proof = {};
+    cpu.use_bb1 = true;
+    cpu.reset_consecutive = 0;
+    auto &gpu = ctx.gpu_state.device;
+    gpu_relax_note_external_state_change(gpu.relaxation);
+    gpu.relaxation.nonlinear_cg_direction_valid = false;
+    gpu.fields.accepted_observables_valid = false;
+    ctx.stepper.workspace.fsal_valid = false;
+    gpu.rk.fsal_valid = false;
+}
+
 bool gpu_lane_requested(const Context &ctx) noexcept
 {
     return ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
@@ -581,16 +602,13 @@ static int configure_mtj_interfaces_impl(
         }
     }
 
-    fullmag::fem::gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
-    ctx.stepper.workspace.fsal_valid = false;
-    ctx.gpu_state.device.rk.fsal_valid = false;
-
     if (config->refresh_effective_fields != 0) {
         if (!fullmag::fem::evaluate_mtj_fields_and_energies_internal(ctx, error)) {
             fullmag_fem_set_handle_error(handle, error);
             return FULLMAG_FEM_ERR_UNAVAILABLE;
         }
     }
+    fullmag::fem::invalidate_mtj_objective_history(ctx);
     committed = true;
     return FULLMAG_FEM_OK;
 }
@@ -652,9 +670,7 @@ int fullmag_fem_mtj_set_barrier_voltage_view_v1(
         fullmag_fem_set_handle_error(handle, err);
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
-    fullmag::fem::gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
-    ctx.stepper.workspace.fsal_valid = false;
-    ctx.gpu_state.device.rk.fsal_valid = false;
+    fullmag::fem::invalidate_mtj_objective_history(ctx);
     return FULLMAG_FEM_OK;
 }
 
