@@ -536,7 +536,7 @@ default, jednostkę, domenę walidacji, znaczenie, wsparcie lane i cel obniżeni
 | Authoring | Kanoniczny cel |
 |---|---|
 | `study.engine("fem")` | `backend_policy.requested_backend = "fem"` |
-| `study.device("gpu", precision="double")` | znormalizowane requested device jest authoring metadata w `problem_meta.runtime_metadata.runtime_selection.device = "cuda"`; precyzja trafia do `backend_policy.execution_precision = "double"` |
+| `study.device("gpu", precision="double")` | żądanie GPU trafia do `problem_meta.runtime_metadata.runtime_selection.device = "gpu"`. Precyzja trafia do `backend_policy.execution_precision = "double"`. Wykonanie CUDA potwierdza osobny raport runtime |
 | `study.mode("strict")` | `validation_profile.execution_mode = "strict"` |
 | `study.universe(...)` i `study.universe.mesh(...)` | authoring metadata w `problem_meta.runtime_metadata.study_universe`; `airbox_hmax` nie jest polem FEM solver hint |
 | `film.mesh(..., order=1)` | authored per-object recipe w `problem_meta.runtime_metadata.mesh_workflow.per_geometry[0]`; znormalizowany wspólny hint tego przykładu jest osobno w `backend_policy.discretization_hints.fem` |
@@ -621,7 +621,7 @@ qualification.
 | Stage-first Python authoring | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | buduje kanoniczny study workflow | Python/ProblemIR, source |
 | Etapy Python | `packages/fullmag-py/src/fullmag/world.py` | `class StudyStagesBuilder` | waliduje `add_run(until)` i kolejność etapów | Python/ProblemIR, source |
 | Lowering ProblemIR | `packages/fullmag-py/src/fullmag/model/problem.py` | `class Problem` | serializuje geometry, materials, magnets, study i runtime metadata do ProblemIR 0.3 | Python/ProblemIR, wykonany przykład |
-| Eksporter etapów | `packages/fullmag-py/src/fullmag/runtime/script_builder.py` | `export_study_pipeline_document` | zapisuje `study_pipeline.v1` i granicę `until` | stage/runtime authoring, wykonany przykład |
+| Eksporter etapów | `packages/fullmag-py/src/fullmag/runtime/script_builder/extractors/extract_stages.py` | `export_study_pipeline_document` | zapisuje `study_pipeline.v1` i granicę `until` | stage/runtime authoring, wykonany przykład |
 | Domena Python | `packages/fullmag-py/src/fullmag/world.py` | `class StudyUniverseHandle` | zapisuje manual universe i mesh airbox | FEM CPU/GPU, source |
 | Magnet Python | `packages/fullmag-py/src/fullmag/world.py` | `class MagnetHandle` | przenosi materiał, m0 i mesh geometrii | FDM/FEM CPU/GPU, source |
 | Mesh geometrii Python | `packages/fullmag-py/src/fullmag/world.py` | `class GeometryMeshHandle` | waliduje hmax i order | FEM CPU/GPU, source |

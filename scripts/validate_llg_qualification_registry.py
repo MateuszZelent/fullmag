@@ -9,6 +9,13 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+if __package__:
+    from .compare_fem_llg_time_domain_qualification import validate_gpu_execution_receipt
+    from .validate_fem_llg_time_domain_qualification import validate as validate_fem
+else:
+    from compare_fem_llg_time_domain_qualification import validate_gpu_execution_receipt
+    from validate_fem_llg_time_domain_qualification import validate as validate_fem
+
 
 REGISTRY_SCHEMA = "fullmag.llg_timestep_qualification_registry.v1"
 VALIDATOR_SCHEMA = "fullmag.llg_timestep_qualification.validator.v1"
@@ -105,14 +112,15 @@ def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path) -> None:
     artifact = validated_artifact_path(entry, repo_root)
     expected_artifact_hash = entry.get("artifact_sha256")
     require(is_sha256(expected_artifact_hash), "promoted entry artifact_sha256 is invalid")
-    actual_artifact_hash = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    payload = artifact.read_bytes()
+    actual_artifact_hash = hashlib.sha256(payload).hexdigest()
     require(
         actual_artifact_hash == expected_artifact_hash,
         "artifact_sha256 does not match the qualification artifact",
     )
     try:
-        artifact_document = json.loads(artifact.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        artifact_document = json.loads(payload)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise RegistryError(f"qualification artifact is not valid JSON: {error}") from error
     require(isinstance(artifact_document, dict), "qualification artifact root must be an object")
     require(
@@ -165,11 +173,41 @@ def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path) -> None:
         "promoted entry validator_schema is unsupported",
     )
     gates = entry.get("completed_gates")
-    require(isinstance(gates, list), "completed_gates must be an array")
+    require(isinstance(gates, list) and all(isinstance(gate, str) for gate in gates)
+            and len(gates) == len(set(gates)), "completed_gates must be unique strings")
     require(
-        required_gates(state).issubset(set(gates)),
+        required_gates(state) == set(gates),
         f"{state} is missing a prerequisite promotion gate",
     )
+    # A self-declared gate does not demonstrate that a fixture ran. This v1
+    # format contains algebra and physics evidence only, never production evidence.
+    require(key["backend"] == "fem" and key["integrator"] == "rk45",
+            "no artifact validator for the requested backend or integrator")
+    require(state != "production_qualified", "production requires independent release evidence")
+    source = artifact_document.get("source_identity")
+    require(isinstance(source, dict) and is_sha256(source.get("source_snapshot_sha256")),
+            "qualification source snapshot is missing")
+    require(source.get("runtime_source_inputs_sha256") == entry["runtime_source_inputs_sha256"],
+            "artifact runtime source identity does not match the registry")
+    try:
+        validate_fem(artifact_document, key["device"])
+        if key["device"] == "gpu":
+            validate_gpu_execution_receipt(artifact_document)
+    except RuntimeError as error:
+        raise RegistryError(f"qualification evidence failed: {error}") from error
+
+    balance = artifact_document["energy_balance"]
+    fixtures = scope.get("fixtures")
+    required_fixtures = {"macrospin_constant_field", "exchange_eigenmode", "fast_mode", "relax_to_run"}
+    require(isinstance(fixtures, list) and all(isinstance(item, str) for item in fixtures)
+            and len(fixtures) == len(required_fixtures) and set(fixtures) == required_fixtures,
+            "qualification fixtures do not cover the exact FEM v1 scope")
+    require(set(scope) == {"fixtures", "energy_balance_kind", "energy_balance_validator",
+                           "power_balance_observables_complete"}
+            and scope["energy_balance_kind"] == balance["energy_balance_kind"]
+            and scope["energy_balance_validator"] == balance["energy_balance_validator"]
+            and scope["power_balance_observables_complete"] is True,
+            "validated_scope does not match the checked energy balance")
 
 
 def validate_registry(document: Any, repo_root: Path) -> None:
@@ -226,7 +264,7 @@ def validate_registry(document: Any, repo_root: Path) -> None:
         require(canonical_key not in seen, f"duplicate registry key at entries[{index}]")
         seen.add(canonical_key)
         state = entry.get("validation_state")
-        require(state in STATES, f"entries[{index}].validation_state is unknown")
+        require(isinstance(state, str) and state in STATES, f"entries[{index}].validation_state is unknown")
         if state != "unvalidated":
             validate_promoted_entry(entry, repo_root)
         else:

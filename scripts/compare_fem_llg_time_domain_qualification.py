@@ -221,6 +221,12 @@ def validate_gpu_execution_receipt(gpu: dict[str, Any]) -> dict[str, Any]:
         and receipt["hot_loop_compute_host_sync_count"] == 0,
         "GPU execution receipt observed strict compute transfer or host synchronization",
     )
+    # The v1 receipt comes from execute_relax_to_run_once: constant Zeeman
+    # field and exchange, plus the Robin airbox solved by GMRES/Jacobi.
+    for name in ("exchange", "local_fields", "llg_rhs", "rk_stepper", "reductions",
+                 "demag_rhs", "demag_solve", "demag_recovery", "preconditioner"):
+        require(required_mask & GPU_OPERATOR_BITS[name] != 0,
+                f"GPU execution receipt missing required operator {name}")
     operator_ids = receipt.get("operator_ids")
     expected_operator_ids = {
         operator_id

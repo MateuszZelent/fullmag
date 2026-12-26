@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -75,7 +76,7 @@ def registry_entry(artifact: Path, **overrides: object) -> dict[str, object]:
         "runtime_dirty": False,
         "runtime_dirty_patch_sha256": None,
         "validated_scope": {
-            "fixtures": ["macrospin_constant_field", "exchange_eigenmode"],
+            "fixtures": ["macrospin_constant_field", "exchange_eigenmode", "fast_mode", "relax_to_run"],
             "energy_balance_kind": "undriven_dissipative",
             "energy_balance_validator": "undriven_dissipative_energy_balance.v1",
             "power_balance_observables_complete": True,
@@ -96,6 +97,56 @@ def registry(entry: dict[str, object]) -> dict[str, object]:
     }
 
 
+def macrospin(alpha: float) -> dict[str, object]:
+    phase = 2.211e5 * 8.0e5 * 2.0e-12 / (1 + alpha**2)
+    argument = math.atanh(0.8) + alpha * phase
+    transverse = 1 / math.cosh(argument)
+    return {
+        "alpha": alpha, "time_s": 2.0e-12,
+        "m": [transverse * math.cos(phase), transverse * math.sin(phase), math.tanh(argument)],
+        "vector_error": 0.0, "norm_defect": 0.0,
+        "frequency_relative_error": 0.0, "damping_relative_error": 0.0,
+        "accepted_steps": 201, "rejected_attempts": 0,
+    }
+
+
+def physical_evidence() -> dict[str, object]:
+    m = [0.0, 0.0, 1.0] * 4
+    return {
+        "source_identity": {
+            "source_snapshot_sha256": "b" * 64,
+            "runtime_source_inputs_sha256": SOURCE_HASH,
+        },
+        "energy_balance": {
+            "energy_balance_kind": "undriven_dissipative",
+            "energy_balance_validator": "undriven_dissipative_energy_balance.v1",
+            "energy_delta_j": -1e-20, "energy_balance_tolerance_j": 1e-25,
+        },
+        "macrospin": [macrospin(alpha) for alpha in (0.1, 1.0, 10.0)],
+        "exchange_eigenmode": {
+            "integrator": "rk45", "observed_order": 5.0,
+            "frequency_relative_error": 1e-7, "decay_relative_error": 1e-7,
+            "dt_study": [
+                {"dt_s": 2e-12 / 2**i, "time_s": 4e-11, "mode": [0.9, 0.1],
+                 "complex_error": 1e-5 / 32**i} for i in range(3)
+            ],
+        },
+        "fast_mode": {
+            "decision": "accepted_after_rejection", "rejected_attempts": 1,
+            "amplitude_ratio": 0.98, "eta": 0.83,
+        },
+        "relax_to_run": {
+            "relax_converged": True, "state_handoff_exact": True,
+            "run_clock_zero_before_first_attempt": True, "fresh_endpoint_fields": True,
+            "energy_descent_within_budget": True, "trace_replay_exact": True,
+            "state_replay_within_budget": True, "energy_delta_j": -1e-20,
+            "energy_budget_j": 1e-25, "demag_residual": 1e-14,
+            "state_replay_max_abs_error": 0.0, "demag_residual_replay_abs_error": 0.0,
+            "endpoint_m": m, "handoff_m": m, "accepted_dt_s": 1e-15,
+        },
+    }
+
+
 def write_artifact(tmp_path: Path) -> Path:
     artifact = tmp_path / "artifacts" / "qualification.json"
     artifact.parent.mkdir()
@@ -109,6 +160,7 @@ def write_artifact(tmp_path: Path) -> Path:
                 "precision": "fp64",
                 "integrator": "rk45",
                 "timestep_policies": ["adaptive", "fixed"],
+                **physical_evidence(),
             }
         )
         + "\n",
@@ -372,3 +424,74 @@ def test_driven_artifact_without_complete_power_balance_is_rejected(kind: str) -
                 "energy_balance_tolerance_j": 1.0e-25,
             }
         )
+
+
+@pytest.mark.parametrize("field,value", [
+    ("m", [0.0] * 3), ("m", [0.0, 0.0, 1.0]), ("time_s", 1.0e-12),
+    ("norm_defect", -1e-25), ("vector_error", -1e-25), ("norm_defect", 4e-12),
+    ("frequency_relative_error", -1e-16), ("damping_relative_error", -1e-16),
+    ("accepted_steps", True),
+])
+def test_macrospin_measurements_are_checked_against_vector(tmp_path, field, value):
+    data = json.loads(write_artifact(tmp_path).read_text())
+    data["macrospin"][1][field] = value
+    with pytest.raises(llg_validator.QualificationError):
+        llg_validator.validate(data, "cpu")
+
+
+@pytest.mark.parametrize("torque", [False, True])
+def test_recompute_signed_power_balance_in_joules(tmp_path, torque):
+    data = json.loads(write_artifact(tmp_path).read_text())
+    balance = data["energy_balance"] = {
+        "energy_balance_kind": "spin_torque_driven" if torque else "externally_driven",
+        "energy_balance_validator": ("spin_torque" if torque else "externally_driven") + "_power_balance.v1",
+        "energy_balance_tolerance_j": 1e-22, "energy_delta_j": 1e-18,
+        "source_work_j": 3e-18 if torque else 2e-18, "dissipated_energy_j": 1e-18,
+        "energy_balance_residual_j": 0.0,
+    }
+    if torque:
+        balance["nonconservative_work_j"] = -1e-18
+    llg_validator.validate(data, "cpu")
+    for patch in (
+        {"source_work_j": 0.0}, {"energy_balance_residual_j": 1e-23},
+        {"dissipated_energy_j": -1e-18, "energy_delta_j": 3e-18},
+    ):
+        with pytest.raises(llg_validator.QualificationError):
+            llg_validator.validate({**data, "energy_balance": {**balance, **patch}}, "cpu")
+
+
+@pytest.mark.parametrize("inconsistency", [
+    "header", "missing_fixture", "runtime_hash", "no_snapshot", "scope",
+    "wrong_energy", "no_production_evidence", "unphysical", "order", "malformed",
+])
+def test_promotions_require_hash_bound_physical_evidence(tmp_path, inconsistency):
+    artifact = write_artifact(tmp_path)
+    data = json.loads(artifact.read_text())
+    entry = registry_entry(artifact)
+    if inconsistency == "header":
+        for key in physical_evidence():
+            del data[key]
+    elif inconsistency == "missing_fixture":
+        del data["fast_mode"]
+    elif inconsistency == "runtime_hash":
+        data["source_identity"]["runtime_source_inputs_sha256"] = "c" * 64
+    elif inconsistency == "no_snapshot":
+        del data["source_identity"]["source_snapshot_sha256"]
+    elif inconsistency == "scope":
+        entry["validated_scope"]["fixtures"] = ["unsupported_model"]
+    elif inconsistency == "wrong_energy":
+        entry["validated_scope"]["energy_balance_kind"] = "spin_torque_driven"
+    elif inconsistency == "no_production_evidence":
+        entry["validation_state"] = "production_qualified"
+        entry["completed_gates"].append("production")
+    elif inconsistency == "unphysical":
+        data["macrospin"][0]["m"] = [0.0] * 3
+    elif inconsistency == "order":
+        data["exchange_eigenmode"]["dt_study"][2]["complex_error"] = 1.0
+    else:
+        data["macrospin"][1] = None
+    artifact.write_text(json.dumps(data))
+    entry["artifact_sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    assert registry_validator.resolve_validation_state(
+        registry(entry), qualification_identity(), SOURCE_HASH, tmp_path
+    ) == "unvalidated"

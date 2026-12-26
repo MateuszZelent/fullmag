@@ -731,6 +731,37 @@ does not publish those observables, that scope remains unqualified; it is not
 tested with the autonomous monotonic-energy rule. CPU/GPU parity requires the
 same energy-balance class and validator on both lanes.
 
+### 4.7 Kontrole na granicy kroku i przy kwalifikacji
+
+Dla jawnych par RK23 i RK45 o akceptacji decyduje maksimum lokalnych
+wartości $\eta_i$ na aktywnych, swobodnych stopniach swobody w obu
+politykach tolerancji. RMS pozostaje miarą diagnostyczną. Skalę względną
+i defekt normy liczymy przed projekcją kandydata wysokiego rzędu.
+Podetap na końcu przedziału dochodzącego do skoku pola używa granicy
+lewostronnej. Obserwacja po zatwierdzeniu i pierwszy podetap następnego
+przedziału używają wartości prawostronnej. Takiej pochodnej końcowej
+nie wolno ponownie użyć jako FSAL po zmianie pola. Zegar pozostaje w s.
+Koniec przedziału nie przesuwa się pod wpływem dolnego ograniczenia kroku.
+Wyjątek RK45 z §3.3 dotyczy wyłącznie końca fizycznego etapu.
+
+W kwalifikacji FEM FP64 dla stałego pola $H_z=8\cdot10^5$ A/m,
+$\gamma_0=2{,}211\cdot10^5$ m/(A·s), $m(0)=(0{,}6,0,0{,}8)$
+i $t=2$ ps sprawdzamy wektor, normę, fazę i tłumienie z końcowego $m$.
+Dla $\phi=\gamma_0 H_z t/(1+\alpha^2)$ współrzędna
+$m_z=\tanh(\operatorname{atanh}(0{,}8)+\alpha\phi)$,
+a $m_x+i m_y=\sqrt{1-m_z^2}\exp(i\phi)$.
+Miary błędu i rozproszona energia są nieujemne. Walidator odtwarza resztę
+z pracy i energii w J według §4.6. Sprawdza osobno budżet fizyczny
+i zgodność deklaracji w granicach zaokrąglenia arytmetyki FP64.
+
+Zakres dowodu obejmuje makrospinę, mod wymiany, szybki mod i przejście
+Relax → Run. Promocja wymaga związania zakresu, bramek i tożsamości
+wejść runtime z zawartością sprawdzonego artefaktu. Skrót snapshotu
+źródeł i skrót wejść runtime identyfikują odrębne zbiory danych.
+Sam nagłówek lub porównanie dwóch wyników nie stanowi kwalifikacji.
+Na GPU sprawdzamy też wykonanie wymaganych operacji dla planu przekazania
+stanu. Stanu kwalifikacji nie podnosimy bez pełnego dowodu.
+
 (validation)=
 
 ## 5. Validation strategy

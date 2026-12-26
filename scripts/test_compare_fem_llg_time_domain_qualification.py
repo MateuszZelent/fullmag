@@ -133,6 +133,19 @@ class ComparatorBehaviorTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
+    def test_device_receipt_cannot_drop_a_required_operation_from_all_masks(self):
+        for name in ("exchange", "local_fields", "llg_rhs", "rk_stepper", "reductions",
+                     "demag_rhs", "demag_solve", "demag_recovery", "preconditioner"):
+            with self.subTest(name=name):
+                gpu = qualification("gpu")
+                receipt = gpu["execution_receipt"]
+                receipt["operator_ids"].remove(name)
+                for key in ("required_operator_mask", "resolved_device_operator_mask",
+                            "executed_device_operator_mask"):
+                    receipt[key] &= ~comparator.GPU_OPERATOR_BITS[name]
+                with self.assertRaisesRegex(RuntimeError, "missing.*" + name):
+                    comparator.validate_gpu_execution_receipt(gpu)
+
     def test_cli_accepts_complete_versioned_receipt(self) -> None:
         result = run_cli(
             self.tmp_path, qualification("cpu"), qualification("gpu")
