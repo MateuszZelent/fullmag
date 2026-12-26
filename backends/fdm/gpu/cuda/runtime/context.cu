@@ -6,6 +6,7 @@
  */
 
 #include "context.hpp"
+#include "../demag/distributed_fft.hpp"
 #include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "fullmag_time_expression.h"
 
@@ -3997,6 +3998,7 @@ void context_commit_checkpoint_import_staging(
 }
 
 void context_free_device(Context &ctx) {
+    release_distributed_fft_2d(ctx);
     elastodynamics::elasto_free_workspace(ctx);
     destroy_async_preview_snapshot_pool(ctx);
     destroy_async_field_snapshot_pool(ctx);

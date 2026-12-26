@@ -2204,7 +2204,7 @@ def _native_contracts(values):
                                     "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                     "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
                                     "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                    "fem-cudss-poisson-budget"}
+                                    "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"}
                    for value in values)
             or len(values) > 1
             or len(set(values)) != len(values)):

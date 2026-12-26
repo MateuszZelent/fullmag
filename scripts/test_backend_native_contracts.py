@@ -105,6 +105,33 @@ class BackendNativeContractsTests(unittest.TestCase):
             preparation_root=self.root / "preparation",
         )
 
+    def test_fem_snapshot_cannot_qualify_fdm(self):
+        with self.assertRaisesRegex(NativeContractError, "snapshot"):
+            self._prepare(["fdm-distributed-demag-fft"])
+
+    def test_distributed_demag_attests_only_the_fdm_artifacts(self):
+        name = "fdm-distributed-demag-fft"
+        build_fdm = self.native_root / "backends" / "fdm"
+        build_fdm.mkdir()
+        binary = build_fdm / "fdm_distributed_demag_fft_runtime"
+        binary.write_bytes(b"distributed FFT")
+        for root in (build_fdm, self.package_lib):
+            (root / "libfullmag_fdm.so").write_bytes(b"FDM")
+            (root / "libfullmag_fdm.so.0").write_bytes(b"FDM")
+        (self.native_root / "CMakeCache.txt").write_text(
+            "FULLMAG_FDM_SOURCE_SNAPSHOT_SHA256:STRING=" + SNAPSHOT + "\n")
+        runner, calls = self._runner()
+        with runner:
+            self._prepare([name])
+            report = self._run_prepared([name])
+        self.assertEqual(calls[0][0][4], binary.name)
+        self.assertEqual(calls[1][0], [str(binary)])
+        self.assertEqual(native_contracts.native_root_key(name), "FULLMAG_FDM_NATIVE_BUILD_ROOT")
+        inputs = dict(requested=[name], source_snapshot_sha256=SNAPSHOT, package_root=self.package_root)
+        self.assertTrue(receipt_satisfies(report, **inputs))
+        (self.package_lib / "libfullmag_fdm.so.0").write_bytes(b"another FDM")
+        self.assertFalse(receipt_satisfies(report, **inputs))
+
     def test_cuda_activity_contract_binds_its_own_target_and_preparation(self):
         name = "fem-cuda-activity-trace"
         binary = self.build_fem / "fem_cuda_activity_trace_contract"

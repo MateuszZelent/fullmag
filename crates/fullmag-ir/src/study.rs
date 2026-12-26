@@ -3221,6 +3221,8 @@ pub enum OutputIR {
         #[serde(skip_serializing_if = "Option::is_none")]
         component: Option<String>,
     },
+    /// Planned magnetic-texture tracking and sectioning monitor.
+    TextureMonitor(crate::TextureMonitorIR),
 }
 
 impl OutputIR {

@@ -191,7 +191,7 @@ class DockerDevUpReconciliationTests(unittest.TestCase):
                     "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard", "fem-cpu-pgbb-reuse",
                     "fem-cuda-object-average", "fem-cpu-threads", "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
                     "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                    "fem-cudss-poisson-budget"}
+                    "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"}
         for command_name in ("build", "up", "recreate-volume"):
             with self.subTest(command=command_name):
                 command = commands[command_name]

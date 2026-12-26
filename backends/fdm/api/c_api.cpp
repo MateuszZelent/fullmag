@@ -6629,6 +6629,10 @@ int fullmag_fdm_backend_set_integrator_v1(
         reject_step_transaction_mutation(*ctx, "set_integrator")) {
         return FULLMAG_FDM_ERR_INVALID;
     }
+    if (ctx->distributed_fft_2d && integrator != FULLMAG_FDM_INTEGRATOR_HEUN) {
+        ctx->last_error = "distributed demag FFT requires fixed-step Heun";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
 
     if (integrator == FULLMAG_FDM_INTEGRATOR_ABM3 &&
         ((ctx->has_oersted_cylinder && ctx->oersted_time_dep_kind != 0) ||

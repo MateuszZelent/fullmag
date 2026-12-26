@@ -1,5 +1,6 @@
 pub mod analysis_extensions;
 pub mod analysis_sessionless;
+pub mod magnetic_textures;
 pub mod authoring;
 pub mod commands;
 pub mod common;

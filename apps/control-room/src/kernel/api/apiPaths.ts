@@ -1725,3 +1725,34 @@ export const MODEL_SCRIPT_SAVE_AS_PATH = openApiV2Path(
 export const DATA_ARTIFACT_CONTENT_PATH = openApiV2Path(
   "/v2/sessions/current/data/artifacts/content",
 );
+
+// ── Magnetic Textures (live monitors, batch jobs, spectroscopy) & PPTX reports ─
+// Registered in fullmag-api v2 and awaiting managed OpenAPI codegen export.
+export const SESSION_TEXTURES_STATUS_PATH =
+  "/v2/sessions/current/analysis/textures" as const;
+export const SESSION_TEXTURES_SUBSCRIPTIONS_PATH =
+  "/v2/sessions/current/analysis/textures/subscriptions" as const;
+export const SESSION_TEXTURES_SUBSCRIPTION_PATH =
+  "/v2/sessions/current/analysis/textures/subscriptions/{subscription_id}" as const;
+export const SESSION_TEXTURES_FRAME_PATH =
+  "/v2/sessions/current/analysis/textures/{monitor_id}/frames/{frame_id}" as const;
+
+export const ANALYSIS_TEXTURES_JOBS_PATH =
+  "/v2/analysis/textures/jobs" as const;
+export const ANALYSIS_TEXTURES_JOB_PATH =
+  "/v2/analysis/textures/jobs/{job_id}" as const;
+export const ANALYSIS_TEXTURES_JOB_CANCEL_PATH =
+  "/v2/analysis/textures/jobs/{job_id}/cancel" as const;
+export const ANALYSIS_TEXTURES_RESULT_PATH =
+  "/v2/analysis/textures/results/{result_id}" as const;
+export const ANALYSIS_TEXTURES_RESULT_TRACKS_PATH =
+  "/v2/analysis/textures/results/{result_id}/tracks" as const;
+export const ANALYSIS_TEXTURES_RESULT_EVENTS_PATH =
+  "/v2/analysis/textures/results/{result_id}/events" as const;
+export const ANALYSIS_TEXTURES_RESULT_BLOCK_PATH =
+  "/v2/analysis/textures/results/{result_id}/blocks/{block_id}" as const;
+
+export const ANALYSIS_REPORTS_PPTX_PATH =
+  "/v2/analysis/reports/pptx" as const;
+export const ANALYSIS_REPORT_PPTX_DOWNLOAD_PATH =
+  "/v2/analysis/reports/pptx/{report_id}" as const;
