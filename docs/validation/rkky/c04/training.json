@@ -1,0 +1,362 @@
+{
+  "cases": {
+    "co2": {
+      "law": {
+        "conditions": "298 K, pure Ru, both signs inverted. Digitized, uncertainties unavailable.",
+        "energy_unit": "J/m2",
+        "interpolation": "linear",
+        "material": "Ru",
+        "points": [
+          {
+            "d_m": 3.9000000000000005e-10,
+            "j1": -0.0035,
+            "j2": -2e-05
+          },
+          {
+            "d_m": 4.5000000000000005e-10,
+            "j1": -0.0027,
+            "j2": -6e-05
+          },
+          {
+            "d_m": 7e-10,
+            "j1": -0.0006,
+            "j2": -4e-05
+          },
+          {
+            "d_m": 8.3e-10,
+            "j1": -0.0008,
+            "j2": 0.0
+          },
+          {
+            "d_m": 9.800000000000001e-10,
+            "j1": -0.0004,
+            "j2": -3e-05
+          },
+          {
+            "d_m": 1.02e-09,
+            "j1": -4e-05,
+            "j2": -2e-05
+          }
+        ],
+        "series_id": "co2.c04.v1.train",
+        "source": "https://doi.org/10.1126/sciadv.abd8861 Fig. 3A/B, x=0",
+        "stack": "Co(2 nm)/Ru(d)/Co(2 nm)",
+        "thickness_unit": "m",
+        "version": "iec_table.v1"
+      },
+      "queries_nm": [
+        0.5,
+        0.6
+      ]
+    },
+    "co3_7": {
+      "law": {
+        "conditions": "300 K, series C. Bilinear model J1=2J. J2=0 by model, not measured.",
+        "energy_unit": "J/m2",
+        "interpolation": "linear",
+        "material": "Ru",
+        "points": [
+          {
+            "d_m": 4.2e-10,
+            "j1": -0.00165,
+            "j1_error": 5e-05,
+            "j2": 0.0
+          },
+          {
+            "d_m": 5.7e-10,
+            "j1": -0.00083,
+            "j1_error": 5e-05,
+            "j2": 0.0
+          },
+          {
+            "d_m": 1.16e-09,
+            "j1": 0.00044,
+            "j1_error": 5e-05,
+            "j2": 0.0
+          },
+          {
+            "d_m": 1.3100000000000002e-09,
+            "j1": 0.00027,
+            "j1_error": 5e-05,
+            "j2": 0.0
+          },
+          {
+            "d_m": 1.45e-09,
+            "j1": 3e-05,
+            "j1_error": 5e-05,
+            "j2": 0.0
+          },
+          {
+            "d_m": 1.6000000000000003e-09,
+            "j1": -0.00017,
+            "j1_error": 5e-05,
+            "j2": 0.0
+          }
+        ],
+        "series_id": "co3_7.c04.v1.train",
+        "source": "https://doi.org/10.6100/IR399450 Fig. 4.17 triangles, Eq. 4.21",
+        "stack": "glass/Pd(20 nm)/Co(3 nm)/Ru(d)/Co(7 nm)/Pd(3 nm)",
+        "thickness_uncertainty_m": 5e-11,
+        "thickness_unit": "m",
+        "version": "iec_table.v1"
+      },
+      "queries_nm": [
+        0.87,
+        1.02
+      ]
+    },
+    "py30": {
+      "law": {
+        "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+        "energy_unit": "J/m2",
+        "interpolation": "linear",
+        "material": "Ru",
+        "points": [
+          {
+            "d_m": 4.3e-10,
+            "j1": 0.000228,
+            "j1_error": 3.1e-05,
+            "j2": -0.000387,
+            "j2_error": 2.5e-05
+          },
+          {
+            "d_m": 4.6e-10,
+            "j1": -3.7e-05,
+            "j1_error": 3.9e-05,
+            "j2": -0.000439,
+            "j2_error": 2e-05
+          },
+          {
+            "d_m": 5.2e-10,
+            "j1": -0.000529,
+            "j1_error": 7.8e-05,
+            "j2": -0.000461,
+            "j2_error": 2.4e-05
+          },
+          {
+            "d_m": 5.5e-10,
+            "j1": -0.000661,
+            "j1_error": 5.1e-05,
+            "j2": -0.000415
+          },
+          {
+            "d_m": 5.8e-10,
+            "j1": -0.000716,
+            "j1_error": 4.1e-05,
+            "j2": -0.000402,
+            "j2_error": 2e-05
+          },
+          {
+            "d_m": 6.1e-10,
+            "j1": -0.000652,
+            "j1_error": 4.6e-05,
+            "j2": -0.000363,
+            "j2_error": 2e-05
+          },
+          {
+            "d_m": 6.4e-10,
+            "j1": -0.000423,
+            "j1_error": 4.1e-05,
+            "j2": -0.000249,
+            "j2_error": 2.5e-05
+          },
+          {
+            "d_m": 6.7e-10,
+            "j1": -0.000312,
+            "j1_error": 3.1e-05,
+            "j2": -0.000154,
+            "j2_error": 4e-06
+          },
+          {
+            "d_m": 7.2e-10,
+            "j1": -0.000218,
+            "j1_error": 5e-06,
+            "j2": -0.00011,
+            "j2_error": 1.3e-05
+          },
+          {
+            "d_m": 7.8e-10,
+            "j1": -0.000111,
+            "j1_error": 1.9e-05,
+            "j2": -6.6e-05,
+            "j2_error": 9e-06
+          },
+          {
+            "d_m": 8.6e-10,
+            "j1": -5.2e-05,
+            "j1_error": 1e-05,
+            "j2": -4.6e-05,
+            "j2_error": 7e-06
+          },
+          {
+            "d_m": 9.3e-10,
+            "j1": -6e-05,
+            "j1_error": 6e-06,
+            "j2": -2.7e-05,
+            "j2_error": 6e-06
+          },
+          {
+            "d_m": 1.12e-09,
+            "j1": -5.3e-05,
+            "j1_error": 6e-06,
+            "j2": -4.4e-05,
+            "j2_error": 4e-06
+          },
+          {
+            "d_m": 1.28e-09,
+            "j1": -9e-05,
+            "j1_error": 1.1e-05,
+            "j2": -3.3e-05,
+            "j2_error": 7e-06
+          },
+          {
+            "d_m": 1.39e-09,
+            "j1": -0.000121,
+            "j1_error": 1.2e-05,
+            "j2": -2.6e-05,
+            "j2_error": 6e-06
+          },
+          {
+            "d_m": 1.56e-09,
+            "j1": -9.5e-05,
+            "j1_error": 1.1e-05,
+            "j2": -2e-05,
+            "j2_error": 7e-06
+          },
+          {
+            "d_m": 1.65e-09,
+            "j1": -5.3e-05,
+            "j1_error": 7e-06,
+            "j2": -9e-06,
+            "j2_error": 5e-06
+          },
+          {
+            "d_m": 1.74e-09,
+            "j1": -1e-05,
+            "j1_error": 5e-06,
+            "j2": -7e-06,
+            "j2_error": 4e-06
+          },
+          {
+            "d_m": 1.83e-09,
+            "j1": -6e-06,
+            "j1_error": 3e-06,
+            "j2": -3e-06,
+            "j2_error": 4e-06
+          },
+          {
+            "d_m": 1.91e-09,
+            "j1": -6e-06,
+            "j1_error": 4e-06,
+            "j2": -3e-06,
+            "j2_error": 4e-06
+          },
+          {
+            "d_m": 2.01e-09,
+            "j1": -3e-06,
+            "j1_error": 4e-06,
+            "j2": -4e-06,
+            "j2_error": 3e-06
+          },
+          {
+            "d_m": 2.15e-09,
+            "j1": -4e-06,
+            "j1_error": 3e-06,
+            "j2": -1e-06,
+            "j2_error": 2e-06
+          },
+          {
+            "d_m": 2.34e-09,
+            "j1": -6e-06,
+            "j1_error": 3e-06,
+            "j2": 0.0,
+            "j2_error": 3e-06
+          },
+          {
+            "d_m": 2.57e-09,
+            "j1": -6e-06,
+            "j1_error": 5e-06,
+            "j2": -1e-06,
+            "j2_error": 2e-06
+          },
+          {
+            "d_m": 2.79e-09,
+            "j1": -6e-06,
+            "j1_error": 4e-06,
+            "j2": 0.0
+          }
+        ],
+        "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1.train",
+        "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+        "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+        "thickness_uncertainty_m": 5e-12,
+        "thickness_unit": "m",
+        "version": "iec_table.v1"
+      },
+      "queries_nm": [
+        0.49,
+        1.48
+      ]
+    }
+  },
+  "modes": [
+    {
+      "H_Oe": 285.6,
+      "mode": "acoustic"
+    },
+    {
+      "H_Oe": 285.7,
+      "mode": "optic"
+    },
+    {
+      "H_Oe": 361.2,
+      "mode": "acoustic"
+    },
+    {
+      "H_Oe": 361.4,
+      "mode": "optic"
+    },
+    {
+      "H_Oe": 482.3,
+      "mode": "acoustic"
+    },
+    {
+      "H_Oe": 482.6,
+      "mode": "optic"
+    },
+    {
+      "H_Oe": 603.5,
+      "mode": "acoustic"
+    },
+    {
+      "H_Oe": 603.7,
+      "mode": "optic"
+    }
+  ],
+  "numerical": {
+    "cpu_gpu_max_delta_m": 0.0001,
+    "cpu_gpu_max_relative_frequency": 1e-06,
+    "energy_scale_J_m2": 0.001,
+    "field_scale_A_m": 1000000.0,
+    "normalized_iec_max": 1e-08,
+    "relaxation_torque_A_m": 0.1
+  },
+  "py": {
+    "exchange_J_m": 1.3e-11,
+    "gamma_GHz_T": 28.0,
+    "loop_d_nm": 0.49,
+    "mode_anisotropy_Oe": 5.0,
+    "mode_d_nm": 1.48,
+    "ms_A_m": 800000,
+    "resolved_abs_fields_Oe": [
+      25,
+      75,
+      150,
+      300,
+      500,
+      800,
+      1200
+    ],
+    "t_m": 3e-08
+  }
+}

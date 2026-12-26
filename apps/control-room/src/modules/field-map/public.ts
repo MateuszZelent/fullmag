@@ -10,6 +10,10 @@ export {
   type PlanarColorRangeMode,
   type PlanarColorRangeUpdate,
 } from "./components/PlanarColorLegend";
+export {
+  PlanarTextureOverlay,
+  type PlanarTextureOverlayProps,
+} from "./components/PlanarTextureOverlay";
 export { fieldMapManifest } from "./manifest";
 export {
   fieldMapDisplayStore,

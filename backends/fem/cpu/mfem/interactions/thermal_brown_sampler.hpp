@@ -18,11 +18,15 @@ struct Context;
 struct ThermalBrownRuntimeState {
     double temperature = 0.0;
     uint64_t seed = 0;
+    uint64_t interval_offset = 0;
     double sigma = 0.0;
     double last_refresh_time = -1.0;
     double last_refresh_dt = -1.0;
     uint64_t accepted_interval_index = UINT64_MAX;
     bool raw_draw_valid = false;
+    std::vector<double> ms_weighted_moments;
+    bool moments_valid = false;
+    uint64_t moment_assembly_count = 0;
     std::vector<double> xi_xyz;
     std::vector<double> h_xyz;
 };
@@ -34,6 +38,9 @@ struct ThermalBrownRuntimeState {
  * and clears storage; stochastic sampling happens in refresh_thermal_brown_field.
  */
 void initialize_thermal_brown_field(Context &ctx);
+
+// Call when mesh, magnetic masks or saturation magnetization are imported.
+void invalidate_thermal_brown_moments(Context &ctx);
 
 /*
  * Refresh the Brown thermal field for the current time-step state.

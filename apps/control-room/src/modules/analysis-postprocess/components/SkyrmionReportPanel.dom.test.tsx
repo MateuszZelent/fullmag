@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { exportReport, restoreReport, writeReport } from "@/kernel/persistence/skyrmionWorkspace";
 import { SkyrmionReportPanel } from "./SkyrmionReportPanel";
 
 vi.mock("@/shared/charts/ScientificEChart", () => ({
@@ -46,6 +47,37 @@ describe("SkyrmionReportPanel", () => {
       input.dispatchEvent(new Event("change", { bubbles: true }));
     });
   }
+
+  it("reopens the saved plot and table in a different session and keeps compact reports empty", async () => {
+    const contents = JSON.stringify({ ...report, samples: Array.from({ length: 151 }, (_, index) =>
+      ({ ...report.samples[0], time_s: index * 1e-10 })) });
+    act(() => root.render(<SkyrmionReportPanel defaultOpen key="source" sessionId="source" />));
+    await importFile(contents);
+    const trajectory = Array.from(container.querySelectorAll('[role="tab"]'))
+      .find(button => button.textContent === "x–y trajectory")!;
+    act(() => { trajectory.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })); });
+    const table = container.querySelector("details details")!;
+    act(() => {
+      table.setAttribute("open", "");
+      table.dispatchEvent(new Event("toggle"));
+    });
+    act(() => Array.from(container.querySelectorAll("button")).find(b => b.textContent === "Next")!.click());
+    const full = JSON.stringify(exportReport("source", true));
+    const compact = JSON.stringify(exportReport("source", false));
+    act(() => root.render(null));
+    writeReport("source", undefined);
+    restoreReport("full", JSON.parse(full));
+    act(() => root.render(<SkyrmionReportPanel key="full" sessionId="full" />));
+    expect(container.querySelector("details details")?.hasAttribute("open")).toBe(true);
+    expect(container.textContent).toContain("Samples 51–100 of 151");
+    expect(container.querySelector('[aria-selected="true"]')?.textContent).toBe("x–y trajectory");
+    restoreReport("compact", JSON.parse(compact));
+    act(() => root.render(<SkyrmionReportPanel key="compact" sessionId="compact" />));
+    expect(container.querySelector("table")).toBeNull();
+    await importFile(contents);
+    expect(container.querySelector('[aria-selected="true"]')?.textContent).toBe("x–y trajectory");
+    expect(container.textContent).toContain("Samples 1–50 of 151");
+  });
 
   it("can open directly from the Analyze Studio source picker", () => {
     act(() => root.render(<SkyrmionReportPanel defaultOpen key="open" />));

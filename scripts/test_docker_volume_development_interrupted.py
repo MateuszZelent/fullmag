@@ -16,7 +16,8 @@ from docker_volume_reconcile import digest, fingerprint
 
 class InterruptedDevelopmentTests(unittest.TestCase):
     def setUp(self):
-        self.control = types.SimpleNamespace(project="own", volume="own-control")
+        self.control = types.SimpleNamespace(project="own", volume="own-control",
+                                             path=lambda relative: "/control/" + relative)
         self.source = Path("/own/source")
         self._state_temp = tempfile.TemporaryDirectory()
         self.state_root = Path(self._state_temp.name)
@@ -343,13 +344,48 @@ class InterruptedDevelopmentTests(unittest.TestCase):
         self.assertNotIn("unrecognized arguments", error.getvalue())
 
     def test_only_fail_only_gate_recovery_is_independent_of_foreign_host_clients(self):
-        with mock.patch.object(recovery,'host_clients',side_effect=BuildControlError('foreign builder')) as scanner:
-            recovery._observe_host_clients(self.source,{'schema':recovery.GATE_FAILURE_SCHEMA},None)
+        with mock.patch.object(recovery, "source_scoped_build_clients", return_value=()) as scoped, \
+             mock.patch.object(recovery, "host_clients", side_effect=BuildControlError("foreign builder")) as scanner:
+            recovery._observe_host_clients(
+                self.source, {"schema": recovery.GATE_ACTIVE_HELPER_SCHEMA}, None)
+            self.assertEqual(scoped.call_count, 1)
+            recovery._observe_host_clients(
+                self.source, {"schema": recovery.GATE_FAILURE_SCHEMA}, None)
             scanner.assert_not_called()
             for schema in (recovery.SCHEMA,recovery.RESUME_SCHEMA):
                 with self.subTest(schema=schema),self.assertRaises(BuildControlError):
                     recovery._observe_host_clients(self.source,{'schema':schema},None)
             self.assertEqual(scanner.call_count,2)
+
+    def test_source_scoped_process_scan_rejects_only_this_checkouts_mutating_clients(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "selected-worktree"
+            foreign = root / "foreign-worktree"
+            proc_root = root / "proc"
+            source.mkdir()
+            foreign.mkdir()
+            proc_root.mkdir()
+            (proc_root / "1").mkdir()
+            (proc_root / "1" / "cmdline").write_bytes(b"/sbin/docker-init\0")
+
+            def process(pid, argv, cwd):
+                directory = proc_root / str(pid)
+                directory.mkdir()
+                (directory / "cmdline").write_bytes(b"\0".join(value.encode() for value in argv) + b"\0")
+                (directory / "cwd").symlink_to(cwd, target_is_directory=True)
+
+            process(101, ["/usr/bin/just", "docker-dev", str(source), "3397"], source)
+            process(102, ["/usr/bin/just", "docker-dev", "3398"], foreign)
+            process(103, ["/usr/bin/docker", "compose", "up", "-d"], source)
+            process(104, ["/usr/bin/docker", "inspect", "container"], source)
+            process(105, ["/usr/bin/python3", "scripts/docker_volume_dev.py", "--source-root", str(source)],
+                    foreign)
+            process(106, ["/usr/bin/python3", "scripts/docker_volume_dev.py", "--source-root", str(foreign)],
+                    source)
+
+            self.assertCountEqual(recovery.source_scoped_build_clients(source, proc_root),
+                                  (101, 103, 105))
 
     def test_existing_schema_keeps_its_original_shape_and_exit_contract(self):
         recovery.validate_request(self.request)
@@ -583,6 +619,251 @@ class InterruptedDevelopmentTests(unittest.TestCase):
         for k in ("backend", "frontend"):
             self.assertEqual(result[k + "_container"], self.request["containers"][k]["id"])
         self.assertEqual(result["reconciliation"]["containers"], self.request["containers"])
+
+
+    def active_gate_helper_fixture(self):
+        request, original, document = self.gate_fixture()
+        request["schema"] = recovery.GATE_ACTIVE_HELPER_SCHEMA
+        request.pop("helper_absence_sha256")
+        request["controller_inputs"]["docker_dev_up.py"] = "e" * 64
+        request["gate_failure"].pop("frontend_exit_code")
+        request["target"] = {"frontend_port": 3397, "network_subnet": "10.246.39.96/28"}
+
+        original["state"] = "starting-services"
+        original["private_group_storage"] = "group-volume-v1"
+        original["backend_container"] = self.actual["backend"]["Id"]
+        original["frontend_container"] = self.actual["frontend"]["Id"]
+        original["backend_started_at"] = self.actual["backend"]["State"]["StartedAt"]
+        original["frontend_started_at"] = self.actual["frontend"]["State"]["StartedAt"]
+        original["backend_volumes"] = {
+            "build": "own-control", "package": "shared-package", "control": "own-control"}
+        original["frontend_volume"] = "own-control"
+        request["service_started_at"] = {
+            "backend": original["backend_started_at"],
+            "frontend": original["frontend_started_at"],
+        }
+
+        frontend = self.actual["frontend"]
+        frontend["State"].update(Status="running", Pid=42, ExitCode=0, Running=True,
+                                 Paused=False, Restarting=False, Dead=False, OOMKilled=False,
+                                 Error="", FinishedAt="0001-01-01T00:00:00Z",
+                                 Health={"Status": "healthy", "FailingStreak": 0, "Log": []})
+        request["containers"]["frontend"] = {
+            "id": frontend["Id"], "image": frontend["Image"],
+            "fingerprint": fingerprint(frontend),
+            "state_sha256": recovery.active_gate_state_digest(frontend, "frontend"),
+        }
+
+        document["services"]["frontend"].setdefault("environment", {})[
+            "FULLMAG_FRONTEND_HOST_PORT"] = "3397"
+        document["volumes"]["backend-build"]["name"] = "own-control"
+        document["volumes"]["backend-package"]["name"] = "shared-package"
+        document["volumes"]["frontend-state"]["name"] = "own-control"
+        document["networks"] = {"fullmag": {"driver": "bridge", "ipam": {
+            "driver": "default", "config": [{"subnet": "10.246.39.96/28"}]}}}
+
+        helper = {"Id": "9" * 64, "Image": "sha256:" + "b" * 64,
+            "Config": {"Labels": {"com.docker.compose.project": "own",
+                                    "com.docker.compose.service": "build-control"}},
+            "HostConfig": {"NetworkMode": "none"},
+            "State": {"Status": "running", "Pid": 43, "Running": True, "Paused": False,
+                      "Restarting": False, "Dead": False, "OOMKilled": False,
+                      "StartedAt": "2026-10-28T17:47:24Z", "FinishedAt": "0001-01-01T00:00:00Z",
+                      "ExitCode": 0, "Error": ""},
+            "Mounts": [{"Type": "volume", "Name": "own-control", "Destination": "/control", "RW": True}]}
+        request["lease_helper"] = {
+            "id": helper["Id"], "image": helper["Image"],
+            "fingerprint": fingerprint(helper), "state_sha256": digest(canonical(helper["State"])),
+        }
+        return request, original, document, helper
+
+    def test_active_gate_helper_schema_accepts_only_pinned_gate_failure_and_healthy_frontend(self):
+        request, original, document, helper = self.active_gate_helper_fixture()
+        recovery.validate_request(request)
+        recovery.validate_original(original, document, request, self.control, self.source)
+        recovery.validate_container(self.actual["backend"], request["containers"]["backend"],
+                                    "backend", "own", gate_failure=True)
+        recovery.validate_active_gate_frontend(
+            self.actual["frontend"], request["containers"]["frontend"], original, "own")
+        recovery.validate_active_helper_pin(helper, request["lease_helper"], "own")
+        recovery.validate_active_gate_target(document, request["target"])
+
+    def test_active_gate_helper_schema_rejects_live_state_drift_and_wrong_target(self):
+        request, original, document, helper = self.active_gate_helper_fixture()
+        unhealthy = copy.deepcopy(self.actual["frontend"])
+        unhealthy["State"]["Health"]["Status"] = "starting"
+        unhealthy_pin = {**request["containers"]["frontend"],
+                         "state_sha256": digest(canonical(unhealthy["State"]))}
+        with self.assertRaises(BuildControlError):
+            recovery.validate_active_gate_frontend(unhealthy, unhealthy_pin, original, "own")
+
+        noisy_health_log = copy.deepcopy(self.actual["frontend"])
+        noisy_health_log["State"]["Health"]["Log"] = [{"Start": "2026-12-26T14:00:00Z", "ExitCode": 0}]
+        self.assertEqual(fingerprint(noisy_health_log), request["containers"]["frontend"]["fingerprint"])
+        self.assertEqual(recovery.active_gate_state_digest(noisy_health_log, "frontend"),
+                         request["containers"]["frontend"]["state_sha256"])
+        recovery.validate_active_gate_frontend(
+            noisy_health_log, request["containers"]["frontend"], original, "own")
+
+        bad_streak = copy.deepcopy(self.actual["frontend"])
+        bad_streak["State"]["Health"]["FailingStreak"] = 1
+        bad_streak_pin = {**request["containers"]["frontend"],
+                          "state_sha256": recovery.active_gate_state_digest(bad_streak, "frontend")}
+        with self.assertRaises(BuildControlError):
+            recovery.validate_active_gate_frontend(bad_streak, bad_streak_pin, original, "own")
+
+        changed_helper = copy.deepcopy(helper)
+        changed_helper["State"]["Running"] = False
+        changed_pin = {**request["lease_helper"],
+                       "state_sha256": digest(canonical(changed_helper["State"]))}
+        with self.assertRaises(BuildControlError):
+            recovery.validate_active_helper_pin(changed_helper, changed_pin, "own")
+
+        changed_original = {**original, "frontend_container": "0" * 64}
+        with self.assertRaises(BuildControlError):
+            recovery.validate_original(changed_original, document, request, self.control, self.source)
+        with self.assertRaises(BuildControlError):
+            recovery.validate_active_gate_target(
+                document, {**request["target"], "frontend_port": 3398})
+        with self.assertRaises(BuildControlError):
+            recovery.validate_active_gate_target(
+                document, {**request["target"], "network_subnet": "10.246.39.112/28"})
+
+    def test_active_gate_failure_result_pins_config_and_preserves_live_frontend(self):
+        request, original, document, _ = self.active_gate_helper_fixture()
+        result = json.loads(recovery.failure_result(
+            canonical(original), document, request, "a" * 64))
+        self.assertEqual(result["state"], "failed-confirmed")
+        self.assertEqual(result["config_sha256"], digest(canonical(document)))
+        self.assertFalse(result["reconciliation"]["recovery_started_services"])
+        self.assertTrue(result["reconciliation"]["frontend_retained_running"])
+        self.assertFalse(result["reconciliation"]["solve_replayed"])
+
+    def test_active_observer_excludes_only_its_live_exact_exec_children(self):
+        request, _, _, _ = self.active_gate_helper_fixture()
+        argv = [*recovery.docker_argv("exec"), "--user", "65532:65532", "-i",
+                request["lease_helper"]["id"], "/bin/bash", "-euo", "pipefail", "-c", "read x"]
+        observer = types.SimpleNamespace(pid=120, args=argv, poll=lambda: None)
+        writer = types.SimpleNamespace(pid=121, args=argv, poll=lambda: None)
+        with mock.patch.object(recovery, "source_scoped_build_clients", return_value=(120, 121)) as scan:
+            recovery._observe_host_clients(self.source, request, None, (observer, writer))
+            with self.assertRaises(BuildControlError):
+                recovery._observe_host_clients(self.source, request, None, (observer,))
+            writer.poll = lambda: 0
+            with self.assertRaises(BuildControlError):
+                recovery._observe_host_clients(self.source, request, None, (observer, writer))
+            writer.poll = lambda: None
+            writer.args = [*argv[:5], "another-helper", *argv[6:]]
+            with self.assertRaises(BuildControlError):
+                recovery._observe_host_clients(self.source, request, None, (observer, writer))
+            scan.return_value = (120, 121, 122)
+            writer.args = argv
+            with self.assertRaises(BuildControlError):
+                recovery._observe_host_clients(self.source, request, None, (observer, writer))
+
+    def test_active_preview_revalidates_lease_with_original_command_and_retained_io(self):
+        request, original, _, _ = self.active_gate_helper_fixture()
+        args = types.SimpleNamespace(request_sha256="d" * 64, preview=True)
+        retained = object()
+        check = mock.Mock()
+
+        @contextmanager
+        def observer(*_):
+            yield retained, "observer", check
+
+        with mock.patch.object(recovery, "read_raw", return_value=(request["attempt"] + "\n").encode()), \
+                mock.patch.object(recovery, "retained_development_observer", observer), \
+                mock.patch.object(recovery, "observe") as observe, \
+                mock.patch.object(recovery, "write_immutable") as publish, \
+                mock.patch.object(recovery.subprocess, "Popen") as process, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            recovery.reconcile_active_helper(
+                args, self.control, self.source, request, canonical(original), b"result")
+        self.assertEqual(json.loads(stdout.getvalue())["state"], "validated-only")
+        self.assertEqual(observe.call_args_list, [
+            mock.call(self.control, self.source, request, b"result"),
+            mock.call(retained, self.source, request, b"result", lease_control=self.control,
+                      lease_processes=("observer",)),
+        ])
+        check.assert_called_once_with()
+        publish.assert_called_once()
+        self.assertTrue(publish.call_args.args[1].startswith("verification/"))
+        process.assert_not_called()
+
+    def test_active_gate_transaction_reuses_held_lease_and_never_removes_active(self):
+        request, _, _, _ = self.active_gate_helper_fixture()
+        script = recovery.active_helper_transaction_script(
+            self.control, request, "verification/request.json", "a" * 64,
+            "verification/result.json", "b" * 64)
+        self.assertIn("flock -n -E 51 8", script)
+        self.assertIn('test "$lock_status" -eq 51', script)
+        observer_script = recovery.active_helper_observer_lock_script(request["attempt"])
+        self.assertIn("flock -n -E 51 7", observer_script)
+        self.assertIn("exec 7</control/development/attempts/" + request["attempt"], observer_script)
+        self.assertNotIn("flock -n 9", script)
+        self.assertNotIn("rm -- /control/active", script)
+        self.assertLess(script.index("publish /control/development/attempts/" + request["attempt"] + "/receipt.json"),
+                        script.index("publish /control/development/attempts/" + request["attempt"] + "/terminal.json"))
+        self.assertIn('test "$observed" = ' + request["active_sha256"], script)
+
+    def test_active_gate_group_volume_requires_role_subpaths_and_no_frontend_root(self):
+        volume = "own-control"
+        document = {"volumes": {"group": {"name": volume}, "pnpm": {"name": "shared-pnpm"}},
+            "services": {"frontend": {"volumes": [
+                {"type": "volume", "source": "group", "target": "/state/development",
+                 "volume": {"nocopy": True, "subpath": "private/frontend"}},
+                {"type": "volume", "source": "group", "target": "/opt/fullmag/control",
+                 "read_only": True, "volume": {"nocopy": True, "subpath": "frontend"}},
+                {"type": "volume", "source": "pnpm", "target": "/opt/fullmag/shared-pnpm",
+                 "volume": {"nocopy": True, "subpath": "store"}},
+            ]}}}
+        actual = {"HostConfig": {"Mounts": [
+                {"Type": "volume", "Source": volume, "Target": "/state/development",
+                 "VolumeOptions": {"NoCopy": True, "Subpath": "private/frontend"}},
+                {"Type": "volume", "Source": volume, "Target": "/opt/fullmag/control",
+                 "ReadOnly": True, "VolumeOptions": {"NoCopy": True, "Subpath": "frontend"}},
+                {"Type": "volume", "Source": "shared-pnpm", "Target": "/opt/fullmag/shared-pnpm",
+                 "VolumeOptions": {"NoCopy": True, "Subpath": "store"}},
+            ]}, "Mounts": [
+                {"Type": "volume", "Name": volume, "Destination": "/state/development", "RW": True},
+                {"Type": "volume", "Name": volume, "Destination": "/opt/fullmag/control", "RW": False},
+                {"Type": "volume", "Name": "shared-pnpm", "Destination": "/opt/fullmag/shared-pnpm", "RW": True},
+            ]}
+        recovery.validate_active_gate_group_volume_subpaths(actual, "frontend", document, volume)
+
+        root_exposed = copy.deepcopy(actual)
+        root_exposed["HostConfig"]["Mounts"][1]["VolumeOptions"]["Subpath"] = ""
+        with self.assertRaises(BuildControlError):
+            recovery.validate_active_gate_group_volume_subpaths(root_exposed, "frontend", document, volume)
+
+        backend_targets = {
+            "/build": "private/backend",
+            "/host-ledger": "private/ledger",
+            "/opt/fullmag/control": "",
+            "/opt/fullmag/runtime-control": "runtime-control",
+            "/state/runs/docker-all/session-store/runtime-services": "runtime-control/runtime-services",
+        }
+        backend_document = {"volumes": {"group": {"name": volume}}, "services": {"backend": {"volumes": [
+            {"type": "volume", "source": "group", "target": target,
+             "volume": {"nocopy": True, "subpath": subpath}}
+            for target, subpath in backend_targets.items()
+        ]}}}
+        backend_host_mounts = []
+        backend_mounts = []
+        for target, subpath in backend_targets.items():
+            backend_host_mounts.append({"Type": "volume", "Source": volume, "Target": target,
+                "VolumeOptions": {"NoCopy": True, "Subpath": subpath}})
+            backend_mounts.append({"Type": "volume", "Name": volume, "Destination": target, "RW": True})
+        recovery.validate_active_gate_group_volume_subpaths(
+            {"HostConfig": {"Mounts": backend_host_mounts}, "Mounts": backend_mounts},
+            "backend", backend_document, volume)
+
+        changed_ledger = copy.deepcopy(backend_document)
+        changed_ledger["services"]["backend"]["volumes"][1]["volume"]["subpath"] = "private/backend"
+        with self.assertRaises(BuildControlError):
+            recovery.validate_active_gate_group_volume_subpaths(
+                {"HostConfig": {"Mounts": backend_host_mounts}, "Mounts": backend_mounts},
+                "backend", changed_ledger, volume)
 
 if __name__ == "__main__":
     unittest.main()

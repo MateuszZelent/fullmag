@@ -69,6 +69,7 @@ export interface StudyExecutionDraft {
     | "fmm"
     | "airbox_robin";
   femDemagPolicyJson: string;
+  femMagnetizationOrder: string;
   externalFieldTesla: readonly [number, number, number];
   defaultIntegrator: string;
   defaultTimestepMode: "auto" | "adaptive_max_error" | "adaptive_advanced" | "fixed";

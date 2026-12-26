@@ -85,6 +85,12 @@ E_{\mathrm{ex},K}=\int_K A_\mathrm{ex}|\nabla\mathbf m|^2\,\mathrm dV.
 
 | Symbol | Meaning | SI unit |
 |---|---|---|
+| $i,j$ | endpoint indices of one tetrahedral edge | $1$ |
+| $\mathbf m_i,\mathbf m_j$ | magnetization directions at the endpoints | $1$ |
+| $\mathbf x_i,\mathbf x_j$ | endpoint positions in world coordinates | $\mathrm m$ |
+| $\theta_{ij}$ | angle between neighbouring magnetization directions | $\mathrm{rad}$ |
+| $\ell_{ij}$ | length of the selected edge | $\mathrm m$ |
+| $\operatorname{clip}$ | clamping a scalar to the stated interval | $1$ |
 | $\phi_\infty$ | open-space magnetostatic potential | $\mathrm A$ |
 | $\phi_B$ | bounded-domain magnetostatic potential | $\mathrm A$ |
 | $\mathbf H_\infty$ | open-space magnetic field | $\mathrm{A\,m^{-1}}$ |
@@ -206,15 +212,139 @@ targets in the selected air or magnetic partition before generating the
 pilot. For a layered tetrahedral Box, forced sizing also selects the
 normal layer count from the geometric criterion. A manually approved Universe, the requested field tolerances and
 potential DOF cap, geometric topology, and the prescribed initial
-magnetization still define the problem. Size fields owned by a forced
-partition are regenerated. Shared size fields remain active when a partition
-still uses manual sizing constraints.
+magnetization still define the problem. Force regenerates partition-wide
+targets from shared settings. Explicit local fields in
+`per_geometry[].size_fields` and object recipes remain active when their
+owner is forced. The shared `mesh_options.size_fields` filter still removes
+fields of forced partitions. Switching a prepared body back to manual
+editing preserves its authored local fields and regions.
+
+### Object-owned local sizing
+
+Ordinary Build, automatic preparation and Compute use the same local field
+planner. For generated OCC Tet4 meshes, an enabled box, cylinder or sphere
+with `realization_policy` of `inherit` or `project` may refine the magnetic
+owner without changing its volume marker. The pilot and all candidates use
+the same region policy. The most restrictive applicable upper target wins,
+subject to the local lower bound. Requested sizes are targets. Local edge
+lengths must be measured on the resulting mesh. This preparation runs on the
+host for FEM CPU and FEM GPU. Device accuracy for these combined controls
+remains unqualified. FDM CPU and GPU use a separate Cartesian discretization.
+
+The optional arguments of `region.mesh(...)` default to `None` and map
+unchanged to `object_regions[].mesh_policy` in ProblemIR. The positive
+`maximum_element_size` and `minimum_element_size` are in $\mathrm m$ and
+the minimum cannot exceed the maximum. A nonnegative `transition_distance`
+in $\mathrm m$ grades the upper target toward the owner's background size.
+Only `order=1` (dimensionless) is supported. The stable `owner_object` and
+`region_id` bind the rule across renames. A disabled region contributes no
+field. Automatic preparation rejects conformal subdivision and regional
+material or texture changes before the pilot because the magnetic source
+sampler currently identifies each material and texture by its body marker.
+Ordinary Build retains its existing conformal box and cylinder support.
+Verify owner identity, region ID, field target and marker membership in
+addition to the global mesh counts.
 
 The optional true flag is serialized as `automatic.airbox.force`; forced
 body IDs are stored in `automatic.forced_body_object_ids`, a subset of
 `automatic.body_object_ids`. An omitted flag or list preserves the
 constrained behavior. The preparation report records both force selections
 alongside effective size and grading settings.
+
+### Static suggestion from neighbouring magnetization directions
+
+For one selected magnetic Tet4 part, Control Room can scan all six edges of
+each tetrahedron in a current full nodal magnetization field. It compares
+the directions at the two endpoints using the normalized dot product.
+
+```{math}
+:label: eq-fem-neighbour-angle
+\theta_{ij}=\arccos\!\left(\operatorname{clip}\left(
+\frac{\mathbf m_i\cdot\mathbf m_j}{\lVert\mathbf m_i\rVert\lVert\mathbf m_j\rVert},-1,1
+\right)\right), \qquad
+\ell_{ij}=\lVert\mathbf x_i-\mathbf x_j\rVert .
+```
+
+The largest angle identifies a change in direction worth inspecting. Longer edges can produce larger angles even in a smooth field.
+This heuristic gives neither an energy error bound nor a gradient per metre.
+Scanning repeated shared edges leaves the maximum unchanged. The first
+maximum in cell and local vertex order supplies the midpoint in world
+coordinates. The proposed point radius and transition each equal the edge
+length, with a target of half that length. All three are editable.
+
+Only a complete three-component field with matching domain generation and
+topology identity is eligible. A sampled or incomplete field, zero or
+non-finite direction, invalid edge, unsupported cell or stale generation
+cancels the proposal. A uniform direction has no preferred edge. Applying
+the draft writes a static `LocalRule` in the owner's `size_fields`.
+Its optional `field_origin` records `metric` equal to `max_neighbor_angle`,
+`generation_id`, `part_id`, `field_revision`, `angle_rad` and `edge_length_m`.
+The first four entries are strings, the angle is in radians between zero
+and pi, and the length is positive in metres. Endpoints are not persistent
+identifiers. The same geometry-only rule feeds FEM CPU and FEM GPU.
+FDM uses a structured grid. No solver state is transferred. Inspect the
+realized edges and compare the wall position and exchange energy in a new
+solve before accepting a refinement.
+
+The Python function `mesh_diagnostics.suggest_magnetization_angle` takes
+the current mesh, one part marker, full nodal vectors and identities for the
+mesh and field. Both pairs of generation and topology identifiers must agree.
+The caller supplies these identifiers from the same immutable snapshots.
+Only nodes incident on the selected marker need a nonzero direction.
+Pass the returned keyword arguments to `mesh.local_rule` after inspection.
+
+For `mesh_diagnostics.suggest_quality`, use the global statistics of that
+mesh. If the minimum gamma is below 0.08, choose the first gamma-ranked
+element. Otherwise use the first SICN-ranked element if the fifth percentile
+is below 0.1. Return no proposal when both thresholds pass. The world box has
+side length four times the global mean edge length and a size target of
+half that mean. All lengths are in metres. Require per-element statistics
+and verify the centroid against the current cell before proposing a rule.
+
+### Measurements of local selections
+
+The shared-domain report stores a `measurement` and per-rule `coverage` on
+each resolved hit of `size_fields_realized`. An applied Gmsh field gives
+no guarantee that a cell lies in the target. For linear tetrahedra, select
+cells by their centroid in the resolved world-space core, including its
+boundary. Apply the requested volume restriction before computing statistics.
+For unrestricted selections the air and magnetic counts explain the mix.
+This is a census of selected centroids. It cannot certify wall thickness,
+the exact CAD interface, a narrow gap or the error of the solution.
+For a wall, identify triangular faces incident on only one tetrahedron of
+the selected owner, combining its subregion markers before extracting faces.
+Accept that owner's centroids within the requested distance of these triangles.
+For two bodies use their shared triangular faces. Across a gap, require both
+distances to the two owner surfaces to be within the specified thickness.
+An optional spherical anchor intersects the distance test. This measures
+distances to the realized piecewise planar boundary, which can differ from
+the CAD distance used for sizing. Unresolved surfaces, empty selections,
+unsupported cells and missing hits remain unmeasured. Exclusions count
+separately. Never extrapolate coverage from a sample.
+
+The per-cell length is the longest of the six edges. The median, 95th
+percentile and maximum of those lengths use metres. For signed tetrahedron
+volume $V$ in cubic metres and edge lengths $l_i$ in metres, the dimensionless
+mean ratio is $12(3|V|)^{2/3}/\sum_{i=1}^{6}l_i^2$. A regular tetrahedron
+scores one. Count every $V\leq 0$ separately even if its unsigned shape
+score looks good. Group invalid cells and cells below a diagnostic mean
+ratio of 0.1 by shared triangular faces. Report group bounds, counts and
+minima. At most eight groups per selection are shown. Above 4096 weak cells,
+omit connectivity analysis and set `weak_groups_truncated`. This threshold
+is a display aid, not a solver acceptance test.
+
+Use `fm.mesh_diagnostics.weak_clusters(mesh)` for the whole Tet4 mesh and
+`fm.mesh_diagnostics.measure_hits(mesh, rows)` for resolved rules. For a
+resolution study, pass ordered snapshots with the same `geometry_sha256`,
+distinct `generation_id` values, `input_sha256` and `size_fields_realized`
+to `fm.mesh_diagnostics.compare_resolutions(levels, tolerances=tolerances)`.
+Optional named SI `observables` are compared between consecutive meshes.
+Set the unit and nonnegative absolute and relative tolerances in advance.
+An observable is within tolerance when its absolute change is at most
+`atol + rtol * abs(finer_value)`. This test alone does not establish
+convergence. Keep materials, forcing, solver tolerances and solution branch
+fixed and check at least three resolutions. Save the returned summary with
+`fm.mesh_diagnostics.save_convergence(summary, path)` to a new JSON file.
 
 (fem-auto-problem-ir)=
 ## ProblemIR
@@ -568,6 +698,12 @@ set and the selected box. It does not certify a global optimum.
 
 | Repository path | Symbol | Responsibility | Evidence |
 |---|---|---|---|
+| `packages/fullmag-py/src/fullmag/meshing/_suggestions.py` | `suggest_magnetization_angle`, `suggest_quality` | Create static Python rule proposals from nodal vectors and current quality statistics. | Source check |
+| `apps/control-room/src/modules/viewport-3d/model/localMagnetizationAngle.ts` | `suggestMagnetizationAngle` | Scan current Tet4 edges and stage a static sizing proposal. | Source check |
+| `apps/control-room/src/modules/viewport-3d/model/localMagnetizationAngle.test.ts` | `magnetizationAngleFixture` | Check angle, SI midpoint, incomplete samples and cancellation. | Source check |
+| `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `measure_hits` | Local Tet4 centroid census and bounded face-connected diagnostics. | Source check |
+| `packages/fullmag-py/src/fullmag/mesh_diagnostics.py` | `compare_resolutions` | Compare ordered mesh observations at fixed geometry in SI units. | Source check |
+| `packages/fullmag-py/tests/test_mesh_diagnostics.py` | `test_quality_uses_signed_volume_and_face_connected_groups` | Check orientation, shape, centroid coverage and adjacent weak cells. | Source check |
 | `packages/fullmag-py/src/fullmag/world.py` | `class StudyAirboxHandle` | Airbox sizing authoring intent. | Source check |
 | `packages/fullmag-py/src/fullmag/world.py` | `class GeometryMeshHandle` | Magnetic body sizing authoring intent. | Source check |
 | `crates/fullmag-ir/src/mesh_policy.rs` | `FemAutomaticMeshIR` | Typed automatic intent and stable ordering. | Source check |
@@ -595,6 +731,10 @@ set and the selected box. It does not certify a global optimum.
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `realize_automatic_mesh` | Local controls, candidate selection and evidence. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `estimate_automatic_airbox` | Estimate bounds and initial targets on the curvature-checked pilot. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_effective_settings` | Read realized local fields and resolved settings from the selected mesh. | Source check |
+| `packages/fullmag-py/src/fullmag/model/problem.py` | `build_geometry_assets_for_request` | Validate region eligibility and forward regions to pilot and candidate builds. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_size_field_plan.py` | `_build_field_stack` | Resolve region fields and owner-specific targets. | Source check |
+| `packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py` | `_resolve_forced_sizing` | Preserve local fields while replacing forced body targets. | Source check |
+| `packages/fullmag-py/tests/test_geometry_mesh_build.py` | `test_automatic_preparation_keeps_region_and_forced_owner_fields` | Compare automatic pilot input against the authored region and local field. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `estimate_mesh_airbox` | Estimate bounds for the current committed scene revision. | Source check |
 | `crates/fullmag-api/src/router_v2/handlers/meshing/mesh.rs` | `get_mesh_shared_domain_report` | Publish automatic sizing evidence with the mesh revision. | Source check |
 | `packages/fullmag-py/src/fullmag/meshing/geometry_mesh_build.py` | `_build_automatic_scene_mesh` | Realize automatic FEM sizing during live shared-domain mesh builds without a RunIntent. | Source check |

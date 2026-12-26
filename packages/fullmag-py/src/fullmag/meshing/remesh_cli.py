@@ -68,6 +68,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
 )
@@ -138,6 +139,11 @@ def _geometry_from_ir(entry: dict[str, Any]) -> Any:
             z0=entry.get("z0", 0.0),
             name=entry.get("name", "arch_waveguide"),
         )
+    if kind == "woodpile":
+        from ._woodpile import WoodpileSpec
+        params = {k: v for k, v in entry.items() if k not in {"kind", "name", "object_id"}}
+        spec = WoodpileSpec.from_mapping(params)
+        return Woodpile(name=entry.get("name", "woodpile"), **spec.to_dict())
     if kind == "wrinkle_shell":
         return WrinkleShell(
             entry["width"],

@@ -1,13 +1,13 @@
 """Multi-GPU discovery, smart placement recommendations, and reservations (ADR 0090).
 
-Works seamlessly in both standalone local Python scripts (coordinating via the
-shared cross-process ``gpu-reservations.v1.json`` ledger under POSIX ``flock``)
-and against a live Fullmag Control Room server (``fm.connect()`` / ``url=...``).
+Standalone scripts share ``gpu-reservations.v1.json`` using POSIX flock or
+Windows byte locks. Live clients use the Control Room server instead.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from fullmag.cuda_device_identity import discover_cuda_device_uuids
 from fullmag.model.compute_resources import GpuResources
@@ -26,6 +26,12 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - non-Windows
+    msvcrt = None  # type: ignore[assignment]
+
+_LEDGER_LOCK_TIMEOUT_S = 5.0
 GPU_RESERVATIONS_SCHEMA_V1 = "fullmag.gpu_reservations.v1"
 DEFAULT_SESSION_RESERVATION_TTL_MS = 15 * 60 * 1000
 MAX_GPU_RESERVATION_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -74,10 +80,11 @@ def _is_local_pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
-    except PermissionError:
-        return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except OSError:
+        # Only ESRCH proves the owner is gone. Otherwise retain it until expiry.
+        return True
 
 
 def _default_reservations_path() -> Path:
@@ -342,9 +349,12 @@ class GpuReservationLease:
     def release(self) -> None:
         if self._released:
             return
-        self._released = True
+        # Session DELETE is not bound to a reservation ID. Never replay it.
+        if self.owner_kind != "python_script":
+            self._released = True
         if self._release_fn is not None:
             self._release_fn()
+        self._released = True
 
     def __enter__(self) -> "GpuReservationLease":
         return self
@@ -363,50 +373,158 @@ class GpuReservationLease:
 # ---- Local file-locked reservation ledger (schema parity with Rust) --------
 
 
+def _acquire_ledger_lock(fd: int, path: Path) -> None:
+    deadline = time.monotonic() + _LEDGER_LOCK_TIMEOUT_S
+    while True:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif msvcrt is not None:
+                # The Windows byte-range lock starts at the current file offset.
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                raise RuntimeError("no supported local GPU reservation lock on this platform")
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"timed out waiting for GPU reservation lock {path}") from exc
+            time.sleep(min(0.025, remaining))
+
+
 @contextlib.contextmanager
 def _locked_reservations(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(f"{path.name}.lock")
     with open(lock_path, "a+b") as lock_file:
-        if fcntl is not None:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        fd = lock_file.fileno()
+        _acquire_ledger_lock(fd, lock_path)
         try:
             doc = _read_reservations_doc(path)
-            pruned = _prune_reservations(doc["reservations"])
-            if pruned:
+            if _prune_reservations(doc["reservations"]):
                 doc["updated_at_unix_ms"] = _now_unix_ms()
                 _write_reservations_doc(path, doc)
             yield doc
         finally:
             if fcntl is not None:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+def _unique_json_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON number {value}")
+
+
+def _valid_reservations_doc(doc: Any) -> bool:
+    """Check Rust v1 types before pruning. Keep recovery data and extensions intact."""
+
+    def uint(value: Any, bits: int = 64) -> bool:
+        return type(value) is int and 0 <= value < (1 << bits)
+
+    def rows(value: Any, check: Callable[[Any], bool]) -> bool:
+        return isinstance(value, list) and all(check(row) for row in value)
+
+    def optional_strings(obj: dict[str, Any], *keys: str) -> bool:
+        return all(obj.get(key) is None or isinstance(obj[key], str) for key in keys)
+
+    def owner(obj: Any) -> bool:
+        return isinstance(obj, dict) and obj.get("owner_kind") in ("session", "compute_run", "python_script")
+
+    def target(obj: Any) -> bool:
+        return (
+            isinstance(obj, dict)
+            and isinstance(obj.get("reservation_id"), str)
+            and optional_strings(obj, "owner_generation", "api_instance_id")
+        )
+
+    def record(obj: Any) -> bool:
+        return (
+            owner(obj) and target(obj)
+            and all(isinstance(obj.get(k), str) for k in ("owner_id", "owner_label", "gpu_uuid", "gpu_name"))
+            and optional_strings(obj, "boot_id", "pid_namespace_id")
+            and all(obj.get(k) is None or uint(obj[k], 32) for k in ("gpu_ordinal_hint", "host_pid"))
+            and all(uint(obj.get(k)) for k in ("created_at_unix_ms", "heartbeat_at_unix_ms", "expires_at_unix_ms"))
+        )
+
+    def release(obj: Any) -> bool:
+        return (
+            owner(obj) and isinstance(obj.get("owner_id"), str) and uint(obj.get("requested_at_unix_ms"))
+            and isinstance(obj.get("request_id", ""), str)
+            and optional_strings(obj, "keep_reservation_id")
+            and rows(obj.get("reservation_ids", []), lambda v: isinstance(v, str))
+            and rows(obj.get("targets", []), target)
+        )
+
+    def rollback(obj: Any) -> bool:
+        return (
+            owner(obj) and isinstance(obj.get("new_owner_id"), str) and uint(obj.get("recorded_at_unix_ms"))
+            and isinstance(obj.get("recovery_id", ""), str)
+            and optional_strings(obj, "conflict_detail")
+            and target(obj.get("remove_target"))
+            and rows(obj.get("restore_records", []), record)
+        )
+
+    return (
+        isinstance(doc, dict) and doc.get("schema_version") == GPU_RESERVATIONS_SCHEMA_V1
+        and uint(doc.get("updated_at_unix_ms"))
+        and rows(doc.get("reservations"), record)
+        and rows(doc.get("pending_owner_releases", []), release)
+        and rows(doc.get("pending_handoff_rollbacks", []), rollback)
+    )
 
 
 def _read_reservations_doc(path: Path) -> dict[str, Any]:
-    if not path.exists():
+    # Only a missing directory entry denotes a new ledger, even for broken symlinks.
+    try:
+        path.lstat()
+    except FileNotFoundError:
         return {
             "schema_version": GPU_RESERVATIONS_SCHEMA_V1,
             "updated_at_unix_ms": _now_unix_ms(),
             "reservations": [],
         }
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict) and isinstance(raw.get("reservations"), list):
-            return raw
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {
-        "schema_version": GPU_RESERVATIONS_SCHEMA_V1,
-        "updated_at_unix_ms": _now_unix_ms(),
-        "reservations": [],
-    }
+        raw = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except ValueError as exc:
+        raise ValueError(f"corrupt GPU reservations ledger {path}: {exc}") from exc
+    # Match the default on GpuReservationLedgerDoc.reservations in Rust.
+    # An explicit null or a malformed field must still fail validation.
+    if isinstance(raw, dict):
+        raw.setdefault("reservations", [])
+    if not _valid_reservations_doc(raw):
+        raise ValueError(f"invalid or unsupported GPU reservations ledger {path}")
+    return raw
 
 
 def _write_reservations_doc(path: Path, doc: Mapping[str, Any]) -> None:
-    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
-    payload = json.dumps(doc, indent=2) + "\n"
-    tmp.write_text(payload, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
+    payload = json.dumps(doc, indent=2, allow_nan=False) + "\n"
+    stream = tmp.open("x", encoding="utf-8")
+    try:
+        with stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 def _prune_reservations(records: list[dict[str, Any]]) -> bool:
@@ -437,7 +555,9 @@ def _prune_reservations(records: list[dict[str, Any]]) -> bool:
 
 def _local_list_active_reservations(path: Path | None = None) -> list[dict[str, Any]]:
     ledger = path or _default_reservations_path()
-    if not ledger.exists():
+    try:
+        ledger.lstat()
+    except FileNotFoundError:
         return []
     with _locked_reservations(ledger) as doc:
         return list(doc["reservations"])
@@ -950,7 +1070,7 @@ def reserve_gpu(
             if should_close:
                 client.close()
 
-    # Local cross-process ledger acquisition under flock
+    # Local cross-process ledger acquisition
     ledger_path = reservations_path or _default_reservations_path()
     owner_id = f"python-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     owner_label = (label or f"Python script (pid {os.getpid()})").strip()
@@ -1000,11 +1120,16 @@ def reserve_gpu(
         doc["updated_at_unix_ms"] = now
         _write_reservations_doc(ledger_path, doc)
 
+    def _matches_local(r: Mapping[str, Any]) -> bool:
+        return all(r.get(k) == record.get(k) for k in (
+            "reservation_id", "gpu_uuid", "owner_kind", "owner_id", "owner_generation", "api_instance_id"
+        ))
+
     def _release_local() -> None:
         with _locked_reservations(ledger_path) as doc:
             before = len(doc["reservations"])
             doc["reservations"] = [
-                r for r in doc["reservations"] if r.get("reservation_id") != reservation_id
+                r for r in doc["reservations"] if not _matches_local(r)
             ]
             if len(doc["reservations"]) != before:
                 doc["updated_at_unix_ms"] = _now_unix_ms()
@@ -1016,7 +1141,7 @@ def reserve_gpu(
             now_ms = _now_unix_ms()
             new_exp = now_ms + bounded
             for r in doc["reservations"]:
-                if r.get("reservation_id") == reservation_id:
+                if _matches_local(r):
                     r["heartbeat_at_unix_ms"] = now_ms
                     r["expires_at_unix_ms"] = new_exp
                     doc["updated_at_unix_ms"] = now_ms

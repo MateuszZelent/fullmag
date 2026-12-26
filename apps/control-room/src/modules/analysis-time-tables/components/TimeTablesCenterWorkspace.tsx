@@ -6,6 +6,7 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -117,6 +118,7 @@ export function TimeTablesCenterWorkspace({
   }>({ key: "", done: true, error: null });
   const [reloadToken, setReloadToken] = useState(0);
   const [frameDoneKey, setFrameDoneKey] = useState("");
+  const frameRequestedAtRef = useRef(0);
   const previewCaptionId = useId();
 
   const sameLoadedSource =
@@ -319,6 +321,7 @@ export function TimeTablesCenterWorkspace({
     let cancelled = false;
     const controller = new AbortController();
     const requestKey = frameRequestKey;
+    frameRequestedAtRef.current = performance.now();
 
     void loadTrajectoryFrameForInfo(
       trajectory,
@@ -366,17 +369,26 @@ export function TimeTablesCenterWorkspace({
     viewStore,
   ]);
 
-  // Playback timer for stepping through trajectory frames.
+  // Step only after the current frame settles: advancing earlier would abort its
+  // request, so frames slower than the interval would never be displayed.
   useEffect(() => {
-    if (!settings.playing || !trajectory || trajectory.totalFrames <= 1) return;
+    if (!settings.playing || !trajectory || trajectory.totalFrames <= 1 || frameLoading) return;
     const intervalMs = Math.max(40, Math.round(1000 / Math.max(1, settings.playbackFps)));
-    const timer = window.setInterval(() => {
+    const elapsedMs = performance.now() - frameRequestedAtRef.current;
+    const timer = window.setTimeout(() => {
       const current = viewStore.get().activeFrameIndex;
       const next = (current + 1) % trajectory.totalFrames;
       viewStore.patch({ activeFrameIndex: next });
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [settings.playbackFps, settings.playing, trajectory, viewStore]);
+    }, Math.max(0, intervalMs - elapsedMs));
+    return () => window.clearTimeout(timer);
+  }, [
+    frameLoading,
+    frameRequestKey,
+    settings.playbackFps,
+    settings.playing,
+    trajectory,
+    viewStore,
+  ]);
 
   const activeTable = snapshot.activeTable;
 

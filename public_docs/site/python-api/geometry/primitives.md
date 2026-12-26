@@ -16,6 +16,9 @@ reviewed_revision: 752450f8d259ab97c76c36fe666d5474b02abe9a
 
 Primitive constructors describe basic solids before meshing. Use `fm.Box`, `fm.Cylinder`, `fm.Ellipsoid`, `fm.Sphere`, `fm.Ellipse`, `fm.Cone`, `fm.Torus` or `fm.PolygonPrism`. The centered factories under `fm.shapes` can also place a primitive at a chosen position. Construction checks dimensions and input shapes. `to_ir()` returns the geometry record used by the mesher.
 
+For alternating layers of rounded rods, see
+{doc}`Local FEM rules and Woodpile <../meshing/fem/local-rules>`.
+
 This page covers the Python authoring contract: construction validates positive dimensions, polygon
 vertex lists, and finite axis vectors in Python, while `to_ir()` emits the canonical `ProblemIR`
 record before mesh generation.

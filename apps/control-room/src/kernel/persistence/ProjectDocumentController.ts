@@ -70,6 +70,7 @@ export interface ProjectSaveToServerOptions {
 }
 
 export interface ProjectDocumentControllerOptions {
+  readonly captureWorkspace?: () => Record<string, unknown>;
   /**
    * Fail-closed desktop filesystem gate supplied by `KernelProvider` from
    * `canUseLocalDesktopFs(runtimeContext.getSnapshot())`. When omitted (e.g.
@@ -241,12 +242,14 @@ export class ProjectDocumentController {
   private unknownSessionCreateGeneration: number | null = null;
   private pendingServerSceneDocument: Record<string, unknown> | null = null;
   private pendingServerAppliedSource: string | null | undefined = undefined;
+  private readonly captureWorkspace?: () => Record<string, unknown>;
   private readonly canUseLocalDesktopFsGate: () => boolean;
 
   constructor(
     private readonly api: ProjectDocumentApi | ControlRoomApi,
     options?: ProjectDocumentControllerOptions,
   ) {
+    this.captureWorkspace = options?.captureWorkspace;
     this.canUseLocalDesktopFsGate =
       options?.canUseLocalDesktopFs ?? (() => Boolean(tauriInvoke()));
   }
@@ -1110,6 +1113,7 @@ export class ProjectDocumentController {
     if (!captured || captured.resource.project_id !== binding.projectId) {
       throw new Error("The bound project document is no longer current.");
     }
+    const workspace = this.captureWorkspace?.();
     const sceneDocument = await binding.readSceneDocument();
     if (
       this.authoringSessionBinding !== binding ||
@@ -1119,7 +1123,15 @@ export class ProjectDocumentController {
         "The project changed while reading its workspace. Save was stopped.",
       );
     }
-    await this.synchronizeAuthoring(sceneDocument, () => binding.verifyCurrent());
+    if (workspace) {
+      const appliedSource = this.appliedSourceProvider
+        ? this.appliedSourceProvider(sceneDocument)
+        : resolveSyncedAppliedScriptSource(sceneDocument);
+      const editor = { ...(sceneDocument.editor as Record<string, unknown>), workspace_ui: workspace };
+      await this.synchronizeAuthoring({ ...sceneDocument, editor }, () => binding.verifyCurrent(), { appliedSource });
+    } else {
+      await this.synchronizeAuthoring(sceneDocument, () => binding.verifyCurrent());
+    }
     await binding.verifyCurrent();
     if (
       this.authoringSessionBinding !== binding ||

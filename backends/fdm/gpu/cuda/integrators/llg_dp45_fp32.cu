@@ -194,17 +194,17 @@ __global__ void dp45_error_fp32_kernel(
         const double ex = dt*(E1*(double)k1x[idx] + E3*(double)k3x[idx] + E4*(double)k4x[idx] + E5*(double)k5x[idx] + E6*(double)k6x[idx] + E7*(double)k7x[idx]);
         const double ey = dt*(E1*(double)k1y[idx] + E3*(double)k3y[idx] + E4*(double)k4y[idx] + E5*(double)k5y[idx] + E6*(double)k6y[idx] + E7*(double)k7y[idx]);
         const double ez = dt*(E1*(double)k1z[idx] + E3*(double)k3z[idx] + E4*(double)k4z[idx] + E5*(double)k5z[idx] + E6*(double)k6z[idx] + E7*(double)k7z[idx]);
-        const double m0_norm = sqrt((double)m0x[idx] * m0x[idx] +
-                                    (double)m0y[idx] * m0y[idx] +
-                                    (double)m0z[idx] * m0z[idx]);
-        const double m1_norm = sqrt((double)m1x[idx] * m1x[idx] +
-                                    (double)m1y[idx] * m1y[idx] +
-                                    (double)m1z[idx] * m1z[idx]);
+        const float candidate_dt = static_cast<float>(dt);
+        const float raw_x = adaptive_dp45_raw_component(m0x[idx], k1x[idx], k3x[idx], k4x[idx], k5x[idx], k6x[idx], candidate_dt);
+        const float raw_y = adaptive_dp45_raw_component(m0y[idx], k1y[idx], k3y[idx], k4y[idx], k5y[idx], k6y[idx], candidate_dt);
+        const float raw_z = adaptive_dp45_raw_component(m0z[idx], k1z[idx], k3z[idx], k4z[idx], k5z[idx], k6z[idx], candidate_dt);
+        const double m0_norm = adaptive_candidate_norm(m0x[idx], m0y[idx], m0z[idx]);
+        const double m1_norm = adaptive_candidate_norm(raw_x, raw_y, raw_z);
         const double scale = atol + rtol * fmax(m0_norm, m1_norm);
         local_error_sq = (ex*ex + ey*ey + ez*ez) / (scale * scale);
         const auto metrics = adaptive_local_metrics(
             m0x[idx], m0y[idx], m0z[idx],
-            m1x[idx], m1y[idx], m1z[idx]);
+            m1x[idx], m1y[idx], m1z[idx], m1_norm);
         local_norm_defect = metrics.norm_defect;
         local_spin_rotation = metrics.spin_rotation_radians;
     }

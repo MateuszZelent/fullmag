@@ -62,6 +62,7 @@ struct MtjSharedGpuResources {
     uint32_t *d_iec_p0 = nullptr;
     uint32_t *d_iec_p1 = nullptr;
     uint32_t *d_iec_p2 = nullptr;
+    // Six coefficients per pair, in Dunavant quadrature order.
     double *d_iec_j1 = nullptr;
     double *d_iec_j2 = nullptr;
     double *d_iec_area = nullptr;

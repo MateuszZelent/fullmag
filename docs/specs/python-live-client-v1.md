@@ -125,6 +125,20 @@ cmd.wait(timeout=None)   # zdarzenia WebSocket, a bez nich odpytywanie GET comma
 `client_intent_id` jest generowany przez klienta i pozwala bezpiecznie
 ponowić wysłanie po zerwanym połączeniu.
 
+Po przyjęciu `solve`, `run` lub `relax` proces przygotowania FEM może
+zakończyć się błędem przed startem solvera. `CommandHandle.wait()` sprawdza
+wtedy stan solvera i zasób odzyskiwania etapu. Dowód wymaga powiązania
+polecenia z przebiegiem, zgodności zakresu sesji oraz zgodności etapu dla
+polecenia skierowanego do konkretnego etapu. Ponowny odczyt polecenia
+chroni przed użyciem starszej odpowiedzi po zakończeniu wykonania.
+
+Przy potwierdzonej awarii `status` pozostaje równy `accepted`, a `done`
+kończy oczekiwanie. Domyślnie klient zgłasza `CommandFailedError` z
+`preparation_failure`. Z opcją `raise_on_failure=False` zwraca oryginalny
+opis polecenia, a szczegóły pozostają w `handle.preparation_failure`.
+`refresh()` czyści obserwację. Ponowienie wymaga jawnego działania operatora.
+Brak zasobu, zajęty rejestr ani sama zwłoka nie są dowodem awarii.
+
 ## 5. Tryb `live` w DSL
 
 ### 5.1 Przykład

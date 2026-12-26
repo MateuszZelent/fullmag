@@ -121,7 +121,7 @@ export function PostprocessCenterWorkspace({
       data-slot="postprocess-center-workspace"
     >
       <TrajectoryInspectorStrip controller={controller} />
-      <SkyrmionReportPanel />
+      <SkyrmionReportPanel key={activeSessionId} sessionId={activeSessionId} />
       {isFolderBatch ? (
         <>
           <FolderBatchRunnerPanel controller={controller} />

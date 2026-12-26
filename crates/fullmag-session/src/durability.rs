@@ -93,6 +93,8 @@ pub const fn durability_capability() -> DurabilityCapability {
 
 #[cfg(test)]
 thread_local! {
+    // Count calls, including the portable no-op on platforms without directory sync.
+    pub(crate) static DIRECTORY_BARRIER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FAIL_PUBLICATION_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FAIL_DIRECTORY_BARRIER_FOR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
@@ -147,6 +149,8 @@ fn consume_publication_failpoint() -> Result<()> {
 }
 
 pub(crate) fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    DIRECTORY_BARRIER_CALLS.with(|count| count.set(count.get() + 1));
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     // Windows does not expose a portable directory fsync through std::fs.
@@ -233,6 +237,9 @@ fn stage_publication(
 }
 
 /// Unique, exclusive staging beside the target; no shared `.part` pathname.
+/// Success means the staged file was synced before rename and the parent
+/// directory barrier completed where available. A failed post-rename barrier
+/// is a `PublicationUncertain`, never an ordinary successful write.
 ///
 /// This is the data publication path and therefore consumes the test fault
 /// injector. Owner metadata uses `atomic_write_owner`, which deliberately does
@@ -268,6 +275,7 @@ pub(crate) fn atomic_write_deferring_directory_barrier(dest: &Path, data: &[u8])
 
 /// Publish writer-owner metadata atomically without consuming data fault
 /// injection. The lock descriptor itself is never replaced by this function.
+/// This uses the same file and parent directory barriers as `atomic_write`.
 pub(crate) fn atomic_write_owner(dest: &Path, data: &[u8]) -> Result<()> {
     atomic_write_impl(dest, false, |file| {
         file.write_all(data)?;

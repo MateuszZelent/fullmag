@@ -227,6 +227,19 @@ struct DrivenFrequencyResponseSolveResult {
     char *artifact_manifest_path = nullptr;
 };
 
+// Separate from the versioned request so that existing C and C++ request
+// layouts, prefix sizes and entry points remain binary compatible.
+struct AppliedFieldProjection {
+    double field_norm_sq_a2_m;
+    double excitation_phase_rad;
+    bool calibrated = true;
+};
+
+FrequencyDomainStatus solve_driven_frequency_response_with_projection(
+    const DrivenFrequencyResponseSolveRequest &request,
+    DrivenFrequencyResponseSolveResult *out_result,
+    const AppliedFieldProjection *projection) noexcept;
+
 FrequencyDomainStatus solve_driven_frequency_response(
     const DrivenFrequencyResponseSolveRequest &request,
     DrivenFrequencyResponseSolveResult *out_result) noexcept;

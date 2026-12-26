@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import { inspectArchive, inspectSurface } from "./ImportSection.model";
 
 describe("Import metadata previews", () => {
-  it("reads only ZIP directory names and gives a project manifest precedence over session entries", async () => {
-    const names = ["manifest/session.json", "manifest/project.json", "runs/r1/run_manifest.json"];
+  it.each(["project", "workspace"] as const)("routes a session with a %s manifest", async (kind) => {
+    const names = ["manifest/session.json", `manifest/${kind}.json`, "runs/r1/run_manifest.json"];
     const entries = names.map((name) => {
       const buffer = new ArrayBuffer(46 + name.length);
       const header = new DataView(buffer);
@@ -18,7 +18,7 @@ describe("Import metadata previews", () => {
     offset.setUint32(0, 0x06054b50, true);
     offset.setUint16(10, entries.length, true);
     offset.setUint32(12, entries.reduce((sum, entry) => sum + entry.byteLength, 0), true);
-    expect(await inspectArchive(new File([...entries, tail], "archive.fms"))).toEqual({ manifest: "project", runs: 1 });
+    expect(await inspectArchive(new File([...entries, tail], "archive.fms"))).toEqual({ manifest: kind === "project" ? "project" : "session", runs: 1 });
     offset.setUint32(12, 150_000_000, true);
     expect(await inspectArchive(new File([...entries, tail], "oversized.fms"))).toBeNull();
     expect(await inspectArchive(new File(["broken"], "bad.fms"))).toBeNull();

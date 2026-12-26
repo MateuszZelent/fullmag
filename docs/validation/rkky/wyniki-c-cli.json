@@ -1,0 +1,797 @@
+{
+  "revision": "7aae224964579cd9486d9592ec3ee6bbfeff0aa9",
+  "script_hashes": {
+    "check_cli_c.py": "5dec37b2b44ca35eeb9add90315daf153ed589047ccdcc8d28779f9f2100fd18",
+    "study_ru.py": "388c85f66ca098d93c8483bbce28b4ba701eb74786d9e062e2981eb17c18e9aa",
+    "check_spectrum_c.py": "f661bcc53ba3bf540b9df5317cfea0bc8fe13081f20d72eb2cd4b2e36d9ac2a5",
+    "ru-py-2007.json": "c08c7405a2a29c742b3569645f241bf1314dba32c32922022d660599bd3b0957",
+    "check_ru.py": "1266fc5d4e7f295000c2bf2c906d775da6e772ee330116cfe6784e1ec68c3a3f",
+    "verify_fig1b.py": "3bcb98f4d1e74aad8150ae0ff45372ab2c42b246bcbe86cbc23a1900f762835e"
+  },
+  "operator_revision": "7aae224964579cd9486d9592ec3ee6bbfeff0aa9",
+  "operator_tests": 68,
+  "aggregated": {
+    "FDM CPU": {
+      "C01": {
+        "n": 7.0,
+        "max_norm_energy": 2.490276864927643e-15,
+        "field": 9.913492249324918e-16,
+        "torque": 8.585629984736442e-16,
+        "recovered": 1.4619788669609224e-15,
+        "constant": 9.89530235528946e-16
+      },
+      "C02": {
+        "n": 1.0,
+        "max_norm_energy": 2.4801124695605914e-15,
+        "field": 9.89530235528946e-16,
+        "torque": 8.549250196665525e-16,
+        "recovered": 1.4907779871675686e-15,
+        "constant": 9.930576275746685e-16
+      },
+      "C04": {
+        "n": 28.0,
+        "max_norm_energy": 2.1684043449710089e-16,
+        "field": 1.164153218269348e-16,
+        "torque": 1.164153218269348e-16,
+        "recovered": 1.0842021724855044e-16,
+        "constant": 0.0
+      },
+      "mr_ms": 0.5623849243,
+      "maxima": {
+        "max_norm_energy": 2.490276864927643e-15,
+        "field": 9.913492249324918e-16,
+        "torque": 8.585629984736442e-16,
+        "constant": 9.930576275746685e-16,
+        "recovered": 1.4907779871675686e-15
+      }
+    },
+    "FDM GPU": {
+      "C01": {
+        "n": 7.0,
+        "max_norm_energy": 2.490276864927643e-15,
+        "field": 9.89530235528946e-16,
+        "torque": 8.567440090700984e-16,
+        "recovered": 1.4619788669609224e-15,
+        "constant": 9.913492249324918e-16
+      },
+      "C02": {
+        "n": 1.0,
+        "max_norm_energy": 2.4801124695605914e-15,
+        "field": 9.822542779147625e-16,
+        "torque": 8.512870408594608e-16,
+        "recovered": 1.4907779871675686e-15,
+        "constant": 9.930576275746685e-16
+      },
+      "C04": {
+        "n": 28.0,
+        "max_norm_energy": 2.1684043449710089e-16,
+        "field": 5.82076609134674e-17,
+        "torque": 5.82076609134674e-17,
+        "recovered": 1.0842021724855044e-16,
+        "constant": 0.0
+      },
+      "mr_ms": 0.5623849243,
+      "maxima": {
+        "max_norm_energy": 2.490276864927643e-15,
+        "field": 9.89530235528946e-16,
+        "torque": 8.567440090700984e-16,
+        "constant": 9.930576275746685e-16,
+        "recovered": 1.4907779871675686e-15
+      }
+    },
+    "FEM CPU": {
+      "C01": {
+        "n": 7.0,
+        "max_norm_energy": 2.5004412602946946e-15,
+        "field": 1.5679688658565283e-15,
+        "torque": 8.603819878771901e-16,
+        "recovered": 1.4653669987499396e-15,
+        "constant": 9.913492249324918e-16
+      },
+      "C02": {
+        "n": 1.0,
+        "max_norm_energy": 2.4665599424045226e-15,
+        "field": 1.5788828022778033e-15,
+        "torque": 8.658389560878277e-16,
+        "recovered": 1.463672932855431e-15,
+        "constant": 9.968061931431293e-16
+      },
+      "C04": {
+        "n": 28.0,
+        "max_norm_energy": 1.0842021724855044e-15,
+        "field": 6.402842700481415e-16,
+        "torque": 2.328306436538696e-16,
+        "recovered": 6.505213034913027e-16,
+        "constant": 0.0
+      },
+      "mr_ms": 0.5623850409,
+      "maxima": {
+        "max_norm_energy": 2.5004412602946946e-15,
+        "field": 1.5788828022778033e-15,
+        "torque": 8.658389560878277e-16,
+        "constant": 9.968061931431293e-16,
+        "recovered": 1.4653669987499396e-15
+      }
+    },
+    "FEM GPU": {
+      "C01": {
+        "n": 7.0,
+        "max_norm_energy": 2.490276864927643e-15,
+        "field": 9.913492249324918e-16,
+        "torque": 8.585629984736442e-16,
+        "recovered": 1.4619788669609224e-15,
+        "constant": 9.883556501713794e-16
+      },
+      "C02": {
+        "n": 1.0,
+        "max_norm_energy": 2.4801124695605914e-15,
+        "field": 9.968061931431293e-16,
+        "torque": 8.622009772807359e-16,
+        "recovered": 1.4907779871675686e-15,
+        "constant": 9.858922567218541e-16
+      },
+      "C04": {
+        "n": 28.0,
+        "max_norm_energy": 2.1684043449710089e-16,
+        "field": 1.7462298274040223e-16,
+        "torque": 2.328306436538696e-16,
+        "recovered": 1.0842021724855044e-16,
+        "constant": 0.0
+      },
+      "mr_ms": 0.5623860099,
+      "maxima": {
+        "max_norm_energy": 2.490276864927643e-15,
+        "field": 9.968061931431293e-16,
+        "torque": 8.622009772807359e-16,
+        "constant": 9.883556501713794e-16,
+        "recovered": 1.4907779871675686e-15
+      }
+    }
+  },
+  "dynamics": [
+    {
+      "lane": "fdm-cpu",
+      "engine": "cpu_reference_multilayer",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 1e-14,
+      "steps": 1,
+      "model": "table",
+      "vectors": 200,
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "final_sha256_le_f64": "22c4222e1f7b6a38e577f7a4ad7f206a0f6fc1da3fe61e71ebe6916fe6653ce1"
+    },
+    {
+      "lane": "fdm-cpu",
+      "engine": "cpu_reference_multilayer",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "model": "table",
+      "vectors": 200,
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "final_sha256_le_f64": "0fd8dae2b72bf4a62de98f39bd8509f485c89f34852cb2e236287f6dc11917ff"
+    },
+    {
+      "lane": "fdm-cpu",
+      "engine": "cpu_reference_multilayer",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "model": "constant",
+      "vectors": 200,
+      "law_sha256": null,
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "final_sha256_le_f64": "9d3f64db5afec5f1aded9ba56aebe46942babc5bf0242ae285ed65d887400ac5",
+      "max_vector_delta_constant_table": 5.421010862427522e-20
+    },
+    {
+      "lane": "fdm-gpu",
+      "engine": "cuda_native_multilayer_convolution",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 1e-14,
+      "steps": 1,
+      "model": "table",
+      "vectors": 200,
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "final_sha256_le_f64": "75811a2268eee4c7f6057894ebf8d3999d60f9c2357b4fdc023f5c523e38e934",
+      "max_vector_delta_cpu_gpu": 1.1102230246251565e-16
+    },
+    {
+      "lane": "fdm-gpu",
+      "engine": "cuda_native_multilayer_convolution",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "model": "table",
+      "vectors": 200,
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "final_sha256_le_f64": "0787c8aaee4f7ba8a1e4c4f2c91be7404b4a9390b26f70bc19927dbd1ae393c8",
+      "max_vector_delta_cpu_gpu": 1.5700925522685756e-16
+    },
+    {
+      "lane": "fdm-gpu",
+      "engine": "cuda_native_multilayer_convolution",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "model": "constant",
+      "vectors": 200,
+      "law_sha256": null,
+      "initial_sha256_le_f64": "894c3a862adf663ef6d9bffc4fd0e38b26565662bb95141527e7a0b69e7053a6",
+      "final_sha256_le_f64": "10661e8a326a67744cbceaae9f5a3d287f1e861e3023ee197ad47f87a0249009",
+      "max_vector_delta_cpu_gpu": 1.5700924820799756e-16,
+      "max_vector_delta_constant_table": 2.715794227328107e-20
+    },
+    {
+      "lane": "fem-cpu",
+      "engine": "fem_cpu_native",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 1e-14,
+      "steps": 1,
+      "model": "table",
+      "vectors": 6424,
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "final_sha256_le_f64": "192ecd50310fdb6b0932b21c8d21905758bd40ae22c7a826051e6235aefa0324"
+    },
+    {
+      "lane": "fem-cpu",
+      "engine": "fem_cpu_native",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "model": "table",
+      "vectors": 6424,
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "final_sha256_le_f64": "92dc8613a61524e6fe25223fa34b56f6ffa3d89bfe1917db1f96755eef3ffe02"
+    },
+    {
+      "lane": "fem-cpu",
+      "engine": "fem_cpu_native",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "model": "constant",
+      "vectors": 6424,
+      "law_sha256": null,
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "final_sha256_le_f64": "76754899a9c3a66f086793f60d063c7babfe066840eed607d669a287d5b0d700",
+      "max_vector_delta_constant_table": 1.6653345369377348e-16
+    },
+    {
+      "lane": "fem-gpu",
+      "engine": "fem_native_gpu",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 1e-14,
+      "steps": 1,
+      "model": "table",
+      "vectors": 6424,
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "final_sha256_le_f64": "ef90b9d6d9bbc94967c0b0ccc0a913fc4931587cee57b4ae8bbcd7475eaa9104",
+      "max_vector_delta_cpu_gpu": 1.7399505951746294e-13
+    },
+    {
+      "lane": "fem-gpu",
+      "engine": "fem_native_gpu",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "model": "table",
+      "vectors": 6424,
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "final_sha256_le_f64": "284d9820b46e8f4db4ebfacca3b42255c03715c69b312e5cf21e80bc32fcc3ba",
+      "max_vector_delta_cpu_gpu": 3.43871433293275e-13
+    },
+    {
+      "lane": "fem-gpu",
+      "engine": "fem_native_gpu",
+      "precision": "double",
+      "fallback": false,
+      "time_s": 2e-14,
+      "steps": 2,
+      "model": "constant",
+      "vectors": 6424,
+      "law_sha256": null,
+      "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
+      "final_sha256_le_f64": "9967d0b5700b9cf546603d6aeb2cad6f79551f9bccb9fde59cbd744a8551f527",
+      "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
+      "max_vector_delta_constant_table": 2.220843473968276e-16
+    }
+  ],
+  "modes": {
+    "fdm": [
+      {
+        "device": "cpu",
+        "sign": 1,
+        "frequency_hz": 8399999999.994326,
+        "expected_hz": 8400000000.0,
+        "engine": "cpu_reference_multilayer",
+        "precision": "double",
+        "fallback": false
+      },
+      {
+        "device": "cpu",
+        "sign": -1,
+        "frequency_hz": 4929473697.861972,
+        "expected_hz": 4929473684.2105255,
+        "engine": "cpu_reference_multilayer",
+        "precision": "double",
+        "fallback": false
+      },
+      {
+        "device": "gpu",
+        "sign": 1,
+        "frequency_hz": 8399999999.994328,
+        "expected_hz": 8400000000.0,
+        "engine": "cuda_native_multilayer_convolution",
+        "precision": "double",
+        "fallback": false
+      },
+      {
+        "device": "gpu",
+        "sign": -1,
+        "frequency_hz": 4929473697.861975,
+        "expected_hz": 4929473684.2105255,
+        "engine": "cuda_native_multilayer_convolution",
+        "precision": "double",
+        "fallback": false
+      }
+    ],
+    "fem": [
+      {
+        "device": "cpu",
+        "model": "table",
+        "frequency_hz": 1696505145.5500488,
+        "fallback": false,
+        "engine": "fem_eigen_cpu_baseline",
+        "precision": "double",
+        "lane": "production_cpu",
+        "law": {
+          "saf_ru_rkky": {
+            "table": {
+              "version": "iec_table.v1",
+              "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+              "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+              "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+              "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+              "temperature_k": null,
+              "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+              "interpolation": "linear",
+              "thickness_m": 9.999999999999999e-10,
+              "bracket_m": [
+                9.3e-10,
+                1.12e-09
+              ],
+              "weights": [
+                0.6315789473684219,
+                0.3684210526315781
+              ],
+              "j1_j_per_m2": -5.742105263157896e-05,
+              "j2_j_per_m2": -3.3263157894736826e-05,
+              "thickness_uncertainty_m": 5e-12,
+              "j1_bounds_j_per_m2": [
+                -6.360526315789475e-05,
+                -5.123684210526316e-05
+              ],
+              "j2_bounds_j_per_m2": [
+                -3.892105263157894e-05,
+                -2.7499999999999974e-05
+              ],
+              "j1_sign": "negative",
+              "j2_sign": "negative"
+            },
+            "object_id": "explicit_ru",
+            "geometry_id": "ru_geometry",
+            "material": "Ru",
+            "lower_object_id": "pl",
+            "upper_object_id": "rl",
+            "z_bounds_m": [
+              4e-09,
+              5e-09
+            ],
+            "thickness_m": 9.999999999999999e-10,
+            "active_area_m2": 2.8917804898401766e-16,
+            "pair_count": 212,
+            "prism_count": 424
+          }
+        }
+      },
+      {
+        "device": "cpu",
+        "model": "constant",
+        "frequency_hz": 1696505145.1804774,
+        "fallback": false,
+        "engine": "fem_eigen_cpu_baseline",
+        "precision": "double",
+        "lane": "production_cpu",
+        "law": null
+      },
+      {
+        "device": "gpu",
+        "model": "table",
+        "frequency_hz": 1696505152.622985,
+        "fallback": false,
+        "engine": "fem_eigen_native_gpu",
+        "precision": "double",
+        "lane": "production_gpu",
+        "law": {
+          "saf_ru_rkky": {
+            "table": {
+              "version": "iec_table.v1",
+              "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+              "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+              "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+              "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+              "temperature_k": null,
+              "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+              "interpolation": "linear",
+              "thickness_m": 9.999999999999999e-10,
+              "bracket_m": [
+                9.3e-10,
+                1.12e-09
+              ],
+              "weights": [
+                0.6315789473684219,
+                0.3684210526315781
+              ],
+              "j1_j_per_m2": -5.742105263157896e-05,
+              "j2_j_per_m2": -3.3263157894736826e-05,
+              "thickness_uncertainty_m": 5e-12,
+              "j1_bounds_j_per_m2": [
+                -6.360526315789475e-05,
+                -5.123684210526316e-05
+              ],
+              "j2_bounds_j_per_m2": [
+                -3.892105263157894e-05,
+                -2.7499999999999974e-05
+              ],
+              "j1_sign": "negative",
+              "j2_sign": "negative"
+            },
+            "object_id": "explicit_ru",
+            "geometry_id": "ru_geometry",
+            "material": "Ru",
+            "lower_object_id": "pl",
+            "upper_object_id": "rl",
+            "z_bounds_m": [
+              4e-09,
+              5e-09
+            ],
+            "thickness_m": 9.999999999999999e-10,
+            "active_area_m2": 2.8917804898401766e-16,
+            "pair_count": 212,
+            "prism_count": 424
+          }
+        }
+      },
+      {
+        "device": "gpu",
+        "model": "constant",
+        "frequency_hz": 1696505079.543142,
+        "fallback": false,
+        "engine": "fem_eigen_native_gpu",
+        "precision": "double",
+        "lane": "production_gpu",
+        "law": null
+      }
+    ]
+  },
+  "interpolation": {
+    "dataset_file_sha256": "c08c7405a2a29c742b3569645f241bf1314dba32c32922022d660599bd3b0957",
+    "scope": "Internal blocking within Fig. 1(b), no independent film series",
+    "knots": 27,
+    "j1_zero_nm": 0.455811320754717,
+    "symmetric_macrospin_mr_over_ms_0_49_nm": 0.5623849243346664,
+    "cross_validation": {
+      "1": {
+        "j1": {
+          "n_blocks": 25,
+          "n_predictions": 25,
+          "mae_uJ_m2": 23.233264184617152,
+          "max_abs_uJ_m2": 94.00000000000028,
+          "rmse_uJ_m2": 34.98559735955457,
+          "sign_matches": 23,
+          "resolved_markers": 23
+        },
+        "j2": {
+          "n_blocks": 25,
+          "n_predictions": 25,
+          "mae_uJ_m2": 10.862951564775097,
+          "max_abs_uJ_m2": 63.000000000000014,
+          "rmse_uJ_m2": 18.71057001137477,
+          "sign_matches": 18,
+          "resolved_markers": 18
+        }
+      },
+      "2": {
+        "j1": {
+          "n_blocks": 24,
+          "n_predictions": 48,
+          "mae_uJ_m2": 38.50610919035277,
+          "max_abs_uJ_m2": 149.66666666666666,
+          "rmse_uJ_m2": 55.68722737856347,
+          "sign_matches": 45,
+          "resolved_markers": 45
+        },
+        "j2": {
+          "n_blocks": 24,
+          "n_predictions": 48,
+          "mae_uJ_m2": 17.895662078336663,
+          "max_abs_uJ_m2": 81.99999999999999,
+          "rmse_uJ_m2": 28.05483626197972,
+          "sign_matches": 35,
+          "resolved_markers": 35
+        }
+      }
+    }
+  },
+  "example": {
+    "final": {
+      "layout": {
+        "backend": "fdm_multilayer",
+        "common_cells": [
+          1,
+          1,
+          1
+        ],
+        "layer_count": 2,
+        "layers": [
+          {
+            "active_cell_count": 1,
+            "active_mask_present": false,
+            "convolution_cell_size": [
+              1e-08,
+              1e-08,
+              3e-08
+            ],
+            "convolution_grid": [
+              1,
+              1,
+              1
+            ],
+            "convolution_origin": [
+              -5e-09,
+              -5e-09,
+              0.0
+            ],
+            "inactive_cell_count": 0,
+            "layer_id": "layer:bottom_fm",
+            "magnet_name": "bottom_fm",
+            "material_fields": {},
+            "native_cell_size": [
+              1e-08,
+              1e-08,
+              3e-08
+            ],
+            "native_grid": [
+              1,
+              1,
+              1
+            ],
+            "native_grid_fingerprint": "sha256:2d461a4a6e70b697b113d7b55771515b8d98d120d294941407f1f8858a5f8530",
+            "native_origin": [
+              -5e-09,
+              -5e-09,
+              0.0
+            ],
+            "native_region_legend": {
+              "artifact_path": "material-fields/fdm-multilayer/layer-bottom_fm/native-region-membership.json",
+              "available": true,
+              "entries": [],
+              "entry_count": 0,
+              "generation_id": "sha256:abe5b0171afba682967e80c45f48af2cc3841576fc073181e6440c8c16b8f575",
+              "legend_sha256": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "revision": 1
+            },
+            "native_region_mask": {
+              "artifact_path": "material-fields/fdm-multilayer/layer-bottom_fm/native-region-membership.json",
+              "available": true,
+              "generation_id": "sha256:abe5b0171afba682967e80c45f48af2cc3841576fc073181e6440c8c16b8f575",
+              "revision": 1,
+              "value_count": 1,
+              "value_sha256": "sha256:df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+            },
+            "object_id": "bottom_fm",
+            "total_cell_count": 1,
+            "transfer_kind": "identity",
+            "value_count": 1,
+            "value_offset": 0
+          },
+          {
+            "active_cell_count": 1,
+            "active_mask_present": false,
+            "convolution_cell_size": [
+              1e-08,
+              1e-08,
+              3e-08
+            ],
+            "convolution_grid": [
+              1,
+              1,
+              1
+            ],
+            "convolution_origin": [
+              -5e-09,
+              -5e-09,
+              3.048999999999999e-08
+            ],
+            "inactive_cell_count": 0,
+            "layer_id": "layer:top_fm",
+            "magnet_name": "top_fm",
+            "material_fields": {},
+            "native_cell_size": [
+              1e-08,
+              1e-08,
+              3e-08
+            ],
+            "native_grid": [
+              1,
+              1,
+              1
+            ],
+            "native_grid_fingerprint": "sha256:4cf63f9b905feb5e0dacd6cced99c2272a01f921aba1b994eec5b595388f435e",
+            "native_origin": [
+              -5e-09,
+              -5e-09,
+              3.048999999999999e-08
+            ],
+            "native_region_legend": {
+              "artifact_path": "material-fields/fdm-multilayer/layer-top_fm/native-region-membership.json",
+              "available": true,
+              "entries": [],
+              "entry_count": 0,
+              "generation_id": "sha256:fd3dc723852fa664e05b64804df69da263b3b237f4f4d3fa6f366613a5a524df",
+              "legend_sha256": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "revision": 1
+            },
+            "native_region_mask": {
+              "artifact_path": "material-fields/fdm-multilayer/layer-top_fm/native-region-membership.json",
+              "available": true,
+              "generation_id": "sha256:fd3dc723852fa664e05b64804df69da263b3b237f4f4d3fa6f366613a5a524df",
+              "revision": 1,
+              "value_count": 1,
+              "value_sha256": "sha256:df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"
+            },
+            "object_id": "top_fm",
+            "total_cell_count": 1,
+            "transfer_kind": "identity",
+            "value_count": 1,
+            "value_offset": 1
+          }
+        ],
+        "mode": "two_d_stack",
+        "planner_summary": {
+          "eligibility": "eligible",
+          "estimated_kernel_bytes": 0,
+          "estimated_pair_kernels": 4,
+          "estimated_unique_kernels": 3,
+          "requested_mode": "auto",
+          "requested_strategy": "auto",
+          "resolved_mode": "two_d_stack",
+          "selected_strategy": "multilayer_convolution",
+          "warnings": []
+        }
+      },
+      "observable": "m",
+      "provenance": {
+        "build_identity": {
+          "built_at_utc": "2026-12-25T22:19:11Z",
+          "git_commit": "7aae224964579cd9486d9592ec3ee6bbfeff0aa9",
+          "source_snapshot_sha256": "2b33b0e6525831849d85e3273d2fd6c143802ee4a9c28f4fc2caf8dbf6c9ec27",
+          "worktree_state": "clean"
+        },
+        "energy_minimizer_realization": "cpu_reference_multilayer_projected_gradient_bb",
+        "execution_engine": "cpu_reference_multilayer",
+        "execution_mode": "strict",
+        "execution_resolution": {
+          "authored_request": {
+            "backend": "fdm",
+            "device": "cpu",
+            "mode": "strict",
+            "precision": "double"
+          },
+          "effective_request": {
+            "backend": "fdm",
+            "device": "cpu",
+            "mode": "strict",
+            "precision": "double"
+          },
+          "fallback_occurred": false,
+          "fallback_reason": null,
+          "resolution_mode": "exact",
+          "resolved_execution": {
+            "backend": "fdm",
+            "device": "cpu",
+            "mode": "strict",
+            "precision": "double"
+          }
+        },
+        "ir_version": "0.3.0",
+        "lossy_fallback_used": false,
+        "precision": "double",
+        "problem_name": "ru_iec_remanence",
+        "requested_energy_minimizer": "projected_gradient_bb",
+        "resolved_cpu_threads": 1,
+        "resolved_energy_minimizer": "projected_gradient_bb",
+        "source_hash": "388c85f66ca098d93c8483bbce28b4ba701eb74786d9e062e2981eb17c18e9aa"
+      },
+      "solver_dt": 0.0,
+      "state_identity": {
+        "backend": "fdm_multilayer",
+        "layout_sha256": "3c3b9f7d77a0f365d197a6a2280f6b0da3241e2129657cfb738d2b0230631c16",
+        "sample_count": 2,
+        "schema_version": "magnetization_state.v1"
+      },
+      "step": 7,
+      "time": 0.0,
+      "unit": "1",
+      "values": [
+        [
+          0.562384924334677,
+          0.8268755631176192,
+          0.0
+        ],
+        [
+          0.562384924334677,
+          -0.8268755631176192,
+          0.0
+        ]
+      ]
+    },
+    "table": {
+      "version": "iec_table.v1",
+      "series_id": "belmeguenai-2007-fig1b-py30-ru-py30-digitized.v1",
+      "source": "https://doi.org/10.1103/PhysRevB.76.104414 Fig. 1(b), digitized VSM/MOKE mean fits (squares and circles only)",
+      "stack": "Si/Ta/Ni81Fe19(30 nm)/Ru(d)/Ni81Fe19(30 nm)/Ta",
+      "conditions": "Room temperature, DC magnetron sputtering. Digitized, rounded to 0.01 nm and 1 uJ/m2. Thickness bound represents rounding only. See README.",
+      "temperature_k": null,
+      "law_sha256": "fc40b7c6a96e18c519312af805d55f04a475df140864cc198503c9778d929b10",
+      "interpolation": "linear",
+      "thickness_m": 4.899999999999931e-10,
+      "bracket_m": [
+        4.9e-10,
+        4.9e-10
+      ],
+      "weights": [
+        1.0,
+        0.0
+      ],
+      "j1_j_per_m2": -0.000377,
+      "j2_j_per_m2": -0.000513,
+      "thickness_uncertainty_m": 5e-12,
+      "j1_bounds_j_per_m2": [
+        -0.0004728333333332966,
+        -0.0002563333333332629
+      ],
+      "j2_bounds_j_per_m2": null,
+      "j1_sign": "negative",
+      "j2_sign": "unknown"
+    },
+    "engine": "cpu_reference_multilayer",
+    "precision": "double",
+    "fallback": null,
+    "relaxation": {
+      "periodic_antidot_relaxation": null,
+      "fem_cpu_relaxation_qualification": null,
+      "fem_gpu_relaxation_qualification": null
+    }
+  }
+}

@@ -502,7 +502,7 @@
     {
       "id": "mstage",
       "latex": "m_i^{stage}",
-      "meaning": "current cell stage state used for error scaling",
+      "meaning": "raw high-order candidate of cell i before projection",
       "si_unit": "1"
     },
     {

@@ -68,6 +68,11 @@ interface RegionMeshPolicyDraft {
   order: number;
 }
 
+function isAllowedGeometryOrder(order: number, storedOrder: number): boolean {
+  // Keep a legacy policy intact on unrelated edits. Its only migration is to linear geometry.
+  return order === 1 || order === storedOrder;
+}
+
 export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProps) {
   const kernel = useKernel();
   const scene = useSceneResource();
@@ -209,6 +214,9 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
 
   const applyMeshDraft = useCallback(
     async (draft: RegionMeshPolicyDraft): Promise<boolean> => {
+      if (draft.enableMeshPolicy && !isAllowedGeometryOrder(draft.order, baseline.order)) {
+        return false;
+      }
       const regionPatch: SceneObjectRegionPatch = {
         realization_policy: draft.realizationMode,
         mesh_policy: draft.enableMeshPolicy
@@ -216,7 +224,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
               maximum_element_size: draft.maxElementSize,
               minimum_element_size: draft.minElementSize,
               transition_distance: draft.transitionDistance,
-              order: Math.max(1, Math.round(draft.order)),
+              order: draft.order,
             }
           : null,
       };
@@ -238,7 +246,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       });
       return true;
     },
-    [kernel, objectId, regionId, scene.data, sessionScopeKey],
+    [baseline.order, kernel, objectId, regionId, scene.data, sessionScopeKey],
   );
 
   const handleBuildRegionMesh = useCallback(
@@ -247,7 +255,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       setBuildPending(true);
       try {
         if (JSON.stringify(draft) !== JSON.stringify(baseline)) {
-          await applyMeshDraft(draft);
+          if (!(await applyMeshDraft(draft))) return;
         }
         await kernel.commands.execute(
           "mesh.build-shared-domain",
@@ -544,15 +552,20 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
             {
               key: "order",
               type: "number",
-              label: "Element order",
+              label: "Geometry order",
+              hint: baseline.order === 1
+                ? "Choose the global magnetization order in Study → Execution."
+                : "This region has a legacy geometry order. Keep it or enter 1 for linear geometry.",
+              disabledReason: () => baseline.order === 1 ? "Region geometry is linear." : null,
               integer: true,
               min: 1,
+              max: baseline.order,
               step: 1,
               showWhen: (d) => d.enableMeshPolicy,
               validate: (v) =>
-                Number.isInteger(v) && v >= 1
+                isAllowedGeometryOrder(v, baseline.order)
                   ? null
-                  : "Element order must be a positive integer.",
+                  : "Keep the stored geometry order or enter 1.",
             },
             ...(femLane
               ? [
@@ -713,6 +726,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       applyMeshDraft,
       baseline.exists,
       baseline.objectName,
+      baseline.order,
       baseline.regionName,
       buildPending,
       fdmLane,

@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use axum::{extract::State, Json};
 use fullmag_runner::{
-    gpu_inventory::{discover_host_gpus, GpuInventoryOptions, GpuInventorySnapshot},
+    gpu_inventory::{
+        discover_host_gpus_with_reservations, GpuInventoryOptions, GpuInventorySnapshot,
+    },
+    gpu_reservations::GpuReservationRegistry,
     gpu_selector::{
         evaluate_gpu_candidates, select_gpu, GpuSelectionRequest,
     },
@@ -23,28 +26,53 @@ use crate::{
     types::AppState,
 };
 
+/// Keep file contention bounded on API requests. Never change the solver's
+/// registry handle or detach the session's in-memory recovery queues.
+pub(crate) fn session_gpu_registry(state: &AppState) -> GpuReservationRegistry {
+    state
+        .gpu_reservations
+        .clone()
+        .with_file_lock_timeout(std::time::Duration::from_millis(250))
+}
+
 pub(crate) async fn discover_platform_gpu_inventory(
     state: &AppState,
 ) -> Result<GpuInventorySnapshot, ApiError> {
-    let registry = state.gpu_reservations.clone();
+    let registry = session_gpu_registry(state);
     #[cfg(test)]
     let override_devices = state
         .test_gpu_inventory_override
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    #[cfg(test)]
-    if let Some(mut devices) = override_devices {
-        return tokio::task::spawn_blocking(move || {
-            let _ = registry.reconcile_pending_releases();
-            let active_reservations = registry.list_active().unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let active_reservations = match registry
+            .reconcile_pending_releases()
+            .and_then(|_| registry.list_active())
+        {
+            Ok(active) => active,
+            Err(error) => {
+                tracing::debug!(%error, "GPU reservation inventory unavailable");
+                return GpuInventorySnapshot {
+                    status: "unavailable".into(),
+                    reason: Some("GPU reservation registry unavailable".into()),
+                    sample_time_unix_ms: fullmag_runner::gpu_reservations::now_unix_ms(),
+                    compiled_cuda_architectures: Vec::new(),
+                    cuda_visible_devices_mask: None,
+                    devices: Vec::new(),
+                    active_reservations: Vec::new(),
+                };
+            }
+        };
+        #[cfg(test)]
+        if let Some(mut devices) = override_devices {
             for dev in &mut devices {
                 dev.reservation = active_reservations
                     .iter()
                     .find(|rec| rec.gpu_uuid == dev.uuid)
                     .cloned();
             }
-            GpuInventorySnapshot {
+            return GpuInventorySnapshot {
                 status: "ok".to_string(),
                 reason: None,
                 sample_time_unix_ms: fullmag_runner::gpu_reservations::now_unix_ms(),
@@ -52,14 +80,9 @@ pub(crate) async fn discover_platform_gpu_inventory(
                 cuda_visible_devices_mask: None,
                 devices,
                 active_reservations,
-            }
-        })
-        .await
-        .map_err(|err| ApiError::internal(format!("GPU inventory probe task failed: {err}")));
-    }
-    tokio::task::spawn_blocking(move || {
-        let _ = registry.reconcile_pending_releases();
-        discover_host_gpus(&registry, &GpuInventoryOptions::default())
+            };
+        }
+        discover_host_gpus_with_reservations(active_reservations, &GpuInventoryOptions::default())
     })
     .await
     .map_err(|err| ApiError::internal(format!("GPU inventory probe task failed: {err}")))

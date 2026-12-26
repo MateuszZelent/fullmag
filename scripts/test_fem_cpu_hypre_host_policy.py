@@ -46,7 +46,8 @@ class FemCpuHypreHostPolicyContract(unittest.TestCase):
 
     def test_cpu_context_binds_policy_before_any_mfem_or_hypre_object(self):
         source = _read(RUNTIME / "mfem_context.cpp")
-        body = _body(source, "bool context_initialize_mfem(Context &ctx, std::string &error)")
+        body = _body(source, "bool context_initialize_mfem(")
+        self.assertRegex(body, r"Context &ctx,\s*std::string &error,\s*PreparedMfemMagnetization \*prepared\)")
         bind = body.index("configure_hypre_host_policy(error)")
         self.assertRegex(
             body[:bind + 64],
@@ -55,6 +56,16 @@ class FemCpuHypreHostPolicyContract(unittest.TestCase):
         for later in ("new mfem::Device(", "log_cpu_runtime_selection(ctx)",
                       "mfem::FiniteElementSpace>(", "context_initialize_mfem:device_ready"):
             self.assertLess(bind, body.index(later), later)
+
+    def test_cpu_quadratic_space_binds_host_policy_before_building_the_space(self):
+        source = _read(RUNTIME / "mfem_context.cpp")
+        body = _body(source, "bool prepare_quadratic_magnetization(")
+        bind = body.index("configure_hypre_host_policy(error)")
+        self.assertRegex(body, r"if\s*\(!configure_hypre_host_policy\(error\)\)\s*\{\s*return false;")
+        self.assertLess(body.index("mfem::Device::Allows(mfem::Backend::CUDA_MASK)"), bind)
+        self.assertLess(body.index("build_mfem_mesh(ctx.mesh"), bind)
+        self.assertLess(bind, body.index("mfem::H1_FECollection>("))
+        self.assertLess(bind, body.index("mfem::FiniteElementSpace>("))
 
     def test_cpu_runtime_banner_reports_resolved_hypre_policy(self):
         source = _read(RUNTIME / "cpu_threads.cpp")

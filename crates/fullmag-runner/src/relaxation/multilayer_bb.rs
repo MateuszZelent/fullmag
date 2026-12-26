@@ -336,14 +336,13 @@ pub(crate) fn execute_multilayer_bb(
         let Some(candidate) = accepted else {
             current = restore(evaluate, &current.magnetization, active_mask)?;
             evaluations += 1;
-            // A stationary representable state still needs independent fresh
-            // field evaluations for the canonical torque confirmation rule.
-            if unrepresentable
-                && control
-                    .stop
-                    .torque_tolerance_apm
-                    .is_some_and(|limit| stats.max_torque_Apm <= limit)
-            {
+            // A finite trial displacement can still round to exactly the
+            // accepted energy. As on CUDA, re-evaluate the restored state
+            // only when its torque already meets the requested threshold.
+            // Never replace an outstanding energy criterion by torque alone.
+            let torque_below_threshold = control.stop.torque_tolerance_apm
+                .is_some_and(|limit| stats.max_torque_Apm.is_finite() && stats.max_torque_Apm <= limit);
+            if torque_below_threshold && (unrepresentable || control.stop.energy_tolerance_j.is_none()) {
                 for _ in 0..3 {
                     if poll(observe, &stats)? {
                         cancelled = true;

@@ -704,5 +704,6 @@ int main() {
     torque_physical_time_pseudotime_and_step_stops_are_reported();
     zero_gradient_with_high_torque_is_numerical_stagnation();
     stage_completion_snapshot_returns_public_state();
+    std::puts("PASS: fem_stage_completion_contract");
     return 0;
 }

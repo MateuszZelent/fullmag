@@ -7,6 +7,20 @@ afterEach(() => {
 });
 
 describe("homeView", () => {
+  it("preserves restored analysis only for the matching session transition", () => {
+    homeView.restoreAnalysis("loaded");
+    homeView.closeForActiveSession();
+    homeView.closeForActiveSession("loaded");
+    expect(homeView.isOpen()).toBe(true);
+    expect(homeView.getSection()).toBe("analyze");
+    homeView.closeForActiveSession("other");
+    expect(homeView.isOpen()).toBe(false);
+    homeView.restoreAnalysis("loaded");
+    homeView.close();
+    homeView.closeForActiveSession("loaded");
+    expect(homeView.isOpen()).toBe(false);
+  });
+
   it("recognizes every canonical /home section", () => {
     for (const section of HOME_SECTIONS) {
       expect(isHomeSection(section)).toBe(true);

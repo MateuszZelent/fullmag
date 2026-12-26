@@ -662,6 +662,40 @@ describe("ObjectMeshPolicyPanelModel", () => {
     });
   });
 
+  it("edits only the first of two identically marked legacy boxes, in place", () => {
+    const box = {
+      kind: "Box", source: "object_policy_manual_box",
+      params: { VIn: 1e-9, VOut: 1e22, XMin: -1, XMax: 1, YMin: -1, YMax: 1, ZMin: -1, ZMax: 1 },
+    };
+    const between = { kind: "Other", params: { extra: true } };
+    const initial = draftFromObjectMeshPolicyResource({
+      object_id: "bars", config: { size_fields: [box, between, box] }, revision: 3,
+    });
+    const updated = updateObjectMeshPolicyDraft(initial, { manualBoxSizeFieldVIn: "2e-9" });
+    expect(buildObjectMeshPolicyReplaceRequest(updated)).toMatchObject({
+      request: { config: { size_fields: [
+        { ...box, params: { ...box.params, VIn: 2e-9 } }, between, box,
+      ] } },
+    });
+    const removed = updateObjectMeshPolicyDraft(initial, { manualBoxSizeFieldEnabled: false });
+    expect(buildObjectMeshPolicyReplaceRequest(removed)).toMatchObject({
+      request: { config: { size_fields: [between, box] } },
+    });
+  });
+
+  it("rejects duplicated local rule identities in advanced policy JSON", () => {
+    const field = { kind: "LocalRule", params: {
+      id: "rule-1", name: "Rim", frame: "world", enabled: true, hmax: 2e-9,
+      transition: 5e-9, target: { kind: "object" },
+    } };
+    const draft = draftFromObjectMeshPolicyResource({
+      object_id: "bars", config: { size_fields: [field, field] }, revision: 3,
+    });
+    expect(buildObjectMeshPolicyReplaceRequest(draft)).toMatchObject({
+      error: expect.stringContaining("Duplicate local rule ID"),
+    });
+  });
+
   it("hydrates a structured manual Box size field from object policy config", () => {
     const resource: MeshObjectConfigResource = {
       config: {

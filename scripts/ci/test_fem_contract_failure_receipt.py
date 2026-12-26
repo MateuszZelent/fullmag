@@ -60,6 +60,40 @@ def _ctest_log(
 
 
 class FemContractFailureReceiptTests(unittest.TestCase):
+    def test_cpu_accepted_control_also_exercises_strict_relaxation_and_mesh_spaces(self):
+        profile = contract._contract_profile("accepted-control-cpu")
+        tests = profile["tests"]
+        names = contract._test_targets(profile)
+        required = {
+            "fem_accepted_control_checkpoint_cpu",
+            "fem_relaxation_source_contract",
+            "fem_relaxation_energy_derivative_contract",
+            "fem_demag_fem_bem_contract",
+            "fem_mesh_space_preparation_contract",
+            "fem_ni_prism_poisson_probe",
+            "fem_plan_fields_contract",
+            "fem_contract_validation",
+            "fem_relaxation_operator_contract",
+            "fem_pgbb_sphere_chord_contract",
+            "fem_ni_prism_pgbb_contract",
+            "fem_stage_completion_contract",
+            "fem_rk_explicit_contract",
+        }
+        self.assertTrue(required.issubset(names), required.difference(names))
+        self.assertEqual(len(names), len(set(names)))
+        self.assertFalse(profile["uses_slepc"])
+        self.assertIn("relaxation", profile["qualification_scope"])
+        self.assertIn("source_contract_only", profile["qualification_scope"])
+        self.assertNotRegex("fem_relaxation_operator_contract_unrelated", contract._ctest_regex(profile))
+        for test in tests:
+            with self.subTest(target=test["name"]):
+                self.assertRegex(test["name"], contract._ctest_regex(profile))
+                self.assertIn("-DFULLMAG_HAS_MFEM_STACK=1", test["compile_definitions"])
+                source = contract.REPO_ROOT / test["source_suffix"]
+                self.assertIn(test["marker"], source.read_text(encoding="utf-8"))
+        self.assertEqual(len(tests), len({test["marker"] for test in tests}))
+
+
     def test_completed_ctest_failure_records_twelve_of_fourteen_without_qualification(self):
         profile = _profile(14)
         first_error = "ContractRunError: Command failed with exit code 8; see ctest.log"

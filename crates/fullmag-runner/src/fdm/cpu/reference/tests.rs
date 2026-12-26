@@ -170,7 +170,7 @@ fn frozen_spins_fdm_cpu_masks_stt_sot_and_thermal_rhs() {
     plan.sot_thickness = Some(2.0e-9);
     plan.sot_active_mask = Some(vec![true, true]);
     plan.temperature = Some(300.0);
-    plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig { seed: Some(7) });
+    plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig { policy: fullmag_ir::SeedPolicy::Fixed, runtime_stream: None, seed: Some(7) });
 
     let result = execute_reference_fdm(&plan, 1e-14, &[], None, None)
         .expect("frozen STT/SOT/thermal reference run should succeed");

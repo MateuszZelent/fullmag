@@ -4,9 +4,17 @@ import math
 import re
 import uuid
 from dataclasses import dataclass, field
-from typing import Literal, Sequence, TypeAlias
+from typing import Callable, Literal, Mapping, Sequence, TypeAlias
 
 from fullmag._validation import require_finite, require_non_empty
+from fullmag.model.texture_monitor import (
+    TextureAnalysisDeviceLiteral,
+    TextureFamilyLiteral,
+    TextureMonitor,
+    TextureMonitorConfig,
+    TextureStoragePolicyLiteral,
+    TextureSupportSpec,
+)
 
 Vector3: TypeAlias = tuple[float, float, float]
 PlanarReduction: TypeAlias = Literal[
@@ -432,8 +440,30 @@ class PlanarMonitor:
 
 
 class StudyMonitorRegistry:
-    def __init__(self, storage: list[PlanarMonitor] | None = None) -> None:
+    def __init__(
+        self,
+        storage: list[PlanarMonitor] | None = None,
+        *,
+        texture_storage: list[TextureMonitor] | None = None,
+        texture_registrar: Callable[[TextureMonitor], None] | None = None,
+    ) -> None:
         self._storage = storage if storage is not None else []
+        self._texture_storage = (
+            texture_storage if texture_storage is not None else []
+        )
+        self._texture_registrar = texture_registrar
+
+    def _assert_unique_name_and_id(
+        self, name: str, monitor_id: str, *, kind_label: str
+    ) -> None:
+        if any(item.name == name for item in self._storage) or any(
+            item.name == name for item in self._texture_storage
+        ):
+            raise ValueError(f"duplicate {kind_label} monitor name {name!r}")
+        if any(item.id == monitor_id for item in self._storage) or any(
+            item.id == monitor_id for item in self._texture_storage
+        ):
+            raise ValueError(f"duplicate {kind_label} monitor id {monitor_id!r}")
 
     def add_planar(
         self,
@@ -445,7 +475,9 @@ class StudyMonitorRegistry:
         monitor_id: str | None = None,
     ) -> PlanarMonitor:
         normalized_name = require_non_empty(name, "name")
-        if any(item.name == normalized_name for item in self._storage):
+        if any(item.name == normalized_name for item in self._storage) or any(
+            item.name == normalized_name for item in self._texture_storage
+        ):
             raise ValueError(f"duplicate planar monitor name {normalized_name!r}")
         monitor = PlanarMonitor(
             name=normalized_name,
@@ -454,13 +486,58 @@ class StudyMonitorRegistry:
             operator=operator,
             monitor_id=monitor_id,
         )
-        if any(item.id == monitor.id for item in self._storage):
+        if any(item.id == monitor.id for item in self._storage) or any(
+            item.id == monitor.id for item in self._texture_storage
+        ):
             raise ValueError(f"duplicate planar monitor id {monitor.id!r}")
         self._storage.append(monitor)
         return monitor
 
+    def add_textures(
+        self,
+        *,
+        name: str,
+        stage_id: str | None = None,
+        object_id: str | None = None,
+        support: TextureSupportSpec | Mapping[str, object] | None = None,
+        every_s: float,
+        storage: TextureStoragePolicyLiteral = "replayable",
+        config: TextureMonitorConfig | Mapping[str, object] | None = None,
+        texture_family: TextureFamilyLiteral | None = None,
+        analysis_device: TextureAnalysisDeviceLiteral = "cpu",
+        monitor_id: str | None = None,
+    ) -> TextureMonitor:
+        normalized_name = require_non_empty(name, "name")
+        coerced_support = TextureSupportSpec.coerce(
+            support, fallback_object_id=object_id
+        )
+        coerced_config = TextureMonitorConfig.coerce(
+            config, texture_family_override=texture_family
+        )
+        monitor = TextureMonitor(
+            name=normalized_name,
+            stage_id=stage_id,
+            object_id=coerced_support.object_id,
+            support=coerced_support,
+            every_s=every_s,
+            storage=storage,
+            config=coerced_config,
+            analysis_device=analysis_device,
+            monitor_id=monitor_id,
+        )
+        self._assert_unique_name_and_id(
+            monitor.name, monitor.id, kind_label="texture"
+        )
+        if self._texture_registrar is not None:
+            self._texture_registrar(monitor)
+        self._texture_storage.append(monitor)
+        return monitor
+
     def items(self) -> tuple[PlanarMonitor, ...]:
         return tuple(self._storage)
+
+    def texture_items(self) -> tuple[TextureMonitor, ...]:
+        return tuple(self._texture_storage)
 
 
 __all__ = [
@@ -475,4 +552,7 @@ __all__ = [
     "StudyMonitorRegistry",
     "SurfaceBoundary",
     "SurfaceProjection",
+    "TextureMonitor",
+    "TextureMonitorConfig",
+    "TextureSupportSpec",
 ]

@@ -45,6 +45,87 @@ class InterruptedIdleRestartTests(unittest.TestCase):
         raw = (json.dumps(self.drain["process_receipt"], sort_keys=True, separators=(",", ":")) + "\n").encode()
         self.drain["process_receipt_sha256"] = hashlib.sha256(raw).hexdigest()
 
+    def _stopped(self):
+        image = "sha256:" + "e" * 64
+        receipt = self.receipt
+        receipt.update(state="outcome-unknown-resources-retained",
+                       error="Backend termination is not confirmed graceful; restart withheld",
+                       started_at=1795457220, finished_at=1795457245, backend_volumes={"build": "control"},
+                       frontend_volume="control")
+        receipt["inputs"].update(image_id=image)
+        self.previous.update(phase="development", schema=receipt["schema"],
+                             backend_volumes={"build": "control"}, frontend_volume="control")
+        verified = {**receipt, "attempt": "3" * 32, "state": "succeeded", "finished_at": 1795457210,
+                    "source_commit": "a" * 40, "source_snapshot_sha256": "b" * 64}
+        actual = {}
+        for service in ("backend", "frontend"):
+            actual[service] = dict(Id=receipt[service + "_container"], Image=image, State=dict(
+                StartedAt=receipt[service + "_started_at"], Status="exited", Pid=0, Error="",
+                ExitCode=0, Running=False, Restarting=False, Paused=False, Dead=False, OOMKilled=service == "backend",
+                FinishedAt="2026-11-23T18:07:20Z" if service == "backend" else "2026-11-23T18:07:03Z"))
+        pre = dict(schema="fullmag.docker-terminal-session-drain-preflight.v1", api_instance_id="api",
+                   session_id="s", run=dict(session_id="s", status="failed", run_id="run"),
+                   runtime_service=dict(state="ready"), compute_queue=dict(items=[]))
+        receipt["terminal_session_preflight_sha256"] = hashlib.sha256(canonical(pre)).hexdigest()
+        process = copy.deepcopy(self.drain["process_receipt"])
+        process.update(api_instance_id="api")
+        process["terminal_service_owner"].update(build_commit="a" * 40, build_snapshot="b" * 64,
+            heartbeat_at="2026-11-23T18:07:19Z", children=[dict(role=role, status="exited_success")
+                                                       for role in ("preparation", "compute")])
+        return (receipt, self.previous, verified, actual, pre, process)
+
+    def test_stopped_oom_is_a_failure_only_with_a_bound_drain(self):
+        import docker_volume_idle_restart_interrupted as restart
+        args = self._stopped()
+        restart.validate_stopped_drain(*args, **self.scope)
+        with self.assertRaises(BuildControlError):
+            validate_restart(args[0], args[1], self.drain, **self.scope)
+
+    def test_rejects_stale_drain_or_unfinished_service(self):
+        import docker_volume_idle_restart_interrupted as restart
+        original = self._stopped()
+        for index, path, value in [
+            (0, "api_quiescence_intent_sha256", "d" * 64), (0, "state", "restarting-idle-backend"),
+            (0, "error", "different"), (1, "state", "failed-confirmed"),
+            (2, "frontend_started_at", "different"), (2, "inputs.image_id", "different"),
+            (3, "backend.State.OOMKilled", False), (3, "backend.State.ExitCode", 137),
+            (3, "frontend.State.OOMKilled", True), (3, "frontend.State.Running", True),
+            (3, "backend.Id", "0" * 64), (3, "backend.State.StartedAt", "different"),
+            (4, "run.status", "running"), (4, "compute_queue.items", [{}]),
+            (5, "api_exit_code", 137), (5, "api_instance_id", "new"),
+            (5, "terminal_service_owner.heartbeat_at", "2026-11-23T18:06:59Z"),
+            (5, "terminal_service_owner.children", []), (5, "terminal_service_owner.build_snapshot", "c" * 64),
+            (5, "terminal_service_owner.state", "ready"),
+        ]:
+            args = [copy.deepcopy(item) for item in original]
+            entry = args[index]
+            *keys, key = path.split(".")
+            for part in keys:
+                entry = entry[part]
+            entry[key] = value
+            if index == 4:
+                args[0]["terminal_session_preflight_sha256"] = hashlib.sha256(canonical(args[4])).hexdigest()
+            with self.subTest(path=path), self.assertRaises(BuildControlError):
+                restart.validate_stopped_drain(*args, **self.scope)
+
+    def test_partial_stop_publication_resumes_only_the_exact_prepared_failure(self):
+        from docker_volume_idle_restart_interrupted import prepare_stopped_failure, validate_stop_journal
+        original = canonical(self._stopped()[0]) + b"\n"
+        verified = b'{"state":"succeeded"}\n'
+        proof = dict(stopped_before_restart={"process_sha256": "f" * 64},
+                     verified_sha256=hashlib.sha256(verified).hexdigest(),
+                     receipt_sha256=hashlib.sha256(original).hexdigest(), attempt=self.token)
+        result = prepare_stopped_failure(original, proof)
+        self.assertEqual(json.loads(result)["state"], "failed-confirmed")
+        self.assertEqual(prepare_stopped_failure(original, proof), result)
+        for receipt, pointer in ((original, verified), (result, verified), (result, result)):
+            validate_stop_journal(receipt, pointer, original, result, proof, result)
+        for receipt, pointer, journal in ((result, verified, None), (result, result, result + b" "),
+                                          (result + b" ", result, result), (original, result, result),
+                                          (result, b"other", result)):
+            with self.assertRaises(BuildControlError):
+                validate_stop_journal(receipt, pointer, original, result, proof, journal)
+
     def test_partial_publication_requires_exact_fenced_failure(self):
         from types import SimpleNamespace
         from docker_volume_idle_restart_interrupted import diagnostic_binding
@@ -165,12 +246,17 @@ class InterruptedIdleRestartTests(unittest.TestCase):
             attempt, receipt, plan = "1" * 32, "2" * 64, "3" * 64
             base = ["-B", str(script), "--source-root", str(root),
                     "--attempt", attempt, "--receipt-sha256", receipt]
-            for args, tail in [((), []), (("true", plan), ["--apply", "--expected-plan-sha256", plan])]:
+            drain = "4" * 64
+            for args, tail in [((), []), (("true", plan), ["--apply", "--expected-plan-sha256", plan]),
+                               (("false", "", drain), ["--stopped-drain-sha256", drain]),
+                               (("true", plan, drain), ["--stopped-drain-sha256", drain, "--apply",
+                                                       "--expected-plan-sha256", plan])]:
                 result = run(attempt, receipt, *args)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), base + tail)
             for args in [(attempt, receipt, "true"), (attempt, receipt, "false", plan),
                          (attempt, receipt, "true", plan[:-1]), (attempt, receipt, "yes", plan),
+                         (attempt, receipt, "true", plan, drain[:-1]),
                          (attempt + " extra", receipt), (attempt, receipt + "; echo extra")]:
                 with self.subTest(args=args):
                     result = run(*args)

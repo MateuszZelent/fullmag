@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -22,7 +24,12 @@ try:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise RuntimeError('invalid backend build lock')
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("backend build lock is busy, no checks were run for this command. "
+              "Retry after package build or maintenance finishes.", file=sys.stderr)
+        sys.exit(75)
     temp = root / 'verification' / 'authoring-contracts' / 'tmp'
     temp.mkdir(parents=True, exist_ok=True)
     environment = dict(os.environ)
@@ -37,7 +44,8 @@ sys.exit(result)
 '''
 
 
-def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False) -> dict[str, str]:
+def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = False,
+                   woodpile: bool = False) -> dict[str, str]:
     paths = [selected / name for name in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                          'scripts/docker_authoring_contract_checks.py',
                                          'scripts/docker_diagnostic_source_checks.py',
@@ -48,6 +56,15 @@ def _source_hashes(selected: Path, *, static_probes: bool = False, bdmm: bool = 
                      if path.is_file() and path.suffix in ('.rs', '.toml'))
     for directory in ('packages/fullmag-py/src', 'packages/fullmag-py/tests'):
         paths.extend(path for path in (selected / directory).rglob('*.py') if path.is_file())
+    if woodpile:
+        paths.append(selected / 'packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json')
+        paths.append(selected / 'examples/fem_woodpile_mesh_qa.py')
+        paths.append(selected / 'examples/fem_woodpile_ni_28.py')
+        paths.append(selected / 'backends/fem/tests/pgbb_sphere_chord_contract.cpp')
+        paths.append(selected / 'backends/fem/tests/ni_prism_pgbb_contract.cpp')
+        paths.append(selected / 'backends/fem/tests/ni_prism_r47.txt')
+        paths.append(selected / 'tests/fixtures/runtime/accepted-fem-preparation-run-v2.json')
+        paths.extend((selected / 'tests/fem_woodpile_validation').glob('*.py'))
     if bdmm:
         paths.extend(selected / 'examples' / 'validation' / name for name in (
             'bdmm_uniform.py', 'bdmm_stripes.py', 'check_bdmm_native.py', 'check_fdm_bloch_slab_eigen.py',
@@ -142,16 +159,334 @@ def _static_probe_tests():
     )
 
 
+WOODPILE_CASES = (
+    "A", "B", "C1", "C0.5", "D9", "D8", "D256", "D289", "E",
+    "Compact-B", "Compact-C1", "Compact-C0.5",
+    "F-gap", "F-tangent", "F-gap-mesh",
+    *(f"F{p}-{case}" for p in ("0.5", "1", "4") for case in ("A", "B", "C1", "C0.5")),
+    "R1", "R2-base", "R2-joints", "R2-caps", "R2-both", "R2-global",
+)
+WOODPILE_DENSE_SCOPE = "woodpile-qualify-dense"
+WOODPILE_DENSE_MEMORY_MIB = 8192
+WOODPILE_TRIALS = {f"woodpile-qualify-{name}": (name,) for name in WOODPILE_CASES}
+WOODPILE_TRIALS.update({
+    "woodpile-qualify-AB": ("A", "B"),
+    "woodpile-qualify-resolution": ("C1", "C0.5", "E"),
+    WOODPILE_DENSE_SCOPE: ("C0.5", "F0.5-C0.5", "F1-C0.5"),
+    "woodpile-qualify-compact": ("Compact-B", "Compact-C1", "Compact-C0.5"),
+    "woodpile-qualify-selection": ("D9", "D8"),
+    "woodpile-qualify-scale": ("D256", "D289"),
+    "woodpile-qualify-contact": ("F-gap", "F-tangent", "F-gap-mesh"),
+    "woodpile-qualify-penetration": tuple(case for case in WOODPILE_CASES
+                                         if case.startswith("F") and not case.startswith("F-")),
+    "woodpile-qualify-stack": tuple(case for case in WOODPILE_CASES if case.startswith("R2-")),
+})
+WOODPILE_CONVERGENCE = {f"woodpile-convergence-{device}": device for device in ("cpu", "gpu")}
+WOODPILE_R3 = {f'woodpile-r3-{key}': key for key in (
+    'R1-static', 'R1-rf', 'R2-rf',
+    *(f'R2-{field}mT-{angle}deg' for field in (200, 800) for angle in (0, 45)),
+)}
+
+
+def _woodpile_commands():
+    python = ('/usr/bin/env', 'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src',
+              'PYTHONDONTWRITEBYTECODE=1', 'FULLMAG_RUN_GMSH_TESTS=1', '/usr/local/bin/python3', '-B')
+    native = ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+              'PYTHONPATH=/opt/fullmag/package:/opt/fullmag/source/packages/fullmag-py/src',
+              'PYTHONDONTWRITEBYTECODE=1', '/usr/local/bin/python3', '-B')
+    discover = (*python, '-m', 'unittest', 'discover', '-v', '-s')
+    tests = tuple(
+        (*discover, 'packages/fullmag-py/tests', '-p', module)
+        for module in ('test_cad_entities.py', 'test_cad_measurements.py',
+                       'test_woodpile_geometry.py', 'test_fem_magnetization_order.py', 'test_live_command_preparation.py',
+                       'test_fem_cache_writer_lock.py', 'test_gpu_reservation_ledger.py',
+                       'test_local_mesh_rules.py', 'test_mesh_size_field_json.py',
+                       'test_mesh_bulk_fields.py',
+                       'test_airbox_feature_refinement.py', 'test_mesh_diagnostics.py', 'test_stl_inspection.py',
+                       'test_geometry_mesh_build.py', 'test_script_builder_roundtrip.py', 'test_mesh_section.py')
+    )
+    cargo = ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
+             # Only disposable test sessions run on the container's local tmpfs.
+             # Cargo, rustc, build scripts and verification logs stay on /build.
+             '/root/.cargo/bin/cargo', 'test', '--config',
+             """target.'cfg(target_os = "linux")'.runner = ["/usr/bin/env", "TMPDIR=/dev/shm"]""",
+             '--locked', '--profile', 'backend-dev', '-p')
+    return {
+        'woodpile-meshing-contracts': (*tests, (*discover, 'tests/fem_woodpile_validation', '-p', 'test_qualify.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_reference.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_convergence.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_r3.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_native_comparison.py'),
+                                      (*discover, 'tests/fem_woodpile_validation', '-p', 'test_verify_ni_caps.py')),
+        'woodpile-relaxation-contracts': ((*native, 'tests/fem_woodpile_validation/relaxation_contracts.py'),),
+        'woodpile-ledger-contracts': (
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-session', '--lib', '-j1', '--', '--test-threads=1',
+             'accepted_stage_', 'accepted_stage_replay_uses_shared_fence_but_first_publish_requires_writer',
+             'accepted_stage_replay_rejects_corrupt_pointer_and_task_under_shared_fence',
+             'accepted_stage_first_publish_preserves_uncertain_directory_barrier',
+             'accepted_stage_receipt_rejects_fifo_and_symlink_task_sources',
+             'journal_snapshot_shares_readers_and_pins_the_existing_writer_without_heartbeat',
+             'writer::tests::publication_barriers_for_writer_acquisition_and_release',
+             'writer::tests::nested_writers_pin_one_owner_and_preserve_data_and_release_barriers',
+             'host_resource_ledger::tests::publication_barriers_for_fresh_replayed_and_uncertain_host_proofs',
+             'host_resource_ledger::tests::publication_barriers_for_compute_node_snapshot',
+             'coordinator_journal_is_contiguous_idempotent_and_terminal_fenced',
+             'task_preparation_receipt_is_scoped_immutable_and_replayable',
+             'inventory_polling_shares_the_launch_reader', 'inventory_polling_never_recreates',
+             'compute_node_observation_', 'read_transaction_reuses_shared_fence_without_owner_writes',
+             'preparation_retry_requires_the_exact_failed_attempt_and_sequence',
+             'durable_resource_lease_is_fenced_and_explicitly_released',
+             'preparation_launch_adopts_existing_intent_with_current_owner_once',
+             'consumed_launch_validation_shares_read_transactions', 'previous_owner_sample_remains_typed_pending',
+             'v4_runtime_state_is_pointer_only', 'host_inventory_owner_', 'expired_compute_sample_refusal'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-runtime-control', '--lib', '-j1', '--', '--test-threads=1',
+             'closed_cancelled_worker_releases_exact_bound_lease_once',
+             'preparation_prelaunch_allocation_retries_the_contended_ledger_read',
+             'host_admission_retries_when_ledger_writer_is_temporarily_busy',
+             'missing_compute_node_sample_defers_host_admission', 'required_current_snapshot_',
+             'current_snapshot_requires_the_active_shared_host_inventory_owner',
+             'snapshot_from_previous_boot_defers_host_admission', 'stale_compute_node_sample_defers_admission',
+             'no_spawn_genesis_recovers_only_exact_immutable_admission_and_replays',
+             'accepted_task_stop_waits_for_writer_before_recovery_without_duplicating_stop',
+             'prepare_and_start_rehydration_', 'prepare_and_start_rehydration_refuse_completion_changed_after_publication',
+             'prepare_and_start_rehydration_preserve_busy_and_bounded_wait_under_foreign_writer',
+             'prepare_and_start_rehydration_share_readers_and_pin_owned_writer_without_heartbeat',
+             'readiness_shares_readers_and_reuses_the_callers_writer_without_heartbeats',
+             'shared_frontier_rechecks_completion_after_the_producer_finishes',
+             'stale_successful_attempt_or_epoch_cannot_authorize_new_consumer'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-scheduler', '-j1', '--', '--test-threads=1',
+             'reaped_worker_waits_past_scheduler_poll_and_settles_without_replay',
+             'reaped_child_receipt_survives_unacknowledged_final_heartbeat',
+             'started_solver_exit_137_does_not_schedule_automatic_retry',
+             'host_bound_pre_spawn_retries_writer_busy_without_re_admission'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-supervisor', '-j1', '--', '--test-threads=1',
+             'settlement_accepts_only_heartbeat_renewal_and_exact_release',
+             'settlement_reuses_locked_store_and_replays_proof_after_local_release',
+             'settlement_requires_four_exact_files_and_a_plain_nonzero_wait',
+             'settlement_has_no_unpinned_or_launch_capable_cli_mode'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '-j1', '--', '--test-threads=1',
+             'live_view_continuity_busy_preparation_publication_keeps_m_but_invalid_proof_clears_it',
+             'live_view_continuity_rejected_final_fence_preserves_the_current_snapshot_and_receipt',
+             'accepted_commit_ignores_busy_live_journal_and_legacy_commit_still_uses_it',
+             'final_attempt_fence_rechecks_identity_after_short_native_writer_contention',
+             'optional_journal_pending_does_not_bypass_publication_resource_cas',
+             'retryable_store_contention_keeps_the_normal_live_poll_period',
+             'failed_native_preparation_surfaces_and_retries_without_a_catalog_change',
+             'compute_prepares_replacement_view_for_the_exact_admitted_run',
+             'task_failure_', 'stage_recovery_', 'retry_action_is_bound_to_the_exact_preparation_failure',
+             'operator_retries_only_the_failed_eigen_stage_and_keeps_relax_output',
+             'preclaim_cancellation_completes_bound_command_and_keeps_workspace_open',
+             'busy_gpu_handoff_rollback_is_bounded_and_restores_exact_lease',
+             'busy_gpu_retirement_replay_keeps_the_commitment_for_retry',
+             'router_v2::handlers::sessions::gpu_reservation::observation_tests::',
+             'gpu_reservation_delete_session_and_restart_reconciliation_never_leak_gpu',
+             'gpu_reservation_put_and_delete_preserve_old_lease_across_failed_commit_under_concurrent_contention',
+             'gpu_reservation_put_and_delete_reject_stale_scope_and_deleted_context_preserving_reimported_lease',
+             'delete_replace_and_import_preserve_session_when_both_gpu_release_and_durable_marker_fail',
+             'gpu_to_gpu_session_replace_post_handoff_failure_rolls_back_atomically_and_skips_redundant_release',
+             'gpu_reservation_put_same_gpu_cross_instance_commit_failure_restores_prior_lease',
+             'adopted_legacy_gpu_lease_released_by_delete_session_replace_to_cpu_and_fms_reimport',
+             'delete_session_survives_http_future_cancellation_after_gpu_release_closing_ws_and_removing_session',
+             'gpu_reservation_get_reconciles_pending_delete_without_renewing_stale_lease',
+             'gpu_reservation_post_commit_release_failure_returns_500_and_reconciles_idempotently',
+             'shared_ledger_old_generation_gpu_operations_never_touch_newer_generation_same_session_id',
+             'gpu_reservation_legacy_isolation_adopted_cleanup_and_put_conflict_no_zombie_rollback'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-runner', '--lib', '-j1', '--', '--test-threads=1',
+             'gpu_reservations::tests::bounded_registry_read_is_non_mutating_and_excludes_expired_and_pending_leases',
+             'gpu_reservations::tests::relative_gpu_ledger_observes_the_local_file',
+             'gpu_reservations::tests::registry_rejects_non_regular_files_without_blocking_its_lock'),
+        ),
+        'woodpile-rust-contracts': (
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-session', '--lib', '--', '--test-threads=1',
+             'expired_compute_sample_refusal', 'previous_owner_sample_remains_typed_pending',
+             'cancelled_preparation', 'cancellation_intent_fences_preparation',
+             'consumed_launch_validation_shares_read_transactions_but_fences_host_and_store_writers',
+             'terminal_evidence_accepts_historical_preparation_retry_with_exact_exit_history'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-fem-preparer', '--',
+             '--test-threads=1', 'preparation_launch_'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-runtime-control', '--lib', '--', '--test-threads=1', 'preparation_prelaunch'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api-accepted-fem-preparation-scheduler', '--',
+             '--test-threads=1', 'preparation_prelaunch', 'only_a_matching_expired_sample'),
+            (*cargo, 'fullmag-ir', '--lib', '--', '--test-threads=1', 'cad_entities'),
+            (*cargo, 'fullmag-runner', '--lib', '--', '--test-threads=1',
+             'patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound'),
+            (*cargo, 'fullmag-runner', '--features', 'fem-gpu', '--lib', '--', '--test-threads=1',
+             'production_rf_p1_rows_scale_exchange_and_project_the_static_internal_field',
+             'production_rf_payload_matches_macrospin_gyromagnetic_susceptibility',
+             'p2_rf_exchange', 'p2_rejects_vertex_only_equilibrium', 'p2_magnetization',
+             'rf_observables_tests', 'native_rf_metadata_accepts_legacy_and_weighted_pairs',
+             'native_uncalibrated_power_keeps_its_original_factor_key',
+             'runner_preparation_exercises_native_mesh_space_abi'),
+            (*cargo, 'fullmag-application', '--lib', '--', '--test-threads=1',
+             'p2_state_requires_edge_layout'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-cli', '--features', 'fem-gpu', '--bin', 'fullmag', '--',
+             '--test-threads=1', 'p2_scripted_frequency_response', 'p2_continuation', 'initial_p2_live_'),
+            (*cargo, 'fullmag-ir', '--test', 'woodpile_geometry', '--', '--test-threads=1', 'woodpile'),
+            (*cargo, 'fullmag-plan', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule',
+             'p2_magnetization', 'fem_materialization_binds_p2'),
+            (*cargo, 'fullmag-authoring', '--lib', '--', '--test-threads=1', 'woodpile', 'local_rule',
+             'magnetic_order_'),
+            (*cargo, 'fullmag-script-cst', '--test', 'surgical_patch_and_corpus', '--', '--test-threads=1', 'local_rule'),
+            (*cargo, 'fullmag-script-cst', '--test', 'analyze_and_classify', '--', '--test-threads=1', 'woodpile'),
+            # The API unit tests own a private runner queue and temporary SessionStore.
+            # Do not let them discover the live service's socket or session profile.
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--bin', 'fullmag-api', '--', '--test-threads=1', 'woodpile',
+             'cad_entities', 'mesh_realized_size_fields', 'geometry_mesh_publication', 'live_mesh_refinement',
+             'p2_display_trace', 'response_map_p2', 'p2_large_active_support', 'p2_relax_to_provided_rf',
+             'large_p2_terminal_fields_round_trip', 'fem_order_patch_',
+             'accepted_worker_claim_retry_tests',
+             'bdmm_cpu_relax_at_step_zero_requires_the_certified_initial_endpoint',
+             'live_geometry_mesh_build::tests', 'remesh_snapshot_preserves_canonical_policies',
+             'quality_box_survives_scene_roundtrip_and_reaches_the_mesh_payload'),
+        ),
+        **{scope: ((*python, 'tests/fem_woodpile_validation/qualify.py', '--output', '-',
+                    *(('--memory-mib', str(WOODPILE_DENSE_MEMORY_MIB)) if scope == WOODPILE_DENSE_SCOPE else ()),
+                    '--case', *cases),)
+           for scope, cases in WOODPILE_TRIALS.items()},
+        **{scope: ((*native, 'tests/fem_woodpile_validation/convergence.py', '--device', device),)
+           for scope, device in WOODPILE_CONVERGENCE.items()},
+        **{scope: ((*native, 'tests/fem_woodpile_validation/r3.py', '--scenario', key),)
+           for scope, key in WOODPILE_R3.items()},
+    }
+
+
+WOODPILE_COMMANDS = _woodpile_commands()
+
+
+def _woodpile_report(scope, stdout):
+    """Native diagnostics can share stdout. Require a single complete report for this attempt."""
+    prefix = b'WOODPILE_REPORT '
+    rows = [line[len(prefix):] for line in stdout.splitlines() if line.startswith(prefix)]
+    if len(rows) != 1:
+        raise BuildControlError('Missing or duplicate woodpile mesh report')
+    report = json.loads(rows[0])
+    if (report.get('schema') != 'woodpile.mesh-qualification.v1'
+            or report.get('solver_status') != 'NOT VERIFIED'
+            or set(report.get('trials', {})) != set(WOODPILE_TRIALS[scope])):
+        raise BuildControlError('Woodpile mesh report does not match the requested trials')
+    if scope == WOODPILE_DENSE_SCOPE:
+        if report.get('memory_mib') != WOODPILE_DENSE_MEMORY_MIB or report.get('seconds') != 600:
+            raise BuildControlError('Dense woodpile report has a different requested budget')
+        for trial in report['trials'].values():
+            effective = trial.get('memory_limit_mib')
+            if type(effective) is not int or not 0 <= effective <= WOODPILE_DENSE_MEMORY_MIB:
+                raise BuildControlError('Dense woodpile report has no valid effective memory budget')
+            if trial.get('status') == 'measured':
+                peak = trial.get('peak_rss_bytes')
+                elapsed = trial.get('elapsed_s')
+                code = trial.get('exit_code')
+                if (effective < 256 or type(peak) is not int or not 0 < peak <= effective << 20
+                        or type(elapsed) not in (int, float) or not 0 < elapsed <= report['seconds']
+                        or type(code) is not int or code != 0 or trial.get('violations') != []):
+                    raise BuildControlError('Dense woodpile measurement failed its budget or geometry checks')
+    return report
+
+
+def _convergence_report(scope, stdout):
+    prefix = b'WOODPILE_CONVERGENCE '
+    rows = [line[len(prefix):] for line in stdout.splitlines() if line.startswith(prefix)]
+    if len(rows) != 1:
+        raise BuildControlError('Missing or duplicate native woodpile report')
+    report = json.loads(rows[0])
+    device = WOODPILE_CONVERGENCE[scope]
+    trials = report.get('trials', {})
+    passed = report.get('comparison', {}).get('passed')
+    if (report.get('schema') != 'woodpile.convergence.v1' or report.get('device') != device
+            or set(trials) != {'B', 'C1', 'C0.5', 'E'} or type(passed) is not bool
+            or 'comparable' not in report.get('global_control', {})
+            or (report['global_control']['comparable'] is not None
+                and (type(report['global_control']['comparable']) is not bool
+                     or any(trials[k].get('status') != 'measured' for k in ('B', 'E'))))
+            or any(t.get('native', {}).get('device') != device for t in trials.values()
+                   if t.get('status') == 'measured')
+            or (passed and any(trials[k].get('status') != 'measured' for k in ('B', 'C1', 'C0.5')))):
+        raise BuildControlError('Woodpile convergence report does not match the requested device or levels')
+    return report
+
+
+def _r3_report(scope, stdout):
+    prefix = b'WOODPILE_R3 '
+    rows = [line[len(prefix):] for line in stdout.splitlines() if line.startswith(prefix)]
+    if len(rows) != 1:
+        raise BuildControlError('Missing or duplicate R3 report')
+    report = json.loads(rows[0])
+    key = WOODPILE_R3[scope]
+    response = key.endswith('-rf')
+    field = .79 if response else (.2 if '-200mT-' in key else .8)
+    angle = 0 if key.endswith('-0deg') else 45
+    trial = report.get('trial', {})
+    if (report.get('schema') != 'woodpile.reconstruction.v1' or report.get('scenario') != key
+            or report.get('case') != ('R1' if key.startswith('R1-') else 'R2-both')
+            or report.get('device') != 'cpu' or report.get('reproduction') != 'NOT VERIFIED'
+            or report.get('response_requested') is not response or report.get('field_t') != field
+            or report.get('angle_deg') != angle or report.get('seconds') != 600
+            or not 0 <= report.get('memory_bytes', -1) <= 4096 << 20 or not trial.get('status')):
+        raise BuildControlError('R3 measurement did not match the requested reconstruction')
+    if trial['status'] == 'measured':
+        if (trial.get('static_device', {}).get('engine') != 'fem_cpu_native'
+                or not trial.get('static_run_id') or not 0 < trial.get('elapsed_s', 0) <= 600
+                or not 0 < trial.get('peak_rss_bytes', 0) <= report['memory_bytes']
+                or response != ('response' in trial)
+                or (response and (not trial.get('response_run_id')
+                    or trial['response_run_id'] == trial['static_run_id']
+                    or trial.get('response_engine') != 'native_fem.frequency_domain.production_cpu'
+                    or trial['response'].get('physical_validation') != 'NOT VERIFIED'
+                    or trial['response'].get('frequency_hz') != 14.26e9))):
+            raise BuildControlError('R3 measurement lacks a matching CPU run or exceeded its budget')
+    return report
+
+
+def _relaxation_architecture(receipt):
+    target = receipt.get("build", {}).get("cuda_architectures")
+    if not isinstance(target, str) or not re.fullmatch(r"[1-9][0-9]{1,2}-real", target):
+        raise BuildControlError("Native relaxation checks require one resolved DEV CUDA architecture")
+    return target
+
+
+def _relaxation_contracts_passed(output):
+    lines = output.splitlines()
+    return all(lines.count(marker) == 1 for marker in (
+        "PASS: FEM relaxation source contract", "PASS: FEM relaxation energy derivative matrix",
+        "PASS: fem_mesh_space_preparation_contract", "PASS: fem_plan_fields_contract",
+        "PASS: fem_contract_validation", "PASS: fem_relaxation_operator_contract",
+        "PASS: fem_stage_completion_contract", "PASS: fem_rk_explicit_contract",
+        "PASS: fem_pgbb_sphere_chord_contract",
+        "PASS: fem_ni_prism_pgbb_contract", "PASS: fem_ni_prism_poisson_probe",
+    ))
+
+
 def _check_timeout(scope, command):
+    if scope == 'woodpile-relaxation-contracts':
+        return 2 * 60 * 60
+    if scope in WOODPILE_TRIALS:
+        return 600 * len(WOODPILE_TRIALS[scope]) + 120
+    if scope in WOODPILE_R3:
+        return 600 + 120
+    if scope in WOODPILE_CONVERGENCE:
+        return 4 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
-    if scope == 'static-field-probes' and '/root/.cargo/bin/cargo' in command:
+    if scope in ('static-field-probes', 'woodpile-rust-contracts', 'woodpile-ledger-contracts') and '/root/.cargo/bin/cargo' in command:
         return 2 * 60 * 60
     return 30 * 60
 
 
 def run(control, selected: Path, identity, *, scope="authoring-contracts") -> int:
     commands = {
+        **WOODPILE_COMMANDS,
         "bdmm-contracts": (
             ('/usr/bin/env', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
              'PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package',
@@ -492,22 +827,40 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
            for destination in ('/build', '/opt/fullmag/control')):
         raise BuildControlError('Authoring checks require the selected private build/control volume')
     probes = scope == 'static-field-probes'
-    before = _source_hashes(selected, static_probes=probes, bdmm=scope == 'bdmm-contracts')
+    source_options = dict(static_probes=probes, bdmm=scope == 'bdmm-contracts', woodpile=scope in WOODPILE_COMMANDS)
+    before = _source_hashes(selected, **source_options)
     inputs = {'scope': scope, 'container_id': backend,
               'image_id': document['Image'], 'source_hashes': before,
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
-    requires_fem = probes or scope == 'magnetoelastic-native-contracts'
+    requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts')
+                    or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
     native_checks = requires_fem or scope == 'fdm-cuda-single-layer'
     if native_checks:
         inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=requires_fem)
+    if scope == 'woodpile-relaxation-contracts':
+        receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
+        package = inputs['fdm_cuda_package']
+        if receipt_sha != package['package_receipt_sha256']:
+            raise BuildControlError('Native package changed before relaxation verification')
+        arch = _relaxation_architecture(receipt)
+        inputs['cuda_architectures'] = arch
+        commands = ((*commands[0], package['snapshot'], arch),)
+        inputs['commands'] = [list(commands[0])]
     with control.operation('verification', inputs) as operation:
         root = operation['root']
         qualification = {
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
+            'woodpile-relaxation-contracts': 'Isolated checks of FEM relaxation, energy, operators, magnetic spaces and stage completion',
         }.get(scope, 'source tests only')
+        if scope in WOODPILE_TRIALS:
+            qualification = 'Gmsh mesh measurements only, no solver execution'
+        if scope in WOODPILE_CONVERGENCE:
+            qualification = 'Native FEM exchange at t=0 on four coupon meshes, ' + WOODPILE_CONVERGENCE[scope]
+        if scope in WOODPILE_R3:
+            qualification = 'Bounded CPU reconstruction only, no publication reproduction: ' + WOODPILE_R3[scope]
         operation['receipt'].update(inputs, state='running', qualification=qualification)
         control.write(root + '/receipt.json', operation['receipt'])
         outputs = []
@@ -522,12 +875,24 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             outputs.append((result.stdout, result.stderr))
             if result.returncode:
                 exit_code = result.returncode
+                if exit_code == 75 and b'backend build lock is busy' in result.stderr:
+                    operation['receipt']['error'] = 'Backend build lock busy before command, retry after package maintenance'
+                    operation['receipt']['blocked_command_index'] = len(outputs) - 1
                 break
             output = result.stdout.decode('utf-8', 'replace')
             if ('/root/.cargo/bin/cargo' in command
                     and ('test result: ok.' not in output or 'running 0 tests' in output)):
                 harness_error = 'Selected Rust test harness did not execute tests'
                 break
+            if scope == 'woodpile-relaxation-contracts' and not _relaxation_contracts_passed(output):
+                harness_error = 'All native relaxation and magnetic space contracts must complete'
+                break
+            if scope in ('woodpile-rust-contracts', 'woodpile-ledger-contracts'):
+                filters = command[command.index('--test-threads=1') + 1:]
+                lines = [line for line in output.splitlines() if line.startswith('test ') and line.endswith(' ... ok')]
+                if any(not any(name in line for line in lines) for name in filters):
+                    harness_error = 'A requested woodpile Rust filter did not exercise a passing test'
+                    break
             if native_checks and '/root/.cargo/bin/cargo' in command:
                 cases = command[command.index('--nocapture') + 1:]
                 if (f'test result: ok. {len(cases)} passed; 0 failed; 0 ignored;' not in output
@@ -536,6 +901,9 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     break
             if 'unittest' in command:
                 test_diagnostic = result.stderr.decode('utf-8', 'replace')
+                if scope == 'woodpile-meshing-contracts' and not test_diagnostic.rstrip().endswith('OK'):
+                    harness_error = 'All selected mesh regressions must run without skips'
+                    break
                 if probes and ('Ran 1 test in ' not in test_diagnostic
                                or 'skipped' in test_diagnostic or not test_diagnostic.rstrip().endswith('OK')):
                     harness_error = 'The generated static FDM worker job must run and pass'
@@ -545,6 +913,39 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     break
         control.write_bytes(root + '/stdout.log', b'\n'.join(value[0] for value in outputs))
         control.write_bytes(root + '/stderr.log', b'\n'.join(value[1] for value in outputs))
+        # A refused command cannot publish a report. Keep its retryable lock diagnostic.
+        command_blocked = 'blocked_command_index' in operation['receipt']
+        if not command_blocked and scope in WOODPILE_TRIALS:
+            try:
+                report = _woodpile_report(scope, outputs[0][0])
+                report_path = root + '/mesh-report.json'
+                control.write(report_path, report)
+                operation['receipt']['mesh_report'] = report_path
+                print('Mesh report: ' + report_path)
+            except (BuildControlError, ValueError) as error:
+                harness_error = str(error)
+        if not command_blocked and scope in WOODPILE_CONVERGENCE:
+            try:
+                report = _convergence_report(scope, outputs[0][0])
+                report_path = root + '/convergence.json'
+                control.write(report_path, report)
+                operation['receipt']['convergence_report'] = report_path
+                print('Convergence report: ' + report_path)
+                if not report['comparison']['passed']:
+                    harness_error = 'Native woodpile convergence was not demonstrated'
+            except (BuildControlError, ValueError) as error:
+                harness_error = str(error)
+        if not command_blocked and scope in WOODPILE_R3:
+            try:
+                report = _r3_report(scope, outputs[0][0])
+                report_path = root + '/reconstruction.json'
+                control.write(report_path, report)
+                operation['receipt']['reconstruction_report'] = report_path
+                print('Reconstruction report: ' + report_path)
+                if report['trial']['status'] != 'measured':
+                    harness_error = 'R3 did not complete: ' + report['trial']['status']
+            except (BuildControlError, ValueError) as error:
+                harness_error = str(error)
         after_backend, after = codegen._running_service(control.project, 'backend', identity, selected)
         if after_backend != backend or after['State']['StartedAt'] != document['State']['StartedAt']:
             raise BuildControlError('Backend identity changed during authoring tests')
@@ -552,7 +953,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Diagnostic source-check authority changed during tests')
         if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem) != inputs['fdm_cuda_package']:
             raise BuildControlError('Native solver package changed during the device regressions')
-        if _source_hashes(selected, static_probes=probes, bdmm=scope == 'bdmm-contracts') != before:
+        if _source_hashes(selected, **source_options) != before:
             raise BuildControlError('Authoring inputs changed during tests')
         for stdout, stderr in outputs:
             print(stdout.decode('utf-8', 'replace')[-24000:] + stderr.decode('utf-8', 'replace')[-8000:])
@@ -563,6 +964,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             operation['receipt']['error'] = harness_error
         if scope == 'fdm-cuda-single-layer' and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'single-layer FDM CUDA field, energy and preview residency'
+        if (scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3) and exit_code == 0:
+            operation['receipt']['runtime_qualification'] = qualification
         if probes and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'FDM cube field and FEM two-tetrahedron observation on CPU and GPU'
         operation['receipt'].update(state='succeeded' if exit_code == 0 else 'failed-confirmed',

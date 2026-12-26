@@ -416,6 +416,12 @@ int main()
     // Restore device-resident view.
     check(fullmag_fem_mtj_set_barrier_voltage_view_v1(gpu, &dev_view) == FULLMAG_FEM_OK, "restore dev_view");
 
+    // Map both IEC coefficients per quadrature point before the warm loop.
+    const double map_j1[6] = {-0.4e-3, -1.8e-3, -2.1e-3, -0.9e-3, -2.6e-3, -1.1e-3};
+    const double map_j2[6] = {0.1e-3, -0.7e-3, 0.3e-3, -0.8e-3, 0.2e-3, -0.4e-3};
+    check(fullmag_fem_mtj_configure_interfaces_v2(gpu, &cfg, 6u, map_j1, map_j2) == FULLMAG_FEM_OK,
+          "configure GPU mapped IEC before warm steps");
+
     // Snapshot TransferAudit baseline AFTER setup.
     fullmag_fem_transfer_audit before_audit{};
     check(fullmag_fem_backend_get_transfer_audit(gpu, &before_audit) == FULLMAG_FEM_OK, "get before_audit");

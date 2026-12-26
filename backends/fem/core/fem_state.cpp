@@ -31,14 +31,14 @@ bool initialize_state_plan_fields(
     if (!has_magnetic_element && plan.initial_magnetization_len == 0u) {
         ctx.state.step_count = 0;
         ctx.state.current_time = 0.0;
-        ctx.state.m_xyz.assign(static_cast<size_t>(ctx.mesh.n_nodes) * 3u, 0.0);
+        ctx.state.m_xyz.assign(static_cast<size_t>(ctx.mesh.magnetization_dof_count()) * 3u, 0.0);
         return true;
     }
     if (plan.initial_magnetization_xyz == nullptr) {
         error = "initial magnetization pointer is null";
         return false;
     }
-    const uint64_t expected_m_len = static_cast<uint64_t>(ctx.mesh.n_nodes) * 3ull;
+    const uint64_t expected_m_len = static_cast<uint64_t>(ctx.mesh.magnetization_dof_count()) * 3ull;
     if (plan.initial_magnetization_len != expected_m_len) {
         error = "initial magnetization length mismatch";
         return false;
@@ -51,7 +51,9 @@ bool initialize_state_plan_fields(
         error = "initial magnetization periodic projection failed: " + error;
         return false;
     }
-    if (!normalize_active_magnetization_aos(ctx, initial_m, error)) {
+    if (ctx.base_plan.fe_order == 2u) {
+        if (!validate_p2_magnetization_input(ctx, initial_m, error)) return false;
+    } else if (!normalize_active_magnetization_aos(ctx, initial_m, error)) {
         error = "initial magnetization normalization failed: " + error;
         return false;
     }

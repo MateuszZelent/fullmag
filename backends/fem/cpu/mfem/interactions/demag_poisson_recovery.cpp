@@ -311,12 +311,12 @@ static bool recover_demag_poisson_field_impl(
     mfem::FiniteElementSpace *fes = demag_recovery_workspace->fes;
     auto *state_fes = static_cast<mfem::FiniteElementSpace *>(ctx.mfem_context.fes);
     if (state_fes == nullptr ||
-        state_fes->GetNDofs() != static_cast<int>(ctx.mesh.n_nodes)) {
-        error = "Poisson demag recovery requires the base P1 magnetization FE space";
+        state_fes->GetNDofs() != static_cast<int>(ctx.mesh.magnetization_dof_count())) {
+        error = "Poisson demag recovery requires the active magnetization FE space";
         return false;
     }
 
-    const size_t node_count = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t node_count = static_cast<size_t>(ctx.mesh.magnetization_dof_count());
     const size_t field_len = node_count * 3u;
     h_demag_xyz.assign(field_len, 0.0);
     ctx.demag.h_visual_xyz.assign(field_len, 0.0);
@@ -431,7 +431,7 @@ static bool recover_demag_poisson_field_impl(
             for (int i = 0; i < state_ndof; ++i) {
                 const int gdof = state_dofs[i] >= 0
                     ? state_dofs[i] : -1 - state_dofs[i];
-                if (gdof < 0 || static_cast<uint32_t>(gdof) >= ctx.mesh.n_nodes) {
+                if (gdof < 0 || static_cast<uint32_t>(gdof) >= ctx.mesh.magnetization_dof_count()) {
                     continue;
                 }
                 const size_t node = static_cast<size_t>(gdof);
@@ -508,7 +508,7 @@ static bool recover_demag_poisson_field_impl(
             for (int i = 0; i < state_ndof; ++i) {
                 const int gdof = state_dofs[i] >= 0
                     ? state_dofs[i] : -1 - state_dofs[i];
-                if (gdof < 0 || static_cast<uint32_t>(gdof) >= ctx.mesh.n_nodes) {
+                if (gdof < 0 || static_cast<uint32_t>(gdof) >= ctx.mesh.magnetization_dof_count()) {
                     continue;
                 }
                 const double phi_w = state_shape(i) * w;

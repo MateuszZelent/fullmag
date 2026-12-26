@@ -165,6 +165,40 @@ half-kick of the mechanical Langevin bath, that index is mixed first and its
 result replaces $s$. Combining both products in one exclusive-or would give
 equal keys to different index pairs.
 
+### 2.1 Stream identity and continuation
+
+FEM CPU stream version 2 derives the seed for its `mt19937_64` engine as
+$K_n=\mathcal S(s\oplus\mathcal S(n))$, where $s$ is the resolved
+64-bit seed and $n$ is the zero-based accepted interval index. Here
+$\mathcal S$ is the SplitMix64 mixing function including its increment.
+The ordered construction separates seed and interval roles. For a fixed seed,
+distinct interval indices yield distinct engine keys. Different seed/index
+pairs can still map to the same 64-bit key. Historical FEM CPU streams used
+$\mathcal S(\mathcal S(s)\oplus\mathcal S(n))$ and therefore repeated keys
+for swapped pairs and on the diagonal. Replaying a historical realization
+requires its original implementation and standard-library normal distribution.
+
+For single-grid FDM and FEM time evolution, the next accepted thermal index
+must fit in an unsigned 64-bit counter. An exhausted stream fails before
+starting a trial, preserving the previous accepted state.
+A continuous sequence of Run stages carries the resolved seed and the next
+accepted thermal interval into the following stage when the requested seed
+policy is unchanged. A reused FEM session must start at the same interval
+as a freshly created session bound to that continuation, even though its
+local stage counter starts at zero.
+An explicit seed change, a reset or a separately started
+run begins a new stream. Rejected trials reuse the interval draw. Restoring a
+solver checkpoint retains its own saved counter and seed. The thermal counter
+is independent of the output sampling cadence and of the physical clock.
+The recorded generator identity is lane-specific and does not promise bitwise
+replay across devices, standard libraries or generator versions.
+
+For FEM CPU, the nodal moment weights are fixed by the imported mesh, magnetic
+mask and saturation magnetization. Their cached assembly is valid for that
+material realization's lifetime and must be invalidated when any of these
+inputs is reimported. Temperature and timestep change the sigma scaling and
+do not require reassembling the weights.
+
 There is no current deterministic thermal energy term:
 
 ```{math}

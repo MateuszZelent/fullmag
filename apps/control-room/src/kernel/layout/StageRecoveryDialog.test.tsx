@@ -206,6 +206,36 @@ function installTimersOnTestWindow(): void {
 afterEach(() => vi.restoreAllMocks());
 
 describe("StageRecoveryDialogHost", () => {
+  it("shows a readable Armijo alert, keeps the solver record and waits for a decision", async () => {
+    const dom = installSimulationPreparationTestDom();
+    installTimersOnTestWindow();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const retry = vi.fn();
+    const kernel = makeKernel(retry);
+    const message = "projected-gradient BB relaxation failed Armijo line search after 20 backtracks; previous state restored; armijo_reason=non_descent accepted_step=22";
+    const resource = recoveryResource(identityA, { ...noticeA, stage_kind: "relax", message });
+    try {
+      await act(async () => {
+        root.render(
+          <KernelContext.Provider value={kernel}>
+            <StageRecoveryDialogHost preparation={null} resource={resource} stageExecution={stageExecution(identityA)} />
+          </KernelContext.Provider>,
+        );
+      });
+      const alert = findElements(container, (e) => e.getAttribute("role") === "alert")[0];
+      expect(alert?.textContent).toContain("step was 22");
+      expect(alert?.textContent).not.toContain("armijo_reason");
+      expect(container.textContent).toContain("Technical details");
+      expect(container.textContent).toContain(message);
+      expect(retry).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+
   it("opens once for the exact failure, focuses the safe choice, and can be reopened", async () => {
     const dom = installSimulationPreparationTestDom();
     installTimersOnTestWindow();

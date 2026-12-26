@@ -297,6 +297,14 @@ endpoint or change a checkpoint time without solving the corresponding
 interval. This exception does not change ordinary attempt bounds or the
 resolved first-step policy.
 
+For a prescribed regional rectangular field and an interval clipped to a
+jump, a derivative at the right boundary uses the incoming value. The
+accepted observation and the next step use the outgoing value. The same
+rule applies if an interior Runge–Kutta time rounds onto a boundary of a
+very short interval. If the driver requested exactly the difference
+between a scheduled event and the current time, the event itself remains
+the timestamp even when re-addition rounds to an adjacent float.
+
 The host comparison of an accepted CUDA decision must use the same
 interval classification as the solver. The ordinary comparison rejects
 steps below the configured lower bound. Only a verified first attempt of
@@ -367,7 +375,13 @@ the live magnetization is exchanged only after the endpoint field refresh has
 succeeded.  The transaction snapshots published interaction fields and
 energies, demagnetization field/cache and potential warm-start state, FSAL
 state, adaptive-controller state, stage-completion state, transfer/timing
-counters, and accepted time/index.  The CUDA realization additionally keeps
+counters, and accepted time/index. Cache validity belongs to the field
+generation. A trial with fresh working buffers must rematerialize regional
+fields, time-scaled Oersted fields and the thermal draw for that interval.
+Static prescribed fields and a demagnetizing field held by the refresh policy
+remain available to each trial. Rollback restores the published buffers
+together with their validity, source revision and clock.
+The CUDA realization additionally keeps
 persistent device-to-device rollback storage for magnetization, dynamic field
 components, FSAL `k0`, and Poisson solution buffers, so rollback does not depend
 on an unbounded device-to-host round trip.  Device residency metadata is
@@ -731,6 +745,59 @@ does not publish those observables, that scope remains unqualified; it is not
 tested with the autonomous monotonic-energy rule. CPU/GPU parity requires the
 same energy-balance class and validator on both lanes.
 
+### 4.7 Kontrole na granicy kroku i przy kwalifikacji
+
+Dla jawnych par RK23 i RK45 o akceptacji decyduje maksimum lokalnych
+wartości $\eta_i$ na aktywnych, swobodnych stopniach swobody w obu
+politykach tolerancji. RMS pozostaje miarą diagnostyczną. Skalę względną
+i defekt normy liczymy przed projekcją kandydata wysokiego rzędu.
+Podetap na końcu przedziału dochodzącego do skoku pola używa granicy
+lewostronnej. Obserwacja po zatwierdzeniu i pierwszy podetap następnego
+przedziału używają wartości prawostronnej. Takiej pochodnej końcowej
+nie wolno ponownie użyć jako FSAL po zmianie pola. Zegar pozostaje w s.
+Koniec przedziału nie przesuwa się pod wpływem dolnego ograniczenia kroku.
+Wyjątek RK45 z §3.3 dotyczy wyłącznie końca fizycznego etapu.
+
+Granice impulsu są zdarzeniami fizycznymi. Tolerancja używana do łączenia
+terminów zapisu nie może usuwać tych granic. Gdy planista wyznaczył krok
+$h=t_b-t_n$ do granicy $t_b$, podetapy końcowe i odczyt stanu muszą
+rozpoznać tę samą granicę również wtedy, gdy suma zmiennoprzecinkowa
+$t_n+h$ różni się od $t_b$ o jedną jednostkę ostatniego miejsca.
+Przy ponowieniu z krótszym krokiem obowiązuje jego rzeczywisty koniec.
+Wartości funkcji pola dla chwil sąsiadujących ze skokiem pozostają
+rozróżnialne. W teście sprawdzamy pole po obu stronach skoku i zachowanie
+magnetyzacji w przedziale bez pola.
+
+Odczyt $\max_i |d\mathbf m_i/dt|$ w s⁻¹ w danym stanie i czasie obejmuje
+te same momenty i ograniczenia co pierwszy podetap. Aktualizacja wartości
+chwilowej podczas odczytu nie może przesuwać stanu transportu, historii
+integratora ani indeksu losowania.
+
+W kwalifikacji FEM FP64 dla stałego pola $H_z=8\cdot10^5$ A/m,
+$\gamma_0=2{,}211\cdot10^5$ m/(A·s), $m(0)=(0{,}6,0,0{,}8)$
+i $t=2$ ps sprawdzamy wektor, normę, fazę i tłumienie z końcowego $m$.
+Dla $\phi=\gamma_0 H_z t/(1+\alpha^2)$ współrzędna
+$m_z=\tanh(\operatorname{atanh}(0{,}8)+\alpha\phi)$,
+a $m_x+i m_y=\sqrt{1-m_z^2}\exp(i\phi)$.
+Miary błędu i rozproszona energia są nieujemne. Walidator odtwarza resztę
+z pracy i energii w J według §4.6. Sprawdza osobno budżet fizyczny
+i zgodność deklaracji w granicach zaokrąglenia arytmetyki FP64.
+
+Zakres dowodu obejmuje makrospinę, mod wymiany, szybki mod i przejście
+Relax → Run. W formacie v1 mod wymiany sprawdza stały krok i rząd
+zbieżności. Pozostałe trzy próby, w tym bilans energii po relaksacji,
+dotyczą kroku adaptacyjnego. Tego bilansu nie przenosimy na stały krok.
+Dla próby bez pracy źródeł zmiana energii i jej budżet w podsumowaniu
+muszą odpowiadać tym samym danym w Relax → Run. Wymagamy dodatniego
+kroku oraz jednostkowych wektorów w czterech węzłach przed i po kroku
+z tolerancją normy $10^{-10}$.
+Promocja wymaga związania zakresu, bramek i tożsamości
+wejść runtime z zawartością sprawdzonego artefaktu. Skrót snapshotu
+źródeł i skrót wejść runtime identyfikują odrębne zbiory danych.
+Sam nagłówek lub porównanie dwóch wyników nie stanowi kwalifikacji.
+Na GPU sprawdzamy też wykonanie wymaganych operacji dla planu przekazania
+stanu. Stanu kwalifikacji nie podnosimy bez pełnego dowodu.
+
 (validation)=
 
 ## 5. Validation strategy
@@ -745,6 +812,12 @@ same energy-balance class and validator on both lanes.
 - zero/subnormal/NaN/Inf stage injection and full rollback;
 - demag nonconvergence rejection for CPU, periodic, GPU, and hybrid solves;
 - exact trace replay of controller decisions.
+
+The managed LLG test compares even the floating-point attempt fields and final
+state bit for bit within one lane. Its FEM qualification processes use one host
+thread for OpenMP and BLAS to fix reduction ordering. This does not change the
+production thread policy, prove multithreaded reproducibility or require
+bitwise equality between CPU and GPU.
 
 ### 5.2 Analytical checks
 

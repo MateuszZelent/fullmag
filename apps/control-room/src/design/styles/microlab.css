@@ -3066,3 +3066,54 @@
   .fm-runner-partition { border: 1px solid CanvasText; }
   .fm-runner-partition[aria-checked="true"] { outline: 2px solid Highlight; }
 }
+
+/* The exact image pin is visible on reservation and Compute Engine surfaces. */
+.fm-runner-image {
+  min-width: 0;
+  color: var(--fm-text-secondary);
+  font-size: var(--fm-font-size-xs);
+}
+.fm-dialog.fm-ml-launch-sheet.fm-runner-dialog {
+  max-height: calc(100dvh - 34px);
+}
+.fm-runner-image summary {
+  display: list-item;
+  list-style-position: inside;
+  width: fit-content;
+  max-width: 100%;
+  color: var(--fm-text-secondary);
+  cursor: pointer;
+}
+.fm-runner-image summary::marker { color: var(--fm-accent-text); }
+.fm-runner-image summary code { margin-inline-start: var(--fm-space-2); }
+.fm-runner-image summary code,
+.fm-runner-image dd code {
+  color: var(--fm-text-primary);
+  font-family: var(--fm-font-mono);
+  overflow-wrap: anywhere;
+}
+.fm-runner-image > dl {
+  display: grid;
+  gap: var(--fm-space-1) var(--fm-space-3);
+  margin: var(--fm-space-2) 0 0;
+  padding: var(--fm-space-2) var(--fm-space-3);
+  border-inline-start: 2px solid var(--fm-accent);
+  color: var(--fm-text-secondary);
+}
+.fm-runner-image > dl > div {
+  display: grid;
+  grid-template-columns: minmax(5.5rem, max-content) minmax(0, 1fr);
+  gap: var(--fm-space-2);
+  align-items: baseline;
+}
+.fm-runner-image dt { color: var(--fm-text-tertiary); }
+.fm-runner-image dd { margin: 0; min-width: 0; }
+.fm-runner-image__digest dd code { word-break: break-all; }
+.fm-runner-image--compact { margin: var(--fm-space-2) 0; }
+.fm-runner-image--unavailable {
+  margin: var(--fm-space-2) 0;
+  color: var(--fm-warning-text);
+}
+@container fm-shared-runners (inline-size < 440px) {
+  .fm-runner-image > dl > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}

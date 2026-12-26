@@ -19,6 +19,7 @@ import { useMicroLabSubmission } from "./microLabSubmission";
 import { useCopyFolder } from "./MicroLabJobs";
 import { defaults, partitions, readPreferences, savePreferences, validTime, type Mode, type Preferences } from "./microLabPreferences";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 
 function validScripts(paths: string[]) {
   return paths.length > 0 && paths.length <= 100 && paths.every(
@@ -108,6 +109,10 @@ export function MicroLabLaunchForm({
 
   const error = !project ? "Choose a project with available scratch storage."
     : !partition ? "Choose an available PCSS partition."
+    : !Number.isInteger(prefs.cpus) || prefs.cpus < PCSS_MINIMUM_NUM_CPUS || prefs.cpus > 128
+      ? `Choose at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores for a new Fullmag PCSS allocation.`
+      : !Number.isInteger(prefs.memory) || prefs.memory < PCSS_MINIMUM_MEMORY_GB || prefs.memory > 1024
+        ? `Choose at least ${PCSS_MINIMUM_MEMORY_GB} GB RAM for a new Fullmag PCSS allocation.`
     : !name[mode].trim() ? "Enter a name."
     : !validTime(prefs.time) ? "Use HH:MM:SS between 00:00:01 and 168:00:00."
     : !remote && !validScripts(paths) ? "Enter 1–100 relative .py paths under fullmag_scratch, one per line."
@@ -178,7 +183,7 @@ export function MicroLabLaunchForm({
   }
 
   return (
-    <form className="fm-queue-form" onSubmit={submit} aria-busy={pending}>
+    <form className="fm-queue-form" onSubmit={submit} aria-busy={pending} noValidate>
       <fieldset disabled={pending}>
         <div className="fm-ml-modes" role="group" aria-label="Job type">
           {(["remote-controlled", "headless"] as const).map(item => (
@@ -217,12 +222,14 @@ export function MicroLabLaunchForm({
         <div className="fm-ml-resources">
           <label className="fm-ml-field">
             CPUs
-            <Input name="num_cpus" type="number" value={prefs.cpus || ""} min={remote ? 4 : 1} max={128} required
+            <Input aria-invalid={attempted && (!Number.isInteger(prefs.cpus) || prefs.cpus < PCSS_MINIMUM_NUM_CPUS || prefs.cpus > 128) ? "true" : undefined}
+              name="num_cpus" type="number" value={prefs.cpus || ""} min={PCSS_MINIMUM_NUM_CPUS} max={128} required
               onChange={event => update({ cpus: Number(event.target.value) })} />
           </label>
           <label className="fm-ml-field">
             RAM (GB)
-            <Input name="memory_gb" type="number" value={prefs.memory || ""} min={1} max={1024} required
+            <Input aria-invalid={attempted && (!Number.isInteger(prefs.memory) || prefs.memory < PCSS_MINIMUM_MEMORY_GB || prefs.memory > 1024) ? "true" : undefined}
+              name="memory_gb" type="number" value={prefs.memory || ""} min={PCSS_MINIMUM_MEMORY_GB} max={1024} required
               onChange={event => update({ memory: Number(event.target.value) })} />
           </label>
           <label className="fm-ml-field">
@@ -264,7 +271,7 @@ export function MicroLabLaunchForm({
             <RotateCcw size={12} aria-hidden="true" /> Reset
           </Button>
         </div>
-        {attempted && error && <p role="alert">{error}</p>}
+        {attempted && error && <p id={`${id}-validation`} role="alert">{error}</p>}
       </fieldset>
       <footer>
         <a href={webUi.href} target="_blank" rel="noopener noreferrer">

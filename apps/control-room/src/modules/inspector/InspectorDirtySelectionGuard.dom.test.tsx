@@ -201,6 +201,7 @@ function makeKernel(initialSelection: Selection): KernelApi {
     },
     resources: new ResourceInvalidationController(bus),
     selection,
+    visualization: { clearSavedFieldPresentation: vi.fn() },
   } as unknown as KernelApi;
 }
 
@@ -224,6 +225,49 @@ describe("InspectorDirtySelectionGuard top-level protection", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     setViewport3DInspectorContext("selection");
+  });
+
+  it.each(["view", "export"] as const)("returns from %s to the live CAD Inspector only after Edge selection is accepted", async (tab) => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const kernel = makeKernel(FILM_SELECTION);
+    const edge: Selection = {
+      kind: "object.mesh", label: "Mesh", objectId: "film", moduleSource: "mesh",
+      nodeId: "model:object:film:mesh",
+      ref: { type: "scene-object", objectId: "film", kind: "object.mesh",
+        nodeId: "model:object:film:mesh", visualizationTargetId: "object:film",
+        initialMeshTab: "refinement", cadRequest: "edge-1" },
+    };
+    vi.spyOn(inspectorRegistry, "resolveInspectorPanel").mockImplementation((sel) => ({
+      component: () => null, id: "object-general", title: "Object", selectionKinds: [sel.kind ?? "object.root"],
+    }));
+    let currentContext = "";
+    function ContextProbe() {
+      currentContext = useViewport3DInspectorContext();
+      return null;
+    }
+    try {
+      setViewport3DInspectorContext(tab);
+      await act(async () => {
+        root.render(<KernelContext.Provider value={kernel}><ContextProbe /><InspectorModule /></KernelContext.Provider>);
+      });
+      const removeGuard = kernel.selection.addChangeGuard(() => false);
+      await act(async () => { kernel.selection.set(edge, "mesh"); });
+      expect(currentContext).toBe(tab);
+      expect(kernel.visualization.clearSavedFieldPresentation).not.toHaveBeenCalled();
+      removeGuard();
+      await act(async () => { kernel.selection.set(edge, "inspector"); });
+      expect(currentContext).toBe("selection");
+      expect(kernel.visualization.clearSavedFieldPresentation).toHaveBeenCalledOnce();
+      await act(async () => { setViewport3DInspectorContext(tab); });
+      expect(currentContext).toBe(tab);
+      expect(kernel.visualization.clearSavedFieldPresentation).toHaveBeenCalledOnce();
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
   });
 
   it("intercepts_canvas_or_tree_selection_while_on_3d_view_tab_and_restores_selection_tab_with_guard_modal", async () => {

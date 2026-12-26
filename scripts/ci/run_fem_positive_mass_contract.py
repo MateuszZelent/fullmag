@@ -463,13 +463,46 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
     "slug": "fem-accepted-control-cpu-contract",
     "schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_contract.v1",
     "preflight_schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_preflight.v1",
-    "qualification_scope": "mfem_cpu_llg_accepted_controller_checkpoint_source_contract_only",
+    "qualification_scope": "mfem_cpu_llg_accepted_controller_checkpoint_and_relaxation_source_contract_only",
     "tests": [{
         "name": "fem_accepted_control_checkpoint_cpu",
         "source_suffix": "backends/fem/tests/llg_time_domain_qualification.cpp",
         "marker": "PASS: fem_accepted_control_checkpoint_cpu",
         "compile_definitions": ["-DFULLMAG_HAS_MFEM_STACK=1"],
-    }],
+    }, *(
+        {
+            "name": name,
+            "source_suffix": f"backends/fem/tests/{source}.cpp",
+            "marker": marker,
+            "compile_definitions": ["-DFULLMAG_HAS_MFEM_STACK=1"],
+        }
+        for name, source, marker in (
+            ("fem_relaxation_source_contract", "relaxation_source_contract",
+             "PASS: FEM relaxation source contract"),
+            ("fem_demag_fem_bem_contract", "demag_fem_bem_contract",
+             "PASS: fem_demag_fem_bem_contract exact initial Dirichlet residual"),
+            ("fem_relaxation_energy_derivative_contract", "relaxation_energy_derivative_contract",
+             "PASS: FEM relaxation energy derivative matrix"),
+            ("fem_mesh_space_preparation_contract", "mesh_space_preparation_contract",
+             "PASS: fem_mesh_space_preparation_contract"),
+            ("fem_ni_prism_poisson_probe", "ni_prism_pgbb_contract",
+             "PASS: fem_ni_prism_poisson_probe"),
+            ("fem_plan_fields_contract", "fem_plan_fields_contract",
+             "PASS: fem_plan_fields_contract"),
+            ("fem_contract_validation", "contract_validation",
+             "PASS: fem_contract_validation"),
+            ("fem_relaxation_operator_contract", "relaxation_operator_contract",
+             "PASS: fem_relaxation_operator_contract"),
+            ("fem_pgbb_sphere_chord_contract", "pgbb_sphere_chord_contract",
+             "PASS: fem_pgbb_sphere_chord_contract"),
+            ("fem_ni_prism_pgbb_contract", "ni_prism_pgbb_contract",
+             "PASS: fem_ni_prism_pgbb_contract"),
+            ("fem_stage_completion_contract", "stage_completion_contract",
+             "PASS: fem_stage_completion_contract"),
+            ("fem_rk_explicit_contract", "rk_explicit_contract",
+             "PASS: fem_rk_explicit_contract"),
+        )
+    )],
 }
 
 

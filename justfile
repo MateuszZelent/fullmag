@@ -221,9 +221,9 @@ docker-dev-reconcile-iteration request request_sha256 source_root port="3197" pr
 docker-dev-reconcile-offline attempt config_sha256 source_root operation_attempt port="3197" stopped_ready_owner="false" apply="false" expected_plan_sha256="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" reconcile-offline-volume --source-root {{quote(source_root)}} --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --operation-attempt {{quote(operation_attempt)}} --port {{quote(port)}}{{if stopped_ready_owner == "true" { " --stopped-ready-owner" } else if stopped_ready_owner == "false" { "" } else { error("stopped_ready_owner must be true or false") } }}{{if apply == "true" { if expected_plan_sha256 == "" { error("apply requires expected_plan_sha256") } else { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } } else if apply == "false" { if expected_plan_sha256 == "" { "" } else { error("preview cannot include expected_plan_sha256") } } else { error("apply must be true or false") } }}
 
-# Resolve an interrupted idle restart only after both fixed services are ready.
-docker-dev-reconcile-interrupted-idle attempt receipt_sha256 apply="false" expected_plan_sha256="":
-    @{{storage_python}} "{{repo_root}}/scripts/docker_volume_idle_restart_interrupted.py" --source-root {{quote(repo_root)}} --attempt {{quote(attempt)}} --receipt-sha256 {{quote(receipt_sha256)}}{{if apply == "true" { if expected_plan_sha256 == "" { error("apply requires the exact preview plan digest") } else { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } } else if apply == "false" { if expected_plan_sha256 == "" { "" } else { error("a plan digest requires apply=true") } } else { error("apply must be true or false") } }}
+# Record an interrupted idle restart after readiness or an authenticated, withheld stop.
+docker-dev-reconcile-interrupted-idle attempt receipt_sha256 apply="false" expected_plan_sha256="" stopped_drain_sha256="":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_volume_idle_restart_interrupted.py" --source-root {{quote(repo_root)}} --attempt {{quote(attempt)}} --receipt-sha256 {{quote(receipt_sha256)}}{{if stopped_drain_sha256 == "" { "" } else { " --stopped-drain-sha256 " + quote(stopped_drain_sha256) } }}{{if apply == "true" { if expected_plan_sha256 == "" { error("apply requires the exact preview plan digest") } else { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } } else if apply == "false" { if expected_plan_sha256 == "" { "" } else { error("a plan digest requires apply=true") } } else { error("apply must be true or false") } }}
 
 # Close only an orphaned pre-owner source-verification lease; preserve every log and verified receipt.
 docker-dev-reconcile-interrupted-verification source_root attempt receipt_sha256 active_sha256 development_attempt development_terminal_sha256 compose_sha256 engine_id boot_id apply="false" expected_plan_sha256="":
@@ -2232,6 +2232,19 @@ capture-mtj-source-identity output="artifacts/qualification/mtj/source-baseline.
 
 verify-mtj-clean-source:
     if command -v python3 >/dev/null 2>&1; then python3 scripts/capture_mtj_source_identity.py --repo-root . --output artifacts/qualification/mtj/source-baseline.json --require-clean; else python scripts/capture_mtj_source_identity.py --repo-root . --output artifacts/qualification/mtj/source-baseline.json --require-clean; fi
+
+# Scoped IEC A/B, uniform Ru, C03 spatial and C04 material gates. Use snapshot for development or a clean full revision.
+verify-rkky-c04 source suite="all":
+    @{{storage_python}} -B "{{repo_root}}/scripts/run_rkky_qualification.py" --source {{quote(source)}} --suite {{quote(suite)}}
+
+verify-rkky-c03 source suite="all":
+    @{{storage_python}} -B "{{repo_root}}/scripts/run_rkky_qualification.py" --source {{quote(source)}} --suite {{quote(suite)}}
+
+verify-rkky-c source suite="all":
+    @{{storage_python}} -B "{{repo_root}}/scripts/run_rkky_qualification.py" --source {{quote(source)}} --suite {{quote(suite)}}
+
+verify-rkky-ab source suite="all":
+    @{{storage_python}} -B "{{repo_root}}/scripts/run_rkky_qualification.py" --source {{quote(source)}} --suite {{quote(suite)}}
 
 run-mtj-qualification backend_container frontend_container cuda_device="0":
     if command -v python3 >/dev/null 2>&1; then python3 scripts/run_mtj_qualification.py --repo-root . --backend-container "{{backend_container}}" --frontend-container "{{frontend_container}}" --cuda-device "{{cuda_device}}"; else python scripts/run_mtj_qualification.py --repo-root . --backend-container "{{backend_container}}" --frontend-container "{{frontend_container}}" --cuda-device "{{cuda_device}}"; fi

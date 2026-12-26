@@ -138,6 +138,7 @@ pub(crate) enum GeometryShape {
         c13_over_c33: f64,
         z0: f64,
     },
+    Woodpile(fullmag_ir::WoodpileSpecIR),
     Imported {
         source: String,
         format: String,
@@ -271,6 +272,10 @@ pub(crate) fn ir_to_shape(entry: &GeometryEntryIR) -> Result<GeometryShape, Stri
                 c13_over_c33: *c13_over_c33,
                 z0: *z0,
             })
+        }
+        GeometryEntryIR::Woodpile { spec, .. } => {
+            spec.validate_topology()?;
+            Ok(GeometryShape::Woodpile(*spec))
         }
         GeometryEntryIR::ImportedGeometry { source, format, .. } => Ok(GeometryShape::Imported {
             source: source.clone(),
@@ -414,6 +419,7 @@ pub(crate) fn extract_multilayer_geometry(
             }
             Ok(placed)
         }
+        GeometryEntryIR::Woodpile { .. } => Err("Woodpile requires FEM, not a multilayer FDM grid".into()),
         GeometryEntryIR::Box { .. }
         | GeometryEntryIR::Cylinder { .. }
         | GeometryEntryIR::Sphere { .. }
@@ -562,6 +568,7 @@ pub(crate) fn shape_local_bounds(shape: &GeometryShape) -> Option<([f64; 3], [f6
             let compiled = compile_wrinkle_profile(profile_expr).ok()?;
             Some(wrinkle_shell_bounds(&compiled, *width, *period_y, *thickness, *z0))
         }
+        GeometryShape::Woodpile(spec) => spec.bounds(),
         GeometryShape::Difference { base, .. } => shape_local_bounds(base),
         GeometryShape::Union { a, b } | GeometryShape::Xor { left: a, right: b } => {
             let (a_min, a_max) = shape_local_bounds(a)?;
@@ -777,6 +784,10 @@ impl GeometryShape {
                 membrane_strain: *membrane_strain,
                 c13_over_c33: *c13_over_c33,
                 z0: *z0,
+            },
+            Self::Woodpile(spec) => GeometryEntryIR::Woodpile {
+                name: "woodpile".into(),
+                spec: *spec,
             },
             Self::Imported { source, format } => GeometryEntryIR::ImportedGeometry {
                 name: "fdm-imported-geometry".to_string(),
@@ -2369,6 +2380,10 @@ pub(crate) fn voxelize_shape(
                 }
             }
             (bbox, Some(mask), [nx, ny, nz], origin)
+        }
+        GeometryShape::Woodpile(_) => {
+            errors.push("Woodpile requires an OCC FEM domain and cannot be voxelized for FDM".into());
+            ([1.0, 1.0, 1.0], None, [1, 1, 1], [-0.5, -0.5, -0.5])
         }
         GeometryShape::Imported { source, format } => {
             errors.push(format!(

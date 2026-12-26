@@ -183,7 +183,7 @@
       "id": "fem-cpu-thermal-sampler",
       "path": "backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp",
       "symbol": "refresh_thermal_brown_field",
-      "responsibility": "FEM CPU mt19937_64 nodal/DG0 sampler with accepted-interval raw-draw reuse.",
+      "responsibility": "FEM CPU mt19937_64 ordered seed/interval v2, cached nodal moments and accepted-interval raw-draw reuse.",
       "evidence_status": "source_implemented"
     },
     {

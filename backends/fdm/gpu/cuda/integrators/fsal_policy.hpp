@@ -183,8 +183,20 @@ inline void context_note_fsal_decision(Context &ctx, const FsalReuseDecision &de
     }
 }
 
+inline bool context_abm3_step_size_changed(double previous_dt, double dt) {
+    if (!(previous_dt > 0.0)) return false;
+    const double scale = std::max(std::abs(previous_dt), std::abs(dt));
+    return std::abs(dt - previous_dt) > 1.0e-12 * scale;
+}
+
+inline void context_invalidate_abm3_history(Context &ctx) {
+    ctx.abm_startup = 0;
+    ctx.abm_last_dt = 0.0;
+}
+
 inline void context_note_transport_revision_change(Context &ctx) {
     ++ctx.rhs_transport_revision;
+    context_invalidate_abm3_history(ctx);
     context_invalidate_fsal_cache(
         ctx, FULLMAG_FDM_FSAL_INVALIDATION_TRANSPORT_STATE_MISMATCH);
 }
@@ -192,6 +204,7 @@ inline void context_note_transport_revision_change(Context &ctx) {
 inline void context_note_field_source_revision_change(Context &ctx) {
     ++ctx.rhs_source_revision;
     ++ctx.rhs_field_revision;
+    context_invalidate_abm3_history(ctx);
     context_invalidate_fsal_cache(
         ctx, FULLMAG_FDM_FSAL_INVALIDATION_FIELD_MISMATCH);
 }

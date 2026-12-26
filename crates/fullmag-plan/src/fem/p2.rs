@@ -1,0 +1,112 @@
+//! Admissible magnetic H1(P2) problems. The modal proxy used by RF must not
+//! enable P2 for standalone eigenproblems or change the mechanics order.
+use crate::error::PlanError;
+use fullmag_ir::{
+    BackendTarget, EigenOperatorIR, EnergyTermIR, EquilibriumSourceIR, ExecutionPrecision,
+    InitialMagnetizationIR, MaterialIR, MeshIR, ProblemIR, RelaxationAlgorithmIR,
+    RequestedFemDemagIR, ResolvedFemDemagIR, SpinWaveBoundaryKindIR, StudyIR,
+};
+
+fn reject(reason: impl AsRef<str>) -> PlanError {
+    PlanError { reasons: vec![format!("P2 magnetization: {}", reason.as_ref())] }
+}
+
+pub(crate) fn requested(problem: &ProblemIR) -> bool {
+    problem.requests_p2_magnetization()
+}
+
+pub(super) fn validate_request(problem: &ProblemIR) -> Result<bool, PlanError> {
+    if !requested(problem) {
+        return Ok(false);
+    }
+    if crate::util::mesh_workflow_metadata(problem)
+        .and_then(|workflow| workflow.get("fem"))
+        .and_then(|geometry| geometry.get("order"))
+        .is_some_and(|order| order.as_u64() != Some(1))
+    {
+        return Err(reject(
+            "requires linear geometry (mesh_workflow.fem.order=1). Set study.fem_magnetization_order(2) separately",
+        ));
+    }
+    if problem.backend_policy.requested_backend != BackendTarget::Fem
+        || problem.backend_policy.execution_precision != ExecutionPrecision::Double
+        || crate::util::runtime_device_request(problem) != Some("cpu")
+        || problem.backend_policy.discretization_hints.as_ref()
+            .and_then(|h| h.fem.as_ref()).is_some_and(|f| f.gpu_bb_preconditioner.is_some())
+    {
+        return Err(reject("requires FEM CPU in double precision without GPU options"));
+    }
+    match &problem.study {
+        StudyIR::Relaxation {
+            algorithm: RelaxationAlgorithmIR::ProjectedGradientBb, mechanics: None, ..
+        } => {}
+        StudyIR::FrequencyResponse {
+            equilibrium: EquilibriumSourceIR::Provided | EquilibriumSourceIR::RelaxedInitialState,
+            operator, k_sampling, spin_wave_bc, magnetostatic_bc, excitation,
+            solver_policy, include_mechanics: false, ..
+        } if operator.kind == EigenOperatorIR::LinearizedLlg
+            && k_sampling.as_ref().is_none_or(|k| k.is_single_gamma())
+            && solver_policy.as_ref().and_then(|p| p.method)
+                != Some(fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference)
+            && spin_wave_bc.kind() == SpinWaveBoundaryKindIR::Free
+            && magnetostatic_bc.is_open() && excitation.spatial_profile.is_none() => {}
+        _ => return Err(reject(
+            "requires PG-BB relaxation or uniform driven linearized LLG at k=0 with free exchange boundaries and a provided equilibrium",
+        )),
+    }
+    if problem.magnets.len() != 1 || problem.magnets[0].absorbing_boundary.is_some()
+        || !problem.object_regions.is_empty() || !problem.material_parameter_fields.is_empty()
+        || !problem.voronoi_fields.is_empty() || !problem.magnetization_constraints.is_empty()
+        || !problem.couplings.is_empty() || !problem.current_modules.is_empty()
+        || !problem.field_drives.is_empty() || !problem.mask_field_drives.is_empty()
+        || !problem.solved_antenna_drives.is_empty() || !problem.spin_torque_modules.is_empty()
+        || !problem.spin_transport_modules.is_empty() || problem.current_density.is_some()
+        || problem.stt_degree.is_some() || problem.temperature.is_some()
+        || problem.thermodynamics.is_some() || problem.pbc.is_some()
+        || !problem.exchange_bias_interfaces.is_empty() || !problem.interfacial_anisotropies.is_empty()
+        || !problem.tunnel_barriers.is_empty()
+    {
+        return Err(reject("requires one uniform magnetic body without constraints, PBC, transport or extra drives"));
+    }
+    match problem.magnets[0].initial_magnetization.as_ref() {
+        Some(InitialMagnetizationIR::Uniform { .. }) => {}
+        Some(InitialMagnetizationIR::PresetTexture { preset_kind, .. }) if preset_kind == "uniform" => {}
+        Some(InitialMagnetizationIR::SampledField { .. }) => return Err(reject(
+            "sampled_field has no Bernstein coefficient map; use a uniform initializer and a mapped study handoff",
+        )),
+        _ => return Err(reject("requires a uniform initial direction")),
+    }
+    for term in &problem.energy_terms {
+        match term {
+            EnergyTermIR::Exchange | EnergyTermIR::Zeeman { .. }
+            | EnergyTermIR::Demag { realization: RequestedFemDemagIR::Auto
+                | RequestedFemDemagIR::PoissonRobin | RequestedFemDemagIR::PoissonDirichlet } => {}
+            _ => return Err(reject("supports exchange, constant Zeeman and Poisson airbox demag only")),
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn validate_space(
+    mesh: &MeshIR,
+    material: &MaterialIR,
+    demag: Option<ResolvedFemDemagIR>,
+) -> Result<(), PlanError> {
+    mesh.p2_tet4_dof_count().map_err(reject)?;
+    if demag.is_some_and(|d| !d.is_poisson()) {
+        return Err(reject("only Poisson Dirichlet/Robin airbox demag is supported"));
+    }
+    if material.ms_field.is_some() || material.a_field.is_some() || material.alpha_field.is_some()
+        || material.exchange_stiffness_perp.is_some() || material.a_perp_field.is_some()
+        || material.ku_field.is_some() || material.ku2_field.is_some()
+        || material.kc1_field.is_some() || material.kc2_field.is_some() || material.kc3_field.is_some()
+        || material.dind_field.is_some() || material.dbulk_field.is_some()
+        || [material.uniaxial_anisotropy, material.uniaxial_anisotropy_k2,
+            material.cubic_anisotropy_kc1, material.cubic_anisotropy_kc2,
+            material.cubic_anisotropy_kc3, material.interfacial_dmi, material.bulk_dmi]
+            .into_iter().any(|v| v.is_some())
+    {
+        return Err(reject("requires scalar uniform Ms, exchange and damping without anisotropy or DMI"));
+    }
+    Ok(())
+}

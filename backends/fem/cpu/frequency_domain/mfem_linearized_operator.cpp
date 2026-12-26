@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace fullmag::fem::frequency_domain {
 
@@ -68,7 +69,8 @@ FrequencyDomainStatus validate_modal_mtj_extension_v1(
         FULLMAG_FEM_MODAL_MTJ_FLAG_INCLUDE_GILBERT_DAMPING |
         FULLMAG_FEM_MODAL_MTJ_FLAG_NON_HERMITIAN |
         FULLMAG_FEM_MODAL_MTJ_FLAG_REQUIRE_CUDSS_GENERAL |
-        FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS;
+        FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS |
+        FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE;
     if (extension.prefix.abi_version != FULLMAG_MTJ_ABI_V1 ||
         extension.prefix.struct_version != FULLMAG_MTJ_STRUCT_VERSION_V1 ||
         extension.prefix.struct_size < FULLMAG_FEM_MODAL_MTJ_EXTENSION_V1_MIN_SIZE ||
@@ -160,8 +162,17 @@ FrequencyDomainStatus validate_modal_mtj_extension_v1(
 
     const bool has_iec =
         (term_presence_mask & FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != 0u;
+    const bool iec_quadrature =
+        (extension.mtj_flags & FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE) != 0u;
+    if (iec_quadrature && !has_iec) {
+        copy_mtj_error(error_message, "IEC quadrature flag requires the interlayer exchange term");
+        return FrequencyDomainStatus::validation_error;
+    }
     if (has_iec) {
-        if (extension.rkky_facet_pairs == nullptr || extension.rkky_facet_pair_count == 0u) {
+        if (extension.rkky_facet_pairs == nullptr || extension.rkky_facet_pair_count == 0u ||
+            extension.rkky_facet_pair_count >
+                std::numeric_limits<std::size_t>::max() / sizeof(FullmagFemModalRkkyFacetPairV1) ||
+            (iec_quadrature && extension.rkky_facet_pair_count % FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT != 0u)) {
             copy_mtj_error(error_message, "mtj_modal_extension_v1 RKKY term flag requires rkky_facet_pairs");
             return FrequencyDomainStatus::validation_error;
         }
@@ -173,6 +184,16 @@ FrequencyDomainStatus validate_modal_mtj_extension_v1(
                 !std::isfinite(pair.j1_j_per_m2) || !std::isfinite(pair.j2_j_per_m2)) {
                 copy_mtj_error(error_message, "mtj_modal_extension_v1 RKKY facet pair contains invalid node or parameter");
                 return FrequencyDomainStatus::validation_error;
+            }
+            if (iec_quadrature && i % FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT != 0u) {
+                const auto &first = extension.rkky_facet_pairs[
+                    i - i % FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT];
+                if (!std::equal(pair.minus_nodes, pair.minus_nodes + 3, first.minus_nodes) ||
+                    !std::equal(pair.plus_nodes, pair.plus_nodes + 3, first.plus_nodes) ||
+                    pair.area_m2 != first.area_m2) {
+                    copy_mtj_error(error_message, "IEC quadrature group must share ordered nodes and area");
+                    return FrequencyDomainStatus::validation_error;
+                }
             }
         }
     } else if (extension.rkky_facet_pairs != nullptr || extension.rkky_facet_pair_count != 0u) {
@@ -362,6 +383,7 @@ void add_modal_mtj_extension_to_digest(
         digest.add_double(key + ".j1", p.j1_j_per_m2);
         digest.add_double(key + ".j2", p.j2_j_per_m2);
     }
+    // The ordered records and flag above bind every local coefficient to its point.
     digest.add_u64("mtj_eb.count", extension->exchange_bias_facet_count);
     for (std::uint64_t i = 0u; i < extension->exchange_bias_facet_count; ++i) {
         const auto &f = extension->exchange_bias_facets[i];

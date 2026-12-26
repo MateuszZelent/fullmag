@@ -63,6 +63,18 @@ pub(crate) use crate::fem::eigen_shared_domain::native_shared_domain_magnetic_as
 pub fn validate_fem_relaxation_producer_source_scope(
     plan: &fullmag_ir::FemPlanIR,
 ) -> Result<(), crate::types::RunError> {
+    // Modal replay needs an independently recomputed field bundle. Keep the
+    // material and boundary signatures available to the driven P2 path.
+    if plan.is_p2_magnetization() {
+        return Err(crate::types::RunError {
+            message: "P2 Bernstein equilibrium has no modal certificate. Use the signed driven-response state.".into(),
+        });
+    }
+    if plan.time_stage.static_field_probe.is_some() {
+        return Err(crate::types::RunError {
+            message: "static field observation without equilibrium certification".into(),
+        });
+    }
     crate::fem::equilibrium_identity::validate_supported_relax_source(plan)
 }
 

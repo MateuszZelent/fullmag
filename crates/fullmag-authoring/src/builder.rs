@@ -222,6 +222,8 @@ pub struct ScriptBuilderMeshState {
     /// the loaded script value during canonical rewrites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub periodic_pair_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_mesh_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +276,7 @@ impl Default for ScriptBuilderMeshState {
             adaptive_max_passes: default_adaptive_mesh_max_passes(),
             adaptive_error_tolerance: String::new(),
             order: None,
+            periodic_pair_ids: Vec::new(),
             domain_mesh_mode: None,
             domain_mesh_source: None,
             domain_region_markers: None,
@@ -2024,6 +2027,9 @@ pub struct ScriptBuilderState {
     pub fem_demag_solver_policy: Option<fullmag_ir::FemLinearSolverPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_bb_preconditioner: Option<fullmag_ir::FemGpuBbPreconditionerIR>,
+    /// Global magnetic field space. Mesh controls keep their geometric order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_magnetization_order: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_demag_accuracy_contract: Option<fullmag_ir::FemDemagAccuracyContractIR>,
     #[serde(default = "default_true")]

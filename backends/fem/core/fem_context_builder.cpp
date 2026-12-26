@@ -134,6 +134,17 @@ bool build_context_from_plan(
         return false;
     }
 
+#if FULLMAG_HAS_MFEM_STACK
+    PreparedMfemMagnetization prepared;
+    if (plan.fe_order == 2u && !prepare_quadratic_magnetization(ctx, prepared, error)) {
+        return false;
+    }
+#else
+    if (plan.fe_order == 2u) {
+        error = "P2 magnetization requires the native MFEM stack";
+        return false;
+    }
+#endif
     if (!initialize_state_plan_fields(ctx, plan, error)) {
         return false;
     }
@@ -149,8 +160,9 @@ bool build_context_from_plan(
     }
     ctx.state.current_time = plan.stage_start_time_s;
 
-    // Precompute per-node dual volumes for thermal noise after mesh masks exist.
-    compute_node_volumes(ctx);
+    // P1 thermal noise needs vertex dual volumes at startup. P2 publishes
+    // magnetic row sums directly from the assembled Bernstein mass matrix.
+    if (plan.fe_order == 1u) compute_node_volumes(ctx);
 
     initialize_uniform_zeeman_field(ctx);
     initialize_context_field_buffers(ctx);
@@ -198,7 +210,10 @@ bool build_context_from_plan(
 
     fem_memory_trace_phase("builder:plan_fields_ready");
 #if FULLMAG_HAS_MFEM_STACK
-    if (!context_initialize_mfem(ctx, error)) {
+    const bool mfem_ready = plan.fe_order == 2u
+        ? context_initialize_mfem(ctx, error, &prepared)
+        : context_initialize_mfem(ctx, error);
+    if (!mfem_ready) {
         return false;
     }
     fem_memory_trace_phase("builder:mfem_ready");

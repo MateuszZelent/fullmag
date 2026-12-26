@@ -719,6 +719,20 @@ class DevelopmentCachePublicationTests(unittest.TestCase):
         self.assertNotIn("filesystem_before_build", self.operation["receipt"])
         self.control.helper_args.assert_not_called()
 
+    def test_service_pins_and_compose_use_the_current_helper_only_while_starting(self):
+        self.operation["receipt"]["state"] = "starting-services"
+        for name in ("compose.json", "receipt.json"):
+            self.control.write_bytes(self.root + "/" + name, b"service pins\n")
+            cmd = self.capture.call_args.args[0]
+            self.assertEqual(cmd[:3], ["docker", "exec", "-i"])
+            self.assertIn(self.helper, cmd)
+            self.assertIn("terminal.json", cmd[-1])
+            self.assertIn("active", cmd[-1])
+        self.control.helper_args.assert_not_called()
+        self.operation["receipt"]["state"] = "succeeded"
+        self.control.write_bytes(self.root + "/receipt.json", b"final\n")
+        self.assertEqual(self.capture.call_args.args[0], ["ordinary-helper"])
+
     def test_only_the_two_early_cache_publications_exec_in_the_existing_lease(self):
         for path in (self.root + "/backend-cache.json", "backend/group-storage.json"):
             self.control.write_bytes(path, b"cache profile\n")
@@ -735,6 +749,29 @@ class DevelopmentCachePublicationTests(unittest.TestCase):
         self.control._active_operation = None
         self.control.write_bytes("backend/group-storage.json", b"outside the operation\n")
         self.assertEqual(self.capture.call_args.args[0], ["ordinary-helper"])
+
+    def test_verification_logs_use_the_live_owner_and_never_a_late_writer(self):
+        self.operation["receipt"].update(phase="verification", state="running")
+        self.operation["root"] = root = "verification/attempts/" + self.token
+        for log in ("stdout.log", "stderr.log"):
+            self.control.write_bytes(root + "/" + log, b"evidence\n")
+            command = self.capture.call_args.args[0]
+            self.assertEqual(command[:6], ["docker", "exec", "-i", "--user", "65532:65532", self.helper])
+            self.assertIn("flock -n", command[-1])
+            self.assertIn(root + "/terminal.json", command[-1])
+            self.assertIn("/control/active", command[-1])
+            self.assertEqual(self.capture.call_args.kwargs["data"], b"evidence\n")
+        self.capture.reset_mock()
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes("verification/attempts/" + "f"*32 + "/stdout.log", b"wrong")
+        self.operation["logger"].poll.return_value = 0
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes(root + "/stderr.log", b"lost")
+        self.control._active_operation = None
+        with self.assertRaises(control.ControlOutcomeUnknown):
+            self.control.write_bytes(root + "/stdout.log", b"unbound")
+        self.capture.assert_not_called()
+        self.control.helper_args.assert_not_called()
 
     def test_lost_or_malformed_lease_cannot_fall_back_to_a_new_writer(self):
         self.operation["logger"].poll.return_value = 0

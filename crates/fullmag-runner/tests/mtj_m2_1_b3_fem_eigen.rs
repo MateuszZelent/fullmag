@@ -736,6 +736,7 @@ fn build_b3_problem_ir(
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: RKKY_J1,
             j2: None,
         },

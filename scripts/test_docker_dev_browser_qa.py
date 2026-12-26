@@ -948,6 +948,39 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
         self.assertEqual(case["calls"]["docker"], [])
         self.assertEqual(case["calls"]["cas"], [])
 
+    def test_interrupted_qa_requires_a_dead_controller_and_no_retained_output(self):
+        qa = self.qa
+        for reason in ("implicit", "owner", "runner-output.json", "result.json", "running", "lost"):
+            with self.subTest(reason=reason):
+                case = _browser_qa_reconciliation_fixture(qa, browser_running=reason == "running")
+                root = "browser-qa/attempts/" + case["attempt"] + "/"
+                files = case["control"].documents
+                receipt = json.loads(files[root + "receipt.json"])
+                receipt["state"] = "running"
+                raw = qa.canonical(receipt)
+                files[root + "receipt.json"] = raw
+                case["args"].expected_receipt_sha256 = hashlib.sha256(raw).hexdigest()
+                case["args"].reconcile_interrupted = reason != "implicit"
+                if reason.endswith(".json"):
+                    files[root + reason] = b"{}"
+                with _mock_browser_qa_reconciliation(qa, case), patch.object(
+                    qa, "_assert_no_qa_controller",
+                    side_effect=qa.BuildControlError("active controller") if reason == "owner" else None,
+                ) as absent:
+                    if reason == "lost":
+                        qa.reconcile_browser_qa(case["control"], case["selected"], case["identity"], case["args"])
+                        self.assertGreaterEqual(absent.call_count, 2)
+                        terminal = json.loads(case["calls"]["cas"][0][1])
+                        self.assertEqual(terminal["state"], "failed-confirmed")
+                        self.assertEqual(terminal["verification"], "NOT VERIFIED")
+                        self.assertIn("runner-output.json", case["control"].helper_scripts[0])
+                    else:
+                        with self.assertRaises(qa.BuildControlError):
+                            qa.reconcile_browser_qa(case["control"], case["selected"], case["identity"], case["args"])
+                        self.assertEqual(case["calls"]["docker"], [])
+                        self.assertEqual(case["calls"]["cas"], [])
+                        self.assertEqual(case["control"].writes, [])
+
     def test_reconcile_browser_qa_refuses_running_browser_without_persisting_or_removing(self):
         qa = self.qa
         case = _browser_qa_reconciliation_fixture(qa, browser_running=True)
@@ -1414,6 +1447,250 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
                     altered, control, identity, "fullmag-frontend-state", helper["Image"], 0, ROOT,
                     inspector_ack=change != "unrequested", inspector_ack_source_sha256=sources,
                 )
+
+    def test_woodpile_compose_is_standalone_and_attests_its_exact_command_and_sources(self):
+        qa = self.qa
+        identity = {"project_name": "fullmag-worktree-fixture", "network_name": "fullmag-worktree-fixture_fullmag",
+                    "project_id": "fullmag", "worktree_id": "fixture", "checkout_kind": "worktree", "source_root": str(ROOT)}
+        sources = {key: "a" * 64 for key in qa.WOODPILE_SOURCES}
+        document = qa._compose_document(
+            ROOT, identity, qa.DEFAULT_BROWSER_IMAGE, "fullmag-frontend-state", 3242, 180,
+            woodpile=True, woodpile_source_sha256=sources,
+        )
+        service = document["services"]["browser-qa"]
+        self.assertEqual(service["command"], [
+            "node", "/state/development/workspace/apps/control-room/scripts/check-woodpile-browser.mjs",
+        ])
+        self.assertEqual(service["environment"]["CONTROL_ROOM_BROWSER_QA_SCENARIO"], "woodpile")
+        self.assertEqual(json.loads(service["environment"]["CONTROL_ROOM_WOODPILE_SOURCE_SHA256"]), sources)
+        self.assertTrue(all(mount["read_only"] for mount in service["volumes"]))
+        for options in ({"inspector_ack": True}, {"airbox_inspector": True}, {"canvas_only": False}, {"expect_run_performance": True},
+                        {"saved_playback_item_id": "123"}, {"expect_planar_airbox": True}):
+            with self.subTest(options=options), self.assertRaises(qa.BuildControlError):
+                qa._compose_document(
+                    ROOT, identity, qa.DEFAULT_BROWSER_IMAGE, "fullmag-frontend-state", 3242, 180,
+                    woodpile=True, woodpile_source_sha256=sources, **options,
+                )
+        helper = {
+            "Image": "sha256:" + "c" * 64,
+            "Config": {
+                "User": "65532:65532", "Cmd": service["command"],
+                "Env": [f"{key}={value}" for key, value in service["environment"].items()],
+                "Labels": {**qa.source_labels(identity), "com.docker.compose.project": identity["project_name"],
+                           "com.docker.compose.service": "browser-qa"},
+            },
+            "HostConfig": {
+                "GroupAdd": qa._script_bind_groups(ROOT), "ReadonlyRootfs": True,
+                "NetworkMode": identity["network_name"], "PortBindings": None,
+                "Tmpfs": {"/tmp": "rw,nosuid,nodev,size=256m"}, "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"], "ExtraHosts": None,
+            },
+            "State": {"Running": False, "ExitCode": 0},
+            "NetworkSettings": {"Networks": {identity["network_name"]: {}}, "Ports": {}},
+            "Mounts": [
+                {"Type": "volume", "Name": "fullmag-frontend-state", "Destination": "/state/development", "RW": False},
+                {"Type": "bind", "Source": str(ROOT / "apps/control-room/scripts"),
+                 "Destination": "/state/development/workspace/apps/control-room/scripts", "RW": False},
+            ],
+        }
+        control = SimpleNamespace(project=identity["project_name"])
+        qa._validate_browser_helper(helper, control, identity, "fullmag-frontend-state", helper["Image"], 0, ROOT,
+                                    woodpile=True, woodpile_source_sha256=sources)
+        for change in ("command", "source", "unrequested"):
+            altered = deepcopy(helper)
+            if change == "command":
+                altered["Config"]["Cmd"][-1] = "/tmp/untrusted.mjs"
+            if change == "source":
+                altered["Config"]["Env"].append("CONTROL_ROOM_WOODPILE_SOURCE_SHA256={}")
+            with self.subTest(change=change), self.assertRaises(qa.ControlOutcomeUnknown):
+                qa._validate_browser_helper(
+                    altered, control, identity, "fullmag-frontend-state", helper["Image"], 0, ROOT,
+                    woodpile=change != "unrequested", woodpile_source_sha256=sources,
+                )
+
+    def test_woodpile_rejects_mixed_cli_profiles_before_docker_and_pins_only_the_browser_sources(self):
+        qa = self.qa
+        for other in (["--inspector-ack"], ["--canvas-only"], ["--study-stage-rerun", "study"]):
+            with self.subTest(other=other), self.assertRaisesRegex(qa.BuildControlError, "--woodpile"):
+                qa.main(["--repo-root", str(ROOT), "--woodpile", *other])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in qa.WOODPILE_SOURCES.values():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+            initial = qa._woodpile_source_sha256(root)
+            self.assertEqual(set(initial), {
+                "runner", "loopback_proxy", "inspector", "stage_recovery", "request_budget",
+                "microlab_fixture", "session_errors", "commit_trace",
+            })
+            path = root / "apps/control-room/scripts/lib/stage-recovery-browser.mjs"
+            path.write_bytes(b"edited")
+            self.assertNotEqual(initial, qa._woodpile_source_sha256(root))
+            path.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+            with self.assertRaises(qa.BuildControlError):
+                qa._woodpile_source_sha256(root)
+
+    def test_woodpile_proof_requires_selection_build_comparison_and_rendered_geometry(self):
+        qa = self.qa
+        sources = {key: "a" * 64 for key in qa.WOODPILE_SOURCES}
+        session = dict(name="woodpile_mesh_qa", session_id="s", session_epoch="e", request_scope_epoch="r")
+        result = dict(
+            schema=qa.WOODPILE_RESULT_SCHEMA, scenario="woodpile", state="passed", failure=None,
+            public_url="http://127.0.0.1:3242", probe_url="http://frontend:8080",
+            browser_gpu_mode="swiftshader-webgl-requested", playwright_version=qa.PLAYWRIGHT_VERSION,
+            source_sha256_before=sources, source_sha256_after=sources,
+            session=session, session_after=session, object_id="woodpile-coupon",
+            canvas=dict(visible=True, context_lost=False, width=1200, height=800),
+            selection=dict(hit_id="L0:R1/L1:R1", method="canvas-pointer"), rule=dict(id="q", hmax_m=2e-9),
+            build=dict(generation=2, applied_hits=1, count=43, median_m=2.2e-9),
+            policy=dict(conflict_status=409, draft_preserved=True, readback_after_loss=True, writes=2),
+            preparation_recovery=dict(
+                phase="preparation", stage_id="relax", cause="host-ledger-busy",
+                automatic_retries=0, retry_requests=1, command_requests=0,
+                scoped=True, stale_kept=True, cleared=True,
+            ),
+            recovery=dict(submitted=2, command_id="cmd", body_sha256="d"*64, matched_intent=True, identical=True),
+            cancelled_before_submit=True, retained_after_invalid_input=True,
+            themes={"before":"dark", "draft":"dark", "comparison":"dark", "reopened":"light", "edges":"light"},
+            cad=dict(all=90, intersections=36, object_edges=90, sharp_179=0, sharp_160=36,
+                     material_interfaces=0, selected="cad-edge-" + "1"*32, excluded="cad-edge-" + "2"*32,
+                     method="canvas-pointer", pointer_patch_sha256=dict(
+                         available="1"*64, hovered="2"*64, selected="3"*64),
+                     after_last_exclusion=dict(selected=0, zones=0),
+                     after_tab_switch=dict(selected=["cad-edge-" + "1"*32], zones=2,
+                                           visible=True, context_lost=False, width=1200, height=800),
+                     count=12, magnetic_count=7, air_count=5, measurement_status="measured",
+                     median_m=1.6e-9, p95_m=2.1e-9, thickness_m=4e-9, zones=2, generation=3,
+                     coverage=dict(expected=2, found=2, excluded=1, applied=1, measured=1,
+                                   unmeasured=0, complete=True),
+                     transition_by_side=dict(material=12e-9, air=47.5e-9),
+                     archive_sha256="7"*64, reopened=True,
+                     canvas=dict(visible=True, context_lost=False, width=1200, height=800)),
+            project=dict(project_id="fixture", revision=2, archive_sha256="e"*64, source_hash="e"*64,
+                         rule_id="q", reopened=True),
+            canvas_after=dict(visible=True, context_lost=False, width=1200, height=800),
+            images_sha256={k:hashlib.sha256(bytes.fromhex("ffd8ff")+k.encode()+bytes.fromhex("ffd9")).hexdigest()
+                           for k in ("before","draft","comparison","reopened","edges")},
+            images_jpeg={k:base64.b64encode(bytes.fromhex("ffd8ff")+k.encode()+bytes.fromhex("ffd9")).decode()
+                         for k in ("before","draft","comparison","reopened","edges")},
+            comparison=dict(before_sha256="b" * 64, after_sha256="c" * 64, passed=True),
+            errors=[], violations=[],
+        )
+
+        def parse(value):
+            return qa._parse_woodpile_result(json.dumps(value).encode(), result["public_url"], result["probe_url"], sources)
+
+        self.assertEqual(parse(result), result)
+        # Generation IDs can be opaque. The central crossing and the selected
+        # edge use different masks, so their counts and medians are not paired.
+        opaque = deepcopy(result)
+        opaque["build"].update(generation="generation-Z", count=2)
+        opaque["cad"].update(generation="generation-A", median_m=3e-9, p95_m=3e-9,
+                             transition_by_side=dict(material=12.0000000001e-9, air=47.5e-9))
+        self.assertEqual(parse(opaque), opaque)
+        for key in ("build", "cad"):
+            for missing in result[key]:
+                incomplete = deepcopy(result)
+                del incomplete[key][missing]
+                with self.subTest(key=key, missing=missing), self.assertRaises(qa.BuildControlError):
+                    parse(incomplete)
+            for generation in (-1, 0, True, "   ", "a"*513):
+                invalid = deepcopy(opaque if isinstance(generation, str) else result)
+                invalid[key]["generation"] = generation
+                with self.subTest(key=key, generation=generation), self.assertRaises(qa.BuildControlError):
+                    parse(invalid)
+        cad = result["cad"]
+        for key, override in (
+            ("pointer_patch_sha256", dict(hovered="1"*64)),
+            ("pointer_patch_sha256", dict(selected="invalid")),
+            ("pointer_patch_sha256", dict(available=True)),
+            ("after_last_exclusion", dict(selected=False)),
+            ("after_last_exclusion", dict(zones=2)),
+            ("after_tab_switch", dict(selected=[])), ("after_tab_switch", dict(zones=0)),
+            ("after_tab_switch", dict(selected=[cad["excluded"]])), ("after_tab_switch", dict(width=0)),
+            ("after_tab_switch", dict(context_lost=True)), ("after_tab_switch", dict(visible=False)),
+            ("coverage", dict(expected=1)), ("coverage", dict(found=1)),
+            ("coverage", dict(applied=True)), ("coverage", dict(complete=1)),
+            ("coverage", dict(measured=0, unmeasured=1)), ("coverage", dict(excluded=0)),
+            ("transition_by_side", dict(air=12e-9)), ("transition_by_side", dict(material=47.5e-9)),
+            ("transition_by_side", dict(air=float("nan"))),
+        ):
+            changed = dict(cad, **{key: dict(cad[key], **override)})
+            with self.subTest(key=key, override=override), self.assertRaises(qa.BuildControlError):
+                parse(dict(result, cad=changed))
+        without_preparation = deepcopy(result)
+        del without_preparation["preparation_recovery"]
+        with self.assertRaisesRegex(qa.BuildControlError, "preparation"):
+            parse(without_preparation)
+        for key, fields in [
+            ("preparation_recovery", dict(phase="execution")),
+            ("preparation_recovery", dict(cause="unrelated")),
+            ("preparation_recovery", dict(stage_id="another-stage")),
+            ("preparation_recovery", dict(automatic_retries=1)),
+            ("preparation_recovery", dict(retry_requests=2)),
+            ("preparation_recovery", dict(retry_requests=True)),
+            ("preparation_recovery", dict(command_requests=1)),
+            ("preparation_recovery", dict(scoped=False)),
+            ("preparation_recovery", dict(stale_kept=False)),
+            ("preparation_recovery", dict(cleared=False)),
+            ("canvas", dict(visible=False)), ("canvas", dict(width=0)), ("canvas", dict(context_lost=True)),
+            ("selection", dict(hit_id="L0:R0/L1:R0")), ("rule", dict(hmax_m=5e-9)),
+            ("session_after", dict(session_epoch="different")), ("session", dict(name="unrelated")),
+            ("source_sha256_after", dict(runner="b" * 64)), ("build", dict(generation=False)),
+            ("build", dict(applied_hits=0)), ("comparison", dict(after_sha256="b" * 64)),
+            ("selection", dict(method="list-only")),
+            ("cad", dict(method="list-only")), ("cad", dict(all=0)), ("cad", dict(intersections=0)),
+            ("cad", dict(selected="edge1")), ("cad", dict(excluded=cad["selected"])),
+            ("cad", dict(all=36, object_edges=36)), ("cad", dict(object_edges=89)),
+            ("cad", dict(all=32, intersections=18)),
+            ("cad", dict(sharp_179=1)), ("cad", dict(sharp_160=35)),
+            ("cad", dict(material_interfaces=False)), ("cad", dict(zones=1)),
+            ("cad", dict(pointer_patch_sha256={})), ("cad", dict(after_last_exclusion=None)),
+            ("cad", dict(measurement_status="unmeasured")), ("cad", dict(coverage=None)),
+            ("cad", dict(magnetic_count=0, air_count=12)), ("cad", dict(magnetic_count=12, air_count=0)),
+            ("cad", dict(magnetic_count=11, air_count=True)), ("cad", dict(count=13)),
+            ("cad", dict(p95_m=1e-9)), ("cad", dict(p95_m=float("inf"))),
+            ("cad", dict(transition_by_side=dict(air=47.5e-9))),
+            ("cad", dict(generation="3")), ("cad", dict(zones=0)), ("cad", dict(reopened=False)),
+            ("build", dict(count=2**53)), ("cad", dict(count=2**53, magnetic_count=2**53-5)),
+            ("cad", dict(count=0)), ("cad", dict(generation=2)), ("cad", dict(canvas=None)),
+            ("cad", dict(archive_sha256="")), ("cad", dict(thickness_m=0)), ("cad", dict(median_m=-1)),
+            ("themes", dict(reopened="dark")),
+            ("project", dict(reopened=False)), ("project", dict(rule_id="other")),
+            ("project", dict(source_hash="")), ("project", dict(archive_sha256="bad")),
+            ("project", dict(source_hash="f"*64)),
+            ("build", dict(count=0)), ("build", dict(median_m=-1)),
+            ("policy", dict(readback_after_loss=False)), ("recovery", dict(matched_intent=False)), ("recovery", dict(submitted=1)),
+            ("recovery", dict(identical=False)),
+            ("canvas_after", dict(context_lost=True)), ("images_sha256", dict(before="e"*64)),
+            ("images_jpeg", dict(draft="")),
+            ("comparison", dict(passed=False)),
+        ]:
+            with self.subTest(key=key, fields=fields), self.assertRaises(qa.BuildControlError):
+                parse({**result, key: {**result[key], **fields}})
+        for key, value in (("state", "failed"), ("object_id", "foreign"), ("errors", ["failed"]),
+                           ("violations", ["legacy"]), ("failure", "failed"), ("build", None)):
+            with self.subTest(key=key), self.assertRaises(qa.BuildControlError):
+                parse({**result, key: value})
+
+        nickel = dict(name="woodpile_ni_cad_28", object_id="woodpile-ni", rods=28, sublayers=8, rendered_tips=56,
+                      session_id="distinct", revision=1, unchanged=True, zones=4,
+                      selected=[f"cad-edge-{i:032x}" for i in range(4)],
+                      thickness_m=20e-9, preview_m=25e-9, canvas=result["canvas"])
+        image = bytes.fromhex("ffd8ff0102ffd9")
+        extra = dict(result, nickel=nickel, themes=dict(result["themes"], nickel="dark"),
+                     images_sha256=dict(result["images_sha256"], nickel=hashlib.sha256(image).hexdigest()),
+                     images_jpeg=dict(result["images_jpeg"], nickel=base64.b64encode(image).decode()))
+        self.assertEqual(parse(extra), extra)
+        for override in (dict(session_id="s"), dict(name="other"), dict(selected=nickel["selected"][:3]),
+                         dict(selected=nickel["selected"][:1] * 4), dict(rods=24), dict(sublayers=2), dict(rendered_tips=42),
+                         dict(zones=0), dict(unchanged=False), dict(thickness_m=25e-9), dict(preview_m=20e-9),
+                         dict(canvas=dict(nickel["canvas"], context_lost=True))):
+            with self.subTest(override=override), self.assertRaises(qa.BuildControlError):
+                parse(dict(extra, nickel=dict(nickel, **override)))
+        with self.assertRaises(qa.BuildControlError):
+            parse(dict(result, nickel=nickel))
 
     def test_inspector_ack_validator_requires_restoration_and_nonvacuous_bounded_proof(self):
         qa = self.qa

@@ -1,0 +1,23 @@
+{
+  "schema": "fullmag.rkky.c04.protocol.v1",
+  "held_out_nm": {"py30": [0.49, 1.48], "co2": [0.50, 0.60], "co3_7": [0.87, 1.02]},
+  "crossing_series": "co3_7",
+  "numerical": {
+    "normalized_iec_max": 1e-8,
+    "energy_scale_J_m2": 0.001,
+    "field_scale_A_m": 1000000.0,
+    "cpu_gpu_max_delta_m": 0.0001,
+    "cpu_gpu_max_relative_frequency": 0.000001,
+    "relaxation_torque_A_m": 0.1
+  },
+  "py": {"ms_A_m": 800000, "t_m": 3e-8, "gamma_GHz_T": 28.0, "exchange_J_m": 1.3e-11,
+         "mode_anisotropy_Oe": 5.0, "loop_d_nm": 0.49, "mode_d_nm": 1.48,
+         "resolved_abs_fields_Oe": [25,75,150,300,500,800,1200]},
+  "material": {
+    "sign": "all resolved held-out signs must match, both J1 signs required for crossing",
+    "zero": "nominal interpolated crossing inside the bracket of opposite held-out signs",
+    "amplitude": "overlap of the measured and predicted intervals, report unavailable bounds",
+    "response": "report errors vs graphical readouts, require independent measurement uncertainties for material acceptance",
+    "missing_uncertainty": "unknown"
+  }
+}

@@ -23,6 +23,13 @@ import {
 } from "./computeEngineModel";
 
 describe("computeEngineModel", () => {
+  it("uses the Fullmag PCSS minimums as defaults for new allocations", () => {
+    expect(createDefaultRemoteEnginePolicy().pcss_defaults).toMatchObject({
+      num_cpus: 10,
+      memory_gb: 24,
+    });
+  });
+
   it("explains incompatible solver choices before applying the shared runner", () => {
     const study = { requested_backend: "fdm", requested_precision: "double", requested_device: "auto" };
     const runner = { configuration: { partition: "standard" as const }, lanes: ["fdm:double"] };

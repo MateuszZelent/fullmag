@@ -33,6 +33,8 @@ mod fdm;
 mod fem;
 pub mod fem_bdmm;
 mod geometry;
+mod iec_spacer;
+mod iec_spatial;
 pub mod hysteresis_auto;
 pub mod hysteresis_supervisor;
 mod magnetization_textures;
@@ -42,6 +44,7 @@ mod material;
 mod material_transition;
 mod mechanics;
 mod mesh;
+pub use mesh::{pack_geometry_only_domain_with_object_regions, rebind_ranked_cells};
 pub mod mtj;
 mod nonlinear_waveguide;
 mod oersted;
@@ -137,9 +140,11 @@ pub use quantities::{
     QuantityCapability,
 };
 pub use sampling::{
-    resolve_auto_sampling_for_stage, validate_continuous_autosave_targets,
-    validate_stage_autosave_capabilities, ResolvedAutosaveClock, ResolvedStageAutosave,
+    resolve_auto_sampling_for_stage, resolve_texture_monitors,
+    validate_continuous_autosave_targets, validate_stage_autosave_capabilities,
+    ResolvedAutosaveClock, ResolvedStageAutosave, ResolvedTextureMonitorPlan,
     SamplingResolutionIR, SAMPLING_RESOLUTION_SCHEMA_VERSION,
+    TEXTURE_MONITOR_PLAN_SCHEMA_VERSION,
 };
 pub use selection::geometry::{
     evaluate_geometry_predicate, object_region_bounds_in_object_space,
@@ -211,6 +216,13 @@ pub fn pack_geometry_only_shared_domain_mesh(
 /// - executable multilayer FDM for stacked multi-body cases,
 /// - executable FEM / FEM eigen with precomputed mesh assets.
 pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
+    if problem.backend_policy.requested_backend != BackendTarget::Fem
+        && fem::p2::requested(problem)
+    {
+        return Err(PlanError {
+            reasons: vec!["P2 magnetization requires an explicit FEM backend".into()],
+        });
+    }
     execution_profile_guard::validate_bound_intent(problem).map_err(|reason| PlanError {
         reasons: vec![reason],
     })?;
@@ -246,6 +258,7 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             reasons: validation_errors,
         });
     }
+    let _ = sampling::resolve_texture_monitors(problem)?;
     mechanics::validate_legacy_loads(problem)?;
     if let Err(graph_errors) = resolve_physics_graph(problem) {
         return Err(PlanError {
@@ -355,6 +368,9 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
             .is_some_and(|automatic| !automatic.is_null())
     {
         errors.push("automatic mesh preparation requires FEM execution".to_string());
+    }
+    if resolved_backend != BackendTarget::Fem && validate::has_local_mesh_rules(problem) {
+        errors.push("LocalRule size fields require FEM execution".to_string());
     }
 
     let tw_bloch_floquet = matches!(
@@ -1185,6 +1201,12 @@ fn finalize_execution_plan(
     compute_resources: Option<&fullmag_ir::ComputeResourcesIR>,
     mut execution_plan: ExecutionPlanIR,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    for monitor_plan in sampling::resolve_texture_monitors(problem)? {
+        execution_plan
+            .provenance
+            .notes
+            .push(monitor_plan.provenance_note());
+    }
     execution_plan
         .provenance
         .notes

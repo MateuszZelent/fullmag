@@ -46,6 +46,7 @@ import type {
 } from "../../panels/StudyExecutionProfileModel";
 import {
   type StudyGlobalDraft,
+  hasNonlinearFemMeshOrder,
   validateAdaptiveWorkflow,
 } from "../../panels/StudyGlobalAuthoringModel";
 import { rawStudyStages } from "../../panels/studyInspectorShared";
@@ -75,6 +76,7 @@ import {
 } from "./StudyExecutionProfileCard";
 import {
   applyStudyExecutionDraftToGlobal,
+  buildExecutionDeviceRows,
   buildHydratedStudyExecutionBaseline,
   buildStudyDefaultSolverSection,
   buildStudyExecutionRunsBatchesSection,
@@ -251,6 +253,7 @@ function ConnectedStudyExecutionInspectorPanel({
           draft,
           sessionDiscretization,
           commitGlobalDraft,
+          hydratedBaseline,
         )
       }
       onReleaseSessionGpu={handleReleaseSessionGpu}
@@ -311,6 +314,7 @@ function StudyExecutionInspectorPanelView({
 
   const requestedBackendHint =
     globalDraftForPreview?.requestedBackend?.trim().toLowerCase() ?? null;
+  const incompatibleMeshOrder = useMemo(() => hasNonlinearFemMeshOrder(sceneData), [sceneData]);
 
   const formatDiscretizationFact = useCallback(
     (draft: StudyExecutionDraft): string => {
@@ -346,6 +350,9 @@ function StudyExecutionInspectorPanelView({
           const resolved = resolveEffectiveDeviceDisplay(draft);
           if (resolved.blockedGpu) {
             return { tone: "err", label: "GPU unavailable" };
+          }
+          if (draft.femMagnetizationOrder === "2") {
+            return { tone: "info", label: "P2 requested" };
           }
           if (draft.requestedDevice === "auto") {
             return { tone: "info", label: "Auto-resolved" };
@@ -387,6 +394,14 @@ function StudyExecutionInspectorPanelView({
       ],
       notices: (draft): readonly InspectorNotice<StudyExecutionDraft>[] => {
         const list: InspectorNotice<StudyExecutionDraft>[] = [];
+        if (incompatibleMeshOrder && resolveLockedSessionDiscretization(draft) === "fem") {
+          list.push({
+            id: "fem-legacy-mesh-order",
+            tone: "warn",
+            text: "This project has a higher mesh order. Set order=1 in mesh defaults and object policies before choosing the magnetization order.",
+            focusFieldKey: "femMagnetizationOrder",
+          });
+        }
         if (lastAuthoringError) {
           list.push({
             id: "exec-authoring-err",
@@ -516,31 +531,11 @@ function StudyExecutionInspectorPanelView({
               hint: "Assigned by the session simulation mode",
               format: (d) => `${formatDiscretizationFact(d)} (Session)`,
             },
-            {
-              key: "requestedDevice",
-              label: "Device",
-              type: "segmented",
-              structural: true,
-              disabledReason: (d) =>
-                d.executionProfileBound
-                  ? "Managed by bound execution profile."
-                  : null,
-              validate: (val, d) =>
-                val === "gpu" && !d.cudaAvailable
-                  ? "No CUDA GPU detected; explicit GPU never falls back to CPU."
-                  : null,
-              options: [
-                { value: "auto", label: "Auto" },
-                { value: "gpu", label: "GPU (CUDA)" },
-                { value: "cpu", label: "CPU" },
-              ],
-            },
-            {
-              label: "Resolved device",
-              type: "readonly",
-              showWhen: (d) => d.requestedDevice === "auto" || d.requestedDevice === "gpu",
-              format: (d) => resolveEffectiveDeviceDisplay(d).readoutValue,
-            },
+            ...buildExecutionDeviceRows({
+              incompatibleMeshOrder,
+              requestedBackendHint,
+              hasAuthoredOrder: globalDraftForPreview?.femMagnetizationOrder !== undefined,
+            }),
             {
               type: "custom",
               wide: true,
@@ -923,12 +918,14 @@ function StudyExecutionInspectorPanelView({
       gpuInventoryLoading,
       gpuReservationBusy,
       gpuReservationError,
+      incompatibleMeshOrder,
       lastAuthoringError,
       onApplyFdmGrid,
       onApplyProfile,
       onCommitExecution,
       onReleaseSessionGpu,
       onReserveSessionGpu,
+      requestedBackendHint,
       sceneData,
       stageDrafts,
       testSnapshot,

@@ -480,13 +480,29 @@ class SweptMeshControls:
 # ---------------------------------------------------------------------------
 # FEM discretization hints
 # ---------------------------------------------------------------------------
+def validate_fem_magnetization_order(order: object) -> Literal[1, 2]:
+    if isinstance(order, bool) or not isinstance(order, Integral) or order not in (1, 2):
+        raise ValueError("fem_magnetization_order must be the integer 1 (P1) or 2 (P2)")
+    return 1 if order == 1 else 2
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class FEM:
+    """FEM mesh controls and an optional study-wide magnetization space.
+
+    The historical ``order`` input still describes the meshing request. An
+    explicit ``magnetization_order`` changes the solver space on linear cells.
+
+    Attributes:
+        magnetization_order: Global P1 (1) or P2 (2) magnetization on Tet4 geometry.
+    """
+
     order: int
     maximum_element_size: float
     mesh: str | None = None
     demag_solver_policy: FemLinearSolverPolicy | None = None
     gpu_bb_preconditioner: str | None = None
+    magnetization_order: Literal[1, 2] | None = None
 
     def __init__(
         self,
@@ -497,6 +513,7 @@ class FEM:
         mesh: str | None = None,
         demag_solver_policy: FemLinearSolverPolicy | None = None,
         gpu_bb_preconditioner: str | None = None,
+        magnetization_order: Literal[1, 2] | None = None,
     ) -> None:
         resolved_maximum_element_size = (
             maximum_element_size if maximum_element_size is not None else hmax
@@ -515,6 +532,7 @@ class FEM:
         object.__setattr__(self, "mesh", mesh)
         object.__setattr__(self, "demag_solver_policy", demag_solver_policy)
         object.__setattr__(self, "gpu_bb_preconditioner", gpu_bb_preconditioner)
+        object.__setattr__(self, "magnetization_order", magnetization_order)
         self.__post_init__()
 
     @property
@@ -525,6 +543,12 @@ class FEM:
         if isinstance(self.order, bool) or not isinstance(self.order, Integral) or self.order < 1:
             raise ValueError("order must be an integer >= 1")
         object.__setattr__(self, "order", int(self.order))
+        if self.magnetization_order is not None:
+            if self.order != 1:
+                raise ValueError("fem_magnetization_order requires linear geometry (order=1)")
+            object.__setattr__(
+                self, "magnetization_order", validate_fem_magnetization_order(self.magnetization_order)
+            )
         require_positive(self.maximum_element_size, "maximum_element_size")
         if self.gpu_bb_preconditioner is not None and self.gpu_bb_preconditioner not in ("auto", "none", "exchange_mass"):
             raise ValueError("gpu_bb_preconditioner must be auto, none, or exchange_mass")
@@ -532,6 +556,14 @@ class FEM:
             raise ValueError("mesh must not be empty when provided")
 
     def to_ir(self) -> dict[str, object]:
+        """Serialize the solver's FE order independently of mesh generation."""
+        ir = self.to_mesh_ir()
+        if self.magnetization_order is not None:
+            ir["order"] = self.magnetization_order
+        return ir
+
+    def to_mesh_ir(self) -> dict[str, object]:
+        """Mesh workflow and cache identity retain the requested cell order."""
         ir: dict[str, object] = {
             "order": self.order,
             "hmax": self.maximum_element_size,

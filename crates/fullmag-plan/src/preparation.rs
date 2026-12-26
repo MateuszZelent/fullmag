@@ -150,10 +150,10 @@ impl NativeFemMeshSpaceEvidence {
         if self.mesh_dimension != 3
             || self.fe_family != "H1"
             || self.fe_order != expected_fe_order
-            || self.fe_order != 1
+            || !matches!(self.fe_order, 1 | 2)
         {
             return Err(PreparationPlanError::Contract(
-                "native FEM evidence does not match the resolved 3D H1 order-1 space".into(),
+                format!("native FEM evidence does not match the resolved 3D H1 order-{expected_fe_order} space"),
             ));
         }
         if self.node_count != mesh.nodes.len() as u64
@@ -164,12 +164,17 @@ impl NativeFemMeshSpaceEvidence {
                 "native FEM mesh cardinalities do not match the canonical mesh".into(),
             ));
         }
-        if self.local_dof_count != self.node_count
+        let expected_dofs = if self.fe_order == 2 {
+            mesh.p2_tet4_dof_count().map_err(PreparationPlanError::Contract)? as u64
+        } else {
+            self.node_count
+        };
+        if self.local_dof_count != expected_dofs
             || self.true_dof_count != self.local_dof_count
             || self.local_dof_count == 0
         {
             return Err(PreparationPlanError::Contract(
-                "native FEM H1 P1 local/true DOFs do not match canonical nodes".into(),
+                "native FEM H1 local/true DOFs do not match the canonical mesh and order".into(),
             ));
         }
         if self.invalid_cell_count != 0
@@ -1023,7 +1028,7 @@ impl PreparationMaterialization {
 
     /// Materialize native FEM mesh/space preparation for the exact provided
     /// equilibrium mesh of an accepted frequency-response step. This keeps
-    /// FR distinct from time evolution while sharing the same H1/P1 mesh
+    /// FR distinct from time evolution while sharing the same H1 mesh
     /// evidence contract.
     #[allow(clippy::too_many_arguments)]
     pub fn from_fem_frequency_response_execution_plan_for_accepted_run(
@@ -1053,13 +1058,9 @@ impl PreparationMaterialization {
                     .into(),
             ));
         };
-        if !matches!(
-            &response.equilibrium,
-            fullmag_ir::EquilibriumSourceIR::Provided
-                | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-        ) {
+        if !response.supports_accepted_equilibrium() {
             return Err(PreparationPlanError::Contract(
-                "accepted FEM frequency-response preparation requires an explicit provided or relaxed-initial-state equilibrium M0".into(),
+                "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.".into(),
             ));
         }
         Self::from_native_fem_mesh_with_identity(
@@ -3473,7 +3474,7 @@ mod tests {
     }
 
     #[test]
-    fn fem_materialization_rejects_mesh_rebinding_and_unimplemented_higher_order_space() {
+    fn fem_materialization_binds_p2_to_geometric_vertices_and_unique_edges() {
         let mesh = fem_mesh_fixture();
         let execution_plan = fem_execution_plan_fixture(mesh.clone(), 1);
         let mut rebound = native_fem_mesh_space_evidence(&mesh, 1);
@@ -3491,7 +3492,7 @@ mod tests {
         assert!(error.to_string().contains("different canonical mesh"));
 
         let higher_order_plan = fem_execution_plan_fixture(mesh.clone(), 2);
-        let higher_order_evidence = native_fem_mesh_space_evidence(&mesh, 2);
+        let mut higher_order_evidence = native_fem_mesh_space_evidence(&mesh, 2);
         let error = PreparationMaterialization::from_fem_execution_plan(
             fingerprint('a'),
             7,
@@ -3502,7 +3503,11 @@ mod tests {
             &higher_order_evidence,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("resolved 3D H1 order-1 space"));
+        assert!(error.to_string().contains("DOFs"));
+        higher_order_evidence.local_dof_count = 10;
+        higher_order_evidence.true_dof_count = 10;
+        higher_order_evidence.validate_for_mesh(&mesh, 2).unwrap();
+        assert!(higher_order_evidence.validate_for_mesh(&mesh, 1).is_err());
     }
 
     #[test]

@@ -22,7 +22,9 @@ afterEach(() => {
 describe("shared runner preferences", () => {
   it("uses a catalogued CPU partition by default and never guesses a queue", () => {
     expect(availableRunnerPartitions(catalog)).toEqual(["proxima", "standard", "proxima-cpu"]);
-    expect(defaultRunnerPreferences(catalog)).toMatchObject({ project: 17, partition: "standard" });
+    expect(defaultRunnerPreferences(catalog)).toMatchObject({
+      project: 17, partition: "standard", cpus: 10, memoryGb: 24,
+    });
     expect(availableRunnerPartitions({ ...catalog, partitions: undefined } as unknown as Catalog)).toEqual([]);
   });
 
@@ -32,6 +34,11 @@ describe("shared runner preferences", () => {
       partition: "proxima", cpus: 24, memoryGb: 128, timeLimit: "72:00:00",
     });
     expect(readRunnerPreferences(21, catalog)).toEqual(defaultRunnerPreferences(catalog));
+  });
+
+  it("rejects shared-runner presets below the Fullmag PCSS resource minimum", () => {
+    expect(runnerPreset("#shared-runner?partition=standard&cpus=9&memory=24&hours=4", catalog)).toBeNull();
+    expect(runnerPreset("#shared-runner?partition=standard&cpus=10&memory=23&hours=4", catalog)).toBeNull();
   });
 
   it("never substitutes a partition, accepts hidden settings, or exceeds allocation limits", () => {
@@ -46,7 +53,7 @@ describe("shared runner preferences", () => {
   });
 
   it("remembers valid settings for this account and project", () => {
-    const saved = { ...defaultRunnerPreferences(catalog), partition: "proxima", cpus: 8, memoryGb: 64 } as const;
+    const saved = { ...defaultRunnerPreferences(catalog), partition: "proxima", cpus: 12, memoryGb: 64 } as const;
     expect(writeRunnerPreferences(21, saved)).toBe(true);
     expect(readRunnerPreferences(21, catalog)).toEqual(saved);
     expect(readRunnerPreferences(22, catalog).partition).toBe("standard");

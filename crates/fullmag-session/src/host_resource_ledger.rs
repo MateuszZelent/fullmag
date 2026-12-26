@@ -1192,6 +1192,11 @@ impl Drop for HostInventoryOwner {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LEDGER_SNAPSHOT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Durable shared-host resource owner rooted at one explicit local directory.
 pub struct HostResourceLedger {
     root: PathBuf,
@@ -1281,7 +1286,7 @@ impl HostResourceLedger {
             return Ok(HostTaskAdmissionReconciliation::LocalClaimUnavailable);
         }
         let pinned_request = reservation_request(&document.reservations[index]);
-        self.validate_compute_node_request_locked(&pinned_request, true)?;
+        self.validate_compute_node_request_locked(&document, &pinned_request, true)?;
         self.validate_observed_cpu_capacity_locked(&document, &pinned_request)?;
         document.reservations[index].state = HostResourceReservationState::Committed;
         validate_ledger_document(&document, &self.root)?;
@@ -1387,7 +1392,7 @@ impl HostResourceLedger {
     }
 
     pub fn worker_launch_binding(&self) -> Result<crate::FmsHostLaunchBinding> {
-        let _host_writer = self.writer.acquire()?;
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
         let document = self.read_document_locked()?;
         self.worker_launch_binding_locked(&document)
     }
@@ -1419,7 +1424,7 @@ impl HostResourceLedger {
     /// This deliberately stops before compute-node inventory admission. A
     /// cancellation may run after the inventory owner has gone away, while
     /// the lease, runtime generation, policy, and reservation binding remain
-    /// authoritative under the host→store writer locks.
+    /// authoritative under the host→store locks.
     fn exact_worker_launch_index(
         &self,
         document: &HostResourceLedgerDocument,
@@ -1468,6 +1473,7 @@ impl HostResourceLedger {
         let index = self.exact_worker_launch_index(document, store, lease)?;
         let pinned_request = reservation_request(&document.reservations[index]);
         self.validate_compute_node_request_locked(
+            document,
             &pinned_request,
             document.has_runtime_state(),
         )?;
@@ -1504,7 +1510,7 @@ impl HostResourceLedger {
         let mut document = self.read_document_locked()?;
         let index = self.worker_launch_index(&document, store, lease)?;
         let pinned_request = reservation_request(&document.reservations[index]);
-        self.validate_compute_node_request_locked(&pinned_request, true)?;
+        self.validate_compute_node_request_locked(&document, &pinned_request, true)?;
         self.validate_observed_cpu_capacity_locked(&document, &pinned_request)?;
         let catalog = store
             .read_run_catalog(&lease.run_id)?
@@ -1553,8 +1559,8 @@ impl HostResourceLedger {
         store: &SessionStore,
         lease: &FmsResourceLease,
     ) -> Result<bool> {
-        let _host_writer = self.writer.acquire()?;
-        let _store_writer = store.write_transaction()?;
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
+        let _store_read = crate::writer::ReadTransaction::acquire_validated(store.root())?;
         let document = self.read_document_locked()?;
         let index = self.worker_launch_index(&document, store, lease)?;
         Ok(
@@ -1572,13 +1578,16 @@ impl HostResourceLedger {
         lease: &FmsResourceLease,
         token: &str,
     ) -> Result<HostResourceReservation> {
-        let _host_writer = self.writer.acquire()?;
-        let _store_writer = store.write_transaction()?;
+        // Start consumed the permit under exclusive host -> store locks.
+        // Rechecking it only observes the two stores. Pin the generation and
+        // lease in the same order without competing with other readers.
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
+        let _store_read = crate::writer::ReadTransaction::acquire_validated(store.root())?;
         let document = self.read_document_locked()?;
         let index = self.worker_launch_index(&document, store, lease)?;
         let reservation = &document.reservations[index];
         let pinned_request = reservation_request(reservation);
-        self.validate_compute_node_request_locked(&pinned_request, true)?;
+        self.validate_compute_node_request_locked(&document, &pinned_request, true)?;
         self.validate_observed_cpu_capacity_locked(&document, &pinned_request)?;
         if reservation.state != HostResourceReservationState::Committed
             || reservation.worker_launch_gate
@@ -1729,6 +1738,7 @@ impl HostResourceLedger {
         };
         self.validate_runtime_generation_request_locked(document, &request)?;
         self.validate_compute_node_request_locked(
+            document,
             &request,
             document.has_runtime_state(),
         )?;
@@ -1801,7 +1811,7 @@ impl HostResourceLedger {
         let lease_path = checked_path(store.root(), &lease.relative_path()?)?;
         confirm_publication(&lease_path)?;
         let pinned_request = reservation_request(&document.reservations[index]);
-        self.validate_compute_node_request_locked(&pinned_request, true)?;
+        self.validate_compute_node_request_locked(&document, &pinned_request, true)?;
         self.validate_observed_cpu_capacity_locked(&document, &pinned_request)?;
         document.reservations[index].state = HostResourceReservationState::Committed;
         validate_ledger_document(&document, &self.root)?;
@@ -2239,6 +2249,80 @@ impl HostResourceLedger {
         Ok(true)
     }
 
+    /// Confirm an already published cancellation without granting or releasing a permit.
+    /// A closed gate alone also describes an admission failure and is insufficient.
+    pub fn confirm_cancelled_preparation_without_spawn(
+        &self,
+        store: &SessionStore,
+        expected: &FmsPreparationResourceLease,
+    ) -> Result<bool> {
+        let _host_writer = self.writer.acquire()?;
+        let _store_writer = store.write_transaction()?;
+        let Some(current) = store.read_preparation_resource_lease(
+            &expected.run_id,
+            &expected.resource_id,
+            &expected.lease_token,
+        )? else {
+            return Ok(false);
+        };
+        let mut released = expected.clone();
+        if released.state == FmsResourceLeaseState::Active {
+            released.state = FmsResourceLeaseState::Released;
+            released.released_at = current.released_at;
+        }
+        if current.state != FmsResourceLeaseState::Released || released != current {
+            return Ok(false);
+        }
+        let store_id = Self::store_id(store.root())?;
+        let identity = HostReservationIdentity {
+            store_id: store_id.clone(),
+            run_id: current.run_id.clone(),
+            task_id: current.task_id.clone(),
+            resource_id: current.resource_id.clone(),
+            lease_token: current.lease_token.clone(),
+            owner: HostReservationOwner::Preparation {
+                preparation_attempt_id: current.preparation_attempt_id.clone(),
+            },
+        };
+        let document = self.read_document_locked()?;
+        let Some(row) = document.reservations.iter().find(|row| row.identity == identity) else {
+            return Ok(false);
+        };
+        if row.state != HostResourceReservationState::Released {
+            return Ok(false);
+        }
+        let policy = document.policy_for_reservation(row)?;
+        let proof = read_validated_release_proof(&self.root, policy, row)?;
+        if proof.kind != HostResourceReleaseProofKind::PreparationNoSpawn {
+            return Ok(false);
+        }
+        let catalog = store
+            .read_run_catalog(&current.run_id)?
+            .context("cancelled preparation lost its run catalog")?;
+        let task = catalog
+            .tasks
+            .iter()
+            .find(|task| task.task_id == current.task_id)
+            .context("cancelled preparation lost its task")?;
+        validate_no_spawn_preparation_lease(&self.root, policy, row, &store_id, &current, task)?;
+        if proof.released_preparation_lease.as_ref() != Some(&current)
+            || proof.unadmitted_task.as_ref() != Some(task)
+            || store
+                .read_task_preparation_receipt(&current.run_id, &current.task_id)?
+                .is_some()
+            || store
+                .list_preparation_process_exit_receipts(&current.run_id)?
+                .iter()
+                .any(|receipt| {
+                    receipt.task_id == current.task_id
+                        && receipt.preparation_attempt_id == current.preparation_attempt_id
+                })
+        {
+            bail!("cancelled preparation no-spawn proof conflicts with its durable task or lease");
+        }
+        Ok(true)
+    }
+
     /// Non-consuming preflight before publishing a one-shot local launch record.
     /// The later authorization must still recheck and consume atomically.
     pub fn preparation_lease_has_pending_launch(
@@ -2246,8 +2330,8 @@ impl HostResourceLedger {
         store: &SessionStore,
         lease: &FmsPreparationResourceLease,
     ) -> Result<bool> {
-        let _host_writer = self.writer.acquire()?;
-        let _store_writer = store.write_transaction()?;
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
+        let _store_read = crate::writer::ReadTransaction::acquire_validated(store.root())?;
         let document = self.read_document_locked()?;
         let index = self.preparation_launch_index(&document, store, lease)?;
         let row = &document.reservations[index];
@@ -2282,7 +2366,7 @@ impl HostResourceLedger {
         let mut document = self.read_document_locked()?;
         let index = self.preparation_launch_index(&document, store, lease)?;
         let pinned_request = reservation_request(&document.reservations[index]);
-        self.validate_compute_node_request_locked(&pinned_request, true)?;
+        self.validate_compute_node_request_locked(&document, &pinned_request, true)?;
         self.validate_observed_cpu_capacity_locked(&document, &pinned_request)?;
         if document.reservations[index].state != HostResourceReservationState::Committed
             || document.reservations[index].preparation_launch_gate
@@ -2348,13 +2432,13 @@ impl HostResourceLedger {
         lease: &FmsPreparationResourceLease,
         token: &str,
     ) -> Result<HostResourceReservation> {
-        let _host_writer = self.writer.acquire()?;
-        let _store_writer = store.write_transaction()?;
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
+        let _store_read = crate::writer::ReadTransaction::acquire_validated(store.root())?;
         let document = self.read_document_locked()?;
         let index = self.preparation_launch_index(&document, store, lease)?;
         let reservation = &document.reservations[index];
         let pinned_request = reservation_request(reservation);
-        self.validate_compute_node_request_locked(&pinned_request, true)?;
+        self.validate_compute_node_request_locked(&document, &pinned_request, true)?;
         self.validate_observed_cpu_capacity_locked(&document, &pinned_request)?;
         if reservation.state != HostResourceReservationState::Committed
             || reservation.preparation_launch_gate
@@ -2965,23 +3049,16 @@ impl HostResourceLedger {
         expected_policy.validate()?;
         let root = canonical_ledger_root(root.as_ref(), false)?;
         let ledger = Self::new(root, expected_policy);
-        let _guard = crate::writer::ReadTransaction::acquire(&ledger.root)?;
-        crate::writer::validate_existing_writer_admission(&ledger.root)?;
-        ledger.read_document_locked()?;
-        if ledger.policy.requires_runtime_readiness() { ledger.read_runtime_readiness_locked()?; }
+        let _guard = crate::writer::ReadTransaction::acquire_validated(&ledger.root)?;
+        let document = ledger.read_document_locked()?;
+        if ledger.policy.requires_runtime_readiness() && !document.has_runtime_state() {
+            ledger.read_readiness_for_document_locked(&document)?;
+        }
         Ok(ledger)
     }
 
     pub(crate) fn open(root: impl AsRef<Path>, expected_policy: HostResourceLedgerPolicy) -> Result<Self> {
-        expected_policy.validate()?;
-        let root = canonical_ledger_root(root.as_ref(), false)?;
-        let ledger = Self::new(root, expected_policy);
-        let _host_writer = ledger.writer.acquire()?;
-        ledger.read_document_locked()?;
-        if ledger.policy.requires_runtime_readiness() {
-            ledger.read_runtime_readiness_locked()?;
-        }
-        Ok(ledger)
+        Self::open_read_only(root, expected_policy)
     }
 
     /// Derive a stable store identity from an existing SessionStore root.
@@ -3153,7 +3230,7 @@ impl HostResourceLedger {
 
     /// Read the current durable owner only while its native lock is held.
     pub fn active_inventory_owner(&self) -> Result<Option<HostInventoryOwnerDescriptor>> {
-        let _host_writer = self.writer.acquire()?;
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
         self.read_document_locked()?;
         self.active_inventory_owner_locked()
     }
@@ -3179,15 +3256,14 @@ impl HostResourceLedger {
     }
 
     /// Return the owner pinned by the current fresh v2 sample. The producer
-    /// lease and sample are checked under the same ledger writer used by
-    /// reservation admission.
+    /// lease and sample are pinned together against changes by a publisher.
     pub fn current_compute_node_owner_for_admission(
         &self,
     ) -> Result<HostInventoryOwnerDescriptor> {
-        let _host_writer = self.writer.acquire()?;
-        // The snapshot reader verifies the ledger and its referenced CAS object under this writer.
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
+        let document = self.read_document_locked()?;
         let snapshot = self
-            .read_compute_node_snapshot_locked()?
+            .read_compute_node_snapshot_from_document_locked(&document)?
             .ok_or_else(|| anyhow::Error::new(ComputeNodeSampleNotCurrent)
                 .context("host admission requires a published compute-node sample; compute-node snapshot is missing"))?;
         let descriptor = HostInventoryOwnerDescriptor {
@@ -3203,28 +3279,32 @@ impl HostResourceLedger {
             &descriptor.host_owner_id, descriptor.host_owner_epoch,
         )?;
         self.validate_published_owner_sample_locked(
-            &snapshot, &descriptor.host_owner_id, descriptor.host_owner_epoch,
+            &document, &snapshot, &descriptor.host_owner_id, descriptor.host_owner_epoch,
         )?;
         Ok(descriptor)
     }
 
+    // Keep the sample that passed the live owner and freshness checks. The
+    // document belongs to the caller's current host transaction, never a cache.
     fn validate_compute_node_owner_locked(
         &self,
+        document: &HostResourceLedgerDocument,
         owner_id: Option<&str>,
         owner_epoch: Option<u64>,
         required: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<ComputeNodeSnapshot>> {
         let (owner_id, owner_epoch) = match (owner_id, owner_epoch) {
             (Some(owner_id), Some(owner_epoch)) => (owner_id, owner_epoch),
-            (None, None) if !required => return Ok(()),
+            (None, None) if !required => return Ok(None),
             _ => bail!("host admission requires a pinned compute-node owner ID and epoch"),
         };
         self.validate_active_compute_node_owner_locked(owner_id, owner_epoch)?;
         let snapshot = self
-            .read_compute_node_snapshot_locked()?
+            .read_compute_node_snapshot_from_document_locked(document)?
             .ok_or_else(|| anyhow::Error::new(ComputeNodeSampleNotCurrent)
                 .context("host admission requires a published compute-node sample; compute-node snapshot is missing"))?;
-        self.validate_published_owner_sample_locked(&snapshot, owner_id, owner_epoch)
+        self.validate_published_owner_sample_locked(document, &snapshot, owner_id, owner_epoch)?;
+        Ok(Some(snapshot))
     }
 
     fn validate_active_compute_node_owner_locked(
@@ -3245,9 +3325,13 @@ impl HostResourceLedger {
     }
 
     fn validate_published_owner_sample_locked(
-        &self, snapshot: &ComputeNodeSnapshot, owner_id: &str, owner_epoch: u64,
+        &self,
+        document: &HostResourceLedgerDocument,
+        snapshot: &ComputeNodeSnapshot,
+        owner_id: &str,
+        owner_epoch: u64,
     ) -> Result<()> {
-        self.validate_v2_snapshot_locked(snapshot)?;
+        self.validate_snapshot_for_document_locked(document, snapshot)?;
         let evaluated_at = chrono::Utc::now();
         let boot_clock = crate::compute_node_snapshot::current_boot_clock_sample();
         let current_boot_id = boot_clock.as_ref().map(|(boot_id, _)| boot_id.as_str());
@@ -3296,6 +3380,7 @@ impl HostResourceLedger {
     /// and last-known inventory must not authorize a new reservation or spawn.
     fn validate_compute_node_request_locked(
         &self,
+        document: &HostResourceLedgerDocument,
         request: &HostReservationRequest,
         required: bool,
     ) -> Result<()> {
@@ -3305,19 +3390,14 @@ impl HostResourceLedger {
         // still needs its explicit inventory owner pin.
         let required = required
             || self.policy.requires_runtime_readiness();
-        self.validate_compute_node_owner_locked(
+        let Some(snapshot) = self.validate_compute_node_owner_locked(
+            document,
             request.expected_compute_node_owner_id.as_deref(),
             request.expected_compute_node_owner_epoch,
             required,
-        )?;
-        if request.expected_compute_node_owner_id.is_none() {
+        )? else {
             return Ok(());
-        }
-
-        let snapshot = self
-            .read_compute_node_snapshot_locked()?
-            .ok_or_else(|| anyhow::Error::new(ComputeNodeSampleNotCurrent)
-                .context("host admission requires a published compute-node sample; compute-node snapshot is missing"))?;
+        };
 
         if !self.policy.allowed_cpu_ids.is_empty() || !request.cpu_ids.is_empty() {
             let topology = match &snapshot.cpu.topology {
@@ -3456,13 +3536,13 @@ impl HostResourceLedger {
         if request.expected_compute_node_owner_id.is_none() || request.budget.cpu_millis == 0 {
             return Ok(());
         }
-        self.validate_compute_node_owner_locked(
-            request.expected_compute_node_owner_id.as_deref(),
-            request.expected_compute_node_owner_epoch,
-            true,
-        )?;
         let snapshot = self
-            .read_compute_node_snapshot_locked()?
+            .validate_compute_node_owner_locked(
+                document,
+                request.expected_compute_node_owner_id.as_deref(),
+                request.expected_compute_node_owner_epoch,
+                true,
+            )?
             .context("host CPU admission requires a published compute-node sample")?;
         // An external Slurm job owns the cpuset for this step. Revalidate it
         // on every admission without claiming a delegated cpu.max quota.
@@ -3606,17 +3686,16 @@ impl HostResourceLedger {
         )
     }
 
-    /// Read the persisted native readiness record under the host writer lock.
+    /// Read the persisted native readiness record under a shared host fence.
     pub fn read_runtime_readiness(&self) -> Result<HostRuntimeReadiness> {
-        let _host_writer = self.writer.acquire()?;
-        self.read_document_locked()?;
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
         self.read_runtime_readiness_locked()
     }
 
     /// Return the current v4 generation pointer, if this ledger has not yet
     /// been migrated from its legacy external-readiness representation.
     pub fn runtime_generation_sha256(&self) -> Result<Option<String>> {
-        let _host_writer = self.writer.acquire()?;
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
         let document = self.read_document_locked()?;
         Ok(document
             .runtime_state
@@ -3638,7 +3717,7 @@ impl HostResourceLedger {
     }
 
     /// Check an execution pin against the current v4 generation while holding
-    /// the same writer used by admission and publication.
+    /// a shared fence against concurrent admission and publication.
     pub fn validate_runtime_generation(&self, expected: &str) -> Result<()> {
         validate_runtime_cas_digest(expected, "runtime_generation_sha256")?;
         let actual = self
@@ -3676,6 +3755,13 @@ impl HostResourceLedger {
 
     fn read_runtime_readiness_locked(&self) -> Result<HostRuntimeReadiness> {
         let document = self.read_document_locked()?;
+        self.read_readiness_for_document_locked(&document)
+    }
+
+    fn read_readiness_for_document_locked(
+        &self,
+        document: &HostResourceLedgerDocument,
+    ) -> Result<HostRuntimeReadiness> {
         if document.has_runtime_state() {
             let state = document
                 .runtime_state
@@ -3705,45 +3791,67 @@ impl HostResourceLedger {
         Ok(readiness)
     }
 
-    fn validate_v2_snapshot_locked(&self, snapshot: &ComputeNodeSnapshot) -> Result<()> {
+    // Only reuse a validated document while its original host fence is held.
+    // Publications still check the candidate against the pinned readiness and
+    // validate the newly constructed document before publishing its pointer.
+    fn validate_snapshot_for_document_locked(
+        &self,
+        document: &HostResourceLedgerDocument,
+        snapshot: &ComputeNodeSnapshot,
+    ) -> Result<()> {
         if !self.policy.requires_runtime_readiness() {
             return Ok(());
-        }
-        let document = self.read_document_locked()?;
-        if document.has_runtime_state() {
-            let state = document
-                .runtime_state
-                .as_ref()
-                .context("v4 host resource ledger is missing runtime state")?;
-            let readiness_bytes = read_runtime_cas_bytes(
-                &self.root,
-                HOST_RUNTIME_READINESS_CAS_DIR,
-                &state.readiness_sha256,
-                MAX_HOST_RUNTIME_READINESS_BYTES,
-                "host runtime readiness",
-            )?;
-            let readiness: HostRuntimeReadiness = serde_json::from_slice(&readiness_bytes)
-                .context("corrupt content-addressed host runtime readiness")?;
-            return validate_v2_snapshot_static_against_readiness(&self.policy, &readiness, snapshot);
         }
         if snapshot.schema_version != crate::compute_node_snapshot::COMPUTE_NODE_SNAPSHOT_SCHEMA_V2
         {
             bail!("runtime-readiness host policy requires a v2 compute-node snapshot");
         }
-        let readiness = self.read_runtime_readiness_locked()?;
+        let readiness = self.read_readiness_for_document_locked(document)?;
         validate_v2_snapshot_static_against_readiness(&self.policy, &readiness, snapshot)
     }
 
-    /// Read the last bounded compute-node observation under the shared host
-    /// writer lock. Freshness is derived by the consumer at its observation time.
-    pub fn read_compute_node_snapshot(&self) -> Result<Option<ComputeNodeSnapshot>> {
-        let _host_writer = self.writer.acquire()?;
-        self.read_document_locked()?;
-        let snapshot = self.read_compute_node_snapshot_locked()?;
+    fn read_validated_snapshot_locked(
+        &self,
+        document: &HostResourceLedgerDocument,
+    ) -> Result<Option<ComputeNodeSnapshot>> {
+        let snapshot = self.read_compute_node_snapshot_from_document_locked(document)?;
         if let Some(snapshot) = &snapshot {
-            self.validate_v2_snapshot_locked(snapshot)?;
+            self.validate_snapshot_for_document_locked(document, snapshot)?;
         }
         Ok(snapshot)
+    }
+
+    /// Pin the last bounded observation against a concurrent publication.
+    /// A worker may validate its own launch during this read.
+    pub fn read_compute_node_snapshot(&self) -> Result<Option<ComputeNodeSnapshot>> {
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
+        self.read_validated_snapshot_locked(&self.read_document_locked()?)
+    }
+
+    /// Observe the execution pin, sample and its producer in one transaction.
+    /// Missing samples have no associated owner. This is an observation only:
+    /// launch still rechecks the owner, lease and freshness under its own fence.
+    pub fn read_compute_node_snapshot_with_owner(
+        &self,
+        expected_generation: Option<&str>,
+    ) -> Result<(Option<ComputeNodeSnapshot>, Option<HostInventoryOwnerDescriptor>)> {
+        if let Some(expected) = expected_generation {
+            validate_runtime_cas_digest(expected, "runtime_generation_sha256")?;
+        }
+        let _host_read = crate::writer::ReadTransaction::acquire_validated(&self.root)?;
+        let document = self.read_document_locked()?;
+        if let Some(expected) = expected_generation {
+            let actual = document.runtime_state.as_ref()
+                .context("runtime generation is unavailable for execution")?;
+            if actual.readiness_sha256 != expected {
+                bail!("runtime generation differs from the execution pin");
+            }
+        }
+        let Some(snapshot) = self.read_validated_snapshot_locked(&document)? else {
+            return Ok((None, None));
+        };
+        let owner = self.active_inventory_owner_locked()?;
+        Ok((Some(snapshot), owner))
     }
 
     /// Publish one validated observation under the same lock that protects
@@ -3769,8 +3877,8 @@ impl HostResourceLedger {
             "compute-node snapshot",
         )?;
         let _host_writer = self.writer.acquire()?;
-        self.read_document_locked()?;
-        self.publish_compute_node_snapshot_locked(snapshot, &bytes)
+        let document = self.read_document_locked()?;
+        self.publish_compute_node_snapshot_locked(document, snapshot, &bytes)
     }
 
     /// Publish a v2 observation under the same writer lock that protects the
@@ -3838,7 +3946,7 @@ impl HostResourceLedger {
             }
         }
         self.validate_inventory_owner_locked(owner)?;
-        self.publish_compute_node_snapshot_locked(snapshot, &bytes)
+        self.publish_compute_node_snapshot_locked(document, snapshot, &bytes)
     }
 
     fn gc_unreachable_snapshot_cas(&self) -> Result<()> {
@@ -3968,13 +4076,13 @@ impl HostResourceLedger {
 
     fn publish_compute_node_snapshot_locked(
         &self,
+        mut document: HostResourceLedgerDocument,
         snapshot: &ComputeNodeSnapshot,
         bytes: &[u8],
     ) -> Result<ComputeNodeSnapshotPublicationDisposition> {
-        self.validate_v2_snapshot_locked(snapshot)?;
-        let mut document = self.read_document_locked()?;
+        self.validate_snapshot_for_document_locked(&document, snapshot)?;
         if document.has_runtime_state() {
-            if let Some(previous) = self.read_compute_node_snapshot_locked()? {
+            if let Some(previous) = self.read_compute_node_snapshot_from_document_locked(&document)? {
                 let previous_bytes = bounded_json_bytes(
                     &previous,
                     MAX_COMPUTE_NODE_SNAPSHOT_BYTES,
@@ -4022,7 +4130,7 @@ impl HostResourceLedger {
             self.gc_unreachable_snapshot_cas_locked(&document)?;
             return Ok(ComputeNodeSnapshotPublicationDisposition::Accepted);
         }
-        if let Some(previous) = self.read_compute_node_snapshot_locked()? {
+        if let Some(previous) = self.read_compute_node_snapshot_from_document_locked(&document)? {
             let previous_bytes = bounded_json_bytes(
                 &previous,
                 MAX_COMPUTE_NODE_SNAPSHOT_BYTES,
@@ -4058,8 +4166,10 @@ impl HostResourceLedger {
         let destination = checked_path(&self.root, HOST_COMPUTE_NODE_SNAPSHOT_FILE)?;
         reject_link(&destination)?;
         match atomic_write(&destination, bytes) {
-            // `atomic_write` already synced the file and its directory.
-            Ok(()) => {}
+            // Unix already synced the file and its renamed directory entry.
+            // Other platforms still confirm the renamed file explicitly.
+            Ok(()) if cfg!(unix) => {}
+            Ok(()) => confirm_publication(&destination)?,
             Err(write_error) => match read_bounded_regular_file(
                 &self.root,
                 HOST_COMPUTE_NODE_SNAPSHOT_FILE,
@@ -4217,6 +4327,12 @@ impl HostResourceLedger {
     pub fn read(&self) -> Result<HostResourceLedgerSnapshot> {
         let _host_writer = self.writer.acquire()?;
         self.read_document_locked()?.into_snapshot()
+    }
+
+    /// Pin a validated policy and reservations for a pre-spawn check. This
+    /// never authorizes a mutation or confirms a recovery publication.
+    pub fn read_admission_snapshot(&self) -> Result<HostResourceLedgerSnapshot> {
+        self.writer.with_read_fence(|| self.read_document_locked()?.into_snapshot())
     }
 
     /// Observe one validated immutable snapshot without acquiring the writer.
@@ -4759,6 +4875,7 @@ impl HostResourceLedger {
         request.validate(&document.policy)?;
         self.validate_runtime_generation_request_locked(&document, request)?;
         self.validate_compute_node_request_locked(
+            &document,
             request,
             document.has_runtime_state(),
         )?;
@@ -4876,7 +4993,7 @@ impl HostResourceLedger {
         let mut document = self.read_document_locked()?;
         request.validate(&document.policy)?;
         self.validate_runtime_generation_request_locked(&document, request)?;
-        self.validate_compute_node_request_locked(request, true)?;
+        self.validate_compute_node_request_locked(&document, request, true)?;
         let original_len = document.reservations.len();
         let Some((reservation, changed)) =
             try_insert_admission(&mut document, request, &self.root)?
@@ -4941,7 +5058,7 @@ impl HostResourceLedger {
         }
 
         if reservation.state == HostResourceReservationState::Tentative {
-            self.validate_compute_node_request_locked(request, true)?;
+            self.validate_compute_node_request_locked(&document, request, true)?;
             self.validate_observed_cpu_capacity_locked(&document, request)?;
             let current = document
                 .reservations
@@ -4988,7 +5105,7 @@ impl HostResourceLedger {
         let mut document = self.read_document_locked()?;
         request.validate(&document.policy)?;
         self.validate_runtime_generation_request_locked(&document, request)?;
-        self.validate_compute_node_request_locked(request, true)?;
+        self.validate_compute_node_request_locked(&document, request, true)?;
         let original_len = document.reservations.len();
         let Some((reservation, changed)) =
             try_insert_admission(&mut document, request, &self.root)?
@@ -5056,7 +5173,7 @@ impl HostResourceLedger {
         };
 
         if reservation.state == HostResourceReservationState::Tentative {
-            self.validate_compute_node_request_locked(request, true)?;
+            self.validate_compute_node_request_locked(&document, request, true)?;
             self.validate_observed_cpu_capacity_locked(&document, request)?;
             let current = document
                 .reservations
@@ -5853,6 +5970,8 @@ impl HostResourceLedger {
         marker_bytes: &[u8],
         bytes: &[u8],
     ) -> Result<HostResourceLedgerDocument> {
+        #[cfg(test)]
+        LEDGER_SNAPSHOT_VALIDATIONS.with(|count| count.set(count.get() + 1));
         let marker: HostResourceLedgerMarker = serde_json::from_slice(marker_bytes)
             .context("corrupt host resource ledger initialization marker; refusing admission")?;
         let document: HostResourceLedgerDocument = serde_json::from_slice(bytes)
@@ -6304,8 +6423,9 @@ pub(crate) fn publish_immutable_exact(
     }
 
     match atomic_write(&destination, bytes) {
-        // `atomic_write` already synced the file and its directory.
-        Ok(()) => Ok(()),
+        // Only a fresh, successful write includes both barriers on Unix.
+        Ok(()) if cfg!(unix) => Ok(()),
+        Ok(()) => confirm_publication(&destination),
         Err(write_error) => match read_bounded_regular_file(root, relative, maximum) {
             Ok(published) if published == bytes => confirm_publication(&destination),
             _ => Err(write_error),
@@ -8352,6 +8472,74 @@ mod tests {
     }
 
     #[test]
+    fn publication_barriers_for_fresh_replayed_and_uncertain_host_proofs() {
+        use crate::durability::{
+            fail_directory_barrier_for, fail_publication_after, DIRECTORY_BARRIER_CALLS,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let writer = Writer::new(root.to_owned());
+        let _transaction = writer.acquire().unwrap();
+        let target = root.join("proof.json");
+        let publish = || publish_immutable_exact(root, "proof.json", b"proof", 32);
+        fail_publication_after(0);
+        assert!(publish().is_err());
+        assert!(!target.exists());
+
+        let before = DIRECTORY_BARRIER_CALLS.get();
+        publish().unwrap();
+        let expected = if cfg!(unix) { 1 } else { 2 };
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, expected);
+        assert_eq!(fs::read(&target).unwrap(), b"proof");
+
+        // An existing exact proof still needs confirmation. Conflicting bytes
+        // must never replace it, even after an uncertain confirmation.
+        fail_directory_barrier_for(&target);
+        let error = publish().unwrap_err();
+        let uncertain = error.downcast_ref::<crate::PublicationUncertain>().unwrap();
+        assert_eq!(uncertain.destination(), target.as_path());
+        assert!(publish_immutable_exact(root, "proof.json", b"other", 32).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"proof");
+
+        let other = root.join("other.json");
+        fail_directory_barrier_for(&other);
+        let before = DIRECTORY_BARRIER_CALLS.get();
+        publish_immutable_exact(root, "other.json", b"other", 32).unwrap();
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, 2);
+        assert_eq!(fs::read(other).unwrap(), b"other");
+    }
+
+    #[test]
+    fn publication_barriers_for_compute_node_snapshot() {
+        use crate::durability::DIRECTORY_BARRIER_CALLS;
+
+        let directory = tempfile::tempdir().unwrap();
+        let policy = policy();
+        let ledger = HostResourceLedger::initialize(directory.path(), policy.clone()).unwrap();
+        let snapshot = compute_node_snapshot(&policy, ledger.node_id(), chrono::Utc::now(), 1, 1);
+        assert!(snapshot.sample.boot_monotonic_ns.is_none());
+        // No sample-order sidecar or GC in this fixture. Count only the
+        // snapshot while the initialized ledger's writer is already held.
+        let _writer = ledger.writer.acquire().unwrap();
+        let document = ledger.read_document_locked().unwrap();
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let before = DIRECTORY_BARRIER_CALLS.get();
+        assert_eq!(
+            ledger
+                .publish_compute_node_snapshot_locked(document, &snapshot, &bytes)
+                .unwrap(),
+            ComputeNodeSnapshotPublicationDisposition::Accepted,
+        );
+        let expected = if cfg!(unix) { 1 } else { 2 };
+        assert_eq!(DIRECTORY_BARRIER_CALLS.get() - before, expected);
+        assert_eq!(
+            ledger.read_compute_node_snapshot_locked().unwrap(),
+            Some(snapshot)
+        );
+    }
+
+    #[test]
     fn compute_node_snapshot_is_bounded_owner_bound_and_replayable() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -9004,7 +9192,9 @@ mod tests {
         drop(first_owner);
         let active_owner = ledger.try_acquire_inventory_owner().unwrap().unwrap();
         let _writer = ledger.writer.acquire().unwrap();
+        let document = ledger.read_document_locked().unwrap();
         let error = ledger.validate_compute_node_owner_locked(
+            &document,
             Some(&active_owner.descriptor().host_owner_id),
             Some(active_owner.descriptor().host_owner_epoch),
             true,
@@ -11748,10 +11938,43 @@ mod tests {
             .ledger
             .release_cancelled_preparation_without_spawn(&fixture.store, &fixture.request.identity,)
             .unwrap());
+        assert!(fixture
+            .ledger
+            .confirm_cancelled_preparation_without_spawn(&fixture.store, &lease)
+            .unwrap());
         assert!(!fixture
             .ledger
             .release_cancelled_preparation_without_spawn(&fixture.store, &fixture.request.identity,)
             .unwrap());
+    }
+
+    #[test]
+    fn cancelled_preparation_requires_the_matching_no_spawn_proof() {
+        let fixture = preparation_admission_fixture();
+        let lease = promote_preparation_fixture(&fixture);
+        let ledger = &fixture.ledger;
+        let store = &fixture.store;
+        cancel_preparation_fixture_task(&fixture);
+        assert!(!ledger
+            .confirm_cancelled_preparation_without_spawn(store, &lease)
+            .unwrap());
+        assert!(ledger
+            .release_cancelled_preparation_without_spawn(store, &fixture.request.identity)
+            .unwrap());
+        assert!(ledger
+            .confirm_cancelled_preparation_without_spawn(store, &lease)
+            .unwrap());
+        let mut other = lease.clone();
+        other.preparation_attempt_id.push_str("-other");
+        assert!(!ledger
+            .confirm_cancelled_preparation_without_spawn(store, &other)
+            .unwrap());
+        let row = ledger.read().unwrap().reservations.remove(0);
+        let proof = release_proof_relative_path(row.release_proof_sha256.as_deref().unwrap()).unwrap();
+        std::fs::write(ledger.root.join(proof), b"{}").unwrap();
+        assert!(ledger
+            .confirm_cancelled_preparation_without_spawn(store, &lease)
+            .is_err());
     }
 
     #[test]
@@ -11956,6 +12179,15 @@ mod tests {
             Some(HostWorkerLaunchGate::Pending)
         );
         assert!(pending.preparation_launch_owner.is_none());
+        {
+            let _host = crate::writer::ReadTransaction::acquire_validated(&ledger.root).unwrap();
+            let _store = crate::writer::ReadTransaction::acquire_validated(store.root()).unwrap();
+            assert!(ledger.preparation_lease_has_pending_launch(store, &bound_lease).unwrap());
+            let err = ledger.authorize_preparation_launch(
+                store, &bound_lease, &launch, Some("fixture-current-start".into()),
+            ).unwrap_err();
+            assert!(err.is::<crate::StoreWriterBusy>(), "{err:#}");
+        }
         assert!(ledger
             .authorize_preparation_launch(&store, &bound_lease, &launch, None)
             .is_err());
@@ -12010,9 +12242,12 @@ mod tests {
             owner.supervisor_start_token.as_deref(),
             Some("fixture-current-start")
         );
-        assert!(ledger
-            .validate_preparation_launch(&store, &bound_lease, &launch_token)
-            .is_ok());
+        {
+            let _host = crate::writer::ReadTransaction::acquire_validated(&ledger.root).unwrap();
+            let _store = crate::writer::ReadTransaction::acquire_validated(store.root()).unwrap();
+            assert!(!ledger.preparation_lease_has_pending_launch(store, &bound_lease).unwrap());
+            ledger.validate_preparation_launch(store, &bound_lease, &launch_token).unwrap();
+        }
         assert!(ledger
             .validate_preparation_launch(&store, &bound_lease, "wrong-launch-token")
             .is_err());
@@ -12706,6 +12941,148 @@ mod tests {
         assert!(error
             .to_string()
             .contains("nonreleased v4 reservation has a stale runtime generation"));
+    }
+
+    #[test]
+    fn inventory_polling_never_recreates_a_missing_or_empty_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = HostResourceLedger::initialize(directory.path(), policy()).unwrap();
+        let lock = ledger.root.join("WRITER.lock");
+        let owner = ledger.root.join("WRITER.owner.json");
+        let before = fs::read(&owner).unwrap();
+        fs::rename(&lock, ledger.root.join("saved-descriptor")).unwrap();
+        let open = || HostResourceLedger::open(&ledger.root, ledger.policy.clone());
+        assert!(open().is_err());
+        assert!(!lock.exists());
+        fs::write(&lock, b"").unwrap();
+        assert!(open().is_err());
+        assert_eq!(fs::metadata(lock).unwrap().len(), 0);
+        assert_eq!(fs::read(owner).unwrap(), before);
+    }
+
+    #[test]
+    fn inventory_polling_shares_the_launch_reader_without_rewriting_owner_records() {
+        let fixture = v4_worker_launch_fixture("poll-during-worker-start");
+        let ledger = &fixture.ledger;
+        let store = &fixture.store;
+        let generation = fixture.request.runtime_generation_sha256.as_deref().unwrap();
+        let owner = fixture.inventory_owner.as_ref().unwrap();
+        let mut sample = ledger.read_compute_node_snapshot().unwrap().unwrap();
+        sample.sample.collected_at = chrono::Utc::now();
+        sample.sample.boot_monotonic_ns = Some(sample.sample.boot_monotonic_ns.unwrap() + 1);
+        ledger.publish_compute_node_snapshot_with_owner(owner, &sample).unwrap();
+
+        // Simulate the read fences taken by an already-started worker, through
+        // independent descriptors, even when the observer is in the same process.
+        let peer = HostResourceLedger::open(&ledger.root, ledger.policy.clone()).unwrap();
+        let owners = || [ledger.root.as_path(), store.root()].map(|root| {
+            fs::read(root.join("WRITER.owner.json")).unwrap()
+        });
+        let before = owners();
+        let host_read = crate::writer::ReadTransaction::acquire_validated(&ledger.root).unwrap();
+        let store_read = crate::writer::ReadTransaction::acquire_validated(store.root()).unwrap();
+        let poll = || {
+            peer.validate_runtime_generation(generation).unwrap();
+            assert!(peer.read_admission_snapshot().unwrap().reservations.iter()
+                .any(|row| row.identity == fixture.request.identity));
+            LEDGER_SNAPSHOT_VALIDATIONS.with(|count| count.set(0));
+            let (observed, active_owner) = peer
+                .read_compute_node_snapshot_with_owner(Some(generation)).unwrap();
+            LEDGER_SNAPSHOT_VALIDATIONS.with(|count| assert_eq!(count.get(), 1));
+            assert_eq!(observed.as_ref(), Some(&sample));
+            assert_eq!(active_owner.as_ref(), Some(owner.descriptor()));
+            let wrong_generation = if generation.starts_with('a') {
+                "b".repeat(64)
+            } else {
+                "a".repeat(64)
+            };
+            assert!(peer.read_compute_node_snapshot_with_owner(Some(&wrong_generation)).is_err());
+            assert_eq!(peer.read_compute_node_snapshot().unwrap().unwrap(), sample);
+            peer.read_runtime_readiness().unwrap();
+            assert_eq!(peer.active_inventory_owner().unwrap().as_ref(), Some(owner.descriptor()));
+            assert_eq!(&peer.current_compute_node_owner_for_admission().unwrap(), owner.descriptor());
+            assert_eq!(peer.worker_launch_binding().unwrap().runtime_generation_sha256.as_deref(), Some(generation));
+            assert!(peer.worker_has_pending_launch(store, &fixture.lease).unwrap());
+            assert!(HostResourceLedger::open(&ledger.root, ledger.policy.clone()).is_ok());
+        };
+        poll();
+        assert!(peer.authorize_worker_launch(store, &fixture.lease).unwrap_err().is::<crate::StoreWriterBusy>());
+        assert!(peer.publish_compute_node_snapshot_with_owner(owner, &sample).unwrap_err().is::<crate::StoreWriterBusy>());
+        drop(store_read);
+        drop(host_read);
+        poll();
+        assert_eq!(before, owners());
+        let writer = ledger.writer.acquire().unwrap();
+        assert!(peer.validate_runtime_generation(generation).unwrap_err().is::<crate::StoreWriterBusy>());
+        assert!(peer.read_compute_node_snapshot().unwrap_err().is::<crate::StoreWriterBusy>());
+        assert!(peer.active_inventory_owner().unwrap_err().is::<crate::StoreWriterBusy>());
+        drop(writer);
+        assert!(peer.validate_runtime_generation(&"0".repeat(64)).is_err());
+        let token = peer.authorize_worker_launch(store, &fixture.lease).unwrap();
+        assert!(!peer.worker_has_pending_launch(store, &fixture.lease).unwrap());
+        assert!(peer.authorize_worker_launch(store, &fixture.lease).is_err());
+        // A single launch used to validate all historical release proofs ten
+        // times. A new transaction must still load and validate its own view.
+        for _ in 0..2 {
+            LEDGER_SNAPSHOT_VALIDATIONS.with(|count| count.set(0));
+            ledger.validate_worker_launch(store, &fixture.lease, &token).unwrap();
+            LEDGER_SNAPSHOT_VALIDATIONS.with(|count| assert_eq!(count.get(), 1));
+        }
+    }
+
+    #[test]
+    fn consumed_launch_validation_shares_read_transactions_but_fences_host_and_store_writers() {
+        let fixture = v4_worker_launch_fixture("worker-launch-projection");
+        let store = &fixture.store;
+        let ledger = &fixture.ledger;
+        let lease = &fixture.lease;
+        // Slow durable fixture writes can outlive an inventory sample. Republish
+        // the same inventory before checks which require a current observation.
+        let refresh_inventory = || {
+            let mut snapshot = ledger.read_compute_node_snapshot().unwrap().unwrap();
+            snapshot.sample.collected_at = chrono::Utc::now();
+            snapshot.sample.boot_monotonic_ns =
+                Some(snapshot.sample.boot_monotonic_ns.unwrap() + 1);
+            ledger.publish_compute_node_snapshot_with_owner(
+                fixture.inventory_owner.as_ref().unwrap(),
+                &snapshot,
+            ).unwrap();
+        };
+        let observer = SessionStore::open(store.root()).unwrap();
+        refresh_inventory();
+        let token = ledger.authorize_worker_launch(store, lease).unwrap();
+        refresh_inventory();
+        let host_reader = crate::writer::ReadTransaction::acquire(&ledger.root).unwrap();
+        let projection = observer.read_transaction().unwrap();
+        let owners = || [ledger.root.as_path(), store.root()].map(|root| {
+            std::fs::read(root.join("WRITER.owner.json")).unwrap()
+        });
+        let before = owners();
+
+        let reservation = ledger.validate_worker_launch(store, lease, &token).unwrap();
+        assert_eq!(reservation.identity, fixture.request.identity);
+        assert!(ledger.validate_worker_launch(store, lease, "wrong-token").is_err());
+        let mut stale = lease.clone();
+        stale.ownership_epoch += 1;
+        assert!(ledger.validate_worker_launch(store, &stale, &token).is_err());
+        assert_eq!(owners(), before);
+        assert!(store.write_transaction().is_err());
+        assert!(ledger.writer.acquire().is_err());
+        drop(projection);
+        drop(host_reader);
+
+        let host_writer = ledger.writer.acquire().unwrap();
+        let error = ledger.validate_worker_launch(store, lease, &token).unwrap_err();
+        assert!(error.is::<crate::writer::StoreWriterBusy>(), "{error:#}");
+        drop(host_writer);
+
+        let writer = observer.write_transaction().unwrap();
+        let error = ledger.validate_worker_launch(store, lease, &token).unwrap_err();
+        assert!(error.is::<crate::writer::StoreWriterBusy>(), "{error:#}");
+        drop(writer);
+        refresh_inventory();
+        ledger.validate_worker_launch(store, lease, &token).unwrap();
+        assert!(ledger.authorize_worker_launch(store, lease).is_err());
     }
 
     #[test]

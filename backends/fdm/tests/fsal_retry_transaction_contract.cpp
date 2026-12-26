@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -27,14 +28,36 @@ bool contains(const std::string &source, const char *token) {
     return source.find(token) != std::string::npos;
 }
 
+bool ordered_tokens(const std::string &source,
+                    std::initializer_list<const char *> tokens) {
+    std::size_t offset = 0;
+    for (const char *token : tokens) {
+        const auto found = source.find(token, offset);
+        if (found == std::string::npos) return false;
+        offset = found + std::char_traits<char>::length(token);
+    }
+    return true;
+}
+
 std::size_t count_occurrences(const std::string &source, const char *token) {
     std::size_t count = 0;
-    std::size_t offset = 0;
-    while ((offset = source.find(token, offset)) != std::string::npos) {
+    for (std::size_t offset = 0; (offset = source.find(token, offset)) != std::string::npos;
+         offset += std::char_traits<char>::length(token)) {
         ++count;
-        offset += std::char_traits<char>::length(token);
     }
     return count;
+}
+
+bool guarded_graph_dispatch(const std::string &source, const char *launch) {
+    const auto guard = source.find("if (context_should_use_adaptive_device_graph(ctx))");
+    if (guard == std::string::npos) return false;
+    const auto call = source.find(launch, guard);
+    const auto end = source.find("return;", guard);
+    if (call == std::string::npos || end == std::string::npos || call >= end)
+        return false;
+    // The host retry loop remains available when the graph is not supported.
+    const auto fallback = source.substr(end);
+    return ordered_tokens(fallback, {"ctx.trial_dt = dt", "ctx.adaptive_enabled"});
 }
 
 void report(bool condition, const char *id, const char *message, int &failures) {
@@ -57,13 +80,13 @@ int main() {
         single_magnetization_payload_bytes == UINT64_C(3) * 7 * sizeof(float) &&
         context_step_transaction_payload_bytes(
             7, sizeof(float), true, single_abm3_payload_bytes) &&
-        single_abm3_payload_bytes == UINT64_C(12) * 7 * sizeof(float) &&
+        single_abm3_payload_bytes == UINT64_C(3) * 7 * sizeof(float) &&
         context_step_transaction_payload_bytes(
             7, sizeof(double), false, magnetization_payload_bytes) &&
         magnetization_payload_bytes == UINT64_C(3) * 7 * sizeof(double) &&
         context_step_transaction_payload_bytes(
             7, sizeof(double), true, abm3_payload_bytes) &&
-        abm3_payload_bytes == UINT64_C(12) * 7 * sizeof(double) &&
+        abm3_payload_bytes == UINT64_C(3) * 7 * sizeof(double) &&
         !context_step_transaction_payload_bytes(
             UINT64_MAX, sizeof(double), true, overflow_payload_bytes) &&
         overflow_payload_bytes == UINT64_C(0xa5a5a5a5a5a5a5a5);
@@ -635,6 +658,10 @@ int main() {
     const auto root = file.parent_path().parent_path().parent_path().parent_path();
     const auto fdm = root / "backends/fdm";
     const auto policy = read(fdm / "gpu/cuda/integrators/fsal_policy.hpp");
+    const auto graph_guard_begin = policy.find("inline bool context_should_use_adaptive_device_graph(");
+    const auto graph_guard_end = policy.find("inline void context_record_fsal_invalidation(", graph_guard_begin);
+    const auto graph_guard = graph_guard_begin != std::string::npos && graph_guard_end != std::string::npos
+        ? policy.substr(graph_guard_begin, graph_guard_end - graph_guard_begin) : std::string{};
     const auto context = read(fdm / "include/context.hpp");
     const auto context_telemetry_getter_begin =
         context.find("inline bool context_get_step_transaction_telemetry_v1(");
@@ -653,6 +680,10 @@ int main() {
     const auto rollback_transaction_api = api.substr(
         rollback_transaction_api_begin,
         rollback_transaction_api_end - rollback_transaction_api_begin);
+    const auto step_impl_begin = api.find("static int step_single_impl(");
+    const auto step_impl_end = api.find("int fullmag_fdm_backend_step(", step_impl_begin);
+    const auto step_impl = step_impl_begin != std::string::npos && step_impl_end != std::string::npos
+        ? api.substr(step_impl_begin, step_impl_end - step_impl_begin) : std::string{};
     const auto step_api_begin = api.find("int fullmag_fdm_backend_step(");
     const auto step_api_end = api.find(
         "int fullmag_fdm_backend_step_adaptive_batch_v1", step_api_begin);
@@ -826,15 +857,19 @@ int main() {
         "one fail-closed FSAL policy owns all four adaptive realizations",
         failures);
     report(
-        contains(policy, "context_should_use_adaptive_device_graph") &&
-            contains(policy, "ctx.stats_mode == FULLMAG_FDM_STATS_NONE") &&
-            contains(policy, "ctx.temperature <= 0.0") &&
-            contains(policy, "!ctx.gpu_transport_rhs.active") &&
-            contains(rk23_64, "context_should_use_adaptive_device_graph(ctx)") &&
-            contains(rk23_32, "context_should_use_adaptive_device_graph(ctx)") &&
-            contains(dp45_64, "context_should_use_adaptive_device_graph(ctx)") &&
-            contains(dp45_32, "context_should_use_adaptive_device_graph(ctx)") &&
-            !contains(integrators, "if (ctx.adaptive_enabled)"),
+        contains(graph_guard, "return ctx.elasto_ws == nullptr &&") &&
+            !contains(graph_guard, "||") &&
+            ordered_tokens(graph_guard, {
+                "ctx.elasto_ws == nullptr", "ctx.adaptive_enabled",
+                "ctx.stats_mode == FULLMAG_FDM_STATS_NONE", "ctx.temperature <= 0.0",
+                "!(ctx.has_oersted_field && ctx.oersted_time_dep_kind != 0)",
+                "!ctx.regional_field_drive_time_dependent", "ctx.slonczewski_time_program.empty()",
+                "!ctx.gpu_transport_rhs.active", "!ctx.gpu_transport_test_force_adaptive_retry"
+            }) &&
+            guarded_graph_dispatch(rk23_64, "launch_rk23_adaptive_graph_step_fp64(") &&
+            guarded_graph_dispatch(rk23_32, "launch_rk23_adaptive_graph_step_fp32(") &&
+            guarded_graph_dispatch(dp45_64, "launch_dp45_adaptive_graph_step_fp64(") &&
+            guarded_graph_dispatch(dp45_32, "launch_dp45_adaptive_graph_step_fp32("),
         "FDM-GPU-NUM-003-A2",
         "conditional device graph is restricted to supported headless steps",
         failures);
@@ -857,20 +892,32 @@ int main() {
         failures);
     report(
         rejected_output_is_byte_identical &&
-            contains(step_api, "fullmag_fdm_step_stats trial_stats{}") &&
-            contains(single_grid_step_api, "&trial_stats") &&
-            contains(multilayer_step_api, "&trial_stats") &&
-            contains(single_grid_step_api, "context_publish_accepted_step_stats") &&
-            contains(multilayer_step_api, "context_publish_accepted_step_stats") &&
-            single_grid_step_api.find("context_capture_pre_step_state(ctx)") <
-                single_grid_step_api.find("ctx.trial_dt = dt_seconds") &&
-            multilayer_step_api.find("context_capture_pre_step_state(ctx)") <
-                multilayer_step_api.find("ctx.trial_dt = dt_seconds") &&
-            !contains(active_step_api, "ctx->current_dt = dt_seconds") &&
-            contains(runtime, "gpu_transport_pre_step_abm_f_n") &&
-            contains(runtime, "context_invalidate_observables") &&
-            !contains(context, "M_PI") &&
-            !contains(step_api, "context_fill_current_stats(*ctx, out_stats)"),
+            contains(step_impl, "fullmag_fdm_step_stats trial_stats{}") &&
+            ordered_tokens(step_impl, {"fullmag_fdm_step_stats trial_stats{}",
+                "execute_multilayer_step_transaction(", "trial_stats, *out_stats",
+                "execute_single_grid_step_transaction(", "trial_stats, *out_stats"}) &&
+            ordered_tokens(single_grid_step_api, {"context_capture_pre_step_state(ctx)",
+                "ctx.trial_dt = dt_seconds", "&trial_stats",
+                "context_commit_gpu_transport_step(ctx)", "context_commit_accepted_step(ctx)",
+                "context_publish_accepted_step_stats(", "true, trial_stats, &out_stats"}) &&
+            ordered_tokens(multilayer_step_api, {"context_capture_pre_step_state(ctx)",
+                "ctx.trial_dt = dt_seconds", "&trial_stats", "context_commit_accepted_step(ctx)",
+                "context_publish_accepted_step_stats(", "true, trial_stats, &out_stats"}) &&
+            count_occurrences(single_grid_step_api, "out_stats") == 2 &&
+            count_occurrences(multilayer_step_api, "out_stats") == 2 &&
+            !contains(single_grid_step_api, "ctx.current_dt =") &&
+            !contains(multilayer_step_api, "ctx.current_dt =") &&
+            !contains(step_impl, "ctx->current_dt =") &&
+            !contains(step_impl, "context_fill_current_stats(*ctx, out_stats)") &&
+            ordered_tokens(rollback_transaction_api, {"context_rollback_pre_step_state(ctx)",
+                "context_invalidate_fsal_cache(", "context_rollback_gpu_transport_step(ctx)",
+                "context_invalidate_observables(ctx)", "context_refresh_observables(ctx)",
+                "context_commit_step_transaction_rollback_sample(ctx)",
+                "context_discard_step_transaction_rollback_sample(ctx)"}) &&
+            ordered_tokens(runtime, {"ctx.gpu_transport_pre_step_abm_handles[0] = ctx.abm_f_n",
+                "ctx.gpu_transport_pre_step_abm_handles[3] = ctx.k1",
+                "ctx.abm_f_n = ctx.gpu_transport_pre_step_abm_handles[0]",
+                "ctx.k1 = ctx.gpu_transport_pre_step_abm_handles[3]"}),
         "FDM-GPU-TRX-001-E",
         "trial dt/stats and late rollback are isolated from every public output",
         failures);
@@ -1033,18 +1080,60 @@ int main() {
         "FDM-GPU-TRX-001-B5-RED",
         "transaction samples stage, commit, discard, and overflow atomically",
         failures);
+    const auto field_copy_begin = runtime.find("static bool copy_field_d2d_async(");
+    const auto field_copy_end = runtime.find("static void capture_pre_step_metadata(", field_copy_begin);
+    const auto field_copy = field_copy_begin != std::string::npos && field_copy_end != std::string::npos
+        ? runtime.substr(field_copy_begin, field_copy_end - field_copy_begin) : std::string{};
+    const auto capture_single_begin = capture_runtime.find("if (ctx.cell_count == 0)");
+    const auto rollback_single_begin = rollback_runtime.find("if (!ctx.gpu_transport_pre_step_m_valid)");
+    const bool transaction_branches_present =
+        capture_single_begin != std::string::npos && rollback_single_begin != std::string::npos;
+    const auto capture_multi = capture_runtime.substr(0, capture_single_begin);
+    const auto capture_single = capture_single_begin == std::string::npos
+        ? std::string{} : capture_runtime.substr(capture_single_begin);
+    const auto rollback_multi = rollback_runtime.substr(0, rollback_single_begin);
+    const auto rollback_single = rollback_single_begin == std::string::npos
+        ? std::string{} : rollback_runtime.substr(rollback_single_begin);
     report(
-        contains(runtime, "step_transaction_capture_d2d_bytes") &&
-            contains(runtime, "step_transaction_rollback_d2d_bytes") &&
-            contains(runtime, "steady_clock") &&
+        transaction_payload_bytes_are_exact && transaction_branches_present &&
+            ordered_tokens(field_copy, {"fullmag_fdm_receipt_cuda_memcpy_async(",
+                "destination.x, source.x, bytes", "cudaMemcpyDeviceToDevice",
+                "fullmag_fdm_receipt_cuda_memcpy_async(", "destination.y, source.y, bytes",
+                "cudaMemcpyDeviceToDevice", "fullmag_fdm_receipt_cuda_memcpy_async(",
+                "destination.z, source.z, bytes", "cudaMemcpyDeviceToDevice"}) &&
+            count_occurrences(capture_single, "cudaMemcpyDeviceToDevice") == 3 &&
+            count_occurrences(rollback_single, "cudaMemcpyDeviceToDevice") == 3 &&
+            contains(capture_single, "ctx.cell_count, scalar_bytes") &&
+            contains(rollback_single, "ctx.cell_count, scalar_bytes") &&
+            contains(capture_multi, "total_cells, scalar_bytes") &&
+            contains(rollback_multi, "total_cells, scalar_bytes") &&
             contains(context, "step_transaction_rollback_latency_total_ns") &&
             contains(context, "step_transaction_rollback_latency_max_ns") &&
-            count_occurrences(capture_runtime, "cudaStreamSynchronize(") == 3 &&
-            count_occurrences(rollback_runtime, "cudaStreamSynchronize(") == 4 &&
-            contains(capture_runtime, "ctx.has_multilayer_plan_v2") &&
-            contains(rollback_runtime, "ctx.has_multilayer_plan_v2"),
+            ordered_tokens(capture_multi, {"copy_field_d2d_async(",
+                "context_capture_multilayer_mtj_pre_step_state(ctx)",
+                "ctx.multilayer_pre_step_m_valid = true",
+                "context_step_transaction_payload_bytes(",
+                "context_commit_step_transaction_capture_sample("}) &&
+            ordered_tokens(capture_single, {"cudaStreamSynchronize(nullptr)",
+                "ctx.gpu_transport_pre_step_m.x, ctx.m.x", "ctx.gpu_transport_pre_step_m.y, ctx.m.y",
+                "ctx.gpu_transport_pre_step_m.z, ctx.m.z", "cudaStreamSynchronize(stream)",
+                "ctx.gpu_transport_pre_step_m_valid = true",
+                "ctx.gpu_transport_pre_step_abm_handles[0] = ctx.abm_f_n",
+                "ctx.gpu_transport_pre_step_abm_handles[3] = ctx.k1",
+                "context_step_transaction_payload_bytes(", "context_commit_step_transaction_capture_sample("}) &&
+            ordered_tokens(rollback_multi, {"std::chrono::steady_clock::now()",
+                "copy_field_d2d_async(", "context_rollback_multilayer_mtj_pre_step_state(ctx)",
+                "cudaStreamSynchronize(stream)", "const auto rollback_finished_at",
+                "context_step_transaction_payload_bytes(", "context_stage_step_transaction_rollback_sample("}) &&
+            ordered_tokens(rollback_single, {"std::chrono::steady_clock::now()",
+                "cudaStreamSynchronize(nullptr)", "ctx.m.x, ctx.gpu_transport_pre_step_m.x, bytes",
+                "ctx.m.y, ctx.gpu_transport_pre_step_m.y, bytes",
+                "ctx.m.z, ctx.gpu_transport_pre_step_m.z, bytes", "cudaStreamSynchronize(stream)",
+                "ctx.abm_f_n = ctx.gpu_transport_pre_step_abm_handles[0]",
+                "ctx.k1 = ctx.gpu_transport_pre_step_abm_handles[3]", "const auto rollback_finished_at",
+                "context_step_transaction_payload_bytes(", "context_stage_step_transaction_rollback_sample("}),
         "FDM-GPU-TRX-001-B3-RED",
-        "capture and rollback account real D2D bytes and explicit rollback completion latency",
+        "magnetization D2D payload and completed rollback latency are accounted after stream ordering",
         failures);
     const auto rollback_state_restore = rollback_transaction_api.find(
         "context_rollback_pre_step_state(ctx)");

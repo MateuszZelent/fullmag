@@ -2,7 +2,7 @@
 
 """Public embedded Python DSL for Fullmag."""
 
-from . import couplings, export3d, fields, init, select, shapes, units
+from . import couplings, export3d, fields, init, mesh_diagnostics, select, shapes, units
 from .units import GHz, MHz, T, mT, mm, nm, ns, ps, um
 from .model.mask_function import mask, time
 from .model.space_time import space_time
@@ -288,6 +288,7 @@ from .model import (
     SincPulse,
     SincEnvelope,
     SinWaveguide,
+    Woodpile,
     WrinkleShell,
     Sinusoidal,
     StaticFieldMap,
@@ -421,6 +422,7 @@ from .analysis import (
 from .runtime import BackendTarget, Result, Simulation, load_problem_from_script
 from ._material_versions import materials
 from .meshing import (
+    WoodpileSpec,
     MeshData,
     MeshOptions,
     MeshQualityReport,
@@ -493,6 +495,7 @@ from .world import (
     threads,
     parallel_execution,
     fem_demag_solver,
+    fem_magnetization_order,
     fem_bb_preconditioner,
     cell,
     fdm,
@@ -597,6 +600,7 @@ _LIVE_SYNCED_FUNCTIONS = (
     "build_mesh", "boundary_correction", "domain_mesh", "frozen_magnetic_submesh", "name",
     "parameter", "engine", "exchange", "disable_exchange", "thermal_noise", "llb", "dipolar_tip_field", "demag",
     "disable_demag", "device", "mode", "threads", "parallel_execution", "fem_demag_solver", "fem_bb_preconditioner",
+    "fem_magnetization_order",
     "cell", "fdm", "pbc", "object_mesh_defaults", "_legacy_mesh", "hmax", "fem_order",
     "interactive", "adaptive_mesh", "wait_for_solve", "runtime_metadata",
     "dispersion_validation", "k0_kittel_validation", "visualization", "geometry", "solver",
@@ -692,6 +696,7 @@ _provenance.install_provenance_constructor_hooks(
         (PolygonPrism, "geometry"),
         (SinWaveguide, "geometry"),
         (ArchWaveguide, "geometry"),
+        (Woodpile, "geometry"),
         (WrinkleShell, "geometry"),
         (ImportedGeometry, "geometry"),
         (Translate, "geometry.translate"),
@@ -1067,6 +1072,8 @@ __all__ = [
     "SincPulse",
     "SincEnvelope",
     "SinWaveguide",
+    "Woodpile",
+    "WoodpileSpec",
     "WrinkleShell",
     "Sinusoidal",
     "StaticFieldMap",
@@ -1146,6 +1153,7 @@ __all__ = [
     "couplings",
     "disk",
     "export3d",
+    "mesh_diagnostics",
     "export_stl",
     "fields",
     "generate_mesh",
@@ -1210,6 +1218,7 @@ __all__ = [
     "GpuRecommendation",
     "GpuReservationLease",
     "fem_demag_solver",
+    "fem_magnetization_order",
     "fem_bb_preconditioner",
     "cell",
     "pbc",
