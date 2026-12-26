@@ -101,6 +101,8 @@ pub struct AcceptedFrequencyResponsePoint {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AcceptedFrequencyResponseResourceEstimate {
+    /// Minimum simultaneous iteration buffers, independent of publication.
+    pub bernstein_gmres_min_bytes: u64,
     pub native_output_bytes_upper_bound: u64,
     pub native_dense_json_peak_bytes_upper_bound: u64,
     pub publisher_output_bytes_upper_bound: u64,
@@ -278,7 +280,14 @@ pub fn preflight_frequency_response_artifact_resources(
     )?;
     let peak_working_bytes = native_dense_json_peak_bytes.max(publisher_peak);
 
+    let bernstein_gmres_min_bytes = if super::requests_bernstein_two_level(plan) {
+        let policy = plan.solver_policy.as_ref().ok_or_else(|| invalid("Missing P2 solver policy"))?;
+        crate::native_fem::bernstein_gmres_floor(native_nodes, policy).map_err(invalid)?
+    } else {
+        0
+    };
     let estimate = AcceptedFrequencyResponseResourceEstimate {
+        bernstein_gmres_min_bytes,
         native_output_bytes_upper_bound: native_output_bytes,
         native_dense_json_peak_bytes_upper_bound: native_dense_json_peak_bytes,
         publisher_output_bytes_upper_bound: publisher_output_bytes,

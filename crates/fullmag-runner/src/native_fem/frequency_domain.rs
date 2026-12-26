@@ -1371,7 +1371,6 @@ fn positive_env_f64(primary: &str, alias: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-#[cfg(feature = "fem-gpu")]
 fn positive_env_u64(primary: &str, alias: &str) -> u64 {
     std::env::var(primary)
         .ok()
@@ -1384,6 +1383,69 @@ fn positive_env_u64(primary: &str, alias: &str) -> u64 {
                 .filter(|value| *value > 0)
         })
         .unwrap_or(0)
+}
+
+fn gmres_iterations(max_iterations: Option<u64>, restart_iterations: Option<u64>) -> (u64, u64) {
+    let maximum = max_iterations.filter(|&value| value > 0).unwrap_or_else(|| {
+        positive_env_u64(
+            "FULLMAG_FEM_FREQUENCY_RESPONSE_MAX_ITERATIONS",
+            "FULLMAG_FMR_RESPONSE_MAX_ITERATIONS",
+        )
+    });
+    let restart = restart_iterations.filter(|&value| value > 0).unwrap_or_else(|| {
+        positive_env_u64(
+            "FULLMAG_FEM_FREQUENCY_RESPONSE_RESTART_ITERATIONS",
+            "FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS",
+        )
+    });
+    (maximum, restart)
+}
+
+pub(crate) fn bernstein_gmres_floor(
+    active: u64,
+    policy: &fullmag_ir::FrequencyResponseSolverPolicyIR,
+) -> Result<u64, String> {
+    let (maximum, restart) = gmres_iterations(policy.max_iterations, policy.restart_iterations);
+    check_bernstein_gmres_workspace(active, maximum, restart, None)
+}
+
+fn bernstein_iteration_limits(maximum: u64, restart: u64) -> (u64, u64) {
+    let limit = if maximum == 0 { 8192 } else { maximum };
+    (limit, if restart == 0 { limit } else { restart.min(limit) })
+}
+
+// Mirror the real-block, right-preconditioned GMRES allocations in
+// production_cpu_driven_response.cpp. This is a lower bound while iterating,
+// excluding the physical operator, correction and publication buffers.
+fn check_bernstein_gmres_workspace(
+    active: u64,
+    max_iterations: u64,
+    restart_iterations: u64,
+    available: Option<u64>,
+) -> Result<u64, String> {
+    let (_, restart) = bernstein_iteration_limits(max_iterations, restart_iterations);
+    if active == 0 || restart > 8192 {
+        return Err(format!(
+            "Invalid Bernstein CPU GMRES dimensions N={active} restart={restart} (maximum 8192). fallback=none"
+        ));
+    }
+    // Widen before multiplying. The native limit applies to V and Z together.
+    let r = u128::from(restart);
+    let block = u128::from(active) * 32;
+    let bases = (2 * r + 1) * block;
+    if bases > (64u128 << 30) {
+        return Err(format!(
+            "Bernstein CPU GMRES bases for N={active} restart={restart} require {bases} bytes, exceeding 64 GiB. Reduce solver_restart_iterations. fallback=none"
+        ));
+    }
+    let bytes = bases + 10 * block + 8 * (r * (r + 1) + 4 * r + 65);
+    let required = u64::try_from(bytes).map_err(|_| "Bernstein GMRES workspace overflow")?;
+    if let Some(free) = available.filter(|&free| free < required) {
+        return Err(format!(
+            "Insufficient RAM for Bernstein CPU GMRES N={active} restart={restart}. Iteration buffers require at least {required} bytes, {free} bytes available before operator and correction setup. Reduce solver_restart_iterations or increase available RAM. fallback=none"
+        ));
+    }
+    Ok(required)
 }
 
 #[cfg(feature = "fem-gpu")]
@@ -1636,6 +1698,16 @@ fn solve_native_driven_frequency_response_impl(
             problem.floquet_periodic_pairs,
         )?;
     }
+    let (solver_max_iterations, solver_restart_iterations) = gmres_iterations(
+        request.solver_max_iterations, request.solver_restart_iterations,
+    );
+    // Pass the checked dimensions explicitly so native code cannot parse
+    // environment aliases a second time with different integer rules.
+    let (solver_max_iterations, solver_restart_iterations) = if two_level {
+        bernstein_iteration_limits(solver_max_iterations, solver_restart_iterations)
+    } else {
+        (solver_max_iterations, solver_restart_iterations)
+    };
     let ffi_request = ffi::fullmag_fem_frequency_domain_driven_response_request {
         node_count: request.node_count,
         tangent_dof_count: request.tangent_dof_count,
@@ -1841,24 +1913,8 @@ fn solve_native_driven_frequency_response_impl(
                     "FULLMAG_FMR_RESPONSE_ATOL",
                 )
             }),
-        solver_max_iterations: request
-            .solver_max_iterations
-            .filter(|value| *value > 0)
-            .unwrap_or_else(|| {
-                positive_env_u64(
-                    "FULLMAG_FEM_FREQUENCY_RESPONSE_MAX_ITERATIONS",
-                    "FULLMAG_FMR_RESPONSE_MAX_ITERATIONS",
-                )
-            }),
-        solver_restart_iterations: request
-            .solver_restart_iterations
-            .filter(|value| *value > 0)
-            .unwrap_or_else(|| {
-                positive_env_u64(
-                    "FULLMAG_FEM_FREQUENCY_RESPONSE_RESTART_ITERATIONS",
-                    "FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS",
-                )
-            }),
+        solver_max_iterations,
+        solver_restart_iterations,
         solver_progress_interval_iterations: request
             .solver_progress_interval_iterations
             .filter(|value| *value > 0)
@@ -1995,6 +2051,25 @@ fn solve_native_driven_frequency_response_impl(
                 blocks as *const ffi::fullmag_fem_demag_poisson_sparse_blocks
             }),
     };
+    if two_level {
+        let active = p1_cpu_rows.ok_or("Missing P2 RF rows")?.scales.len() as u64;
+        #[cfg(target_os = "linux")]
+        let available = match crate::adaptive_resources::available_memory_bytes() {
+            Ok(free) => Some(free),
+            Err(error) => {
+                eprintln!("Bernstein CPU GMRES live memory check unavailable ({error}). Applying static limits.");
+                None
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let available = None;
+        check_bernstein_gmres_workspace(
+            active,
+            ffi_request.solver_max_iterations,
+            ffi_request.solver_restart_iterations,
+            available,
+        )?;
+    }
     let mut ffi_result = NativeDrivenFrequencyResponseFfiResult::default();
     let identity = ffi_identity.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let rc = unsafe {
@@ -4614,6 +4689,30 @@ fn map_contract_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bernstein_gmres_preflight_accounts_for_both_bases_and_restart() {
+        let n = 296_872;
+        assert_eq!(bernstein_iteration_limits(0, 0), (8192, 8192));
+        assert_eq!(bernstein_iteration_limits(64, 512), (64, 64));
+        assert_eq!(bernstein_iteration_limits(0, 512), (8192, 512));
+        let need = 9_834_518_792;
+        let exact = check_bernstein_gmres_workspace(n, 512, 512, Some(need));
+        assert_eq!(exact, Ok(need));
+        let short = check_bernstein_gmres_workspace(n, 512, 512, Some(need - 1)).unwrap_err();
+        for detail in ["N=296872", "restart=512", "9834518792", "9834518791", "fallback=none"] {
+            assert!(short.contains(detail), "{short}");
+        }
+        assert!(check_bernstein_gmres_workspace(n, 512, 512, Some(8 << 30)).is_err());
+        assert_eq!(check_bernstein_gmres_workspace(n, 512, 0, None), Ok(need));
+        assert_eq!(check_bernstein_gmres_workspace(n, 0, 512, None), Ok(need));
+        assert_eq!(check_bernstein_gmres_workspace(n, 64, 512, None), Ok(1320522504));
+        assert_eq!(check_bernstein_gmres_workspace(63, 512, 512, Some(1 << 30)), Ok(4204712));
+        assert!(check_bernstein_gmres_workspace(n, 0, 0, None).is_err());
+        assert!(check_bernstein_gmres_workspace(1, 8193, 0, None).is_err());
+        assert!(check_bernstein_gmres_workspace(u64::MAX, 1, 1, None).is_err());
+        assert!(check_bernstein_gmres_workspace(0, 1, 1, None).is_err());
+    }
 
     fn complete_measured_gpu_attestation_snapshot() -> NativeModalGpuAttestationSnapshot {
         NativeModalGpuAttestationSnapshot {

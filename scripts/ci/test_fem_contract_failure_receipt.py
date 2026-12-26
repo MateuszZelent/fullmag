@@ -115,6 +115,9 @@ class FemContractFailureReceiptTests(unittest.TestCase):
             for case in (
                 "tests::frequency_domain_runtime_abi_layout_matches_rust_bindings",
                 "frequency_response::p2_tests::bernstein_two_level_carries_mfem_edges_and_real_gmres_proof",
+                "native_fem::frequency_domain::tests::bernstein_gmres_preflight_accounts_for_both_bases_and_restart",
+                "adaptive_resources::linux::tests::available_memory_bytes_respects_host_and_cgroup_ancestors",
+                "adaptive_resources::linux::tests::available_memory_bytes_checks_slurm_job_and_rejects_missing_usage",
                 "frequency_response::p2_tests::mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response",
                 "orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer",
                 "orchestrator::tests::p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge",

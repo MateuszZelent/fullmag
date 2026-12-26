@@ -1140,7 +1140,18 @@ fn bernstein_two_level_carries_mfem_edges_and_real_gmres_proof() {
     };
     let default = super::build_native_production_cpu_payload(&plan).unwrap();
     assert!(default.bernstein_transfer.is_none());
+    let size = |p: &fullmag_ir::FemFrequencyResponsePlanIR| {
+        super::accepted_artifacts::preflight_frequency_response_artifact_resources(p, Default::default())
+            .unwrap().bernstein_gmres_min_bytes
+    };
+    assert_eq!(size(&plan), 0);
     plan.solver_policy.as_mut().unwrap().preconditioner = Some(Pc::BernsteinTwoLevel);
+    let mut sized = plan.clone();
+    let policy = sized.solver_policy.as_mut().unwrap();
+    policy.max_iterations = Some(56);
+    policy.restart_iterations = Some(16);
+    assert_eq!(default.magnetic_node_indices.len(), 14);
+    assert_eq!(size(&sized), 32 * 14 * 43 + 8 * (16 * 17 + 64 + 65));
     assert!(super::frequency_response_solver_method_rejection_reason(&plan).is_none());
     let payload = super::build_native_production_cpu_payload(&plan).unwrap();
     let map = payload.bernstein_transfer.as_ref().unwrap();

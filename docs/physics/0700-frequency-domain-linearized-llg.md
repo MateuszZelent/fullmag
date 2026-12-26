@@ -1392,6 +1392,25 @@ $10^{-5}$ w co najwyżej 30 iteracjach przy pomiarze czasu, szczytu
 pamięci oraz liczby wywołań Poissona. Jest to cel eksperymentu.
 Mały test powłoki nie rozstrzyga wyników na pełnej strukturze.
 
+#### Pamięć GMRES z prawostronną korekcją P2 na CPU
+
+Dla $N$ aktywnych współczynników magnetycznych i długości restartu
+$r$ jeden rzeczywisty zapis zespolonego wektora stycznego zajmuje
+$B = 32N$ bajtów. Warianty 6, 7 i 8 przechowują obie bazy o łącznym
+rozmiarze $(2r+1)B$. Po uwzględnieniu dziesięciu równoważnych buforów,
+macierzy Hessenberga, obrotów, współczynników i historii reszt potrzeba
+co najmniej $(2r+11)B+8[r(r+1)+4r+65]$ bajtów podczas iteracji.
+Wartość $r$ uwzględnia limit iteracji i parametry wykonania.
+
+Przed wywołaniem natywnego solvera porównujemy tę dolną granicę
+z dostępną pamięcią w Linuksie. Uwzględniamy mniejszą z wartości
+hosta oraz wolnej pamięci w odczytanych ograniczeniach cgroup v2.
+Brak skończonego limitu grupy nie oznacza zerowej dostępnej pamięci.
+To odczyt chwilowy. Nie stanowi rezerwacji i nie obejmuje danych
+MFEM, rozkładów ani pamięci wyników. Gdy już same bufory iteracji
+przekraczają dostępną pamięć, zgłaszamy rozmiar i długość restartu.
+Nie skracamy restartu automatycznie.
+
 ## Boundary conditions
 
 Periodic and Floquet studies use the convention in
