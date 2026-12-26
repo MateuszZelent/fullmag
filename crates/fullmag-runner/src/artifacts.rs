@@ -183,6 +183,36 @@ struct MetadataExecutionProvenance<'a> {
     spin_torque: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     voronoi_realizations: Option<&'a [fullmag_ir::VoronoiRealizationProvenanceIR]>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    iec_tables: std::collections::BTreeMap<&'a str, &'a fullmag_ir::ResolvedIecSpacerIR>,
+}
+
+/// Record exactly the plan that was run, without duplicating per-cell or per-facet arrays.
+fn plan_iec_tables(
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> std::collections::BTreeMap<&str, &fullmag_ir::ResolvedIecSpacerIR> {
+    let mut tables = std::collections::BTreeMap::new();
+    let fem = match &plan.backend_plan {
+        BackendPlanIR::FdmMultilayer(ml) => {
+            for c in &ml.interlayer_couplings {
+                if let Some(spacer) = c.spacer.as_ref().filter(|s| s.table.is_some()) {
+                    tables.insert(c.coupling_id.as_str(), spacer);
+                }
+            }
+            None
+        }
+        BackendPlanIR::Fem(fem) => fem.mtj_interfaces.as_ref(),
+        BackendPlanIR::FemEigen(fem) => fem.mtj_interfaces.as_ref(),
+        _ => None,
+    };
+    if let Some(mtj) = fem {
+        for c in &mtj.interlayer_couplings {
+            if let Some(spacer) = c.spacer.as_ref().filter(|s| s.table.is_some()) {
+                tables.insert(c.coupling_id.as_str(), spacer);
+            }
+        }
+    }
+    tables
 }
 
 fn plan_voronoi_realizations(
@@ -3226,6 +3256,7 @@ pub(crate) fn write_artifacts_with_modal_identity(
         thermal: thermal.as_ref(),
         spin_torque: spin_torque_provenance.as_ref(),
         voronoi_realizations: plan_voronoi_realizations(plan),
+        iec_tables: plan_iec_tables(plan),
     };
     let artifact_pipeline = streamed.map_or(serde_json::Value::Null, |summary| {
         serde_json::json!({

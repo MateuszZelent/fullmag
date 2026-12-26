@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the constant-IEC A/B gates in the selected checkout's managed DEV backend.
+"""Run the constant- and table-IEC gates in the selected checkout's managed DEV backend.
 
 Use 'snapshot' during development or a clean full revision for review. Each
 native runner test runs in a separate process (HYPRE device state is global).
@@ -39,7 +39,8 @@ INTEGRATION = {
     ),
 }
 TARGETS = ("mtj_m1_1_saf_b1", "mtj_m2_1_b1_fem_saf")
-NATIVE = ("rkky_ab_cpu_numerical_qualification", "rkky_ab_cuda_numerical_qualification")
+NATIVE = ("rkky_ab_cpu_numerical_qualification", "rkky_ab_cuda_numerical_qualification",
+          "rkky_c_cpu_table_qualification", "rkky_c_cuda_table_qualification")
 
 
 def checked(*args: str) -> str:
@@ -145,7 +146,9 @@ def main() -> int:
             raise RuntimeError(f"{label} failed, skipped or did not run\n{output[-1400:]}")
         elapsed = round(time.monotonic() - started, 3)
         print(f"PASS {label}: {passed} tests in {elapsed}s", flush=True)
-        observations = [line for line in output.splitlines() if re.match(r"^[AB][0-9]{2} ", line)]
+        # The Rust harness can print its test name before the first captured line.
+        observations = [m.group(1) for line in output.splitlines()
+                        if (m := re.search(r"(?:^|\.\.\. )([ABC][0-9]{2} .*)", line))]
         for line in observations:
             print(line, flush=True)
         receipt["tests"].append({"name": label, "passed": passed, "elapsed_s": elapsed,
@@ -221,9 +224,9 @@ def main() -> int:
                 for name in sorted(tests, key=lambda x: ("cuda" in x, x)):
                     if args.case and args.case not in target + "/" + name:
                         continue
-                    if args.suite == "operators" and "rkky_ab_" not in name:
+                    if args.suite == "operators" and not name.startswith(("rkky_ab_", "rkky_c_")):
                         continue
-                    if args.suite == "regression" and "rkky_ab_" in name:
+                    if args.suite == "regression" and name.startswith(("rkky_ab_", "rkky_c_")):
                         continue
                     execute(target + "/" + name, [binary, name, "--exact", "--nocapture"])
         if not args.case and args.suite in ("all", "regression"):

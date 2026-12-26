@@ -774,7 +774,7 @@ pub enum CouplingEndpointIR {
     Surface { object: String, selector: String },
 }
 
-/// Explicit migration and optional physical conductor for one constant IEC.
+/// Explicit migration and optional physical conductor for one IEC interface.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -818,14 +818,21 @@ impl IecBindingIR {
             _ => return Err("expected explicit bilinear rkky (J2=0) or IEC with a spacer".into()),
         }
         if let Some(spacer) = &self.spacer {
-            if spacer.material.trim().is_empty() || spacer.object_id.trim().is_empty()
-                || spacer.thickness_m.is_some_and(|d| !d.is_finite() || d <= 0.0)
-            {
-                return Err("a spacer requires an ID, material and positive finite nominal thickness".into());
-            }
-            if !is_unique_conductor(&spacer.object_id) {
-                return Err(format!("expected one nonmagnetic conductor '{}'", spacer.object_id));
-            }
+            spacer.validate(is_unique_conductor)?;
+        }
+        Ok(())
+    }
+}
+
+impl IecSpacerIR {
+    pub fn validate(&self, is_unique_conductor: impl FnOnce(&str) -> bool) -> Result<(), String> {
+        if self.material.trim().is_empty() || self.object_id.trim().is_empty()
+            || self.thickness_m.is_some_and(|d| !d.is_finite() || d <= 0.0)
+        {
+            return Err("a spacer requires an ID, material and positive finite nominal thickness".into());
+        }
+        if !is_unique_conductor(&self.object_id) {
+            return Err(format!("expected one nonmagnetic conductor '{}'", self.object_id));
         }
         Ok(())
     }
@@ -834,6 +841,8 @@ impl IecBindingIR {
 /// A nonmagnetic volume. The enclosing operator owns the active face mask and weights.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResolvedIecSpacerIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<crate::ResolvedIecTableIR>,
     pub object_id: String,
     pub geometry_id: String,
     pub material: String,
@@ -848,8 +857,12 @@ pub struct ResolvedIecSpacerIR {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CouplingParametersIR {
+    InterlayerExchangeTable {
+        binding: IecBindingIR,
+        law: Box<crate::IecTableIR>,
+    },
     Exchange {
         mode: ExchangeCouplingModeIR,
         #[serde(default, skip_serializing_if = "Option::is_none")]

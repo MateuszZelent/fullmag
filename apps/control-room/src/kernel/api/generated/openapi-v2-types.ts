@@ -18453,7 +18453,7 @@ export interface components {
             /** Format: double */
             susceptibility_per_mT: number;
         };
-        /** @description Explicit migration and optional physical conductor for one constant IEC. */
+        /** @description Explicit migration and optional physical conductor for one IEC interface. */
         IecBindingIR: {
             requested_kind: string;
             spacer?: null | components["schemas"]["IecSpacerIR"];
@@ -18464,6 +18464,40 @@ export interface components {
             object_id: string;
             /** Format: double */
             thickness_m?: number | null;
+        };
+        IecTableIR: {
+            conditions: string;
+            energy_unit: string;
+            interpolation: string;
+            material: string;
+            points: components["schemas"]["IecTablePointIR"][];
+            series_id: string;
+            source: string;
+            stack: string;
+            /**
+             * Format: double
+             * @description Omit when the source reports only qualitative temperature conditions.
+             */
+            temperature_k?: number | null;
+            /** Format: double */
+            thickness_uncertainty_m?: number | null;
+            thickness_unit: string;
+            version: string;
+        };
+        IecTablePointIR: {
+            /** Format: double */
+            d_m: number;
+            /** Format: double */
+            j1: number;
+            /**
+             * Format: double
+             * @description Absolute bounds in J/m². Missing is different from zero.
+             */
+            j1_error?: number | null;
+            /** Format: double */
+            j2: number;
+            /** Format: double */
+            j2_error?: number | null;
         };
         ImportSessionAssetRequest: {
             content_base64: string;
@@ -24905,6 +24939,11 @@ export interface components {
         /** @enum {string} */
         SceneCouplingKind: "exchange" | "rkky" | "interlayer_exchange";
         SceneCouplingParameters: {
+            binding: components["schemas"]["IecBindingIR"];
+            /** @enum {string} */
+            kind: "interlayer_exchange_table";
+            law: components["schemas"]["IecTableIR"];
+        } | {
             /** Format: double */
             inter_exchange?: number | null;
             /** @enum {string} */

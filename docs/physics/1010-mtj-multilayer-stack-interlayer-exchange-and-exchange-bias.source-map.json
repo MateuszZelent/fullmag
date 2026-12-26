@@ -29,6 +29,18 @@
     }
   ],
   "symbols": [
+    {
+      "id": "d_iec",
+      "latex": "d, d_k, d_{k+1}",
+      "meaning": "Measured spacer thickness and neighbouring calibration knots",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "u_iec",
+      "latex": "u",
+      "meaning": "Upper-knot weight in linear interpolation",
+      "si_unit": "1"
+    },
     {"id": "m_pair", "latex": "\\mathbf{m}_1, \\mathbf{m}_2", "meaning": "Unit magnetization vectors in coupled ferromagnetic layers $1$ and $2$", "si_unit": "1"},
     {"id": "m", "latex": "\\mathbf{m}", "meaning": "Local unit magnetization vector $\\mathbf{M}/M_s$", "si_unit": "1"},
     {"id": "Ms", "latex": "M_s, M_{s,1}, M_{s,2}", "meaning": "Saturation magnetization in local, layer-$1$, and layer-$2$ ferromagnetic domains", "si_unit": "\\mathrm{A\\,m^{-1}}"},
@@ -73,6 +85,20 @@
     {"id": "H_surf", "latex": "\\mathbf{H}_{\\mathrm{surf},1}", "meaning": "Combined interfacial effective field on layer $1$ in the FEM weak form", "si_unit": "\\mathrm{A\\,m^{-1}}"}
   ],
   "sources": [
+    {
+      "id": "iec-table",
+      "path": "crates/fullmag-ir/src/iec_table.rs",
+      "symbol": "IecTableIR",
+      "responsibility": "Validated inline series, interpolation, uncertainty envelope and law digest.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "iec-table-test",
+      "path": "crates/fullmag-plan/src/mtj/rkky_tests.rs",
+      "symbol": "c01_table_knots_uncertainty_and_domain",
+      "responsibility": "Exercise knots, zero crossing, interval extrema and rejection of extrapolation.",
+      "evidence_status": "contract_test"
+    },
     {
       "id": "py-coupling-registry",
       "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
@@ -230,6 +256,21 @@
   ],
   "equations": [
     {
+      "id": "eq-1010-iec-table",
+      "symbols": [
+        "d_iec",
+        "u_iec",
+        "J1",
+        "J2"
+      ],
+      "sources": [
+        "iec-table",
+        "iec-table-test",
+        "iec-spacer-volume",
+        "py-interlayer-exchange"
+      ]
+    },
+    {
       "id": "eq-1010-iec-energy",
       "symbols": ["E_iec", "J1", "J2", "m_pair", "Gamma12", "dSdV"],
       "sources": ["py-interlayer-exchange", "ir-coupling-kind", "fem-gpu-iec", "test-fem-b1-gpu-parity", "contract-iec"]
@@ -277,6 +318,16 @@
   ],
   "public_api": {
     "parameters": [
+      {
+        "python": "study.couplings.interlayer_exchange.law",
+        "type": "dict | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "One Ru series in m and J/m2, excludes constant coefficients",
+        "meaning": "Inline, fixed-geometry thickness law for both signed coefficients",
+        "backend_support": "implemented_partial FDM CPU/GPU and FEM CPU/GPU (FP64)",
+        "problem_ir": "couplings[].parameters.law"
+      },
       {
         "python": "InterlayerExchangeCoupling.J1",
         "type": "float",

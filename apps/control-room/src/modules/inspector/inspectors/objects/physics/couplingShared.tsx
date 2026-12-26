@@ -109,6 +109,10 @@ export function hydrateCouplingBaseline(input: {
     endpointASurfaceSelector: encodedA.surfaceSelector,
     endpointBKey: encodedB.key,
     endpointBSurfaceSelector: encodedB.surfaceSelector,
+    table:
+      params.kind === "interlayer_exchange_table"
+        ? (params as CouplingSpecDraft["table"])
+        : null,
     jRkky:
       typeof params.j1 === "number" && kind === "rkky"
         ? params.j1
@@ -166,7 +170,7 @@ export const COUPLING_PARAMETERS_SECTION: InspectorSectionSpec<CouplingSpecDraft
         ),
         units: INTERLAYER_UNITS,
         defaultDisplayUnit: "mJ/m\u00b2",
-        showWhen: (d) => d.kind === "interlayer_exchange",
+        showWhen: (d) => d.kind === "interlayer_exchange" && !d.table,
       },
       {
         key: "j2",
@@ -179,7 +183,7 @@ export const COUPLING_PARAMETERS_SECTION: InspectorSectionSpec<CouplingSpecDraft
         ),
         units: INTERLAYER_UNITS,
         defaultDisplayUnit: "mJ/m\u00b2",
-        showWhen: (d) => d.kind === "interlayer_exchange",
+        showWhen: (d) => d.kind === "interlayer_exchange" && !d.table,
       },
       {
         key: "exchangeMode",

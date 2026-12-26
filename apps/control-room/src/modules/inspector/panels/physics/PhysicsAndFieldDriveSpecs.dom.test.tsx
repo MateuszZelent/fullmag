@@ -208,6 +208,22 @@ const mocks = vi.hoisted(() => ({
     ],
     couplings: [
       {
+        coupling_id: "cpl-ru",
+        kind: "interlayer_exchange",
+        enabled: true,
+        source: { kind: "surface", object: "layer-top", selector: "bottom" },
+        target: { kind: "surface", object: "layer-bot", selector: "top" },
+        parameters: {
+          kind: "interlayer_exchange_table",
+          binding: { version: "table_iec.v1", requested_kind: "interlayer_exchange",
+            spacer: { object_id: "nm", material: "Ru" } },
+          law: { version: "iec_table.v1", series_id: "synthetic-ru", stack: "Py/Ru/Py",
+            conditions: "test", material: "Ru", source: "fixture", interpolation: "linear",
+            thickness_unit: "m", energy_unit: "J/m2",
+            points: [{ d_m: 5e-10, j1: -1e-4, j2: 0 }, { d_m: 1e-9, j1: 2e-4, j2: -1e-5 }] },
+        },
+      },
+      {
         coupling_id: "cpl-1",
         kind: "rkky",
         enabled: true,
@@ -1150,6 +1166,30 @@ describe("Physics, Transport, Spin & FieldDrive Specs (Wave 4 Parity)", () => {
         },
       },
       expect.objectContaining({ sessionScopeKey: expect.any(String) }),
+    );
+  });
+
+  it("preserves the inline Ru table on an enabled-state patch and hides constant defaults", async () => {
+    mounted = mountWave4TestElement(
+      <CouplingInspectorPanel selection={{
+        kind: "physics.coupling", label: "cpl-ru", objectId: null,
+        nodeId: "model:physics:couplings:cpl-ru",
+        ref: { couplingId: "cpl-ru", kind: "physics.coupling",
+          nodeId: "model:physics:couplings:cpl-ru", type: "physics-coupling" },
+      }} />,
+    );
+    expect(mounted.host.textContent).toContain("Ru thickness table");
+    expect(mounted.host.textContent).toContain("synthetic-ru");
+    expect(mounted.host.textContent).not.toContain("Bilinear interlayer constant");
+    const toggle = findElement(mounted.host, (el) => el.getAttribute("role") === "switch");
+    act(() => { toggle?.dispatchEvent(new TestEvent("click", { bubbles: true })); });
+    const apply = findElement(mounted.host, (el) =>
+      el.tagName === "BUTTON" && Boolean(el.textContent?.includes("Apply")));
+    await act(async () => { apply?.dispatchEvent(new TestEvent("click", { bubbles: true })); });
+    expect(mocks.patchCoupling).toHaveBeenCalledWith(
+      "cpl-ru", expect.objectContaining({ enabled: false, kind: "interlayer_exchange",
+        parameters: mocks.sceneData.couplings.find((c) => c.coupling_id === "cpl-ru")?.parameters }),
+      expect.objectContaining({ baseRevision: 44 }),
     );
   });
 

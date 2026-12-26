@@ -18,6 +18,14 @@ managed GPU worktree. This development check neither replaces nor updates
 the MTJ release ledger. The [original audit and analytic references](Fullmag-RKKY.md)
 retain their original revision.
 
+## Zależność sprzężenia od grubości Ru
+
+[Etap C](rkky/README.md) obejmuje liniową interpolację J₁ i J₂ dla stałej
+przestrzennie grubości Ru. Polecenie `just verify-rkky-c <full-commit>`
+sprawdza FDM i FEM na CPU i GPU w FP64 oraz powtarza regresje A/B.
+Do raportu materiałowego potrzebne są dodatkowo niezależne dane. Procedura
+rozwojowa pozostawia statusy wydawnicze w poniższej macierzy bez zmian.
+
 ## Statusy
 
 | Oś | Dozwolone wartości | Znaczenie |

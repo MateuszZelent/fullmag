@@ -437,11 +437,12 @@ fn region_coupling_is_executable_for_backend(
             if src == dst {
                 return false;
             }
-            matches!(
-                coupling.parameters,
-                CouplingParametersIR::InterlayerExchange { j1, j2, .. }
-                    if j1.is_finite() && j2.is_none_or(f64::is_finite)
-            )
+            match &coupling.parameters {
+                CouplingParametersIR::InterlayerExchange { j1, j2, .. } =>
+                    j1.is_finite() && j2.is_none_or(f64::is_finite),
+                CouplingParametersIR::InterlayerExchangeTable { law, .. } => law.validate().is_ok(),
+                _ => false,
+            }
         }
         CouplingKindIR::Rkky => false,
     }

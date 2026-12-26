@@ -23208,7 +23208,7 @@
       },
       "IecBindingIR": {
         "additionalProperties": false,
-        "description": "Explicit migration and optional physical conductor for one constant IEC.",
+        "description": "Explicit migration and optional physical conductor for one IEC interface.",
         "properties": {
           "requested_kind": {
             "type": "string"
@@ -23253,6 +23253,110 @@
         "required": [
           "object_id",
           "material"
+        ],
+        "type": "object"
+      },
+      "IecTableIR": {
+        "additionalProperties": false,
+        "properties": {
+          "conditions": {
+            "type": "string"
+          },
+          "energy_unit": {
+            "type": "string"
+          },
+          "interpolation": {
+            "type": "string"
+          },
+          "material": {
+            "type": "string"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/IecTablePointIR"
+            },
+            "type": "array"
+          },
+          "series_id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "stack": {
+            "type": "string"
+          },
+          "temperature_k": {
+            "description": "Omit when the source reports only qualitative temperature conditions.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "thickness_uncertainty_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "thickness_unit": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "series_id",
+          "material",
+          "stack",
+          "source",
+          "conditions",
+          "interpolation",
+          "thickness_unit",
+          "energy_unit",
+          "points"
+        ],
+        "type": "object"
+      },
+      "IecTablePointIR": {
+        "additionalProperties": false,
+        "properties": {
+          "d_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "j1": {
+            "format": "double",
+            "type": "number"
+          },
+          "j1_error": {
+            "description": "Absolute bounds in J/m². Missing is different from zero.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "j2": {
+            "format": "double",
+            "type": "number"
+          },
+          "j2_error": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "d_m",
+          "j1",
+          "j2"
         ],
         "type": "object"
       },
@@ -47881,6 +47985,28 @@
       },
       "SceneCouplingParameters": {
         "oneOf": [
+          {
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/IecBindingIR"
+              },
+              "kind": {
+                "enum": [
+                  "interlayer_exchange_table"
+                ],
+                "type": "string"
+              },
+              "law": {
+                "$ref": "#/components/schemas/IecTableIR"
+              }
+            },
+            "required": [
+              "binding",
+              "law",
+              "kind"
+            ],
+            "type": "object"
+          },
           {
             "properties": {
               "inter_exchange": {

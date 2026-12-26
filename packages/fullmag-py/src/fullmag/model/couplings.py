@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from fullmag._validation import require_finite, require_non_empty
+from fullmag.model.iec_table import snapshot_iec_table
 from fullmag.model.structure import ObjectRegion
 
 _COUPLING_KINDS = {"exchange", "rkky", "interlayer_exchange"}
@@ -65,7 +66,17 @@ class Coupling:
     def to_ir(self) -> dict[str, object]:
         kind = _normalize_choice(self.kind, _COUPLING_KINDS, "kind")
         parameters = dict(self.parameters)
-        if parameters.get("kind") != kind:
+        if kind == "interlayer_exchange" and parameters.get("kind") == "interlayer_exchange_table":
+            if set(parameters) != {"kind", "binding", "law"}:
+                raise ValueError("table IEC cannot include J1 or J2")
+            binding = parameters["binding"]
+            volume = binding.get("spacer") if isinstance(binding, dict) else None
+            if (not isinstance(binding, dict) or binding.get("version") != "table_iec.v1"
+                    or binding.get("requested_kind") != kind or not isinstance(volume, dict)):
+                raise ValueError("table IEC requires a physical spacer")
+            parameters["law"] = snapshot_iec_table(parameters["law"], volume.get("material"))
+            parameters["binding"] = {**binding, "spacer": dict(volume)}
+        elif parameters.get("kind") != kind or "law" in parameters:
             raise ValueError("coupling parameters kind must match coupling kind")
         return {
             "coupling_id": require_non_empty(self.coupling_id, "coupling_id"),
@@ -176,8 +187,9 @@ class CouplingRegistry:
         source: object,
         target: object,
         *,
-        J1: float,
+        J1: float | None = None,
         J2: float | None = None,
+        law: dict[str, object] | None = None,
         surface_selector: object | None = None,
         spacer: str | None = None,
         spacer_material: str | None = None,
@@ -186,16 +198,33 @@ class CouplingRegistry:
         enabled: bool = True,
         capability_policy: str = "require_runtime",
     ) -> Coupling:
-        parameters: dict[str, object] = {
-            "kind": "interlayer_exchange",
-            "j1": require_finite(float(J1), "J1"),
-        }
-        if J2 is not None:
-            parameters["j2"] = require_finite(float(J2), "J2")
-        if any(x is not None for x in (spacer, spacer_material, spacer_thickness_m)):
-            parameters["binding"] = _iec_binding(
-                "interlayer_exchange", spacer, spacer_material, spacer_thickness_m
-            )
+        """Use either a constant pair or an inline Ru table on a physical spacer."""
+        parameters: dict[str, object]
+        if law is not None:
+            if J1 is not None or J2 is not None:
+                raise ValueError("law is mutually exclusive with J1 and J2")
+            if spacer is None:
+                raise ValueError("a tabulated IEC law requires a physical spacer")
+            binding = _iec_binding("interlayer_exchange", spacer, spacer_material, spacer_thickness_m)
+            binding["version"] = "table_iec.v1"
+            parameters = {
+                "kind": "interlayer_exchange_table",
+                "law": snapshot_iec_table(law, spacer_material),
+                "binding": binding,
+            }
+        else:
+            if J1 is None:
+                raise ValueError("interlayer_exchange requires J1 or law")
+            parameters = {
+                "kind": "interlayer_exchange",
+                "j1": require_finite(float(J1), "J1"),
+            }
+            if J2 is not None:
+                parameters["j2"] = require_finite(float(J2), "J2")
+            if any(x is not None for x in (spacer, spacer_material, spacer_thickness_m)):
+                parameters["binding"] = _iec_binding(
+                    "interlayer_exchange", spacer, spacer_material, spacer_thickness_m
+                )
         resolved_source = _resolve_surface_coupling_endpoint(source, surface_selector)
         resolved_target = _resolve_surface_coupling_endpoint(target, surface_selector)
         return self._surface_coupling(
@@ -215,7 +244,7 @@ class CouplingRegistry:
         source: object,
         target: object,
         *,
-        J1: float,
+        J1: float | None,
         parameters: dict[str, object] | None = None,
         coupling_id: str | None,
         enabled: bool,
@@ -226,6 +255,10 @@ class CouplingRegistry:
         resolved_target = resolve_coupling_endpoint(target)
         if resolved_source.payload.get("kind") != "surface" or resolved_target.payload.get("kind") != "surface":
             raise ValueError(f"{normalized_kind} coupling endpoints must be surfaces")
+        if parameters is None:
+            if J1 is None:
+                raise ValueError("a bilinear coupling requires J1")
+            parameters = {"kind": normalized_kind, "j1": require_finite(float(J1), "J1")}
         coupling = Coupling(
             coupling_id=coupling_id
             or _default_coupling_id(normalized_kind, resolved_source, resolved_target),
@@ -233,11 +266,7 @@ class CouplingRegistry:
             source=resolved_source,
             target=resolved_target,
             enabled=enabled,
-            parameters=parameters
-            or {
-                "kind": normalized_kind,
-                "j1": require_finite(float(J1), "J1"),
-            },
+            parameters=parameters,
             capability_policy=capability_policy,
         )
         self._items.append(coupling)

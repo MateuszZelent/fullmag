@@ -151,6 +151,8 @@ In finite-element discretization, interfacial magnetic couplings enter strictly 
 | $\bar{M}_s, M_{s,k}$ | Mean and grain-$k$ saturation magnetization in a Voronoi polycrystalline domain | $\mathrm{A\,m^{-1}}$ |
 | $\mu_0$ | Vacuum magnetic permeability ($4\pi \times 10^{-7}$) | $\mathrm{H\,m^{-1}}$ |
 | $\gamma_0$ | Reduced gyromagnetic ratio $\mu_0 \gamma_e$ | $\mathrm{m\,A^{-1}\,s^{-1}}$ |
+| $d, d_k, d_{k+1}$ | Measured spacer thickness and neighbouring calibration knots | $\mathrm{m}$ |
+| $u$ | Upper-knot weight in linear interpolation | $1$ |
 | $E_{\mathrm{IEC}}$ | Interlayer exchange coupling energy across spacer interface $\Gamma_{12}$ | $\mathrm{J}$ |
 | $J_1$ | Bilinear interlayer exchange coupling constant ($J_1 < 0$ AFM, $J_1 > 0$ FM) | $\mathrm{J\,m^{-2}}$ |
 | $J_2$ | Biquadratic interlayer exchange coupling constant ($J_2 < 0$ favors $90^\circ$) | $\mathrm{J\,m^{-2}}$ |
@@ -204,6 +206,34 @@ In finite-element discretization, interfacial magnetic couplings enter strictly 
 (assumptions-and-validity)=
 ## 4. Assumptions and Validity Domain
 
+**Uniform thickness law (RKKY C).** For a fixed, planar Ru spacer the
+interfacial energy of §2.1 is evaluated with two signed coefficients. The
+validated distance $d$ between facing FM surfaces, in metres, selects a
+segment of a single, ordered series. With $d_k\le d\le d_{k+1}$,
+
+```{math}
+:label: eq-1010-iec-table
+u = \frac{d-d_k}{d_{k+1}-d_k},\qquad
+J_b(d) = (1-u)J_{b,k}+uJ_{b,k+1},\qquad b\in\{1,2\}.
+```
+
+Each endpoint has units of $\mathrm{J\,m^{-2}}$. No extrapolation or
+superposition with constant coefficients is allowed. Only roundoff near
+a knot may be snapped to it. The physical spacer must pass the same
+geometry and FEM certificate checks as B. The planner records the bracket,
+weight, effective constants and SHA-256 of the inline series. Both solvers
+receive the ordinary constant pair for this fixed geometry. The energy,
+field and Hessian therefore use identical coefficients on CPU and GPU.
+Spatial maps and derivatives with respect to a moving boundary require
+separate operators. A material name alone never selects a calibration.
+
+An example of a specific room-temperature reference is the sputtered
+Ni81Fe19(30 nm)/Ru/Ni81Fe19(30 nm) series in
+[Belmeguenai et al., Phys. Rev. B 76, 104414 (2007), Eq. (1) and Fig. 1](https://doi.org/10.1103/PhysRevB.76.104414).
+Its sign convention agrees with §2.1. Do not transfer a fitted series
+between different stacks, temperatures or preparation conditions.
+
+
 **Constant IEC and a physical nonmagnetic spacer (RKKY A/B).** Both modes use
 the same signed areal constants and the energy and variational fields of §2.
 Count each physical interface once. Positive J1 favours parallel alignment.
@@ -235,6 +265,7 @@ All magnetic stack interfaces and granular fields register explicitly on a stage
 
 | Public Parameter | Type | Default | SI Unit | Validation Domain and Errors | Physical Meaning | Backend Support | ProblemIR Mapping |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `study.couplings.interlayer_exchange.law` | `dict \| None` | `None` | $1$ | One Ru series in m and J/m2, excludes constant coefficients | Inline, fixed-geometry thickness law for both signed coefficients | implemented_partial FDM CPU/GPU and FEM CPU/GPU (FP64) | `couplings[].parameters.law` |
 | `InterlayerExchangeCoupling.J1` | `float` | `required` | $\mathrm{J\,m^{-2}}$ | Finite float; `ValueError` if NaN/Inf | Bilinear interlayer exchange constant ($J_1 < 0$ AFM, $J_1 > 0$ FM) | implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64) | `couplings[].parameters.J1` |
 | `InterlayerExchangeCoupling.J2` | `float \| None` | `None` | $\mathrm{J\,m^{-2}}$ | Finite float or `None` (normalized to `0.0`); `ValueError` if NaN/Inf | Biquadratic interlayer exchange constant ($J_2 < 0$ favors $90^\circ$) | implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64) | `couplings[].parameters.J2` |
 | `InterlayerExchangeCoupling.surface_selector` | `str` | `"auto_facing"` | $1$ | Non-empty canonical selector (`top`, `bottom`, `auto_facing`, or `marker:<name>`); `ValueError` if empty/unknown | Selects paired planar or curved/conical interface surfaces across a spacer | implemented_partial M1 FDM CPU/GPU & M2 FEM CPU/GPU (FP64) | `couplings[].{source,target}.selector` |
@@ -608,6 +639,8 @@ All implementations strictly obey `docs/architecture/backend-golden-masterplan.m
 | `ir-coupling-kind` | `crates/fullmag-ir/src/model.rs` | `CouplingKindIR` | `ProblemIR` enum holding `Exchange`, `Rkky`, and `InterlayerExchange` | All 4 lanes (IR) | `implemented_ir_only` |
 | `ir-material-field` | `crates/fullmag-ir/src/model.rs` | `MaterialParameterFieldIR` | `ProblemIR` enum for spatial material parameter fields (`Sampled` currently blocked) | All 4 lanes (IR) | `implemented_ir_only` |
 | `iec-binding-v1` | `crates/fullmag-ir/src/model.rs` | `IecBindingIR` | Validate the alias and conductor identity | FDM and FEM, CPU and GPU | `implemented_ir_only` |
+| `iec-table` | `crates/fullmag-ir/src/iec_table.rs` | `IecTableIR` | Validate a series, resolve the two coefficients and bound their signs | FDM and FEM, CPU and GPU | `implemented_partial` |
+| `iec-table-test` | `crates/fullmag-plan/src/mtj/rkky_tests.rs` | `c01_table_knots_uncertainty_and_domain` | Verify piecewise-linear interpolation and bounds | All 4 lanes (planner) | `contract_test` |
 | `iec-spacer-volume` | `crates/fullmag-plan/src/iec_spacer.rs` | `resolve` | Bind the physical gap, footprint and certified FEM volume | FDM and FEM, CPU and GPU | `implemented_partial` |
 | `iec-ab-runtime` | `crates/fullmag-runner/tests/rkky_ab/qualify.rs` | `suite` | Numerical checks of energy, derivative and gap invariance | FDM and FEM, CPU and GPU | `contract_test` |
 | `iec-ab-public` | `packages/fullmag-py/tests/test_rkky_ab.py` | `test_rkky_roundtrip` | Script and scene round-trip | FDM and FEM, CPU and GPU | `contract_test` |

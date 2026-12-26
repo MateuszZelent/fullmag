@@ -1,5 +1,7 @@
 //! Authoring resource endpoints.
 
+mod iec;
+
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -2536,10 +2538,12 @@ fn authored_coupling_resources(
                 .as_str()
                 .unwrap()
                 .to_string();
-            let source_resolution =
-                coupling_endpoint_resolution(&coupling.source, execution_plan, fem_mesh);
-            let target_resolution =
-                coupling_endpoint_resolution(&coupling.target, execution_plan, fem_mesh);
+            let paired_iec = iec::planner_managed_pair(scene, coupling);
+            let resolve = |endpoint| {
+                coupling_endpoint_resolution(endpoint, execution_plan, fem_mesh, paired_iec)
+            };
+            let source_resolution = resolve(&coupling.source);
+            let target_resolution = resolve(&coupling.target);
             CouplingResource {
                 coupling_id: coupling.coupling_id.clone(),
                 coupling_kind: kind.to_string(),
@@ -2550,12 +2554,16 @@ fn authored_coupling_resources(
                 target_resolution: target_resolution.clone(),
                 params: coupling.parameters.clone(),
                 capability_policy: Some(capability_policy),
-                realization_status: Some(coupling_realization_status(kind).to_string()),
-                blocker_reason: coupling_blocker_reason(
-                    coupling,
-                    &source_resolution,
-                    &target_resolution,
-                ),
+                realization_status: Some(if paired_iec {
+                    "planner_managed".to_string()
+                } else {
+                    coupling_realization_status(kind).to_string()
+                }),
+                blocker_reason: if paired_iec {
+                    None
+                } else {
+                    coupling_blocker_reason(coupling, &source_resolution, &target_resolution)
+                },
             }
         })
         .collect()
@@ -2565,6 +2573,7 @@ fn coupling_endpoint_resolution(
     endpoint: &fullmag_authoring::SceneCouplingEndpoint,
     execution_plan: Option<&fullmag_ir::ExecutionPlanIR>,
     fem_mesh: Option<&fullmag_runner::FemMeshPayload>,
+    paired_iec: bool,
 ) -> CouplingEndpointResolutionResource {
     match endpoint {
         fullmag_authoring::SceneCouplingEndpoint::Object { object } => {
@@ -2596,6 +2605,22 @@ fn coupling_endpoint_resolution(
             }
         }
         fullmag_authoring::SceneCouplingEndpoint::Surface { object, selector } => {
+            if paired_iec {
+                // Both faces are resolved together by the FDM layer or FEM certificate
+                // planner. A standalone FEM surface preview cannot establish this pair.
+                return CouplingEndpointResolutionResource {
+                    status: "planner_managed".to_string(),
+                    object_id: object.clone(),
+                    region_id: None,
+                    selector: Some(selector.clone()),
+                    tolerance: None,
+                    resolved_face_count: None,
+                    boundary_face_indices: None,
+                    boundary_marker_ids: None,
+                    area: None,
+                    reason: None,
+                };
+            }
             let resolved = match execution_plan {
                 Some(fullmag_ir::ExecutionPlanIR {
                     backend_plan: fullmag_ir::BackendPlanIR::Fem(plan),
@@ -2776,7 +2801,7 @@ fn coupling_blocker_reason(
                 .to_string(),
         ),
         fullmag_authoring::SceneCouplingKind::InterlayerExchange => Some(
-            "Interlayer exchange runtime operator is not available for the selected backend; solver start remains blocked."
+            "Interlayer exchange requires a valid binding and two supported facing surfaces."
                 .to_string(),
         ),
         fullmag_authoring::SceneCouplingKind::Exchange

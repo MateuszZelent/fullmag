@@ -2,6 +2,8 @@
 
 **Stan na 25 grudnia 2026 r.** Dokumentacja i wzorce dla rewizji `63a6e201ceef94d136b14bcde331691c1bfe5803`. Raport PDF można czytać samodzielnie.
 
+**Aktualny zakres.** [Stałe sprzężenie i fizyczna przekładka](#wdrożenie-a-i-b) oraz [zależność J₁ i J₂ od grubości Ru](#etap-c-zależność-j₁-i-j₂-od-grubości-ru) mają osobne procedury i wyniki poniżej. PDF i pierwotne wzorce opisują stan przed tymi wdrożeniami.
+
 ## Od czego zacząć
 
 **Po wdrożeniu** zobacz [instrukcję dla A i B](#wdrożenie-a-i-b) oraz [wyniki pomiarów](#wyniki-czterech-ścieżek). Pozostałe materiały poniżej są archiwalnym punktem odniesienia.
@@ -142,3 +144,95 @@ Pełny przebieg obejmował **60 testów**, w tym 7 prób integracyjnych. Można 
 **Zakres fizyczny.** NM ma względną przenikalność 1 i nie ma własnej magnetyzacji ani dynamiki LLG. FDM uwzględnia rzeczywistą odległość w przesuniętym jądrze magnetostatyki. FEM ma certyfikowaną objętość NM. Etapy C i D, czyli kalibracja zależności od grubości i opis elektronowy, pozostają oddzielnymi zadaniami. Nie kwalifikowano importu dowolnej siatki JSON bez certyfikatu v3. Próba takiego importu została odrzucona przez planer.
 
 Dokładne porównanie wektorów można powtórzyć w usłudze `backend` zarządzanego środowiska DEV. Ustaw ścieżkę importu pakietu Python Fullmag tej samej wersji i użyj Gmsh 4.15.2. Uruchom `python3 -B /opt/fullmag/source/docs/validation/rkky/sprawdz_parytet.py` z włączonymi asercjami. Skrypt tworzy tymczasowe pliki, używa jednej siatki FEM dla czterech przebiegów, wymaga GPU i na końcu wypisuje tabelę JSON. Liczba wektorów w pliku może obejmować węzły poza obszarem magnetycznym.
+
+## Etap C. Zależność J₁ i J₂ od grubości Ru
+
+Wersja `iec_table.v1` obsługuje jedną nieruchomą, jednorodną przekładkę Ru na parę powierzchni. W [przykładzie](study_ru.py) dwie warstwy permaloju o grubości 30 nm rozdziela 0,49 nm Ru. Po wczytaniu [tabeli w SI](ru-py-2007.json) wystarczy przekazać ją jako jedyne źródło współczynników.
+
+```python
+study.couplings.interlayer_exchange(
+    lo, hi, surface_selector="auto_facing", coupling_id="iec_ru",
+    spacer="ru", spacer_material="Ru", spacer_thickness_m=d, law=table,
+)
+```
+
+Przy skanowaniu grubości przesuń górny FM i odpowiednio zmień wysokość oraz położenie obiektu Ru. W FEM odtwórz też siatkę. Opcjonalne `spacer_thickness_m` sprawdza zgodność deklaracji z geometrią. Planer korzysta z rzeczywistej odległości między powierzchniami, a w FEM dodatkowo wymaga potwierdzonej objętości NM. Ru nie ma tu magnetyzacji ani równania LLG. Nie dodawaj jednocześnie stałych `J1`, `J2` ani drugiego sprzężenia na tej samej parze.
+
+W Control Room otwórz [przykład dynamiki](../../../examples/rkky_ru.py) z katalogu `examples` pełnej kopii repozytorium. Skrypt odczytuje tę samą tabelę JSON i wykonuje 10 ps ewolucji dwóch makrospinów przy 1 nm Ru. W drzewie modelu wybierz `Couplings → iec_ru`. Status `planner managed` oznacza, że planer rozpatruje obie powierzchnie razem. Przed uruchomieniem sprawdza ich geometrię, przekładkę i zakres tabeli. Sam status w edytorze nie potwierdza jeszcze poprawnego wykonania obliczeń. Zmianę grubości wprowadzaj w zmiennej `d` na początku skryptu.
+
+### Jak czytać serię Py/Ru/Py
+
+![Dwa zakresy grubości Ru i odczytane współczynniki J₁, J₂ wraz z granicami odczytu](ru-py-2007.png)
+
+[Skrypt odtwarzający wykres](plot_ru.py) wymaga Matplotlib. Wygeneruj wykres w katalogu roboczym z kopią tabeli JSON.
+
+[Belmeguenai i in., Physical Review B 76, 104414 (2007)](https://doi.org/10.1103/PhysRevB.76.104414), [rys. 1(b), strona 3 PDF](https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf#page=3). Badano stos Si/Ta/Ni₈₁Fe₁₉(30 nm)/Ru(d)/Ni₈₁Fe₁₉(30 nm)/Ta otrzymany przez rozpylanie magnetronowe DC. Opis pomiarów podaje temperaturę pokojową. W tej serii nie przypisujemy jej dokładnej wartości w kelwinach.
+
+- [Odczyt wykresu](ru-fig1b.csv) zawiera środki 27 kwadratów J₁ i 27 kół J₂, współrzędne w PDF, indeksy operatorów rysowania i widoczne końce słupków. Użyto wartości z dopasowań VSM/MOKE. Gwiazdki oznaczające efektywne sprzężenie z FMR oraz parametry symulacji z innych rysunków pozostają poza tabelą.
+- Po sparowaniu znaczników uśredniono ich odcięte, przeliczono Å na nm i zaokrąglono do 0,01 nm. Wartości J zaokrąglono do 1 µJ/m². Plik JSON zawiera metry oraz J/m². Dla 0,49 nm odczytano **−377 i −513 µJ/m²**. Drobne różnice względem parametrów podanych przy innych rysunkach są możliwe.
+- Dla dwóch rozróżnialnych końców słupka przyjęto większą odległość od zaokrąglonego J, dodano 1 µJ/m² zapasu na odczyt i zaokrąglono w górę do całkowitej liczby µJ/m². Brak lub zlanie końców pozostawia niepewność nieznaną. ±0,005 nm uwzględnia wyłącznie zaokrąglenie odciętej. Są to robocze granice odczytu. Nie określają poziomu ufności, rozrzutu między próbkami ani tolerancji technologicznej.
+- Zatwierdzony zakres wejścia to **0,43–2,79 nm**. Dla innego stosu, tekstury, procesu lub temperatury dostarcz własną serię. Identyfikator i opis stosu służą do kontroli pochodzenia. Solver nie rozpoznaje zgodności mikrostruktury próbki z publikacją.
+
+### Rozwiązywanie tabeli i zapis w wynikach
+
+Dla $c=\mathbf m_1\cdot\mathbf m_2$ energia na jednostkę pola powierzchni wynosi $-J_1(d)c-J_2(d)c^2$. Waga górnego węzła to $u=(d-d_k)/(d_{k+1}-d_k)$. Oba współczynniki są interpolowane osobno z wagami $1-u,u$. Znaki są zachowane. Pochodna po $c$ wynosi $-J_1-2J_2c$. Planer przekazuje jedną parę liczb do tego samego operatora, którego używają etapy A i B. Brak sortowania, automatycznego wyboru materiału i ekstrapolacji. Jedynie różnice w granicach błędu arytmetyki zmiennoprzecinkowej są utożsamiane z węzłem.
+
+Pola identyfikujące serię to `version`, `series_id`, `material`, `stack`, `source`, `conditions`, `interpolation`, `thickness_unit` i `energy_unit`. Wymagane są co najmniej dwa punkty `d_m, j1, j2` uporządkowane według ściśle rosnącej dodatniej grubości. Opcjonalne `temperature_k` opisuje warunki serii. Prawo nie interpoluje w temperaturze. W metadanych etapu odczytaj `metadata.json → execution_provenance → iec_tables → <coupling_id> → table`. Znajdziesz tam m.in. `series_id`, `law_sha256`, `thickness_m`, `bracket_m`, `weights`, `j1_j_per_m2`, `j2_j_per_m2` i granice wraz ze znakami. Skrót pochodzi z serializacji całej zweryfikowanej struktury, w tym niewykorzystanych węzłów. Suma pliku JSON obejmuje również jego formatowanie.
+
+Przedział niepewności bierze pod uwagę końce $d\pm\Delta d$ i wszystkie węzły wewnątrz tego odcinka. Wyznacza obwiednię interpolowanych $J_b\pm\Delta J_b$. Jeśli obejmuje zero, znak ma status `indeterminate`. Bez kompletnych wartości `thickness_uncertainty_m` i odpowiednich `j1_error` lub `j2_error`, a także przy wyjściu samego przedziału poza dziedzinę, status to `unknown`. Brak niepewności nie oznacza zera. Grubość nominalna poza zakresem powoduje błąd.
+
+### Sprawdzian danych C04
+
+Wartości w pominiętych punktach obliczono wyłącznie z sąsiadów po obu stronach wyłączonego bloku. Próby powtórzono dla każdego położenia bloku wewnątrz tabeli. Błędy i trafność znaków dotyczą danych wejściowych. Osobno mierzymy błąd operatora numerycznego.
+
+| Liczba wyłączonych punktów naraz | Składnik | Prognozy | Średni błąd bezwzględny [µJ/m²] | Maksimum [µJ/m²] | Trafne znaki rozstrzygniętych znaczników |
+|---|---|---:|---:|---:|---:|
+| 1 | J₁ | 25 | 23,23 | 94,00 | 23/23 |
+| 1 | J₂ | 25 | 10,86 | 63,00 | 18/18 |
+| 2 | J₁ | 48 | 38,51 | 149,67 | 45/45 |
+| 2 | J₂ | 48 | 17,90 | 82,00 | 35/35 |
+
+W drugim sprawdzianie 24 bloki zachodzą na siebie. Znak uznano za rozstrzygnięty, gdy znana granica odczytu obserwowanego znacznika była mniejsza od jego modułu. Wszystkie takie odłożone znaczniki są ujemne. Jedyny dodatni J₁ leży na lewym końcu serii. Nominalne zero interpolacji **około 0,456 nm** wypada między 0,43 a 0,46 nm. Niepewność prawego znacznika obejmuje zero. Te próby nie potwierdzają niezależnie położenia zera ani dodatniej gałęzi.
+
+Dla dwóch równoważnych makrospinów bez anizotropii i pola rozmagnesowania w minimum niekolinearnym $c=-J_1/(2J_2)$ przy $J_2<0$ i $|c|<1$. Z tabeli dla 0,49 nm otrzymujemy $M_r/M_s=\sqrt{(1+c)/2}=0{,}562385$. Pozwala to odnieść skalę remanencji do zakresu 55–60% na rys. 1(a) tej samej pracy. Dane o sprzężeniu pochodzą z dopasowań do pętli. Wymagana do pełnej walidacji materiałowej niezależna seria z obiema gałęziami, pętlami i modami nadal pozostaje do pozyskania.
+
+### Jak powtórzyć próby
+
+1. Opcjonalnie zapisz lokalnie artykuł z podanego adresu. Uruchom `python verify_fig1b.py /ścieżka/Belmeguenai-PRB07.pdf` z pakietem `pypdf` 6.3.0. Skrypt sprawdza wersję dokumentu po SHA-256 i porównuje pozycje znaczników oraz słupki z CSV.
+2. W katalogu tego pliku wykonaj `python check_ru.py` bez opcji `-O`. Skrypt odbudowuje węzły z CSV, porównuje je z JSON i wypisuje wszystkie prognozy pominiętych bloków. Wystarcza biblioteka standardowa.
+3. W zarejestrowanym, czystym worktree z gotowym backendem Docker DEV oraz GPU uruchom `just verify-rkky-c "$(git rev-parse HEAD)"`. Polecenie obejmuje także regresje A/B i zapisuje raport w `artifacts/qualification/rkky/`. Wymagane jest rzeczywiste wykonanie CUDA.
+4. W kontenerze tego samego backendu z aktualnym pakietem, z katalogu `/opt/fullmag/source`, uruchom `python3 -B docs/validation/rkky/check_cli_c.py` z `PYTHONPATH=/opt/fullmag/source/packages/fullmag-py/src:/opt/fullmag/package`. Dla FEM wszystkie próby korzystają z jednej siatki. W osobnym katalogu można uruchomić `study_ru.py` przez CLI Fullmag z sąsiednim plikiem JSON.
+
+**Granice wydania.** C01 i C02 dotyczą stałej przestrzennie grubości. C03 wymaga osobnego rozszerzenia dla lokalnych map i dla współczynników na parę komórek lub punkt kwadratury. C04 obejmuje tu sprawdzian wewnętrzny jednej serii. Obliczanie sprzężenia ze struktury elektronowej należy do etapu D. Weryfikacja opisana tutaj nie zmienia rejestru kwalifikacji wydawniczej MTJ.
+
+### Wyniki weryfikacji etapu C
+
+Pakiet CLI, biblioteki natywne i testy pochodzą z [tej samej czystej rewizji `7aae224964579cd9486d9592ec3ee6bbfeff0aa9`](https://github.com/MateuszZelent/fullmag/commit/7aae224964579cd9486d9592ec3ee6bbfeff0aa9). Procesor AMD Ryzen Threadripper 3960X 24-Core Processor. Karta i wersja sterownika NVIDIA GeForce RTX 4080 SUPER, 617.42. Pełny przebieg obejmował **68 zaliczonych testów**, w tym regresje A/B i siedem prób integracyjnych. Wszystkie cztery ścieżki pracowały w FP64. Testy CUDA wymagały urządzenia i odrzucały przełączenie na CPU.
+
+#### Energia, pole i moment
+
+Dla każdej ścieżki sprawdzono 7 grubości syntetycznych (C01), zmianę tabeli przy ustalonej szczelinie (C02) oraz 27 grubości z publikacji i środek pierwszego przedziału (C04). Od wyniku z IEC odejmujemy energię identycznego układu bez IEC i dzielimy przez pole powierzchni. Z otrzymanej gęstości $e$ wyznaczamy $J_1=[e(180°)-e(0°)]/2$ i $J_2=e(90°)-[e(0°)+e(180°)]/2$. Przy 60° porównujemy maksimum pola i momentu z rozwiązaniem analitycznym i ze stałymi. W tym teście pojedynczy pryzmat P1 przez grubość warstwy daje węzłowi powierzchniowemu połowę masy. W tabeli korygujemy czynnik dwa wyłącznie przy porównaniu maksimum z modelem jednorodnym.
+
+| Ścieżka | Maks. błąd energii na powierzchnię [J/m²] | Maks. błąd pola [A/m] | Maks. błąd momentu [A/m] | Maks. błąd odtworzenia J₁ lub J₂ [J/m²] | Mr/Ms przy 0,49 nm |
+|---|---:|---:|---:|---:|---:|
+| FDM CPU | 2,490e-18 | 9,913e-10 | 8,586e-10 | 1,491e-18 | 0,5623849243 |
+| FDM GPU | 2,490e-18 | 9,895e-10 | 8,567e-10 | 1,491e-18 | 0,5623849243 |
+| FEM CPU | 2,500e-18 | 1,579e-09 | 8,658e-10 | 1,465e-18 | 0,5623850409 |
+| FEM GPU | 2,490e-18 | 9,968e-10 | 8,622e-10 | 1,491e-18 | 0,5623860099 |
+
+Maksima obejmują C01, C02 i numeryczną część C04. Próg znormalizowany wynosił 10⁻⁸, przy skalach 10⁻³ J/m² i 10⁶ A/m. Dopuszczalna bezwzględna różnica remanencji względem 0,5623849243 wynosiła 0,001. Przykład CLI z dwiema warstwami Py zakończył relaksację po 7 krokach. Próg 0,1 A/m odpowiada wartości `tolT = 4e-7 * pi * 0.1` w teslach w publicznym API.
+
+#### Dynamika i widma
+
+Dla szczeliny 1 nm wyznaczono niezależnie J₁ = −57,421053 µJ/m² i J₂ = −33,263158 µJ/m² z punktów 0,93 i 1,12 nm. Wykonano 12 przebiegów RK4, po jednym i dwóch krokach z tabelą oraz po dwóch krokach ze stałymi na każdej ścieżce. Krok czasu wynosił 10⁻¹⁴ s. Porównano normy różnic całych wektorów magnetyzacji, po 200 w FDM i 6424 w FEM. Największa różnica CPU/GPU wyniosła **3,439e-13**, a tabela/stałe **2,221e-16**, przy progu 10⁻⁸. Stan początkowy był identyczny w obrębie każdego porównania. Wszystkie przebiegi z tą serią zachowały ten sam skrót tabeli.
+
+| Urządzenie | FDM w fazie [GHz] | FDM w przeciwfazie [GHz] | FEM z tabelą [GHz] | FEM ze stałymi [GHz] |
+|---|---:|---:|---:|---:|
+| CPU | 8,400000000 | 4,929473698 | 1,696505146 | 1,696505145 |
+| GPU | 8,400000000 | 4,929473698 | 1,696505153 | 1,696505080 |
+
+Są to dwa różne wzorce numeryczne. W FDM użyto równych warstw 2 nm o $M_s=10^6$ A/m, pola 0,3 T, zerowego tłumienia i początkowej amplitudy 5 × 10⁻⁵. Częstotliwości z fazy po 128 krokach porównano z 28 GHz/T pomnożonymi przez $B$ lub $B+2(J_1+2J_2)/(M_s t)$. Maksymalny błąd względny wyniósł 2,769e-09 przy progu 0,005. W FEM użyto współosiowego stożka z dwiema warstwami pryzmatów w Ru, polem rozmagnesowania i wymianą z warstwą przypinającą. Po relaksacji wyszukano mod najbliższy 0,6 GHz. Różnica względna CPU/GPU z tabelą wyniosła 4,169e-09, a największa różnica tabela/stałe 4,308e-08 przy progu 10⁻⁴. Te geometrie służą sprawdzeniu przeniesienia współczynników i dynamiki. Nie są odtworzeniem próbki z publikacji.
+
+- [Macierz pomiarów](Macierz-C.csv) zawiera osobne maksima dla C01, C02 i C04.
+- [Raport testów natywnych](wyniki-c.json) zawiera kontrolę wersji, nazwy prób, czasy i obserwacje.
+- [Wyniki CLI](wyniki-c-cli.json) zawierają skróty skryptów, wektorów, informacje o wykonaniu, wyniki widm i podsumowanie sprawdzianu danych. Widma można powtórzyć przez `python3 -B docs/validation/rkky/check_spectrum_c.py` w tym samym kontenerze co `check_cli_c.py`.
