@@ -4554,6 +4554,14 @@ pub fn study_magnetization_layout_for_plan(
                 message: "study magnetization input requires native FEM H1/P1 or H1/P2".into(),
             });
         }
+        if response.dg0_material.is_some()
+            && (!matches!(response.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided)
+                || response.equilibrium_provenance.is_some())
+        {
+            return Err(RunError {
+                message: "Mapped DG0 requires a provided PG-BB handoff without periodic provenance".into(),
+            });
+        }
         if !response.supports_accepted_equilibrium() {
             return Err(RunError {
                 message: "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.".into(),
@@ -4821,6 +4829,16 @@ pub fn materialize_study_magnetization_input_with_overlay(
             response.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
         }
         _ => unreachable!("accepted layout was validated above"),
+    }
+    if let BackendPlanIR::FemFrequencyResponse(response) = &mut materialized.backend_plan {
+        if response.dg0_material.is_some() {
+            // The immutable predecessor layout was checked above, including the
+            // producer, geometry, material, field and exact basis numbering.
+            let binding = frequency_response::mapped_dg0_handoff_sha256(response)?;
+            if let Some(data) = response.dg0_material.as_mut() {
+                data.handoff_sha256 = Some(binding);
+            }
+        }
     }
     Ok(materialized)
 }
@@ -10395,7 +10413,7 @@ mod tests {
         problem
     }
 
-    fn fem_frequency_response_plan_and_input_layout(
+    pub(crate) fn fem_frequency_response_plan_and_input_layout(
     ) -> (fullmag_ir::ExecutionPlanIR, serde_json::Value) {
         let plan = fullmag_plan::plan(&fem_frequency_response_air_support_problem())
             .expect("provided FEM frequency-response fixture should plan");

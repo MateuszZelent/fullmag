@@ -3672,7 +3672,8 @@ static int solve_open_cpu_response(
         return FULLMAG_FEM_ERR_INVALID;
     }
     const fullmag::fem::frequency_domain::AppliedFieldProjection projection{
-        field_norm_sq_a2_m, excitation_phase_rad};
+        field_norm_sq_a2_m, excitation_phase_rad, true,
+        node_moments_am2, node_moments_am2 ? row_count : 0u};
     const DrivenResponseP1CpuRows rows{
         exchange_row_scale, internal_longitudinal_a_per_m, row_count, &projection,
         node_volumes_m3, node_moments_am2};

@@ -111,7 +111,11 @@ fn mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity() 
         // The scalar-template path cannot be used for a DG0 solve.
         assert!(super::open_p2::assemble(&plan, &(0..n).collect::<Vec<_>>()).is_none());
         assert!(super::build_native_production_payload(&plan).is_none());
-        let demag = super::frequency_response_demag_backend_plan_for_lane(&plan, false).unwrap();
+        let mut demag = super::frequency_response_demag_backend_plan_for_lane(&plan, false).unwrap();
+        assert!(crate::artifacts::bind_mapped_dg0_layout(
+            &BackendPlanIR::Fem(demag.clone()), &mut serde_json::json!({}),
+        ).is_err());
+        demag.relaxation = Some(dg0_pg_bb_control());
         assert_eq!(demag.ms_element_field.as_deref().unwrap(), &[4e5, 8e5]);
         assert_eq!(demag.a_element_field.as_deref().unwrap(), &[7e-12, 22e-12]);
         assert_eq!(demag.mesh, plan.mesh);
@@ -153,7 +157,7 @@ fn mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity() 
             &BackendPlanIR::Fem(stale), &mut source,
         ).is_err());
         assert!(super::validate_mapped_response_scope(&plan, Some(false)).unwrap_err()
-            .message.contains("qualified two-material equilibrium"));
+            .message.contains("shared airbox"));
         let mut stale = plan.clone();
         stale.dg0_material.as_mut().unwrap().regions[1].material.exchange_stiffness *= 2.;
         assert!(super::build_native_production_cpu_payload(&stale).is_none());
@@ -523,6 +527,415 @@ fn p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode() {
                 assert!((actual - target).norm() <= 2.0e-7 * expected[0].norm(),
                     "P{order}, frequency {index}, component {j}: {actual:?} vs {target:?}");
             }
+        }
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+fn dg0_pg_bb_control() -> fullmag_ir::RelaxationControlIR {
+    fullmag_ir::RelaxationControlIR {
+        algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+        stop: fullmag_ir::RelaxStopIR {
+            torque_tolerance_apm: Some(1.0e-3),
+            energy_tolerance_j: None,
+            max_steps: Some(512),
+            max_relaxation_time_s: None,
+        },
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+struct Dg0Reference {
+    target: fullmag_ir::ExecutionPlanIR,
+    source_layout: serde_json::Value,
+    m0: Vec<[f64; 3]>,
+    expected_by_full_index: Vec<[[f64; 2]; 3]>,
+    chi: [f64; 2],
+    power: f64,
+}
+
+// Same 13-cell geometry as curved_cpu_admission_contract. An independent
+// dense assembly with 14-point Duffy rules solved tangent Newton followed
+// by the 10x10 / 28x28 complex Gilbert system at 14.26 GHz, phase 0.37.
+// Rows are physical vertices 3..7 then 34,35,37,45,46,47,56,57,67.
+#[cfg(feature = "fem-gpu")]
+fn dg0_reference(order: u32) -> Dg0Reference {
+    use fullmag_ir::{BackendPlanIR, FemFacetRoleIR, FemFrequencyResponseDg0IR, FemRegionMaterialIR};
+    let (reference, chi, power) = match order {
+        1 => (
+            vec![
+                ([6.82323293047316870e-01, 7.25415507656904879e-01, -9.05939568400698919e-02], [[2.12222214515185390e-06, -1.62770555620413741e-06], [-1.51649469504754727e-06, 1.86007640508543857e-06], [3.84079518907969643e-06, 2.63490924539772426e-06]]),
+                ([6.82418301189526399e-01, 7.25526042845675123e-01, -8.89787803596828464e-02], [[2.12597864337882975e-06, -1.64490202715028775e-06], [-1.52891284840752630e-06, 1.86948331573747261e-06], [3.83845051638321151e-06, 2.62812756363506339e-06]]),
+                ([6.82564147228093110e-01, 7.25377108446859320e-01, -8.90743254819221508e-02], [[2.12627788958328385e-06, -1.64423760436284954e-06], [-1.52946860299494942e-06, 1.86986677122971061e-06], [3.83813786882972497e-06, 2.62770346187672909e-06]]),
+                ([6.82535173027350006e-01, 7.25372611539989665e-01, -8.93325920825132763e-02], [[2.12616229006840709e-06, -1.64345077484954140e-06], [-1.52785390719529234e-06, 1.87016981910128354e-06], [3.83865686451256716e-06, 2.62901815850115399e-06]]),
+                ([6.82419049991552673e-01, 7.25452636733872391e-01, -8.95695934148363071e-02], [[2.12591692684676405e-06, -1.64067183698384119e-06], [-1.52580277003139227e-06, 1.86806231450351730e-06], [3.83912166857789548e-06, 2.62996633473977134e-06]]),
+            ],
+            [1.98194269963513348e+00, -3.29750671541366933e-02],
+            3.81020301802962513e+03,
+        ),
+        2 => (
+            vec![
+                ([6.86322300290183041e-01, 7.22168088332220237e-01, -8.62261695715319798e-02], [[2.06046076196434349e-06, -1.59086683657392376e-06], [-1.50125865380097529e-06, 1.82487885381514209e-06], [3.82690173228248007e-06, 2.62126785508299797e-06]]),
+                ([6.82403565410931057e-01, 7.25561973456279707e-01, -8.87986294301786327e-02], [[2.12543214766914994e-06, -1.64599970301671183e-06], [-1.52920966672532958e-06, 1.86975493109875045e-06], [3.83864136392791717e-06, 2.62827267922182649e-06]]),
+                ([6.82672580383928085e-01, 7.25282762372210010e-01, -8.90115868732022641e-02], [[2.12619325360649598e-06, -1.64470103763038940e-06], [-1.53026687238660583e-06, 1.87051525423952333e-06], [3.83790091226936246e-06, 2.62730030493751435e-06]]),
+                ([6.82361197119627172e-01, 7.25526683299859920e-01, -8.94104495312174480e-02], [[2.12850904289930082e-06, -1.64558710170614942e-06], [-1.52877114313422647e-06, 1.87172815977918157e-06], [3.83901124968803856e-06, 2.62949062834795507e-06]]),
+                ([6.82301422125024759e-01, 7.25541565287621815e-01, -8.97452305482384777e-02], [[2.12745514388342146e-06, -1.64107887624982567e-06], [-1.52574457193251473e-06, 1.86865644213088752e-06], [3.83947495733088404e-06, 2.63052941623405938e-06]]),
+                ([6.81091874813203546e-01, 7.26506122120008757e-01, -9.11192218227456496e-02], [[2.13948259553395695e-06, -1.64301912326923535e-06], [-1.52382821437654128e-06, 1.87081125061082075e-06], [3.84236913260475282e-06, 2.63510648000754133e-06]]),
+                ([6.81479938037751087e-01, 7.26157905588038832e-01, -9.09933525267416082e-02], [[2.13912372511288659e-06, -1.64150047001397550e-06], [-1.52593898819528392e-06, 1.87074052416504435e-06], [3.84310759205430932e-06, 2.63539451699859786e-06]]),
+                ([6.82706086663920297e-01, 7.25167625174904740e-01, -8.96901033014494697e-02], [[2.11692764631013066e-06, -1.62690614286752086e-06], [-1.51823177770308785e-06, 1.85711156897857357e-06], [3.83840405784734229e-06, 2.63148832821827418e-06]]),
+                ([6.82535804449162287e-01, 7.25414239386698356e-01, -8.89890832627957123e-02], [[2.12620555568100136e-06, -1.64547403926924162e-06], [-1.52965947992022593e-06, 1.87059373119917149e-06], [3.83838824606513968e-06, 2.62796708373667027e-06]]),
+                ([6.82470285106893004e-01, 7.25429468161892577e-01, -8.93666418104083482e-02], [[2.12806650076877476e-06, -1.64421737496236770e-06], [-1.52909670386868597e-06, 1.87074024398211090e-06], [3.83913209560226274e-06, 2.62917566144185376e-06]]),
+                ([6.82203395148259228e-01, 7.25660825372021034e-01, -8.95259413163889822e-02], [[2.12957130581192248e-06, -1.64489283871374742e-06], [-1.52835693935619411e-06, 1.87082941455566137e-06], [3.83946833626879464e-06, 2.62980913028433846e-06]]),
+                ([6.82312935743452309e-01, 7.25577865791699139e-01, -8.93634063267201711e-02], [[2.12785830975257761e-06, -1.64476364241289229e-06], [-1.52816075329365751e-06, 1.87051345426281126e-06], [3.83899457634434242e-06, 2.62926023389039979e-06]]),
+                ([6.82254051038175935e-01, 7.25611842531678097e-01, -8.95369410901524915e-02], [[2.12962389276837383e-06, -1.64478050268775826e-06], [-1.52859697613311324e-06, 1.87100139988073221e-06], [3.83949301263791735e-06, 2.62978173313286508e-06]]),
+                ([6.82374583358164588e-01, 7.25497411288236749e-01, -8.95457101196833610e-02], [[2.12898708410858329e-06, -1.64598360279624211e-06], [-1.52857400119903780e-06, 1.87269644335049693e-06], [3.83927039275926423e-06, 2.62948438615665566e-06]]),
+            ],
+            [1.98198627975624930e+00, -3.29779925940474616e-02],
+            3.81054104675675353e+03,
+        ),
+        _ => unreachable!(),
+    };
+    let mut plan = minimal_frequency_response_plan();
+    let h = 12.0e-9;
+    let mut vertices = vec![[0.;3], [1.,0.,0.], [0.,1.,0.], [0.,0.,1.]];
+    let mut cells = Vec::new();
+    let mut inner = [0_u32, 1, 2, 3];
+    for k in 0..4 {
+        let v = vertices.len() as u32;
+        let centre = std::array::from_fn(|axis| {
+            inner.iter().map(|&i| 0.25 * vertices[i as usize][axis]).sum::<f64>()
+        });
+        vertices.push(centre);
+        for i in 0..4 {
+            if i != k {
+                let mut cell = inner;
+                cell[i] = v;
+                cells.push(cell);
+            }
+        }
+        inner[k] = v;
+    }
+    cells.push(inner);
+    let mut edges = std::collections::BTreeSet::new();
+    for cell in &cells {
+        for &a in cell {
+            for &b in cell {
+                if a < b { edges.insert([a,b]); }
+            }
+        }
+    }
+    let map = |[x,y,z]: [f64;3]| [h*x*(1.+0.2*y), h*y, h*z];
+    let points_m = edges.iter().map(|&[a,b]| {
+        map(std::array::from_fn(|j| 0.5*(vertices[a as usize][j]+vertices[b as usize][j])))
+    }).collect();
+    plan.mesh.nodes = vertices.into_iter().map(map).collect();
+    plan.mesh.set_tet4_cells(cells);
+    plan.mesh.element_markers = vec![0; 11];
+    plan.mesh.element_markers.extend([5, 3]);
+    plan.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: edges.into_iter().collect(), points_m,
+    });
+    plan.mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![
+        [1,2,3], [0,3,2], [0,1,3], [0,2,1], [5,6,7], [4,7,6], [4,5,7], [4,6,5],
+        [5,7,3], [4,3,7], [4,5,3],
+    ]);
+    plan.mesh.facets.roles[4..].fill(FemFacetRoleIR::MaterialInterface);
+    plan.mesh.boundary_markers = vec![17,17,17,17,18,18,19,18,18,18,18];
+    plan.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
+    plan.hmax = h;
+    plan.fe_order = order;
+    plan.enable_demag = true;
+    plan.operator.include_demag = true;
+    plan.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+    plan.air_box_config = Some(fullmag_ir::AirBoxConfigIR {
+        factor: 1., grading: 1.4, boundary_marker: 17, bc_kind: Some("robin".into()),
+        robin_beta_mode: Some("dipole".into()), robin_beta_factor: None,
+        shape: None, factor_source: None, boundary_marker_source: None,
+    });
+    plan.demag_solver_policy = Some(fullmag_ir::FemLinearSolverPolicy {
+        solver: "CG".into(), preconditioner: "JACOBI".into(), rtol: 1.0e-14,
+        max_iterations: 500, ..Default::default()
+    });
+    plan.material.saturation_magnetisation = 4e5;
+    plan.material.exchange_stiffness = 7e-12;
+    plan.material.damping = 0.008;
+    let mut regions = Vec::new();
+    for (marker, ms, a) in [(5, 4e5, 7e-12), (3, 8e5, 22e-12)] {
+        let mut material = plan.material.clone();
+        material.name = format!("material-{marker}");
+        material.saturation_magnetisation = ms;
+        material.exchange_stiffness = a;
+        regions.push(FemRegionMaterialIR {
+            object_id: format!("body-{marker}"), element_marker: marker, material,
+        });
+    }
+    plan.dg0_material = Some(FemFrequencyResponseDg0IR::bind(
+        &plan.mesh, regions, plan.material.damping,
+    ).unwrap());
+    let field = 0.7734693876390623 / (crate::MU0 * 2.0_f64.sqrt());
+    plan.external_field = Some([field, field, 0.]);
+    plan.excitation.field_au_per_m = [0.6, -0.05, 1.3];
+    plan.excitation.phase_rad = 0.37;
+    plan.frequencies_hz.values_hz = vec![14.26e9];
+    plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
+        method: None, preconditioner: None, rtol: Some(1.0e-11),
+        max_iterations: Some(512), restart_iterations: Some(32),
+    });
+
+    let mut indices = vec![3usize,4,5,6,7];
+    let n = if order == 2 {
+        let space = crate::native_fem::p2_magnetization_space(&plan.mesh).unwrap();
+        for edge in [[3,4],[3,5],[3,7],[4,5],[4,6],[4,7],[5,6],[5,7],[6,7]] {
+            let at = space.edge_vertices.iter().position(|&e| e == edge).unwrap();
+            indices.push(space.vertex_count + at);
+        }
+        space.active.len()
+    } else {
+        plan.mesh.nodes.len()
+    };
+    assert_eq!(indices.len(), reference.len());
+    let mut m0 = vec![[0.; 3]; n];
+    let mut expected_by_full_index = vec![[[0.; 2]; 3]; n];
+    for (i, (m, q)) in indices.into_iter().zip(reference) {
+        m0[i] = m;
+        expected_by_full_index[i] = q;
+    }
+    plan.equilibrium_magnetization = m0.clone();
+    let mut producer = super::frequency_response_demag_backend_plan_for_lane(&plan, false).unwrap();
+    producer.relaxation = Some(dg0_pg_bb_control());
+    let (mut target, _) = crate::tests::fem_frequency_response_plan_and_input_layout();
+    target.backend_plan = BackendPlanIR::Fem(producer);
+    let source_layout = crate::study_magnetization_layout_for_plan(&target).unwrap();
+    // Authored initial directions are never the evidence of a PG-BB handoff.
+    for v in &mut plan.equilibrium_magnetization {
+        if *v != [0.;3] { *v = [1., 0., 0.]; }
+    }
+    target.backend_plan = BackendPlanIR::FemFrequencyResponse(plan);
+    Dg0Reference { target, source_layout, m0, expected_by_full_index, chi, power }
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf() {
+    use fullmag_ir::BackendPlanIR;
+    for order in [1,2] {
+        let fixture = dg0_reference(order);
+        let mut stale_layout = fixture.source_layout.clone();
+        stale_layout["mapped_dg0_equilibrium"]["producer"] = serde_json::json!("unverified");
+        assert!(crate::materialize_study_magnetization_input(
+            &fixture.target, &stale_layout, &fixture.m0,
+        ).is_err());
+        let mut stale_layout = fixture.source_layout.clone();
+        if order == 2 {
+            stale_layout["p2_magnetization"]["map_sha256"] = serde_json::json!("wrong-map");
+        } else {
+            stale_layout["field_semantics"]["active_node_mask"][3] = serde_json::json!(false);
+        }
+        assert!(crate::materialize_study_magnetization_input(
+            &fixture.target, &stale_layout, &fixture.m0,
+        ).is_err());
+        let BackendPlanIR::FemFrequencyResponse(raw) = &fixture.target.backend_plan else {
+            unreachable!()
+        };
+        let mut unbound = raw.clone();
+        unbound.equilibrium_magnetization = fixture.m0.clone();
+        assert!(super::validate_dg0_response_input(&unbound, Some(false)).is_err());
+
+        let execution = crate::materialize_study_magnetization_input(
+            &fixture.target, &fixture.source_layout, &fixture.m0,
+        ).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(p) = execution.backend_plan else { unreachable!() };
+        super::validate_dg0_response_input(&p, Some(false)).unwrap();
+        // The qualification below uses the internal CPU path. It must not
+        // implicitly admit a public run without a managed native receipt.
+        assert!(super::validate_mapped_response_scope(&p, Some(false)).unwrap_err()
+            .message.contains("qualified two-material equilibrium"));
+        let payload = super::build_native_production_cpu_payload(&p).unwrap();
+        assert!(payload.mapped_exchange_discrepancy(Vec::new()).is_err());
+        let mut missing = vec![[0.;3]; p.equilibrium_magnetization.len()];
+        assert!(payload.mapped_exchange_discrepancy(missing.clone()).unwrap() > 0.003);
+        missing[3][0] = f64::NAN;
+        assert!(payload.mapped_exchange_discrepancy(missing).is_err());
+        assert!(super::validate_dg0_response_input(&p, Some(true)).is_err());
+        let mut stale = p.clone();
+        stale.demag_realization = None;
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+        let mut stale = p.clone();
+        stale.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] += 1e-14;
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+        let mut stale = p.clone();
+        stale.dg0_material.as_mut().unwrap().regions[1].material.cubic_anisotropy_kc1 = Some(42.);
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+        let mut stale = p.clone();
+        stale.equilibrium_magnetization.swap(3, 4);
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+        let mut stale = p.clone();
+        stale.external_field.as_mut().unwrap()[2] = 100.;
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+        let mut stale = p.clone();
+        stale.mesh.element_markers.swap(11, 12);
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+        let mut stale = p.clone();
+        stale.air_box_config.as_mut().unwrap().robin_beta_mode = Some("legacy".into());
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+        let mut stale = p.clone();
+        stale.dg0_material.as_mut().unwrap().regions[1].material.exchange_stiffness *= 2.;
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+        let mut stale = p.clone();
+        stale.excitation.spatial_profile = Some(fullmag_ir::SpatialRfProfileIR::GaussianSpot {
+            center_m: [0.;3], sigma_m: 2e-9, k_src_rad_per_m: [1e8,0.,0.], region_id: None,
+        });
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+        let mut stale = p.clone();
+        stale.equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+        assert!(super::validate_dg0_response_input(&stale, None).is_err());
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response() {
+    use fullmag_ir::{BackendPlanIR, RelaxationAlgorithmIR};
+    for order in [1, 2] {
+        let fixture = dg0_reference(order);
+        let BackendPlanIR::FemFrequencyResponse(raw) = &fixture.target.backend_plan else {
+            unreachable!()
+        };
+        let mut producer = super::frequency_response_demag_backend_plan_for_lane(raw, false).unwrap();
+        let control = dg0_pg_bb_control();
+        let max_steps = control.stop.max_steps.unwrap();
+        let stop = control.stop.torque_tolerance_apm.unwrap();
+        producer.relaxation = Some(control);
+        // Keep the solution in the same basin, but perturb the direction
+        // sufficiently to require real, certified PG-BB descent steps.
+        producer.initial_magnetization.clone_from(&fixture.m0);
+        let (s, c) = 1.0e-4_f64.sin_cos();
+        for m in &mut producer.initial_magnetization {
+            let [x, y, z] = *m;
+            *m = [c*x - s*y, s*x + c*y, z];
+        }
+        let n = fixture.m0.len();
+        let mut backend = super::NativeFemBackend::create(&producer).unwrap();
+        let initial = backend.snapshot_step_stats(n).unwrap();
+        assert!(initial.max_torque_Apm > 1., "P{order} did not start away from equilibrium");
+        let mut accepted = 0;
+        for _ in 0..max_steps {
+            let Some(stats) = backend.relax_step(RelaxationAlgorithmIR::ProjectedGradientBb, n)
+                .unwrap() else { break };
+            assert!(stats.accepted_energy_proof_available);
+            let upper = stats.accepted_energy_delta_upper_j.unwrap();
+            let rhs = stats.armijo_increment_rhs_j.unwrap();
+            assert!(upper.is_finite() && upper <= rhs && rhs < 0.);
+            accepted += 1;
+            if stats.max_torque_Apm <= stop { break; }
+        }
+        assert!(accepted > 0, "P{order} must advance PG-BB");
+        let relaxed = backend.copy_m(n).unwrap();
+        drop(backend);
+        let mut source = fixture.target.clone();
+        source.backend_plan = BackendPlanIR::Fem(producer);
+        let layout = crate::study_magnetization_layout_for_plan(&source).unwrap();
+        let execution = crate::materialize_study_magnetization_input(
+            &fixture.target, &layout, &relaxed,
+        ).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(p) = execution.backend_plan else {
+            unreachable!()
+        };
+        assert_eq!(p.equilibrium_magnetization, relaxed);
+        // A completed relaxation is not the independent fresh stationarity
+        // check. The real response provider must perform that check itself.
+        let identity = super::FrequencyDomainArtifactIdentity::try_new(
+            "session:dg0", "run:dg0", "stage:dg0", "runtime:dg0",
+        ).unwrap();
+        super::validate_frequency_response_artifact_identity(&p, Some(&identity)).unwrap();
+        let limits = super::AcceptedFrequencyResponseArtifactLimits::default();
+        super::preflight_frequency_response_artifact_resources(&p, limits).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let run = super::try_execute_fem_frequency_response_native_production_cpu(
+            &p, Some(&identity), Some(false), root.path(), None, &mut None, &None,
+        ).expect("PG-BB to native response");
+        assert_eq!(run.result.status, crate::types::RunStatus::Completed);
+        let result: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("response/frequency_points/frequency_0000.json")).unwrap(),
+        ).unwrap();
+        let power = result["absorbed_power_density"].as_f64().unwrap();
+        assert!((power/fixture.power - 1.).abs() <= 5e-6);
+        let published = super::collect_publish_accepted_frequency_response_artifacts(
+            &p, &identity, root.path(), &root.path().join("published"), limits,
+        ).unwrap();
+        assert_eq!(published.points.len(), 1);
+        assert!(published.points[0].converged);
+        assert_eq!(published.points[0].frequency_hz, 14.26e9);
+        // This was an independently checked provided state. No periodic
+        // RelaxedInitialState provenance certificate has been issued.
+        assert!(!published.equilibrium_verified);
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn mapped_dg0_response_matches_dense_gilbert_fields_and_absorption() {
+    use fullmag_ir::BackendPlanIR;
+    use num_complex::Complex64 as C;
+    for order in [1,2] {
+        let fixture = dg0_reference(order);
+        let mut nonstationary = fixture.m0.clone();
+        for v in &mut nonstationary {
+            if *v != [0.; 3] { *v = [1., 0., 0.]; }
+        }
+        let error = super::verify_mapped_dg0_equilibrium_handoff(
+            &fixture.target, &fixture.source_layout, &nonstationary,
+        ).unwrap_err();
+        assert!(error.message.contains("max |m x H|"), "{}", error.message);
+        let execution = crate::materialize_study_magnetization_input(
+            &fixture.target, &fixture.source_layout, &fixture.m0,
+        ).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(mut p) = execution.backend_plan else {
+            unreachable!()
+        };
+        let descriptor = frequency_response_input_descriptor(&p).unwrap();
+        let n = descriptor.native_node_count as usize;
+        assert_eq!(n, if order == 1 { 5 } else { 14 });
+
+        // Exercise the real CPU solver before enabling its public scope.
+        // Zero extra phase and a quadrature shift must differ by exactly i.
+        for shift in [0., std::f64::consts::FRAC_PI_2] {
+            p.excitation.phase_rad = 0.37 + shift;
+            let root = tempfile::tempdir().unwrap();
+            let run = super::try_execute_fem_frequency_response_native_production_cpu(
+                &p, None, Some(false), root.path(), None, &mut None, &None,
+            ).expect("mapped two-material native RF");
+            assert_eq!(run.result.status, crate::types::RunStatus::Completed);
+            assert_eq!(run.provenance.execution_engine, "native_fem.frequency_domain.production_cpu");
+            let point: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.path().join("response/frequency_points/frequency_0000.json")).unwrap(),
+            ).unwrap();
+            let residual = point["relative_residual_l2_norm"].as_f64().unwrap();
+            assert!((0.0..=1.0e-11).contains(&residual), "P{order} residual {residual}");
+            let measured = &point["susceptibility_tensor"][0];
+            assert_eq!(point["susceptibility_tensor_provenance"]["ms_source"], "per_node_field");
+            assert_eq!(point["absorbed_power_density_provenance"]["volume_weighted"], true);
+            let chi = C::new(measured[0].as_f64().unwrap(), measured[1].as_f64().unwrap());
+            let expected = C::new(fixture.chi[0], fixture.chi[1]);
+            assert!((chi-expected).norm() <= 2e-7*expected.norm(), "P{order} {chi} vs {expected}");
+            let power = point["absorbed_power_density"].as_f64().unwrap();
+            assert!(power > 0. && (power/fixture.power - 1.).abs() <= 5e-6);
+            let raw = std::fs::read(root.path().join(
+                "response/field_payloads.zarr/frequency_0000/vector_xyz_complex/0.0.0",
+            )).unwrap();
+            assert_eq!(raw.len(), n*3*16);
+            let mut norm = 0.;
+            let mut error = 0.;
+            for (j, bytes) in raw.chunks_exact(16).enumerate() {
+                let read = |b: &[u8]| f64::from_le_bytes(b.try_into().unwrap());
+                let measured = C::new(read(&bytes[..8]), read(&bytes[8..]));
+                let i = descriptor.magnetic_node_indices[j/3] as usize;
+                let [re, im] = fixture.expected_by_full_index[i][j%3];
+                let expected = C::new(re, im) * C::from_polar(1., shift);
+                error += (measured-expected).norm_sqr();
+                norm += expected.norm_sqr();
+            }
+            assert!((error/norm).sqrt() < 2e-7, "P{order} error {}", (error/norm).sqrt());
         }
     }
 }

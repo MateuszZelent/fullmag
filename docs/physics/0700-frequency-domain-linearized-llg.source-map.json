@@ -159,6 +159,80 @@
         "source-cpu-forced-pencil",
         "test-p2-driven-uniform"
       ]
+    },
+    {
+      "id": "mapped-dg0-rf-linear",
+      "symbols": [
+        "q2dg0rf_1",
+        "q2dg0rf_2",
+        "q2dg0rf_3",
+        "q2dg0rf_4",
+        "q2dg0rf_5",
+        "q2dg0rf_6",
+        "q2dg0rf_7",
+        "q2dg0rf_8",
+        "q2dg0rf_9",
+        "q2dg0rf_12"
+      ],
+      "sources": [
+        "q2dg-boundary",
+        "q2dg-snapshot",
+        "q2dg-flow",
+        "q2dg-check"
+      ]
+    },
+    {
+      "id": "mapped-dg0-rf-observables",
+      "symbols": [
+        "q2dg0rf_2",
+        "q2dg0rf_3",
+        "q2dg0rf_4",
+        "q2dg0rf_6",
+        "q2dg0rf_10",
+        "q2dg0rf_11",
+        "q2dg0rf_12",
+        "q2dg0rf_13",
+        "q2dg0rf_14"
+      ],
+      "sources": [
+        "q2dg-proj",
+        "q2dg-check"
+      ]
+    },
+    {
+      "id": "mapped-dg0-rf-transfer-bound",
+      "symbols": [
+        "q2dg0rf_3",
+        "q2dg0rf_6",
+        "q2dg0rf_7",
+        "q2dg0rf_12",
+        "q2dg0rf_15"
+      ],
+      "sources": [
+        "q2dg-split",
+        "q2dg-snapshot",
+        "q2dg-flow"
+      ]
+    },
+    {
+      "id": "mapped-dg0-rf-cartesian-residual",
+      "symbols": [
+        "q2dg0rf_1",
+        "q2dg0rf_2",
+        "q2dg0rf_3",
+        "q2dg0rf_4",
+        "q2dg0rf_5",
+        "q2dg0rf_6",
+        "q2dg0rf_10",
+        "q2dg0rf_12",
+        "q2dg0rf_13",
+        "q2dg0rf_14",
+        "q2dg0rf_16"
+      ],
+      "sources": [
+        "q2dg-check",
+        "q2dg-proj"
+      ]
     }
   ],
   "symbols": [
@@ -359,6 +433,102 @@
       "latex": "$z_j$, $\\arg(z_j\\overline{z_1})$",
       "meaning": "Zespolona składowa sygnału sondy i jej faza względem pierwszej sondy",
       "si_unit": "$1$, $\\mathrm{rad}$"
+    },
+    {
+      "id": "q2dg0rf_1",
+      "latex": "L,D,\\lambda_i",
+      "meaning": "Operator pola, krzywizna energii na stycznej i składowa podłużna",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2dg0rf_2",
+      "latex": "\\mathbf H_0,\\mathbf h,\\mathbf H_\\mathrm{ext}",
+      "meaning": "Pole równowagi, wymuszenie i pole przyłożone",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2dg0rf_3",
+      "latex": "\\mathbf m_0,\\delta\\mathbf m,\\mathbf u,U,J,\\alpha",
+      "meaning": "Stan, odpowiedź, współrzędne styczne, ramki, obrót i tłumienie",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2dg0rf_4",
+      "latex": "\\omega",
+      "meaning": "Częstość kołowa",
+      "si_unit": "\\mathrm{rad/s}"
+    },
+    {
+      "id": "q2dg0rf_5",
+      "latex": "\\gamma_0",
+      "meaning": "Współczynnik precesji dla pola H",
+      "si_unit": "\\mathrm{m/(A\\,s)}"
+    },
+    {
+      "id": "q2dg0rf_6",
+      "latex": "W,W_i",
+      "meaning": "Diagonalne momenty sterowań",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "q2dg0rf_7",
+      "latex": "S",
+      "meaning": "Macierz wymiany ważona stałą wymiany",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "q2dg0rf_8",
+      "latex": "Q",
+      "meaning": "Sprzężenie potencjału z magnetyzacją",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "q2dg0rf_9",
+      "latex": "G",
+      "meaning": "Operator Poissona na obszarze z powietrzem",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "q2dg0rf_10",
+      "latex": "V_i",
+      "meaning": "Objętość przypisana współczynnikowi",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2dg0rf_11",
+      "latex": "N,R",
+      "meaning": "Norma wymuszenia do kwadratu i projekcja sygnału",
+      "si_unit": "\\mathrm{A^2\\,m}"
+    },
+    {
+      "id": "q2dg0rf_12",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "q2dg0rf_13",
+      "latex": "\\chi_\\mathrm{proj},\\epsilon_r",
+      "meaning": "Podatność rzutowana i względna norma reszty",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2dg0rf_14",
+      "latex": "p_\\mathrm{abs},p_\\mathrm G",
+      "meaning": "Gęstości mocy absorpcji i strat Gilberta",
+      "si_unit": "\\mathrm{W/m^3}"
+    },
+    {
+      "id": "q2dg0rf_15",
+      "latex": "T_\\mathrm{upper},\\eta_\\mathrm{ex},\\mathbf H_\\mathrm{ex}",
+      "meaning": "Granica momentu, błąd przekazania i pole wymiany",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "q2dg0rf_16",
+      "latex": "r",
+      "meaning": "Kartezjańska reszta równania harmonicznego",
+      "si_unit": "\\mathrm{s^{-1}}"
     }
   ],
   "sources": [
@@ -517,6 +687,48 @@
       "symbol": "p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode",
       "responsibility": "Compare native complex response, residual, power and susceptibility with the uniform analytical solution.",
       "evidence_status": "source_test"
+    },
+    {
+      "id": "q2dg-boundary",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "validate_dg0_response_input",
+      "responsibility": "Warunki wejścia na etapie odpowiedzi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-snapshot",
+      "path": "crates/fullmag-runner/src/frequency_response/accepted_input.rs",
+      "symbol": "mapped_dg0_handoff_sha256",
+      "responsibility": "Wiązanie stanu z mapą i parametrami",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-split",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p1.rs",
+      "symbol": "mapped_exchange_discrepancy",
+      "responsibility": "Kontrola zgodności pól przed liniaryzacją",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-proj",
+      "path": "backends/fem/src/frequency_domain/driven_response_solver.cpp",
+      "symbol": "ResponsePointObservableJson build_response_point_observable_json",
+      "responsibility": "Moc i projekcja z momentami w liczniku",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-check",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "mapped_dg0_response_matches_dense_gilbert_fields_and_absorption",
+      "responsibility": "Odniesienie dla pola zespolonego i mocy",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "q2dg-flow",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response",
+      "responsibility": "Przekazanie relaksacji do RF",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {

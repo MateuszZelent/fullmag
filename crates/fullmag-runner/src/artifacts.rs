@@ -7181,6 +7181,13 @@ pub(crate) fn bind_mapped_dg0_layout(
         }
         BackendPlanIR::Fem(fem) if fem.mesh.quadratic_geometry.is_some()
             && (fem.ms_element_field.is_some() || fem.a_element_field.is_some()) => {
+            if fem.relaxation.as_ref().is_none_or(|control|
+                control.algorithm != fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb)
+                || fem.mfem_device_string.as_deref() != Some("cpu")
+                || fem.precision != fullmag_ir::ExecutionPrecision::Double
+            {
+                return Err(invalid("Mapped DG0 handoff requires a double-precision CPU PG-BB producer".into()));
+            }
             let data = fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(fem)
                 .map_err(invalid)?;
             (data.material_fingerprint, fem.external_field, &fem.demag_realization,
@@ -7189,6 +7196,7 @@ pub(crate) fn bind_mapped_dg0_layout(
         _ => return Ok(()),
     };
     layout["mapped_dg0_equilibrium"] = serde_json::json!({
+        "producer": "fem_cpu_pg_bb_v1",
         "material_fingerprint": identity,
         "external_field": field,
         "demag_realization": demag,

@@ -6,6 +6,7 @@ mod p2_tests;
 #[cfg(all(test, feature = "fem-gpu"))]
 mod rf_observables_tests;
 mod accepted_input;
+pub(crate) use accepted_input::mapped_dg0_handoff_sha256;
 pub use accepted_input::{FrequencyResponseInputDescriptor, frequency_response_input_descriptor};
 mod accepted_artifacts;
 pub use accepted_artifacts::{
@@ -634,16 +635,64 @@ fn materialize_frequency_response_equilibrium_plan<'a>(
     }
 }
 
+/// All DG0 assembly and execution use the same material expansion and
+/// independently verified control order. This does not start a solve.
+fn validate_dg0_response_input(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    resolved_use_gpu: Option<bool>,
+) -> Result<(), RunError> {
+    let invalid = |message: &str| RunError {
+        message: format!("Mapped DG0 RF: {message}. fallback=none"),
+    };
+    let data = plan.dg0_material.as_ref().ok_or_else(|| invalid("missing cell material"))?;
+    if plan.requested_device != fullmag_ir::ExecutionDevice::Cpu || resolved_use_gpu == Some(true)
+        || plan.precision != fullmag_ir::ExecutionPrecision::Double
+        || plan.equilibrium_mechanics.is_some() || plan.mechanical_damping_policy.is_some()
+        || plan.operator.kind != fullmag_ir::EigenOperatorIR::LinearizedLlg
+        || !plan.enable_exchange || !plan.enable_demag || !plan.operator.include_demag
+        || plan.external_field.is_none_or(|b| b.iter().any(|v| !v.is_finite()))
+        || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+        || !plan.demag_realization.is_some_and(|d| d.is_poisson())
+        || !plan.mesh.element_markers.contains(&0) || data.regions.len() < 2
+        || !matches!(plan.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided)
+        || plan.equilibrium_provenance.is_some()
+        || !matches!(plan.damping_policy, fullmag_ir::EigenDampingPolicyIR::Include)
+        || !plan.material.damping.is_finite() || plan.material.damping <= 0.
+        || !plan.gyromagnetic_ratio.is_finite() || plan.gyromagnetic_ratio <= 0.
+        || !plan.hmax.is_finite() || plan.hmax <= 0.
+    {
+        return Err(invalid("requires CPU linearized LLG, a PG-BB handoff, positive damping, exchange, constant field, multiple materials and shared airbox Poisson"));
+    }
+    if let Some(reason) = production_cpu_frequency_response_rejection_reason(plan) {
+        return Err(invalid(reason));
+    }
+    if let Some(reason) = frequency_response_solver_method_rejection_reason_for_device(plan, Some(false)) {
+        return Err(invalid(&reason));
+    }
+    let h = plan.excitation.field_au_per_m;
+    if plan.excitation.spatial_profile.is_some() || !plan.excitation.phase_rad.is_finite()
+        || !dot3(h,h).is_finite() || dot3(h,h) <= 0.
+        || plan.frequencies_hz.values_hz.is_empty()
+        || plan.frequencies_hz.values_hz.iter().any(|&v| !v.is_finite() || v <= 0.)
+    {
+        return Err(invalid("requires a finite uniform drive and positive frequencies"));
+    }
+    let digest = mapped_dg0_handoff_sha256(plan)?;
+    if data.handoff_sha256.as_ref() != Some(&digest) {
+        return Err(invalid("missing or stale layout-verified PG-BB equilibrium, field or material"));
+    }
+    Ok(())
+}
+
 fn validate_mapped_response_scope(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     resolved_use_gpu: Option<bool>,
 ) -> Result<(), RunError> {
-    if let Some(data) = plan.dg0_material.as_ref() {
-        data.cell_fields(&plan.mesh, plan.material.damping)
-            .map_err(|message| RunError { message })?;
-        // Assembly and auxiliary Poisson operations are distinct from a
-        // certified dynamics run. A provided vector alone carries no evidence
-        // of a stationary state for this particular material realization.
+    if plan.dg0_material.is_some() {
+        validate_dg0_response_input(plan, resolved_use_gpu)?;
+        // Keep public execution closed until the complete native P1/P2
+        // field, phase and absorption qualification has a recorded pass.
+        // The native test and the provider independently validate inputs.
         return Err(RunError {
             message: "DG0 RF requires a qualified two-material equilibrium and driven-response validation. fallback=none".into(),
         });
@@ -2216,6 +2265,9 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     on_step: &mut Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
     fem_mesh_generation_id: &Option<String>,
 ) -> Result<ExecutedRun, RunError> {
+    if plan.dg0_material.is_some() {
+        validate_dg0_response_input(plan, resolved_use_gpu)?;
+    }
     let forced_gpu = plan.requested_device == fullmag_ir::ExecutionDevice::Gpu;
     let requested_gpu = match plan.requested_device {
         fullmag_ir::ExecutionDevice::Gpu => true,
@@ -2394,6 +2446,14 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     } else {
         None
     };
+    if plan.dg0_material.is_some() && (demag_tangent_provider.is_none()
+        || payload.p1_cpu_rows.is_none() || payload.magnetic_moments_am2.is_none()
+        || payload.field_norm_sq_a2_m.is_none() || payload.observable_node_volumes_m3.is_none())
+    {
+        return Err(RunError {
+            message: "DG0 RF requires certified Poisson tangent, exchange rows and both magnetic measures. fallback=none".into(),
+        });
+    }
     // The provider uploaded m0 above. Capture the static demag field before
     // any Krylov application changes the potential or its scratch buffers.
     let static_h_eff_parallel_a_per_m = if payload.p1_cpu_rows.is_some() {
@@ -3016,18 +3076,7 @@ pub fn verify_mapped_dg0_equilibrium_handoff(
     let fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan) = &materialized.backend_plan else {
         return Err(RunError { message: "DG0 handoff requires a FEM frequency response target".into() });
     };
-    if plan.dg0_material.is_none() || plan.requested_device != fullmag_ir::ExecutionDevice::Cpu
-        || !plan.enable_demag || !plan.operator.include_demag
-        || plan.operator.kind != fullmag_ir::EigenOperatorIR::LinearizedLlg
-        || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
-        || !plan.mesh.element_markers.contains(&0)
-        || !plan.demag_realization.is_some_and(|d| d.is_poisson())
-        || plan.external_field.is_none_or(|b| b.iter().any(|v| !v.is_finite()))
-    {
-        return Err(RunError {
-            message: "DG0 handoff requires mapped CPU RF with a fixed field and shared airbox Poisson".into(),
-        });
-    }
+    validate_dg0_response_input(plan, Some(false))?;
     let payload = build_native_production_cpu_payload(plan).ok_or_else(|| RunError {
         message: "Cannot assemble the mapped DG0 RF control measures. fallback=none".into(),
     })?;
@@ -3079,7 +3128,7 @@ impl NativeBackendDemagTangentProvider {
         let upload_start = Instant::now();
         backend.upload_magnetization(&plan.equilibrium_magnetization)?;
         if plan.dg0_material.is_some() {
-            backend.verify_mapped_dg0_stationarity(
+            let (measured, upper) = backend.verify_mapped_dg0_stationarity(
                 &payload.magnetic_node_indices,
                 payload.observable_node_volumes_m3.as_deref().ok_or_else(|| RunError {
                     message: "DG0 RF payload lacks magnetic control volumes".into(),
@@ -3088,6 +3137,17 @@ impl NativeBackendDemagTangentProvider {
                     message: "DG0 RF payload lacks magnetic control moments".into(),
                 })?,
             )?;
+            // The fresh solve also evaluated the actual exchange field on
+            // this state. Account for any mismatch of the RF row action.
+            let field = backend.copy_linearization_field(
+                ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EX,
+                plan.equilibrium_magnetization.len(),
+            )?;
+            let discrepancy = payload.mapped_exchange_discrepancy(field)?;
+            NativeFemBackend::require_mapped_dg0_stationarity(measured, upper + discrepancy)
+                .map_err(|error| RunError {
+                    message: format!("{} Exchange row discrepancy={discrepancy:.8e} A/m", error.message),
+                })?;
         }
         if trace_enabled {
             eprintln!(

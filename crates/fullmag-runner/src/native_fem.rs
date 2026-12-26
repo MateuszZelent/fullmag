@@ -6781,7 +6781,7 @@ impl NativeFemBackend {
         active: &[usize],
         expected_v: &[f64],
         expected_w: &[f64],
-    ) -> Result<(), RunError> {
+    ) -> Result<(f64, f64), RunError> {
         let (volumes, moments) = self.mapped_dg0_measures()?;
         if active.is_empty() || active.len() != expected_v.len() || active.len() != expected_w.len()
             || !self.magnetic_node_mask.iter().enumerate()
@@ -6809,11 +6809,12 @@ impl NativeFemBackend {
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("Mapped DG0 fresh stationarity measurement failed"));
         }
-        Self::require_mapped_dg0_stationarity(measured, upper)
+        Self::require_mapped_dg0_stationarity(measured, upper)?;
+        Ok((measured, upper))
     }
 
     #[cfg(feature = "fem-gpu")]
-    fn require_mapped_dg0_stationarity(measured: f64, upper: f64) -> Result<(), RunError> {
+    pub(crate) fn require_mapped_dg0_stationarity(measured: f64, upper: f64) -> Result<(), RunError> {
         // Independent of the PG-BB stopping tolerance, iteration budget or
         // convergence reason. Never consume a field with unknown residual.
         const HANDOFF_MAX_TORQUE_APM: f64 = 0.003;
@@ -6821,7 +6822,7 @@ impl NativeFemBackend {
             || upper < measured || upper > HANDOFF_MAX_TORQUE_APM
         {
             return Err(RunError { message: format!(
-                "Mapped DG0 equilibrium has max |m x H|={measured:.8e} A/m, Poisson bound={upper:.8e} A/m, required <= {HANDOFF_MAX_TORQUE_APM} A/m. fallback=none"
+                "Mapped DG0 equilibrium has max |m x H|={measured:.8e} A/m, upper bound={upper:.8e} A/m, required <= {HANDOFF_MAX_TORQUE_APM} A/m. fallback=none"
             ) });
         }
         Ok(())

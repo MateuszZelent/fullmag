@@ -233,6 +233,10 @@ struct AppliedFieldProjection {
     double field_norm_sq_a2_m;
     double excitation_phase_rad;
     bool calibrated = true;
+    // Optional, borrowed for this synchronous v3 call only. Use W directly
+    // in the numerator even when a node belongs to two different materials.
+    const double *control_moments_am2 = nullptr;
+    std::uint64_t control_moment_count = 0;
 };
 
 FrequencyDomainStatus solve_driven_frequency_response_with_projection(

@@ -2695,6 +2695,10 @@ pub struct FemEigenPlanIR {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FemFrequencyResponseDg0IR {
+    /// Filled only after exact PG-BB study-layout transfer. The digest
+    /// identifies a state and its space. It does not certify stationarity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_sha256: Option<String>,
     pub topology_fingerprint_v3: String,
     pub material_fingerprint: String,
     pub regions: Vec<FemRegionMaterialIR>,
@@ -2725,6 +2729,7 @@ impl FemFrequencyResponseDg0IR {
         let mut data = Self {
             topology_fingerprint_v3: mesh.mixed_topology_fingerprint_v3()?,
             material_fingerprint: String::new(),
+            handoff_sha256: None,
             regions,
         };
         data.material_fingerprint = data.fingerprint();

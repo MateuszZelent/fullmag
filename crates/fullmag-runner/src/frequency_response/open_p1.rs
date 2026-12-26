@@ -108,6 +108,43 @@ pub(super) fn assemble(
 }
 
 impl NativeProductionCpuPayload {
+    /// Compare the signed RF exchange rows with the freshly assembled
+    /// effective-field contribution on the full PG-BB control order.
+    pub(super) fn mapped_exchange_discrepancy(
+        &self,
+        mut difference: Vec<[f64; 3]>,
+    ) -> Result<f64, RunError> {
+        let invalid = || RunError {
+            message: "Invalid mapped DG0 exchange control, field or scale".into(),
+        };
+        let rows = self.p1_cpu_rows.as_ref().ok_or_else(invalid)?;
+        let m = &self.equilibrium_magnetization;
+        let active = &self.magnetic_node_indices;
+        if active.is_empty() || active.len() != m.len()
+            || rows.exchange_row_scale.len() != active.len()
+            || active.iter().any(|&i| i >= difference.len())
+        {
+            return Err(invalid());
+        }
+        for edge in &self.exchange_edges {
+            let (i, j) = (edge.node_i as usize, edge.node_j as usize);
+            if i >= m.len() || j >= m.len() || i == j { return Err(invalid()); }
+            for k in 0..3 {
+                let term = edge.stiffness * (m[i][k] - m[j][k]);
+                difference[active[i]][k] -= rows.exchange_row_scale[i] * term;
+                difference[active[j]][k] += rows.exchange_row_scale[j] * term;
+            }
+        }
+        let mut maximum = 0.0_f64;
+        for (&i, &v) in active.iter().zip(m) {
+            let delta = difference[i];
+            let error = dot3(v, v).sqrt() * dot3(delta, delta).sqrt();
+            if !error.is_finite() { return Err(invalid()); }
+            maximum = maximum.max(error);
+        }
+        Ok(maximum)
+    }
+
     /// Longitudinal part of the static internal field. Zeeman is already
     /// applied in the native operator. Never use a display field for H_d.
     pub(super) fn internal_longitudinal_field(

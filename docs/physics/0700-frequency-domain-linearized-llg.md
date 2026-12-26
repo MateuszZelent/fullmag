@@ -470,6 +470,140 @@ large periodic-airbox or Schur-reduced workloads from consuming the full
 contraction. A stagnated result is an invalid frequency-response solve and must
 not be promoted to a solved production point.
 
+### Odpowiedź wymuszona w wielomateriałowym FEM ze wspólnym powietrzem
+
+Zakres uzupełnia noty o kwadratowym odwzorowaniu, przekazaniu PG-BB i operatorze RF. W tym teście przyjmujemy FEM CPU w podwójnej precyzji, mapę geometryczną stopnia dwa na siatce Tet4, magnetyzację Bernstein P1 albo P2 oraz potencjał skalarny P2 w całym obszarze z powietrzem. Materiał jest stały na komórce. Pole zewnętrzne jest stałe, a pole efektywne w równowadze może być niejednorodne. Wspólne współczynniki na styku zakładają ciągłość kierunku magnetyzacji. Obowiązują warunek swobodnej wymiany, skalarne dodatnie $M_{s,K}$, $A_K$, jedna stała $\gamma_0$ oraz wspólne tłumienie $\alpha>0$. Uruchomienie produkcyjne pozostaje zamknięte do zaliczenia testów natywnych.
+
+#### Operator w przestrzeni stycznej
+
+Punkt wyjścia stanowi stan $\mathbf m_0$ z relaksacji PG-BB. Powiązanie stanu obejmuje kolejność współczynników, mapę geometrii, własność komórek przez materiały, pole, rząd magnetyzacji i sposób domknięcia Poissona. Po wczytaniu współczynników ponownie obliczamy $\mathbf H_0$. Wymagamy niezależnie $T_\mathrm{upper}\le 0{,}003\,\mathrm{A/m}$ z poprzedniej noty, nawet gdy solver relaksacji zgłosił osiągnięcie innego warunku zakończenia. Próba nie zastępuje testu stabilności minimum.
+
+Przy konwencji $\exp(+i\omega t)$, $\omega=2\pi f$, używamy bazy stycznej $U=\mathrm{diag}(U_i)$ o ortonormalnych kolumnach i dodatniej orientacji względem $\mathbf m_{0,i}$. Operator $J=U^\mathsf T(\mathbf m_0\times)U$ składa się z bloków obrotu o $90^\circ$. Dla stałych na komórce $M_s$ i $A$ macierze $W,S,Q,G$ są identyczne jak w relaksacji. Zapis wektorowy obejmuje trzy składowe magnetyczne na współczynnik aktywny.
+
+```{math}
+:label: mapped-dg0-rf-linear
+
+\begin{aligned}
+L &= -W^{-1}\left(\frac{2}{\mu_0}S+Q^\mathsf T G^{-1}Q\right),\\
+\mathbf H_0 &= \mathbf H_\mathrm{ext} + L\mathbf m_0,\qquad
+\lambda_i=\mathbf m_{0,i}\cdot\mathbf H_{0,i},\\
+D &= \mathrm{diag}(\lambda_i I_2) - U^\mathsf T L U,\\
+\bigl[i\omega(I-\alpha J)-\gamma_0 JD\bigr]\mathbf u
+    &= -\gamma_0 J U^\mathsf T\mathbf h,\qquad
+\delta\mathbf m=U\mathbf u.
+\end{aligned}
+```
+
+$\gamma_0$ ma jednostkę $\mathrm{m/(A\,s)}$, $\mathbf h$ i $\lambda_i$ jednostkę $\mathrm{A/m}$, $\delta\mathbf m$ jest bezwymiarowe. Równanie działa na $\mathbf u$ w przestrzeni stycznej. Poissona rozwiązujemy dla części rzeczywistej i urojonej zaburzenia. Źródło i projektor muszą wykorzystywać te same $M_{s,K}$. Składnik Zeemana w $\lambda_i$ wprowadza natywny operator. Po stronie Rust doliczamy równoległą część wymiany i demagnetyzacji tylko raz. Przy $i\ne j$ i sumach wierszy $S$ równych zero zachodzi $\mathbf m_{0,i}\cdot\mathbf H_{\mathrm{ex},i}=\sum_{j\ne i}S_{ij}\|\mathbf m_{0,i}-\mathbf m_{0,j}\|^2/(\mu_0 W_i)$. Pozwala to uniknąć utraty cyfr przy prawie równoległych kierunkach.
+
+#### Obserwable i bramki pomiarowe
+
+W objętościowym przybliżeniu skupionym używamy oddzielnie $V_i=\int B_i\,\mathrm dV$ i $W_i=\int M_s B_i\,\mathrm dV$. Ich jednostki to $\mathrm{m^3}$ oraz $\mathrm{A\,m^2}$. Iloraz $W_i/V_i$ reprezentuje pole używane tylko w redukcji obserwabli. Wymiana i potencjał nadal korzystają z parametrów komórkowych.
+
+```{math}
+:label: mapped-dg0-rf-observables
+
+\begin{aligned}
+N &= \sum_i V_i\|\mathbf h_i\|^2,\qquad
+R = \sum_i W_i \mathbf h_i^\ast\cdot\delta\mathbf m_i,\\
+\chi_\mathrm{proj} &= R/N,\qquad
+p_\mathrm{abs}=-\frac{\mu_0\omega}{2\sum_i V_i}\operatorname{Im}R.
+\end{aligned}
+```
+
+$\chi_\mathrm{proj}$ jest bezwymiarowe, a $p_\mathrm{abs}$ ma jednostkę $\mathrm{W/m^3}$. Przy dodatnim tłumieniu oczekujemy dodatniej absorpcji dla wzbudzonego modu. W $N$ pozostaje również podłużna składowa pełnego pola pobudzającego. Zmiana wspólnej fazy wymuszenia obraca wszystkie składowe zespolone $\delta\mathbf m$ o tę samą fazę i pozostawia obie obserwable bez zmiany. Odpowiedź testujemy na przestrzennie zmiennym $\mathbf H_0$. Niejednorodny profil RF wymaga osobnego rzutowania na wszystkie współczynniki i jest odrzucany w tej kwalifikacji.
+
+#### Ścieżka danych i walidacja
+
+Python DSL → ProblemIR → wspólne selektory geometrii i materiałów → źródłowy plan PG-BB i docelowy plan RF → kontrola zgodności przekazania → natywne wiersze CPU v3, świeże rozwiązanie statyczne oraz operator styczny Poissona → zespolone składowe pola i projekcja SI. Testy obejmują dwa materiały współdzielące ścianę na zakrzywionej siatce z trzynastoma komórkami, niezależne gęste rozwiązanie operatora stycznego, błędny układ, niezgodne pochodzenie stanu, brak pełnego potencjału i próbę zmiany wymuszenia. Wyniku testu numerycznego w pamięci nie przenosimy na wykonanie natywne bez potwierdzenia.
+
+Główne miejsca w kodzie to `crates/fullmag-ir/src/plan.rs`, `crates/fullmag-runner/src/lib.rs`, `crates/fullmag-runner/src/frequency_response.rs`, `crates/fullmag-runner/src/frequency_response/{open_p1,open_p2,p2_tests}.rs`, `crates/fullmag-runner/src/native_fem/frequency_domain.rs`, `backends/fem/src/api.cpp` i `backends/fem/src/frequency_domain/driven_response_solver.cpp`.
+
+
+#### Kontrola zgodności wymiany po stronie RF
+
+Po świeżym rozwiązaniu stacjonarnym zestawiamy natywne pole wymiany z wartością odtworzoną **ze złożonych wierszy RF** na każdym współczynniku, także na krawędziach P2 i na interfejsie. Na podstawie nierówności trójkąta stosujemy dodatkowy, zachowawczy warunek
+
+```{math}
+:label: mapped-dg0-rf-transfer-bound
+
+\begin{aligned}
+\mathbf H^{\mathrm{RF}}_{\mathrm{ex},i}
+ &= \frac{2}{\mu_0 W_i}\sum_{j\ne i}S_{ij}\bigl(\mathbf m_{0,i}-\mathbf m_{0,j}\bigr),\\
+\eta_\mathrm{ex}&=\max_i\|\mathbf m_{0,i}\|
+    \|\mathbf H^{\mathrm{RF}}_{\mathrm{ex},i}-\mathbf H^{\mathrm{PG}}_{\mathrm{ex},i}\|,\\
+T_\mathrm{upper}+\eta_\mathrm{ex}&\le 0{,}003\ \mathrm{A/m}.
+\end{aligned}
+```
+
+To porównanie chroni również przed poprawnym sumarycznym momentem przy źle przypisanej lokalnej sztywności. Warunek może odrzucić problem o zbyt dużych błędach zaokrąglenia w operatorze wymiany. Żaden składnik oszacowania nie zwiększa dozwolonego progu. Pole stałe i źródło Poissona mają ten sam układ materiałów oraz tożsamość w obu etapach.
+
+
+#### Mały model odniesienia i wynik niezależnego obliczenia
+
+W czworościanie jednostkowym kolejno zastępujemy wierzchołki 0, 1, 2 i 3 barycentrum aktualnego wewnętrznego czworościanu. W każdym podziale zachowujemy trzy pozostałe komórki. Po czwartym podziale razem z ostatnią wewnętrzną komórką otrzymujemy 13 czworościanów. Współrzędne wierzchołków i środków krawędzi wyznaczamy z odwzorowania $F(x,y,z)=h(x(1+0{,}2y),y,z)$ dla $h=12\,\mathrm{nm}$. Materiał 5 zajmuje komórkę $(4,5,7,3)$ z $M_s=400\,\mathrm{kA/m}$ i $A=7\,\mathrm{pJ/m}$, materiał 3 komórkę $(4,5,6,7)$ z $M_s=800\,\mathrm{kA/m}$ i $A=22\,\mathrm{pJ/m}$. Pozostałe jedenaście komórek wypełnia powietrze. Numeracja zaczyna się od zera. Współczynnik Robina na zewnętrznych trójkątach wynosi $4/h$.
+
+Przyjęte wartości to $\mu_0 H_\mathrm{ext}=0{,}7734693876390623\,\mathrm T$ w płaszczyźnie $xy$ pod kątem $45^\circ$, $\gamma_0=2{,}211\cdot10^5\,\mathrm{m/(A\,s)}$, $\alpha=0{,}008$, $f=14{,}26\,\mathrm{GHz}$ i $\mathbf h=(0{,}6,-0{,}05,1{,}3)e^{0{,}37i}\,\mathrm{A/m}$. Gęsty model odniesienia stosuje reguły Duffy’ego z czternastoma węzłami Gaussa na kierunek, niezależną iterację Newtona w płaszczyznach stycznych, bezpośredni układ potencjału z 30 niewiadomymi oraz zespolony układ Gilberta z 10 lub 28 niewiadomymi. Wartości referencyjne pochodzą z tego obliczenia w pamięci. Test natywny ma je dopiero odtworzyć.
+
+| Wielkość | P1 | P2 |
+|---|---:|---:|
+| Liczba współczynników magnetycznych | 5 | 14 |
+| Maksimum $\|\mathbf m_0\times\mathbf H_0\|$ w A/m | $2{,}29\cdot10^{-8}$ | $5{,}81\cdot10^{-8}$ |
+| Zakres $\lambda_i$ w A/m | 502039–546500 | 483469–557800 |
+| $\chi_\mathrm{proj}$ | $1{,}9819426996-0{,}0329750672i$ | $1{,}9819862798-0{,}0329779926i$ |
+| $p_\mathrm{abs}$ w W/m³ | 3810,203018 | 3810,541047 |
+| Względna norma reszty równania kartezjańskiego | $9{,}55\cdot10^{-14}$ | $2{,}59\cdot10^{-13}$ |
+
+Sprawdzamy bezpośrednio równanie LLG w trzech składowych, po wycofaniu rzutu stycznego. Niezależną miarę mocy daje dyssypacja Gilberta.
+
+```{math}
+:label: mapped-dg0-rf-cartesian-residual
+
+\begin{aligned}
+r &= i\omega(\delta\mathbf m-\alpha\,\mathbf m_0\times\delta\mathbf m)
+ +\gamma_0[\mathbf m_0\times(L\delta\mathbf m+\mathbf h)
+                +\delta\mathbf m\times\mathbf H_0],\\
+\epsilon_r&=\frac{\|r\|_2}{\gamma_0\|\mathbf m_0\times\mathbf h\|_2},\\
+p_\mathrm G&=\frac{\mu_0\alpha\omega^2}
+                   {2\gamma_0\sum_i V_i}\sum_i W_i\|\delta\mathbf m_i\|^2.
+\end{aligned}
+```
+
+Dla obu rzędów zgodność $p_\mathrm G$ z $p_\mathrm{abs}$ jest lepsza niż $10^{-12}$ względnie. Zmiana fazy o $\pi/2$ obraca wektor odpowiedzi z błędem względnym poniżej $7\cdot10^{-16}$. Przy tym samym stanie równowagi zmniejszenie reguł do sześciu węzłów na kierunek w objętości i pięciu na powierzchni zmienia wektor o mniej niż $9\cdot10^{-12}$, moc o mniej niż $1{,}8\cdot10^{-11}$. Jest to sprawdzenie kwadratury dla tej geometrii. Nie określa zbieżności względem zagęszczania dowolnego modelu.
+
+Próby czułości dotyczą samej redukcji obserwabli przy niezmienionym polu zespolonym. Przyjęcie $M_s=400\,\mathrm{kA/m}$ wszędzie zmienia podatność o około 33,5%. Przypisanie średniej arytmetycznej $600\,\mathrm{kA/m}$ wyłącznie na styku zmienia ją o około 0,185% dla P1 i 0,124% dla P2. Dane są właściwe dla małego testu, bez interpretacji jako wynik dla struktury woodpile.
+
+#### Testy natywne wymagane przed dopuszczeniem
+
+- `mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf` odrzuca m.in. niepotwierdzone pochodzenie, zmianę mapy, brak powietrza lub Poissona, brak powiązania stanu, zmienioną kolejność współczynników, zmianę powierzchni, materiału lub pola, nieobsługiwane składniki i wykonanie na GPU.
+- `mapped_dg0_response_matches_dense_gilbert_fields_and_absorption` przyjmuje niezależną referencję we współczynnikach P1/P2 i porównuje pełne pola dla dwóch faz. Wymaga reszty względnej co najwyżej $10^{-11}$, błędu względnego pola i podatności co najwyżej $2\cdot10^{-7}$, dodatniej mocy i jej błędu względnego co najwyżej $5\cdot10^{-6}$. Odrzuca też stan niestacjonarny o poprawnym układzie i normach.
+- `mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response` zaburza równowagę obrotem o $10^{-4}\,\mathrm{rad}$. Test wymaga rzeczywistych zaakceptowanych kroków PG-BB z dowodami Armijo, przeniesienia ich wyniku, świeżego pomiaru stacjonarności przez dostawcę pola Poissona, obliczenia RF i publikacji wyniku przez istniejący mechanizm zapisu. Kryterium zatrzymania PG-BB w tym teście wynosi $10^{-3}\,\mathrm{A/m}$ przy budżecie 512 kroków. Przyjmując stan przekazany, nie przypisujemy mu certyfikatu okresowego etapu `RelaxedInitialState`.
+- Testy wykorzystują istniejącą kompilację z funkcją `fem-gpu` udostępniającą natywny interfejs RF. Plan i wykonanie muszą jawnie wskazywać FEM CPU. Pozostają wymagane wcześniejsze testy kontraktu przestrzeni, operatorów i skalarnego RF. Podczas kwalifikacji należy zapisać ustawienia środowiska nadpisujące tolerancję Poissona.
+
+Dodatkowe miejsca implementacji to `crates/fullmag-runner/src/artifacts.rs`, `crates/fullmag-runner/src/native_fem.rs`, `crates/fullmag-runner/src/frequency_response/accepted_input.rs` i `backends/fem/include/frequency_domain/driven_response_solver.hpp`. Skrót identyfikuje zgodność współczynników wejściowych i statycznych parametrów z zaakceptowanym układem. Źródło zatwierdzonego artefaktu sprawdza istniejąca obsługa etapu. Sam skrót nie dowodzi pochodzenia ani stacjonarności. Metadane `per_node_field` odnoszą się do reprezentacji $M_{s,i}=W_i/V_i$, a v3 wykorzystuje w liczniku bezpośrednio $W_i$. Kontrakt v2 zachowuje dotychczasową redukcję.
+
+**Stan weryfikacji.** Wykonano niezależne obliczenie kontrolne i sprawdzenie spójności źródeł. Natywne testy PG-BB, operatora i publikacji są w stanie `NOT VERIFIED` do potwierdzenia w zarządzanym backendzie. Produkcyjne uruchomienie wielomateriałowego RF pozostaje zablokowane.
+
+
+| Symbol | Znaczenie w tej części | Jednostka SI |
+|---|---|---|
+| $L,D,\lambda_i$ | Operator pola, krzywizna energii na stycznej i składowa podłużna | $\mathrm{A/m}$ |
+| $\mathbf H_0,\mathbf h,\mathbf H_\mathrm{ext}$ | Pole równowagi, wymuszenie i pole przyłożone | $\mathrm{A/m}$ |
+| $\mathbf m_0,\delta\mathbf m,\mathbf u,U,J,\alpha$ | Stan, odpowiedź, współrzędne styczne, ramki, obrót i tłumienie | $1$ |
+| $\omega$ | Częstość kołowa | $\mathrm{rad/s}$ |
+| $\gamma_0$ | Współczynnik precesji dla pola H | $\mathrm{m/(A\,s)}$ |
+| $W,W_i$ | Diagonalne momenty sterowań | $\mathrm{A\,m^2}$ |
+| $S$ | Macierz wymiany ważona stałą wymiany | $\mathrm{J}$ |
+| $Q$ | Sprzężenie potencjału z magnetyzacją | $\mathrm{A\,m}$ |
+| $G$ | Operator Poissona na obszarze z powietrzem | $\mathrm{m}$ |
+| $V_i$ | Objętość przypisana współczynnikowi | $\mathrm{m^3}$ |
+| $N,R$ | Norma wymuszenia do kwadratu i projekcja sygnału | $\mathrm{A^2\,m}$ |
+| $\mu_0$ | Przenikalność próżni | $\mathrm{N/A^2}$ |
+| $\chi_\mathrm{proj},\epsilon_r$ | Podatność rzutowana i względna norma reszty | $1$ |
+| $p_\mathrm{abs},p_\mathrm G$ | Gęstości mocy absorpcji i strat Gilberta | $\mathrm{W/m^3}$ |
+| $T_\mathrm{upper},\eta_\mathrm{ex},\mathbf H_\mathrm{ex}$ | Granica momentu, błąd przekazania i pole wymiany | $\mathrm{A/m}$ |
+| $r$ | Kartezjańska reszta równania harmonicznego | $\mathrm{s^{-1}}$ |
+
 ## Boundary conditions
 
 Periodic and Floquet studies use the convention in
@@ -797,6 +931,12 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `crates/fullmag-plan/src/fem.rs` | `validate_magnetic_response_material_transfer` | Guard against losing element coefficients when converting a modal proxy. |
 | `crates/fullmag-ir/src/plan.rs` | `uniaxial_response_ms` | Select uniform magnetic Ms for the scalar anisotropy field or report incompatible material data. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `production_rf_uniaxial_field_uses_only_uniform_magnetic_ms` | Test signed Ku1, an air node and a nonuniform Ms refusal with and without exchange. |
+| `crates/fullmag-runner/src/frequency_response.rs` | `validate_dg0_response_input` | Warunki wejścia na etapie odpowiedzi. Test `mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf`. |
+| `crates/fullmag-runner/src/frequency_response/accepted_input.rs` | `mapped_dg0_handoff_sha256` | Wiązanie stanu z mapą i parametrami. Test `mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf`. |
+| `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `mapped_exchange_discrepancy` | Kontrola zgodności pól przed liniaryzacją. Test `mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response`. |
+| `backends/fem/src/frequency_domain/driven_response_solver.cpp` | `ResponsePointObservableJson build_response_point_observable_json` | Moc i projekcja z momentami w liczniku. Test `mapped_dg0_response_matches_dense_gilbert_fields_and_absorption`. |
+| `crates/fullmag-runner/src/frequency_response/p2_tests.rs` | `mapped_dg0_response_matches_dense_gilbert_fields_and_absorption` | Odniesienie dla pola zespolonego i mocy. Test `mapped_dg0_response_matches_dense_gilbert_fields_and_absorption`. |
+| `crates/fullmag-runner/src/frequency_response/p2_tests.rs` | `mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response` | Przekazanie relaksacji do RF. Test `mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response`. |
 | `packages/fullmag-py/src/fullmag/model/discretization.py` | `validate_fem_magnetization_order` | Select the order of the magnetic field independently of the geometry. |
 | `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Reject unsupported quadratic magnetic workloads. |
 | `crates/fullmag-runner/src/native_fem/p2_magnetization.rs` | `p2_magnetization_space` | Bind edge coefficients and distinguish the active support from air. |

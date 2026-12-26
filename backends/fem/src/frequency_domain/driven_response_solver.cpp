@@ -7077,6 +7077,7 @@ ResponsePointObservableJson build_response_point_observable_json(
     double gamma0 = 0.0) noexcept
 {
     const bool calibrated = projection != nullptr && projection->calibrated;
+    const double *moments = projection ? projection->control_moments_am2 : nullptr;
     if (projection != nullptr) {
         if (!drive_real || tangent_dof_count % 2 != 0 ||
             !std::isfinite(gamma0) || gamma0 <= 0.0) return {};
@@ -7103,6 +7104,8 @@ ResponsePointObservableJson build_response_point_observable_json(
         linearization_physics->observable_node_volumes_m3 != nullptr &&
         linearization_physics->observable_node_volumes_m3_len == node_count &&
         node_count > 0;
+    if (moments && (!calibrated || !has_node_volumes ||
+                    projection->control_moment_count != node_count)) return {};
 
     double drive_norm_squared = 0.0;
     double projected_real = 0.0;
@@ -7156,8 +7159,10 @@ ResponsePointObservableJson build_response_point_observable_json(
             if (!std::isfinite(ms) || ms <= 0.0) {
                 ms_values_finite = false;
             } else {
-                projected_ms_real += w * ms * dof_projected_real;
-                projected_ms_imag += w * ms * dof_projected_imag;
+                const double moment = moments ? moments[node] : w * ms;
+                if (moments && (!std::isfinite(moment) || moment <= 0.)) return {};
+                projected_ms_real += moment * dof_projected_real;
+                projected_ms_imag += moment * dof_projected_imag;
             }
         }
     }
