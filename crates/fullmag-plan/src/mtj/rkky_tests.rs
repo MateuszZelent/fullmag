@@ -1,4 +1,5 @@
 use super::*;
+use fullmag_ir::CouplingParametersIR;
 
 fn set_selectors(coupling: &mut fullmag_ir::CouplingIR, source: &str, target: &str) {
     let CouplingEndpointIR::Surface { selector, .. } = &mut coupling.source else {
@@ -337,4 +338,141 @@ fn b02_reject_bad_material_role_thickness_extent_and_intervening_fm() {
             "case {case}: {error:?}"
         );
     }
+}
+
+fn tabulated_ru() -> ProblemIR {
+    let mut p = physical_spacer();
+    p.couplings[0].parameters = serde_json::from_value(serde_json::json!({
+        "kind": "interlayer_exchange_table",
+        "binding": {"version":"table_iec.v1", "requested_kind":"interlayer_exchange",
+            "spacer":{"object_id":"physical_ru", "material":"Ru"}},
+        "law": {"version":"iec_table.v1","material":"Ru","stack":"synthetic FM/Ru/FM",
+            "series_id":"C01","source":"synthetic","conditions":"numerical","temperature_k":300.,
+            "interpolation":"linear","thickness_unit":"m","energy_unit":"J/m2",
+            "thickness_uncertainty_m":0.01e-9,
+            "points":[
+                {"d_m":0.6e-9,"j1":-5e-4,"j2":-1e-4,"j1_error":1e-6,"j2_error":2e-6},
+                {"d_m":0.8e-9,"j1":-2.5e-4,"j2":-2e-4,"j1_error":1e-6,"j2_error":2e-6},
+                {"d_m":1e-9,"j1":2.5e-4,"j2":0.,"j1_error":1e-6,"j2_error":2e-6},
+                {"d_m":1.2e-9,"j1":5e-4,"j2":2e-4,"j1_error":1e-6,"j2_error":2e-6}
+            ]}
+    }))
+    .unwrap();
+    p
+}
+
+fn table_law(p: &mut ProblemIR) -> &mut fullmag_ir::IecTableIR {
+    let CouplingParametersIR::InterlayerExchangeTable { law, .. } = &mut p.couplings[0].parameters
+    else {
+        panic!("table required")
+    };
+    law
+}
+
+fn resolved_table(p: &ProblemIR) -> fullmag_ir::ResolvedIecTableIR {
+    let fullmag_ir::BackendPlanIR::FdmMultilayer(plan) = crate::plan(p).unwrap().backend_plan
+    else {
+        panic!("expected multilayer FDM")
+    };
+    let c = &plan.interlayer_couplings[0];
+    let t = c.spacer.as_ref().unwrap().table.as_ref().unwrap();
+    assert_eq!(
+        (t.j1_j_per_m2, t.j2_j_per_m2),
+        (c.j1_j_per_m2, c.j2_j_per_m2)
+    );
+    t.clone()
+}
+
+#[test]
+fn c01_table_knots_uncertainty_and_domain() {
+    let mut p = tabulated_ru();
+    let t = table_law(&mut p);
+    for knot in &t.points {
+        let v = t.resolve(knot.d_m).unwrap();
+        assert_eq!((v.j1_j_per_m2, v.j2_j_per_m2), (knot.j1, knot.j2));
+        assert_eq!(v.weights, [1., 0.]);
+    }
+    let v = t.resolve(0.9e-9).unwrap();
+    assert!(v.j1_j_per_m2.abs() < 1e-18);
+    assert!((v.j2_j_per_m2 + 1e-4).abs() < 1e-18);
+    assert_eq!(v.j1_sign, "indeterminate");
+    assert_eq!(v.j2_sign, "negative");
+    let [a, b] = v.j1_bounds_j_per_m2.unwrap();
+    assert!((a + 26e-6).abs() < 1e-18 && (b - 26e-6).abs() < 1e-18);
+    assert_eq!(t.resolve(0.6e-9).unwrap().j1_sign, "unknown");
+    for d in [0.5e-9, 1.3e-9, 1.200001e-9, f64::NAN, f64::INFINITY] {
+        assert!(t.resolve(d).is_err());
+    }
+    t.thickness_uncertainty_m = Some(0.16e-9);
+    let bounds = t.resolve(0.9e-9).unwrap().j2_bounds_j_per_m2.unwrap();
+    assert!(
+        (bounds[0] + 202e-6).abs() < 1e-18,
+        "must include the interior knot"
+    );
+    t.points[1].j2_error = None;
+    assert_eq!(t.resolve(0.9e-9).unwrap().j2_sign, "unknown");
+}
+
+#[test]
+fn c02_identity_survives_reload_and_invalidates_on_any_change() {
+    let original = tabulated_ru();
+    let t = resolved_table(&original);
+    assert_eq!(t.law_sha256.len(), 64);
+    assert_eq!(t.bracket_m, [0.8e-9, 1e-9]);
+    assert!((t.weights[1] - 0.125).abs() < 1e-13);
+    // Subtracting the two translated faces gives 0.8249999999999995 nm.
+    // Account for that roundoff on the slope, independently of the interpolator.
+    let gap_error = (t.thickness_m - 0.825e-9).abs();
+    assert!(gap_error <= 8. * f64::EPSILON * 4.125e-9);
+    let arithmetic = 8. * f64::EPSILON * 2.5e-4;
+    assert!((t.j1_j_per_m2 + 1.875e-4).abs() <= 2.5e6 * gap_error + arithmetic);
+    assert!((t.j2_j_per_m2 + 1.75e-4).abs() <= 1e6 * gap_error + arithmetic);
+    let saved = serde_json::to_vec(&original).unwrap();
+    let restored: ProblemIR = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(resolved_table(&restored), t);
+    for i in 0..6 {
+        let mut p = restored.clone();
+        let l = table_law(&mut p);
+        match i {
+            0 => l.points[0].j1 *= 2.,
+            1 => l.series_id = "other".into(),
+            2 => l.temperature_k = Some(310.),
+            3 => l.points[1].j2 *= 0.5,
+            4 => l.points[2].j1_error = Some(1e-4),
+            _ => l.stack = "other FM/Ru/FM".into(),
+        }
+        let changed = resolved_table(&p);
+        assert_ne!(t.law_sha256, changed.law_sha256);
+        assert_eq!(t.j2_j_per_m2 == changed.j2_j_per_m2, i != 3);
+    }
+    assert_eq!(resolved_table(&original), t);
+}
+
+#[test]
+fn c02_reject_bad_table_or_ambiguous_source() {
+    let mut p = tabulated_ru();
+    for i in 0..11 {
+        let mut invalid = p.clone();
+        let l = table_law(&mut invalid);
+        match i {
+            0 => l.material = "Ta".into(),
+            1 => l.interpolation = "cubic".into(),
+            2 => l.thickness_unit = "nm".into(),
+            3 => l.energy_unit = "mJ/m2".into(),
+            4 => l.points[0].d_m = l.points[1].d_m,
+            5 => l.points[2].j2 = f64::NAN,
+            6 => l.version = "iec_table.v2".into(),
+            7 => l.points.truncate(2),
+            8 => l.points[1].j1_error = Some(-1.),
+            9 => l.points[1].d_m = f64::INFINITY,
+            _ => l.conditions = " ".into(),
+        }
+        assert!(crate::plan(&invalid).is_err(), "case {i}");
+    }
+    let mut mixed = serde_json::to_value(&p.couplings[0].parameters).unwrap();
+    mixed["j1"] = 0.0.into();
+    assert!(serde_json::from_value::<CouplingParametersIR>(mixed).is_err());
+    p.temperature = Some(310.);
+    let e = crate::iec_spacer::resolve(&p, &p.couplings[0], &[1e-16], None).unwrap_err();
+    assert!(e.reasons[0].contains("temperature"));
 }

@@ -1931,8 +1931,26 @@ def _apply_coupling(
         raw_j1 = params["j1"] if "j1" in params else params["J1"]
         study.couplings.rkky(src, dst, J1=float(raw_j1), **common)  # type: ignore[arg-type]
     elif kind == "interlayer_exchange":
+        binding = dict(params.get("binding") or {})
+        if binding.get("spacer"):
+            volume = binding["spacer"]
+            common.update(spacer=volume["object_id"], spacer_material=volume["material"],
+                          spacer_thickness_m=volume.get("thickness_m"))
+        if params.get("kind") == "interlayer_exchange_table":
+            if (set(params) != {"kind", "law", "binding"} or binding.get("version") != "table_iec.v1"
+                    or binding.get("requested_kind") != "interlayer_exchange"):
+                raise ValueError("invalid tabulated IEC declaration")
+            study.couplings.interlayer_exchange(src, dst, law=params["law"], **common)
+            return
+        if "law" in params or (binding and binding.get("version") != "constant_iec.v1"):
+            raise ValueError("invalid constant IEC declaration")
         raw_j1 = params["j1"] if "j1" in params else params["J1"]
         raw_j2 = params.get("j2") if "j2" in params else params.get("J2")
+        if binding.get("requested_kind") == "rkky":
+            if raw_j2 != 0.0:
+                raise ValueError("versioned RKKY requires zero J2")
+            study.couplings.rkky(src, dst, J1=float(raw_j1), execution="iec_v1", **common)
+            return
         if raw_j2 is not None:
             common["J2"] = float(raw_j2)  # type: ignore[arg-type]
         if params.get("surface_selector") is not None:

@@ -1,4 +1,4 @@
-//! Physical nonmagnetic volume attached to a constant areal exchange operator.
+//! Physical nonmagnetic volume attached to an areal exchange operator.
 //! Distances are measured between boundaries, never between voxel centres.
 use crate::geometry::{extract_multilayer_geometry, shape_local_bounds, GeometryShape};
 use crate::PlanError;
@@ -102,29 +102,74 @@ fn covers(lower: &Body, nm: &Body, upper: &Body) -> bool {
 
 type Certificate<'a> = (&'a MixedLayerTopologyCertificateV3IR, &'a str);
 
+/// Resolve once for both CPU and CUDA. A table cannot be evaluated from a nominal
+/// thickness or used without a geometrically verified nonmagnetic volume.
+pub(super) fn coefficients(
+    problem: &ProblemIR,
+    coupling: &CouplingIR,
+    areas: &[f64],
+    fem: Option<Certificate<'_>>,
+) -> Result<(f64, f64, Option<ResolvedIecSpacerIR>), PlanError> {
+    let spacer = resolve(problem, coupling, areas, fem)?;
+    match (
+        &coupling.parameters,
+        spacer.as_ref().and_then(|s| s.table.as_ref()),
+    ) {
+        (CouplingParametersIR::InterlayerExchange { j1, j2, .. }, None) => {
+            Ok((*j1, j2.unwrap_or(0.), spacer))
+        }
+        (CouplingParametersIR::InterlayerExchangeTable { .. }, Some(t)) => {
+            Ok((t.j1_j_per_m2, t.j2_j_per_m2, spacer))
+        }
+        _ => Err(PlanError {
+            reasons: vec![format!(
+                "IEC '{}': unresolved coefficients",
+                coupling.coupling_id
+            )],
+        }),
+    }
+}
+
 pub(super) fn resolve(
     problem: &ProblemIR,
     coupling: &CouplingIR,
     areas: &[f64],
     fem: Option<Certificate<'_>>,
 ) -> Result<Option<ResolvedIecSpacerIR>, PlanError> {
-    let CouplingParametersIR::InterlayerExchange {
-        binding: Some(binding),
-        j2,
-        ..
-    } = &coupling.parameters
-    else {
-        return Ok(None);
-    };
     let err = |message: String| PlanError {
         reasons: vec![format!(
             "IEC '{}' {:?} / {:?}: {message}",
             coupling.coupling_id, coupling.source, coupling.target
         )],
     };
-    binding
-        .validate(*j2, &problem.physics_objects)
-        .map_err(err)?;
+    let (binding, table) = match &coupling.parameters {
+        CouplingParametersIR::InterlayerExchange {
+            binding: Some(binding),
+            j2,
+            ..
+        } => {
+            binding
+                .validate(*j2, &problem.physics_objects)
+                .map_err(err)?;
+            (binding, None)
+        }
+        CouplingParametersIR::InterlayerExchangeTable { binding, law } => {
+            law.validate_binding(binding, |id| {
+                let mut candidates = problem.physics_objects.iter().filter(|o| o.object_id == id);
+                matches!(candidates.next(), Some(obj) if obj.object_type == fullmag_ir::PhysicsObjectTypeIR::Conductor)
+                    && candidates.next().is_none()
+            }).map_err(err)?;
+            if let (Some(bath), Some(series)) = (problem.temperature, law.temperature_k) {
+                if bath > 0. && (bath - series).abs() > 1e-9 {
+                    return Err(err(format!(
+                        "IEC series temperature {series} K disagrees with bath {bath} K"
+                    )));
+                }
+            }
+            (binding, Some(law))
+        }
+        _ => return Ok(None),
+    };
     let Some(spacer) = &binding.spacer else {
         return Ok(None);
     };
@@ -233,7 +278,9 @@ pub(super) fn resolve(
     } else {
         0
     };
+    let table = table.map(|law| law.resolve(d)).transpose().map_err(err)?;
     Ok(Some(ResolvedIecSpacerIR {
+        table,
         object_id: obj.object_id.clone(),
         geometry_id: obj.geometry_id.clone(),
         material: spacer.material.clone(),

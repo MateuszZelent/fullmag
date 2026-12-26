@@ -46629,15 +46629,16 @@
           "validation": "resolves to typed endpoint; must be `\"surface\"` for `rkky`/`interlayer_exchange`"
         },
         {
-          "annotation": "float",
+          "annotation": "float | None",
           "control": "quantity",
+          "default_repr": "None",
           "kind": "keyword_only",
           "meaning": "bilinear RKKY / interlayer exchange constant",
           "name": "J1",
           "problem_ir": "parameters.j1",
-          "required": true,
+          "required": false,
           "unit": "J/m^2",
-          "validation": "Finite signed coefficient"
+          "validation": "Required for constant IEC and for rkky. Omit for a table."
         },
         {
           "annotation": "float | None",
@@ -46650,6 +46651,17 @@
           "required": false,
           "unit": "J/m^2",
           "validation": "Finite value when supplied"
+        },
+        {
+          "annotation": "dict[str, object] | None",
+          "control": "expression",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Thickness-dependent bilinear and biquadratic exchange",
+          "name": "law",
+          "problem_ir": "parameters.law",
+          "required": false,
+          "validation": "One iec_table.v1 Ru series. Excludes J1 and J2."
         },
         {
           "annotation": "object | None",
@@ -46779,7 +46791,7 @@
           "problem_ir": "parameters.j1",
           "required": true,
           "unit": "J/m^2",
-          "validation": "Finite signed coefficient"
+          "validation": "Required for constant IEC and for rkky. Omit for a table."
         },
         {
           "annotation": "str | None",
@@ -56558,6 +56570,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "980ff50c34da5c249d38f12e3dbf131ad9a58b426962c016933c9a82a5a865f8",
+  "schema_sha256": "da75b38216a07dc419ea9699c90f3e74e87405f1533d1e7180d6049a8261f44b",
   "schema_version": "dsl_schema.v1"
 }

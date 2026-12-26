@@ -11,7 +11,7 @@ use fullmag_ir::{
         DEFAULT_MTJ_METAL_CONDUCTIVITY_SPM,
     },
     AxialCapSelectorIR, BackendTarget, BoxFaceSelectorIR, ChargeBoundaryIR, CouplingEndpointIR,
-    CouplingKindIR, CouplingParametersIR, CurrentModuleIR, DynamicsIR, EnergyTermIR,
+    CouplingKindIR, CurrentModuleIR, DynamicsIR, EnergyTermIR,
     ExchangeBiasAfModelIR, ExecutionPrecision, ExternalCircuitTopologyIR, FdmLayerPlanIR,
     FemFacetTypeIR,
     FemObjectSegmentIR, FemSharedDomainBuildReportIR, InterfaceMarkerV3IR,
@@ -63,7 +63,7 @@ pub fn has_mtj_m1_fdm_interfaces(problem: &ProblemIR) -> bool {
     problem.couplings.iter().any(|c| {
         c.enabled
             && (c.kind == CouplingKindIR::InterlayerExchange
-                || matches!(c.parameters, CouplingParametersIR::InterlayerExchange { .. }))
+                || c.parameters.is_iec())
     }) || problem.exchange_bias_interfaces.iter().any(|eb| eb.enabled)
         || problem
             .interfacial_anisotropies
@@ -1584,7 +1584,7 @@ pub fn validate_mtj_problem_legality(
         if !coupling.enabled || coupling.kind != CouplingKindIR::InterlayerExchange {
             continue;
         }
-        let CouplingParametersIR::InterlayerExchange { .. } = &coupling.parameters else {
+        if !coupling.parameters.is_iec() {
             errors.push(format!(
                 "{ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED}: couplings[{idx}] ('{}') must carry interlayer_exchange parameters",
                 coupling.coupling_id
@@ -1971,7 +1971,7 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
         if !coupling.enabled || coupling.kind != CouplingKindIR::InterlayerExchange {
             continue;
         }
-        let CouplingParametersIR::InterlayerExchange { j1, j2, .. } = coupling.parameters else {
+        if !coupling.parameters.is_iec() {
             continue;
         };
         let (
@@ -2059,10 +2059,13 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                     continue;
                 }
                 seen_iec_pairs.insert(pair_key, coupling.coupling_id.clone());
+                let (j1, j2, spacer) = crate::iec_spacer::coefficients(
+                    problem, coupling, &face_areas_m2, None,
+                )?;
                 resolved
                     .interlayer_couplings
                     .push(ResolvedFdmInterlayerCouplingIR {
-                        spacer: crate::iec_spacer::resolve(problem, coupling, &face_areas_m2, None)?,
+                        spacer,
                         coupling_id: coupling.coupling_id.clone(),
                         lower_layer_index: lower_idx as u32,
                         upper_layer_index: upper_idx as u32,
@@ -2070,7 +2073,7 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                         upper_cell_ids,
                         face_areas_m2,
                         j1_j_per_m2: j1,
-                        j2_j_per_m2: j2.unwrap_or(0.0),
+                        j2_j_per_m2: j2,
                     });
             }
             Err(err) => errors.push(err),
@@ -3206,7 +3209,7 @@ pub fn resolve_fem_mtj_interfaces(
             if !coupling.enabled || coupling.kind != CouplingKindIR::InterlayerExchange {
                 continue;
             }
-            let CouplingParametersIR::InterlayerExchange { j1, j2, .. } = coupling.parameters else {
+            if !coupling.parameters.is_iec() {
                 continue;
             };
             let (
@@ -3288,10 +3291,13 @@ pub fn resolve_fem_mtj_interfaces(
                         .iter()
                         .map(|p| p.area_m2)
                         .collect::<Vec<_>>();
+                    let (j1, j2, spacer) = crate::iec_spacer::coefficients(
+                        problem, coupling, &facet_areas_m2, Some((cert, &marker.marker_name)),
+                    )?;
                     resolved
                         .interlayer_couplings
                         .push(ResolvedFemInterlayerCouplingIR {
-                            spacer: crate::iec_spacer::resolve(problem, coupling, &facet_areas_m2, Some((cert, &marker.marker_name)))?,
+                            spacer,
                             coupling_id: coupling.coupling_id.clone(),
                             marker_name: marker.marker_name.clone(),
                             minus_object_id: marker.minus_object_id.clone(),
@@ -3303,7 +3309,7 @@ pub fn resolve_fem_mtj_interfaces(
                             plus_facet_nodes,
                             facet_areas_m2,
                             j1_j_per_m2: j1,
-                            j2_j_per_m2: j2.unwrap_or(0.0),
+                            j2_j_per_m2: j2,
                             interface_topology_digest: marker.interface_topology_digest.clone(),
                         });
                 }
@@ -4105,7 +4111,7 @@ mod tests {
     use super::*;
     use crate::plan;
     use fullmag_ir::{
-        BackendTarget, CouplingCapabilityPolicyIR, CouplingIR, CurrentModuleIR,
+        BackendTarget, CouplingCapabilityPolicyIR, CouplingIR, CouplingParametersIR, CurrentModuleIR,
         CurrentTransportModelIR, DiscretizationHintsIR, DynamicsIR, EnergyTermIR,
         ExchangeBiasInterfaceIR, ExecutionMode, ExecutionPrecision, ExternalCircuitIR,
         ExternalCircuitTopologyIR, FdmGridHintsIR, FdmHintsIR, GeometryEntryIR, GeometryIR,

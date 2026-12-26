@@ -1,6 +1,6 @@
 {
   "document": {
-    "reviewed_revision": "5b100efbefecacd36af1b9e212c8dbb4d13ccb97",
+    "reviewed_revision": "d8e7de57d67306d246bc192940218d523c6d7d71",
     "reviewed_at": "2026-12-25",
     "path": "public_docs/site/physics/interactions/inter-region-couplings/index.md",
     "title": "Inter-region couplings",
@@ -11,25 +11,25 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "partial",
-      "reason": "Constant IEC runs on facing multilayer FDM surfaces. Region exchange overrides use adjacent faces in a single layer. Unversioned active rkky is rejected."
+      "reason": "Constant and uniform table IEC run on facing multilayer FDM surfaces. Region exchange overrides use adjacent faces in a single layer. Unversioned active rkky is rejected."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "partial",
-      "reason": "Constant IEC runs on facing multilayer FDM surfaces. Region exchange overrides use adjacent faces in a single layer. Unversioned active rkky is rejected."
+      "reason": "Constant and uniform table IEC run on facing multilayer FDM surfaces. Region exchange overrides use adjacent faces in a single layer. Unversioned active rkky is rejected."
     },
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "partial",
-      "reason": "Constant IEC runs on certified v3 surface pairs. Region exchange overrides on adjacent FDM cells are unavailable in FEM. Unversioned active rkky is rejected."
+      "reason": "Constant and uniform table IEC run on certified v3 surface pairs. Region exchange overrides on adjacent FDM cells are unavailable in FEM. Unversioned active rkky is rejected."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "partial",
-      "reason": "Constant IEC runs on certified v3 surface pairs. Region exchange overrides on adjacent FDM cells are unavailable in FEM. Unversioned active rkky is rejected."
+      "reason": "Constant and uniform table IEC run on certified v3 surface pairs. Region exchange overrides on adjacent FDM cells are unavailable in FEM. Unversioned active rkky is rejected."
     }
   ],
   "sources": [
@@ -109,7 +109,25 @@
       "id": "iec-verification",
       "path": "scripts/run_rkky_qualification.py",
       "symbol": "main",
-      "responsibility": "Runs the CPU and GPU checks for constant coupling."
+      "responsibility": "Runs the CPU and GPU checks for constant and tabulated coupling."
+    },
+    {
+      "id": "iec-table-law",
+      "path": "crates/fullmag-ir/src/iec_table.rs",
+      "symbol": "IecTableIR",
+      "responsibility": "Validate one signed Ru series and resolve both coefficients and their bounds."
+    },
+    {
+      "id": "iec-table-python",
+      "path": "packages/fullmag-py/src/fullmag/model/iec_table.py",
+      "symbol": "snapshot_iec_table",
+      "responsibility": "Copy and check a complete calibration in SI units."
+    },
+    {
+      "id": "iec-table-qualification",
+      "path": "crates/fullmag-runner/tests/rkky_ab/table.rs",
+      "symbol": "suite",
+      "responsibility": "Compare the native energy, field and torque with an independent angular reference."
     }
   ],
   "symbols": [
@@ -158,7 +176,10 @@
         "ir-coupling-kind",
         "iec-binding",
         "iec-marker",
-        "iec-verification"
+        "iec-verification",
+        "iec-table-law",
+        "iec-table-python",
+        "iec-table-qualification"
       ]
     },
     {
@@ -222,13 +243,23 @@
       },
       {
         "python": "study.couplings.interlayer_exchange.J1",
-        "type": "float",
-        "default": "required",
+        "type": "float | None",
+        "default": "None",
         "si_unit": "$\\mathrm{J\\,m^{-2}}$",
-        "validation": "Finite signed coefficient",
+        "validation": "Required for constant IEC and for rkky. Omit for a table.",
         "meaning": "bilinear interlayer coupling constant $J_1$",
         "backend_support": "Constant IEC on eligible FDM and FEM pairs on CPU and GPU",
         "problem_ir": "couplings[].parameters.j1"
+      },
+      {
+        "python": "study.couplings.interlayer_exchange.law",
+        "type": "dict | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "One iec_table.v1 Ru series. Excludes J1 and J2.",
+        "meaning": "Thickness-dependent bilinear and biquadratic exchange",
+        "backend_support": "Uniform physical Ru spacer in FDM and FEM on CPU and GPU",
+        "problem_ir": "couplings[].parameters.law"
       },
       {
         "python": "study.couplings.interlayer_exchange.J2",

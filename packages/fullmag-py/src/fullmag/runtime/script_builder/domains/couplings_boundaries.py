@@ -304,11 +304,20 @@ def _emit_coupling_statements(
                 )
             )
         elif kind == "interlayer_exchange":
-            kwargs = [("J1", RawExpr(_py_parameter_literal(params.get("j1"))))]
+            table = params.get("kind") == "interlayer_exchange_table"
             binding = _normalize_mapping(params.get("binding"))
+            if table:
+                if (set(params) != {"kind", "law", "binding"} or not binding
+                        or binding.get("requested_kind") != "interlayer_exchange"):
+                    raise ValueError("invalid tabulated IEC declaration")
+                kwargs = [("law", RawExpr(_py_parameter_literal(params["law"])))]
+            else:
+                if "law" in params:
+                    raise ValueError("unexpected IEC law on constant coupling")
+                kwargs = [("J1", RawExpr(_py_parameter_literal(params.get("j1"))))]
             method = "interlayer_exchange"
             if binding:
-                if binding.get("version") != "constant_iec.v1":
+                if binding.get("version") != ("table_iec.v1" if table else "constant_iec.v1"):
                     raise ValueError("unsupported IEC binding version")
                 method = str(binding.get("requested_kind"))
                 if method == "rkky":

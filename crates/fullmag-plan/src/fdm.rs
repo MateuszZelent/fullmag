@@ -5833,10 +5833,7 @@ pub(crate) fn plan_fdm_multilayer(
     if problem.couplings.iter().any(|coupling| {
         coupling.enabled
             && !(coupling.kind == fullmag_ir::CouplingKindIR::InterlayerExchange
-                && matches!(
-                    coupling.parameters,
-                    fullmag_ir::CouplingParametersIR::InterlayerExchange { .. }
-                ))
+                && coupling.parameters.is_iec())
     }) {
         errors.push(
             "active non-interlayer_exchange coupling is not executable in the current multilayer FDM path; planner refuses to emit a partial plan without the runner coupling realization"

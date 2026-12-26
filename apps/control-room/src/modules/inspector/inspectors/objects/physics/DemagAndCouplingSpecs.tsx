@@ -381,14 +381,15 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
             d.kind === "rkky"
               ? "RKKY"
               : d.kind === "interlayer_exchange"
-                ? "Interlayer J1 + J2"
+                ? d.table ? "Ru thickness table" : "Interlayer J1 + J2"
                 : "Direct exchange",
         },
         {
           id: "regime",
-          label: "Character",
-          value:
-            d.kind === "rkky"
+          label: d.table ? "Series" : "Character",
+          value: d.table
+            ? d.table.law.series_id
+            : d.kind === "rkky"
               ? d.jRkky < 0
                 ? "Antiferromagnetic (AF)"
                 : d.jRkky > 0
@@ -417,6 +418,15 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
       ],
       notices: (d): readonly InspectorNotice<CouplingSpecDraft>[] => {
         const list: InspectorNotice<CouplingSpecDraft>[] = [];
+        if (d.table) {
+          const law = d.table.law;
+          list.push({
+            id: "iec-table",
+            tone: "info",
+            title: law.stack,
+            text: `${law.points.length} thicknesses. J₁ and J₂ follow the physical Ru gap. Edit the calibration in the Python script.`,
+          });
+        }
         if (
           endpointSignature(d.endpointAKey, d.endpointASurfaceSelector) ===
           endpointSignature(d.endpointBKey, d.endpointBSurfaceSelector)
@@ -495,6 +505,7 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
               key: "kind",
               type: "segmented",
               label: "Coupling Hamiltonian",
+              showWhen: (d) => !d.table,
               structural: true,
               options: [
                 { value: "rkky", label: "RKKY" },
@@ -584,7 +595,7 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
             draft.endpointBSurfaceSelector,
           );
           const parameters: SceneCouplingParameters =
-            draft.kind === "rkky"
+            draft.table ?? (draft.kind === "rkky"
               ? { kind: "rkky", j1: draft.jRkky }
               : draft.kind === "interlayer_exchange"
                 ? { kind: "interlayer_exchange", j1: draft.j1, j2: draft.j2 }
@@ -598,7 +609,7 @@ export function CouplingInspectorPanel({ selection }: InspectorPanelProps) {
                     draft.hasExchangeScale
                       ? { scale: draft.exchangeScale }
                       : {}),
-                  };
+                  });
 
           const rawRev =
             couplingsResource.data?.scene_revision ??

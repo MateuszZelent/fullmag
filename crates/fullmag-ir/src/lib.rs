@@ -36,6 +36,8 @@ pub mod mixed_certificate_v2;
 pub mod mixed_certificate_v3;
 pub mod native_indexed_geometry;
 pub mod model;
+mod iec_table;
+pub use iec_table::{IecTableIR, IecTablePointIR, ResolvedIecTableIR};
 pub mod mtj;
 pub use mtj::{
     AxialCapSelectorIR, BoxFaceSelectorIR, ExchangeBiasAfModelIR, ExchangeBiasInterfaceIR,
@@ -1178,7 +1180,7 @@ impl ProblemIR {
             || self
                 .couplings
                 .iter()
-                .any(|c| c.enabled && matches!(c.parameters, CouplingParametersIR::InterlayerExchange { .. }));
+                .any(|c| c.enabled && c.parameters.is_iec());
         if !no_magnet_mode
             && self.energy_terms.is_empty()
             && !has_material_anisotropy
@@ -2106,6 +2108,23 @@ fn validate_region_owned_semantics(problem: &ProblemIR, errors: &mut Vec<String>
                         }
                     }
                     _ => {}
+                }
+            }
+            (
+                CouplingKindIR::InterlayerExchange,
+                CouplingParametersIR::InterlayerExchangeTable { binding, law },
+            ) => {
+                if let Err(message) = law.validate_binding(binding, |id| {
+                    let mut matches = problem.physics_objects.iter().filter(|o| o.object_id == id);
+                    matches!(matches.next(), Some(obj) if obj.object_type == PhysicsObjectTypeIR::Conductor)
+                        && matches.next().is_none()
+                }) {
+                    errors.push(format!("couplings[{index}] '{}': {message}", coupling.coupling_id));
+                }
+                if !matches!(coupling.source, CouplingEndpointIR::Surface { .. })
+                    || !matches!(coupling.target, CouplingEndpointIR::Surface { .. })
+                {
+                    errors.push(format!("couplings[{index}] tabulated IEC endpoints must be surfaces"));
                 }
             }
             (CouplingKindIR::Rkky, CouplingParametersIR::Rkky { j1 })
