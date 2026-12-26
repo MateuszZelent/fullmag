@@ -69,32 +69,49 @@ def sha(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def native_numbering(grid):
+    """Derive domain ordering from the frozen source, independent of any output."""
+    x, tet, nt, edges = grid
+    nv = len(x) - len(edges)
+    magnetic = np.unique(tet[:nt, :4])
+    vertices = np.r_[magnetic, np.setdiff1d(np.arange(nv), magnetic)]
+    inverse = np.argsort(vertices)
+    endpoints = np.sort(inverse[edges], axis=1)
+    edge_order = np.lexsort((endpoints[:, 1], endpoints[:, 0]))
+    return vertices, inverse, endpoints[edge_order], edge_order
+
+
 def topology(mesh, grid):
     """Check all coordinates, connectivity, material support and boundary roles."""
     x, tet, nt, edges = grid
     nv = len(x) - len(edges)
     outer, interface = ref.surfaces(tet, nt)
-    faces = np.vstack((outer, interface))
-    check(np.array_equal(mesh["nodes"], x[:nv]), "mesh.nodes")
-    check(np.array_equal(mesh["quadratic_geometry"]["points_m"], x[nv:]), "Q2 points")
-    fields(mesh["quadratic_geometry"], "Q2", edges=edges.tolist())
+    # Fullmag groups magnetic vertices and interfaces before air/exterior,
+    # retaining the original facet ordinals and the oriented vertex triples.
+    vertices, inverse, native_edges, edge_order = native_numbering(grid)
+    faces = inverse[np.vstack((interface, outer))]
+    ordinals = np.r_[np.arange(len(interface)) + len(outer), np.arange(len(outer))]
+    cells = inverse[tet[:, :4]]
+    check(np.array_equal(mesh["nodes"], x[vertices]), "mesh.nodes")
+    check(np.array_equal(mesh["quadratic_geometry"]["points_m"], x[nv + edge_order]), "Q2 points")
+    fields(mesh["quadratic_geometry"], "Q2", edges=native_edges.tolist())
     fields(mesh["cells"], "cells", types=["tet4"] * len(tet),
-           offsets=list(range(0, 4 * len(tet) + 1, 4)), nodes=tet[:, :4].ravel().tolist(),
+           offsets=list(range(0, 4 * len(tet) + 1, 4)), nodes=cells.ravel().tolist(),
            global_ordinals=list(range(len(tet))), mesh_parts=[])
     fields(mesh["facets"], "facets", types=["tri3"] * len(faces),
            offsets=list(range(0, 3 * len(faces) + 1, 3)), nodes=faces.ravel().tolist(),
-           global_ordinals=list(range(len(faces))),
-           roles=["exterior"] * len(outer) + ["material_interface"] * len(interface))
+           global_ordinals=ordinals.tolist(),
+           roles=["material_interface"] * len(interface) + ["exterior"] * len(outer))
     fields(mesh, "mesh", element_markers=[1] * nt + [0] * (len(tet) - nt),
-           boundary_markers=[10] * len(outer) + [20] * len(interface))
+           boundary_markers=[20] * len(interface) + [10] * len(outer))
     check(not mesh.get("periodic_boundary_pairs") and not mesh.get("periodic_node_pairs"),
           "unexpected periodic mesh")
     # Independent check of the actual native vertex/cell export (not a Q2 digest).
     records = np.zeros((len(tet), 9), dtype="<u4")
-    records[:, 0], records[:, 1:5] = 1, tet[:, :4]
+    records[:, 0], records[:, 1:5] = 1, cells
     return sha(b"fullmag.fem_native_indexed_geometry.v1\0" +
                np.array([nv, len(tet)], dtype="<u8").tobytes() +
-               x[:nv].astype("<f8").tobytes() + records.tobytes())
+               x[vertices].astype("<f8").tobytes() + records.tobytes())
 
 
 def coefficient_map(grid, order):
@@ -102,14 +119,14 @@ def coefficient_map(grid, order):
     x, tet, nt, edges = grid
     nv = len(x) - len(edges)
     fingerprint = None
-    to_ref = np.arange(nv)
+    to_ref, inverse, native_edges, edge_order = native_numbering(grid)
     if order == 2:
-        pairs = np.sort(tet[:, ref.ij].reshape(-1, 2), axis=1)
+        pairs = np.sort(inverse[tet[:, ref.ij]].reshape(-1, 2), axis=1)
         canonical, first = np.unique(pairs, axis=0, return_index=True)
-        check(np.array_equal(canonical, edges), "incomplete edge set")
+        check(np.array_equal(canonical, native_edges), "incomplete edge set")
         permutation = np.argsort(first)
-        fingerprint = sha(edges[permutation].astype("<u4").tobytes())
-        to_ref = np.r_[to_ref, nv + permutation]
+        fingerprint = sha(native_edges[permutation].astype("<u4").tobytes())
+        to_ref = np.r_[to_ref, nv + edge_order[permutation]]
     active_ref = np.unique(tet[:nt, :4 if order == 1 else 10])
     mask = np.isin(to_ref, active_ref)
     # Native RF compaction enumerates active global coefficients in increasing order.
@@ -258,13 +275,31 @@ def moment_residual(metric):
     return dict(moment_residual=rel, rhs_w_norm=rhs, dynamic_poisson_applies=count)
 
 
+def verify_residual_gap(solver, true, rtol):
+    """Retain the reported gap and distinguish roundoff from an inaccurate solve."""
+    tracked = number(solver["last_tracked_relative_residual_l2_norm"], "tracked residual")
+    check(0 <= tracked and 0 <= true <= rtol, "invalid estimated or true residual")
+    gap = abs(true - tracked) / max(true, tracked, 1e-300)
+    reported = number(solver["residual_consistency_relative_gap"], "reported gap")
+    check(math.isclose(gap, reported, rel_tol=1e-12, abs_tol=8 * np.finfo(float).eps),
+          "incorrect tracked/recomputed residual gap")
+    status = "ok" if gap <= 0.1 else "degraded"
+    fields(solver, "residual comparison", residual_consistency_status=status,
+           residual_consistency_relative_gap_threshold=0.1)
+    # Both estimates must independently be within the roundoff floor and
+    # well below the requested relative tolerance. Never waive the b-Ax gate.
+    if status == "degraded":
+        check(max(true, tracked) <= min(64 * np.finfo(float).eps, 0.1 * rtol),
+              "tracked residual disagrees above the roundoff floor")
+
+
 def residual(solver, point):
     """Single frequency. production_cpu_driven_response.cpp recomputes b - A*x."""
     fields(solver, "solver", status="ready", stop_reason="converged",
            schema_version="frequency_domain_response_diagnostics.v1",
            resolved_execution_lane="production_cpu", validation_fallback_used=False,
            resolved_solver_method="production_cpu_host_gmres", krylov_solver="gmres",
-           phasor_convention="exp_i_omega_t", residual_consistency_status="ok")
+           phasor_convention="exp_i_omega_t")
     fields(solver, "effective Poisson policy", demag_solver_relative_tolerance=1e-12)
     check(sorted(solver["operator_terms_included"]) == ["demag", "exchange", "zeeman"],
           "wrong RF operator terms")
@@ -276,6 +311,7 @@ def residual(solver, point):
     true = number(solver["last_recomputed_relative_residual_l2_norm"], "true residual")
     rtol = number(solver["solver_relative_tolerance"], "native tolerance")
     check(0 < rtol <= RESIDUAL_REL and 0 <= true <= rtol, "native true residual exceeds tolerance")
+    verify_residual_gap(solver, true, rtol)
     for value in (absolute / rhs, solver["relative_residual_l2_norm"],
                   point["relative_residual_l2_norm"]):
         value = number(value, "relative residual")
@@ -441,6 +477,9 @@ def validate_native(path, case, order):
                 handoff_upper_A_m=handoff_bound, reference_torque_at_native_m_A_m=ref_torque, demag_J=energy,
                 reference_demag_at_native_m_J=expected, demag_relative=err_energy,
                 complex_relative=err_z, true_residual=true,
+                residual_consistency_status=solver["residual_consistency_status"],
+                tracked_residual=solver["last_tracked_relative_residual_l2_norm"],
+                residual_gap=solver["residual_consistency_relative_gap"],
                 reference_residual=diag["true_residual"], reference_volume_m3=float(volume),
                 requested_solver_preconditioner=plan["solver_policy"].get("preconditioner", "auto"),
                 iterations=iterations, **weighted, **rf_check, **relax_check)

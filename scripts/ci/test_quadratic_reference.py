@@ -248,6 +248,89 @@ class QuadraticReferenceTests(unittest.TestCase):
                 self.assertIs(solver["moment_residual"]["accepted"], False)
             self.assertEqual(cases["shell_p2"]["requested_preconditioner"], "auto")
 
+    def test_rf_receipt_requires_the_production_engine_in_both_copies(self):
+        from run_quadratic_response import verify_run, file_hash
+        resolved = dict(backend="fem", device="cpu", precision="double", mode="strict",
+                        engine_id="fem_frequency_response_production_cpu",
+                        runtime_family="fem-frequency-response-production-cpu", fallback=None)
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name)
+            script = path / "input.py"
+            script.write_bytes(b"# Q2 RF")
+            digest = file_hash(script)
+            source = dict(script_sha256=digest)
+
+            def verify(a, b):
+                run = dict(status="completed", exit_code=0, source=dict(sha256=digest),
+                           run_id="rf", resolved=a)
+                (path / "fullmag-run.json").write_bytes(json.dumps(run).encode())
+                report = dict(outcome=dict(exit_code=0), ids=dict(run_id="rf"),
+                              results=dict(next_to_script=True), resolved=b)
+                return verify_run(script, source, report, path)
+
+            self.assertEqual(verify(resolved, resolved), "rf")
+            for changes in (dict(engine_id="fem_cpu_native"), dict(device="gpu"),
+                            dict(runtime_family="other"), dict(fallback="cpu"), dict(precision="single")):
+                other = {**resolved, **changes}
+                for pair in [(other, resolved), (resolved, other)]:
+                    with self.assertRaises(ValueError):
+                        verify(*pair)
+
+    def test_roundoff_does_not_hide_unreliable_residuals(self):
+        from validate_quadratic_response import verify_residual_gap
+
+        def verify(tracked, true, **changes):
+            data = dict(last_tracked_relative_residual_l2_norm=tracked,
+                        residual_consistency_status="degraded",
+                        residual_consistency_relative_gap_threshold=0.1,
+                        residual_consistency_relative_gap=abs(true - tracked) / max(tracked, true, 1e-300))
+            return verify_residual_gap({**data, **changes}, true, 1e-9)
+
+        verify(5.097076472314024e-15, 3.424788863090353e-15)
+        verify(0., 0., residual_consistency_status="ok")
+        for args in [(1e-10, 2e-10), (1e-16, 2e-13), (-1e-16, 2e-16), (np.inf, 0.)]:
+            with self.assertRaises(ValueError):
+                verify(*args)
+        for changes in [dict(residual_consistency_status="ok"),
+                        dict(residual_consistency_relative_gap=0.),
+                        dict(residual_consistency_relative_gap_threshold=1.)]:
+            with self.assertRaises(ValueError):
+                verify(2e-16, 1e-16, **changes)
+
+    def test_domain_reordering_preserves_oriented_facets_and_curved_controls(self):
+        from validate_quadratic_response import topology, coefficient_map
+        grid = ref.grid("shell")
+        x, tet, nt, edges = grid
+        # The shell in the frozen archive starts in the air. The 16 Ni
+        # vertices are compacted to a prefix by the shared-domain planner.
+        ni = [29, 30, 33, 34, 37, 38, 41, 42, 53, 54, 57, 58, 61, 62, 65, 66]
+        vertices = ni + [i for i in range(96) if i not in ni]
+        inverse = np.argsort(vertices)
+        points = {tuple(sorted(inverse[p])): x[96+i] for i, p in enumerate(edges)}
+        faces = np.vstack(ref.surfaces(tet, nt)[::-1])
+        mesh = dict(
+            nodes=x[vertices].tolist(),
+            quadratic_geometry=dict(edges=[list(map(int, p)) for p in sorted(points)],
+                                    points_m=[points[p].tolist() for p in sorted(points)]),
+            cells=dict(types=["tet4"]*270, offsets=list(range(0, 1081, 4)),
+                       nodes=inverse[tet[:, :4]].ravel().tolist(), global_ordinals=list(range(270)),
+                       mesh_parts=[]),
+            facets=dict(types=["tri3"]*184, offsets=list(range(0, 553, 3)),
+                        nodes=inverse[faces].ravel().tolist(), global_ordinals=list(range(156, 184))+list(range(156)),
+                        roles=["material_interface"]*28+["exterior"]*156),
+            element_markers=[1]*18+[0]*252, boundary_markers=[20]*28+[10]*156)
+        # Native geometry and edge-map receipts from the 45 degree shell.
+        self.assertEqual(topology(mesh, grid),
+                         "sha256:e5df23cfabdf13c93fa9638e731113255b9a018bbec042d9f0344c47669d1cf0")
+        self.assertEqual(coefficient_map(grid, 2)[2],
+                         "sha256:e52b57f5a25e0ae8fd6b1b68f1cefe8b330b38d42fa56ffb5109c660b9d0e8e7")
+        for sequence in [mesh["nodes"], mesh["quadratic_geometry"]["points_m"],
+                         mesh["facets"]["global_ordinals"], mesh["facets"]["nodes"]]:
+            sequence[0], sequence[1] = sequence[1], sequence[0]
+            with self.assertRaises(ValueError):
+                topology(mesh, grid)
+            sequence[0], sequence[1] = sequence[1], sequence[0]
+
     def test_native_map_is_a_permutation_on_magnetic_coefficients_only(self):
         from validate_quadratic_response import coefficient_map
         for case in ("ball", "shell"):

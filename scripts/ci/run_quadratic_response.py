@@ -16,7 +16,7 @@ def verify_run(script, provenance, report, root):
     run = json.loads((root / "fullmag-run.json").read_text(encoding="utf-8"))
     script_hash = provenance["script_sha256"]
     if (run["status"] != "completed" or type(run["exit_code"]) is not int or run["exit_code"] != 0
-            or type(report["outcome"]["exit_code"]) is not int
+            or type(report["outcome"]["exit_code"]) is not int or report["outcome"]["exit_code"] != 0
             or run["source"]["sha256"] != script_hash or file_hash(script) != script_hash
             or not run["run_id"] or report["ids"]["run_id"] != run["run_id"]
             or report["results"]["next_to_script"] is not True):
@@ -24,7 +24,9 @@ def verify_run(script, provenance, report, root):
     for resolved in (run["resolved"], report["resolved"]):
         if (resolved["backend"] != "fem" or resolved["device"] != "cpu"
                 or resolved["precision"] != "double" or resolved["mode"] != "strict"
-                or resolved["engine_id"] != "fem_cpu_native" or resolved["fallback"] is not None):
+                or resolved["engine_id"] != "fem_frequency_response_production_cpu"
+                or resolved["runtime_family"] != "fem-frequency-response-production-cpu"
+                or resolved["fallback"] is not None):
             raise ValueError("Expected strict double-precision native FEM CPU without fallback")
     return run["run_id"]
 

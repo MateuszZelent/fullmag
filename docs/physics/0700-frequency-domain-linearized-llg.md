@@ -1210,6 +1210,23 @@ FEM GPU, obu realizacji FDM i pełnego modelu woodpile.
 | $L$ | Operator silny układu stycznego | $\mathrm{s^{-1}}$ |
 | $u$ | Współczynniki styczne odpowiedzi zespolonej | $1$ |
 
+Przed porównaniem odtwarzamy z pierwotnej siatki numerację używaną przez
+plan wspólnej domeny. Pierwsze są wierzchołki materiału magnetycznego,
+następnie pozostałe wierzchołki. Parę końców każdej krawędzi przenosimy
+przez tę samą permutację. Zachowujemy punkty krzywizny i orientację ścian.
+Interfejsy w planie poprzedzają brzeg zewnętrzny, z zachowaniem pierwotnych
+numerów ścian. Nie dopasowujemy geometrii do wyniku solvera.
+
+Porównujemy rzeczywistą resztę z tolerancją solvera i niezależnym limitem
+$10^{-9}$. Osobno sprawdzamy różnicę między resztą śledzoną i obliczoną
+ponownie. Jeśli różnica względem większej z nich przekracza 10%,
+raport zachowuje status `degraded`. W tym przypadku kontrola dopuszcza
+wynik wyłącznie wtedy, gdy obie reszty są nieujemne i nie przekraczają
+ani 64 odległości między 1 a następną liczbą FP64, ani jednej dziesiątej
+tolerancji solvera. Jest to test diagnostyczny dla wartości bliskich zeru.
+Kontrole normy ważonej, rzeczywistej reszty i zespolonego wektora względem
+rozwiązania bezpośredniego pozostają obowiązkowe.
+
 Przypadki wykonuje profil CI `accepted-control-cpu` na zbudowanym programie
 `fullmag` po sprawdzeniu linkowanej biblioteki i adapterów. Dla każdej próby
 zachowujemy źródło, sumę kontrolną siatki, końcowy stan, zapis wektorów
