@@ -1,7 +1,8 @@
 """Stop one exact DEV backend retaining only its startup-fenced API.
 
 This recovery is limited to a pre-owner runtime-startup failure whose native
-owner is a historical Ready record from a different build. It stops only the
+owner is a historical Ready record from a different build, or the exact
+same-build owner of an explicitly pinned refused cold resume. It stops only the
 pinned Compose backend and preserves the owner and all runtime data; native
 execution remains unknown until a later managed recovery step.
 """
@@ -37,6 +38,11 @@ MAX_EVIDENCE_BYTES = 1024 * 1024
 TARGET_BUILD_ERROR = "native service target/build mismatch; attach refused"
 TARGET_BUILD_ERROR_PREFIX = "runtime service ownership was not confirmed: runtime CLI failed: [fullmag] version"
 TARGET_BUILD_ERROR_SUFFIX = "Error: " + TARGET_BUILD_ERROR
+REFUSED_SUFFIX = (
+    "\nError: native service unreachable; outcome unknown, restart refused"
+    "\n\nCaused by:\n    Connection refused (os error 111)"
+)
+ADMISSION_ERROR = "Runtime admission failed; services retained: "
 EXPECTED_SHUTDOWN_ERROR = (
     "no pinned runtime service owner was available for authenticated drain"
 )
@@ -56,6 +62,19 @@ def _matches_target_build_failure(value: object) -> bool:
         and value.startswith(TARGET_BUILD_ERROR_PREFIX)
         and value.endswith("\n" + TARGET_BUILD_ERROR_SUFFIX)
     )
+
+
+def _matches_refused(value, commit, snapshot) -> bool:
+    if not isinstance(value, str) or not isinstance(commit, str) or not isinstance(snapshot, str):
+        return False
+    if not re.fullmatch(r"[a-f0-9]{40}", commit) or not SHA256_RE.fullmatch(snapshot):
+        return False
+    return re.fullmatch(
+        re.escape(TARGET_BUILD_ERROR_PREFIX)
+        + r": [^\r\n|]+ \| build: [^\r\n|]+ \| commit: " + commit
+        + r" \| (?:dirty|clean) \| source snapshot: " + snapshot
+        + re.escape(REFUSED_SUFFIX), value,
+    ) is not None
 
 
 def _read_raw(control: BuildControl, relative: str, *, maximum: int = MAX_EVIDENCE_BYTES) -> bytes:
@@ -105,6 +124,8 @@ def _validate_resume(
     selected: Path,
     previous: Mapping[str, object],
     previous_inputs: Mapping[str, object],
+    refused_terminal_sha256=None,
+    process_error=None,
 ) -> dict[str, object]:
     relative = "resume/attempts/" + resume_attempt + "/terminal.json"
     raw = _read_raw(control, relative)
@@ -154,7 +175,13 @@ def _validate_resume(
     if not isinstance(started_at, str) or not started_at:
         _fail("Failed resume terminal does not pin the backend start time")
     error = receipt.get("error")
-    if not isinstance(error, str) or TARGET_BUILD_ERROR not in error:
+    if refused_terminal_sha256 is not None:
+        if (_sha256(raw) != refused_terminal_sha256 or previous.get("state") != "succeeded"
+                or receipt.get("backend_package_cache_hit") is not True
+                or not isinstance(process_error, str) or not process_error.endswith(REFUSED_SUFFIX)
+                or error != ADMISSION_ERROR + process_error):
+            _fail("Cold resume is not the pinned cache-hit connection refusal")
+    elif not isinstance(error, str) or TARGET_BUILD_ERROR not in error:
         _fail("Failed resume terminal does not retain the exact native target/build mismatch")
 
     expected_namespace = previous.get("control_namespace")
@@ -186,6 +213,14 @@ def _validate_failure_origin(args) -> str:
     resume = getattr(args, "resume_attempt", None)
     terminal = getattr(args, "development_terminal_sha256", None)
     process = getattr(args, "process_receipt_sha256", None)
+    refused = (getattr(args, "unreachable_owner_sha256", None),
+               getattr(args, "resume_terminal_sha256", None))
+    if any(value is not None for value in refused):
+        if (not isinstance(resume, str) or ATTEMPT_RE.fullmatch(resume) is None
+                or terminal is not None or getattr(args, "stop_frontend", False)
+                or not all(isinstance(pin, str) and SHA256_RE.fullmatch(pin) for pin in (*refused, process))):
+            _fail("Unreachable owner requires exact owner, failed resume terminal and process pins")
+        return "resume"
     if resume is not None:
         if (not isinstance(resume, str) or ATTEMPT_RE.fullmatch(resume) is None
                 or terminal is not None or process is not None
@@ -264,7 +299,9 @@ def _origin_fields(pins) -> dict[str, object]:
     origin = pins["failure_origin"]
     if origin["phase"] == "resume":
         return {"resume_attempt": origin["attempt"], "resume_terminal_sha256": origin["sha256"],
-                "resume_process_failure_sha256": pins["failure_process_sha256"]}
+                "resume_process_failure_sha256": pins["failure_process_sha256"],
+                **({"unreachable_owner_sha256": origin["unreachable_owner_sha256"]}
+                   if "unreachable_owner_sha256" in origin else {})}
     return {"failure_origin": origin, "process_failure_sha256": pins["failure_process_sha256"]}
 
 
@@ -323,8 +360,14 @@ def _load_pins(args, control: BuildControl, selected: Path) -> dict[str, object]
             selected=selected,
             previous=previous,
             previous_inputs=inputs,
+            refused_terminal_sha256=getattr(args, "resume_terminal_sha256", None),
+            process_error=_json(process_raw, "live process receipt").get("error"),
         )
         origin["phase"] = "resume"
+        if getattr(args, "unreachable_owner_sha256", None) is not None:
+            if _sha256(process_raw) != args.process_receipt_sha256:
+                _fail("Cold resume process receipt differs from its explicit pin")
+            origin["unreachable_owner_sha256"] = args.unreachable_owner_sha256
         sidecar_relative = "resume/attempts/" + args.resume_attempt + "/process-failure.json"
     else:
         origin = _validate_development_failure(args, control, selected, previous, inputs,
@@ -376,7 +419,9 @@ CONFIG='/opt/fullmag/runtime-control/runtime-service/docker-all.json'
 FENCE_PARENT=pathlib.Path('/opt/fullmag/runtime-control/runtime-service')
 EXPECTED='native service target/build mismatch; attach refused'
 EXPECTED_PREFIX='runtime service ownership was not confirmed: runtime CLI failed: [fullmag] version'
-EXPECTED_SUFFIX='Error: '+EXPECTED
+import sys
+refused=sys.argv[1:] == ['refused']
+EXPECTED_SUFFIX=('Error: native service unreachable; outcome unknown, restart refused\n\nCaused by:\n    Connection refused (os error 111)' if refused else 'Error: '+EXPECTED)
 
 def regular(path,label,maximum=MAX):
     path=pathlib.Path(path)
@@ -482,8 +527,11 @@ current_snapshot=native_identity.get('source_snapshot_sha256') if isinstance(nat
 if (not isinstance(current_commit,str) or re.fullmatch(r'[0-9a-f]{40}',current_commit) is None
         or not isinstance(current_snapshot,str) or re.fullmatch(r'[0-9a-f]{64}',current_snapshot) is None):
     raise RuntimeError('runtime image provenance does not pin the current compiled build')
-if owner.get('build_commit')==current_commit and owner.get('build_snapshot')==current_snapshot:
-    raise RuntimeError('historical Ready owner matches the current compiled build')
+same_build=owner.get('build_commit')==current_commit and owner.get('build_snapshot')==current_snapshot
+if same_build!=refused:
+    raise RuntimeError('historical Ready build differs from the selected failure class')
+if refused and owner.get('host')!=os.uname().nodename:
+    raise RuntimeError('unreachable Ready owner is not from this host')
 def api(path,maximum=256*1024):
     request=urllib.request.Request('http://127.0.0.1:8081'+path,method='GET')
     try:
@@ -516,7 +564,8 @@ if (not isinstance(build,dict) or build.get('git_commit')!=current_commit
 status_headers,status_body=api_obj('/v2/platform/runtime-service',200)
 reason=status_body.get('reason')
 if (status_body.get('state')=='ready' or not isinstance(reason,dict)
-        or reason.get('code')!='owner_invalid'
+        or reason.get('code')!=('live_probe_failed' if refused else 'owner_invalid')
+        or (refused and status_body.get('state')!='observation_unknown')
         or status_headers.get('x-fullmag-api-instance')!=api_instance):
     raise RuntimeError('runtime-service does not expose the expected invalid historical owner state')
 
@@ -572,9 +621,9 @@ print(json.dumps({
 '''
 
 
-def _probe_backend(backend_id: str) -> dict[str, object]:
+def _probe_backend(backend_id: str, *, refused=False) -> dict[str, object]:
     result = docker_capture(
-        "exec", backend_id, "/usr/local/bin/python3", "-B", "-c", _probe_script(), timeout=30
+        "exec", backend_id, "/usr/local/bin/python3", "-B", "-c", _probe_script(), *(["refused"] if refused else []), timeout=30
     )
     from docker_volume_unclaimed_cancellation import _json_object
 
@@ -601,6 +650,16 @@ def _probe_evidence(
     process = _json(process_raw, "diagnostic process receipt")
     fence = _json(fence_raw, "startup failure fence")
     sidecar_raw = pins["failure_process_raw"]
+    unreachable = pins.get("failure_origin", {}).get("unreachable_owner_sha256")
+    refused = unreachable is not None
+    if refused:
+        if (_sha256(owner_raw) != unreachable or process.get("api_instance_id") != probe.get("api_instance_id")
+                or not _matches_refused(process.get("error"), owner.get("build_commit"), owner.get("build_snapshot"))):
+            _fail("Owner, API or connection refusal differs from the pinned cold resume")
+        launch = _json(_read_raw(control, "runtime-control/runtime-services/LAUNCH.json"), "runtime launch")
+        if (launch.get("schema_version") != "runtime_service_launch.v1" or launch.get("state") != "ready"
+                or launch.get("pid") != owner.get("pid")):
+            _fail("Retained launch differs from the unreachable Ready owner")
     if not isinstance(sidecar_raw, bytes):
         _fail("Producer process-failure sidecar pin is invalid")
     if (
@@ -621,14 +680,14 @@ def _probe_evidence(
             or process.get("api_diagnostic_only") is not True
             or "service_owner" in process or "runtime_pid" in process
             or "terminal_service_owner" in process
-            or not _matches_target_build_failure(process.get("error"))
+            or (not refused and not _matches_target_build_failure(process.get("error")))
             or type(process.get("api_pid")) is not int or process.get("api_pid") <= 0
             or process.get("api_failure_fence") != probe.get("api_failure_fence")):
         _fail("Process receipt is not the exact pre-owner startup failure")
     if (fence.get("schema") != "fullmag.api-runtime-failure-fence.v1"
             or fence.get("stage") != "runtime_startup"
             or fence.get("reason") != process.get("error")
-            or not _matches_target_build_failure(fence.get("reason"))
+            or (not refused and not _matches_target_build_failure(fence.get("reason")))
             or fence.get("api_pid") != process.get("api_pid")
             or fence.get("api_instance_id") != probe.get("api_instance_id")):
         _fail("Startup failure fence is not bound to the exact retained API")
@@ -643,10 +702,10 @@ def _probe_evidence(
             or provenance_snapshot != probe.get("current_build_snapshot")):
         _fail("Current build identity does not derive from the captured runtime provenance bytes")
     ready_owner = _validate_native_ready_owner(owner)
-    if (ready_owner.get("target_id") != "docker-all"
-            or (ready_owner.get("build_commit") == probe.get("current_build_commit")
-                and ready_owner.get("build_snapshot") == probe.get("current_build_snapshot"))):
-        _fail("Historical Ready owner is not pinned to an older docker-all build")
+    same_build = (ready_owner.get("build_commit") == probe.get("current_build_commit")
+                  and ready_owner.get("build_snapshot") == probe.get("current_build_snapshot"))
+    if ready_owner.get("target_id") != "docker-all" or same_build != refused:
+        _fail("Historical Ready owner does not match the selected docker-all failure class")
     if (probe.get("api_pid") != process.get("api_pid")
             or not isinstance(probe.get("api_instance_id"), str)
             or UUID_RE.fullmatch(probe["api_instance_id"]) is None
@@ -654,7 +713,8 @@ def _probe_evidence(
             or probe.get("active_session") is not False
             or probe.get("current_session_status") != 404
             or probe.get("runtime_service_state") == "ready"
-            or probe.get("runtime_service_reason_code") != "owner_invalid"):
+            or (refused and probe.get("runtime_service_state") != "observation_unknown")
+            or probe.get("runtime_service_reason_code") != ("live_probe_failed" if refused else "owner_invalid")):
         _fail("API health/current-session proof does not establish an execution-blocked diagnostic instance")
     owner_pids = [ready_owner["pid"], *(child["pid"] for child in ready_owner["children"])]
     if probe.get("owner_pids_absent") != sorted(owner_pids):
@@ -761,7 +821,8 @@ def _observe(args, control, selected, identity, pins):
             or ids["backend"] != pins["backend_container"]
             or ids["frontend"] != pins["frontend_container"]):
         _fail("Compose service IDs/image differ from the exact failure-origin pins")
-    probe = _probe_backend(ids["backend"])
+    refused = "unreachable_owner_sha256" in pins["failure_origin"]
+    probe = _probe_backend(ids["backend"], refused=refused)
     evidence = _probe_evidence(control, pins, probe)
     return image, ids, actual, evidence
 
@@ -840,6 +901,9 @@ def stop_bootstrap(args: argparse.Namespace) -> dict[str, object]:
         "execution_state": "unknown",
     }
 
+    if getattr(args, "preview", False):
+        return {"state": "preview", **operation_inputs}
+
     with control.operation("stop-bootstrap", operation_inputs) as operation:
         operation["receipt"].update(
             state="validating-bootstrap-api",
@@ -852,8 +916,11 @@ def stop_bootstrap(args: argparse.Namespace) -> dict[str, object]:
         helper_id = _assert_group_consumers(control, operation, ids)
         control._assert_live_operation_helper(operation)
 
+        version = "v1" if pins["failure_origin"]["phase"] == "resume" else "v2"
+        if "unreachable_owner_sha256" in pins["failure_origin"]:
+            version = "v3"
         preflight = {
-            "schema": "fullmag.docker-bootstrap-api-stop-preflight." + ("v1" if pins["failure_origin"]["phase"] == "resume" else "v2"),
+            "schema": "fullmag.docker-bootstrap-api-stop-preflight." + version,
             "state": "preflight-confirmed",
             "execution_state": "unknown",
             "attempt": args.attempt,
@@ -980,7 +1047,7 @@ def stop_bootstrap(args: argparse.Namespace) -> dict[str, object]:
             frontend_running = False
 
         terminal = {
-            "schema": "fullmag.docker-bootstrap-api-stop." + ("v1" if pins["failure_origin"]["phase"] == "resume" else "v2"),
+            "schema": "fullmag.docker-bootstrap-api-stop." + version,
             "state": "stopped-confirmed",
             "execution_state": "unknown",
             "created_at": time.time(),

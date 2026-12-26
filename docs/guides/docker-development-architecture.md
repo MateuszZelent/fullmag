@@ -868,6 +868,39 @@ startu `development`. Pozostałe wymagane argumenty to `--repo-root`, `--source-
 umieszczanym przed nazwą polecenia. Parametry muszą pochodzić z konkretnej
 zachowanej próby, nie z bieżących ustawień innej grupy.
 
+Przed zatrzymaniem można dodać `--preview` do `stop-bootstrap-volume`.
+Launcher wtedy sprawdza dowody i procesy bez wysyłania sygnałów. Kontrole
+zostaną powtórzone pod blokadą przy wykonaniu polecenia bez `--preview`.
+
+Jeśli po zimnym restarcie nieudane wznowienie użyło zachowanego pakietu,
+właściciel Ready pochodzi z tego samego hosta i buildu, a odpowiedzią
+było dokładnie `Connection refused (os error 111)`, do `--resume-attempt`
+dodaj wszystkie trzy argumenty z sumami SHA-256 surowych plików.
+
+| Argument | Dowód w wolumenie grupy |
+| --- | --- |
+| `--unreachable-owner-sha256` | `runtime-control/runtime-services/OWNER.json` |
+| `--resume-terminal-sha256` | `resume/attempts/<resume>/terminal.json` |
+| `--process-receipt-sha256` | `resume/attempts/<resume>/process-failure.json`, identyczny z bieżącym `process-tree.json` |
+
+Wariant v3 wymaga potwierdzonego trybu diagnostycznego bez aktywnej sesji,
+tożsamości API z pliku awarii i nieobecności procesów starego właściciela.
+Timeout, inny błąd lub zmieniona suma przerywają procedurę. Po zatrzymaniu
+API użyj osobnego podglądu `stop-bootstrap-frontend-volume` i przypnij
+jego plan przy `--apply`. Zachowaj pierwotne pliki. Do dalszego odzyskiwania
+służy `docker_prepare_container_recovery.py` z `--bootstrap-stop-reference`
+i kompletnym `--retained-terminal-runs`. Najpierw wykonaj odczyt, potem
+`--publish`. Po `just docker-dev-recover-container` porównaj skróty katalogów,
+sprawdź gotowość usługi i brak powtórzonego startu. Limity wyników i zasady
+weryfikacji określa [ADR 0061](../adr/0061-docker-development-build-and-runtime-container.md).
+
+W Linux/WSL domyślny BuildKit Docker Desktop może działać bez etykiet
+Compose. Dla tej usługi launcher weryfikuje tożsamość obrazu i kontenera,
+dystrybucję, dokładny zestaw dwóch montowań i dostęp tylko do odczytu do
+`/usr/lib/wsl`. Sam skrót ścieżki nie świadczy o izolacji. Obowiązuje ten
+sam test fizycznej rozłączności z magazynem i ponowna inspekcja kontenera
+co dla konsumentów Compose. Zmiana montowań lub brak dowodu blokują operację.
+
 Bezpośredni wariant wymaga stanu `failed-confirmed`, oryginalnych plików
 `process-failure.json` i `readiness-failure.json`, zgodności pierwszego z żywym
 receiptem procesu oraz koperty błędu rzeczywistego producenta. Zachowuje pełne
@@ -879,7 +912,7 @@ Nie usuwa kontenerów ani danych. Brak potwierdzenia zatrzymania pozostawia
 wynik nieznany; operator nie powinien ponawiać sygnału na podstawie timeoutu.
 
 Wariant bezpośredni zapisuje receipt `fullmag.docker-bootstrap-api-stop.v2`
-z jawnym `failure_origin`; wariant resume zachowuje v1. Historyczny owner Ready,
+z jawnym `failure_origin`. Niezgodność buildu przy wznowieniu zachowuje v1, a odmowa połączenia dla tego samego buildu ma v3. Historyczny owner Ready,
 sesje i lease pozostają zachowane, a native execution pozostaje `unknown`.
 Zatrzymanie diagnostycznego API nie stanowi dowodu native drain i nie uprawnia
 do archiwizacji namespace wymagającej rzeczywistego stanu Drained.

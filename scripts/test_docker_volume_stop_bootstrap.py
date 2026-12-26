@@ -11,6 +11,16 @@ from docker_build_control import BuildControlError
 
 
 class DirectFailureTests(unittest.TestCase):
+    def test_refused_cold_resume_needs_all_operator_pins(self):
+        args = SimpleNamespace(resume_attempt='a'*32, unreachable_owner_sha256='1'*64,
+                               resume_terminal_sha256='2'*64, process_receipt_sha256='3'*64)
+        self.assertEqual(stop._validate_failure_origin(args), 'resume')
+        for field in ('resume_attempt', 'unreachable_owner_sha256', 'resume_terminal_sha256',
+                      'process_receipt_sha256'):
+            for value in (None, '', 'not-a-pin'):
+                with self.subTest(field=field, value=value), self.assertRaises(BuildControlError):
+                    stop._validate_failure_origin(SimpleNamespace(**{**vars(args), field: value}))
+
     def setUp(self):
         self.control = SimpleNamespace(project='project', volume='volume', namespace='')
         self.process = {'error': stop.TARGET_BUILD_ERROR_PREFIX + ' build\n' + stop.TARGET_BUILD_ERROR_SUFFIX}

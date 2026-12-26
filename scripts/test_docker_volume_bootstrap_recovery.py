@@ -216,6 +216,8 @@ class BootstrapFixture:
             "failure_fence_sha256", "api_pid", "api_instance_id", "current_build_commit",
             "current_build_snapshot", "resume_process_failure_sha256",
         )
+        if 'unreachable_owner_sha256' in self.terminal:
+            shared += ('unreachable_owner_sha256',)
         self.preflight.update({key: self.terminal[key] for key in shared})
         self.preflight.update({
             "process_receipt_sha256": digest(before_raw),
@@ -375,6 +377,50 @@ class BootstrapRecoveryTests(unittest.TestCase):
             foreign_control.volume = self.fixture.control.volume
             foreign_control.namespace = "groups/another-worktree"
             self.fixture.validate(control=foreign_control)
+
+    def test_same_build_needs_the_explicit_refused_resume_proof(self):
+        f = self.fixture
+        f.owner.update(build_commit=f.current_build_commit, build_snapshot=f.current_build_snapshot)
+        reason = (stop.TARGET_BUILD_ERROR_PREFIX + ': 0.1 | build: now | commit: ' + f.current_build_commit
+                  + ' | dirty | source snapshot: ' + f.current_build_snapshot
+                  + '\nError: native service unreachable; outcome unknown, restart refused'
+                  + '\n\nCaused by:\n    Connection refused (os error 111)')
+        f.development.update(state='succeeded')
+        f.resume.update(error='Runtime admission failed; services retained: ' + reason,
+                        backend_package_cache_hit=True)
+        for record in (f.process, f.before_process):
+            record['error'] = reason
+        f.fence['reason'] = reason
+        f._rebuild()
+        with self.assertRaises(BuildControlError):
+            f.validate()
+        f.terminal['schema'] = 'fullmag.docker-bootstrap-api-stop.v3'
+        f.preflight['schema'] = 'fullmag.docker-bootstrap-api-stop-preflight.v3'
+        f.terminal['unreachable_owner_sha256'] = f.pins['owner_sha256']
+        f._rebuild()
+        self.assertEqual(f.validate()['stop_attempt'], f.stop_attempt)
+        for target, key, wrong in (
+            (f.terminal, 'unreachable_owner_sha256', '1'*64),
+            (f.owner, 'build_snapshot', '9'*64),
+            (f.resume, 'backend_package_cache_hit', False),
+            (f.resume, 'error', 'different failure'),
+            (f.before_process, 'api_instance_id', '12345678-9999-4444-9999-444444444444'),
+            (f.launch, 'pid', 333),
+            (f.development, 'state', 'failed-confirmed'),
+        ):
+            good = target[key]
+            with self.subTest(key=key), self.assertRaises(BuildControlError):
+                target[key] = wrong
+                f._rebuild()
+                f.validate()
+            target[key] = good
+        for bad in (reason + ' extra', reason.replace('111)', '110)'), reason.replace('dirty', 'dirty\nerror'),
+                    reason.replace(f.current_build_snapshot, '1'*64)):
+            with self.subTest(reason=bad), self.assertRaises(BuildControlError):
+                f.before_process['error'] = f.process['error'] = f.fence['reason'] = bad
+                f.resume['error'] = 'Runtime admission failed; services retained: ' + bad
+                f._rebuild()
+                f.validate()
 
     def test_same_build_owner_cannot_be_reclassified_as_historical_by_repinning(self):
         self.fixture.owner["build_commit"] = self.fixture.current_build_commit
