@@ -480,6 +480,25 @@ pub(crate) fn prepare(
     })
 }
 
+pub(crate) fn preflight_live_resources(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    inputs: &[fullmag_authoring::StudyInputPort],
+) -> Result<fullmag_runner::AcceptedFrequencyResponseResourceEstimate, fullmag_runner::RunError> {
+    // Provided P2 may already have V+E coefficients while still waiting for
+    // final_state. Only an authored state is fully known before materialization.
+    let pending = inputs.iter().any(|input| {
+        matches!(input.data_kind, StudyPortDataKind::InitialState | StudyPortDataKind::State)
+            && !matches!(&input.source, fullmag_authoring::StudyInputSource::AuthoredInitialState { .. })
+    });
+    if pending {
+        fullmag_runner::AcceptedFrequencyResponseResourceEstimate::for_pending_state_input(
+            plan, Default::default(),
+        )
+    } else {
+        fullmag_runner::preflight_frequency_response_artifact_resources(plan, Default::default())
+    }
+}
+
 pub(crate) fn storage_reservation_bytes(
     estimate: fullmag_runner::AcceptedFrequencyResponseResourceEstimate,
 ) -> Option<u64> {
@@ -1384,14 +1403,8 @@ mod tests {
         assert!(validate_request(&request, "cpu", None).is_err());
     }
 
-    #[test]
-    fn response_plan_scope_admits_gpu_cudss_pbc_and_relaxed_equilibrium_and_rejects_mismatches() {
-        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
-        problem.backend_policy.requested_backend = BackendTarget::Fem;
-        problem.backend_policy.execution_precision = ExecutionPrecision::Double;
-        problem.validation_profile.execution_mode = ExecutionMode::Strict;
-
-        let mut plan_ir = fullmag_ir::FemFrequencyResponsePlanIR {
+    fn response_test_plan() -> fullmag_ir::FemFrequencyResponsePlanIR {
+        fullmag_ir::FemFrequencyResponsePlanIR {
             dg0_material: None,
             mapped_uniform_handoff_sha256: None,
             mesh_name: "unit".into(),
@@ -1466,7 +1479,40 @@ mod tests {
             mechanical_plan: None,
             equilibrium_mechanics: None,
             mechanical_damping_policy: None,
-        };
+        }
+    }
+
+    #[test]
+    fn response_minimum_lease_covers_an_incoming_nonuniform_state() {
+        let mut plan = response_test_plan();
+        plan.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+        let known = preflight_live_resources(&plan, &[]).unwrap();
+        let pending = preflight_live_resources(&plan, &[final_state_port()]).unwrap();
+        let storage = storage_reservation_bytes(pending).unwrap();
+        let memory = (2 * pending.peak_working_bytes_upper_bound)
+            .max(8 * pending.publisher_output_bytes_upper_bound)
+            .max(pending.bernstein_solver_reserved_bytes);
+        for (i, m) in plan.equilibrium_magnetization.iter_mut().enumerate() {
+            let angle = (i as f64 + 0.1) / 10.;
+            *m = [angle.cos(), angle.sin(), -f64::MIN_POSITIVE];
+        }
+        let actual = fullmag_runner::preflight_frequency_response_artifact_resources(
+            &plan, artifact_limits(memory, storage),
+        ).unwrap();
+        assert_eq!(actual, preflight_live_resources(&plan, &[]).unwrap());
+        let required = storage_reservation_bytes(actual).unwrap();
+        assert!(required > storage_reservation_bytes(known).unwrap());
+        assert!(required <= storage);
+    }
+
+    #[test]
+    fn response_plan_scope_admits_gpu_cudss_pbc_and_relaxed_equilibrium_and_rejects_mismatches() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.backend_policy.requested_backend = BackendTarget::Fem;
+        problem.backend_policy.execution_precision = ExecutionPrecision::Double;
+        problem.validation_profile.execution_mode = ExecutionMode::Strict;
+
+        let mut plan_ir = response_test_plan();
         let wrap = |fr: fullmag_ir::FemFrequencyResponsePlanIR| fullmag_ir::ExecutionPlanIR {
             common: fullmag_ir::CommonPlanMeta {
                 ir_version: fullmag_ir::IR_VERSION.to_string(),

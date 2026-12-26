@@ -139,10 +139,29 @@ pub fn frequency_response_equilibrium_verified(plan: &FemFrequencyResponsePlanIR
         .is_some_and(|provenance| provenance.accepted)
 }
 
+impl AcceptedFrequencyResponseResourceEstimate {
+    /// Live admission only. A predecessor will replace the sizing state in
+    /// the frozen JSON plan. The worker sizes the materialized plan exactly.
+    pub fn for_pending_state_input(
+        plan: &FemFrequencyResponsePlanIR,
+        limits: AcceptedFrequencyResponseArtifactLimits,
+    ) -> Result<Self, RunError> {
+        estimate_artifact_resources(plan, limits, true)
+    }
+}
+
 /// Estimate the full native-writer and collection working sets before Solve.
 pub fn preflight_frequency_response_artifact_resources(
     plan: &FemFrequencyResponsePlanIR,
     limits: AcceptedFrequencyResponseArtifactLimits,
+) -> Result<AcceptedFrequencyResponseResourceEstimate, RunError> {
+    estimate_artifact_resources(plan, limits, false)
+}
+
+fn estimate_artifact_resources(
+    plan: &FemFrequencyResponsePlanIR,
+    limits: AcceptedFrequencyResponseArtifactLimits,
+    pending_state: bool,
 ) -> Result<AcceptedFrequencyResponseResourceEstimate, RunError> {
     validate_limits(limits)?;
     validate_plan_contract(plan, limits)?;
@@ -153,7 +172,15 @@ pub fn preflight_frequency_response_artifact_resources(
     let native_nodes = descriptor.native_node_count;
 
     let mesh_bytes = serialized_len(&plan.mesh)?;
-    let plan_bytes = serialized_len(plan)?;
+    let mut plan_bytes = serialized_len(plan)?;
+    if pending_state {
+        // Replace only the JSON vector list. Binary M0, mesh, map and
+        // descriptor already have final extents for this validated layout.
+        let current = serialized_len(&plan.equilibrium_magnetization)?;
+        let bound = pending_m0_json_bytes(full_nodes, native_nodes)?;
+        plan_bytes = checked_add(plan_bytes, bound.saturating_sub(current), "pending M0")?;
+        plan_bytes = checked_add(plan_bytes, pending_handoff_growth(plan)?, "pending M0 handoff")?;
+    }
     let source_mesh = planned_source_mesh_identity(plan)?;
     let descriptor_bytes = serialized_len(&InputDescriptorEnvelope {
         schema_version: "fullmag.fem.driven_response_input.v1",
@@ -927,6 +954,38 @@ fn checked_add(left: u64, right: u64, label: &str) -> Result<u64, RunError> {
 fn checked_mul(left: u64, right: u64, label: &str) -> Result<u64, RunError> {
     left.checked_mul(right)
         .ok_or_else(|| invalid(format!("{label} aggregate size overflow")))
+}
+
+fn pending_m0_json_bytes(full: u64, active: u64) -> Result<u64, RunError> {
+    // Compact serde_json emits up to 17 significant digits. Allow a sign,
+    // decimal point, signed exponent through e-324 and short fixed notation.
+    // Inactive coefficients must be zero, including the legal spelling -0.0.
+    const F64_BYTES: u64 = 25;
+    let air = full.checked_sub(active).ok_or_else(|| invalid("invalid pending M0 support"))?;
+    // Each [x,y,z] adds four punctuation bytes plus a list separator.
+    // The outer brackets replace the last separator in a nonempty array.
+    let magnetic = checked_mul(active, 3 * F64_BYTES + 5, "magnetic M0 JSON")?;
+    let inactive = checked_mul(air, 3 * 4 + 5, "inactive M0 JSON")?;
+    let values = checked_add(magnetic, inactive, "M0 JSON")?;
+    checked_add(values, if full == 0 { 2 } else { 1 }, "M0 JSON")
+}
+
+fn pending_handoff_growth(plan: &FemFrequencyResponsePlanIR) -> Result<u64, RunError> {
+    // Materialization adds exactly one digest in a nonempty object on
+    // mapped meshes. Account for the key, colon and comma only if absent.
+    let (key, previous) = if let Some(data) = &plan.dg0_material {
+        ("handoff_sha256", &data.handoff_sha256)
+    } else if plan.mesh.quadratic_geometry.is_some() {
+        ("mapped_uniform_handoff_sha256", &plan.mapped_uniform_handoff_sha256)
+    } else {
+        return Ok(0);
+    };
+    let digest = serialized_len(&PLACEHOLDER_SHA256)?;
+    if let Some(previous) = previous {
+        return Ok(digest.saturating_sub(serialized_len(previous)?));
+    }
+    let member = checked_add(digest, serialized_len(&key)?, "M0 handoff key")?;
+    checked_add(member, 2, "M0 handoff punctuation")
 }
 
 fn native_dense_point_json_upper_bound(native_nodes: u64) -> Result<u64, RunError> {
@@ -3323,6 +3382,40 @@ mod output_publication_tests {
             symlink(&outside, &point).unwrap();
             expect_error_contains(&native, &published, "link", default_limits());
         }
+    }
+
+    #[test]
+    fn pending_m0_bound_covers_finite_exponents_signed_zero_and_overflow() {
+        let air = [-0.0_f64; 3];
+        for exponent in 0..0x7ff_u64 {
+            for mantissa in [1, (1 << 52) - 1] {
+                let x = f64::from_bits((exponent << 52) | mantissa);
+                let values = [[x, -x, -f64::MIN_POSITIVE], air];
+                assert!(serialized_len(&values).unwrap() <= pending_m0_json_bytes(2, 1).unwrap());
+                assert!(serialized_len(&[[-x; 3]]).unwrap() <= pending_m0_json_bytes(1, 1).unwrap());
+            }
+        }
+        assert_eq!(serialized_len(&[air]).unwrap(), pending_m0_json_bytes(1, 0).unwrap());
+        assert!(pending_m0_json_bytes(1, 2).is_err());
+        assert!(pending_m0_json_bytes(u64::MAX, u64::MAX).is_err());
+        assert!(pending_m0_json_bytes(u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn pending_m0_respects_output_and_peak_limits_before_materialization() {
+        let plan = fixture_plan();
+        let pending = AcceptedFrequencyResponseResourceEstimate::for_pending_state_input;
+        let reserve = pending(&plan, default_limits()).unwrap();
+        let actual = preflight_frequency_response_artifact_resources(&plan, default_limits()).unwrap();
+        assert!(reserve.publisher_output_bytes_upper_bound > actual.publisher_output_bytes_upper_bound);
+        let mut limits = default_limits();
+        limits.max_total_output_bytes = reserve.publisher_output_bytes_upper_bound - 1;
+        preflight_frequency_response_artifact_resources(&plan, limits).unwrap();
+        assert!(pending(&plan, limits).unwrap_err().message.contains("aggregate output"));
+        limits = default_limits();
+        limits.max_peak_working_bytes = reserve.peak_working_bytes_upper_bound - 1;
+        preflight_frequency_response_artifact_resources(&plan, limits).unwrap();
+        assert!(pending(&plan, limits).unwrap_err().message.contains("working set"));
     }
 
     #[test]

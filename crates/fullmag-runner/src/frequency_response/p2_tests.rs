@@ -753,6 +753,56 @@ fn uniform_handoff(order: u32) -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::Exec
 
 #[cfg(feature = "fem-gpu")]
 #[test]
+fn pending_m0_bounds_mapped_p1_p2_and_counts_each_materialized_plan_once() {
+    use fullmag_ir::BackendPlanIR;
+    for order in [1, 2] {
+        let (source, target) = uniform_handoff(order);
+        let dg0 = dg0_reference(order);
+        for (mut target, layout) in [
+            (target, crate::study_magnetization_layout_for_plan(&source).unwrap()),
+            (dg0.target, dg0.source_layout),
+        ] {
+            let BackendPlanIR::FemFrequencyResponse(plan) = &mut target.backend_plan else { unreachable!() };
+            for m in &mut plan.equilibrium_magnetization {
+                if *m != [0.; 3] {
+                    *m = [1., 0., 0.];
+                }
+            }
+            let initial_len = serde_json::to_vec(&*plan).unwrap().len();
+            let exact = super::preflight_frequency_response_artifact_resources;
+            let initial = exact(plan, Default::default()).unwrap();
+            let reserve = super::AcceptedFrequencyResponseResourceEstimate::for_pending_state_input(
+                plan, Default::default(),
+            ).unwrap();
+            let mut values = plan.equilibrium_magnetization.clone();
+            for (i, m) in values.iter_mut().enumerate() {
+                if *m == [0.; 3] {
+                    *m = [-0.; 3];
+                } else {
+                    let a = (i as f64 + 0.1) / 10.;
+                    *m = [a.cos(), a.sin(), -f64::MIN_POSITIVE];
+                }
+            }
+            let bound = crate::materialize_study_magnetization_input(&target, &layout, &values).unwrap();
+            let BackendPlanIR::FemFrequencyResponse(final_plan) = bound.backend_plan else { unreachable!() };
+            let actual = exact(&final_plan, Default::default()).unwrap();
+            let growth = serde_json::to_vec(&final_plan).unwrap().len() - initial_len;
+            assert!(growth > 0);
+            assert_eq!(actual.publisher_output_bytes_upper_bound,
+                initial.publisher_output_bytes_upper_bound + growth as u64);
+            assert!(actual.publisher_output_bytes_upper_bound <= reserve.publisher_output_bytes_upper_bound);
+            assert!(actual.peak_working_bytes_upper_bound <= reserve.peak_working_bytes_upper_bound);
+            assert_eq!(actual.bernstein_solver_reserved_bytes, reserve.bernstein_solver_reserved_bytes);
+            let rebound = super::AcceptedFrequencyResponseResourceEstimate::for_pending_state_input(
+                &final_plan, Default::default(),
+            ).unwrap();
+            assert_eq!(rebound, reserve, "handoff must not be reserved twice");
+        }
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
 fn mapped_uniform_requires_matching_pg_bb_for_both_orders() {
     use fullmag_ir::{BackendPlanIR, ResolvedFemDemagIR};
     for order in [1, 2] {

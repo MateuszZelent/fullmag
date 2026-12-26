@@ -3780,10 +3780,9 @@ fn prepare_live_accepted_with_session_dir(
             } else {
                 std::borrow::Cow::Borrowed(plan)
             };
-            let estimate = fullmag_runner::preflight_frequency_response_artifact_resources(
-                &preflight_plan, Default::default(),
-            )
-                .map_err(|error| unsupported(error.to_string()))?;
+            let estimate = crate::accepted_fem_frequency_response_worker::preflight_live_resources(
+                &preflight_plan, &step.inputs,
+            ).map_err(|error| unsupported(error.to_string()))?;
             let count = plan.frequencies_hz.values_hz.len();
             spectral_outputs_derived |= step.outputs.is_empty();
             bind_live_frequency_response_outputs(step, count)

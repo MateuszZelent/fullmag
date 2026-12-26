@@ -477,6 +477,9 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "native_fem::task5_energy_density_tests::curved_dg0_projection_uses_cell_moments",
             "native_fem::tests::mapped_dg0_handoff_requires_independent_finite_upper_bound",
             "tests::curved_rf_handoff_rejects_moved_support_with_the_same_dof_map",
+            "frequency_response::accepted_artifacts::output_publication_tests::pending_m0_bound_covers_finite_exponents_signed_zero_and_overflow",
+            "frequency_response::accepted_artifacts::output_publication_tests::pending_m0_respects_output_and_peak_limits_before_materialization",
+            "frequency_response::p2_tests::pending_m0_bounds_mapped_p1_p2_and_counts_each_materialized_plan_once",
             "frequency_response::p2_tests::curved_rf_p1_and_p2_preserve_native_weights",
             "frequency_response::p2_tests::mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity",
             "frequency_response::p2_tests::mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment",
@@ -514,6 +517,7 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
         )),
         (("fullmag-api", "--features", "fem-native", "--bin", "fullmag-api"), (
             "router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_reads_real_mfem_layout_and_preserves_the_restart",
+            "accepted_fem_frequency_response_worker::tests::response_minimum_lease_covers_an_incoming_nonuniform_state",
             "accepted_fem_frequency_response_worker::tests::response_native_output_path_checks_bytes_and_largest_frequency_index",
             "accepted_fem_frequency_response_worker::tests::only_a_relaxed_request_requires_the_unmodified_step_output",
             "accepted_fem_frequency_response_worker::tests::relaxed_response_requires_magnetic_pg_bb_at_the_same_order",
