@@ -14,7 +14,10 @@ import {
   parseQuantityInput,
   type QuantityDimension,
 } from "@/kernel/authoring/object-edit/quantityInput";
-import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
+import {
+  DEFAULT_HYSTERESIS_TORQUE_APM,
+  DEFAULT_RELAX_TORQUE_APM,
+} from "@/shared/domain/physics/torqueUnits";
 import {
   normalizeWireDisplayUnit,
 } from "@/shared/domain/study/sweepLoopModel";
@@ -735,6 +738,7 @@ const DEFAULT_HYSTERESIS_STAGE_DRAFT: StudyStageDraft = {
   solver: "",
   startField: "0, 0, -0.1",
   stopField: "0, 0, 0.1",
+  torqueTolerance: String(DEFAULT_HYSTERESIS_TORQUE_APM),
   protocolKind: DEFAULT_HYSTERESIS_BRANCH_MODE,
   initialStatePolicy: DEFAULT_HYSTERESIS_INITIAL_PROTOCOL,
   initialStateRef: "",

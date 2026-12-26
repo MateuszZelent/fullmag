@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ActiveLaneCapabilitySnapshot } from "@/kernel/resources/useActiveLaneCapabilities";
+import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
 import { toEigenmodesStudyStageDraft } from "../inspectors/study/stages/spectralStageShared";
 import {
   buildEigenmodesStageNotices,
@@ -283,8 +284,9 @@ describe("StudyStageAuthoringModel", () => {
     expect(createDefaultStudyStageDraft("relax", 0)).toMatchObject({
       algorithm: "llg_overdamped",
       maxSteps: "50000",
-      torqueTolerance: "0.0001",
+      torqueTolerance: String(DEFAULT_RELAX_TORQUE_APM),
     });
+    expect(createDefaultStudyStageDraft("hysteresis", 0).torqueTolerance).toBe("0.0001");
   });
 
   it("serializes an ordered 15-point K0 bias-field sweep in canonical A/m", () => {
@@ -669,7 +671,7 @@ describe("StudyStageAuthoringModel", () => {
       integrator: "rk45",
       max_relaxation_time_s: 4e-9,
       max_steps: "50000",
-      torque_tolerance_apm: 1e-4,
+      torque_tolerance_apm: DEFAULT_RELAX_TORQUE_APM,
     });
 
     const direct = studyStageDraftToSceneStage({
@@ -684,7 +686,7 @@ describe("StudyStageAuthoringModel", () => {
     expect(direct).toMatchObject({
       algorithm: "projected_gradient_bb",
       max_steps: "50000",
-      torque_tolerance_apm: 1e-4,
+      torque_tolerance_apm: DEFAULT_RELAX_TORQUE_APM,
     });
     expect(direct).not.toHaveProperty("demag_interval_s");
     expect(direct).not.toHaveProperty("fixed_timestep");

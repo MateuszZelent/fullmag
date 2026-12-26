@@ -718,6 +718,10 @@ describe("Task 22 — Study branches, spectral consolidation (24 -> 2), and 0 s 
       );
     });
     expect(container.textContent ?? "").toContain("Method & Stop Criteria");
+    // The default threshold is the Medium preset, shown with its value.
+    expect(container.textContent ?? "").toContain("Relaxation strength");
+    expect(container.textContent ?? "").toContain("0.796 A/m");
+    expect(container.textContent ?? "").not.toContain("This torque threshold is very strict");
 
     // Zero-duration instructions never render "Run this stage" or progress bars
     const zeroDurationPanels = [

@@ -19,6 +19,11 @@ import {
 
 import type { SceneResource } from "@/kernel/api/apiTypes";
 import { KernelContext } from "@/kernel/KernelContext";
+import {
+  formatRelaxTorqueApm,
+  relaxTorqueCaution,
+} from "@/shared/domain/physics/relaxTorquePresets";
+import { DEFAULT_RELAX_TORQUE_APM } from "@/shared/domain/physics/torqueUnits";
 import type { StageInitialStateChoice } from "@/kernel/runtime/studyStageInitialState";
 
 import type { InspectorPanelProps } from "../../../inspectorTypes";
@@ -60,6 +65,8 @@ import {
   DEFAULT_RELAX_AUTOSAVE,
   toRelaxStudyStageDraft,
 } from "./stageShared";
+import { RelaxTorquePresetSelect } from "./RelaxTorquePresetSelect";
+
 export function RelaxStageInspectorPanel({ selection }: InspectorPanelProps) {
   const kernel = useContext(KernelContext);
   if (kernel) {
@@ -105,7 +112,7 @@ function ConnectedRelaxStageInspectorPanel({ selection }: InspectorPanelProps) {
       stageEnabled: d.stageEnabled ?? true,
       preservedMechanics: d.preservedMechanics,
       method,
-      torqueToleranceApm: Number(d.torqueTolerance) || 100,
+      torqueToleranceApm: Number(d.torqueTolerance) || DEFAULT_RELAX_TORQUE_APM,
       energyToleranceJ: d.energyTolerance?.trim()
         ? Number(d.energyTolerance) || 0
         : 0,
@@ -233,7 +240,7 @@ function RelaxStageInspectorPanelView({
       stageId,
       stageEnabled: true,
       method: "projected_gradient_bb",
-      torqueToleranceApm: 100,
+      torqueToleranceApm: DEFAULT_RELAX_TORQUE_APM,
       energyToleranceJ: 0,
       maxSteps: 50000,
       maxRelaxationTimeS: 5e-9,
@@ -331,8 +338,8 @@ function RelaxStageInspectorPanelView({
         },
         {
           id: "tol",
-          label: "Stop |m×B|",
-          value: `${(d.torqueToleranceApm * 4 * Math.PI * 1e-7 * 1e3).toFixed(3)} mT`,
+          label: "Stop |m×H|",
+          value: formatRelaxTorqueApm(d.torqueToleranceApm),
         },
         { id: "dev", label: "Device", value: d.deviceLabel },
       ],
@@ -359,6 +366,13 @@ function RelaxStageInspectorPanelView({
             tone: issue.severity === "error" ? "err" : "warn",
             text: issue.message,
           });
+        }
+        const caution = relaxTorqueCaution(
+          d.torqueToleranceApm,
+          validationContext?.precision,
+        );
+        if (caution) {
+          list.push({ id: "relax-strict-torque", tone: "warn", text: caution });
         }
         return list;
       },
@@ -442,8 +456,20 @@ function RelaxStageInspectorPanelView({
               ],
             },
             {
+              label: "Relaxation strength",
+              type: "custom",
+              render: (ctx) => (
+                <RelaxTorquePresetSelect
+                  thresholdApm={ctx.draft.torqueToleranceApm}
+                  onChange={(value) => ctx.setField("torqueToleranceApm", value)}
+                  onCustom={() => ctx.focusField("torqueToleranceApm")}
+                />
+              ),
+            },
+            {
               key: "torqueToleranceApm",
-              label: "Max torque |m × B|",
+              label: "Max torque |m × H|",
+              hint: "The stage stops when the largest torque falls below this value.",
               symbol: (
                 <>
                   τ<sub>tol</sub>
@@ -451,7 +477,7 @@ function RelaxStageInspectorPanelView({
               ),
               type: "quantity",
               units: TORQUE_APM_UNITS_SI,
-              defaultDisplayUnit: "mT",
+              defaultDisplayUnit: "A/m",
               min: 0,
               minExclusive: true,
               scrub: "log",
