@@ -21539,9 +21539,21 @@ mod tests {
         let source = super::continuation_source_from_execution_plan(&relax);
         assert!(matches!(source, super::ContinuationSource::FemMappedP1 { .. }));
         let layout = source.mapped_layout().unwrap();
-        let mut values = vec![[0.; 3]; 8];
-        values[4..].fill([1., 0., 0.]);
-        values[7] = [0.8, 0.6, 0.];
+        // The shared-domain planner repacks magnetic vertices ahead of air.
+        // Derive support independently from this coupon's geometry: only the
+        // four barycentric insertions have three strictly positive coordinates.
+        let interior: Vec<bool> = fem.mesh.nodes.iter()
+            .map(|xyz| xyz.iter().all(|&x| x > 0.0))
+            .collect();
+        assert_eq!(interior.len(), 8);
+        assert_eq!(interior.iter().filter(|&&inside| inside).count(), 4);
+        assert_eq!(layout["field_semantics"]["active_node_mask"], serde_json::json!(&interior));
+        let air = interior.iter().position(|&inside| !inside).unwrap();
+        let tilted = interior.iter().position(|&inside| inside).unwrap();
+        let mut values: Vec<[f64; 3]> = interior.iter()
+            .map(|&inside| if inside { [1., 0., 0.] } else { [0.; 3] })
+            .collect();
+        values[tilted] = [0.8, 0.6, 0.];
         let mut unsigned = stage.ir.clone();
         super::apply_continuation_initial_state(&mut unsigned, &values).unwrap();
         let error = fullmag_plan::plan(&unsigned).expect_err("unsigned P1 mapped field");
@@ -21564,7 +21576,7 @@ mod tests {
         let BackendPlanIR::FemFrequencyResponse(target) = &mut stale.backend_plan else { unreachable!() };
         target.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] += 1e-12;
         assert!(super::bind_mapped_fem_continuation(&mut stale, Some((layout, &values))).is_err());
-        for (index, bad_sample) in [(0, [1., 0., 0.]), (7, [0.8, 0., 0.])] {
+        for (index, bad_sample) in [(air, [1., 0., 0.]), (tilted, [0.8, 0., 0.])] {
             let mut corrupted = values.clone();
             corrupted[index] = bad_sample;
             assert!(super::bind_mapped_fem_continuation(&mut rf, Some((layout, &corrupted))).is_err());
@@ -21572,10 +21584,12 @@ mod tests {
                 &mut relax.clone(), Some((layout, &corrupted)),
             ).is_err());
         }
+        // Invalid samples must not mask a failure on the valid input.
+        super::bind_mapped_fem_continuation(&mut relax.clone(), Some((layout, &values))).unwrap();
         assert!(super::SavedContinuationState::capture(None, &relax, &values).is_err());
         let saved = super::SavedContinuationState::capture(Some(&source), &relax, &values).unwrap();
         let mut tampered = values.clone();
-        tampered[7] = [1., 0., 0.];
+        tampered[tilted] = [1., 0., 0.];
         assert!(saved.verified_source(&tampered).is_err());
         super::bind_mapped_fem_continuation(&mut rf, Some((layout, &values))).unwrap();
         let BackendPlanIR::FemFrequencyResponse(target) = rf.backend_plan else { unreachable!() };
