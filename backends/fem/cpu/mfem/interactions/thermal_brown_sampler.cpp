@@ -89,15 +89,21 @@ uint64_t splitmix64(uint64_t value)
 
 uint64_t deterministic_thermal_seed(const Context &ctx)
 {
-    uint64_t seed = splitmix64(ctx.thermal_brown.seed);
-    seed ^= splitmix64(ctx.state.step_count);
-    return splitmix64(seed);
+    // Version 2 keeps the seed and interval roles ordered.
+    return splitmix64(ctx.thermal_brown.seed ^ splitmix64(ctx.thermal_brown.interval_offset + ctx.state.step_count));
 }
 
 } // namespace
 
+void invalidate_thermal_brown_moments(Context &ctx)
+{
+    ctx.thermal_brown.moments_valid = false;
+    ctx.thermal_brown.raw_draw_valid = false;
+}
+
 void initialize_thermal_brown_field(Context &ctx)
 {
+    invalidate_thermal_brown_moments(ctx);
     if (ctx.thermal_brown.temperature > 0.0) {
         ctx.thermal_brown.h_xyz.assign(static_cast<size_t>(ctx.mesh.n_nodes) * 3u, 0.0);
         ctx.thermal_brown.xi_xyz.assign(static_cast<size_t>(ctx.mesh.n_nodes) * 3u, 0.0);
@@ -123,19 +129,19 @@ void refresh_thermal_brown_field(Context &ctx)
         return;
     }
 
-    std::vector<double> ms_weighted_mass;
-    bool use_ms_weighted_mass = false;
-    if (ctx.material_fields.runtime.has_value()) {
-        ms_weighted_mass = ctx.material_fields.runtime->ms_weighted_nodal_mass();
-        use_ms_weighted_mass =
-            ms_weighted_mass.size() == static_cast<size_t>(ctx.mesh.n_nodes);
-    } else if (!ctx.material_fields.Ms_element_field.empty()) {
+    auto &ms_weighted_mass = ctx.thermal_brown.ms_weighted_moments;
+    const bool needs_weighted_mass = ctx.material_fields.runtime.has_value() ||
+        !ctx.material_fields.Ms_element_field.empty();
+    if (needs_weighted_mass && !ctx.thermal_brown.moments_valid) {
         std::string mass_error;
-        if (compute_ms_weighted_nodal_mass(ctx, ms_weighted_mass, mass_error) &&
-            ms_weighted_mass.size() == static_cast<size_t>(ctx.mesh.n_nodes)) {
-            use_ms_weighted_mass = true;
-        }
+        ms_weighted_mass.clear();
+        ctx.thermal_brown.moments_valid =
+            compute_ms_weighted_nodal_mass(ctx, ms_weighted_mass, mass_error) &&
+            ms_weighted_mass.size() == static_cast<size_t>(ctx.mesh.n_nodes);
+        ++ctx.thermal_brown.moment_assembly_count;
     }
+    const bool use_ms_weighted_mass =
+        needs_weighted_mass && ctx.thermal_brown.moments_valid;
 
     const bool has_per_node_volume = !ctx.mesh.node_volumes.empty();
     const double average_volume =

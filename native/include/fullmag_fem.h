@@ -4610,6 +4610,11 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_thermal_v1(
     uint64_t thermal_seed
 );
 
+/* Bind the first thermal interval of a continuing trajectory before stepping.
+ * Local step and physical clocks remain unchanged. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_thermal_interval_offset_v1(
+    fullmag_fem_backend *handle, uint64_t interval_offset);
+
 /* In-place integrator switch on FEM GPU & FEM CPU without rebuilding operators
  * or reallocating GPU stage buffers. Always permits FULLMAG_FEM_INTEGRATOR_HEUN
  * or any integrator fitting within the pre-allocated RK stage workspace. */
@@ -4668,6 +4673,14 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_stage_transport_callback_v1(
     const fullmag_fem_stage_transport_callback_v1 *callback);
 
 FULLMAG_FEM_API int fullmag_fem_backend_step(
+    fullmag_fem_backend *handle,
+    double dt_seconds,
+    fullmag_fem_step_stats *out_stats
+);
+
+/* A single RK45 attempt bounded by the physical stage end. The interval must
+ * be positive and shorter than dt_min. A rejected attempt restores state. */
+FULLMAG_FEM_API int fullmag_fem_backend_step_bounded_rk45_stage_end(
     fullmag_fem_backend *handle,
     double dt_seconds,
     fullmag_fem_step_stats *out_stats
@@ -4940,6 +4953,17 @@ FULLMAG_FEM_API int fullmag_fem_backend_current_time(
 FULLMAG_FEM_API int fullmag_fem_backend_snapshot_stats(
     fullmag_fem_backend *handle,
     fullmag_fem_step_stats *out_stats
+);
+
+/* Observe CPU stages with reciprocal transport and/or Oersted callbacks.
+ * Supply one independent evaluator for each installed source, NULL otherwise.
+ * These evaluators borrow their user_data only until this call returns. Their
+ * attempt hooks are never invoked. No time, history or stream index advances. */
+FULLMAG_FEM_API int fullmag_fem_backend_snapshot_stats_with_sources_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_step_stats *out_stats,
+    const fullmag_fem_stage_transport_callback_v1 *transport,
+    const fullmag_fem_stage_oersted_callback_v1 *oersted
 );
 
 /* Evaluate the prescribed initial magnetic state without integration. A

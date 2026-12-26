@@ -7059,10 +7059,10 @@ int fullmag_fem_backend_set_uniform_damping_v1(
             "fullmag_fem_backend_set_uniform_damping_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (!std::isfinite(alpha) || alpha <= 0.0) {
+    if (!std::isfinite(alpha) || alpha < 0.0) {
         fullmag_fem_set_handle_error(
             handle,
-            "fullmag_fem_backend_set_uniform_damping_v1 requires finite positive alpha");
+            "fullmag_fem_backend_set_uniform_damping_v1 requires finite nonnegative alpha");
         return FULLMAG_FEM_ERR_INVALID;
     }
     auto &ctx = handle->context;
@@ -7205,6 +7205,22 @@ int fullmag_fem_backend_supervisor_prepare_thermal_v1(
     }
     handle->last_error.clear();
     fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_set_thermal_interval_offset_v1(
+    fullmag_fem_backend *handle, uint64_t interval_offset)
+{
+    if (handle == nullptr) return FULLMAG_FEM_ERR_INVALID;
+    auto &ctx = handle->context;
+    if (ctx.state.step_count != 0u ||
+        fullmag::fem::gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt)) {
+        fullmag_fem_set_handle_error(handle, "thermal interval offset must be bound before stepping");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    ctx.thermal_brown.interval_offset = interval_offset;
+    ctx.thermal_brown.raw_draw_valid = false;
+    ctx.gpu_state.device.fields.h_therm_cache_valid = false;
     return FULLMAG_FEM_OK;
 }
 
@@ -7533,10 +7549,11 @@ int fullmag_fem_backend_set_stage_transport_callback_v1(
     return FULLMAG_FEM_OK;
 }
 
-int fullmag_fem_backend_step(
+static int fullmag_fem_backend_step_impl(
     fullmag_fem_backend *handle,
     double dt_seconds,
-    fullmag_fem_step_stats *out_stats
+    fullmag_fem_step_stats *out_stats,
+    bool bounded_rk45_stage_end
 ) {
     if (handle == nullptr || out_stats == nullptr) {
         fullmag_fem_set_handle_error(
@@ -7545,12 +7562,38 @@ int fullmag_fem_backend_step(
         return FULLMAG_FEM_ERR_INVALID;
     }
 
+    const auto &thermal = handle->context.thermal_brown;
+    // The accepted interval after this step must also be representable.
+    // Reject before opening a transaction or publishing a random field.
+    if (thermal.temperature > 0.0 &&
+        handle->context.state.step_count >=
+            std::numeric_limits<uint64_t>::max() - thermal.interval_offset) {
+        fullmag_fem_set_handle_error(handle, "thermal interval counter would overflow");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+
+    if (bounded_rk45_stage_end &&
+        (!handle->context.adaptive_dt.enabled ||
+         handle->context.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK45_DP54 ||
+         !std::isfinite(dt_seconds) || dt_seconds <= 0.0 ||
+         dt_seconds >= handle->context.adaptive_dt.dt_min)) {
+        fullmag_fem_set_handle_error(handle, "bounded RK45 stage end requires an adaptive RK45 interval below dt_min");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
     handle->last_error.clear();
     // A non-finite time factor met outside a step (observables) does not poison
     // the step; one met inside the step is reported even when the step also
     // failed for another reason (an adaptive controller hitting dt_min on NaN).
     handle->context.zeeman.host_expression_error.clear();
     handle->context.relaxation.accepted_energy_proof = {};
+    // The classification belongs to this public attempt and never leaks into
+    // subsequent ordinary steps, including after an interruption or failure.
+    struct ScopedBoundedAttempt {
+        fullmag::fem::AdaptiveDtRuntimeState &state;
+        bool previous;
+        ~ScopedBoundedAttempt() { state.bounded_rk45_stage_end = previous; }
+    } bounded_guard{handle->context.adaptive_dt, handle->context.adaptive_dt.bounded_rk45_stage_end};
+    handle->context.adaptive_dt.bounded_rk45_stage_end = bounded_rk45_stage_end;
     const int status =
         fullmag::fem::run_backend_step(
             handle->context,
@@ -7570,6 +7613,18 @@ int fullmag_fem_backend_step(
         fullmag_fem_set_handle_error(handle, handle->last_error);
     }
     return status;
+}
+
+int fullmag_fem_backend_step(
+    fullmag_fem_backend *handle, double dt_seconds, fullmag_fem_step_stats *out_stats)
+{
+    return fullmag_fem_backend_step_impl(handle, dt_seconds, out_stats, false);
+}
+
+int fullmag_fem_backend_step_bounded_rk45_stage_end(
+    fullmag_fem_backend *handle, double dt_seconds, fullmag_fem_step_stats *out_stats)
+{
+    return fullmag_fem_backend_step_impl(handle, dt_seconds, out_stats, true);
 }
 
 int fullmag_fem_backend_relax_step(
@@ -8413,6 +8468,54 @@ int fullmag_fem_backend_snapshot_stats(
     apply_demag_solver_policy_to_step_stats(handle->context, *out_stats);
     return FULLMAG_FEM_OK;
 #else
+    fullmag_fem_set_handle_error(handle, kUnavailableMessage);
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+int fullmag_fem_backend_snapshot_stats_with_sources_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_step_stats *out_stats,
+    const fullmag_fem_stage_transport_callback_v1 *transport,
+    const fullmag_fem_stage_oersted_callback_v1 *oersted)
+{
+    if (handle == nullptr || out_stats == nullptr) {
+        fullmag_fem_set_handle_error(handle, "snapshot with sources requires a handle and output");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_MFEM_STACK
+    auto &ctx = handle->context;
+    if (ctx.stage_transport.has_stage_callback != (transport != nullptr) ||
+        ctx.oersted.has_stage_callback != (oersted != nullptr) ||
+        ctx.stage_transport.stage_attempt_active || ctx.oersted.stage_attempt_active ||
+        (transport && (transport->abi_version != FULLMAG_FEM_STAGE_TRANSPORT_CALLBACK_ABI_VERSION ||
+                       transport->struct_size < sizeof(*transport) || !transport->evaluate)) ||
+        (oersted && (oersted->abi_version != FULLMAG_FEM_STAGE_OERSTED_CALLBACK_ABI_VERSION ||
+                     oersted->struct_size < sizeof(*oersted) || !oersted->evaluate))) {
+        fullmag_fem_set_handle_error(handle, "snapshot requires independent evaluators for all active stage sources outside an attempt");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    struct RestoreCallbacks {
+        fullmag::fem::Context &context;
+        fullmag_fem_stage_transport_callback_v1 previous_transport;
+        fullmag_fem_stage_oersted_callback_v1 previous_oersted;
+        uint64_t stage_identity;
+        uint64_t source_revision;
+        ~RestoreCallbacks() {
+            context.stage_transport.snapshot_callback = previous_transport;
+            context.oersted.stage_callback = previous_oersted;
+            // Publish the observed field without changing the RK cache key.
+            context.oersted.stage_identity = stage_identity;
+            context.oersted.stage_source_state_revision = source_revision;
+        }
+    } restore{ctx, ctx.stage_transport.snapshot_callback, ctx.oersted.stage_callback,
+              ctx.oersted.stage_identity, ctx.oersted.stage_source_state_revision};
+    if (transport) ctx.stage_transport.snapshot_callback = *transport;
+    if (oersted) ctx.oersted.stage_callback = *oersted;
+    return fullmag_fem_backend_snapshot_stats(handle, out_stats);
+#else
+    (void)transport;
+    (void)oersted;
     fullmag_fem_set_handle_error(handle, kUnavailableMessage);
     return FULLMAG_FEM_ERR_UNAVAILABLE;
 #endif

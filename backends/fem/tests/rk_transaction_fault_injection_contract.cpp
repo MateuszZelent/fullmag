@@ -193,6 +193,62 @@ void profiler_off_does_not_allocate_or_count_transaction_telemetry()
           "profiler-off must not calculate host restore bytes");
 }
 
+void cpu_field_generations_keep_their_own_cache_metadata()
+{
+    fullmag::fem::Context ctx;
+    initialize_transaction_context(ctx, true);
+    ctx.zeeman.h_drive_xyz = {1.0, 2.0, 3.0};
+    ctx.zeeman.h_drive_materialized = true;
+    ctx.zeeman.last_materialized_revision = 7;
+    ctx.zeeman.last_materialized_stage_start_time_s = 1.0e-12;
+    ctx.thermal_brown.xi_xyz = {4.0, 5.0, 6.0};
+    ctx.thermal_brown.raw_draw_valid = true;
+    ctx.thermal_brown.accepted_interval_index = 0;
+    ctx.oersted.has_explicit_field = true;
+    ctx.demag.cache_valid = true;
+    ctx.demag.last_refresh_time = ctx.state.current_time;
+    ctx.demag.field_refresh.has_demag_interval_s = 1;
+    ctx.demag.field_refresh.demag_interval_s = 1.0e-12;
+    const auto *held = ctx.demag.cached_xyz.data();
+    const auto *prescribed = ctx.oersted.h_xyz.data();
+    std::string error;
+    fullmag::fem::RkStepTransaction transaction(ctx);
+    check(transaction.begin(error), error.c_str());
+    check(!ctx.zeeman.h_drive_materialized && !ctx.thermal_brown.raw_draw_valid,
+          "scratch fields cannot inherit validity from published buffers");
+    check(ctx.oersted.h_xyz.data() == prescribed && ctx.demag.cached_xyz.data() == held,
+          "read-only fields must remain available without copies");
+    ctx.zeeman.h_drive_xyz.assign(3, -1.0);
+    ctx.zeeman.last_materialized_revision = 8;
+    ctx.zeeman.last_materialized_stage_start_time_s = 2.0e-12;
+    ctx.thermal_brown.xi_xyz.assign(3, -2.0);
+    fullmag::fem::RkAttemptCacheSnapshot retry(ctx);
+    retry.restore_preserving_attempt_counters();
+    check(ctx.demag.cache_valid && ctx.demag.cached_xyz.data() == held,
+          "an adaptive retry must keep the prescribed frozen demag interval");
+    check(transaction.rollback(error), error.c_str());
+    check(ctx.zeeman.h_drive_materialized && ctx.zeeman.h_drive_xyz[0] == 1.0 &&
+              ctx.zeeman.last_materialized_revision == 7 &&
+              ctx.zeeman.last_materialized_stage_start_time_s == 1.0e-12 &&
+              ctx.thermal_brown.raw_draw_valid && ctx.thermal_brown.xi_xyz[0] == 4.0,
+          "rollback must recover the cache keys and their matching fields");
+
+    ctx.oersted.has_explicit_field = false;
+    ctx.oersted.has_scaled_basis_field = true;
+    ctx.oersted.materialized_valid = true;
+    ctx.oersted.materialized_scale = 3.0;
+    ctx.oersted.materialized_time_s = 4.0e-12;
+    fullmag::fem::RkStepTransaction scaled(ctx);
+    check(scaled.begin(error), error.c_str());
+    check(!ctx.oersted.materialized_valid, "scaled Oersted scratch starts invalid");
+    ctx.oersted.materialized_scale = 1.0;
+    ctx.oersted.materialized_time_s = 0.0;
+    check(scaled.rollback(error), error.c_str());
+    check(ctx.oersted.materialized_valid && ctx.oersted.materialized_scale == 3.0 &&
+              ctx.oersted.materialized_time_s == 4.0e-12 && ctx.oersted.h_xyz[0] == 31.0,
+          "rollback must recover the Oersted scale, clock and field");
+}
+
 void repeated_transactions_reuse_workspace_journal()
 {
     fullmag::fem::Context ctx;
@@ -234,6 +290,7 @@ int main()
     source_inventory_covers_every_production_failure_boundary();
     rollback_restores_transaction_owned_state_without_payload_copy();
     profiler_off_does_not_allocate_or_count_transaction_telemetry();
+    cpu_field_generations_keep_their_own_cache_metadata();
     repeated_transactions_reuse_workspace_journal();
     return 0;
 }

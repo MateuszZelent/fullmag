@@ -119,8 +119,10 @@ bool copy_time_dependence(
     return true;
 }
 
-double evaluate_time_dependence(const OwnedTimeDependence &waveform, double time_s)
+double evaluate_time_dependence(
+    const OwnedTimeDependence &waveform, double absolute_time_s, double origin_s, bool incoming)
 {
+    const double time_s = absolute_time_s - origin_s;
     switch (waveform.kind) {
     case FULLMAG_FEM_TIME_CONSTANT:
         return 1.0;
@@ -130,7 +132,10 @@ double evaluate_time_dependence(const OwnedTimeDependence &waveform, double time
     }
     case FULLMAG_FEM_TIME_PULSE: {
         const auto &p = waveform.parameters.pulse;
-        return time_s >= p.t_on_s && time_s < p.t_off_s ? 1.0 : 0.0;
+        const double on = p.t_on_s + origin_s;
+        const double off = p.t_off_s + origin_s;
+        return (incoming ? absolute_time_s > on && absolute_time_s <= off
+                         : absolute_time_s >= on && absolute_time_s < off) ? 1.0 : 0.0;
     }
     case FULLMAG_FEM_TIME_PIECEWISE_LINEAR: {
         if (time_s <= waveform.points.front().time_s) return waveform.points.front().value;

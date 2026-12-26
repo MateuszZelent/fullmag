@@ -4222,6 +4222,9 @@ extern "C" {
     pub fn fullmag_fem_backend_supervisor_prepare_thermal_v1(
         handle: *mut fullmag_fem_backend,
     ) -> i32;
+    pub fn fullmag_fem_backend_set_thermal_interval_offset_v1(
+        handle: *mut fullmag_fem_backend, interval_offset: u64,
+    ) -> i32;
     pub fn fullmag_fem_backend_set_thermal_v1(
         handle: *mut fullmag_fem_backend,
         temperature_k: f64,
@@ -4280,6 +4283,12 @@ extern "C" {
     ) -> i32;
 
     pub fn fullmag_fem_backend_step(
+        handle: *mut fullmag_fem_backend,
+        dt_seconds: f64,
+        out_stats: *mut fullmag_fem_step_stats,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_step_bounded_rk45_stage_end(
         handle: *mut fullmag_fem_backend,
         dt_seconds: f64,
         out_stats: *mut fullmag_fem_step_stats,
@@ -4507,6 +4516,13 @@ extern "C" {
     pub fn fullmag_fem_backend_snapshot_stats(
         handle: *mut fullmag_fem_backend,
         out_stats: *mut fullmag_fem_step_stats,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_snapshot_stats_with_sources_v1(
+        handle: *mut fullmag_fem_backend,
+        out_stats: *mut fullmag_fem_step_stats,
+        transport: *const fullmag_fem_stage_transport_callback_v1,
+        oersted: *const fullmag_fem_stage_oersted_callback_v1,
     ) -> i32;
 
     pub fn fullmag_fem_backend_static_field_probe_v1(

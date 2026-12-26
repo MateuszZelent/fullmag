@@ -39,7 +39,8 @@ void llg_rhs_aos(
     bool precession_enabled,
     std::vector<double> &rhs_xyz,
     double &max_rhs,
-    const std::vector<uint8_t> *magnetic_node_mask = nullptr);
+    const std::vector<uint8_t> *magnetic_node_mask = nullptr,
+    bool compute_max = true);
 
 /*
  * Zero an AOS vector field on nodes marked nonmagnetic.

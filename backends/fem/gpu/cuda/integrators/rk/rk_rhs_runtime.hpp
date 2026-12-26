@@ -26,7 +26,8 @@ bool gpu_rk_compute_rhs_for_magnetization(
     double evaluation_time_s,
     const char *label,
     std::string &reason,
-    bool compute_metric = false);
+    bool compute_metric = false,
+    bool incoming = false);
 
 bool gpu_rk_compute_effective_field_for_magnetization(
     Context &ctx,

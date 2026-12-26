@@ -112,7 +112,8 @@ bool compute_effective_fields_for_magnetization(
     PhaseTimings *timings,
     std::string &error,
     uint64_t stage_identity,
-    DemagFieldEvaluation demag_evaluation)
+    DemagFieldEvaluation demag_evaluation,
+    bool incoming)
 {
     if (ctx.exchange.enabled) {
         h_ex_xyz.resize(m_xyz.size());
@@ -226,7 +227,7 @@ bool compute_effective_fields_for_magnetization(
         }
         add_zeeman_field(ctx, h_eff_xyz);
         if (!ctx.zeeman.regional_drives.empty()) {
-            materialize_regional_field_drive(ctx, evaluation_time_s);
+            materialize_regional_field_drive(ctx, evaluation_time_s, incoming);
             for (size_t i = 0; i < h_eff_xyz.size(); ++i) {
                 h_eff_xyz[i] += ctx.zeeman.h_drive_xyz[i];
             }

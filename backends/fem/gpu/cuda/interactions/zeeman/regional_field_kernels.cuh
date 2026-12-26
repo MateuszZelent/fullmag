@@ -20,7 +20,8 @@ bool gpu_regional_field_drive_materialize_and_accumulate(
     int node_count,
     double evaluation_time_s,
     bool accumulate_into_h_eff,
-    std::string &error);
+    std::string &error,
+    bool incoming = false);
 #endif
 
 } // namespace fullmag::fem

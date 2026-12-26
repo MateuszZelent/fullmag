@@ -31,7 +31,7 @@ __global__ void adaptive_error_norm_blocks_kernel(
     double b_lo4, double b_lo5, double b_lo6,
     double dt, double adaptive_atol, double adaptive_rtol,
     bool has_norm_tolerance, double norm_tolerance,
-    bool has_max_spin_rotation, double max_spin_rotation_cos,
+    bool has_max_spin_rotation,
     double *__restrict__ block_max_scaled_error,
     double *__restrict__ block_max_norm_defect,
     double *__restrict__ block_max_spin_rotation,
@@ -112,19 +112,18 @@ __global__ void adaptive_error_norm_blocks_kernel(
             local_max = error_norm / scale;
             if (!unprojected_r3) {
                 local_norm_defect = fabs(high_order_state_norm - 1.0);
-                const double normalized_dot = fmin(1.0, fmax(-1.0,
-                    ((old_mx[i] * new_mx[i] + old_my[i] * new_my[i] +
-                      old_mz[i] * new_mz[i]) / old_state_norm) /
-                    high_order_state_norm));
-                local_spin_cosine = normalized_dot;
                 if (has_norm_tolerance) {
                     local_max = fmax(local_max, local_norm_defect / norm_tolerance);
                 }
                 if (has_max_spin_rotation) {
-                    // Compare cos(theta) directly. The angle is reconstructed
-                    // once after the block reduction, never per node.
-                    if (normalized_dot < max_spin_rotation_cos) {
+                    // Preserve invalid values before clamping. Finite rotations
+                    // are merged as a ratio after the block reduction.
+                    const double dot = ((old_mx[i] * new_mx[i] + old_my[i] * new_my[i] +
+                        old_mz[i] * new_mz[i]) / old_state_norm) / high_order_state_norm;
+                    if (!isfinite(dot)) {
                         local_max = CUDART_INF;
+                    } else {
+                        local_spin_cosine = fmin(1.0, fmax(-1.0, dot));
                     }
                 }
             }
@@ -190,7 +189,6 @@ void fullmag_cuda_adaptive_error_norm_blocks(
         dt, adaptive_atol, adaptive_rtol,
         has_norm_tolerance, norm_tolerance,
         has_max_spin_rotation,
-        has_max_spin_rotation ? cos(max_spin_rotation) : -1.0,
         block_max_scaled_error,
         block_max_norm_defect,
         block_max_spin_rotation,

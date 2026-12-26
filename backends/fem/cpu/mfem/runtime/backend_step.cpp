@@ -410,6 +410,11 @@ int run_backend_step(
                 return FULLMAG_FEM_ERR_INTERNAL;
             }
         }
+        // An earlier source event is not the physical stage end. Only the
+        // caller's original terminal interval may use the short RK45 exception.
+        if (attempt_dt < active_dt) {
+            ctx.adaptive_dt.bounded_rk45_stage_end = false;
+        }
         bool energy_rejected = false;
         const int status = run_backend_step_attempt(
             ctx,

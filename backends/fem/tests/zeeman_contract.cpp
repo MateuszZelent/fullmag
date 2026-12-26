@@ -227,6 +227,20 @@ void zeeman_runtime_state_is_owned_by_aggregate_module() {
         "Context must not own a flat Zeeman external-field vector");
 }
 
+void regional_pulse_respects_incoming_and_observed_boundaries() {
+    fullmag::fem::OwnedTimeDependence pulse{};
+    pulse.kind = FULLMAG_FEM_TIME_PULSE;
+    pulse.parameters.pulse = {1.0e-12, 2.0e-12};
+    check_near(fullmag::fem::evaluate_time_dependence(pulse, 1.0e-12, 0.0, true), 0.0, 0.0, "incoming at pulse start");
+    check_near(fullmag::fem::evaluate_time_dependence(pulse, 1.0e-12), 1.0, 0.0, "observed at pulse start");
+    check_near(fullmag::fem::evaluate_time_dependence(pulse, 2.0e-12, 0.0, true), 1.0, 0.0, "incoming at pulse end");
+    check_near(fullmag::fem::evaluate_time_dependence(pulse, 2.0e-12), 0.0, 0.0, "observed at pulse end");
+    const double origin = 7.0e-12;
+    check_near(fullmag::fem::evaluate_time_dependence(pulse, origin + 1.0e-12, origin, true), 0.0, 0.0, "local incoming at pulse start");
+    check_near(fullmag::fem::evaluate_time_dependence(pulse, origin + 2.0e-12, origin, true), 1.0, 0.0, "local incoming at pulse end");
+    check_near(fullmag::fem::evaluate_time_dependence(pulse, origin + 2.0e-12, origin), 0.0, 0.0, "local observed at pulse end");
+}
+
 fullmag_fem_time_dependence_desc constant_waveform_desc() {
     fullmag_fem_time_dependence_desc waveform{};
     waveform.abi_version = FULLMAG_FEM_REGIONAL_FIELD_DRIVE_ABI_VERSION;
@@ -1027,6 +1041,7 @@ void reconfigure_regional_field_drives_is_atomic_and_invalidates_gpu_caches() {
 } // namespace
 
 int main() {
+    regional_pulse_respects_incoming_and_observed_boundaries();
     zeeman_responsibilities_are_owned_by_separate_modules();
     zeeman_source_files_document_module_boundaries();
     zeeman_runtime_state_is_owned_by_aggregate_module();

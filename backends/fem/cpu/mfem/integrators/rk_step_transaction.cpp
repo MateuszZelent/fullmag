@@ -1,6 +1,7 @@
 #include "cpu/mfem/integrators/rk_step_transaction.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/interactions/demag_poisson_cache.hpp"
 #include "cpu/mfem/transport/tunnel_barrier_robin.hpp"
 #include "gpu/cuda/demag_fem_bem/fem_bem.hpp"
 #include "gpu/cuda/demag_poisson/demag_predictor.hpp"
@@ -590,6 +591,8 @@ struct Tier2SpinTransportSnapshot {
  * storage for the next attempt.
  */
 struct CpuPublishedFieldBuffers {
+    bool hold_demag_cache = false;
+    bool hold_static_oersted = false;
     std::vector<double> anisotropy_uniaxial;
     std::vector<double> anisotropy_cubic;
     std::vector<double> magnetoelastic;
@@ -651,14 +654,16 @@ struct CpuPublishedFieldBuffers {
         exchange.swap(ctx.exchange.h_xyz);
         demag.swap(ctx.demag.h_xyz);
         demag_visual.swap(ctx.demag.h_visual_xyz);
-        demag_cached.swap(ctx.demag.cached_xyz);
-        demag_cached_visual.swap(ctx.demag.cached_visual_xyz);
+        if (!hold_demag_cache) {
+            demag_cached.swap(ctx.demag.cached_xyz);
+            demag_cached_visual.swap(ctx.demag.cached_visual_xyz);
+        }
         zeeman_drive.swap(ctx.zeeman.h_drive_xyz);
         dmi_interfacial.swap(ctx.dmi.h_interfacial_xyz);
         dmi_bulk.swap(ctx.dmi.h_bulk_xyz);
         effective.swap(ctx.effective_field.h_xyz);
         effective_visual.swap(ctx.effective_field.h_visual_xyz);
-        oersted.swap(ctx.oersted.h_xyz);
+        if (!hold_static_oersted) oersted.swap(ctx.oersted.h_xyz);
         transport.swap(ctx.stage_transport.torque_xyz_per_s);
         thermal_draw.swap(ctx.thermal_brown.xi_xyz);
         thermal_field.swap(ctx.thermal_brown.h_xyz);
@@ -689,6 +694,12 @@ struct CpuStepScalarSnapshot {
     double mtj_ipma_max_field_apm = 0.0;
     double zeeman_last_evaluation_time_s = 0.0;
     uint64_t zeeman_regional_drive_revision = 0;
+    bool zeeman_materialized = false;
+    uint64_t zeeman_materialized_revision = 0;
+    double zeeman_materialized_origin = 0.0;
+    bool oersted_materialized = false;
+    double oersted_materialized_time = 0.0;
+    double oersted_materialized_scale = 0.0;
     uint64_t oersted_stage_identity = 0;
     uint64_t oersted_stage_source_state_revision = 0;
     bool oersted_stage_attempt_active = false;
@@ -755,6 +766,12 @@ struct RkStepTransaction::Impl {
             ctx.zeeman.last_evaluation_time_s;
         cpu_scalars.zeeman_regional_drive_revision =
             ctx.zeeman.regional_drive_revision;
+        cpu_scalars.zeeman_materialized = ctx.zeeman.h_drive_materialized;
+        cpu_scalars.zeeman_materialized_revision = ctx.zeeman.last_materialized_revision;
+        cpu_scalars.zeeman_materialized_origin = ctx.zeeman.last_materialized_stage_start_time_s;
+        cpu_scalars.oersted_materialized = ctx.oersted.materialized_valid;
+        cpu_scalars.oersted_materialized_time = ctx.oersted.materialized_time_s;
+        cpu_scalars.oersted_materialized_scale = ctx.oersted.materialized_scale;
         cpu_scalars.oersted_stage_identity = ctx.oersted.stage_identity;
         cpu_scalars.oersted_stage_source_state_revision =
             ctx.oersted.stage_source_state_revision;
@@ -788,7 +805,18 @@ struct RkStepTransaction::Impl {
         cpu_scalars.thermal_accepted_interval_index =
             ctx.thermal_brown.accepted_interval_index;
         cpu_scalars.thermal_raw_draw_valid = ctx.thermal_brown.raw_draw_valid;
+        // The held demag cache and a prescribed static Oersted field are
+        // read-only throughout the trial. Other payloads are scratch after
+        // the swap and must not inherit the published generation's validity.
+        cpu_buffers.hold_demag_cache = !demag_poisson_should_refresh_field(ctx);
+        cpu_buffers.hold_static_oersted = ctx.oersted.has_explicit_field &&
+            !ctx.oersted.has_stage_callback && !ctx.oersted.has_cylinder &&
+            !ctx.oersted.has_scaled_basis_field;
         cpu_buffers.swap_with(ctx);
+        ctx.demag.cache_valid = cpu_buffers.hold_demag_cache;
+        ctx.zeeman.h_drive_materialized = false;
+        ctx.thermal_brown.raw_draw_valid = false;
+        if (!cpu_buffers.hold_static_oersted) ctx.oersted.materialized_valid = false;
         tunnel_transport_snapshot.capture_from(ctx);
         tier2_spin_transport_snapshot.capture_from(ctx);
     }
@@ -987,6 +1015,12 @@ struct RkStepTransaction::Impl {
                 cpu_scalars.zeeman_last_evaluation_time_s;
             ctx.zeeman.regional_drive_revision =
                 cpu_scalars.zeeman_regional_drive_revision;
+            ctx.zeeman.h_drive_materialized = cpu_scalars.zeeman_materialized;
+            ctx.zeeman.last_materialized_revision = cpu_scalars.zeeman_materialized_revision;
+            ctx.zeeman.last_materialized_stage_start_time_s = cpu_scalars.zeeman_materialized_origin;
+            ctx.oersted.materialized_valid = cpu_scalars.oersted_materialized;
+            ctx.oersted.materialized_time_s = cpu_scalars.oersted_materialized_time;
+            ctx.oersted.materialized_scale = cpu_scalars.oersted_materialized_scale;
             ctx.oersted.stage_identity = cpu_scalars.oersted_stage_identity;
             ctx.oersted.stage_source_state_revision =
                 cpu_scalars.oersted_stage_source_state_revision;
@@ -1399,6 +1433,8 @@ struct RkAttemptCacheSnapshot::Impl {
     {
         // Trial fields are overwritten by the next attempt. Cache validity and
         // stateful tunnel-transport / VCMA buffers cross the retry boundary.
+        hold_demag_cache = !ctx.gpu_state.device.lifecycle.allocated &&
+            !demag_poisson_should_refresh_field(ctx);
         tunnel_transport_snapshot.capture_from(ctx);
         tier2_spin_transport_snapshot.capture_from(ctx);
     }
@@ -1406,7 +1442,7 @@ struct RkAttemptCacheSnapshot::Impl {
     void restore()
     {
         ctx.exchange.mfem.ready = false;
-        ctx.demag.cache_valid = false;
+        ctx.demag.cache_valid = hold_demag_cache;
         gpu_demag_predictor_invalidate(ctx.gpu_state.device.demag_poisson.predictor);
         gpu_demag_fem_bem_predictor_invalidate(ctx);
 #if FULLMAG_HAS_MFEM_STACK
@@ -1426,6 +1462,7 @@ struct RkAttemptCacheSnapshot::Impl {
     }
 
     Context &ctx;
+    bool hold_demag_cache = false;
     TunnelTransportSnapshot tunnel_transport_snapshot{};
     Tier2SpinTransportSnapshot tier2_spin_transport_snapshot{};
 };

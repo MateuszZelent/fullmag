@@ -26,6 +26,10 @@ bool copy_time_dependence(
     OwnedTimeDependence &destination,
     std::string &error);
 
-double evaluate_time_dependence(const OwnedTimeDependence &waveform, double time_s);
+// Incoming RK endpoint samples the left limit at pulse edges. The absolute
+// clock keeps stage-local edges on the same timeline as the event scheduler.
+double evaluate_time_dependence(
+    const OwnedTimeDependence &waveform, double time_s,
+    double origin_s = 0.0, bool incoming = false);
 
 } // namespace fullmag::fem
