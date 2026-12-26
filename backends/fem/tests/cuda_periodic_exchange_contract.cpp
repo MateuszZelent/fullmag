@@ -66,9 +66,23 @@ int main()
     check(
         exchange_dispatch.find("gpu.mesh_regions.has_periodic_reduced_nodes") !=
                 std::string::npos &&
-            exchange_dispatch.find("fullmag_cuda_periodic_legacy_sparse_exchange") !=
+            exchange_dispatch.find("fullmag_cuda_periodic_reduced_exchange_xyz") !=
                 std::string::npos,
         "strict GPU RK exchange dispatch must select the periodic exchange kernel");
+    const auto reduced_begin =
+        exchange_kernels.find("__global__ void periodic_reduced_exchange_kernel(");
+    const auto reduced_end =
+        exchange_kernels.find("__global__ void periodic_reduced_exchange_lift_kernel(");
+    check(
+        reduced_begin != std::string::npos && reduced_end != std::string::npos &&
+            reduced_begin < reduced_end,
+        "periodic reduced exchange kernel must precede its lift kernel");
+    const std::string reduced_kernel =
+        exchange_kernels.substr(reduced_begin, reduced_end - reduced_begin);
+    check(
+        reduced_kernel.find("reduced_moment[reduced]") != std::string::npos &&
+            reduced_kernel.find(" ms[representative];") == std::string::npos,
+        "periodic exchange must scale by the class moment, not by representative-node Ms");
 
     return 0;
 }
