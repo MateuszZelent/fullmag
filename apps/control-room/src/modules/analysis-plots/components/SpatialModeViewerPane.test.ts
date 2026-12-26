@@ -46,6 +46,52 @@ import {
 } from "./spatialModeViewerModel";
 
 describe("FMMT v3 spatial modes", () => {
+  it("uses the evaluated complex P2 sample on the curved edge and refuses mismatched support", () => {
+    const cells = Uint32Array.of(0,1,2,3, 0,2,1,4);
+    const markers = Uint32Array.of(1,0);
+    const topology: DecodedTopology = {
+      nodeCount: 5, formatVersion: 3, topologyFingerprint: "a".repeat(64), domainGenerationId: "domain-A",
+      positions: Float64Array.of(0,0,0, 1,0,0, 0,1,0, 0,0,1, 0,0,-1),
+      indices: cells, cellNodes: cells, cellOffsets: Uint32Array.of(0,4,8),
+      cellTypes: Uint32Array.of(1,1), cellMarkers: markers, cellCount: 2,
+      elementCount: 2, elementMarkers: markers, boundaryFaceCount: 0,
+      boundaryFaces: new Uint32Array(), boundaryMarkers: new Uint32Array(),
+      quadraticGeometry: {
+        edges: Uint32Array.of(0,1, 0,2, 0,3, 0,4, 1,2, 1,3, 1,4, 2,3, 2,4),
+        pointsM: Float64Array.of(
+          0.5,-0.125,0, 0,0.5,0, 0,0,0.5, 0,0,-0.5,
+          0.5,0.5,0, 0.5,0,0.5, 0.5,0,-0.5, 0,0.5,0.5, 0,0.5,-0.5,
+        ),
+      },
+    };
+    const field: DecodedComplexFieldVector = {
+      componentCount: 3, dtype: "complex128", grid: [10, 1, 1], formatVersion: 5,
+      meshTopologyHash: "sha256:" + "a".repeat(64), domainGenerationId: "domain-A",
+      pointCount: 10, quantityId: "analysis:frequency-response:frequency-0000",
+      valueCount: 60, values: new Float64Array(60), indexing: "explicit_node_indices",
+      scopeKind: "bernstein_p2_midpoints_v1", scopeId: "sha256:" + "b".repeat(64),
+      nodeIndices: Uint32Array.of(0,1,2,3, 5,6,7,9,10,12),
+    };
+    // Zero corner samples and 2i on the MFEM edge give i in the response.
+    field.values[6 * 4 + 1] = 1;
+    const sampled = spatialFieldFromDecodedComplex(field, topology);
+    if (sampled.kind !== "fem-surface") throw new Error("Missing FEM surface");
+    expect(sampled.positions[3 * 4 + 1]).toBe(-0.125);
+    expect(sampled.vector.reX[4]).toBe(0);
+    expect(sampled.vector.imX[4]).toBe(1);
+    expect(sampled.midpointMapSha256).toBe(field.scopeId);
+    expect(sampled.quadraticExport?.volumeCells?.cellCount).toBe(1);
+    expect(sampled.triangles).toHaveLength(48);
+    expect(() => spatialFieldFromDecodedComplex(field, null)).toThrow(/matching FMMT/);
+    expect(() => spatialFieldFromDecodedComplex(field, { ...topology, domainGenerationId: "domain-B" }))
+      .toThrow(/matching FMMT/);
+    expect(() => spatialFieldFromDecodedComplex({ ...field, scopeKind: "magnetic_only" }, topology))
+      .toThrow(/vertex/);
+    expect(() => spatialFieldFromDecodedComplex({
+      ...field, nodeIndices: Uint32Array.of(0,1,2,3, 5,6,7,8,10,12),
+    }, topology)).toThrow(/complete magnetic element/);
+  });
+
   it("keeps the active curved interface when compacting an airbox and interpolates across ±π", () => {
     const topology: DecodedTopology = {
       nodeCount: 5, formatVersion: 3,

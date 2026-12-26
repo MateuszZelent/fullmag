@@ -705,6 +705,39 @@
         "occ-report-test",
         "occ-report-ui"
       ]
+    },
+    {
+      "id": "eq-playback-bernstein-trace",
+      "symbols": [
+        "tet10_playback_1",
+        "tet10_playback_2",
+        "tet10_playback_3",
+        "tet10_playback_4",
+        "tet10_playback_5"
+      ],
+      "sources": [
+        "tet10-playback-0",
+        "tet10-playback-1",
+        "tet10-playback-2",
+        "tet10-playback-3",
+        "tet10-playback-7"
+      ]
+    },
+    {
+      "id": "eq-playback-bernstein-phase",
+      "symbols": [
+        "tet10_playback_4",
+        "tet10_playback_6",
+        "tet10_playback_7",
+        "tet10_playback_8",
+        "tet10_playback_9"
+      ],
+      "sources": [
+        "tet10-playback-4",
+        "tet10-playback-5",
+        "tet10-playback-6",
+        "tet10-playback-8"
+      ]
     }
   ],
   "symbols": [
@@ -1865,6 +1898,60 @@
       "latex": "b_{K,r},\\det J_K^0,L_*",
       "meaning": "Współczynnik Bernsteina, liniowy wyznacznik i ograniczenie globalne",
       "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_playback_1",
+      "latex": "u_a",
+      "meaning": "Wartość na pierwszym końcu krawędzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_2",
+      "latex": "u_b",
+      "meaning": "Wartość na drugim końcu krawędzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_3",
+      "latex": "u_{ab}",
+      "meaning": "Współczynnik Bernsteina krawędzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_4",
+      "latex": "u",
+      "meaning": "Składowa magnetyzacji lub jej odpowiedzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_5",
+      "latex": "t",
+      "meaning": "Parametr krawędzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_6",
+      "latex": "A",
+      "meaning": "Moduł zespolonej składowej",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_7",
+      "latex": "\\phi",
+      "meaning": "Faza zespolonej składowej",
+      "si_unit": "rad"
+    },
+    {
+      "id": "tet10_playback_8",
+      "latex": "\\theta",
+      "meaning": "Przesunięcie fazowe animacji",
+      "si_unit": "rad"
+    },
+    {
+      "id": "tet10_playback_9",
+      "latex": "u_\\theta",
+      "meaning": "Rzut na chwilową składową rzeczywistą",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -2607,6 +2694,69 @@
       "symbol": "normalizeMeshGeometryDiagnostics",
       "responsibility": "Odczyt po walidacji wspólnych danych i liczby komórek",
       "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-playback-0",
+      "path": "crates/fullmag-runner/src/native_fem/p2_magnetization.rs",
+      "symbol": "p2_magnetization_space",
+      "responsibility": "pary końców i SHA-256",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-1",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "p2_magnetization_layout",
+      "responsibility": "zapis z pełną maską",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-2",
+      "path": "crates/fullmag-api/src/router_v2/handlers/data/bernstein_trace.rs",
+      "symbol": "sample_trace",
+      "responsibility": "ocena na zweryfikowanych krawędziach",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-3",
+      "path": "crates/fullmag-api/src/router_v2/handlers/persistence/solutions/study_state.rs",
+      "symbol": "get_study_result_magnetization",
+      "responsibility": "przypięty stan z CAS",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-4",
+      "path": "crates/fullmag-api/src/router_v2/handlers/data/response_source_map.rs",
+      "symbol": "resolve_source_map",
+      "responsibility": "odwzorowanie aktywnych DOF",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-5",
+      "path": "crates/fullmag-api/src/router_v2/handlers/data/fields.rs",
+      "symbol": "analysis_complex_component_view_values",
+      "responsibility": "widok zespolony lub rzeczywisty po ewaluacji",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-6",
+      "path": "crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs",
+      "symbol": "source_indexing",
+      "responsibility": "zapis skrótu MFEM w źródle RF",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-7",
+      "path": "apps/control-room/src/modules/viewport-3d/viewport3dQuadraticSelection.ts",
+      "symbol": "prepareBernsteinDisplay",
+      "responsibility": "pełne pokrycie komórek przez nośnik",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-8",
+      "path": "apps/control-room/src/modules/analysis-plots/components/spatialModeViewerModel.ts",
+      "symbol": "sampledSurface",
+      "responsibility": "przypisanie próbek do powierzchni",
+      "backend": "FEM / UI"
     }
   ],
   "public_api": {

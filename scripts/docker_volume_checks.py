@@ -337,6 +337,9 @@ ANTENNA_COMMANDS = (
 
 
 WOODPILE_TESTS = (
+    'src/kernel/api/codecs/fieldVectorCodec.test.ts',
+    'src/kernel/api/studyResultPlayback.test.ts',
+    'src/modules/inspector/panels/stages/stageAnalyzeLinkModel.test.ts',
     'src/modules/viewport-3d/hooks/usePrimitiveDraftOverlay.test.tsx',
     'src/modules/viewport-3d/viewport3dResources.test.ts',
     'src/modules/viewport-3d/layers/viewport3dVolumeCutCap.test.ts',
@@ -396,6 +399,12 @@ WOODPILE_TESTS = (
     'src/modules/viewport-3d/model/localMagnetizationAngle.test.ts',
 )
 WOODPILE_FILES = (
+    'src/kernel/analysis/savedStudyStageResultField.ts',
+    'src/kernel/api/codecs/fieldVectorCodec.ts',
+    'src/kernel/api/studyResultPlayback.ts',
+    'src/kernel/resources/studyResultPlaybackResources.ts',
+    'src/modules/analysis-plots/components/SpatialModeViewerPane.tsx',
+    'src/shared/domain/analysis/trajectoryPostprocessingApi.ts',
     'src/modules/viewport-3d/viewport3dResources.ts',
     'src/modules/viewport-3d/layers/TrimCutawayLayer.tsx',
     'src/modules/viewport-3d/layers/viewport3dVolumeCutCap.ts',

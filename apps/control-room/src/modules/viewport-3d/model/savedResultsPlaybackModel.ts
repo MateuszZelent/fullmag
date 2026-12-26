@@ -1,3 +1,5 @@
+import type { StudyResultDisplay } from "@/kernel/api/studyResultPlayback";
+import { prepareBernsteinDisplay } from "../viewport3dQuadraticSelection";
 import type { StudyResultStateResource } from "@/kernel/api/apiTypes";
 import type { SavedPlaybackResource } from "@/kernel/api/savedResultsPlayback";
 import type { DecodedTopology } from "@/kernel/api/codecs";
@@ -42,6 +44,7 @@ export function savedStudyGeometry(
   state: StudyResultStateResource,
   topology: DecodedTopology | null,
   support: DecodedSavedSupport | null,
+  trace?: StudyResultDisplay["trace"],
 ) {
   const geometry = state.geometry;
   if (state.support_available !== Boolean(support) || (support && support.nodeCount !== state.sample_count)) {
@@ -49,7 +52,7 @@ export function savedStudyGeometry(
   }
   if (geometry.kind === "fem") {
     if (!topology || !support) throw new Error("Saved FEM geometry is unavailable.");
-    return savedSurfaceGeometry(topology, support);
+    return savedSurfaceGeometry(topology, support, trace);
   }
   const activeNodes = support ? Uint8Array.from(
     { length: state.sample_count }, (_, node) => Number(savedSupportNodeIsActive(support, node)),
@@ -100,7 +103,25 @@ export function savedFrameColors(
 
 
 /** Preserve canonical nodal ordering; only fully active cells define the magnetic surface. */
-export function savedSurfaceGeometry(topology: DecodedTopology, support: DecodedSavedSupport) {
+export function savedSurfaceGeometry(
+  topology: DecodedTopology, support: DecodedSavedSupport, trace?: StudyResultDisplay["trace"],
+) {
+  if (trace) {
+    const { positionsM, surfaceIndices } = prepareBernsteinDisplay(topology, trace, support);
+    const positions = Float32Array.from(positionsM, x => x * 1e6);
+    const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < positions.length; i++) {
+      const value = positions[i], axis = i % 3;
+      if (!Number.isFinite(value)) throw new Error("P2 sample exceeds the display range.");
+      low[axis] = Math.min(low[axis], value);
+      high[axis] = Math.max(high[axis], value);
+    }
+    const size = high.map((value, axis) => value - low[axis]) as [number, number, number];
+    const center = low.map((value, axis) => value + size[axis] / 2) as [number, number, number];
+    // Already compacted. No midpoint interpolation remains for savedFrameColors.
+    return { kind: "surface" as const, count: trace.pointCount, positions, indices: surfaceIndices,
+      activeNodes: new Uint8Array(trace.pointCount).fill(1), geometryEdges: undefined, size, center };
+  }
   if (support.nodeCount !== topology.nodeCount) throw new Error("Saved topology and active support differ.");
   const count=topology.nodeCount;
   const activeNodes=new Uint8Array(count);

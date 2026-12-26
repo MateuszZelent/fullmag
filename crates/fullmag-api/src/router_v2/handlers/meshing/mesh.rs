@@ -5126,7 +5126,7 @@ fn build_periodic_pairs_resource(
     }
 }
 
-fn periodic_mesh_ir(mesh: &FemMeshPayload) -> fullmag_ir::MeshIR {
+pub(crate) fn periodic_mesh_ir(mesh: &FemMeshPayload) -> fullmag_ir::MeshIR {
     fullmag_ir::MeshIR {
         quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name: mesh.mesh_name.clone(),

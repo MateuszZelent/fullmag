@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { StudyResultDisplay } from "@/kernel/api/studyResultPlayback";
 import { savedCameraDistance, savedFrameColors, savedGridGeometry, savedStudyGeometry, savedSurfaceGeometry } from "./savedResultsPlaybackModel";
 import type { SavedPlaybackResource } from "@/kernel/api/savedResultsPlayback";
 describe("saved FDM field adapter",()=>{
@@ -44,6 +45,39 @@ describe("saved FEM nodal surface adapter",()=>{
     expect(result.colors).toHaveLength(15);
     expect(result.colors.slice(0,3)).not.toEqual(result.colors.slice(3,6));
   });
+  it("colors a P2 state directly on its compact curved surface, including the edge maximum", () => {
+    const curved = {
+      ...topology, formatVersion: 3 as const,
+      topologyFingerprint: "f".repeat(64), domainGenerationId: "domain-A",
+      cellMarkers: Uint32Array.of(1, 0),
+      quadraticGeometry: {
+        edges: Uint32Array.of(0,1, 0,2, 0,3, 0,4, 1,2, 1,3, 1,4, 2,3, 2,4),
+        pointsM: Float64Array.from([
+          0.5,-0.125,0, 0,0.5,0, 0,0,0.5, 0,0,-0.5,
+          0.5,0.5,0, 0.5,0,0.5, 0.5,0,-0.5, 0,0.5,0.5, 0,0.5,-0.5,
+        ], value => value * 1e-6),
+      },
+    };
+    const trace: NonNullable<StudyResultDisplay["trace"]> = {
+      formatVersion: 3, dtype: "float64", quantityId: "m", nComp: 3,
+      scopeKind: "bernstein_p2_midpoints_v1", scopeId: "sha256:" + "e".repeat(64),
+      domainGenerationId: "domain-A", meshTopologyHash: "f".repeat(64),
+      indexing: "explicit_node_indices", nodeIndices: Uint32Array.of(0,1,2,3, 5,6,7,9,10,12),
+      grid: [10,1,1], pointCount: 10, valueCount: 30,
+      values: Float64Array.from({ length: 30 }, (_, i) => Number(i % 3 === 0)),
+    };
+    trace.values[12] = trace.values[13] = 0.5;
+    const geometry = savedSurfaceGeometry(curved, { nodeCount: 5, bits: Uint8Array.of(15) }, trace);
+    const frame = savedFrameColors(trace.values, 1, null, geometry.activeNodes, geometry.geometryEdges);
+    expect(geometry.count).toBe(10);
+    expect(geometry.positions[13]).toBe(-0.125);
+    expect(frame.limit).toBe(0.5);
+    expect(frame.colors).toHaveLength(30);
+    expect(frame.colors.slice(12, 15)).not.toEqual(frame.colors.slice(0, 3));
+    expect(() => savedSurfaceGeometry(curved, { nodeCount: 5, bits: Uint8Array.of(31) }, trace))
+      .toThrow(/vertex support/);
+  });
+
   it("keeps the curved magnetic surface in micrometres and maps interpolated samples through the palette", () => {
     const geometry = savedSurfaceGeometry({
       ...topology, formatVersion: 3,

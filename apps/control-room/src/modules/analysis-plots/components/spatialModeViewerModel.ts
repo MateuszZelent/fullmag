@@ -24,6 +24,7 @@ import type {
 } from "@/kernel/api/codecs/types";
 import {
   buildTopologySurfaceIndicesForElements,
+  prepareBernsteinDisplay,
   prepareQuadraticSelection,
   type QuadraticGeometryExport,
 } from "@/modules/viewport-3d/public";
@@ -128,6 +129,7 @@ export interface SpatialRegularGridFieldData {
 
 export interface SpatialFemSurfaceFieldData {
   readonly kind: "fem-surface";
+  readonly midpointMapSha256?: string;
   /** Interleaved node coordinates `[x0, y0, z0, x1, y1, z1, ...]`. */
   readonly positions: Float64Array | Float32Array | readonly number[];
   /** Interleaved surface triangle node indices `[a0, b0, c0, ...]`. */
@@ -655,6 +657,27 @@ export function extractSurfaceTrianglesFromTopology(topology: DecodedTopology): 
 
 /** Tessellate only after the active cells were chosen on the canonical mesh.
  * Interpolate Re and Im before computing norms, phase or phasor rotation. */
+function sampledSurface(
+  selection: ReturnType<typeof prepareBernsteinDisplay>,
+  field: DecodedComplexFieldVector | DecodedFieldVector,
+  vector: ComplexModeVector,
+  options: Pick<SpatialFemSurfaceFieldData, "label" | "frequencyHz" | "m0Dir" | "circularDisk">,
+): SpatialFemSurfaceFieldData {
+  return {
+    kind: "fem-surface",
+    positions: selection.positionsM,
+    triangles: selection.surfaceIndices,
+    get tetIndices() { return selection.tetIndices; },
+    quadraticExport: selection.quadraticExport,
+    midpointMapSha256: field.scopeId ?? undefined,
+    vector,
+    label: options.label,
+    frequencyHz: options.frequencyHz,
+    m0Dir: options.m0Dir ?? [0, 0, 1],
+    circularDisk: options.circularDisk,
+  };
+}
+
 function quadraticModeSurface(
   topology: DecodedTopology,
   vector: ComplexModeVector,
@@ -984,6 +1007,10 @@ export function spatialFieldFromDecodedComplex(
     readonly m0Dir?: readonly [number, number, number];
   } = {},
 ): SpatialModeFieldData {
+  if (decoded.scopeKind === "bernstein_p2_midpoints_v1") {
+    const selection = prepareBernsteinDisplay(topology, decoded);
+    return sampledSurface(selection, decoded, complexModeVectorFromInterleaved(decoded), options);
+  }
   if (topology?.quadraticGeometry) checkModeTopology(topology, decoded);
   const unpacked = complexModeVectorFromInterleaved(decoded);
 
@@ -1055,8 +1082,11 @@ function isValidFemTopologyForField(
   topology: DecodedTopology | null | undefined,
   pointCount: number,
   nodeIndices?: readonly number[] | Uint32Array | null,
+  scope?: DecodedFieldVector["scopeKind"],
 ): topology is DecodedTopology {
   if (!topology || topology.nodeCount <= 0) return false;
+  // prepareBernsteinDisplay does the full binding before accepting this field.
+  if (scope === "bernstein_p2_midpoints_v1") return Boolean(topology.quadraticGeometry);
   if (topology.quadraticGeometry && (nodeIndices?.length
     ? nodeIndices.length !== pointCount || pointCount > topology.nodeCount
     : pointCount !== topology.nodeCount)) {
@@ -1115,6 +1145,12 @@ export function spatialFieldFromDecodedRealImagPair(
     readonly m0Dir?: readonly [number, number, number];
   } = {},
 ): SpatialModeFieldData {
+  // Separate v5 responses do not embed a common immutable generation.
+  // Request one complex member so real and imaginary rows cannot drift.
+  if (realField.scopeKind === "bernstein_p2_midpoints_v1" ||
+      imagField.scopeKind === "bernstein_p2_midpoints_v1") {
+    throw new Error("Load one complex RF payload for verified P2 edge samples.");
+  }
   if (topology?.quadraticGeometry) {
     checkModeTopology(topology, realField);
     checkModeTopology(topology, imagField);
@@ -1203,7 +1239,9 @@ export function spatialFieldFromDecodedRealVector(
   const reZ = new Float64Array(n);
   const imZ = new Float64Array(n);
 
-  if (topology?.quadraticGeometry) checkModeTopology(topology, decoded);
+  const selected = decoded.scopeKind === "bernstein_p2_midpoints_v1"
+    ? prepareBernsteinDisplay(topology, decoded) : null;
+  if (!selected && topology?.quadraticGeometry) checkModeTopology(topology, decoded);
   if (options.fieldView === "phase") {
     for (let i = 0; i < n; i += 1) {
       const base = i * nComp;
@@ -1237,6 +1275,7 @@ export function spatialFieldFromDecodedRealVector(
   }
 
   const unpacked: ComplexModeVector = { reX, imX, reY, imY, reZ, imZ };
+  if (selected) return sampledSurface(selected, decoded, unpacked, options);
   if (topology && topology.nodeCount > 0) {
     const vector = scatterComplexVectorToTopology(
       unpacked,
@@ -1463,7 +1502,10 @@ export function spatialFieldFromSavedStudyResult(
     if (!topology || topology.nodeCount <= 0) {
       throw new Error("Saved FEM study result topology is unavailable.");
     }
-    const n = topology.nodeCount;
+    const trace = payload.trace;
+    const selected = trace ? prepareBernsteinDisplay(topology, trace, support) : null;
+    const data = trace?.values ?? magnetization;
+    const n = trace?.pointCount ?? topology.nodeCount;
     const reX = new Float64Array(n);
     const imX = new Float64Array(n);
     const reY = new Float64Array(n);
@@ -1472,10 +1514,13 @@ export function spatialFieldFromSavedStudyResult(
     const imZ = new Float64Array(n);
 
     for (let i = 0; i < n; i += 1) {
-      if (support && !savedSupportNodeIsActive(support, i)) continue;
-      reX[i] = magnetization[i * 3] ?? 0;
-      reY[i] = magnetization[i * 3 + 1] ?? 0;
-      reZ[i] = magnetization[i * 3 + 2] ?? 0;
+      if (!trace && support && !savedSupportNodeIsActive(support, i)) continue;
+      reX[i] = data[i * 3] ?? 0;
+      reY[i] = data[i * 3 + 1] ?? 0;
+      reZ[i] = data[i * 3 + 2] ?? 0;
+    }
+    if (trace && selected) {
+      return sampledSurface(selected, trace, { reX, imX, reY, imY, reZ, imZ }, { label });
     }
 
     if (topology.quadraticGeometry) {
@@ -1760,13 +1805,13 @@ export function resolveSpatialFieldDataFromPayload(
     if (isDecodedComplexFieldVector(nestedField)) {
       if (ref?.discretization === "fem") {
         if (
-          !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices)
+          !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices, nestedField.scopeKind)
         ) {
           return null;
         }
       } else if (
         nestedMesh &&
-        !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices)
+        !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices, nestedField.scopeKind)
       ) {
         return null;
       }
@@ -1778,13 +1823,13 @@ export function resolveSpatialFieldDataFromPayload(
     if (isDecodedRealFieldVector(nestedField)) {
       if (ref?.discretization === "fem") {
         if (
-          !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices)
+          !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices, nestedField.scopeKind)
         ) {
           return null;
         }
       } else if (
         nestedMesh &&
-        !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices)
+        !isValidFemTopologyForField(nestedMesh, nestedField.pointCount, nestedField.nodeIndices, nestedField.scopeKind)
       ) {
         return null;
       }

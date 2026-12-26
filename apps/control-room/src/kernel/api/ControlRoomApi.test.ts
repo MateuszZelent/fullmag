@@ -4942,6 +4942,22 @@ describe("ControlRoomApi", () => {
     expect(observedRanges.length).toBeGreaterThan(2);
   });
 
+  it("binds a direct FMMT v3 read to its mesh generation and fingerprint", async () => {
+    const body = makeQuadraticBuffer(4);
+    const api = new ControlRoomApi({
+      baseUrl: "http://127.0.0.1:8765",
+      fetchImpl: async () => binaryResponse(body, { headers: {
+        ...contractHeaders, "x-fullmag-domain-generation-id": "gen-A",
+        "x-fullmag-mesh-topology-hash": "a".repeat(64),
+      } }),
+      requestIdFactory: () => "req-curved-direct",
+    });
+    const result = await api.data.domain.topology();
+    if (result.status !== "ready") throw new Error("Missing topology");
+    expect(result.data.domainGenerationId).toBe("gen-A");
+    expect(result.data.topologyFingerprint).toBe("a".repeat(64));
+  });
+
   it("loads both FMMT v3 geometry ranges under the same ETag as the CSR body", async () => {
     const body = makeQuadraticBuffer(700_000);
     const ranges: string[] = [];

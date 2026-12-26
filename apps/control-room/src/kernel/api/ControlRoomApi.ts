@@ -1152,7 +1152,7 @@ import { decodeMeshQualityData } from "./codecs/meshQualityDataCodec";
 import { decodeSavedSupport, decodeSavedSupportBody, MAX_SAVED_SUPPORT_BYTES, savedSupportByteLimit } from "./codecs/savedSupportCodec";
 import {
   MAX_STUDY_RESULT_BYTES,
-  validateStudyResultMagnetization,
+  validateStudyResultDisplay,
   validateStudyResultScalars,
   validateStudyResultState,
   verifyStudyResultBinary,
@@ -6370,16 +6370,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         );
         return validateStudyResultState(state, result);
       },
-      studyResultMagnetization: async (state: StudyResultStateResource, options?: RequestOptions) => {
-        const binary = await this.requestBinaryResource(
-          PROJECT_STUDY_RESULT_MAGNETIZATION_PATH, "field-vector", decodeFieldVector,
-          { signal: options?.signal, maxResponseBytes: Math.min(MAX_STUDY_RESULT_BYTES, state.sample_count * 24 + 4096) },
-          studyResultPath(state), undefined,
-          (response) => verifyStudyResultBinary(response.headers, state),
-        );
-        if (binary.status !== "ready") throw new Error("Saved Study magnetization is unavailable.");
-        return validateStudyResultMagnetization(binary.data, state);
-      },
+      studyResultMagnetization: async (state: StudyResultStateResource, options?: RequestOptions) =>
+        (await this.requestStudyDisplay(state, options, false)).samples,
+      studyResultDisplay: (state: StudyResultStateResource, options?: RequestOptions) =>
+        this.requestStudyDisplay(state, options, state.geometry.kind === "fem"),
       studyResultTopology: async (state: StudyResultStateResource, options?: RequestOptions) => {
         const geometry = state.geometry;
         if (geometry.kind !== "fem") return null;
@@ -6393,7 +6387,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
             binary.data.nodeCount !== geometry.node_count || binary.data.elementCount !== geometry.element_count) {
           throw new Error("Saved FEM topology differs from the pinned Study state.");
         }
-        return binary.data;
+        return {
+          ...binary.data,
+          topologyFingerprint: state.topology_fingerprint,
+          domainGenerationId: state.domain_generation_id,
+        };
       },
       studyResultSupport: async (state: StudyResultStateResource, options?: RequestOptions) => {
         if (!state.support_available) return null;
@@ -8042,7 +8040,15 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       options,
       pathParams,
       query,
-      query?.carrier_id ? (response) => {
+      (response, data) => {
+        if (!query?.carrier_id) {
+          // This is the newly decoded topology, before resource publication.
+          if (data.quadraticGeometry) {
+            data.topologyFingerprint = response.headers.get("x-fullmag-mesh-topology-hash");
+            data.domainGenerationId = response.headers.get("x-fullmag-domain-generation-id");
+          }
+          return undefined;
+        }
         const carrierId = response.headers.get("x-fullmag-carrier-id");
         const carrierRevision = response.headers.get("x-fullmag-carrier-revision");
         const carrierDigest = response.headers.get("x-fullmag-carrier-digest");
@@ -8055,7 +8061,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           throw new ControlRoomApiError("Artifact topology owner headers differ", 409);
         }
         return { carrierId, carrierRevision, carrierDigest, coordinateFrame: "world", coordinateUnit: "m" };
-      } : undefined,
+      },
     );
   }
 
@@ -8064,8 +8070,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     options: BinaryRequestOptions = {},
     pathParams?: PathParams,
   ): Promise<BinaryResourceResult<DecodedTopology>> {
-    const readTopologyFingerprint = (response: Response) =>
-      response.headers.get("x-fullmag-mesh-topology-hash");
+    const readTopologyFingerprint = (response: Response) => ({
+      topologyFingerprint: response.headers.get("x-fullmag-mesh-topology-hash"),
+      domainGenerationId: response.headers.get("x-fullmag-domain-generation-id"),
+    });
     const headerResult = await this.requestBinaryResource(
       path,
       "raw-bytes",
@@ -8123,7 +8131,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       if (result.status !== "ready") return result;
       return {
         ...result,
-        data: { ...result.data, topologyFingerprint: result.responseMetadata },
+        data: { ...result.data, ...result.responseMetadata },
       };
     }
 
@@ -8138,7 +8146,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     this.requireApiInstanceCurrent();
     return {
       byteLength: expectedByteLength,
-      data: { ...data, topologyFingerprint: headerResult.responseMetadata },
+      data: { ...data, ...headerResult.responseMetadata },
       etag: headerResult.etag,
       status: "ready",
     };
@@ -8372,6 +8380,24 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     );
   }
 
+  private async requestStudyDisplay(
+    state: StudyResultStateResource, options: RequestOptions | undefined, prefer: boolean,
+  ) {
+    const maxResponseBytes = prefer ? MAX_STUDY_RESULT_BYTES
+      : Math.min(MAX_STUDY_RESULT_BYTES, state.sample_count * 24 + 4096);
+    const binary = await this.requestBinaryResource(
+      PROJECT_STUDY_RESULT_MAGNETIZATION_PATH, "field-vector", decodeFieldVector,
+      { signal: options?.signal, maxResponseBytes }, studyResultPath(state), undefined,
+      (response) => verifyStudyResultBinary(response.headers, state),
+      prefer ? { prefer: "fullmag-p2-midpoints-v1" } : undefined,
+    );
+    if (binary.status !== "ready") throw new Error("Saved Study magnetization is unavailable.");
+    if (!prefer && binary.data.scopeKind === "bernstein_p2_midpoints_v1") {
+      throw new Error("Unrequested P2 Study samples.");
+    }
+    return validateStudyResultDisplay(binary.data, state);
+  }
+
   private async requestFieldVector(
     path: OpenApiV2Path,
     pathParams: PathParams,
@@ -8411,6 +8437,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         }
         const field = resolveLegacyFieldVectorQuantityId(data, metadata.quantityId, pathParams.quantity_id);
         const identityIssues = collectFieldVectorIdentityIssues(field, metadata);
+        if (field.scopeKind === "bernstein_p2_midpoints_v1" &&
+            (!options.preferFemMidpoints || !metadata.artifactGenerationId ||
+             identityIssues.length || metadata.quantityId !== pathParams.quantity_id)) {
+          throw new ControlRoomApiError("P2 RF display has inconsistent field identity.", 409);
+        }
         const artifactIdentityError = artifactFieldResponseIdentityError(String(pathParams.quantity_id), query, field, { ...metadata, identityIssues });
         if (artifactIdentityError) throw new ControlRoomApiError(artifactIdentityError, 409);
         return {
@@ -8423,7 +8454,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       },
       expectedObservationFrameId
         ? { "x-fullmag-expected-observation-frame-id": expectedObservationFrameId }
-        : undefined,
+        : options.preferFemMidpoints ? { prefer: "fullmag-p2-midpoints-v1" } : undefined,
     );
     if (result.status !== "ready") return result;
     const field = resolveLegacyFieldVectorQuantityId(result.data, result.responseMetadata.quantityId, pathParams.quantity_id);

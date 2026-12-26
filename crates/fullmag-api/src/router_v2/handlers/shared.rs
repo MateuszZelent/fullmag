@@ -217,31 +217,33 @@ pub(crate) fn conditional_fem_topology_response(
 ) -> Result<Response, String> {
     let representation = topology_representation_etag(etag, mesh.quadratic_geometry.is_some());
     let etag = representation.as_ref();
-    if if_none_match_matches(headers, etag) {
-        return Ok(conditional_binary_bytes_response(
-            headers,
-            etag,
-            Bytes::new(),
-            HeaderValue::from_static("application/octet-stream"),
-        ));
-    }
-
-    let body = {
+    let body = if if_none_match_matches(headers, etag) {
+        Bytes::new()
+    } else {
         let mut cache = state
             .quantity_data_plane
             .topology_cache
             .lock()
             .map_err(|_| "FMMT topology cache lock poisoned".to_string())?;
-        cache.get_or_try_insert_with(etag, || {
+        Bytes::from_owner(cache.get_or_try_insert_with(etag, || {
             crate::field_store::serialize_fem_mesh_topology_binary_v2(mesh)
-        })?
+        })?)
     };
-    Ok(conditional_binary_bytes_response(
+    let mut response = conditional_binary_bytes_response(
         headers,
         etag,
-        Bytes::from_owner(body),
+        body,
         HeaderValue::from_static("application/octet-stream"),
-    ))
+    );
+    if mesh.quadratic_geometry.is_some() {
+        if let Some(id) = mesh.generation_id.as_deref() {
+            response.headers_mut().insert(
+                "x-fullmag-domain-generation-id",
+                HeaderValue::from_str(id).map_err(|_| "invalid topology generation".to_string())?,
+            );
+        }
+    }
+    Ok(response)
 }
 
 fn parse_single_byte_range(raw: &str, len: usize) -> Option<(usize, usize)> {

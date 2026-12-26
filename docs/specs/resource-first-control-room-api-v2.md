@@ -2216,6 +2216,31 @@ Wartość w połowie krawędzi pola wierzchołkowego pochodzi z interpolacji.
 Dla liczb zespolonych interpolujemy części rzeczywiste i urojone przed
 obliczeniem fazy. Sam odczyt FMMT v3 nie dostarcza próbek pola P2.
 
+#### Opcjonalne próbki Bernsteina P2
+
+Przy odczycie magnetyzacji końcowej Study i pojedynczego punktu odpowiedzi
+wymuszonej klient może przesłać `Prefer: fullmag-p2-midpoints-v1`. Serwer
+dodaje `Vary: Prefer` także do odpowiedzi wierzchołkowej. Wariant z próbkami
+ma własny ETag i `Preference-Applied: fullmag-p2-midpoints-v1`. Korzysta
+z dotychczasowego układu FMVP v3 dla Study i v5 dla RF. Wersje FMMT,
+FMSP i JSON się nie zmieniają.
+
+- `scope_kind = bernstein_p2_midpoints_v1` i `scope_id = sha256:<hex>`
+  deklarują zweryfikowaną numerację MFEM źródła. Kontrola wymaga
+  rekonstrukcji mapy na tej samej siatce i zgodności z zapisanym skrótem.
+- `explicit_node_indices` podaje ściśle rosnące indeksy aktywnych próbek.
+  Indeksy poniżej `V` oznaczają wierzchołki. `V+i` wskazuje wiersz `i`
+  w tabeli FMMT v3. Siatka FMVP ma rozmiar `[liczba próbek, 1, 1]`.
+- API oblicza wartość na krawędzi z wagami 1/4, 1/2, 1/4. Dla RF
+  najpierw oblicza wartości zespolone. Klient pobiera oba składniki
+  w jednym odczycie, sprawdza tożsamość domeny i kompletność elementów.
+  Próbki służą do wyświetlania i eksportu.
+- Standardowy odczyt zachowuje nośnik wierzchołkowy. Brak wersji
+  kwadratowej geometrii albo potwierdzonego pola P2 nie aktywuje
+  wariantu rozszerzonego. Niezgodny skrót MFEM podczas rekonstrukcji
+  jest konfliktem. Walidacja właściciela, generacji i nośnika dotyczy
+  również odczytu bez tej preferencji.
+
 ### Trwały skalar SolutionSet
 
 `GET /v2/persistence/projects/{project_id}/runs/{run_id}/solution-sets/{solution_set_id}/revisions/{revision}/members/{member_id}/artifacts/{artifact_id}/scalar`

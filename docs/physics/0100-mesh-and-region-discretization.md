@@ -1377,6 +1377,91 @@ Realizacje FDM CPU i FDM GPU nie korzystają z tej diagnostyki. Dla FEM CPU i FE
 | $l_K,l_*,\rho_K$ | Względne ograniczenia oraz margines obliczeń | $1$ |
 | $b_{K,r},\det J_K^0,L_*$ | Współczynnik Bernsteina, liniowy wyznacznik i ograniczenie globalne | $\mathrm{m^3}$ |
 
+### Odczyt stanu P2 i odpowiedzi wymuszonej na siatce zakrzywionej
+
+**Zakres.** W Pythonie i w IR wybór kwadratowej geometrii Tet4
+(`MeshIR.quadratic_geometry`) jest niezależny od wyboru bazy Bernsteina
+dla magnetyzacji (`is_p2_magnetization()`). Położenie w połowie parametru
+krawędzi wyznacza mapa geometryczna Lagrange’a w metrach. Nie zastępujemy
+tego punktu środkiem cięciwy. Dla pary wierzchołków $a<b$ i współczynnika
+$u_{ab}$ w numeracji MFEM przy $0\leq t\leq 1$ otrzymujemy
+
+```{math}
+:label: eq-playback-bernstein-trace
+
+u_{|ab}(t)=(1-t)^2u_a+2t(1-t)u_{ab}+t^2u_b,\qquad
+u_{|ab}(1/2)=\tfrac14u_a+\tfrac12u_{ab}+\tfrac14u_b.
+```
+
+Dla stanu statycznego $u=\mathbf m$ jest bezwymiarowe. Pełny stan zachowuje
+ograniczenie jednostkowe współczynników aktywnych i zera w powietrzu.
+Rzut do wyświetlenia pozostaje bez ponownej normalizacji. Dla RF
+$u=\delta\widetilde{\mathbf m}$ jest zespolone, bezwymiarowe, w osiach
+globalnych. Dla każdej składowej po ewaluacji śladu obliczamy
+
+```{math}
+:label: eq-playback-bernstein-phase
+
+A=|u|,\qquad \phi=\operatorname{atan2}(\Im u,\Re u),\qquad
+u_\theta=\Re u\cos\theta-\Im u\sin\theta .
+```
+
+Fazy i parametr animacji $\theta$ podajemy w radianach. Przy $A=0$
+faza nie ma interpretacji fizycznej. Interpolowanie samych faz, modułów
+lub kolorów gubi interferencję. Wizualizacja przedstawia próbki pola na wierzchołkach
+i w środkach parametrycznych krawędzi. Między próbkami pozostaje
+przybliżenie powierzchni i pola na podtrójkątach.
+
+**Zapis i dowód kolejności.** Zapis stanu zawiera pełne $V+E$ współczynników
+oraz `p2_magnetization` z maską i skrótem mapy. Dla punktu RF są to
+pary rzeczywista–urojona XYZ w aktywnym podzbiorze, deskryptor i mapa
+`input/magnetic_node_indices.u64le`. Skrót `map_sha256` stanu
+lub `p2_map_sha256` punktu i wejścia opisuje konkatenację par
+$(a,b)$ zapisanych jako u32 LE w kolejności globalnych stopni MFEM $d-V$.
+Pełna lista par nie jest obecnie zapisywana. Z tej samej siatki odtwarzamy
+ją przez `p2_magnetization_space`. Wymagamy zgodnego skrótu, liczników,
+generacji, topologii i uporządkowanego nośnika. Każda aktywna krawędź
+musi mieć oba aktywne końce. Dwa aktywne końce nie dowodzą aktywności
+krawędzi. Brak danych, różna numeracja MFEM albo niezgodność domeny
+nie uprawniają do przypisania skrótu do samodzielnie posortowanej tabeli.
+CAS, dane restartu i współczynniki solvera pozostają bez zmian.
+
+**Transport.** Wariant binarny wybiera jawne żądanie
+`Prefer: fullmag-p2-midpoints-v1`. W odpowiedzi ze zweryfikowanym
+śladem FMVP v3 dla Study lub v5 dla RF zakres
+`bernstein_p2_midpoints_v1` niesie `scope_id` równy skrótowi MFEM.
+`explicit_node_indices` wskazują aktywne próbki w porządku rosnącym,
+najpierw wierzchołki, potem $V+i$ według leksykograficznej tabeli
+krawędzi FMMT v3. Rozmiar siatki FMVP opisuje liczbę przesłanych próbek.
+FMMT, FMSP, zapisany licznik wierzchołków, generacje, formaty FMVP
+i trasy v2 pozostają bez zmian. Rozróżnienie wariantów wymaga
+`Vary: Prefer` i osobnych ETag. Bez preferencji pozostają dane
+wierzchołkowe. Wariant wyłącznie wierzchołkowy powinien być widoczny
+w opisie wizualizacji. Odrzucamy niezgodność tożsamości albo nośnika.
+Brak możliwości ustalenia mapy nie może dać pozornie pełnego P2.
+
+**Bramki.** Dla syntetycznego śladu z zerami na wierzchołkach i wartością
+2 na krawędzi oczekujemy 1. Ten test dotyczy operatora lub RF. Stan statyczny wymaga współczynników jednostkowych. Dla stanu z $\mathbf m_a=\mathbf m_b=(1,0,0)$ i
+$\mathbf m_{ab}=(0,1,0)$ wymagamy $(1/2,1/2,0)$. Dla
+$u_a=u_b=-1$ oraz $u_{ab}=1+2i$ wymagamy $i$, czyli $A=1$,
+$\phi=\pi/2$ i $u_{\pi/2}=-1$. Testy muszą wykryć pomylenie obu
+porządków, podmianę skrótu i pominięcie aktywnego końca. Osobno
+kwalifikujemy odczyt faktycznego zapisu w środowisku MFEM, klienta
+binarnego, WebGL i zgodność wyników fizycznych.
+
+
+| Symbol | Znaczenie | SI |
+|---|---|---|
+| $u_a$ | Wartość na pierwszym końcu krawędzi | 1 |
+| $u_b$ | Wartość na drugim końcu krawędzi | 1 |
+| $u_{ab}$ | Współczynnik Bernsteina krawędzi | 1 |
+| $u$ | Składowa magnetyzacji lub jej odpowiedzi | 1 |
+| $t$ | Parametr krawędzi | 1 |
+| $A$ | Moduł zespolonej składowej | 1 |
+| $\phi$ | Faza zespolonej składowej | rad |
+| $\theta$ | Przesunięcie fazowe animacji | rad |
+| $u_\theta$ | Rzut na chwilową składową rzeczywistą | 1 |
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -2267,6 +2352,15 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | occ-report-check | `packages/fullmag-py/src/fullmag/meshing/_gmsh_cad_distance.py` | `measure_cad_deviation` | Weryfikacja próbek krzywych i powierzchni | Python / OCC | `test_build_statistics_use_only_the_final_samples_and_final_domain_markers` |
 | occ-report-test | `packages/fullmag-py/tests/test_quadratic_adaptive.py` | `test_build_statistics_use_only_the_final_samples_and_final_domain_markers` | Kontrola po ponowieniu budowy | Python / OCC | `test_linear_build_and_unmeasured_import_never_invent_cad_samples` |
 | occ-report-ui | `apps/control-room/src/shared/domain/mesh/qualityStatistics.ts` | `normalizeMeshGeometryDiagnostics` | Odczyt po walidacji wspólnych danych i liczby komórek | Python / OCC | `test_build_statistics_use_only_the_final_samples_and_final_domain_markers` |
+| tet10-playback-0 | `crates/fullmag-runner/src/native_fem/p2_magnetization.rs` | `p2_magnetization_space` | pary końców i SHA-256 | FEM / UI | `bernstein_trace_keeps_native_order_separate_from_geometry_and_support` |
+| tet10-playback-1 | `crates/fullmag-runner/src/artifacts.rs` | `p2_magnetization_layout` | zapis z pełną maską | FEM / UI | `bernstein_trace_keeps_native_order_separate_from_geometry_and_support` |
+| tet10-playback-2 | `crates/fullmag-api/src/router_v2/handlers/data/bernstein_trace.rs` | `sample_trace` | ocena na zweryfikowanych krawędziach | FEM / UI | `bernstein_trace_keeps_native_order_separate_from_geometry_and_support` |
+| tet10-playback-3 | `crates/fullmag-api/src/router_v2/handlers/persistence/solutions/study_state.rs` | `get_study_result_magnetization` | przypięty stan z CAS | FEM / UI | `bernstein_trace_keeps_native_order_separate_from_geometry_and_support` |
+| tet10-playback-4 | `crates/fullmag-api/src/router_v2/handlers/data/response_source_map.rs` | `resolve_source_map` | odwzorowanie aktywnych DOF | FEM / UI | `bernstein_rf_samples_complex_coefficients_before_amplitude_and_phase` |
+| tet10-playback-5 | `crates/fullmag-api/src/router_v2/handlers/data/fields.rs` | `analysis_complex_component_view_values` | widok zespolony lub rzeczywisty po ewaluacji | FEM / UI | `bernstein_rf_samples_complex_coefficients_before_amplitude_and_phase` |
+| tet10-playback-6 | `crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs` | `source_indexing` | zapis skrótu MFEM w źródle RF | FEM / UI | `bernstein_rf_samples_complex_coefficients_before_amplitude_and_phase` |
+| tet10-playback-7 | `apps/control-room/src/modules/viewport-3d/viewport3dQuadraticSelection.ts` | `prepareBernsteinDisplay` | pełne pokrycie komórek przez nośnik | FEM / UI | `bernstein_trace_keeps_native_order_separate_from_geometry_and_support` |
+| tet10-playback-8 | `apps/control-room/src/modules/analysis-plots/components/spatialModeViewerModel.ts` | `sampledSurface` | przypisanie próbek do powierzchni | FEM / UI | `bernstein_rf_samples_complex_coefficients_before_amplitude_and_phase` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |

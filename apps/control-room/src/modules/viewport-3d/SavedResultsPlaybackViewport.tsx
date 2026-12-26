@@ -237,20 +237,21 @@ function StudyResultPlayback({ source }: { source: SavedStudyPlaybackSelection }
   const { state, geometry, magnetization } = useStudyResultPlaybackResources(source.studyResult);
   const descriptor = state.data;
   const carrier = geometry.data;
-  const samples = magnetization.data;
+  const trace = magnetization.data?.trace;
+  const samples = magnetization.data?.samples;
   const rendered = useMemo(() => {
     try {
-      return { geometry: descriptor && carrier ? savedStudyGeometry(descriptor, carrier.topology, carrier.support) : null, error: null };
+      return { geometry: descriptor && carrier ? savedStudyGeometry(descriptor, carrier.topology, carrier.support, trace) : null, error: null };
     } catch (error) {
       return { geometry: null, error: error instanceof Error ? error.message : "Saved Study geometry is invalid." };
     }
-  }, [descriptor, carrier]);
+  }, [descriptor, carrier, trace]);
   const presentation = useMemo(() =>
     samples && rendered.geometry ? savedFrameColors(
-      samples, source.component, source.colorLimit, rendered.geometry.activeNodes,
+      trace?.values ?? samples, source.component, source.colorLimit, rendered.geometry.activeNodes,
       rendered.geometry.kind === "surface" ? rendered.geometry.geometryEdges : undefined,
     ) : null,
-  [samples, rendered.geometry, source.component, source.colorLimit]);
+  [samples, trace, rendered.geometry, source.component, source.colorLimit]);
   const error = state.error?.message ?? geometry.error?.message ?? magnetization.error?.message ?? rendered.error;
   const ready = Boolean(presentation && !error);
   const getExportSource = async () => {
@@ -261,6 +262,7 @@ function StudyResultPlayback({ source }: { source: SavedStudyPlaybackSelection }
     return extractStudyResultPlaybackExportSource({
       descriptor,
       result: source.studyResult,
+      trace,
       component: source.component,
       colorLimit: presentation?.limit,
       samples,
@@ -292,6 +294,8 @@ function StudyResultPlayback({ source }: { source: SavedStudyPlaybackSelection }
       <header className="flex flex-wrap items-center gap-2 border-b border-fm-border bg-fm-surface px-3 py-2">
         <span role="status">
           {source.name} · case {source.studyResult.source.case_id} · final state
+          {ready && descriptor?.geometry.kind === "fem"
+            ? trace ? " · P2 edge samples" : " · Vertex samples only" : ""}
           {descriptor ? ` · step ${descriptor.step} · ${(descriptor.time_s * 1e9).toPrecision(4)} ns` : ""}
           {!ready && !error ? " · Loading saved domain and magnetization…" : ""}
         </span>

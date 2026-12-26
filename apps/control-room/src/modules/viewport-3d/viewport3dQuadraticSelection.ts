@@ -1,7 +1,10 @@
 import type { DecodedTopology } from "@/kernel/api/codecs";
+import type { DecodedComplexFieldVector, DecodedFieldVector } from "@/kernel/api/codecs/types";
+import { savedSupportNodeIsActive, type DecodedSavedSupport } from "@/kernel/api/codecs/savedSupportCodec";
 import type { Export3DVtkVolumeCells } from "@/shared/export-3d";
 
 import {
+  buildTopologySurfaceIndicesForElements,
   quadraticSliceTetrahedra,
   quadraticSurfaceIndices,
   writeQuadraticTet,
@@ -123,4 +126,82 @@ export function prepareQuadraticSelection(
       return sliceTets ??= quadraticSliceTetrahedra(localCells, corners, geometryEdgeVertices);
     },
   };
+}
+
+/** The API has already evaluated the Bernstein coefficients. Verify that
+ * those samples exactly cover complete Tet10 cells. Both compact layouts
+ * retain ascending global vertices followed by ascending FMMT edge rows. */
+export function prepareBernsteinDisplay(
+  topology: DecodedTopology | null | undefined,
+  field: DecodedFieldVector | DecodedComplexFieldVector,
+  support?: DecodedSavedSupport | null,
+) {
+  const ids = field.nodeIndices;
+  const geometry = topology?.quadraticGeometry;
+  const fingerprint = topology?.topologyFingerprint?.replace(/^sha256:/, "");
+  const stride = field.dtype === "complex128" ? 2 * field.componentCount : field.nComp;
+  if (!topology || topology.formatVersion !== 3 || !geometry ||
+      field.scopeKind !== "bernstein_p2_midpoints_v1" ||
+      !/^sha256:[0-9a-f]{64}$/.test(field.scopeId ?? "") ||
+      !fingerprint || fingerprint !== field.meshTopologyHash?.replace(/^sha256:/, "") ||
+      !field.domainGenerationId ||
+      topology.domainGenerationId !== field.domainGenerationId ||
+      field.indexing !== "explicit_node_indices" ||
+      !ids?.length || ids.length !== field.pointCount || field.grid[0] !== ids.length ||
+      field.grid[1] !== 1 || field.grid[2] !== 1 || field.dtype === "float32" ||
+      !Number.isInteger(stride) || stride <= 0 || field.values.length !== stride * ids.length ||
+      field.values.some(value => !Number.isFinite(value))) {
+    throw new Error("P2 display requires finite samples and a matching FMMT v3 domain.");
+  }
+  if (field.formatVersion === 3) {
+    if (field.quantityId !== "m" || stride !== 3 || !support || support.nodeCount !== topology.nodeCount) {
+      throw new Error("P2 Study display requires the original vertex support.");
+    }
+  } else if (field.formatVersion !== 5 || !field.quantityId.startsWith("analysis:frequency-response:frequency-")) {
+    throw new Error("Unsupported P2 display source.");
+  }
+  const { nodeCount, cellOffsets, cellNodes, cellMarkers } = topology;
+  if (!cellNodes || !cellOffsets || cellNodes.length !== 4 * (cellOffsets.length - 1) ||
+      (cellMarkers?.length && cellMarkers.length !== cellOffsets.length - 1)) {
+    throw new Error("P2 display requires the original Tet4 connectivity.");
+  }
+  const active = new Uint8Array(nodeCount + geometry.edges.length / 2);
+  let previous = -1;
+  for (const id of ids) {
+    if (!Number.isSafeInteger(id) || id <= previous || id >= active.length) {
+      throw new Error("P2 display has a duplicate, unordered or out-of-range sample.");
+    }
+    active[id] = 1;
+    previous = id;
+  }
+  if (support) {
+    for (let i = 0; i < nodeCount; i++) {
+      if (Boolean(active[i]) !== savedSupportNodeIsActive(support, i)) {
+        throw new Error("P2 display differs from the saved Study vertex support.");
+      }
+    }
+  }
+  const cells = new Set<number>();
+  const tet = new Uint32Array(10);
+  for (let c = 0; c < cellOffsets.length - 1; c++) {
+    if (cellOffsets[c] !== 4 * c || cellOffsets[c + 1] !== 4 * (c + 1)) {
+      throw new Error("P2 display requires Tet4 cells.");
+    }
+    if (cellMarkers?.[c] === 0) continue;
+    writeQuadraticTet(cellNodes, 4 * c, nodeCount, geometry.edges, tet);
+    if (tet.every(i => active[i] === 1)) cells.add(c);
+  }
+  if (!cells.size) throw new Error("P2 samples cover no complete magnetic element.");
+  const indices = new Uint32Array(cells.size * 4);
+  let row = 0;
+  for (const c of cells) {
+    for (let k = 0; k < 4; k++) indices[row++] = cellNodes[4 * c + k];
+  }
+  const faces = buildTopologySurfaceIndicesForElements(topology, cells);
+  const markers = cellMarkers?.length ? Uint32Array.from(cells, c => cellMarkers[c]) : undefined;
+  const selection = prepareQuadraticSelection(topology, indices, faces, markers, true);
+  if (!selection.surfaceIndices.length || selection.positionsM.length !== 3 * ids.length) {
+    throw new Error("P2 samples do not exactly cover the selected FMMT v3 cells.");
+  }
+  return selection;
 }

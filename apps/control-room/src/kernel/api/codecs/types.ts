@@ -10,6 +10,7 @@ export type DecodedFieldVectorIndexing =
   | "cell_centers";
 
 export type DecodedFieldVectorScopeKind =
+  | "bernstein_p2_midpoints_v1"
   | "airbox"
   | "full"
   | "layer"
@@ -92,6 +93,7 @@ export interface DecodedTopology {
   quadraticGeometry?: QuadraticGeometry;
   /** Spatial identity from the response that supplied these topology bytes. */
   topologyFingerprint?: string | null;
+  domainGenerationId?: string | null;
   /** Canonical CSR cell count. */
   cellCount?: number;
   /** Canonical Fullmag cell type codes: 1=tet4, 2=prism6, 3=pyramid5, 4=hex8. */

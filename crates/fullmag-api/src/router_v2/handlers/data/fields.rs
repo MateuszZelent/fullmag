@@ -6404,7 +6404,15 @@ fn analysis_frequency_response_vector_response(
             )));
         }
     }
-    let values = decode_complex_f64_pairs_little_endian(&bytes)?;
+    let mut values = decode_complex_f64_pairs_little_endian(&bytes)?;
+    let raw_count = response_raw_count(&values, metadata.component_count)?;
+    let display = (metadata.p2_response && super::bernstein_trace::requested(headers))
+        .then_some(&mut values);
+    let source_map = super::response_source_map::resolve_source_map(
+        snapshot.fem_mesh.as_ref().map(|mesh| (&**mesh, mesh.topology_fingerprint())),
+        &artifact_dir, &frequency_point_path, generation.as_ref(), raw_count, display,
+    )?;
+    let sampled = source_map.as_ref().is_some_and(|map| map.map_sha256.is_some());
     let (raw_values, n_comp, default_component) =
         if let Some(component_count) = metadata.component_count {
             analysis_complex_component_view_values(
@@ -6427,13 +6435,11 @@ fn analysis_frequency_response_vector_response(
     )?;
     let (out_n_comp, projected) = project_values(&raw_values, n_comp, &component)?;
     let point_count = raw_values.len() / n_comp;
-    let exact_scope = super::response_source_map::resolve_source_map(
-        snapshot.fem_mesh.as_ref().map(|mesh| (&**mesh, mesh.topology_fingerprint())),
-        &artifact_dir, &frequency_point_path, generation.as_ref(), point_count,
-    )?.map(|indices| ResolvedFieldScope {
+    let exact_scope = source_map.map(|map| ResolvedFieldScope {
         domain: ResolvedFieldScopeDomain::Magnetic,
-        kind: "magnetic_only".into(), id: None,
-        node_indices: indices.into_iter().map(|index| index as usize).collect(),
+        kind: if sampled { super::bernstein_trace::SCOPE } else { "magnetic_only" }.into(),
+        id: map.map_sha256,
+        node_indices: map.indices.into_iter().map(|index| index as usize).collect(),
         value_indices: Vec::new(), grid: None, carrier_hash: None,
     });
     let point_count = exact_scope.as_ref().map_or(point_count, |scope| scope.node_indices.len());
@@ -6487,6 +6493,7 @@ fn analysis_frequency_response_vector_response(
         node_index_count,
     );
     insert_artifact_generation_header(&mut resp, artifact_generation_id.as_deref());
+    super::bernstein_trace::vary(resp.headers_mut(), sampled);
     if artifact_generation_id.is_some() != member.is_some() {
         return Err(ApiError::internal(
             "frequency-domain artifact generation membership was not preserved",
@@ -6499,8 +6506,41 @@ fn analysis_frequency_response_vector_response(
     Ok(Some(resp))
 }
 
-// The authenticated P2 map orders every magnetic vertex before every
-// edge. Only the vertex trace belongs to the linear display mesh.
+#[test]
+fn bernstein_rf_samples_complex_coefficients_before_amplitude_and_phase() {
+    // All values are global XYZ pairs. Averaging amplitudes or angles first
+    // would miss cancellation of the real part.
+    let space = fullmag_runner::P2MagnetizationSpace {
+        vertex_count: 2,
+        edge_dofs: Vec::new(),
+        edge_vertices: vec![[0, 1]],
+        coordinates: Vec::new(),
+        active: vec![true; 3],
+        map_sha256: format!("sha256:{}", "a".repeat(64)),
+    };
+    let endpoint = [-1., 0., 0., 0., 0., 0.];
+    let input = [endpoint, endpoint, [1., 2., 2., 0., 0., 0.]];
+    let trace = super::bernstein_trace::sample_trace(
+        &space, &[[0, 1]], 0..input.len(), |i| input[i],
+    ).unwrap();
+    let view = |kind| analysis_complex_component_view_values(
+        &trace.values, 3, Some(kind), Some(std::f64::consts::FRAC_PI_2),
+    ).unwrap().0;
+    assert_eq!(&trace.values[12..], &[0., 1., 1., 0., 0., 0.]);
+    assert_eq!(&view("amplitude")[6..], &[1., 1., 0.]);
+    assert!((view("phase")[6] - std::f64::consts::FRAC_PI_2).abs() < 1e-14);
+    assert!((view("phase_rotated_real")[6] + 1.).abs() < 1e-14);
+}
+
+fn response_raw_count(values: &[f64], component_count: Option<usize>) -> Result<usize, ApiError> {
+    let count = component_count.unwrap_or(if values.len() % 6 == 0 { 3 } else { 1 });
+    let stride = count.checked_mul(2).filter(|&n| n != 0 && values.len() % n == 0)
+        .ok_or_else(|| ApiError::conflict("response_field_invalid_complex_stride"))?;
+    Ok(values.len() / stride)
+}
+
+// Legacy P2 maps select the vertex prefix. The negotiated midpoint map
+// already has exactly one row per display sample, in FMMT order.
 fn response_display_trace(
     values: &[f64],
     components: usize,
@@ -7906,6 +7946,23 @@ pub(crate) fn serialize_analysis_field_vector_binary_for_run_mesh(
     projected: &[f64],
     explicit_node_indices: Option<&[u32]>,
 ) -> Result<AnalysisFieldVectorBinary, ApiError> {
+    serialize_run_mesh_samples(
+        domain_generation_id, run_mesh, field_id, out_n_comp, out_grid, projected,
+        explicit_node_indices, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_run_mesh_samples(
+    domain_generation_id: &str,
+    run_mesh: Option<&RunScopedFemMesh>,
+    field_id: &str,
+    out_n_comp: usize,
+    out_grid: [u32; 3],
+    projected: &[f64],
+    explicit_node_indices: Option<&[u32]>,
+    display_digest: Option<&str>,
+) -> Result<AnalysisFieldVectorBinary, ApiError> {
     if out_n_comp == 0 {
         return Err(ApiError::internal(
             "analysis field vector cannot serialize zero components",
@@ -7972,8 +8029,8 @@ pub(crate) fn serialize_analysis_field_vector_binary_for_run_mesh(
         domain_generation_id,
         mesh_topology_revision: run_mesh.mesh_revision,
         mesh_topology_hash: topology_hash_bytes,
-        scope_kind,
-        scope_id: "",
+        scope_kind: if display_digest.is_some() { super::bernstein_trace::SCOPE } else { scope_kind },
+        scope_id: display_digest.unwrap_or(""),
         indexing,
         node_indices: &node_indices,
     };
@@ -8521,6 +8578,13 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
     let generation = source.local_generation().cloned();
 
     if let Some(frequency_index) = parse_analysis_frequency_response_field_id(field_id) {
+        if let Some(expected) = query.artifact_generation_id.as_deref()
+            .map(str::trim).filter(|id| !id.is_empty())
+        {
+            if source.generation_id() != Some(expected) {
+                return Err(ApiError::conflict("stale_artifact_generation_id: response generation differs"));
+            }
+        }
         let frequency_point_path =
             response_frequency_point_path(artifact_dir, frequency_index, generation.as_ref())?;
         let relative_path = if let Some(path) =
@@ -8574,7 +8638,26 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
             &metadata.available_views,
             Some(effective_view),
         )?;
-        let values = decode_complex_f64_pairs_little_endian(&bytes)?;
+        let mut values = decode_complex_f64_pairs_little_endian(&bytes)?;
+        if metadata.payload_value_count.is_some_and(|count| count != values.len() as u64) {
+            return Err(ApiError::conflict("response_field_payload_value_count_mismatch"));
+        }
+        let mapped_v3 = run_mesh.is_some() && generation.as_ref().is_some_and(|generation| {
+            generation.commit.content.members.contains_key("response/magnetic_response_sweep.v3.json")
+        });
+        let source_map = if metadata.p2_response || mapped_v3 {
+            let mesh = run_mesh.as_ref().map(|m| (&m.payload, m.topology_fingerprint.as_str()));
+            let raw_count = response_raw_count(&values, metadata.component_count)?;
+            let display = (metadata.p2_response && super::bernstein_trace::requested(headers))
+                .then_some(&mut values);
+            let map = super::response_source_map::resolve_source_map(
+                mesh, artifact_dir, &frequency_point_path, generation.as_ref(), raw_count, display,
+            )?.ok_or_else(|| ApiError::conflict("response_field_source_map_unavailable"))?;
+            Some(map)
+        } else {
+            None
+        };
+        let display_digest = source_map.as_ref().and_then(|map| map.map_sha256.as_deref());
         let (raw_values, n_comp, default_component) =
             if let Some(component_count) = metadata.component_count {
                 analysis_complex_component_view_values(
@@ -8597,30 +8680,17 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
         )?;
         let (out_n_comp, projected) = project_values(&raw_values, n_comp, &component)?;
         let point_count = raw_values.len() / n_comp;
-        // A compact P1 response may also use a strict subset of the source
-        // vertices. The input map is authoritative, including for playback.
-        let mapped_v3 = run_mesh.is_some() && generation.as_ref().is_some_and(|generation| {
-            generation.commit.content.members.contains_key("response/magnetic_response_sweep.v3.json")
-        });
-        let exact_map = if metadata.p2_response || mapped_v3 {
-            let mesh = run_mesh.as_ref().map(|m| (&m.payload, m.topology_fingerprint.as_str()));
-            let indices = super::response_source_map::resolve_source_map(
-                mesh, artifact_dir, &frequency_point_path, generation.as_ref(), point_count,
-            )?.ok_or_else(|| ApiError::conflict("response_field_source_map_unavailable"))?;
-            Some(indices)
-        } else {
-            None
-        };
-        let point_count = exact_map.as_ref().map_or(point_count, Vec::len);
+        let point_count = source_map.as_ref().map_or(point_count, |map| map.indices.len());
         let (out_grid, projected) = response_display_trace(&projected, out_n_comp, point_count)?;
-        let encoded = serialize_analysis_field_vector_binary_for_run_mesh(
+        let encoded = serialize_run_mesh_samples(
             &domain_gen,
             run_mesh.as_ref(),
             field_id,
             out_n_comp,
             out_grid,
             projected,
-            exact_map.as_deref(),
+            source_map.as_ref().map(|map| map.indices.as_slice()),
+            display_digest,
         )?;
         let digest_hex = format!("{:x}", Sha256::digest(&encoded.bytes));
         let revision = sha256_hex_revision(&digest_hex).unwrap_or(1);
@@ -8649,6 +8719,10 @@ pub(crate) fn build_run_scoped_field_vector_response_with_fallback_mesh_and_sour
             encoded.node_index_count,
         );
         insert_artifact_generation_header(&mut resp, source.generation_id());
+        super::bernstein_trace::vary(resp.headers_mut(), display_digest.is_some());
+        crate::router_v2::handlers::analysis::results::ensure_generation_capture_current(
+            artifact_dir, generation.as_ref(),
+        )?;
         return Ok(resp);
     }
 

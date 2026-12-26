@@ -100,3 +100,16 @@ Adapter wizualizacji wyznacza powierzchnię komórek, których wszystkie węzły
 Zapis geometryczny representation_evidence=not_verified pozostaje zachowany. Import nie nadaje kwalifikacji natywnej mapie DOF, fizyce solvera ani wyższym rzędom FEM. Obsługiwane jest zapisane rzeczywiste pole m H1/P1; pola zespolone, inne rzędy i niejawne mapy są odrzucane.
 
 W lokalnym storage nie znaleziono ukończonej serii FEM do kwalifikacji. Przykład fem_playback_fixture tworzy jawnie syntetyczny, deterministyczny folder do sprawdzenia rzeczywistego HTTP/UI; taki dowód nie jest wynikiem symulacji FEM. Oryginalny YIG pozostaje osobnym rzeczywistym zapisem FDM.
+
+## Zapisany stan końcowy Study z magnetyzacją P2
+
+Wynik Study pozostaje związany z zaakceptowanym planem oraz pełnym
+wektorem współczynników w CAS. Playback i Analyze mogą poprosić
+o [próbki na krawędziach](resource-first-control-room-api-v2.md#opcjonalne-próbki-bernsteina-p2).
+Maska FMSP nadal opisuje wyłącznie wierzchołki. Dla rozszerzonego FMVP
+każda widoczna komórka wymaga czterech aktywnych wierzchołków i sześciu
+aktywnych punktów na krawędziach. Automatyczna skala i eksport
+uwzględniają otrzymane próbki. Gdy dostępny jest wyłącznie dotychczasowy
+odczyt, interfejs oznacza próbki wierzchołkowe. Wymagania walidacji
+domeny i zgodności mapy MFEM pozostają w mocy. Import sekwencji
+klatek H1/P1 z folderu nadal korzysta z osobnego kontraktu.

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { StudyResultStateResource, StudyStageResult } from "./apiTypes";
-import { studyResultCompletionLabel, studyResultDomainLabel, studyResultInitialStateLabel, studyResultPredecessorLabel, validateStudyResultMagnetization, validateStudyResultState, verifyStudyResultBinary } from "./studyResultPlayback";
+import { studyResultCompletionLabel, studyResultDomainLabel, studyResultInitialStateLabel, studyResultPredecessorLabel, validateStudyResultDisplay, validateStudyResultMagnetization, validateStudyResultState, verifyStudyResultBinary } from "./studyResultPlayback";
 
 const result: StudyStageResult = {
   project_id: "project", study_id: "study", artifact_id: "final", artifact_sha256: "a".repeat(64),
@@ -86,4 +86,30 @@ describe("project-owned saved Study playback", () => {
     expect(validateStudyResultMagnetization(field, state)).toBe(field.values);
     expect(() => validateStudyResultMagnetization({ ...field, domainGenerationId: "d".repeat(64) }, state)).toThrow("pinned layout");
   });
+});
+
+it("separates a negotiated FMVP v3 display from the pinned Study vertex trace", () => {
+  const descriptor: StudyResultStateResource = {
+    ...state, geometry: { kind: "fem", node_count: 5, element_count: 2 },
+    sample_count: 5, support_available: true,
+  };
+  const field = {
+    formatVersion: 3 as const, dtype: "float64" as const, quantityId: "m",
+    indexing: "explicit_node_indices" as const, scopeKind: "bernstein_p2_midpoints_v1" as const,
+    scopeId: "sha256:" + "a".repeat(64), domainGenerationId: state.domain_generation_id,
+    meshTopologyHash: "c".repeat(64), nComp: 3, pointCount: 10,
+    grid: [10, 1, 1] as [number, number, number], valueCount: 30,
+    nodeIndices: Uint32Array.of(0, 1, 2, 3, 5, 6, 7, 9, 10, 12),
+    values: Float64Array.from({ length: 30 }, (_, i) => Number(i % 3 === 0)),
+  };
+  field.values[12] = field.values[13] = 0.5;
+  const display = validateStudyResultDisplay(field, descriptor);
+  expect(display.samples.length).toBe(15);
+  expect(display.samples[12]).toBe(0);
+  expect(display.trace?.values[12]).toBe(0.5);
+  expect(() => validateStudyResultMagnetization(field, descriptor)).toThrow(/pinned/);
+  expect(() => validateStudyResultDisplay({ ...field, scopeId: "bad" }, descriptor)).toThrow(/pinned/);
+  expect(() => validateStudyResultDisplay({ ...field, domainGenerationId: "foreign" }, descriptor)).toThrow(/pinned/);
+  expect(() => validateStudyResultDisplay({ ...field, nodeIndices: field.nodeIndices.slice().reverse() }, descriptor))
+    .toThrow(/order/);
 });

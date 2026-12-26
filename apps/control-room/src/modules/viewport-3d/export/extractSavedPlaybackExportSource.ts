@@ -1,3 +1,5 @@
+import type { StudyResultDisplay } from "@/kernel/api/studyResultPlayback";
+import { prepareBernsteinDisplay } from "../viewport3dQuadraticSelection";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import type { DecodedTopology } from "@/kernel/api/codecs";
 import {
@@ -68,6 +70,7 @@ export interface SavedFolderPlaybackExportInput {
 }
 
 export interface StudyResultPlaybackExportInput {
+  readonly trace?: StudyResultDisplay["trace"];
   readonly colorPalette?: string | null;
   readonly component?: number | null;
   readonly colorLimit?: number;
@@ -359,6 +362,24 @@ export function extractStudyResultPlaybackExportSource(
   if (geom.kind === "fem") {
     if (!input.topology) {
       warnings.push("Saved Study FEM topology is unavailable.");
+    } else if (input.trace) {
+      const selected = prepareBernsteinDisplay(input.topology, input.trace, input.support);
+      femActiveNodeIndices = selected.nodeIndices ?? null;
+      femGeometryEdgeVertices = selected.quadraticExport.geometryEdgeVertices;
+      targets.push({
+        kind: "fem_mesh",
+        id: `study-fem-${result.artifact_id}`,
+        name: `${result.source.step_id} (FEM)`,
+        positionsM: selected.positionsM,
+        surfaceIndices: selected.surfaceIndices,
+        nodeIndices: selected.nodeIndices,
+        ...selected.quadraticExport,
+        field: { kind: "real", quantityId, componentCount: 3, values: input.trace.values },
+        appearance: {
+          colorMode, colorRange, colorPalette: defaultPalette,
+          includeSurface: true, includeWireframe: false, includeVectors: true,
+        },
+      });
     } else {
       const topology = input.topology;
       if (topology.quadraticGeometry) warnings.push(QUADRATIC_EXPORT_NOTE);

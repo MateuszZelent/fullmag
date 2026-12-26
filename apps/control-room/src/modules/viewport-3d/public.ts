@@ -61,6 +61,7 @@ export {
 } from "./components/Viewport3DQualityControl";
 
 export {
+  prepareBernsteinDisplay,
   prepareQuadraticSelection,
   type QuadraticGeometryExport,
 } from "./viewport3dQuadraticSelection";

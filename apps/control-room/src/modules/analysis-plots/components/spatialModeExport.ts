@@ -290,7 +290,9 @@ export function summarizeSpatialMode3DExport(
     canAnimate: caps.supportedAnimationModes.includes("phase_cycle"),
     discretizationLabel,
     warnings: input.data.kind === "fem-surface" && input.data.quadraticExport
-      ? [...caps.warnings, "VTU preserves Tet10 cells. Edge values interpolate the complex vertex components."]
+      ? [...caps.warnings, input.data.midpointMapSha256
+          ? "VTU preserves Tet10 cells and verified P2 edge samples."
+          : "VTU preserves Tet10 cells. Edge values interpolate the complex vertex components."]
       : caps.warnings,
   };
 }

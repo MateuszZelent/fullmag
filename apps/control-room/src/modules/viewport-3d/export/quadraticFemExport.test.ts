@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { DecodedTopology } from "@/kernel/api/codecs";
 import { serializeVtkExport } from "@/shared/export-3d";
 import { buildFemTargetFromSelection } from "./extractViewport3DExportSource";
+import { extractStudyResultPlaybackExportSource } from "./extractSavedPlaybackExportSource";
 import { appendEdgeSamples } from "./quadraticFemExport";
 
 function selection() {
@@ -99,4 +100,44 @@ describe("quadratic geometry export", () => {
     delete invalid.topology.quadraticGeometry;
     expect(() => buildFemTargetFromSelection(invalid)).toThrow(/FMMT v3/);
   });
+});
+
+it("exports negotiated P2 samples without replacing them with vertex averages", () => {
+  const { topology } = selection();
+  const result = {
+    project_id: "project", study_id: "study", artifact_id: "final", artifact_sha256: "a".repeat(64),
+    source: { run_id: "run", task_id: "task", step_id: "relax", case_id: "default", attempt_id: "attempt", ownership_epoch: 2 },
+    codec_id: "state", codec_version: "1", accepted_at: "",
+    authored_relation: "authored_input_changed" as const, supports_magnetization_input: true,
+  };
+  const topologyFingerprint = "b".repeat(64);
+  const values = Float64Array.from({ length: 30 }, (_, i) => Number(i % 3 === 0));
+  values[12] = values[13] = 0.5;
+  const exported = extractStudyResultPlaybackExportSource({
+    result,
+    descriptor: {
+      ...result, domain_generation_id: "saved-domain", topology_fingerprint: topologyFingerprint,
+      step: 4, time_s: 0, sample_count: 5, support_available: true,
+      geometry: { kind: "fem", node_count: 5, element_count: 2 },
+    },
+    topology: {
+      ...topology, topologyFingerprint, domainGenerationId: "saved-domain",
+      cellOffsets: Uint32Array.of(0, 4, 8), cellTypes: Uint32Array.of(1, 1),
+      cellNodes: topology.indices, cellMarkers: topology.elementMarkers,
+    },
+    support: { nodeCount: 5, bits: Uint8Array.of(15) },
+    trace: {
+      formatVersion: 3, dtype: "float64", quantityId: "m", nComp: 3,
+      scopeKind: "bernstein_p2_midpoints_v1", scopeId: "sha256:" + "d".repeat(64),
+      domainGenerationId: "saved-domain", meshTopologyHash: topologyFingerprint,
+      indexing: "explicit_node_indices", nodeIndices: Uint32Array.of(0,1,2,3, 5,6,7,9,10,12),
+      grid: [10,1,1], pointCount: 10, valueCount: 30, values,
+    },
+  });
+  const target = exported.targets[0];
+  if (target.kind !== "fem_mesh" || target.field?.kind !== "real") throw new Error("Missing P2 target");
+  expect(target.positionsM[13]).toBe(-0.125);
+  expect(target.field.values[13]).toBe(0.5);
+  expect(target.volumeCells?.cellCount).toBe(1);
+  expect(exported.warnings).toEqual([]);
 });
