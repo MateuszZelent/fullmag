@@ -63,6 +63,7 @@ pub mod plan;
 mod fdm_plane_stress;
 pub use fdm_plane_stress::{fdm_surface_face_code, FdmThomsenProfile};
 pub mod planar_monitor;
+pub mod texture_monitor;
 pub mod project_output_policy;
 pub mod quantities;
 pub mod selection;
@@ -140,6 +141,7 @@ pub use parametric_tracking::{
 pub use physics_object::*;
 pub use plan::*;
 pub use planar_monitor::*;
+pub use texture_monitor::*;
 pub use project_output_policy::configure_project_autosave_policy;
 pub use quantities::{
     field_to_quantity_output, scalar_to_quantity_output, OutputSinkIR, QuantityOutputIR,
@@ -1151,6 +1153,7 @@ impl ProblemIR {
         validate_field_drives(self, &mut errors);
         crate::mask_field_drive::validate_mask_field_drives(self, &mut errors);
         validate_planar_monitors(self, &mut errors);
+        validate_texture_monitors(self, &mut errors);
         validate_spin_wave_response_request(self, &mut errors);
         validate_oersted_energy_terms(self, &mut errors);
         validate_dmi_energy_terms(self, &mut errors);
@@ -1456,6 +1459,12 @@ impl ProblemIR {
                                 "elastic_only forbids magnetic save_quantity output '{quantity_id}'"
                             ));
                         }
+                    }
+                    OutputIR::TextureMonitor(monitor) => {
+                        errors.push(format!(
+                            "elastic_only forbids magnetic texture_monitor output '{}'",
+                            monitor.monitor_id
+                        ));
                     }
                     OutputIR::Scalar { name, .. }
                     | OutputIR::ScalarAuto { name, .. }
@@ -4641,6 +4650,9 @@ for output in &study.sampling().outputs {
                     quantity_id
                 ));
             }
+        }
+        OutputIR::TextureMonitor(monitor) => {
+            monitor.validate_structural("sampling.outputs.texture_monitor", &mut errors);
         }
     }
 }

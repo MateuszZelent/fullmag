@@ -123,7 +123,7 @@ install-cli install-cli-dev install-cli-static:
 	native_contracts="$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}"; \
 	case "$$native_contracts" in \
 		"") ;; \
-		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|fem-cudss-poisson-budget) \
+		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|fem-cudss-poisson-budget|fdm-distributed-demag-fft) \
 			if [ "$@" != "install-cli-dev" ] || [ "$${FULLMAG_DIRECT_COMPOSE:-0}" != "1" ] || [ "$${FULLMAG_BACKEND_CARGO_PROFILE:-}" != "backend-dev" ]; then \
 				echo "FULLMAG_INTERNAL_NATIVE_CONTRACTS requires direct Compose install-cli-dev backend-dev" >&2; exit 2; \
 			fi ;; \
@@ -266,13 +266,15 @@ install-cli install-cli-dev install-cli-static:
 		fi; \
 	fi; \
 	if [ -n "$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}" ]; then \
-		if [ -z "$$cmake_bin" ]; then echo "CMake is required for the selected FEM native contract build" >&2; exit 2; fi; \
+		if [ -z "$$cmake_bin" ]; then echo "CMake is required for the selected native contract build" >&2; exit 2; fi; \
 		fem_native_root="$${FULLMAG_FEM_NATIVE_BUILD_ROOT:-}"; \
 		contract_helper="$${FULLMAG_INTERNAL_NATIVE_CONTRACT_HELPER:-}"; \
 		contract_preparation_root="$${FULLMAG_INTERNAL_NATIVE_CONTRACT_PREPARATION_ROOT:-}"; \
-		case "$$fem_native_root" in \
+		contract_native_root="$$fem_native_root"; \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fdm-distributed-demag-fft" ]; then contract_native_root="$${FULLMAG_FDM_NATIVE_BUILD_ROOT:-}"; fi; \
+		case "$$contract_native_root" in \
 			/*) ;; \
-			*) echo "FULLMAG_FEM_NATIVE_BUILD_ROOT must be absolute for native contracts" >&2; exit 2 ;; \
+			*) echo "The selected native build root must be absolute for native contracts" >&2; exit 2 ;; \
 		esac; \
 		case "$$contract_helper" in \
 			/*) ;; \
@@ -282,10 +284,13 @@ install-cli install-cli-dev install-cli-static:
 			/*) ;; \
 			*) echo "FULLMAG_INTERNAL_NATIVE_CONTRACT_PREPARATION_ROOT must be absolute" >&2; exit 2 ;; \
 		esac; \
-		if [ ! -d "$$fem_native_root" ]; then echo "FULLMAG_FEM_NATIVE_BUILD_ROOT is not a directory: $$fem_native_root" >&2; exit 2; fi; \
+		if [ ! -d "$$contract_native_root" ]; then echo "Native build root is not a directory: $$contract_native_root" >&2; exit 2; fi; \
 		if [ ! -f "$$contract_helper" ]; then echo "Native contract helper is not a regular file: $$contract_helper" >&2; exit 2; fi; \
-		if [ "$$build_mode" != "cuda-fem-gpu" ] && [ "$$build_mode" != "fem-cpu" ]; then \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" != "fdm-distributed-demag-fft" ] && [ "$$build_mode" != "cuda-fem-gpu" ] && [ "$$build_mode" != "fem-cpu" ]; then \
 			echo "The selected FEM native contract requires a local FEM build; got $$build_mode" >&2; exit 2; \
+		fi; \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fdm-distributed-demag-fft" ] && [ "$$build_mode" != "cuda-fem-gpu" ] && [ "$$build_mode" != "cuda" ]; then \
+			echo "Distributed FDM demag qualification requires a CUDA build" >&2; exit 2; \
 		fi; \
 		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fem-cudss-poisson-budget" ] && [ "$$build_mode" != "cuda-fem-gpu" ]; then \
 			echo "The cuDSS Poisson contract requires the CUDA FEM build" >&2; exit 2; \
@@ -324,7 +329,7 @@ install-cli install-cli-dev install-cli-static:
 				orbit_payload spectral_stability floquet_q0 floquet_hill spectral_studies \
 				periodic_driven_2b spectral_explicit_snapshots spectral_pipeline autosave_zarr::tests; \
 		fi; \
-		echo "Building selected FEM native contract target before packaging the FEM library..."; \
+		echo "Building selected native contract target before packaging the library..."; \
 		FULLMAG_CMAKE="$$cmake_bin" python3 "$$contract_helper" prepare; \
 	fi; \
 	mkdir -p "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib"; \

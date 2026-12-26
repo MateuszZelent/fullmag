@@ -2997,7 +2997,7 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear",
                                           "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                          "fem-cudss-poisson-budget"),
+                                          "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
                                  help="require an allowlisted native contract before publishing the replacement backend package")
     recreate_volume.add_argument(
         "--helper-source-root", type=Path,
@@ -3184,7 +3184,7 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear",
                                           "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
-                                          "fem-cudss-poisson-budget"),
+                                          "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
                              help="qualify the package with this native contract before API startup")
         command.add_argument(
             "--profile", choices=sorted(BUILD_PROFILE_TO_CARGO_PROFILE),

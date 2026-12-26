@@ -4,6 +4,7 @@ import {
   Database,
   LineChart,
   Magnet,
+  Orbit,
   SlidersHorizontal,
   Waves,
 } from "lucide-react";
@@ -205,6 +206,37 @@ export const CORE_ANALYZE_MODULE_MANIFESTS: readonly AnalyzeModuleManifest[] = [
       resolvePluginModule(
         () => import("@/modules/analysis-time-tables/public"),
         "analysis.time-tables",
+      ),
+  },
+  {
+    id: "analysis.magnetic-textures",
+    label: "Magnetic Textures",
+    icon: Orbit,
+    order: 58,
+    core: true,
+    acceptsSources: ["active-study", "saved-run", "folder-batch", "standalone-file"],
+    acceptsDatasetKinds: [
+      "core_trajectory",
+      "time_trajectory",
+      "eigen_spectrum",
+      "fmr_spectrum",
+      "stft_spectrogram",
+      "folder_sweep_map",
+      "folder_overlay_bundle",
+      "saved_scalar_trace",
+    ],
+    supportsBatchFolder: true,
+    spatialCapabilities: {
+      supports2D: true,
+      supports3D: true,
+      supportsCompareAB: true,
+      supportsRoiBrushing: true,
+      defaultSplitMode: "split-2d",
+    },
+    load: () =>
+      resolvePluginModule(
+        () => import("@/modules/analysis-magnetic-textures/public"),
+        "analysis.magnetic-textures",
       ),
   },
   {

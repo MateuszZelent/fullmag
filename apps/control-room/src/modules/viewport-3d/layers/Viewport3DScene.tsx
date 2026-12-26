@@ -1,6 +1,8 @@
 "use client";
 
 import type { LivePhaseUniform } from "@/kernel/visualization/livePhaseUniform";
+import type { TextureOverlayModel } from "@/shared/domain/analysis/textureOverlay";
+import { TextureTracksLayer } from "./TextureTracksLayer";
 import { Viewport3DMeshPreviewContext } from "./Viewport3DInteractionWireframe.model";
 import { Viewport3DFramePerformance } from "./Viewport3DFramePerformance";
 import type { Viewport3DFrameRateChannel } from "../viewport3dFrameRate";
@@ -380,6 +382,8 @@ interface Viewport3DSceneProps {
   visualProfileId: Viewport3DVisualProfileId;
   qualityProfileId?: Viewport3DVisualProfileId;
   vortexCoreOverlay?: VortexCoreOverlayModel | null;
+  textureTracksOverlay?: TextureOverlayModel | null;
+  onSelectTextureTrack?: (trackId: string, additive: boolean) => void;
   spatialFftOverlay?: SpatialFftOverlayModel | null;
 }
 
@@ -2561,6 +2565,8 @@ export function Viewport3DScene({
   visualProfileId,
   qualityProfileId,
   vortexCoreOverlay = null,
+  textureTracksOverlay = null,
+  onSelectTextureTrack,
   spatialFftOverlay = null,
 }: Viewport3DSceneProps) {
   // The renderer reconciles separately and may still run worker-producing
@@ -3110,6 +3116,14 @@ export function Viewport3DScene({
         <VortexCoreOverlayLayer
           colors={colors}
           model={vortexCoreOverlay}
+          tracker={tracker}
+        />
+      ) : null}
+      {textureTracksOverlay ? (
+        <TextureTracksLayer
+          colors={colors}
+          model={textureTracksOverlay}
+          onSelectTrack={onSelectTextureTrack}
           tracker={tracker}
         />
       ) : null}

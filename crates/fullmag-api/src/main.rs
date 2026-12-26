@@ -6414,6 +6414,7 @@ async fn serve_api() {
         request_scope_instance_id: router_v2::middleware::version::instance_id().to_string(),
         feature_flags,
         quantity_data_plane: Arc::new(crate::quantity_data_plane::QuantityDataPlaneStore::new()),
+        texture_jobs: Arc::new(crate::analysis::texture_jobs::TextureJobSupervisor::new()),
         live_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
         retired_session_ids: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         session_registry_transition: Arc::new(tokio::sync::Mutex::new(())),

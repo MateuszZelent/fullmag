@@ -298,7 +298,7 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
     expect(observedAuth).toEqual(["Bearer remote-adapter-tok", "Bearer remote-adapter-tok"]);
   });
 
-  it("pre-seeds 7 core lazy manifests and supports dynamic optional module registration, toggling, and lazy plugin loading", async () => {
+  it("pre-seeds 8 core lazy manifests and supports dynamic optional module registration, toggling, and lazy plugin loading", async () => {
     const registry = createAnalyzeModuleRegistry();
     expect(registry.listCoreManifests().map((m) => m.id)).toEqual([
       "analysis.runs",
@@ -307,6 +307,7 @@ describe("openAnalyzeForSource, resolveStageAnalyzeTarget, adapters & module reg
       "analysis.eigensolve",
       "analysis.hysteresis",
       "analysis.time-tables",
+      "analysis.magnetic-textures",
       "analysis.postprocess",
     ]);
     expect(registry.listOptionalManifests()).toEqual([]);

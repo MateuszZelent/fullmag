@@ -1581,6 +1581,8 @@ fn verify_call_callee_matches_binding(
                 | "SaveScalar"
                 | "add_planar"
                 | "add_planar_monitor"
+                | "add_textures"
+                | "add_texture_monitor"
         ),
         "coupling" | "couplings" | "couplings_boundaries" => matches!(
             leaf,

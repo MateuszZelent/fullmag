@@ -1257,6 +1257,27 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                     ));
                 }
             }
+            OutputIR::TextureMonitor(monitor) => {
+                if !monitor.every_s.is_finite() || monitor.every_s <= 0.0 {
+                    errors.push(format!(
+                        "texture_monitor '{}' must have finite positive every_s",
+                        monitor.monitor_id
+                    ));
+                }
+                if monitor.analysis_device == fullmag_ir::TextureAnalysisDeviceIR::Gpu {
+                    errors.push(format!(
+                        "texture_monitor '{}' requests analysis_device='gpu', which is unsupported in v1 (CPU analysis only; fallback=none)",
+                        monitor.monitor_id
+                    ));
+                }
+                let key = format!("texture_monitor:{}", monitor.monitor_id);
+                if !seen.insert(key) {
+                    errors.push(format!(
+                        "texture_monitor '{}' is declared more than once",
+                        monitor.monitor_id
+                    ));
+                }
+            }
         }
     }
 }
@@ -1391,7 +1412,8 @@ pub(crate) fn validate_eigen_outputs(
             | OutputIR::ScalarAuto { .. }
             | OutputIR::ScalarResolvedAuto { .. }
             | OutputIR::Snapshot { .. }
-            | OutputIR::SaveQuantity { .. } => {
+            | OutputIR::SaveQuantity { .. }
+            | OutputIR::TextureMonitor(_) => {
                 errors.push(
                     "StudyIR::Eigenmodes supports only eigen_spectrum, eigen_mode, dispersion_curve, or eigen_diagnostics outputs"
                         .to_string(),
@@ -1424,7 +1446,8 @@ pub(crate) fn validate_frequency_response_outputs(outputs: &[OutputIR], errors: 
             | OutputIR::ScalarAuto { .. }
             | OutputIR::ScalarResolvedAuto { .. }
             | OutputIR::Snapshot { .. }
-            | OutputIR::SaveQuantity { .. } => {
+            | OutputIR::SaveQuantity { .. }
+            | OutputIR::TextureMonitor(_) => {
                 errors.push(
                     "StudyIR::FrequencyResponse supports only frequency_response_output entries"
                         .to_string(),

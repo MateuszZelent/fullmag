@@ -34,6 +34,10 @@ import { useInstanceTabHidden } from "@/kernel/layout/instanceTabVisibility";
 import { useMeshHistogramBinElementsResource } from "@/kernel/resources/geometryLifecycleResources";
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
 import { sessionResourceIdentityKey, type SessionResourceIdentity } from "@/kernel/resources/sessionResourceIdentity";
+import {
+  liveTextureTracksStore,
+  useActiveLiveTextureOverlay,
+} from "@/kernel/resources/textureResources";
 import { useFieldMetaResource, useSolverStatusResource } from "@/kernel/resources/studyRuntimeResources";
 import {
   frozenSpinsMaskIdFromResource,
@@ -887,6 +891,13 @@ function LiveViewport3DModule({
     [kernel.visualization],
   );
 
+  const { overlayModel: liveTextureTracksOverlay } = useActiveLiveTextureOverlay({
+    active: !sceneModel.savedViewportActive,
+  });
+  const handleSelectTextureTrack = useCallback((trackId: string, additive: boolean) => {
+    liveTextureTracksStore.selectTrack(trackId, additive);
+  }, []);
+
   return (
     <Viewport3DErrorBoundary diagnosticRecorder={kernel.diagnosticRecorder}>
       {viewport3DAuditRenderErrorInjectionEnabledFromBrowserConfig() ? (
@@ -895,6 +906,8 @@ function LiveViewport3DModule({
         <WorkspaceRenderProfiler id="Viewport3DModule">
         <Viewport3DFrame
       {...sceneModel}
+      textureTracksOverlay={liveTextureTracksOverlay}
+      onSelectTextureTrack={handleSelectTextureTrack}
       analysisOverlayQuantityId={sceneModel.analysisOverlay?.fieldId ?? null}
       primitiveModel={primitiveModelWithPlacementDraft ?? null}
       getExportSource={async () => {

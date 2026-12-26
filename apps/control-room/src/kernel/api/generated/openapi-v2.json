@@ -6724,6 +6724,23 @@
         ],
         "type": "object"
       },
+      "AzimuthalHarmonicWeightV2": {
+        "properties": {
+          "m": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "weight": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "m",
+          "weight"
+        ],
+        "type": "object"
+      },
       "BasicLayerPatch": {
         "properties": {
           "opacity": {
@@ -7293,6 +7310,31 @@
           "time_s",
           "study_kind"
         ],
+        "type": "object"
+      },
+      "CircularDichroismSummaryV2": {
+        "properties": {
+          "frequencies_block_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peak_d_cd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "peak_frequency_hz": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "Citation": {
@@ -9745,6 +9787,108 @@
         ],
         "type": "object"
       },
+      "CreateTextureAnalysisJobRequestV2": {
+        "properties": {
+          "analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "object_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operation": {
+            "$ref": "#/components/schemas/TextureJobOperationV2"
+          },
+          "parameters": {},
+          "phasor_convention": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhasorConventionV2"
+              }
+            ]
+          },
+          "reference_source": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureJobSourceSpecV2"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/TextureJobSourceSpecV2"
+          },
+          "support": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureSupportRequestV2"
+              }
+            ]
+          }
+        },
+        "required": [
+          "operation",
+          "source"
+        ],
+        "type": "object"
+      },
+      "CreateTextureSubscriptionRequestV2": {
+        "properties": {
+          "analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "config": {},
+          "expected_scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "monitor_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "support": {
+            "$ref": "#/components/schemas/TextureSupportRequestV2"
+          },
+          "texture_family": {
+            "$ref": "#/components/schemas/TextureFamilyV2"
+          }
+        },
+        "required": [
+          "object_id"
+        ],
+        "type": "object"
+      },
       "CrossSectionImageColorScale": {
         "enum": [
           "jet",
@@ -10349,6 +10493,27 @@
           "loops_and_helpers"
         ],
         "type": "string"
+      },
+      "DeleteTextureSubscriptionResponseV2": {
+        "properties": {
+          "released": {
+            "type": "boolean"
+          },
+          "resource_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subscription_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subscription_id",
+          "released",
+          "resource_revision"
+        ],
+        "type": "object"
       },
       "DetectedStyle": {
         "description": "Formatting and naming conventions detected from the script for lossless patching\nand aligned `StatementIR` fragment rendering (`StyleHints`).",
@@ -20230,6 +20395,38 @@
         ],
         "type": "object"
       },
+      "GyroscopicDoubletEntryV2": {
+        "properties": {
+          "abs_m": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode_minus_id": {
+            "type": "string"
+          },
+          "mode_plus_id": {
+            "type": "string"
+          },
+          "n_r": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "splitting_hz": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "n_r",
+          "abs_m",
+          "mode_plus_id",
+          "mode_minus_id",
+          "splitting_hz"
+        ],
+        "type": "object"
+      },
       "HealthResponse": {
         "properties": {
           "active_session": {
@@ -25236,6 +25433,470 @@
           "capabilities",
           "energies",
           "metrics"
+        ],
+        "type": "object"
+      },
+      "LiveTextureCapabilitiesV2": {
+        "properties": {
+          "fdm_plaquette_supported": {
+            "type": "boolean"
+          },
+          "fem_p1_plane_cut_supported": {
+            "type": "boolean"
+          },
+          "gpu_analysis_supported": {
+            "type": "boolean"
+          },
+          "live_tracking_supported": {
+            "type": "boolean"
+          },
+          "pptx_export_supported": {
+            "type": "boolean"
+          },
+          "supported_analysis_devices": {
+            "items": {
+              "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+            },
+            "type": "array"
+          },
+          "unavailable_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "live_tracking_supported",
+          "fdm_plaquette_supported",
+          "fem_p1_plane_cut_supported",
+          "gpu_analysis_supported",
+          "supported_analysis_devices",
+          "pptx_export_supported"
+        ],
+        "type": "object"
+      },
+      "LiveTextureFrameResourceV2": {
+        "properties": {
+          "detections": {
+            "items": {
+              "$ref": "#/components/schemas/TextureDetectionSummaryV2"
+            },
+            "type": "array"
+          },
+          "domain_generation_id": {
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/TextureEventSummaryV2"
+            },
+            "type": "array"
+          },
+          "field_available": {
+            "type": "boolean"
+          },
+          "field_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "frame_id": {
+            "type": "string"
+          },
+          "mesh_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "monitor_id": {
+            "type": "string"
+          },
+          "overlay_block_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/TextureExecutionProvenanceV2"
+          },
+          "q_total": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "q_unassigned_residual": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "example": "fullmag.texture_frame.v1",
+            "type": "string"
+          },
+          "segment_break": {
+            "type": "boolean"
+          },
+          "segment_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sequence": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "source_step": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_time_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "support": {
+            "$ref": "#/components/schemas/TextureSupportSummaryV2"
+          },
+          "time_kind": {
+            "type": "string"
+          },
+          "track_samples": {
+            "items": {
+              "$ref": "#/components/schemas/TextureTrackSampleSummaryV2"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "monitor_id",
+          "frame_id",
+          "sequence",
+          "segment_id",
+          "segment_break",
+          "source_step",
+          "source_time_s",
+          "time_kind",
+          "session_id",
+          "session_epoch",
+          "domain_generation_id",
+          "support",
+          "detections",
+          "track_samples",
+          "events",
+          "field_available",
+          "provenance"
+        ],
+        "type": "object"
+      },
+      "LiveTextureMonitorStatusV2": {
+        "enum": [
+          "idle",
+          "active",
+          "paused",
+          "lagging",
+          "faulted",
+          "completed"
+        ],
+        "type": "string"
+      },
+      "LiveTextureMonitorSummaryV2": {
+        "properties": {
+          "active_track_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped_frame_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "every_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "gap_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lag_frames": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lag_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "latest_frame_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_sequence": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "latest_source_step": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "latest_source_time_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "monitor_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "object_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "resolved_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "segment_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/LiveTextureMonitorStatusV2"
+          },
+          "storage_policy": {
+            "$ref": "#/components/schemas/TextureStoragePolicyV2"
+          },
+          "support": {
+            "$ref": "#/components/schemas/TextureSupportRequestV2"
+          },
+          "texture_family": {
+            "$ref": "#/components/schemas/TextureFamilyV2"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "monitor_id",
+          "name",
+          "support",
+          "every_s",
+          "storage_policy",
+          "texture_family",
+          "requested_analysis_device",
+          "resolved_analysis_device",
+          "status",
+          "lag_frames",
+          "lag_s",
+          "dropped_frame_count",
+          "gap_count",
+          "active_track_count",
+          "segment_id"
+        ],
+        "type": "object"
+      },
+      "LiveTextureSubscriptionResourceV2": {
+        "properties": {
+          "created_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "monitor_id": {
+            "type": "string"
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "requested_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "resolved_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "resource_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "start_source_step": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "start_source_time_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "subscription_id": {
+            "type": "string"
+          },
+          "support": {
+            "$ref": "#/components/schemas/TextureSupportRequestV2"
+          },
+          "texture_family": {
+            "$ref": "#/components/schemas/TextureFamilyV2"
+          }
+        },
+        "required": [
+          "subscription_id",
+          "monitor_id",
+          "session_id",
+          "session_epoch",
+          "object_id",
+          "support",
+          "texture_family",
+          "requested_analysis_device",
+          "resolved_analysis_device",
+          "created_at_unix_ms",
+          "resource_revision"
+        ],
+        "type": "object"
+      },
+      "LiveTexturesAnalysisResourceV2": {
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/LiveTextureCapabilitiesV2"
+          },
+          "domain_generation_id": {
+            "type": "string"
+          },
+          "field_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mesh_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "monitors": {
+            "items": {
+              "$ref": "#/components/schemas/LiveTextureMonitorSummaryV2"
+            },
+            "type": "array"
+          },
+          "resource_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scene_revision": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_version": {
+            "example": "fullmag.live_textures.v1",
+            "type": "string"
+          },
+          "session_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "subscriptions": {
+            "items": {
+              "$ref": "#/components/schemas/LiveTextureSubscriptionResourceV2"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "session_id",
+          "session_epoch",
+          "resource_revision",
+          "scene_revision",
+          "domain_generation_id",
+          "monitors",
+          "subscriptions",
+          "capabilities"
         ],
         "type": "object"
       },
@@ -36616,6 +37277,13 @@
         ],
         "type": "string"
       },
+      "PhasorConventionV2": {
+        "enum": [
+          "exp_plus_i_omega_t",
+          "exp_minus_i_omega_t"
+        ],
+        "type": "string"
+      },
       "PhysicsGraphActivationResource": {
         "enum": [
           "configured",
@@ -39390,6 +40058,25 @@
         ],
         "type": "object"
       },
+      "PlotProvenanceSummaryV2": {
+        "properties": {
+          "data_render_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ui_capture_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data_render_count",
+          "ui_capture_count"
+        ],
+        "type": "object"
+      },
       "PoolInputFile": {
         "additionalProperties": false,
         "properties": {
@@ -39880,6 +40567,36 @@
         "required": [
           "scene_revision",
           "definition"
+        ],
+        "type": "object"
+      },
+      "PptxReportThemeV2": {
+        "enum": [
+          "publication_light",
+          "presentation_dark"
+        ],
+        "type": "string"
+      },
+      "PptxUiCaptureAttachmentV2": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "png_base64": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "slot_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slot_id",
+          "png_base64",
+          "sha256",
+          "label"
         ],
         "type": "object"
       },
@@ -62414,6 +63131,1305 @@
         ],
         "type": "object"
       },
+      "TextureAnalysisDeviceV2": {
+        "enum": [
+          "cpu",
+          "gpu",
+          "auto"
+        ],
+        "type": "string"
+      },
+      "TextureAnalysisJobResourceV2": {
+        "properties": {
+          "cache_hit": {
+            "type": "boolean"
+          },
+          "cache_key": {
+            "type": "string"
+          },
+          "created_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/TextureJobOperationV2"
+          },
+          "progress_fraction": {
+            "format": "double",
+            "type": "number"
+          },
+          "progress_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "resolved_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "result_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "example": "fullmag.texture_job.v1",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/TextureJobStatusV2"
+          },
+          "updated_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "job_id",
+          "operation",
+          "status",
+          "cache_key",
+          "cache_hit",
+          "progress_fraction",
+          "requested_analysis_device",
+          "resolved_analysis_device",
+          "created_at_unix_ms",
+          "updated_at_unix_ms"
+        ],
+        "type": "object"
+      },
+      "TextureAnalysisResultManifestV2": {
+        "properties": {
+          "algorithm_version": {
+            "type": "string"
+          },
+          "bicoherence_3ms": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ThreeMagnonBicoherenceResourceV2"
+              }
+            ]
+          },
+          "blocks": {
+            "items": {
+              "$ref": "#/components/schemas/TextureBinaryBlockDescriptorV2"
+            },
+            "type": "array"
+          },
+          "cache_key": {
+            "type": "string"
+          },
+          "completeness": {
+            "$ref": "#/components/schemas/TextureResultCompletenessV2"
+          },
+          "created_at_unix_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "detection_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "event_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode_classification": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TopologicalModeClassificationResourceV2"
+              }
+            ]
+          },
+          "operation": {
+            "$ref": "#/components/schemas/TextureJobOperationV2"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/TextureExecutionProvenanceV2"
+          },
+          "result_id": {
+            "type": "string"
+          },
+          "schema_version": {
+            "example": "fullmag.magnetic_textures.v1",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/TextureSourceSummaryV2"
+          },
+          "summary": {},
+          "support": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureSupportSummaryV2"
+              }
+            ]
+          },
+          "thiele_fit": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ThieleTrajectoryFitResourceV2"
+              }
+            ]
+          },
+          "track_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "result_id",
+          "cache_key",
+          "operation",
+          "algorithm_version",
+          "source",
+          "provenance",
+          "completeness",
+          "track_count",
+          "detection_count",
+          "event_count",
+          "blocks",
+          "created_at_unix_ms"
+        ],
+        "type": "object"
+      },
+      "TextureBinaryBlockDescriptorV2": {
+        "properties": {
+          "block_id": {
+            "type": "string"
+          },
+          "byte_length": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "codec": {
+            "type": "string"
+          },
+          "dtype": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "shape": {
+            "items": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "units": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "block_id",
+          "kind",
+          "codec",
+          "dtype",
+          "shape",
+          "units",
+          "byte_length",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "TextureDetectionSummaryV2": {
+        "properties": {
+          "axes_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "center_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "center_method": {
+            "type": "string"
+          },
+          "circulation": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detection_id": {
+            "type": "string"
+          },
+          "helicity_rad": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "orientation_rad": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "polarity": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "position_uncertainty_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "q_local": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "quality_code": {
+            "type": "string"
+          },
+          "radius_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "texture_class": {
+            "type": "string"
+          },
+          "winding": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "detection_id",
+          "object_id",
+          "texture_class",
+          "center_m",
+          "center_method",
+          "quality_code"
+        ],
+        "type": "object"
+      },
+      "TextureEventSummaryV2": {
+        "properties": {
+          "after_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "before_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "reason_codes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "type": "string"
+          },
+          "t_begin_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "t_end_s": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "event_id",
+          "kind",
+          "status",
+          "t_begin_s",
+          "t_end_s"
+        ],
+        "type": "object"
+      },
+      "TextureEventsPageResourceV2": {
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/TextureEventSummaryV2"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "result_id": {
+            "type": "string"
+          },
+          "total_events": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "result_id",
+          "total_events",
+          "offset",
+          "limit",
+          "events"
+        ],
+        "type": "object"
+      },
+      "TextureEventsQueryV2": {
+        "properties": {
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "t_max_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "t_min_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "track_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TextureExecutionLaneProvenanceV2": {
+        "properties": {
+          "backend": {
+            "type": "string"
+          },
+          "device": {
+            "type": "string"
+          },
+          "lossy_fallback_used": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "precision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "backend",
+          "device",
+          "precision",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "TextureExecutionProvenanceV2": {
+        "properties": {
+          "discretization": {
+            "type": "string"
+          },
+          "domain_generation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "field_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mesh_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "python_script": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "requested_execution": {
+            "$ref": "#/components/schemas/TextureExecutionLaneProvenanceV2"
+          },
+          "resolved_analysis_device": {
+            "$ref": "#/components/schemas/TextureAnalysisDeviceV2"
+          },
+          "resolved_execution": {
+            "$ref": "#/components/schemas/TextureExecutionLaneProvenanceV2"
+          }
+        },
+        "required": [
+          "requested_execution",
+          "resolved_execution",
+          "requested_analysis_device",
+          "resolved_analysis_device",
+          "discretization"
+        ],
+        "type": "object"
+      },
+      "TextureFamilyV2": {
+        "enum": [
+          "auto",
+          "vortex",
+          "skyrmion",
+          "lattice"
+        ],
+        "type": "string"
+      },
+      "TextureGapRecordV2": {
+        "properties": {
+          "first_missing_sequence": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_missing_sequence": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "t_begin_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "t_end_s": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "first_missing_sequence",
+          "last_missing_sequence",
+          "t_begin_s",
+          "t_end_s",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "TextureJobOperationV2": {
+        "enum": [
+          "detect",
+          "track",
+          "lattice",
+          "collective",
+          "waveguide",
+          "classify_modes",
+          "thiele_fit",
+          "bicoherence_3ms"
+        ],
+        "type": "string"
+      },
+      "TextureJobSourceSpecV2": {
+        "oneOf": [
+          {
+            "properties": {
+              "expected_field_revision": {
+                "format": "int64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "expected_scene_revision": {
+                "format": "int64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "active_session"
+                ],
+                "type": "string"
+              },
+              "monitor_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "dataset_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expected_dataset_revision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "saved_run"
+                ],
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "run_id",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "dataset_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "artifact_path"
+                ],
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "stage_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "path",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TextureJobStatusV2": {
+        "enum": [
+          "queued",
+          "running",
+          "completed",
+          "cancelled",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "TextureResultCompletenessV2": {
+        "properties": {
+          "gap_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/TextureGapRecordV2"
+            },
+            "type": "array"
+          },
+          "is_complete": {
+            "type": "boolean"
+          },
+          "planned_sample_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recorded_sample_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "is_complete",
+          "planned_sample_count",
+          "recorded_sample_count",
+          "gap_count"
+        ],
+        "type": "object"
+      },
+      "TextureRoiBoundsV2": {
+        "properties": {
+          "u_max_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "u_min_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "v_max_m": {
+            "format": "double",
+            "type": "number"
+          },
+          "v_min_m": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "u_min_m",
+          "u_max_m",
+          "v_min_m",
+          "v_max_m"
+        ],
+        "type": "object"
+      },
+      "TextureSliceModeV2": {
+        "enum": [
+          "auto",
+          "midplane",
+          "coordinate",
+          "layer_index",
+          "slab_average",
+          "depth_profile"
+        ],
+        "type": "string"
+      },
+      "TextureSourceSummaryV2": {
+        "properties": {
+          "content_sha256": {
+            "type": "string"
+          },
+          "dataset_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dataset_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_epoch": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "source_kind": {
+            "type": "string"
+          },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source_id",
+          "source_kind",
+          "content_sha256"
+        ],
+        "type": "object"
+      },
+      "TextureStoragePolicyV2": {
+        "enum": [
+          "preview",
+          "tracks",
+          "replayable"
+        ],
+        "type": "string"
+      },
+      "TextureSupportPlaneV2": {
+        "enum": [
+          "auto",
+          "xy",
+          "xz",
+          "yz"
+        ],
+        "type": "string"
+      },
+      "TextureSupportRequestV2": {
+        "properties": {
+          "flip_normal": {
+            "type": "boolean"
+          },
+          "layer_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mask_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plane": {
+            "$ref": "#/components/schemas/TextureSupportPlaneV2"
+          },
+          "region_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roi_bounds_m": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureRoiBoundsV2"
+              }
+            ]
+          },
+          "slab_thickness_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "slice_coordinate_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "slice_mode": {
+            "$ref": "#/components/schemas/TextureSliceModeV2"
+          }
+        },
+        "type": "object"
+      },
+      "TextureSupportSummaryV2": {
+        "properties": {
+          "discretization": {
+            "type": "string"
+          },
+          "layer_index": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "method_id": {
+            "type": "string"
+          },
+          "normal": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "periodic_axes": {
+            "items": {
+              "type": "boolean"
+            },
+            "type": "array"
+          },
+          "plane": {
+            "$ref": "#/components/schemas/TextureSupportPlaneV2"
+          },
+          "roi_bounds_m": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureRoiBoundsV2"
+              }
+            ]
+          },
+          "slice_coordinate_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "slice_mode": {
+            "$ref": "#/components/schemas/TextureSliceModeV2"
+          },
+          "u_axis": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "v_axis": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "object_id",
+          "plane",
+          "slice_mode",
+          "u_axis",
+          "v_axis",
+          "normal",
+          "discretization",
+          "method_id"
+        ],
+        "type": "object"
+      },
+      "TextureTrackSampleSummaryV2": {
+        "properties": {
+          "ambiguity_margin": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "analysis_id": {
+            "type": "string"
+          },
+          "association_cost": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "detection_id": {
+            "type": "string"
+          },
+          "frame_id": {
+            "type": "string"
+          },
+          "image_shift": {
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "polarity": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "q_local": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "quality_code": {
+            "type": "string"
+          },
+          "radius_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "segment_id": {
+            "type": "string"
+          },
+          "sequence": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_time_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "track_id": {
+            "type": "string"
+          },
+          "unwrapped_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "velocity_m_s": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "wrapped_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "analysis_id",
+          "track_id",
+          "segment_id",
+          "frame_id",
+          "sequence",
+          "source_time_s",
+          "detection_id",
+          "wrapped_m",
+          "unwrapped_m",
+          "quality_code"
+        ],
+        "type": "object"
+      },
+      "TextureTrackSummaryV2": {
+        "properties": {
+          "dominant_class": {
+            "type": "string"
+          },
+          "mean_q_local": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mean_velocity_m_s": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "sample_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "segment_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "t_begin_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "t_end_s": {
+            "format": "double",
+            "type": "number"
+          },
+          "track_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "track_id",
+          "object_id",
+          "dominant_class",
+          "sample_count",
+          "segment_count",
+          "t_begin_s",
+          "t_end_s"
+        ],
+        "type": "object"
+      },
+      "TextureTracksPageResourceV2": {
+        "properties": {
+          "limit": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "result_id": {
+            "type": "string"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/TextureTrackSampleSummaryV2"
+            },
+            "type": "array"
+          },
+          "total_samples": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_tracks": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tracks": {
+            "items": {
+              "$ref": "#/components/schemas/TextureTrackSummaryV2"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "result_id",
+          "total_tracks",
+          "total_samples",
+          "offset",
+          "limit",
+          "tracks",
+          "samples"
+        ],
+        "type": "object"
+      },
+      "TextureTracksQueryV2": {
+        "properties": {
+          "limit": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "t_max_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "t_min_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "track_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ThermalNoiseResource": {
         "additionalProperties": false,
         "description": "Existing Brown-noise intent; seed is a lossless decimal u64 string on JSON transport.",
@@ -62438,11 +64454,235 @@
         ],
         "type": "object"
       },
+      "ThieleTrajectoryFitResourceV2": {
+        "properties": {
+          "dissipation_tensor_2x2": {
+            "items": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "fit_regime": {
+            "type": "string"
+          },
+          "gyromagnetic_z": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "identifiable_ratios": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "mass_kg": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/TextureExecutionProvenanceV2"
+          },
+          "r_squared": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "residual_rms_n": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "example": "thiele_fit.v1",
+            "type": "string"
+          },
+          "skyrmion_hall_angle_rad": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "spring_tensor_2x2": {
+            "items": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "std_errors": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "fit_regime",
+          "provenance"
+        ],
+        "type": "object"
+      },
       "ThreadAutoSchema": {
         "enum": [
           "auto"
         ],
         "type": "string"
+      },
+      "ThreeMagnonBicoherenceResourceV2": {
+        "properties": {
+          "bicoherence_sq_block_id": {
+            "type": "string"
+          },
+          "detected_channels": {
+            "items": {
+              "$ref": "#/components/schemas/ThreeMagnonChannelCandidateV2"
+            },
+            "type": "array"
+          },
+          "f_axis_block_id": {
+            "type": "string"
+          },
+          "f_max_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "f_min_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "frequency_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/TextureExecutionProvenanceV2"
+          },
+          "schema_version": {
+            "example": "bicoherence_3ms.v1",
+            "type": "string"
+          },
+          "segment_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "significance_threshold_95": {
+            "format": "double",
+            "type": "number"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "frequency_count",
+          "f_min_hz",
+          "f_max_hz",
+          "f_axis_block_id",
+          "bicoherence_sq_block_id",
+          "segment_count",
+          "significance_threshold_95",
+          "detected_channels",
+          "provenance"
+        ],
+        "type": "object"
+      },
+      "ThreeMagnonChannelCandidateV2": {
+        "properties": {
+          "b2_peak": {
+            "format": "double",
+            "type": "number"
+          },
+          "f_1_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "f_2_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "f_pump_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "m_1": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "m_2": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "m_pump": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "selection_rule_residual_hz": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "f_pump_hz",
+          "f_1_hz",
+          "f_2_hz",
+          "b2_peak",
+          "selection_rule_residual_hz"
+        ],
+        "type": "object"
       },
       "TimeDependenceResource": {
         "oneOf": [
@@ -63250,6 +65490,380 @@
           "code",
           "severity",
           "message"
+        ],
+        "type": "object"
+      },
+      "TopologicalEquilibriumInvariantsV2": {
+        "properties": {
+          "center_xy_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "circulation": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "core_local_energy_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "core_radius_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "helicity_rad": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "multi_core_detected": {
+            "type": "boolean"
+          },
+          "polarity": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "q": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "texture_class": {
+            "type": "string"
+          },
+          "trust": {
+            "type": "string"
+          },
+          "winding": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "trust",
+          "texture_class",
+          "center_xy_m",
+          "multi_core_detected"
+        ],
+        "type": "object"
+      },
+      "TopologicalModeClassificationResourceV2": {
+        "properties": {
+          "cache_key": {
+            "type": "string"
+          },
+          "circular_dichroism": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CircularDichroismSummaryV2"
+              }
+            ]
+          },
+          "doublets": {
+            "items": {
+              "$ref": "#/components/schemas/GyroscopicDoubletEntryV2"
+            },
+            "type": "array"
+          },
+          "modes": {
+            "items": {
+              "$ref": "#/components/schemas/TopologicalModeEntryV2"
+            },
+            "type": "array"
+          },
+          "phasor_convention": {
+            "$ref": "#/components/schemas/PhasorConventionV2"
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/TextureExecutionProvenanceV2"
+          },
+          "schema_version": {
+            "example": "topological_modes.v1",
+            "type": "string"
+          },
+          "texture_invariants": {
+            "$ref": "#/components/schemas/TopologicalEquilibriumInvariantsV2"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "cache_key",
+          "phasor_convention",
+          "texture_invariants",
+          "modes",
+          "doublets",
+          "provenance"
+        ],
+        "type": "object"
+      },
+      "TopologicalModeEntryV2": {
+        "properties": {
+          "alpha_eff": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "classification_confidence": {
+            "format": "double",
+            "type": "number"
+          },
+          "classification_status": {
+            "type": "string"
+          },
+          "core_localization_eta": {
+            "format": "double",
+            "type": "number"
+          },
+          "frequency_hz": {
+            "format": "double",
+            "type": "number"
+          },
+          "m": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "m_lab_minus": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "m_lab_plus": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "mode_id": {
+            "type": "string"
+          },
+          "n_r": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "n_z": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "purity": {
+            "format": "double",
+            "type": "number"
+          },
+          "quality_factor": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "radial_nodes_m": {
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "radial_profile_block_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rotary_asymmetry": {
+            "format": "double",
+            "type": "number"
+          },
+          "rotary_sense": {
+            "type": "string"
+          },
+          "top_harmonics": {
+            "items": {
+              "$ref": "#/components/schemas/AzimuthalHarmonicWeightV2"
+            },
+            "type": "array"
+          },
+          "veff_ratio": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mode_id",
+          "frequency_hz",
+          "n_r",
+          "m",
+          "m_lab_plus",
+          "m_lab_minus",
+          "rotary_sense",
+          "purity",
+          "rotary_asymmetry",
+          "classification_confidence",
+          "classification_status",
+          "core_localization_eta"
+        ],
+        "type": "object"
+      },
+      "TopologicalPptxExportReceiptV2": {
+        "properties": {
+          "download_path": {
+            "type": "string"
+          },
+          "embedded_image_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "notes_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "plot_provenance_summary": {
+            "$ref": "#/components/schemas/PlotProvenanceSummaryV2"
+          },
+          "report_id": {
+            "type": "string"
+          },
+          "schema_version": {
+            "example": "fullmag.topological_report_pptx.v1",
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slide_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "theme": {
+            "$ref": "#/components/schemas/PptxReportThemeV2"
+          },
+          "verified_zip_integrity": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "report_id",
+          "download_path",
+          "output_path",
+          "size_bytes",
+          "sha256",
+          "slide_count",
+          "notes_count",
+          "embedded_image_count",
+          "verified_zip_integrity",
+          "theme",
+          "plot_provenance_summary"
+        ],
+        "type": "object"
+      },
+      "TopologicalPptxExportRequestV2": {
+        "properties": {
+          "include_sections": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "output_dir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output_filename": {
+            "type": "string"
+          },
+          "overwrite": {
+            "type": "boolean"
+          },
+          "result_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextureJobSourceSpecV2"
+              }
+            ]
+          },
+          "theme": {
+            "$ref": "#/components/schemas/PptxReportThemeV2"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ui_capture_attachments": {
+            "items": {
+              "$ref": "#/components/schemas/PptxUiCaptureAttachmentV2"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "output_filename"
         ],
         "type": "object"
       },
@@ -68339,6 +70953,142 @@
         ]
       }
     },
+    "/v2/analysis/reports/pptx": {
+      "post": {
+        "operationId": "analysis_post_analysis_reports_pptx",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TopologicalPptxExportRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologicalPptxExportReceiptV2"
+                }
+              }
+            },
+            "description": "Atomically generated and verified 16:9 OOXML .pptx report receipt"
+          },
+          "400": {
+            "description": "Invalid filename, path traversal, or PNG header"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Output directory escapes allowed writable storage roots"
+          },
+          "404": {
+            "description": "Referenced result_id not found"
+          },
+          "409": {
+            "description": "Target .pptx already exists and overwrite=false"
+          },
+          "422": {
+            "description": "Attachment SHA-256 mismatch or PPTX generation error"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/reports/pptx/{report_id}": {
+      "get": {
+        "operationId": "analysis_get_analysis_reports_pptx_report_id",
+        "parameters": [
+          {
+            "description": "Verified PPTX report identifier",
+            "in": "path",
+            "name": "report_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.openxmlformats-officedocument.presentationml.presentation": {}
+            },
+            "description": "Verified OOXML .pptx presentation binary attachment",
+            "headers": {
+              "Content-Disposition": {
+                "description": "Attachment filename",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "Verified SHA-256 ETag",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-fullmag-sha256": {
+                "description": "Verified SHA-256 hex digest",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Report ID or underlying file not found"
+          },
+          "409": {
+            "description": "On-disk PPTX failed post-publication SHA-256 verification"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
     "/v2/analysis/runs": {
       "get": {
         "operationId": "analysis_get_analysis_runs",
@@ -69173,6 +71923,565 @@
           },
           "409": {
             "description": "Recovery preconditions failed, lease or generation verification failed, or conflicting recovery exists"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/textures/jobs": {
+      "post": {
+        "operationId": "analysis_post_analysis_textures_jobs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTextureAnalysisJobRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TextureAnalysisJobResourceV2"
+                }
+              }
+            },
+            "description": "Texture analysis job accepted (or immediately fulfilled from verified SHA-256 cache)"
+          },
+          "400": {
+            "description": "Invalid request or path traversal rejected"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Path escapes jailed server data roots"
+          },
+          "404": {
+            "description": "Source artifact or session not found"
+          },
+          "409": {
+            "description": "Revision or owner mismatch"
+          },
+          "422": {
+            "description": "Forced GPU analysis device or unsupported input rejected"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/textures/jobs/{job_id}": {
+      "get": {
+        "operationId": "analysis_get_analysis_textures_jobs_job_id",
+        "parameters": [
+          {
+            "description": "Texture analysis job identifier",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TextureAnalysisJobResourceV2"
+                }
+              }
+            },
+            "description": "Texture analysis job status and diagnostics"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Job not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/textures/jobs/{job_id}/cancel": {
+      "post": {
+        "operationId": "analysis_post_analysis_textures_jobs_job_id_cancel",
+        "parameters": [
+          {
+            "description": "Texture analysis job identifier",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TextureAnalysisJobResourceV2"
+                }
+              }
+            },
+            "description": "Texture analysis job cancelled without affecting simulation solver"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Job not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/textures/results/{result_id}": {
+      "get": {
+        "operationId": "analysis_get_analysis_textures_results_result_id",
+        "parameters": [
+          {
+            "description": "Texture analysis result identifier",
+            "in": "path",
+            "name": "result_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Conditional ETag",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TextureAnalysisResultManifestV2"
+                }
+              }
+            },
+            "description": "Versioned texture analysis result manifest",
+            "headers": {
+              "ETag": {
+                "description": "Result cache ETag",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Result not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/textures/results/{result_id}/blocks/{block_id}": {
+      "get": {
+        "operationId": "analysis_get_analysis_textures_results_result_id_blocks_block_id",
+        "parameters": [
+          {
+            "description": "Texture analysis result identifier",
+            "in": "path",
+            "name": "result_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Binary payload block identifier",
+            "in": "path",
+            "name": "block_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Conditional ETag",
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "Self-describing FMTB.v1 binary numerical payload block",
+            "headers": {
+              "ETag": {
+                "description": "Block SHA-256 ETag",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-fullmag-codec": {
+                "description": "Binary block codec version",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-fullmag-dtype": {
+                "description": "Element numeric dtype",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-fullmag-sha256": {
+                "description": "Full block SHA-256 digest",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-fullmag-shape": {
+                "description": "Comma-separated tensor shape",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "x-fullmag-units": {
+                "description": "SI units",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Result or block not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/textures/results/{result_id}/events": {
+      "get": {
+        "operationId": "analysis_get_analysis_textures_results_result_id_events",
+        "parameters": [
+          {
+            "description": "Texture analysis result identifier",
+            "in": "path",
+            "name": "result_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "track_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "t_min_s",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "t_max_s",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TextureEventsPageResourceV2"
+                }
+              }
+            },
+            "description": "Paginated and filtered topological texture events"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Result not found"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/analysis/textures/results/{result_id}/tracks": {
+      "get": {
+        "operationId": "analysis_get_analysis_textures_results_result_id_tracks",
+        "parameters": [
+          {
+            "description": "Texture analysis result identifier",
+            "in": "path",
+            "name": "result_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "track_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "t_min_s",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "t_max_s",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TextureTracksPageResourceV2"
+                }
+              }
+            },
+            "description": "Paginated and time-windowed texture tracks and samples"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Result not found"
           }
         },
         "tags": [
@@ -87363,6 +90672,256 @@
           },
           "404": {
             "description": "No Γ spin-wave response artifact"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/textures": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_textures",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveTexturesAnalysisResourceV2"
+                }
+              }
+            },
+            "description": "Live Magnetic Textures monitors, subscriptions, lag, and capabilities"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active live workspace"
+          },
+          "409": {
+            "description": "Stale session scope"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/textures/subscriptions": {
+      "post": {
+        "operationId": "analysis_post_sessions_current_analysis_textures_subscriptions",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTextureSubscriptionRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveTextureSubscriptionResourceV2"
+                }
+              }
+            },
+            "description": "Idempotent replay of existing subscription"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveTextureSubscriptionResourceV2"
+                }
+              }
+            },
+            "description": "Live Magnetic Textures subscription created"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session or target object not found"
+          },
+          "409": {
+            "description": "Scene revision or session scope conflict"
+          },
+          "422": {
+            "description": "Forced GPU analysis device or unsupported geometry rejected"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/textures/subscriptions/{subscription_id}": {
+      "delete": {
+        "operationId": "analysis_delete_sessions_current_analysis_textures_subscriptions_subscription_id",
+        "parameters": [
+          {
+            "description": "Live texture subscription identifier",
+            "in": "path",
+            "name": "subscription_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteTextureSubscriptionResponseV2"
+                }
+              }
+            },
+            "description": "Live Magnetic Textures subscription released"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Subscription not found"
+          },
+          "409": {
+            "description": "Stale session scope"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/current/analysis/textures/{monitor_id}/frames/{frame_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_current_analysis_textures_monitor_id_frames_frame_id",
+        "parameters": [
+          {
+            "description": "Texture monitor identifier",
+            "in": "path",
+            "name": "monitor_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Texture frame identifier or `latest`",
+            "in": "path",
+            "name": "frame_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveTextureFrameResourceV2"
+                }
+              }
+            },
+            "description": "Consistent live texture frame with detections, track samples, and provenance"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Monitor or frame not found"
+          },
+          "409": {
+            "description": "Session owner mismatch or stale scope"
           }
         },
         "tags": [
@@ -120221,6 +123780,292 @@
           },
           "404": {
             "description": "No Γ spin-wave response artifact"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/textures": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_textures",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveTexturesAnalysisResourceV2"
+                }
+              }
+            },
+            "description": "Live Magnetic Textures monitors, subscriptions, lag, and capabilities"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No active live workspace"
+          },
+          "409": {
+            "description": "Stale session scope"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/textures/subscriptions": {
+      "post": {
+        "operationId": "analysis_post_sessions_session_id_analysis_textures_subscriptions",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTextureSubscriptionRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveTextureSubscriptionResourceV2"
+                }
+              }
+            },
+            "description": "Idempotent replay of existing subscription"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveTextureSubscriptionResourceV2"
+                }
+              }
+            },
+            "description": "Live Magnetic Textures subscription created"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session or target object not found"
+          },
+          "409": {
+            "description": "Scene revision or session scope conflict"
+          },
+          "422": {
+            "description": "Forced GPU analysis device or unsupported geometry rejected"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/textures/subscriptions/{subscription_id}": {
+      "delete": {
+        "operationId": "analysis_delete_sessions_session_id_analysis_textures_subscriptions_subscription_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Live texture subscription identifier",
+            "in": "path",
+            "name": "subscription_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteTextureSubscriptionResponseV2"
+                }
+              }
+            },
+            "description": "Live Magnetic Textures subscription released"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Subscription not found"
+          },
+          "409": {
+            "description": "Stale session scope"
+          }
+        },
+        "tags": [
+          "analysis"
+        ]
+      }
+    },
+    "/v2/sessions/{session_id}/analysis/textures/{monitor_id}/frames/{frame_id}": {
+      "get": {
+        "operationId": "analysis_get_sessions_session_id_analysis_textures_monitor_id_frames_frame_id",
+        "parameters": [
+          {
+            "description": "Live session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Texture monitor identifier",
+            "in": "path",
+            "name": "monitor_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Texture frame identifier or `latest`",
+            "in": "path",
+            "name": "frame_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/FullmagSessionScope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveTextureFrameResourceV2"
+                }
+              }
+            },
+            "description": "Consistent live texture frame with detections, track samples, and provenance"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Monitor or frame not found"
+          },
+          "409": {
+            "description": "Session owner mismatch or stale scope"
           }
         },
         "tags": [
