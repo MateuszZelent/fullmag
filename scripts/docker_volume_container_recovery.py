@@ -1244,9 +1244,9 @@ CAS_READ_CHUNK_BYTES=1024*1024
 def cas_identity(metadata):
     return (metadata.st_dev,metadata.st_ino,stat.S_IFMT(metadata.st_mode),metadata.st_size,metadata.st_mtime_ns,metadata.st_ctime_ns)
 
-def hash_cas_object(path, expected, remaining_budget):
+def hash_cas_object(path, expected, remaining_budget, object_limit=MAX_CAS_OBJECT_BYTES):
     path=os.fspath(path)
-    maximum=min(MAX_CAS_OBJECT_BYTES,remaining_budget)
+    maximum=min(object_limit,remaining_budget)
     flags=os.O_RDONLY|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0)|getattr(os,'O_CLOEXEC',0)
     fd=os.open(path,flags)
     try:
@@ -1555,6 +1555,8 @@ if observation.get('terminal_mode') or v4:
             checkpoint=json.loads(regular(path,'scheduler checkpoint'))
             if any(run_id not in expected for run_id in checkpoint.get('run_ids',[])) or (checkpoint.get('next_run_id') is not None and checkpoint['next_run_id'] not in expected): raise RuntimeError('scheduler references unknown work')
     referenced=set()
+    final_states=set()
+    field_payloads=set()
     # Shared by all terminal runs, including each final metadata reread.
     # Separate from the CAS object-byte allowance checked below.
     prepared_record_read_budget=[1024*1024*1024]
@@ -1625,6 +1627,8 @@ if observation.get('terminal_mode') or v4:
                             if key in solver_leases: raise RuntimeError('duplicate retained solver lease identity')
                             solver_leases[key]=lease
         seen_admissions=set()
+        stage_inputs=[]
+        published_states={}
         admissions=runs/run_id/'task_admissions'
         if admissions.exists():
             if admissions.is_symlink() or not admissions.is_dir(): raise RuntimeError('invalid task admission directory')
@@ -1636,6 +1640,37 @@ if observation.get('terminal_mode') or v4:
                     if not isinstance(task,dict) or not isinstance(lease,dict): raise RuntimeError('retained task admission has no task and lease')
                     current_attempt(task,'retained task admission task')
                     current_attempt(lease,'retained task admission lease')
+                    resolved=admission.get('resolved_inputs_snapshot')
+                    if not v4 and resolved is not None:
+                        if not isinstance(resolved,dict) or not isinstance(resolved.get('inputs'),dict):
+                            raise RuntimeError('invalid retained admission inputs')
+                        inputs=resolved['inputs']
+                        context=resolved.get('frozen_stage_context')
+                        if context is not None:
+                            if not isinstance(context,dict): raise RuntimeError('invalid frozen input context')
+                            source=context.get('source_manifest')
+                            context_refs=[context.get('context_object_ref')]
+                            if source is not None:
+                                if not isinstance(source,dict): raise RuntimeError('invalid frozen input source')
+                                context_refs.append(source.get('object_ref'))
+                            for digest in context_refs:
+                                if not isinstance(digest,str) or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest):
+                                    raise RuntimeError('invalid frozen input reference')
+                                referenced.add(digest)
+                        for descriptor in inputs.values():
+                            if not isinstance(descriptor,dict): raise RuntimeError('invalid resolved input descriptor')
+                            artifact=descriptor.get('study_artifact')
+                            if artifact is None: continue
+                            digest=artifact.get('object_ref') if isinstance(artifact,dict) else None
+                            if not isinstance(digest,str) or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest):
+                                raise RuntimeError('invalid resolved input reference')
+                            source=artifact.get('artifact_id')
+                            if (context is None and set(inputs)=={'initial_state'} and isinstance(source,str)
+                                    and descriptor.get('source')==source and descriptor.get('content_sha256')==digest
+                                    and artifact.get('data_kind')=='state'):
+                                stage_inputs.append((task['task_id'],source,digest))
+                            else:
+                                referenced.add(digest)
                     parts=path.relative_to(admissions).parts
                     if len(parts)!=2 or parts[0]!=task.get('task_id') or parts[1]!=task.get('attempt_id')+'.json': raise RuntimeError('unsupported historical retry: retained task admission path differs from current terminal attempt')
                     if run_id in history_by_run:
@@ -1742,7 +1777,16 @@ if observation.get('terminal_mode') or v4:
                 if entry.get('status')=='published':
                     if not isinstance(object_ref,str) or len(object_ref)!=64 or any(c not in '0123456789abcdef' for c in object_ref) or object_ref!=content_sha:
                         raise RuntimeError('published retained artifact has no matching CAS object reference')
-                    referenced.add(object_ref)
+                    output=entry.get('study_output')
+                    if (not v4 and observation.get('terminal_mode') and entry.get('artifact_type')=='state'
+                            and isinstance(output,dict) and output.get('port_id')=='final_state'):
+                        final_states.add(object_ref)
+                        published_states[artifact_id]=(task_id,object_ref)
+                    elif (not v4 and observation.get('terminal_mode')
+                            and entry.get('artifact_type')=='accepted_quantity_payload'):
+                        field_payloads.add(object_ref)
+                    else:
+                        referenced.add(object_ref)
                 elif entry.get('status') in {'unavailable','failed'}:
                     if object_ref is not None:
                         raise RuntimeError('unpublished retained artifact unexpectedly references CAS content')
@@ -1753,6 +1797,10 @@ if observation.get('terminal_mode') or v4:
                 declared=task.get('artifact_ids',[])
                 if not isinstance(declared,list) or len(set(declared))!=len(declared) or set(declared)!=artifact_ids_by_task.get(task_id,set()):
                     raise RuntimeError('terminal task artifact references differ from its pinned catalog')
+        for consumer,source,digest in stage_inputs:
+            producer=published_states.get(source)
+            if producer is None or producer[0]==consumer or producer[1]!=digest:
+                referenced.add(digest)
     if v4:
         allowed_exact={'run_intent.json','run_catalog.json','preparation_receipt.json'}
         allowed_dirs={'preparation_resource_leases','preparation_process_launches','preparation_process_exit_receipts','task_preparation_receipts','accepted_stage_preparation_receipts','task_prepared_observations'}
@@ -1894,13 +1942,19 @@ if observation.get('terminal_mode') or v4:
     for path in pin_root.iterdir():
         pin=json.loads(regular(path,'retained input CAS pin',4096))
         ref=path.name.removesuffix('.json')
-        if path.suffix!='.json' or set(pin)!={'schema','object_ref'} or pin['schema']!='fullmag.cas-pin.v1' or pin['object_ref']!=ref or ref not in referenced: raise RuntimeError('retained input CAS pin is not referenced by the retained intents')
+        if path.suffix!='.json' or set(pin)!={'schema','object_ref'} or pin['schema']!='fullmag.cas-pin.v1' or pin['object_ref']!=ref or (ref not in referenced and ref not in final_states and ref not in field_payloads): raise RuntimeError('retained input CAS pin is not referenced by the retained intents')
     total=0
     # Prepared terminal observations share v4's bounded aggregate I/O allowance;
     # cancelled/default paths and the 128 MiB per-object bound stay unchanged.
     cas_budget=1024*1024*1024 if observation.get('terminal_mode') or v4 else 128*1024*1024
     for ref in sorted(referenced):
         total+=hash_cas_object(store/'objects/sha256'/ref,ref,cas_budget-total)
+    # V3 only. Shared input/output references always use the stricter input budget.
+    remaining_outputs=2*1024*1024*1024
+    for ref in sorted(field_payloads-referenced):
+        remaining_outputs-=hash_cas_object(store/'objects/sha256'/ref,ref,remaining_outputs)
+    for ref in sorted(final_states-referenced-field_payloads):
+        remaining_outputs-=hash_cas_object(store/'objects/sha256'/ref,ref,remaining_outputs,256*1024*1024)
 
 # This binds the discovery pins; native recovery validates command/ACK semantics
 # and the ledger proof again under its transaction lock before mutation.
@@ -2166,6 +2220,51 @@ def _posix_paths_overlap(left, right):
     return left == right or left in right.parents or right in left.parents
 
 
+def _wsl_host_mountpoints():
+    """Bound the local mount inventory without traversing any foreign directory."""
+    from docker_bind_overlap_probe import MAX_MOUNTINFO_BYTES, MAX_MOUNTINFO_RECORDS, _decode_mountinfo_path
+
+    with Path("/proc/self/mountinfo").open("rb") as stream:
+        raw = stream.read(MAX_MOUNTINFO_BYTES + 1)
+    if not raw.endswith(b"\n") or len(raw) > MAX_MOUNTINFO_BYTES or len(raw.splitlines()) > MAX_MOUNTINFO_RECORDS:
+        raise ValueError("WSL mount inventory is incomplete or over budget")
+    points = []
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) < 10 or b"-" not in fields[6:]:
+            raise ValueError("WSL mount record is incomplete")
+        path = Path(_decode_mountinfo_path(fields[4]))
+        if not path.is_absolute() or ".." in path.parts:
+            raise ValueError("WSL mountpoint is unsafe")
+        points.append(path)
+    if points.count(Path("/")) != 1:
+        raise ValueError("WSL root mount is ambiguous")
+    return [point for point in points if point != Path("/")]
+
+
+def _worktree_wsl_unc_source(control, backend, compose, source):
+    """Reuse host readmission's same-distro check and exclude nested bind aliases."""
+    from subprocess import TimeoutExpired
+    from docker_linux_host_readmission import _local_wsl_unc
+
+    if not getattr(control, "project", "").startswith("fullmag-worktree-"):
+        _fail("WSL UNC recovery requires a retained worktree")
+    state = _retained_compose_state_root(backend, compose, project=control.project)
+    try:
+        # A local path comparison is valid only on the same, unmounted
+        # root tree. An ancestor bind or a nested bind can hide an alias.
+        path = Path(_local_wsl_unc(source))
+        before = path.stat()
+        if (before.st_dev != state.stat().st_dev
+                or any(_posix_paths_overlap(point, root)
+                       for point in _wsl_host_mountpoints() for root in (state, path))
+                or not os.path.samestat(before, path.stat()) or path.resolve(strict=True) != path):
+            raise ValueError("WSL bind has an ambiguous root or nested mount")
+        return str(path)
+    except (ValueError, OSError, RuntimeError, TimeoutExpired) as error:
+        _fail("foreign WSL UNC bind has unresolved storage identity: " + str(error))
+
+
 def _read_foreign_docker_consumers(excluded):
     # Short-lived helpers can disappear between ps and bulk inspect. Restart
     # the entire read only when the inventory actually changed; never accept
@@ -2293,6 +2392,8 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
             kind = mount.get("Type")
             if kind == "bind":
                 source = mount.get("Source")
+                if isinstance(source, str) and source.startswith("\\\\"):
+                    source = _worktree_wsl_unc_source(control, backend, compose, source)
                 if isinstance(source, str) and re.fullmatch(r"[A-Za-z]:[\\/].+", source):
                     windows_source = PureWindowsPath(source)
                     if any(kind == "bind" and isinstance(path, str)
@@ -3442,8 +3543,12 @@ def _prepared_context(toolchain: Mapping[str, object], images: Mapping[str, obje
     }
 
 
-def _recover_args(args: argparse.Namespace, selected: Path, *, native_contracts=(), include_untracked=()) -> argparse.Namespace:
+def _recover_args(args: argparse.Namespace, selected: Path, *, native_contracts=(), include_untracked=(), compose=None) -> argparse.Namespace:
+    from docker_dev_network import retained_requested_subnet
+
     result = copy.copy(args)
+    if compose is not None:
+        result.network_subnet = retained_requested_subnet(compose, getattr(args, "network_subnet", None))
     result.source_root = selected
     result.script = None
     result.profile = "dev"
@@ -3554,6 +3659,13 @@ def recover(args: argparse.Namespace) -> None:
     retained_native_contracts, retained_include_untracked = _retained_start_selections(
         args, terminal, compose
     )
+    start_args = _recover_args(
+        args, selected, compose=compose, native_contracts=retained_native_contracts,
+        include_untracked=retained_include_untracked,
+    )
+    if start_args.network_subnet is not None:
+        from docker_dev_network import check_requested_subnet_available
+        check_requested_subnet_available(start_args.network_subnet, identity["network_name"])
     transition = _load_recovery_transition(
         control, authorization, control.project, compose
     )
@@ -3893,10 +4005,6 @@ def recover(args: argparse.Namespace) -> None:
             "receipt": {"image_id": authorization["old_image_id"]},
             "operator_probe_environment_record": operator_probe,
         }
-        start_args = _recover_args(
-            args, selected, native_contracts=retained_native_contracts,
-            include_untracked=retained_include_untracked,
-        )
         start_args.gpu_access = policy
         prepared = _prepared_context(toolchain, images)
         start(

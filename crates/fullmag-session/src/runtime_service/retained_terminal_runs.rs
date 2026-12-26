@@ -285,12 +285,22 @@ pub(super) fn validate_terminal_runs_subset_with_absences(
             budget,
         )?;
         validate_cancellation_intents(store, &run_id, &current_tasks, catalog.revision, budget)?;
+        let published_states = validate_artifact_catalog(
+            store,
+            &run_id,
+            pin,
+            &current_tasks,
+            &solver_leases,
+            referenced_object_refs,
+            budget,
+        )?;
         validate_task_admissions(
             store,
             &run_id,
             &tasks,
             catalog.revision,
             &solver_leases,
+            &published_states,
             referenced_object_refs,
             budget,
         )?;
@@ -316,15 +326,6 @@ pub(super) fn validate_terminal_runs_subset_with_absences(
         if histories.iter().any(|pin| pin.run_id == run_id) {
             validate_history_worker_exits(store, &run_id, &tasks, &current_tasks, &solver_leases, budget)?;
         }
-        validate_artifact_catalog(
-            store,
-            &run_id,
-            pin,
-            &current_tasks,
-            &solver_leases,
-            referenced_object_refs,
-            budget,
-        )?;
     }
 
     Ok(task_count)
@@ -657,12 +658,40 @@ fn validate_cancellation_intents(
     Ok(())
 }
 
+/// A continuation can consume a large final state already authenticated in
+/// this run's catalog. Any other input keeps the ordinary input budget.
+fn continued_state(
+    snapshot: &crate::types::FmsResolvedInputsSnapshot,
+    consumer: &str,
+    published: &BTreeMap<String, (String, String)>,
+) -> bool {
+    if snapshot.frozen_stage_context.is_some()
+        || snapshot.inputs.as_object().map(|v| v.len()) != Some(1)
+    {
+        return false;
+    }
+    let input = &snapshot.inputs["initial_state"];
+    let artifact = &input["study_artifact"];
+    let Some(id) = artifact["artifact_id"].as_str() else {
+        return false;
+    };
+    let Some((producer, hash)) = published.get(id) else {
+        return false;
+    };
+    producer != consumer
+        && input["source"].as_str() == Some(id)
+        && input["content_sha256"].as_str() == Some(hash.as_str())
+        && artifact["data_kind"].as_str() == Some("state")
+        && artifact["object_ref"].as_str() == Some(hash.as_str())
+}
+
 fn validate_task_admissions(
     store: &SessionStore,
     run_id: &str,
     tasks: &BTreeMap<String, FmsTaskCatalogEntry>,
     catalog_revision: u64,
     solver_leases: &BTreeMap<ClaimKey, FmsResourceLease>,
+    published_states: &BTreeMap<String, (String, String)>,
     referenced_object_refs: &mut BTreeSet<String>,
     budget: &mut ReadBudget,
 ) -> Result<()> {
@@ -713,7 +742,10 @@ fn validate_task_admissions(
             let key = (task.task_id.clone(), attempt_id.to_owned(), admission.lease.ownership_epoch, admission.lease.resource_id.clone());
             let released = solver_leases.get(&key).context("terminal-run task admission has no matching released solver lease")?;
             if let Some(snapshot) = admission.resolved_inputs_snapshot.as_ref() {
-                referenced_object_refs.extend(snapshot.object_refs()?);
+                let refs = snapshot.object_refs()?;
+                if !continued_state(snapshot, &task_id, published_states) {
+                    referenced_object_refs.extend(refs);
+                }
             }
             if admission.lease.state != FmsResourceLeaseState::Active
                 || !same_lease_identity(&admission.lease, released)
@@ -1760,7 +1792,8 @@ fn validate_artifact_catalog(
     solver_leases: &BTreeMap<ClaimKey, FmsResourceLease>,
     referenced_object_refs: &mut BTreeSet<String>,
     budget: &mut ReadBudget,
-) -> Result<()> {
+) -> Result<BTreeMap<String, (String, String)>> {
+    let mut published_states = BTreeMap::new();
     let relative = format!("runs/{run_id}/artifact_catalog.json");
     let path = checked_path(store.root(), &relative)?;
     let bytes = match fs::symlink_metadata(&path) {
@@ -1789,7 +1822,7 @@ fn validate_artifact_catalog(
         {
             bail!("terminal run is missing its pinned artifact catalog");
         }
-        return Ok(());
+        return Ok(published_states);
     };
     let expected_sha = pin
         .artifact_catalog_sha256
@@ -1845,7 +1878,20 @@ fn validate_artifact_catalog(
                 if object_ref != entry.content_sha256 {
                     bail!("published terminal-run artifact digest differs from its CAS reference");
                 }
-                referenced_object_refs.insert(object_ref.to_owned());
+                let final_state = entry.artifact_type == "state"
+                    && entry
+                        .study_output
+                        .as_ref()
+                        .is_some_and(|output| output.port_id == "final_state");
+                let field = entry.artifact_type == "accepted_quantity_payload";
+                if !(field || final_state) || !budget.record_output(object_ref, final_state) {
+                    referenced_object_refs.insert(object_ref.to_owned());
+                } else if final_state {
+                    published_states.insert(
+                        entry.artifact_id.clone(),
+                        (entry.task_id.clone(), object_ref.to_owned()),
+                    );
+                }
             }
             FmsArtifactStatus::Unavailable | FmsArtifactStatus::Failed => {
                 if entry.object_ref.is_some() {
@@ -1865,7 +1911,7 @@ fn validate_artifact_catalog(
             bail!("terminal-run task artifact references differ from its pinned catalog");
         }
     }
-    Ok(())
+    Ok(published_states)
 }
 
 #[cfg(test)]
@@ -3144,6 +3190,24 @@ mod tests {
         )
         .unwrap();
         assert!(validate(&fixture).is_err());
+    }
+
+    #[test]
+    fn only_a_pinned_state_from_a_different_task_is_already_accounted_for() {
+        let hash = "a".repeat(64);
+        let snapshot = crate::types::FmsResolvedInputsSnapshot::new(serde_json::json!({
+            "initial_state": {
+                "source": "state-1", "content_sha256": hash,
+                "study_artifact": {"artifact_id": "state-1", "data_kind": "state", "object_ref": hash}
+            }
+        })).unwrap();
+        let mut published = BTreeMap::new();
+        assert!(!continued_state(&snapshot, "consumer", &published));
+        published.insert("state-1".to_string(), ("producer".to_string(), hash));
+        assert!(continued_state(&snapshot, "consumer", &published));
+        assert!(!continued_state(&snapshot, "producer", &published));
+        published.get_mut("state-1").unwrap().1 = "b".repeat(64);
+        assert!(!continued_state(&snapshot, "consumer", &published));
     }
 
     #[test]

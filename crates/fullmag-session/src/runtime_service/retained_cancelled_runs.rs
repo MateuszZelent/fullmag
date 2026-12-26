@@ -33,6 +33,8 @@ const MAX_OBSERVED_FILES: usize = 16_384;
 const MAX_OBSERVED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MANUAL_HELD_V4_AGGREGATE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TERMINAL_PREPARED_AGGREGATE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_TERMINAL_STATE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TERMINAL_OUTPUTS_TOTAL: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_CAS_PIN_BYTES: usize = 4096;
 const MAX_TASK_CANCELLATION_INTENT_BYTES: usize = 256 * 1024;
 const MAX_TASK_ADMISSION_RECORD_BYTES: usize = 1024 * 1024;
@@ -59,6 +61,8 @@ pub(super) struct ReadBudget {
     entries: usize,
     files: BTreeSet<String>,
     file_bytes: u64,
+    terminal_outputs: Option<BTreeMap<String, u64>>,
+    output_bytes: u64,
     aggregate_limit: u64,
     file_limit: usize,
 }
@@ -69,6 +73,8 @@ impl Default for ReadBudget {
             entries: 0,
             files: BTreeSet::new(),
             file_bytes: 0,
+            terminal_outputs: None,
+            output_bytes: 0,
             aggregate_limit: MAX_OBSERVED_FILE_BYTES,
             file_limit: MAX_OBSERVED_FILES,
         }
@@ -78,10 +84,12 @@ impl Default for ReadBudget {
 impl ReadBudget {
     /// Terminal-run preservation includes prepared observation CAS objects.
     /// This bounds aggregate preservation I/O, not simulation memory; the
-    /// individual CAS object limit remains 128 MiB.
+    /// input cap remains 128 MiB. Published state and field payloads have
+    /// a separate streaming budget, with 256 MiB permitted for final states.
     pub(super) fn for_terminal_prepared() -> Self {
         Self {
             aggregate_limit: MAX_TERMINAL_PREPARED_AGGREGATE_BYTES,
+            terminal_outputs: Some(BTreeMap::new()),
             ..Self::default()
         }
     }
@@ -104,7 +112,24 @@ impl ReadBudget {
     }
 
     pub(super) fn inspected_file_bytes(&self) -> u64 {
-        self.file_bytes
+        self.file_bytes + self.output_bytes
+    }
+
+    /// Only the whole-inventory V3 path has a separate field/state budget.
+    pub(super) fn record_output(&mut self, hash: &str, final_state: bool) -> bool {
+        if let Some(outputs) = &mut self.terminal_outputs {
+            let limit = if final_state {
+                MAX_TERMINAL_STATE_BYTES
+            } else {
+                MAX_OBSERVED_FILE_BYTES
+            };
+            outputs
+                .entry(hash.to_owned())
+                .and_modify(|cap| *cap = (*cap).min(limit))
+                .or_insert(limit);
+            return true;
+        }
+        false
     }
 }
 
@@ -135,8 +160,29 @@ impl ReadBudget {
         relative: &str,
         maximum: usize,
     ) -> Result<()> {
+        self.charge_file(root, relative, maximum as u64, false)?;
+        Ok(())
+    }
+
+    fn observe_output(&mut self, root: &Path, relative: &str, limit: u64) -> Result<u64> {
+        if self.terminal_outputs.is_none() || limit > MAX_TERMINAL_STATE_BYTES {
+            bail!("separate output accounting requires terminal-only V3 recovery and a bounded object");
+        }
+        self.charge_file(root, relative, limit, true)
+    }
+
+    fn charge_file(
+        &mut self,
+        root: &Path,
+        relative: &str,
+        maximum: u64,
+        output: bool,
+    ) -> Result<u64> {
         if !self.files.insert(relative.to_owned()) {
-            return Ok(());
+            if output {
+                bail!("terminal output was already charged as another file");
+            }
+            return Ok(0);
         }
         if self.files.len() > self.file_limit {
             bail!("retained-run preflight exceeds its file limit");
@@ -145,17 +191,21 @@ impl ReadBudget {
         reject_link(&path)?;
         let metadata = fs::symlink_metadata(&path)
             .with_context(|| format!("checking retained-run file {relative}"))?;
-        if !metadata.is_file() || metadata.len() > maximum as u64 {
+        if !metadata.is_file() || metadata.len() > maximum {
             bail!("retained-run file {relative} is not regular or exceeds its byte limit");
         }
-        self.file_bytes = self
-            .file_bytes
+        let (total, limit) = if output {
+            (&mut self.output_bytes, MAX_TERMINAL_OUTPUTS_TOTAL)
+        } else {
+            (&mut self.file_bytes, self.aggregate_limit)
+        };
+        *total = total
             .checked_add(metadata.len())
             .context("retained-run byte count overflow")?;
-        if self.file_bytes > self.aggregate_limit {
+        if *total > limit {
             bail!("retained-run preflight exceeds its aggregate byte limit");
         }
-        Ok(())
+        Ok(metadata.len())
     }
 }
 
@@ -367,7 +417,15 @@ pub(super) fn validate_run_cas_pins(
         }
         discovered.insert(object_ref.to_owned());
     }
-    if !discovered.is_subset(referenced_object_refs) {
+    let outputs = budget
+        .terminal_outputs
+        .as_ref()
+        .cloned()
+        .unwrap_or_default();
+    if discovered
+        .iter()
+        .any(|key| !referenced_object_refs.contains(key) && !outputs.contains_key(key))
+    {
         bail!("CAS pin namespace contains an object not referenced by a retained run intent");
     }
 
@@ -387,6 +445,48 @@ pub(super) fn validate_run_cas_pins(
         if hex_sha256(&bytes) != *object_ref {
             bail!("retained run CAS object {object_ref} does not match its SHA-256");
         }
+    }
+    // A reference also used by a run input or another output must pass the
+    // normal object cap above and is never charged twice.
+    for (object_ref, limit) in outputs {
+        if referenced_object_refs.contains(&object_ref) {
+            continue;
+        }
+        let relative = format!("objects/sha256/{object_ref}");
+        let length = budget.observe_output(store.root(), &relative, limit)?;
+        verify_terminal_output(store.root(), &relative, &object_ref, length)?;
+    }
+    Ok(())
+}
+
+fn verify_terminal_output(
+    root: &Path,
+    relative: &str,
+    object_ref: &str,
+    length: u64,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let file = crate::repository_path::open_bounded_regular_file(root, relative, length)?;
+    let mut reader = file.take(
+        length
+            .checked_add(1)
+            .context("terminal state size overflow")?,
+    );
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        digest.update(&buffer[..count]);
+    }
+    if size != length || format!("{:x}", digest.finalize()) != object_ref {
+        bail!("terminal output {object_ref} differs from its pinned length or SHA-256");
     }
     Ok(())
 }
@@ -686,6 +786,57 @@ mod scoped_budget_tests {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::File::create(path).unwrap().set_len(length).unwrap();
+    }
+
+    #[test]
+    fn v3_outputs_have_separate_fixed_bytes_and_share_the_file_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut budget = ReadBudget::for_terminal_prepared();
+        sparse(root, "input", MAX_OBSERVED_FILE_BYTES);
+        budget
+            .observe_file(root, "input", MAX_OBSERVED_FILE_BYTES as usize)
+            .unwrap();
+        for index in 0..8 {
+            let path = format!("state-{index}");
+            sparse(root, &path, 256 * 1024 * 1024);
+            budget
+                .observe_output(root, &path, MAX_TERMINAL_STATE_BYTES)
+                .unwrap();
+        }
+        assert_eq!(budget.inspected_file_count(), 9);
+        assert_eq!(budget.inspected_file_bytes(), 2176 * 1024 * 1024);
+        sparse(root, "extra", 1);
+        assert!(budget
+            .observe_output(root, "extra", MAX_OBSERVED_FILE_BYTES)
+            .is_err());
+        let mut fresh = ReadBudget::for_terminal_prepared();
+        sparse(root, "oversize", 256 * 1024 * 1024 + 1);
+        assert!(fresh
+            .observe_output(root, "oversize", MAX_TERMINAL_STATE_BYTES)
+            .is_err());
+        assert!(fresh.record_output("dual-purpose", true));
+        assert!(fresh.record_output("dual-purpose", false));
+        assert_eq!(
+            fresh.terminal_outputs.unwrap()["dual-purpose"],
+            MAX_OBSERVED_FILE_BYTES
+        );
+        assert!(!ReadBudget::for_manual_held_v4().record_output("state", true));
+        assert!(!ReadBudget::default().record_output("state", true));
+    }
+
+    #[test]
+    fn terminal_output_stream_checks_complete_hash_and_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let bytes = vec![3; 192 * 1024 + 7];
+        fs::write(root.join("field"), &bytes).unwrap();
+        let hash = hex_sha256(&bytes);
+        let length = bytes.len() as u64;
+        verify_terminal_output(root, "field", &hash, length).unwrap();
+        assert!(verify_terminal_output(root, "field", &hash, length - 1).is_err());
+        assert!(verify_terminal_output(root, "field", &hash, length + 1).is_err());
+        assert!(verify_terminal_output(root, "field", &"0".repeat(64), length).is_err());
     }
 
     #[test]

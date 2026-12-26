@@ -589,6 +589,18 @@ class ContainerRecoveryTests(unittest.TestCase):
                 with self.assertRaises(recovery.ContainerRecoveryError):
                     recovery._container_observation(container, pin, after=True)
 
+    def test_recovery_retains_explicit_subnet_without_replacing_the_request(self):
+        args = SimpleNamespace(network_subnet=None)
+        compose = {'networks': {'fullmag': {
+            'driver': 'bridge', 'ipam': {'driver': 'default', 'config': [{'subnet': '10.91.0.0/28'}]}}}}
+        result = recovery._recover_args(args, Path("/selected"), compose=compose)
+        self.assertEqual(result.network_subnet, '10.91.0.0/28')
+        self.assertIsNone(args.network_subnet)
+        self.assertIsNone(recovery._recover_args(args, Path("/selected"), compose={}).network_subnet)
+        args.network_subnet = '10.92.0.0/28'
+        with self.assertRaises(recovery.BuildControlError):
+            recovery._recover_args(args, Path("/selected"), compose=compose)
+
     def test_recovery_args_preserve_retained_native_contract_and_all_44_source_files(self):
         import docker_volume_dev as volume_dev
 

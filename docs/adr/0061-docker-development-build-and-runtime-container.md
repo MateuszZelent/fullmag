@@ -1167,6 +1167,29 @@ lease. Nie zbiera dowolnych referencji z payloadów workerów. Izolowany helper
 pozostaje ograniczony do 64 MiB pamięci: CAS czyta i hashuje strumieniowo,
 z kontrolą limitów, liczby bajtów i niezmienności tożsamości pliku przed/po.
 
+### Odczyt dużych wyników w V3 (26.12.2026)
+
+Przy odzyskiwaniu wyłącznie terminalnych przebiegów V3 pełny inwentarz
+obejmuje też opublikowane stany końcowe i obserwacje przygotowania.
+W badaniu FeGe trzy stany mają po 168 MiB. Komplet 419 obiektów zajmuje
+1,88 GiB. Poprzedni kod odrzuca ten zestaw mimo zakończenia wszystkich
+zadań i zwolnienia dzierżaw.
+
+Host i native zachowują budżet 1 GiB na wejścia i metadane V3, w tym
+limit 128 MiB na obiekt wejściowy. Osobny budżet do 2 GiB dotyczy
+opublikowanych pól `accepted_quantity_payload` (do 128 MiB na plik) i stanów
+typu `state` z portu `final_state` (do 256 MiB na plik). Wymagamy zgodnego
+zadania, próby, epoki, zwolnionej dzierżawy, przypiętego katalogu i pełnej
+kontroli SHA-256. Obiekt wspólny z wejściem lub innym wynikiem podlega
+niższemu limitowi. Wyjątkiem jest przekazanie już sprawdzonego stanu
+końcowego jako jedynego wejścia `initial_state` innego zadania w tym samym
+przebiegu. Identyfikator artefaktu, producent, typ i oba skróty muszą
+odpowiadać katalogowi. Taki obiekt jest liczony raz jako wynik.
+Obie klasy współdzielą dotychczasowe limity liczby plików.
+Odczyt dużych obiektów jest strumieniowy. Wartości są stałe, bez przełącznika
+operatora. Pozostałe wersje odzyskiwania zachowują swoje limity. Starszy
+walidator odmówi odtworzenia dużego zestawu.
+
 ### Odzyskanie po diagnostycznym stopie przed potwierdzeniem ownera
 
 Po zimnym restarcie ten sam skompilowany pakiet może odczytać historyczny

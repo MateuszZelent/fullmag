@@ -444,6 +444,55 @@ class AbruptStopTests(unittest.TestCase):
                     r._prove_foreign_alias_for_abrupt(control, backend, foreign, '/daemon/foreign-alias', compose)
                 self.assertEqual(probe.call_count, 1)
 
+    def test_wsl_inventory_requires_a_single_root_and_decodes_nested_paths(self):
+        from io import BytesIO
+
+        root = b"10 1 8:16 / / rw - ext4 /dev/sdb rw\n"
+        nested = b"11 10 8:16 /state /tmp/a\\040b rw - ext4 /dev/sdb rw\n"
+        with patch.object(Path, 'open', return_value=BytesIO(root + nested)):
+            self.assertEqual(r._wsl_host_mountpoints(), [Path("/tmp/a b")])
+        for raw in (b"", root + root, nested, root + nested[:-1], root + b"bad\n"):
+            with patch.object(Path, 'open', return_value=BytesIO(raw)), self.assertRaises(ValueError):
+                r._wsl_host_mountpoints()
+
+    def test_unc_binds_need_canonical_same_distro_disjoint_local_roots(self):
+        proof, _, compose = self.fixture()
+        backend, frontend = proof['containers'].values()
+        control = SimpleNamespace(project="fullmag-worktree-selected")
+        foreign = {'Id': 'a'*64, 'Mounts': [{'Type': 'bind', 'Destination': '/data', 'RW': True}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(r.os.environ, {"WSL_DISTRO_NAME": "LabWSL"}):
+            state = Path(tmp).resolve() / 'state'
+            state.mkdir()
+            (state / 'child').mkdir()
+            (state.parent / 'other').mkdir()
+            (state.parent / 'file').write_bytes(b"example")
+            (state.parent / 'link').symlink_to(state)
+            prefix = r"\\wsl.localhost\LabWSL" + str(state.parent).replace("/", "\\")
+            compose['services'] = {'backend': {'volumes': [
+                {'type': 'bind', 'source': str(state), 'target': '/state'}]}}
+            def observe(source):
+                foreign['Mounts'][0]['Source'] = source
+                r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+            with patch.object(r, '_retained_compose_state_root', return_value=state), \
+                 patch.object(r, '_read_foreign_docker_consumers', return_value=[foreign]), \
+                 patch.object(r, '_wsl_host_mountpoints', return_value=[]), \
+                 patch("docker_linux_host_readmission.subprocess.run",
+                       return_value=SimpleNamespace(returncode=0, stdout=b"/ /\n")):
+                for suffix in (r"\other", r"\file"):
+                    observe(prefix + suffix)
+                for source in (prefix, prefix + r"\state", prefix + r"\state\child",
+                               prefix + r"\link", prefix + r"\missing", prefix + r"\other\..\state",
+                               prefix.replace("LabWSL", "Foreign") + r"\other"):
+                    with self.subTest(source=source), self.assertRaises(r.ContainerRecoveryError):
+                        observe(source)
+                with patch.object(r, '_wsl_host_mountpoints', return_value=[state.parent / 'other' / 'nested']):
+                    with self.assertRaises(r.ContainerRecoveryError):
+                        observe(prefix + r"\other")
+                foreign['Mounts'].append({'Type': 'volume', 'Name': 'protected', 'Destination': '/v'})
+                backend['Mounts'].append({'Type': 'volume', 'Name': 'protected', 'Destination': '/host-ledger'})
+                with self.assertRaisesRegex(r.ContainerRecoveryError, 'control/ledger'):
+                    observe(prefix + r"\other")
+
     def test_windows_raw_protected_overlap_precedes_qualified_proof(self):
         proof, _, compose = self.fixture()
         backend, frontend = proof['containers'].values()
@@ -836,6 +885,89 @@ class AbruptStopTests(unittest.TestCase):
                 with self.assertRaisesRegex(r.ContainerRecoveryError,'outputs'): r._ledger_and_store_snapshot(SimpleNamespace(project='fullmag-master'),backend,retained_terminal_runs=[null_pin])
                 (ledger/'HOST_RESOURCE_LEDGER.json').write_text(json.dumps({'policy':{},'reservations':[{'state':'active'}]}))
                 with self.assertRaisesRegex(r.ContainerRecoveryError,'reservations'): r._ledger_and_store_snapshot(SimpleNamespace(project='fullmag-master'),backend,retained_terminal_runs=[pin])
+
+    def test_terminal_state_has_a_separate_bounded_streaming_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state, ledger = root / 'state', root / 'ledger'
+            ledger.mkdir()
+            (ledger / 'WRITER.lock').touch()
+            (ledger / 'HOST_RESOURCE_LEDGER.json').write_text('{"policy":{},"reservations":[]}')
+            store = state / 'runs/docker-all/session-store'
+            run = store / 'runs/run-1'
+            (store / 'objects/pins').mkdir(parents=True)
+            cas = store / 'objects/sha256'
+            cas.mkdir()
+            leases = run / 'resource_leases/cpu'
+            leases.mkdir(parents=True)
+            claim = dict(task_id='task-1', attempt_id='attempt-1', ownership_epoch=1)
+            lease = dict(claim, schema_version='resource_lease.v1', resource_id='cpu',
+                         run_id='run-1', state='released', heartbeat_sequence=1)
+            (leases / 'lease.json').write_text(json.dumps(lease))
+            task = dict(claim, resource_id='cpu', lifecycle='succeeded', artifact_ids=['result'])
+            backend = {'Image': 'sha256:' + 'd'*64, 'Mounts': [
+                {'Type':'bind', 'Source':str(state), 'Destination':'/state', 'RW':True},
+                {'Type':'bind', 'Source':str(root), 'Destination':'/host-ledger', 'RW':True}]}
+
+            def execute(argv, **kwargs):
+                script = argv[-2].replace("pathlib.Path('/state/runs/docker-all/session-store')", repr_path(store))
+                script = script.replace("pathlib.Path('/host-ledger/ledger')", repr_path(ledger))
+                return subprocess.run([sys.executable, '-B', '-c', script, argv[-1]], capture_output=True)
+
+            def repr_path(path):
+                return 'pathlib.Path(' + repr(str(path)) + ')'
+
+            def snapshot(*, port='final_state', kind='state', shared=False, corrupt=False, size=129, source=None):
+                chunk = bytes(1024 * 1024)
+                digest = hashlib.sha256()
+                for _ in range(size):
+                    digest.update(chunk)
+                ref = digest.hexdigest()
+                with (cas / ref).open('wb') as stream:
+                    stream.truncate(size * len(chunk))
+                    if corrupt:
+                        stream.write(b'x')
+                output = dict(step_id='step-1', case_id='default', port_id=port)
+                entry = dict(claim, artifact_id='result', artifact_type=kind, status='published',
+                             logical_path='outputs/state.bin', required=True, study_output=output,
+                             object_ref=ref, content_sha256=ref)
+                artifact = dict(schema_version='artifact_catalog.v1', run_id='run-1', revision=1,
+                                updated_at='2026-10-27T00:00:00Z', entries=[entry])
+                intent = dict(run_id='run-1')
+                if shared:
+                    intent['definition_object_ref'] = ref
+                tasks = [task]
+                if source is not None:
+                    next_task = dict(task, task_id='task-2', attempt_id='attempt-2', artifact_ids=[])
+                    tasks.append(next_task)
+                    next_lease = dict(lease, task_id='task-2', attempt_id='attempt-2')
+                    (leases / 'second.json').write_text(json.dumps(next_lease))
+                    snapshot_dir = run / 'task_admissions/task-2'
+                    snapshot_dir.mkdir(parents=True, exist_ok=True)
+                    inputs = {'initial_state': dict(source=source, content_sha256=ref,
+                              study_artifact=dict(artifact_id=source, object_ref=ref, data_kind='state'))}
+                    resolved = dict(schema_version='resolved_inputs_snapshot.v1', inputs=inputs)
+                    admission = dict(task=next_task, lease=next_lease, resolved_inputs_snapshot=resolved)
+                    (snapshot_dir / 'attempt-2.json').write_text(json.dumps(admission))
+                pin = dict(run_id='run-1')
+                for name, value in [('run_intent', intent), ('run_catalog', dict(tasks=tasks)),
+                                    ('artifact_catalog', artifact)]:
+                    raw = json.dumps(value).encode()
+                    (run / (name + '.json')).write_bytes(raw)
+                    pin[name + '_sha256'] = r._sha256(raw)
+                with patch.object(r, 'bounded_capture', side_effect=execute):
+                    return r._ledger_and_store_snapshot(SimpleNamespace(project='fullmag-master'),
+                                                        backend, retained_terminal_runs=[pin])
+
+            self.assertEqual(len(snapshot()['run_records']), 1)
+            for options in (dict(port='other'), dict(kind='mesh'), dict(shared=True), dict(size=257)):
+                with self.subTest(**options), self.assertRaisesRegex(r.ContainerRecoveryError, 'size/aggregate'):
+                    snapshot(**options)
+            with self.assertRaisesRegex(r.ContainerRecoveryError, 'CAS object bytes differ'):
+                snapshot(corrupt=True)
+            self.assertEqual(len(snapshot(source='result')['run_records']), 1)
+            with self.assertRaisesRegex(r.ContainerRecoveryError, 'size/aggregate'):
+                snapshot(source='unrelated-artifact')
 
     def test_terminal_snapshot_streams_large_cas_with_metadata_and_size_fences(self):
         if not sys.platform.startswith('linux'):

@@ -901,6 +901,12 @@ dystrybucję, dokładny zestaw dwóch montowań i dostęp tylko do odczytu do
 sam test fizycznej rozłączności z magazynem i ponowna inspekcja kontenera
 co dla konsumentów Compose. Zmiana montowań lub brak dowodu blokują operację.
 
+Ścieżki `\\wsl.localhost\<dystrybucja>\…` w obcych kontenerach można
+porównać z katalogiem sesji worktree tylko po potwierdzeniu bieżącej
+dystrybucji i bezpośredniego położenia obu ścieżek na głównym systemie
+plików WSL. Dowiązania, brakujący cel, zagnieżdżone montowanie lub wspólny
+zakres z chronionym magazynem zatrzymują odzyskiwanie.
+
 Bezpośredni wariant wymaga stanu `failed-confirmed`, oryginalnych plików
 `process-failure.json` i `readiness-failure.json`, zgodności pierwszego z żywym
 receiptem procesu oraz koperty błędu rzeczywistego producenta. Zachowuje pełne
