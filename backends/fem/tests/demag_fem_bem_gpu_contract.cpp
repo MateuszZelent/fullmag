@@ -3,7 +3,7 @@
  * - Source contracts for AMG coarse relax_type=18, HypreStreamInterop,
  *   certification_solver_tolerance (0.1*rtol), shared multi-block residual
  *   certification, cuDSS pinning on hypre_stream, and receipt bit separation.
- * - Device BEM apply kernel contract.
+ * - Device BEM apply and lifted u2 Dirichlet kernel contracts.
  * - Runtime GPU FEM/BEM AMG (relax_type=18, parity <= 1e-8, 2 fences / 32 B)
  *   and cuDSS / atomic VRAM-fallback pair contracts.
  */
@@ -159,6 +159,38 @@ void fem_bem_gpu_source_contract() {
             stage_body.find("FEM_GPU_OPERATOR_DEMAG_SOLVE") != std::string::npos &&
             stage_body.find("FEM_GPU_OPERATOR_DEMAG_RECOVERY") != std::string::npos,
         "GPU FEM/BEM stage compute must not unconditionally emit FEM_GPU_OPERATOR_PRECONDITIONER");
+
+    // The lifted u2 guess is cleared on the boundary after the warm-start
+    // predictor and before the solve; the lift is added back while combining.
+    const size_t predictor_pos = stage_body.find("workspace->u2_predictor,");
+    const size_t lift_zero_pos = stage_body.find("launch Fredkin-Koehler u2 lift boundary zero");
+    const size_t u2_solve_pos = stage_body.find("workspace->u2_system,", lift_zero_pos);
+    const size_t combine_pos =
+        stage_body.find("fullmag_cuda_fem_bem_combine_potentials(", u2_solve_pos);
+    check(
+        predictor_pos != std::string::npos && lift_zero_pos != std::string::npos &&
+            u2_solve_pos != std::string::npos && combine_pos != std::string::npos &&
+            predictor_pos < lift_zero_pos &&
+            stage_body.find("workspace->d_bem_boundary_values", combine_pos) !=
+                std::string::npos,
+        "GPU FEM/BEM must solve u2 in lifted form and add the boundary lift on the device");
+
+    // Only the state snapshot may ask the solver to keep a converged guess: the
+    // check costs a matvec and a readback that the RK hot loop must not pay.
+    const auto rk_root = root / "gpu" / "cuda" / "integrators" / "rk";
+    check(
+        read_text_file(rk_root / "rk_snapshot.cu")
+                .find("/*accept_converged_demag_guess=*/true") != std::string::npos,
+        "GPU snapshot must let the demag solver keep a converged initial guess");
+    for (const auto &entry : std::filesystem::directory_iterator(rk_root)) {
+        if (entry.path().filename() == "rk_snapshot.cu") {
+            continue;
+        }
+        check(
+            read_text_file(entry.path()).find("accept_converged_demag_guess=*/true") ==
+                std::string::npos,
+            "GPU RK stages must not request the converged-guess check");
+    }
 }
 
 #if FULLMAG_HAS_CUDA_RUNTIME
@@ -235,6 +267,58 @@ void device_bem_apply_is_device_resident() {
     cudaFree(d_boundary_tdofs);
     cudaFree(d_u1_full);
     cudaFree(d_output);
+}
+
+void device_dirichlet_lift_excludes_boundary_potentials() {
+    // Rows 0 and 2 are boundary rows; row 1 is the only interior row.
+    const std::vector<uint32_t> row_offsets = {0u, 2u, 5u, 7u};
+    const std::vector<uint32_t> columns = {0u, 1u, 0u, 1u, 2u, 1u, 2u};
+    const std::vector<double> values = {
+        2.0e-8, -1.0e-8, -1.0e-8, 4.0e-8, -3.0e-8, -3.0e-8, 5.0e-8};
+    const std::vector<int32_t> boundary_map = {0, -1, 1};
+    const std::vector<double> boundary_values = {2.0, 4.0};
+
+    uint32_t *d_row_offsets = upload(row_offsets);
+    uint32_t *d_columns = upload(columns);
+    double *d_values = upload(values);
+    int32_t *d_boundary_map = upload(boundary_map);
+    double *d_boundary_values = upload(boundary_values);
+    double *d_rhs = upload(std::vector<double>(3u, 7.0));
+    double *d_u1 = upload(std::vector<double>{10.0, 20.0, 30.0});
+    double *d_lifted = upload(std::vector<double>{0.0, 0.5, 0.0});
+    double *d_total = upload(std::vector<double>(3u, 0.0));
+
+    fullmag::fem::fullmag_cuda_fem_bem_build_dirichlet_rhs(
+        d_row_offsets, d_columns, d_values, d_boundary_map, d_boundary_values, d_rhs, 3, nullptr);
+    check(cudaGetLastError() == cudaSuccess, "CUDA lifted Dirichlet RHS launch");
+    fullmag::fem::fullmag_cuda_fem_bem_combine_potentials(
+        d_u1, d_lifted, d_boundary_map, d_boundary_values, d_total, 3, nullptr);
+    check(cudaGetLastError() == cudaSuccess, "CUDA lifted potential combine launch");
+    check(cudaDeviceSynchronize() == cudaSuccess, "CUDA Dirichlet lift synchronization");
+
+    std::vector<double> rhs(3u, 0.0);
+    std::vector<double> total(3u, 0.0);
+    check(cudaMemcpy(rhs.data(), d_rhs, 3u * sizeof(double), cudaMemcpyDeviceToHost) ==
+                  cudaSuccess &&
+              cudaMemcpy(total.data(), d_total, 3u * sizeof(double), cudaMemcpyDeviceToHost) ==
+                  cudaSuccess,
+          "CUDA Dirichlet lift readback");
+    check(rhs[0] == 0.0 && rhs[2] == 0.0,
+          "lifted Dirichlet RHS must be zero on boundary rows");
+    check(std::abs(rhs[1] - 1.4e-7) <= 1.0e-20,
+          "lifted Dirichlet RHS must hold -(K g) on interior rows");
+    check(total[0] == 12.0 && total[1] == 20.5 && total[2] == 34.0,
+          "total potential must be u1 + w + g");
+
+    cudaFree(d_row_offsets);
+    cudaFree(d_columns);
+    cudaFree(d_values);
+    cudaFree(d_boundary_map);
+    cudaFree(d_boundary_values);
+    cudaFree(d_rhs);
+    cudaFree(d_u1);
+    cudaFree(d_lifted);
+    cudaFree(d_total);
 }
 #endif
 
@@ -727,6 +811,60 @@ void run_gpu_fem_bem_case(
               "GPU FEM/BEM IntermediateRkStage H_demag must match CPU FEM/BEM within 1e-8");
     }
 
+    // Refresh at an unchanged state: a converged Krylov guess is certified once and
+    // kept, so the recomputed field cannot drift from the accepted one.
+    if (!is_direct) {
+        const auto download_h = [&](std::vector<double> &out) {
+            check(cudaStreamSynchronize(stream) == cudaSuccess, "GPU FEM/BEM refresh stream sync");
+            check_result(
+                fullmag::fem::gpu_state_download_component_aos(
+                    ctx.gpu_state.device,
+                    ctx.gpu_state.device.fields.h_demag,
+                    out,
+                    ctx.transfer_audit.audit,
+                    "GPU FEM/BEM refresh H_demag",
+                    error),
+                error,
+                "GPU FEM/BEM refresh H_demag download");
+        };
+        const auto refresh = [&](bool reset, bool accept_guess) {
+            fullmag::fem::TransferAuditScope hot_loop(
+                ctx.transfer_audit.audit,
+                fullmag::fem::TransferAuditScopeKind::HotLoop);
+            check_result(
+                fullmag::fem::compute_device_demag_fem_bem_for_device_stage(
+                    ctx,
+                    ctx.gpu_state.device.magnetization.m,
+                    stream,
+                    reset,
+                    false,
+                    error,
+                    accept_guess),
+                error,
+                "GPU FEM/BEM refresh solve");
+        };
+        std::vector<double> accepted_h;
+        std::vector<double> refreshed_h;
+        refresh(true, true);
+        check(ctx.poisson_demag.last_iterations > 0,
+              "GPU FEM/BEM refresh from a zero guess must run the solver");
+        download_h(accepted_h);
+        const auto iterations_before = ctx.poisson_demag.linear_iterations_current_step;
+        const auto audit_refresh_before =
+            fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        refresh(false, true);
+        const auto audit_refresh_after =
+            fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        download_h(refreshed_h);
+        check(ctx.poisson_demag.linear_iterations_current_step == iterations_before &&
+                  audit_refresh_after.hot_loop_control_scalar_host_sync_count -
+                          audit_refresh_before.hot_loop_control_scalar_host_sync_count ==
+                      2u,
+              "GPU FEM/BEM refresh of a converged state must take 0 iterations and 2 fences");
+        check(max_relative_field_error(refreshed_h, accepted_h) <= 1.0e-13,
+              "GPU FEM/BEM refresh of a converged state must reproduce the accepted field");
+    }
+
     // Strict audit env override restores independent certification even on cuDSS/RK stages.
     {
         ScopedEnvVar env_strict(fullmag::fem::kDemagGpuStrictResidualCertEnv);
@@ -853,6 +991,7 @@ int main() {
     fem_bem_gpu_source_contract();
 #if FULLMAG_HAS_CUDA_RUNTIME
     device_bem_apply_is_device_resident();
+    device_dirichlet_lift_excludes_boundary_potentials();
 #endif
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
     fem_bem_gpu_runtime_contract();

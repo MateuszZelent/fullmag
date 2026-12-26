@@ -27,6 +27,8 @@ void fullmag_cuda_fem_bem_apply(
     int max_rank,
     cudaStream_t stream);
 
+/// Builds the RHS of the lifted Dirichlet system K w = b_w with w = u2 - g:
+/// -(K g) on interior rows and zero on boundary rows.
 void fullmag_cuda_fem_bem_build_dirichlet_rhs(
     const uint32_t *row_offsets,
     const uint32_t *column_indices,
@@ -37,9 +39,13 @@ void fullmag_cuda_fem_bem_build_dirichlet_rhs(
     int rows,
     cudaStream_t stream);
 
+/// Forms total = u1 + w + g, where the lift g holds boundary_values on the
+/// boundary and is zero in the interior.
 void fullmag_cuda_fem_bem_combine_potentials(
     const double *u1,
-    const double *u2,
+    const double *u2_lifted,
+    const int32_t *boundary_tdof_to_row,
+    const double *boundary_values,
     double *total,
     int rows,
     cudaStream_t stream);

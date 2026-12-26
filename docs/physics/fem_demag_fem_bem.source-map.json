@@ -54,13 +54,18 @@
       "sources": ["workspace", "gpu-fem-bem-cudss-pair"]
     },
     {
+      "id": "eq-fem-bem-refresh-accept",
+      "symbols": ["K_fk", "eps_tol"],
+      "sources": ["gpu-fem-bem-refresh-accept", "gpu-snapshot-refresh"]
+    },
+    {
       "id": "eq-fem-bem-cudss-pair-budget",
       "symbols": ["M_peak_fk", "M_stable_1", "B_vram"],
       "sources": ["gpu-fem-bem-init", "gpu-fem-bem-cudss-pair"]
     },
     {
       "id": "eq-fem-bem-residual-cert",
-      "symbols": ["K_fk", "u1", "u2", "eps_tol"],
+      "symbols": ["K_fk", "u1", "u2", "lift", "eps_tol"],
       "sources": ["cpu-linear-solve", "gpu-fem-bem-solve", "gpu-fem-bem-cert", "gpu-fem-bem-norm-pair"]
     },
     {
@@ -71,7 +76,7 @@
     {
       "id": "eq-fem-bem-cpu-lift",
       "symbols": ["K_fk", "u2", "lift"],
-      "sources": ["boundary-values"]
+      "sources": ["boundary-values", "gpu-fem-bem-lift-rhs", "gpu-fem-bem-lift-combine"]
     }
   ],
   "symbols": [
@@ -270,10 +275,34 @@
       "responsibility": "Synchronizacja HypreStreamInterop, solve_demag_cudss_direct na hypre_stream, wspólna certyfikacja rezyduum oraz warunkowe bity recepty DIRECT_SOLVE/PRECONDITIONER."
     },
     {
+      "id": "gpu-fem-bem-refresh-accept",
+      "path": "backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp",
+      "symbol": "demag_initial_guess_is_converged",
+      "responsibility": "Kryterium przyjęcia przybliżenia początkowego HYPRE Krylov przy odświeżaniu niezmienionego stanu."
+    },
+    {
+      "id": "gpu-snapshot-refresh",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_snapshot.cu",
+      "symbol": "gpu_rk_snapshot_current_state",
+      "responsibility": "Odświeżenie pól w bieżącym stanie ze zgodą na przyjęcie zbieżnego przybliżenia początkowego."
+    },
+    {
       "id": "gpu-fem-bem-stage",
       "path": "backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp",
       "symbol": "compute_device_demag_fem_bem_for_device_stage",
       "responsibility": "Orkiestracja kroku GPU FK bez nadmiarowego ustawiania FEM_GPU_OPERATOR_PRECONDITIONER."
+    },
+    {
+      "id": "gpu-fem-bem-lift-rhs",
+      "path": "backends/fem/gpu/cuda/demag_fem_bem/fem_bem_kernels.cu",
+      "symbol": "fullmag_cuda_fem_bem_build_dirichlet_rhs",
+      "responsibility": "Prawa strona układu u2 z liftem: obciążenie wnętrza i zero w wierszach brzegowych."
+    },
+    {
+      "id": "gpu-fem-bem-lift-combine",
+      "path": "backends/fem/gpu/cuda/demag_fem_bem/fem_bem_kernels.cu",
+      "symbol": "fullmag_cuda_fem_bem_combine_potentials",
+      "responsibility": "Złożenie potencjału u1 + w + g na urządzeniu."
     },
     {
       "id": "gpu-fem-bem-cudss-pair",

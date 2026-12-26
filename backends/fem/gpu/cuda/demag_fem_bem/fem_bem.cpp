@@ -501,6 +501,23 @@ void read_solver_statistics(
     reported_residual = static_cast<double>(raw_residual);
 }
 
+// Same stopping rule as the Krylov solver, applied to the independent residual
+// of the initial guess. A zero RHS stays with the solver.
+bool demag_initial_guess_is_converged(
+    const Context &ctx,
+    const GpuDemagResidualCertOutput &guess)
+{
+    const double relative_bound =
+        certification_solver_tolerance(ctx.demag.solver.relative_tolerance) *
+        guess.rhs_norm;
+    const double absolute_bound =
+        ctx.demag.solver.has_absolute_tolerance
+            ? ctx.demag.solver.absolute_tolerance
+            : 0.0;
+    return guess.computed_independent_residual && guess.rhs_norm > 0.0 &&
+        guess.absolute_residual <= std::max(relative_bound, absolute_bound);
+}
+
 bool solve_linear_system(
     Context &ctx,
     GpuDemagFemBemWorkspace &workspace,
@@ -509,6 +526,7 @@ bool solve_linear_system(
     double *solution_device,
     bool reset_initial_solution,
     bool force_independent_certification,
+    bool accept_converged_initial_guess,
     cudaStream_t stream,
     uint64_t &iterations_out,
     double &relative_residual_out,
@@ -542,7 +560,51 @@ bool solve_linear_system(
     }
     ctx.poisson_demag.event_wait_count = workspace.stream_interop.event_wait_count;
     ctx.poisson_demag.event_wait_count_current_step += 1u;
-    if (direct) {
+    GpuDemagResidualCertOutput cert_output{};
+    const auto certify = [&](bool compute_independent_residual) {
+        GpuDemagResidualCertInput cert_input{};
+        cert_input.label = "GPU FEM/BEM demag";
+        cert_input.A_par = system.A_par.get();
+        cert_input.b_par = system.b_par.get();
+        cert_input.x_par = system.x_par.get();
+        cert_input.residual = system.residual.get();
+        cert_input.scratch = &workspace.validation_scratch;
+        cert_input.compute_independent_residual = compute_independent_residual;
+        cert_input.rows = static_cast<int>(system.rows);
+        cert_input.stream = workspace.stream_interop.hypre_stream;
+
+        const bool certified =
+            certify_gpu_hypre_demag_residual(cert_input, cert_output, error);
+        if (cert_output.control_fence_count > 0u) {
+            record_device_control_scalar_to_host(
+                ctx.transfer_audit.audit, cert_output.control_d2h_bytes);
+            GpuPerformanceCounterDelta readback_delta{};
+            readback_delta.control_fences = cert_output.control_fence_count;
+            readback_delta.control_d2h_bytes = cert_output.control_d2h_bytes;
+            gpu_performance_note(ctx.gpu_state.performance_counters, readback_delta);
+            if (std::isfinite(cert_output.rhs_norm)) {
+                GpuPerformanceCounterDelta rhs_delta{};
+                rhs_delta.demag_rhs_norm_evaluations = 1;
+                rhs_delta.demag_rhs_norm_sum = cert_output.rhs_norm;
+                gpu_performance_note(ctx.gpu_state.performance_counters, rhs_delta);
+            }
+        }
+        return certified;
+    };
+    // HYPRE PCG iterates at least once even from a converged guess, so a refresh
+    // at an unchanged state would replace one valid solution with another. An
+    // active execution receipt requires an applied preconditioner, so it solves.
+    bool initial_guess_accepted = false;
+    if (accept_converged_initial_guess && !direct && !reset_initial_solution &&
+        !gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt)) {
+        if (!certify(true)) {
+            return false;
+        }
+        initial_guess_accepted = demag_initial_guess_is_converged(ctx, cert_output);
+    }
+    if (initial_guess_accepted) {
+        // The stored solution and its certified residual are the result.
+    } else if (direct) {
         // Pin cuDSS onto the borrowed HYPRE stream so any optional certification
         // A_par->Mult follows in-order without an extra cross-stream event.
         if (!solve_demag_cudss_direct(
@@ -566,11 +628,13 @@ bool solve_linear_system(
     int iterations = 0;
     double reported_residual = 0.0;
     bool reported_converged = false;
-    read_solver_statistics(ctx, system, iterations, reported_residual, reported_converged);
+    if (!initial_guess_accepted) {
+        read_solver_statistics(ctx, system, iterations, reported_residual, reported_converged);
+    }
 
     const bool strict_audit = demag_gpu_strict_residual_certification_requested();
     const bool solver_residual_suspicious =
-        !direct &&
+        !direct && !initial_guess_accepted &&
         (!std::isfinite(reported_residual) ||
          reported_residual < 0.0 ||
          reported_residual > ctx.demag.solver.relative_tolerance);
@@ -586,35 +650,8 @@ bool solve_linear_system(
     double absolute_residual = 0.0;
     double relative_residual = direct ? 0.0 : reported_residual;
     if (validation_needs.rhs_norm) {
-        GpuDemagResidualCertInput cert_input{};
-        cert_input.label = "GPU FEM/BEM demag";
-        cert_input.A_par = system.A_par.get();
-        cert_input.b_par = system.b_par.get();
-        cert_input.x_par = system.x_par.get();
-        cert_input.residual = system.residual.get();
-        cert_input.scratch = &workspace.validation_scratch;
-        cert_input.compute_independent_residual = validation_needs.independent_residual;
-        cert_input.rows = static_cast<int>(system.rows);
-        cert_input.stream = workspace.stream_interop.hypre_stream;
-
-        GpuDemagResidualCertOutput cert_output{};
-        const bool certified =
-            certify_gpu_hypre_demag_residual(cert_input, cert_output, error);
-        if (cert_output.control_fence_count > 0u) {
-            record_device_control_scalar_to_host(
-                ctx.transfer_audit.audit, cert_output.control_d2h_bytes);
-            GpuPerformanceCounterDelta readback_delta{};
-            readback_delta.control_fences = cert_output.control_fence_count;
-            readback_delta.control_d2h_bytes = cert_output.control_d2h_bytes;
-            gpu_performance_note(ctx.gpu_state.performance_counters, readback_delta);
-            if (std::isfinite(cert_output.rhs_norm)) {
-                GpuPerformanceCounterDelta rhs_delta{};
-                rhs_delta.demag_rhs_norm_evaluations = 1;
-                rhs_delta.demag_rhs_norm_sum = cert_output.rhs_norm;
-                gpu_performance_note(ctx.gpu_state.performance_counters, rhs_delta);
-            }
-        }
-        if (!certified) {
+        // An accepted guess was certified above and has not changed since.
+        if (!initial_guess_accepted && !certify(validation_needs.independent_residual)) {
             return false;
         }
         rhs_norm = cert_output.rhs_norm;
@@ -1215,7 +1252,8 @@ bool compute_device_demag_fem_bem_for_device_stage(
     bool has_stage_time,
     double stage_time_s,
     double step_dt_s,
-    std::string &reason)
+    std::string &reason,
+    bool accept_converged_initial_guess)
 {
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
     auto *cpu_workspace = demag_fem_bem_workspace(ctx);
@@ -1354,6 +1392,7 @@ bool compute_device_demag_fem_bem_for_device_stage(
             workspace->d_u1_solution,
             effective_reset_initial_solution,
             force_independent_certification,
+            accept_converged_initial_guess,
             stream,
             workspace->u1_iterations,
             workspace->u1_residual,
@@ -1426,7 +1465,24 @@ bool compute_device_demag_fem_bem_for_device_stage(
             return false;
         }
     }
-    if (!solve_linear_system(
+    // poisson_solution, its predictor history, and rollback resets all hold the
+    // lifted unknown w = u2 - g, which is zero on the boundary. Clear those rows
+    // anyway: the interior-only ||b||_2 leaves no tolerance for a stale value.
+    fullmag_cuda_zero_indexed_values(
+        gpu.demag_poisson.poisson_solution,
+        workspace->d_boundary_tdofs,
+        boundary_rows,
+        stream);
+    if (!cuda_ok(cudaGetLastError(), "launch Fredkin-Koehler u2 lift boundary zero", reason)) {
+        return false;
+    }
+    // Without interior rows the lifted system is identically zero and w = 0 is
+    // exact. HYPRE returns from a zero RHS without reporting convergence.
+    const bool u2_has_interior_rows = boundary_rows < scalar_rows;
+    if (!u2_has_interior_rows) {
+        workspace->u2_iterations = 0;
+        workspace->u2_residual = 0.0;
+    } else if (!solve_linear_system(
             ctx,
             *workspace,
             workspace->u2_system,
@@ -1434,6 +1490,7 @@ bool compute_device_demag_fem_bem_for_device_stage(
             gpu.demag_poisson.poisson_solution,
             effective_reset_initial_solution,
             force_independent_certification,
+            accept_converged_initial_guess,
             stream,
             workspace->u2_iterations,
             workspace->u2_residual,
@@ -1456,6 +1513,8 @@ bool compute_device_demag_fem_bem_for_device_stage(
     fullmag_cuda_fem_bem_combine_potentials(
         workspace->d_u1_solution,
         gpu.demag_poisson.poisson_solution,
+        workspace->d_boundary_global_to_row,
+        workspace->d_bem_boundary_values,
         gpu.demag_poisson.poisson_solution_full,
         scalar_rows,
         stream);
@@ -1564,6 +1623,7 @@ bool compute_device_demag_fem_bem_for_device_stage(
     (void)has_stage_time;
     (void)stage_time_s;
     (void)step_dt_s;
+    (void)accept_converged_initial_guess;
     reason = "strict FEM GPU Fredkin-Koehler requires CUDA, MFEM MPI, and hypre device support";
     return false;
 #endif
