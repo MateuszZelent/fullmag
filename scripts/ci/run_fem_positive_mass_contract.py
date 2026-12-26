@@ -593,6 +593,23 @@ def _native_rust_checks(profile: dict[str, Any]) -> list[str]:
     ]
 
 
+def _post_ctest_checks(profile: dict[str, Any]) -> list[str]:
+    """Keep independent CLI evidence when an exact Rust case fails."""
+    checks = _native_rust_checks(profile)
+    if not checks:
+        return []
+    # Toolchain, library and CPU admission remain fail-fast. Only isolated
+    # test processes can fail independently. Preserve the first nonzero code.
+    prefix = "python3 -B scripts/ci/run_exact_cargo_test.py "
+    steps = ["rust_failure=0"]
+    for command in checks:
+        if command.startswith(prefix):
+            steps.append(command + ' || { code=$?; if (( rust_failure == 0 )); then rust_failure=$code; fi; }')
+        else:
+            steps.append(command)
+    return [*steps, *_quadratic_cpu_commands(profile), 'exit "$rust_failure"']
+
+
 def _quadratic_cpu_commands(profile: dict[str, Any]) -> list[str]:
     if not profile.get("quadratic_fixtures"):
         return []
@@ -1717,8 +1734,7 @@ def _execute_contract(args: Any) -> int:
                 f'cmake --build "$FM_BUILD_DIR" --target {target_arguments} --parallel {NATIVE_BUILD_JOBS}',
                 f'export LD_LIBRARY_PATH="$FM_BUILD_DIR/backends/fem:{library_dir}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"',
                 f'ctest --test-dir "$FM_BUILD_DIR/backends/fem" --output-on-failure --verbose --no-tests=error -R {shlex.quote(test_regex)}',
-                *_native_rust_checks(profile),
-                *_quadratic_cpu_commands(profile),
+                *_post_ctest_checks(profile),
                 "",
             ]
         )

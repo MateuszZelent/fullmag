@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -130,6 +131,22 @@ class FemContractFailureReceiptTests(unittest.TestCase):
                 self.assertNotIn("cuda", cmd)
                 if cmd[cmd.index("-p") + 1] in ("fullmag-cli", "fullmag-runner"):
                     self.assertEqual(cmd[cmd.index("--features") + 1], "fem-gpu")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux CPU profile")
+    def test_independent_rust_failure_is_recorded_after_cli_without_masking_failed_admission(self):
+        profile = contract.CONTRACT_PROFILES["accepted-control-cpu"]
+        script = "\n".join(contract._post_ctest_checks(profile))
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        checks = [line for line in script.splitlines() if "run_exact_cargo_test.py" in line]
+        self.assertEqual(len(checks), sum(len(cases) for _, cases in profile["rust_targets"]))
+        self.assertTrue(all("rust_failure=$code" in line for line in checks))
+        self.assertLess(script.index(checks[-1]), script.index("run_quadratic_response.py"))
+        first, second = [line[line.index(" || "):] for line in checks[:2]]
+        for admission, expected, output in [("false", 1, ""), ("true", 7, "CLI")]:
+            commands = ["set -euo pipefail", admission, "rust_failure=0",
+                        "(exit 7)" + first, "(exit 9)" + second, "printf CLI", script.splitlines()[-1]]
+            result = subprocess.run(["bash"], input="\n".join(commands), text=True, capture_output=True)
+            self.assertEqual((result.returncode, result.stdout), (expected, output))
 
     def test_curved_solve_is_bound_to_the_same_cpu_job_and_fresh_output(self):
         for name, profile in contract.CONTRACT_PROFILES.items():

@@ -10416,11 +10416,12 @@ mod tests {
                         [4, 5, 6, 7],
                     ]),
                     element_markers: vec![1, 0],
+                    // Typed MFEM boundaries cover every one-owner face, including air.
                     facets: fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![
-                        [0, 1, 2],
-                        [4, 5, 6],
+                        [1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1],
+                        [5, 6, 7], [4, 7, 6], [4, 5, 7], [4, 6, 5],
                     ]),
-                    boundary_markers: vec![1, 99],
+                    boundary_markers: vec![1, 1, 1, 1, 99, 99, 99, 99],
                     periodic_boundary_pairs: Vec::new(),
                     periodic_node_pairs: Vec::new(),
                     per_domain_quality: std::collections::HashMap::new(),
@@ -10589,6 +10590,10 @@ mod tests {
                 unreachable!();
             };
             response.fe_order = order;
+            response.enable_demag = true;
+            response.operator.include_demag = true;
+            response.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+            response.external_field = Some([0.1, 0., 0.]);
             let mesh = &mut response.mesh;
             let mut edges = Vec::new();
             for cell in mesh.require_tet4_elements().unwrap() {
@@ -10610,6 +10615,7 @@ mod tests {
                 values = space.expand_initial(&[[1., 0., 0.]; 8]).unwrap();
                 values[space.edge_dofs[0][0] as usize] = [0., 1., 0.];
             }
+            response.equilibrium_magnetization.clone_from(&values);
             let source = study_magnetization_layout_for_plan(&plan).unwrap();
             let accepted = materialize_study_magnetization_input(&plan, &source, &values).unwrap();
             let BackendPlanIR::FemFrequencyResponse(accepted) = accepted.backend_plan else {
