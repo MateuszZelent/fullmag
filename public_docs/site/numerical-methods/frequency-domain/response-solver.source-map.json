@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/frequency-domain/response-solver.md",
-    "reviewed_revision": "99a0cbe4d00018dd2ac800bd9cb404c29a287fec",
+    "reviewed_revision": "1fb581723a5627aa8dcfd20f14e211f884c632f3",
     "source_of_truth": "/physics/foundations/llg-equation, /physics/foundations/observables"
   },
   "backend_matrix": [
