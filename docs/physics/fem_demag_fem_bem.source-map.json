@@ -287,6 +287,12 @@
       "responsibility": "Odświeżenie pól w bieżącym stanie ze zgodą na przyjęcie zbieżnego przybliżenia początkowego."
     },
     {
+      "id": "gpu-rk-demag-dispatch",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_demag_dispatch.cu",
+      "symbol": "gpu_rk_compute_demag_for_device_stage",
+      "responsibility": "Przekazanie celu solve, czasu etapu i kroku do toru FK; wywołania bez czasu etapu pozostają certyfikowanym odświeżeniem."
+    },
+    {
       "id": "gpu-fem-bem-stage",
       "path": "backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp",
       "symbol": "compute_device_demag_fem_bem_for_device_stage",

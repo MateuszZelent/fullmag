@@ -441,11 +441,54 @@ się nie zmieniają. Obowiązują też następujące reguły:
 - Pominięty solve zgłasza zero iteracji i niezależnie policzone rezyduum. Prawa
   strona, operator BEM i odzyskanie pola są wykonywane zawsze.
 - Etapy RK i minimalizatory nie przekazują tej zgody, więc hot loop nie dostaje
-  dodatkowego mnożenia ani odczytu skalarów. Przyjęte odświeżenie wykonuje jedno
+  dodatkowego mnożenia ani odczytu skalarów z tego powodu. Przyjęte odświeżenie wykonuje jedno
   mnożenie macierzy i jeden odczyt pary norm na układ, czyli tyle samo barier
   certyfikacji co wcześniej, bez iteracji PCG.
 - Zgoda jest ignorowana dla `cuDSS`, dla startu od zera i wewnątrz aktywnej
   próby recepty wykonania, ponieważ recepta wymaga wykonanego preconditionera.
+
+#### Cel solve w etapach RK i predyktor ciepłego startu (HYPRE Krylov)
+
+Dyspozytor RK (`rk_demag_dispatch.cu`) przekazuje do toru FK cel solve, czas
+etapu $t_{\mathrm{eval}}$ i krok $\Delta t$. Cel „etap RK” dostają tylko
+wywołania z czasem etapu, czyli etapy Heuna, RK4, RK23 i RK45, końcowe
+odświeżenie przyjętego kroku oraz migawka stanu. Minimalizatory bezpośrednie
+(PGBB i NCG) oraz ewaluacja pola dla transportu tunelowego korzystają z tego
+samego dyspozytora bez czasu etapu. Nie są etapami RK, więc zachowują cel
+„odświeżenie obserwabli”.
+
+| Wywołanie | Predyktor | Niezależne rezyduum po solve |
+|---|---|---|
+| etap RK i końcowe odświeżenie kroku | tak | nie, z wyjątkami podanymi niżej |
+| migawka stanu | historia zachowana, bez ekstrapolacji | tak |
+| PGBB, NCG, transport tunelowy | nie, historia unieważniona | tak |
+| start od zera wymuszony przez minimalizator | nie, historia unieważniona | tak |
+
+**Predyktor.** Przybliżeniem początkowym PCG jest ekstrapolacja liniowa
+{eq}`eq-demag-linear-predictor` z dwóch ostatnich przyjętych kroków, osobno dla
+$u_1$ i dla $w$. Obowiązują te same warunki co w torze Poissona
+({eq}`eq-demag-predictor-guards`). Jeżeli któryś nie jest spełniony, solve
+startuje z ostatniego rozwiązania. Predyktor zmienia wyłącznie punkt startu, a
+kryterium stopu pozostaje bez zmian. Dla `cuDSS` cel solve nie ma wpływu na
+obliczenia.
+
+**Historia.** Para $(u_1,w)$ jest zapisywana dopiero po przyjęciu kroku.
+Odrzucona próba unieważnia historię i wymusza start od zera w pierwszym solve
+powtórzonej próby, więc rozwiązanie z odrzuconego stanu nie wchodzi ani do
+ekstrapolacji, ani do ciepłego startu. Predyktor wraca po dwóch kolejnych
+przyjętych krokach. Zmiana stanu z zewnątrz unieważnia historię przez licznik
+`demag_predictor_invalidation_epoch`, a zmiana materiału lub pola przez
+sygnaturę operatora RK. Predyktor nie działa też wtedy, gdy prawa strona LLG
+nie dopuszcza ponownego użycia etapu FSAL (`gpu_rk_rhs_allows_fsal_k0_reuse`).
+
+**Kontrola rezyduum.** W etapie RK solve jest przyjmowany, gdy HYPRE zgłasza
+zbieżność, a rezyduum podane przez PCG w normie euklidesowej nie przekracza
+$\varepsilon_{\mathrm{rtol}}$. PCG iteruje do $0.1\,\varepsilon_{\mathrm{rtol}}$.
+Niezależne $\lVert b-Ax\rVert_2$ jest liczone dodatkowo, gdy HYPRE nie zgłasza
+zbieżności, gdy zgłoszone rezyduum jest nieskończone, ujemne lub większe od
+$\varepsilon_{\mathrm{rtol}}$, oraz pod
+`FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1`. Pominięta certyfikacja to jedno
+mnożenie macierzy i jeden odczyt 16 B na układ.
 
 #### Atomowy preflight VRAM pary `(u1, u2)`, `HypreStreamInterop` i certyfikacja `ScaledNormPair`
 
@@ -589,11 +632,8 @@ kompilacji ani dowód, że istnieje funkcja build, nie jest takim przejściem.
 - dla celu solve „etap RK” tor GPU z HYPRE Krylov przyjmuje rezyduum zgłoszone
   przez solver (norma euklidesowa, próg $0.1\,\varepsilon_{\mathrm{rtol}}$), a
   niezależne $\lVert b-Ax\rVert_2$ liczy przy odświeżaniu obserwabli, w oracle
-  walidacji i pod `FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1`. Dyspozytor RK
-  (`rk_demag_dispatch.cu`) nie przekazuje jednak celu solve do tego toru: każdy
-  etap jest traktowany jak odświeżenie obserwabli, więc jest certyfikowany
-  niezależnie, a predyktor ciepłego startu nie działa. GPU nie ma restartów z
-  bieżącego przybliżenia, które stosuje CPU;
+  walidacji i pod `FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1` (sekcja 8.5). GPU
+  nie ma restartów z bieżącego przybliżenia, które stosuje CPU;
 - granica rezyduum w normie euklidesowej nie ogranicza błędu pola w każdym
   węźle. Zgodność pola przyjętego z odświeżonym ({eq}`eq-fem-bem-refresh-accept`)
   dowodzi powtarzalności obliczenia w tym samym stanie, a nie dokładności
