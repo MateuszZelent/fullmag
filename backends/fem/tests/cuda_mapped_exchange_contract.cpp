@@ -256,6 +256,25 @@ void exercise(unsigned p, unsigned copies, bool dg0, bool second_magnet)
               "unit-sphere energy derivative disagrees with mapped fields");
     }
 
+    if (dg0 && second_magnet && copies == 1) {
+        // The legacy periodic upload accepts class moments. Mapped exchange
+        // has no periodic assembly yet and must discard the previous weights.
+        ctx.mesh.periodic_reduced_node_count = 1u;
+        error.clear();
+        check(!op.prepare(ctx, error) && error.find("nonperiodic") != std::string::npos &&
+              !op.volumes() && !op.moments() && !op.field() && !op.energies(),
+              "periodic classes must invalidate the mapped DG0 operator");
+        check(!ctx.gpu_state.device.lifecycle.initialized, "rejection changed the source GPU state");
+        ctx.mesh.periodic_reduced_node_count = 0u;
+        error.clear();
+        check(op.prepare(ctx, error), error);
+        check(read_device(op.volumes(), n) == volumes && read_device(op.moments(), n) == moments,
+              "preparing after periodic rejection changed the mapped DG0 weights");
+        check(op.upload_input(probe, error), error);
+        check(op.apply(error), error);
+        checked(cudaStreamSynchronize(nullptr));
+    }
+
     probe.pop_back();
     check(!op.upload_input(probe, error) && !op.apply(error) && !op.energies(),
           "partial input cannot reuse a previous result");
