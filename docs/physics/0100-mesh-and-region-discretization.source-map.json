@@ -1499,6 +1499,20 @@
       "symbol": "magnetic_markers",
       "responsibility": "Wybór objętości magnetycznych RF",
       "backend": "FEM CPU"
+    },
+    {
+      "id": "occ-collapsed-curve",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py",
+      "symbol": "is_collapsed_occ_curve",
+      "responsibility": "Rozpoznanie zdegenerowanego brzegu ściany",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-sphere-air",
+      "path": "packages/fullmag-py/tests/test_gmsh_quadratic.py",
+      "symbol": "test_real_occ_sphere_and_surrounding_air_share_curved_interface",
+      "responsibility": "Porównanie objętości kuli i pudełka",
+      "backend": "Python / OCC"
     }
   ],
   "public_api": {

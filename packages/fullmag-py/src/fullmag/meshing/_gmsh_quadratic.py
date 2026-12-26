@@ -51,6 +51,20 @@ def apply_occ_geometry(
     return replace(mesh, quadratic_geometry=certified)
 
 
+def is_collapsed_occ_curve(gmsh: Any, tag: int) -> bool:
+    """Distinguish a pole from a real closed curve without dropping a mesh trace."""
+    model = gmsh.model
+    length = float(model.occ.getMass(1, tag))
+    tolerance = float(gmsh.option.getNumber("Geometry.Tolerance"))
+    if not (0.0 <= length <= tolerance and np.isfinite(tolerance)):
+        return False
+    ends = model.getBoundary([(1, tag)], combined=False, oriented=False)
+    if not ends or any(dim != 0 for dim, _ in ends) or len({abs(t) for _, t in ends}) != 1:
+        return False
+    types, cells, nodes = model.mesh.getElements(1, tag)
+    return not (len(types) or len(cells) or len(nodes))
+
+
 def curved_occ_entities(gmsh: Any) -> tuple[tuple[int, int], ...]:
     """Find potentially curved CAD entities, including internal and air-only faces.
 
@@ -69,6 +83,8 @@ def curved_occ_entities(gmsh: Any) -> tuple[tuple[int, int], ...]:
             raise ValueError("No CAD faces on the OCC volumes")
         for entity in entities:
             kind = model.getType(*entity)
+            if dim == 1 and kind == "Unknown" and is_collapsed_occ_curve(gmsh, entity[1]):
+                continue
             if not kind or kind.startswith(("Discrete", "Unknown")):
                 raise ValueError(f"No CAD parameterization for entity {entity} ({kind})")
             if kind != affine:

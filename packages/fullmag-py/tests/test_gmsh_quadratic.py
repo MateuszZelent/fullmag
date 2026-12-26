@@ -120,6 +120,38 @@ class TestGmshQuadratic(unittest.TestCase):
         self.assertIsNone(occ_quadratic_candidate(gmsh, linear_mesh(), scale_to_m=1e-6))
         self.assertEqual(gmsh.order, 1)
 
+    def test_unknown_curve_requires_a_collapsed_occ_pole(self):
+        gmsh = FakeGmsh()
+        gmsh.kinds[1, 13] = "Unknown"
+        gmsh.options["Geometry.Tolerance"] = 1e-8
+        gmsh.model.occ = SimpleNamespace(getMass=Mock(return_value=4e-16))
+        original = gmsh.getBoundary
+        ends = [(0, 7), (0, 7)]
+        gmsh.getBoundary = lambda e, **kw: ends if e[0][0] == 1 else original(e, **kw)
+        gmsh.getElements = Mock(return_value=([], [], []))
+        self.assertEqual(curved_occ_entities(gmsh), ((2, 1),))
+        gmsh.model.occ.getMass.assert_called_once_with(1, 13)
+        for length in (0.25, -1.0, np.inf, np.nan):
+            gmsh.occ.getMass.return_value = length
+            with self.subTest(length=length), self.assertRaisesRegex(ValueError, "CAD"):
+                curved_occ_entities(gmsh)
+        gmsh.occ.getMass.return_value = 0.0
+        for points in ([], [(0, 7), (0, 8)]):
+            ends[:] = points
+            with self.subTest(points=points), self.assertRaisesRegex(ValueError, "CAD"):
+                curved_occ_entities(gmsh)
+        ends[:] = [(0, 7), (0, 7)]
+        gmsh.getElements.return_value = ([1], [[1]], [[7, 7]])
+        with self.assertRaisesRegex(ValueError, "CAD"):
+            curved_occ_entities(gmsh)
+        gmsh.getElements.return_value = ([], [], [])
+        gmsh.kinds[1, 13] = "Discrete curve"
+        with self.assertRaisesRegex(ValueError, "CAD"):
+            curved_occ_entities(gmsh)
+        gmsh.kinds[2, 1] = "Unknown"
+        with self.assertRaisesRegex(ValueError, "CAD"):
+            curved_occ_entities(gmsh)
+
     def test_sparse_tags_compaction_permutations_and_xyz_scale(self):
         gmsh = FakeGmsh()
         options = gmsh.options.copy()

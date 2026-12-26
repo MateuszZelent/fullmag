@@ -686,6 +686,29 @@ W Pythonie wybór $p$ realizuje `fem_magnetization_order`, a stałe pole `Zeeman
 
 Dla $F_K=h(\xi(1+0{,}8\eta),\eta,\zeta)$ dane odniesienia to $V=h^3/5$ i objętość pod maską ograniczoną do $\eta\le1/2$ równa $h^3\int_0^{1/2}(1+0{,}8\eta)(1-\eta)^2/2\,{\rm d}\eta$. Test kroku sprawdza dowód Armijo oraz zmianę stanu i energii. Wymagany jest odrębny pomiar zbieżności względem rozmiaru siatki na pełnej geometrii.
 
+#### Krzywe zredukowane do punktu w modelu CAD
+
+Biegun powierzchni obrotowej może wejść do listy brzegu ściany jako encja
+jednowymiarowa typu `Unknown`. Sam typ nie rozstrzyga o kształcie.
+Pomijamy ją tylko wtedy, gdy jednocześnie nie ma elementów liniowych
+na tej encji, końce wskazują ten sam punkt topologiczny, a długość OCC
+jest skończona i należy do przedziału od zera do `Geometry.Tolerance`.
+Porównanie odbywa się w tej samej jednostce modelu przed przeliczeniem
+na metry. Używamy nieobciążonej długości geometrycznej z
+[Gmsh, model.occ.getMass](https://gmsh.info/doc/texinfo/gmsh.html#gmsh_002fmodel_002focc_002fgetMass).
+Nieznany typ powierzchni, dyskretna krzywa, brak rozstrzygających danych
+lub dodatnia długość ponad tolerancję nadal zatrzymują budowę.
+Sfera pozostaje powierzchnią zakrzywioną. Jej trójkąty oraz czworościany
+po obu stronach interfejsu przechodzą zwykłą kontrolę.
+
+Test porównuje objętość sfery o promieniu 1 µm w sześcianie o boku
+4 µm z objętością analityczną, z tolerancją 0,01 µm³ dla magnesu
+i 10⁻¹⁰ µm³ dla całej domeny. Para przypadków ujemnych obejmuje
+rzeczywistą pętlę o wspólnych końcach oraz brak rozstrzygających danych.
+Reguła dotyczy wspólnej generacji FEM CPU i FEM GPU. Kwalifikacja
+obliczeń pozostaje odrębna. Dla FDM CPU i FDM GPU nie stosuje się tej
+reguły. Format ProblemIR, wybór rzędu i jednostki SI w Pythonie są bez zmian.
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -1539,6 +1562,8 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-local-dmi | `backends/fem/cpu/mfem/interactions/curved_dmi.hpp` | `compute_curved_dmi_field` | Trzy niezmienniki DMI i projekcja | FEM CPU | `curved_local_interactions_contract` |
 | tet10-zeeman | `backends/fem/cpu/mfem/interactions/zeeman_regional_field.cpp` | `project_mapped_field` | Projekcja pola regionalnego na rzeczywistych współrzędnych | FEM CPU | `curved_exchange_zeeman_step_and_projection` |
 | tet10-rf-mask | `crates/fullmag-runner/src/frequency_response/open_p2.rs` | `magnetic_markers` | Wybór objętości magnetycznych RF | FEM CPU | `mapped_rf_excludes_conductor_cells_from_mass_and_drive` |
+| occ-collapsed-curve | `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `is_collapsed_occ_curve` | Rozpoznanie zdegenerowanego brzegu ściany | Python / OCC | `test_unknown_curve_requires_a_collapsed_occ_pole` |
+| occ-sphere-air | `packages/fullmag-py/tests/test_gmsh_quadratic.py` | `test_real_occ_sphere_and_surrounding_air_share_curved_interface` | Porównanie objętości kuli i pudełka | Python / OCC | `test_real_occ_sphere_and_surrounding_air_share_curved_interface` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |
