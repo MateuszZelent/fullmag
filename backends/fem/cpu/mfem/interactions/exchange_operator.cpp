@@ -863,6 +863,38 @@ bool initialize_exchange_operator_mfem(
             }
         }
     }
+    if (curved) {
+        // Check the actual assembled measure before publishing inverse
+        // weights. A positive subnormal row can still overflow on inversion.
+        const auto *inverse = inv_lumped_mass->HostRead();
+        mass_form->Mult(*mass_ones, *exchange_tmp_vec);
+        const auto *moment = exchange_tmp_vec->HostRead();
+        const auto &runtime = ctx.material_fields.runtime;
+        const bool dg0 = runtime && runtime->has_elementwise_ms();
+        const auto dg0_moments = dg0 ? runtime->ms_weighted_nodal_mass() : std::vector<double>{};
+        if (dg0 && dg0_moments.size() != integration_weights.size()) {
+            error = "Curved exchange and DG0 mass have different control layouts";
+            return false;
+        }
+        for (size_t i = 0; i < integration_weights.size(); ++i) {
+            const bool active = ctx.mesh.magnetic_node_mask[i] != 0;
+            if (!std::isfinite(inverse[i]) || (active && !(inverse[i] > 0.)) ||
+                !std::isfinite(moment[i]) || moment[i] < 0. ||
+                (active && !ctx.material_fields.allow_zero_ms && !(moment[i] > 0.)) ||
+                (!active && moment[i] != 0.)) {
+                error = "Invalid curved volume or magnetic mass at control " + std::to_string(i);
+                return false;
+            }
+            // The analytic determinant moments and the MFEM weighted mass
+            // are independent calculations of the same DG0 row integral.
+            if (dg0 && (!std::isfinite(dg0_moments[i]) ||
+                std::abs(dg0_moments[i] - moment[i]) >
+                    1.e-9 * std::max(std::abs(dg0_moments[i]), moment[i]))) {
+                error = "Inconsistent mapped DG0 magnetic mass at control " + std::to_string(i);
+                return false;
+            }
+        }
+    }
     node_volumes = integration_weights;
 
     const bool has_nonzero_lumped_mass = std::any_of(

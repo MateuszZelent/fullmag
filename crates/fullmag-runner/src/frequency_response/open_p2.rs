@@ -55,8 +55,68 @@ pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
     None
 }
 
+// A conductor can have a positive canonical marker and even share every
+// vertex with magnetic cells. Select elements before compacting controls.
+fn magnetic_markers(plan: &Plan) -> Option<std::borrow::Cow<'_, [u32]>> {
+    use fullmag_ir::{FemMeshPartRole, FemMeshPartSelector as Selector};
+    use std::borrow::Cow;
+    let markers = &plan.mesh.element_markers;
+    if markers.len() != plan.mesh.cell_count() {
+        return None;
+    }
+    if plan.mesh.quadratic_geometry.is_none() {
+        return Some(Cow::Borrowed(markers));
+    }
+    let mut explicit = false;
+    for part in &plan.mesh_parts {
+        if part.role != FemMeshPartRole::MagneticObject {
+            continue;
+        }
+        explicit = true;
+        match &part.element_selector {
+            Selector::ElementRange { start, count } => {
+                let end = (*start as usize).checked_add(*count as usize)?;
+                if *count == 0 || end > markers.len() {
+                    return None;
+                }
+            }
+            Selector::ElementMarkerSet { markers: ids } => {
+                if ids.is_empty() || ids.iter().any(|id| *id == 0 || !markers.contains(id)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let Some(mask) = super::frequency_response_magnetic_element_mask(plan) else {
+        return (!explicit).then_some(Cow::Borrowed(markers.as_slice()));
+    };
+    if mask.len() != markers.len() || mask.iter().zip(markers).any(|(&on, &m)| on && m == 0) {
+        return None;
+    }
+    if mask.iter().zip(markers).all(|(&on, &m)| on == (m != 0)) {
+        return Some(Cow::Borrowed(markers));
+    }
+    Some(Cow::Owned(mask.iter().zip(markers)
+        .map(|(&on, &m)| if on { m } else { 0 })
+        .collect()))
+}
+
 pub(super) fn active(plan: &Plan) -> Option<Vec<usize>> {
-    let space = crate::native_fem::p2_magnetization_space(&plan.mesh).ok()?;
+    let markers = magnetic_markers(plan)?;
+    let mut space = crate::native_fem::p2_magnetization_space(&plan.mesh).ok()?;
+    if let std::borrow::Cow::Owned(selected) = markers {
+        space.active.fill(false);
+        let cells = plan.mesh.require_tet4_elements().ok()?;
+        for ((cell, edges), marker) in cells.iter().zip(&space.edge_dofs).zip(selected) {
+            if marker == 0 {
+                continue;
+            }
+            for &id in cell.iter().chain(edges) {
+                *space.active.get_mut(id as usize)? = true;
+            }
+        }
+    }
     space.validate_state(&plan.equilibrium_magnetization).ok()?;
     let ids: Vec<_> = space.active.iter().enumerate()
         .filter_map(|(i, &enabled)| enabled.then_some(i)).collect();
@@ -159,6 +219,9 @@ mod native {
         }
         let mut packed = PackedNativeMesh::new(&plan.mesh);
         packed.normalize_v3_one_owner_material_interfaces(&plan.mesh);
+        if let std::borrow::Cow::Owned(selected) = super::magnetic_markers(plan)? {
+            packed.replace_cell_markers(&selected);
+        }
         let desc = packed.descriptor(&plan.mesh);
         let compact: Vec<u64> = magnetic.iter().map(|&i| i as u64).collect();
         let a = if plan.enable_exchange { plan.material.exchange_stiffness } else { 0. };

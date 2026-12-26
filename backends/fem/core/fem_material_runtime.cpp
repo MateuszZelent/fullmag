@@ -118,7 +118,8 @@ bool build_mixed_realization_from_context(
     const Context &ctx,
     std::vector<MixedP1ElementMaterialTopology> &topology,
     std::vector<std::size_t> &active,
-    std::string &error)
+    std::string &error,
+    std::vector<std::array<double, 20>> *determinants = nullptr)
 {
     if (ctx.mesh.cell_types.size() != static_cast<std::size_t>(ctx.mesh.n_elements) ||
         ctx.mesh.cell_offsets.size() != static_cast<std::size_t>(ctx.mesh.n_elements) + 1u ||
@@ -168,7 +169,8 @@ bool build_mixed_realization_from_context(
         MixedP1ElementMaterialTopology entry{};
         if (!ctx.mesh.geometry_edges.empty()) {
             std::array<double, 16> mass;
-            if (!quadratic_tet_p1_mass(ctx.mesh, element, mass, error)) {
+            auto *det = is_magnetic && determinants ? &determinants->emplace_back() : nullptr;
+            if (!quadratic_tet_p1_mass(ctx.mesh, element, mass, error, det)) {
                 error = "Curved P1 mass at element " + std::to_string(element) + ": " + error;
                 return false;
             }
@@ -340,7 +342,16 @@ bool initialize_material_runtime(Context &ctx, std::string &error) {
         // Mapped Tet4 and mixed DG0 require full moments, not equal vertex shares.
         std::vector<MixedP1ElementMaterialTopology> topology;
         std::vector<std::size_t> active;
-        if (!build_mixed_realization_from_context(ctx, topology, active, error)) {
+        std::vector<std::array<double, 20>> determinants;
+        const bool local = !ctx.mesh.geometry_edges.empty() &&
+            !ctx.material_fields.Ms_element_field.empty() &&
+            (ctx.anisotropy.uniaxial_enabled || ctx.anisotropy.cubic_enabled);
+        if (local) {
+            determinants.reserve(std::count_if(ctx.mesh.magnetic_element_mask.begin(),
+                ctx.mesh.magnetic_element_mask.end(), [](auto flag) { return flag != 0; }));
+        }
+        if (!build_mixed_realization_from_context(
+                ctx, topology, active, error, local ? &determinants : nullptr)) {
             return false;
         }
         FemMaterialRuntimeAdapter adapter(P1TetrahedralMaterialRealization(
@@ -354,7 +365,8 @@ bool initialize_material_runtime(Context &ctx, std::string &error) {
             material_values(
                 ctx.material_fields.A_field,
                 ctx.material_fields.A_element_field,
-                ctx.material_fields.material.exchange_stiffness)));
+                ctx.material_fields.material.exchange_stiffness),
+            std::move(determinants)));
         ctx.material_fields.runtime.emplace(std::move(adapter));
         return true;
     } catch (const std::exception &exception) {

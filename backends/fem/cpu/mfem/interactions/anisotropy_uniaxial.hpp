@@ -22,9 +22,9 @@ class P1TetrahedralMaterialRealization;
  *
  *   H_ani = [2 Ku1/(mu0 Ms) (m.u) + 4 Ku2/(mu0 Ms) (m.u)^3] u.
  *
- * The returned energy is integrated with the current nodal lumped-mass weights
- * and reported in joules. Nonmagnetic nodes are left at zero. The module does
- * not assemble MFEM operators, apply gamma_mu0, or handle cubic anisotropy.
+ * Mapped P1 cells with DG0 Ms integrate energy and its derivative by
+ * quadrature, followed by a lumped Ms-weighted projection. The nodal branch
+ * uses lumped energy weights. Energy is in J and air nodes have zero field.
  * It also does not validate cubic axes or compute cubic H_eff.
  */
 void compute_uniaxial_anisotropy_field(

@@ -93,7 +93,8 @@ public:
         std::vector<MixedP1ElementMaterialTopology> elements,
         std::vector<std::size_t> active_element_ordinals,
         MaterialCoefficientValues ms,
-        MaterialCoefficientValues a);
+        MaterialCoefficientValues a,
+        std::vector<std::array<double, 20>> active_determinants = {});
 
     std::size_t node_count() const noexcept;
     std::size_t element_count() const noexcept;
@@ -144,6 +145,11 @@ public:
     // Versioned digest of topology, active scope, location tags, and values.
     std::uint64_t material_realization_hash() const noexcept;
 
+    // Cubic Bernstein coefficients of det J (SI) in active-ordinal order.
+    // Present only when a curved DG0 anisotropy operator requires them.
+    const std::vector<std::array<double, 20>> &active_determinants() const noexcept {
+        return active_determinants_;
+    }
     bool has_mixed_topology() const noexcept;
     const MixedP1ElementMaterialTopology &mixed_element_topology(std::size_t element_ordinal) const;
     std::vector<double> ms_weighted_nodal_mass() const;
@@ -157,6 +163,7 @@ private:
     std::size_t node_count_ = 0;
     std::vector<P1TetrahedronMaterialTopology> elements_;
     std::vector<MixedP1ElementMaterialTopology> mixed_elements_;
+    std::vector<std::array<double, 20>> active_determinants_;
     bool is_mixed_ = false;
     std::vector<std::size_t> active_element_ordinals_;
     bool active_element_ordinals_sorted_ = true;

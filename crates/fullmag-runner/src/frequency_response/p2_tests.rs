@@ -43,6 +43,72 @@ fn p2_rejects_vertex_only_equilibrium_gpu_and_nonuniform_exchange() {
 
 #[cfg(feature = "fem-gpu")]
 #[test]
+fn mapped_rf_excludes_conductor_cells_from_mass_and_drive() {
+    use fullmag_ir::{FemMeshPartIR, FemMeshPartRole, FemMeshPartSelector as Selector};
+    let mut plan = one_tet();
+    let h = plan.mesh.nodes[1][0];
+    plan.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
+    plan.mesh.nodes.push([0., 0., -h]);
+    plan.mesh.set_tet4_cells(vec![[0,1,2,3], [0,2,1,4]]);
+    plan.mesh.element_markers = vec![1, 2];
+    plan.mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![
+        [0,1,3], [0,3,2], [1,2,3], [0,2,4], [0,4,1], [2,1,4],
+    ]);
+    plan.mesh.boundary_markers = vec![1; 6];
+    plan.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: vec![[0,1],[0,2],[0,3],[0,4],[1,2],[1,3],[1,4],[2,3],[2,4]],
+        points_m: vec![
+            [0.5*h,0.,0.],[0.,0.5*h,0.],[0.,0.,0.5*h],[0.,0.,-0.5*h],
+            [0.7*h,0.5*h,0.],[0.5*h,0.,0.5*h],[0.5*h,0.,-0.5*h],
+            [0.,0.5*h,0.5*h],[0.,0.5*h,-0.5*h],
+        ],
+    });
+    let part = |name: &str, role, marker| FemMeshPartIR {
+        id: name.into(),
+        label: name.into(),
+        role,
+        object_id: Some(name.into()),
+        geometry_id: None,
+        material_id: None,
+        element_selector: Selector::ElementMarkerSet { markers: vec![marker] },
+        boundary_face_selector: Selector::BoundaryFaceRange { start: 0, count: 0 },
+        node_selector: Selector::NodeRange { start: 0, count: 0 },
+        boundary_face_indices: vec![],
+        node_indices: vec![],
+        facet_global_ordinals: vec![],
+        bounds_min: None,
+        bounds_max: None,
+        parent_id: None,
+    };
+    plan.mesh_parts = vec![
+        part("magnet", FemMeshPartRole::MagneticObject, 1),
+        part("spacer", FemMeshPartRole::Conductor, 2),
+    ];
+    let p2 = crate::native_fem::p2_magnetization_space(&plan.mesh).unwrap();
+    for order in [1,2] {
+        plan.fe_order = order;
+        let n = if order == 1 { 5 } else { 14 };
+        let mut state = vec![[0.;3]; n];
+        state[..4].fill([0.,0.,1.]);
+        if order == 2 {
+            for id in p2.edge_dofs[0] {
+                state[id as usize] = [0.,0.,1.];
+            }
+        }
+        plan.equilibrium_magnetization = state;
+        let op = super::build_native_production_cpu_payload(&plan).expect("mapped magnetic subset");
+        let volumes = op.observable_node_volumes_m3.as_ref().unwrap();
+        assert_eq!(volumes.len(), if order == 1 { 4 } else { 10 });
+        assert!((volumes.iter().sum::<f64>() / h.powi(3) - 0.2).abs() < 1e-13);
+        assert!((op.field_norm_sq_a2_m.unwrap() / (h.powi(3)*op.drive_norm.powi(2)) - 0.2).abs() < 1e-13);
+        let mut invalid = plan.clone();
+        invalid.mesh_parts[0].element_selector = Selector::ElementRange { start: 1, count: 4 };
+        assert!(super::build_native_production_cpu_payload(&invalid).is_none());
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
 fn curved_rf_p1_and_p2_preserve_native_weights() {
     for order in [1, 2] {
         let mut p = one_tet();

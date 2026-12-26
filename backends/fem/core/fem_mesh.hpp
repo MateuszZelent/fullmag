@@ -86,7 +86,8 @@ bool validate_quadratic_geometry(const FemMeshRuntimeState &source, std::string 
 
 // Consistent row-major P1 mass on a validated quadratic tetrahedron, in m^3.
 bool quadratic_tet_p1_mass(const FemMeshRuntimeState &source, std::size_t element,
-                           std::array<double, 16> &mass, std::string &error);
+                           std::array<double, 16> &mass, std::string &error,
+                           std::array<double, 20> *determinant = nullptr);
 
 // Lookup by global endpoints. Returns geometry_edges.size()/2 if absent.
 std::size_t geometry_edge_index(const FemMeshRuntimeState &source, uint32_t a, uint32_t b);

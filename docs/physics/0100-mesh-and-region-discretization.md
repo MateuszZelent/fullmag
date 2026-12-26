@@ -477,6 +477,215 @@ Test analityczny wykorzystuje mapę $F(\xi,\eta',\zeta)=(\xi(1+a\eta'),\eta',\ze
 
 Niezależna kontrola obliczeniowa w NumPy 1.26.3 dla tego przypadku i komórki powietrza odbitej względem $z=0$ dała $u^\top K u=0{,}40000000000000085\,\mathrm{A^2 m}$ dla potencjału P2, gdzie $K$ oznacza część objętościową macierzy $A$. Maksymalny błąd odzyskanego pola na kontrolach magnetycznych P1 i P2 wyniósł odpowiednio $1{,}34\cdot10^{-15}$ i $1{,}45\cdot10^{-15}\,\mathrm{A/m}$ po zaokrągleniu w górę. Dla $\beta=1\,\mathrm{m^{-1}}$, środka $(0{,}5,0{,}5,0)\,\mathrm m$ i promienia otoczki Bernsteina najmniejsza wartość własna $A-D$ przekroczyła $0{,}39\,\mathrm m$ dla potencjału P1 oraz $0{,}127\,\mathrm m$ dla potencjału P2. Ten test wzorów nie zastępuje testu kodu MFEM.
 
+### Anizotropia i DMI w komórce o zakrzywionej geometrii
+
+Zakres obejmuje operator FEM CPU, pole magnetyzacji P1 na odwzorowaniu
+kwadratowym z {eq}`eq-tet10-map`, stałe materiałowe skalarne lub P1
+i magnetyzację nasycenia DG0. Współczynniki $K$ i $D$ zachowują
+dotychczasowe lokalizacje. DG0 dotyczy $M_s$ i ewentualnie wymiany $A$.
+Nie powstają nowe parametry Pythona. Geometria z `MeshIR.quadratic_geometry`,
+`fe_order` i `Ms_element_field` pełnią niezależne role. O wyborze oddziaływań
+decyduje jawny zestaw wyrazów energii.
+
+Na elemencie magnetycznym interpolujemy
+$\mathbf m=\sum_i\lambda_i\mathbf m_i$, bez normalizacji w punkcie
+kwadratury. Wzory dla anizotropii o zadanych osiach jednostkowych
+$\mathbf u,\mathbf c_a$ obejmują drugi wyraz jednoosiowy i wszystkie
+trzy wyrazy kubiczne. Osie $\mathbf c_1,\mathbf c_2$ są ortogonalne,
+$\mathbf c_3=\mathbf c_1\times\mathbf c_2$. Dla
+$q=\mathbf m\cdot\mathbf u$, $t_a=\mathbf m\cdot\mathbf c_a$ mamy
+
+```{math}
+:label: eq-tet10-local-anisotropy
+
+f_u=-K_{u1}q^2-K_{u2}q^4,\qquad
+S=t_1^2t_2^2+t_2^2t_3^2+t_1^2t_3^2,\qquad
+f_c=K_{c1}S+K_{c2}t_1^2t_2^2t_3^2+K_{c3}S^2 .
+```
+
+Dla osi zmiennych kierunek łatwy jest dyrektorem. Interpolujemy energie
+$\sum_i\lambda_i f_u(\mathbf m,\mathbf u_i,K_{u1,i},K_{u2,i})$.
+Dzięki temu odwrócenie zwrotu dowolnej osi węzłowej nie zmienia energii
+ani pola. Dla stałej osi definicja jest równoważna interpolacji $K$.
+Funkcja energii, pochodna kierunkowa i pole pochodzą z jednego wzoru
+na pierwszą wariację. Przy permutacji cyklicznej $(a,b,c)$ zachodzi
+
+```{math}
+:label: eq-tet10-local-derivative
+
+\frac{\partial f_u}{\partial\mathbf m}
+=-(2K_{u1}q+4K_{u2}q^3)\mathbf u,\qquad
+\frac{\partial f_c}{\partial t_a}
+=2t_a\left[(K_{c1}+2K_{c3}S)(t_b^2+t_c^2)+K_{c2}t_b^2t_c^2\right].
+```
+
+Zachowujemy 20 współczynników Bernsteina wyznacznika z walidacji
+każdej aktywnej komórki z $M_s$ DG0 i włączoną anizotropią.
+Nie rekonstruujemy ich z sum wierszy
+ani objętości. Po uwzględnieniu $\det J$ stopnie wielomianów dla
+$f_u$ oraz $f_c$ nie przekraczają odpowiednio 8 i 12, również przy
+wstawieniu wariacji P1. Dla reguły z {eq}`eq-tet10-magnetic-duffy` wybieramy
+odpowiednio $n=6$ i $n=8$. Tę samą regułę stosujemy w pochodnych.
+
+Przyrost energii jednoosiowej liczymy z pochodnej po cięciwie
+$\mathbf p=\mathbf m_1-\mathbf m_0$. Ponieważ $f_u$ jest wielomianem
+stopnia najwyżej czwartego, całkę po parametrze cięciwy oblicza dokładnie
+dwupunktowa reguła Gaussa. Unikamy odejmowania całkowitych energii.
+
+```{math}
+:label: eq-tet10-local-chord
+
+\Delta E_u=\tfrac12\sum_{s=\pm1}
+E'_u[\mathbf m_0+t_s\mathbf p](\mathbf p),
+\qquad t_s=\tfrac12+\tfrac{s}{\sqrt{12}}.
+```
+
+Lokalna skala błędu zaokrągleń obejmuje sumę dodatnich wkładów przed
+redukcją kierunkową. Dla każdej pozycji cięciwy przyjmujemy
+$Q=\sum_i\lambda_i\|\mathbf m_i(t_s)\|_1$,
+$P=\sum_i\lambda_i\|\mathbf p_i\|_1$,
+$L_j=\sum_i\lambda_i |K_{uj,i}|$.
+Całka z $P(2L_1Q+4L_2Q^3)$ uśredniona po obu pozycjach daje
+skalę $B$ w dżulach. Dla $N=2\,n^3 N_{\rm mag}$ wkładów,
+$\eta=1024\,\epsilon_{64}+N\epsilon_{\rm ld}<1$ przyjmujemy
+oszacowanie $B\eta/(1-\eta)+1024N\,\mathrm{denorm}_{\min,64}$
+zaokrąglone w górę, gdzie ostatni składnik jest wyrażony w dżulach.
+$\epsilon_{64}$ i $\epsilon_{\rm ld}$ oznaczają precyzję maszynową
+obliczeń lokalnych oraz redukcji. Dla $\eta\ge1$ zwracamy nieskończoność.
+Jest to oszacowanie dla pojedynczego wyrazu lokalnego w arytmetyce
+o skończonym zakresie. Nie stanowi kwalifikacji całej reguły Armijo.
+
+DMI korzysta z istniejących jąder pierwszej wariacji i fizycznego
+gradientu w każdej pozycji kwadratury. Dla
+$\mathbf d=\sum_i\lambda_i D_i\mathbf n_i$ oraz $G_{ab}=\partial_b m_a$
+obliczamy
+
+```{math}
+:label: eq-tet10-local-dmi
+
+\begin{aligned}
+ f_b &=D_b\mathbf m\cdot(\nabla\times\mathbf m),\\
+ f_s &= (\mathbf m\cdot\mathbf d)\operatorname{tr}G
+        - \sum_{ab}m_b d_a G_{ab},\\
+ f_r &=D_r(m_z G_{xx}-m_x G_{zx}+m_x G_{yy}-m_y G_{xy}).
+\end{aligned}
+```
+
+W $f_s$ kierunek $\mathbf n_i$ jest parametrem materiału. Krzywizna
+nie wyznacza samodzielnie normalnej DMI. Ani $D_i$ ani $\mathbf n_i$ nie
+podlegają różniczkowaniu względem $\mathbf m$. W wariancie objętościowym
+stosujemy interpolację P1 dla $D_b$. Obecność jednego gradientu powoduje
+skrócenie mianownika $\det J$ z miarą objętości. Pozostaje wielomian
+stopnia co najwyżej $1+1+2=4$, gdzie ostatni składnik wynika z dopełnień
+algebraicznych jakobianu. Stosujemy $n=4$. Dla każdej energii
+$E=\sum_e\int_{\hat T} f\,\det J\,\mathrm d\hat V$ używamy
+
+```{math}
+:label: eq-tet10-local-field
+
+\mathbf r_i=\frac{\partial E}{\partial\mathbf m_i},\qquad
+E'[\mathbf p]=\sum_i\mathbf p_i\cdot\mathbf r_i,\qquad
+\mathbf H_i=-\frac{\mathbf r_i}{\mu_0 W_i},\qquad
+W_i=\sum_{e\ni i}M_{s,e}w_{ei}.
+```
+
+Do $W_i$ wliczamy elementy magnetyczne, wagi pochodzą z
+{eq}`eq-tet10-dg0-projection`. Węzły wyłącznie powietrzne mają zerowe pole.
+Dla wszystkich trzech gęstości DMI energia jest jednorodna stopnia
+drugiego, więc $E=\frac12\sum_i\mathbf m_i\cdot\mathbf r_i$.
+
+| Symbol | Znaczenie | SI |
+|---|---|---|
+| $\mathbf u_i,\mathbf c_a,\mathbf n_i,\mathbf p_i,q,t_a,S$ | Osie materiału, normalna DMI, kierunek wariacji, projekcje i wielomian | $1$ |
+| $K_{u1},K_{u2},K_{c1},K_{c2},K_{c3},f_u,f_c,f_b,f_s,f_r$ | Stałe anizotropii i objętościowe gęstości energii | $\mathrm{J\,m^{-3}}$ |
+| $\mathbf d,D_i,D_b,D_r$ | Wektor oraz współczynniki DMI | $\mathrm{J\,m^{-2}}$ |
+| $G_{ab}$ | Pochodna magnetyzacji zredukowanej | $\mathrm{m^{-1}}$ |
+| $\mathbf r_i,E,E'[\mathbf p]$ | Wariacja węzłowa, energia i pochodna kierunkowa | $\mathrm{J}$ |
+| $W_i,\mathbf H_i$ | Skupiona masa materiałowa i pole efektywne | $\mathrm{A\,m^2}$, $\mathrm{A\,m^{-1}}$ |
+
+Testy operatorów obejmują zamknięte całki dla odkształcenia
+$h(x(1+0.8y),y,z)$, zgodność pochodnej z pracą pola i różnicą
+centralną, oś o odwróconym zwrocie, zerowe pole w powietrzu oraz zmianę
+$M_s$ przy ustalonej energii. Wykonanie wymaga kompilacji z MFEM.
+Testy dotyczą operatorów na FEM CPU w trybie masy skupionej.
+Nie rozszerzają dopuszczenia relaksacji, przyrostów Armijo, odpowiedzi RF,
+pola P2, GPU lub innych rodzin elementów. FDM CPU i FDM GPU pozostają
+poza tym odwzorowaniem.
+
+### Pole zewnętrzne i wybór objętości magnetycznej w RF
+
+Dla pola zewnętrznego stosujemy miary z równań {eq}`eq-tet10-magnetic-mass` i {eq}`eq-tet10-magnetic-stiffness`. Docelowy kontrakt oddziela rząd odwzorowania od rzędu magnetyzacji. Testy poniżej dotyczą lokalnych operatorów. Ustawienie globalnej dostępności Solve pozostaje oddzielną decyzją po kwalifikacji wykonania.
+
+#### Miary używane przez relaksację i odpowiedź wymuszoną
+
+Wspólna siatka obejmuje magnesy i pozostałe domeny. Niech $\mathcal M$ będzie zbiorem komórek magnetycznych wynikającym z przypisania fizyki. Na wspólnej granicy aktywujemy te współczynniki, które należą do co najmniej jednej komórki z $\mathcal M$. Sam dodatni numer domeny nie wystarcza do przypisania jej magnetyzacji. Gdy dostępna jest jawna selekcja objętości magnetycznych RF, adapter ogranicza składanie do tej selekcji i zachowuje wszystkie węzły geometrii dla potencjału.
+
+Niech $\widehat K$ będzie jednostkowym czworościanem odniesienia, $F_K$ wspólną mapą Lagrange’a drugiego stopnia, $J_K=\partial_{\hat x}F_K$, $d_K=\det J_K>0$. Zapis $Q_K$ oznacza dodatnią sumę kwadraturową na $\widehat K$. Dla magnetyzacji używamy funkcji $\widehat B_i$ liniowych lub kwadratowych Bernsteina, nieujemnych i sumujących się do jedności. Współczynnik na krawędzi w bazie Bernsteina jest wartością kontrolną. Pozycja geometryczna na krawędzi pochodzi z mapy Lagrange’a.
+
+```{math}
+:label: curved-tet-magnetic-measures
+
+\begin{aligned}
+g_i&=J_K^{-T}\widehat\nabla\widehat B_i,\qquad
+V_i=\sum_{K\in\mathcal M}Q_K[\widehat B_i d_K],\qquad
+V_m=\sum_i V_i,\\
+S_{ij}&=\sum_{K\in\mathcal M}Q_K[g_i^\top A_K g_j\,d_K],\qquad
+W_{ij}=\sum_{K\in\mathcal M}Q_K[\widehat B_i\widehat B_jM_s d_K],\\
+E_{\rm ex}&=\sum_{ij}S_{ij}\mathbf m_i\cdot\mathbf m_j,\qquad
+\mathbf H_{{\rm ex},i}=-\frac{2}{\mu_0 W_i}\sum_j S_{ij}\mathbf m_j,\\
+E_{\rm Z}&=-\mu_0\sum_i W_i\mathbf m_i\cdot\mathbf H_i,\qquad
+N_{\rm RF}=\sum_i V_i\left|\mathbf h_{\omega,i}\right|^2 .
+\end{aligned}
+```
+
+Dla masy skupionej $W_i=M_{s,i}V_i$ w konwencji materiału jednorodnego lub określonego na współczynnikach. Przy skokowych danych komórkowych DG0 korzystamy z $W_i=\sum_j W_{ij}$. Dzielimy tylko dla aktywnych współczynników z dodatnią wagą. Dla masy zgodnej operator $W$ zastępuje diagonalę przy obliczaniu pola wymiany. Normalizacja RF zawiera pełny zespolony wektor pobudzenia wraz ze składową podłużną. Operator RF dla jednorodnego materiału wymaga dokładnie tych samych $V_i$ co relaksacja. Odtwarzanie objętości przez odwrócenie skali ma niepotrzebny błąd zaokrąglenia.
+
+Przy $p\in\{1,2\}$ wielomiany $\widehat B_i d_K$ mają stopień do $p+3$. Dla macierzy masy geometrycznej stopień wynosi do $2p+3$, a dla interpolacji $M_s$ tego samego rzędu do $3p+3$. Reguła Duffy’ego z $n$ punktami Gaussa na oś jest dokładna do $2n-3$. Wymiana ma na ogół całkę wymierną. Dla niej stosujemy porównanie kolejnych macierzy lokalnych z noty o zakrzywionym operatorze Poissona i zatrzymujemy montaż przy braku zbieżności.
+
+#### Projekcja pola regionalnego
+
+Niech $\mathcal R\subseteq\mathcal M$ oznacza wybrane komórki. Profil przestrzenny $s(x)$ obliczamy we współrzędnych fizycznych. Dla skokowego $M_s$ przyjmujemy $a_K=M_{s,K}$, a dla konwencji węzłowej $a_K=1$. Podczas projekcji i całkowania energii używamy tej samej miary.
+
+```{math}
+:label: curved-tet-regional-drive
+
+\begin{aligned}
+R_i&=\sum_{K\in\mathcal R}Q_K[a_K\widehat B_i\,s(F_K)\,d_K],\qquad
+L_i=\sum_{K\in\mathcal M}Q_K[a_K\widehat B_i d_K],\\
+\mathbf H_{{\rm drive},i}(t)
+&=\frac{B_0}{\mu_0}\,\mathbf e\,f(t)\frac{R_i}{L_i}.
+\end{aligned}
+```
+
+Dla $L_i=0$ wkład wynosi zero. W zgodnej projekcji materiału DG0 rozwiązujemy $W\mathbf r=\mathbf R$ na aktywnych stopniach swobody i używamy $r_i$ w miejsce ilorazu. Dla profilu jednostkowego na całej objętości magnetycznej pole jest stałe na wszystkich aktywnych współczynnikach. Miara na styku o dwóch wartościach $M_s$ uwzględnia oba materiały w mianowniku i tylko wybrane w liczniku.
+
+Podział przy przecięciu maski wykonujemy na czworościanie odniesienia. Dla każdego podobszaru obraz mieści się w otoczce wypukłej czterech odwzorowanych narożników $x_i$ i sześciu punktów kontrolnych Bernsteina $2F_K((\hat x_i+\hat x_j)/2)-(x_i+x_j)/2$. Do klasyfikacji masek stosujemy tę otoczkę. Jej wyznaczenie jedynie z wierzchołków może pominąć krzywiznę. W podobszarze $T$ dodatkowo mnożymy wagi przez wartość bezwzględną wyznacznika afinicznego odwzorowania z $\widehat K$ do $T$. Funkcje bazowe i jakobian geometrii nadal pochodzą z oryginalnego elementu. Dla gładkich profili sprawdzamy zmianę momentów przy zwiększeniu rzędu, a dla komórek przeciętych stosujemy lokalne kryterium $10^{-6}$ objętości elementu i limit głębokości 10. Te kryteria są diagnostyką kwadratury. Nie wyznaczają certyfikowanej globalnej granicy błędu nieciągłej maski. Przy braku rozstrzygnięcia trzeba zagęścić siatkę lub rozdzielić maskę w geometrii.
+
+| Symbol | Znaczenie | Jednostka SI |
+|---|---|---|
+| $\widehat B_i,\hat x,\widehat\nabla,\mathbf m_i,\mathbf e,s,f,Q_K,p,n$ | funkcje i punkty odniesienia, gradient odniesienia, magnetyzacja znormalizowana, kierunek, profile, kwadratura i rzędy | $1$ |
+| $F_K,J_K,x_i$ | mapa, jej pochodna i położenie fizyczne | $\mathrm m$ |
+| $g_i$ | gradient fizyczny | $\mathrm{m^{-1}}$ |
+| $V_i,V_m,d_K$ | udział objętościowy współczynnika, objętość magnetyczna i jakobian objętości | $\mathrm{m^3}$ |
+| $M_s,\mathbf H_i,\mathbf H_{{\rm ex},i},\mathbf H_{{\rm drive},i},\mathbf h_{\omega,i}$ | magnetyzacja nasycenia i pola | $\mathrm{A/m}$ |
+| $W_i,W_{ij}$ | moment magnetyczny, waga i składnik macierzy | $\mathrm{A\,m^2}$ |
+| $a_K,R_i,L_i$ | waga materiału i momenty projekcji | odpowiednio $1,\mathrm{m^3},\mathrm{m^3}$ albo $\mathrm{A/m},\mathrm{A\,m^2},\mathrm{A\,m^2}$ |
+| $A_K,S_{ij},E_{\rm ex},E_{\rm Z}$ | współczynnik wymiany, macierz sztywności, energie | $\mathrm{J/m}$ dla $A_K$, pozostałe $\mathrm J$ |
+| $B_0,\mu_0,t,\omega$ | amplituda indukcji, przenikalność, czas i częstość kątowa | $\mathrm T,\mathrm{N/A^2},\mathrm s,\mathrm{rad/s}$ |
+| $N_{\rm RF}$ | kwadrat normy przestrzennej pola RF | $\mathrm{A^2 m}$ |
+
+#### Python, ProblemIR i zakres
+
+W Pythonie wybór $p$ realizuje `fem_magnetization_order`, a stałe pole `Zeeman(B=...)` w teslach. Plan przekazuje rząd przez `fe_order`, pole przez `external_field` w A/m, krzywiznę przez `mesh.quadratic_geometry`, a przypisania domen przez `mesh_parts`. Nie dodajemy parametrów publicznych ani nowego kontraktu ABI. Próba operatorów wymuszonej odpowiedzi dla zakrzywionych elementów obejmuje jednorodny materiał i jednorodne pobudzenie. Lokalna projekcja profilu regionalnego w domenie czasu nie rozszerza automatycznie listy dopuszczonych źródeł RF i etapów P2.
+
+| Realizacja | Zakres |
+|---|---|
+| FEM CPU | Test lokalny P1 i P2, zgodna geometria Tet10. Produkcyjny Solve wymaga osobnego dopuszczenia. |
+| FEM GPU | Nie kwalifikowano. Brak automatycznej zmiany urządzenia. |
+| FDM CPU, FDM GPU | Nie dotyczy geometrii elementów skończonych. |
+
+Dla $F_K=h(\xi(1+0{,}8\eta),\eta,\zeta)$ dane odniesienia to $V=h^3/5$ i objętość pod maską ograniczoną do $\eta\le1/2$ równa $h^3\int_0^{1/2}(1+0{,}8\eta)(1-\eta)^2/2\,{\rm d}\eta$. Test kroku sprawdza dowód Armijo oraz zmianę stanu i energii. Wymagany jest odrębny pomiar zbieżności względem rozmiaru siatki na pełnej geometrii.
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -1324,6 +1533,12 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-poisson-field | `backends/fem/cpu/mfem/interactions/demag_poisson_recovery.cpp` | `recover_demag_poisson_field_impl` | Odzyskanie pola | FEM CPU | `curved_tet_poisson_transfer_and_bound` |
 | tet10-poisson-bound | `backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.cpp` | `build_demag_poisson_error_weights` | Dolna granica i odmowa oszacowania | FEM CPU | `curved_tet_poisson_transfer_and_bound` |
 | tet10-poisson-rf | `backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp` | `import_modal_shared_domain_mesh` | Topologia, potencjał i sprzężenia | FEM CPU | `curved_tet_modal_edge_geometry` |
+| tet10-local-det | `backends/fem/core/fem_quadratic_geometry.cpp` | `quadratic_tet_p1_mass` | Wspólne współczynniki wyznacznika i masy | FEM CPU | `curved_local_interactions_contract` |
+| tet10-local-anisotropy | `backends/fem/cpu/mfem/interactions/curved_anisotropy.hpp` | `curved_anisotropy_integral` | Energia, pochodna kierunkowa i pole dla mapy Q2 | FEM CPU | `curved_local_interactions_contract` |
+| tet10-local-chord | `backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp` | `uniaxial_anisotropy_energy_difference` | Przyrost energii jednoosiowej po cięciwie | FEM CPU | `curved_local_interactions_contract` |
+| tet10-local-dmi | `backends/fem/cpu/mfem/interactions/curved_dmi.hpp` | `compute_curved_dmi_field` | Trzy niezmienniki DMI i projekcja | FEM CPU | `curved_local_interactions_contract` |
+| tet10-zeeman | `backends/fem/cpu/mfem/interactions/zeeman_regional_field.cpp` | `project_mapped_field` | Projekcja pola regionalnego na rzeczywistych współrzędnych | FEM CPU | `curved_exchange_zeeman_step_and_projection` |
+| tet10-rf-mask | `crates/fullmag-runner/src/frequency_response/open_p2.rs` | `magnetic_markers` | Wybór objętości magnetycznych RF | FEM CPU | `mapped_rf_excludes_conductor_cells_from_mass_and_drive` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |

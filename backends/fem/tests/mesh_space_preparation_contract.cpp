@@ -2,6 +2,10 @@
 #include "backend_handle.hpp"
 #include "core/fem_mesh.hpp"
 #include "core/fem_material_runtime.hpp"
+#include "cpu/mfem/interactions/anisotropy_cubic.hpp"
+#include "cpu/mfem/interactions/anisotropy_uniaxial.hpp"
+#include "cpu/mfem/interactions/dmi.hpp"
+#include "fem_common.hpp"
 #include "cpu/mfem/runtime/curved_tet_quadrature.hpp"
 #include "cpu/mfem/interactions/exchange_operator.hpp"
 #include "cpu/mfem/interactions/operator_dependency.hpp"
@@ -96,6 +100,197 @@ int collect_rows(void *data, uint64_t n, const double *weights, const int32_t *o
         }
     }
     return 0;
+}
+
+void curved_local_interactions_contract(
+    const fullmag::fem::FemMeshRuntimeState &source, mfem::Mesh &mesh, double h)
+{
+    using namespace fullmag::fem;
+    Context ctx;
+    ctx.mesh = source;
+    ctx.base_plan.fe_order = 1u;
+    ctx.exchange.enabled = true;
+    ctx.exchange.mfem.use_consistent_mass = false;
+    initialize_magnetic_masks(ctx);
+    std::string error;
+    const double h3 = h*h*h;
+    constexpr double ms = 400.e3;
+    ctx.material_fields.Ms_element_field = {ms, 0.};
+    ctx.material_fields.A_element_field = {8.e-12, 0.};
+    ctx.material_fields.material.saturation_magnetisation = 7.*ms;
+    ctx.anisotropy.uniaxial_enabled = ctx.anisotropy.cubic_enabled = true;
+    ctx.anisotropy.uniaxial_axis = {1., 0., 0.};
+    if (!initialize_material_runtime(ctx, error)) {
+        check(false, error.c_str());
+        return;
+    }
+    const auto &material = ctx.material_fields.runtime->realization();
+    const auto weights = material.ms_weighted_nodal_mass();
+    const std::vector<double> k = {1.,2.,1.,1.,9.};
+    ctx.material_fields.Ku_field = ctx.material_fields.Ku2_field = k;
+    ctx.material_fields.Kc1_field = ctx.material_fields.Kc2_field = ctx.material_fields.Kc3_field = k;
+    // On the magnetic cell c=(x,x,x), K=1+x. Integrate each power
+    // of reference x against the known det J/h^3=1+0.8y independently.
+    const auto moment = [](int p) {
+        return (1. + .8/(p+4.)) / ((p+1.)*(p+2.)*(p+3.));
+    };
+    const auto integral = [&](int p) { return moment(p) + moment(p+1); };
+    std::vector<double> m(15, 0.), p(15, 0.), field;
+    m[3] = m[4] = m[5] = 1.;
+    m[12] = 17.;
+    p[0] = .25;
+    p[4] = -.45;
+    p[7] = .1;
+    p[11] = .6;
+    const auto work = [&](const std::vector<double> &direction) {
+        double value = 0.;
+        for (std::size_t i = 0; i < field.size(); ++i)
+            value -= kMu0 * weights.at(i/3) * field[i] * direction[i];
+        return value;
+    };
+    const auto check_local = [&](bool cubic) {
+        const auto evaluate = [&](const std::vector<double> &v) {
+            double e = 0.;
+            if (cubic) compute_cubic_anisotropy_field(ctx, v, field, &e);
+            else compute_uniaxial_anisotropy_field(ctx, v, field, &e);
+            return e;
+        };
+        const double energy = evaluate(m);
+        const double expected = cubic
+            ? 3.*integral(4) + integral(6) + 9.*integral(8)
+            : -integral(2) - integral(4);
+        const double derivative = cubic
+            ? 12.*integral(4) + 6.*integral(6) + 72.*integral(8)
+            : -2.*integral(2) - 4.*integral(4);
+        check(std::abs(energy/h3 - expected) < 1.e-12, "anisotropy includes full mapped measure");
+        check(std::abs(work(m)/h3 - derivative) < 1.e-12, "weighted field matches homogeneous variation");
+        check(field.at(12) == 0. && field.at(13) == 0. && field.at(14) == 0.,
+              "local field vanishes in air");
+        const auto &axes = ctx.anisotropy;
+        const double directional = cubic
+            ? cubic_anisotropy_directional_derivative_from_material_realization(
+                material, m, p, k, k, k, axes.cubic_axis1, axes.cubic_axis2)
+            : uniaxial_anisotropy_directional_derivative_from_material_realization(
+                material, m, p, k, k, axes.uniaxial_axis);
+        const double pure = cubic
+            ? cubic_anisotropy_energy_from_material_realization(
+                material, m, k, k, k, axes.cubic_axis1, axes.cubic_axis2)
+            : uniaxial_anisotropy_energy_from_material_realization(
+                material, m, k, k, axes.uniaxial_axis);
+        check(std::abs((pure-energy)/h3) < 1.e-12 && std::abs((work(p)-directional)/h3) < 1.e-12,
+              "energy and derivative consume the same active material realization");
+        auto plus = m, minus = m;
+        constexpr double eps = 1.e-5;
+        for (std::size_t i = 0; i < m.size(); ++i) {
+            plus[i] += eps*p[i];
+            minus[i] -= eps*p[i];
+        }
+        const double ep = evaluate(plus), em = evaluate(minus);
+        check(std::abs(((ep-em)/(2.*eps)-directional)/h3) < 2.e-9,
+              "mapped anisotropy field differentiates the assembled energy");
+        if (!cubic) {
+            const auto delta = uniaxial_anisotropy_energy_difference(ctx, minus, plus);
+            // Exact odd part of -K(q^2+q^4), q=x+t*lambda_0/4.
+            const auto term = [](int a, int b) {
+                const auto monomial = [](int i, int j) {
+                    return std::tgamma(i+1.)*std::tgamma(j+1.) / std::tgamma(i+j+4.) *
+                        (1.+.8/(i+j+4.));
+                };
+                return monomial(a,b) + monomial(a+1,b);
+            };
+            const double exact = -eps*(term(1,1) + 2.*term(3,1) + .125*eps*eps*term(1,3));
+            check(std::isfinite(delta.roundoff_bound_joules) &&
+                  std::abs(delta.delta_joules - h3*exact) <= delta.roundoff_bound_joules,
+                  "mapped anisotropy increment agrees with the independent chord integral");
+        }
+        return energy;
+    };
+    const double uniaxial = check_local(false);
+    check_local(true);
+    ctx.anisotropy.uniaxial_axis_x_field = {1., -1., 1., 1., 1.};
+    ctx.anisotropy.uniaxial_axis_y_field.assign(5, 0.);
+    ctx.anisotropy.uniaxial_axis_z_field.assign(5, 0.);
+    double energy = 0.;
+    compute_uniaxial_anisotropy_field(ctx, m, field, &energy);
+    check(std::abs((uniaxial-energy)/h3) < 1.e-12,
+          "changing one director sign cannot change anisotropy");
+
+    {
+        Context doubled;
+        doubled.mesh = ctx.mesh;
+        doubled.base_plan.fe_order = 1u;
+        doubled.exchange.enabled = true;
+        doubled.exchange.mfem.use_consistent_mass = false;
+        doubled.material_fields.Ms_element_field = {2.*ms, 0.};
+        doubled.material_fields.A_element_field = ctx.material_fields.A_element_field;
+        doubled.material_fields.Ku_field = doubled.material_fields.Ku2_field = k;
+        doubled.anisotropy = ctx.anisotropy;
+        if (!initialize_material_runtime(doubled, error)) {
+            check(false, error.c_str());
+            return;
+        }
+        std::vector<double> scaled;
+        double same = 0.;
+        compute_uniaxial_anisotropy_field(doubled, m, scaled, &same);
+        check(std::abs((energy-same)/h3) < 1.e-12, "DG0 Ms must not change anisotropy energy");
+        for (std::size_t i = 0; i < field.size(); ++i) {
+            check(std::abs(2.*scaled.at(i)-field[i]) < 1.e-12,
+                  "doubling DG0 Ms halves the effective field");
+        }
+    }
+
+    mfem::H1_FECollection collection(1, 3);
+    mfem::FiniteElementSpace space(&mesh, &collection);
+    ctx.mfem_context.mesh = &mesh;
+    ctx.mfem_context.fes = &space;
+    ctx.mfem_context.ready = true;
+    // m=(x,1,1) has a physical x derivative 1/[h(1+.8y)] and
+    // y derivative -.8 x/[h(1+.8y)]. All DMI integrals simplify.
+    for (int i = 0; i < 5; ++i) {
+        m[3*i] = i == 1;
+        m[3*i+1] = m[3*i+2] = 1.;
+    }
+    ctx.material_fields.Dbulk_field = ctx.material_fields.Dind_field = k;
+    ctx.dmi.rotated_interfacial_D = 1.;
+    for (int variant = 0; variant < 4; ++variant) {
+        ctx.dmi.bulk_enabled = variant == 0;
+        ctx.dmi.interfacial_enabled = variant == 1 || variant == 3;
+        ctx.dmi.rotated_interfacial_enabled = variant == 2;
+        if (variant == 3) {
+            ctx.dmi.interface_normal_z_field = {1., -1., 1., 1., 1.};
+            ctx.dmi.interface_normal_x_field.assign(5, 0.);
+            ctx.dmi.interface_normal_y_field.assign(5, 0.);
+        }
+        const auto compute = variant == 0 ? compute_bulk_dmi_field : compute_interfacial_dmi_field;
+        if (!compute(ctx, m, field, &energy, error)) {
+            check(false, error.c_str());
+            continue;
+        }
+        const double exact[] = {.8*(1./24.+1./60.), 1./6.+1./24., 1./6.+.8/24., 1./24.};
+        check(std::abs(energy/(h*h)-exact[variant]) < 1.e-12,
+              "DMI uses mapped gradients, magnetic incidence and the actual coefficient");
+        check(std::abs((.5*work(m)-energy)/(h*h)) < 1.e-12, "mapped DMI obeys Euler identity");
+        check(field.at(12) == 0. && field.at(13) == 0. && field.at(14) == 0.,
+              "DMI has no air DOF contribution");
+        const double directional = work(p);
+        auto plus = m, minus = m;
+        constexpr double eps = 1.e-5;
+        for (std::size_t i = 0; i < m.size(); ++i) {
+            plus[i] += eps*p[i];
+            minus[i] -= eps*p[i];
+        }
+        double ep = 0., em = 0.;
+        check(compute(ctx, plus, field, &ep, error) && compute(ctx, minus, field, &em, error)
+              && std::abs(((ep-em)/(2.*eps)-directional)/(h*h)) < 2.e-9,
+              "DMI field agrees with independent directional variation");
+    }
+    ctx.base_plan.fe_order = 2u;
+    ctx.dmi.bulk_enabled = true;
+    check(!compute_bulk_dmi_field(ctx, m, field, &energy, error),
+          "mapped DMI cannot silently fall back to P1");
+    ctx.mfem_context.mesh = nullptr;
+    ctx.mfem_context.fes = nullptr;
+    ctx.mfem_context.ready = false;
 }
 
 void curved_magnetic_assembly_contract(
@@ -366,6 +561,7 @@ void quadratic_geometry_contract()
               "MFEM integrates the analytic mapped volume");
     }
     curved_magnetic_assembly_contract(mesh, source, *realized, h);
+    curved_local_interactions_contract(source, *realized, h);
 
     auto scaled = source;
     for (auto &x : scaled.nodes_xyz) x /= h;

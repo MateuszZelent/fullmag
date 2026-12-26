@@ -391,9 +391,11 @@ P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
     std::vector<MixedP1ElementMaterialTopology> elements,
     std::vector<std::size_t> active_element_ordinals,
     MaterialCoefficientValues ms,
-    MaterialCoefficientValues a)
+    MaterialCoefficientValues a,
+    std::vector<std::array<double, 20>> active_determinants)
     : node_count_(node_count),
       mixed_elements_(std::move(elements)),
+      active_determinants_(std::move(active_determinants)),
       is_mixed_(true),
       active_element_ordinals_(std::move(active_element_ordinals)),
       ms_(std::move(ms)),
@@ -445,6 +447,28 @@ P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
         }
     }
 
+    if (!active_determinants_.empty()) {
+        if (active_determinants_.size() != active_element_ordinals_.size()) {
+            throw std::invalid_argument("Curved Jacobian count differs from the active element count");
+        }
+        for (std::size_t i = 0; i < active_determinants_.size(); ++i) {
+            const auto &cell = mixed_elements_[active_element_ordinals_[i]];
+            if (!cell.mapped_mass || cell.kind != MixedElementKind::tet4 || cell.arity != 4u) {
+                throw std::invalid_argument("Curved Jacobians require mapped Tet4 mass");
+            }
+            double sum = 0.;
+            for (double coefficient : active_determinants_[i]) {
+                if (!std::isfinite(coefficient) || coefficient <= 0.) {
+                    throw std::invalid_argument("Invalid curved Jacobian coefficient");
+                }
+                sum += coefficient;
+            }
+            if (!std::isfinite(sum) || std::abs(sum / 120. - cell.volume_m3) > 1.e-12 * cell.volume_m3) {
+                throw std::invalid_argument("Curved Jacobian and mass volumes differ");
+            }
+        }
+    }
+
     require_coefficient(
         ms_, node_count_, mixed_elements_.size(), active_element_ordinals_, true, "Ms");
     require_coefficient(
@@ -469,6 +493,12 @@ P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
             for (std::size_t i = 0; i < topo.arity * topo.arity; ++i) {
                 hash_double(digest, topo.mass_matrix_m3[i]);
             }
+        }
+    }
+    if (!active_determinants_.empty()) {
+        hash_u64(digest, 0x5445543130444554ULL);
+        for (const auto &det : active_determinants_) {
+            for (double value : det) hash_double(digest, value);
         }
     }
     hash_u64(digest, static_cast<std::uint64_t>(active_element_ordinals_.size()));

@@ -232,6 +232,7 @@ def _woodpile_commands():
              'native_fem::task5_energy_density_tests::curved_dg0_projection_uses_cell_moments',
              'native_fem::p2_magnetization::tests::p2_support_positions_follow_global_geometry',
              'frequency_response::p2_tests::curved_rf_p1_and_p2_preserve_native_weights',
+             'frequency_response::p2_tests::mapped_rf_excludes_conductor_cells_from_mass_and_drive',
              'tests::curved_rf_handoff_rejects_moved_support_with_the_same_dof_map',
              'types::tests::displaced_edge_changes_mesh_identity_for_every_fem_plan_family',
              'types::tests::fem_payload_subset_keeps_only_edges_of_selected_cells_after_reindexing',

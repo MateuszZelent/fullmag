@@ -327,6 +327,98 @@
         "tet10-poisson-rule",
         "tet10-poisson-bound"
       ]
+    },
+    {
+      "id": "eq-tet10-local-anisotropy",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_2"
+      ],
+      "sources": [
+        "tet10-local-det",
+        "tet10-local-anisotropy"
+      ]
+    },
+    {
+      "id": "eq-tet10-local-derivative",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_2",
+        "tet10_local_5"
+      ],
+      "sources": [
+        "tet10-local-anisotropy"
+      ]
+    },
+    {
+      "id": "eq-tet10-local-chord",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_2",
+        "tet10_local_5"
+      ],
+      "sources": [
+        "tet10-local-chord"
+      ]
+    },
+    {
+      "id": "eq-tet10-local-dmi",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_2",
+        "tet10_local_3",
+        "tet10_local_4"
+      ],
+      "sources": [
+        "tet10-local-dmi"
+      ]
+    },
+    {
+      "id": "eq-tet10-local-field",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_5",
+        "tet10_local_6"
+      ],
+      "sources": [
+        "tet10-local-anisotropy",
+        "tet10-local-dmi"
+      ]
+    },
+    {
+      "id": "curved-tet-magnetic-measures",
+      "symbols": [
+        "tet10_local_7",
+        "tet10_local_8",
+        "tet10_local_9",
+        "tet10_local_10",
+        "tet10_local_11",
+        "tet10_local_12",
+        "tet10_local_14",
+        "tet10_local_15",
+        "tet10_local_16"
+      ],
+      "sources": [
+        "tet10-relaxation",
+        "tet10-stiffness",
+        "tet10-rf-mask",
+        "tet10-rf-rows"
+      ]
+    },
+    {
+      "id": "curved-tet-regional-drive",
+      "symbols": [
+        "tet10_local_7",
+        "tet10_local_8",
+        "tet10_local_10",
+        "tet10_local_11",
+        "tet10_local_12",
+        "tet10_local_13",
+        "tet10_local_15"
+      ],
+      "sources": [
+        "tet10-zeeman"
+      ]
     }
   ],
   "symbols": [
@@ -821,6 +913,102 @@
       "latex": "\\rho",
       "meaning": "górne ograniczenie normy energetycznej błędu algebraicznego",
       "si_unit": "\\mathrm{A\\,m^{1/2}}"
+    },
+    {
+      "id": "tet10_local_1",
+      "latex": "\\mathbf u_i,\\mathbf c_a,\\mathbf n_i,\\mathbf p_i,q,t_a,S",
+      "meaning": "Osie materiału, normalna DMI, kierunek wariacji, projekcje i wielomian",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_local_2",
+      "latex": "K_{u1},K_{u2},K_{c1},K_{c2},K_{c3},f_u,f_c,f_b,f_s,f_r",
+      "meaning": "Stałe anizotropii i objętościowe gęstości energii",
+      "si_unit": "\\mathrm{J\\,m^{-3}}"
+    },
+    {
+      "id": "tet10_local_3",
+      "latex": "\\mathbf d,D_i,D_b,D_r",
+      "meaning": "Wektor oraz współczynniki DMI",
+      "si_unit": "\\mathrm{J\\,m^{-2}}"
+    },
+    {
+      "id": "tet10_local_4",
+      "latex": "G_{ab}",
+      "meaning": "Pochodna magnetyzacji zredukowanej",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "tet10_local_5",
+      "latex": "\\mathbf r_i,E,E'[\\mathbf p]",
+      "meaning": "Wariacja węzłowa, energia i pochodna kierunkowa",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "tet10_local_6",
+      "latex": "W_i,\\mathbf H_i",
+      "meaning": "Skupiona masa materiałowa i pole efektywne",
+      "si_unit": "$\\mathrm{A\\,m^2}$, $\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "tet10_local_7",
+      "latex": "\\widehat B_i,\\hat x,\\widehat\\nabla,\\mathbf m_i,\\mathbf e,s,f,Q_K,p,n",
+      "meaning": "funkcje i punkty odniesienia, gradient odniesienia, magnetyzacja znormalizowana, kierunek, profile, kwadratura i rzędy",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_local_8",
+      "latex": "F_K,J_K,x_i",
+      "meaning": "mapa, jej pochodna i położenie fizyczne",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "tet10_local_9",
+      "latex": "g_i",
+      "meaning": "gradient fizyczny",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "tet10_local_10",
+      "latex": "V_i,V_m,d_K",
+      "meaning": "udział objętościowy współczynnika, objętość magnetyczna i jakobian objętości",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_local_11",
+      "latex": "M_s,\\mathbf H_i,\\mathbf H_{{\\rm ex},i},\\mathbf H_{{\\rm drive},i},\\mathbf h_{\\omega,i}",
+      "meaning": "magnetyzacja nasycenia i pola",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_local_12",
+      "latex": "W_i,W_{ij}",
+      "meaning": "moment magnetyczny, waga i składnik macierzy",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_local_13",
+      "latex": "a_K,R_i,L_i",
+      "meaning": "waga materiału i momenty projekcji",
+      "si_unit": "odpowiednio $1,\\mathrm{m^3},\\mathrm{m^3}$ albo $\\mathrm{A/m},\\mathrm{A\\,m^2},\\mathrm{A\\,m^2}$"
+    },
+    {
+      "id": "tet10_local_14",
+      "latex": "A_K,S_{ij},E_{\\rm ex},E_{\\rm Z}",
+      "meaning": "współczynnik wymiany, macierz sztywności, energie",
+      "si_unit": "$\\mathrm{J/m}$ dla $A_K$, pozostałe $\\mathrm J$"
+    },
+    {
+      "id": "tet10_local_15",
+      "latex": "B_0,\\mu_0,t,\\omega",
+      "meaning": "amplituda indukcji, przenikalność, czas i częstość kątowa",
+      "si_unit": "\\mathrm T,\\mathrm{N/A^2},\\mathrm s,\\mathrm{rad/s}"
+    },
+    {
+      "id": "tet10_local_16",
+      "latex": "N_{\\rm RF}",
+      "meaning": "kwadrat normy przestrzennej pola RF",
+      "si_unit": "\\mathrm{A^2 m}"
     }
   ],
   "sources": [
@@ -1268,6 +1456,48 @@
       "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
       "symbol": "import_modal_shared_domain_mesh",
       "responsibility": "Topologia, potencjał i sprzężenia",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-local-det",
+      "path": "backends/fem/core/fem_quadratic_geometry.cpp",
+      "symbol": "quadratic_tet_p1_mass",
+      "responsibility": "Wspólne współczynniki wyznacznika i masy",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-local-anisotropy",
+      "path": "backends/fem/cpu/mfem/interactions/curved_anisotropy.hpp",
+      "symbol": "curved_anisotropy_integral",
+      "responsibility": "Energia, pochodna kierunkowa i pole dla mapy Q2",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-local-chord",
+      "path": "backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp",
+      "symbol": "uniaxial_anisotropy_energy_difference",
+      "responsibility": "Przyrost energii jednoosiowej po cięciwie",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-local-dmi",
+      "path": "backends/fem/cpu/mfem/interactions/curved_dmi.hpp",
+      "symbol": "compute_curved_dmi_field",
+      "responsibility": "Trzy niezmienniki DMI i projekcja",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-zeeman",
+      "path": "backends/fem/cpu/mfem/interactions/zeeman_regional_field.cpp",
+      "symbol": "project_mapped_field",
+      "responsibility": "Projekcja pola regionalnego na rzeczywistych współrzędnych",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-mask",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p2.rs",
+      "symbol": "magnetic_markers",
+      "responsibility": "Wybór objętości magnetycznych RF",
       "backend": "FEM CPU"
     }
   ],

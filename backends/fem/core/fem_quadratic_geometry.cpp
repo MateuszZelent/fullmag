@@ -37,7 +37,8 @@ double norm(const Point &a)
 
 bool certify_cell(const FemMeshRuntimeState &mesh, const uint32_t *vertices,
                   std::vector<uint8_t> *used, std::string &error,
-                  std::array<double, 16> *p1_mass = nullptr)
+                  std::array<double, 16> *p1_mass = nullptr,
+                  std::array<double, 20> *determinant = nullptr)
 {
     // Subtract the first vertex before computing second differences. Keep
     // SI scaling identical in both the affine determinant and its bound.
@@ -85,6 +86,7 @@ bool certify_cell(const FemMeshRuntimeState &mesh, const uint32_t *vertices,
     // Each sorted triple represents one of 20 cubic Bernstein coefficients.
     // Its distinct permutations supply the corresponding ordered row triples.
     double sum = 0.;
+    std::size_t next = 0;
     for (int i = 0; i < 4; ++i) {
         for (int j = i; j < 4; ++j) {
             for (int k = j; k < 4; ++k) {
@@ -104,6 +106,7 @@ bool certify_cell(const FemMeshRuntimeState &mesh, const uint32_t *vertices,
                     return false;
                 }
                 sum += coefficient;
+                if (determinant) (*determinant)[next++] = coefficient;
                 if (p1_mass) {
                     // Multiply each cubic Bernstein basis by lambda_a lambda_b
                     // and integrate on the unit tetrahedron (note 0100).
@@ -145,7 +148,8 @@ std::size_t geometry_edge_index(const FemMeshRuntimeState &mesh, uint32_t a, uin
 }
 
 bool quadratic_tet_p1_mass(const FemMeshRuntimeState &mesh, std::size_t element,
-                           std::array<double, 16> &mass, std::string &error)
+                           std::array<double, 16> &mass, std::string &error,
+                           std::array<double, 20> *determinant)
 {
     if (element >= mesh.cell_types.size() || mesh.cell_types[element] != FULLMAG_FEM_CELL_TET4 ||
         element+1 >= mesh.cell_offsets.size() || mesh.cell_offsets[element+1] > mesh.cell_nodes.size() ||
@@ -161,7 +165,7 @@ bool quadratic_tet_p1_mass(const FemMeshRuntimeState &mesh, std::size_t element,
         }
     }
     mass.fill(0.);
-    if (!certify_cell(mesh, v, nullptr, error, &mass)) return false;
+    if (!certify_cell(mesh, v, nullptr, error, &mass, determinant)) return false;
     for (double entry : mass) {
         if (!std::isfinite(entry) || !(entry > 0.)) {
             error = "Curved P1 mass is outside the positive finite FP64 range";
