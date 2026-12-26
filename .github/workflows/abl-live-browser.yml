@@ -7,7 +7,7 @@ on:
       fixture:
         description: Browser qualification fixtures
         type: choice
-        options: [absorbing-layers, woodpile-and-airbox]
+        options: [absorbing-layers, woodpile-and-airbox, quadratic-geometry]
         default: absorbing-layers
 permissions:
   contents: read
@@ -23,7 +23,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: ${{ fromJSON(inputs.fixture == 'woodpile-and-airbox' && '["woodpile","airbox"]' || '["fdm","fem"]') }}
+        backend: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.fixture == 'quadratic-geometry' && '["quadratic-geometry"]'
+              || inputs.fixture == 'woodpile-and-airbox' && '["woodpile","airbox"]' || '["fdm","fem"]') }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -56,8 +58,9 @@ jobs:
           node-version: 24.18.0
           cache: pnpm
       - name: Install application and browser dependencies
+        id: dependencies
         env:
-          MESH_GMSH: ${{ matrix.backend == 'airbox' && 'gmsh==4.15.2' || '' }}
+          MESH_GMSH: ${{ (matrix.backend == 'airbox' || matrix.backend == 'quadratic-geometry') && 'gmsh==4.15.2' || '' }}
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libglu1-mesa
@@ -68,13 +71,69 @@ jobs:
           python -m pip install -e 'packages/fullmag-py[meshing]' "${mesh_requirements[@]}"
           pnpm install --frozen-lockfile
           pnpm --dir apps/control-room exec playwright install --with-deps chromium
+          mkdir "$RUNNER_TEMP/abl-browser"
+          printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/abl-browser/commit.txt"
       - name: Build the API and CLI for the pinned CI checkout
         id: build
         run: cargo build --locked -p fullmag-api --bin fullmag-api -p fullmag-cli --bin fullmag
       - name: Build the Python mesh bridge for manual mesh qualification
         id: mesh_bridge
-        if: matrix.backend == 'woodpile' || matrix.backend == 'airbox'
+        if: matrix.backend == 'woodpile' || matrix.backend == 'airbox' || matrix.backend == 'quadratic-geometry'
         run: cargo build --locked -p fullmag-py-core
+      - name: Check the real OCC sphere in air and all quadratic mesh contracts
+        if: ${{ !cancelled() && matrix.backend == 'quadratic-geometry' && steps.dependencies.outcome == 'success' }}
+        env:
+          FULLMAG_RUN_GMSH_TESTS: "1"
+          FULLMAG_GMSH_THREADS: "1"
+          PYTHONPATH: scripts
+        run: |
+          set -euo pipefail
+          echo 'FULLMAG_GMSH_THREADS=1' >> "$GITHUB_ENV"
+          python -B - <<'PY' 2>&1 | tee "$RUNNER_TEMP/abl-browser/gmsh.log"
+          import gmsh
+          import unittest
+          from docker_authoring_contract_checks import WOODPILE_COMMANDS
+
+          # Share only the discovery patterns with DEV. Run under the CI Python.
+          patterns = [command[-1] for command in WOODPILE_COMMANDS["woodpile-quadratic-geometry"]]
+          if len(set(patterns)) != 4 or len(patterns) != 4 or "test_gmsh_quadratic.py" not in patterns:
+              raise RuntimeError("Expected the four quadratic FEM discovery groups")
+          print("Gmsh", gmsh.__version__, flush=True)
+
+          class MeshResult(unittest.TextTestResult):
+              sphere_passed = False
+
+              def addSuccess(self, test):
+                  super().addSuccess(test)
+                  if test.id() == ("test_gmsh_quadratic.TestGmshQuadratic."
+                                   "test_real_occ_sphere_and_surrounding_air_share_curved_interface"):
+                      self.sphere_passed = True
+
+          for pattern in patterns:
+              print("Discovery:", pattern, flush=True)
+              suite = unittest.TestLoader().discover("packages/fullmag-py/tests", pattern=pattern)
+              result = unittest.TextTestRunner(verbosity=2, resultclass=MeshResult).run(suite)
+              if not result.testsRun or not result.wasSuccessful() or result.skipped or result.expectedFailures:
+                  raise RuntimeError(f"Every test in {pattern} must run and pass")
+              if pattern == "test_gmsh_quadratic.py" and not result.sphere_passed:
+                  raise RuntimeError("Missing Gmsh OCC sphere and air interface proof")
+          PY
+      - name: Check geometry order, viewport session handoff and WebGL proof rejection
+        if: ${{ !cancelled() && matrix.backend == 'quadratic-geometry' && steps.dependencies.outcome == 'success' }}
+        run: |
+          python -B -m unittest discover -s scripts -p 'test_docker_dev_browser_qa.py' -k quadratic_geometry -v
+          pnpm --dir apps/control-room exec vitest run --pool=threads --maxWorkers=2 \
+            src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.test.ts \
+            src/modules/inspector/panels/StudyGlobalAuthoringModel.test.ts \
+            src/modules/inspector/panels/StudyStageAuthoringModel.test.ts \
+            src/modules/inspector/panels/study/Wave6ConnectedRoutes.dom.test.tsx \
+            src/modules/inspector/panels/mesh-details/MeshDomainSpecs.dom.test.tsx \
+            src/shared/domain/mesh/qualityStatistics.test.ts \
+            src/kernel/api/codecs/topologyCodec.test.ts \
+            src/modules/viewport-3d/layers/BoundsLayers.test.tsx \
+            src/modules/viewport-3d/viewport3dTopologyIndexModel.test.ts \
+            src/modules/viewport-3d/viewport3dResources.test.ts \
+            src/modules/viewport-3d/hooks/usePrimitiveDraftOverlay.test.tsx
       - name: Verify that the shared-domain report follows the remesh
         if: matrix.backend == 'airbox'
         run: |
@@ -113,7 +172,6 @@ jobs:
         run: |
           set -euo pipefail
           export ABL_EVIDENCE="$RUNNER_TEMP/abl-browser"
-          mkdir "$ABL_EVIDENCE"
           export FULLMAG_QA_FIXTURE="$ABL_EVIDENCE/fixture.json"
           layout="$(python -B scripts/fullmag_storage.py resolve --profile ci-rust-contracts --create)"
           export FULLMAG_PROJECT_STORAGE_ROOT="$(jq -er '.storage_root' <<< "$layout")"
@@ -123,10 +181,9 @@ jobs:
           export FULLMAG_REPO_ROOT="$GITHUB_WORKSPACE" FULLMAG_PYTHON="$(command -v python)"
           export FULLMAG_API_PORT=8081 FULLMAG_WEB_HOST=127.0.0.1
           mkdir "$FULLMAG_STATE_ROOT"
-          printf '%s\n' "$GITHUB_SHA" > "$ABL_EVIDENCE/commit.txt"
           runner=tests/fixtures/abl_browser_fdm/run-browser.sh
           web_port=3246
-          if [[ "$ABL_BACKEND" == woodpile || "$ABL_BACKEND" == airbox ]]; then
+          if [[ "$ABL_BACKEND" == woodpile || "$ABL_BACKEND" == airbox || "$ABL_BACKEND" == quadratic-geometry ]]; then
             runner=tests/fixtures/mesh_browser/run-browser.sh
             web_port=8080
             export FULLMAG_WEB_PUBLIC_PORT=3246
@@ -137,10 +194,13 @@ jobs:
           fi
           install -m 755 "$runner" target/debug/fullmag-ui
           launcher_status=0
-          if [[ "$ABL_BACKEND" == woodpile ]]; then
+          if [[ "$ABL_BACKEND" == woodpile || "$ABL_BACKEND" == quadratic-geometry ]]; then
             # Use the long-lived Python launcher in the program's normal
             # wait-for-Compute flow. It owns this coupon throughout edits.
             script="$GITHUB_WORKSPACE/examples/fem_woodpile_mesh_qa.py"
+            if [[ "$ABL_BACKEND" == quadratic-geometry ]]; then
+              script="$GITHUB_WORKSPACE/examples/fem_quadratic_geometry_qa.py"
+            fi
             script_sha="$(sha256sum "$script" | cut -d ' ' -f 1)"
             mkdir "$FULLMAG_STATE_ROOT/coupon-scratch"
             target/debug/fullmag --dev --ui desktop --web-port "$web_port" \

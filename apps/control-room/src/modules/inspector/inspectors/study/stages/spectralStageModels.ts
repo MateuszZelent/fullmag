@@ -374,6 +374,7 @@ export interface FrequencyResponseStageSpecDraft {
   kGridMaxRadPerM: number;
   kSamplingJson: string;
   solverMethod: FrequencyResponseSolverMethod;
+  solverPreconditioner?: string;
   normalization: "unit_l2" | "unit_max_amplitude";
   observable:
     | "susceptibility_tensor"
@@ -436,6 +437,7 @@ export function toFrequencyResponseStudyStageDraft(
     excitationPhaseRad: String(draft.excitationPhaseRad),
     frequenciesHz,
     solverMethod: draft.solverMethod,
+    solverPreconditioner: draft.solverPreconditioner ?? seed.solverPreconditioner,
     normalization: draft.normalization,
     observable:
       draft.observable === "custom"
@@ -547,6 +549,7 @@ export function buildHydratedFrequencyResponseBaseline({
       kGridMaxRadPerM: kGridMeta.maxRadPerM,
       kSamplingJson: d.kSampling ?? "",
       solverMethod,
+      solverPreconditioner: d.solverPreconditioner ?? "",
       normalization:
         d.normalization === "unit_l2" ? "unit_l2" : "unit_max_amplitude",
       observable: knownObs
@@ -588,6 +591,7 @@ export function createFallbackFrequencyResponseBaseline(
       kGridMaxRadPerM: 25e6,
       kSamplingJson: "",
       solverMethod: "auto",
+      solverPreconditioner: "",
       normalization: "unit_max_amplitude",
       observable: "susceptibility_tensor",
       customObservableKey: "",

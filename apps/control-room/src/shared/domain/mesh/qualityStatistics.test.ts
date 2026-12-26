@@ -1,8 +1,24 @@
 import { describe, expect, it } from "vitest";
 
-import { normalizeMeshQualityStatistics } from "./qualityStatistics";
+import { normalizeMeshBuildHistory } from "./meshBuildHistory";
+import { normalizeMeshGeometryDiagnostics, normalizeMeshQualityStatistics } from "./qualityStatistics";
 
 describe("mesh quality statistics model", () => {
+  it("uses the volume definition to distinguish Tet10 integrals from old corner reports", () => {
+    const labels = (definition: string) => normalizeMeshQualityStatistics({
+      geometry_diagnostics: { resolved_order: 2 },
+      global: {
+        volume: { min: 2e-24, definition },
+        characteristic_size: { min: 2e-8 },
+        edge_length: { min: 1e-8, definition: "corner_chords_per_cell" },
+      },
+    })?.sizeDistributions.map(({ label }) => label);
+    expect(labels("quadratic_tet10_jacobian_integral"))
+      .toEqual(["Volume-equivalent size", "Edge chord length", "Tet10 volume"]);
+    expect(labels("absolute_canonical_tetrahedral_decomposition"))
+      .toEqual(["Corner tetra size", "Edge chord length", "Corner tetra volume"]);
+  });
+
   it("normalizes backend SICN/gamma histograms and worst elements", () => {
     const statistics = normalizeMeshQualityStatistics({
       global: {
@@ -160,5 +176,52 @@ describe("mesh quality statistics model", () => {
       count: 6,
       label: "1.00e-9 to 2.00e-9",
     });
+  });
+});
+
+describe("geometry statistics for the published mesh", () => {
+  const diagnostics = {
+    schema_version: "mesh_geometry_diagnostics.v1",
+    resolved_order: 2, attempt_count: 2,
+    min_det_j_m3: 1.2e-29, min_relative_det_j: 0.41,
+    resolution_m: 1e-14,
+    surface: { samples: 40, maximum_m: 1.1e-10, upper_estimate_m: 1.1001e-10 },
+  };
+  const stats = {
+    generation_id: "g1", geometry_diagnostics: diagnostics, global: { element_count: 15 },
+    scopes: [
+      { marker: 0, element_count: 4 }, { marker: 7, element_count: 11 },
+      { marker: null, element_count: 0, kind: "boundary" },
+    ],
+  };
+
+  it("uses the original domain scopes once and keeps each historical generation", () => {
+    const report = normalizeMeshGeometryDiagnostics(stats, "g1");
+    expect(report).toMatchObject({
+      order: 2, attempts: 2, minDetJ: 1.2e-29, minRelativeDetJ: 0.41,
+      curve: null, surface: { samples: 40, upperEstimate: 1.1001e-10 },
+      domains: [{ marker: 0, count: 4 }, { marker: 7, count: 11 }],
+    });
+    const [entry] = normalizeMeshBuildHistory([{ mesh_generation_id: "g1", mesh_statistics: stats }]);
+    expect(entry?.geometry).toEqual(report);
+    const [stale] = normalizeMeshBuildHistory([{ mesh_generation_id: "g2", mesh_statistics: stats }]);
+    expect(stale?.geometry).toBeUndefined();
+    expect(normalizeMeshGeometryDiagnostics(stats, "g2")).toBeNull();
+    expect(normalizeMeshGeometryDiagnostics(stats, null)).toBeNull();
+    expect(normalizeMeshGeometryDiagnostics({}, "g1")).toBeNull();
+  });
+
+  it("avoids inferring missing samples or accepting inconsistent counts and bounds", () => {
+    const missing = { ...stats, scopes: stats.scopes.slice(0, 1) };
+    expect(normalizeMeshGeometryDiagnostics(missing, "g1")?.domains).toEqual([]);
+    const diagnostic = (overrides: Record<string, unknown>) =>
+      normalizeMeshGeometryDiagnostics({
+        ...stats, geometry_diagnostics: { ...diagnostics, ...overrides },
+      }, "g1");
+    expect(diagnostic({ min_det_j_m3: -1 })?.minDetJ).toBeNull();
+    expect(diagnostic({ resolved_order: 1 })?.surface).toBeNull();
+    expect(diagnostic({ attempt_count: 2.5 })?.attempts).toBeNull();
+    expect(diagnostic({ surface: { ...diagnostics.surface, upper_estimate_m: 0. } })?.surface).toBeNull();
+    expect(diagnostic({ surface: { ...diagnostics.surface, samples: 0 } })?.surface).toBeNull();
   });
 });

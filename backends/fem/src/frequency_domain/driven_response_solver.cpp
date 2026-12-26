@@ -3,6 +3,7 @@
 
 #include "cpu/frequency_domain/dense_driven_response.hpp"
 #include "cpu/frequency_domain/production_cpu_driven_response.hpp"
+#include "cpu/frequency_domain/bernstein_two_level.hpp"
 #include "frequency_domain/canonical_digest.hpp"
 #include "frequency_domain/linearized_dynamic_pencil.hpp"
 #include "gpu/frequency_domain/driven_response_cudss.hpp"
@@ -1136,7 +1137,7 @@ bool validate_driven_response_request_header(
     const std::uint32_t precond_code =
         (request.reserved_contract_flags & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
-    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE) {
+    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL) {
         std::snprintf(error_message, 128, "invalid driven response preconditioner_variant flag");
         return false;
     }
@@ -1581,6 +1582,7 @@ enum class MfemTangentPreconditionerVariantRequest {
     demag_coarse,
     block_jacobi,
     none,
+    bernstein_two_level,
     invalid,
 };
 
@@ -1601,6 +1603,8 @@ MfemTangentPreconditionerVariantRequest requested_mfem_tangent_preconditioner_va
                 return MfemTangentPreconditionerVariantRequest::demag_coarse;
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI:
                 return MfemTangentPreconditionerVariantRequest::block_jacobi;
+            case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL:
+                return MfemTangentPreconditionerVariantRequest::bernstein_two_level;
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE:
                 return MfemTangentPreconditionerVariantRequest::none;
             default:
@@ -1642,6 +1646,8 @@ const char *mfem_tangent_preconditioner_variant_request_name(
         return "demag_coarse";
     case MfemTangentPreconditionerVariantRequest::block_jacobi:
         return "block_jacobi";
+    case MfemTangentPreconditionerVariantRequest::bernstein_two_level:
+        return "bernstein_two_level";
     case MfemTangentPreconditionerVariantRequest::none:
         return "none";
     case MfemTangentPreconditionerVariantRequest::invalid:
@@ -3262,7 +3268,10 @@ FrequencyDomainStatus setup_mfem_tangent_block_jacobi_preconditioner(
             production_frequency_response_graph_preconditioner_relaxation();
     }
 
-    adapter.block_jacobi_preconditioner_enabled = true;
+    // The two-level smoother needs this exact local operator, but the
+    // complete right-preconditioner callback is installed separately.
+    adapter.block_jacobi_preconditioner_enabled =
+        requested_variant != MfemTangentPreconditionerVariantRequest::bernstein_two_level;
     return FrequencyDomainStatus::ok;
 }
 
@@ -7077,6 +7086,7 @@ ResponsePointObservableJson build_response_point_observable_json(
     double gamma0 = 0.0) noexcept
 {
     const bool calibrated = projection != nullptr && projection->calibrated;
+    const double *moments = projection ? projection->control_moments_am2 : nullptr;
     if (projection != nullptr) {
         if (!drive_real || tangent_dof_count % 2 != 0 ||
             !std::isfinite(gamma0) || gamma0 <= 0.0) return {};
@@ -7103,6 +7113,8 @@ ResponsePointObservableJson build_response_point_observable_json(
         linearization_physics->observable_node_volumes_m3 != nullptr &&
         linearization_physics->observable_node_volumes_m3_len == node_count &&
         node_count > 0;
+    if (moments && (!calibrated || !has_node_volumes ||
+                    projection->control_moment_count != node_count)) return {};
 
     double drive_norm_squared = 0.0;
     double projected_real = 0.0;
@@ -7156,8 +7168,10 @@ ResponsePointObservableJson build_response_point_observable_json(
             if (!std::isfinite(ms) || ms <= 0.0) {
                 ms_values_finite = false;
             } else {
-                projected_ms_real += w * ms * dof_projected_real;
-                projected_ms_imag += w * ms * dof_projected_imag;
+                const double moment = moments ? moments[node] : w * ms;
+                if (moments && (!std::isfinite(moment) || moment <= 0.)) return {};
+                projected_ms_real += moment * dof_projected_real;
+                projected_ms_imag += moment * dof_projected_imag;
             }
         }
     }
@@ -11720,7 +11734,8 @@ FrequencyDomainStatus solve_unavailable_production_lane(
 FrequencyDomainStatus solve_mfem_production_cpu_problem(
     const DrivenFrequencyResponseSolveRequest &request,
     DrivenFrequencyResponseSolveResult &result,
-    const AppliedFieldProjection *projection) noexcept
+    const AppliedFieldProjection *projection,
+    const BernsteinTangentTransfer *transfer) noexcept
 {
     const DrivenFrequencyResponseMfemValidationProblem &problem =
         request.mfem_validation_problem;
@@ -12007,8 +12022,34 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             solver_absolute_tolerance,
         };
     production_problem.linearized_dynamic_pencil = &mfem_pencil;
-    const FrequencyDomainStatus solve_status =
-        solve_production_cpu_driven_response(production_problem, &production_result);
+    char transfer_metadata[256]{};
+    if (transfer) {
+        const auto vertices = transfer->coarse().volume_m3.size();
+        const auto rows = transfer->fine().volume_m3.size();
+        std::snprintf(transfer_metadata, sizeof(transfer_metadata),
+            "\"requested_solver_preconditioner\":\"bernstein_two_level\","
+            "\"preconditioning_side\":\"right\","
+            "\"bernstein_coarse_vertices\":%llu,\"bernstein_active_edges\":%llu,",
+            static_cast<unsigned long long>(vertices),
+            static_cast<unsigned long long>(rows - vertices));
+    }
+    const FrequencyDomainStatus solve_status = transfer
+        ? solve_bernstein_two_level_cpu(production_problem, request,
+              adapter.block_jacobi_effective_field_blocks, *transfer, &production_result)
+        : solve_production_cpu_driven_response(production_problem, &production_result);
+    if (transfer && solve_status == FrequencyDomainStatus::ok) {
+        const auto count = production_result.right_preconditioner_apply_count;
+        if (!production_result.right_preconditioner_applied || !count) {
+            result.status = FrequencyDomainStatus::operator_error;
+            assign_result_strings(result, "Two-level preconditioner was not applied, fallback=none",
+                status_diagnostics_json(result.status), status_result_json(result.status), "");
+            return result.status;
+        }
+        // Interrupts and failures already emit this counter separately.
+        const auto used = std::strlen(transfer_metadata);
+        std::snprintf(transfer_metadata + used, sizeof(transfer_metadata) - used,
+            "\"right_preconditioner_apply_count\":%llu,", static_cast<unsigned long long>(count));
+    }
     DrivenFrequencyResponseSolveRequest artifact_request = request;
     artifact_request.mfem_validation_problem.drive_real = drive_real;
     artifact_request.mfem_validation_problem.drive_imag = drive_imag;
@@ -12051,7 +12092,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         copy_demag_tangent_linearity_diagnostics(
             demag_tangent_probe_result,
             artifact_result);
-        char diagnostics_json[4200]{};
+        char diagnostics_json[4712]{};
         char result_json[512]{};
         char manifest_path[256]{};
         char artifact_error[128]{};
@@ -12100,7 +12141,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             "\"demag_tangent_operator_source\":\"%s\","
             "%s"
             "\"krylov_solver\":\"gmres\","
-            "\"krylov_preconditioner_kind\":\"%s\","
+            "%s\"krylov_preconditioner_kind\":\"%s\","
             "\"krylov_preconditioner_applied\":%s,"
             "\"krylov_preconditioner_setup_status\":\"%s\","
             "\"assembled_mfem_operator_solver\":false,"
@@ -12133,9 +12174,9 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             mfem_pencil.digest().c_str(),
             demag_tangent_operator_source,
             demag_tangent_linearity_json.c_str(),
-            production_result.krylov_preconditioner,
+            transfer_metadata, production_result.krylov_preconditioner,
             production_result.right_preconditioner_applied ? "true" : "false",
-            production_result.right_preconditioner_applied ? "ok" : "not_configured",
+            production_result.right_preconditioner_applied ? "ok" : (transfer ? "failed" : "not_configured"),
             requested_magnetostatic_bc,
             resolved_magnetostatic_bc,
             static_periodic_projection ? "true" : "false",
@@ -12266,7 +12307,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             return result.status;
         }
 
-        char diagnostics_json[4200]{};
+        char diagnostics_json[4712]{};
         char result_json[512]{};
         const bool failure_artifacts_available =
             has_output_directory(request.output_directory) && request.write_partial_artifacts;
@@ -12290,7 +12331,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             "\"demag_tangent_operator_source\":\"%s\","
             "%s"
             "\"krylov_solver\":\"gmres\","
-            "\"krylov_preconditioner_kind\":\"%s\","
+            "%s\"krylov_preconditioner_kind\":\"%s\","
             "\"krylov_preconditioner_applied\":%s,"
             "\"krylov_preconditioner_setup_status\":\"%s\","
             "\"assembled_mfem_operator_solver\":false,"
@@ -12341,9 +12382,9 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             mfem_pencil.digest().c_str(),
             demag_tangent_operator_source,
             demag_tangent_linearity_json.c_str(),
-            production_result.krylov_preconditioner,
+            transfer_metadata, production_result.krylov_preconditioner,
             production_result.right_preconditioner_applied ? "true" : "false",
-            production_result.right_preconditioner_applied ? "ok" : "not_configured",
+            production_result.right_preconditioner_applied ? "ok" : (transfer ? "failed" : "not_configured"),
             requested_magnetostatic_bc,
             resolved_magnetostatic_bc,
             static_periodic_projection ? "true" : "false",
@@ -12505,7 +12546,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             artifact_error);
 
     const std::string probe_json = right_preconditioner_probe_json(production_result, artifact_error);
-    char diagnostics_json[4608]{};
+    char diagnostics_json[5120]{};
     char result_json[768]{};
     const int diagnostics_written = std::snprintf(
         diagnostics_json,
@@ -12523,7 +12564,7 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         "\"demag_tangent_operator_source\":\"%s\","
         "%s%s"
         "\"krylov_solver\":\"gmres\","
-        "\"krylov_preconditioner_kind\":\"%s\","
+        "%s\"krylov_preconditioner_kind\":\"%s\","
         "\"krylov_preconditioner_applied\":%s,"
         "\"krylov_preconditioner_setup_status\":\"%s\","
         "\"assembled_mfem_operator_solver\":false,"
@@ -12548,9 +12589,9 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
         demag_tangent_operator_source,
         demag_tangent_linearity_json.c_str(),
         probe_json.c_str(),
-        production_result.krylov_preconditioner,
+        transfer_metadata, production_result.krylov_preconditioner,
         production_result.right_preconditioner_applied ? "true" : "false",
-        production_result.right_preconditioner_applied ? "ok" : "not_configured",
+        production_result.right_preconditioner_applied ? "ok" : (transfer ? "failed" : "not_configured"),
         requested_magnetostatic_bc,
         resolved_magnetostatic_bc,
         direct_coupled_block_norms_json.c_str(),
@@ -18667,6 +18708,16 @@ FrequencyDomainStatus solve_driven_frequency_response_with_projection(
     DrivenFrequencyResponseSolveResult *out_result,
     const AppliedFieldProjection *projection) noexcept
 {
+    return solve_driven_frequency_response_with_transfer(
+        incoming_request, out_result, projection, nullptr);
+}
+
+FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
+    const DrivenFrequencyResponseSolveRequest &incoming_request,
+    DrivenFrequencyResponseSolveResult *out_result,
+    const AppliedFieldProjection *projection,
+    const BernsteinTangentTransfer *transfer) noexcept
+{
     if (out_result == nullptr) {
         return FrequencyDomainStatus::validation_error;
     }
@@ -18707,6 +18758,38 @@ FrequencyDomainStatus solve_driven_frequency_response_with_projection(
         request.linearization_physics = nullptr;
     }
     out_result->total_frequency_count = request.solve_request.frequency_count;
+
+    // Code 6 is an explicit versioned selection. Do not silently dispatch a
+    // GPU, validation, periodic solver or an environmental preconditioner.
+    const std::uint32_t encoded = (request.reserved_contract_flags &
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
+    const bool two_level =
+        encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL;
+    if (two_level != (transfer != nullptr) ||
+        (two_level && (!projection || !projection->calibrated ||
+            request.execution_lane != DrivenFrequencyResponseExecutionLane::production_cpu ||
+            request.solve_request.operator_request.strict_gpu ||
+            request.solve_request.operator_request.boundary_kind != FrequencyDomainBoundaryKind::open_boundary ||
+            request.solve_request.frequency_count != 1 || request.tiny_validation_problem.enabled ||
+            !request.mfem_validation_problem.enabled || !request.linearization_physics ||
+            request.mfem_validation_problem.static_periodic_node_pair_count ||
+            request.mfem_validation_problem.descriptor.dmi_enabled ||
+            request.mfem_validation_problem.descriptor.uniaxial_anisotropy_enabled ||
+            !request.mfem_validation_problem.descriptor.zeeman_enabled ||
+            !request.mfem_validation_problem.descriptor.exchange_enabled ||
+            request.has_floquet_k_vector || request.floquet_periodic_pair_count ||
+            request.requires_periodic_airbox_dynamic_demag ||
+            request.requires_floquet_airbox_dynamic_demag || request.demag_sparse_blocks ||
+            request.magnetic_periodic_constraint_set_count ||
+            request.magnetostatic_periodic_constraint_set_count ||
+            request.periodic_airbox_coupled_block_problem.enabled))) {
+        out_result->status = FrequencyDomainStatus::validation_error;
+        assign_result_strings(*out_result,
+            "bernstein_two_level requires one open P2/Q2 MFEM CPU point and its transfer, fallback=none",
+            status_diagnostics_json(out_result->status), status_result_json(out_result->status), "");
+        return out_result->status;
+    }
 
     DrivenFrequencyResponseRequest validation_request = request.solve_request;
     validation_request.phase_convention = request.phase_convention;
@@ -19031,7 +19114,7 @@ FrequencyDomainStatus solve_driven_frequency_response_with_projection(
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_cpu) {
-        return solve_mfem_production_cpu_problem(execution_request, *out_result, projection);
+        return solve_mfem_production_cpu_problem(execution_request, *out_result, projection, transfer);
     }
 
     if (execution_request.execution_lane == DrivenFrequencyResponseExecutionLane::production_gpu) {

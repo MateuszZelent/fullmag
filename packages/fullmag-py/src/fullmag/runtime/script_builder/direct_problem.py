@@ -410,6 +410,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "fem_demag_solver_policy": copy.deepcopy(runtime.get("fem_demag_solver_policy")),
         "fem_bb_preconditioner": copy.deepcopy(runtime.get("fem_bb_preconditioner")),
         "fem_magnetization_order": runtime.get("fem_magnetization_order"),
+        "fem_geometry_order": runtime.get("fem_geometry_order"),
         "fem_demag_accuracy_contract": copy.deepcopy(runtime.get("fem_demag_accuracy_contract")),
         "exchange_enabled": runtime.get("exchange_enabled", True),
         "demag_enabled": runtime.get("demag_enabled", True),
@@ -4841,6 +4842,8 @@ def materialize_loaded_problem(
 
         if builder.get("fem_magnetization_order") is not None:
             study.fem_magnetization_order(builder["fem_magnetization_order"])
+        if builder.get("fem_geometry_order") is not None:
+            study.fem_geometry_order(builder["fem_geometry_order"])
         bb_policy = _validate_fem_bb_preconditioner(builder.get("fem_bb_preconditioner"))
         if bb_policy is not None:
             study.fem_bb_preconditioner(bb_policy)

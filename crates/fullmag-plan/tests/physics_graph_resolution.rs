@@ -1433,6 +1433,7 @@ fn fem_graph_realization_uses_concrete_mesh_element_markers() {
         fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
             mesh_source: None,
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "strip".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],

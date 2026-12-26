@@ -95,4 +95,10 @@ bool direct_minimizer_armijo_accepts(
     std::string &error,
     const CpuArmijoChordModel &chord = {});
 
+bool mapped_dg0_handoff_controls_valid(
+    const Context &ctx, const std::vector<double> &m, std::string &error);
+
+bool mapped_dg0_stationarity(
+    Context &ctx, double &torque, double &upper, std::string &error);
+
 } // namespace fullmag::fem

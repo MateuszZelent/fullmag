@@ -90,6 +90,37 @@ pub fn frequency_response_input_descriptor(
     })
 }
 
+/// Bind the accepted PG-BB control order as well as the actual field bytes.
+/// No RF parameters enter this identity: changing the RF phase, frequency
+/// or amplitude leaves the static equilibrium unchanged.
+pub(crate) fn mapped_dg0_handoff_sha256(plan: &FemFrequencyResponsePlanIR) -> Result<String, RunError> {
+    let dg0 = plan.dg0_material.as_ref().ok_or_else(|| invalid("Missing mapped DG0 material"))?;
+    dg0.cell_fields(&plan.mesh, plan.material.damping).map_err(invalid)?;
+    let descriptor = frequency_response_input_descriptor(plan)?;
+    let edge_map = if plan.fe_order == 2 {
+        Some(crate::p2_magnetization_space(&plan.mesh)?.map_sha256)
+    } else {
+        None
+    };
+    let static_inputs = serde_json::to_vec(&(
+        "fullmag.fem.cpu.pg_bb.mapped_dg0.v1",
+        descriptor.topology_fingerprint,
+        descriptor.equilibrium_sha256,
+        descriptor.magnetic_node_indices_sha256,
+        descriptor.full_node_count,
+        descriptor.native_node_count,
+        plan.fe_order,
+        edge_map,
+        plan.hmax,
+        &dg0.material_fingerprint,
+        plan.external_field,
+        &plan.demag_realization,
+        &plan.air_box_config,
+        &plan.exchange_bc,
+    )).map_err(|error| invalid(format!("Cannot bind mapped DG0 equilibrium: {error}")))?;
+    Ok(format!("sha256:{:x}", Sha256::digest(static_inputs)))
+}
+
 fn invalid(message: impl Into<String>) -> RunError {
     RunError {
         message: message.into(),

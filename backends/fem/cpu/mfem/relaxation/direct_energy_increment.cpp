@@ -1,10 +1,14 @@
 #include "cpu/mfem/relaxation/direct_energy_increment.hpp"
 
 #include "context.hpp"
+#include "core/fem_material_runtime.hpp"
+#include "cpu/mfem/interactions/demag.hpp"
+#include "cpu/mfem/interactions/exchange_runtime.hpp"
 #include "cpu/mfem/interactions/anisotropy_cubic.hpp"
 #include "cpu/mfem/interactions/anisotropy_uniaxial.hpp"
 #include "cpu/mfem/interactions/demag_poisson_energy.hpp"
 #include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
+#include "cpu/mfem/interactions/demag_poisson_runtime.hpp"
 #include "cpu/mfem/interactions/exchange_bias.hpp"
 #include "cpu/mfem/interactions/exchange_energy_difference.hpp"
 #include "cpu/mfem/interactions/interfacial_anisotropy.hpp"
@@ -693,6 +697,88 @@ bool direct_minimizer_armijo_accepts(
         return true;
     }
     return false;
+}
+
+bool mapped_dg0_handoff_controls_valid(
+    const Context &ctx, const std::vector<double> &m, std::string &error)
+{
+    const auto &active = ctx.mesh.magnetic_node_mask;
+    if (active.empty() || m.size() != 3*active.size()) {
+        error = "Mapped DG0 handoff requires the full magnetic field";
+        return false;
+    }
+    for (std::size_t i = 0; i < active.size(); ++i) {
+        const auto *v = m.data()+3*i;
+        const double norm2 = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
+        if (active[i] ? !(std::abs(norm2-1.) <= base_norm_budget())
+                      : (v[0] != 0. || v[1] != 0. || v[2] != 0.)) {
+            error = "Mapped DG0 handoff requires unit controls within roundoff, zero in air";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool mapped_dg0_stationarity(
+    Context &ctx, double &torque, double &upper, std::string &error)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    std::vector<double> moments;
+    if (!mapped_dg0_magnetic_measures(ctx, moments, error)) return false;
+    const auto &m = ctx.state.m_xyz;
+    if (!mapped_dg0_handoff_controls_valid(ctx, m, error)) return false;
+    DemagFieldUpdateDecision decision{};
+    if (!plan_demag_field_update(ctx, decision, error)) return false;
+    if (decision.action != DemagFieldUpdateAction::FreshPoissonSolve) {
+        error = "Mapped DG0 handoff requires a fresh Poisson solve";
+        return false;
+    }
+    // A previous or tangent solve must never certify the uploaded field.
+    const ScopedPoissonErrorNorm error_norm(ctx.poisson_demag);
+    ctx.poisson_demag.last_residual_dual_norm = std::numeric_limits<double>::quiet_NaN();
+    if (!context_refresh_exchange_field_mfem(ctx, error)) return false;
+    const auto chord = cpu_minimizer_chord(ctx, m);
+    const auto &field = ctx.effective_field.h_xyz;
+    const double residual = chord.base_poisson_error_norm;
+    if (!chord.unit_sphere() || !std::isfinite(residual) || residual < 0. ||
+        field.size() != m.size()) {
+        std::ostringstream diagnosis;
+        diagnosis << "Mapped DG0 handoff requires unit controls and a fresh certified Poisson residual"
+                  << " (P" << ctx.base_plan.fe_order << ", unit_sphere=" << chord.unit_sphere()
+                  << ", field_values=" << field.size() << '/' << m.size()
+                  << ", bound_rows=" << ctx.poisson_demag.error_inverse_diagonal.size()
+                  << ", residual_dual_norm=" << std::setprecision(17)
+                  << published_demag_poisson_error_norm(ctx) << ')';
+        error = diagnosis.str();
+        return false;
+    }
+    const double peak_ms = largest_magnetic_ms(ctx, moments.size());
+    torque = upper = 0.;
+    for (std::size_t i = 0; i < moments.size(); ++i) {
+        if (!moments[i]) continue;
+        const auto *v = m.data()+3*i;
+        const auto *h = field.data()+3*i;
+        const double t = std::hypot(v[1]*h[2]-v[2]*h[1], v[2]*h[0]-v[0]*h[2],
+                                    v[0]*h[1]-v[1]*h[0]);
+        // Cauchy-Schwarz, 0 <= B_i <= 1, W_i = integral(Ms B_i).
+        // Bound each control before maximizing, including shared interfaces.
+        const double bound = t + std::hypot(v[0], v[1], v[2])*
+                                     std::sqrt(peak_ms/moments[i])*residual;
+        if (!std::isfinite(bound)) {
+            error = "Mapped DG0 torque or its error bound is non-finite";
+            return false;
+        }
+        torque = std::max(torque, t);
+        upper = std::max(upper, bound);
+    }
+    return true;
+#else
+    (void)ctx;
+    (void)torque;
+    (void)upper;
+    error = "Mapped DG0 stationarity requires the native MFEM stack";
+    return false;
+#endif
 }
 
 } // namespace fullmag::fem

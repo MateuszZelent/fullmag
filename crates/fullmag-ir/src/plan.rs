@@ -1694,7 +1694,8 @@ pub struct BoundaryGeometryIR {
     pub delta_ym: Vec<f64>,
     pub delta_zp: Vec<f64>,
     pub delta_zm: Vec<f64>,
-    /// Sparse demag correction data (T0+T1).
+    /// Reserved for a future qualified T1 near-field operator. Empty for T0.
+    /// Deserialize old plans so execution can reject stale sparse corrections.
     #[serde(default)]
     pub demag_corr_target_idx: Vec<i32>,
     #[serde(default)]
@@ -2688,8 +2689,132 @@ pub struct FemEigenPlanIR {
     pub mechanical_damping_policy: Option<EigenDampingPolicyIR>,
 }
 
+/// Exact piecewise-constant material on each positive marker of a mapped
+/// magnetic mesh. Do not serialize two large derived arrays in the plan.
+/// The same checked expansion supplies the RF and Poisson assemblers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FemFrequencyResponseDg0IR {
+    /// Filled only after exact PG-BB study-layout transfer. The digest
+    /// identifies a state and its space. It does not certify stationarity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_sha256: Option<String>,
+    pub topology_fingerprint_v3: String,
+    pub material_fingerprint: String,
+    pub regions: Vec<FemRegionMaterialIR>,
+}
+
+impl FemFrequencyResponseDg0IR {
+    /// Recover the same geometry/material binding from either the PG-BB
+    /// producer or the auxiliary Poisson plan. Refuse ambiguous coefficients.
+    pub fn from_mapped_fem_plan(fem: &FemPlanIR) -> Result<Self, String> {
+        let data = Self::bind(&fem.mesh, fem.region_materials.clone(), fem.material.damping)?;
+        let (ms, a) = data.cell_fields(&fem.mesh, fem.material.damping)?;
+        if fem.ms_element_field.as_ref() != Some(&ms) || fem.a_element_field.as_ref() != Some(&a)
+            || !fem.enable_exchange || !fem.enable_demag || fem.use_consistent_mass != Some(false)
+            || fem.mtj_interfaces.is_some() || fem.material.ms_field.is_some()
+            || fem.material.a_field.is_some() || fem.allow_zero_ms
+        {
+            return Err("DG0 equilibrium coefficients or physics differ from the RF operator".into());
+        }
+        Ok(data)
+    }
+
+    pub fn bind(
+        mesh: &MeshIR,
+        mut regions: Vec<FemRegionMaterialIR>,
+        damping: f64,
+    ) -> Result<Self, String> {
+        regions.sort_by_key(|r| r.element_marker);
+        let mut data = Self {
+            topology_fingerprint_v3: mesh.mixed_topology_fingerprint_v3()?,
+            material_fingerprint: String::new(),
+            handoff_sha256: None,
+            regions,
+        };
+        data.material_fingerprint = data.fingerprint();
+        data.cell_fields(mesh, damping)?;
+        Ok(data)
+    }
+
+    fn fingerprint(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"fullmag.fem.frequency_response.dg0.v1\0");
+        digest.update(self.topology_fingerprint_v3.as_bytes());
+        for region in &self.regions {
+            digest.update(region.element_marker.to_le_bytes());
+            for id in [&region.object_id, &region.material.name] {
+                digest.update((id.len() as u64).to_le_bytes());
+                digest.update(id.as_bytes());
+            }
+            let m = &region.material;
+            for x in [m.saturation_magnetisation, m.exchange_stiffness, m.damping] {
+                digest.update(x.to_le_bytes());
+            }
+        }
+        format!("sha256:{:x}", digest.finalize())
+    }
+
+    /// Return (Ms [A/m], A [J/m]) in packed cell order, including air.
+    pub fn cell_fields(&self, mesh: &MeshIR, damping: f64) -> Result<(Vec<f64>, Vec<f64>), String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        if mesh.quadratic_geometry.is_none() || self.regions.is_empty()
+            || mesh.element_markers.len() != mesh.cell_count()
+            || !damping.is_finite() || damping < 0.
+        {
+            return Err("DG0 RF requires mapped Tet4 cells, complete markers and scalar damping".into());
+        }
+        mesh.validate_quadratic_geometry()?;
+        if self.topology_fingerprint_v3 != mesh.mixed_topology_fingerprint_v3()?
+            || self.material_fingerprint != self.fingerprint()
+        {
+            return Err("DG0 RF topology or material identity is stale".into());
+        }
+        let mut by_marker = BTreeMap::new();
+        for r in &self.regions {
+            let m = &r.material;
+            if r.element_marker == 0 || r.object_id.trim().is_empty() || m.name.trim().is_empty()
+                || by_marker.insert(r.element_marker, m).is_some()
+                || !m.saturation_magnetisation.is_finite() || m.saturation_magnetisation <= 0.
+                || !m.exchange_stiffness.is_finite() || m.exchange_stiffness <= 0.
+                || m.damping != damping || m.ms_field.is_some() || m.a_field.is_some()
+                || m.alpha_field.is_some() || m.exchange_stiffness_perp.is_some() || m.a_perp_field.is_some()
+                || m.interfacial_dmi.is_some() || m.bulk_dmi.is_some()
+                || m.dind_field.is_some() || m.dbulk_field.is_some()
+                || m.uniaxial_anisotropy.is_some() || m.uniaxial_anisotropy_k2.is_some()
+                || m.cubic_anisotropy_kc1.is_some() || m.cubic_anisotropy_kc2.is_some()
+                || m.cubic_anisotropy_kc3.is_some() || m.ku_field.is_some() || m.ku2_field.is_some()
+                || m.kc1_field.is_some() || m.kc2_field.is_some() || m.kc3_field.is_some()
+            {
+                return Err(format!("Invalid or ambiguous DG0 RF region {}", r.element_marker));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut ms = Vec::with_capacity(mesh.cell_count());
+        let mut a = Vec::with_capacity(mesh.cell_count());
+        for &marker in &mesh.element_markers {
+            if marker == 0 {
+                ms.push(0.);
+                a.push(0.);
+                continue;
+            }
+            let m = by_marker.get(&marker)
+                .ok_or_else(|| format!("Missing DG0 RF material for marker {marker}"))?;
+            seen.insert(marker);
+            ms.push(m.saturation_magnetisation);
+            a.push(m.exchange_stiffness);
+        }
+        if seen.len() != by_marker.len() {
+            return Err("DG0 RF region outside the active mesh".into());
+        }
+        Ok((ms, a))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FemFrequencyResponsePlanIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dg0_material: Option<FemFrequencyResponseDg0IR>,
     pub mesh_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mesh_source: Option<String>,

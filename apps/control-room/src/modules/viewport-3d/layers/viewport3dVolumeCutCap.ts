@@ -3,6 +3,8 @@ import { Matrix4, Vector3 } from "three";
 import type { DecodedFieldVector, DecodedTopology } from "@/kernel/api/codecs";
 import type { MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 import type { Viewport3DPrimitiveObject } from "../viewport3dPrimitiveModel";
+import { quadraticDisplayPositions } from "../viewport3dQuadraticDisplay";
+import { QUADRATIC_TET_CHILDREN, writeQuadraticTet } from "../viewport3dTopologyIndexModel";
 import type { Viewport3DBounds } from "../viewport3dRenderModel";
 import {
   cellEnd,
@@ -911,6 +913,29 @@ function clipSlicedPolyByHalfSpace(
   return out;
 }
 
+const edgeOffsets = new WeakMap<Float32Array | Float64Array, number>();
+
+// If all corners are on the same side, a curved edge can still reach the cut.
+// Cache a conservative plane-independent bound per immutable display/warp buffer.
+// This avoids six edge searches and eight slice tests for distant cells.
+function maximumEdgeOffset(
+  positions: Float32Array | Float64Array, edges: Uint32Array, nodeCount: number,
+): number {
+  const cached = edgeOffsets.get(positions);
+  if (cached !== undefined) return cached;
+  let max = 0;
+  for (let e = 0; e < edges.length; e += 2) {
+    const a = 3 * edges[e], b = 3 * edges[e + 1], point = 3 * (nodeCount + e / 2);
+    let offset = 0;
+    for (let k = 0; k < 3; k++) {
+      offset += Math.abs(positions[point + k] - (positions[a + k] + positions[b + k]) / 2);
+    }
+    max = Math.max(max, offset);
+  }
+  edgeOffsets.set(positions, max);
+  return max;
+}
+
 /**
  * Slices volume FEM elements (`tet4`, `prism6`, `pyramid5`, `hex8`) against
  * the active 3D trim cut planes, linearly interpolating active nodal scalar,
@@ -923,7 +948,7 @@ export function sliceFemVolumeByTrim({
   complexRealValues,
   elementRange,
   maxTriangles = 48_000,
-  positions,
+  positions: inputPositions,
   scalarValues,
   topology,
   trim,
@@ -938,7 +963,7 @@ export function sliceFemVolumeByTrim({
   readonly maxTriangles?: number;
   readonly positions: Float32Array | Float64Array;
   readonly scalarValues?: Float32Array | null;
-  readonly topology: Viewport3DTopologyCells & Pick<DecodedTopology, "nodeCount">;
+  readonly topology: Viewport3DTopologyCells & Pick<DecodedTopology, "quadraticGeometry" | "formatVersion">;
   readonly trim: Viewport3DTrimState;
   readonly vectorValues?: Float32Array | null;
 }): FemCutCapSliceResult | null {
@@ -957,6 +982,19 @@ export function sliceFemVolumeByTrim({
     : cells.count;
   if (endElement <= startElement) return null;
 
+  const { quadraticGeometry: geometry, nodeCount } = topology;
+  if (topology.formatVersion === 3 && !geometry) throw new Error("Missing FMMT v3 Trim geometry");
+  let positions = inputPositions;
+  if (geometry && positions.length === nodeCount * 3) {
+    positions = quadraticDisplayPositions(
+      positions instanceof Float32Array ? positions : Float32Array.from(positions), geometry,
+    );
+  }
+  if (geometry && positions.length !== nodeCount * 3 + geometry.pointsM.length) {
+    throw new Error("Trim requires the complete FMMT v3 point array");
+  }
+  const tet = geometry ? new Uint32Array(10) : null;
+  const maxOffset = geometry ? maximumEdgeOffset(positions, geometry.edges, nodeCount) : 0;
   const hasScalar = Boolean(scalarValues && scalarValues.length >= topology.nodeCount);
   const hasVector = Boolean(vectorValues && vectorValues.length >= topology.nodeCount * 3);
   const hasComplex = Boolean(
@@ -979,6 +1017,16 @@ export function sliceFemVolumeByTrim({
 
   const makeNodeVertex = (nodeIdx: number): SlicedVertex => {
     const p3 = nodeIdx * 3;
+    if (geometry && nodeIdx >= nodeCount) {
+      const pair = 2 * (nodeIdx - nodeCount);
+      const edge = lerpSlicedVertex(
+        makeNodeVertex(geometry.edges[pair]), makeNodeVertex(geometry.edges[pair + 1]), 0.5,
+      );
+      edge.x = positions[p3];
+      edge.y = positions[p3 + 1];
+      edge.z = positions[p3 + 2];
+      return edge;
+    }
     const v: SlicedVertex = {
       x: positions[p3] ?? 0,
       y: positions[p3 + 1] ?? 0,
@@ -1023,6 +1071,7 @@ export function sliceFemVolumeByTrim({
     const cy = e1z * e2x - e1x * e2z;
     const cz = e1x * e2y - e1y * e2x;
     const dotN = cx * normal[0] + cy * normal[1] + cz * normal[2];
+    if (geometry && dotN === 0) return;
     const verts = dotN >= 0 ? [a, b, c] : [a, c, b];
     for (const v of verts) {
       outPositions.push(v.x, v.y, v.z);
@@ -1044,7 +1093,8 @@ export function sliceFemVolumeByTrim({
     n2: number,
     n3: number,
     plane: TrimCutCapPlaneSpec,
-  ) => {
+    parentStart?: number,
+  ): void => {
     if (planeTriangles >= planeTriangleCap || triangleCount >= maxTriangles) return;
     const [nx, ny, nz] = plane.outwardNormal;
     const c = plane.constant;
@@ -1052,6 +1102,19 @@ export function sliceFemVolumeByTrim({
     const d1 = nx * (positions[n1 * 3] ?? 0) + ny * (positions[n1 * 3 + 1] ?? 0) + nz * (positions[n1 * 3 + 2] ?? 0) + c;
     const d2 = nx * (positions[n2 * 3] ?? 0) + ny * (positions[n2 * 3 + 1] ?? 0) + nz * (positions[n2 * 3 + 2] ?? 0) + c;
     const d3 = nx * (positions[n3 * 3] ?? 0) + ny * (positions[n3 * 3 + 1] ?? 0) + nz * (positions[n3 * 3 + 2] ?? 0) + c;
+
+    if (parentStart !== undefined && geometry && tet) {
+      if (Math.min(d0, d1, d2, d3) > maxOffset + eps ||
+          Math.max(d0, d1, d2, d3) < -maxOffset - eps) return;
+      writeQuadraticTet(cells.nodes, parentStart, nodeCount, geometry.edges, tet);
+      const children = QUADRATIC_TET_CHILDREN;
+      for (let i = 0; i < children.length; i += 4) {
+        sliceTetAgainstPlane(
+          tet[children[i]], tet[children[i + 1]], tet[children[i + 2]], tet[children[i + 3]], plane,
+        );
+      }
+      return;
+    }
 
     // Zero-allocation fast reject for ~98% of tetrahedra not straddling the plane.
     if (
@@ -1137,6 +1200,9 @@ export function sliceFemVolumeByTrim({
         }
         if (!allAllowed) continue;
       }
+      if (geometry && (type !== 1 || end - start !== 4)) {
+        throw new Error("Quadratic Trim only supports Tet10 geometry");
+      }
       if (type === 1 && end - start >= 4) {
         sliceTetAgainstPlane(
           cells.nodes[start] ?? 0,
@@ -1144,6 +1210,7 @@ export function sliceFemVolumeByTrim({
           cells.nodes[start + 2] ?? 0,
           cells.nodes[start + 3] ?? 0,
           plane,
+          geometry ? start : undefined,
         );
       } else if (type === 2 && end - start >= 6) {
         for (const [a, b, c, d] of PRISM6_TETS) {

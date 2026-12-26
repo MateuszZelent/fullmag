@@ -18,6 +18,7 @@ fn make_test_plan() -> FemPlanIR {
         mesh_name: "unit_tet".to_string(),
         mesh_source: Some("meshes/unit_tet.msh".to_string()),
         mesh: MeshIR {
+            quadratic_geometry: None,
             mesh_name: "unit_tet".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -135,6 +136,7 @@ fn make_exchange_only_plan() -> FemPlanIR {
         mesh_name: "two_tets".to_string(),
         mesh_source: Some("meshes/two_tets.msh".to_string()),
         mesh: MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two_tets".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

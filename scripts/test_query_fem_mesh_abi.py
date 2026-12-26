@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import re
 import struct
 import sys
 
@@ -16,8 +17,28 @@ sys.modules[SPEC.name] = query
 SPEC.loader.exec_module(query)
 
 
-def record(*, mesh_version=2, mesh_size=232, offset_index=None, fingerprint=None) -> bytes:
-    offsets = [0, 4, *range(8, 232, 8)]
+def test_embedded_mesh_size_assertions_match_across_the_native_header_and_rust():
+    # A nested mesh also changes the size of its enclosing request.
+    root = SCRIPT.parents[1]
+    header = (root / "native/include/fullmag_fem.h").read_text(encoding="utf-8")
+    binding = (root / "crates/fullmag-fem-sys/src/lib.rs").read_text(encoding="utf-8")
+    native = dict(re.findall(
+        r"static_assert\(\s*sizeof\((fullmag_fem_\w+)\)\s*==\s*(\d+)", header
+    ))
+    rust = dict(re.findall(
+        r"size_of::<(fullmag_fem_\w+)>\(\)\s*(?:==|,)\s*(\d+)", binding
+    ))
+    shared = native.keys() & rust.keys()
+    assert {
+        "fullmag_fem_prepared_closed_loop_request_v2",
+        "fullmag_fem_prepared_closed_loop_oersted_request_v2",
+        "fullmag_fem_prepared_closed_loop_rt0_surface_request_v1",
+    } <= shared
+    assert {name: native[name] for name in shared} == {name: rust[name] for name in shared}
+
+
+def record(*, mesh_version=3, mesh_size=264, offset_index=None, fingerprint=None) -> bytes:
+    offsets = [0, 4, *range(8, 264, 8)]
     if offset_index is not None:
         offsets[offset_index] += 1
     magic = query.MAGIC + b"\0" * (query.MAGIC_CAPACITY - len(query.MAGIC))
@@ -25,7 +46,7 @@ def record(*, mesh_version=2, mesh_size=232, offset_index=None, fingerprint=None
     fingerprint_raw = fingerprint_bytes + b"\0" * (query.FINGERPRINT_CAPACITY - len(fingerprint_bytes))
     return query.RECORD.pack(
         magic, 1, query.RECORD.size, 0x01020304, 0,
-        1, 360, mesh_version, mesh_size, 30, 0,
+        2, 392, mesh_version, mesh_size, 34, 0,
         *offsets, fingerprint_raw,
     )
 
@@ -84,7 +105,10 @@ def write(tmp_path: Path, content: bytes) -> Path:
 
 def test_exact_launcher_contract_and_unrelated_duplicate_magic(tmp_path: Path) -> None:
     result = query.query_mesh_abi(write(tmp_path, elf(record(), extra_magic=True)))
-    assert result["mesh_desc_abi_version"] == 2
+    assert result["mesh_desc_abi_version"] == 3
+    assert result["mesh_desc_struct_size"] == 264
+    assert result["mesh_desc_field_offsets"]["geometry_edges"] == 232
+    assert result["mesh_desc_field_offsets"]["geometry_points_m_len"] == 256
     assert result["mesh_desc_field_offsets"] == query.REQUIRED_FIELD_OFFSETS
 
 
@@ -92,11 +116,13 @@ def test_exact_launcher_contract_and_unrelated_duplicate_magic(tmp_path: Path) -
     "payload",
     [
         record(mesh_version=1),
-        record(mesh_size=224),
+        record(mesh_version=2),
+        record(mesh_size=232),
+        record(offset_index=33),
         record(offset_index=17),
         record(fingerprint="wrong-fingerprint"),
     ],
-    ids=("old-v1", "wrong-size", "one-wrong-offset", "wrong-fingerprint"),
+    ids=("old-v1", "old-v2", "wrong-size", "geometry-offset", "one-wrong-offset", "wrong-fingerprint"),
 )
 def test_launcher_contract_mismatch_fails_closed(tmp_path: Path, payload: bytes) -> None:
     with pytest.raises(SystemExit, match="launcher-required contract"):

@@ -31,6 +31,7 @@ import {
 } from "../../../panels/frequencyDomainInspectorModel";
 import type { StudyStageModel } from "../../../panels/StudyInspectorPanelModel";
 import {
+  FREQUENCY_PRECONDITIONERS,
   isFloquetSpinWaveBc,
   isPeriodicSpinWaveBc,
   readStageTextureAssignments,
@@ -734,6 +735,13 @@ function FrequencyResponseStageInspectorPanelView({
                 { value: "gpu_operator_host_krylov", label: "GPU operator + host GMRES" },
                 { value: "dense_reference", label: "Dense reference (unavailable)" },
               ],
+            },
+            {
+              key: "solverPreconditioner",
+              label: "Preconditioner",
+              type: "select",
+              options: [{ value: "", label: "Solver default" }, ...FREQUENCY_PRECONDITIONERS],
+              hint: "Bernstein P2/P1 uses a coarse correction for one frequency. Select FEM CPU double, quadratic geometry, P2 magnetization and an open Poisson airbox. Use Auto for the solver method.",
             },
             {
               key: "includeDemag",

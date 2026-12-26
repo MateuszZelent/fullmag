@@ -213,6 +213,105 @@ def _woodpile_commands():
              """target.'cfg(target_os = "linux")'.runner = ["/usr/bin/env", "TMPDIR=/dev/shm"]""",
              '--locked', '--profile', 'backend-dev', '-p')
     return {
+        'woodpile-quadratic-geometry': tuple(
+            (*discover, 'packages/fullmag-py/tests', '-p', pattern)
+            for pattern in ('test_gmsh_quadratic.py', 'test_quadratic*.py', 'test_fem_geometry_order.py',
+                            'test_geometry_mesh_build.py')
+        ),
+        'woodpile-quadratic-geometry-rust': (
+            (*cargo, 'fullmag-ir', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
+             'study::frequency_preconditioner_tests::frequency_response_two_level_preconditioner_is_explicit',
+             'mesh_hints::multilayer_contract_tests::geometry_order_survives_without_changing_the_solver_order',
+             'quadratic_geometry::tests::topology_hashes_match_python_and_preserve_linear_identity',
+             'quadratic_geometry::tests::material_and_air_share_edges_across_wire_and_reordering',
+             'quadratic_geometry::tests::concatenation_offsets_indices_and_keeps_affine_parts_straight',
+             'quadratic_geometry::tests::bad_edge_carriers_reject_on_read_and_after_mesh_mutation',
+             'quadratic_geometry::tests::periodic_mixed_and_spurious_facets_cannot_reuse_quadratic_geometry'),
+            (*cargo, 'fullmag-runner', '--features', 'fem-gpu', '--lib', '--',
+             '--test-threads=1', '--exact', '--nocapture',
+             'types::tests::fem_payload_roundtrips_quadratic_geometry_and_rejects_stale_edges',
+             'native_fem::task5_energy_density_tests::curved_dg0_projection_uses_cell_moments',
+             'native_fem::p2_magnetization::tests::p2_support_positions_follow_global_geometry',
+             'frequency_response::p2_tests::curved_rf_p1_and_p2_preserve_native_weights',
+             'frequency_response::p2_tests::mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity',
+             'native_fem::tests::mapped_dg0_handoff_requires_independent_finite_upper_bound',
+             'dispatch::tests::normalized_fem_plan_inherits_thread_local_gpu_device_index_without_env_mutation',
+             'frequency_response::p2_tests::mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment',
+             'frequency_response::p2_tests::mapped_rf_v3_rejects_stale_geometry_missing_cells_and_nonpositive_moments',
+             'frequency_response::p2_tests::bernstein_two_level_requires_a_single_open_mapped_cpu_p2_point',
+             'frequency_response::p2_tests::bernstein_two_level_carries_mfem_edges_and_real_gmres_proof',
+             'frequency_response::p2_tests::bernstein_two_level_rejects_missing_or_inconsistent_execution_proof',
+             'frequency_response::p2_tests::bernstein_two_level_compacts_air_holes_without_reordering_mfem_edges',
+             'frequency_response::p2_tests::mapped_dg0_rejects_stale_map_unbound_state_and_unsupported_rf',
+             'frequency_response::p2_tests::mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response',
+             'frequency_response::p2_tests::mapped_dg0_response_matches_dense_gilbert_fields_and_absorption',
+             'frequency_response::p2_tests::p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode',
+             'frequency_response::p2_tests::mapped_rf_excludes_conductor_cells_from_mass_and_drive',
+             'tests::curved_rf_handoff_rejects_moved_support_with_the_same_dof_map',
+             'types::tests::displaced_edge_changes_mesh_identity_for_every_fem_plan_family',
+             'types::tests::fem_payload_subset_keeps_only_edges_of_selected_cells_after_reindexing',
+             'native_fem::mesh_preparation::tests::runner_preparation_exercises_native_mesh_space_abi',
+             'native_fem::tests::runner_mesh_pack_borrows_complete_lagrange_geometry_in_si',
+             'native_fem::steady_transport::tests::moving_only_an_edge_changes_solver_and_transport_identities',
+             'native_fem::mesh_preparation::tests::runner_preparation_tracks_geometry_independently_of_field_order'),
+            (*cargo, 'fullmag-session', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
+             'fms::tests::large_fem_snapshot_shares_geometry_and_restores_exact_bytes',
+             'fms::tests::legacy_live_snapshot_stays_inline_and_oversized_metadata_fails_closed',
+             'fem_snapshot::tests::fem_snapshot_maps_only_typed_plan_preview_and_material_leaves',
+             'fem_snapshot::tests::fem_snapshot_rejects_missing_wrong_digest_rows_and_shape',
+             'fem_snapshot::tests::fem_snapshot_validates_schema_kind_and_repeated_expansion_before_io'),
+            (*cargo, 'fullmag-authoring', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
+             'adapters::tests::geometry_order_survives_scene_draft_and_overrides',
+             'region_revisions::tests::geometry_order_invalidates_the_mesh_and_dependent_state'),
+            (*cargo, 'fullmag-plan', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
+             'tests::mapped_rf_planner_preserves_two_objects_in_a_common_airbox',
+             'tests::mapped_rf_material_packs_cells_not_shared_vertices',
+             'tests::mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve',
+             'tests::two_level_response_refuses_a_linear_fem_plan',
+             'tests::fdm_t0_plans_volume_and_links_without_sparse_demag',
+             'tests::tilted_cylinder_bounds_and_voxels_include_the_cap_rims',
+             'tests::fem_planner_rejects_unqualified_quadratic_operators_before_flattening'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-api', '--features', 'fem-gpu', '--bin', 'fullmag-api', '-j1', '--',
+             '--test-threads=1', '--exact', '--nocapture',
+             'router_v2::handlers::meshing::mesh::tests::passing_corner_gates_are_not_a_tet10_jacobian_certificate',
+             'router_v2::handlers::meshing::mesh::tests::curved_volume_and_histogram_use_the_same_geometry',
+             'router_v2::handlers::shared::tests::topology_etag_preserves_v2_and_prevents_v3_from_accepting_a_stale_304',
+             'router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_keeps_native_order_separate_from_geometry_and_support',
+             'router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_rejects_wrong_digest_or_incomplete_support',
+             'router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_reads_real_mfem_layout_and_preserves_the_restart',
+             'router_v2::handlers::data::bernstein_trace::tests::bernstein_trace_requires_negotiation_and_preserves_existing_vary',
+             'router_v2::handlers::data::fields::bernstein_rf_samples_complex_coefficients_before_amplitude_and_phase',
+             'router_v2::handlers::persistence::solutions::study_state::p2_display_trace_limits_saved_fmvp_and_fmsp_to_geometry_vertices',
+             'router_v2::handlers::data::response_source_map::tests::response_map_accepts_exact_nonprefix_native_order',
+             'router_v2::handlers::data::response_source_map::tests::response_map_binds_verified_p1_equilibrium_to_both_manifest_declarations',
+             'router_v2::handlers::data::response_source_map::tests::response_map_p2_authenticates_all_coefficients_before_selecting_vertices',
+             'router_v2::handlers::data::response_source_map::tests::response_map_rejects_same_count_permutation_or_corrupt_digest',
+             'router_v2::handlers::data::response_source_map::tests::response_map_rejects_foreign_topology_or_generation_even_when_counts_match',
+             'router_v2::handlers::data::response_source_map::tests::response_map_rejects_missing_payload_or_out_of_range_duplicate_indices',
+             'router_v2::handlers::data::fields::tests::response_map_p2_run_scoped_fmvp_projects_only_authenticated_vertices',
+             'router_v2::handlers::data::fields::tests::response_map_p1_run_scoped_fmvp_uses_verified_nonprefix_map',
+             'router_v2::middleware::cors::tests::default_cors_preflight_explicitly_allows_authentication_and_operator_headers',
+             'router_v2::middleware::cors::tests::configured_and_default_cors_branches_allow_idempotency_key_and_exclude_authoring_pin',
+             'field_store::tests::fem_mesh_topology_v3_preserves_corner_numbering_and_rejects_geometry_loss',
+             'session_persistence::accepted_fms_persistence_tests::compact_fms_restores_identical_curved_topology_in_a_fresh_session',
+             'router_v2::tests::openapi_documents_malformed_topology_without_claiming_fmmt_v1_limitations',
+             'router_v2::handlers::persistence::solutions::saved_geometry::tests::fmmt_preflight_counts_geometry_after_unaligned_final_marker',
+             'live_geometry_mesh_build::tests::geometry_mesh_publication_rebinds_worst_elements_after_air_moves_last',
+             'live_geometry_mesh_build::tests::geometry_order_reaches_both_build_paths_and_invalidates_reuse',
+             'router_v2::handlers::model::script_authoring::tests::script_authoring_routes::fem_geometry_order_patch_has_a_distinct_binding'),
+            (cargo[0], '-u', 'FULLMAG_RUNTIME_SERVICE_CONFIG', '-u', 'FULLMAG_SESSION_STORAGE_PROFILE',
+             *cargo[1:], 'fullmag-cli', '--features', 'fem-gpu', '--bin', 'fullmag', '-j1', '--',
+             '--test-threads=1', '--exact', '--nocapture',
+             'python_bridge::tests::parse_remesh_cli_response_preserves_quality_data_artifact',
+             'orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer',
+             'orchestrator::tests::mapped_p1_dg0_with_unavailable_modal_certificate_cannot_feed_eigenmodes',
+             'orchestrator::tests::continuation_source_classification_is_centralized_and_fail_closed',
+             'orchestrator::tests::p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge'),
+            (*cargo, 'fullmag-fem-sys', '--lib', '--', '--test-threads=1', '--exact', '--nocapture',
+             'tests::frequency_domain_driven_response_solver_option_abi_fields_and_flags_layout',
+             'tests::frequency_domain_runtime_abi_layout_matches_rust_bindings'),
+        ),
         'woodpile-meshing-contracts': (*tests, (*discover, 'tests/fem_woodpile_validation', '-p', 'test_qualify.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_reference.py'),
                                       (*discover, 'tests/fem_woodpile_validation', '-p', 'test_convergence.py'),
@@ -462,6 +561,7 @@ def _relaxation_contracts_passed(output):
         "PASS: FEM relaxation source contract", "PASS: FEM relaxation energy derivative matrix",
         "PASS: fem_mesh_space_preparation_contract", "PASS: fem_plan_fields_contract",
         "PASS: fem_contract_validation", "PASS: fem_relaxation_operator_contract",
+        "PASS: fem_bernstein_tangent_transfer_contract", "PASS: fem_bernstein_two_level_contract",
         "PASS: fem_stage_completion_contract", "PASS: fem_rk_explicit_contract",
         "PASS: fem_pgbb_sphere_chord_contract",
         "PASS: fem_ni_prism_pgbb_contract", "PASS: fem_ni_prism_poisson_probe",
@@ -479,7 +579,8 @@ def _check_timeout(scope, command):
         return 4 * 600 + 120
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
-    if scope in ('static-field-probes', 'woodpile-rust-contracts', 'woodpile-ledger-contracts') and '/root/.cargo/bin/cargo' in command:
+    if (scope in ('static-field-probes', 'woodpile-rust-contracts', 'woodpile-ledger-contracts',
+                  'woodpile-quadratic-geometry-rust') and '/root/.cargo/bin/cargo' in command):
         return 2 * 60 * 60
     return 30 * 60
 
@@ -834,6 +935,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
               'commands': [list(command) for command in commands],
               'diagnostic_source_admission': diagnostic, 'runtime_qualification': 'NOT VERIFIED'}
     requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts')
+                    or scope == 'woodpile-quadratic-geometry-rust'
                     or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
     native_checks = requires_fem or scope == 'fdm-cuda-single-layer'
     if native_checks:
@@ -901,8 +1003,13 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                     break
             if 'unittest' in command:
                 test_diagnostic = result.stderr.decode('utf-8', 'replace')
-                if scope == 'woodpile-meshing-contracts' and not test_diagnostic.rstrip().endswith('OK'):
+                if (scope in ('woodpile-meshing-contracts', 'woodpile-quadratic-geometry')
+                        and not test_diagnostic.rstrip().endswith('OK')):
                     harness_error = 'All selected mesh regressions must run without skips'
+                    break
+                if (scope == 'woodpile-quadratic-geometry' and 'test_gmsh_quadratic.py' in command
+                        and 'test_real_occ_sphere_and_surrounding_air_share_curved_interface (' not in test_diagnostic):
+                    harness_error = 'The real Gmsh OCC interface regression must execute and pass'
                     break
                 if probes and ('Ran 1 test in ' not in test_diagnostic
                                or 'skipped' in test_diagnostic or not test_diagnostic.rstrip().endswith('OK')):

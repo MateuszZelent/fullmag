@@ -856,6 +856,7 @@ fn prepare_manual_interactive_remesh(
             }) as PythonProgressCallback
         });
 
+        let (connectivity_order, geometry_order) = remesh_geometry_request(&remesh_problem_source, plan);
         let remesh_attempt = if shared_domain_remesh {
             let declared_universe = declared_universe.ok_or_else(|| {
                 anyhow!(
@@ -875,13 +876,16 @@ fn prepare_manual_interactive_remesh(
                 &body_material_fields,
                 &geometry_object_ids,
                 hmax,
-                plan.fe_order,
+                connectivity_order,
+                geometry_order,
                 &opts,
                 remesh_progress_callback,
             )
         } else {
             let geom = single_body_remesh_geometry(&remesh_problem_source)?;
-            invoke_remesh_full(geom, hmax, plan.fe_order, &opts, remesh_progress_callback)
+            invoke_remesh_full(
+                geom, hmax, connectivity_order, geometry_order, &opts, remesh_progress_callback,
+            )
         };
 
         match remesh_attempt {

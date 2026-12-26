@@ -139,10 +139,35 @@ study.stages.add_frequency_response(
 | `FrequencyResponse.mechanical_damping_policy` | `str \| None` | `None` | $1$ | `ignore` or `include` with `include_mechanics=True` | Treatment of mechanical damping | Coupled FEM | `mechanical_damping_policy` |
 | `FrequencyResponse.dynamics` | `LLG` | `LLG()` | mixed | Typed `LLG` dynamics contract | Gyromagnetic ratio and reference dynamics contract | FEM CPU/GPU | `dynamics` |
 | `FrequencyResponseSolverPolicy.method` | `str \| None` | `None` | $1$ | One of `auto`, `dense_reference`, `schur_reduced`, `cpu_sparse_direct`, `gpu_sparse_direct`, `full_coupled_field_split`, `modal_reduced`, `gpu_operator_host_krylov`, `gpu_device_krylov` | Requested linear solver lane (`gpu_sparse_direct` selects factor-once GPU `cuDSS`) | FEM CPU/GPU | `solver_policy.method` |
-| `FrequencyResponseSolverPolicy.preconditioner` | `str \| None` | `None` | $1$ | One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none` | Requested Krylov preconditioner | FEM CPU/GPU | `solver_policy.preconditioner` |
+| `FrequencyResponseSolverPolicy.preconditioner` | `str \| None` | `None` | $1$ | One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level` (FEM CPU only) | Requested Krylov preconditioner | FEM CPU/GPU | `solver_policy.preconditioner` |
 | `FrequencyResponseSolverPolicy.rtol` | `float \| None` | `None` | $1$ | Finite and positive | Relative algebraic residual tolerance | FEM CPU/GPU | `solver_policy.rtol` |
 | `FrequencyResponseSolverPolicy.max_iterations` | `int \| None` | `None` | $1$ | Positive integer | Maximum Krylov iterations per frequency | FEM CPU/GPU | `solver_policy.max_iterations` |
 | `FrequencyResponseSolverPolicy.restart_iterations` | `int \| None` | `None` | $1$ | Positive integer $\le$ `max_iterations` | GMRES/FGMRES restart subspace dimension | FEM CPU/GPU | `solver_policy.restart_iterations` |
+
+### Use a P1 correction for a P2 response
+
+Choose **Study → Execution → Geometry order → Quadratic** and
+**Magnetization order → P2**. Build a conforming magnetic mesh and
+airbox. Relax the state on that same geometry. In **Frequency Response**
+select **Preconditioner → Bernstein P2/P1 (FEM CPU)**. The equivalent
+Python stage keyword is `solver_preconditioner="bernstein_two_level"`.
+The request is stored in `solver_policy.preconditioner`. Omitting the
+keyword preserves the existing policy.
+
+This experimental option applies to a single positive frequency with
+solver method **Auto**, CPU double precision, free exchange boundaries,
+a constant bias field, uniform excitation and an open Poisson demagnetizing
+field. Use one magnetic material. Periodicity, anisotropy, DMI, mechanical
+coupling and GPU execution are outside this scope. Unsupported requests
+stop before accepting a solution.
+
+The right preconditioner combines a local correction with a correction
+on the P1 tangent space. GMRES checks the residual of the full P2
+operator. Keep the original residual target when comparing runs.
+Check for `bernstein_p2_p1_gs_right`, a positive
+`right_preconditioner_apply_count` and a converged residual.
+Measure run time, memory and phase at the same frequency on the same
+mesh before drawing conclusions about performance or accuracy.
 
 (python-api-studies-frequency-response-problem-ir)=
 ## 6. ProblemIR, normalization, and provenance
@@ -262,6 +287,7 @@ Status: Frequency-response stage authoring, FMR susceptibility sweeps, peak extr
 | Driven frequency bounds, step schedule, & excitation binding | `Model Explorer -> Stages -> Add stage -> Frequency Response` (`FrequencyResponseStageSpec`, `StudyStagesSpec`) | `partial` | Submit stage draft and trigger stage compute; downstream result resources are invalidated |
 | Swept FMR curve, resonance peaks, & complex susceptibility detail | `Analysis Plots` (`FmrResponseSweepInspectorPanel`, `FmrPeakInspector`, `FrequencyDomainResponseChart`) | `inspection-only` | Readback from `/v2/sessions/current/analysis/frequency-response/*` and `SolutionSet` artifacts |
 | Driven spatial response field & harmonic phase playback in 3D | `3D Viewport` (`ModeVisualizationInspectorPanel`) | `inspection-only` | `analysis.frequency-response.plot-response-field-3d` and `analysis.frequency-domain.set-3d-phase` |
+| `solver_preconditioner` | `Stages → Frequency Response → Preconditioner` | `partial` | Apply the draft and verify the resolved method in the solver diagnostics |
 | Solver policy parameters without a named UI field | `Model Explorer -> Stages -> Add stage -> Frequency Response` | `Python-only` | Authored in Python |
 
 ```{image} /_static/images/ui/charts-dispersion-and-fmr-spectrum.png

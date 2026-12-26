@@ -28,9 +28,10 @@ MESH_FIELD_NAMES = (
     "facet_global_ordinals_len", "facet_markers", "facet_markers_len",
     "periodic_node_pairs", "periodic_node_pairs_len",
     "periodic_boundary_pair_markers", "periodic_boundary_pair_markers_len",
+    "geometry_edges", "geometry_edges_len", "geometry_points_m", "geometry_points_m_len",
 )
 MESH_FIELD_OFFSETS = dict(
-    zip(MESH_FIELD_NAMES, [0, 4, *range(8, 232, 8)], strict=True)
+    zip(MESH_FIELD_NAMES, [0, 4, *range(8, 264, 8)], strict=True)
 )
 
 
@@ -99,7 +100,7 @@ def write_fake_schema_v2_bundle(
 typedef struct {
   uint32_t abi_version, struct_size, mesh_desc_abi_version, mesh_desc_struct_size;
   uint32_t field_count, reserved;
-  uint64_t field_offsets[30];
+  uint64_t field_offsets[34];
   char layout_fingerprint[96];
 } mesh_layout;
 typedef struct {
@@ -110,24 +111,24 @@ typedef struct {
 __attribute__((used, section(".fullmag_fem_abi"), aligned(8), visibility("default")))
 const mesh_record fullmag_fem_mesh_abi_record_v1 = {
   "FULLMAG_FEM_MESH_ABI_RECORD_V1", 1, sizeof(mesh_record), 0x01020304, 0,
-  {1, sizeof(mesh_layout), 2, 232, 30, 0,
+  {2, sizeof(mesh_layout), 3, 264, 34, 0,
    {0,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,
-    136,144,152,160,168,176,184,192,200,208,216,224},
-   "fullmag:fem-mesh-desc:abi:v2:lp64:size232:typed-csr-global-ordinals"}
+    136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256},
+   "fullmag:fem-mesh-desc:abi:v3:lp64:size264:typed-csr-quadratic-geometry"}
 };
 int fullmag_fem_get_mesh_abi_layout(mesh_layout *out) {
-  static const uint64_t offsets[30] = {
+  static const uint64_t offsets[34] = {
     0,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,
-    136,144,152,160,168,176,184,192,200,208,216,224
+    136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256
   };
-  if (!out) return -1;
+  if (!out || out->abi_version != 2 || out->struct_size != sizeof(*out)) return -1;
   *out = (mesh_layout){0};
-  out->abi_version = 1; out->struct_size = sizeof(*out);
-  out->mesh_desc_abi_version = 2; out->mesh_desc_struct_size = 232;
-  out->field_count = 30;
-  for (unsigned i = 0; i < 30; ++i) out->field_offsets[i] = offsets[i];
+  out->abi_version = 2; out->struct_size = sizeof(*out);
+  out->mesh_desc_abi_version = 3; out->mesh_desc_struct_size = 264;
+  out->field_count = 34;
+  for (unsigned i = 0; i < 34; ++i) out->field_offsets[i] = offsets[i];
   snprintf(out->layout_fingerprint, sizeof(out->layout_fingerprint), "%s",
-    "fullmag:fem-mesh-desc:abi:v2:lp64:size232:typed-csr-global-ordinals");
+    "fullmag:fem-mesh-desc:abi:v3:lp64:size264:typed-csr-quadratic-geometry");
   return 0;
 }
 '''
@@ -200,10 +201,10 @@ int fullmag_fem_get_mesh_abi_layout(mesh_layout *out) {
             },
         },
         "native_abi": {
-            "mesh_desc_abi_version": 2,
-            "mesh_desc_struct_size": 232,
+            "mesh_desc_abi_version": 3,
+            "mesh_desc_struct_size": 264,
             "mesh_desc_layout_fingerprint": (
-                "fullmag:fem-mesh-desc:abi:v2:lp64:size232:typed-csr-global-ordinals"
+                "fullmag:fem-mesh-desc:abi:v3:lp64:size264:typed-csr-quadratic-geometry"
             ),
             "mesh_desc_field_offsets": MESH_FIELD_OFFSETS,
         },
@@ -2414,10 +2415,10 @@ def test_manifest_builder_records_actual_loaded_native_libraries(tmp_path: Path)
         "source_snapshot_sha256": "45" * 32,
     }
     assert manifest["native_abi"] == {
-        "mesh_desc_abi_version": 2,
-        "mesh_desc_struct_size": 232,
+        "mesh_desc_abi_version": 3,
+        "mesh_desc_struct_size": 264,
         "mesh_desc_layout_fingerprint": (
-            "fullmag:fem-mesh-desc:abi:v2:lp64:size232:typed-csr-global-ordinals"
+            "fullmag:fem-mesh-desc:abi:v3:lp64:size264:typed-csr-quadratic-geometry"
         ),
         "mesh_desc_field_offsets": MESH_FIELD_OFFSETS,
     }

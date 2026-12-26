@@ -7,9 +7,11 @@
  */
 
 #include "cpu/mfem/interactions/demag_poisson_lifecycle.hpp"
+#include "cpu/mfem/interactions/curved_poisson.hpp"
 
 #include "context.hpp"
 #include "cpu/mfem/interactions/demag_poisson_boundary.hpp"
+#include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
 #include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "cpu/mfem/interactions/demag_poisson_periodic.hpp"
 #include "cpu/mfem/interactions/demag_poisson_tie.hpp"
@@ -161,10 +163,13 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
         auto *potential_fec = new mfem::H1_FECollection(
             potential_order,
             mesh->Dimension());
+        ctx.poisson_demag.potential_fec = potential_fec;
         auto *potential_fes = new mfem::FiniteElementSpace(mesh, potential_fec);
+        ctx.poisson_demag.potential_fes = potential_fes;
 
         auto *poisson_bilinear = new mfem::BilinearForm(potential_fes);
-        poisson_bilinear->AddDomainIntegrator(new mfem::DiffusionIntegrator());
+        ctx.poisson_demag.poisson_bilinear = poisson_bilinear;
+        poisson_bilinear->AddDomainIntegrator(poisson_diffusion_integrator(*mesh));
         poisson_bilinear->Assemble();
         poisson_bilinear->Finalize();
         fem_memory_trace_phase("poisson:potential_matrix_assembled");
@@ -183,16 +188,13 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
 
         const bool use_device = mfem::Device::IsEnabled();
         auto *gf_potential = new mfem::GridFunction(potential_fes);
+        ctx.poisson_demag.gf_potential = gf_potential;
         gf_potential->UseDevice(use_device);
         *gf_potential = 0.0;
 
-        ctx.poisson_demag.potential_fec = potential_fec;
-        ctx.poisson_demag.potential_fes = potential_fes;
         ctx.poisson_demag.potential_order = potential_order;
         ctx.poisson_demag.potential_true_dof_count =
             static_cast<uint64_t>(potential_fes->GetTrueVSize());
-        ctx.poisson_demag.poisson_bilinear = poisson_bilinear;
-        ctx.poisson_demag.gf_potential = gf_potential;
 
         if (!initialize_demag_periodic_potential_classes(
                 ctx,
@@ -203,6 +205,12 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
             return false;
         }
 
+        if (!ctx.mesh.geometry_edges.empty() && !mapped_airbox_boundary_is_complete(ctx)) {
+            error = "Mapped Poisson requires P2 on every cell and one complete exterior marker. "
+                    "fallback=none";
+            rollback_setup();
+            return false;
+        }
         if (!initialize_demag_poisson_boundary_operator(
                 ctx,
                 *mesh,
@@ -234,7 +242,7 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
                 ctx,
                 *potential_fes,
                 error)) {
-            context_destroy_poisson(ctx);
+            rollback_setup();
             return false;
         }
 

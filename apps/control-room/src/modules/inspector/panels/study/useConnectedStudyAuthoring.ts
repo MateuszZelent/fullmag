@@ -31,6 +31,7 @@ import type {
   StageExecutionResource,
 } from "@/kernel/api/apiTypes";
 import { runAuthoringMutationWithHistory } from "@/kernel/authoring/authoringHistoryMutation";
+import { invalidateAuthoringMutationDependents } from "@/kernel/authoring/authoringMutationInvalidation";
 import { runFdmGridRefreshOperation } from "@/kernel/authoring/geometryLifecycleCommandContributions";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { useKernel } from "@/kernel/KernelContext";
@@ -316,14 +317,21 @@ export function useKernelStudyAuthoring(selection: Selection) {
   }, [kernel.api, scene.data, sessionScopeKey]);
 
   const invalidateStudyResources = useCallback(
-    (revision: number) => {
+    (revision: number, geometryChanged = false) => {
       if (!kernel.resources?.invalidate) return;
+      kernel.resources.invalidate(MODEL_STUDY_PATH, revision);
+      kernel.resources.invalidate(SIMULATION_COMMANDS_PATH, revision);
+      if (geometryChanged) {
+        // Refresh scene qualification now. Only a successful Build can
+        // publish a different mesh generation and its binary topology.
+        invalidateAuthoringMutationDependents(kernel.resources, "geometry", revision);
+        kernel.resources.invalidate(MESHING_SUMMARY_PATH, `scene:${revision}`);
+        return;
+      }
       kernel.resources.invalidate(MODEL_SCENE_PATH, revision);
       kernel.resources.invalidate(MODEL_READINESS_PATH, revision);
-      kernel.resources.invalidate(MODEL_STUDY_PATH, revision);
       kernel.resources.invalidate(SESSION_STATUS_RESOURCE_KEY, revision);
       kernel.resources.invalidate(SIMULATION_STAGES_EXECUTION_PATH, revision);
-      kernel.resources.invalidate(SIMULATION_COMMANDS_PATH, revision);
       kernel.resources.invalidate(SIMULATION_STAGES_RESULTS_PATH, revision);
       kernel.resources.invalidatePrefix?.(
         `${SIMULATION_STAGES_RESULTS_PATH}?`,
@@ -338,7 +346,7 @@ export function useKernelStudyAuthoring(selection: Selection) {
       label: string,
       sceneSnapshot: SceneResource | null,
       request: AuthoringTransactionRequest,
-      options?: { refreshFdmGrid?: boolean },
+      options?: { refreshFdmGrid?: boolean; femGeometryChanged?: boolean },
     ): Promise<boolean> => {
       if (typeof kernel.api?.model?.commitTransaction !== "function") {
         return false;
@@ -370,7 +378,7 @@ export function useKernelStudyAuthoring(selection: Selection) {
                   ...response.committed_scene,
                 } as SceneResource);
         }
-        invalidateStudyResources(response.scene_revision);
+        invalidateStudyResources(response.scene_revision, options?.femGeometryChanged);
         if (
           options?.refreshFdmGrid &&
           typeof kernel.resources?.invalidate === "function"
@@ -562,7 +570,10 @@ export function useKernelStudyAuthoring(selection: Selection) {
         "Edit global study settings",
         current.scene,
         request,
-        { refreshFdmGrid: explicitFdm },
+        {
+          refreshFdmGrid: explicitFdm,
+          femGeometryChanged: nextGlobal.femGeometryOrder !== baselineGlobal.femGeometryOrder,
+        },
       );
     },
     [resolveAuthoritativeScene, runtimeStatus, submitTransaction],

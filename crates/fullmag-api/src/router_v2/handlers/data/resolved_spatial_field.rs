@@ -2774,6 +2774,7 @@ mod tests {
 
     fn fem_mesh() -> FemMeshPayload {
         FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "resolved-spatial-field-test".to_string(),
             mesh_id: "resolved-spatial-field-test:1".to_string(),
             nodes: vec![

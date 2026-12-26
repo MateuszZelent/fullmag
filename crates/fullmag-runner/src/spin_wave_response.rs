@@ -777,6 +777,7 @@ mod tests {
     #[test]
     fn p1_lumped_volume_excludes_air_elements() {
         let mut mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two-tetra".into(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

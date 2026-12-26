@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import unittest
@@ -74,6 +75,8 @@ class FemContractFailureReceiptTests(unittest.TestCase):
             "fem_plan_fields_contract",
             "fem_contract_validation",
             "fem_relaxation_operator_contract",
+            "fem_bernstein_tangent_transfer_contract",
+            "fem_bernstein_two_level_contract",
             "fem_pgbb_sphere_chord_contract",
             "fem_ni_prism_pgbb_contract",
             "fem_stage_completion_contract",
@@ -93,6 +96,61 @@ class FemContractFailureReceiptTests(unittest.TestCase):
                 self.assertIn(test["marker"], source.read_text(encoding="utf-8"))
         self.assertEqual(len(tests), len({test["marker"] for test in tests}))
 
+
+    def test_cpu_accepted_control_runs_exact_rust_tests_against_this_cpu_build(self):
+        for name, profile in contract.CONTRACT_PROFILES.items():
+            commands = contract._native_rust_checks(profile)
+            if name != "accepted-control-cpu":
+                self.assertEqual(commands, [], name)
+                continue
+            checks = [shlex.split(cmd) for cmd in commands if cmd.startswith("python3 ")]
+            names = [cmd[-3] for cmd in checks]
+            self.assertEqual(len(names), len(set(names)))
+            self.assertEqual(len(names), sum(len(cases) for _, cases in profile["rust_targets"]))
+            for case in (
+                "tests::frequency_domain_runtime_abi_layout_matches_rust_bindings",
+                "frequency_response::p2_tests::bernstein_two_level_carries_mfem_edges_and_real_gmres_proof",
+                "frequency_response::p2_tests::mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response",
+                "orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer",
+                "orchestrator::tests::p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge",
+            ):
+                self.assertIn(case, names)
+            setup = "\n".join(commands[:len(commands) - len(checks)])
+            for guard in (
+                "FULLMAG_ENABLE_CUDA:BOOL=OFF", "FULLMAG_ENABLE_FEM_GPU:BOOL=OFF",
+                "FULLMAG_USE_MFEM_STACK:BOOL=ON", 'CUDA_VISIBLE_DEVICES=""',
+                'FULLMAG_FEM_LIB_DIR="$FM_BUILD_DIR/backends/fem"',
+                'CARGO_TARGET_DIR="$FM_BUILD_DIR/cargo-test"',
+            ):
+                self.assertIn(guard, setup)
+            for cmd in checks:
+                self.assertEqual(cmd[:3], ["python3", "-B", "scripts/ci/run_exact_cargo_test.py"])
+                self.assertIn("--locked", cmd)
+                self.assertEqual(cmd[-2:], ["--", "--exact"])
+                self.assertNotIn("cuda", cmd)
+                if cmd[cmd.index("-p") + 1] in ("fullmag-cli", "fullmag-runner"):
+                    self.assertEqual(cmd[cmd.index("--features") + 1], "fem-gpu")
+
+    def test_curved_solve_is_bound_to_the_same_cpu_job_and_fresh_output(self):
+        for name, profile in contract.CONTRACT_PROFILES.items():
+            commands = contract._quadratic_cpu_commands(profile)
+            if name != "accepted-control-cpu":
+                self.assertEqual(commands, [], name)
+                continue
+            script = "\n".join(commands)
+            self.assertIn("cargo build --locked --no-default-features --features fem-gpu", script)
+            self.assertIn('test "$FULLMAG_MANAGED_FEM_DEVICE" = cpu', script)
+            self.assertIn('test ! -e "$FM_RUN_DIR/curved-geometry"', script)
+            self.assertIn("--cli \"$CARGO_TARGET_DIR/debug/fullmag\"", script)
+            self.assertIn('scripts/ci/run_quadratic_response.py', script)
+            self.assertIn('scripts/ci/test_quadratic_reference.py', script)
+            self.assertNotIn("|| true", script)
+
+    def test_rust_observation_excludes_skipped_empty_and_repeated_selections(self):
+        profile = {"rust_targets": ((("pkg", "--lib"), ("a", "b", "c", "d")),)}
+        log = "test a ... ok\ntest b ... ignored\ntest d ... ok\ntest d ... ok\n"
+        self.assertEqual(contract._rust_passes(profile, log), ["a"])
+        self.assertEqual(contract._rust_passes(profile, "running 0 tests\n"), [])
 
     def test_completed_ctest_failure_records_twelve_of_fourteen_without_qualification(self):
         profile = _profile(14)

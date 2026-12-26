@@ -2203,7 +2203,7 @@ def _native_contracts(values):
                                     "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                     "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                     "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
-                                    "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                    "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
                                     "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"}
                    for value in values)
             or len(values) > 1
@@ -2515,6 +2515,8 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
         device_access = _probe_retained_device_access(
             retained_device_access, image, control.project, **gpu_probe_options,
         )
+    if native_contracts == ("fem-cuda-mapped-exchange",) and device_access != "gpu":
+        raise BuildControlError("fem-cuda-mapped-exchange requires a verified GPU. fallback=none")
     _assert_no_running_fullmag(control.project, identity, **admission_context)
     if recreation_resume_proof is not None:
         if args.script is not None or getattr(args, "fresh_state", False):

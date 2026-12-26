@@ -646,6 +646,7 @@ fn attach_split_two_layer_prism_airbox_v3_mesh(
     let cell_count = cell_types.len();
     let facet_count = facet_types.len();
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: if split_midplane {
             "fem-m22d2-split-airbox".to_string()
         } else {
@@ -1104,6 +1105,7 @@ fn attach_split_two_layer_prism_v3_mesh(
     };
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22d2-split-two-layer".to_string(),
         nodes,
         cells,
@@ -1443,6 +1445,7 @@ fn attach_physical_spacer_two_layer_prism_v3_mesh(
     };
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22d2-physical-spacer".to_string(),
         nodes,
         cells,
@@ -1827,6 +1830,7 @@ fn attach_vortex_disk_split_two_layer_v3_mesh(
 
     let facet_count = facet_types.len();
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22d2-vortex-disk".to_string(),
         nodes,
         cells: FemConnectivityIR {

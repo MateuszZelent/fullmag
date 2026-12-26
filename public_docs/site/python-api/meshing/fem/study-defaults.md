@@ -49,6 +49,12 @@ two-stage nickel example.
 
 ## 3. Python example
 
+Use `study.fem_geometry_order("auto")` to detect curved CAD across the
+shared domain. The film below has plane faces and straight edges. Auto
+keeps its geometry linear. Choose `"linear"` to use chords on a curved
+solid or `"quadratic"` to require edge positions. The field order remains
+independent. Omitting the selector preserves the previous recipe.
+
 ```python
 # %% FEM study defaults through the stage-first builder
 import fullmag as fm
@@ -58,6 +64,7 @@ study = fm.study("fem_study_defaults")
 study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
+study.fem_geometry_order("auto")
 study.fem_magnetization_order(1)
 study.objects.mesh.defaults(order=1, maximum_element_size=20 * nm)
 body = study.geometry(fm.Box(80 * nm, 40 * nm, 4 * nm), name="film")
@@ -82,8 +89,10 @@ study.stages.add_relax(
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `FEM.order` | `int` | required | $1$ | Positive integer. Use `1` with an explicit magnetization order. | Mesh order, also used as the legacy field order if no separate order is set. | FEM CPU and GPU | `problem_meta.runtime_metadata.mesh_workflow.fem.order` |
-| `FEM.magnetization_order` | `Literal[1, 2] \| None` | `None` | $1$ | `1` or `2` on linear geometry. Omit for legacy settings. | Polynomial order of reduced magnetization. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `FEM.magnetization_order` | `Literal[1, 2] \| None` | `None` | $1$ | `1` or `2` with Tet4 connectivity. Omit for legacy settings. | Polynomial order of reduced magnetization. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
 | `StudyBuilder.fem_magnetization_order.order` | `Literal[1, 2]` | required when called | $1$ | Integer `1` or `2`. Boolean, float and string values fail. | Global magnetization order across the study. Omission retains P1 on linear meshes. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `FEM.geometry_order` | `Literal["auto", "linear", "quadratic"] \| None` | `None` | $1$ | Exact lowercase value. Select FEM before the first stage. Use connectivity order 1. | Coordinate map for materials and air. Omission preserves the previous recipe. | FEM Build. Curved Solve requires explicit operator and device support. | `backend_policy.discretization_hints.fem.geometry_order` |
+| `StudyBuilder.fem_geometry_order.order` | `Literal["auto", "linear", "quadratic"]` | required when called | $1$ | Exact lowercase value. Select FEM before the first stage. Use connectivity order 1. | Coordinate map for materials and air. Omission preserves the previous recipe. | FEM Build. Curved Solve requires explicit operator and device support. | `backend_policy.discretization_hints.fem.geometry_order` |
 | `FEM.maximum_element_size` | `float` | required | $\mathrm{m}$ | strictly positive | global hmax target | FEM CPU/GPU | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.hmax` | `float \| None` | `None` | $\mathrm{m}$ | compatibility alias equal to `maximum_element_size` when both provided | compatibility spelling of global hmax | FEM CPU/GPU | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.demag_solver_policy` | `FemLinearSolverPolicy \| None` | `None` | $1$ | typed `FemLinearSolverPolicy` | algebraic Poisson solver request | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy` |
@@ -94,7 +103,7 @@ study.stages.add_relax(
 | `StudyBuilder.hmax` | `(value: float \| str) -> StudyBuilder` | current state | $\mathrm{m}$ | delegated validation | stage-first size setter | FEM CPU/GPU | `backend_policy.discretization_hints.fem.hmax` |
 
 Full low-level constructor:
-`FEM(order, maximum_element_size=None, *, hmax=None, mesh=None, demag_solver_policy=None, gpu_bb_preconditioner=None, magnetization_order=None)`.
+`FEM(order, maximum_element_size=None, *, hmax=None, mesh=None, demag_solver_policy=None, gpu_bb_preconditioner=None, magnetization_order=None, geometry_order=None)`.
 Supplying both size aliases requires equal values; missing size, booleans, or
 invalid order fail during construction. Solver policy and GPU BB preconditioning
 are serialized separately from mesh geometry.
@@ -103,10 +112,18 @@ are serialized separately from mesh geometry.
 ## ProblemIR
 
 `backend_policy.discretization_hints.fem` stores the study defaults and linear solver policy.
-The magnetic selector sets its `order` field. The mesh workflow stores the
-geometry order separately. The legacy `study.fem_order(...)` raises a migration
+The magnetic selector sets its `order` field. This example produces
+the following object in the FEM hints and in
+`problem_meta.runtime_metadata.mesh_workflow.fem`. The latter uses `order`
+for connectivity. Both store the coordinate request as `geometry_order`.
+
+```json
+{"order": 1, "hmax": 2e-08, "mesh": null, "geometry_order": "auto"}
+```
+
+The legacy `study.fem_order(...)` raises a migration
 error. Move the field choice to `study.fem_magnetization_order(...)` and
-set the mesh defaults and object geometry to linear order.
+set the mesh defaults and object connectivity to order 1.
 
 (python-api-meshing-fem-study-defaults-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
@@ -124,6 +141,11 @@ set the mesh defaults and object geometry to linear order.
 The final mesh combines the defaults with local constraints. The resolved Poisson solver (`hypre_krylov`, `cudss_direct`, or `cudss_fp32_refined`) and BB preconditioner are separate choices.
 
 ## 5. Control Room
+
+Under **Study → Execution → Geometry order** select **Auto**, **Linear**
+or **Quadratic**. After **Apply** run **Mesh → Build**. Recompute the
+equilibrium on the new geometry. Check support for the requested device
+and interactions before using the result.
 
 Open **Study → Execution → Magnetization order**, choose **P1 linear** or
 **P2 quadratic**, and press **Apply**. Reopening the project preserves
@@ -177,7 +199,7 @@ Compare one object with an explicit size and another that inherits the study def
 
 | Claim | Repository path | Stable symbol | Evidence |
 |---|---|---|---|
-| Magnetic order | `packages/fullmag-py/src/fullmag/world.py` | `_resolve_flat_fem_hint` | Validate the study-wide choice and keep linear mesh geometry independent. |
+| Magnetic order | `packages/fullmag-py/src/fullmag/world.py` | `_resolve_flat_fem_hint` | Validate the study-wide choice independently of the coordinate map. |
 | Study Inspector | `apps/control-room/src/modules/inspector/panels/StudyGlobalAuthoringModel.ts` | `buildStudyGlobalMergePatch` | Write the global order to the scene when the user applies the draft. |
 | P2 restrictions | `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Restrict quadratic magnetization to the supported CPU double problem. |
 | Round trip | `packages/fullmag-py/tests/test_fem_magnetization_order.py` | `class FemMagnetizationOrderTest` | Exercise script, scene, stage and mesh identity round trips. |
@@ -185,3 +207,7 @@ Compare one object with an explicit size and another that inherits the study def
 | FEM Poisson linear-solver policy | [`packages/fullmag-py/src/fullmag/model/discretization.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L161) | [`class FemLinearSolverPolicy`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L161) | API and GPU Poisson contract tests |
 | shared-domain assembly defaults | [`packages/fullmag-py/src/fullmag/model/discretization.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L1050) | [`class SharedMeshAssemblyPolicy`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/discretization.py#L1050) | assembly and API tests |
 | stage-first solver and default setters | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L6439) | [`class StudyBuilder`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L6439) (`fem_demag_solver`, `fem_bb_preconditioner`, `fem_order`, `hmax`, `build_domain_mesh`) | builder delegation and round-trip tests |
+| Geometry order | `packages/fullmag-py/src/fullmag/model/discretization.py` | `validate_fem_geometry_order` | Validate the three coordinate map choices. |
+| Geometry order | `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `curved_occ_entities` | Identify curved CAD entities across the final volumes. |
+| Geometry order | `apps/control-room/src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx` | `buildExecutionDeviceRows` | Author the coordinate map separately from the magnetic order. |
+| Geometry order | `packages/fullmag-py/tests/test_fem_geometry_order.py` | `class FemGeometryOrderTest` | Check the scene, script, cache key and ProblemIR for both magnetic orders. |

@@ -23,12 +23,24 @@ pub(super) fn assemble(
     plan: &FemFrequencyResponsePlanIR,
     compact: &[Option<u64>],
     magnetic: &[usize],
-) -> Option<(Vec<Edge>, Rows)> {
+) -> Option<(Vec<Edge>, Rows, Vec<f64>)> {
     if plan.fe_order != 1 {
         return None;
     }
+    if plan.mesh.quadratic_geometry.is_some() {
+        if compact.len() != plan.mesh.nodes.len()
+            || magnetic.iter().enumerate().any(|(i, &v)| {
+                compact.get(v).copied().flatten() != Some(i as u64)
+            })
+        {
+            return None;
+        }
+        // A P1 field on a quadratic map has nonconstant physical gradients.
+        return super::open_p2::assemble(plan, magnetic);
+    }
     if !plan.enable_exchange && plan.mesh.cells.is_empty() {
-        return Some((Vec::new(), Rows { exchange_row_scale: vec![1.; magnetic.len()] }));
+        let rows = Rows { exchange_row_scale: vec![1.; magnetic.len()] };
+        return Some((Vec::new(), rows, Vec::new()));
     }
     let elements = plan.mesh.require_tet4_elements().ok()?;
     let markers = &plan.mesh.element_markers;
@@ -77,7 +89,7 @@ pub(super) fn assemble(
         }
     }
     let mut exchange_row_scale = Vec::with_capacity(magnetic.len());
-    for (&full, volume) in magnetic.iter().zip(volume) {
+    for (&full, &volume) in magnetic.iter().zip(&volume) {
         let ms = material.ms_field.as_ref()
             .map_or(material.saturation_magnetisation, |field| field[full]);
         let scale = 2. / (4.0e-7 * std::f64::consts::PI * ms * volume);
@@ -92,10 +104,47 @@ pub(super) fn assemble(
     let edges = stiffness.into_iter().map(|((node_i, node_j), stiffness)| {
         Edge { node_i, node_j, stiffness }
     }).collect();
-    Some((edges, Rows { exchange_row_scale }))
+    Some((edges, Rows { exchange_row_scale }, volume))
 }
 
 impl NativeProductionCpuPayload {
+    /// Compare the signed RF exchange rows with the freshly assembled
+    /// effective-field contribution on the full PG-BB control order.
+    pub(super) fn mapped_exchange_discrepancy(
+        &self,
+        mut difference: Vec<[f64; 3]>,
+    ) -> Result<f64, RunError> {
+        let invalid = || RunError {
+            message: "Invalid mapped DG0 exchange control, field or scale".into(),
+        };
+        let rows = self.p1_cpu_rows.as_ref().ok_or_else(invalid)?;
+        let m = &self.equilibrium_magnetization;
+        let active = &self.magnetic_node_indices;
+        if active.is_empty() || active.len() != m.len()
+            || rows.exchange_row_scale.len() != active.len()
+            || active.iter().any(|&i| i >= difference.len())
+        {
+            return Err(invalid());
+        }
+        for edge in &self.exchange_edges {
+            let (i, j) = (edge.node_i as usize, edge.node_j as usize);
+            if i >= m.len() || j >= m.len() || i == j { return Err(invalid()); }
+            for k in 0..3 {
+                let term = edge.stiffness * (m[i][k] - m[j][k]);
+                difference[active[i]][k] -= rows.exchange_row_scale[i] * term;
+                difference[active[j]][k] += rows.exchange_row_scale[j] * term;
+            }
+        }
+        let mut maximum = 0.0_f64;
+        for (&i, &v) in active.iter().zip(m) {
+            let delta = difference[i];
+            let error = dot3(v, v).sqrt() * dot3(delta, delta).sqrt();
+            if !error.is_finite() { return Err(invalid()); }
+            maximum = maximum.max(error);
+        }
+        Ok(maximum)
+    }
+
     /// Longitudinal part of the static internal field. Zeeman is already
     /// applied in the native operator. Never use a display field for H_d.
     pub(super) fn internal_longitudinal_field(

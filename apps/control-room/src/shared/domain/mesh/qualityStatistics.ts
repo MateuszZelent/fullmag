@@ -76,6 +76,89 @@ function asString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+interface CadSampleEstimate {
+  samples: number;
+  maximum: number;
+  upperEstimate: number;
+}
+
+export interface MeshGeometryDiagnostics {
+  order: 1 | 2;
+  attempts: number | null;
+  minDetJ: number | null;
+  minRelativeDetJ: number | null;
+  resolution: number | null;
+  curve: CadSampleEstimate | null;
+  surface: CadSampleEstimate | null;
+  domains: Array<{ marker: number; count: number }>;
+}
+
+function positive(value: unknown): number | null {
+  const v = asNumber(value);
+  return v !== null && v > 0 ? v : null;
+}
+
+function count(value: unknown): number | null {
+  const v = positive(value);
+  return v !== null && Number.isSafeInteger(v) ? v : null;
+}
+
+function sampledCad(value: unknown, resolution: number | null): CadSampleEstimate | null {
+  const raw = asRecord(value);
+  const samples = count(raw?.samples);
+  const maximum = asNumber(raw?.maximum_m);
+  const upperEstimate = asNumber(raw?.upper_estimate_m);
+  if (!samples || maximum === null || maximum < 0 || upperEstimate === null ||
+      upperEstimate < maximum || resolution === null) return null;
+  const expected = maximum + resolution;
+  if (!Number.isFinite(expected) ||
+      Math.abs(upperEstimate - expected) > 8 * Number.EPSILON * expected) return null;
+  return { samples, maximum, upperEstimate };
+}
+
+function domainCounts(stats: Record<string, unknown>): MeshGeometryDiagnostics["domains"] {
+  const total = count(asRecord(stats.global)?.element_count);
+  if (!total || !Array.isArray(stats.scopes)) return [];
+  const domains: MeshGeometryDiagnostics["domains"] = [];
+  const markers = new Set<number>();
+  let sum = 0;
+  for (const raw of stats.scopes) {
+    const scope = asRecord(raw);
+    if (scope?.marker == null) continue;
+    const marker = asNumber(scope.marker);
+    const cells = count(scope.element_count);
+    if (marker === null || !Number.isSafeInteger(marker) || marker < 0 || marker > 0xffffffff ||
+        markers.has(marker) || !cells) return [];
+    markers.add(marker);
+    domains.push({ marker, count: cells });
+    sum += cells;
+  }
+  return sum === total ? domains : [];
+}
+
+/** The mesh generation owns both the diagnostics and the domain counts. */
+export function normalizeMeshGeometryDiagnostics(
+  value: unknown, generation: string | null,
+): MeshGeometryDiagnostics | null {
+  const stats = asRecord(value);
+  const report = asRecord(stats?.geometry_diagnostics);
+  if (!generation || !stats || stats.generation_id !== generation ||
+      report?.schema_version !== "mesh_geometry_diagnostics.v1") return null;
+  const order = report.resolved_order;
+  if (order !== 1 && order !== 2) return null;
+  const rawResolution = asNumber(report.resolution_m);
+  const resolution = order === 2 && rawResolution !== null && rawResolution >= 0
+    ? rawResolution : null;
+  return {
+    order, attempts: count(report.attempt_count), resolution,
+    minDetJ: positive(report.min_det_j_m3),
+    minRelativeDetJ: positive(report.min_relative_det_j),
+    curve: sampledCad(report.curve, resolution),
+    surface: sampledCad(report.surface, resolution),
+    domains: domainCounts(stats),
+  };
+}
+
 function asVector3(value: unknown): [number, number, number] | null {
   if (!Array.isArray(value) || value.length < 3) return null;
   const x = asNumber(value[0]);
@@ -240,19 +323,24 @@ export function normalizeMeshQualityStatistics(
     normalizeMetric("sicn", global.sicn),
     normalizeMetric("gamma", global.gamma),
   ].filter((metric): metric is MeshQualityMetric => metric !== null);
+  // A geometry-order flag alone does not establish how an archived
+  // report integrated its volumes. Only the metric definition does.
+  const integrated = asRecord(global.volume)?.definition === "quadratic_tet10_jacobian_integral";
+  const legacyCurved = !integrated && asRecord(record.geometry_diagnostics)?.resolved_order === 2;
+  const chords = asRecord(global.edge_length)?.definition === "corner_chords_per_cell" || legacyCurved;
   const edgeLengthDistribution = normalizeSizeDistribution(
     "edge_length",
-    "Edge length",
+    chords ? "Edge chord length" : "Edge length",
     global.edge_length,
   );
   const tetraSizeDistribution = normalizeSizeDistribution(
     "tetra_size",
-    "Tetra size",
+    integrated ? "Volume-equivalent size" : legacyCurved ? "Corner tetra size" : "Tetra size",
     global.characteristic_size,
   );
   const volumeDistribution = normalizeSizeDistribution(
     "volume",
-    "Element volume",
+    integrated ? "Tet10 volume" : legacyCurved ? "Corner tetra volume" : "Element volume",
     global.volume,
   );
   const warnings = Array.isArray(global.warnings)

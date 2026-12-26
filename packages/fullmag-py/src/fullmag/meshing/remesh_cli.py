@@ -472,8 +472,11 @@ def _resolve_quality_artifact_dir(explicit: str | Path | None) -> Path:
 
 
 def _topology_byte_count(mesh_data: Any) -> int:
+    geometry = getattr(mesh_data, "quadratic_geometry", None)
+    geometry_bytes = 0 if geometry is None else geometry.edges.nbytes + geometry.points_m.nbytes
     return int(
-        mesh_data.nodes.nbytes
+        geometry_bytes
+        + mesh_data.nodes.nbytes
         + mesh_data.cell_types.nbytes
         + mesh_data.cell_offsets.nbytes
         + mesh_data.cell_nodes.nbytes
@@ -549,6 +552,8 @@ def _write_topology_artifact_if_needed(
     }
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as fp:
+            if (geometry := getattr(mesh_data, "quadratic_geometry", None)) is not None:
+                payload["quadratic_geometry"] = geometry.to_ir()
             json.dump(payload, fp, separators=(",", ":"))
             fp.flush()
             os.fsync(fp.fileno())
@@ -880,6 +885,8 @@ def _mesh_result_payload(
 
     if topology_artifact is not None:
         result["topology_artifact"] = topology_artifact
+    elif (geometry := getattr(mesh, "quadratic_geometry", None)) is not None:
+        result["quadratic_geometry"] = geometry.to_ir()
 
     if quality_data_artifact is not None:
         result["quality_data_artifact"] = quality_data_artifact
@@ -987,6 +994,13 @@ def main() -> None:
         # hmax can come from mesh_options (GUI override) or top-level config
         hmax = mesh_opts_dict.get("hmax") or config["hmax"]
         order = config.get("order", 1)
+        geometry_order = config.get("geometry_order")
+        if geometry_order is not None:
+            from ..model.discretization import validate_fem_geometry_order
+            geometry_order = validate_fem_geometry_order(geometry_order)
+            if mode == "adaptive_size_field" and geometry_order != "linear":
+                raise ValueError("Adaptive size-field remeshing cannot preserve quadratic CAD geometry")
+        geometry_request = {"geometry_order": geometry_order} if geometry_order is not None else {}
         mesh_opts = _mesh_options_from_dict(mesh_opts_dict)
         if mode == "adaptive_size_field":
             mesh_opts.compute_quality = bool(mesh_opts_dict.get("compute_quality", True))
@@ -1100,7 +1114,8 @@ def main() -> None:
                 mesh_data, region_markers, shared_domain_report = (
                     realize_fem_domain_mesh_asset_from_components_with_report(
                         geometries,
-                        FEM(order=int(order), maximum_element_size=float(hmax)),
+                        FEM(order=int(order), maximum_element_size=float(hmax), **geometry_request),
+                        **geometry_request,
                         study_universe=declared_universe,
                         mesh_workflow=mesh_workflow,
                         object_regions=object_regions,
@@ -1109,7 +1124,9 @@ def main() -> None:
                     )
                 )
             elif mode == "manual_remesh":
-                mesh_data = generate_mesh(geometry, hmax=hmax, order=order, options=mesh_opts)
+                mesh_data = generate_mesh(
+                    geometry, hmax=hmax, order=order, options=mesh_opts, **geometry_request,
+                )
             else:
                 raise ValueError(
                     f"unsupported remesh_cli mode {mode!r}; expected 'manual_remesh', "
@@ -1153,6 +1170,8 @@ def main() -> None:
                     else config["geometry"].get("kind")
                 ),
                 "order": int(order),
+                **geometry_request,
+                "resolved_geometry_order": 2 if getattr(mesh_data, "quadratic_geometry", None) is not None else 1,
                 "hmax": float(hmax),
                 "mesh_options": mesh_opts_dict,
                 "shared_domain_build_mode": (

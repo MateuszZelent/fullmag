@@ -24,6 +24,10 @@ namespace fullmag::fem {
 
 struct Context;
 
+// Curved Poisson requires one P2 potential space and exactly one complete
+// exterior boundary, even when no relaxation proof is requested (RF).
+bool mapped_airbox_boundary_is_complete(const Context &ctx);
+
 // Largest 3*eta - eta^2 R^2 with eta*R <= beta. It follows from
 // int |grad u + eta y u|^2 >= 0, y = x - x0, |y| <= R on the whole domain.
 // A homogeneous Dirichlet boundary has no surface term (beta = infinity).

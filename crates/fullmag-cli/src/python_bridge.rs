@@ -244,6 +244,7 @@ pub(crate) struct RemeshQualityDataArtifactRef {
 #[derive(Debug, Clone)]
 pub(crate) struct RemeshCliResponse {
     pub mesh_name: String,
+    pub quadratic_geometry: Option<fullmag_ir::QuadraticGeometryIR>,
     pub nodes: Vec<[f64; 3]>,
     pub cells: fullmag_ir::FemConnectivityIR,
     pub element_markers: Vec<u32>,
@@ -378,6 +379,8 @@ impl RemeshTopologyWire {
 
 #[derive(Debug, serde::Deserialize)]
 struct RemeshCliResponseWire {
+    #[serde(default)]
+    quadratic_geometry: Option<fullmag_ir::QuadraticGeometryIR>,
     mesh_name: String,
     nodes: Vec<[f64; 3]>,
     #[serde(flatten)]
@@ -426,7 +429,7 @@ impl<'de> serde::Deserialize<'de> for RemeshCliResponse {
             .topology
             .normalize()
             .map_err(serde::de::Error::custom)?;
-        let shared_domain_build_report = wire
+        let mut shared_domain_build_report: Option<fullmag_ir::FemSharedDomainBuildReportIR> = wire
             .mesh_provenance
             .as_ref()
             .and_then(|value| value.get("shared_domain_build_report"))
@@ -435,8 +438,15 @@ impl<'de> serde::Deserialize<'de> for RemeshCliResponse {
             .map(serde_json::from_value)
             .transpose()
             .map_err(serde::de::Error::custom)?;
+        // The CLI and live Build use the same compact Python envelope.
+        if let (Some(report), Some(stats)) = (&mut shared_domain_build_report, &wire.mesh_statistics) {
+            if stats.get("geometry_diagnostics").is_some() {
+                report.mesh_statistics = Some(stats.clone());
+            }
+        }
         Ok(Self {
             mesh_name: wire.mesh_name,
+            quadratic_geometry: wire.quadratic_geometry,
             nodes: wire.nodes,
             cells,
             element_markers: wire.element_markers,
@@ -469,6 +479,8 @@ struct RemeshTopologyArtifactRef {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 struct RemeshTopologyArtifactPayload {
+    #[serde(default)]
+    quadratic_geometry: Option<fullmag_ir::QuadraticGeometryIR>,
     nodes: Vec<[f64; 3]>,
     #[serde(flatten)]
     topology: RemeshTopologyWire,
@@ -513,6 +525,12 @@ impl RemeshCliResponse {
             .shared_domain_build_report
             .as_ref()
             .and_then(|report| report.mixed_layer_topology_certificate_v2.as_ref());
+        if let Some(inline) = &self.quadratic_geometry {
+            anyhow::ensure!(
+                topology.quadratic_geometry.as_ref() == Some(inline),
+                "quadratic_geometry differs between inline topology and topology artifact"
+            );
+        }
         let artifact_certificate_v1 = topology.mixed_layer_topology_certificate.as_ref();
         let artifact_certificate_v2 = topology.mixed_layer_topology_certificate_v2.as_ref();
         if let (Some(inline), Some(in_report)) = (
@@ -585,6 +603,7 @@ impl RemeshCliResponse {
             "topology artifact cannot carry mixed layer topology certificates v1 and v2 together"
         );
         let (cells, facets) = topology.topology.normalize().map_err(anyhow::Error::msg)?;
+        self.quadratic_geometry = topology.quadratic_geometry;
         self.nodes = topology.nodes;
         self.cells = cells;
         self.element_markers = topology.element_markers;
@@ -757,6 +776,7 @@ impl RemeshCliResponse {
             .filter_map(|(k, v)| k.parse::<u32>().ok().map(|marker| (marker, v.into())))
             .collect();
         fullmag_ir::MeshIR {
+            quadratic_geometry: self.quadratic_geometry,
             mesh_name: self.mesh_name,
             nodes: self.nodes,
             cells: self.cells,
@@ -897,6 +917,7 @@ fn parse_fem_surface_preview_mesh(
         preview.element_markers
     };
     Some(fullmag_runner::FemMeshPayload {
+        quadratic_geometry: None,
         mesh_name,
         mesh_id,
         nodes: preview.nodes,
@@ -1073,6 +1094,17 @@ fn parse_remesh_cli_response(stdout: &[u8], output_label: &str) -> Result<Remesh
         anyhow::Error::new(error).context(context)
     })?;
     let mut mesh = mesh.hydrate_topology_artifact()?;
+    if let Some(geometry) = &mesh.quadratic_geometry {
+        geometry
+            .validate_for_topology(
+                &mesh.nodes,
+                &mesh.cells,
+                &mesh.facets,
+                &mesh.periodic_boundary_pairs,
+                &mesh.periodic_node_pairs,
+            )
+            .map_err(anyhow::Error::msg)?;
+    }
     mesh.retain_periodic_certificate_in_provenance();
     mesh.retain_mixed_certificate_in_provenance()?;
     mesh.validate_mixed_certificate_binding()?;
@@ -2146,7 +2178,8 @@ fn write_magnetization_f64le(writer: &mut impl Write, vectors: &[[f64; 3]]) -> R
 pub(crate) fn invoke_remesh_full(
     geometry_entry: &fullmag_ir::GeometryEntryIR,
     hmax: f64,
-    fe_order: u32,
+    connectivity_order: u32,
+    geometry_order: Option<fullmag_ir::FemGeometryOrderIR>,
     mesh_options: &serde_json::Value,
     progress_callback: Option<PythonProgressCallback>,
 ) -> Result<RemeshCliResponse> {
@@ -2154,7 +2187,8 @@ pub(crate) fn invoke_remesh_full(
         "mode": "manual_remesh",
         "geometry": geometry_entry,
         "hmax": hmax,
-        "order": fe_order,
+        "order": connectivity_order,
+        "geometry_order": geometry_order,
         "mesh_options": mesh_options,
     });
     let payload_str = serde_json::to_string(&payload)?;
@@ -2187,7 +2221,8 @@ pub(crate) fn invoke_shared_domain_remesh_full(
     body_material_fields: &serde_json::Value,
     geometry_object_ids: &serde_json::Value,
     hmax: f64,
-    fe_order: u32,
+    connectivity_order: u32,
+    geometry_order: Option<fullmag_ir::FemGeometryOrderIR>,
     mesh_options: &serde_json::Value,
     progress_callback: Option<PythonProgressCallback>,
 ) -> Result<RemeshCliResponse> {
@@ -2199,7 +2234,8 @@ pub(crate) fn invoke_shared_domain_remesh_full(
         "body_material_fields": body_material_fields,
         "geometry_object_ids": geometry_object_ids,
         "hmax": hmax,
-        "order": fe_order,
+        "order": connectivity_order,
+        "geometry_order": geometry_order,
         "mesh_name": "study_domain",
         "mesh_options": mesh_options,
     });
@@ -2863,6 +2899,49 @@ mod tests {
     }
 
     #[test]
+    fn remesh_preserves_quadratic_geometry_inline_and_in_topology_artifact() {
+        let topology = serde_json::json!({
+            "mesh_name": "curved",
+            "nodes": [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
+            "elements": [[0, 1, 2, 3]],
+            "element_markers": [1],
+            "boundary_faces": [[0, 1, 2]],
+            "boundary_markers": [1],
+            "quadratic_geometry": {
+                "edges": [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+                "points_m": [
+                    [0.625, 0, 0], [0, 0.5, 0], [0, 0, 0.5],
+                    [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5]
+                ]
+            }
+        });
+        let parse = |value: &serde_json::Value| {
+            parse_remesh_cli_response(&serde_json::to_vec(value).unwrap(), "curved")
+        };
+        let inline = parse(&topology).unwrap().into_mesh_ir();
+        assert_eq!(inline.quadratic_geometry.as_ref().unwrap().points_m[0], [0.625, 0., 0.]);
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("topology.json");
+        std::fs::write(&file, topology.to_string()).unwrap();
+        let mut response = serde_json::json!({
+            "mesh_name": "curved",
+            "nodes": [], "elements": [], "element_markers": [],
+            "boundary_faces": [], "boundary_markers": [],
+            "topology_artifact": {"path": file}
+        });
+        assert_eq!(parse(&response).unwrap().into_mesh_ir(), inline);
+
+        response["quadratic_geometry"] = topology["quadratic_geometry"].clone();
+        response["quadratic_geometry"]["points_m"][0][0] = serde_json::json!(0.5);
+        assert!(parse(&response).unwrap_err().to_string().contains("quadratic_geometry"));
+
+        let mut incomplete = topology;
+        incomplete["quadratic_geometry"]["edges"][0] = serde_json::json!([1, 0]);
+        assert!(parse(&incomplete).unwrap_err().to_string().contains("quadratic_geometry"));
+    }
+
+    #[test]
     fn parse_remesh_cli_response_loads_topology_artifact() {
         let artifact_path = std::env::temp_dir().join(format!(
             "fullmag-remesh-topology-artifact-{}-{}.json",
@@ -3173,6 +3252,11 @@ mod tests {
             "boundary_faces": [[0, 1, 2]],
             "boundary_markers": [7],
             "quality": null,
+            "mesh_provenance": {"shared_domain_build_report": {"build_mode": "manual"}},
+            "mesh_statistics": {"geometry_diagnostics": {
+                "schema_version": "mesh_geometry_diagnostics.v1",
+                "resolved_order": 1, "attempt_count": 1,
+            }},
             "quality_data_artifact": {
                 "kind": "fmmq.v1",
                 "schema_version": 1,
@@ -3185,6 +3269,11 @@ mod tests {
         .to_string();
 
         let parsed = parse_remesh_cli_response(stdout.as_bytes(), "test remesh output").unwrap();
+        assert!(parsed.mesh_statistics.is_some());
+        assert_eq!(
+            parsed.shared_domain_build_report.as_ref().and_then(|r| r.mesh_statistics.as_ref()),
+            parsed.mesh_statistics.as_ref(),
+        );
         let artifact = parsed
             .quality_data_artifact
             .expect("quality data artifact metadata should survive parsing");

@@ -38,6 +38,22 @@ Every product-facing feature should be described with one of these statuses:
 | **`production_executable`** | Executable on the intended production lane. For `Relaxation(*)`, this label additionally requires an exact source-bound managed receipt. |
 | **`validated`** | Executable and benchmarked with explicit regression coverage for the documented workload. For `Relaxation(*)`, this additionally requires an exact source-bound managed receipt. |
 
+### Geometria wspólnej siatki FEM
+
+Ustawienie `study.fem_geometry_order()` określa odwzorowanie współrzędnych
+przy przygotowaniu siatki, również dla niemagnetycznych materiałów
+i powietrza. Status `implemented` dla zakrzywionego Tet4 dotyczy wąskiej
+ścieżki FEM CPU FP64, z magnetyzacją P1 lub P2, masą skupioną, jednym
+jednorodnym materiałem i wspólną domeną Poissona. Zakres obejmuje PG-BB
+i odpowiedź wymuszoną dla wymiany, jednorodnego pola oraz demagnetyzacji
+z jednorodnym warunkiem Dirichleta lub stałym współczynnikiem Robina.
+Do kwalifikacji pozostają wykonanie w zarządzanym środowisku i konfrontacja
+wyników z niezależnym obliczeniem. Pozostałe zestawy operatorów i urządzeń
+wymagają osobnego dopuszczenia. Tryb automatyczny na płaskim CAD może zwrócić dotychczasową
+siatkę liniową. FDM CPU i GPU nie korzystają z tego parametru.
+Szczegóły zawierają [ADR 0095](../adr/0095-fem-coordinate-order.md) i
+[nota 0100](../physics/0100-mesh-and-region-discretization.md).
+
 ### Rząd magnetyzacji FEM na liniowej geometrii Tet4
 
 P1 jest wyborem domyślnym. Opcjonalne `study.fem_magnetization_order(2)`

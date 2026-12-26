@@ -172,6 +172,14 @@ const SUPPORTED_FREQUENCY_MAGNETOSTATIC_BCS = [
   "periodic_airbox_k0",
   "floquet_airbox",
 ] as const;
+export const FREQUENCY_PRECONDITIONERS = [
+  { value: "auto", label: "Auto" },
+  { value: "bernstein_two_level", label: "Bernstein P2/P1 (FEM CPU)" },
+  { value: "block_jacobi", label: "Block Jacobi" },
+  { value: "graph_demag_coarse", label: "Graph demag coarse grid" },
+  { value: "demag_coarse", label: "Demag coarse grid" },
+  { value: "none", label: "None" },
+] as const;
 const SUPPORTED_FREQUENCY_SOLVER_METHODS = [
   "auto",
   "dense_reference",
@@ -304,6 +312,7 @@ export interface StudyStageDraft {
   relaxAlpha: string;
   solver: string;
   solverMethod: string;
+  solverPreconditioner?: string;
   stageId: string;
   stageAutosave: StageAutosaveDraft;
   startField: string;
@@ -2264,6 +2273,23 @@ export function validateStudyStageDraft(
       SUPPORTED_FREQUENCY_SOLVER_METHODS,
       "Solver method",
     );
+    if (draft.solverPreconditioner) {
+      validateSupportedText(
+        issues, draft.solverPreconditioner,
+        FREQUENCY_PRECONDITIONERS.map(({ value }) => value), "Preconditioner",
+      );
+    }
+    if (draft.solverPreconditioner === "bernstein_two_level" && (
+      (execution && (execution.backend !== "fem" || execution.device !== "cpu" || execution.precision === "single")) ||
+      draft.solverMethod !== "auto" || !draft.includeDemag || draft.magnetostaticBc !== "open" ||
+      positiveDraftNumberList(draft.frequenciesHz, "frequency").values.length !== 1 ||
+      !isFreeResponseBoundary(draft.bc)
+    )) {
+      issues.push({
+        severity: "error",
+        message: "Bernstein P2/P1 requires FEM CPU double, solver Auto, one frequency, free spins and open demagnetization.",
+      });
+    }
     validateSupportedText(
       issues,
       draft.magnetostaticBc,
@@ -4503,8 +4529,6 @@ function spectralDraft(
     for (const key of [
       "frequency_excitation_spatial_profile",
       "excitation_spatial_profile",
-      "frequency_solver_preconditioner",
-      "solver_preconditioner",
       "frequency_solver_rtol",
       "solver_rtol",
       "frequency_solver_max_iterations",
@@ -4597,6 +4621,9 @@ function spectralDraft(
       bdmmHarmonics: scalarText(record.bdmm_harmonics, ""),
       bdmmThicknessModes: scalarText(record.bdmm_thickness_modes, ""),
     } : {}),
+    solverPreconditioner: kind === "frequency_response"
+      ? scalarText(spectralRecordValue(record, kind, "solver_preconditioner"), "")
+      : "",
     solverMethod:
       kind === "frequency_response"
         ? scalarText(
@@ -4687,6 +4714,10 @@ function spectralSceneStage(
     stage.frequency_equilibrium_source = stage.equilibrium_source;
     stage.frequency_magnetostatic_bc = stage.magnetostatic_bc;
     stage.frequency_solver_method = stage.solver_method;
+    if (draft.solverPreconditioner) {
+      stage.frequency_solver_preconditioner = draft.solverPreconditioner;
+      stage.solver_preconditioner = draft.solverPreconditioner;
+    }
     stage.frequency_normalization = stage.normalization;
     stage.frequency_damping_policy = stage.damping_policy;
     if (kVector) stage.frequency_k_vector = kVector;
@@ -5196,6 +5227,15 @@ const PERIODIC_SPIN_WAVE_BC_KINDS = new Set([
   "periodic_1d",
   "periodic_2d",
 ]);
+
+function isFreeResponseBoundary(value: string): boolean {
+  try {
+    const bc = parseJsonOrString(value, "free");
+    return bc === "free" || asRecord(bc)?.kind === "free";
+  } catch {
+    return false;
+  }
+}
 
 export function isFloquetSpinWaveBc(value: string): boolean {
   const trimmed = value.trim();

@@ -194,6 +194,10 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
     plan.required_operator_mask = gpu_rk_required_operator_mask(ctx);
     plan.resolved_unknown_operator_mask = plan.required_operator_mask;
 
+    if (!ctx.mesh.geometry_edges.empty() || !ctx.mesh.geometry_points_m.empty()) {
+        reason = "Mapped FEM GPU RK requires qualified operators for the entire stage. fallback=none";
+        return plan;
+    }
     if (ctx.frozen_spins.enabled() &&
         (ctx.gpu_state.device.mesh_regions.frozen_mask == nullptr ||
          ctx.gpu_state.device.mesh_regions.frozen_node_count != ctx.mesh.n_nodes)) {

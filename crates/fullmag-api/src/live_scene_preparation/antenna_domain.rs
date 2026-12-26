@@ -169,6 +169,7 @@ pub(super) fn pinned_sampling_mesh(
         )
     );
     Ok(Some(FemMeshPayload {
+        quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name: mesh.mesh_name.clone(),
         mesh_id: format!("{}:{generation}", mesh.mesh_name),
         nodes: mesh.nodes.clone(),
@@ -363,6 +364,7 @@ fn pinned_retained_object_mesh(
             if definition.domain.iter().any(|region| &region.object_id == object_id)));
     let generation = format!("{:x}", Sha256::digest(serde_json::to_vec(asset).map_err(|error| invalid(error.to_string()))?));
     Ok(Some(FemMeshPayload {
+        quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name:mesh.mesh_name.clone(), mesh_id:format!("{}:{generation}",mesh.mesh_name),
         nodes:mesh.nodes.clone(), cells:mesh.cells.clone(), element_markers:mesh.element_markers.clone(),
         facets:mesh.facets.clone(), boundary_markers:mesh.boundary_markers.clone(),

@@ -1,0 +1,354 @@
+"""Read-only validation of a two-stage Fullmag CLI Q2 ball/shell bundle.
+
+Compare at the final state accepted by CPU PG-BB.
+Run python validate_quadratic_response.py RUN.zarr --case ball --order 2
+Requires NumPy, SciPy and the adjacent independent quadratic_reference.py.
+"""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import sys
+
+import numpy as np
+from numpy.linalg import norm
+
+import quadratic_reference as ref
+
+
+TORQUE = 3e-3  # A/m
+DEMAG_REL = 1e-8
+RESPONSE_REL = 1e-4
+RESIDUAL_REL = 1e-9
+ARRAY = "response/field_payloads.zarr/frequency_0000/vector_xyz_complex"
+TANGENT = ARRAY.replace("xyz", "tangent")
+
+
+def check(ok, label):
+    if not ok:
+        raise ValueError(label)
+
+
+def fields(obj, label, **expected):
+    for key, value in expected.items():
+        check(key in obj and obj[key] == value and
+              (type(obj[key]) is type(value) or
+               {type(obj[key]), type(value)} == {float, int}), f"{label}.{key}")
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def number(value, label):
+    check(type(value) in (float, int) and math.isfinite(value), label)
+    return float(value)
+
+
+def real(data, shape, label):
+    a = np.asarray(data)
+    check(a.dtype.kind in "fiu" and a.shape == shape and np.isfinite(a).all(), label)
+    return a.astype("<f8", copy=False)
+
+
+def sha(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def topology(mesh, grid):
+    """Check all coordinates, connectivity, material support and boundary roles."""
+    x, tet, nt, edges = grid
+    nv = len(x) - len(edges)
+    outer, interface = ref.surfaces(tet, nt)
+    faces = np.vstack((outer, interface))
+    check(np.array_equal(mesh["nodes"], x[:nv]), "mesh.nodes")
+    check(np.array_equal(mesh["quadratic_geometry"]["points_m"], x[nv:]), "Q2 points")
+    fields(mesh["quadratic_geometry"], "Q2", edges=edges.tolist())
+    fields(mesh["cells"], "cells", types=["tet4"] * len(tet),
+           offsets=list(range(0, 4 * len(tet) + 1, 4)), nodes=tet[:, :4].ravel().tolist(),
+           global_ordinals=list(range(len(tet))), mesh_parts=[])
+    fields(mesh["facets"], "facets", types=["tri3"] * len(faces),
+           offsets=list(range(0, 3 * len(faces) + 1, 3)), nodes=faces.ravel().tolist(),
+           global_ordinals=list(range(len(faces))),
+           roles=["exterior"] * len(outer) + ["material_interface"] * len(interface))
+    fields(mesh, "mesh", element_markers=[1] * nt + [0] * (len(tet) - nt),
+           boundary_markers=[10] * len(outer) + [20] * len(interface))
+    check(not mesh.get("periodic_boundary_pairs") and not mesh.get("periodic_node_pairs"),
+          "unexpected periodic mesh")
+    # Independent check of the actual native vertex/cell export (not a Q2 digest).
+    records = np.zeros((len(tet), 9), dtype="<u4")
+    records[:, 0], records[:, 1:5] = 1, tet[:, :4]
+    return sha(b"fullmag.fem_native_indexed_geometry.v1\0" +
+               np.array([nv, len(tet)], dtype="<u8").tobytes() +
+               x[:nv].astype("<f8").tobytes() + records.tobytes())
+
+
+def coefficient_map(grid, order):
+    """Reconstruct MFEM's first-seen ordering, authenticated by both stage digests."""
+    x, tet, nt, edges = grid
+    nv = len(x) - len(edges)
+    fingerprint = None
+    to_ref = np.arange(nv)
+    if order == 2:
+        pairs = np.sort(tet[:, ref.ij].reshape(-1, 2), axis=1)
+        canonical, first = np.unique(pairs, axis=0, return_index=True)
+        check(np.array_equal(canonical, edges), "incomplete edge set")
+        permutation = np.argsort(first)
+        fingerprint = sha(edges[permutation].astype("<u4").tobytes())
+        to_ref = np.r_[to_ref, nv + permutation]
+    active_ref = np.unique(tet[:nt, :4 if order == 1 else 10])
+    mask = np.isin(to_ref, active_ref)
+    # Native RF compaction enumerates active global coefficients in increasing order.
+    return mask, to_ref[mask], fingerprint
+
+
+def native_snapshot(stage, final, fingerprint, indexed_geometry, mask, step):
+    """Verify native provenance and raw coefficient order before any permutation."""
+    n = len(mask)
+    m = real(final["values"], (n, 3), "m_final")
+    receipt = read(stage / "representation/fem_final_m_snapshot_receipt.v1.json")
+    node_map = read(stage / "representation/fem_final_node_map.v1.json")
+    fields(final, "snapshot", step=step, observable="m", unit="1",
+           native_state_snapshot=receipt, native_node_map=node_map)
+    fields(receipt["representation"], "representation", state_space="local_node_aos",
+           local_node_count=n, true_node_count=n, invalid_space_assertion_count=0)
+    # In these serial nonperiodic examples all three local index tables are identities.
+    schema = "fullmag.fem_local_node_index_map.v1"
+    identity = list(range(n))
+    fields(node_map, "node map", schema_version=schema, local_node_count=n,
+           mfem_local_dof_count=n, mfem_true_dof_count=n, core_periodic_class_count=n,
+           core_periodic_map_revision=0, canonical_node_to_mfem_local_dof=identity,
+           local_node_to_core_class=identity, core_class_representatives=identity)
+    packed = n.to_bytes(8, "little")
+    map_hash = sha(schema.encode() + b"\0" + packed * 4 + bytes(8) +
+                   (packed + np.arange(n, dtype="<u4").tobytes()) * 3)
+    fields(receipt, "receipt", schema_version="fullmag.fem_local_node_snapshot_receipt.v1",
+           snapshot_step=step, native_node_map_sha256=map_hash,
+           native_indexed_geometry_sha256=indexed_geometry, values_sha256=sha(m.tobytes()))
+    if fingerprint is None:
+        semantics = final["layout"]["field_semantics"]
+        fields(semantics, "P1", active_node_mask=mask.tolist())
+        fields(semantics["descriptor"], "P1 descriptor", quantity_id="m",
+               topology_id=final["layout"]["topology_fingerprint"])
+    check(np.all(m[~mask] == 0.), "nonzero air magnetization")
+    check(np.max(np.abs(norm(m[mask], axis=1) - 1.)) <= 2e-12, "nonunit native m")
+    return m
+
+
+def check_stage(metadata, state, grid, case, order, mask, fingerprint, rf):
+    x, tet, _, edges = grid
+    nv = len(x) - len(edges)
+    plan = metadata["execution_plan"]["backend_plan"]
+    kind = "fem_frequency_response" if rf else "fem"
+    fields(metadata, kind, status="completed")
+    fields(plan, kind, kind=kind, fe_order=order, precision="double",
+           domain_mesh_mode="shared_domain_mesh_with_air", enable_exchange=True,
+           enable_demag=True, demag_realization="poisson_dirichlet", exchange_bc="neumann")
+    fields(plan["material"], "material", saturation_magnetisation=ref.Ms,
+           exchange_stiffness=ref.A, damping=ref.alpha)
+    fields(plan["air_box_config"], "outer", boundary_marker=10, bc_kind="dirichlet")
+    h = real(plan["external_field"], (3,), "external H")
+    check(np.allclose(h * ref.mu, ref.B0(case), atol=0., rtol=2e-14), "external B")
+    indexed_geometry = topology(plan["mesh"], grid)
+    mesh_id = metadata["mesh"]["topology_fingerprint"]
+    check(re.fullmatch(r"sha256:[0-9a-f]{64}", mesh_id), "topology digest")
+    fields(metadata["mesh"], "mesh summary", node_count=nv, element_count=len(tet),
+           boundary_face_count=len(plan["mesh"]["boundary_markers"]))
+    fields(state, kind, observable="m", unit="1")
+    layout = state["layout"]
+    fields(layout, "layout", backend=kind, fe_order=order, topology_fingerprint=mesh_id,
+           n_nodes=len(mask), n_elements=len(tet))
+    if order == 2:
+        fields(layout["p2_magnetization"], "Bernstein",
+               schema_version="fullmag.fem.bernstein-magnetization.v1",
+               basis="bernstein", order=2, ordering="vertices_then_mfem_edges",
+               vertex_count=nv, edge_count=len(edges), active_node_mask=mask.tolist(),
+               map_sha256=fingerprint)
+    else:
+        check("p2_magnetization" not in layout, "unexpected P2 layout")
+    if rf:
+        fields(plan, "RF", requested_device="cpu", spin_wave_bc="free",
+               magnetostatic_bc="open", damping_policy="include")
+        fields(plan["operator"], "operator", kind="linearized_llg", include_demag=True)
+        fields(plan["equilibrium"], "equilibrium", kind="provided")
+        fields(plan["frequencies_hz"], "frequency", values_hz=[ref.freq])
+        fields(plan["excitation"], "drive", phase_rad=0.)
+        drive = real(plan["excitation"]["field_au_per_m"], (3,), "drive")
+        check(np.allclose(ref.mu * drive, [0., 0., 1e-3], atol=0., rtol=2e-14), "drive B")
+        check(math.isclose(plan["gyromagnetic_ratio"], ref.gamma * ref.mu,
+                           rel_tol=2e-14), "RF gyromagnetic ratio")
+        fields(metadata["execution_provenance"], "RF engine",
+               execution_engine="native_fem.frequency_domain.production_cpu")
+    else:
+        fields(metadata["execution_provenance"], "relax engine", execution_engine="fem_cpu_native")
+        fields(plan["relaxation"], "relax", algorithm="projected_gradient_bb")
+        fields(plan["relaxation"]["stop"], "relax stop", torque_tolerance_apm=TORQUE)
+    return plan, indexed_geometry
+
+
+def read_coefficients(root, path, count, tangent):
+    components = ["tangent_e1", "tangent_e2"] if tangent else ["x", "y", "z"]
+    shape = [count, len(components), 2]
+    base = root / path
+    fields(read(base / ".zarray"), path, zarr_format=2, shape=shape, chunks=shape,
+           dtype="<f8", order="C", compressor=None, filters=None, dimension_separator=".")
+    fields(read(base / ".zattrs"), path, axes=["spatial_sample", "component", "complex"],
+           component_order=components, complex_order=["real", "imag"], unit="1",
+           component_basis="local_tangent_frame" if tangent else "global_xyz")
+    blob = (base / "0.0.0").read_bytes()
+    check(len(blob) == 8 * math.prod(shape), "truncated or extra RF data")
+    values = np.frombuffer(blob, dtype="<c16").reshape(shape[:2])
+    check(np.isfinite(values).all(), "nonfinite RF block")
+    return values
+
+
+def response(root, point, m):
+    """JSON m_complex is tangent even when field_payload_path points at XYZ."""
+    n = len(m)
+    fields(point, "point", schema_version="frequency_response_point.v1", frequency_index=0,
+           frequency_hz=ref.freq, storage_format="zarr", component_basis="global_xyz",
+           zarr_shape=[n, 3, 2], zarr_dtype="<f8", zarr_array_path=ARRAY,
+           zarr_chunk_path=ARRAY + "/0.0.0", field_payload_path=ARRAY + "/0.0.0",
+           tangent_field_payload_path=TANGENT + "/0.0.0")
+    z = read_coefficients(root, ARRAY, n, False)
+    y = read_coefficients(root, TANGENT, n, True)
+    pairs = real(point["m_complex"], (2 * n, 2), "m_complex")
+    check(np.array_equal(pairs.view("<c16").reshape(n, 2), y), "tangent JSON vs Zarr")
+    # Match the production frame only for checking the two encodings.
+    unit = m / norm(m, axis=1)[:, None]
+    axis = np.where(np.abs(unit[:, 2:3]) < .9, [0., 0., 1.], [0., 1., 0.])
+    first = np.cross(axis, unit)
+    first /= norm(first, axis=1)[:, None]
+    second = np.cross(unit, first)
+    reconstructed = y[:, :1] * first + y[:, 1:] * second
+    check(0 < norm(z) < math.inf and norm(z - reconstructed) <= 2e-12 * norm(z),
+          "RF tangent and XYZ disagree")
+    return z
+
+
+def residual(solver, point):
+    """Single frequency. production_cpu_driven_response.cpp recomputes b - A*x."""
+    fields(solver, "solver", status="ready", stop_reason="converged",
+           schema_version="frequency_domain_response_diagnostics.v1",
+           resolved_execution_lane="production_cpu", validation_fallback_used=False,
+           resolved_solver_method="production_cpu_host_gmres", krylov_solver="gmres",
+           phasor_convention="exp_i_omega_t", residual_consistency_status="ok")
+    check(sorted(solver["operator_terms_included"]) == ["demag", "exchange", "zeeman"],
+          "wrong RF operator terms")
+    fields(point, "point", residual_source="matrix_free_gmres",
+           resolved_solver_method=solver["resolved_solver_method"])
+    rhs = number(solver["rhs_l2_norm"], "rhs norm")
+    absolute = number(solver["residual_l2_norm"], "residual norm")
+    check(rhs > 0 and absolute >= 0, "invalid native residual norms")
+    true = number(solver["last_recomputed_relative_residual_l2_norm"], "true residual")
+    rtol = number(solver["solver_relative_tolerance"], "native tolerance")
+    check(0 < rtol <= RESIDUAL_REL and 0 <= true <= rtol, "native true residual exceeds tolerance")
+    for value in (absolute / rhs, solver["relative_residual_l2_norm"],
+                  point["relative_residual_l2_norm"]):
+        value = number(value, "relative residual")
+        check(0 <= value <= RESIDUAL_REL and math.isclose(value, true, rel_tol=2e-13),
+              "inconsistent recomputed residual")
+    check(math.isclose(point["residual_l2_norm"], absolute, rel_tol=2e-13),
+          "point residual norm")
+    return true
+
+
+def validate_native(path, case, order):
+    """Return scalar evidence or raise on any missing or inconsistent observation."""
+    check(__debug__, "run without -O so reference assertions are enabled")
+    check(case in ("ball", "shell") and type(order) is int and order in (1, 2), "case/order")
+    bundle = Path(path)
+    run = read(bundle / "fullmag-run.json")
+    fields(run, "run", schema="fullmag.run_manifest.v1", status="completed", exit_code=0)
+    check([s["id"] for s in run["stages"]] == ["stage_00_flat_relax", "final"],
+          "expected exactly relaxation then RF")
+    stage = bundle / "stages/stage_00_flat_relax"
+    root = bundle / "artifacts"
+    grid = ref.grid(case)
+    x, tet, nt, edges = grid
+    mask, native_ids, fingerprint = coefficient_map(grid, order)
+    static = read(stage / "metadata.json")
+    final = read(stage / "m_final.json")
+    _, indexed = check_stage(static, final, grid, case, order, mask, fingerprint, False)
+    done = static["completion"]
+    fields(done, "relax completion", status="completed", converged=True, reason="torque",
+           metric="max_torque_apm", threshold=TORQUE)
+    terminal = read(stage / "solver/terminal_observation.v1.json")
+    check(run["stages"][0]["steps"] > 0, "relaxation must move the tilted magnetization")
+    fields(terminal, "terminal", kind="physical_observation", step=run["stages"][0]["steps"],
+           demag_potential_order=2, demag_potential_true_dof_count=len(x))
+    torque = number(terminal["max_torque_Apm"], "torque")
+    check(0 <= torque <= TORQUE and math.isclose(done["metric_value"], torque, rel_tol=1e-12),
+          "terminal torque or completion threshold")
+    energy = number(terminal["e_demag"], "E_demag")
+    check(energy > 0 and math.isclose(terminal["demag_variational_energy_joules"],
+                                      energy, rel_tol=DEMAG_REL), "native demag energy balance")
+    m_full = native_snapshot(stage, final, fingerprint, indexed, mask, terminal["step"])
+
+    rf = read(root / "metadata.json")
+    initial = read(root / "m_initial.json")
+    plan, _ = check_stage(rf, initial, grid, case, order, mask, fingerprint, True)
+    mesh_id = static["mesh"]["topology_fingerprint"]
+    fields(rf["mesh"], "RF mesh", topology_fingerprint=mesh_id,
+           mesh_generation_id=static["mesh"]["mesh_generation_id"])
+    for copy in (plan["equilibrium_magnetization"], initial["values"]):
+        actual = real(copy, m_full.shape, "RF equilibrium")
+        check(actual.tobytes() == m_full.tobytes(), "RF changed the native equilibrium")
+    pre = read(root / "response/diagnostics/input_preflight.v1.json")
+    fields(pre, "RF preflight", schema_version="frequency_response_input_preflight.v1",
+           status="ok", magnetization_order=order, magnetostatic_bc="Open",
+           magnetization_basis="bernstein" if order == 2 else "lagrange",
+           spin_wave_bc_kind="Free", coefficient_map_sha256=fingerprint,
+           geometry_node_count=len(x) - len(edges), full_node_count=len(mask),
+           equilibrium_vector_count=len(mask), magnetic_node_count=len(native_ids),
+           expected_magnetic_node_count=len(native_ids), airbox_or_zero_m_node_count=len(mask) - len(native_ids),
+           expected_magnetic_nodes_missing_from_dynamic_slice_count=0,
+           unexpected_dynamic_magnetic_node_count=0)
+    fields(read(root / "frequency_domain/manifest.v1.json"), "manifest",
+           stage_kind="frequency_response", study_product="driven_response",
+           status="ready", complete=True)
+    point = read(root / "response/frequency_points/frequency_0000.json")
+    true = residual(read(root / "response/diagnostics/solver.v1.json"), point)
+    m = m_full[mask]
+    z = response(root, point, m)
+
+    # Reorder active coefficients, never interpolate, normalize, refit or rotate.
+    data = ref.integrate(case, order, 13, custom=grid)
+    v, ids, operator = data[:3]
+    perm = np.argsort(native_ids)
+    check(np.array_equal(native_ids[perm], ids), "active coefficient permutation")
+    m, z = m[perm], z[perm]
+    h = ref.B0(case)
+    volume = ref.volume_by_faces(x, tet, nt)
+    check(volume > 0 and abs(v.sum() / volume - 1) <= 1e-12, "oracle volume")
+    ref_torque = float(np.max(norm(np.cross(m, ref.field(operator, m, h)), axis=1)) / ref.mu)
+    check(ref_torque <= TORQUE, f"independent torque at native m = {ref_torque:.9g} A/m")
+    expected = ref.energy(data, m)
+    err_energy = abs(energy / expected - 1)
+    check(err_energy <= DEMAG_REL, f"relative demag error = {err_energy:.9g}")
+    target, diag = ref.RF(operator, m, h, v, False)
+    err_z = float(norm(z - target) / norm(target))
+    check(err_z <= RESPONSE_REL, f"relative complex response error = {err_z:.9g}")
+    return dict(case=case, order=order, geometry_order=2, topology_fingerprint=mesh_id,
+                p2_map_sha256=fingerprint, active_dofs=len(ids), phi_dofs=len(x),
+                m_sha256=sha(m_full.tobytes()), torque_A_m=torque,
+                reference_torque_at_native_m_A_m=ref_torque, demag_J=energy,
+                reference_demag_at_native_m_J=expected, demag_relative=err_energy,
+                complex_relative=err_z, true_residual=true,
+                reference_residual=diag["true_residual"], reference_volume_m3=float(volume))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--case", required=True, choices=["ball", "shell"])
+    parser.add_argument("--order", type=int, required=True, choices=[1, 2])
+    args = parser.parse_args()
+    try:
+        result = validate_native(args.path, args.case, args.order)
+    except (OSError, KeyError, TypeError, ValueError, AssertionError, ArithmeticError) as error:
+        print(f"Native Q2 validation failed: {error}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(result, allow_nan=False, sort_keys=True))

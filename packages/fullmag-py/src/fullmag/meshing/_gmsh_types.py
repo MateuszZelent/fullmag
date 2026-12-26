@@ -21,6 +21,8 @@ from fullmag._progress import emit_progress
 from fullmag._validation import parse_bool, parse_finite_float, parse_integer
 from fullmag.model.discretization import _MESH_SIZE_PRESET_ALIASES
 
+from ._quadratic_mesh import QuadraticGeometry
+
 
 def _canonical_marker_array(values: object, name: str) -> NDArray[np.uint32]:
     """Validate before conversion; legacy nonnegative int32 buffers remain valid."""
@@ -441,6 +443,21 @@ class MeshQualityReport:
     quality_by_family: dict[str, dict[str, object]] | None = None
 
 
+def _quality_with_curved_volumes(
+    quality: MeshQualityReport, volumes: NDArray[np.float64],
+) -> MeshQualityReport:
+    """Keep the original SICN/gamma arrays and their source, update SI volumes."""
+    if quality.n_elements != len(volumes) or not len(volumes):
+        raise ValueError("Tet10 volume count does not match the quality scope")
+    # Keep optional per-element output optional. FMMQ only writes a volume
+    # column if one was requested for the original mesh.
+    return replace(
+        quality, volume_min=float(volumes.min()), volume_max=float(volumes.max()),
+        volume_mean=float(volumes.mean()), volume_std=float(volumes.std()),
+        element_volume=(volumes.tolist() if quality.element_volume is not None else None),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MeshStatisticsScope:
     """COMSOL-like statistics for one mesh scope."""
@@ -491,6 +508,7 @@ class MeshStatisticsReport:
     worst_elements_by_metric: dict[str, list[dict[str, object]]] = field(
         default_factory=dict
     )
+    geometry_diagnostics: dict[str, object] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -3939,6 +3957,66 @@ def _vertex_identity_to_dict(value: Mapping[str, object] | None) -> dict[str, ob
 
 
 @dataclass(frozen=True, slots=True)
+class OccGeometryBuild:
+    """Small OCC provenance, never an accuracy certificate or a solver input."""
+
+    geometry_sha256: str
+    attempt_count: int
+    resolution_m: float | None = None
+    curve: tuple[int, float] | None = None
+    surface: tuple[int, float] | None = None
+
+    @classmethod
+    def from_statistics(cls, stats: object) -> OccGeometryBuild | None:
+        raw = stats.get("geometry_diagnostics") if isinstance(stats, Mapping) else None
+        if not isinstance(raw, Mapping) or raw.get("schema_version") != "mesh_geometry_diagnostics.v1":
+            return None
+        key = raw.get("geometry_sha256")
+        attempts = raw.get("attempt_count")
+        if attempts is None and key is None:
+            return None
+        if (not isinstance(key, str) or len(key) != 64 or type(attempts) is not int
+                or attempts <= 0):
+            raise ValueError("Invalid OCC geometry build identity or attempt count")
+        resolution = raw.get("resolution_m")
+        if resolution is not None and (type(resolution) not in (int, float)
+                                       or not math.isfinite(resolution) or resolution < 0):
+            raise ValueError("Invalid OCC resolution in metres")
+
+        def read(name: str) -> tuple[int, float] | None:
+            sample = raw.get(name)
+            if sample is None:
+                return None
+            if not isinstance(sample, Mapping) or resolution is None:
+                raise ValueError("Invalid OCC sample evidence")
+            n, maximum = sample.get("samples"), sample.get("maximum_m")
+            if (type(n) is not int or n <= 0 or type(maximum) not in (int, float)
+                    or maximum < 0 or not math.isfinite(maximum + resolution)):
+                raise ValueError("Invalid OCC sample count or distance in metres")
+            return n, float(maximum)
+
+        # Derive upper estimates again. Never trust a saved determinant bound.
+        return cls(key, attempts, resolution, read("curve"), read("surface"))
+
+    def to_dict(self) -> dict[str, object]:
+        result: dict[str, object] = {
+            "schema_version": "mesh_geometry_diagnostics.v1",
+            "geometry_sha256": self.geometry_sha256,
+            "attempt_count": self.attempt_count,
+        }
+        if self.resolution_m is not None:
+            result["resolution_m"] = self.resolution_m
+            for kind, value in (("curve", self.curve), ("surface", self.surface)):
+                if value is not None:
+                    count, maximum = value
+                    result[kind] = {
+                        "samples": count, "maximum_m": maximum,
+                        "upper_estimate_m": maximum + self.resolution_m,
+                    }
+        return result
+
+
+@dataclass(frozen=True, slots=True)
 class MeshData:
     """Canonical typed variable-arity FEM topology in CSR layout."""
 
@@ -3969,8 +4047,16 @@ class MeshData:
     vertex_identity: Mapping[str, object] | None = None
     # Mesher execution evidence only; never a solved-field certificate.
     size_field_realization: Mapping[str, object] | None = None
+    quadratic_geometry: QuadraticGeometry | None = None
+    occ_build: OccGeometryBuild | None = None
+    # One private cell measure (8 bytes) from validation, never a JSON column.
+    _det_bounds: tuple[str, float, float, NDArray[np.float64]] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
 
     def __post_init__(self) -> None:
+        if self.occ_build is not None and not isinstance(self.occ_build, OccGeometryBuild):
+            raise TypeError("occ_build must be an OccGeometryBuild")
         object.__setattr__(self, "nodes", np.asarray(self.nodes, dtype=np.float64))
         if self.size_field_realization is not None:
             report = json.loads(json.dumps(dict(self.size_field_realization), allow_nan=False))
@@ -4058,6 +4144,13 @@ class MeshData:
                 ),
             )
 
+        if self.quadratic_geometry is not None:
+            if not isinstance(self.quadratic_geometry, QuadraticGeometry):
+                raise TypeError("quadratic_geometry must be a QuadraticGeometry")
+            if (self.mixed_layer_topology_certificate is not None
+                    or self.pure_prism_topology_certificate is not None):
+                raise ValueError("Quadratic geometry cannot reuse a mixed or prism certificate")
+
         # A native mixed certificate is emitted only after the Rust bridge has
         # parsed and validated the complete typed CSR mesh (including node
         # references, arities, ordinals, mesh parts, facet roles, orientation,
@@ -4077,6 +4170,55 @@ class MeshData:
         self._validate_realization_report()
         self._validate_mixed_layer_topology_certificate()
         self._validate_pure_prism_topology_certificate()
+        if self.occ_build is not None:
+            key = self._det_bounds[0] if self._det_bounds is not None else self._geometry_sha256()
+            if key != self.occ_build.geometry_sha256:
+                object.__setattr__(self, "occ_build", None)
+
+    def _geometry_sha256(self) -> str:
+        # Reclassification changes domain counts, not sample locations. A
+        # rescaled, displaced or subset geometry must not inherit the samples.
+        digest = hashlib.sha256(b"fullmag.occ_geometry_trace.v1\0")
+        for values, dtype in ((self.nodes, "<f8"), (self.cell_nodes, "<i4")):
+            digest.update(struct.pack("<Q", values.size))
+            digest.update(np.ascontiguousarray(values, dtype=dtype))
+        key = digest.hexdigest()
+        return self.quadratic_geometry.fingerprint(key) if self.quadratic_geometry is not None else key
+
+    def with_occ_build(
+        self, attempts: int, *, resolution_m: float | None = None,
+        curve: tuple[int, float] | None = None, surface: tuple[int, float] | None = None,
+    ) -> MeshData:
+        from copy import copy
+
+        # Attach immutable metadata after the live CAD survey, without copying
+        # topology or running the full validated Tet10 constructor again.
+        out = copy(self)
+        key = self._det_bounds[0] if self._det_bounds is not None else self._geometry_sha256()
+        evidence = OccGeometryBuild(key, attempts, resolution_m, curve, surface)
+        object.__setattr__(out, "occ_build", evidence)
+        return out
+
+    def _geometry_diagnostics(self, signed_volumes: NDArray) -> dict[str, object]:
+        data: dict[str, object] = {
+            "schema_version": "mesh_geometry_diagnostics.v1",
+            "resolved_order": 2 if self.quadratic_geometry is not None else 1,
+        }
+        key = self._geometry_sha256()
+        if self.occ_build is not None and self.occ_build.geometry_sha256 == key:
+            data.update(self.occ_build.to_dict())
+        if self._det_bounds is not None:
+            if self._det_bounds[0] != key:
+                # The dataclass is frozen, but its NumPy inputs may be views.
+                self.validate()
+            _, physical, relative, _ = self._det_bounds
+        elif self.quadratic_geometry is None and signed_volumes.size:
+            physical, relative = float(np.min(signed_volumes)) * 6., 1.
+        else:
+            return data
+        if math.isfinite(physical) and physical > 0 and math.isfinite(relative) and relative > 0:
+            data.update(min_det_j_m3=physical, min_relative_det_j=relative)
+        return data
 
     def _validate_realization_report(self) -> None:
         report = self.realization_report
@@ -5011,7 +5153,12 @@ class MeshData:
         digest = hashlib.sha256(
             b"fullmag:fem-mesh-topology-fingerprint:v2" + encoded
         ).hexdigest()
-        return f"sha256:{digest}"
+        return self._bind_geometry(f"sha256:{digest}")
+
+    def _bind_geometry(self, linear: str) -> str:
+        if self.quadratic_geometry is None:
+            return linear
+        return self.quadratic_geometry.fingerprint(linear)
 
     def topology_fingerprint_v3(self) -> str:
         encoded = bytearray(b"fullmag:fem-mesh-topology-fingerprint:v3")
@@ -5140,7 +5287,7 @@ class MeshData:
             u32(pair.get("node_b"))
 
         sequence(self.periodic_node_pairs, periodic_node_pair)
-        return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+        return self._bind_geometry(f"sha256:{hashlib.sha256(encoded).hexdigest()}")
 
     @classmethod
     def from_legacy_tet4(
@@ -5162,6 +5309,8 @@ class MeshData:
         pure_prism_topology_certificate: Mapping[str, object] | None = None,
         vertex_identity: Mapping[str, object] | None = None,
         size_field_realization: Mapping[str, object] | None = None,
+        quadratic_geometry: QuadraticGeometry | None = None,
+        occ_build: OccGeometryBuild | None = None,
     ) -> "MeshData":
         """Normalize the explicit legacy tet4/tri3 boundary into canonical CSR."""
         if pure_prism_topology_certificate is not None:
@@ -5204,6 +5353,8 @@ class MeshData:
             mixed_layer_topology_certificate=mixed_layer_topology_certificate,
             vertex_identity=vertex_identity,
             size_field_realization=size_field_realization,
+            quadratic_geometry=quadratic_geometry,
+            occ_build=occ_build,
             cell_mesh_parts=np.asarray([], dtype=np.str_),
         )
 
@@ -5315,6 +5466,30 @@ class MeshData:
             raise ValueError("boundary_markers must have shape (facet count,)")
         _validate_global_ordinals(self.facet_global_ordinals, self.n_boundary_faces, "facet")
         mixed_cells = np.any(self.cell_types != "tet4")
+        if self.quadratic_geometry is not None:
+            if mixed_cells or np.any(self.facet_types != "tri3"):
+                raise ValueError("Quadratic geometry requires Tet4 cells and Tri3 facets")
+            if (self.periodic_boundary_pairs or self.periodic_node_pairs
+                    or self.periodic_mesh_certificate is not None
+                    or np.any(self.facet_roles == "periodic_seam")):
+                raise ValueError("Quadratic geometry does not support periodic topology")
+            quality = self.quadratic_geometry.validate(self.nodes, self.elements, self.element_markers)
+            # A view would retain the complete four-row quality workspace.
+            volumes = quality.volume_m3.copy()
+            if np.any(volumes <= 0.) or not np.isfinite(volumes).all():
+                raise ValueError("Tet10 volume must be positive and finite")
+            volumes.setflags(write=False)
+            if self.quality is not None:
+                object.__setattr__(self, "quality", _quality_with_curved_volumes(self.quality, volumes))
+            if self.per_domain_quality and _legacy_per_domain_quality_is_complete(self):
+                object.__setattr__(self, "per_domain_quality", {
+                    marker: _quality_with_curved_volumes(report, volumes[self.element_markers == marker])
+                    for marker, report in self.per_domain_quality.items()
+                })
+            object.__setattr__(self, "_det_bounds", (
+                self._geometry_sha256(), quality.minimum_det_j_m3,
+                float(np.min(quality.lower_bound - quality.roundoff_margin)), volumes,
+            ))
         if mixed_cells and (
             self.periodic_boundary_pairs
             or self.periodic_node_pairs
@@ -5640,6 +5815,8 @@ class MeshData:
             pure_prism_topology_certificate=None,
             vertex_identity=self.vertex_identity,
             size_field_realization=self.size_field_realization,
+            quadratic_geometry=self.quadratic_geometry,
+            occ_build=self.occ_build,
         )
 
     def save(self, path: str | Path) -> None:
@@ -5652,6 +5829,10 @@ class MeshData:
                         "mesh_name": target.stem,
                         "vertex_identity": _vertex_identity_to_dict(self.vertex_identity),
                         "size_field_realization": self.size_field_realization,
+                        **({"geometry_diagnostics": self.occ_build.to_dict()}
+                           if self.occ_build is not None else {}),
+                        **({"quadratic_geometry": self.quadratic_geometry.to_ir()}
+                           if self.quadratic_geometry is not None else {}),
                         "nodes": self.nodes.tolist(),
                         "cell_types": self.cell_types.tolist(),
                         "cell_offsets": self.cell_offsets.tolist(),
@@ -5694,9 +5875,20 @@ class MeshData:
                 encoding="utf-8",
             )
             return
+        geometry_arrays = {}
+        if self.quadratic_geometry is not None:
+            geometry_arrays = {
+                "geometry_edges": self.quadratic_geometry.edges,
+                "geometry_points_m": self.quadratic_geometry.points_m,
+                "geometry_order": np.asarray(2, dtype=np.uint8),
+            }
         np.savez_compressed(
             target,
+            **geometry_arrays,
             nodes=self.nodes,
+            **({"geometry_diagnostics_json": np.asarray(
+                json.dumps(self.occ_build.to_dict(), allow_nan=False)
+            )} if self.occ_build is not None else {}),
             vertex_identity_json=np.asarray(json.dumps(_vertex_identity_to_dict(self.vertex_identity))),
             size_field_realization_json=np.asarray(json.dumps(self.size_field_realization, allow_nan=False)),
             cell_types=self.cell_types,
@@ -5948,6 +6140,8 @@ class MeshData:
                     )
                 pure_prism_topology_certificate = raw_pure_prism
         payload = {name: data[name] for name in data.files if not name.endswith("_json")}
+        if "geometry_diagnostics_json" in data.files:
+            payload["geometry_diagnostics"] = json.loads(str(data["geometry_diagnostics_json"]))
         payload.update(
             size_field_realization=(
                 json.loads(str(data["size_field_realization_json"]))
@@ -5978,8 +6172,20 @@ class MeshData:
         v2 = any(name in payload for name in v2_names)
         if legacy and v2:
             raise ValueError("mesh payload contains both legacy and v2 topology")
+        geometry_fields = {"geometry_edges", "geometry_points_m", "geometry_order"}
+        if geometry_fields.intersection(payload):
+            if ("quadratic_geometry" in payload or not geometry_fields.issubset(payload)
+                    or not np.array_equal(payload["geometry_order"], 2)):
+                raise ValueError("Missing or conflicting quadratic geometry arrays")
+            geometry = QuadraticGeometry(payload["geometry_edges"], payload["geometry_points_m"])
+        elif "quadratic_geometry" in payload:
+            geometry = QuadraticGeometry.from_ir(payload["quadratic_geometry"])
+        else:
+            geometry = None
         common = dict(
             nodes=payload["nodes"],
+            quadratic_geometry=geometry,
+            occ_build=OccGeometryBuild.from_statistics(payload),
             vertex_identity=payload.get("vertex_identity"),
             size_field_realization=payload.get("size_field_realization"),
             element_markers=payload["element_markers"],
@@ -6083,6 +6289,8 @@ class MeshData:
             },
             "boundary_markers": mesh.boundary_markers.tolist(),
         }
+        if mesh.quadratic_geometry is not None:
+            ir["quadratic_geometry"] = mesh.quadratic_geometry.to_ir()
         periodic_boundary_pairs = mesh.periodic_boundary_pairs
         periodic_node_pairs = mesh.periodic_node_pairs
         if periodic_boundary_pairs:
@@ -8191,6 +8399,14 @@ def _iter_cell_family_batches(
 
 
 def _tetra_signed_volumes(mesh: MeshData) -> NDArray[np.float64]:
+    if mesh.quadratic_geometry is not None:
+        # The geometry digest includes mutable NumPy inputs. Do not reuse
+        # cached measures after a displacement or a change in cell order.
+        if mesh._det_bounds is None or mesh._det_bounds[0] != mesh._geometry_sha256():
+            mesh.validate()
+        if mesh._det_bounds is None:
+            raise ValueError("Missing validated Tet10 cell measures")
+        return mesh._det_bounds[3]
     if mesh.elements.size == 0:
         return np.zeros(0, dtype=np.float64)
     p0 = mesh.nodes[mesh.elements[:, 0]]
@@ -8311,8 +8527,8 @@ def _tri_face_keys(*face_arrays: NDArray[np.integer]) -> list[NDArray[Any]]:
     return keys
 
 
-def _tetra_marker_face_statistics(mesh: MeshData) -> tuple[dict[int, int], int]:
-    """Boundary-face counts per marker and the marker-interface face count.
+def _tetra_marker_face_statistics(mesh: MeshData) -> tuple[dict[int, int], int, int]:
+    """Boundary counts by marker, interface count and explicit exterior count.
 
     Every distinct (face, marker) incidence of the tet4 cells is formed once with
     sorted arrays.  A boundary face counts once for each distinct marker that
@@ -8321,7 +8537,7 @@ def _tetra_marker_face_statistics(mesh: MeshData) -> tuple[dict[int, int], int]:
     """
     elements = np.asarray(mesh.elements, dtype=np.int64)
     if elements.size == 0:
-        return {}, 0
+        return {}, 0, 0
     faces = elements[:, np.asarray(_TET_FACE_NODE_INDICES, dtype=np.intp)]
     face_keys, boundary_keys = _tri_face_keys(faces, mesh.boundary_faces)
     markers = np.repeat(np.asarray(mesh.element_markers, dtype=np.int64), 4)
@@ -8347,22 +8563,29 @@ def _tetra_marker_face_statistics(mesh: MeshData) -> tuple[dict[int, int], int]:
     interface_count = int(len(pair_faces) - len(unique_faces))
 
     if boundary_keys.size == 0:
-        return {}, interface_count
+        return {}, interface_count, 0
     positions = np.searchsorted(unique_faces, boundary_keys)
     found = positions < len(unique_faces)
     found[found] = unique_faces[positions[found]] == boundary_keys[found]
     boundary_face_ids = positions[found]
+    # Count incidences before collapsing equal (face, marker) pairs.
+    # Shared sides can belong to distinct cells even with the same marker.
+    explicit = np.unique(boundary_face_ids)
+    starts = np.searchsorted(face_ids, explicit, side="left")
+    stops = np.searchsorted(face_ids, explicit, side="right")
+    exterior_count = int(np.count_nonzero(stops - starts == 1))
     first = np.searchsorted(pair_faces, boundary_face_ids, side="left")
     owner_counts = np.searchsorted(pair_faces, boundary_face_ids, side="right") - first
     total = int(owner_counts.sum())
     if total == 0:
-        return {}, interface_count
+        return {}, interface_count, 0
     run_starts = np.repeat(first - (np.cumsum(owner_counts) - owner_counts), owner_counts)
     owner_markers = pair_markers[run_starts + np.arange(total, dtype=np.int64)]
     marker_ids, counts = np.unique(owner_markers, return_counts=True)
     return (
         {int(marker): int(count) for marker, count in zip(marker_ids, counts, strict=True)},
         interface_count,
+        exterior_count,
     )
 
 
@@ -9010,8 +9233,9 @@ def _build_mesh_statistics_report(mesh: MeshData, mesh_name: str) -> MeshStatist
         absolute_volumes = np.abs(signed_volumes)
         inverted_mask = signed_volumes <= 0.0
         degenerate_mask = absolute_volumes <= 0.0
-        boundary_face_counts, interface_count = _tetra_marker_face_statistics(mesh)
-        exterior_face_count = mesh.n_boundary_faces
+        boundary_face_counts, interface_count, exterior_face_count = (
+            _tetra_marker_face_statistics(mesh)
+        )
     all_mask = np.ones(mesh.n_elements, dtype=np.bool_)
     global_scope = _mesh_scope_statistics(
         mesh,
@@ -9125,6 +9349,11 @@ def _build_mesh_statistics_report(mesh: MeshData, mesh_name: str) -> MeshStatist
     )
     return MeshStatisticsReport(
         mesh_name=mesh_name,
+        geometry_diagnostics=(
+            mesh._geometry_diagnostics(signed_volumes)
+            if not mixed_topology and (mesh.quadratic_geometry is not None or mesh.occ_build is not None)
+            else None
+        ),
         quality_source=quality_source,
         global_scope=global_scope,
         scopes=scopes,
@@ -9219,7 +9448,9 @@ def _mesh_statistics_public_scope_id(scope: MeshStatisticsScope) -> str:
     return scope.id
 
 
-def _mesh_statistics_scope_to_ir(scope: MeshStatisticsScope) -> dict[str, object]:
+def _mesh_statistics_scope_to_ir(
+    scope: MeshStatisticsScope, *, quadratic: bool,
+) -> dict[str, object]:
     result: dict[str, object] = {
         "id": scope.id,
         "scope_id": _mesh_statistics_public_scope_id(scope),
@@ -9231,7 +9462,8 @@ def _mesh_statistics_scope_to_ir(scope: MeshStatisticsScope) -> dict[str, object
         "element_count": scope.element_count,
         "boundary_face_count": scope.boundary_face_count,
         "volume": {
-            "definition": "absolute_canonical_tetrahedral_decomposition",
+            "definition": ("quadratic_tet10_jacobian_integral" if quadratic
+                           else "absolute_canonical_tetrahedral_decomposition"),
             "unit": "m^3",
             "min": scope.volume_min,
             "max": scope.volume_max,
@@ -9252,7 +9484,7 @@ def _mesh_statistics_scope_to_ir(scope: MeshStatisticsScope) -> dict[str, object
             "histogram": scope.characteristic_size_histogram,
         },
         "edge_length": {
-            "definition": "canonical_edges_per_cell",
+            "definition": "corner_chords_per_cell" if quadratic else "canonical_edges_per_cell",
             "unit": "m",
             "min": scope.edge_length_min,
             "max": scope.edge_length_max,
@@ -9272,11 +9504,14 @@ def _mesh_statistics_scope_to_ir(scope: MeshStatisticsScope) -> dict[str, object
 
 
 def _mesh_statistics_report_to_ir(report: MeshStatisticsReport) -> dict[str, object]:
+    quadratic = (report.geometry_diagnostics or {}).get("resolved_order") == 2
     return {
+        **({"geometry_diagnostics": report.geometry_diagnostics}
+           if report.geometry_diagnostics is not None else {}),
         "mesh_name": report.mesh_name,
         "quality_source": report.quality_source,
-        "global": _mesh_statistics_scope_to_ir(report.global_scope),
-        "scopes": [_mesh_statistics_scope_to_ir(scope) for scope in report.scopes],
+        "global": _mesh_statistics_scope_to_ir(report.global_scope, quadratic=quadratic),
+        "scopes": [_mesh_statistics_scope_to_ir(scope, quadratic=quadratic) for scope in report.scopes],
         "worst_elements": report.worst_elements,
         "worst_elements_by_metric": report.worst_elements_by_metric,
     }

@@ -152,6 +152,22 @@ export function useSpinAuthoringGeometryResource(options: ResourceHookOptions = 
   return useSceneResource(options);
 }
 
+/** Match both the generation and the actual representation before binding
+ * memberships. The historical v2 token has no version prefix. */
+export function expectedSpinTopologyEtag(
+  pin: Pick<MeshSharedDomainManifestResource,
+    "generation_id" | "revision" | "topology_fingerprint" | "topology_schema_version">,
+  topology: Pick<DecodedTopology, "formatVersion" | "quadraticGeometry">,
+): string {
+  const curved = topology.formatVersion === 3;
+  if (curved !== Boolean(topology.quadraticGeometry) ||
+      (pin.topology_schema_version != null && pin.topology_schema_version !== topology.formatVersion)) {
+    throw new Error("Topology representation differs from the accepted mesh manifest.");
+  }
+  const prefix = curved ? "fmmt3:" : "";
+  return JSON.stringify(`${prefix}mesh-shared-domain-topology:${pin.generation_id ?? "no-generation"}:${pin.topology_fingerprint}:${pin.revision}`);
+}
+
 export interface SpinInterfaceMeshEvidenceCarrier {
   manifest: MeshSharedDomainManifestResource;
   topology: DecodedTopology;
@@ -179,8 +195,7 @@ export function useSpinInterfaceMeshEvidenceResource(sideA: { objectId: string; 
       api.data.meshRegionMembership(sideB.objectId, sideB.regionId, options),
     ]);
     if (topology.status !== "ready" || !a || !b) throw new Error("Accepted mesh topology and both region memberships are required.");
-    // This exact strong ETag token is authored by get_mesh_shared_domain_topology.
-    const expected = JSON.stringify(`mesh-shared-domain-topology:${pin.generation_id ?? "no-generation"}:${pin.topology_fingerprint}:${pin.revision}`);
+    const expected = expectedSpinTopologyEtag(pin, topology.data);
     if (topology.etag !== expected) throw new Error("Topology response belongs to a different mesh generation or revision.");
     return { manifest: pin, topology: topology.data, sideA: a, sideB: b, geometryRealizationRevision: geometryPin.realization_revision };
   }, [api, pin, geometryPin, sideA.objectId, sideA.regionId, sideB.objectId, sideB.regionId]);

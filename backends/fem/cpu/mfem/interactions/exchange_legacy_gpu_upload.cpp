@@ -105,18 +105,23 @@ bool canonicalize_legacy_exchange_graph_laplacian(
 }
 
 #if FULLMAG_HAS_MFEM_STACK
-bool upload_legacy_sparse_exchange_to_gpu_state(
-    Context &ctx,
+namespace {
+
+bool upload_exchange_csr(
+    const Context &ctx,
     mfem::SparseMatrix &exchange_spmat,
+    FemGpuState &device,
+    TransferAudit &audit,
     std::string &error)
 {
-    if (!ctx.gpu_state.device.lifecycle.allocated) {
+    if (!device.lifecycle.allocated) {
         return true;
     }
     const int height = exchange_spmat.Height();
     const int width = exchange_spmat.Width();
     const int nnz = exchange_spmat.NumNonZeroElems();
-    if (height <= 0 || width <= 0 || nnz < 0) {
+    if (height <= 0 || width != height || nnz < 0 ||
+        static_cast<uint64_t>(height) != device.lifecycle.node_count) {
         error = "legacy sparse exchange CSR has invalid dimensions";
         return false;
     }
@@ -141,8 +146,9 @@ bool upload_legacy_sparse_exchange_to_gpu_state(
 
     std::vector<uint32_t> row_offsets(static_cast<size_t>(height) + 1u);
     for (int i = 0; i <= height; ++i) {
-        if (row_offsets_raw[i] < 0) {
-            error = "legacy sparse exchange CSR row offset is negative";
+        if (row_offsets_raw[i] < 0 || row_offsets_raw[i] > nnz ||
+            (i == 0 ? row_offsets_raw[i] != 0 : row_offsets_raw[i] < row_offsets_raw[i - 1])) {
+            error = "legacy sparse exchange CSR row offsets are invalid";
             return false;
         }
         row_offsets[static_cast<size_t>(i)] = static_cast<uint32_t>(row_offsets_raw[i]);
@@ -177,7 +183,7 @@ bool upload_legacy_sparse_exchange_to_gpu_state(
     }
 
     return gpu_state_upload_exchange_legacy_sparse(
-        ctx.gpu_state.device,
+        device,
         static_cast<uint64_t>(height),
         static_cast<uint64_t>(width),
         row_offsets.data(),
@@ -190,7 +196,7 @@ bool upload_legacy_sparse_exchange_to_gpu_state(
         static_cast<uint64_t>(ctx.integration_weights.mfem_lumped_mass.size()),
         inv_lumped.data(),
         static_cast<uint64_t>(inv_lumped.size()),
-        ctx.transfer_audit.audit,
+        audit,
         error,
         ctx.mesh.periodic_reduced_node.data(),
         static_cast<uint64_t>(ctx.mesh.periodic_reduced_node.size()),
@@ -198,6 +204,41 @@ bool upload_legacy_sparse_exchange_to_gpu_state(
         static_cast<uint64_t>(ctx.mesh.periodic_representative_nodes.size()),
         static_cast<uint64_t>(ctx.mesh.periodic_reduced_node_count));
 }
+
+} // namespace
+
+bool upload_legacy_sparse_exchange_to_gpu_state(
+    Context &ctx,
+    mfem::SparseMatrix &exchange_spmat,
+    std::string &error)
+{
+    if (ctx.gpu_state.device.lifecycle.allocated &&
+        (!ctx.mesh.geometry_edges.empty() || !ctx.mesh.geometry_points_m.empty())) {
+        error = "Mapped exchange requires an isolated CUDA operator. fallback=none";
+        return false;
+    }
+    return upload_exchange_csr(ctx, exchange_spmat, ctx.gpu_state.device,
+                               ctx.transfer_audit.audit, error);
+}
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+bool upload_mapped_exchange_csr(
+    const Context &ctx,
+    FemGpuState &device,
+    TransferAudit &audit,
+    std::string &error)
+{
+    auto *form = ctx.exchange.mfem.exchange_form;
+    if (!form || ctx.mesh.geometry_edges.empty() || ctx.mesh.geometry_points_m.empty() ||
+        &device == &ctx.gpu_state.device || !device.lifecycle.allocated ||
+        !device.mesh_metrics.ms_weighted_node_volumes_uploaded ||
+        !device.materials.ms || !device.mesh_regions.magnetic_node_mask) {
+        error = "Mapped exchange CSR requires a separate target with magnetic weights";
+        return false;
+    }
+    return upload_exchange_csr(ctx, form->SpMat(), device, audit, error);
+}
+#endif
 #else
 bool upload_legacy_sparse_exchange_to_gpu_state(
     Context &,

@@ -2757,6 +2757,8 @@ impl From<&MeshQualityIR> for MeshQualityPayload {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FemMeshPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quadratic_geometry: Option<fullmag_ir::QuadraticGeometryIR>,
     pub mesh_name: String,
     pub mesh_id: String,
     pub nodes: Vec<[f64; 3]>,
@@ -2789,6 +2791,8 @@ pub struct FemMeshPayload {
 
 #[derive(Deserialize)]
 struct FemMeshPayloadWire {
+    #[serde(default)]
+    quadratic_geometry: Option<fullmag_ir::QuadraticGeometryIR>,
     mesh_name: String,
     mesh_id: String,
     nodes: Vec<[f64; 3]>,
@@ -2864,7 +2868,17 @@ impl<'de> Deserialize<'de> for FemMeshPayload {
         if facets.global_ordinals.is_empty() && !facets.types.is_empty() {
             facets.global_ordinals = (0..facets.types.len() as u64).collect();
         }
+        if let Some(geometry) = &wire.quadratic_geometry {
+            geometry.validate_for_topology(
+                &wire.nodes,
+                &cells,
+                &facets,
+                &wire.periodic_boundary_pairs,
+                &wire.periodic_node_pairs,
+            ).map_err(D::Error::custom)?;
+        }
         Ok(Self {
+            quadratic_geometry: wire.quadratic_geometry,
             mesh_name: wire.mesh_name,
             mesh_id: wire.mesh_id,
             nodes: wire.nodes,
@@ -2886,6 +2900,57 @@ impl<'de> Deserialize<'de> for FemMeshPayload {
 }
 
 impl FemMeshPayload {
+    /// Preserve the source Lagrange points on a renumbered selection of cells.
+    /// Both endpoints can survive a selection while their connecting edge does not.
+    pub fn quadratic_geometry_for_subset(
+        &self,
+        source_to_local: &HashMap<u32, u32>,
+        nodes: &[[f64; 3]],
+        cells: &fullmag_ir::FemConnectivityIR,
+        facets: &fullmag_ir::FemFacetConnectivityIR,
+    ) -> Result<Option<fullmag_ir::QuadraticGeometryIR>, String> {
+        let Some(source) = &self.quadratic_geometry else {
+            return Ok(None);
+        };
+        let mut original = vec![None; nodes.len()];
+        for (&old, &new) in source_to_local {
+            let item = original.get_mut(new as usize).ok_or("invalid subset node index")?;
+            if item.replace(old).is_some() || self.nodes.get(old as usize) != nodes.get(new as usize) {
+                return Err("quadratic_geometry: inconsistent subset node map".into());
+            }
+        }
+        let mut edges = BTreeSet::new();
+        for ordinal in 0..cells.len() {
+            let Some(&[a, b, c, d]) = cells.item_nodes(ordinal) else {
+                return Err(format!("quadratic_geometry: invalid Tet4 subset cell {ordinal}"));
+            };
+            let vertices = [a, b, c, d];
+            for (i, j) in fullmag_ir::MeshIR::TET4_EDGE_VERTICES {
+                let (u, v) = (vertices[i], vertices[j]);
+                edges.insert([u.min(v), u.max(v)]);
+            }
+        }
+        let source_vertex = |v: u32| {
+            original.get(v as usize).copied().flatten()
+                .ok_or("quadratic_geometry: missing source vertex")
+        };
+        let mut points_m = Vec::with_capacity(edges.len());
+        for &[a, b] in &edges {
+            let (u, v) = (source_vertex(a)?, source_vertex(b)?);
+            let key = [u.min(v), u.max(v)];
+            let row = source.edges.binary_search(&key)
+                .map_err(|_| format!("quadratic_geometry: missing source edge {key:?}"))?;
+            points_m.push(*source.points_m.get(row)
+                .ok_or("quadratic_geometry: missing source point")?);
+        }
+        let subset = fullmag_ir::QuadraticGeometryIR {
+            edges: edges.into_iter().collect(),
+            points_m,
+        };
+        subset.validate_for_topology(nodes, cells, facets, &[], &[])?;
+        Ok(Some(subset))
+    }
+
     pub fn cell_count(&self) -> usize {
         self.cells.len()
     }
@@ -3002,7 +3067,7 @@ impl FemStageExecutionContext {
 }
 
 pub fn fem_mesh_topology_fingerprint(mesh: &FemMeshPayload) -> String {
-    fullmag_ir::fem_mesh_topology_fingerprint_v3(
+    fullmag_ir::fem_mesh_topology_fingerprint_v3_with_geometry(
         &mesh.nodes,
         &mesh.cells,
         &mesh.element_markers,
@@ -3010,6 +3075,7 @@ pub fn fem_mesh_topology_fingerprint(mesh: &FemMeshPayload) -> String {
         &mesh.boundary_markers,
         &mesh.periodic_boundary_pairs,
         &mesh.periodic_node_pairs,
+        mesh.quadratic_geometry.as_ref(),
     )
     .expect("published FEM mesh topology must contain finite node coordinates")
 }
@@ -3024,7 +3090,7 @@ fn digest_hex(bytes: &[u8]) -> String {
 
 /// Identity of a Build Mesh domain in the normalized Live viewport format.
 pub fn geometry_only_mesh_topology_fingerprint(mesh: &fullmag_ir::MeshIR) -> Result<String, String> {
-    fullmag_ir::fem_mesh_topology_fingerprint_v3(
+    fullmag_ir::fem_mesh_topology_fingerprint_v3_with_geometry(
         &mesh.nodes,
         &mesh.cells,
         &normalized_payload_element_markers(&mesh.element_markers, None),
@@ -3032,6 +3098,7 @@ pub fn geometry_only_mesh_topology_fingerprint(mesh: &fullmag_ir::MeshIR) -> Res
         &mesh.boundary_markers,
         &mesh.periodic_boundary_pairs,
         &mesh.periodic_node_pairs,
+        mesh.quadratic_geometry.as_ref(),
     )
 }
 
@@ -3081,6 +3148,16 @@ fn stable_fem_mesh_generation_id(
     update_hash_bytes(&mut hasher, "schema", b"fullmag:fem-mesh-payload:v2");
     update_hash_str(&mut hasher, "mesh_name", &mesh.mesh_name);
     update_hash_nodes(&mut hasher, "nodes", &mesh.nodes);
+    // Keep the exact legacy digest on linear meshes. Hash edge positions
+    // directly to avoid constructing a second, mesh-sized JSON buffer.
+    if let Some(geometry) = &mesh.quadratic_geometry {
+        hasher.update(b"quadratic_geometry.edges");
+        hasher.update((geometry.edges.len() as u64).to_le_bytes());
+        for endpoint in geometry.edges.iter().flatten() {
+            hasher.update(endpoint.to_le_bytes());
+        }
+        update_hash_nodes(&mut hasher, "quadratic_geometry.points_m", &geometry.points_m);
+    }
     update_hash_serialized(&mut hasher, "cells", &mesh.cells);
     update_hash_u32_slice(&mut hasher, "element_markers", element_markers);
     update_hash_serialized(&mut hasher, "facets", &mesh.facets);
@@ -3177,6 +3254,7 @@ impl FemMeshPayload {
         Self {
             mesh_name: mesh.mesh_name.clone(),
             mesh_id: format!("{}:{}", mesh.mesh_name, generation_id),
+            quadratic_geometry: mesh.quadratic_geometry.clone(),
             nodes: mesh.nodes.clone(),
             cells: mesh.cells.clone(),
             element_markers,
@@ -3228,6 +3306,7 @@ impl FemMeshPayload {
         Self {
             mesh_name: plan.mesh.mesh_name.clone(),
             mesh_id: format!("{}:{}", plan.mesh.mesh_name, generation_id),
+            quadratic_geometry: plan.mesh.quadratic_geometry.clone(),
             nodes: plan.mesh.nodes.clone(),
             cells: plan.mesh.cells.clone(),
             element_markers,
@@ -3300,6 +3379,7 @@ impl StageFemMeshAsset {
         let generation_id = digest_hex(&hasher.finalize());
         let identity = StageFemMeshIdentity::from_generation_id(generation_id.clone());
         let payload = FemMeshPayload {
+            quadratic_geometry: mesh.quadratic_geometry.clone(),
             mesh_name: mesh.mesh_name.clone(), mesh_id: format!("{}:{}", mesh.mesh_name, generation_id),
             nodes: mesh.nodes.clone(), cells: mesh.cells.clone(), element_markers: mesh.element_markers.clone(),
             facets: mesh.facets.clone(), boundary_markers: mesh.boundary_markers.clone(),
@@ -3367,6 +3447,7 @@ impl FemMeshPayload {
         Self {
             mesh_name: plan.mesh.mesh_name.clone(),
             mesh_id: format!("{}:{}", plan.mesh.mesh_name, generation_id),
+            quadratic_geometry: plan.mesh.quadratic_geometry.clone(),
             nodes: plan.mesh.nodes.clone(),
             cells: plan.mesh.cells.clone(),
             element_markers,
@@ -3446,6 +3527,7 @@ impl FemMeshPayload {
         Self {
             mesh_name: plan.mesh.mesh_name.clone(),
             mesh_id: format!("{}:{}", plan.mesh.mesh_name, generation_id),
+            quadratic_geometry: plan.mesh.quadratic_geometry.clone(),
             nodes: plan.mesh.nodes.clone(),
             cells: plan.mesh.cells.clone(),
             element_markers,
@@ -6042,6 +6124,7 @@ mod tests {
             mesh_name: "unit_tet".to_string(),
             mesh_source: Some("test".to_string()),
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit_tet".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -6221,6 +6304,7 @@ mod tests {
         plan: &FemPlanIR,
     ) -> fullmag_ir::FemFrequencyResponsePlanIR {
         fullmag_ir::FemFrequencyResponsePlanIR {
+            dg0_material: None,
             mesh_name: plan.mesh_name.clone(),
             mesh_source: plan.mesh_source.clone(),
             mesh: plan.mesh.clone(),
@@ -6342,6 +6426,93 @@ mod tests {
         );
         assert_eq!(fem_mesh_topology_fingerprint(&modal_payload), canonical);
         assert_eq!(fem_mesh_topology_fingerprint(&driven_payload), canonical);
+    }
+
+    fn curved_fem_plan() -> FemPlanIR {
+        let mut plan = tiny_fem_plan();
+        plan.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![
+                [0.5, -0.0625, 0.0],
+                [0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.5],
+                [0.5, 0.5, 0.0],
+                [0.5, 0.0, 0.5],
+                [0.0, 0.5, 0.5],
+            ],
+        });
+        plan
+    }
+
+    #[test]
+    fn fem_payload_roundtrips_quadratic_geometry_and_rejects_stale_edges() {
+        let plan = curved_fem_plan();
+        let payload = FemMeshPayload::from(&plan);
+        let mut value = serde_json::to_value(&payload).unwrap();
+        let restored: FemMeshPayload = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(restored.quadratic_geometry, plan.mesh.quadratic_geometry);
+        assert_eq!(restored.generation_id, payload.generation_id);
+        assert_eq!(
+            fem_mesh_topology_fingerprint(&restored),
+            plan.mesh.mixed_topology_fingerprint_v3().unwrap()
+        );
+        value["quadratic_geometry"]["edges"][0] = serde_json::json!([0, 2]);
+        assert!(serde_json::from_value::<FemMeshPayload>(value)
+            .unwrap_err().to_string().contains("quadratic_geometry"));
+
+        let flat = FemMeshPayload::from(&tiny_fem_plan());
+        // Frozen v2 generation for the original linear unit_tet fixture.
+        assert_eq!(flat.generation_id.as_deref(), Some("12166458209771100343"));
+        let legacy = serde_json::to_value(&flat).unwrap();
+        assert!(legacy.get("quadratic_geometry").is_none());
+        let restored: FemMeshPayload = serde_json::from_value(legacy).unwrap();
+        assert!(restored.quadratic_geometry.is_none());
+        assert_eq!(flat.generation_id, restored.generation_id);
+    }
+
+    #[test]
+    fn displaced_edge_changes_mesh_identity_for_every_fem_plan_family() {
+        let mut plan = curved_fem_plan();
+        let generation = fem_plan_mesh_generation_id(&plan);
+        let topology = super::geometry_only_mesh_topology_fingerprint(&plan.mesh).unwrap();
+        assert_ne!(generation, fem_plan_mesh_generation_id(&tiny_fem_plan()));
+        for payload in [
+            FemMeshPayload::from_geometry_only_domain_mesh(&plan.mesh, &[], &[], None),
+            FemMeshPayload::from(&plan),
+            FemMeshPayload::from(&tiny_fem_eigen_plan(&plan)),
+            FemMeshPayload::from(&tiny_fem_frequency_response_plan(&plan)),
+        ] {
+            assert_eq!(payload.quadratic_geometry, plan.mesh.quadratic_geometry);
+            assert_eq!(payload.generation_id.as_deref(), Some(generation.as_str()));
+            assert_eq!(fem_mesh_topology_fingerprint(&payload), topology);
+        }
+        plan.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][1] *= 0.5;
+        let displaced = FemMeshPayload::from(&plan);
+        assert_ne!(displaced.generation_id.as_deref(), Some(generation.as_str()));
+        assert_ne!(fem_mesh_topology_fingerprint(&displaced), topology);
+    }
+
+    #[test]
+    fn fem_payload_subset_keeps_only_edges_of_selected_cells_after_reindexing() {
+        let mut mesh = FemMeshPayload::from(&curved_fem_plan());
+        mesh.nodes.push([0.0, 0.0, -1.0]);
+        mesh.set_tet4_cells(vec![[0, 1, 2, 3], [0, 2, 1, 4]]);
+        let geometry = mesh.quadratic_geometry.as_mut().unwrap();
+        for (i, a) in [(3, 0), (6, 1), (8, 2)] {
+            geometry.edges.insert(i, [a, 4]);
+            let p = mesh.nodes[a as usize];
+            geometry.points_m.insert(i, [p[0] / 2., p[1] / 2., -0.5]);
+        }
+        let nodes = [mesh.nodes[4], mesh.nodes[2], mesh.nodes[0], mesh.nodes[1]];
+        let cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[2, 1, 3, 0]]);
+        let facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[2, 1, 3]]);
+        let map = std::collections::HashMap::from([(0, 2), (1, 3), (2, 1), (4, 0)]);
+        let sub = mesh.quadratic_geometry_for_subset(&map, &nodes, &cells, &facets)
+            .unwrap().unwrap();
+        assert_eq!(sub.edges.len(), 6);
+        assert_eq!(sub.edges[5], [2, 3]);
+        assert_eq!(sub.points_m[5], [0.5, -0.0625, 0.0]);
+        assert_eq!(sub.points_m[0], [0.0, 0.5, -0.5]);
     }
 
     #[test]

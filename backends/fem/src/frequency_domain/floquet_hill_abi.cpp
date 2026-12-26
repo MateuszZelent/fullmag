@@ -269,6 +269,9 @@ static int solve_floquet_hill_impl(
     fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
     fullmag_fem_nonlinear_gpu_poisson_v1 *poisson = nullptr)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         set_error(nullptr, "FEM Floquet-Hill requires an exclusively owned backend handle");
         return FULLMAG_FEM_ERR_INVALID;

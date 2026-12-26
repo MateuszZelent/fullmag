@@ -118,6 +118,689 @@
         "local-field-selection",
         "local-field-installation"
       ]
+    },
+    {
+      "id": "eq-tet10-map",
+      "symbols": [
+        "x",
+        "x_i",
+        "tet10_lambda",
+        "tet10_edge"
+      ],
+      "sources": [
+        "tet10-quality",
+        "tet10-geometry",
+        "tet10-assembly",
+        "tet10-occ",
+        "tet10-wire",
+        "tet10-artifact",
+        "tet10-ir",
+        "tet10-mfem"
+      ]
+    },
+    {
+      "id": "eq-tet10-bernstein",
+      "symbols": [
+        "tet10_j",
+        "tet10_vertex_j",
+        "tet10_multi",
+        "tet10_tuples",
+        "tet10_coeff",
+        "tet10_ref",
+        "tet10_volume"
+      ],
+      "sources": [
+        "tet10-quality",
+        "tet10-native"
+      ]
+    },
+    {
+      "id": "eq-tet10-projection",
+      "symbols": [
+        "tet10_offset",
+        "tet10_derivative",
+        "tet10_ratio",
+        "tet10_normal",
+        "tet10_mobility",
+        "tet10_update"
+      ],
+      "sources": [
+        "tet10-projection"
+      ]
+    },
+    {
+      "id": "eq-tet10-magnetic-mass",
+      "symbols": [
+        "tet10_op_1",
+        "tet10_op_2",
+        "tet10_op_3",
+        "tet10_op_4",
+        "tet10_op_6",
+        "tet10_op_7",
+        "tet10_op_8",
+        "tet10_op_9"
+      ],
+      "sources": [
+        "tet10-mass",
+        "tet10-relaxation",
+        "tet10-rf"
+      ]
+    },
+    {
+      "id": "eq-tet10-magnetic-stiffness",
+      "symbols": [
+        "tet10_op_2",
+        "tet10_op_3",
+        "tet10_op_4",
+        "tet10_op_5",
+        "tet10_op_9",
+        "tet10_op_10",
+        "tet10_op_11",
+        "tet10_op_12",
+        "tet10_op_13"
+      ],
+      "sources": [
+        "tet10-stiffness",
+        "tet10-relaxation",
+        "tet10-rf"
+      ]
+    },
+    {
+      "id": "eq-tet10-dg0-mass",
+      "symbols": [
+        "tet10_op_2",
+        "tet10_op_8"
+      ],
+      "sources": [
+        "tet10-dg0",
+        "tet10-weights"
+      ]
+    },
+    {
+      "id": "eq-tet10-magnetic-duffy",
+      "symbols": [
+        "tet10_op_4"
+      ],
+      "sources": [
+        "tet10-duffy",
+        "tet10-mass"
+      ]
+    },
+    {
+      "id": "eq-tet10-exchange-refinement",
+      "symbols": [
+        "tet10_op_1",
+        "tet10_op_12"
+      ],
+      "sources": [
+        "tet10-stiffness"
+      ]
+    },
+    {
+      "id": "eq-tet10-dg0-projection",
+      "symbols": [
+        "tet10_op_6",
+        "tet10_op_7",
+        "tet10_op_8",
+        "tet10_op_13",
+        "tet10_op_14",
+        "tet10_op_15",
+        "tet10_op_16"
+      ],
+      "sources": [
+        "tet10-native-dg0",
+        "tet10-weights",
+        "tet10-rf-rows",
+        "tet10-handoff",
+        "tet10-p2-layout"
+      ]
+    },
+    {
+      "id": "eq-tet10-dg0-dot",
+      "symbols": [
+        "tet10_op_7",
+        "tet10_op_8",
+        "tet10_op_10",
+        "tet10_op_13",
+        "tet10_op_14",
+        "tet10_op_15"
+      ],
+      "sources": [
+        "tet10-dg0-energy",
+        "tet10-weights"
+      ]
+    },
+    {
+      "id": "fem-tet10-poisson-forms",
+      "symbols": [
+        "tet10_op_17",
+        "tet10_op_18",
+        "tet10_op_19",
+        "tet10_op_20",
+        "tet10_op_21",
+        "tet10_op_22",
+        "tet10_op_23",
+        "tet10_op_24",
+        "tet10_op_25",
+        "tet10_op_26",
+        "tet10_op_27"
+      ],
+      "sources": [
+        "tet10-poisson-rule",
+        "tet10-poisson-operator",
+        "tet10-poisson-source",
+        "tet10-poisson-field",
+        "tet10-poisson-rf"
+      ]
+    },
+    {
+      "id": "fem-tet10-poisson-centroid",
+      "symbols": [
+        "tet10_op_17",
+        "tet10_op_18",
+        "tet10_op_19",
+        "tet10_op_21",
+        "tet10_op_22"
+      ],
+      "sources": [
+        "tet10-poisson-measure",
+        "tet10-poisson-boundary"
+      ]
+    },
+    {
+      "id": "fem-tet10-poisson-discrete-lower-bound",
+      "symbols": [
+        "tet10_op_17",
+        "tet10_op_18",
+        "tet10_op_19",
+        "tet10_op_20",
+        "tet10_op_21",
+        "tet10_op_23",
+        "tet10_op_24",
+        "tet10_op_26",
+        "tet10_op_28",
+        "tet10_op_29",
+        "tet10_op_30",
+        "tet10_op_31"
+      ],
+      "sources": [
+        "tet10-poisson-rule",
+        "tet10-poisson-bound"
+      ]
+    },
+    {
+      "id": "eq-tet10-local-anisotropy",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_2"
+      ],
+      "sources": [
+        "tet10-local-det",
+        "tet10-local-anisotropy"
+      ]
+    },
+    {
+      "id": "eq-tet10-local-derivative",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_2",
+        "tet10_local_5"
+      ],
+      "sources": [
+        "tet10-local-anisotropy"
+      ]
+    },
+    {
+      "id": "eq-tet10-local-chord",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_2",
+        "tet10_local_5"
+      ],
+      "sources": [
+        "tet10-local-chord"
+      ]
+    },
+    {
+      "id": "eq-tet10-local-dmi",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_2",
+        "tet10_local_3",
+        "tet10_local_4"
+      ],
+      "sources": [
+        "tet10-local-dmi"
+      ]
+    },
+    {
+      "id": "eq-tet10-local-field",
+      "symbols": [
+        "tet10_local_1",
+        "tet10_local_5",
+        "tet10_local_6"
+      ],
+      "sources": [
+        "tet10-local-anisotropy",
+        "tet10-local-dmi"
+      ]
+    },
+    {
+      "id": "curved-tet-magnetic-measures",
+      "symbols": [
+        "tet10_local_7",
+        "tet10_local_8",
+        "tet10_local_9",
+        "tet10_local_10",
+        "tet10_local_11",
+        "tet10_local_12",
+        "tet10_local_14",
+        "tet10_local_15",
+        "tet10_local_16"
+      ],
+      "sources": [
+        "tet10-relaxation",
+        "tet10-stiffness",
+        "tet10-rf-mask",
+        "tet10-rf-rows",
+        "tet10-rf-demag-mask"
+      ]
+    },
+    {
+      "id": "curved-tet-regional-drive",
+      "symbols": [
+        "tet10_local_7",
+        "tet10_local_8",
+        "tet10_local_10",
+        "tet10_local_11",
+        "tet10_local_12",
+        "tet10_local_13",
+        "tet10_local_15"
+      ],
+      "sources": [
+        "tet10-zeeman"
+      ]
+    },
+    {
+      "id": "curved-tet-dg0-mass-moments",
+      "symbols": [
+        "tet10_dg0_1",
+        "tet10_dg0_2",
+        "tet10_dg0_4",
+        "tet10_dg0_5",
+        "tet10_dg0_6"
+      ],
+      "sources": [
+        "tet10-dg0-mass",
+        "tet10-relaxation",
+        "tet10-dg0-test"
+      ]
+    },
+    {
+      "id": "curved-tet-dg0-interface-operators",
+      "symbols": [
+        "tet10_dg0_1",
+        "tet10_dg0_2",
+        "tet10_dg0_3",
+        "tet10_dg0_4",
+        "tet10_dg0_5",
+        "tet10_dg0_6",
+        "tet10_dg0_7",
+        "tet10_dg0_8"
+      ],
+      "sources": [
+        "tet10-dg0-mass",
+        "tet10-relaxation",
+        "tet10-dg0-rf",
+        "tet10-dg0-test"
+      ]
+    },
+    {
+      "id": "curved-tet-admission-field",
+      "symbols": [
+        "tet10_admission_1",
+        "tet10_admission_2",
+        "tet10_admission_3",
+        "tet10_admission_4",
+        "tet10_admission_5",
+        "tet10_admission_6"
+      ],
+      "sources": [
+        "curved-tet-scope",
+        "curved-tet-native",
+        "curved-tet-armijo",
+        "curved-tet-driven",
+        "tet10-poisson-operator"
+      ]
+    },
+    {
+      "id": "curved-tet-admission-bound",
+      "symbols": [
+        "tet10_admission_1",
+        "tet10_admission_4",
+        "tet10_admission_5",
+        "tet10_admission_6"
+      ],
+      "sources": [
+        "curved-tet-armijo",
+        "curved-tet-poisson-proof"
+      ]
+    },
+    {
+      "id": "curved-tet-rf-dg0-abi-v3",
+      "symbols": [
+        "tet10_v3_1",
+        "tet10_v3_2",
+        "tet10_v3_3",
+        "tet10_v3_4",
+        "tet10_v3_5",
+        "tet10_v3_6",
+        "tet10_v3_7",
+        "tet10_v3_8",
+        "tet10_v3_9",
+        "tet10_v3_10",
+        "tet10_v3_11",
+        "tet10_v3_12"
+      ],
+      "sources": [
+        "tet10-rf-v3-abi",
+        "tet10-rf-v3-cpu",
+        "tet10-rf-v3-runner",
+        "tet10-rf-v3-test"
+      ]
+    },
+    {
+      "id": "mapped-rf-dg0-state-operators",
+      "symbols": [
+        "tet10_plan_1",
+        "tet10_plan_2",
+        "tet10_plan_3",
+        "tet10_plan_4",
+        "tet10_plan_5",
+        "tet10_plan_6",
+        "tet10_plan_7",
+        "tet10_plan_8",
+        "tet10_plan_9",
+        "tet10_plan_10",
+        "tet10_plan_11",
+        "tet10_plan_12",
+        "tet10_plan_13",
+        "tet10_plan_14",
+        "tet10_plan_15"
+      ],
+      "sources": [
+        "tet10-plan-dg0",
+        "tet10-plan-material",
+        "tet10-plan-m0",
+        "tet10-plan-operator",
+        "tet10-plan-check"
+      ]
+    },
+    {
+      "id": "mapped-rf-dg0-projection",
+      "symbols": [
+        "tet10_plan_1",
+        "tet10_plan_2",
+        "tet10_plan_12",
+        "tet10_plan_16",
+        "tet10_plan_17",
+        "tet10_plan_18",
+        "tet10_plan_19"
+      ],
+      "sources": [
+        "tet10-plan-projection",
+        "tet10-plan-dg0",
+        "tet10-plan-check"
+      ]
+    },
+    {
+      "id": "mapped-dg0-relax-measure",
+      "symbols": [
+        "tet10_static_1",
+        "tet10_static_2",
+        "tet10_static_3",
+        "tet10_static_4",
+        "tet10_static_5",
+        "tet10_static_6",
+        "tet10_static_7",
+        "tet10_static_8"
+      ],
+      "sources": [
+        "tet10-static-weight",
+        "tet10-static-source"
+      ]
+    },
+    {
+      "id": "mapped-dg0-relax-energy",
+      "symbols": [
+        "tet10_static_2",
+        "tet10_static_3",
+        "tet10_static_4",
+        "tet10_static_5",
+        "tet10_static_6",
+        "tet10_static_7",
+        "tet10_static_8",
+        "tet10_static_9",
+        "tet10_static_10",
+        "tet10_static_11",
+        "tet10_static_12",
+        "tet10_static_13",
+        "tet10_static_14",
+        "tet10_static_15",
+        "tet10_static_16",
+        "tet10_static_17",
+        "tet10_static_18",
+        "tet10_static_19",
+        "tet10_static_20"
+      ],
+      "sources": [
+        "tet10-static-weight",
+        "tet10-static-control",
+        "tet10-relaxation",
+        "tet10-static-poisson"
+      ]
+    },
+    {
+      "id": "mapped-dg0-test-warp",
+      "symbols": [
+        "tet10_static_24",
+        "tet10_static_25",
+        "tet10_static_26"
+      ],
+      "sources": [
+        "tet10-dg0-test",
+        "tet10-static-poisson"
+      ]
+    },
+    {
+      "id": "mapped-dg0-static-residual",
+      "symbols": [
+        "tet10_static_2",
+        "tet10_static_5",
+        "tet10_static_6",
+        "tet10_static_14",
+        "tet10_static_20",
+        "tet10_static_21",
+        "tet10_static_22",
+        "tet10_static_23"
+      ],
+      "sources": [
+        "tet10-static-weight",
+        "tet10-static-control",
+        "tet10-static-poisson",
+        "tet10-static-transfer",
+        "tet10-static-check"
+      ]
+    },
+    {
+      "id": "eq-occ-local-retry",
+      "symbols": [
+        "tet10_retry_1",
+        "tet10_retry_2",
+        "tet10_retry_3",
+        "tet10_retry_4",
+        "tet10_retry_5",
+        "tet10_retry_6",
+        "tet10_retry_7",
+        "tet10_retry_8",
+        "tet10_retry_9"
+      ],
+      "sources": [
+        "tet10-retry-invalid",
+        "tet10-retry-step",
+        "tet10-retry-entity"
+      ]
+    },
+    {
+      "id": "eq-occ-retry-sizing",
+      "symbols": [
+        "tet10_retry_4",
+        "tet10_retry_10",
+        "tet10_retry_11",
+        "tet10_retry_12",
+        "tet10_retry_13"
+      ],
+      "sources": [
+        "tet10-retry-size",
+        "tet10-retry-step"
+      ]
+    },
+    {
+      "id": "eq-occ-sampled-gap",
+      "symbols": [
+        "tet10_retry_1",
+        "tet10_retry_14",
+        "tet10_retry_15",
+        "tet10_retry_16",
+        "tet10_retry_17"
+      ],
+      "sources": [
+        "tet10-retry-sample"
+      ]
+    },
+    {
+      "id": "occ-report-sample-estimate",
+      "symbols": [
+        "occreport_1",
+        "occreport_2",
+        "occreport_3",
+        "occreport_4",
+        "occreport_5"
+      ],
+      "sources": [
+        "occ-report-value",
+        "occ-report-check",
+        "occ-report-test",
+        "occ-report-ui"
+      ]
+    },
+    {
+      "id": "occ-report-minimum-jacobian",
+      "symbols": [
+        "occreport_6",
+        "occreport_7"
+      ],
+      "sources": [
+        "occ-report-value",
+        "occ-report-test",
+        "occ-report-ui"
+      ]
+    },
+    {
+      "id": "eq-playback-bernstein-trace",
+      "symbols": [
+        "tet10_playback_1",
+        "tet10_playback_2",
+        "tet10_playback_3",
+        "tet10_playback_4",
+        "tet10_playback_5"
+      ],
+      "sources": [
+        "tet10-playback-0",
+        "tet10-playback-1",
+        "tet10-playback-2",
+        "tet10-playback-3",
+        "tet10-playback-7"
+      ]
+    },
+    {
+      "id": "eq-playback-bernstein-phase",
+      "symbols": [
+        "tet10_playback_4",
+        "tet10_playback_6",
+        "tet10_playback_7",
+        "tet10_playback_8",
+        "tet10_playback_9"
+      ],
+      "sources": [
+        "tet10-playback-4",
+        "tet10-playback-5",
+        "tet10-playback-6",
+        "tet10-playback-8"
+      ]
+    },
+    {
+      "id": "eq-mapped-gpu-measures",
+      "symbols": [
+        "tet10cuda_1",
+        "tet10cuda_2",
+        "tet10cuda_3",
+        "tet10cuda_4",
+        "tet10cuda_5",
+        "tet10cuda_6",
+        "tet10cuda_7"
+      ],
+      "sources": [
+        "tet10-cuda-measure",
+        "tet10-cuda-transfer",
+        "tet10-cuda-oracle"
+      ]
+    },
+    {
+      "id": "eq-mapped-gpu-field",
+      "symbols": [
+        "tet10cuda_4",
+        "tet10cuda_5",
+        "tet10cuda_6",
+        "tet10cuda_8",
+        "tet10cuda_9"
+      ],
+      "sources": [
+        "tet10-cuda-fields",
+        "tet10-cuda-oracle"
+      ]
+    },
+    {
+      "id": "eq-mapped-gpu-oracle",
+      "symbols": [
+        "tet10cuda_2",
+        "tet10cuda_3",
+        "tet10cuda_6",
+        "tet10cuda_7",
+        "tet10cuda_9",
+        "tet10cuda_10"
+      ],
+      "sources": [
+        "tet10-cuda-oracle",
+        "tet10-cuda-fields"
+      ]
+    },
+    {
+      "id": "occ-report-curved-measures",
+      "symbols": [
+        "q2measures_1",
+        "q2measures_2",
+        "q2measures_3",
+        "q2measures_4",
+        "q2measures_5",
+        "q2measures_6",
+        "q2measures_7",
+        "q2measures_8"
+      ],
+      "sources": [
+        "tet10-report-volume",
+        "tet10-report-lookup"
+      ]
     }
   ],
   "symbols": [
@@ -335,6 +1018,1110 @@
       "id": "cad_g",
       "latex": "g",
       "meaning": "Growth parameter",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_lambda",
+      "latex": "\\lambda_i",
+      "meaning": "Współrzędna barycentryczna narożnika i",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_edge",
+      "latex": "\\mathbf{x}_{ij}",
+      "meaning": "Pozycja geometryczna na krawędzi ij przy parametrze odniesienia 1/2",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_j",
+      "latex": "J",
+      "meaning": "Macierz pochodnych odwzorowania elementu",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_vertex_j",
+      "latex": "J_i",
+      "meaning": "Macierz pochodnych w narożniku i",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_multi",
+      "latex": "\\alpha",
+      "meaning": "Cztery liczności indeksów narożników o sumie trzy",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_tuples",
+      "latex": "S_\\alpha",
+      "meaning": "Zbiór uporządkowanych trójek indeksów i, j, k o licznościach α",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_coeff",
+      "latex": "c_\\alpha",
+      "meaning": "Współczynnik Bernsteina wyznacznika",
+      "si_unit": "\\mathrm{m}^3"
+    },
+    {
+      "id": "tet10_ref",
+      "latex": "D_e",
+      "meaning": "Wyznacznik afiniczny dla narożników elementu e",
+      "si_unit": "\\mathrm{m}^3"
+    },
+    {
+      "id": "tet10_volume",
+      "latex": "V_e",
+      "meaning": "Objętość ze znakiem elementu e",
+      "si_unit": "\\mathrm{m}^3"
+    },
+    {
+      "id": "tet10_offset",
+      "latex": "\\mathbf v_j",
+      "meaning": "Wektor cięciwy od narożnika",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_derivative",
+      "latex": "\\mathbf z_j",
+      "meaning": "Pochodna wzdłuż krawędzi w narożniku",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_ratio",
+      "latex": "r",
+      "meaning": "Stosunek wyznaczników w narożniku",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_normal",
+      "latex": "\\mathbf g_j",
+      "meaning": "Gradient stosunku wyznaczników względem położenia punktu krawędzi",
+      "si_unit": "\\mathrm{m}^{-1}"
+    },
+    {
+      "id": "tet10_mobility",
+      "latex": "w_j",
+      "meaning": "Mobilność punktu krawędzi w korekcie geometrii",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_update",
+      "latex": "\\Delta\\mathbf x_{ij}",
+      "meaning": "Liniowa poprawka położenia punktu krawędzi",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10_op_1",
+      "latex": "p,d,n,n'",
+      "meaning": "Stopień pola, stopień integrandu wielomianowego, większa i mniejsza liczba punktów reguły w osi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_op_2",
+      "latex": "a,b,i,j,\\alpha_i,\\delta_{ij}",
+      "meaning": "Indeksy bazy i wierzchołków, składowa wielowskaźnika, delta Kroneckera",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_op_3",
+      "latex": "\\mathcal T_m,e,\\hat T",
+      "meaning": "Zbiór komórek magnetycznych, komórka, czworościan odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_op_4",
+      "latex": "r,s,t,\\mathrm d\\hat V,B_a,\\hat\\nabla",
+      "meaning": "Parametry kostki, miara odniesienia, funkcja bazy, gradient odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_op_5",
+      "latex": "g_a",
+      "meaning": "Gradient fizyczny funkcji bazy",
+      "si_unit": "\\mathrm m^{-1}"
+    },
+    {
+      "id": "tet10_op_6",
+      "latex": "q_e",
+      "meaning": "Współczynnik masy objętościowej lub materiałowej",
+      "si_unit": "$1$ lub $\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "tet10_op_7",
+      "latex": "M_s,M_{s,a}",
+      "meaning": "Magnetyzacja nasycenia i jej wartość w stopniu swobody",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "tet10_op_8",
+      "latex": "M^{(1)}_{ab},M^{(1)}_{e,ij},w_a",
+      "meaning": "Masa objętościowa globalna, lokalna i skupiona",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_op_9",
+      "latex": "M^{(M_s)}_{ab},W_a",
+      "meaning": "Masa materiałowa zgodna i skupiona",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_op_10",
+      "latex": "\\mathsf I,\\mathbf m_a",
+      "meaning": "Macierz jednostkowa oraz współczynnik zredukowanej magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_op_11",
+      "latex": "\\mathsf A,A",
+      "meaning": "Tensor wymiany i stała wymiany izotropowej",
+      "si_unit": "\\mathrm{J\\,m^{-1}}"
+    },
+    {
+      "id": "tet10_op_12",
+      "latex": "K_{ab},K^{(n)}_{e,ab},E_{\\rm ex}",
+      "meaning": "Sztywność globalna, lokalna w regule o $n$ punktach na oś, energia wymiany",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "tet10_op_13",
+      "latex": "\\mu_0,\\mathbf H_{{\\rm ex},a}",
+      "meaning": "Przenikalność próżni i pole wymiany",
+      "si_unit": "$\\mathrm{N\\,A^{-2}}$, $\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "tet10_op_14",
+      "latex": "w_{ei}",
+      "meaning": "Lokalna waga wierzchołka",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_op_15",
+      "latex": "\\bar q_i",
+      "meaning": "Średnia materiałowa o tych samych jednostkach co pole komórki",
+      "si_unit": "Dla $M_s$ $\\mathrm{A\\,m^{-1}}$, dla drugiej stałej anizotropii $\\mathrm{J\\,m^{-3}}$, dla składowych osi $1$"
+    },
+    {
+      "id": "tet10_op_16",
+      "latex": "s_a",
+      "meaning": "Przelicznik z dżuli na pole wymiany w wierszu RF",
+      "si_unit": "\\mathrm{A\\,m^{-1}\\,J^{-1}}"
+    },
+    {
+      "id": "tet10_op_17",
+      "latex": "\\widehat K,\\hat x,\\widehat\\nabla,\\widehat B_i,\\widehat N_j,Q_K,Q_f",
+      "meaning": "element i współrzędne odniesienia, gradient, funkcje bazowe, dodatnie sumy kwadraturowe w przestrzeni odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_op_18",
+      "latex": "F_K,F_f,x,x_c,J_K",
+      "meaning": "mapa komórki i ściany, położenie, środek i pochodna mapy",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "tet10_op_19",
+      "latex": "K,\\Omega,\\Omega_m,d_K",
+      "meaning": "komórka, domeny i wyznacznik jakobianu, z miarą objętości",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_op_20",
+      "latex": "f,s_f",
+      "meaning": "ściana i powierzchniowy czynnik zmiany zmiennych",
+      "si_unit": "\\mathrm{m^2}"
+    },
+    {
+      "id": "tet10_op_21",
+      "latex": "g_j,\\beta",
+      "meaning": "gradient bazy fizycznej, współczynnik Robina",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "tet10_op_22",
+      "latex": "i,j,\\ell,n,c,m_{i\\ell}",
+      "meaning": "indeksy, jednostkowa normalna zewnętrzna, mnożnik dipolowy, współczynnik składowej znormalizowanej magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_op_23",
+      "latex": "A_{ij},D_j",
+      "meaning": "macierz Poissona i diagonalna dolna granica",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "tet10_op_24",
+      "latex": "C_{ji\\ell},b_j,r_j",
+      "meaning": "sprzężenie, źródło, residuum",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "tet10_op_25",
+      "latex": "M_s,M_{s,i},M_{s,K},H_{i\\ell}",
+      "meaning": "magnetyzacja nasycenia, jej dane węzłowe i komórkowe, pole odmagnesowania",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "tet10_op_26",
+      "latex": "W_i,u,u_j",
+      "meaning": "waga momentu, potencjał i jego współczynniki",
+      "si_unit": "odpowiednio $\\mathrm{A\\,m^2}$ i $\\mathrm A$"
+    },
+    {
+      "id": "tet10_op_27",
+      "latex": "\\mu_0,E_d",
+      "meaning": "przenikalność próżni i energia odmagnesowania",
+      "si_unit": "$\\mathrm{N\\,A^{-2}}$, $\\mathrm J$"
+    },
+    {
+      "id": "tet10_op_28",
+      "latex": "x_0,y,R",
+      "meaning": "środek oszacowania, przesunięcie, promień",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "tet10_op_29",
+      "latex": "\\eta,\\Lambda",
+      "meaning": "parametr nierówności i stała koercywności",
+      "si_unit": "\\mathrm{m^{-2}}"
+    },
+    {
+      "id": "tet10_op_30",
+      "latex": "p,c_p,q",
+      "meaning": "stopień potencjału, dolne ograniczenie dla znormalizowanej macierzy masy, punkt odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_op_31",
+      "latex": "\\rho",
+      "meaning": "górne ograniczenie normy energetycznej błędu algebraicznego",
+      "si_unit": "\\mathrm{A\\,m^{1/2}}"
+    },
+    {
+      "id": "tet10_local_1",
+      "latex": "\\mathbf u_i,\\mathbf c_a,\\mathbf n_i,\\mathbf p_i,q,t_a,S",
+      "meaning": "Osie materiału, normalna DMI, kierunek wariacji, projekcje i wielomian",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_local_2",
+      "latex": "K_{u1},K_{u2},K_{c1},K_{c2},K_{c3},f_u,f_c,f_b,f_s,f_r",
+      "meaning": "Stałe anizotropii i objętościowe gęstości energii",
+      "si_unit": "\\mathrm{J\\,m^{-3}}"
+    },
+    {
+      "id": "tet10_local_3",
+      "latex": "\\mathbf d,D_i,D_b,D_r",
+      "meaning": "Wektor oraz współczynniki DMI",
+      "si_unit": "\\mathrm{J\\,m^{-2}}"
+    },
+    {
+      "id": "tet10_local_4",
+      "latex": "G_{ab}",
+      "meaning": "Pochodna magnetyzacji zredukowanej",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "tet10_local_5",
+      "latex": "\\mathbf r_i,E,E'[\\mathbf p]",
+      "meaning": "Wariacja węzłowa, energia i pochodna kierunkowa",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "tet10_local_6",
+      "latex": "W_i,\\mathbf H_i",
+      "meaning": "Skupiona masa materiałowa i pole efektywne",
+      "si_unit": "$\\mathrm{A\\,m^2}$, $\\mathrm{A\\,m^{-1}}$"
+    },
+    {
+      "id": "tet10_local_7",
+      "latex": "\\widehat B_i,\\hat x,\\widehat\\nabla,\\mathbf m_i,\\mathbf e,s,f,Q_K,p,n",
+      "meaning": "funkcje i punkty odniesienia, gradient odniesienia, magnetyzacja znormalizowana, kierunek, profile, kwadratura i rzędy",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_local_8",
+      "latex": "F_K,J_K,x_i",
+      "meaning": "mapa, jej pochodna i położenie fizyczne",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "tet10_local_9",
+      "latex": "g_i",
+      "meaning": "gradient fizyczny",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "tet10_local_10",
+      "latex": "V_i,V_m,d_K",
+      "meaning": "udział objętościowy współczynnika, objętość magnetyczna i jakobian objętości",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_local_11",
+      "latex": "M_s,\\mathbf H_i,\\mathbf H_{{\\rm ex},i},\\mathbf H_{{\\rm drive},i},\\mathbf h_{\\omega,i}",
+      "meaning": "magnetyzacja nasycenia i pola",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_local_12",
+      "latex": "W_i,W_{ij}",
+      "meaning": "moment magnetyczny, waga i składnik macierzy",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_local_13",
+      "latex": "a_K,R_i,L_i",
+      "meaning": "waga materiału i momenty projekcji",
+      "si_unit": "odpowiednio $1,\\mathrm{m^3},\\mathrm{m^3}$ albo $\\mathrm{A/m},\\mathrm{A\\,m^2},\\mathrm{A\\,m^2}$"
+    },
+    {
+      "id": "tet10_local_14",
+      "latex": "A_K,S_{ij},E_{\\rm ex},E_{\\rm Z}",
+      "meaning": "współczynnik wymiany, macierz sztywności, energie",
+      "si_unit": "$\\mathrm{J/m}$ dla $A_K$, pozostałe $\\mathrm J$"
+    },
+    {
+      "id": "tet10_local_15",
+      "latex": "B_0,\\mu_0,t,\\omega",
+      "meaning": "amplituda indukcji, przenikalność, czas i częstość kątowa",
+      "si_unit": "\\mathrm T,\\mathrm{N/A^2},\\mathrm s,\\mathrm{rad/s}"
+    },
+    {
+      "id": "tet10_local_16",
+      "latex": "N_{\\rm RF}",
+      "meaning": "kwadrat normy przestrzennej pola RF",
+      "si_unit": "\\mathrm{A^2 m}"
+    },
+    {
+      "id": "tet10_dg0_1",
+      "latex": "\\lambda,\\widehat B_i,\\mathbf m,\\hat x,p",
+      "meaning": "współrzędne, baza, spin, rząd",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_dg0_2",
+      "latex": "F_K,J_K,h",
+      "meaning": "mapa, jej pochodna i skala elementu",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "tet10_dg0_3",
+      "latex": "g_i",
+      "meaning": "gradient fizyczny",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "tet10_dg0_4",
+      "latex": "d_K,Q_{ab}^K,v_{i,p}^K,V_i,\\lvert K\\rvert",
+      "meaning": "wyznacznik i miary geometryczne",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_dg0_5",
+      "latex": "M_{s,K},\\mathbf H,\\mathbf h_\\omega",
+      "meaning": "magnetyzacja nasycenia i pola",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_dg0_6",
+      "latex": "W_i,M_{ij}",
+      "meaning": "momenty magnetyczne",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_dg0_7",
+      "latex": "A_K,\\mu_0",
+      "meaning": "współczynnik wymiany i przenikalność",
+      "si_unit": "$\\mathrm{J/m}$, $\\mathrm{N/A^2}$"
+    },
+    {
+      "id": "tet10_dg0_8",
+      "latex": "S_{ij},E_{\\rm ex},E_{\\rm Z}",
+      "meaning": "macierz sztywności i energie",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "tet10_admission_1",
+      "latex": "V,E,N,I,D,\\mathbf m,\\mathbf p,B_i,\\psi_\\ell,c_1",
+      "meaning": "Liczności, zbiory indeksów, magnetyzacja zredukowana, wariacja, funkcje bazowe, parametr Armijo",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_admission_2",
+      "latex": "M_s,\\mathbf H_i,\\mathbf H_0,\\mathbf H_{d,i}",
+      "meaning": "Magnetyzacja nasycenia i pola",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_admission_3",
+      "latex": "A,\\beta,\\omega",
+      "meaning": "Wymiana, parametr Robina i częstość kątowa",
+      "si_unit": "$\\mathrm{J/m}$, $\\mathrm{m^{-1}}$, $\\mathrm{rad/s}$"
+    },
+    {
+      "id": "tet10_admission_4",
+      "latex": "P,d_i,C,W_i",
+      "meaning": "Macierz Poissona i granica diagonalna, sprzężenie, skupiony moment",
+      "si_unit": "$\\mathrm{m}$, $\\mathrm{m}$, $\\mathrm{A\\,m}$, $\\mathrm{A\\,m^2}$"
+    },
+    {
+      "id": "tet10_admission_5",
+      "latex": "\\varphi,e_\\varphi,b,r",
+      "meaning": "Potencjał, jego błąd, prawa strona i residuum",
+      "si_unit": "$\\mathrm{A}$, $\\mathrm{A}$, $\\mathrm{A\\,m}$, $\\mathrm{A\\,m}$"
+    },
+    {
+      "id": "tet10_admission_6",
+      "latex": "E_d,\\Delta E_{\\rm upper},L",
+      "meaning": "Energia, górne ograniczenie przyrostu, praca liniowa",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "tet10_v3_1",
+      "latex": "V_i",
+      "meaning": "Waga objętości współczynnika",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_v3_2",
+      "latex": "W_i",
+      "meaning": "Waga momentu magnetycznego współczynnika",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_v3_3",
+      "latex": "B_i",
+      "meaning": "Funkcja bazowa Bernsteina",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_v3_4",
+      "latex": "S_{ij}",
+      "meaning": "Element macierzy wymiany z uwzględnieniem materiału",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "tet10_v3_5",
+      "latex": "A_K",
+      "meaning": "Współczynnik wymiany komórki",
+      "si_unit": "\\mathrm{J/m}"
+    },
+    {
+      "id": "tet10_v3_6",
+      "latex": "M_{s,K}",
+      "meaning": "Magnetyzacja nasycenia komórki",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_v3_7",
+      "latex": "s_i",
+      "meaning": "Skala wymiany",
+      "si_unit": "\\mathrm{A/(J\\,m)}"
+    },
+    {
+      "id": "tet10_v3_8",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{H/m}"
+    },
+    {
+      "id": "tet10_v3_9",
+      "latex": "\\delta\\mathbf H_{{\\rm ex},i}",
+      "meaning": "Przyrost pola wymiany",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_v3_10",
+      "latex": "\\delta\\mathbf m_i",
+      "meaning": "Przyrost znormalizowanej magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_v3_11",
+      "latex": "\\mathbf h_{\\omega,i}",
+      "meaning": "Zespolona amplituda pola wzbudzającego",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_v3_12",
+      "latex": "\\mathcal M",
+      "meaning": "Zbiór komórek magnetycznych",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_1",
+      "latex": "V_i",
+      "meaning": "Całka z funkcji bazowej magnetyzacji",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_plan_2",
+      "latex": "W_i",
+      "meaning": "Moment magnetyczny w wierszu",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_plan_3",
+      "latex": "B_i",
+      "meaning": "Funkcja bazowa magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_4",
+      "latex": "\\psi_b",
+      "meaning": "Funkcja bazowa potencjału",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_5",
+      "latex": "S_{ij}",
+      "meaning": "Macierz wymiany po uwzględnieniu współczynnika",
+      "si_unit": "J"
+    },
+    {
+      "id": "tet10_plan_6",
+      "latex": "M_{s,K}",
+      "meaning": "Magnetyzacja nasycenia elementu",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_plan_7",
+      "latex": "A_K",
+      "meaning": "Współczynnik wymiany w elemencie",
+      "si_unit": "J/m"
+    },
+    {
+      "id": "tet10_plan_8",
+      "latex": "Q",
+      "meaning": "Sprzężenie potencjału z magnetyzacją",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "tet10_plan_9",
+      "latex": "G",
+      "meaning": "Macierz potencjału skalarnego",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_plan_10",
+      "latex": "\\phi",
+      "meaning": "Potencjał statyczny lub jego zmiana",
+      "si_unit": "A"
+    },
+    {
+      "id": "tet10_plan_11",
+      "latex": "\\mathbf m_0",
+      "meaning": "Kierunek równowagi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_12",
+      "latex": "\\delta\\mathbf m",
+      "meaning": "Zespolona odpowiedź kierunku",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_plan_13",
+      "latex": "\\mathbf H_{\\rm d}",
+      "meaning": "Pole demagnetyzacji",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_plan_14",
+      "latex": "\\delta\\mathbf H_{\\rm ex}",
+      "meaning": "Zmiana pola wymiany",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_plan_15",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "tet10_plan_16",
+      "latex": "\\mathbf h",
+      "meaning": "Wymuszenie harmoniczne",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_plan_17",
+      "latex": "D",
+      "meaning": "Norma kwadratowa pola z miarą objętości",
+      "si_unit": "\\mathrm{A^2\\,m}"
+    },
+    {
+      "id": "tet10_plan_18",
+      "latex": "N",
+      "meaning": "Projekcja odpowiedzi na wymuszenie",
+      "si_unit": "\\mathrm{A^2\\,m}"
+    },
+    {
+      "id": "tet10_plan_19",
+      "latex": "\\chi",
+      "meaning": "Podatność zespolona",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_static_1",
+      "latex": "V_i",
+      "meaning": "Waga objętości współczynnika",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_static_2",
+      "latex": "W_i",
+      "meaning": "Waga materiałowa współczynnika",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_static_3",
+      "latex": "M_C",
+      "meaning": "Macierz masy magnetycznej",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_static_4",
+      "latex": "S",
+      "meaning": "Macierz sztywności wymiany",
+      "si_unit": "J"
+    },
+    {
+      "id": "tet10_static_5",
+      "latex": "B_i",
+      "meaning": "Baza Bernsteina",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_static_6",
+      "latex": "M_{s,K}",
+      "meaning": "Magnetyzacja nasycenia komórki",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_7",
+      "latex": "A_K",
+      "meaning": "Współczynnik wymiany komórki",
+      "si_unit": "J/m"
+    },
+    {
+      "id": "tet10_static_8",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "tet10_static_9",
+      "latex": "E",
+      "meaning": "Energia całego modelu",
+      "si_unit": "J"
+    },
+    {
+      "id": "tet10_static_10",
+      "latex": "G",
+      "meaning": "Macierz sztywności potencjału z warunkiem brzegowym",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_static_11",
+      "latex": "Q",
+      "meaning": "Sprzężenie potencjału z magnetyzacją",
+      "si_unit": "\\mathrm{A\\,m}"
+    },
+    {
+      "id": "tet10_static_12",
+      "latex": "\\phi",
+      "meaning": "Potencjał pola magnetycznego",
+      "si_unit": "A"
+    },
+    {
+      "id": "tet10_static_13",
+      "latex": "\\mathbf H_\\mathrm{ext}",
+      "meaning": "Pole zewnętrzne",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_14",
+      "latex": "\\mathbf H_\\mathrm{eff}",
+      "meaning": "Pole efektywne",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_15",
+      "latex": "\\mathbf g",
+      "meaning": "Rzut gradientu w metryce ważonej",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_16",
+      "latex": "\\mathbf z",
+      "meaning": "Rozwiązanie układu pomocniczego",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_17",
+      "latex": "\\mathbf d",
+      "meaning": "Kierunek po rzutowaniu",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_18",
+      "latex": "P_i",
+      "meaning": "Rzut na płaszczyznę styczną",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_static_19",
+      "latex": "\\alpha",
+      "meaning": "Długość kroku optymalizacji",
+      "si_unit": "m/A"
+    },
+    {
+      "id": "tet10_static_20",
+      "latex": "\\mathbf m_i",
+      "meaning": "Kierunek współczynnika magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_static_21",
+      "latex": "\\rho",
+      "meaning": "Granica błędu gradientu potencjału w normie całkowej",
+      "si_unit": "\\mathrm{A\\sqrt{m}}"
+    },
+    {
+      "id": "tet10_static_22",
+      "latex": "T_\\mathrm{upper}",
+      "meaning": "Górna granica momentu przed linearyzacją",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_23",
+      "latex": "M_{s,\\max}",
+      "meaning": "Największa magnetyzacja nasycenia",
+      "si_unit": "A/m"
+    },
+    {
+      "id": "tet10_static_24",
+      "latex": "F",
+      "meaning": "Testowe odwzorowanie współrzędnych",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_static_25",
+      "latex": "h",
+      "meaning": "Długość odniesienia testu",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_static_26",
+      "latex": "(x,y,z)",
+      "meaning": "Współrzędne czworościanu odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_1",
+      "latex": "S",
+      "meaning": "Skala osi względem współrzędnych modelu",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_retry_2",
+      "latex": "s",
+      "meaning": "Mnożnik wielkości elementu w Gmsh",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_3",
+      "latex": "\\mathbf x_i",
+      "meaning": "Położenie fizyczne narożnika",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_retry_4",
+      "latex": "\\mathbf y_i",
+      "meaning": "Narożnik w układzie modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_5",
+      "latex": "\\mathbf c_e",
+      "meaning": "Średnia współrzędnych narożników w modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_6",
+      "latex": "d_e",
+      "meaning": "Średnica czworościanu w układzie modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_7",
+      "latex": "u_e",
+      "meaning": "Lokalny cel kolejnej próby w modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_8",
+      "latex": "u_{\\min}",
+      "meaning": "Minimalny cel przed przeskalowaniem",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_9",
+      "latex": "u_{\\max}",
+      "meaning": "Maksymalny cel przed przeskalowaniem",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_10",
+      "latex": "L",
+      "meaning": "Pole ograniczeń dolnych w modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_11",
+      "latex": "U",
+      "meaning": "Pole ograniczeń górnych w modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_12",
+      "latex": "B_j",
+      "meaning": "Lokalne pole wielkości dla grupy elementów",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_13",
+      "latex": "u",
+      "meaning": "Łączne pole wielkości w układzie modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_14",
+      "latex": "g_F",
+      "meaning": "Największa odległość w zbadanym zbiorze próbek",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_retry_15",
+      "latex": "\\Lambda_F",
+      "meaning": "Próbki barycentryczne przypisane do encji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_16",
+      "latex": "\\mathbf p",
+      "meaning": "Punkt na odwzorowanej krawędzi lub ścianie",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_retry_17",
+      "latex": "\\Pi_F",
+      "meaning": "Rzut na encję we współrzędnych modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "occreport_1",
+      "latex": "d,P_d,N_d",
+      "meaning": "Wymiar, zbiór punktów kontrolnych i ich liczba",
+      "si_unit": "1"
+    },
+    {
+      "id": "occreport_2",
+      "latex": "x_p,c_p,X_{a,j}",
+      "meaning": "Próbka, rzut na CAD, współrzędna węzła",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "occreport_3",
+      "latex": "D_d,u,U_d",
+      "meaning": "Największa odległość próbki, rozdzielczość i ich suma",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "occreport_4",
+      "latex": "\\tau_{\\mathrm{OCC}},\\epsilon_{64}",
+      "meaning": "Tolerancja w jednostkach modelu i precyzja maszyny",
+      "si_unit": "1"
+    },
+    {
+      "id": "occreport_5",
+      "latex": "s_j",
+      "meaning": "Przelicznik współrzędnych modelu na metry",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "occreport_6",
+      "latex": "l_K,l_*,\\rho_K",
+      "meaning": "Względne ograniczenia oraz margines obliczeń",
+      "si_unit": "1"
+    },
+    {
+      "id": "occreport_7",
+      "latex": "b_{K,r},\\det J_K^0,L_*",
+      "meaning": "Współczynnik Bernsteina, liniowy wyznacznik i ograniczenie globalne",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_playback_1",
+      "latex": "u_a",
+      "meaning": "Wartość na pierwszym końcu krawędzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_2",
+      "latex": "u_b",
+      "meaning": "Wartość na drugim końcu krawędzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_3",
+      "latex": "u_{ab}",
+      "meaning": "Współczynnik Bernsteina krawędzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_4",
+      "latex": "u",
+      "meaning": "Składowa magnetyzacji lub jej odpowiedzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_5",
+      "latex": "t",
+      "meaning": "Parametr krawędzi",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_6",
+      "latex": "A",
+      "meaning": "Moduł zespolonej składowej",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_playback_7",
+      "latex": "\\phi",
+      "meaning": "Faza zespolonej składowej",
+      "si_unit": "rad"
+    },
+    {
+      "id": "tet10_playback_8",
+      "latex": "\\theta",
+      "meaning": "Przesunięcie fazowe animacji",
+      "si_unit": "rad"
+    },
+    {
+      "id": "tet10_playback_9",
+      "latex": "u_\\theta",
+      "meaning": "Rzut na chwilową składową rzeczywistą",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10cuda_1",
+      "latex": "F_K,J_K",
+      "meaning": "Mapa fizyczna i jej pochodna",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "tet10cuda_2",
+      "latex": "d_K,V_i",
+      "meaning": "Wyznacznik i objętość przypisana współczynnikowi",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10cuda_3",
+      "latex": "B_i,p,\\alpha,\\widehat K",
+      "meaning": "Baza, rząd, wielowskaźnik i dziedzina odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10cuda_4",
+      "latex": "M_{s,K},\\mathbf H_0,\\mathbf H_{\\mathrm{ex},i}",
+      "meaning": "Magnetyzacja nasycenia oraz pola",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10cuda_5",
+      "latex": "W_i",
+      "meaning": "Moment przypisany współczynnikowi",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10cuda_6",
+      "latex": "S_{ij},E_{\\mathrm{ex}},E_Z",
+      "meaning": "Wpis macierzy wymiany i energie",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "tet10cuda_7",
+      "latex": "A_K",
+      "meaning": "Stała wymiany",
+      "si_unit": "\\mathrm{J/m}"
+    },
+    {
+      "id": "tet10cuda_8",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "\\mathrm{N/A^2}"
+    },
+    {
+      "id": "tet10cuda_9",
+      "latex": "\\mathbf m_i,u,c,\\sigma",
+      "meaning": "Zredukowana magnetyzacja, funkcja testowa, deformacja i znak",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10cuda_10",
+      "latex": "h",
+      "meaning": "Skala modelu kontrolnego",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "q2measures_1",
+      "latex": "V_K",
+      "meaning": "Objętość komórki po odwzorowaniu",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2measures_2",
+      "latex": "V_D",
+      "meaning": "Objętość domeny po przypisaniu markerów",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2measures_3",
+      "latex": "b_{K,r}",
+      "meaning": "Współczynnik Bernsteina wyznacznika",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "q2measures_4",
+      "latex": "h_K",
+      "meaning": "Długość boku czworościanu foremnego o tej samej objętości",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "q2measures_5",
+      "latex": "J_K",
+      "meaning": "Jakobian mapy ze współrzędnych odniesienia do fizycznych",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "q2measures_6",
+      "latex": "\\xi",
+      "meaning": "Współrzędne na czworościanie odniesienia",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2measures_7",
+      "latex": "D",
+      "meaning": "Zbiór indeksów komórek domeny",
+      "si_unit": "1"
+    },
+    {
+      "id": "q2measures_8",
+      "latex": "\\widehat K",
+      "meaning": "Czworościan odniesienia",
       "si_unit": "1"
     }
   ],
@@ -574,6 +2361,629 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_local_rules.py",
       "symbol": "periodic_images",
       "responsibility": "Translate targets across identified faces and corners"
+    },
+    {
+      "id": "tet10-quality",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_geometry.py",
+      "symbol": "tet10_quality",
+      "responsibility": "Bound the cubic determinant over a quadratic tetrahedron and integrate its signed volume.",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-geometry",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py",
+      "symbol": "class QuadraticGeometry",
+      "responsibility": "Validate the complete per-edge Lagrange positions, bind them to topology, and assess every cell including air.",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-assembly",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py",
+      "symbol": "quadratic_geometry_from_tet10",
+      "responsibility": "Resolve a shared edge once and check consistency of Tet10 and Tri6 source node identities.",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-occ",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py",
+      "symbol": "occ_quadratic_candidate",
+      "responsibility": "Pobranie geometrii ze wspólnej siatki po podziałach CAD",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-wire",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
+      "symbol": "class MeshData",
+      "responsibility": "Topologia, współrzędne, zapis i ProblemIR",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-artifact",
+      "path": "packages/fullmag-py/src/fullmag/meshing/persistence.py",
+      "symbol": "_geometry_from_npz",
+      "responsibility": "Weryfikacja pary tablic binarnych i rzędu geometrii",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-ir",
+      "path": "crates/fullmag-ir/src/quadratic_geometry.rs",
+      "symbol": "QuadraticGeometryIR",
+      "responsibility": "Walidacja strukturalna i identyfikacja geometrii",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-native",
+      "path": "backends/fem/core/fem_quadratic_geometry.cpp",
+      "symbol": "validate_quadratic_geometry",
+      "responsibility": "Natywna walidacja i ograniczenie jakobianu",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-mfem",
+      "path": "backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp",
+      "symbol": "install_quadratic_geometry",
+      "responsibility": "Osobna przestrzeń współrzędnych Lagrange’a w MFEM",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-projection",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_projection.py",
+      "symbol": "certify_quadratic_candidate",
+      "responsibility": "Korekta i ponowna kontrola orientacji całej siatki",
+      "backend": "FEM CPU/GPU"
+    },
+    {
+      "id": "tet10-mass",
+      "path": "backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp",
+      "symbol": "curved_tet_mass_rule",
+      "responsibility": "Dodatnia kwadratura mas",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-stiffness",
+      "path": "backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp",
+      "symbol": "CurvedTetDiffusionIntegrator::AssembleElementMatrix",
+      "responsibility": "Zbieżność lokalnej sztywności",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-relaxation",
+      "path": "backends/fem/cpu/mfem/interactions/exchange_operator.cpp",
+      "symbol": "initialize_exchange_operator_mfem",
+      "responsibility": "Montaż mas i wymiany w relaksacji",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-dg0",
+      "path": "backends/fem/core/fem_quadratic_geometry.cpp",
+      "symbol": "quadratic_tet_p1_mass",
+      "responsibility": "Dokładne wpisy macierzy dla DG0",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp",
+      "symbol": "extern \"C\" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2",
+      "responsibility": "Jawny rząd pola i zwarty układ magnetyczny",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-duffy",
+      "path": "backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp",
+      "symbol": "curved_simplex_rule",
+      "responsibility": "Dodatnie reguły produktowe trójkąta i czworościanu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-weights",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp",
+      "symbol": "extern \"C\" FULLMAG_FEM_API int fullmag_fem_curved_p1_cell_weights_v1",
+      "responsibility": "Momenty P1 lub macierz zgodna na komórkę w kolejności CSR",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-native-dg0",
+      "path": "crates/fullmag-runner/src/native_fem.rs",
+      "symbol": "curved_p1_cell_weights",
+      "responsibility": "Spójna projekcja DG0 i wartości regionalnych",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-dg0-energy",
+      "path": "crates/fullmag-runner/src/native_fem.rs",
+      "symbol": "conservative_dg0_p1_dot_projection",
+      "responsibility": "Zachowanie całki słabej w gęstości energii",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-rows",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p2.rs",
+      "symbol": "from_csr",
+      "responsibility": "Wagi przekazywane wprost i skala RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-handoff",
+      "path": "crates/fullmag-runner/src/lib.rs",
+      "symbol": "materialize_study_magnetization_input_with_overlay",
+      "responsibility": "Pełna zgodność geometrii i układu stopni swobody",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-p2-layout",
+      "path": "crates/fullmag-runner/src/native_fem/p2_magnetization.rs",
+      "symbol": "from_dofs",
+      "responsibility": "Pozycje pomocnicze w rzeczywistej kolejności MFEM",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-rule",
+      "path": "backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp",
+      "symbol": "curved_tet_rule",
+      "responsibility": "Dodatnie reguły objętości i powierzchni",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-measure",
+      "path": "backends/fem/cpu/mfem/interactions/curved_poisson.hpp",
+      "symbol": "poisson_curved_centroid",
+      "responsibility": "Miary i orientacja",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-operator",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_lifecycle.cpp",
+      "symbol": "context_initialize_poisson",
+      "responsibility": "Operator potencjału",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-boundary",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_boundary.cpp",
+      "symbol": "magnetic_volume_centroid_for_mesh",
+      "responsibility": "Środek i brzeg",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-source",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_rhs.cpp",
+      "symbol": "PoissonRhsWorkspace",
+      "responsibility": "Źródło",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-field",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_recovery.cpp",
+      "symbol": "recover_demag_poisson_field_impl",
+      "responsibility": "Odzyskanie pola",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-bound",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.cpp",
+      "symbol": "build_demag_poisson_error_weights",
+      "responsibility": "Dolna granica i odmowa oszacowania",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-rf",
+      "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
+      "symbol": "import_modal_shared_domain_mesh",
+      "responsibility": "Topologia, potencjał i sprzężenia",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-local-det",
+      "path": "backends/fem/core/fem_quadratic_geometry.cpp",
+      "symbol": "quadratic_tet_p1_mass",
+      "responsibility": "Wspólne współczynniki wyznacznika i masy",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-local-anisotropy",
+      "path": "backends/fem/cpu/mfem/interactions/curved_anisotropy.hpp",
+      "symbol": "curved_anisotropy_integral",
+      "responsibility": "Energia, pochodna kierunkowa i pole dla mapy Q2",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-local-chord",
+      "path": "backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp",
+      "symbol": "uniaxial_anisotropy_energy_difference",
+      "responsibility": "Przyrost energii jednoosiowej po cięciwie",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-local-dmi",
+      "path": "backends/fem/cpu/mfem/interactions/curved_dmi.hpp",
+      "symbol": "compute_curved_dmi_field",
+      "responsibility": "Trzy niezmienniki DMI i projekcja",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-zeeman",
+      "path": "backends/fem/cpu/mfem/interactions/zeeman_regional_field.cpp",
+      "symbol": "project_mapped_field",
+      "responsibility": "Projekcja pola regionalnego na rzeczywistych współrzędnych",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-mask",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p2.rs",
+      "symbol": "magnetic_markers",
+      "responsibility": "Wybór objętości magnetycznych RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "occ-collapsed-curve",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py",
+      "symbol": "is_collapsed_occ_curve",
+      "responsibility": "Rozpoznanie zdegenerowanego brzegu ściany",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-sphere-air",
+      "path": "packages/fullmag-py/tests/test_gmsh_quadratic.py",
+      "symbol": "test_real_occ_sphere_and_surrounding_air_share_curved_interface",
+      "responsibility": "Porównanie objętości kuli i pudełka",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-rf-demag-mask",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "frequency_response_demag_backend_plan_for_lane",
+      "responsibility": "Wybór źródeł pola w pełnej domenie potencjału RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-dg0-mass",
+      "path": "backends/fem/core/fem_material_runtime.cpp",
+      "symbol": "bind_bernstein_moments",
+      "responsibility": "Momenty Bernsteina z lokalnej macierzy masy P1 i przypisania krawędzi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-dg0-rf",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp",
+      "symbol": "assemble_bernstein_dg0_rf_rows",
+      "responsibility": "Oddzielne miary geometryczne i magnetyczne oraz A na komórkach",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-dg0-test",
+      "path": "backends/fem/tests/mesh_space_preparation_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Styk dwóch komórek o różnych parametrach",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-scope",
+      "path": "crates/fullmag-plan/src/mesh.rs",
+      "symbol": "reject_unsupported_mixed_topology",
+      "responsibility": "Selekcja geometrii i badania, zachowanie żądania RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-native",
+      "path": "backends/fem/core/fem_context_builder.cpp",
+      "symbol": "build_context_from_plan",
+      "responsibility": "Import z walidacją przed inicjalizacją MFEM",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-armijo",
+      "path": "backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp",
+      "symbol": "run_projected_gradient_bb_step",
+      "responsibility": "Wymaganie wiarygodnej cięciwy",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-poisson-proof",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.cpp",
+      "symbol": "build_demag_poisson_error_weights",
+      "responsibility": "Granica po eliminacji Dirichleta",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-driven",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "frequency_response_demag_backend_plan_for_lane",
+      "responsibility": "Plan sprzężenia pola RF z potencjałem",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-v3-abi",
+      "path": "native/include/fullmag_fem.h",
+      "symbol": "fullmag_fem_bernstein_rf_rows_v3",
+      "responsibility": "Przekazanie obu miar i macierzy w jednym wywołaniu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-v3-cpu",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp",
+      "symbol": "assemble_bernstein_dg0_rf_rows",
+      "responsibility": "Sprawdzenie rozmiarów i całkowanie na aktywnych komórkach",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-v3-runner",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p2.rs",
+      "symbol": "assemble_dg0",
+      "responsibility": "Spójność odcisku geometrii oraz dodatnich wag",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-v3-test",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment",
+      "responsibility": "Pomiar objętości, wag momentu oraz energii wymiany",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-dg0",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "FemFrequencyResponseDg0IR",
+      "responsibility": "Przypisanie materiałów do komórek i identyfikacja",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-material",
+      "path": "crates/fullmag-plan/src/fem.rs",
+      "symbol": "mapped_rf_material",
+      "responsibility": "Przeniesienie materiałów do planu RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-m0",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "bind_mapped_dg0_layout",
+      "responsibility": "Porównanie pochodzenia stanu i tablic DG0",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-operator",
+      "path": "crates/fullmag-runner/src/native_fem.rs",
+      "symbol": "create_for_dg0_response",
+      "responsibility": "Wspólne dane w polu statycznym i odpowiedzi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-projection",
+      "path": "native/include/fullmag_fem.h",
+      "symbol": "fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3",
+      "responsibility": "Przekazanie miar na współczynnik",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-plan-check",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity",
+      "responsibility": "Spójność operatorów i równowagi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-weight",
+      "path": "backends/fem/core/fem_material_runtime.hpp",
+      "symbol": "mapped_dg0_magnetic_measures",
+      "responsibility": "Obie miary wyliczone z tego samego uchwytu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-control",
+      "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.hpp",
+      "symbol": "mapped_dg0_handoff_controls_valid",
+      "responsibility": "Sprawdzenie ograniczenia sferycznego",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-poisson",
+      "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.hpp",
+      "symbol": "mapped_dg0_stationarity",
+      "responsibility": "Oszacowanie błędu pola przy przekazaniu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-source",
+      "path": "crates/fullmag-ir/src/plan.rs",
+      "symbol": "from_mapped_fem_plan",
+      "responsibility": "Identyfikacja komórkowych danych materiałowych",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-transfer",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "verify_mapped_dg0_equilibrium_handoff",
+      "responsibility": "Niezależna kontrola przekazania stanu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-static-check",
+      "path": "crates/fullmag-runner/src/native_fem.rs",
+      "symbol": "mapped_dg0_handoff_requires_independent_finite_upper_bound",
+      "responsibility": "Sprawdzenie odrzucenia niepotwierdzonego progu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-retry-invalid",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py",
+      "symbol": "validate",
+      "responsibility": "Indeksy wszystkich niepotwierdzonych komórek",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-retry-size",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py",
+      "symbol": "_apply_mesh_options",
+      "responsibility": "Łączenie pól dolnych i górnych",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-retry-step",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_adaptive.py",
+      "symbol": "generate_certified_occ_mesh",
+      "responsibility": "Zachowanie CAD i ograniczenia liczby prób",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-retry-entity",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py",
+      "symbol": "generate_shared_domain_mesh_via_occ",
+      "responsibility": "Wspólna siatka i wybory",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-retry-sample",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_cad_distance.py",
+      "symbol": "measure_cad_deviation",
+      "responsibility": "Rzut próbek na odpowiadające encje OCC",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-report-value",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
+      "symbol": "_geometry_diagnostics",
+      "responsibility": "Redukcja bez przesyłania próbek",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-report-check",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_cad_distance.py",
+      "symbol": "measure_cad_deviation",
+      "responsibility": "Weryfikacja próbek krzywych i powierzchni",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-report-test",
+      "path": "packages/fullmag-py/tests/test_quadratic_adaptive.py",
+      "symbol": "test_build_statistics_use_only_the_final_samples_and_final_domain_markers",
+      "responsibility": "Kontrola po ponowieniu budowy",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-report-ui",
+      "path": "apps/control-room/src/shared/domain/mesh/qualityStatistics.ts",
+      "symbol": "normalizeMeshGeometryDiagnostics",
+      "responsibility": "Odczyt po walidacji wspólnych danych i liczby komórek",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-playback-0",
+      "path": "crates/fullmag-runner/src/native_fem/p2_magnetization.rs",
+      "symbol": "p2_magnetization_space",
+      "responsibility": "pary końców i SHA-256",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-1",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "p2_magnetization_layout",
+      "responsibility": "zapis z pełną maską",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-2",
+      "path": "crates/fullmag-api/src/router_v2/handlers/data/bernstein_trace.rs",
+      "symbol": "sample_trace",
+      "responsibility": "ocena na zweryfikowanych krawędziach",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-3",
+      "path": "crates/fullmag-api/src/router_v2/handlers/persistence/solutions/study_state.rs",
+      "symbol": "get_study_result_magnetization",
+      "responsibility": "przypięty stan z CAS",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-4",
+      "path": "crates/fullmag-api/src/router_v2/handlers/data/response_source_map.rs",
+      "symbol": "resolve_source_map",
+      "responsibility": "odwzorowanie aktywnych DOF",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-5",
+      "path": "crates/fullmag-api/src/router_v2/handlers/data/fields.rs",
+      "symbol": "analysis_complex_component_view_values",
+      "responsibility": "widok zespolony lub rzeczywisty po ewaluacji",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-6",
+      "path": "crates/fullmag-runner/src/frequency_response/accepted_artifacts.rs",
+      "symbol": "source_indexing",
+      "responsibility": "zapis skrótu MFEM w źródle RF",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-7",
+      "path": "apps/control-room/src/modules/viewport-3d/viewport3dQuadraticSelection.ts",
+      "symbol": "prepareBernsteinDisplay",
+      "responsibility": "pełne pokrycie komórek przez nośnik",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-playback-8",
+      "path": "apps/control-room/src/modules/analysis-plots/components/spatialModeViewerModel.ts",
+      "symbol": "sampledSurface",
+      "responsibility": "przypisanie próbek do powierzchni",
+      "backend": "FEM / UI"
+    },
+    {
+      "id": "tet10-cuda-measure",
+      "path": "backends/fem/gpu/cuda/exchange/mapped_exchange.cpp",
+      "symbol": "mapped_measures",
+      "responsibility": "Miary na współczynnik",
+      "backend": "FEM GPU"
+    },
+    {
+      "id": "tet10-cuda-transfer",
+      "path": "backends/fem/cpu/mfem/interactions/exchange_legacy_gpu_upload.cpp",
+      "symbol": "upload_mapped_exchange_csr",
+      "responsibility": "Przekazanie wierszy wymiany z MFEM",
+      "backend": "FEM GPU"
+    },
+    {
+      "id": "tet10-cuda-oracle",
+      "path": "backends/fem/tests/cuda_mapped_exchange_contract.cpp",
+      "symbol": "void make_mesh",
+      "responsibility": "Dwie komórki z przesuniętymi punktami",
+      "backend": "FEM GPU"
+    },
+    {
+      "id": "tet10-cuda-fields",
+      "path": "backends/fem/gpu/cuda/exchange/mapped_exchange.cpp",
+      "symbol": "apply",
+      "responsibility": "Obliczenie pola i energii",
+      "backend": "FEM GPU"
+    },
+    {
+      "id": "tet10-report-volume",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
+      "symbol": "_build_mesh_statistics_report",
+      "responsibility": "Miary i zewnętrzne ściany po końcowej klasyfikacji",
+      "backend": "Python / FEM"
+    },
+    {
+      "id": "tet10-report-lookup",
+      "path": "crates/fullmag-api/src/router_v2/handlers/meshing/mesh_cell_geometry.rs",
+      "symbol": "cell_geometry",
+      "responsibility": "Odczyt miary geometrycznej z punktów Lagrange’a",
+      "backend": "Python / FEM"
+    },
+    {
+      "id": "tet10-poisson-guard",
+      "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp",
+      "symbol": "mapped_dg0_stationarity",
+      "responsibility": "Zakres pomiaru normy reszty DG0 i przywrócenie poprzedniego żądania",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-poisson-norm",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp",
+      "symbol": "solve_demag_poisson_hypre",
+      "responsibility": "Wyznaczenie normy reszty rozwiązania bieżącego zadania",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {
@@ -1050,6 +3460,39 @@
         "backend_support": "FEM CPU/GPU",
         "problem_ir": "read only",
         "source": "packages/fullmag-py/src/fullmag/meshing/_section.py::minimum_chord"
+      },
+      {
+        "python": "study.fem_geometry_order.order",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "auto, linear or quadratic. Requires FEM and Tet4 connectivity.",
+        "meaning": "Coordinate interpolation on the shared mesh, including air.",
+        "backend_support": "FEM CPU/GPU preparation",
+        "problem_ir": "backend_policy.discretization_hints.fem.geometry_order",
+        "source": "packages/fullmag-py/src/fullmag/world.py::StudyBuilder.fem_geometry_order"
+      },
+      {
+        "python": "fm.fem_geometry_order.order",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "auto, linear or quadratic. Requires FEM and Tet4 connectivity.",
+        "meaning": "Coordinate interpolation on the shared mesh, including air.",
+        "backend_support": "FEM CPU/GPU preparation",
+        "problem_ir": "backend_policy.discretization_hints.fem.geometry_order",
+        "source": "packages/fullmag-py/src/fullmag/world.py::fem_geometry_order"
+      },
+      {
+        "python": "FEM.geometry_order",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "auto, linear or quadratic. Requires FEM and Tet4 connectivity.",
+        "meaning": "Coordinate interpolation on the shared mesh, including air.",
+        "backend_support": "FEM CPU/GPU preparation",
+        "problem_ir": "backend_policy.discretization_hints.fem.geometry_order",
+        "source": "packages/fullmag-py/src/fullmag/model/discretization.py::FEM"
       }
     ]
   }

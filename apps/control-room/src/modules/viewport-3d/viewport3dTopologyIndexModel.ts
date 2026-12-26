@@ -1,4 +1,5 @@
 import type { DecodedTopology } from "@/kernel/api/codecs";
+import { geometryEdgeIndex } from "@/kernel/api/codecs/quadraticGeometry";
 
 import {
   CELL_EDGES,
@@ -483,6 +484,88 @@ export function buildTetraVolumeEdgeIndices(indices: Uint32Array): Uint32Array {
   }
 
   return new Uint32Array(edges);
+}
+
+/** Subdivide each Tri6 into four consistently wound display triangles.
+ * Keep canonical node numbers and use one shared display point per edge.
+ * Markers and 64-bit owner ordinals stay on the original facet. */
+export function quadraticSurfaceIndices(
+  corners: Uint32Array,
+  nodeCount: number,
+  edges: Uint32Array,
+): Uint32Array {
+  if (corners.length % 3 !== 0) throw new Error("FMMT v3 requires triangular faces");
+  const result = new Uint32Array(corners.length * 4);
+  for (let i = 0; i < corners.length; i += 3) {
+    const a = corners[i], b = corners[i + 1], c = corners[i + 2];
+    const ab = nodeCount + geometryEdgeIndex(edges, a, b);
+    const bc = nodeCount + geometryEdgeIndex(edges, b, c);
+    const ca = nodeCount + geometryEdgeIndex(edges, c, a);
+    result.set([a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca], 4 * i);
+  }
+  return result;
+}
+
+/** Write four corners followed by AB, BC, CA, AD, BD, CD (VTK Tet10).
+ * Indices keep the canonical vertex prefix and one shared point per edge. */
+export function writeQuadraticTet(
+  corners: ArrayLike<number>, start: number, nodeCount: number, edges: Uint32Array,
+  result: Uint32Array, offset = 0,
+): void {
+  const a = corners[start], b = corners[start + 1], c = corners[start + 2], d = corners[start + 3];
+  result[offset] = a;
+  result[offset + 1] = b;
+  result[offset + 2] = c;
+  result[offset + 3] = d;
+  result[offset + 4] = nodeCount + geometryEdgeIndex(edges, a, b);
+  result[offset + 5] = nodeCount + geometryEdgeIndex(edges, b, c);
+  result[offset + 6] = nodeCount + geometryEdgeIndex(edges, c, a);
+  result[offset + 7] = nodeCount + geometryEdgeIndex(edges, a, d);
+  result[offset + 8] = nodeCount + geometryEdgeIndex(edges, b, d);
+  result[offset + 9] = nodeCount + geometryEdgeIndex(edges, c, d);
+}
+
+/** Split the central octahedron along AB-CD for both Analyze and Trim.
+ * The four exterior faces agree with the surface Tri6 subdivision. */
+export const QUADRATIC_TET_CHILDREN = [
+  0, 4, 6, 7, 4, 1, 5, 8, 6, 5, 2, 9, 7, 8, 9, 3,
+  4, 9, 6, 7, 4, 9, 7, 8, 4, 9, 8, 5, 4, 9, 5, 6,
+] as const;
+
+export function quadraticSliceTetrahedra(
+  corners: Uint32Array,
+  nodeCount: number,
+  edges: Uint32Array,
+): Uint32Array {
+  if (corners.length % 4 !== 0) throw new Error("FMMT v3 requires Tet4 cells");
+  const result = new Uint32Array(corners.length * 8);
+  const tet = new Uint32Array(10);
+  for (let i = 0; i < corners.length; i += 4) {
+    writeQuadraticTet(corners, i, nodeCount, edges, tet);
+    for (let j = 0; j < QUADRATIC_TET_CHILDREN.length; j++) {
+      result[8 * i + j] = tet[QUADRATIC_TET_CHILDREN[j]];
+    }
+  }
+  return result;
+}
+
+/** The wire shows the actual element edges, never tessellation diagonals. */
+export function quadraticWireIndices(
+  corners: Uint32Array,
+  nodeCount: number,
+  edges: Uint32Array,
+): Uint32Array {
+  if (corners.length % 2 !== 0) throw new Error("FMMT v3 requires wire endpoint pairs");
+  const result = new Uint32Array(corners.length * 2);
+  for (let i = 0; i < corners.length; i += 2) {
+    const a = corners[i], b = corners[i + 1];
+    const middle = nodeCount + geometryEdgeIndex(edges, a, b);
+    result[2 * i] = a;
+    result[2 * i + 1] = middle;
+    result[2 * i + 2] = middle;
+    result[2 * i + 3] = b;
+  }
+  return result;
 }
 
 export function buildTopologySurfaceIndices(

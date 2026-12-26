@@ -222,7 +222,7 @@ pub async fn run_postprocessing_trajectory(
     path = "/v2/analysis/postprocessing/trajectories/fem-mode",
     request_body = TrajectoryPipelineSpec,
     responses(
-        (status = 200, description = "One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node.", content_type = "application/octet-stream"),
+        (status = 200, description = "One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 or FMMT v3 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node.", content_type = "application/octet-stream"),
         (status = 400, description = "A FEM magnetization trajectory and one focus frequency are required"),
         (status = 409, description = "FEM geometry or canonical node ordering could not be established")
     ),
@@ -3328,9 +3328,10 @@ fn fem_mesh_matches_fingerprint(
     expected: &str,
 ) -> bool {
     binary_fingerprint == expected
-        || fullmag_ir::fem_mesh_topology_fingerprint_v2(
+        || fullmag_ir::fem_mesh_topology_fingerprint_v2_with_geometry(
             &mesh.nodes, &mesh.cells, &mesh.element_markers, &mesh.facets,
             &mesh.boundary_markers, &mesh.periodic_boundary_pairs, &mesh.periodic_node_pairs,
+            mesh.quadratic_geometry.as_ref(),
         ) == expected
 }
 
@@ -8743,6 +8744,7 @@ mod tests {
             "quantity":"m", "dt_s": 1.0e-12, "provenance": {"execution_engine":"fem_native_gpu"}
         }), frames);
         let payload = fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "ringdown".into(),
             mesh_id: "ringdown:test".into(),
             nodes: vec![[0.,0.,0.], [1e-9,0.,0.], [0.,1e-9,0.], [0.,0.,1e-9], [0.,0.,-1e-9]],

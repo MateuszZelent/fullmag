@@ -248,6 +248,7 @@ fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32)
     }
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m21-b1-saf-2x2-prism6".to_string(),
         nodes,
         cells: FemConnectivityIR {

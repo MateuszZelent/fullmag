@@ -7,6 +7,7 @@
 #include "cpu/mfem/interactions/anisotropy_cubic.hpp"
 
 #include "core/fem_element_quadrature_material.hpp"
+#include "cpu/mfem/interactions/curved_anisotropy.hpp"
 #include "context.hpp"
 #include "fem_common.hpp"
 
@@ -141,6 +142,16 @@ void compute_cubic_anisotropy_field(
         }
         return;
     }
+
+#if FULLMAG_HAS_MFEM_STACK
+    if (curved_dg0_anisotropy(ctx)) {
+        const double energy = curved_anisotropy_integral(
+            curved_anisotropy_material(ctx), m_xyz, curved_anisotropy_law(ctx, true),
+            nullptr, &h_cub_xyz);
+        if (cubic_energy) *cubic_energy = energy;
+        return;
+    }
+#endif
 
     const double c1x = ctx.anisotropy.cubic_axis1[0], c1y = ctx.anisotropy.cubic_axis1[1], c1z = ctx.anisotropy.cubic_axis1[2];
     const double c2x = ctx.anisotropy.cubic_axis2[0], c2y = ctx.anisotropy.cubic_axis2[1], c2z = ctx.anisotropy.cubic_axis2[2];
@@ -304,6 +315,12 @@ double cubic_anisotropy_energy_from_material_realization(
         axis1[0] * axis2[1] - axis1[1] * axis2[0],
     };
 
+#if FULLMAG_HAS_MFEM_STACK
+    if (material.has_mixed_topology()) {
+        const CurvedAnisotropyLaw law{true, kc1_j_per_m3, kc2_j_per_m3, kc3_j_per_m3, {}, axis1, axis2};
+        return curved_anisotropy_integral(material, m_xyz, law);
+    }
+#endif
     double energy_j = 0.0;
     for (const std::size_t ordinal : material.active_element_ordinals()) {
         const P1TetrahedronMaterialTopology &element = material.element_topology(ordinal);
@@ -364,6 +381,12 @@ double cubic_anisotropy_directional_derivative_from_material_realization(
         axis1[0] * axis2[1] - axis1[1] * axis2[0],
     };
 
+#if FULLMAG_HAS_MFEM_STACK
+    if (material.has_mixed_topology()) {
+        const CurvedAnisotropyLaw law{true, kc1_j_per_m3, kc2_j_per_m3, kc3_j_per_m3, {}, axis1, axis2};
+        return curved_anisotropy_integral(material, m_xyz, law, &p_xyz);
+    }
+#endif
     double derivative_j = 0.0;
     for (const std::size_t ordinal : material.active_element_ordinals()) {
         const P1TetrahedronMaterialTopology &element = material.element_topology(ordinal);

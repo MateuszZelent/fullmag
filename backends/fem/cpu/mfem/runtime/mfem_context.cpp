@@ -335,6 +335,17 @@ bool context_initialize_mfem(
 {
     try {
         debug_checkpoint("context_initialize_mfem:enter");
+#ifndef MFEM_USE_MPI
+        if (!ctx.mesh.geometry_edges.empty()) {
+            error = "Mapped magnetic FEM requires MPI/Hypre-enabled MFEM. fallback=none";
+            return false;
+        }
+#endif
+        if (!ctx.mesh.geometry_edges.empty() && mfem::Device::IsConfigured() &&
+            mfem::Device::Allows(mfem::Backend::CUDA_MASK)) {
+            error = "Mapped magnetization requires CPU MFEM, but the process already uses CUDA";
+            return false;
+        }
         std::unique_ptr<mfem::Mesh> mesh_owner;
         FemMarkerMaps marker_maps;
         std::unique_ptr<mfem::H1_FECollection> fec;

@@ -63,6 +63,7 @@ use zip::write::SimpleFileOptions;
 use crate::accepted_provenance::AcceptedProvenancePlan;
 use crate::archive_document::{ArchiveDocuments, ArchiveFileSnapshot, MAX_CONTROL_DOCUMENT_BYTES};
 use crate::archive_source::ArchiveSource;
+pub use crate::fem_snapshot::compact_fem_snapshot;
 use crate::reachability::{self, ReachabilityMode, ReachabilityReport};
 use crate::store::SessionStore;
 use crate::types::*;
@@ -399,12 +400,22 @@ fn pack_fms_inner<W: Write + Seek>(
     }
 
     // ── objects/ ───────────────────────────────────────────────────────
-    // Only include CAS objects that are referenced by packed checkpoints.
+    // FEM arrays carry exact JSON slices. Compress those using the selected
+    // profile, keeping Stored for existing binary blobs.
+    let mut fem_arrays = HashSet::new();
+    for (name, bytes) in documents {
+        if project_archive_path(name)? == "project/current_live_snapshot.json" {
+            fem_arrays = crate::fem_snapshot::array_hashes(bytes)?;
+        }
+    }
     for entry in &cas_entries {
-        // Use Stored for binary blobs — they're already compressed or incompressible.
-        let blob_opts = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Stored)
-            .large_file(true);
+        let blob_opts = if fem_arrays.contains(&entry.object_ref) {
+            fopts.large_file(true)
+        } else {
+            SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .large_file(true)
+        };
         zip.start_file(&entry.archive_path, blob_opts)?;
         validate_store_source(store.root(), &canonical_root, &entry.source, false)?;
         crate::cas::copy_verified_file(
@@ -2069,6 +2080,11 @@ fn validate_pack_input(
         if !archive_paths.insert(portable_extraction_key(&archive_path)) {
             anyhow::bail!("duplicate archive path or case-fold collision `{archive_path}`");
         }
+        if archive_path == "project/current_live_snapshot.json"
+            && data.len() as u64 > MAX_CONTROL_DOCUMENT_BYTES
+        {
+            bail!("live snapshot exceeds metadata budget; compact FEM arrays before packing");
+        }
         if archive_path == "project/main.py" {
             script = Some(data);
         }
@@ -2468,6 +2484,20 @@ pub struct FmsStagedPreflight {
 impl FmsStagedPreflight {
     pub fn contains_document(&self, name: &str) -> bool {
         self.documents.contains_key(name)
+    }
+
+    /// Read the bounded control document and only its typed FEM array leaves.
+    /// No path provided by the project is used to locate a CAS object.
+    pub fn read_live_snapshot(&self) -> Result<Vec<u8>> {
+        let bytes = self.read_document("project/current_live_snapshot.json")?;
+        let view = ArchiveDocuments::Files { snapshots: &self.documents, root: &self.root };
+        crate::fem_snapshot::restore(bytes, |hash, size| {
+            let path = format!("objects/sha256/{hash}");
+            let entry = self.documents.get(&path).context("missing FEM array")?;
+            anyhow::ensure!(entry.content_sha256 == hash && entry.byte_count == size,
+                "FEM array disagrees with staged inventory");
+            Ok(view.read_with_limit(&path, Some(size))?.context("missing FEM array")?.into_owned())
+        })
     }
 
     /// Read one explicitly requested control document within the metadata budget.
@@ -5515,6 +5545,76 @@ mod tests {
                 .any(|warning| warning.contains("no packaged artifacts"))
         );
     }
+    #[test]
+    fn large_fem_snapshot_shares_geometry_and_restores_exact_bytes() {
+        let (directory, store, session, workspace, profile, mut docs) =
+            pack_fixture(SaveProfile::Compact);
+        let mut pins = store.cas().pin_scope();
+        let row = "[1.234567890123e-9,-0.0,0.12345678901234567]";
+        let count = MAX_CONTROL_DOCUMENT_BYTES as usize / (row.len() + 1) + 1;
+        let mut points = format!("[{}", format!("{row},").repeat(count));
+        points.pop();
+        points.push(']');
+        assert!(points.len() as u64 > MAX_CONTROL_DOCUMENT_BYTES);
+        let hash = crate::cas::hex_sha256(points.as_bytes());
+        let mut live = live_snapshot_bytes("run-live", &[], None);
+        assert_eq!(live.pop(), Some(b'}'));
+        live.extend_from_slice(br#","fem_mesh":{"quadratic_geometry":{"points_m":"#);
+        live.extend_from_slice(points.as_bytes());
+        live.extend_from_slice(br#"}},"preview":{"fem_mesh":{"quadratic_geometry":{"points_m":"#);
+        live.extend_from_slice(points.as_bytes());
+        live.extend_from_slice(br#"}}}}"#);
+        drop(points);
+        let original_digest = crate::cas::hex_sha256(&live);
+        compact_fem_snapshot(&mut live, &mut pins).unwrap();
+        assert!(live.len() < 4096);
+        assert_eq!(store.cas().list().unwrap().len(), 1);
+        let missing = archive_with_live_snapshot(&docs["main.py"], &live, std::iter::empty());
+        assert!(preflight_fms_staged(Cursor::new(missing), &[], directory.path()).is_err());
+
+        docs.insert("current_live_snapshot.json".into(), live);
+        let mut output = Cursor::new(Vec::new());
+        pack_fms(
+            &mut output, &store, &session, &workspace, &profile, &docs, &PackOptions::default(),
+        )
+        .unwrap();
+        output.set_position(0);
+        let name = "project/current_live_snapshot.json";
+        let staged = preflight_fms_staged(output, &[name], directory.path()).unwrap();
+        staged.reachability.require_complete().unwrap();
+        assert!(staged.reachability.object_refs.contains(&hash));
+        assert_eq!(staged.documents.keys().filter(|k| k.starts_with("objects/sha256/")).count(), 1);
+        assert_eq!(staged.read_document(name).unwrap(), docs["current_live_snapshot.json"]);
+        let restored = staged.read_live_snapshot().unwrap();
+        assert_eq!(crate::cas::hex_sha256(&restored), original_digest);
+        drop(restored);
+
+        // A replaced CAS object between preflight and import must fail closed.
+        fs::write(staged.root.join("objects/sha256").join(hash), b"[]").unwrap();
+        assert!(staged.read_live_snapshot().is_err());
+    }
+
+    #[test]
+    fn legacy_live_snapshot_stays_inline_and_oversized_metadata_fails_closed() {
+        let (_directory, store, session, workspace, profile, mut docs) =
+            pack_fixture(SaveProfile::Compact);
+        let mut pins = store.cas().pin_scope();
+        let legacy = live_snapshot_bytes("run-live", &[], None);
+        let mut snapshot = legacy.clone();
+        compact_fem_snapshot(&mut snapshot, &mut pins).unwrap();
+        assert_eq!(snapshot, legacy);
+        assert!(store.cas().list().unwrap().is_empty());
+        snapshot.resize(MAX_CONTROL_DOCUMENT_BYTES as usize + 1, b' ');
+        assert!(compact_fem_snapshot(&mut snapshot, &mut pins).is_err());
+        docs.insert("current_live_snapshot.json".into(), snapshot);
+        let mut output = Cursor::new(Vec::new());
+        assert!(pack_fms(
+            &mut output, &store, &session, &workspace, &profile, &docs, &PackOptions::default(),
+        )
+        .is_err());
+        assert!(output.into_inner().is_empty());
+    }
+
     fn live_snapshot_bytes(
         run_id: &str,
         artifacts: &[(&str, &str)],

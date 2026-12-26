@@ -8,13 +8,13 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "documented",
-      "reason": "FEM CPU defaults are supported. P2 magnetization is a restricted double-precision Tet4 request pending numerical qualification."
+      "reason": "FEM CPU defaults are supported. P2 magnetization is a restricted double-precision Tet4 request pending numerical qualification. Curved geometry has separate operator checks."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "documented",
-      "reason": "FEM GPU defaults are supported. This lane accepts P1 magnetization only."
+      "reason": "FEM GPU defaults are supported. This lane accepts P1 magnetization only. Curved Solve on GPU is unavailable."
     },
     {
       "solver": "FDM",
@@ -60,7 +60,7 @@
       "id": "magnetic_order",
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "_resolve_flat_fem_hint",
-      "responsibility": "Validate the study-wide choice and keep linear mesh geometry independent."
+      "responsibility": "Validate the study-wide choice independently of the coordinate map."
     },
     {
       "id": "magnetic_order_ui",
@@ -79,6 +79,30 @@
       "path": "packages/fullmag-py/tests/test_fem_magnetization_order.py",
       "symbol": "class FemMagnetizationOrderTest",
       "responsibility": "Exercise script, scene, stage and mesh identity round trips."
+    },
+    {
+      "id": "geometry_order",
+      "path": "packages/fullmag-py/src/fullmag/model/discretization.py",
+      "symbol": "validate_fem_geometry_order",
+      "responsibility": "Validate the three coordinate map choices."
+    },
+    {
+      "id": "geometry_cad",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py",
+      "symbol": "curved_occ_entities",
+      "responsibility": "Identify curved CAD entities across the final volumes."
+    },
+    {
+      "id": "geometry_ui",
+      "path": "apps/control-room/src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx",
+      "symbol": "buildExecutionDeviceRows",
+      "responsibility": "Author the coordinate map separately from the magnetic order."
+    },
+    {
+      "id": "geometry_tests",
+      "path": "packages/fullmag-py/tests/test_fem_geometry_order.py",
+      "symbol": "class FemGeometryOrderTest",
+      "responsibility": "Check the scene, script, cache key and ProblemIR for both magnetic orders."
     }
   ],
   "public_api": {
@@ -98,7 +122,7 @@
         "type": "`Literal[1, 2] | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "`1` or `2` on linear geometry. Omit for legacy settings.",
+        "validation": "`1` or `2` with Tet4 connectivity. Omit for legacy settings.",
         "meaning": "Polynomial order of reduced magnetization.",
         "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
         "problem_ir": "`backend_policy.discretization_hints.fem.order`"
@@ -112,6 +136,26 @@
         "meaning": "Global magnetization order across the study. Omission retains P1 on linear meshes.",
         "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
         "problem_ir": "`backend_policy.discretization_hints.fem.order`"
+      },
+      {
+        "python": "FEM.geometry_order",
+        "type": "`Literal[\"auto\", \"linear\", \"quadratic\"] | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1.",
+        "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
+        "backend_support": "FEM Build. Curved Solve requires explicit operator and device support.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`"
+      },
+      {
+        "python": "StudyBuilder.fem_geometry_order.order",
+        "type": "`Literal[\"auto\", \"linear\", \"quadratic\"]`",
+        "default": "required when called",
+        "si_unit": "$1$",
+        "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1.",
+        "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
+        "backend_support": "FEM Build. Curved Solve requires explicit operator and device support.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`"
       },
       {
         "python": "FEM.maximum_element_size",

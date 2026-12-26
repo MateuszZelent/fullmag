@@ -466,6 +466,7 @@ export interface RunScopedHysteresisRequest {
 }
 
 export interface RunScopedVectorFieldRequest {
+  preferFemMidpoints?: boolean;
   runId: string;
   quantityId: string;
   folderPath?: string;
@@ -603,6 +604,7 @@ export interface TrajectoryApiTransport {
     path: string,
     options: {
       method: "GET" | "POST";
+      preferFemMidpoints?: boolean;
       body?: TrajectoryPipelineSpec;
       query?: TrajectoryQueryParams;
       sessionScopeKey?: string | null;
@@ -1096,6 +1098,7 @@ function createOpenApiTrajectoryTransport(
       path: string,
       reqOptions: {
         method: "GET" | "POST";
+        preferFemMidpoints?: boolean;
         body?: TrajectoryPipelineSpec;
         query?: TrajectoryQueryParams;
         sessionScopeKey?: string | null;
@@ -1111,7 +1114,9 @@ function createOpenApiTrajectoryTransport(
       const init = {
         parseAs: "arrayBuffer",
         ...(query ? { params: { query } } : {}),
-        ...(requestHeaders ? { headers: requestHeaders } : {}),
+        ...(reqOptions.preferFemMidpoints
+          ? { headers: { ...requestHeaders, prefer: "fullmag-p2-midpoints-v1" } }
+          : requestHeaders ? { headers: requestHeaders } : {}),
         ...(reqOptions.signal ? { signal: reqOptions.signal } : {}),
       };
       const result = reqOptions.method === "POST"
@@ -1515,6 +1520,7 @@ export function createTrajectoryPostprocessingClient(
         buildRunScopedVectorFieldPath(request.runId, request.quantityId),
         {
           method: "GET",
+          ...(request.preferFemMidpoints ? { preferFemMidpoints: true } : {}),
           query: {
             folder_path: request.folderPath,
             project_id: request.projectId,
@@ -1530,12 +1536,19 @@ export function createTrajectoryPostprocessingClient(
           signal: reqOptions?.signal,
         },
       );
-      const shouldDecode = request.decode !== false;
-      return {
-        buffer,
-        ...(shouldDecode ? { decoded: decodeFieldVector(buffer) } : {}),
-        headers,
-      };
+      const decoded = request.decode !== false ? decodeFieldVector(buffer) : undefined;
+      if (decoded?.scopeKind === "bernstein_p2_midpoints_v1") {
+        const generation = headers["x-fullmag-artifact-generation-id"];
+        if (!request.preferFemMidpoints || !generation ||
+            (request.artifactGenerationId && request.artifactGenerationId !== generation) ||
+            decoded.quantityId !== request.quantityId ||
+            decoded.domainGenerationId !== headers["x-fullmag-domain-generation-id"] ||
+            decoded.meshTopologyHash?.replace(/^sha256:/, "") !==
+              headers["x-fullmag-mesh-topology-hash"]?.replace(/^sha256:/, "")) {
+          throw new ControlRoomApiError("P2 RF display belongs to a different source.", 409);
+        }
+      }
+      return { buffer, ...(decoded ? { decoded } : {}), headers };
     },
 
     async fetchRunScopedMesh(
@@ -1567,7 +1580,13 @@ export function createTrajectoryPostprocessingClient(
       const shouldDecode = request.decode !== false;
       return {
         buffer,
-        ...(shouldDecode ? { decoded: decodeTopology(buffer) } : {}),
+        ...(shouldDecode ? { decoded: {
+          ...decodeTopology(buffer),
+          ...(headers["x-fullmag-mesh-topology-hash"]
+            ? { topologyFingerprint: headers["x-fullmag-mesh-topology-hash"] } : {}),
+          ...(headers["x-fullmag-domain-generation-id"]
+            ? { domainGenerationId: headers["x-fullmag-domain-generation-id"] } : {}),
+        } } : {}),
         headers,
       };
     },

@@ -205,6 +205,8 @@ pub use floquet_stability::run_planned_floquet_stability;
 mod nonlinear_orbit;
 mod dispersive_nep;
 pub use dispersive_nep::run_dispersive_nep as run_planned_dispersive_nep;
+#[cfg(feature = "fem-gpu")]
+pub use frequency_response::verify_mapped_dg0_equilibrium_handoff;
 pub use frequency_response::{frequency_response_input_descriptor, FrequencyResponseInputDescriptor};
 pub use frequency_response::{
     assemble_llg_tangent_rf_rhs,
@@ -4552,6 +4554,14 @@ pub fn study_magnetization_layout_for_plan(
                 message: "study magnetization input requires native FEM H1/P1 or H1/P2".into(),
             });
         }
+        if response.dg0_material.is_some()
+            && (!matches!(response.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided)
+                || response.equilibrium_provenance.is_some())
+        {
+            return Err(RunError {
+                message: "Mapped DG0 requires a provided PG-BB handoff without periodic provenance".into(),
+            });
+        }
         if !response.supports_accepted_equilibrium() {
             return Err(RunError {
                 message: "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.".into(),
@@ -4561,7 +4571,9 @@ pub fn study_magnetization_layout_for_plan(
             if response.mechanical_plan.is_some() {
                 return Err(RunError { message: "P2 magnetic RF handoff does not support mechanics".into() });
             }
-            return artifacts::p2_magnetization_layout(&response.mesh, &response.mesh_source, response.hmax);
+            let mut layout = artifacts::p2_magnetization_layout(&response.mesh, &response.mesh_source, response.hmax)?;
+            artifacts::bind_mapped_dg0_layout(&plan.backend_plan, &mut layout)?;
+            return Ok(layout);
         }
         let semantics = artifacts::fem_frequency_response_equilibrium_field_semantics(plan)
             .map_err(|message| RunError { message })?
@@ -4581,6 +4593,7 @@ pub fn study_magnetization_layout_for_plan(
         layout["field_semantics"] = serde_json::to_value(semantics).map_err(|error| RunError {
             message: format!("serialize canonical FEM frequency-response M0 semantics: {error}"),
         })?;
+        artifacts::bind_mapped_dg0_layout(&plan.backend_plan, &mut layout)?;
         return Ok(layout);
     }
     let mut layout = artifacts::field_layout(plan);
@@ -4733,7 +4746,9 @@ pub fn materialize_study_magnetization_input_with_overlay(
     if magnetic_p2 && overlay.is_some() {
         return Err(RunError { message: "P2 study magnetization overlays require coefficient-aware support".into() });
     }
-    if magnetic_p2 || matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_)) {
+    let mapped_p1 = matches!(&plan.backend_plan, BackendPlanIR::Fem(fem)
+        if fem.fe_order == 1 && fem.mesh.quadratic_geometry.is_some());
+    if magnetic_p2 || mapped_p1 || matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_)) {
         let support = if magnetic_p2 { "p2_magnetization" } else { "field_semantics" };
         let active_mask = expected_layout[support]["active_node_mask"]
             .as_array()
@@ -4816,6 +4831,16 @@ pub fn materialize_study_magnetization_input_with_overlay(
             response.equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
         }
         _ => unreachable!("accepted layout was validated above"),
+    }
+    if let BackendPlanIR::FemFrequencyResponse(response) = &mut materialized.backend_plan {
+        if response.dg0_material.is_some() {
+            // The immutable predecessor layout was checked above, including the
+            // producer, geometry, material, field and exact basis numbering.
+            let binding = frequency_response::mapped_dg0_handoff_sha256(response)?;
+            if let Some(data) = response.dg0_material.as_mut() {
+                data.handoff_sha256 = Some(binding);
+            }
+        }
     }
     Ok(materialized)
 }
@@ -10269,6 +10294,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,
@@ -10283,6 +10309,7 @@ mod tests {
                 geometry_name: "strip".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -10351,6 +10378,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "frequency-response-air-support".into(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -10387,7 +10415,7 @@ mod tests {
         problem
     }
 
-    fn fem_frequency_response_plan_and_input_layout(
+    pub(crate) fn fem_frequency_response_plan_and_input_layout(
     ) -> (fullmag_ir::ExecutionPlanIR, serde_json::Value) {
         let plan = fullmag_plan::plan(&fem_frequency_response_air_support_problem())
             .expect("provided FEM frequency-response fixture should plan");
@@ -10529,6 +10557,54 @@ mod tests {
             path: "equilibrium/unloaded.json".into(),
         };
         assert!(study_magnetization_layout_for_plan(&unmaterialized_artifact).is_err());
+    }
+
+    #[cfg(any(feature = "fem-native", feature = "fem-gpu"))]
+    #[test]
+    fn curved_rf_handoff_rejects_moved_support_with_the_same_dof_map() {
+        for order in [1, 2] {
+            let (mut plan, linear) = fem_frequency_response_plan_and_input_layout();
+            let BackendPlanIR::FemFrequencyResponse(response) = &mut plan.backend_plan else {
+                unreachable!();
+            };
+            response.fe_order = order;
+            let mesh = &mut response.mesh;
+            let mut edges = Vec::new();
+            for cell in mesh.require_tet4_elements().unwrap() {
+                for (i, j) in fullmag_ir::MeshIR::TET4_EDGE_VERTICES {
+                    edges.push([cell[i].min(cell[j]), cell[i].max(cell[j])]);
+                }
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            let mut points_m: Vec<_> = edges.iter().map(|&[a, b]| {
+                std::array::from_fn(|j| 0.5 * (mesh.nodes[a as usize][j] + mesh.nodes[b as usize][j]))
+            }).collect();
+            points_m[0][0] += 1e-11;
+            mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR { edges, points_m });
+            let mut values = unit_fem_frequency_response_m0(&linear);
+            if order == 2 {
+                let space = p2_magnetization_space(mesh).unwrap();
+                // Use a non-interpolated edge coefficient for an actual handoff.
+                values = space.expand_initial(&[[1., 0., 0.]; 8]).unwrap();
+                values[space.edge_dofs[0][0] as usize] = [0., 1., 0.];
+            }
+            let source = study_magnetization_layout_for_plan(&plan).unwrap();
+            let accepted = materialize_study_magnetization_input(&plan, &source, &values).unwrap();
+            let BackendPlanIR::FemFrequencyResponse(accepted) = accepted.backend_plan else {
+                unreachable!();
+            };
+            assert_eq!(accepted.equilibrium_magnetization, values);
+            let BackendPlanIR::FemFrequencyResponse(response) = &mut plan.backend_plan else {
+                unreachable!();
+            };
+            response.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] += 1e-11;
+            let moved = study_magnetization_layout_for_plan(&plan).unwrap();
+            assert_eq!(source["n_nodes"], moved["n_nodes"]);
+            assert_eq!(source["p2_magnetization"], moved["p2_magnetization"]);
+            assert_ne!(source["topology_fingerprint"], moved["topology_fingerprint"]);
+            assert!(materialize_study_magnetization_input(&plan, &source, &values).is_err());
+        }
     }
 
     #[cfg(any(feature = "fem-native", feature = "fem-gpu"))]
@@ -11366,6 +11442,7 @@ mod tests {
         let cell_count = cell_types.len();
         let facet_count = facet_types.len();
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: format!("pure-prism-runner-l{layer_count}"),
             nodes,
             cells: fullmag_ir::FemConnectivityIR {
@@ -13811,6 +13888,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -14922,6 +15000,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,
@@ -14936,6 +15015,7 @@ mod tests {
                 geometry_name: "strip".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -15654,6 +15734,7 @@ mod tests {
     #[test]
     fn mesh_preview_active_mask_marks_only_non_air_nodes_for_m() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

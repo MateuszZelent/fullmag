@@ -251,6 +251,7 @@ mod tests {
     /// Tet 0 = {0,1,2,3}, Tet 1 = {0,1,2,4}.
     fn two_tet_mesh_and_topology() -> (MeshTopology, FaceTopology) {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "two_tet".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

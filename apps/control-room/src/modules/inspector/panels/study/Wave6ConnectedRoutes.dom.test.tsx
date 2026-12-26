@@ -3,8 +3,12 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  MESHING_SHARED_DOMAIN_MANIFEST_PATH,
+  MESHING_SHARED_DOMAIN_TOPOLOGY_PATH,
+  MESHING_SUMMARY_PATH,
   MODEL_PLANAR_MONITORS_PATH,
   MODEL_SCENE_PATH,
+  SIMULATION_PREPARATION_PATH,
 } from "@/kernel/api/apiPaths";
 import { KernelContext } from "@/kernel/KernelContext";
 import {
@@ -675,7 +679,7 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
     crossSectionWorkspaceStore.getSnapshot();
   });
 
-  it("commits the chosen FEM magnetic basis only after Apply", async () => {
+  function mountFemExecution(order?: "auto" | "linear" | "quadratic") {
     resourceMocks.sessionStatus = {
       ...(resourceMocks.sessionStatus as object), discretization: "fem",
     };
@@ -683,18 +687,75 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
       revision: 7,
       objects: [{ id: "ni", role: "magnet" }],
       study: {
+        ...(order === undefined ? {} : { fem_geometry_order: order }),
         requested_backend: "fem", requested_device: "cpu", requested_precision: "double",
         requested_mode: "strict", exchange_enabled: true, demag_enabled: true,
         demag_realization: "poisson_robin", shared_domain_mesh: { order: 1 },
       },
     };
-    const { commitTransaction, kernel } = createMockKernel();
+    const mocks = createMockKernel();
+    const { kernel } = mocks;
     const selection: Selection = {
       kind: "study.execution", label: "Execution", moduleSource: "explorer",
       nodeId: "model:study:execution", objectId: null,
       ref: { kind: "study.execution", nodeId: "model:study:execution", type: "study" },
     };
     const { host } = mountWithKernel(<StudyExecutionInspectorPanel selection={selection} />, kernel);
+    return { ...mocks, host };
+  }
+
+  it.each(["auto", "linear", "quadratic"] as const)(
+    "stages %s geometry and refreshes the retained mesh qualification only after Apply",
+    async (order) => {
+      const { commitTransaction, executeCommand, host, invalidate } = mountFemExecution();
+      const group = () => findElement(
+        host,
+        (el) => el.getAttribute("role") === "radiogroup" && el.getAttribute("aria-label") === "Geometry order",
+        "geometry order",
+      );
+      const original = group();
+      const button = findElement(original, (el) => el.getAttribute("data-value") === order, order);
+      expect(button.getAttribute("aria-checked")).toBe("false");
+      act(() => { button.dispatchEvent(new TestEvent("click", { bubbles: true })); });
+      expect(button.getAttribute("aria-checked")).toBe("true");
+      expect(host.textContent).toContain("Mesh → Build");
+      expect(commitTransaction).not.toHaveBeenCalled();
+      expect(invalidate).not.toHaveBeenCalled();
+      const apply = findElement(host, (el) =>
+        el.tagName === "BUTTON" && Boolean(el.textContent?.trim().startsWith("Apply")), "Apply");
+      await act(async () => { apply.dispatchEvent(new TestEvent("click", { bubbles: true })); });
+      expect(commitTransaction).toHaveBeenCalledTimes(1);
+      expect(commitTransaction.mock.calls[0]?.[0]).toEqual({
+        kind: "merge_patch", base_revision: 7,
+        merge_patch: { study: { fem_geometry_order: order } },
+      });
+      expect(invalidate).toHaveBeenCalledWith(MODEL_SCENE_PATH, 8);
+      expect(invalidate).toHaveBeenCalledWith(MESHING_SHARED_DOMAIN_MANIFEST_PATH, "scene:8");
+      expect(invalidate).toHaveBeenCalledWith(MESHING_SUMMARY_PATH, "scene:8");
+      expect(invalidate).toHaveBeenCalledWith(SIMULATION_PREPARATION_PATH, "scene:8");
+      expect(invalidate).not.toHaveBeenCalledWith(MESHING_SHARED_DOMAIN_TOPOLOGY_PATH, expect.anything());
+      expect(executeCommand).not.toHaveBeenCalled();
+      expect(group()).toBe(original);
+    },
+  );
+
+  it("keeps the previous generation and edited geometry choice when the server refuses Apply", async () => {
+    const { commitTransaction, host, invalidate } = mountFemExecution("quadratic");
+    const row = findElement(host, (el) => el.getAttribute("data-row") === "femGeometryOrder", "geometry row");
+    const choice = (value: string) => findElement(row, (el) => el.getAttribute("data-value") === value, value);
+    expect(choice("quadratic").getAttribute("aria-checked")).toBe("true");
+    commitTransaction.mockRejectedValueOnce(new Error("Mesh request rejected"));
+    act(() => { choice("linear").dispatchEvent(new TestEvent("click", { bubbles: true })); });
+    const apply = findElement(host, (el) =>
+      el.tagName === "BUTTON" && Boolean(el.textContent?.trim().startsWith("Apply")), "Apply");
+    await act(async () => { apply.dispatchEvent(new TestEvent("click", { bubbles: true })); });
+    expect(host.textContent).toContain("Mesh request rejected");
+    expect(choice("linear").getAttribute("aria-checked")).toBe("true");
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+
+  it("commits the chosen FEM magnetic basis only after Apply", async () => {
+    const { commitTransaction, host, invalidate } = mountFemExecution();
     const button = (label: string) => findElement(host, (element) =>
       element.tagName === "BUTTON" && Boolean(element.textContent?.includes(label)));
     expect(host.textContent).toContain("Magnetization order");
@@ -710,6 +771,7 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
       kind: "merge_patch", base_revision: 7,
       merge_patch: { study: { fem_magnetization_order: 2 } },
     });
+    expect(invalidate).not.toHaveBeenCalledWith(MESHING_SUMMARY_PATH, expect.anything());
   });
 
   it("hydrates StudyExecutionInspectorPanel from useSceneResource and commits merge_patch via commitTransaction", async () => {
@@ -730,6 +792,7 @@ describe("Wave 6 connected production wiring (Study, Stages, PlanarMonitor, Viz,
 
     expect(host.textContent).toContain("FDM (Session)");
     expect(host.textContent).not.toContain("Magnetization order");
+    expect(host.textContent).not.toContain("Geometry order");
     expect(
       findElements(
         host,

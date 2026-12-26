@@ -7,8 +7,12 @@
 #include "cpu/mfem/interactions/exchange_operator.hpp"
 
 #include "context.hpp"
+#include "core/fem_mesh.hpp"
 #include "cpu/mfem/interactions/exchange_legacy_gpu_upload.hpp"
 #include "cpu/mfem/interactions/exchange_mass_projection.hpp"
+#include "cpu/mfem/runtime/curved_tet_quadrature.hpp"
+#include "cpu/mfem/runtime/mfem_host_access.hpp"
+#include "cpu/mfem/runtime/mfem_mesh_builder.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -95,6 +99,13 @@ std::uint64_t hash_mesh_geometry(const Context &ctx, const mfem::Mesh &mesh)
 {
     std::uint64_t state = kFnvOffsetBasis;
     hash_vector(state, ctx.mesh.nodes_xyz);
+    if (!ctx.mesh.geometry_edges.empty()) {
+        hash_vector(state, ctx.mesh.geometry_edges);
+        hash_vector(state, ctx.mesh.geometry_points_m);
+        if (const auto *nodes = mesh.GetNodes()) {
+            hash_bytes(state, audited_host_read(*nodes), static_cast<std::size_t>(nodes->Size()));
+        }
+    }
     hash_scalar(state, mesh.GetNV());
     hash_scalar(state, mesh.SpaceDimension());
     for (int vertex = 0; vertex < mesh.GetNV(); ++vertex) {
@@ -533,6 +544,49 @@ bool initialize_exchange_operator_mfem(
     std::string &error)
 {
     ExchangeSetupAttempt setup_attempt(ctx);
+    const bool curved = !ctx.mesh.geometry_edges.empty();
+    if (curved) {
+        if ((mfem::Device::IsConfigured() && mfem::Device::Allows(mfem::Backend::CUDA_MASK)) ||
+            !mesh.GetNodes() ||
+            fes.GetMesh() != &mesh || mesh.GetNE() <= 0 ||
+            ctx.mesh.magnetic_element_mask.size() != static_cast<size_t>(mesh.GetNE())) {
+            error = "Curved exchange requires the mapped CPU mesh and complete element mask";
+            return false;
+        }
+        if (!verify_mfem_magnetization_ordering(ctx.mesh, fes, ctx.base_plan.fe_order, error)) {
+            return false;
+        }
+        auto &runtime = ctx.material_fields.runtime;
+        if (ctx.base_plan.fe_order == 2u &&
+            (runtime || !ctx.material_fields.A_element_field.empty() ||
+             !ctx.material_fields.Ms_element_field.empty())) {
+            if (!runtime || ctx.exchange.mfem.use_consistent_mass ||
+                ctx.material_fields.has_exchange_stiffness_perp ||
+                !ctx.material_fields.A_perp_field.empty()) {
+                error = "Mapped cellwise P2 exchange requires a scalar adapter and lumped mass";
+                return false;
+            }
+            // The canonical CAD edge table and MFEM do not promise the same
+            // ordering. Bind only after verifying the actual positive space.
+            std::vector<uint32_t> controls(mesh.GetNEdges(), 0);
+            mfem::Array<int> endpoints, dofs;
+            for (int e = 0; e < mesh.GetNEdges(); ++e) {
+                mesh.GetEdgeVertices(e, endpoints);
+                fes.GetEdgeInteriorDofs(e, dofs);
+                if (endpoints.Size() != 2 || dofs.Size() != 1 || dofs[0] < 0) {
+                    error = "Invalid MFEM material edge topology";
+                    return false;
+                }
+                const auto row = geometry_edge_index(ctx.mesh, endpoints[0], endpoints[1]);
+                if (row >= controls.size() || controls[row] != 0u) {
+                    error = "Missing or duplicate edge in the material control map";
+                    return false;
+                }
+                controls[row] = static_cast<uint32_t>(dofs[0]);
+            }
+            if (!runtime->bind_bernstein_moments(ctx.mesh, controls, error)) return false;
+        }
+    }
     const bool use_device = mfem::Device::IsEnabled();
     auto exchange_form = std::make_unique<mfem::BilinearForm>(&fes);
     auto mass_form = std::make_unique<mfem::BilinearForm>(&fes);
@@ -580,6 +634,16 @@ bool initialize_exchange_operator_mfem(
         }
     }
 
+    if (curved) {
+        for (int e = 0; e < mesh.GetNE(); ++e) {
+            const int attribute = mesh.GetAttribute(e);
+            if (attribute < 1 || attribute > max_attr ||
+                (magnetic_attr_marker[attribute-1] != 0) != (ctx.mesh.magnetic_element_mask[e] != 0u)) {
+                error = "Curved exchange requires attribute selection to match magnetic incidence";
+                return false;
+            }
+        }
+    }
     int n_active_attrs = 0;
     for (int a = 0; a < max_attr; ++a) {
         n_active_attrs += magnetic_attr_marker[a];
@@ -690,7 +754,9 @@ bool initialize_exchange_operator_mfem(
             nz_coeff.get(),
             resolve_fallback_exchange_normal(ctx));
 
-        auto *diff_integrator = new mfem::DiffusionIntegrator(*vdw_matrix_coeff);
+        mfem::DiffusionIntegrator *diff_integrator = curved
+            ? new CurvedTetDiffusionIntegrator(*vdw_matrix_coeff)
+            : new mfem::DiffusionIntegrator(*vdw_matrix_coeff);
         // Use degree-(2*fe_order) quadrature when all magnetic elements share one
         // geometry so spatially varying A(x_q) and n_hat(x_q) integrate accurately.
         mfem::Geometry::Type single_geom = mfem::Geometry::INVALID;
@@ -709,18 +775,26 @@ bool initialize_exchange_operator_mfem(
                 break;
             }
         }
-        if (uniform_magnetic_geom && single_geom != mfem::Geometry::INVALID) {
+        if (!curved && uniform_magnetic_geom && single_geom != mfem::Geometry::INVALID) {
             const int quad_order =
                 2 * std::max(1, static_cast<int>(ctx.base_plan.fe_order));
             diff_integrator->SetIntRule(&mfem::IntRules.Get(single_geom, quad_order));
         }
         exchange_form->AddDomainIntegrator(diff_integrator, magnetic_attr_marker);
+    } else if (curved) {
+        exchange_form->AddDomainIntegrator(
+            new CurvedTetDiffusionIntegrator(a_coeff), magnetic_attr_marker);
     } else {
         exchange_form->AddDomainIntegrator(
             new mfem::DiffusionIntegrator(a_coeff),
             magnetic_attr_marker);
     }
-    exchange_form->Assemble();
+    try {
+        exchange_form->Assemble();
+    } catch (const std::exception &exception) {
+        error = std::string("MFEM exchange assembly failed: ") + exception.what();
+        return false;
+    }
     exchange_form->Finalize();
 
     auto &exchange_spmat = exchange_form->SpMat();
@@ -779,15 +853,17 @@ bool initialize_exchange_operator_mfem(
         static_cast<uint64_t>(std::max(0, exchange_spmat.NumNonZeroElems()));
 
     mass_form->SetAssemblyLevel(mfem::AssemblyLevel::LEGACY);
-    mass_form->AddDomainIntegrator(
-        new mfem::MassIntegrator(ms_coeff),
-        magnetic_attr_marker);
+    auto material_mass = std::make_unique<mfem::MassIntegrator>(ms_coeff);
+    auto volume_mass = std::make_unique<mfem::MassIntegrator>();
+    if (curved) {
+        material_mass->SetIntRule(&curved_tet_mass_rule(ctx.base_plan.fe_order, true));
+        volume_mass->SetIntRule(&curved_tet_mass_rule(ctx.base_plan.fe_order, false));
+    }
+    mass_form->AddDomainIntegrator(material_mass.release(), magnetic_attr_marker);
     mass_form->Assemble();
     mass_form->Finalize();
     volume_mass_form->SetAssemblyLevel(mfem::AssemblyLevel::LEGACY);
-    volume_mass_form->AddDomainIntegrator(
-        new mfem::MassIntegrator(),
-        magnetic_attr_marker);
+    volume_mass_form->AddDomainIntegrator(volume_mass.release(), magnetic_attr_marker);
     volume_mass_form->Assemble();
     volume_mass_form->Finalize();
     prepare_exchange_mass_lumping(
@@ -806,14 +882,46 @@ bool initialize_exchange_operator_mfem(
         error = "assembled MFEM magnetic volume mass row sums are invalid";
         return false;
     }
-    if (ctx.base_plan.fe_order == 2u) {
+    if (curved || ctx.base_plan.fe_order == 2u) {
         if (ctx.mesh.magnetic_node_mask.size() != integration_weights.size()) {
-            error = "P2 magnetic mass and control mask have different sizes";
+            error = "Magnetic mass and control mask have different sizes";
             return false;
         }
         for (size_t i = 0; i < integration_weights.size(); ++i) {
             if ((ctx.mesh.magnetic_node_mask[i] != 0u) != (integration_weights[i] > 0.0)) {
-                error = "P2 magnetic mass must be positive exactly on active Bernstein controls";
+                error = "Magnetic mass must be positive exactly on active Bernstein controls";
+                return false;
+            }
+        }
+    }
+    if (curved) {
+        // Check the actual assembled measure before publishing inverse
+        // weights. A positive subnormal row can still overflow on inversion.
+        const auto *inverse = inv_lumped_mass->HostRead();
+        mass_form->Mult(*mass_ones, *exchange_tmp_vec);
+        const auto *moment = exchange_tmp_vec->HostRead();
+        const auto &runtime = ctx.material_fields.runtime;
+        const bool dg0 = runtime && runtime->has_elementwise_ms();
+        const auto dg0_moments = dg0 ? runtime->ms_weighted_nodal_mass() : std::vector<double>{};
+        if (dg0 && dg0_moments.size() != integration_weights.size()) {
+            error = "Curved exchange and DG0 mass have different control layouts";
+            return false;
+        }
+        for (size_t i = 0; i < integration_weights.size(); ++i) {
+            const bool active = ctx.mesh.magnetic_node_mask[i] != 0;
+            if (!std::isfinite(inverse[i]) || (active && !(inverse[i] > 0.)) ||
+                !std::isfinite(moment[i]) || moment[i] < 0. ||
+                (active && !ctx.material_fields.allow_zero_ms && !(moment[i] > 0.)) ||
+                (!active && moment[i] != 0.)) {
+                error = "Invalid curved volume or magnetic mass at control " + std::to_string(i);
+                return false;
+            }
+            // The analytic determinant moments and the MFEM weighted mass
+            // are independent calculations of the same DG0 row integral.
+            if (dg0 && (!std::isfinite(dg0_moments[i]) ||
+                std::abs(dg0_moments[i] - moment[i]) >
+                    1.e-9 * std::max(std::abs(dg0_moments[i]), moment[i]))) {
+                error = "Inconsistent mapped DG0 magnetic mass at control " + std::to_string(i);
                 return false;
             }
         }

@@ -2002,6 +2002,10 @@ pub(crate) fn solver_mesh_signature(mesh: &fullmag_ir::MeshIR) -> String {
     });
     let encoded = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(encoded);
+    let digest = match &mesh.quadratic_geometry {
+        Some(geometry) => geometry.topology_digest(digest),
+        None => digest,
+    };
     digest.iter().map(|byte| format!("{:02x}", byte)).collect()
 }
 
@@ -2163,6 +2167,10 @@ pub(crate) fn fem_frequency_response_equilibrium_field_semantics(
     // output layout or borrowing its native response-node map.
     let mut support_plan = fullmag_ir::FemPlanIR::default();
     support_plan.mesh = response.mesh.clone();
+    if let Some(data) = &response.dg0_material {
+        data.cell_fields(&response.mesh, response.material.damping)?;
+        support_plan.region_materials = data.regions.clone();
+    }
     support_plan.mesh_build_report = response.mesh_build_report.clone();
     support_plan.object_segments = response.object_segments.clone();
     support_plan.mesh_parts = response.mesh_parts.clone();
@@ -7157,6 +7165,47 @@ pub fn p2_magnetization_layout(
     }))
 }
 
+/// Bind both sides of the study handoff. Matching topology and vector
+/// length alone cannot establish that the equilibrium solves this material.
+pub(crate) fn bind_mapped_dg0_layout(
+    plan: &BackendPlanIR,
+    layout: &mut serde_json::Value,
+) -> Result<(), crate::types::RunError> {
+    let invalid = |message| crate::types::RunError { message };
+    let (identity, field, demag, air, exchange) = match plan {
+        BackendPlanIR::FemFrequencyResponse(rf) => {
+            let Some(data) = &rf.dg0_material else { return Ok(()) };
+            data.cell_fields(&rf.mesh, rf.material.damping).map_err(invalid)?;
+            (data.material_fingerprint.clone(), rf.external_field, &rf.demag_realization,
+             &rf.air_box_config, &rf.exchange_bc)
+        }
+        BackendPlanIR::Fem(fem) if fem.mesh.quadratic_geometry.is_some()
+            && (fem.ms_element_field.is_some() || fem.a_element_field.is_some()) => {
+            if fem.relaxation.as_ref().is_none_or(|control|
+                control.algorithm != fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb)
+                || fem.mfem_device_string.as_deref() != Some("cpu")
+                || fem.precision != fullmag_ir::ExecutionPrecision::Double
+            {
+                return Err(invalid("Mapped DG0 handoff requires a double-precision CPU PG-BB producer".into()));
+            }
+            let data = fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(fem)
+                .map_err(invalid)?;
+            (data.material_fingerprint, fem.external_field, &fem.demag_realization,
+             &fem.air_box_config, &fem.exchange_bc)
+        }
+        _ => return Ok(()),
+    };
+    layout["mapped_dg0_equilibrium"] = serde_json::json!({
+        "producer": "fem_cpu_pg_bb_v1",
+        "material_fingerprint": identity,
+        "external_field": field,
+        "demag_realization": demag,
+        "air_box_config": air,
+        "exchange_bc": exchange,
+    });
+    Ok(())
+}
+
 pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Value {
     match &plan.backend_plan {
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(inspection) => {
@@ -7312,22 +7361,29 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             }
             layout
         }
-        BackendPlanIR::Fem(fem) if fem.is_p2_magnetization() => {
-            p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
-                .unwrap_or_else(|error| serde_json::json!({
-                    "backend": "fem", "fe_order": 2, "layout_error": error.message
-                }))
+        BackendPlanIR::Fem(fem) => {
+            let mut layout = if fem.is_p2_magnetization() {
+                p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
+                    .unwrap_or_else(|error| serde_json::json!({
+                        "backend": "fem", "fe_order": 2, "layout_error": error.message
+                    }))
+            } else {
+                serde_json::json!({
+                    "backend": "fem",
+                    "mesh_name": fem.mesh.mesh_name,
+                    "mesh_source": fem.mesh_source,
+                    "fe_order": fem.fe_order,
+                    "hmax": fem.hmax,
+                    "topology_fingerprint": fem.mesh.topology_fingerprint_v6(),
+                    "n_nodes": fem.mesh.nodes.len(),
+                    "n_elements": fem.mesh.cell_count(),
+                })
+            };
+            if let Err(error) = bind_mapped_dg0_layout(&plan.backend_plan, &mut layout) {
+                layout["layout_error"] = serde_json::json!(error.message);
+            }
+            layout
         }
-        BackendPlanIR::Fem(fem) => serde_json::json!({
-            "backend": "fem",
-            "mesh_name": fem.mesh.mesh_name,
-            "mesh_source": fem.mesh_source,
-            "fe_order": fem.fe_order,
-            "hmax": fem.hmax,
-            "topology_fingerprint": fem.mesh.topology_fingerprint_v6(),
-            "n_nodes": fem.mesh.nodes.len(),
-            "n_elements": fem.mesh.cell_count(),
-        }),
         BackendPlanIR::FemEigen(fem) => serde_json::json!({
             "backend": "fem_eigen",
             "mesh_name": fem.mesh.mesh_name,
@@ -9914,6 +9970,7 @@ mod tests {
                 mesh_name: "unit_tet".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "unit_tet".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -10172,6 +10229,7 @@ mod tests {
                 mesh_name: "unit_tet".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "unit_tet".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -14368,6 +14426,7 @@ mod tests {
     #[test]
     fn periodic_certificate_identity_rejects_stale_topology_fingerprint() {
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "identity-test".to_string(),
             nodes: Vec::new(),
             cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -14606,6 +14665,7 @@ mod tests {
             common,
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
+                    dg0_material: None,
                     mesh_build_report: None,
                     mesh_name: fem.mesh_name,
                     mesh_source: fem.mesh_source,
@@ -14760,6 +14820,7 @@ mod tests {
             common,
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
+                    dg0_material: None,
                     mesh_build_report: None,
                     mesh_name: fem.mesh_name,
                     mesh_source: fem.mesh_source,
@@ -15802,6 +15863,7 @@ mod tests {
         };
 
         let mut mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "yig_ggg_bilayer_test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -16019,6 +16081,7 @@ mod tests {
             common,
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
+                    dg0_material: None,
                     mesh_build_report: None,
                     mesh_name: mesh.mesh_name.clone(),
                     mesh_source: None,

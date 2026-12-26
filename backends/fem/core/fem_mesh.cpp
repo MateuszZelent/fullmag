@@ -422,6 +422,18 @@ bool validate_mesh_topology(
         error = "FEM mesh periodic_boundary_pair_markers length must be even";
         return false;
     }
+    if (mesh.geometry_edges != nullptr || mesh.geometry_edges_len != 0u ||
+        mesh.geometry_points_m != nullptr || mesh.geometry_points_m_len != 0u) {
+        const uint64_t edge_count = mesh.geometry_edges_len / 2u;
+        if (!mesh.geometry_edges || !mesh.geometry_points_m || edge_count == 0u ||
+            edge_count > 6u * mesh.cell_types_len ||
+            edge_count + node_count_u64 > std::numeric_limits<int>::max() / 3u ||
+            mesh.geometry_edges_len != 2u * edge_count ||
+            mesh.geometry_points_m_len != 3u * edge_count) {
+            error = "FEM quadratic geometry requires bounded vertex pairs and xyz points (2E, 3E)";
+            return false;
+        }
+    }
     const uint32_t node_count = static_cast<uint32_t>(node_count_u64);
     return validate_csr(mesh.cell_types, mesh.cell_types_len, mesh.cell_offsets, mesh.cell_offsets_len,
                mesh.cell_nodes, mesh.cell_nodes_len, mesh.cell_global_ordinals, mesh.cell_global_ordinals_len,
@@ -469,6 +481,8 @@ bool import_mesh_descriptor(
     candidate.n_elements = static_cast<uint32_t>(descriptor.cell_types_len);
     candidate.n_boundary_faces = static_cast<uint32_t>(descriptor.facet_types_len);
     copy_span(candidate.nodes_xyz, descriptor.nodes_xyz, descriptor.nodes_xyz_len);
+    copy_span(candidate.geometry_edges, descriptor.geometry_edges, descriptor.geometry_edges_len);
+    copy_span(candidate.geometry_points_m, descriptor.geometry_points_m, descriptor.geometry_points_m_len);
     copy_span(candidate.cell_types, descriptor.cell_types, descriptor.cell_types_len);
     copy_span(candidate.cell_offsets, descriptor.cell_offsets, descriptor.cell_offsets_len);
     copy_span(candidate.cell_nodes, descriptor.cell_nodes, descriptor.cell_nodes_len);
@@ -487,6 +501,9 @@ bool import_mesh_descriptor(
     copy_span(candidate.periodic_boundary_pair_markers,
         descriptor.periodic_boundary_pair_markers,
         descriptor.periodic_boundary_pair_markers_len);
+    if (!validate_quadratic_geometry(candidate, error)) {
+        return false;
+    }
     mesh = std::move(candidate);
     return true;
 }
@@ -1180,7 +1197,24 @@ bool validate_mixed_body_certificate_v3(
     return true;
 }
 
-bool initialize_mesh_plan_fields(
+bool require_linear_solver_geometry(const fullmag_fem_mesh_desc &mesh, std::string &error)
+{
+    // Do not access optional tails until the wire prefix is known to match.
+    if (mesh.abi_version != FULLMAG_FEM_MESH_DESC_ABI_VERSION ||
+        mesh.struct_size != sizeof(mesh)) {
+        error = "FEM mesh ABI version or struct_size mismatch";
+        return false;
+    }
+    if (mesh.geometry_edges || mesh.geometry_edges_len ||
+        mesh.geometry_points_m || mesh.geometry_points_m_len) {
+        error = "FEM quadratic geometry requires a versioned CPU magnetic plan. "
+                "The requested solver has no qualified curved-element operators.";
+        return false;
+    }
+    return true;
+}
+
+static bool import_solver_mesh(
     Context &ctx,
     const fullmag_fem_mesh_desc &mesh,
     std::string &error)
@@ -1213,6 +1247,43 @@ bool initialize_mesh_plan_fields(
     return true;
 }
 
+bool initialize_mesh_plan_fields(
+    Context &ctx,
+    const fullmag_fem_mesh_desc &mesh,
+    std::string &error)
+{
+    if (!require_linear_solver_geometry(mesh, error)) return false;
+    return import_solver_mesh(ctx, mesh, error);
+}
+
+// Called only after initialize_base_plan_fields has checked the ABI, lane and material.
+bool initialize_magnetic_mesh_plan_fields(
+    Context &ctx,
+    const fullmag_fem_plan_desc &plan,
+    const uint32_t *canonical_boundary_marker,
+    std::string &error)
+{
+    const auto &mesh = plan.mesh;
+    if (!mesh.geometry_edges && !mesh.geometry_edges_len &&
+        !mesh.geometry_points_m && !mesh.geometry_points_m_len) {
+        return initialize_mesh_plan_fields(ctx, mesh, error);
+    }
+    if (!canonical_boundary_marker || *canonical_boundary_marker == 0u ||
+        !mesh.facet_types_len || mesh.facet_markers_len != mesh.facet_types_len ||
+        mesh.cell_markers_len != mesh.cell_types_len) {
+        error = "Mapped CPU requires explicit cell markers and the canonical Poisson boundary "
+                "of a versioned magnetic plan. fallback=none";
+        return false;
+    }
+    if (!import_solver_mesh(ctx, mesh, error)) return false;
+    if (std::find(ctx.mesh.cell_markers.begin(), ctx.mesh.cell_markers.end(), 0u) ==
+        ctx.mesh.cell_markers.end()) {
+        error = "Mapped CPU requires air (marker 0) in the shared Poisson domain. fallback=none";
+        return false;
+    }
+    return true;
+}
+
 bool validate_supported_physics_topology(
     const Context &ctx,
     const fullmag_fem_plan_desc &plan,
@@ -1224,7 +1295,8 @@ bool validate_supported_physics_topology(
         std::all_of(
             ctx.mesh.facet_types.begin(), ctx.mesh.facet_types.end(),
             [](uint32_t type) { return type == FULLMAG_FEM_FACET_TRI3; });
-    if (plan.fe_order == 2u) {
+    const bool mapped = !ctx.mesh.geometry_edges.empty();
+    if (plan.fe_order == 2u || mapped) {
         if (!tetrahedral || !ctx.mesh.periodic_node_pairs.empty() ||
             !ctx.mesh.periodic_boundary_pair_markers.empty() ||
             std::find(ctx.mesh.facet_roles.begin(), ctx.mesh.facet_roles.end(),
@@ -1232,14 +1304,20 @@ bool validate_supported_physics_topology(
             !ctx.mesh.scalar_potential_tie_pairs.empty() ||
             !ctx.mesh.non_magnetic_solid_markers.empty() ||
             is_elastic_only_plan(plan, ctx.dmi.rotated_interfacial_enabled)) {
-            error = "P2 magnetization requires a nonperiodic magnetic Tet4 mesh with Tri3 facets";
+            error = mapped
+                ? "Mapped CPU requires a nonperiodic magnetic Tet4 mesh with Tri3 facets"
+                : "P2 magnetization requires a nonperiodic magnetic Tet4 mesh with Tri3 facets";
             return false;
         }
+        const bool cellwise = mapped && plan.ms_element_field_len == ctx.mesh.n_elements &&
+            plan.a_element_field_len == ctx.mesh.n_elements;
         uint32_t magnetic_marker = 0u;
         for (const uint32_t marker : ctx.mesh.cell_markers) {
             if (marker == 0u) continue;
-            if (magnetic_marker != 0u && marker != magnetic_marker) {
-                error = "P2 magnetization requires a single magnetic body marker";
+            if (!cellwise && magnetic_marker != 0u && marker != magnetic_marker) {
+                error = mapped
+                    ? "Mapped CPU requires a single magnetic body marker"
+                    : "P2 magnetization requires a single magnetic body marker";
                 return false;
             }
             magnetic_marker = marker;
@@ -1897,7 +1975,7 @@ bool validate_periodic_scalar_field_classes(
     return true;
 }
 
-void compute_node_volumes(Context &ctx) {
+bool compute_node_volumes(Context &ctx, std::string *failure) {
     if (std::any_of(
             ctx.mesh.cell_types.begin(),
             ctx.mesh.cell_types.end(),
@@ -1906,7 +1984,7 @@ void compute_node_volumes(Context &ctx) {
         // rule. Mixed P1 waits for the generic MFEM magnetic mass row sums,
         // which synchronize this view after operator assembly.
         ctx.mesh.node_volumes.clear();
-        return;
+        return true;
     }
     const size_t n = static_cast<size_t>(ctx.mesh.n_nodes);
     ctx.mesh.node_volumes.assign(n, 0.0);
@@ -1918,6 +1996,21 @@ void compute_node_volumes(Context &ctx) {
         }
         const uint32_t start = ctx.mesh.cell_offsets[static_cast<size_t>(elem)];
         const uint32_t end = ctx.mesh.cell_offsets[static_cast<size_t>(elem) + 1u];
+        if (!ctx.mesh.geometry_edges.empty()) {
+            // Startup P1 weights are needed before MFEM publishes its row sums.
+            std::array<double, 16> mass;
+            std::string error;
+            if (!quadratic_tet_p1_mass(ctx.mesh, elem, mass, error)) {
+                ctx.mesh.node_volumes.clear();
+                if (failure) *failure = "P1 startup mass at element " + std::to_string(elem) + ": " + error;
+                return false;
+            }
+            for (int i = 0; i < 4; ++i) {
+                double &w = ctx.mesh.node_volumes[ctx.mesh.cell_nodes[start+i]];
+                for (int j = 0; j < 4; ++j) w += mass[4*i+j];
+            }
+            continue;
+        }
         std::vector<std::array<double, 3>> coordinates;
         coordinates.reserve(end - start);
         for (uint32_t cursor = start; cursor < end; ++cursor) {
@@ -1931,6 +2024,7 @@ void compute_node_volumes(Context &ctx) {
             ctx.mesh.node_volumes[ctx.mesh.cell_nodes[cursor]] += nodal_share;
         }
     }
+    return true;
 }
 
 } // namespace fullmag::fem

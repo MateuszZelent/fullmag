@@ -47,6 +47,7 @@ import type {
   Viewport3DTopologyRenderModel,
 } from "../viewport3dRenderModel";
 import { FULL_VIEWPORT_3D_TARGET_ID } from "../viewport3dRenderModel";
+import { quadraticFallbackFacet, quadraticDisplayColors, quadraticDisplayTopology } from "../viewport3dQuadraticDisplay";
 import {
   applyScalarSurfaceMaterialPolicy,
   canApplyScalarShaderColorBuffer,
@@ -99,7 +100,7 @@ export function FallbackTopologyMeshLayer({
   meshQualityColors,
   onSelectDomain,
   onSelectPart,
-  topologyModel,
+  topologyModel: cornerModel,
   tracker,
   vectorStyle,
 }: {
@@ -132,6 +133,7 @@ export function FallbackTopologyMeshLayer({
   );
   useEffect(() => () => topologyUploadManager.dispose(), [topologyUploadManager]);
 
+  const topologyModel = quadraticDisplayTopology(cornerModel);
   const topologyRevision = topologyModel?.meshRevision ?? null;
   const createSurfaceGeometry = useCallback(() => {
     if (!topologyModel) return null;
@@ -224,20 +226,24 @@ export function FallbackTopologyMeshLayer({
     fieldModel,
     partId: FULL_VIEWPORT_3D_TARGET_ID,
   });
-  const effectiveScalarColors = meshQualityColors ?? scalarColors;
+  const effectiveScalarColors = useMemo(
+    () => quadraticDisplayColors(topologyModel, meshQualityColors ?? scalarColors),
+    [meshQualityColors, scalarColors, topologyModel],
+  );
+  const surfaceVertexCount = (topologyModel?.positions.length ?? 0) / 3;
   const vertexColorsEnabled =
     Boolean(meshQualityColors) ||
     (fieldColorLayersEnabled && shaderUsesVertexColors(renderSettings));
   const canUseVertexScalarColors = canApplyVertexScalarColorBuffer(
     effectiveScalarColors,
-    topologyModel?.nodeCount ?? 0,
+    surfaceVertexCount,
   );
   const shaderScalarColorsEnabled =
     !meshQualityColors &&
     vertexColorsEnabled &&
     canApplyScalarShaderColorBuffer(
       effectiveScalarColors,
-      topologyModel?.nodeCount ?? 0,
+      surfaceVertexCount,
     ) &&
     !canUseVertexScalarColors;
   const visibleShaderScalarColorsUpload = useViewport3DScalarShaderColorUpload({
@@ -256,8 +262,8 @@ export function FallbackTopologyMeshLayer({
     tracker,
     uploadKey:
       effectiveScalarColors?.buildKey ??
-      `fallback-surface-shader-values:${topologyModel?.nodeCount ?? 0}`,
-    vertexCount: topologyModel?.nodeCount ?? 0,
+      `fallback-surface-shader-values:${surfaceVertexCount}`,
+    vertexCount: surfaceVertexCount,
   });
   const visibleShaderScalarColors = visibleShaderScalarColorsUpload.buffer;
   const visibleScalarColorsUpload = useViewport3DScalarColorUpload({
@@ -277,9 +283,9 @@ export function FallbackTopologyMeshLayer({
     tracker,
     uploadKey:
       effectiveScalarColors?.buildKey ??
-      `fallback-surface-colors:${topologyModel?.nodeCount ?? 0}`,
+      `fallback-surface-colors:${surfaceVertexCount}`,
     vertexColorsEnabled,
-    vertexCount: topologyModel?.nodeCount ?? 0,
+    vertexCount: surfaceVertexCount,
   });
   const visibleScalarColors = visibleScalarColorsUpload.buffer;
 
@@ -301,7 +307,7 @@ export function FallbackTopologyMeshLayer({
     ? !confirmedChoice.shader ? retainedSurfaceBuffer : null
     : visibleScalarColors;
   const hasScalarColors = vertexColorsEnabled && (colorScopeKey
-    ? canApplyVertexScalarColorBuffer(vertexSurfaceBuffer, topologyModel?.nodeCount ?? 0)
+    ? canApplyVertexScalarColorBuffer(vertexSurfaceBuffer, surfaceVertexCount)
     : canUseVertexScalarColors && visibleScalarColors === effectiveScalarColors);
   const { trim, dynamicCameraPeel: peel } = useViewport3DTrimAndPeelState();
   const fallbackTrimApply = trim.mode !== "off";
@@ -409,7 +415,7 @@ export function FallbackTopologyMeshLayer({
     event.stopPropagation();
     const partSelection = resolveFemPartSelectionByBoundaryFace(
       femDomain,
-      event.faceIndex,
+      quadraticFallbackFacet(cornerModel, event.faceIndex),
     );
     if (partSelection) {
       onSelectPart(partSelection);

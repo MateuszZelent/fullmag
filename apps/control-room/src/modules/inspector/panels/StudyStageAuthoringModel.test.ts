@@ -4,6 +4,8 @@ import { toEigenmodesStudyStageDraft } from "../inspectors/study/stages/spectral
 import {
   buildEigenmodesStageNotices,
   buildHydratedEigenmodesBaseline,
+  createFallbackFrequencyResponseBaseline,
+  toFrequencyResponseStudyStageDraft,
   createFallbackEigenmodesBaseline,
   deriveEigenmodesFieldPatch,
 } from "../inspectors/study/stages/spectralStageModels";
@@ -18,6 +20,52 @@ import {
   studyStageDraftToSceneStage,
   validateStudyStageDraft,
 } from "./StudyStageAuthoringModel";
+
+describe("frequency response preconditioner", () => {
+  it.each(["auto", "block_jacobi", "none", "bernstein_two_level"])(
+    "preserves and edits the %s request independently of the method and restart",
+    (choice) => {
+      const loaded = createStudyStageDraft({
+        kind: "frequency_response", entrypoint_kind: "pipeline_frequency_response",
+        frequency_solver_method: "auto", frequency_solver_preconditioner: choice,
+        frequency_solver_restart_iterations: 64, frequency_values_hz: [14.263e9],
+      }, 0);
+      expect(loaded.solverPreconditioner).toBe(choice);
+      const stage = studyStageDraftToSceneStage(loaded);
+      expect(stage).toMatchObject({
+        frequency_solver_method: "auto", frequency_solver_preconditioner: choice,
+        solver_preconditioner: choice, frequency_solver_restart_iterations: 64,
+      });
+      const edited = toFrequencyResponseStudyStageDraft({
+        ...createFallbackFrequencyResponseBaseline(loaded.stageId),
+        solverPreconditioner: "bernstein_two_level",
+      }, loaded);
+      expect(studyStageDraftToSceneStage(edited)).toMatchObject({
+        frequency_solver_preconditioner: "bernstein_two_level", frequency_solver_restart_iterations: 64,
+      });
+      const removed = studyStageDraftToSceneStage({ ...edited, solverPreconditioner: "" });
+      expect(removed).not.toHaveProperty("frequency_solver_preconditioner");
+      expect(removed).not.toHaveProperty("solver_preconditioner");
+    },
+  );
+
+  it("reports incompatible two-level requests without silently changing them", () => {
+    const draft = {
+      ...createDefaultStudyStageDraft("frequency_response", 0),
+      includeDemag: true, solverPreconditioner: "bernstein_two_level", frequenciesHz: "14.263GHz",
+      magnetostaticBc: "open", bc: "free", solverMethod: "auto",
+    };
+    const errors = (value: typeof draft, device = "cpu") =>
+      validateStudyStageDraft(value, { backend: "fem", device, mode: "strict", precision: "double" })
+        .filter(issue => issue.message.includes("Bernstein"));
+    expect(errors(draft)).toHaveLength(0);
+    expect(errors(draft, "gpu")).not.toHaveLength(0);
+    expect(errors({ ...draft, bc: "{" })).not.toHaveLength(0);
+    expect(errors({ ...draft, includeDemag: false })).not.toHaveLength(0);
+    expect(errors({ ...draft, solverMethod: "schur_reduced" })).not.toHaveLength(0);
+    expect(errors({ ...draft, frequenciesHz: "1GHz, 2GHz" })).not.toHaveLength(0);
+  });
+});
 
 function activeLaneSnapshot({
   device,

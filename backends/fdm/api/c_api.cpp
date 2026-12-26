@@ -1543,6 +1543,27 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             "fdm_boundary_correction_t1_unqualified: T1 boundary-corrected exchange is not consistent with the planner's boundary distances (note 0400, T1 consistency); use boundary_correction=volume or none";
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
+    // T0 is volume-weighted FFT only (note 0550). Reject stale plans
+    // before device selection, memory estimation or any upload. Old empty
+    // vectors may have non-null data pointers, so check the flag and sizes.
+    if (plan->has_demag_boundary_corr != 0 || plan->demag_corr_target_count != 0 ||
+        plan->demag_corr_stencil_size != 0) {
+        ctx->last_error =
+            "fdm_sparse_demag_unqualified: rebuild the plan; T0 uses only volume-weighted FFT sources";
+        return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+    }
+    if (plan->boundary_correction == FULLMAG_FDM_BOUNDARY_VOLUME) {
+        uint64_t count = 0;
+        if (!checked_grid_cell_count(plan->grid, count) || count == 0 ||
+            !plan->volume_fraction || plan->volume_fraction_len != count ||
+            !plan->face_link_xp || !plan->face_link_xm ||
+            !plan->face_link_yp || !plan->face_link_ym ||
+            !plan->face_link_zp || !plan->face_link_zm) {
+            ctx->last_error =
+                "fdm_boundary_geometry_invalid: T0 requires one volume fraction and six face links per cell";
+            return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+        }
+    }
     if (plan->enable_demag != 0 && plan->demag_kernel_spectrum_len == 0) {
         ctx->last_error =
             "FDM CUDA demag requires validated Newell tensor spectra; automatic native spectrum construction is unavailable";
@@ -2279,23 +2300,6 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
                 ctx->cell_count))
         {
             return reinterpret_cast<fullmag_fdm_backend *>(ctx);
-        }
-
-        // Sparse demag boundary correction tensors
-        if (plan->has_demag_boundary_corr
-            && plan->demag_corr_target_idx != nullptr
-            && plan->demag_corr_target_count > 0)
-        {
-            if (!context_upload_demag_boundary_corr(
-                    *ctx,
-                    plan->demag_corr_target_idx,
-                    plan->demag_corr_source_idx,
-                    plan->demag_corr_tensor,
-                    plan->demag_corr_target_count,
-                    plan->demag_corr_stencil_size))
-            {
-                return reinterpret_cast<fullmag_fdm_backend *>(ctx);
-            }
         }
     }
 

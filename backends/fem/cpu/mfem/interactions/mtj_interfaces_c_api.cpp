@@ -95,6 +95,10 @@ fullmag_fem_mesh_desc mesh_desc_from_context(const Context &ctx)
         m.periodic_boundary_pair_markers.empty() ? nullptr : m.periodic_boundary_pair_markers.data();
     desc.periodic_boundary_pair_markers_len =
         static_cast<uint64_t>(m.periodic_boundary_pair_markers.size());
+    desc.geometry_edges = m.geometry_edges.empty() ? nullptr : m.geometry_edges.data();
+    desc.geometry_edges_len = m.geometry_edges.size();
+    desc.geometry_points_m = m.geometry_points_m.empty() ? nullptr : m.geometry_points_m.data();
+    desc.geometry_points_m_len = m.geometry_points_m.size();
     return desc;
 }
 
@@ -418,6 +422,9 @@ static int configure_mtj_interfaces_impl(
     const double *iec_j1_j_per_m2,
     const double *iec_j2_j_per_m2)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_mtj_configure_interfaces_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;

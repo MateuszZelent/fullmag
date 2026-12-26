@@ -116,6 +116,8 @@ export interface Viewport3DTopologyPartRenderModel<
   edgeIndices: Uint32Array | null;
   fullNodeSelection: Viewport3DNodeSelection;
   part: TPart;
+  /** Present only on tessellated display parts. Picking and FMVP use this source. */
+  cornerPart?: Viewport3DTopologyPartRenderModel<TPart>;
   surfaceIndices: Uint32Array | null;
   surfaceTriangleCellTypes?: Uint32Array | null;
   surfaceTriangleFacetIndices?: Uint32Array | null;
@@ -137,7 +139,8 @@ export interface Viewport3DTopologyRenderModel<
   meshGenerationId: string | null;
   meshRevision: number | string | null;
   meshTopologyHash: string | null;
-  sectionCells?: Pick<DecodedTopology, "cellOffsets" | "cellTypes" | "cellNodes" | "indices" | "elementMarkers" | "cellMarkers">;
+  quadraticGeometry?: DecodedTopology["quadraticGeometry"];
+  sectionCells?: Pick<DecodedTopology, "cellOffsets" | "cellTypes" | "cellNodes" | "indices" | "elementMarkers" | "cellMarkers" | "facetNodes">;
   nodeCount: number;
   positions: Float32Array;
 }
@@ -727,6 +730,7 @@ export function buildViewport3DTopologyRenderModel<
     meshTopologyHash: meshIdentity.meshTopologyHash ?? null,
     nodeCount: topology.nodeCount,
     positions: buildTopologyPositions(topology),
+    quadraticGeometry: topology.quadraticGeometry,
     sectionCells: topology,
   };
 }
@@ -2978,16 +2982,14 @@ export function resolveTopologyBounds(
   const min: [number, number, number] = [Infinity, Infinity, Infinity];
   const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
 
-  for (let index = 0; index < topology.positions.length; index += 3) {
-    const x = topology.positions[index] ?? 0;
-    const y = topology.positions[index + 1] ?? 0;
-    const z = topology.positions[index + 2] ?? 0;
-    min[0] = Math.min(min[0], x);
-    min[1] = Math.min(min[1], y);
-    min[2] = Math.min(min[2], z);
-    max[0] = Math.max(max[0], x);
-    max[1] = Math.max(max[1], y);
-    max[2] = Math.max(max[2], z);
+  for (const positions of [topology.positions, topology.quadraticGeometry?.pointsM]) {
+    if (!positions) continue;
+    for (let i = 0; i < positions.length; i += 3) {
+      for (let axis = 0; axis < 3; axis++) {
+        min[axis] = Math.min(min[axis], positions[i + axis]);
+        max[axis] = Math.max(max[axis], positions[i + axis]);
+      }
+    }
   }
 
   return boundsFromMinMax(min, max);

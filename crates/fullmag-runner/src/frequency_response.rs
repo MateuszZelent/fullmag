@@ -6,6 +6,7 @@ mod p2_tests;
 #[cfg(all(test, feature = "fem-gpu"))]
 mod rf_observables_tests;
 mod accepted_input;
+pub(crate) use accepted_input::mapped_dg0_handoff_sha256;
 pub use accepted_input::{FrequencyResponseInputDescriptor, frequency_response_input_descriptor};
 mod accepted_artifacts;
 pub use accepted_artifacts::{
@@ -82,6 +83,8 @@ const ABI_PRECONDITIONER_DEMAG_COARSE: u32 = 3;
 const ABI_PRECONDITIONER_BLOCK_JACOBI: u32 = 4;
 #[cfg(any(feature = "fem-gpu", test))]
 const ABI_PRECONDITIONER_NONE: u32 = 5;
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_PRECONDITIONER_BERNSTEIN_TWO_LEVEL: u32 = 6;
 
 #[cfg(any(feature = "fem-gpu", test))]
 const ABI_GPU_DEMAG_MODE_DEVICE: u32 = 1;
@@ -104,6 +107,8 @@ const _: () = {
             == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI
     );
     assert!(ABI_PRECONDITIONER_NONE == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE);
+    assert!(ABI_PRECONDITIONER_BERNSTEIN_TWO_LEVEL
+        == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL);
     assert!(ABI_GPU_DEMAG_MODE_DEVICE == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE);
     assert!(
         ABI_GPU_DEMAG_MODE_HYBRID_CPU_POISSON
@@ -137,6 +142,9 @@ fn frequency_response_preconditioner_abi_code(
             ABI_PRECONDITIONER_BLOCK_JACOBI
         }
         fullmag_ir::FrequencyResponsePreconditionerIR::None => ABI_PRECONDITIONER_NONE,
+        fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel => {
+            ABI_PRECONDITIONER_BERNSTEIN_TWO_LEVEL
+        }
     }
 }
 
@@ -230,6 +238,7 @@ fn frequency_response_preconditioner_name(
         fullmag_ir::FrequencyResponsePreconditionerIR::DemagCoarse => "demag_coarse",
         fullmag_ir::FrequencyResponsePreconditionerIR::BlockJacobi => "block_jacobi",
         fullmag_ir::FrequencyResponsePreconditionerIR::None => "none",
+        fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel => "bernstein_two_level",
     }
 }
 
@@ -274,6 +283,54 @@ fn resolved_frequency_response_solver_method_name(
     }
 }
 
+fn requests_bernstein_two_level(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> bool {
+    plan.solver_policy.as_ref().and_then(|p| p.preconditioner)
+        == Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel)
+}
+
+// Run before the coupled/periodic/GPU dispatch too. The full mapped-P2
+// validation (material, mask, Q2 Jacobians and equilibrium) remains mandatory.
+fn bernstein_two_level_rejection(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    resolved_use_gpu: Option<bool>,
+) -> Option<String> {
+    if !requests_bernstein_two_level(plan) {
+        return None;
+    }
+    let reason = if plan.solver_policy.as_ref().and_then(|p| p.method)
+        .is_some_and(|m| m != fullmag_ir::FrequencyResponseSolverMethodIR::Auto)
+    {
+        "requires solver_method=auto for production_cpu_host_gmres"
+    } else if plan.fe_order != 2 || plan.mesh.quadratic_geometry.is_none() {
+        "requires Bernstein P2 magnetization and Q2 Tet4 geometry"
+    } else if plan.requested_device != fullmag_ir::ExecutionDevice::Cpu
+        || resolved_use_gpu == Some(true) || plan.precision != fullmag_ir::ExecutionPrecision::Double
+        || !cfg!(feature = "fem-gpu")
+    {
+        "requires explicit double-precision native FEM CPU"
+    } else if !matches!(plan.frequencies_hz.values_hz.as_slice(), [f] if f.is_finite() && *f > 0.) {
+        "requires one positive finite frequency"
+    } else if !plan.magnetostatic_bc.is_open() || !plan.enable_demag || !plan.operator.include_demag
+        || !plan.demag_realization.is_some_and(|d| d.is_poisson())
+        || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+        || !plan.periodic_constraint_sets.is_empty()
+    {
+        "requires shared air and open, nonperiodic Poisson magnetostatics"
+    } else if !plan.enable_exchange || plan.external_field.is_none()
+        || plan.operator.kind != fullmag_ir::EigenOperatorIR::LinearizedLlg
+        || plan.include_mechanics || plan.mechanical_plan.is_some()
+        || plan.equilibrium_mechanics.is_some() || plan.mechanical_damping_policy.is_some()
+        || plan.excitation.spatial_profile.is_some()
+        || (plan.dg0_material.is_none() && (!plan.material.exchange_stiffness.is_finite()
+            || plan.material.exchange_stiffness <= 0.))
+    {
+        "requires linearized LLG, exchange, uniform field and drive without mechanics"
+    } else {
+        return None;
+    };
+    Some(format!("solver_preconditioner=bernstein_two_level {reason}. fallback=none"))
+}
+
 fn frequency_response_solver_method_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<String> {
@@ -284,6 +341,9 @@ fn frequency_response_solver_method_rejection_reason_for_device(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     resolved_use_gpu: Option<bool>,
 ) -> Option<String> {
+    if let Some(reason) = bernstein_two_level_rejection(plan, resolved_use_gpu) {
+        return Some(reason);
+    }
     let Some(method) = plan.solver_policy.as_ref().and_then(|policy| policy.method) else {
         return None;
     };
@@ -372,6 +432,9 @@ pub(crate) fn execute_fem_frequency_response_validation_with_context(
 pub fn validate_accepted_frequency_response_physics(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Result<(), RunError> {
+    if let Some(message) = bernstein_two_level_rejection(plan, None) {
+        return Err(RunError { message });
+    }
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
         return Err(RunError {
             message: "accepted_coupled_driven_artifacts_unsupported: the accepted FEM worker publishes magnetic FMR artifacts; execute the coupled frequency response with the native study runner".into(),
@@ -567,6 +630,11 @@ fn materialize_frequency_response_equilibrium_plan<'a>(
             message: "FEM frequency response requested equilibrium='relax', but no converged relaxation stage handoff was materialized; refusing to linearize around unrelaxed initial_magnetization".to_string(),
         }),
         fullmag_ir::EquilibriumSourceIR::Artifact { path } => {
+            if plan.mesh.quadratic_geometry.is_some() {
+                return Err(RunError {
+                    message: "Raw equilibrium artifacts do not bind quadratic geometry. Use a layout-verified study handoff.".into(),
+                });
+            }
             let expected_nodes = plan.mesh.nodes.len();
             let max_bytes = (expected_nodes as u64)
                 .saturating_mul(128)
@@ -629,6 +697,95 @@ fn materialize_frequency_response_equilibrium_plan<'a>(
     }
 }
 
+/// All DG0 assembly and execution use the same material expansion and
+/// independently verified control order. This does not start a solve.
+fn validate_dg0_response_input(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    resolved_use_gpu: Option<bool>,
+) -> Result<(), RunError> {
+    let invalid = |message: &str| RunError {
+        message: format!("Mapped DG0 RF: {message}. fallback=none"),
+    };
+    let data = plan.dg0_material.as_ref().ok_or_else(|| invalid("missing cell material"))?;
+    if plan.requested_device != fullmag_ir::ExecutionDevice::Cpu || resolved_use_gpu == Some(true)
+        || plan.precision != fullmag_ir::ExecutionPrecision::Double
+        || plan.equilibrium_mechanics.is_some() || plan.mechanical_damping_policy.is_some()
+        || plan.operator.kind != fullmag_ir::EigenOperatorIR::LinearizedLlg
+        || !plan.enable_exchange || !plan.enable_demag || !plan.operator.include_demag
+        || plan.external_field.is_none_or(|b| b.iter().any(|v| !v.is_finite()))
+        || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+        || !plan.demag_realization.is_some_and(|d| d.is_poisson())
+        || !plan.mesh.element_markers.contains(&0) || data.regions.len() < 2
+        || !matches!(plan.equilibrium, fullmag_ir::EquilibriumSourceIR::Provided)
+        || plan.equilibrium_provenance.is_some()
+        || !matches!(plan.damping_policy, fullmag_ir::EigenDampingPolicyIR::Include)
+        || !plan.material.damping.is_finite() || plan.material.damping <= 0.
+        || !plan.gyromagnetic_ratio.is_finite() || plan.gyromagnetic_ratio <= 0.
+        || !plan.hmax.is_finite() || plan.hmax <= 0.
+    {
+        return Err(invalid("requires CPU linearized LLG, a PG-BB handoff, positive damping, exchange, constant field, multiple materials and shared airbox Poisson"));
+    }
+    if let Some(reason) = production_cpu_frequency_response_rejection_reason(plan) {
+        return Err(invalid(reason));
+    }
+    if let Some(reason) = frequency_response_solver_method_rejection_reason_for_device(plan, Some(false)) {
+        return Err(invalid(&reason));
+    }
+    let h = plan.excitation.field_au_per_m;
+    if plan.excitation.spatial_profile.is_some() || !plan.excitation.phase_rad.is_finite()
+        || !dot3(h,h).is_finite() || dot3(h,h) <= 0.
+        || plan.frequencies_hz.values_hz.is_empty()
+        || plan.frequencies_hz.values_hz.iter().any(|&v| !v.is_finite() || v <= 0.)
+    {
+        return Err(invalid("requires a finite uniform drive and positive frequencies"));
+    }
+    let digest = mapped_dg0_handoff_sha256(plan)?;
+    if data.handoff_sha256.as_ref() != Some(&digest) {
+        return Err(invalid("missing or stale layout-verified PG-BB equilibrium, field or material"));
+    }
+    Ok(())
+}
+
+fn validate_mapped_response_scope(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    resolved_use_gpu: Option<bool>,
+) -> Result<(), RunError> {
+    if plan.dg0_material.is_some() {
+        validate_dg0_response_input(plan, resolved_use_gpu)?;
+        // Keep public execution closed until the complete native P1/P2
+        // field, phase and absorption qualification has a recorded pass.
+        // The native test and the provider independently validate inputs.
+        return Err(RunError {
+            message: "DG0 RF requires a qualified two-material equilibrium and driven-response validation. fallback=none".into(),
+        });
+    }
+    if plan.mesh.quadratic_geometry.is_none() {
+        return Ok(());
+    }
+    if plan.requested_device != fullmag_ir::ExecutionDevice::Cpu || resolved_use_gpu == Some(true)
+        || plan.operator.kind != fullmag_ir::EigenOperatorIR::LinearizedLlg
+        || !plan.enable_exchange || !plan.enable_demag || !plan.operator.include_demag
+        || plan.external_field.is_none_or(|b| b.iter().any(|v| !v.is_finite()))
+        || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+        || !plan.demag_realization.is_some_and(|d| d.is_poisson())
+        || !plan.mesh.element_markers.contains(&0)
+    {
+        return Err(RunError {
+            message: "Mapped RF requires explicit CPU linearized LLG, exchange, uniform field and shared-domain Poisson. fallback=none".into(),
+        });
+    }
+    let mut body = plan.mesh.element_markers.iter().copied().filter(|&m| m != 0);
+    if body.next().is_none_or(|first| body.any(|marker| marker != first)) {
+        return Err(RunError {
+            message: "Mapped RF requires a single magnetic body and explicit air. fallback=none".into(),
+        });
+    }
+    if let Some(reason) = production_cpu_frequency_response_rejection_reason(plan) {
+        return Err(RunError { message: format!("{reason}. fallback=none") });
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     outputs: &[fullmag_ir::OutputIR],
@@ -642,7 +799,12 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     let materialized_plan = materialize_frequency_response_equilibrium_plan(plan)?;
     let plan = materialized_plan.as_ref();
     validate_frequency_response_artifact_identity(plan, artifact_identity)?;
-    if plan.fe_order == 2 && !plan.include_mechanics && plan.mechanical_plan.is_none() {
+    if let Some(message) = bernstein_two_level_rejection(plan, resolved_use_gpu) {
+        return Err(RunError { message });
+    }
+    if plan.mesh.quadratic_geometry.is_some() || plan.dg0_material.is_some() {
+        validate_mapped_response_scope(plan, resolved_use_gpu)?;
+    } else if plan.fe_order == 2 && !plan.include_mechanics && plan.mechanical_plan.is_none() {
         if resolved_use_gpu == Some(true) {
             return Err(RunError { message: "P2 RF cannot execute on the selected GPU".into() });
         }
@@ -1688,6 +1850,46 @@ struct NativeFrequencyResponseSolverRuntimeProvenance {
 }
 
 #[cfg(any(feature = "fem-gpu", test))]
+fn verify_bernstein_two_level_provenance(
+    runtime: &mut NativeFrequencyResponseSolverRuntimeProvenance,
+    native_diagnostics: &str,
+    rows: usize,
+    edges: usize,
+) -> Result<(), RunError> {
+    let invalid = || RunError {
+        message: "Missing or inconsistent native proof of bernstein_two_level right GMRES. fallback=none".into(),
+    };
+    let vertices = rows.checked_sub(edges).ok_or_else(invalid)?;
+    let d: serde_json::Value = serde_json::from_str(native_diagnostics).map_err(|_| invalid())?;
+    if vertices < 4 || edges < 6
+        || runtime.resolved_solver_method != "production_cpu_host_gmres"
+        || d["requested_execution_lane"] != "production_cpu"
+        || d["krylov_solver"] != "gmres"
+        || d["requested_solver_preconditioner"] != "bernstein_two_level"
+        || d["krylov_preconditioner_kind"] != "bernstein_p2_p1_gs_right"
+        || d["preconditioning_side"] != "right"
+        || d["krylov_preconditioner_applied"] != true
+        || d["right_preconditioner_apply_count"].as_u64().unwrap_or(0) == 0
+        || d["krylov_preconditioner_setup_status"] != "ok"
+        || d["validation_fallback_used"] != false
+        || d["bernstein_coarse_vertices"].as_u64() != Some(vertices as u64)
+        || d["bernstein_active_edges"].as_u64() != Some(edges as u64)
+    {
+        return Err(invalid());
+    }
+    for key in ["requested_solver_preconditioner", "preconditioning_side",
+                "bernstein_coarse_vertices", "bernstein_active_edges",
+                "krylov_preconditioner_applied", "krylov_preconditioner_setup_status",
+                "right_preconditioner_apply_count"] {
+        runtime.extra_fields.insert(key.to_owned(), d[key].clone());
+    }
+    runtime.extra_fields.insert(
+        "resolved_solver_preconditioner".into(), d["krylov_preconditioner_kind"].clone(),
+    );
+    Ok(())
+}
+
+#[cfg(any(feature = "fem-gpu", test))]
 fn resolve_native_frequency_response_solver_provenance(
     native_diagnostics_json: &str,
     default_resolved_solver_method: &str,
@@ -2168,6 +2370,12 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     on_step: &mut Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
     fem_mesh_generation_id: &Option<String>,
 ) -> Result<ExecutedRun, RunError> {
+    if let Some(message) = bernstein_two_level_rejection(plan, resolved_use_gpu) {
+        return Err(RunError { message });
+    }
+    if plan.dg0_material.is_some() {
+        validate_dg0_response_input(plan, resolved_use_gpu)?;
+    }
     let forced_gpu = plan.requested_device == fullmag_ir::ExecutionDevice::Gpu;
     let requested_gpu = match plan.requested_device {
         fullmag_ir::ExecutionDevice::Gpu => true,
@@ -2233,6 +2441,11 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 message: format!(
                     "FEM frequency response DMI requires a valid first-order tetrahedral magnetic mesh, finite DMI constants, and positive Ms for production {lane} execution"
                 ),
+            });
+        }
+        if requests_bernstein_two_level(plan) {
+            return Err(RunError {
+                message: "Cannot assemble bernstein_two_level. Check the MFEM vertex and edge state, active edge endpoints, Q2 volumes and moments. fallback=none".into(),
             });
         }
         if plan.fe_order == 2 {
@@ -2346,6 +2559,14 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     } else {
         None
     };
+    if plan.dg0_material.is_some() && (demag_tangent_provider.is_none()
+        || payload.p1_cpu_rows.is_none() || payload.magnetic_moments_am2.is_none()
+        || payload.field_norm_sq_a2_m.is_none() || payload.observable_node_volumes_m3.is_none())
+    {
+        return Err(RunError {
+            message: "DG0 RF requires certified Poisson tangent, exchange rows and both magnetic measures. fallback=none".into(),
+        });
+    }
     // The provider uploaded m0 above. Capture the static demag field before
     // any Krylov application changes the potential or its scratch buffers.
     let static_h_eff_parallel_a_per_m = if payload.p1_cpu_rows.is_some() {
@@ -2472,6 +2693,15 @@ fn try_execute_fem_frequency_response_native_production_cpu(
             message: "failed to build FEM frequency-response input preflight diagnostics"
                 .to_string(),
         })?;
+    if let Some(map) = &payload.bernstein_transfer {
+        if input_preflight["coefficient_map_sha256"].as_str() != Some(map.map_sha256.as_str())
+            || input_preflight["magnetic_node_count"].as_u64() != Some(payload.magnetic_node_indices.len() as u64)
+        {
+            return Err(RunError {
+                message: "P2 RF transfer disagrees with the verified MFEM map or active count. fallback=none".into(),
+            });
+        }
+    }
     write_frequency_response_input_preflight_artifact(output_dir, &input_preflight).map_err(
         |err| RunError {
             message: format!(
@@ -2551,6 +2781,8 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 exchange_edges: &payload.exchange_edges,
                 p1_cpu_rows: payload.p1_cpu_rows.as_ref().zip(static_h_eff_parallel_a_per_m.as_deref())
                     .map(|(rows, field)| OpenCpuResponseRows {
+                        bernstein_edges: payload.bernstein_transfer.as_ref().map(|m| m.edges.as_slice()),
+                        moments_am2: payload.magnetic_moments_am2.as_deref(),
                         scales: &rows.exchange_row_scale,
                         longitudinal: field,
                         field_norm_sq_a2_m: payload.field_norm_sq_a2_m,
@@ -2591,10 +2823,21 @@ fn try_execute_fem_frequency_response_native_production_cpu(
         payload.requires_periodic_airbox_dynamic_demag
             || payload.requires_floquet_airbox_dynamic_demag,
     );
-    let runtime_solver_provenance = resolve_native_frequency_response_solver_provenance(
+    let mut runtime_solver_provenance = resolve_native_frequency_response_solver_provenance(
         &native_result.diagnostics_json,
         default_resolved_solver_method,
     );
+    if requests_bernstein_two_level(plan) && native_result.status == NativeFrequencyDomainStatus::Ok {
+        let map = payload.bernstein_transfer.as_ref().ok_or_else(|| RunError {
+            message: "Missing Bernstein two-level edge map. fallback=none".into(),
+        })?;
+        verify_bernstein_two_level_provenance(
+            &mut runtime_solver_provenance,
+            &native_result.diagnostics_json,
+            payload.magnetic_node_indices.len(),
+            map.edges.len(),
+        )?;
+    }
     patch_frequency_response_solver_diagnostics_with_native_provenance(
         output_dir,
         effective_frequency_response_demag_solver_policy.as_ref(),
@@ -2867,6 +3110,8 @@ fn frequency_domain_json_f64(json: &str, key: &str) -> Option<f64> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OpenCpuResponseRows<'a> {
+    pub bernstein_edges: Option<&'a [[u32; 2]]>,
+    pub moments_am2: Option<&'a [f64]>,
     pub scales: &'a [f64],
     pub longitudinal: &'a [f64],
     pub field_norm_sq_a2_m: Option<f64>,
@@ -2874,7 +3119,15 @@ pub(crate) struct OpenCpuResponseRows<'a> {
 }
 
 #[cfg(feature = "fem-gpu")]
+struct BernsteinTwoLevelMap {
+    edges: Vec<[u32; 2]>,
+    map_sha256: String,
+}
+
+#[cfg(feature = "fem-gpu")]
 struct NativeProductionCpuPayload {
+    bernstein_transfer: Option<BernsteinTwoLevelMap>,
+    magnetic_moments_am2: Option<Vec<f64>>,
     p1_cpu_rows: Option<open_p1::Rows>,
     field_norm_sq_a2_m: Option<f64>,
     equilibrium_magnetization: Vec<[f64; 3]>,
@@ -2953,6 +3206,26 @@ struct NativeBackendDemagTangentProvider {
     flux_monitor: Option<PeriodicAirboxDynamicFluxMonitor>,
 }
 
+/// Qualify one immutable DG0 equilibrium handoff without starting a frequency
+/// sweep. The native RF bindings are feature-gated. Execution is CPU only.
+#[cfg(feature = "fem-gpu")]
+pub fn verify_mapped_dg0_equilibrium_handoff(
+    target: &fullmag_ir::ExecutionPlanIR,
+    source_layout: &serde_json::Value,
+    values: &[[f64; 3]],
+) -> Result<(), RunError> {
+    let materialized = crate::materialize_study_magnetization_input(target, source_layout, values)?;
+    let fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan) = &materialized.backend_plan else {
+        return Err(RunError { message: "DG0 handoff requires a FEM frequency response target".into() });
+    };
+    validate_dg0_response_input(plan, Some(false))?;
+    let payload = build_native_production_cpu_payload(plan).ok_or_else(|| RunError {
+        message: "Cannot assemble the mapped DG0 RF control measures. fallback=none".into(),
+    })?;
+    NativeBackendDemagTangentProvider::create(plan, &payload, false)?;
+    Ok(())
+}
+
 #[cfg(feature = "fem-gpu")]
 impl NativeBackendDemagTangentProvider {
     fn create(
@@ -2960,7 +3233,7 @@ impl NativeBackendDemagTangentProvider {
         payload: &NativeProductionCpuPayload,
         resolved_gpu: bool,
     ) -> Result<Self, RunError> {
-        let backend_plan = frequency_response_demag_backend_plan_for_lane(plan, resolved_gpu);
+        let backend_plan = frequency_response_demag_backend_plan_for_lane(plan, resolved_gpu)?;
         let trace_enabled = frequency_response_trace_enabled();
         let create_start = Instant::now();
         if trace_enabled {
@@ -2975,8 +3248,19 @@ impl NativeBackendDemagTangentProvider {
                 plan.mesh.periodic_node_pairs.len()
             );
         }
-        let mut backend =
-            NativeFemBackend::create_with_initial_effective_field(&backend_plan, false)?;
+        let mut backend = if plan.dg0_material.is_some() {
+            if payload.magnetic_moments_am2.is_none() {
+                return Err(RunError { message: "Missing DG0 RF control moments".into() });
+            }
+            NativeFemBackend::create_for_dg0_response(
+                &backend_plan, &payload.magnetic_node_indices,
+                payload.observable_ms_field.as_deref().ok_or_else(|| RunError {
+                    message: "Missing DG0 RF observable weights".into(),
+                })?,
+            )?
+        } else {
+            NativeFemBackend::create_with_initial_effective_field(&backend_plan, false)?
+        };
         if trace_enabled {
             eprintln!(
                 "[fullmag-runner] frequency-response demag tangent provider: backend created in {:.3}s",
@@ -2985,6 +3269,28 @@ impl NativeBackendDemagTangentProvider {
         }
         let upload_start = Instant::now();
         backend.upload_magnetization(&plan.equilibrium_magnetization)?;
+        if plan.dg0_material.is_some() {
+            let (measured, upper) = backend.verify_mapped_dg0_stationarity(
+                &payload.magnetic_node_indices,
+                payload.observable_node_volumes_m3.as_deref().ok_or_else(|| RunError {
+                    message: "DG0 RF payload lacks magnetic control volumes".into(),
+                })?,
+                payload.magnetic_moments_am2.as_deref().ok_or_else(|| RunError {
+                    message: "DG0 RF payload lacks magnetic control moments".into(),
+                })?,
+            )?;
+            // The fresh solve also evaluated the actual exchange field on
+            // this state. Account for any mismatch of the RF row action.
+            let field = backend.copy_linearization_field(
+                ffi::fullmag_fem_observable::FULLMAG_FEM_OBSERVABLE_H_EX,
+                plan.equilibrium_magnetization.len(),
+            )?;
+            let discrepancy = payload.mapped_exchange_discrepancy(field)?;
+            NativeFemBackend::require_mapped_dg0_stationarity(measured, upper + discrepancy)
+                .map_err(|error| RunError {
+                    message: format!("{} Exchange row discrepancy={discrepancy:.8e} A/m", error.message),
+                })?;
+        }
         if trace_enabled {
             eprintln!(
                 "[fullmag-runner] frequency-response demag tangent provider: equilibrium uploaded in {:.3}s",
@@ -3244,28 +3550,56 @@ fn build_frequency_response_region_materials(
     out
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(test)]
 fn frequency_response_demag_backend_plan(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> fullmag_ir::FemPlanIR {
     frequency_response_demag_backend_plan_for_lane(
         plan,
         plan.requested_device == fullmag_ir::ExecutionDevice::Gpu,
-    )
+    ).expect("valid demag fixture")
 }
 
 #[cfg(any(feature = "fem-gpu", test))]
 fn frequency_response_demag_backend_plan_for_lane(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     resolved_gpu: bool,
-) -> fullmag_ir::FemPlanIR {
+) -> Result<fullmag_ir::FemPlanIR, RunError> {
+    if plan.mesh.quadratic_geometry.is_some()
+        && (resolved_gpu || plan.requested_device != fullmag_ir::ExecutionDevice::Cpu)
+    {
+        return Err(RunError { message: "Mapped RF Poisson requires explicit CPU. fallback=none".into() });
+    }
     let mfem_device_string =
         frequency_response_demag_provider_mfem_device_for_lane(plan, resolved_gpu).to_string();
-    fullmag_ir::FemPlanIR {
+    let mut mesh = plan.mesh.clone();
+    if mesh.quadratic_geometry.is_some() {
+        // Keep the entire potential domain. Only the magnetic source and
+        // target masks change, exactly as for exchange and the RF norm.
+        let markers = open_p2::magnetic_markers(plan).ok_or_else(|| RunError {
+            message: "Invalid magnetic domain selection for mapped RF demagnetization".into(),
+        })?;
+        if let std::borrow::Cow::Owned(selected) = markers {
+            mesh.element_markers = selected;
+        }
+    }
+    let (ms_element_field, a_element_field, region_materials) = if let Some(data) = &plan.dg0_material {
+        if let Some(reason) = open_p2::rejection(plan) {
+            return Err(RunError { message: reason.into() });
+        }
+        // Validate again against the actual Poisson mesh. A different marker
+        // mask would change the source without changing the RF matrix.
+        let (ms, a) = data.cell_fields(&mesh, plan.material.damping)
+            .map_err(|message| RunError { message })?;
+        (Some(ms), Some(a), data.regions.clone())
+    } else {
+        (None, None, build_frequency_response_region_materials(plan))
+    };
+    Ok(fullmag_ir::FemPlanIR {
         gpu_bb_preconditioner: None,
         mesh_name: plan.mesh_name.clone(),
         mesh_source: plan.mesh_source.clone(),
-        mesh: plan.mesh.clone(),
+        mesh,
         object_segments: plan.object_segments.clone(),
         mesh_parts: plan.mesh_parts.clone(),
         mesh_build_report: plan.mesh_build_report.clone(),
@@ -3277,9 +3611,9 @@ fn frequency_response_demag_backend_plan_for_lane(
         frozen_spins: None,
         material: plan.material.clone(),
         anisotropy_axis_field: None,
-        ms_element_field: None,
-        a_element_field: None,
-        region_materials: build_frequency_response_region_materials(plan),
+        ms_element_field,
+        a_element_field,
+        region_materials,
         enable_exchange: plan.enable_exchange || !plan.mesh.periodic_node_pairs.is_empty(),
         enable_demag: plan.enable_demag,
         external_field: plan.external_field,
@@ -3338,20 +3672,20 @@ fn frequency_response_demag_backend_plan_for_lane(
         ),
         thermal_seed_config: None,
         oersted_realization: None,
-        gpu_device_index: if plan.fe_order == 2 {
+        gpu_device_index: if plan.fe_order == 2 || plan.mesh.quadratic_geometry.is_some() {
             None
         } else {
             crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
                 .and_then(|index| i32::try_from(index).ok())
         },
         mfem_device_string: Some(mfem_device_string),
-        use_consistent_mass: (plan.fe_order == 2).then_some(false),
+        use_consistent_mass: (plan.fe_order == 2 || plan.mesh.quadratic_geometry.is_some()).then_some(false),
         mtj_interfaces: None,
         voronoi_realizations: Vec::new(),
         exchange_normal_field: None,
         allow_zero_ms: false,
         llb: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -3710,6 +4044,9 @@ fn build_native_production_payload_for_rows(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     open_cpu: bool,
 ) -> Option<NativeProductionCpuPayload> {
+    if (plan.mesh.quadratic_geometry.is_some() || plan.dg0_material.is_some()) && !open_cpu {
+        return None;
+    }
     let trace_enabled = frequency_response_trace_enabled();
     let build_start = Instant::now();
     let h_ext_a_per_m = plan.external_field.unwrap_or([0.0, 0.0, 0.0]);
@@ -3743,15 +4080,37 @@ fn build_native_production_payload_for_rows(
         return None;
     }
     let compact_start = Instant::now();
-    let magnetic_node_indices = frequency_response_magnetic_node_indices(plan)?;
+    let space = if requests_bernstein_two_level(plan) {
+        if !open_cpu || bernstein_two_level_rejection(plan, Some(false)).is_some() {
+            return None;
+        }
+        Some(open_p2::validated_space(plan)?)
+    } else {
+        None
+    };
+    let magnetic_node_indices = match &space {
+        Some(p2) => open_p2::active_in_space(plan, p2)?,
+        None => frequency_response_magnetic_node_indices(plan)?,
+    };
     let node_index_map =
         compact_node_index_map(plan.equilibrium_magnetization.len(), &magnetic_node_indices)?;
+    let bernstein_transfer = match space {
+        Some(p2) => Some(BernsteinTwoLevelMap {
+            edges: open_p2::compact_bernstein_edges(&p2, &magnetic_node_indices, &node_index_map)?,
+            map_sha256: p2.map_sha256,
+        }),
+        None => None,
+    };
     let equilibrium_magnetization = magnetic_node_indices
         .iter()
         .map(|node_index| plan.equilibrium_magnetization[*node_index])
         .collect::<Vec<_>>();
-    let observable_ms_field =
-        build_frequency_response_observable_ms_field(plan, &magnetic_node_indices)?;
+    let mut observable_ms_field = if plan.dg0_material.is_some() {
+        None
+    } else {
+        build_frequency_response_observable_ms_field(plan, &magnetic_node_indices)?
+    };
+    let mut magnetic_moments_am2 = None;
     let (alpha_uniform, alpha_per_node) = build_damping_payload(plan, &magnetic_node_indices)?;
     if trace_enabled {
         eprintln!(
@@ -3785,19 +4144,30 @@ fn build_native_production_payload_for_rows(
     // assemblers return K_ij and twice the inverse lumped magnetic mass.
     // The C adapter converts these rows when constructing the v15 pencil.
     let (exchange_edges, p1_cpu_rows, nodal_volumes, exchange_inv_mu0_ms_volume) = if open_cpu {
-        let (edges, rows) = match plan.fe_order {
-            1 => open_p1::assemble(plan, &node_index_map, &magnetic_node_indices)?,
-            2 => open_p2::assemble(plan, &magnetic_node_indices)?,
-            _ => return None,
+        let (edges, rows, volumes) = if let Some(data) = &plan.dg0_material {
+            let (ms, a) = data.cell_fields(&plan.mesh, plan.material.damping).ok()?;
+            let dg = open_p2::native::assemble_dg0(
+                plan, &magnetic_node_indices, &data.topology_fingerprint_v3, &a, &ms,
+            ).ok()?;
+            // The observable kernel integrates V_i Ms_i: only that reduction
+            // may use W_i / V_i. Both Poisson loads use the original Ms_K.
+            let effective = dg.moments_am2.iter().zip(&dg.volumes_m3)
+                .map(|(&w, &v)| w / v).collect::<Vec<_>>();
+            if effective.iter().any(|&v| !v.is_finite() || v <= 0.) {
+                return None;
+            }
+            observable_ms_field = Some(effective);
+            magnetic_moments_am2 = Some(dg.moments_am2);
+            (dg.edges, dg.rows, dg.volumes_m3)
+        } else {
+            match plan.fe_order {
+                1 => open_p1::assemble(plan, &node_index_map, &magnetic_node_indices)?,
+                2 => open_p2::assemble(plan, &magnetic_node_indices)?,
+                _ => return None,
+            }
         };
-        let volumes = (!plan.mesh.cells.is_empty()).then(|| {
-            rows.exchange_row_scale.iter().enumerate().map(|(i, scale)| {
-                let ms = observable_ms_field.as_ref().map_or(
-                    plan.material.saturation_magnetisation, |field| field[i],
-                );
-                2.0 / (4.0e-7 * std::f64::consts::PI * ms * scale)
-            }).collect::<Vec<_>>()
-        });
+        // Preserve the actual quadrature weights for RF normalization and observables.
+        let volumes = (!plan.mesh.cells.is_empty()).then_some(volumes);
         let inv = plan.enable_exchange.then(|| {
             rows.exchange_row_scale.iter().map(|s| s * 0.5).collect::<Vec<_>>()
         });
@@ -4039,6 +4409,8 @@ fn build_native_production_payload_for_rows(
         return None;
     }
     Some(NativeProductionCpuPayload {
+        bernstein_transfer,
+        magnetic_moments_am2,
         p1_cpu_rows,
         field_norm_sq_a2_m,
         equilibrium_magnetization,
@@ -4219,9 +4591,7 @@ fn frequency_response_input_preflight_diagnostics(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<serde_json::Value> {
     let p2 = if plan.fe_order == 2 {
-        let space = crate::native_fem::p2_magnetization_space(&plan.mesh).ok()?;
-        space.validate_state(&plan.equilibrium_magnetization).ok()?;
-        Some(space)
+        Some(open_p2::validated_space(plan)?)
     } else {
         None
     };
@@ -4641,7 +5011,10 @@ fn collect_mesh_part_node_indices(
 fn production_cpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
-    if plan.fe_order == 2 {
+    if plan.dg0_material.is_some() && plan.mesh.quadratic_geometry.is_none() {
+        return Some("DG0 RF requires a mapped CPU mesh");
+    }
+    if plan.fe_order == 2 || plan.mesh.quadratic_geometry.is_some() {
         if let Some(reason) = open_p2::rejection(plan) {
             return Some(reason);
         }
@@ -4738,6 +5111,9 @@ fn production_cpu_frequency_response_rejection_reason(
 pub(crate) fn production_gpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
+    if plan.mesh.quadratic_geometry.is_some() || plan.dg0_material.is_some() {
+        return Some("Production GPU frequency response does not support quadratic geometry or DG0 RF");
+    }
     if plan.fe_order != 1 {
         return Some(
             "production GPU frequency response currently supports only first-order P1 tetrahedral FEM meshes",
@@ -7750,10 +8126,12 @@ mod tests {
 
     pub(super) fn minimal_frequency_response_plan() -> fullmag_ir::FemFrequencyResponsePlanIR {
         fullmag_ir::FemFrequencyResponsePlanIR {
+            dg0_material: None,
             mesh_build_report: None,
             mesh_name: "unit".to_string(),
             mesh_source: None,
             mesh: fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit".to_string(),
                 nodes: vec![[0.0, 0.0, 0.0]],
                 cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -7989,9 +8367,29 @@ mod tests {
         high_order.fe_order = 2;
         assert!(
             super::production_cpu_frequency_response_rejection_reason(&high_order)
-                .expect("P2 requires an edge-complete equilibrium")
-                .contains("vertex + edge")
+                .expect("P2 requires a nonempty mesh")
+                .contains("valid Tet4 mesh")
         );
+        high_order.mesh.nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        high_order.mesh.set_tet4_cells(vec![[0, 1, 2, 3]]);
+        high_order.mesh.element_markers = vec![1];
+        high_order.equilibrium_magnetization = vec![[1.0, 0.0, 0.0]; 4];
+        assert!(
+            super::production_cpu_frequency_response_rejection_reason(&high_order)
+                .expect("P2 requires an edge-complete equilibrium")
+                .contains("V+E for P2")
+        );
+        high_order.equilibrium_magnetization = vec![[1.0, 0.0, 0.0]; 10];
+        let complete = super::production_cpu_frequency_response_rejection_reason(&high_order);
+        #[cfg(feature = "fem-gpu")]
+        assert!(complete.is_none(), "{complete:?}");
+        #[cfg(not(feature = "fem-gpu"))]
+        assert!(complete.expect("missing native feature").contains("native CPU driven operator"));
 
         let mut shared_domain = minimal_frequency_response_plan();
         shared_domain.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;

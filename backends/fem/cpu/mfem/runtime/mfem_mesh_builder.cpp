@@ -309,6 +309,62 @@ mfem::Geometry::Type expected_geometry(uint32_t type)
     }
 }
 
+bool install_quadratic_geometry(
+    const FemMeshRuntimeState &source,
+    mfem::Mesh &mesh,
+    std::string &error)
+{
+    if (source.geometry_edges.empty()) return true;
+    const auto count = source.geometry_edges.size() / 2;
+    if (count != static_cast<std::size_t>(mesh.GetNEdges())) {
+        error = "MFEM edge count differs from the canonical quadratic geometry";
+        return false;
+    }
+
+    // Create a continuous nodal H1 Lagrange space independent of the magnetic
+    // basis. MFEM enumerates edges at finalization, not in input order.
+    mesh.SetCurvature(2);
+    auto *nodes = mesh.GetNodes();
+    auto *space = nodes ? nodes->FESpace() : nullptr;
+    if (!space || space->GetVDim() != 3 ||
+        space->GetNDofs() != mesh.GetNV() + mesh.GetNEdges()) {
+        error = "MFEM quadratic geometry requires one scalar DOF per vertex and edge";
+        return false;
+    }
+    auto *coordinates = nodes->HostWrite();
+    mfem::Array<int> dofs, vertices;
+    const auto set_position = [&](const double *point) {
+        if (dofs.Size() != 1 || dofs[0] < 0 || dofs[0] >= space->GetNDofs()) {
+            error = "MFEM quadratic geometry has an invalid nodal DOF";
+            return false;
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            coordinates[space->DofToVDof(dofs[0], axis)] = point[axis];
+        }
+        return true;
+    };
+    for (int vertex = 0; vertex < mesh.GetNV(); ++vertex) {
+        space->GetVertexDofs(vertex, dofs);
+        if (!set_position(source.nodes_xyz.data() + 3*vertex)) return false;
+    }
+    for (int edge = 0; edge < mesh.GetNEdges(); ++edge) {
+        mesh.GetEdgeVertices(edge, vertices);
+        if (vertices.Size() != 2) {
+            error = "MFEM quadratic geometry requires two edge endpoints";
+            return false;
+        }
+        const auto index = geometry_edge_index(source, vertices[0], vertices[1]);
+        if (index == count) {
+            error = "MFEM edge has no canonical Lagrange position";
+            return false;
+        }
+        space->GetEdgeInteriorDofs(edge, dofs);
+        if (!set_position(source.geometry_points_m.data() + 3*index)) return false;
+    }
+    mesh.NodesUpdated();
+    return true;
+}
+
 bool verify_finalized_mesh(
     const FemMeshRuntimeState &source,
     const std::vector<BoundaryRecord> &boundaries,
@@ -524,7 +580,8 @@ bool build_mfem_mesh(
             return false;
         }
         std::vector<BoundaryRecord> boundaries;
-        if (!collect_boundaries(source, faces, boundaries, error)) {
+        if (!collect_boundaries(source, faces, boundaries, error) ||
+            !validate_quadratic_geometry(source, error)) {
             return false;
         }
         FemMarkerMaps maps;
@@ -591,7 +648,8 @@ bool build_mfem_mesh(
 
         candidate->FinalizeTopology(false);
         candidate->Finalize(false, false);
-        if (!verify_finalized_mesh(source, boundaries, maps.domain, *candidate, error)) {
+        if (!install_quadratic_geometry(source, *candidate, error) ||
+            !verify_finalized_mesh(source, boundaries, maps.domain, *candidate, error)) {
             return false;
         }
         mesh = std::move(candidate);

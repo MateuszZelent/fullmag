@@ -2691,6 +2691,9 @@ pub(crate) fn canonical_mesh_policy_snapshot(scene: &SceneDocument) -> serde_jso
     ) {
         obj.insert("automatic_mesh".to_string(), serde_json::json!(automatic));
     }
+    if let Some(order) = scene.study.fem_geometry_order {
+        snapshot["fem_geometry_order"] = serde_json::json!(order);
+    }
     snapshot
 }
 

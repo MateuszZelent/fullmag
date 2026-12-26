@@ -16,3 +16,20 @@ struct fullmag_fem_backend {
     fullmag::fem::Context context;
     std::string last_error;
 };
+
+void fullmag_fem_set_handle_error(fullmag_fem_backend *handle, const std::string &message);
+
+namespace fullmag::fem {
+
+// The versioned create gate is necessary but insufficient: a consumer can
+// reuse the same public handle for other physics after construction.
+inline bool reject_unqualified_mapped_operation(fullmag_fem_backend *handle, const char *operation)
+{
+    if (!handle || handle->context.mesh.geometry_edges.empty()) return false;
+    fullmag_fem_set_handle_error(handle, std::string(operation) +
+        " is unavailable on mapped magnetic FEM. Select CPU PG-BB or driven response. "
+        "fallback=none");
+    return true;
+}
+
+} // namespace fullmag::fem

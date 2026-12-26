@@ -21,15 +21,15 @@ void require(bool condition, const char *message)
     }
 }
 
-static_assert(sizeof(fullmag_fem_charge_transport_request_v1) == 344);
+static_assert(sizeof(fullmag_fem_charge_transport_request_v1) == 376);
 static_assert(alignof(fullmag_fem_charge_transport_request_v1) == 8);
 static_assert(offsetof(fullmag_fem_charge_transport_request_v1, mesh) == 48);
 static_assert(offsetof(
     fullmag_fem_charge_transport_request_v1,
-    charge_conductivity_spm_per_element) == 280);
+    charge_conductivity_spm_per_element) == 312);
 static_assert(offsetof(
     fullmag_fem_charge_transport_request_v1,
-    dirichlet_boundary_attributes) == 320);
+    dirichlet_boundary_attributes) == 352);
 static_assert(sizeof(fullmag_fem_charge_transport_result_v1) == 1392);
 static_assert(alignof(fullmag_fem_charge_transport_result_v1) == 8);
 static_assert(offsetof(
@@ -44,19 +44,19 @@ static_assert(offsetof(fullmag_fem_charge_transport_request_v3, base) == 16);
 static_assert(offsetof(fullmag_fem_charge_transport_result_v3, base) == 16);
 static_assert(sizeof(fullmag_fem_accepted_terminal_charge_terminal_v1) == 32);
 static_assert(sizeof(fullmag_fem_accepted_terminal_charge_interface_v1) == 104);
-static_assert(sizeof(fullmag_fem_accepted_terminal_charge_request_v1) == 360);
+static_assert(sizeof(fullmag_fem_accepted_terminal_charge_request_v1) == 392);
 static_assert(sizeof(fullmag_fem_accepted_terminal_charge_result_v1) == 656);
 static_assert(alignof(fullmag_fem_accepted_terminal_charge_request_v1) == 8);
 static_assert(alignof(fullmag_fem_accepted_terminal_charge_result_v1) == 8);
 static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, mesh) == 24);
-static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, stable_vertex_identities) == 256);
-static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, maximum_iterations) == 352);
+static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, stable_vertex_identities) == 288);
+static_assert(offsetof(fullmag_fem_accepted_terminal_charge_request_v1, maximum_iterations) == 384);
 static_assert(offsetof(fullmag_fem_accepted_terminal_charge_result_v1, canonical_payload) == 16);
 static_assert(offsetof(fullmag_fem_accepted_terminal_charge_result_v1, content_sha256) == 328);
 static_assert(offsetof(fullmag_fem_accepted_terminal_charge_result_v1, error_message) == 393);
 static_assert(sizeof(fullmag_fem_accepted_external_lead_boundary_v1) == 40);
 static_assert(sizeof(fullmag_fem_accepted_external_lead_branch_v1) == 32);
-static_assert(sizeof(fullmag_fem_accepted_external_lead_request_v1) == 496);
+static_assert(sizeof(fullmag_fem_accepted_external_lead_request_v1) == 528);
 static_assert(sizeof(fullmag_fem_accepted_external_lead_result_v1) == 656);
 static_assert(offsetof(fullmag_fem_accepted_external_lead_request_v1, charge) == 16);
 static_assert(offsetof(fullmag_fem_accepted_external_lead_result_v1, canonical_payload) == 16);

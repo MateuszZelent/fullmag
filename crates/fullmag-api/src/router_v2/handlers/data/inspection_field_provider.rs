@@ -37,7 +37,7 @@ fn tet4(bytes: &[u8], count: usize) -> Result<Vec<[u32;4]>, ApiError> {
     }).collect()
 }
 fn mesh(nodes: Vec<[f64;3]>, cells: Vec<[u32;4]>, id: &str) -> FemMeshPayload {
-    FemMeshPayload {mesh_name: id.into(), mesh_id: id.into(), nodes,
+    FemMeshPayload {quadratic_geometry: None,mesh_name: id.into(), mesh_id: id.into(), nodes,
         cells: fullmag_ir::FemConnectivityIR::from_tet4(cells), element_markers: Vec::new(),
         facets: fullmag_ir::FemFacetConnectivityIR::empty(), boundary_markers:Vec::new(),
         periodic_boundary_pairs:Vec::new(), periodic_node_pairs:Vec::new(), object_segments:Vec::new(),

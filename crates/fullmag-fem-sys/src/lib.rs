@@ -537,17 +537,17 @@ pub struct fullmag_fem_stage_transport_callback_v1 {
     pub rollback_attempt: fullmag_fem_stage_transport_attempt_fn,
 }
 
-pub const FULLMAG_FEM_MESH_DESC_ABI_VERSION: u32 = 2;
+pub const FULLMAG_FEM_MESH_DESC_ABI_VERSION: u32 = 3;
 pub const FULLMAG_FEM_MESH_DESC_ABI_LAYOUT_FINGERPRINT: &str =
-    "fullmag:fem-mesh-desc:abi:v2:lp64:size232:typed-csr-global-ordinals";
+    "fullmag:fem-mesh-desc:abi:v3:lp64:size264:typed-csr-quadratic-geometry";
 pub const FULLMAG_FEM_MESH_SPACE_PREPARATION_ABI_VERSION: u32 = 1;
 pub const FULLMAG_FEM_MESH_SPACE_PREPARATION_PRODUCER_ID: &str = "fullmag.mfem.mesh_space";
 pub const FULLMAG_FEM_MESH_SPACE_PREPARATION_SCHEMA_VERSION: &str = "mfem_mesh_space_evidence.v1";
 pub const FULLMAG_FEM_MESH_SPACE_PREPARATION_PRODUCER_VERSION: &str = "1";
 pub const FULLMAG_FEM_MESH_SPACE_PREPARATION_FINGERPRINT_CAPACITY: usize = 65;
 pub const FULLMAG_FEM_FE_FAMILY_H1: u32 = 1;
-pub const FULLMAG_FEM_MESH_ABI_LAYOUT_VERSION: u32 = 1;
-pub const FULLMAG_FEM_MESH_ABI_FIELD_COUNT: usize = 30;
+pub const FULLMAG_FEM_MESH_ABI_LAYOUT_VERSION: u32 = 2;
+pub const FULLMAG_FEM_MESH_ABI_FIELD_COUNT: usize = 34;
 pub const FULLMAG_FEM_MESH_ABI_FINGERPRINT_CAPACITY: usize = 96;
 pub const FULLMAG_FEM_CELL_TET4: u32 = 1;
 pub const FULLMAG_FEM_CELL_PRISM6: u32 = 2;
@@ -594,6 +594,12 @@ pub struct fullmag_fem_mesh_desc {
     /// flat `[marker_a, marker_b] × count`.  Null/0 when not applicable.
     pub periodic_boundary_pair_markers: *const u32,
     pub periodic_boundary_pair_markers_len: u64,
+    /// Optional Tet4 geometry, separate from field DOFs. Sorted vertex pairs
+    /// and matching physical Lagrange points in metres. Scalar lengths 2E, 3E.
+    pub geometry_edges: *const u32,
+    pub geometry_edges_len: u64,
+    pub geometry_points_m: *const f64,
+    pub geometry_points_m_len: u64,
 }
 
 #[repr(C)]
@@ -655,7 +661,7 @@ pub struct fullmag_fem_mesh_abi_record {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<fullmag_fem_mesh_desc>() == 232);
+    assert!(std::mem::size_of::<fullmag_fem_mesh_desc>() == 264);
     assert!(std::mem::align_of::<fullmag_fem_mesh_desc>() == 8);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_desc, abi_version) == 0);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_desc, struct_size) == 4);
@@ -687,6 +693,10 @@ const _: () = {
     assert!(std::mem::offset_of!(fullmag_fem_mesh_desc, periodic_node_pairs_len) == 208);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_desc, periodic_boundary_pair_markers) == 216);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_desc, periodic_boundary_pair_markers_len) == 224);
+    assert!(std::mem::offset_of!(fullmag_fem_mesh_desc, geometry_edges) == 232);
+    assert!(std::mem::offset_of!(fullmag_fem_mesh_desc, geometry_edges_len) == 240);
+    assert!(std::mem::offset_of!(fullmag_fem_mesh_desc, geometry_points_m) == 248);
+    assert!(std::mem::offset_of!(fullmag_fem_mesh_desc, geometry_points_m_len) == 256);
     assert!(std::mem::size_of::<fullmag_fem_mesh_space_preparation_request_v1>() == 24);
     assert!(std::mem::align_of::<fullmag_fem_mesh_space_preparation_request_v1>() == 8);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_space_preparation_request_v1, mesh) == 8);
@@ -724,7 +734,7 @@ const _: () = {
             space_fingerprint
         ) == 291
     );
-    assert!(std::mem::size_of::<fullmag_fem_mesh_abi_layout>() == 360);
+    assert!(std::mem::size_of::<fullmag_fem_mesh_abi_layout>() == 392);
     assert!(std::mem::align_of::<fullmag_fem_mesh_abi_layout>() == 8);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_abi_layout, abi_version) == 0);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_abi_layout, struct_size) == 4);
@@ -733,8 +743,8 @@ const _: () = {
     assert!(std::mem::offset_of!(fullmag_fem_mesh_abi_layout, field_count) == 16);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_abi_layout, reserved) == 20);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_abi_layout, field_offsets) == 24);
-    assert!(std::mem::offset_of!(fullmag_fem_mesh_abi_layout, layout_fingerprint) == 264);
-    assert!(std::mem::size_of::<fullmag_fem_mesh_abi_record>() == 416);
+    assert!(std::mem::offset_of!(fullmag_fem_mesh_abi_layout, layout_fingerprint) == 296);
+    assert!(std::mem::size_of::<fullmag_fem_mesh_abi_record>() == 448);
     assert!(std::mem::align_of::<fullmag_fem_mesh_abi_record>() == 8);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_abi_record, magic) == 0);
     assert!(std::mem::offset_of!(fullmag_fem_mesh_abi_record, record_version) == 40);
@@ -1141,7 +1151,7 @@ pub struct fullmag_fem_plan_desc_v6 {
 const _: () = {
     assert!(std::mem::size_of::<fullmag_fem_vdw_thermo_llb_ext_v1>() == 200);
     assert!(std::mem::align_of::<fullmag_fem_vdw_thermo_llb_ext_v1>() == 8);
-    assert!(std::mem::size_of::<fullmag_fem_plan_desc_v6>() == 1704);
+    assert!(std::mem::size_of::<fullmag_fem_plan_desc_v6>() == 1736);
     assert!(std::mem::align_of::<fullmag_fem_plan_desc_v6>() == 8);
     assert!(std::mem::offset_of!(fullmag_fem_plan_desc_v6, vdw_thermo_llb_ext) == 8);
     assert!(std::mem::offset_of!(fullmag_fem_plan_desc_v6, base) == 16);
@@ -1854,12 +1864,12 @@ pub struct fullmag_fem_accepted_external_lead_result_v2 {
 const _: () = {
     assert!(std::mem::size_of::<fullmag_fem_accepted_external_lead_boundary_v1>() == 40);
     assert!(std::mem::size_of::<fullmag_fem_accepted_external_lead_branch_v1>() == 32);
-    assert!(std::mem::size_of::<fullmag_fem_accepted_external_lead_request_v1>() == 496);
+    assert!(std::mem::size_of::<fullmag_fem_accepted_external_lead_request_v1>() == 528);
     assert!(std::mem::align_of::<fullmag_fem_accepted_external_lead_request_v1>() == 8);
     assert!(std::mem::offset_of!(fullmag_fem_accepted_external_lead_request_v1, charge) == 16);
-    assert!(std::mem::offset_of!(fullmag_fem_accepted_external_lead_request_v1, closure_revision) == 376);
-    assert!(std::mem::offset_of!(fullmag_fem_accepted_external_lead_request_v1, target_xyz_m) == 448);
-    assert!(std::mem::offset_of!(fullmag_fem_accepted_external_lead_request_v1, maximum_source_target_pairs) == 488);
+    assert!(std::mem::offset_of!(fullmag_fem_accepted_external_lead_request_v1, closure_revision) == 408);
+    assert!(std::mem::offset_of!(fullmag_fem_accepted_external_lead_request_v1, target_xyz_m) == 480);
+    assert!(std::mem::offset_of!(fullmag_fem_accepted_external_lead_request_v1, maximum_source_target_pairs) == 520);
     assert!(std::mem::size_of::<fullmag_fem_accepted_external_lead_result_v1>() == 656);
     assert!(std::mem::align_of::<fullmag_fem_accepted_external_lead_result_v1>() == 8);
     assert!(std::mem::offset_of!(fullmag_fem_accepted_external_lead_result_v1, canonical_payload) == 16);
@@ -1946,11 +1956,11 @@ pub struct fullmag_fem_accepted_terminal_charge_result_v1 {
 const _: () = {
     assert!(std::mem::size_of::<fullmag_fem_accepted_terminal_charge_terminal_v1>() == 32);
     assert!(std::mem::size_of::<fullmag_fem_accepted_terminal_charge_interface_v1>() == 104);
-    assert!(std::mem::size_of::<fullmag_fem_accepted_terminal_charge_request_v1>() == 360);
+    assert!(std::mem::size_of::<fullmag_fem_accepted_terminal_charge_request_v1>() == 392);
     assert!(std::mem::align_of::<fullmag_fem_accepted_terminal_charge_request_v1>() == 8);
     assert!(std::mem::offset_of!(fullmag_fem_accepted_terminal_charge_request_v1, mesh) == 24);
-    assert!(std::mem::offset_of!(fullmag_fem_accepted_terminal_charge_request_v1, stable_vertex_identities) == 256);
-    assert!(std::mem::offset_of!(fullmag_fem_accepted_terminal_charge_request_v1, maximum_iterations) == 352);
+    assert!(std::mem::offset_of!(fullmag_fem_accepted_terminal_charge_request_v1, stable_vertex_identities) == 288);
+    assert!(std::mem::offset_of!(fullmag_fem_accepted_terminal_charge_request_v1, maximum_iterations) == 384);
     assert!(std::mem::size_of::<fullmag_fem_accepted_terminal_charge_result_v1>() == 656);
     assert!(std::mem::align_of::<fullmag_fem_accepted_terminal_charge_result_v1>() == 8);
     assert!(std::mem::offset_of!(fullmag_fem_accepted_terminal_charge_result_v1, canonical_payload) == 16);
@@ -2783,6 +2793,7 @@ pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_GRAPH_DEMAG_COARSE: u32 
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_DEMAG_COARSE: u32 = 3;
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI: u32 = 4;
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE: u32 = 5;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL: u32 = 6;
 
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK: u32 = 0x0000_00F0;
 pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT: u32 = 4;
@@ -3886,6 +3897,7 @@ extern "C" {
     /// Value of a `fullmag_time_expr.v1` program at `t_s`, by the interpreter
     /// the library uses for HOST_EXPRESSION drives.
     pub fn fullmag_fem_time_expression_eval_v1(code: *const f64, len: u64, t_s: f64) -> f64;
+    /// Initialize abi_version and struct_size before calling.
     pub fn fullmag_fem_get_mesh_abi_layout(out_layout: *mut fullmag_fem_mesh_abi_layout) -> i32;
     pub fn fullmag_fem_prepare_mesh_space_v1(
         request: *const fullmag_fem_mesh_space_preparation_request_v1,
@@ -4079,6 +4091,40 @@ extern "C" {
         excitation_phase_rad: f64,
         out_result: *mut fullmag_fem_frequency_domain_solve_result,
     ) -> i32;
+    pub fn fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
+        request: *const fullmag_fem_frequency_domain_driven_response_request,
+        identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
+        mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
+        direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        exchange_row_scale: *const f64,
+        internal_longitudinal_a_per_m: *const f64,
+        node_volumes_m3: *const f64,
+        node_moments_am2: *const f64,
+        row_count: u64,
+        field_norm_sq_a2_m: f64,
+        excitation_phase_rad: f64,
+        out_result: *mut fullmag_fem_frequency_domain_solve_result,
+    ) -> i32;
+
+    pub fn fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
+        request: *const fullmag_fem_frequency_domain_driven_response_request,
+        identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
+        mfem_apply_demag_tangent_with_potential: fullmag_fem_frequency_domain_apply_with_potential_callback,
+        direct_options: *const fullmag_fem_frequency_domain_gpu_direct_options,
+        exchange_row_scale: *const f64,
+        internal_longitudinal_a_per_m: *const f64,
+        node_volumes_m3: *const f64,
+        node_moments_am2: *const f64,
+        row_count: u64,
+        magnetic_order: u32,
+        geometry_order: u32,
+        active_vertex_count: u64,
+        edge_vertices: *const u32,
+        edge_vertices_len: u64,
+        field_norm_sq_a2_m: f64,
+        excitation_phase_rad: f64,
+        out_result: *mut fullmag_fem_frequency_domain_solve_result,
+    ) -> i32;
 
     pub fn fullmag_fem_frequency_domain_validate_artifact_identity_v1(
         identity: *const FullmagFemFrequencyDomainArtifactIdentityV1,
@@ -4131,6 +4177,14 @@ extern "C" {
     pub fn fullmag_fem_modal_gpu_path_cache_end_v1();
     pub fn fullmag_fem_modal_eigen_gpu_runtime_finalize() -> i32;
     pub fn fullmag_fem_process_runtime_finalize_v1() -> i32;
+    pub fn fullmag_fem_curved_p1_cell_weights_v1(
+        mesh: *const fullmag_fem_mesh_desc,
+        entries_per_cell: u32,
+        weights_m3: *mut f64,
+        weights_len: u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
     pub fn fullmag_fem_bernstein_rf_rows_v1(
         mesh: *const fullmag_fem_mesh_desc,
         exchange_j_per_m: f64,
@@ -4139,6 +4193,44 @@ extern "C" {
         full_count: u64,
         sink: unsafe extern "C" fn(
             *mut std::ffi::c_void, u64, *const f64, *const i32, *const i32, *const f64, u64,
+        ) -> i32,
+        user_data: *mut std::ffi::c_void,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_bernstein_rf_rows_v2(
+        mesh: *const fullmag_fem_mesh_desc,
+        fe_order: u32,
+        exchange_j_per_m: f64,
+        compact_to_full: *const u64,
+        compact_count: u64,
+        full_count: u64,
+        sink: unsafe extern "C" fn(
+            *mut std::ffi::c_void, u64, *const f64, *const i32, *const i32, *const f64, u64,
+        ) -> i32,
+        user_data: *mut std::ffi::c_void,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_bernstein_rf_rows_v3(
+        mesh: *const fullmag_fem_mesh_desc,
+        fe_order: u32,
+        exchange_j_per_m: *const f64,
+        exchange_count: u64,
+        ms_a_per_m: *const f64,
+        ms_count: u64,
+        compact_to_full: *const u64,
+        compact_count: u64,
+        full_count: u64,
+        sink: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            u64,
+            *const f64,
+            *const f64,
+            *const i32,
+            *const i32,
+            *const f64,
+            u64,
         ) -> i32,
         user_data: *mut std::ffi::c_void,
         error_buffer: *mut std::ffi::c_char,
@@ -4334,6 +4426,19 @@ extern "C" {
         handle: *mut fullmag_fem_backend,
         algorithm: fullmag_fem_relax_algorithm,
         out_stats: *mut fullmag_fem_step_stats,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_copy_mapped_dg0_measures_v1(
+        handle: *mut fullmag_fem_backend,
+        out_volumes_m3: *mut f64,
+        out_moments_am2: *mut f64,
+        count: u64,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_mapped_dg0_stationarity_v1(
+        handle: *mut fullmag_fem_backend,
+        out_max_torque_apm: *mut f64,
+        out_upper_apm: *mut f64,
     ) -> i32;
 
     pub fn fullmag_fem_backend_set_interrupt_poll(
@@ -5237,8 +5342,8 @@ mod tests {
     }
 
     #[test]
-    fn typed_mesh_v2_abi_layout_and_wire_codes_are_frozen() {
-        assert_eq!(FULLMAG_FEM_MESH_DESC_ABI_VERSION, 2);
+    fn typed_mesh_v3_abi_layout_and_wire_codes_are_frozen() {
+        assert_eq!(FULLMAG_FEM_MESH_DESC_ABI_VERSION, 3);
         assert_eq!(FULLMAG_FEM_CELL_TET4, 1);
         assert_eq!(FULLMAG_FEM_CELL_PRISM6, 2);
         assert_eq!(FULLMAG_FEM_CELL_PYRAMID5, 3);
@@ -5249,7 +5354,7 @@ mod tests {
         assert_eq!(FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE, 2);
         assert_eq!(FULLMAG_FEM_FACET_ROLE_PERIODIC_SEAM, 3);
 
-        assert_eq!(std::mem::size_of::<fullmag_fem_mesh_desc>(), 232);
+        assert_eq!(std::mem::size_of::<fullmag_fem_mesh_desc>(), 264);
         assert_eq!(std::mem::align_of::<fullmag_fem_mesh_desc>(), 8);
         assert_eq!(std::mem::offset_of!(fullmag_fem_mesh_desc, abi_version), 0);
         assert_eq!(std::mem::offset_of!(fullmag_fem_mesh_desc, struct_size), 4);
@@ -5356,6 +5461,10 @@ mod tests {
             std::mem::offset_of!(fullmag_fem_mesh_desc, periodic_boundary_pair_markers_len),
             224
         );
+        assert_eq!(std::mem::offset_of!(fullmag_fem_mesh_desc, geometry_edges), 232);
+        assert_eq!(std::mem::offset_of!(fullmag_fem_mesh_desc, geometry_edges_len), 240);
+        assert_eq!(std::mem::offset_of!(fullmag_fem_mesh_desc, geometry_points_m), 248);
+        assert_eq!(std::mem::offset_of!(fullmag_fem_mesh_desc, geometry_points_m_len), 256);
     }
 
     #[test]
@@ -5643,7 +5752,7 @@ mod tests {
             std::mem::offset_of!(fullmag_fem_plan_desc, frozen_reference_len)
                 > std::mem::offset_of!(fullmag_fem_plan_desc, frozen_reference_xyz)
         );
-        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc>(), 1616);
+        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc>(), 1648);
         assert_eq!(FULLMAG_FEM_PLAN_DESC_V2_ABI_VERSION, 2);
         assert_eq!(std::mem::offset_of!(fullmag_fem_plan_desc_v2, base), 8);
         assert!(
@@ -5654,10 +5763,10 @@ mod tests {
         assert_eq!(FULLMAG_FEM_PLAN_DESC_V3_ABI_VERSION, 3);
         assert_eq!(FULLMAG_FEM_PLAN_DESC_V4_ABI_VERSION, 4);
         assert_eq!(FULLMAG_FEM_PLAN_DESC_V5_ABI_VERSION, 5);
-        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v2>(), 1640);
-        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v3>(), 1656);
-        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v4>(), 1672);
-        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v5>(), 1688);
+        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v2>(), 1672);
+        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v3>(), 1688);
+        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v4>(), 1704);
+        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v5>(), 1720);
         assert_eq!(std::mem::offset_of!(fullmag_fem_plan_desc_v4, base), 8);
         assert_eq!(std::mem::offset_of!(fullmag_fem_plan_desc_v4, poisson_boundary_marker),
                    8 + std::mem::size_of::<fullmag_fem_plan_desc_v3>());
@@ -5679,7 +5788,7 @@ mod tests {
         assert_eq!(FULLMAG_FEM_VDW_THERMO_LLB_EXT_V1_ABI_VERSION, 1);
         assert_eq!(FULLMAG_FEM_PLAN_DESC_V6_ABI_VERSION, 6);
         assert_eq!(std::mem::size_of::<fullmag_fem_vdw_thermo_llb_ext_v1>(), 200);
-        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v6>(), 1704);
+        assert_eq!(std::mem::size_of::<fullmag_fem_plan_desc_v6>(), 1736);
         assert_eq!(
             std::mem::offset_of!(fullmag_fem_plan_desc_v6, vdw_thermo_llb_ext),
             8
@@ -5775,7 +5884,7 @@ mod tests {
         assert_eq!(FULLMAG_FEM_CHARGE_TRANSPORT_ABI_VERSION, 1);
         assert_eq!(
             std::mem::size_of::<fullmag_fem_charge_transport_request_v1>(),
-            344
+            376
         );
         assert_eq!(
             std::mem::align_of::<fullmag_fem_charge_transport_request_v1>(),
@@ -5794,14 +5903,14 @@ mod tests {
                 fullmag_fem_charge_transport_request_v1,
                 charge_conductivity_spm_per_element
             ),
-            280
+            312
         );
         assert_eq!(
             std::mem::offset_of!(
                 fullmag_fem_charge_transport_request_v1,
                 dirichlet_boundary_attributes
             ),
-            320
+            352
         );
         assert_eq!(
             std::mem::size_of::<fullmag_fem_charge_transport_result_v1>(),
@@ -5874,7 +5983,7 @@ mod tests {
         assert_eq!(FULLMAG_FEM_STEADY_TRANSPORT_RT0_CLOSURE_EXTERNAL_LEAD, 2);
         assert_eq!(
             std::mem::size_of::<fullmag_fem_steady_transport_request_v1>(),
-            472
+            504
         );
         assert_eq!(
             std::mem::offset_of!(fullmag_fem_steady_transport_rt0_request_v1, base),
@@ -5882,19 +5991,19 @@ mod tests {
         );
         assert_eq!(
             std::mem::size_of::<fullmag_fem_steady_transport_rt0_request_v1>(),
-            776
+            808
         );
         assert_eq!(
             std::mem::offset_of!(fullmag_fem_steady_transport_rt0_request_v1, identity),
-            496
+            528
         );
         assert_eq!(
             std::mem::offset_of!(fullmag_fem_steady_transport_rt0_request_v1, pins),
-            592
+            624
         );
         assert_eq!(
             std::mem::offset_of!(fullmag_fem_steady_transport_rt0_request_v1, closed_geometry),
-            728
+            760
         );
         assert_eq!(
             std::mem::size_of::<fullmag_fem_steady_transport_rt0_result_v1>(),
@@ -5940,11 +6049,11 @@ mod tests {
                 fullmag_fem_steady_transport_rt0_oersted_request_v1,
                 target_points_xyz
             ),
-            792
+            824
         );
         assert_eq!(
             std::mem::size_of::<fullmag_fem_steady_transport_rt0_oersted_request_v1>(),
-            840
+            872
         );
         assert_eq!(
             std::mem::offset_of!(fullmag_fem_steady_transport_rt0_oersted_result_v1, rt0),
@@ -5989,42 +6098,42 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<fullmag_fem_steady_transport_rt0_oersted_vector_potential_request_v1>(
             ),
-            824
+            856
         );
         assert_eq!(
             std::mem::offset_of!(
                 fullmag_fem_steady_transport_rt0_oersted_vector_potential_request_v1,
                 mu0_si
             ),
-            792
+            824
         );
         assert_eq!(
             std::mem::offset_of!(
                 fullmag_fem_steady_transport_rt0_oersted_vector_potential_request_v1,
                 relative_tolerance
             ),
-            800
+            832
         );
         assert_eq!(
             std::mem::offset_of!(
                 fullmag_fem_steady_transport_rt0_oersted_vector_potential_request_v1,
                 maximum_nd_dofs
             ),
-            808
+            840
         );
         assert_eq!(
             std::mem::offset_of!(
                 fullmag_fem_steady_transport_rt0_oersted_vector_potential_request_v1,
                 maximum_h1_dofs
             ),
-            812
+            844
         );
         assert_eq!(
             std::mem::offset_of!(
                 fullmag_fem_steady_transport_rt0_oersted_vector_potential_request_v1,
                 boundary_gauge_variant
             ),
-            816
+            848
         );
         // 3432 B is the frozen prefix size before the append-only nodal H1
         // projection fields below. The complete v1 result is asserted as
@@ -8457,6 +8566,11 @@ mod tests {
             ),
             0
         );
+        let two_level = pack_driven_response_contract_flags(
+            FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL,
+            FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_UNSPECIFIED,
+        );
+        assert_eq!(two_level, 6 << FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT);
         let packed = pack_driven_response_contract_flags(
             FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI,
             FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON,
@@ -9047,8 +9161,8 @@ const _: () = {
     assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_material_part_v2>() == 32);
     assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_observation_face_v2>() == 40);
     assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_observation_v2>() == 48);
-    assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_request_v2>() == 608);
-    assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_oersted_request_v2>() == 672);
+    assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_request_v2>() == 640);
+    assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_oersted_request_v2>() == 704);
     assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_source_snapshot_result_v2>() == 1336);
     assert!(std::mem::offset_of!(fullmag_fem_prepared_closed_loop_source_snapshot_result_v2, canonical_balance_certificate_bytes) == 1312);
 };
@@ -9144,7 +9258,7 @@ const _: () = {
     assert!(std::mem::size_of::<fullmag_fem_surface_rt0_work_limits_v1>() == 272);
     assert!(std::mem::size_of::<fullmag_fem_surface_rt0_tolerances_v1>() == 88);
     assert!(std::mem::size_of::<fullmag_fem_surface_rt0_options_v1>() == 368);
-    assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_rt0_surface_request_v1>() == 1008);
+    assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_rt0_surface_request_v1>() == 1040);
     assert!(std::mem::size_of::<fullmag_fem_prepared_closed_loop_rt0_surface_result_v1>() == 2072);
     assert!(std::mem::offset_of!(fullmag_fem_prepared_closed_loop_rt0_surface_result_v1, evidence_json) == 1792);
 };

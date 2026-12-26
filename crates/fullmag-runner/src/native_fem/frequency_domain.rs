@@ -1475,6 +1475,57 @@ fn solve_native_driven_frequency_response_impl(
             );
         }
     }
+    // Validate all borrows before the ABI reads any of the row_count entries.
+    let dg0_measures = if let Some(rows) = p1_cpu_rows.filter(|r| r.moments_am2.is_some()) {
+        let moments = rows.moments_am2.ok_or("Missing DG0 RF moments")?;
+        let volumes = mfem_operator.and_then(|p| p.observable_node_volumes_m3)
+            .ok_or("Missing DG0 RF volumes")?;
+        if moments.len() != rows.scales.len() || volumes.len() != rows.scales.len()
+            || rows.field_norm_sq_a2_m.is_none()
+            || mfem_operator.and_then(|p| p.observable_ms_field).map(|ms| ms.len()) != Some(moments.len())
+        {
+            return Err("Incomplete DG0 RF measures, normalization or observable Ms".into());
+        }
+        Some((volumes, moments))
+    } else {
+        None
+    };
+    let two_level = request.preconditioner_variant
+        == Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL);
+    if two_level != p1_cpu_rows.is_some_and(|r| r.bernstein_edges.is_some()) {
+        return Err("bernstein_two_level requires its compact MFEM map and explicit selection. fallback=none".into());
+    }
+    // Keep uniform W owned here until the synchronous v4 call returns. DG0
+    // borrows the actual quadrature moments, never W reconstructed from W/V.
+    let transfer = if two_level {
+        use std::borrow::Cow;
+        let problem = mfem_operator.ok_or("Missing P2 RF operator")?;
+        let rows = p1_cpu_rows.ok_or("Missing P2 RF rows")?;
+        let edges = rows.bernstein_edges.ok_or("Missing P2 RF edge map")?;
+        let volumes = problem.observable_node_volumes_m3.ok_or("Missing P2 RF volumes")?;
+        let norm_sq = rows.field_norm_sq_a2_m.ok_or("Missing P2 RF field normalization")?;
+        let n = rows.scales.len();
+        let nv = n.checked_sub(edges.len()).ok_or("Excess P2 RF edge count")?;
+        if volumes.len() != n || n > i32::MAX as usize || nv < 4 || edges.len() < 6
+            || edges.iter().any(|&[a, b]| a >= b || b as usize >= nv)
+            || !norm_sq.is_finite() || norm_sq <= 0.
+        {
+            return Err("Invalid P2 RF volumes, normalization or compact edge map. fallback=none".into());
+        }
+        let moments: Cow<'_, [f64]> = match dg0_measures {
+            Some((_, w)) => Cow::Borrowed(w),
+            None => {
+                let ms = problem.observable_uniform_ms;
+                if problem.observable_ms_field.is_some() || !ms.is_finite() || ms <= 0. {
+                    return Err("P2 RF requires uniform Ms or original DG0 moments. fallback=none".into());
+                }
+                Cow::Owned(volumes.iter().map(|&v| ms * v).collect())
+            }
+        };
+        Some((nv as u64, edges, volumes, moments, norm_sq))
+    } else {
+        None
+    };
     let periodic_airbox_coupled_block = request.periodic_airbox_coupled_block_problem.as_ref();
     let exchange_edges = mfem_operator
         .map(|problem| {
@@ -1940,7 +1991,21 @@ fn solve_native_driven_frequency_response_impl(
     let identity = ffi_identity.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let rc = unsafe {
         if let Some(rows) = p1_cpu_rows {
-            if let Some(norm_sq) = rows.field_norm_sq_a2_m {
+            if let Some((nv, edges, volumes, moments, norm_sq)) = transfer {
+                // [u32; 2] has no padding. The ABI counts u32 scalars.
+                ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v4(
+                    &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                    rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
+                    rows.scales.len() as u64, 2, 2, nv, edges.as_ptr().cast::<u32>(),
+                    2 * edges.len() as u64, norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                )
+            } else if let (Some((volumes, moments)), Some(norm_sq)) = (dg0_measures, rows.field_norm_sq_a2_m) {
+                ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v3(
+                    &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
+                    rows.scales.as_ptr(), rows.longitudinal.as_ptr(), volumes.as_ptr(), moments.as_ptr(),
+                    rows.scales.len() as u64, norm_sq, rows.excitation_phase_rad, &mut ffi_result.inner,
+                )
+            } else if let Some(norm_sq) = rows.field_norm_sq_a2_m {
                 ffi::fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
                     &ffi_request, identity, mfem_apply_demag_tangent_with_potential, &direct_options,
                     rows.scales.as_ptr(), rows.longitudinal.as_ptr(), rows.scales.len() as u64,
@@ -1965,6 +2030,10 @@ fn solve_native_driven_frequency_response_impl(
         }
     };
     if rc != ffi::FULLMAG_FEM_OK {
+        if two_level {
+            let reason = ffi_string(unsafe { ffi::fullmag_fem_backend_last_error(std::ptr::null_mut()) });
+            return Err(format!("Open CPU RF v4 failed (rc={rc}): {reason}. fallback=none"));
+        }
         return Err(format!(
             "native FEM frequency response solve failed before result ownership transfer (rc={rc})"
         ));
@@ -5173,6 +5242,7 @@ mod tests {
 
     fn shared_domain_mesh_with_air_only_node() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "runner-ffi-film-airbox".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

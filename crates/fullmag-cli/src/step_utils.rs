@@ -1328,6 +1328,9 @@ pub(crate) enum ContinuationSource {
     /// Magnetization came from a FEM stage — node-based on a tet mesh.
     /// Carries the mesh IR needed for resampling to a different backend.
     Fem(fullmag_ir::MeshIR),
+    /// On a quadratic mesh even P1 nodal data needs the exact support mask
+    /// and curved topology of the producing plan.
+    FemMappedP1 { layout: std::sync::Arc<serde_json::Value> },
     /// Bernstein coefficients are transferable only on the identical MFEM map.
     FemP2 { layout: std::sync::Arc<serde_json::Value> },
     /// The producing backend has no qualified continuation contract.
@@ -1370,6 +1373,37 @@ fn fdm_continuation_identity(plan: &fullmag_ir::FdmPlanIR) -> Result<FdmContinua
     })
 }
 
+impl ContinuationSource {
+    pub(crate) fn mapped_layout(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::FemMappedP1 { layout } | Self::FemP2 { layout } => Some(layout.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn continuation_source_from_execution_plan(
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> ContinuationSource {
+    if let BackendPlanIR::Fem(fem) = &plan.backend_plan {
+        if fem.mesh.quadratic_geometry.is_some() {
+            // Derive this once, from the producer. This also binds DG0 material,
+            // field and boundary data for both orders when present.
+            return match fullmag_runner::study_magnetization_layout_for_plan(plan) {
+                Ok(layout) if fem.is_p2_magnetization() && layout.get("p2_magnetization").is_some() =>
+                    ContinuationSource::FemP2 { layout: std::sync::Arc::new(layout) },
+                Ok(layout) if fem.fe_order == 1 && layout.get("field_semantics").is_some() =>
+                    ContinuationSource::FemMappedP1 { layout: std::sync::Arc::new(layout) },
+                Ok(_) => ContinuationSource::Unsupported(
+                    "missing mapped FEM magnetic support or basis".into(),
+                ),
+                Err(error) => ContinuationSource::Unsupported(error.message),
+            };
+        }
+    }
+    continuation_source_from_backend_plan(&plan.backend_plan)
+}
+
 pub(crate) fn continuation_source_from_backend_plan(
     backend_plan: &BackendPlanIR,
 ) -> ContinuationSource {
@@ -1388,12 +1422,16 @@ pub(crate) fn continuation_source_from_backend_plan(
         BackendPlanIR::FdmMultilayer(_) => ContinuationSource::Unsupported(
             "FDM-multilayer continuation is not supported".to_string(),
         ),
+        BackendPlanIR::Fem(plan) if plan.mesh.quadratic_geometry.is_some() =>
+            ContinuationSource::Unsupported("mapped FEM requires the complete producer plan".into()),
         BackendPlanIR::Fem(plan) if plan.is_p2_magnetization() => {
             match fullmag_runner::p2_magnetization_layout(&plan.mesh, &plan.mesh_source, plan.hmax) {
                 Ok(layout) => ContinuationSource::FemP2 { layout: std::sync::Arc::new(layout) },
                 Err(error) => ContinuationSource::Unsupported(error.message),
             }
         }
+        BackendPlanIR::FemFrequencyResponse(plan) if plan.mesh.quadratic_geometry.is_some() =>
+            ContinuationSource::Unsupported("a mapped complex response is not a real magnetization state".into()),
         BackendPlanIR::FemFrequencyResponse(plan) if plan.fe_order == 2 && plan.mechanical_plan.is_none() =>
             ContinuationSource::Unsupported("a P2 complex response is not a real magnetization state".into()),
         BackendPlanIR::Fem(plan) => ContinuationSource::Fem(plan.mesh.clone()),
@@ -1480,6 +1518,8 @@ pub(crate) fn resample_continuation_if_cross_backend(
     }
 
     match (source, &next_plan.backend_plan) {
+        (ContinuationSource::FemMappedP1 { .. }, _) =>
+            bail!("mapped FEM P1 state requires the identical curved mesh and support"),
         (ContinuationSource::FemP2 { .. }, _) => bail!("P2 coefficients cannot be resampled or treated as untyped vectors"),
         (_, BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)) => bail!("retained-current H-only inspection cannot receive magnetic continuation state"),
         (_, BackendPlanIR::AntennaFieldOnly(_)) => bail!("field_only cannot receive magnetic continuation state"),
@@ -2901,9 +2941,11 @@ mod tests {
 
     fn minimal_frequency_response_plan() -> fullmag_ir::FemFrequencyResponsePlanIR {
         fullmag_ir::FemFrequencyResponsePlanIR {
+            dg0_material: None,
             mesh_name: "unit".to_string(),
             mesh_source: None,
             mesh: fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit".to_string(),
                 nodes: vec![[0.0, 0.0, 0.0]],
                 cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -3143,6 +3185,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "shared_domain".to_string(),
                     nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                     cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -3322,6 +3365,7 @@ mod tests {
             fem_domain_mesh_asset: Some(fullmag_ir::FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(fullmag_ir::MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "touching".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -6570,6 +6614,7 @@ mod tests {
         let boundary_markers = vec![1u32; 12];
 
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "test_cube".to_string(),
             nodes,
             cells: fullmag_ir::FemConnectivityIR::from_tet4(elements),
@@ -6665,6 +6710,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 25e-9,

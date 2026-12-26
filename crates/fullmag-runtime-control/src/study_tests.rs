@@ -144,6 +144,7 @@ fn accepted_frequency_response_snapshot() -> super::AcceptedStudySnapshot {
     problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
             hmax: 2e-9,
@@ -158,6 +159,7 @@ fn accepted_frequency_response_snapshot() -> super::AcceptedStudySnapshot {
             geometry_name: "strip".into(),
             mesh_source: Some("meshes/unit_tet.msh".into()),
             mesh: Some(fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "accepted-fr-preparation".into(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],

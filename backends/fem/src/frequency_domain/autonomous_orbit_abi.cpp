@@ -361,6 +361,9 @@ static int trace_autonomous_orbit_impl(
     fullmag_fem_autonomous_orbit_summary_v1 *summary,
     fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
     fullmag_fem_nonlinear_gpu_poisson_v1 *poisson = nullptr) {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error("Autonomous FEM orbit requires a backend handle");
         return FULLMAG_FEM_ERR_INVALID;

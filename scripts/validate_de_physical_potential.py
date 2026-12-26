@@ -342,7 +342,15 @@ def _validate_source_mesh_binding(
             values[prefix + "_global_ordinals"] = connectivity.get("global_ordinals", [])
         values["cell_mesh_parts"] = cells.get("mesh_parts", [])
         values["facet_roles"] = facets["roles"]
-        actual = MeshData.topology_fingerprint_v3(SimpleNamespace(**values))
+
+        # _extract_mesh has already rejected mapped cells. Preserve the raw
+        # producer scalars so a boolean ordinal cannot turn into integer 1.
+        class LinearTopologyView(SimpleNamespace):
+            quadratic_geometry = None
+            _bind_geometry = MeshData._bind_geometry
+            topology_fingerprint_v3 = MeshData.topology_fingerprint_v3
+
+        actual = LinearTopologyView(**values).topology_fingerprint_v3()
     except (ImportError, KeyError, TypeError, ValueError, OverflowError, struct.error) as exc:
         _fail(f"cannot recompute canonical source mesh topology: {exc}")
     expected = "sha256:" + _declared_digest(manifest.get("source_mesh_topology_sha256"), "source_mesh_topology_sha256")
@@ -389,6 +397,8 @@ def _extract_mesh(metadata: dict[str, Any]) -> tuple[list[tuple[float, float, fl
     _require(backend_plan.get("kind") == "fem_eigen", "run metadata backend_plan is not the tagged fem_eigen plan")
     mesh = backend_plan.get("mesh")
     _require(isinstance(mesh, dict), "run metadata backend_plan has no mesh object")
+    _require(mesh.get("quadratic_geometry") is None,
+             "elementwise constant -grad(phi) reconstruction requires affine Tet4 geometry")
 
     raw_nodes = mesh.get("nodes")
     _require(isinstance(raw_nodes, list) and raw_nodes, "mesh.nodes must be a non-empty list")

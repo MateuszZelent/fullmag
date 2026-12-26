@@ -3053,13 +3053,14 @@ fn qualify_scripted_frequency_response_input(
     source: Option<&ContinuationSource>,
 ) -> Result<()> {
     ensure_frequency_response_relaxed_continuation_is_qualified(stage, completion)?;
-    if !stage.ir.requests_p2_magnetization() {
+    let p2 = stage.ir.requests_p2_magnetization();
+    if !p2 && !matches!(source, Some(ContinuationSource::FemMappedP1 { .. })) {
         return Ok(());
     }
     let StudyIR::FrequencyResponse { equilibrium, include_mechanics: false, .. } = &mut stage.ir.study else {
         return Ok(());
     };
-    if !matches!(source, Some(ContinuationSource::FemP2 { .. })) {
+    if p2 && !matches!(source, Some(ContinuationSource::FemP2 { .. })) {
         bail!("P2 frequency response requires a predecessor with a signed Bernstein coefficient map");
     }
     if matches!(equilibrium, fullmag_ir::EquilibriumSourceIR::RelaxedInitialState) {
@@ -3072,18 +3073,40 @@ fn qualify_scripted_frequency_response_input(
     Ok(())
 }
 
-/// Bind P2 to the final executable plan only. The authored uniform initial view
+fn needs_modal_relaxation_certificate(fem: &fullmag_ir::FemPlanIR) -> bool {
+    if fem.is_p2_magnetization() {
+        return false;
+    }
+    // A mapped DG0 producer outside modal scope publishes only the
+    // unavailability record. Never build an eigen handoff in its absence.
+    let mapped_dg0 = fem.mesh.quadratic_geometry.is_some()
+        && (fem.ms_element_field.is_some() || fem.a_element_field.is_some());
+    !mapped_dg0 || fullmag_runner::validate_fem_relaxation_producer_source_scope(fem).is_ok()
+}
+
+/// Bind mapped FEM to the executable plan only. The authored uniform initial view
 /// stays intact, and no unsigned sampled_field is ever staged in ProblemIR.
-fn bind_p2_continuation(
+fn bind_mapped_fem_continuation(
     plan: &mut fullmag_ir::ExecutionPlanIR,
     input: Option<(&serde_json::Value, &[[f64; 3]])>,
 ) -> Result<()> {
     if let Some((layout, values)) = input {
-        if layout.get("p2_magnetization").is_none() {
+        let mapped_p1_target = match &plan.backend_plan {
+            BackendPlanIR::Fem(fem) =>
+                fem.fe_order == 1 && fem.mesh.quadratic_geometry.is_some(),
+            BackendPlanIR::FemFrequencyResponse(rf) =>
+                rf.fe_order == 1 && rf.mesh.quadratic_geometry.is_some(),
+            _ => false,
+        };
+        if mapped_p1_target {
+            if layout.get("field_semantics").is_none() {
+                bail!("mapped FEM P1 continuation has no producer support mask");
+            }
+        } else if layout.get("p2_magnetization").is_none() {
             bail!("P2 continuation has no Bernstein coefficient map");
         }
         *plan = fullmag_runner::materialize_study_magnetization_input(plan, layout, values)
-            .map_err(|error| anyhow!("P2 continuation: {}", error.message))?;
+            .map_err(|error| anyhow!("mapped FEM continuation: {}", error.message))?;
     }
     Ok(())
 }
@@ -5908,6 +5931,10 @@ fn current_fem_mesh_workspace(
             "order": fe_order,
             "hmax": hmax,
             "node_count": mesh.nodes.len(),
+            "geometry_order": problem.backend_policy.discretization_hints.as_ref()
+                .and_then(|hints| hints.fem.as_ref())
+                .and_then(|hints| hints.geometry_order),
+            "resolved_geometry_order": if mesh.quadratic_geometry.is_some() { 2 } else { 1 },
             "element_count": mesh.cell_count(),
             "boundary_face_count": mesh.facet_count(),
             "bounds_min": bounds_min,
@@ -7498,6 +7525,7 @@ fn apply_current_fem_overrides(
             Some(fem) => fem.hmax = hmax,
             None => {
                 hints.fem = Some(FemHintsIR {
+                    geometry_order: None,
                     gpu_bb_preconditioner: None,
                     order: 1,
                     hmax,
@@ -7622,6 +7650,23 @@ fn completed_quasistatic_state(
     fullmag_runner::mechanical_equilibrium::capture_quasistatic(
         plan, last, &result.final_magnetization, directory, run_id, stage_id,
     ).map_err(|error| anyhow!(error.message))
+}
+
+/// A stored quadratic mesh without an authored request still needs curved coordinates.
+fn remesh_geometry_request(
+    problem: &ProblemIR, plan: &fullmag_ir::FemPlanIR,
+) -> (u32, Option<fullmag_ir::FemGeometryOrderIR>) {
+    let order = problem.backend_policy.discretization_hints.as_ref()
+        .and_then(|hints| hints.fem.as_ref())
+        .and_then(|fem| fem.geometry_order)
+        .or_else(|| plan.mesh.quadratic_geometry.as_ref()
+            .map(|_| fullmag_ir::FemGeometryOrderIR::Quadratic));
+    let connectivity = problem.problem_meta.runtime_metadata.get("mesh_workflow")
+        .and_then(|workflow| workflow.pointer("/fem/order"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(if order.is_some() { 1 } else { plan.fe_order });
+    (connectivity, order)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7944,6 +7989,9 @@ fn maybe_execute_adaptive_relaxation_followup_passes(
             ),
         );
         previous_solve_summary = current_solve_summary;
+        if fem_plan.mesh.quadratic_geometry.is_some() {
+            return Err(anyhow!("Adaptive solution transfer requires linear geometry. No mesh was replaced."));
+        }
         let remesh_result = invoke_adaptive_remesh_full(
             &geometry_entry,
             remesh_hmax,
@@ -8871,37 +8919,37 @@ fn current_stage_magnetization_vectors(
     }
 }
 
-/// Only state files written in this pipeline can retain a P2 source identity.
+/// Only state files written in this pipeline can retain a mapped FEM source identity.
 /// The file name alone does not authenticate a reloaded coefficient vector.
 struct SavedContinuationState {
     source: ContinuationSource,
-    p2_digest: Option<String>,
+    mapped_digest: Option<String>,
 }
 
 impl SavedContinuationState {
     fn capture(
         predecessor: Option<&ContinuationSource>,
-        plan: &BackendPlanIR,
+        plan: &fullmag_ir::ExecutionPlanIR,
         values: &[[f64; 3]],
     ) -> Result<Self> {
         let source = predecessor.cloned().unwrap_or_else(|| {
-            continuation_source_from_backend_plan(plan)
+            continuation_source_from_execution_plan(plan)
         });
-        let p2_digest = if matches!(source, ContinuationSource::FemP2 { .. }) {
+        let mapped_digest = if source.mapped_layout().is_some() {
             if predecessor.is_none() {
-                bail!("a raw SaveState cannot acquire a P2 map from the destination mesh");
+                bail!("a raw SaveState cannot acquire a FEM map from the destination mesh");
             }
             Some(fullmag_runner::recomputed_fem_equilibrium_content_sha256(values))
         } else {
             None
         };
-        Ok(Self { source, p2_digest })
+        Ok(Self { source, mapped_digest })
     }
 
     fn verified_source(&self, values: &[[f64; 3]]) -> Result<ContinuationSource> {
-        if let Some(digest) = &self.p2_digest {
+        if let Some(digest) = &self.mapped_digest {
             if fullmag_runner::recomputed_fem_equilibrium_content_sha256(values) != *digest {
-                bail!("saved P2 coefficients no longer match their mapped predecessor");
+                bail!("saved FEM coefficients no longer match their mapped predecessor");
             }
         }
         Ok(self.source.clone())
@@ -11763,7 +11811,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 );
 
                 let geometry_entry = stages[0].ir.geometry.entries.first().cloned();
-                let fe_order = fem_plan.fe_order;
+                let (connectivity_order, geometry_order) = remesh_geometry_request(&stages[0].ir, fem_plan);
                 let mut current_hmax = fem_plan.hmax;
                 let shared_domain_remesh = matches!(
                     fem_plan.domain_mesh_mode,
@@ -11807,7 +11855,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                                 &body_material_fields,
                                 &geometry_object_ids,
                                 current_hmax,
-                                fe_order,
+                                connectivity_order,
+                                geometry_order,
                                 &serde_json::json!({"compute_quality": true}),
                                 None,
                             )
@@ -11815,7 +11864,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                             invoke_remesh_full(
                                 &geom,
                                 current_hmax,
-                                fe_order,
+                                connectivity_order,
+                                geometry_order,
                                 &serde_json::json!({"compute_quality": true}),
                                 None,
                             )
@@ -11919,7 +11969,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                                             } else {
                                                 fem_plan.mesh_source.as_deref()
                                             },
-                                            fe_order,
+                                            fem_plan.fe_order,
                                             current_hmax,
                                             "waiting_for_compute",
                                             stages[0]
@@ -12473,7 +12523,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             current_fem_hmax_override,
             current_adaptive_runtime_state.as_ref(),
         );
-        let mut mapped_p2 = None;
+        let mut mapped_fem = None;
         if synthetic_action.is_none()
             && !uses_authored_waveguide_reference(&stage.ir)
             && !stage_uses_provided_dispersive_nep_equilibrium(&stage)
@@ -12493,8 +12543,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     continuation_source.as_ref(),
                 )?;
                 // Check for cross-backend FEM→FDM transfer.
-                if let Some(ContinuationSource::FemP2 { layout }) = continuation_source.as_ref() {
-                    mapped_p2 = Some((layout.as_ref(), previous_final_magnetization));
+                if let Some(layout) = continuation_source.as_ref().and_then(ContinuationSource::mapped_layout) {
+                    mapped_fem = Some((layout, previous_final_magnetization));
                 } else if let Some(source) = continuation_source.as_ref() {
                     match resample_continuation_if_cross_backend(
                         previous_final_magnetization,
@@ -12617,7 +12667,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         } else {
             fullmag_plan::plan(&stage.ir).map_err(|error| anyhow!(error.to_string()))?
         };
-        bind_p2_continuation(&mut execution_plan, mapped_p2)?;
+        bind_mapped_fem_continuation(&mut execution_plan, mapped_fem)?;
         // A reset or non-dynamic stage starts a new stochastic process.
         let thermal_continues = synthetic_action.is_none()
             && matches!(&stage.ir.study, StudyIR::TimeEvolution { .. })
@@ -13097,10 +13147,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             let restored_saved_state_source = match &action {
                 ResolvedScriptStageAction::SaveState { artifact_name, .. } => {
                     let saved = SavedContinuationState::capture(
-                        continuation_source.as_ref(), &execution_plan.backend_plan,
+                        continuation_source.as_ref(), &execution_plan,
                         &synthetic_outcome.magnetization,
                     )?;
-                    let mapped = saved.p2_digest.is_some().then(|| saved.source.clone());
+                    let mapped = saved.mapped_digest.is_some().then(|| saved.source.clone());
                     saved_state_sources.insert(artifact_name.clone(), saved);
                     mapped
                 }
@@ -13110,12 +13160,15 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         .and_then(|name| saved_state_sources.get(name))
                         .map(|saved| saved.verified_source(&synthetic_outcome.magnetization))
                         .transpose()?;
-                    if let Some(ContinuationSource::FemP2 { layout }) = &source {
-                        bind_p2_continuation(&mut execution_plan, Some((
-                            layout.as_ref(), &synthetic_outcome.magnetization,
+                    if let Some(layout) = source.as_ref().and_then(ContinuationSource::mapped_layout) {
+                        bind_mapped_fem_continuation(&mut execution_plan, Some((
+                            layout, &synthetic_outcome.magnetization,
                         )))?;
-                    } else if stage.ir.requests_p2_magnetization() {
-                        bail!("P2 LoadState requires a verified mapped predecessor from this pipeline");
+                    } else if stage.ir.requests_p2_magnetization()
+                        || matches!(&execution_plan.backend_plan,
+                            BackendPlanIR::Fem(fem) if fem.mesh.quadratic_geometry.is_some())
+                    {
+                        bail!("mapped FEM LoadState requires a verified predecessor from this pipeline");
                     }
                     source
                 }
@@ -13195,7 +13248,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 } else {
                     ProblemPreviewRefreshMode::PreviewOnly
                 };
-                let preview = if matches!(&restored_saved_state_source, Some(ContinuationSource::FemP2 { .. })) {
+                let preview = if restored_saved_state_source.as_ref()
+                    .and_then(ContinuationSource::mapped_layout).is_some()
+                {
                     refresh_planned_problem_preview(
                         &stage.ir, &execution_plan, &display_selection, &live_workspace, refresh_mode,
                     )
@@ -13902,10 +13957,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 "Relaxation did not converge; the next eigen stage requested equilibrium_acceptance=\"force\" and will linearize around the non-equilibrium state (note 0830)".to_string(),
             );
         }
-        // P2 driven response uses the full signed state and map. The P1 modal
-        // certificates do not describe that coefficient space or mechanics.
         let needs_modal_certificate = !has_bidirectional_mechanics
-            && !matches!(&execution_plan.backend_plan, BackendPlanIR::Fem(fem) if fem.is_p2_magnetization());
+            && matches!(&execution_plan.backend_plan,
+                BackendPlanIR::Fem(fem) if needs_modal_relaxation_certificate(fem));
         let next_continuation_accepted_fields =
             if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. })
                 && matches!(&execution_plan.backend_plan, BackendPlanIR::Fem(_))
@@ -14041,9 +14095,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             continuation_stage_source = Some(next_continuation_stage_source);
             continuation_fem_mesh_payload = next_continuation_fem_mesh_payload;
             continuation_relax_handoff = next_relax_handoff;
-            continuation_source = Some(continuation_source_from_backend_plan(
-                &execution_plan.backend_plan,
-            ));
+            continuation_source = Some(continuation_source_from_execution_plan(&execution_plan));
         }
 
         // If the stage was cancelled (user clicked Stop) or paused, skip
@@ -15059,7 +15111,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 current_adaptive_runtime_state.as_ref(),
             );
             attach_region_realization_revisions(&mut stage.ir, command.precondition.as_ref());
-            let mut mapped_p2 = None;
+            let mut mapped_fem = None;
             let next_continuation = continuation_magnetization
                 .as_deref()
                 .filter(|_| !uses_authored_waveguide_reference(&stage.ir));
@@ -15074,8 +15126,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     continuation_completion.as_ref(),
                     continuation_source.as_ref(),
                 )?;
-                if let Some(ContinuationSource::FemP2 { layout }) = continuation_source.as_ref() {
-                    mapped_p2 = Some((layout.as_ref(), previous_final_magnetization));
+                if let Some(layout) = continuation_source.as_ref().and_then(ContinuationSource::mapped_layout) {
+                    mapped_fem = Some((layout, previous_final_magnetization));
                 } else if let Some(source) = continuation_source.as_ref() {
                     match resample_continuation_if_cross_backend(
                         previous_final_magnetization,
@@ -15150,7 +15202,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 .map_err(join_errors)?;
             let mut execution_plan =
                 fullmag_plan::plan(&stage.ir).map_err(|error| anyhow!(error.to_string()))?;
-            bind_p2_continuation(&mut execution_plan, mapped_p2)?;
+            bind_mapped_fem_continuation(&mut execution_plan, mapped_fem)?;
             ctx.runtime_selection = session_runtime_selection_for_problem(
                 &stage.ir,
                 Some(&execution_plan),
@@ -15637,9 +15689,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 if !matches!(&execution_plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_)) {
                     continuation_magnetization = Some(stage_result.final_magnetization.clone());
                     continuation_completion = stage_result.completion.clone();
-                    continuation_source = Some(continuation_source_from_backend_plan(
-                        &execution_plan.backend_plan,
-                    ));
+                    continuation_source = Some(continuation_source_from_execution_plan(&execution_plan));
                 }
                 interactive_stage_index += 1;
 
@@ -15771,9 +15821,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 if !matches!(&execution_plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_)) {
                     continuation_magnetization = Some(stage_result.final_magnetization.clone());
                     continuation_completion = stage_result.completion.clone();
-                    continuation_source = Some(continuation_source_from_backend_plan(
-                        &execution_plan.backend_plan,
-                    ));
+                    continuation_source = Some(continuation_source_from_execution_plan(&execution_plan));
                 }
                 interactive_stage_index += 1;
 
@@ -16073,9 +16121,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             if !matches!(&execution_plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_)) {
                 continuation_completion = stage_result.completion.clone();
                 continuation_magnetization = Some(stage_result.final_magnetization);
-                continuation_source = Some(continuation_source_from_backend_plan(
-                    &execution_plan.backend_plan,
-                ));
+                continuation_source = Some(continuation_source_from_execution_plan(&execution_plan));
             }
             interactive_stage_index += 1;
 
@@ -16803,7 +16849,7 @@ mod tests {
             .expect("production source");
         assert_eq!(
             production
-                .matches("continuation_source_from_backend_plan(")
+                .matches("continuation_source_from_execution_plan(")
                 .count(),
             5,
             "every stage-result continuation source must use the canonical classifier"
@@ -17478,6 +17524,7 @@ mod tests {
     #[test]
     fn periodic_remesh_rejects_candidate_without_fresh_pairs() {
         let previous = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "previous".to_string(),
             nodes: Vec::new(),
             cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -17504,6 +17551,7 @@ mod tests {
             per_domain_quality: std::collections::HashMap::new(),
         };
         let candidate = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "candidate".to_string(),
             nodes: Vec::new(),
             cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -17533,6 +17581,7 @@ mod tests {
         let stages_before = stages.clone();
         let plans_before = plans.clone();
         let candidate = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "candidate".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -20801,6 +20850,7 @@ mod tests {
             mesh_name: "tiny".to_string(),
             mesh_source: None,
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "tiny".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -20932,6 +20982,7 @@ mod tests {
             mesh_name: "shared".to_string(),
             mesh_source: None,
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "shared".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -21119,6 +21170,7 @@ mod tests {
                 fem_domain_mesh_asset: Some(FemDomainMeshAssetIR {
                     mesh_source: None,
                     mesh: Some(MeshIR {
+                        quadratic_geometry: None,
                         mesh_name: "old_shared".to_string(),
                         nodes: vec![[0.0, 0.0, 0.0]],
                         cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -21331,6 +21383,182 @@ mod tests {
         certificate
     }
 
+    fn mapped_p1_relax_rf_fixture() -> (fullmag_ir::ExecutionPlanIR, ResolvedScriptStage) {
+        let mut ir = ProblemIR::bootstrap_example();
+        ir.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+        );
+        ir.backend_policy.requested_backend = BackendTarget::Fem;
+        ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+        ir.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
+            fdm: None,
+            fem: Some(fullmag_ir::FemHintsIR {
+                order: 1, geometry_order: None, hmax: 2e-9, mesh: None,
+                gpu_bb_preconditioner: None, demag_solver_policy: None,
+            }),
+            hybrid: None,
+        });
+        // Four barycentric insertions leave an interior magnetic tetrahedron
+        // and a connected shell of twelve air cells. Warp all shared edges.
+        let BackendPlanIR::Fem(fem) = tiny_fem_plan() else { unreachable!() };
+        let mut mesh = fem.mesh;
+        mesh.nodes = vec![[0.; 3], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let mut inner = [0u32, 1, 2, 3];
+        let mut cells = Vec::new();
+        for k in 0..4 {
+            let v = mesh.nodes.len() as u32;
+            let centre = std::array::from_fn(|axis| {
+                inner.iter().map(|&i| 0.25 * mesh.nodes[i as usize][axis]).sum::<f64>()
+            });
+            mesh.nodes.push(centre);
+            for j in 0..4 {
+                if j != k {
+                    let mut cell = inner;
+                    cell[j] = v;
+                    cells.push(cell);
+                }
+            }
+            inner[k] = v;
+        }
+        cells.push(inner);
+        let mut edges = std::collections::BTreeSet::new();
+        for cell in &cells {
+            for &a in cell {
+                for &b in cell {
+                    if a < b { edges.insert([a, b]); }
+                }
+            }
+        }
+        mesh.set_tet4_cells(cells);
+        mesh.element_markers = vec![0; 12];
+        mesh.element_markers.push(1);
+        mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![
+            [1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1],
+            [5, 6, 7], [4, 7, 6], [4, 5, 7], [4, 6, 5],
+        ]);
+        mesh.boundary_markers = vec![99, 99, 99, 99, 2, 2, 2, 2];
+        let map = |[x, y, z]: [f64; 3]| [12e-9 * x * (1. + 0.2 * y), 12e-9 * y, 12e-9 * z];
+        let points_m = edges.iter().map(|&[a, b]| map(std::array::from_fn(|i| {
+            0.5 * (mesh.nodes[a as usize][i] + mesh.nodes[b as usize][i])
+        }))).collect();
+        mesh.nodes = mesh.nodes.iter().copied().map(map).collect();
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: edges.into_iter().collect(), points_m,
+        });
+        ir.geometry_assets = Some(GeometryAssetsIR {
+            fdm_grid_assets: vec![], fem_mesh_assets: vec![],
+            fem_domain_mesh_asset: Some(FemDomainMeshAssetIR {
+                mesh_source: None, mesh: Some(mesh),
+                region_markers: vec![fullmag_ir::FemDomainRegionMarkerIR {
+                    geometry_name: "strip".into(), marker: 1,
+                }],
+                object_region_markers: vec![], build_report: None,
+            }),
+        });
+        let (y, x) = 25.0_f64.to_radians().sin_cos();
+        ir.magnets[0].initial_magnetization = Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+            value: [x, y, 0.],
+        });
+        ir.materials[0].saturation_magnetisation = 4e5;
+        ir.materials[0].exchange_stiffness = 8e-12;
+        ir.materials[0].damping = 0.008;
+        ir.energy_terms = vec![
+            fullmag_ir::EnergyTermIR::Exchange,
+            fullmag_ir::EnergyTermIR::Zeeman { b: [0.7734693876390623, 0., 0.] },
+            fullmag_ir::EnergyTermIR::Demag { realization: fullmag_ir::RequestedFemDemagIR::PoissonDirichlet },
+        ];
+        ir.study = StudyIR::Relaxation {
+            algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+            dynamics: None,
+            stop: fullmag_ir::RelaxStopIR {
+                torque_tolerance_apm: Some(0.003), energy_tolerance_j: None,
+                max_steps: Some(1000), max_relaxation_time_s: None,
+            },
+            sampling: ir.study.sampling().clone(), mechanics: None,
+        };
+        let relax = fullmag_plan::plan(&ir).expect("mapped P1 PG-BB");
+        let mut stage = frequency_response_relaxed_stage();
+        ir.study = stage.ir.study;
+        let StudyIR::FrequencyResponse {
+            operator, excitation, frequencies_hz, magnetostatic_bc, ..
+        } = &mut ir.study else { unreachable!() };
+        operator.kind = EigenOperatorIR::LinearizedLlg;
+        *magnetostatic_bc = MagnetostaticBoundaryConditionIR::OpenAirboxK0;
+        frequencies_hz.values_hz = vec![14.263e9];
+        excitation.field_au_per_m = [0., 0., 1e-3 / (4e-7 * std::f64::consts::PI)];
+        stage.ir = ir;
+        (relax, stage)
+    }
+
+    #[test]
+    fn mapped_p1_dg0_with_unavailable_modal_certificate_cannot_feed_eigenmodes() {
+        let (relax, _) = mapped_p1_relax_rf_fixture();
+        let BackendPlanIR::Fem(mut fem) = relax.backend_plan else { unreachable!() };
+        fem.ms_element_field = Some(fem.mesh.element_markers.iter()
+            .map(|&m| if m == 0 { 0. } else { 4e5 }).collect());
+        fem.a_element_field = Some(fem.mesh.element_markers.iter()
+            .map(|&m| if m == 0 { 0. } else { 8e-12 }).collect());
+        fem.region_materials = vec![fullmag_ir::FemRegionMaterialIR {
+            object_id: "strip".into(), material: fem.material.clone(), element_marker: 1,
+        }];
+        assert!(fullmag_runner::validate_fem_relaxation_producer_source_scope(&fem).is_err());
+        assert!(!super::needs_modal_relaxation_certificate(&fem));
+        fem.mesh.quadratic_geometry = None;
+        assert!(super::needs_modal_relaxation_certificate(&fem));
+    }
+
+    #[test]
+    fn mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer() {
+        let (relax, mut stage) = mapped_p1_relax_rf_fixture();
+        let BackendPlanIR::Fem(fem) = &relax.backend_plan else { unreachable!() };
+        assert!(super::needs_modal_relaxation_certificate(fem));
+        let source = super::continuation_source_from_execution_plan(&relax);
+        assert!(matches!(source, super::ContinuationSource::FemMappedP1 { .. }));
+        let layout = source.mapped_layout().unwrap();
+        let mut values = vec![[0.; 3]; 8];
+        values[4..].fill([1., 0., 0.]);
+        values[7] = [0.8, 0.6, 0.];
+        let mut unsigned = stage.ir.clone();
+        super::apply_continuation_initial_state(&mut unsigned, &values).unwrap();
+        let error = fullmag_plan::plan(&unsigned).expect_err("unsigned P1 mapped field");
+        assert!(error.to_string().contains("sampled_field has no mapped P1 support"), "{error}");
+        let failed = stage_completion(fullmag_ir::StageStopReason::MaxSteps);
+        assert!(super::qualify_scripted_frequency_response_input(
+            &mut stage, Some(&failed), Some(&source),
+        ).is_err());
+        let converged = stage_completion(fullmag_ir::StageStopReason::Torque);
+        super::qualify_scripted_frequency_response_input(
+            &mut stage, Some(&converged), Some(&source),
+        ).unwrap();
+        assert!(matches!(stage.ir.study, StudyIR::FrequencyResponse {
+            equilibrium: EquilibriumSourceIR::Provided, ..
+        }));
+        assert_eq!(stage.ir.problem_meta.runtime_metadata["frequency_response_equilibrium_request"],
+            serde_json::json!("relaxed_initial_state"));
+        let mut rf = fullmag_plan::plan(&stage.ir).expect("mapped P1 driven RF");
+        let mut stale = rf.clone();
+        let BackendPlanIR::FemFrequencyResponse(target) = &mut stale.backend_plan else { unreachable!() };
+        target.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] += 1e-12;
+        assert!(super::bind_mapped_fem_continuation(&mut stale, Some((layout, &values))).is_err());
+        for (index, bad_sample) in [(0, [1., 0., 0.]), (7, [0.8, 0., 0.])] {
+            let mut corrupted = values.clone();
+            corrupted[index] = bad_sample;
+            assert!(super::bind_mapped_fem_continuation(&mut rf, Some((layout, &corrupted))).is_err());
+            assert!(super::bind_mapped_fem_continuation(
+                &mut relax.clone(), Some((layout, &corrupted)),
+            ).is_err());
+        }
+        assert!(super::SavedContinuationState::capture(None, &relax, &values).is_err());
+        let saved = super::SavedContinuationState::capture(Some(&source), &relax, &values).unwrap();
+        let mut tampered = values.clone();
+        tampered[7] = [1., 0., 0.];
+        assert!(saved.verified_source(&tampered).is_err());
+        super::bind_mapped_fem_continuation(&mut rf, Some((layout, &values))).unwrap();
+        let BackendPlanIR::FemFrequencyResponse(target) = rf.backend_plan else { unreachable!() };
+        assert_eq!(target.equilibrium_magnetization, values);
+        assert!(target.dg0_material.is_none());
+    }
+
     #[cfg(feature = "fem-gpu")]
     #[test]
     fn p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge() {
@@ -21345,16 +21573,16 @@ mod tests {
         fem.mesh.boundary_markers = vec![1; 4];
         let mut values = vec![[1., 0., 0.]; 10];
         values[9] = [0., 1., 0.];
-        assert!(super::SavedContinuationState::capture(None, &plan.backend_plan, &values).is_err());
+        assert!(super::SavedContinuationState::capture(None, &plan, &values).is_err());
         let super::ContinuationSource::FemP2 { layout } =
             continuation_source_from_backend_plan(&plan.backend_plan) else { panic!("native P2 layout") };
         let mut altered = layout.as_ref().clone();
         altered["p2_magnetization"]["map_sha256"] = serde_json::json!("wrong");
-        assert!(super::bind_p2_continuation(&mut plan, Some((&altered, &values))).is_err());
-        assert!(super::bind_p2_continuation(&mut plan, Some((&layout, &values[..4]))).is_err());
+        assert!(super::bind_mapped_fem_continuation(&mut plan, Some((&altered, &values))).is_err());
+        assert!(super::bind_mapped_fem_continuation(&mut plan, Some((&layout, &values[..4]))).is_err());
         let BackendPlanIR::Fem(original) = &plan.backend_plan else { unreachable!() };
         assert_eq!(original.initial_magnetization, vec![[0., 0., 1.]; 4]);
-        super::bind_p2_continuation(&mut plan, Some((&layout, &values))).unwrap();
+        super::bind_mapped_fem_continuation(&mut plan, Some((&layout, &values))).unwrap();
         let BackendPlanIR::Fem(bound) = plan.backend_plan else { unreachable!() };
         assert_eq!(bound.initial_magnetization, values);
     }
@@ -21369,7 +21597,7 @@ mod tests {
         let mut values = vec![[1., 0., 0.]; 10];
         let plan = fullmag_plan::plan(&ProblemIR::bootstrap_example()).unwrap();
         let saved = super::SavedContinuationState::capture(
-            Some(&source), &plan.backend_plan, &values,
+            Some(&source), &plan, &values,
         ).unwrap();
         assert!(matches!(saved.verified_source(&values).unwrap(), super::ContinuationSource::FemP2 { .. }));
         values[9] = [0., 1., 0.];
@@ -21381,6 +21609,7 @@ mod tests {
         let mut stage = frequency_response_relaxed_stage();
         stage.ir.backend_policy.discretization_hints.as_mut().unwrap().fem =
             Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 order: 2, hmax: 1e-8, mesh: None, demag_solver_policy: None, gpu_bb_preconditioner: None,
             });
         let source = super::ContinuationSource::FemP2 {
@@ -22967,6 +23196,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 order: 2, hmax: 1e-8, mesh: None, demag_solver_policy: None, gpu_bb_preconditioner: None,
             }),
             hybrid: None,
@@ -23204,6 +23434,7 @@ mod tests {
             runtime_selection: None,
         };
         let new_mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "study_domain_after_ui_patch".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -23271,6 +23502,7 @@ mod tests {
     fn fem_overrides_update_shared_domain_asset_instead_of_object_mesh_assets() {
         let mut problem = tiny_problem_with_shared_domain_asset();
         let new_mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "study_domain".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

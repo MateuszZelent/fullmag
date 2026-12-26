@@ -348,6 +348,7 @@ pub(crate) fn scene_has_automatic_mesh(scene: &SceneDocument) -> bool {
 }
 
 const AUTOMATIC_MESH_STUDY_KEYS: &[&str] = &[
+    "fem_geometry_order",
     "automatic_mesh",
     "shared_domain_mesh_source",
     "pbc",
@@ -581,6 +582,9 @@ pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value,
         "mesh_name": MESH_NAME,
         "mesh_options": options,
     });
+    if let Some(order) = scene.study.fem_geometry_order {
+        payload["geometry_order"] = json!(order);
+    }
     if has_cad_selection(scene) {
         payload["geometry_material_ids"] = cad_material_ids(scene);
     }
@@ -932,6 +936,7 @@ pub(crate) fn bind_reused_geometry_to_inputs(
         let metadata = &problem.problem_meta.runtime_metadata;
         recipes.push(json!({
             "order": hints.order,
+            "geometry_order": hints.geometry_order,
             "hmax": hints.hmax,
             "mesh": hints.mesh,
             "geometries": problem.geometry.entries,
@@ -1106,7 +1111,7 @@ fn geometry_mesh_publication(
     )
     .map_err(|reason| ApiError::unprocessable_with_code("geometry_mesh_packing_failed", reason))?;
     let provenance = output.mesh_provenance.unwrap_or(Value::Null);
-    let build_report = provenance
+    let mut build_report = provenance
         .get("shared_domain_build_report")
         .cloned()
         .and_then(|report| match serde_json::from_value::<FemSharedDomainBuildReportIR>(report) {
@@ -1120,6 +1125,14 @@ fn geometry_mesh_publication(
                 None
             }
         });
+    // Manual Build sends the statistics once, alongside the typed build
+    // report. Reattach them before packing so the reusable ProblemIR asset
+    // carries the same geometry evidence as the current mesh and history.
+    if let (Some(report), Some(stats)) = (&mut build_report, &output.mesh_statistics) {
+        if stats.get("geometry_diagnostics").is_some() {
+            report.mesh_statistics = Some(stats.clone());
+        }
+    }
     // Keep source-order evidence on the reusable asset. Only the displayed mesh
     // and its workspace/history use packed indices.
     let mut published_report = build_report.clone();
@@ -1204,6 +1217,8 @@ fn geometry_mesh_publication(
             "backend": "fem",
             "source_kind": "geometry_only_shared_domain",
             "order": provenance.get("order"),
+            "geometry_order": provenance.get("geometry_order"),
+            "resolved_geometry_order": if mesh.quadratic_geometry.is_some() { 2 } else { 1 },
             "hmax": hmax,
             "node_count": mesh.nodes.len(),
             "element_count": mesh.cell_count(),
@@ -2133,6 +2148,32 @@ mod tests {
     }
 
     #[test]
+    fn geometry_order_reaches_both_build_paths_and_invalidates_reuse() {
+        let mut scene: SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "objects": [{
+                "id": "a", "name": "First", "role": "magnet", "material_ref": "",
+                "geometry": {"geometry_kind": "Sphere", "geometry_params": {"radius": 5e-8}}
+            }],
+            "study": {"requested_backend": "fem"},
+            "universe": {"mode": "manual", "size": [3e-7, 3e-7, 3e-7]}
+        })).unwrap();
+        let initial = geometry_only_mesh_payload(&scene).unwrap();
+        assert!(initial.get("geometry_order").is_none());
+        let hash = mesh_input_sha256(&scene, &initial);
+        scene.study.fem_geometry_order = Some(fullmag_ir::FemGeometryOrderIR::Auto);
+        let payload = geometry_only_mesh_payload(&scene).unwrap();
+        assert_eq!(payload["geometry_order"], "auto");
+        assert_eq!(payload["order"], 1);
+        assert_ne!(hash, mesh_input_sha256(&scene, &payload));
+        let automatic = automatic_mesh_scene_input(&scene).unwrap();
+        assert_eq!(automatic["study"]["fem_geometry_order"], "auto");
+        let before = crate::scene_mesh_signature(&scene);
+        scene.study.fem_magnetization_order = Some(2);
+        assert_eq!(before, crate::scene_mesh_signature(&scene));
+    }
+
+    #[test]
     fn geometry_mesh_publication_projects_periodic_pairs_from_defaults_or_axes() {
         let mut scene: SceneDocument = serde_json::from_value(json!({
             "version": "scene.v2",
@@ -2671,11 +2712,23 @@ mod tests {
             quality_data_artifact: None,
             mesh_statistics: Some(json!({
                 "worst_elements": [{"element_index": 0, "marker": 0}],
+                "geometry_diagnostics": {
+                    "schema_version": "mesh_geometry_diagnostics.v1",
+                    "resolved_order": 1, "attempt_count": 1, "min_det_j_m3": 1e-24,
+                    "min_relative_det_j": 1.,
+                },
+                "global": {"element_count": 2},
+                "scopes": [
+                    {"marker": 0, "element_count": 1},
+                    {"marker": 1, "element_count": 1},
+                ],
                 "worst_elements_by_metric": {
                     "gamma": [{"element_index": 0}], "sicn": [{"element_index": 1}]
                 }
             })),
-            mesh_provenance: None,
+            mesh_provenance: Some(json!({
+                "shared_domain_build_report": {"build_mode": "manual"},
+            })),
         };
         let published = geometry_mesh_publication(
             output, &BTreeMap::new(), "cmd", 4, "sha-input", Vec::new(), json!({}),
@@ -2687,6 +2740,18 @@ mod tests {
         assert_eq!(stats["worst_elements_by_metric"]["gamma"][0]["element_index"], 1);
         assert_eq!(stats["worst_elements_by_metric"]["sicn"][0]["element_index"], 0);
         assert_eq!(workspace["mesh_history"][0]["mesh_statistics"], *stats);
+        let stored = serde_json::to_value(&published.mesh_asset).unwrap();
+        let restored: FemDomainMeshAssetIR = serde_json::from_value(stored).unwrap();
+        let source = restored.build_report.unwrap().mesh_statistics.unwrap();
+        let displayed = published.fem_mesh.build_report.as_ref().unwrap()
+            .mesh_statistics.as_ref().unwrap();
+        for report in [&source, displayed] {
+            assert_eq!(report["geometry_diagnostics"], stats["geometry_diagnostics"]);
+            assert_eq!(report["scopes"], stats["scopes"]);
+            assert_eq!(report["geometry_diagnostics"]["attempt_count"], 1);
+        }
+        assert_eq!(source["worst_elements"][0]["element_index"], 0);
+        assert_eq!(displayed["worst_elements"][0]["element_index"], 1);
         assert_eq!(published.fem_mesh.element_markers, vec![1, 0]);
         assert_eq!(published.mesh_asset.mesh.as_ref().unwrap().element_markers, vec![0, 1]);
     }

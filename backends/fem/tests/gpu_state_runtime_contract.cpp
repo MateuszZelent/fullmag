@@ -408,6 +408,28 @@ void gpu_state_audit04_memory_contracts_are_source_visible() {
         "packed GPU magnetization helpers must reuse persistent device AoS scratch without host component copies");
 }
 
+void mapped_geometry_never_enters_a_flat_gpu_stage() {
+    for (unsigned order : {1u, 2u}) {
+        for (bool strict : {false, true}) {
+            fullmag::fem::Context ctx;
+            ctx.base_plan.fe_order = order;
+            if (strict) {
+                ctx.gpu_state.execution_request = FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE;
+                ctx.mesh.geometry_edges = {0, 1};
+            } else {
+                ctx.mfem_device.device_info_cache.is_gpu_enabled = 1;
+                ctx.mesh.geometry_points_m = {.625, 0., 0.};
+            }
+            std::string error;
+            check(!fullmag::fem::initialize_context_gpu_state(ctx, error) &&
+                      error.find("Mapped FEM GPU") != std::string::npos &&
+                      error.find("fallback=none") != std::string::npos &&
+                      !ctx.gpu_state.device.lifecycle.initialized,
+                  "mapped geometry must reject GPU activation before any flat uploads");
+        }
+    }
+}
+
 void no_cuda_bootstrap_initializes_host_resident_gpu_metadata() {
 #if FULLMAG_HAS_MFEM_STACK
     /*
@@ -474,6 +496,7 @@ int main() {
     tetrahedral_mesh_geometry_is_required_only_by_its_gpu_consumers();
     gpu_state_bootstrap_is_owned_by_runtime_module();
     gpu_state_audit04_memory_contracts_are_source_visible();
+    mapped_geometry_never_enters_a_flat_gpu_stage();
     no_cuda_bootstrap_initializes_host_resident_gpu_metadata();
     return 0;
 }

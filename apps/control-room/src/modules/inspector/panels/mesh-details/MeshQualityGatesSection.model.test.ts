@@ -1,8 +1,19 @@
 import { describe, expect, it } from "vitest";
 
-import { resolveMixedCertificateQualityPresentation } from "./MeshQualityGatesSection.model";
+import { quadraticQualityNotice, resolveMixedCertificateQualityPresentation } from "./MeshQualityGatesSection.model";
 
 describe("MeshQualityGatesSection.model", () => {
+  it("never infers Tet10 validity from corner checks or a stale result", () => {
+    const data = {
+      revision: 15,
+      gates: { geometry_order: 2, tet10_jacobian_status: "unavailable", corner_gates: { status: "pass" } },
+    };
+    expect(quadraticQualityNotice(data, "15", true)).toContain("bounds are unavailable");
+    expect(quadraticQualityNotice(data, 16, true)).toContain("Waiting");
+    expect(quadraticQualityNotice(data, 15, false)).toContain("Waiting");
+    expect(quadraticQualityNotice({ revision: 15, gates: {} }, 15, true)).toBeNull();
+  });
+
   it("retains_and_sorts_failed_family_gates_first_when_certificate_is_rejected", () => {
     const presentation = resolveMixedCertificateQualityPresentation({
       certificate_fingerprint: "sha256:mixed-cert-7",

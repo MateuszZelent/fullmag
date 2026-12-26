@@ -1,6 +1,7 @@
 //! Geometric summaries for legacy publications without stored mesh statistics.
-//! The canonical tetrahedral decomposition matches physics note 0105 and the
-//! Python mixed-mesh summary. It is not a Gmsh quality metric or Jacobian proof.
+//! Linear/straight cells use the decomposition from physics note 0105.
+//! Tet10 volumes use the cubic determinant integral from note 0100.
+//! Edge statistics measure corner chords. These are not quality certificates.
 
 use fullmag_ir::FemCellTypeIR;
 use fullmag_runner::FemMeshPayload;
@@ -24,7 +25,74 @@ pub(super) fn cell_geometry(mesh: &FemMeshPayload, ordinal: usize) -> Option<Cel
             return None;
         }
     }
-    geometry(kind, &points)
+    let mut result = geometry(kind, &points)?;
+    if mesh.quadratic_geometry.is_some() {
+        if kind != FemCellTypeIR::Tet4 {
+            return None;
+        }
+        result.volume = tet_measure(mesh, indices.try_into().ok()?, points[..4].try_into().ok()?)?;
+    }
+    Some(result)
+}
+
+pub(super) fn tet_measure(
+    mesh: &FemMeshPayload, ids: &[u32; 4], points: [[f64; 3]; 4],
+) -> Option<f64> {
+    use super::mesh::{cross, dot, sub, tet_volume};
+    let Some(map) = &mesh.quadratic_geometry else {
+        return Some(tet_volume(points).abs());
+    };
+
+    // Translating first avoids cancellation for cells far from the origin.
+    let x = points.map(|p| sub(p, points[0]));
+    let affine = dot(cross(x[1], x[2]), x[3]);
+    let row_norm = |a| dot(a, a).sqrt();
+    let eps = 128. * f64::EPSILON;
+    let scale = row_norm(x[1]) * row_norm(x[2]) * row_norm(x[3]);
+    if !affine.is_finite() || affine < f64::MIN_POSITIVE || affine <= eps * scale {
+        return None;
+    }
+    // The local Jacobian is affine. Recover its three columns at the four
+    // corners using the six Lagrange displacements from the edge midpoints.
+    let mut offsets = [[[0.; 3]; 4]; 4];
+    for (i, j) in fullmag_ir::MeshIR::TET4_EDGE_VERTICES {
+        let edge = [ids[i].min(ids[j]), ids[i].max(ids[j])];
+        let index = map.edges.binary_search(&edge).ok()?;
+        let p = sub(*map.points_m.get(index)?, points[0]);
+        let delta = std::array::from_fn(|k| 4. * p[k] - 2. * (x[i][k] + x[j][k]));
+        offsets[i][j] = delta;
+        offsets[j][i] = delta;
+    }
+    let jac: [[[f64; 3]; 3]; 4] = offsets.map(|offset| {
+        std::array::from_fn(|a| std::array::from_fn(|k| {
+            x[a + 1][k] + offset[a + 1][k] - offset[0][k]
+        }))
+    });
+    let margin = eps * (0..3).map(|a| {
+        jac.iter().map(|j| row_norm(j[a])).fold(0., f64::max)
+    }).product::<f64>();
+    if !margin.is_finite() {
+        return None;
+    }
+    // Each of the 20 degree-three Bernstein functions integrates to 1/120.
+    // Symmetrizing the column arguments gives the corresponding coefficient.
+    let triple = |i: usize, j: usize, k: usize| dot(cross(jac[i][0], jac[j][1]), jac[k][2]);
+    let mut sum = 0.;
+    for i in 0..4 {
+        for j in i..4 {
+            for k in j..4 {
+                let b = (triple(i, j, k) + triple(i, k, j)
+                    + triple(j, i, k) + triple(j, k, i)
+                    + triple(k, i, j) + triple(k, j, i)) / 6.;
+                if !b.is_finite() || b <= margin {
+                    return None;
+                }
+                sum += b;
+            }
+        }
+    }
+    let volume = sum / 120.;
+    (volume.is_finite() && volume > 0.).then_some(volume)
 }
 
 fn geometry(kind: FemCellTypeIR, points: &[[f64; 3]; 8]) -> Option<CellGeometry> {

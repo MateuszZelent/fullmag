@@ -68,11 +68,70 @@ describe("StudyGlobalAuthoringModel", () => {
     ]) {
       expect(hasNonlinearFemMeshOrder(scene)).toBe(true);
       expect(createStudyGlobalDraft(scene).femMagnetizationOrder).toBeUndefined();
+      expect(createStudyGlobalDraft(scene).femGeometryOrder).toBeUndefined();
     }
     expect(hasNonlinearFemMeshOrder({
       study: { fem_magnetization_order: 2, shared_domain_mesh: { order: 1 } },
       objects: [{ object_mesh: { order: null } }],
     })).toBe(false);
+  });
+
+  it.each(["auto", "linear", "quadratic"] as const)(
+    "round-trips an explicit %s geometry order without changing connectivity or the magnetic basis",
+    (order) => {
+      const study = {
+        requested_backend: "fem", requested_device: "gpu", requested_precision: "single",
+        mesh_defaults: { order: 1 }, shared_domain_mesh: { order: 1 },
+      };
+      const baselineDraft = createStudyGlobalDraft({ study });
+      expect(baselineDraft).not.toHaveProperty("femGeometryOrder");
+      const draft = createStudyGlobalDraft({ study: { ...study, fem_geometry_order: order } });
+      expect(draft.femGeometryOrder).toBe(order);
+      expect(validateStudyGlobalDraft(draft).filter((issue) => /geometry order/i.test(issue.message)))
+        .toEqual([]);
+      expect(buildStudyGlobalMergePatch(draft, { baseRevision: 7, baselineDraft })).toEqual({
+        kind: "merge_patch", base_revision: 7, merge_patch: { study: { fem_geometry_order: order } },
+      });
+      const unrelated = buildStudyGlobalMergePatch(
+        { ...draft, externalField: "0.1, 0, 0" }, { baselineDraft: draft },
+      );
+      if (unrelated.kind !== "merge_patch") throw new Error("expected a study merge patch");
+      expect(requireJsonObject(unrelated.merge_patch.study)).not.toHaveProperty("fem_geometry_order");
+    },
+  );
+
+  it("writes simultaneous geometry and magnetization edits as one narrow transaction", () => {
+    const baselineDraft = createStudyGlobalDraft({
+      study: { requested_backend: "fem", requested_device: "cpu", fem_geometry_order: "linear" },
+    });
+    const draft: StudyGlobalDraft = {
+      ...baselineDraft, femGeometryOrder: "quadratic", femMagnetizationOrder: "2",
+    };
+    expect(buildStudyGlobalMergePatch(draft, { baselineDraft })).toEqual({
+      kind: "merge_patch",
+      merge_patch: { study: { fem_geometry_order: "quadratic", fem_magnetization_order: 2 } },
+    });
+    expect(buildStudyGlobalMergePatch({ ...draft, externalField: "0, 0, 1" }, { baselineDraft }))
+      .toMatchObject({ merge_patch: { study: {
+        fem_geometry_order: "quadratic", fem_magnetization_order: 2, external_field: [0, 0, 1],
+      } } });
+  });
+
+  it.each([1, 2, "Auto", "P2", true, ""])("rejects malformed geometry order %s", (order) => {
+    const draft = createStudyGlobalDraft({
+      study: { requested_backend: "fem", fem_geometry_order: order },
+    });
+    expect(validateStudyGlobalDraft(draft)).toContainEqual(
+      expect.objectContaining({ severity: "error", message: expect.stringMatching(/geometry order/i) }),
+    );
+    expect(() => buildStudyGlobalMergePatch(draft)).toThrow(/geometry order/i);
+  });
+
+  it.each(["auto", "fdm"])("requires an explicit FEM backend instead of %s", (backend) => {
+    const draft = createStudyGlobalDraft({
+      study: { requested_backend: backend, fem_geometry_order: "auto" },
+    });
+    expect(() => buildStudyGlobalMergePatch(draft)).toThrow(/geometry order requires an explicit FEM/i);
   });
 
   it("writes the magnetic order without changing geometry or implicitly pinning legacy P1", () => {
@@ -117,12 +176,14 @@ describe("StudyGlobalAuthoringModel", () => {
 
   it("uses the bound FEM CPU request for P2 instead of legacy automatic selectors", () => {
     const lane = activeLaneSnapshot({ device: "cpu", precision: "double", mode: "strict", operations: {} });
-    const draft = createStudyGlobalDraft({ study: { fem_magnetization_order: 2 } });
+    const draft = createStudyGlobalDraft({
+      study: { fem_geometry_order: "quadratic", fem_magnetization_order: 2 },
+    });
     const issues = validateStudyGlobalDraft(draft, {
       executionProfileBound: true,
       activeLane: { ...lane, requested: { ...lane.requested, backend: "fem", discretization: "fem" } },
     });
-    expect(issues.filter((issue) => /magnetization order|P2/i.test(issue.message))).toEqual([]);
+    expect(issues.filter((issue) => /geometry order|magnetization order|P2/i.test(issue.message))).toEqual([]);
   });
 
   it.each([

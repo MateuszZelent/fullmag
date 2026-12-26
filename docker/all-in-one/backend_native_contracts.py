@@ -22,6 +22,7 @@ SCHEMA = "fullmag.backend-native-contracts.v1"
 CONTRACT_REVISION = 1
 FEM_DEMAG_POISSON = "fem-demag-poisson"
 FEM_CUDA_ACTIVITY_TRACE = "fem-cuda-activity-trace"
+FEM_CUDA_MAPPED_EXCHANGE = "fem-cuda-mapped-exchange"
 FEM_K0_MODAL_GPU_ADAPTER_SCALE = "fem-k0-modal-gpu-adapter-scale"
 FEM_CUDA_OERSTED_VECTOR_POTENTIAL = "fem-cuda-oersted-vector-potential"
 FEM_CUDSS_POISSON_BUDGET = "fem-cudss-poisson-budget"
@@ -32,6 +33,7 @@ CONTRACT_TARGETS = {
     FEM_CUDA_OERSTED_VECTOR_POTENTIAL: "fem_oersted_vector_potential_contract",
     FEM_K0_MODAL_GPU_ADAPTER_SCALE: "fem_gpu_k0_modal_petsc_slepc_contract",
     "fem-cuda-bb-exchange-mass": "fem_cuda_bb_exchange_mass_contract",
+    FEM_CUDA_MAPPED_EXCHANGE: "fem_cuda_mapped_exchange_contract",
     FEM_DEMAG_POISSON: "fem_demag_poisson_contract",
     FEM_CUDA_ACTIVITY_TRACE: "fem_cuda_activity_trace_contract",
     "fem-cuda-pgbb-reuse": "fem_cuda_pgbb_reuse_contract",
@@ -644,6 +646,44 @@ def _read_preparation(root: Path, native_root: Path, snapshot: str, jobs: int,
     return report
 
 
+def _valid_mapped_cuda_device(device: Any) -> bool:
+    return (
+        isinstance(device, Mapping)
+        and type(device.get("ordinal")) is int and 0 <= device["ordinal"] < 1000000
+        and isinstance(device.get("uuid"), str)
+        and re.fullmatch(r"[a-f0-9]{32}", device["uuid"]) is not None
+        and device["uuid"] != "0" * 32
+        and isinstance(device.get("target"), str)
+        and re.fullmatch(r"[1-9][0-9]{1,2}-real", device["target"]) is not None
+    )
+
+
+def _mapped_cuda_device(log_file: Any, start: int, expected_target: str) -> dict[str, Any]:
+    # Read only the test section of this bounded, still-open private log.
+    # Preparation/compiler output must never qualify as execution evidence.
+    end = log_file.tell()
+    device = None
+    try:
+        log_file.seek(start)
+        for line in log_file:
+            if not line.startswith(b"FULLMAG_MAPPED_CUDA_V1"):
+                continue
+            match = re.fullmatch(
+                rb"FULLMAG_MAPPED_CUDA_V1 ([0-9]{1,6}) ([0-9a-f]{32}) ([1-9][0-9]{1,2}-real)\n",
+                line,
+            )
+            if device is not None or not match:
+                raise NativeContractError("ambiguous or malformed mapped CUDA device evidence")
+            ordinal, uuid_hex, target = match.groups()
+            device = {"ordinal": int(ordinal), "uuid": uuid_hex.decode("ascii"),
+                      "target": target.decode("ascii")}
+    finally:
+        log_file.seek(end)
+    if not _valid_mapped_cuda_device(device) or device["target"] != expected_target:
+        raise NativeContractError("missing mapped CUDA device evidence or wrong compilation target")
+    return device
+
+
 def run_contracts(
     *,
     requested: Sequence[str] | None,
@@ -701,7 +741,7 @@ def run_contracts(
     report["state"] = "failed"
     log_path = attempt / "native-contract.log"
     try:
-        log_file = log_path.open("xb")
+        log_file = log_path.open("x+b" if contract_ids == (FEM_CUDA_MAPPED_EXCHANGE,) else "xb")
     except OSError as error:
         raise NativeContractError(f"cannot create exclusive native contract log: {log_path}", report=report) from error
     if not stat.S_ISREG(os.fstat(log_file.fileno()).st_mode):
@@ -828,6 +868,7 @@ def run_contracts(
                 or build_library_hash != prepared_contract["library_sha256"]
             ):
                 raise NativeContractError("prepared binary or library changed before test execution")
+        test_start = log_file.tell()
         contract["test"] = _run_command(
             test_argv,
             cwd=native_root,
@@ -847,6 +888,10 @@ def run_contracts(
         if contract["test"]["state"] != "succeeded":
             reason = contract["test"].get("reason", "test_failed")
             raise NativeContractError(f"native contract test failed: {reason}")
+        if contract_id == FEM_CUDA_MAPPED_EXCHANGE:
+            contract["cuda_device"] = _mapped_cuda_device(
+                log_file, test_start, command_environment.get("FULLMAG_CUDA_ARCHITECTURES", ""),
+            )
         contract["state"] = "passed"
         report["state"] = "succeeded"
     except Exception as error:
@@ -929,6 +974,8 @@ def receipt_satisfies(
             type(contract.get("contract_revision")) is not int
             or contract.get("contract_revision") != CONTRACT_REVISION
             or contract.get("state") != "passed"
+            or (contract_id == FEM_CUDA_MAPPED_EXCHANGE
+                and not _valid_mapped_cuda_device(contract.get("cuda_device")))
             or not _command_succeeded(contract.get("compile"), kind="compile", contract_id=contract_id)
             or not _command_succeeded(contract.get("test"), kind="test", contract_id=contract_id)
         ):

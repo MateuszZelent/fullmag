@@ -53,6 +53,7 @@ set(FEM_SOURCES
     core/fem_material_fields.cpp
     core/fem_material_runtime.cpp
     core/fem_mesh.cpp
+    core/fem_quadratic_geometry.cpp
     core/fem_plan_fields.cpp
     core/fem_state.cpp
     cpu/mfem/transport/steady_transport_c_api.cpp
@@ -231,6 +232,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/operators/floquet_magnetic_operator.cpp
     cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp
     cpu/frequency_domain/operators/bernstein_exchange_rows.cpp
+    cpu/frequency_domain/operators/bernstein_tangent_transfer.cpp
     cpu/frequency_domain/poisson_airbox_modal_eigen.cpp
     cpu/frequency_domain/poisson_airbox_schur_matshell.cpp
     cpu/frequency_domain/dense_driven_response.cpp
@@ -246,6 +248,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/mfem_modal_operator_payload.cpp
     cpu/frequency_domain/production_cpu_modal_eigen.cpp
     cpu/frequency_domain/production_cpu_driven_response.cpp
+    cpu/frequency_domain/bernstein_two_level.cpp
     cpu/frequency_domain/slepc_modal_eigen.cpp
     cpu/frequency_domain/spectral_transform.cpp
     src/frequency_domain/conservative_orbit_abi.cpp
@@ -355,6 +358,7 @@ if(FULLMAG_USE_MFEM_STACK)
         list(APPEND FEM_SOURCES
             gpu/cuda/constraints/frozen_spins.cu
             gpu/cuda/exchange/exchange_kernels.cu
+            gpu/cuda/exchange/mapped_exchange.cpp
             gpu/cuda/fields/vector_field_kernels.cu
             gpu/cuda/frequency_domain/driven_response_gpu.cu
             gpu/cuda/frequency_domain/modal_krylov.cu
@@ -1237,6 +1241,17 @@ target_include_directories(fem_cuda_slonczewski_contract PRIVATE
 add_test(NAME fem_cuda_slonczewski_contract COMMAND fem_cuda_slonczewski_contract)
 
 if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND FULLMAG_ENABLE_FEM_GPU)
+    add_executable(fem_cuda_mapped_exchange_contract tests/cuda_mapped_exchange_contract.cpp)
+    target_link_libraries(fem_cuda_mapped_exchange_contract PRIVATE fullmag_fem CUDA::cudart)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_cuda_mapped_exchange_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_cuda_mapped_exchange_contract PRIVATE mfem)
+    endif()
+    target_include_directories(fem_cuda_mapped_exchange_contract PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME fem_cuda_mapped_exchange_contract COMMAND fem_cuda_mapped_exchange_contract)
+
     add_executable(fem_cuda_bb_exchange_mass_contract tests/cuda_bb_exchange_mass_contract.cpp)
     target_link_libraries(fem_cuda_bb_exchange_mass_contract PRIVATE fullmag_fem CUDA::cudart)
     if(TARGET MFEM::mfem)
@@ -1580,6 +1595,14 @@ add_fem_source_facade_contract(
 # The source checks open repository-relative paths, including in out-of-tree CI builds.
 set_tests_properties(fem_frequency_domain_contract PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+)
+add_fem_source_facade_contract(
+    fem_bernstein_two_level_contract
+    tests/frequency_domain/bernstein_two_level_contract.cpp
+)
+add_fem_source_facade_contract(
+    fem_bernstein_tangent_transfer_contract
+    tests/frequency_domain/bernstein_tangent_transfer_contract.cpp
 )
 add_fem_source_facade_contract(
     fem_frequency_domain_checked_extent_contract

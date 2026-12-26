@@ -339,6 +339,20 @@ class PhysicalPotentialValidatorTests(unittest.TestCase):
         self.assertEqual(result["source_mesh_binding"]["status"], "consistent")
         self.assertEqual(result["qualification"], "NOT VERIFIED")
 
+    def test_affine_reconstruction_rejects_a_mapped_source_even_without_digest_check(self):
+        self.topology_bound_fixture()
+        metadata = json.loads(self.fixture.metadata_path.read_text())
+        metadata["execution_plan"]["backend_plan"]["mesh"]["quadratic_geometry"] = {
+            "edges": [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            "points_m": [[0.5, 0.1, 0], [0, 0.5, 0], [0, 0, 0.5],
+                         [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5]],
+        }
+        self.fixture.metadata_path.write_text(json.dumps(metadata))
+        for verify in (False, True):
+            with self.subTest(verify=verify), self.assertRaisesRegex(ValidationError, "affine Tet4"):
+                validate_physical_potential(self.fixture.manifest_path, self.fixture.metadata_path,
+                                            verify_source_mesh=verify)
+
     def test_correct_gradient_on_different_mesh_cannot_pass_topology_binding(self):
         self.topology_bound_fixture()
         metadata = json.loads(self.fixture.metadata_path.read_text())

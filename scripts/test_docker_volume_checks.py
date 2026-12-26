@@ -64,6 +64,81 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
                         self.assertNotIn("blocked_command_index", receipt)
                         self.assertIn("report", receipt["error"].lower())
 
+    def test_quadratic_geometry_checks_require_real_gmsh_and_no_skips(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = 'woodpile-quadratic-geometry'
+        commands = authoring.WOODPILE_COMMANDS[scope]
+        self.assertEqual([cmd[-1] for cmd in commands], [
+            'test_gmsh_quadratic.py', 'test_quadratic*.py', 'test_fem_geometry_order.py',
+            'test_geometry_mesh_build.py',
+        ])
+        for cmd in commands:
+            self.assertIn('FULLMAG_RUN_GMSH_TESTS=1', cmd)
+            self.assertIn('unittest', cmd)
+            self.assertNotIn('/root/.cargo/bin/cargo', cmd)
+        real = b'test_real_occ_sphere_and_surrounding_air_share_curved_interface (fixture) ... ok\n'
+        ok = b'Ran 1 test in 0.1s\n\nOK\n'
+        skipped = b'Ran 2 tests in 0.1s\n\nOK (skipped=1)\n'
+        for first, last, expected in ((real + ok, ok, 0), (ok, ok, 1),
+                                      (real + skipped, ok, 1), (real + ok, skipped, 1)):
+            with self.subTest(first=first, last=last):
+                results = [subprocess.CompletedProcess([], 0, stdout=b'', stderr=err)
+                           for err in (first, last, ok, ok)]
+                self._check_quadratic_scope(scope, results, expected, native=False)
+
+    def test_quadratic_rust_checks_match_the_package_and_require_every_exact_case(self):
+        import docker_authoring_contract_checks as authoring
+
+        scope = 'woodpile-quadratic-geometry-rust'
+        commands = authoring.WOODPILE_COMMANDS[scope]
+        ir, runner, session, scene, plan, api, cli, fem_sys = commands
+        self.assertIn('fullmag-fem-sys', fem_sys)
+        self.assertIn('tests::frequency_domain_driven_response_solver_option_abi_fields_and_flags_layout', fem_sys)
+        self.assertIn('fullmag-cli', cli)
+        self.assertIn('fem-gpu', cli)
+        self.assertIn('orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer', cli)
+        self.assertIn('fullmag-session', session)
+        self.assertIn('fullmag-authoring', scene)
+        self.assertIn('fullmag-plan', plan)
+        self.assertIn('fullmag-api', api)
+        self.assertIn('FULLMAG_RUNTIME_SERVICE_CONFIG', api)
+        self.assertIn('fullmag-ir', ir)
+        self.assertIn('fullmag-runner', runner)
+        self.assertIn('fem-gpu', runner)
+        self.assertIn('FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib', runner)
+        results = []
+        for cmd in commands:
+            self.assertIn('--locked', cmd)
+            self.assertIn('--exact', cmd)
+            cases = cmd[cmd.index('--nocapture') + 1:]
+            self.assertTrue(cases)
+            lines = ''.join(f'test {case} ... ok\n' for case in cases)
+            summary = f'test result: ok. {len(cases)} passed; 0 failed; 0 ignored;\n'
+            results.append(subprocess.CompletedProcess([], 0, stdout=(lines + summary).encode(), stderr=b''))
+        self._check_quadratic_scope(scope, results, 0, native=True)
+        results[1].stdout = results[1].stdout.replace(
+            b'runner_preparation_tracks_geometry_independently_of_field_order', b'other_test')
+        self._check_quadratic_scope(scope, results, 1, native=True)
+
+    def _check_quadratic_scope(self, scope, results, expected, *, native):
+        import docker_authoring_contract_checks as authoring
+
+        backend = {'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+                              for path in ('/build', '/opt/fullmag/control')]}
+        control = mock.MagicMock(project='selected', volume='control')
+        receipt = {}
+        control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+        with mock.patch.object(authoring.codegen, '_running_service', return_value=('backend', backend)), \
+                mock.patch.object(authoring, '_source_hashes', return_value={}), \
+                mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
+                mock.patch.object(authoring, 'docker_capture', side_effect=results), mock.patch('builtins.print'):
+            self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), expected)
+        self.assertEqual(package.call_args_list, [mock.call('backend', Path('.'), include_fem=True)] * (2 if native else 0))
+        self.assertEqual(receipt['exit_code'], expected)
+        self.assertEqual(receipt['runtime_qualification'], 'NOT VERIFIED')
+
     def test_static_probe_cold_compile_budget_only_applies_to_its_cargo_commands(self):
         import docker_authoring_contract_checks as authoring
 
@@ -950,6 +1025,7 @@ class FrontendAntennaShellBoundaryTests(unittest.TestCase):
         extra = ("PASS: fem_relaxation_operator_contract\n", "PASS: fem_stage_completion_contract\n",
                  "PASS: fem_rk_explicit_contract\n", "PASS: fem_ni_prism_pgbb_contract\n",
                  "PASS: fem_pgbb_sphere_chord_contract\n",
+                 "PASS: fem_bernstein_tangent_transfer_contract\n", "PASS: fem_bernstein_two_level_contract\n",
                  "PASS: fem_ni_prism_poisson_probe\n")
         suite += "".join(extra)
         self.assertTrue(authoring._relaxation_contracts_passed(suite))

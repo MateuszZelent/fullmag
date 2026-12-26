@@ -10,6 +10,7 @@
 
 #include "context.hpp"
 #include "cpu/mfem/interactions/dmi_workspace.hpp"
+#include "cpu/mfem/interactions/curved_dmi.hpp"
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/element_parallel_policy.hpp"
 #include "dmi_weak_residual.hpp"
@@ -115,6 +116,11 @@ bool compute_bulk_dmi_field(
     if (fes == nullptr || mesh == nullptr) {
         error = "MFEM FE space or mesh is null during bulk DMI computation";
         return false;
+    }
+
+    if (!ctx.mesh.geometry_edges.empty()) {
+        return compute_curved_dmi_field(
+            ctx, *mesh, *fes, true, m_xyz, h_dmi_xyz, dmi_energy, error);
     }
 
     const double uniform_D = ctx.dmi.bulk_D;
