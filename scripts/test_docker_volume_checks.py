@@ -92,7 +92,9 @@ class FdmCudaPackageBindingTests(unittest.TestCase):
 
         scope = 'woodpile-quadratic-geometry-rust'
         commands = authoring.WOODPILE_COMMANDS[scope]
-        ir, runner, session, scene, plan, api, cli = commands
+        ir, runner, session, scene, plan, api, cli, fem_sys = commands
+        self.assertIn('fullmag-fem-sys', fem_sys)
+        self.assertIn('tests::frequency_domain_driven_response_solver_option_abi_fields_and_flags_layout', fem_sys)
         self.assertIn('fullmag-cli', cli)
         self.assertIn('fem-gpu', cli)
         self.assertIn('orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer', cli)
