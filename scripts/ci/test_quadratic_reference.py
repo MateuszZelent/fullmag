@@ -419,6 +419,28 @@ class QuadraticReferenceTests(unittest.TestCase):
             relax_volume({**plan, "ms_element_field": [ref.Ms, 2*ref.Ms]},
                          terminal, m, weights, volume)
 
+    def test_native_xyz_residual_rejects_bad_wave_despite_good_solver_diagnostics(self):
+        from validate_quadratic_response import reference_residuals_at_native_z, RESPONSE_REL
+
+        # Two uncoupled spins have identical responses but very different moments.
+        m = np.array([[1., 0., 0.], [1., 0., 0.]])
+        h = ref.B0("ball")
+        v = np.array([1., 100.]) * 1e-24
+        operator = np.zeros((6, 6))
+        z, good = ref.RF(operator, m, h, v)
+        self.assertLess(good["true_residual"], 1e-12)
+        self.assertLess(good["weighted_residual"], 1e-12)
+        l2, weighted = reference_residuals_at_native_z(operator, m, h, v, z)
+        self.assertLess(max(l2, weighted), 1e-12)
+
+        # A stale report and the amplitude check alone would both pass.
+        for index, perturbation, failed in ((0, 2e-6j, "L2"), (1, 1.2e-9, "moment")):
+            wrong = z.copy()
+            wrong[index] *= 1 + perturbation
+            self.assertLess(np.linalg.norm(wrong - z) / np.linalg.norm(z), RESPONSE_REL)
+            with self.assertRaisesRegex(ValueError, failed):
+                reference_residuals_at_native_z(operator, m, h, v, wrong)
+
     def test_strong_response_and_geometry_control(self):
         for case in ("ball", "shell"):
             x, t, nt, _ = ref.grid(case)

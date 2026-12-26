@@ -408,6 +408,30 @@
       ]
     },
     {
+      "id": "eq-rf-cartesian-check",
+      "symbols": [
+        "rf_cart_1",
+        "rf_cart_2",
+        "rf_cart_3",
+        "rf_cart_4",
+        "rf_cart_5",
+        "rf_cart_6",
+        "rf_cart_7",
+        "rf_cart_8",
+        "rf_cart_9",
+        "rf_cart_10",
+        "rf_cart_11",
+        "rf_cart_12",
+        "rf_cart_13"
+      ],
+      "sources": [
+        "curved-ref-direct",
+        "curved-ref-matrices",
+        "curved-ref-native",
+        "curved-ref-native-z"
+      ]
+    },
+    {
       "id": "eq-rf-poisson-mixed",
       "symbols": [
         "rf_mixed_1",
@@ -1034,6 +1058,84 @@
       "si_unit": "\\mathrm{A^{1/2}\\,m\\,s^{-1}}"
     },
     {
+      "id": "rf_cart_1",
+      "latex": "m",
+      "meaning": "Stan końcowy relaksacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_cart_2",
+      "latex": "z",
+      "meaning": "Natywna amplituda zespolona w osiach kartezjańskich",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_cart_3",
+      "latex": "P_m",
+      "meaning": "Rzut na przestrzeń styczną w stanie równowagi",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_cart_4",
+      "latex": "D",
+      "meaning": "Operator wymiany i demagnetyzacji ze znakiem energii",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_5",
+      "latex": "B_0",
+      "meaning": "Indukcja zewnętrzna",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_6",
+      "latex": "B_e",
+      "meaning": "Statyczna indukcja efektywna",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_7",
+      "latex": "B_f",
+      "meaning": "Amplituda wymuszenia",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_8",
+      "latex": "\\delta B",
+      "meaning": "Zmiana indukcji wewnętrznej",
+      "si_unit": "\\mathrm{T}"
+    },
+    {
+      "id": "rf_cart_9",
+      "latex": "\\gamma",
+      "meaning": "Dodatnia wartość bezwzględna stosunku żyromagnetycznego dla indukcji",
+      "si_unit": "\\mathrm{s^{-1}T^{-1}}"
+    },
+    {
+      "id": "rf_cart_10",
+      "latex": "\\alpha",
+      "meaning": "Tłumienie Gilberta",
+      "si_unit": "1"
+    },
+    {
+      "id": "rf_cart_11",
+      "latex": "\\omega",
+      "meaning": "Częstość kołowa wymuszenia",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_cart_12",
+      "latex": "b_c",
+      "meaning": "Wymuszenie w osiach kartezjańskich",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "rf_cart_13",
+      "latex": "r_c",
+      "meaning": "Reszta wyznaczona z odpowiedzi zapisanej przez program",
+      "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
       "id": "rf_mixed_1",
       "latex": "S",
       "meaning": "Macierz źródła potencjału z amplitud stycznych",
@@ -1492,6 +1594,13 @@
       "path": "scripts/ci/run_quadratic_response.py",
       "symbol": "run_case",
       "responsibility": "Wykonanie przypiętego skryptu i powiązanie dowodu CLI z danymi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-ref-native-z",
+      "path": "scripts/ci/validate_quadratic_response.py",
+      "symbol": "reference_residuals_at_native_z",
+      "responsibility": "Niezależna kontrola LLG w układzie xyz dla zapisanego pola w obu normach",
       "backend": "FEM CPU"
     },
     {

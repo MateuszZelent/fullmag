@@ -1276,6 +1276,52 @@ kwadratowej podajemy też `dynamic_poisson_apply_count`. Przygotowanie
 równowagi i eksport nie wchodzą do tego pomiaru. Nie zmieniamy skryptu,
 ProblemIR ani kryteriów pozostałych realizacji.
 
+### Niezależne sprawdzenie zapisanej odpowiedzi w osiach xyz
+
+Dla kuli i wycinka powłoki w obu rzędach magnetyzacji po wczytaniu
+współczynników z wyniku ponownie składamy operator z niezależnej
+kwadratury i eliminujemy potencjał. W tej kontroli stosujemy indukcję
+w teslach, znak czasu dodatni i wymuszenie 1 mT w kierunku osi z.
+Przyjmujemy
+
+```{math}
+:label: eq-rf-cartesian-check
+
+\begin{aligned}
+ P_m &= I-mm^{\mathsf T}, & B_e &= B_0-Dm, & \delta B &= -Dz,\\
+ b_c &= -\gamma m\times B_f,\\
+ r_c &= P_m\left[b_c-i\omega(z-\alpha m\times z)
+ -\gamma(z\times B_e+m\times\delta B)\right].
+\end{aligned}
+```
+
+| Symbol | Znaczenie w tej części | Jednostka SI |
+|---|---|---|
+| $m$ | Stan końcowy relaksacji | $1$ |
+| $z$ | Natywna amplituda zespolona w osiach kartezjańskich | $1$ |
+| $P_m$ | Rzut na przestrzeń styczną w stanie równowagi | $1$ |
+| $D$ | Operator wymiany i demagnetyzacji ze znakiem energii | $\mathrm{T}$ |
+| $B_0$ | Indukcja zewnętrzna | $\mathrm{T}$ |
+| $B_e$ | Statyczna indukcja efektywna | $\mathrm{T}$ |
+| $B_f$ | Amplituda wymuszenia | $\mathrm{T}$ |
+| $\delta B$ | Zmiana indukcji wewnętrznej | $\mathrm{T}$ |
+| $\gamma$ | Dodatnia wartość bezwzględna stosunku żyromagnetycznego dla indukcji | $\mathrm{s^{-1}T^{-1}}$ |
+| $\alpha$ | Tłumienie Gilberta | $1$ |
+| $\omega$ | Częstość kołowa wymuszenia | $\mathrm{s^{-1}}$ |
+| $b_c$ | Wymuszenie w osiach kartezjańskich | $\mathrm{s^{-1}}$ |
+| $r_c$ | Reszta wyznaczona z odpowiedzi zapisanej przez program | $\mathrm{s^{-1}}$ |
+
+Dzielimy normę reszty przez niezerową normę wymuszenia w tej samej
+metryce. W obu normach z poprzedniej sekcji sumujemy trzy składowe
+kartezjańskie. Rzut eliminuje składową normalną do sfery, a zgodność
+samej amplitudy z pełnym rozwiązaniem bezpośrednim kontrolujemy osobno.
+Obie względne reszty policzone dla **natywnej** odpowiedzi muszą być
+skończone i nie przekraczać $10^{-9}$. Wyniki kontroli trafiają do
+`reference_residual_at_native_z` i `reference_moment_residual_at_native_z`.
+Pole `reference_residual` dotyczy osobno rozwiązania bezpośredniego.
+Kontrola jest częścią porównania CLI i zachowuje wymagania dla reszt
+operatora natywnego, interfejs Pythona i ProblemIR.
+
 ### Sprzężona korekta magnetyzacji i potencjału
 
 Użytkownik może osobno zlecić `solver_preconditioner="bernstein_poisson"`
@@ -1829,6 +1875,7 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `scripts/ci/quadratic_fixture.py` | `prepare` | Skrypt i sprawdzenie objętości w obu etapach ProblemIR. Test `test_frozen_magnetic_volume_and_interface_counts`. |
 | `scripts/ci/run_quadratic_response.py` | `run_case` | Wykonanie przypiętego skryptu i powiązanie dowodu CLI z danymi. Test `test_curved_solve_is_bound_to_the_same_cpu_job_and_fresh_output`. |
 | `scripts/ci/validate_quadratic_response.py` | `validate_native` | Porównanie geometrii, równowagi, energii, zespolonych współczynników i reszty. Test `test_native_map_is_a_permutation_on_magnetic_coefficients_only`. |
+| `scripts/ci/validate_quadratic_response.py` | `reference_residuals_at_native_z` | Niezależne równanie xyz na zapisanym polu i normy L2 oraz W. Test `test_native_xyz_residual_rejects_bad_wave_despite_good_solver_diagnostics`. |
 | `packages/fullmag-py/src/fullmag/model/discretization.py` | `validate_fem_magnetization_order` | Select the order of the magnetic field independently of the geometry. |
 | `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Reject unsupported quadratic magnetic workloads. |
 | `crates/fullmag-runner/src/native_fem/p2_magnetization.rs` | `p2_magnetization_space` | Bind edge coefficients and distinguish the active support from air. |

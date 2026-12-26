@@ -367,6 +367,28 @@ def relax_volume(plan, terminal, m, weights, volume):
                 relax_mean_m_absolute=mean_error)
 
 
+def reference_residuals_at_native_z(operator, m, h, volumes, z):
+    """Test the stored Cartesian wave directly, without GMRES or the reference solution."""
+    effective = ref.field(operator, m, h)
+    perturbation = -(operator @ z.ravel()).reshape(m.shape)
+    rhs = -ref.gamma * np.cross(m, [0., 0., 1e-3])
+    residual = (rhs - 1j * ref.w * (z - ref.alpha * np.cross(m, z))
+                - ref.gamma * (np.cross(z, effective) + np.cross(m, perturbation)))
+    # The equation is tangent to the sphere. The stored equilibrium is unit length.
+    residual -= m * np.sum(m * residual, axis=1, keepdims=True)
+
+    def relative(r, b, label):
+        denominator = norm(b)
+        check(0 < denominator < math.inf, f"invalid independent {label} drive")
+        value = float(norm(r) / denominator)
+        check(value <= RESIDUAL_REL, f"independent {label} residual at native z = {value:.9g}")
+        return value
+
+    weights = np.sqrt(ref.Ms * volumes)[:, None]
+    return (relative(residual, rhs, "L2"),
+            relative(weights * residual, weights * rhs, "moment"))
+
+
 def verify_handoff(preflight, plan):
     proof = preflight["mapped_equilibrium"]
     fingerprint = plan["mapped_uniform_handoff_sha256"]
@@ -468,6 +490,7 @@ def validate_native(path, case, order):
     drive_sq = np.sum(v * np.sum(np.cross(m, [0., 0., 1e-3])**2, axis=1))
     check(math.isclose(weighted["rhs_w_norm"], ref.gamma * math.sqrt(ref.Ms * drive_sq), rel_tol=1e-10),
           "RF moment norm disagrees with independently integrated drive")
+    native_l2, native_w = reference_residuals_at_native_z(operator, m, h, v, z)
     target, diag = ref.RF(operator, m, h, v, False)
     err_z = float(norm(z - target) / norm(target))
     check(err_z <= RESPONSE_REL, f"relative complex response error = {err_z:.9g}")
@@ -481,6 +504,7 @@ def validate_native(path, case, order):
                 tracked_residual=solver["last_tracked_relative_residual_l2_norm"],
                 residual_gap=solver["residual_consistency_relative_gap"],
                 reference_residual=diag["true_residual"], reference_volume_m3=float(volume),
+                reference_residual_at_native_z=native_l2, reference_moment_residual_at_native_z=native_w,
                 requested_solver_preconditioner=plan["solver_policy"].get("preconditioner", "auto"),
                 iterations=iterations, **weighted, **rf_check, **relax_check)
 
