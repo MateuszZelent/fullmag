@@ -21496,8 +21496,12 @@ mod tests {
         let mut stage = frequency_response_relaxed_stage();
         ir.study = stage.ir.study;
         let StudyIR::FrequencyResponse {
-            operator, excitation, frequencies_hz, magnetostatic_bc, ..
+            operator, excitation, frequencies_hz, magnetostatic_bc, sampling, ..
         } = &mut ir.study else { unreachable!() };
+        // Match the magnetic frequency-response observable emitted by the Python DSL.
+        sampling.outputs = vec![fullmag_ir::OutputIR::FrequencyResponseOutput {
+            observable: fullmag_ir::FrequencyResponseOutputIR::SusceptibilityTensor,
+        }];
         operator.kind = EigenOperatorIR::LinearizedLlg;
         *magnetostatic_bc = MagnetostaticBoundaryConditionIR::Open;
         frequencies_hz.values_hz = vec![14.263e9];
