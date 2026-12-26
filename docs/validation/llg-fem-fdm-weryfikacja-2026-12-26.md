@@ -2,7 +2,7 @@
 
 Prace wynikają z audytu LLG FEM/FDM z 26 grudnia 2026. [Plan prac](../superpowers/plans/2026-12-26-llg-fem-fdm.md) zapisano przed zmianami solverów w commicie `99b2005f92a80a4394ce33be96a415e1e80f3852`. Baza to `1b85d2575f8309794c0f85244ac1d9394e768d46`. Zakres obejmuje jawną ewolucję LLG w FEM i jednowarstwowym FDM. W trakcie pracy włączono zmiany `master` do `92465087bf14aff647d14f1a27b0f33253e3f897`. Commit `d89e9e9f86a23e0f996ed7872cac96479139b514` zachowuje zarówno tryb `llg-cpu-cuda`, jak i niezależny `fdm-distributed-demag-fft`. Poniższe testy dotyczą pojedynczej karty.
 
-**Wynik** — przeszły próby FDM CPU, FDM CUDA, FEM CPU i FEM CUDA. W FP64 maksymalne różnice wektorów makrospinu CPU–GPU wyniosły 3,51 × 10⁻¹⁶ w FDM oraz 1,12 × 10⁻¹⁵ w FEM. Rejestr kwalifikacji produkcyjnej pozostał bez zmian.
+**Wynik** — końcowa, ósma próba potwierdziła poprawki w FDM CPU, FDM CUDA, FEM CPU i FEM CUDA. Przeszło 131 wybranych testów Rust, 15 kontraktów natywnych oraz porównanie FEM FP64. W FP64 maksymalne różnice wektorów makrospinu CPU–GPU wyniosły 3,51 × 10⁻¹⁶ w FDM oraz 1,12 × 10⁻¹⁵ w FEM. Rejestr kwalifikacji produkcyjnej pozostał bez zmian.
 
 ## Rozstrzygnięcia i regresje
 
@@ -89,7 +89,7 @@ W próbie `4223b8c931844e4f90e5cbca4305f5c4` dla kopii `eacdedebf9adf5f9c2fb5359
 
 Dla pięciu węzłów i siedmiu podetapów test liczył 12 pól po 3 × 5 × 8 B, razem 1440 B. Funkcja `gpu_rk_workspace_allocate` dodatkowo przydziela jeden pakiet `GpuRkAttemptControlPacket` na GPU oraz jego kopię w przypiętej pamięci hosta. Prawidłowa suma VRAM to **1488 B**. Poprawiona kontrola wymaga dokładnie 48 B na urządzeniu poza polami oraz sprawdza własność i zwolnienie obu buforów. W rozliczeniu VRAM pomija się kopię hosta. Odrębna kontrola kopiowania m oraz k₀ w transakcji pozostała bez zmian. Rozszerzono też macierz przerwań FDM CUDA o regularny krok ABM3 po trzech krokach rozruchowych na każdej z dwóch precyzji.
 
-## Wynik końcowy na CPU i GPU
+## Siódma próba na CPU i GPU
 
 Próba `43c43c589110450680de2bb3d87edaa0` zakończyła się **sukcesem**. Backend zbudował i opublikował pakiet w grupie zadania. Usługi API i runtime osiągnęły stan gotowości. Obie ścieżki GPU potwierdziły wykonanie CUDA bez zastąpienia obliczeń przez CPU. Weryfikacja obejmuje przypadki opisane poniżej.
 
@@ -188,9 +188,45 @@ W obu wariantach próby FDM sprawdzamy ten sam wektor końcowy i czas. Liczba wy
 
 Na każdy zaakceptowany krok FEM GPU przypadają dwie synchronizacje sterowania, 48 B danych kontrolnych GPU → CPU i jeden odczyt decyzji adaptacyjnej. Liczniki dotyczą sterowania. Weryfikacja transferów pól obliczeniowych jest odrębna.
 
-Dla dziewięciu makrospinów FDM mediana na GPU była o 37% niższa od mediany CPU. Dla pojedynczego czworościanu FEM najszybsze było CPU. Prób nie należy ekstrapolować na duże siatki ani porównywać czasu FEM z FDM, bo różnią się pole, siatka i czas symulacji.
+W siódmej próbie dla dziewięciu makrospinów FDM mediana na GPU była o 37% niższa od mediany CPU. W ósmej wynik się odwrócił. Dla pojedynczego czworościanu FEM najszybsze było CPU. Prób nie należy ekstrapolować na duże siatki ani porównywać czasu FEM z FDM, bo różnią się pole, siatka i czas symulacji.
 
-### Co ograniczają te wyniki
+## Ósma próba po kontroli CI
+
+[Pełny zestaw testów runnera w CI](https://github.com/MateuszZelent/fullmag/actions/runs/51949333933/job/160617701453) wykrył regresję obsługi czasu FDM CPU przy zadanym odkształceniu. Dla wewnętrznej krawędzi 2,5 × 10⁻²³ s i minimum 10⁻²² s ogólna obsługa granicy LLG zgłaszała błąd przed kontrolą zegara mechaniki. Mogła też przeplanować sąsiadujące kroki RK23. W tej ścieżce solver znów przycina proponowany krok do zdarzenia i oddaje decyzję funkcji `check_mechanical_interval`. RK45 nadal dopuszcza krótki koniec fizycznego etapu. Warunki istniejącego testu pozostały bez zmian.
+
+Próba `33489c9cd7064f9e9722e4fab104f7e3` zakończyła się **sukcesem** w tej samej grupie i na tym samym GPU. Kopia źródeł ma SHA-256 `4c4d003189b97a6a4d862c8e749ce63ae134c9cdea8d9b3b481716865de97aab`. Poprawka oraz rozszerzenie zestawu testów są w commicie `42e130561dc3fac9be6e22aeea9bc9279c7cc371`.
+
+- Przeszło wszystkich sześć przypadków `coupled_fdm_prescribed_strain_*`, w tym `coupled_fdm_prescribed_strain_respects_adaptive_endpoint_policy`. Łącznie 5 testów CLI, 29 testów silnika i 97 testów runnera. Kontrola konfiguracji launchera po zmianie filtra objęła 45 testów i 4 podtesty.
+- Ponownie przeszło 5 kontraktów FDM i 10 kontraktów FEM, w tym test pamięci RK (`e5eab8ec9ee74456aa09e21dda0cb00d`), oba wykonania FEM FP64, walidacja artefaktów i porównanie CPU–GPU. W każdym z trzech plików JSON w stosunku do siódmej próby zmieniło się wyłącznie pole `source_identity`. Powyższe tabele dokładności, rzędu zbieżności, energii i błędu fazy dotyczą więc także ósmej próby.
+- Maksymalne błędy FDM i różnica CPU–GPU pozostały takie same. Sprawdzono ponownie 32 uruchomienia grafu i odpowiednio 32 lub 2 synchronizacje. W FEM na GPU nadal przypadały dwie synchronizacje sterowania, jeden odczyt i 48 B na krok.
+
+| Plik końcowy | SHA-256 |
+|---|---|
+| `cpu.json` | `0f2ad268dd27bc8aebbfdc59b599a1f25eeca7052a3a3b60733c3bbf35d27f9b` |
+| `gpu.json` | `6e028ac820edf8b76605b63e63a6650d45fd5fd78c64cc2489ea2f99e045ede5` |
+| `parity.json` | `13d0aa46d214f54906231772c6f9205511335603af4713527fa9ba73f5e59736` |
+
+### Powtórzenie pomiarów po korekcie
+
+Te same małe przypadki, jedna rozgrzewka i pięć powtórzeń w każdym wariancie.
+
+| Wariant | Czas fizyczny | Kroki | Min / mediana / maks. [ms] | Przeliczenie [s/ns] | Maks. błąd wektora względem rozwiązania analitycznego |
+|---|---:|---:|---:|---:|---:|
+| FDM CPU | 100 ps | 100 | 160,9 / 166,0 / 172,5 | 1,660 | 1,322e-14 |
+| FDM CUDA | 100 ps | 100 | 78,57 / 194,7 / 243,7 | 1,947 | 1,342e-14 |
+| FEM CPU | 2 ps | 207 | 2,668 / 2,751 / 2,822 | 1,376 | 7,280e-16 |
+| FEM CUDA | 2 ps | 207 | 210,6 / 468,4 / 490,4 | 234,2 | 5,237e-16 |
+
+| Czas pętli [ms] | 1 | 2 | 3 | 4 | 5 |
+|---|---:|---:|---:|---:|---:|
+| FDM CPU | 163,40357 | 160,93266 | 165,99468 | 172,51831 | 169,55430 |
+| FDM CUDA | 78,56769 | 78,74583 | 209,74496 | 243,72264 | 194,67188 |
+| FEM CPU | 2,82236 | 2,66828 | 2,69400 | 2,77187 | 2,75105 |
+| FEM CUDA | 210,60720 | 212,82360 | 468,37347 | 490,36192 | 470,89748 |
+
+Mediana czasu FDM CUDA zmieniła się ze 112,4 do 194,7 ms, a CPU ze 178,8 do 166,0 ms. W drugiej serii pojedyncze czasy GPU rozciągają się od 78,57 do 243,7 ms. Sprzęt nie był zarezerwowany do wyłącznego profilowania. Nie przypisuję rozrzutu konkretnej przyczynie. Obie serie potwierdzają redukcję liczby synchronizacji przy rzadszym zapisie. Do porównania szybkości wersji potrzebne są naprzemienne pomiary na tej samej, odizolowanej maszynie.
+
+## Co ograniczają te wyniki
 
 - Dla ABM3 w jednowarstwowym FDM CUDA liczba skalarów kopiowanych na urządzeniu do zabezpieczenia stanu i obsługi predyktora zmalała z 15N do 3N na próbę. Dla miliona komórek są to odpowiednio 120 i 24 MB w FP64 oraz 60 i 12 MB w FP32. Wynik pochodzi z rozmiaru buforów i kontroli liczników. Nie jest pomiarem całego ruchu pamięci, który obejmuje też obliczenia pól, ewentualny powrót po błędzie i operacje wielowarstwowe. Macierz przerwań sprawdza punkty odpytywania w kroku startowym i regularnym, w tym po predyktorze i korektorze. Osobna próba po 1, 3 i 4 krokach wstrzykuje błąd po integracji, po czym porównuje m i wynik ponowienia z czystym przebiegiem.
 - Koszt O1 obejmuje trwałą tablicę wag po 8 B na węzeł. Testy O1, O2 i O5 potwierdzają ponowne użycie danych, usunięcie zbędnej redukcji lub wybór układu SoA i zgodność wyników. Brakuje osobnych pomiarów czasu każdej z tych zmian w porównaniu z wersją sprzed audytu. Nie zmierzono szczytowej pamięci ani pełnego profilu demagnetyzacji na dużej siatce.
@@ -249,4 +285,4 @@ python3 -B scripts/validate_llg_qualification_registry.py benchmarks/fem-llg/qua
 python3 -B backends/fdm/tests/generate_fdm_gpu_transfer_manifest.py --check --self-test
 ```
 
-Dla kontroli wyników należy sprawdzić zgodność `source_identity.source_snapshot_sha256` pomiędzy plikami, skróty plików oraz identyfikatory rzeczywiście wykonanych operatorów. Porównanie należy wykonywać wewnątrz jednej próby. Przykładowo dla siódmej próby oczekujemy `status = pass`, `precision = fp64`, `executed = cuda_fem`, `fallback_count = 0` i identycznych masek wymaganych i wykonanych operatorów urządzenia.
+Dla kontroli wyników należy sprawdzić zgodność `source_identity.source_snapshot_sha256` pomiędzy plikami, skróty plików oraz identyfikatory rzeczywiście wykonanych operatorów. Porównanie należy wykonywać wewnątrz jednej próby. Dla siódmej i ósmej próby oczekujemy `status = pass`, `precision = fp64`, `executed = cuda_fem`, `fallback_count = 0` i identycznych masek wymaganych i wykonanych operatorów urządzenia.

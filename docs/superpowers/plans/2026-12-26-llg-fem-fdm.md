@@ -86,7 +86,7 @@
 - [x] Uruchomić `PYTHONPATH=packages/fullmag-py/src:scripts python3 -B -m pytest -q -p no:cacheprovider packages/fullmag-py/tests/test_llg_solver_contract.py scripts/test_compare_fem_llg_time_domain_qualification.py scripts/test_validate_llg_qualification_registry.py scripts/test_validate_fem_periodic_antidot_llg_qualification_runtime.py packages/fullmag-py/tests/test_regional_thermal_roundtrip.py packages/fullmag-py/tests/test_regional_field_drive.py` wraz z nowymi regresjami. Sprawdzić mapy źródeł i kontrakty dokumentacji.
 - [x] Zbudować bieżące źródła w stałym backendzie grupy zadania przez `just docker-dev "$PWD" 3597` z urządzeniem GPU. Wykonać zarządzane próby FDM CPU, FDM GPU, FEM CPU i FEM GPU z jawnym żądaniem i kontrolą wykonania. Dla każdej zapisać wersję źródeł i wyniki, porównać z analityczną precesją i tłumieniem, krawędziami impulsu i kryteriami powyżej. Wykluczyć zastępowanie GPU przez CPU.
 - [x] Zmierzyć koszt przy stałym czasie fizycznym i porównywalnym błędzie. Oddzielić rozgrzewkę. Docelowo pięć prób, mediana, rozrzut, liczba ocen RHS, odrzuceń i transferów. Brak sprzętowego wyniku oznaczyć jako niezweryfikowany.
-- [x] Przejrzeć całość i zachować dowody w Markdown. Przebieg `43c43c589110450680de2bb3d87edaa0` zakończył się pomyślnie na CPU i GPU. Zakres i granice pomiarów zawiera dziennik.
+- [x] Przejrzeć całość i zachować dowody w Markdown. Po włączeniu sześciu testów zadanego odkształcenia przebieg `33489c9cd7064f9e9722e4fab104f7e3` zakończył się pomyślnie na CPU i GPU. Zakres i granice pomiarów zawiera dziennik.
 
 ### Integracja po zapisaniu wyników
 
