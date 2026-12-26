@@ -33,6 +33,7 @@
 #include <iomanip>
 #include <sstream>
 #include <limits>
+#include <set>
 #include <vector>
 
 namespace {
@@ -797,9 +798,89 @@ void curved_two_material_contract(fullmag_fem_mesh_desc descriptor, double h)
     }
 }
 
+// Build the RAS oracle by comparing vertex pairs against canonical Tet4
+// corners. It does not use FE element DOFs or the numerical operator graphs.
+void check_curved_ras_halo(
+    fullmag::fem::Context &ctx,
+    const fullmag::fem::frequency_domain::BernsteinPoissonBlocks &blocks,
+    const std::vector<uint64_t> &map, const std::vector<uint32_t> &compact,
+    const std::vector<uint32_t> &free_row, bool boundary_control)
+{
+    using Blocks = fullmag::fem::frequency_domain::BernsteinPoissonBlocks;
+    const auto &source = ctx.mesh;
+    auto &mesh = *ctx.mfem_context.mesh;
+    const bool robin = ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+    const auto n = map.size();
+    if (blocks.positions.size() != n || blocks.mag_ptr.size() != n+1 ||
+        blocks.phi_ptr.size() != n+1 || blocks.mag_ptr.front() || blocks.phi_ptr.front() ||
+        blocks.mag_ptr.back() != blocks.mag_neighbors.size() ||
+        blocks.phi_ptr.back() != blocks.phi_neighbors.size() ||
+        !std::is_sorted(blocks.mag_ptr.begin(), blocks.mag_ptr.end()) ||
+        !std::is_sorted(blocks.phi_ptr.begin(), blocks.phi_ptr.end())) {
+        check(false, "complete RAS positions and CSR offsets");
+        return;
+    }
+    check(blocks.mag_neighbors.size() == (boundary_control ? 164u : 100u) &&
+          blocks.phi_neighbors.size() == (boundary_control ? 231u : robin ? 196u : 162u),
+          "RAS incidence counts include air and exclude prescribed scalar columns");
+
+    std::vector<std::array<uint32_t,2>> entities(compact.size());
+    mfem::Array<int> ends;
+    for (uint32_t j = 0; j < entities.size(); ++j) {
+        if (j < source.n_nodes) entities[j] = {j,j};
+        else {
+            mesh.GetEdgeVertices(static_cast<int>(j)-mesh.GetNV(), ends);
+            entities[j] = {static_cast<uint32_t>(ends[0]), static_cast<uint32_t>(ends[1])};
+        }
+    }
+    bool curved = false, on_boundary = false;
+    for (size_t i = 0; i < n; ++i) {
+        const auto entity = entities.at(map[i]);
+        const auto a = entity[0], b = entity[1];
+        const size_t site = a == b ? a : fullmag::fem::geometry_edge_index(source, a, b);
+        for (size_t d = 0; d < 3; ++d) {
+            const double x = (a == b ? source.nodes_xyz : source.geometry_points_m).at(3*site+d);
+            check(blocks.positions[i][d] == x, "RAS site matches the canonical Q2 point in meters");
+            const double chord = .5*(source.nodes_xyz[3*a+d]+source.nodes_xyz[3*b+d]);
+            if (std::abs(x-chord) > 1.e-15) curved = true;
+        }
+
+        std::set<uint32_t> magnetic, potential;
+        for (size_t e = 0; e < source.cell_types.size(); ++e) {
+            const auto first = source.cell_nodes.begin()+source.cell_offsets[e];
+            const auto last = source.cell_nodes.begin()+source.cell_offsets[e+1];
+            const auto contains = [&](size_t j) {
+                return std::find(first,last,entities[j][0]) != last &&
+                       std::find(first,last,entities[j][1]) != last;
+            };
+            if (!contains(map[i])) continue;
+            for (size_t j = 0; j < entities.size(); ++j) {
+                if (!contains(j)) continue;
+                if (source.cell_markers[e]) magnetic.insert(compact[j]);
+                if (free_row[j] != Blocks::fixed) potential.insert(free_row[j]);
+            }
+        }
+        check(magnetic.count(static_cast<uint32_t>(i)) &&
+              std::equal(magnetic.begin(), magnetic.end(),
+                  blocks.mag_neighbors.begin()+blocks.mag_ptr[i],
+                  blocks.mag_neighbors.begin()+blocks.mag_ptr[i+1]),
+              "RAS compact magnetic row includes self and only magnetic cell neighbors");
+        check(std::equal(potential.begin(), potential.end(),
+                  blocks.phi_neighbors.begin()+blocks.phi_ptr[i],
+                  blocks.phi_neighbors.begin()+blocks.phi_ptr[i+1]),
+              "RAS scalar row includes all incident cells in the full mesh");
+        if (free_row.at(map[i]) == Blocks::fixed) {
+            on_boundary = true;
+            check(map[i] == 3 && potential.size() == 20,
+                  "prescribed potential at control 3 must not remove its air neighbors");
+        }
+    }
+    check(curved && (on_boundary == boundary_control), "RAS curved edge and boundary fixture coverage");
+}
+
 // Independent live MFEM actions on the 13-cell airbox, including a
 // nonconstant potential and a different tangent basis at every coefficient.
-void curved_rf_poisson_blocks_contract(fullmag::fem::Context &ctx)
+void curved_rf_poisson_blocks_contract(fullmag::fem::Context &ctx, bool boundary_control = false)
 {
     using namespace fullmag::fem;
     namespace fd = fullmag::fem::frequency_domain;
@@ -833,9 +914,9 @@ void curved_rf_poisson_blocks_contract(fullmag::fem::Context &ctx)
     }
     Blocks blocks;
     std::string error;
-    const auto extract = [&](size_t budget) {
+    const auto extract = [&](size_t budget, bool ras = false) {
         return extract_demag_poisson_rf_blocks(
-            ctx, map.data(), map.size(), frames, edges, fine, blocks, error, budget);
+            ctx, map.data(), map.size(), frames, edges, fine, blocks, error, budget, ras);
     };
     constexpr size_t budget = 1024u * 1024u;
     // The Rust response provider deliberately skips the eager field.
@@ -853,10 +934,16 @@ void curved_rf_poisson_blocks_contract(fullmag::fem::Context &ctx)
           poisson.recovery_transfer.build_count == recovery_builds,
           "RF block setup may not solve or initialize the transfer caches");
     const auto n = blocks.q_vertices.size();
-    if (map.size() != 10 || edges.size() != 6 || n != (robin ? 30u : 20u) ||
+    const auto basic_bytes = blocks.storage_bytes;
+    check(blocks.positions.empty() && blocks.mag_ptr.empty() && blocks.phi_ptr.empty() &&
+          blocks.mag_neighbors.empty() && blocks.phi_neighbors.empty(),
+          "the two-level route does not allocate RAS tables");
+    if (map.size() != (boundary_control ? 14u : 10u) ||
+        edges.size() != (boundary_control ? 9u : 6u) || n != (robin ? 30u : 20u) ||
         blocks.coarse_count != (robin ? 8u : 4u) || blocks.k_row_ptr.size() != n+1 ||
         blocks.s_row_ptr.size() != n+1 || blocks.k_row_ptr.back() != blocks.k_value.size() ||
-        blocks.s_row_ptr.back() != blocks.s_value.size() || blocks.s_value.size() != 100 ||
+        blocks.s_row_ptr.back() != blocks.s_value.size() ||
+        blocks.s_value.size() != (boundary_control ? 154u : 100u) ||
         blocks.storage_bytes == 0 || blocks.storage_bytes >= budget) {
         check(false, "complete free K, S and Q dimensions on the curved P2 airbox");
         return;
@@ -965,13 +1052,29 @@ void curved_rf_poisson_blocks_contract(fullmag::fem::Context &ctx)
     }
     check(hs > 0. && hd < 2.e-12*hs, "-W^-1 S^T equals physical demag recovery");
 
-    const auto reject = [&](size_t limit, const char *why) {
-        check(!extract(limit) && !error.empty() && blocks.k_value.empty() &&
-              blocks.s_value.empty() && blocks.storage_bytes == 0, why);
+    const auto reject = [&](size_t limit, const char *why, bool ras = false) {
+        check(!extract(limit, ras) && !error.empty() && blocks.k_value.empty() &&
+              blocks.s_value.empty() && blocks.storage_bytes == 0 &&
+              blocks.positions.empty() && blocks.mag_ptr.empty() && blocks.phi_ptr.empty() &&
+              blocks.mag_neighbors.empty() && blocks.phi_neighbors.empty(), why);
     };
-    reject(blocks.storage_bytes - 1, "reject insufficient workspace without stale output");
+    if (!extract(budget, true)) {
+        check(false, error.c_str());
+        return;
+    }
+    check_curved_ras_halo(ctx, blocks, map, compact, row, boundary_control);
+    const auto extra = map.size()*sizeof(blocks.positions.front()) +
+        2*(map.size()+1)*sizeof(size_t) +
+        (blocks.mag_neighbors.size()+blocks.phi_neighbors.size())*sizeof(uint32_t);
+    check(blocks.storage_bytes == basic_bytes + extra, "RAS resident storage is charged once");
+    const auto limited = blocks.storage_bytes - 1;
+    reject(limited, "insufficient RAS budget must clear the whole graph", true);
+    check(extract(limited) && blocks.storage_bytes == basic_bytes && blocks.positions.empty(),
+          "the smaller budget still suffices without the RAS tables");
+    reject(basic_bytes - 1, "reject insufficient workspace without stale output");
     std::swap(map[0], map[1]);
     reject(budget, "reject a reordered active map");
+    reject(budget, "RAS cannot reuse a reordered magnetic map", true);
     std::swap(map[0], map[1]);
     const auto last = map.back();
     map.back() = map.front();
@@ -1660,6 +1763,44 @@ void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
                     curved_rf_poisson_blocks_contract(subject->context);
                     fullmag_fem_backend_destroy(subject);
                 }
+            }
+            // Cells 11 and 12 share a magnetic face. Vertex 3 is magnetic
+            // and Dirichlet-fixed in phi, with additional incident air cells.
+            auto adjacent = request;
+            auto &local = adjacent.base.base.base;
+            local.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET;
+            local.robin_beta_mode = 0;
+            local.eager_initial_effective_field = 0;
+            auto marks = regions;
+            marks[11] = marks[12];
+            auto initial = m;
+            initial[3*3] = 1.;
+            for (int i = 0; i < 6; ++i) initial.at(3*edge_dofs[11*6+i]) = 1.;
+            local.initial_magnetization_xyz = initial.data();
+            const uint32_t nodes[] = {
+                1,2,3, 0,3,2, 0,1,3, 0,2,1, 5,6,7, 4,7,6, 4,6,5, 5,7,3, 4,3,7, 4,5,3};
+            const uint32_t kind[] = {tri,tri,tri,tri,tri,tri,tri,tri,tri,tri};
+            const uint32_t role[] = {
+                ext,ext,ext,ext,material,material,material,material,material,material};
+            const uint32_t marker[] = {17,17,17,17,18,18,18,18,18,18};
+            const uint32_t offset[] = {0,3,6,9,12,15,18,21,24,27,30};
+            auto &joint = local.mesh;
+            joint.cell_markers = marks.data();
+            joint.facet_nodes = nodes;
+            joint.facet_types = kind;
+            joint.facet_roles = role;
+            joint.facet_markers = marker;
+            joint.facet_offsets = offset;
+            joint.facet_types_len = joint.facet_roles_len = joint.facet_markers_len = 10;
+            joint.facet_global_ordinals_len = 10;
+            joint.facet_nodes_len = 30;
+            joint.facet_offsets_len = 11;
+            auto *subject = fullmag_fem_backend_create_v5(&adjacent, nullptr);
+            if (!subject) {
+                check(false, fullmag_fem_backend_last_error(nullptr));
+            } else {
+                curved_rf_poisson_blocks_contract(subject->context, true);
+                fullmag_fem_backend_destroy(subject);
             }
             // Accepted by the layout loader (1e-8), outside the sphere
             // roundoff budget. It must not be silently renormalized.

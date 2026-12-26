@@ -87,6 +87,8 @@ const ABI_PRECONDITIONER_NONE: u32 = 5;
 const ABI_PRECONDITIONER_BERNSTEIN_TWO_LEVEL: u32 = 6;
 #[cfg(any(feature = "fem-gpu", test))]
 const ABI_PRECONDITIONER_BERNSTEIN_POISSON: u32 = 7;
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_PRECONDITIONER_BERNSTEIN_POISSON_RAS: u32 = 8;
 
 #[cfg(any(feature = "fem-gpu", test))]
 const ABI_GPU_DEMAG_MODE_DEVICE: u32 = 1;
@@ -113,6 +115,8 @@ const _: () = {
         == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL);
     assert!(ABI_PRECONDITIONER_BERNSTEIN_POISSON
         == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON);
+    assert!(ABI_PRECONDITIONER_BERNSTEIN_POISSON_RAS
+        == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS);
     assert!(ABI_GPU_DEMAG_MODE_DEVICE == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE);
     assert!(
         ABI_GPU_DEMAG_MODE_HYBRID_CPU_POISSON
@@ -151,6 +155,9 @@ fn frequency_response_preconditioner_abi_code(
         }
         fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson => {
             ABI_PRECONDITIONER_BERNSTEIN_POISSON
+        }
+        fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonRas => {
+            ABI_PRECONDITIONER_BERNSTEIN_POISSON_RAS
         }
     }
 }
@@ -235,7 +242,6 @@ fn frequency_response_solver_method_name(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
 fn frequency_response_preconditioner_name(
     preconditioner: fullmag_ir::FrequencyResponsePreconditionerIR,
 ) -> &'static str {
@@ -247,6 +253,7 @@ fn frequency_response_preconditioner_name(
         fullmag_ir::FrequencyResponsePreconditionerIR::None => "none",
         fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel => "bernstein_two_level",
         fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson => "bernstein_poisson",
+        fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonRas => "bernstein_poisson_ras",
     }
 }
 
@@ -294,12 +301,13 @@ fn resolved_frequency_response_solver_method_name(
 fn requests_bernstein_two_level(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> bool {
     use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
     matches!(plan.solver_policy.as_ref().and_then(|p| p.preconditioner),
-             Some(Pc::BernsteinTwoLevel | Pc::BernsteinPoisson))
+             Some(Pc::BernsteinTwoLevel | Pc::BernsteinPoisson | Pc::BernsteinPoissonRas))
 }
 
 fn requests_bernstein_poisson(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> bool {
-    plan.solver_policy.as_ref().and_then(|p| p.preconditioner)
-        == Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson)
+    use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
+    matches!(plan.solver_policy.as_ref().and_then(|p| p.preconditioner),
+             Some(Pc::BernsteinPoisson | Pc::BernsteinPoissonRas))
 }
 
 // Run before the coupled/periodic/GPU dispatch too. The full mapped-P2
@@ -312,7 +320,9 @@ fn bernstein_two_level_rejection(
         return None;
     }
     let coupled = requests_bernstein_poisson(plan);
-    let kind = if coupled { "bernstein_poisson" } else { "bernstein_two_level" };
+    let kind = frequency_response_preconditioner_name(
+        plan.solver_policy.as_ref().and_then(|p| p.preconditioner)?,
+    );
     let reason = if coupled && plan.dg0_material.is_some() {
         "requires one uniform magnetic material"
     } else if plan.solver_policy.as_ref().and_then(|p| p.method)
@@ -1881,13 +1891,17 @@ fn verify_bernstein_two_level_provenance(
     native_diagnostics: &str,
     rows: usize,
     edges: usize,
-    coupled: bool,
+    selection: fullmag_ir::FrequencyResponsePreconditionerIR,
 ) -> Result<(), RunError> {
-    let (requested, resolved) = if coupled {
-        ("bernstein_poisson", "bernstein_poisson_right")
-    } else {
-        ("bernstein_two_level", "bernstein_p2_p1_gs_right")
+    use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
+    let requested = frequency_response_preconditioner_name(selection);
+    let resolved = match selection {
+        Pc::BernsteinTwoLevel => "bernstein_p2_p1_gs_right",
+        Pc::BernsteinPoisson => "bernstein_poisson_right",
+        Pc::BernsteinPoissonRas => "bernstein_poisson_ras_right",
+        _ => return Err(RunError { message: "Invalid Bernstein solver selection".into() }),
     };
+    let coupled = selection != Pc::BernsteinTwoLevel;
     let invalid = || RunError {
         message: format!("Missing or inconsistent native proof of {requested} right GMRES. fallback=none"),
     };
@@ -1914,7 +1928,25 @@ fn verify_bernstein_two_level_provenance(
                     "bernstein_poisson_workspace_bytes"] {
             if d[key].as_u64().unwrap_or(0) == 0 { return Err(invalid()); }
         }
-        if d["bernstein_poisson_free_dofs"].as_u64() < d["bernstein_poisson_coarse_dofs"].as_u64() {
+        let free = d["bernstein_poisson_free_dofs"].as_u64().ok_or_else(invalid)?;
+        if Some(free) < d["bernstein_poisson_coarse_dofs"].as_u64()
+            || d["bernstein_poisson_workspace_bytes"].as_u64().unwrap_or(0) > (5u64 << 30)
+        {
+            return Err(invalid());
+        }
+        if selection == Pc::BernsteinPoissonRas {
+            let parts = d["bernstein_ras_parts"].as_u64().ok_or_else(invalid)?;
+            let max_dofs = d["bernstein_ras_max_dofs"].as_u64().ok_or_else(invalid)?;
+            let rows = rows as u64;
+            if parts < rows.div_ceil(400) || parts > rows || max_dofs < 2 * rows.div_ceil(parts)
+                || max_dofs > free.saturating_add(rows.saturating_mul(2))
+            {
+                return Err(invalid());
+            }
+            for key in ["bernstein_ras_parts", "bernstein_ras_max_dofs"] {
+                runtime.extra_fields.insert(key.to_owned(), d[key].clone());
+            }
+        } else if d.get("bernstein_ras_parts").is_some() || d.get("bernstein_ras_max_dofs").is_some() {
             return Err(invalid());
         }
         for key in ["bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
@@ -2522,7 +2554,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
         }
         if requests_bernstein_two_level(plan) {
             return Err(RunError {
-                message: "Cannot assemble bernstein_two_level. Check the MFEM vertex and edge state, active edge endpoints, Q2 volumes and moments. fallback=none".into(),
+                message: "Cannot assemble the selected Bernstein correction. Check the MFEM vertex and edge state, active edge endpoints, Q2 volumes and moments. fallback=none".into(),
             });
         }
         if plan.fe_order == 2 {
@@ -2940,7 +2972,8 @@ fn try_execute_fem_frequency_response_native_production_cpu(
             &native_result.diagnostics_json,
             payload.magnetic_node_indices.len(),
             map.edges.len(),
-            requests_bernstein_poisson(plan),
+            plan.solver_policy.as_ref().and_then(|p| p.preconditioner)
+                .ok_or_else(|| RunError { message: "Missing Bernstein preconditioner selection".into() })?,
         )?;
     }
     patch_frequency_response_solver_diagnostics_with_native_provenance(

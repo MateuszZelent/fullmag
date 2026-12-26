@@ -2,6 +2,7 @@
 
 #include "cpu/frequency_domain/bernstein_two_level.hpp"
 #include "cpu/frequency_domain/operators/bernstein_poisson_blocks.hpp"
+#include "cpu/frequency_domain/operators/bernstein_poisson_ras.hpp"
 
 namespace fullmag::fem::frequency_domain {
 
@@ -14,6 +15,7 @@ FrequencyDomainStatus solve_bernstein_poisson_cpu(
     const BernsteinTangentTransfer &transfer,
     const BernsteinPoissonBlocks &poisson,
     std::uint64_t &workspace_bytes,
-    ProductionCpuDrivenResponseResult *out_result) noexcept;
+    ProductionCpuDrivenResponseResult *out_result,
+    BernsteinRasStats *ras_stats = nullptr) noexcept;
 
 } // namespace fullmag::fem::frequency_domain

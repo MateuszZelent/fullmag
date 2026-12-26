@@ -9519,6 +9519,9 @@ pub(crate) fn plan_fem_frequency_response(
     let bernstein_kind = match solver_policy.as_ref().and_then(|p| p.preconditioner) {
         Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinTwoLevel) => Some("bernstein_two_level"),
         Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoisson) => Some("bernstein_poisson"),
+        Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonRas) => {
+            Some("bernstein_poisson_ras")
+        }
         _ => None,
     };
     if bernstein_kind.is_some()
@@ -9732,22 +9735,26 @@ pub(crate) fn plan_fem_frequency_response(
     let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
     };
-    if bernstein_kind == Some("bernstein_poisson") && problem.magnets.len() != 1 {
-        return Err(PlanError { reasons: vec![
-            "bernstein_poisson requires one uniform magnetic material. fallback=none".into(),
-        ] });
-    }
-    if bernstein_kind.is_some()
-        && (eigen.mesh.quadratic_geometry.is_none()
+    if let Some(kind) = bernstein_kind {
+        // Both mixed corrections use the same physical operator. The native
+        // CPU implementation must additionally admit oneMKL and RAM for RAS.
+        if matches!(kind, "bernstein_poisson" | "bernstein_poisson_ras") && problem.magnets.len() != 1 {
+            return Err(PlanError {
+                reasons: vec![format!("{kind} requires one uniform magnetic material. fallback=none")],
+            });
+        }
+        if eigen.mesh.quadratic_geometry.is_none()
             || !eigen.enable_exchange
             || !eigen.enable_demag
             || !eigen.demag_realization.is_some_and(|demag| demag.is_poisson())
-            || !eigen.mesh.element_markers.contains(&0))
-    {
-        return Err(PlanError { reasons: vec![
-            format!("{} requires mapped tetrahedra, exchange and a shared Poisson airbox. fallback=none",
-                bernstein_kind.unwrap_or_default()),
-        ] });
+            || !eigen.mesh.element_markers.contains(&0)
+        {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "{kind} requires mapped tetrahedra, exchange and a shared Poisson airbox. fallback=none"
+                )],
+            });
+        }
     }
     let dg0_material = if eigen.mesh.quadratic_geometry.is_some() && problem.magnets.len() > 1 {
         let data = mapped_rf_material(problem, &eigen.mesh, &eigen.mesh_parts, eigen.material.damping)?;

@@ -139,12 +139,12 @@ study.stages.add_frequency_response(
 | `FrequencyResponse.mechanical_damping_policy` | `str \| None` | `None` | $1$ | `ignore` or `include` with `include_mechanics=True` | Treatment of mechanical damping | Coupled FEM | `mechanical_damping_policy` |
 | `FrequencyResponse.dynamics` | `LLG` | `LLG()` | mixed | Typed `LLG` dynamics contract | Gyromagnetic ratio and reference dynamics contract | FEM CPU/GPU | `dynamics` |
 | `FrequencyResponseSolverPolicy.method` | `str \| None` | `None` | $1$ | One of `auto`, `dense_reference`, `schur_reduced`, `cpu_sparse_direct`, `gpu_sparse_direct`, `full_coupled_field_split`, `modal_reduced`, `gpu_operator_host_krylov`, `gpu_device_krylov` | Requested linear solver lane (`gpu_sparse_direct` selects factor-once GPU `cuDSS`) | FEM CPU/GPU | `solver_policy.method` |
-| `FrequencyResponseSolverPolicy.preconditioner` | `str \| None` | `None` | $1$ | One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson` (Bernstein options on FEM CPU only) | Requested Krylov preconditioner | FEM CPU/GPU | `solver_policy.preconditioner` |
+| `FrequencyResponseSolverPolicy.preconditioner` | `str \| None` | `None` | $1$ | One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras` (Bernstein options on FEM CPU only, RAS requires oneMKL) | Requested Krylov preconditioner | FEM CPU/GPU | `solver_policy.preconditioner` |
 | `FrequencyResponseSolverPolicy.rtol` | `float \| None` | `None` | $1$ | Finite and positive | Relative algebraic residual tolerance | FEM CPU/GPU | `solver_policy.rtol` |
 | `FrequencyResponseSolverPolicy.max_iterations` | `int \| None` | `None` | $1$ | Positive integer | Maximum Krylov iterations per frequency | FEM CPU/GPU | `solver_policy.max_iterations` |
 | `FrequencyResponseSolverPolicy.restart_iterations` | `int \| None` | `None` | $1$ | Positive integer $\le$ `max_iterations` | GMRES/FGMRES restart subspace dimension | FEM CPU/GPU | `solver_policy.restart_iterations` |
 
-### Use a P1 correction for a P2 response
+### Choose a correction for a P2 response
 
 Choose **Study → Execution → Geometry order → Quadratic** and
 **Magnetization order → P2**. Build a conforming magnetic mesh and
@@ -174,8 +174,30 @@ operator. The coupled variant needs additional memory for the sparse
 matrices and local factors. It rejects a missing or inconsistent
 Poisson operator and does not change the solver on failure.
 
-Check the recorded `resolved_solver_preconditioner` for
-`bernstein_p2_p1_gs_right` or `bernstein_poisson_right`, respectively.
+### Use restricted additive Schwarz (RAS)
+
+For the same single-frequency problem, choose
+**Bernstein + Poisson RAS (FEM CPU, oneMKL)** or set
+`solver_preconditioner="bernstein_poisson_ras"`. Keep the **solver method**
+on **Auto**. Automatic preconditioner selection never enables RAS.
+Use a single uniform magnetic body on the shared quadratic mesh.
+
+This experimental option uses oneMKL for local solves in RAM. Each
+core contains up to 400 magnetic coefficients and has one layer of
+overlap. The correction has a 5 GiB budget including estimated factor
+storage. Missing oneMKL or an exceeded budget stops preparation. There
+is no disk-backed factorization or substitution of another method.
+See {doc}`/numerical-methods/frequency-domain/response-solver` for how
+the overlap and the returned correction are defined.
+
+### Verify the selected correction
+
+| Requested `solver_preconditioner` | Expected `resolved_solver_preconditioner` |
+| --- | --- |
+| `bernstein_two_level` | `bernstein_p2_p1_gs_right` |
+| `bernstein_poisson` | `bernstein_poisson_right` |
+| `bernstein_poisson_ras` | `bernstein_poisson_ras_right` |
+
 Require a positive `right_preconditioner_apply_count` and a converged
 residual. For mapped CPU solves inspect `moment_residual` in the
 frequency point. Its `relative_residual_w_norm` weights each pair of
@@ -326,6 +348,8 @@ Frontend source owners: `apps/control-room/src/modules/inspector/inspectors/stud
 
 | Claim | Path | Stable symbol | Responsibility | Evidence |
 | --- | --- | --- | --- | --- |
+| RAS request | `crates/fullmag-ir/src/study.rs` | `FrequencyResponsePreconditionerIR` | Preserve the explicit RAS choice independently of the solver method. | IR round trip |
+| Plan preservation | `crates/fullmag-plan/src/tests.rs` | `mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve` | Check the requested correction on a shared P2 airbox. | Planner contract test |
 | Frequency-response study parameters and IR lowering | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L1335) | `class FrequencyResponse` | Frequency-response study parameters and IR lowering | API contract and lowering tests |
 | Frequency-response solver policy validation and lowering | [`packages/fullmag-py/src/fullmag/model/study.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/model/study.py#L117) | `class FrequencyResponseSolverPolicy` | Frequency-response solver policy validation and lowering | API contract and lowering tests |
 | Stage specification and builder | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/world.py#L3103) | `class FrequencyResponseStageSpec` | Stage-first frequency-response specification | API contract and lowering tests |

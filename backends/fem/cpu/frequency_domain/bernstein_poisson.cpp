@@ -111,7 +111,8 @@ public:
 
     Status prepare(const ProductionCpuDrivenResponseProblem &problem,
                    const DrivenFrequencyResponseSolveRequest &request,
-                   const std::vector<double> &diagonal, Count &workspace, char error[128])
+                   const std::vector<double> &diagonal, Count &workspace, BernsteinRasStats *ras_stats,
+                   char error[128])
     {
         const auto valid = validate_bernstein_rf_space(problem,request,diagonal,transfer_,omega_,error);
         if (valid != Status::ok) return valid;
@@ -132,6 +133,11 @@ public:
         check_graph(b.s_row_ptr,b.s_col,nq,n,b.s_value.size());
         Count remaining = budget;
         charge(remaining,b.storage_bytes,1);
+        for (const auto *measures : {&fine,&transfer_.coarse()}) {
+            charge(remaining,measures->volume_m3.capacity(),sizeof(double));
+            charge(remaining,measures->moment_am2.capacity(),sizeof(double));
+        }
+        charge(remaining,transfer_.edges_.capacity(),sizeof(BernsteinTangentTransfer::Edge));
         charge(remaining,dim,2*sizeof(Complex));
         charge(remaining,n,sizeof(double));
         const auto cycle_budget = remaining;
@@ -203,6 +209,16 @@ public:
                 }
             }
         });
+        if (ras_stats) {
+            const auto status = ras_.prepare(matrix,b,400,remaining,problem.cancel_requested,
+                                             problem.cancel_user_data,error);
+            if (status != Status::ok) return status;
+            *ras_stats = ras_.stats();
+            workspace = budget-cycle_budget+ras_stats->workspace_bytes;
+            rhs_.resize(dim);
+            solution_.resize(dim);
+            return Status::ok;
+        }
         auto lift = assemble(dim,coarse_dim,remaining,[&](const auto &put) {
             for (Index i = 0; i < 2*nv_; ++i) put(i,i,1.);
             for (Index i = nv_; i < n_; ++i) {
@@ -257,7 +273,9 @@ public:
             rhs[2*i+1] = w*Complex(in[2*i],in[count+2*i]);
         }
         std::fill(rhs.begin()+count,rhs.end(),Complex{});
-        const auto status = self->cycle_.apply(rhs,self->solution_,error);
+        const auto status = self->ras_.stats().parts
+            ? self->ras_.apply(rhs,self->solution_,error)
+            : self->cycle_.apply(rhs,self->solution_,error);
         if (status != Status::ok) return status;
         for (Index i = 0; i < count; ++i) {
             out[i] = self->solution_[i].real();
@@ -320,6 +338,7 @@ private:
     std::vector<double> weights_;
     std::vector<Complex> rhs_, solution_;
     BernsteinMixedCycle cycle_;
+    BernsteinPoissonRas ras_;
 };
 
 FrequencyDomainStatus solve_bernstein_poisson_cpu(
@@ -329,20 +348,22 @@ FrequencyDomainStatus solve_bernstein_poisson_cpu(
     const BernsteinTangentTransfer &transfer,
     const BernsteinPoissonBlocks &poisson,
     std::uint64_t &workspace_bytes,
-    ProductionCpuDrivenResponseResult *out_result) noexcept
+    ProductionCpuDrivenResponseResult *out_result,
+    BernsteinRasStats *ras_stats) noexcept
 {
     workspace_bytes = 0;
+    if (ras_stats) *ras_stats = {};
     if (!out_result) return Status::validation_error;
     *out_result = {};
     auto *error = out_result->error_message;
     try {
         BernsteinRfPoisson context(transfer,poisson);
-        const auto status = context.prepare(problem,request,diagonal,workspace_bytes,error);
+        const auto status = context.prepare(problem,request,diagonal,workspace_bytes,ras_stats,error);
         if (status != Status::ok) return status;
         auto selected = problem;
         selected.apply_right_preconditioner = BernsteinRfPoisson::apply;
         selected.right_preconditioner_user_data = &context;
-        selected.krylov_preconditioner_name = "bernstein_poisson_right";
+        selected.krylov_preconditioner_name = ras_stats ? "bernstein_poisson_ras_right" : "bernstein_poisson_right";
         return solve_production_cpu_driven_response(selected,out_result);
     } catch (const std::invalid_argument &ex) {
         return fail(error,ex.what());

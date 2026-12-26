@@ -1155,6 +1155,10 @@ fn bernstein_two_level_carries_mfem_edges_and_real_gmres_proof() {
                     payload.magnetic_node_indices[b as usize] as u32], expected);
     }
     let mut unsupported = plan.clone();
+    unsupported.solver_policy.as_mut().unwrap().preconditioner = Some(Pc::BernsteinPoissonRas);
+    assert_eq!(super::frequency_response_preconditioner_abi_code(Pc::BernsteinPoissonRas), 8);
+    assert!(super::frequency_response_solver_method_rejection_reason(&unsupported)
+        .unwrap().contains("bernstein_poisson_ras"));
     unsupported.solver_policy.as_mut().unwrap().preconditioner = Some(Pc::BernsteinPoisson);
     assert!(super::frequency_response_solver_method_rejection_reason(&unsupported)
         .unwrap().contains("one uniform magnetic material"));
@@ -1197,6 +1201,7 @@ fn bernstein_two_level_carries_mfem_edges_and_real_gmres_proof() {
 
 #[test]
 fn bernstein_two_level_rejects_missing_or_inconsistent_execution_proof() {
+    use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
     let mut d = serde_json::json!({
         "requested_execution_lane": "production_cpu",
         "krylov_solver": "gmres",
@@ -1215,14 +1220,14 @@ fn bernstein_two_level_rejects_missing_or_inconsistent_execution_proof() {
         let mut runtime = super::resolve_native_frequency_response_solver_provenance(
             &json, "production_cpu_host_gmres",
         );
-        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, false)
+        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, Pc::BernsteinTwoLevel)
     };
     let coupled = |value: &serde_json::Value| {
         let json = value.to_string();
         let mut runtime = super::resolve_native_frequency_response_solver_provenance(
             &json, "production_cpu_host_gmres",
         );
-        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, true)
+        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, Pc::BernsteinPoisson)
     };
     assert!(check(&d).is_ok());
     assert!(coupled(&d).is_err());
@@ -1235,6 +1240,24 @@ fn bernstein_two_level_rejects_missing_or_inconsistent_execution_proof() {
     v5["bernstein_poisson_workspace_bytes"] = 16384.into();
     assert!(coupled(&v5).is_ok());
     assert!(check(&v5).is_err());
+    let ras = |value: &serde_json::Value| {
+        let json = value.to_string();
+        let mut runtime = super::resolve_native_frequency_response_solver_provenance(
+            &json, "production_cpu_host_gmres",
+        );
+        super::verify_bernstein_two_level_provenance(&mut runtime, &json, 10, 6, Pc::BernsteinPoissonRas)
+    };
+    assert!(ras(&v5).is_err());
+    let mut patch = v5.clone();
+    patch["requested_solver_preconditioner"] = "bernstein_poisson_ras".into();
+    patch["krylov_preconditioner_kind"] = "bernstein_poisson_ras_right".into();
+    assert!(ras(&patch).is_err());
+    patch["bernstein_ras_parts"] = 1.into();
+    patch["bernstein_ras_max_dofs"] = 40.into();
+    assert!(ras(&patch).is_ok());
+    assert!(coupled(&patch).is_err());
+    patch["bernstein_ras_max_dofs"] = 41.into();
+    assert!(ras(&patch).is_err());
     v5["bernstein_poisson_coarse_dofs"] = 21.into();
     assert!(coupled(&v5).is_err());
     assert!(check(&serde_json::json!({})).is_err());

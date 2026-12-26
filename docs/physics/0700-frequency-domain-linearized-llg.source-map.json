@@ -435,6 +435,8 @@
       "sources": [
         "rf-mixed-assembly",
         "rf-mixed-operator",
+        "rf-ras",
+        "rf-ras-test",
         "q2t-pencil",
         "q2a-model"
       ]
@@ -1542,6 +1544,20 @@
       "backend": "FEM CPU"
     },
     {
+      "id": "rf-ras",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_poisson_ras.cpp",
+      "symbol": "BernsteinPoissonRas::prepare",
+      "responsibility": "Podział siatki, układy lokalne i ograniczenie rozwiązania do rdzeni",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-ras-test",
+      "path": "backends/fem/tests/frequency_domain/bernstein_poisson_ras_contract.cpp",
+      "symbol": "void verify_restricted_correction",
+      "responsibility": "Kontrola lokalnej korekcji, podziału i limitu zasobów",
+      "backend": "FEM CPU"
+    },
+    {
       "id": "rf-mixed-sweep",
       "path": "backends/fem/cpu/frequency_domain/operators/bernstein_mixed_cycle.cpp",
       "symbol": "BernsteinMixedCycle::prepare",
@@ -1611,7 +1627,7 @@
         "type": "`str | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level` and `bernstein_poisson`. Both Bernstein options require one open, uniform drive at Γ with solver method auto.",
+        "validation": "Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level`, `bernstein_poisson` and `bernstein_poisson_ras`. All Bernstein options require one open, uniform drive at Γ with solver method auto.",
         "meaning": "Explicit preconditioner choice for the driven linear system.",
         "backend_support": "Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra.",
         "problem_ir": "`study.solver_policy.preconditioner`"

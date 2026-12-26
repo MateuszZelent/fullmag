@@ -51,6 +51,8 @@ class QuadraticReferenceTests(unittest.TestCase):
             prepare(Path(name), "shell", 2, two_level=True)
             script, _ = prepare(Path(name), "shell", 2, coupled=True)
             self.assertIn('solver_preconditioner="bernstein_poisson"', script.read_text())
+            script, _ = prepare(Path(name), "shell", 2, coupled=True, ras=True)
+            self.assertIn('solver_preconditioner="bernstein_poisson_ras"', script.read_text())
             with self.assertRaises(ValueError):
                 prepare(Path(name), "shell", 1, coupled=True)
             with self.assertRaises(ValueError):
@@ -85,6 +87,16 @@ class QuadraticReferenceTests(unittest.TestCase):
                      bernstein_poisson_free_dofs=225, bernstein_poisson_coarse_dofs=16,
                      bernstein_poisson_workspace_bytes=46080)
         self.assertEqual(check_two_level(mixed, coupled=True), 7)
+        ras = dict(mixed, requested_solver_preconditioner="bernstein_poisson_ras",
+                   resolved_solver_preconditioner="bernstein_poisson_ras_right",
+                   krylov_preconditioner_kind="bernstein_poisson_ras_right",
+                   bernstein_ras_parts=1, bernstein_ras_max_dofs=351)
+        self.assertEqual(check_two_level(ras, coupled=True, ras=True), 7)
+        for key, wrong in (("bernstein_ras_parts", True), ("bernstein_ras_max_dofs", 350),
+                           ("bernstein_ras_max_dofs", 352),
+                           ("krylov_preconditioner_kind", "bernstein_poisson_right")):
+            with self.assertRaises(ValueError):
+                check_two_level({**ras, key: wrong}, coupled=True, ras=True)
         with self.assertRaises(ValueError):
             check_two_level({**mixed, "bernstein_poisson_workspace_bytes": True}, coupled=True)
         for key in ("bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
@@ -205,7 +217,8 @@ class QuadraticReferenceTests(unittest.TestCase):
                 runner.main()
             wave.assert_not_called()
             cases = json.loads((output / "comparison.json").read_text())
-            self.assertEqual(len(cases), 6)
+            self.assertEqual(len(cases), 7)
+            self.assertEqual(cases["shell_p2_ras"]["requested_preconditioner"], "bernstein_poisson_ras")
             for record in cases.values():
                 self.assertIn("failure", record)
                 self.assertNotIn("checks", record)

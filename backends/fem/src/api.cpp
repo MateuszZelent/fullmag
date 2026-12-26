@@ -2888,12 +2888,13 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     const auto preconditioner = (request->reserved_contract_flags &
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
-    const bool coupled = preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON;
+    const bool ras = preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS;
+    const bool coupled = ras || preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON;
     if (with_transfer != (coupled ||
             preconditioner == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL) ||
         coupled != (p1_rows && p1_rows->poisson_backend && p1_rows->compact_to_full)) {
         fullmag_fem_set_global_error(
-            "bernstein_two_level requires open_cpu_v4 and bernstein_poisson requires open_cpu_v5, fallback=none");
+            "bernstein_two_level requires open_cpu_v4 and both Poisson variants require open_cpu_v5, fallback=none");
         return FULLMAG_FEM_ERR_INVALID;
     }
     fd::DrivenFrequencyResponseSolveRequest native_request{};
@@ -2955,8 +2956,9 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
                     if (!(v > 0.) || !(w > 0.) || !std::isfinite(v) || !std::isfinite(w) ||
                         !(std::abs(ms * v / w - 1.) <= tolerance) ||
                         !(std::abs(0.5 * p1_rows->exchange_row_scale[i] * (mu0 * w) - 1.) <= tolerance)) {
-                        fullmag_fem_set_global_error(with_transfer
-                            ? "Open CPU RF v4 volume, moment, observable Ms or exchange scale mismatch"
+                        fullmag_fem_set_global_error(coupled
+                            ? "Open CPU RF v5 volume, moment, observable Ms or exchange scale mismatch"
+                            : with_transfer ? "Open CPU RF v4 volume, moment, observable Ms or exchange scale mismatch"
                             : "DG0 RF volume, moment, observable Ms or exchange scale mismatch");
                         return FULLMAG_FEM_ERR_INVALID;
                     }
@@ -3579,7 +3581,8 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
                 std::string error;
                 if (!fullmag::fem::extract_demag_poisson_rf_blocks(
                         p1_rows->poisson_backend->context, p1_rows->compact_to_full, p1_rows->count,
-                        frequency_domain_tangent_nodes, pairs, transfer.fine(), blocks, error)) {
+                        frequency_domain_tangent_nodes, pairs, transfer.fine(), blocks, error,
+                        fullmag::fem::default_rf_poisson_block_budget, ras)) {
                     fullmag_fem_set_global_error(error);
                     return FULLMAG_FEM_ERR_INVALID;
                 }

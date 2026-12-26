@@ -302,13 +302,13 @@ study.stages.add_frequency_response(
 | `bc` | `str \| dict[str, object]` | `free` | $1$ | raw string allow-list; PeriodicBC/FloquetBC require nonempty pair_ids; raw dict checks only accepted kind and does not validate required fields | dynamic-magnetization boundary | FEM; malformed raw dict may survive authoring and fail later | `raw free/pinned/periodic/floquet/surface_anisotropy string unchanged; PeriodicBC -> {"kind":"periodic","pair_ids":[...]}; FloquetBC -> {"kind":"floquet","pair_ids":[...],"phase_convention": value}; raw dict -> unchanged after kind-only check` |
 | `magnetostatic_bc` | `str` | `open` | $1$ | one of open, periodic_airbox_k0, floquet_airbox | dynamic magnetostatic closure | FEM | `magnetostatic_bc` |
 | `solver_method` | `str \| None` | `None` | $1$ | one of auto, dense_reference, cpu_sparse_direct, full_coupled_field_split, schur_reduced, modal_reduced, gpu_operator_host_krylov, gpu_device_krylov, gpu_sparse_direct | requested algebraic route (`gpu_sparse_direct` selects GPU cuDSS; omission/auto resolves automatically) | FEM CPU/GPU (`gpu_sparse_direct` GPU non-Floquet only) | `solver_policy.method` |
-| `solver_preconditioner` | `str \| None` | `None` | $1$ | one of auto, graph_demag_coarse, demag_coarse, block_jacobi, none, bernstein_two_level, bernstein_poisson (Bernstein options on FEM CPU only) | requested Krylov preconditioner (unused under `gpu_sparse_direct_cudss`) | FEM bounded | `solver_policy.preconditioner` |
+| `solver_preconditioner` | `str \| None` | `None` | $1$ | one of auto, graph_demag_coarse, demag_coarse, block_jacobi, none, bernstein_two_level, bernstein_poisson, bernstein_poisson_ras (Bernstein options on FEM CPU only, RAS requires oneMKL) | requested Krylov preconditioner (unused under `gpu_sparse_direct_cudss`) | FEM bounded | `solver_policy.preconditioner` |
 | `solver_rtol` | `float \| None` | `None` | $1$ | finite and positive | relative algebraic tolerance (defaults to $10^{-10}$ for `cuDSS` certification) | FEM | `solver_policy.rtol` |
 | `solver_max_iterations` | `int \| None` | `None` | $1$ | positive integer; Boolean rejected | iteration ceiling | FEM iterative lanes | `solver_policy.max_iterations` |
 | `solver_restart_iterations` | `int \| None` | `None` | $1$ | positive integer; at most solver_max_iterations when both are supplied | restarted-GMRES subspace length | FEM iterative lanes | `solver_policy.restart_iterations` |
 | `MAX_ITERATIONS` | `int \| None` | `None` | $1$ | compatibility alias; conflicts with a different solver_max_iterations value | legacy spelling of the iteration ceiling | FEM iterative lanes | `solver_policy.max_iterations` |
 
-### Use a P1 correction for a P2 response
+### Choose a correction for a P2 response
 
 Choose **Study → Execution → Geometry order → Quadratic** and
 **Magnetization order → P2**. Build a conforming magnetic mesh and
@@ -338,8 +338,41 @@ operator. The coupled variant needs additional memory for the sparse
 matrices and local factors. It rejects a missing or inconsistent
 Poisson operator and does not change the solver on failure.
 
-Check the recorded `resolved_solver_preconditioner` for
-`bernstein_p2_p1_gs_right` or `bernstein_poisson_right`, respectively.
+### Use restricted additive Schwarz (RAS)
+
+For the same single-frequency problem, choose
+**Bernstein + Poisson RAS (FEM CPU, oneMKL)** or set
+`solver_preconditioner="bernstein_poisson_ras"`. Keep the **solver method**
+on **Auto**. Automatic preconditioner selection never enables RAS.
+Use a single uniform magnetic body on the shared quadratic mesh.
+
+The experimental correction uses the same coupled P2 magnetic and
+Poisson operator as `bernstein_poisson`. Recursive median splits along
+the widest coordinate produce disjoint cores of up to 400 magnetic
+coefficients. One layer of adjacent magnetic elements adds overlap.
+Adjacency includes a shared P2 edge midpoint. Each local system includes
+both tangent components and the free potential coefficients on adjacent
+elements in the magnet and air. Fixed potential nodes still determine
+adjacency. One pass of local solves returns only the magnetic components
+of each core, so every pair contributes once. GMRES recomputes the
+residual with the full physical operator.
+
+Local LU factors stay in RAM for the entire frequency point. Preparation
+requires oneMKL and a 5 GiB correction budget including estimated factor
+storage. If the library is missing or the estimate exceeds the budget,
+the request fails without a disk-backed solve or a switch to another
+preconditioner. The global solver and GMRES bases need additional RAM.
+Check the subdomain count and largest complex local system size when
+comparing runs. Full-structure performance remains unqualified.
+
+### Verify the selected correction
+
+| Requested `solver_preconditioner` | Expected `resolved_solver_preconditioner` |
+| --- | --- |
+| `bernstein_two_level` | `bernstein_p2_p1_gs_right` |
+| `bernstein_poisson` | `bernstein_poisson_right` |
+| `bernstein_poisson_ras` | `bernstein_poisson_ras_right` |
+
 Require a positive `right_preconditioner_apply_count` and a converged
 residual. For mapped CPU solves inspect `moment_residual` in the
 frequency point. Its `relative_residual_w_norm` weights each pair of
@@ -501,6 +534,10 @@ See {ref}`numerical-methods-performance-fem-spectral-multiphysics` for complete 
 
 | Repository path | Stable symbol | Responsibility |
 |---|---|---|
+| `crates/fullmag-ir/src/study.rs` | `FrequencyResponsePreconditionerIR` | Preserve the explicit RAS choice independently of the solver method. |
+| `crates/fullmag-plan/src/tests.rs` | `mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve` | Check the requested correction on a shared P2 airbox. |
+| `backends/fem/cpu/frequency_domain/operators/bernstein_poisson_ras.cpp` | `BernsteinPoissonRas::prepare` | Define local subdomains, in-memory factorization and correction limits. |
+| `backends/fem/tests/frequency_domain/bernstein_poisson_ras_contract.cpp` | `void verify_restricted_correction` | Check the restricted local correction and resource limits. |
 | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/dcfbcd80281f78a94414dbc9b37bc3f0342a4325/packages/fullmag-py/src/fullmag/world.py#L5073) | [`class FrequencyResponseStageSpec`](https://github.com/MateuszZelent/fullmag/blob/dcfbcd80281f78a94414dbc9b37bc3f0342a4325/packages/fullmag-py/src/fullmag/world.py#L5073) | Public frequency-response stage schema. |
 | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/dcfbcd80281f78a94414dbc9b37bc3f0342a4325/packages/fullmag-py/src/fullmag/world.py#L5617) | [`frequency_response_stage`](https://github.com/MateuszZelent/fullmag/blob/dcfbcd80281f78a94414dbc9b37bc3f0342a4325/packages/fullmag-py/src/fullmag/world.py#L5617) | Public stage and solver-policy construction. |
 | [`packages/fullmag-py/src/fullmag/world.py`](https://github.com/MateuszZelent/fullmag/blob/dcfbcd80281f78a94414dbc9b37bc3f0342a4325/packages/fullmag-py/src/fullmag/world.py#L8038) | [`add_frequency_response`](https://github.com/MateuszZelent/fullmag/blob/dcfbcd80281f78a94414dbc9b37bc3f0342a4325/packages/fullmag-py/src/fullmag/world.py#L8038) | Public StudyStagesBuilder frequency-response entry point. |

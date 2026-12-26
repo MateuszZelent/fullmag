@@ -1152,9 +1152,9 @@ Warunek na $\rho$ dotyczy reszty ponownie obliczonej w układzie natywnym
 po ostatniej iteracji. Oceniamy go oddzielnie od różnicy względem rozwiązania
 bezpośredniego. Dodatkowo rozkładamy tę samą geometrię z cięciwami
 wyłącznie w macierzy sztywności Poissona, aby sprawdzić czułość testu.
-Na identycznym wycinku P2 porównujemy przebieg podstawowy z dwoma
-wariantami `solver_preconditioner` o wartościach `bernstein_two_level`
-i `bernstein_poisson`. Warunkiem porównania jest ten sam odcisk siatki,
+Na identycznym wycinku P2 porównujemy przebieg podstawowy z trzema
+wariantami `solver_preconditioner` o wartościach `bernstein_two_level`,
+`bernstein_poisson` i `bernstein_poisson_ras`. Warunkiem porównania jest ten sam odcisk siatki,
 mapy współczynników i stanu początkowego RF. Dla sprzężonej korekcji
 pozostaje 225 stopni potencjału po odjęciu brzegu Dirichleta, w tym
 16 stopni wierzchołkowych. Liczymy obie reszty względne do $10^{-9}$,
@@ -1236,15 +1236,19 @@ ProblemIR ani kryteriów pozostałych realizacji.
 
 ### Sprzężona korekta magnetyzacji i potencjału
 
-Użytkownik może osobno zlecić `solver_preconditioner="bernstein_poisson"`.
+Użytkownik może osobno zlecić `solver_preconditioner="bernstein_poisson"`
+albo `solver_preconditioner="bernstein_poisson_ras"`.
 Inspektor Frequency Response przekazuje tę samą wartość pola
 `study.solver_policy.preconditioner` do `FrequencyResponsePreconditionerIR`.
 To doświadczalny wariant dla jednej dodatniej częstotliwości,
 P2 na geometrii kwadratowej, CPU FP64, jednego materiału i wspólnej domeny
 z powietrzem. Obowiązują warunki wyboru `bernstein_two_level` oraz
 potwierdzenie bieżącej równowagi. Bezpośrednie wywołanie ABI
-`open_cpu_v5` wymaga kodu 7, poprawnego kontekstu MFEM i jawnej mapy
-aktywnych współczynników. Kod 6 zachowuje algorytm v4.
+`open_cpu_v5` wymaga kodu 7 (cykl dwupoziomowy) lub 8 (RAS),
+poprawnego kontekstu MFEM i jawnej mapy aktywnych współczynników.
+W API skryptowym runner sprawdza ponownie moment siły. W bezpośrednim
+wywołaniu C obowiązek potwierdzenia stanu i zgodności operatora
+z przekazanym kontekstem spoczywa na wywołującym. Kod 6 zachowuje algorytm v4.
 Automatyczny wybór pozostaje bez zmian. Brak danych, obsługi urządzenia
 lub budżetu oznacza odmowę wykonania wybranego wariantu.
 
@@ -1308,6 +1312,8 @@ g_c=L^*(g-\mathcal M y).
 | $u$ | Wektor współczynników stycznych magnetyzacji | $1$ |
 | $r$ | Silna reszta operatora na płaszczyznach stycznych | $\mathrm{s^{-1}}$ |
 
+#### Cykl dwupoziomowy
+
 W potencjale P1 przedłużenie przypisuje krawędzi średnią końców
 w numeracji przestrzeni potencjału. Ustalone stopnie są zerowe.
 W magnetyzacji przedłużenie uwzględnia rzut ramki stycznej.
@@ -1335,6 +1341,33 @@ i pełny operator mają osobne limity. Pole `bernstein_poisson_workspace_bytes`
 podaje zachowany rozmiar danych korekcji bez narzutu alokatora.
 Przygotowanie zgłasza zbyt duży albo osobliwy blok. Rzeczywista reszta
 korzysta z pełnego operatora wraz z rozwiązaniem Poissona.
+
+#### Ograniczona addytywna metoda Schwarza (RAS)
+
+Dla kodu 8 stosujemy tę samą macierz sprzężoną i tę samą prawą stronę
+z równania {eq}`eq-rf-poisson-mixed`. Wykonujemy jeden przebieg lokalnych rozwiązań. W kolejnych podziałach
+sortujemy współczynniki magnetyczne według współrzędnej o największej
+rozpiętości, rozstrzygamy remisy indeksem i dzielimy w medianie.
+Każdy rdzeń zawiera najwyżej 400 współczynników. Do rdzenia dodajemy
+wszystkie współczynniki elementów magnetycznych przyległych do rdzenia.
+Do tak rozszerzonego zbioru obu składowych stycznych dołączamy swobodne
+stopnie potencjału z przyległych elementów w materiale i powietrzu.
+Sąsiedztwo wyznacza wspólny węzeł P2, także środek krawędzi.
+Węzły z ustalonym potencjałem uczestniczą w określeniu sąsiedztwa.
+
+Na każdym podobszarze rozwiązujemy główny podukład macierzy sprzężonej
+z ograniczoną prawą stroną i zerowym przedłużeniem na zewnątrz.
+Zapisujemy wyłącznie obie składowe magnetyczne rdzenia. Każda para
+trafia do korekcji dokładnie raz. Globalną resztę wyznacza pełny
+operator fizyczny. Lokalne rozkłady LU są stałe dla danego punktu
+i pozostają w RAM. Wariant wymaga CPU z oneMKL, bez obliczeń na dysku.
+Obowiązuje limit 5 GiB dla danych korekcji z uwzględnieniem oszacowań
+pamięci rozkładów. Raport obejmuje liczbę podobszarów i maksymalny
+rozmiar lokalnego układu zespolonego. Przy przekroczeniu budżetu
+przerywamy przygotowanie. Kontrola rzeczywistego zużycia pamięci
+procesu pozostaje osobną częścią pomiaru.
+
+#### Weryfikacja obu wariantów
 
 Kontrola wymaga liniowości zespolonej, powtarzalności, poprawnego znaku
 po eliminacji, zgodności z bezpośrednim wzorcem powłoki i odrzucenia
@@ -1593,7 +1626,7 @@ be treated as an open-space or zero-wave-vector substitute.
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
 | `study.fem_magnetization_order` | `Literal[1, 2]` | `1` | $1$ | P2 requires explicit FEM CPU double on Tet4 connectivity with a linear or supported quadratic geometry map | polynomial order of magnetization | P1 as before, P2 for PG-BB and forced LLG | `backend_policy.discretization_hints.fem.order` |
-| `study.stages.add_frequency_response.solver_preconditioner` | `str \| None` | `None` | $1$ | Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level` and `bernstein_poisson`. Both Bernstein options require one open, uniform drive at Γ with solver method auto. | Explicit preconditioner choice for the driven linear system. | Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner` |
+| `study.stages.add_frequency_response.solver_preconditioner` | `str \| None` | `None` | $1$ | Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level`, `bernstein_poisson` and `bernstein_poisson_ras`. All Bernstein options require one open, uniform drive at Γ with solver method auto. | Explicit preconditioner choice for the driven linear system. | Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner` |
 | `study.stages.add_frequency_response.frequencies_hz` | `Sequence[float]` | `required` | $\mathrm{Hz}$ | finite non-empty positive sequence | driven-frequency samples | FEM CPU/GPU authoring; runtime gated | `studies[].frequency_response.frequencies_hz` |
 
 ```python
@@ -1688,6 +1721,8 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `backends/fem/cpu/frequency_domain/operators/bernstein_tangent_transfer.cpp` | `restrict_residual` | Sprzężenie i obrót w lokalnych ramach. Test `fem_bernstein_tangent_transfer_contract`. |
 | `backends/fem/src/frequency_domain/linearized_dynamic_pencil.cpp` | `apply_Aomega_real_split` | Znak częstości i układ zespolony. Test `fem_bernstein_tangent_transfer_contract`. |
 | `backends/fem/cpu/frequency_domain/bernstein_poisson.cpp` | `solve_bernstein_poisson_cpu` | Złożenie macierzy sprzężonej i jawne wywołanie korekcji po prawej stronie. |
+| `backends/fem/cpu/frequency_domain/operators/bernstein_poisson_ras.cpp` | `BernsteinPoissonRas::prepare` | Podział siatki, układy lokalne i ograniczenie rozwiązania do rdzeni. |
+| `backends/fem/tests/frequency_domain/bernstein_poisson_ras_contract.cpp` | `void verify_restricted_correction` | Kontrola lokalnej korekcji, podziału i limitu zasobów. |
 | `backends/fem/cpu/frequency_domain/operators/bernstein_mixed_cycle.cpp` | `BernsteinMixedCycle::prepare` | Budowa macierzy Galerkina i rozkładów blokowych. |
 | `backends/fem/cpu/mfem/interactions/demag_poisson_rf_blocks.cpp` | `extract_demag_poisson_rf_blocks` | Odczyt macierzy z warunkami brzegowymi i całkowanie sprzężenia. |
 | `backends/fem/tests/frequency_domain/bernstein_mixed_cycle_contract.cpp` | `void reference_cycle` | Porównanie pełnego cyklu z obliczeniem gęstym. |

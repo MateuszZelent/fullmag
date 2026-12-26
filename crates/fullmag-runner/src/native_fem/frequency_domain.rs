@@ -1490,15 +1490,18 @@ fn solve_native_driven_frequency_response_impl(
     } else {
         None
     };
-    let coupled = request.preconditioner_variant
-        == Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON);
+    let coupled = matches!(
+        request.preconditioner_variant,
+        Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON
+            | ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS)
+    );
     let two_level = coupled || request.preconditioner_variant
         == Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL);
     if coupled != p1_cpu_rows.is_some_and(|r| r.poisson_backend.is_some()) {
         return Err("Poisson backend and explicit P2 correction request must agree. fallback=none".into());
     }
     if two_level != p1_cpu_rows.is_some_and(|r| r.bernstein_edges.is_some()) {
-        return Err("bernstein_two_level requires its compact MFEM map and explicit selection. fallback=none".into());
+        return Err("The Bernstein correction requires its compact MFEM map and explicit selection. fallback=none".into());
     }
     // Keep uniform W owned here until the synchronous v4/v5 call returns. DG0
     // borrows the actual quadrature moments, never W reconstructed from W/V.
@@ -2051,7 +2054,8 @@ fn solve_native_driven_frequency_response_impl(
     if rc != ffi::FULLMAG_FEM_OK {
         if two_level {
             let reason = ffi_string(unsafe { ffi::fullmag_fem_backend_last_error(std::ptr::null_mut()) });
-            return Err(format!("Open CPU RF v4 failed (rc={rc}): {reason}. fallback=none"));
+            let abi = if coupled { "v5" } else { "v4" };
+            return Err(format!("Open CPU RF {abi} failed (rc={rc}): {reason}. fallback=none"));
         }
         return Err(format!(
             "native FEM frequency response solve failed before result ownership transfer (rc={rc})"

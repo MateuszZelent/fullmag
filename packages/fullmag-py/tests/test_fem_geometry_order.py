@@ -87,7 +87,8 @@ class FemGeometryOrderTest(unittest.TestCase):
                 self.assertCountEqual(config["ir"]["energy_terms"], expected)
 
     def test_two_level_preconditioner_survives_scene_and_script(self):
-        for method, choice in product((None, "auto"), ("bernstein_two_level", "bernstein_poisson")):
+        choices = ("bernstein_two_level", "bernstein_poisson", "bernstein_poisson_ras")
+        for method, choice in product((None, "auto"), choices):
             with self.subTest(method=method, choice=choice):
                 request = f'solver_preconditioner="{choice}", '
                 if method:
@@ -113,6 +114,24 @@ class FemGeometryOrderTest(unittest.TestCase):
                         invalid = invalid.replace('include_demag=True', 'include_demag=False')
                     with self.assertRaisesRegex(ValueError, choice):
                         self.load(invalid, "unsupported.py")
+
+    def test_poisson_ras_requires_an_explicit_preconditioner(self):
+        self.assertEqual(fm.FrequencyResponseSolverPolicy().to_ir(), {})
+        self.assertEqual(
+            fm.FrequencyResponseSolverPolicy(preconditioner="auto").to_ir(),
+            {"preconditioner": "auto"},
+        )
+        with self.assertRaisesRegex(ValueError, "solver_preconditioner"):
+            fm.FrequencyResponseSolverPolicy(preconditioner="poisson_ras")
+        source = SCRIPT.format(
+            selection='study.fem_geometry_order("quadratic")\nstudy.fem_magnetization_order(2)'
+        ).replace(
+            "frequencies_hz=[14.26e9]",
+            'frequencies_hz=[14.26e9], solver_method="schur_reduced", '
+            'solver_preconditioner="bernstein_poisson_ras"',
+        )
+        with self.assertRaisesRegex(ValueError, "bernstein_poisson_ras"):
+            self.load(source)
 
     def test_choice_is_not_coerced_or_changed_between_stages(self):
         for order in ("", "P2", 1, 2, False, [], {}):

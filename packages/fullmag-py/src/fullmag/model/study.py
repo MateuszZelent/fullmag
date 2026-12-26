@@ -250,6 +250,7 @@ SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS = {
     "graph_demag_coarse",
     "bernstein_two_level",
     "bernstein_poisson",
+    "bernstein_poisson_ras",
     "demag_coarse",
     "block_jacobi",
     "none",
@@ -3227,7 +3228,9 @@ class FrequencyResponse:
         ):
             raise TypeError("solver_policy must be FrequencyResponseSolverPolicy")
         if (self.solver_policy is not None
-                and self.solver_policy.preconditioner in ("bernstein_two_level", "bernstein_poisson")
+                and self.solver_policy.preconditioner in (
+                    "bernstein_two_level", "bernstein_poisson", "bernstein_poisson_ras",
+                )
                 and (self.solver_policy.method not in (None, "auto")
                      or len(normalized_freqs) != 1 or not self.include_demag
                      or self.include_mechanics or self.excitation_spatial_profile is not None

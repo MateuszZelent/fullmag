@@ -2586,6 +2586,7 @@ typedef struct {
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE 5u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL 6u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON 7u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS 8u
 
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK 0x000000F0u
 #define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT 4u
@@ -4506,9 +4507,11 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 
-/* Coupled P2/P1 Schwarz correction on a single mapped, uniform CPU point.
+/* Coupled correction on a single mapped, uniform CPU point.
+ * Code 7 selects the P2/P1 cycle. Code 8 selects in-core oneMKL RAS.
+ * Caller must revalidate stationarity and supply matching physical callbacks.
  * Borrow the live backend of the demag callbacks and one full scalar MFEM
- * index per active row. Valid only for code 7. Preparation copies the free
+ * index per active row. Preparation copies the free
  * Poisson blocks before invoking the callbacks. No ownership is transferred. */
 FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v5(
     const fullmag_fem_frequency_domain_driven_response_request *request,

@@ -29,6 +29,14 @@ struct BernsteinPoissonBlocks {
     std::vector<std::array<std::uint32_t, 2>> q_vertices;
     std::vector<std::uint32_t> magnetic_to_potential; // free P2 row or fixed
     std::size_t storage_bytes = 0; // logical owned vector bytes
+
+    // Optional RAS partition input. One row per active magnetic control,
+    // including controls on prescribed potential entities. Sorted, unique
+    // columns never depend on the numerical sparsity of K or S.
+    std::vector<std::array<double, 3>> positions; // Q2 nodal sites [m]
+    std::vector<std::size_t> mag_ptr, phi_ptr;
+    std::vector<std::uint32_t> mag_neighbors; // magnetic cells, includes self
+    std::vector<std::uint32_t> phi_neighbors; // free potential in all incident cells
 };
 
 } // namespace fullmag::fem::frequency_domain

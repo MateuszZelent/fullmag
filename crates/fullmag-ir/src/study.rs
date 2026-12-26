@@ -2094,6 +2094,8 @@ pub enum FrequencyResponsePreconditionerIR {
     DemagCoarse,
     BlockJacobi,
     None,
+    /// Explicit restricted additive Schwarz correction on FEM CPU with oneMKL.
+    BernsteinPoissonRas,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -3702,6 +3704,15 @@ mod frequency_preconditioner_tests {
         assert_eq!(mixed, FrequencyResponsePreconditionerIR::BernsteinPoisson);
         assert_ne!(mixed, choice);
         assert_eq!(serde_json::to_value(mixed).unwrap(), "bernstein_poisson");
+        let ras: FrequencyResponseSolverPolicyIR = serde_json::from_value(serde_json::json!({
+            "preconditioner": "bernstein_poisson_ras",
+        })).unwrap();
+        assert_eq!(ras.preconditioner, Some(FrequencyResponsePreconditionerIR::BernsteinPoissonRas));
+        assert_eq!(serde_json::to_value(ras).unwrap(), serde_json::json!({
+            "preconditioner": "bernstein_poisson_ras",
+        }));
+        let auto: FrequencyResponsePreconditionerIR = serde_json::from_str(r#""auto""#).unwrap();
+        assert_eq!(auto, FrequencyResponsePreconditionerIR::Auto);
         let absent: FrequencyResponseSolverPolicyIR = serde_json::from_str("{}").unwrap();
         assert!(absent.preconditioner.is_none());
     }

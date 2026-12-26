@@ -336,79 +336,150 @@ void add_size(Size &count, Size increment)
     count += increment;
 }
 
-// Symbolic S graph. Store at most ten row incidences per magnetic cell,
-// not one triplet per quadrature contribution. BC-eliminated potential
-// columns cannot be used to infer which magnetic controls support a row.
-void build_source_graph(Context &ctx, const Numbering &index, Blocks &out, Budget &budget)
-{
-    const Size rows = index.raw.size();
-    auto &source = *ctx.mfem_context.fes;
-    auto &phi = *ctx.poisson_demag.potential_fes;
-    auto &mesh = *ctx.mfem_context.mesh;
-    const auto &mask = ctx.mesh.magnetic_element_mask;
+struct IncidentCells {
     std::vector<Size> starts;
+    std::vector<int> cells;
+};
+
+// S uses the free scalar rows and magnetic cells only. RAS instead starts
+// at magnetic controls (even where phi is prescribed) and visits both media.
+// Store one cell index per incidence, never a global list of DOF pairs.
+template<bool include_air>
+IncidentCells incident_cells(Context &ctx, const Numbering &index, Size rows, Budget &budget)
+{
+    auto &mesh = *ctx.mfem_context.mesh;
+    auto &space = include_air ? *ctx.mfem_context.fes : *ctx.poisson_demag.potential_fes;
+    const auto &to_row = include_air ? index.magnetic : index.potential;
+    const auto &mask = ctx.mesh.magnetic_element_mask;
+    IncidentCells result;
+    auto &starts = result.starts;
     budget.allocate(starts, rows+1);
     mfem::Array<int> dofs;
     int magnets = 0;
     for (int e = 0; e < mesh.GetNE(); ++e) {
-        if (!mask[e]) continue;
+        if (!include_air && !mask[e]) continue;
         ++magnets;
-        element_dofs(phi, e, dofs);
+        element_dofs(space, e, dofs);
         for (int raw : dofs) {
-            const Index i = index.potential[raw];
+            const Index i = to_row[raw];
             if (i != fixed) ++starts[i];
         }
     }
-    require(magnets > 0 && magnets < mesh.GetNE(),
-            "RF Poisson blocks require both a magnetic domain and air");
+    if (!include_air) {
+        require(magnets > 0 && magnets < mesh.GetNE(),
+                "RF Poisson blocks require both a magnetic domain and air");
+    }
     for (Size i = 0; i < rows; ++i) add_size(starts[i+1], starts[i]);
-    std::vector<int> incident;
-    budget.allocate(incident, starts.back());
+    budget.allocate(result.cells, starts.back());
     // Each cursor starts at its exclusive end. The final cursors are the
     // starts of the grouped rows, and starts.back() remains the total.
     for (int e = 0; e < mesh.GetNE(); ++e) {
-        if (!mask[e]) continue;
-        element_dofs(phi, e, dofs);
+        if (!include_air && !mask[e]) continue;
+        element_dofs(space, e, dofs);
         for (int raw : dofs) {
-            const Index i = index.potential[raw];
-            if (i != fixed) incident[--starts[i]] = e;
+            const Index i = to_row[raw];
+            if (i != fixed) result.cells[--starts[i]] = e;
         }
     }
+    return result;
+}
 
+enum class Graph { source, magnetic_halo, potential_halo };
+
+// Discover each column once per row. A second traversal fills exactly
+// sized CSR vectors. Neither stiffness zeros nor BC elimination define
+// which elements touch a magnetic control.
+template<Graph graph>
+void collect_columns(Context &ctx, const Numbering &index, const IncidentCells &incident,
+                     Size columns, std::vector<Size> &ptr, Indices &col, Budget &budget)
+{
+    constexpr bool scalar = graph == Graph::potential_halo;
+    auto &space = scalar ? *ctx.poisson_demag.potential_fes : *ctx.mfem_context.fes;
+    const auto &to_col = scalar ? index.potential : index.magnetic;
+    const auto &starts = incident.starts;
+    const Size rows = starts.size()-1;
+    mfem::Array<int> dofs;
     Indices seen;
-    budget.allocate(seen, out.magnetic_to_potential.size());
-    budget.allocate(out.s_row_ptr, rows+1, true);
+    budget.allocate(seen, columns);
+    budget.allocate(ptr, rows+1, true);
     for (int pass = 0; pass < 2; ++pass) {
         std::fill(seen.begin(), seen.end(), fixed);
         Size nnz = 0;
         for (Size row = 0; row < rows; ++row) {
             for (Size p = starts[row]; p < starts[row+1]; ++p) {
-                element_dofs(source, incident[p], dofs);
+                const int e = incident.cells[p];
+                if (graph == Graph::magnetic_halo && !ctx.mesh.magnetic_element_mask[e]) continue;
+                element_dofs(space, e, dofs);
                 for (int raw : dofs) {
-                    const Index j = index.magnetic[raw];
-                    require(j != fixed, "Inactive RF coefficient inside magnetic element");
+                    const Index j = to_col[raw];
+                    if (scalar && j == fixed) continue;
+                    require(j < columns, "Invalid RF graph column inside an incident element");
                     if (seen[j] == row) continue;
                     seen[j] = static_cast<Index>(row);
                     if (pass) {
-                        require(nnz < out.s_row_ptr[row+1], "RF source graph changed");
-                        out.s_col[nnz] = j;
+                        require(nnz < ptr[row+1], "RF element incidence changed");
+                        col[nnz] = j;
                     }
                     add_size(nnz, 1);
                 }
             }
             if (pass) {
-                require(nnz == out.s_row_ptr[row+1], "RF source graph changed");
-                std::sort(out.s_col.begin()+out.s_row_ptr[row], out.s_col.begin()+nnz);
+                require(nnz == ptr[row+1], "RF element incidence changed");
+                std::sort(col.begin()+ptr[row], col.begin()+nnz);
             } else {
-                out.s_row_ptr[row+1] = nnz;
+                ptr[row+1] = nnz;
             }
         }
         if (!pass) {
             require(nnz != 0, "Empty RF potential source graph");
-            budget.allocate(out.s_col, nnz, true);
-            budget.allocate(out.s_value, nnz, true);
+            budget.allocate(col, nnz, true);
         }
     }
+}
+
+void build_source_graph(Context &ctx, const Numbering &index, Blocks &out, Budget &budget)
+{
+    const auto incidence = incident_cells<false>(ctx, index, index.raw.size(), budget);
+    collect_columns<Graph::source>(ctx, index, incidence, out.magnetic_to_potential.size(),
+                                   out.s_row_ptr, out.s_col, budget);
+    budget.allocate(out.s_value, out.s_col.size(), true);
+}
+
+void build_ras_halo(Context &ctx, const Numbering &index, Blocks &out, Budget &budget)
+{
+    const auto active = out.magnetic_to_potential.size();
+    budget.allocate(out.positions, active, true);
+    // Geometry is Lagrange Q2. Read its own entity DOFs, without assuming
+    // its vector ordering or taking the chord midpoint on a curved edge.
+    auto &mesh = *ctx.mfem_context.mesh;
+    auto *nodes = mesh.GetNodes();
+    auto *space = nodes ? nodes->FESpace() : nullptr;
+    require(space && space->GetVDim() == 3 &&
+            static_cast<Size>(space->GetNDofs()) == index.magnetic.size() &&
+            static_cast<Size>(nodes->Size()) == 3*index.magnetic.size(),
+            "Invalid RAS geometry DOF layout");
+    const auto *xyz = nodes->HostRead();
+    require(xyz, "Missing RAS geometry coordinates");
+    mfem::Array<int> dofs;
+    for (int full = 0; full < space->GetNDofs(); ++full) {
+        const Index i = index.magnetic[full];
+        if (i == fixed) continue;
+        if (full < mesh.GetNV()) space->GetVertexDofs(full, dofs);
+        else space->GetEdgeInteriorDofs(full-mesh.GetNV(), dofs);
+        require(dofs.Size() == 1 && dofs[0] >= 0 && dofs[0] < space->GetNDofs(),
+                "Invalid RAS Q2 entity");
+        for (int d = 0; d < 3; ++d) {
+            const int j = space->DofToVDof(dofs[0], d);
+            require(j >= 0 && j < nodes->Size() && std::isfinite(xyz[j]),
+                    "Invalid RAS Q2 coordinate");
+            out.positions[i][d] = xyz[j];
+        }
+    }
+    const auto incidence = incident_cells<true>(ctx, index, active, budget);
+    collect_columns<Graph::magnetic_halo>(ctx, index, incidence, active,
+                                          out.mag_ptr, out.mag_neighbors, budget);
+    collect_columns<Graph::potential_halo>(ctx, index, incidence, index.raw.size(),
+                                           out.phi_ptr, out.phi_neighbors, budget);
 }
 
 // S[k,j,d] = integral Ms B_j e_{j,d}.grad(psi_k) dV in A m.
@@ -495,7 +566,7 @@ bool extract_demag_poisson_rf_blocks(
     const std::vector<frequency_domain::BernsteinTangentTransfer::Endpoints> &edge_vertices,
     const frequency_domain::BernsteinTangentTransfer::Measures &fine,
     frequency_domain::BernsteinPoissonBlocks &out, std::string &error,
-    std::size_t budget_bytes)
+    std::size_t budget_bytes, bool ras)
 {
     out = {};
     error.clear();
@@ -507,6 +578,7 @@ bool extract_demag_poisson_rf_blocks(
                                             edge_vertices, fine, result, budget);
         copy_conditioned_stiffness(*ctx.poisson_demag.poisson_bc_op, index, result, budget);
         build_source_graph(ctx, index, result, budget);
+        if (ras) build_ras_halo(ctx, index, result, budget);
         integrate_source(ctx, index, frames, fine, result, budget);
         result.storage_bytes = budget.stored;
         out = std::move(result);

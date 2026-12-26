@@ -16231,6 +16231,7 @@ fn two_level_response_refuses_a_linear_fem_plan() {
     for (choice, key) in [
         (Pc::BernsteinTwoLevel, "bernstein_two_level"),
         (Pc::BernsteinPoisson, "bernstein_poisson"),
+        (Pc::BernsteinPoissonRas, "bernstein_poisson_ras"),
     ] {
         check_two_level_rejection(choice, key);
     }
@@ -16238,7 +16239,13 @@ fn two_level_response_refuses_a_linear_fem_plan() {
 
 fn check_two_level_rejection(choice: fullmag_ir::FrequencyResponsePreconditionerIR, key: &str) {
     let mut ir = fem_frequency_response_mesh_asset_problem();
-    let fullmag_ir::StudyIR::FrequencyResponse { solver_policy, .. } = &mut ir.study else {
+    set_response_preconditioner(&mut ir, choice);
+    let err = plan(&ir).expect_err("the Bernstein correction requires curved P2");
+    assert!(err.reasons.iter().any(|r| r.contains(key)), "{err:?}");
+}
+
+fn set_response_preconditioner(ir: &mut ProblemIR, choice: fullmag_ir::FrequencyResponsePreconditionerIR) {
+    let StudyIR::FrequencyResponse { solver_policy, .. } = &mut ir.study else {
         unreachable!()
     };
     *solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
@@ -16248,8 +16255,6 @@ fn check_two_level_rejection(choice: fullmag_ir::FrequencyResponsePreconditioner
         max_iterations: None,
         restart_iterations: None,
     });
-    let err = plan(&ir).expect_err("the two-level transfer requires curved P2");
-    assert!(err.reasons.iter().any(|r| r.contains(key)), "{err:?}");
 }
 
 #[test]
@@ -21040,6 +21045,19 @@ fn mapped_rf_planner_preserves_two_objects_in_a_common_airbox() {
             panic!("expected FEM RF")
         };
         assert_eq!(rf.fe_order, order);
+        if order == 2 {
+            use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
+            let mut coupled = ir.clone();
+            let StudyIR::FrequencyResponse { frequencies_hz, .. } = &mut coupled.study else {
+                unreachable!()
+            };
+            frequencies_hz.values_hz.truncate(1);
+            for choice in [Pc::BernsteinPoisson, Pc::BernsteinPoissonRas] {
+                set_response_preconditioner(&mut coupled, choice);
+                let error = plan(&coupled).expect_err("mixed Poisson corrections require a single magnet");
+                assert!(error.reasons.iter().any(|r| r.contains("one uniform magnetic material")), "{error:?}");
+            }
+        }
         let dg = rf.dg0_material.as_ref().unwrap();
         assert_eq!(dg.regions[1].object_id, "stable_second");
         assert!(rf.material.ms_field.is_none() && rf.material.a_field.is_none());
@@ -21238,6 +21256,19 @@ fn mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve()
         assert_eq!(rf.mesh.quadratic_geometry, relax.mesh.quadratic_geometry);
         assert_eq!(rf.fe_order, order);
         assert!(rf.enable_exchange && rf.enable_demag);
+        assert!(rf.solver_policy.is_none());
+        if order == 2 {
+            use fullmag_ir::FrequencyResponsePreconditionerIR as Pc;
+            let mut explicit = ir.clone();
+            for choice in [Pc::Auto, Pc::BernsteinPoisson, Pc::BernsteinPoissonRas] {
+                set_response_preconditioner(&mut explicit, choice);
+                let BackendPlanIR::FemFrequencyResponse(selected) = plan(&explicit).unwrap().backend_plan else {
+                    panic!("expected driven P2")
+                };
+                assert_eq!(selected.solver_policy.unwrap().preconditioner, Some(choice));
+                assert_eq!(selected.mesh, rf.mesh);
+            }
+        }
         let mut bad = ir.clone();
         bad.problem_meta.runtime_metadata.insert(
             "runtime_device_override".into(), serde_json::json!({"device":"gpu"}),

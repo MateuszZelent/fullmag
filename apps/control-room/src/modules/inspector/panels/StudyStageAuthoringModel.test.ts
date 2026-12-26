@@ -11,6 +11,7 @@ import {
 } from "../inspectors/study/stages/spectralStageModels";
 
 import {
+  FREQUENCY_PRECONDITIONERS,
   buildStudyStagesMergePatch,
   createDefaultStudyStageDraft,
   createStudyStageDraft,
@@ -22,7 +23,17 @@ import {
 } from "./StudyStageAuthoringModel";
 
 describe("frequency response preconditioner", () => {
-  it.each(["auto", "block_jacobi", "none", "bernstein_two_level", "bernstein_poisson"])(
+  const bernstein = ["bernstein_two_level", "bernstein_poisson", "bernstein_poisson_ras"];
+
+  it("offers the oneMKL correction only as an explicit choice", () => {
+    expect(FREQUENCY_PRECONDITIONERS).toContainEqual({
+      value: "bernstein_poisson_ras", label: "Bernstein + Poisson RAS (FEM CPU, oneMKL)",
+    });
+    const draft = createDefaultStudyStageDraft("frequency_response", 0);
+    expect(draft.solverPreconditioner).not.toBe("bernstein_poisson_ras");
+  });
+
+  it.each(["auto", "block_jacobi", "none", ...bernstein])(
     "preserves and edits the %s request independently of the method and restart",
     (choice) => {
       const loaded = createStudyStageDraft({
@@ -49,7 +60,7 @@ describe("frequency response preconditioner", () => {
     },
   );
 
-  it.each(["bernstein_two_level", "bernstein_poisson"])("reports incompatible %s requests", (solverPreconditioner) => {
+  it.each(bernstein)("reports incompatible %s requests", (solverPreconditioner) => {
     const draft = {
       ...createDefaultStudyStageDraft("frequency_response", 0),
       includeDemag: true, solverPreconditioner, frequenciesHz: "14.263GHz",

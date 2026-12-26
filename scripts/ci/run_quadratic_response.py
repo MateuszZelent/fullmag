@@ -56,9 +56,12 @@ def check_auto(data):
     return check_applied(data)
 
 
-def check_two_level(data, *, coupled=False):
-    request = "bernstein_poisson" if coupled else "bernstein_two_level"
-    applied = "bernstein_poisson_right" if coupled else "bernstein_p2_p1_gs_right"
+def check_two_level(data, *, coupled=False, ras=False):
+    request = "bernstein_poisson_ras" if ras else "bernstein_poisson" if coupled else "bernstein_two_level"
+    applied = request + "_right" if coupled else "bernstein_p2_p1_gs_right"
+    if ras and (not coupled or positive_count(data, "bernstein_ras_parts") != 1
+                or positive_count(data, "bernstein_ras_max_dofs") != 351):
+        raise ValueError("Wrong restricted Schwarz subdomain for the 63-site shell")
     if coupled and (positive_count(data, "bernstein_poisson_free_dofs") != 225
                     or positive_count(data, "bernstein_poisson_coarse_dofs") != 16
                     or positive_count(data, "bernstein_poisson_workspace_bytes") > (5 << 30)):
@@ -148,12 +151,13 @@ def capture_diagnostics(answer, receipt, root):
         answer["solver_error"] = str(error)
 
 
-def run_case(cli, output, case, order, two_level, coupled, *, answer):
+def run_case(cli, output, case, order, two_level, coupled, *, ras, answer):
     from validate_quadratic_response import validate_native
 
-    script, source = prepare(output, case, order, two_level=two_level, coupled=coupled)
+    script, source = prepare(output, case, order, two_level=two_level, coupled=coupled, ras=ras)
     answer.update(source=source, requested_preconditioner=(
-        "bernstein_poisson" if coupled else "bernstein_two_level" if two_level else "auto"))
+        "bernstein_poisson_ras" if ras else "bernstein_poisson" if coupled else
+        "bernstein_two_level" if two_level else "auto"))
     work = script.parent
     receipt = work / "receipt.json"
     root = script.with_suffix(".zarr")
@@ -177,7 +181,7 @@ def run_case(cli, output, case, order, two_level, coupled, *, answer):
         raise ValueError(answer["solver_error"])
     data = answer["solver"]
     answer["preconditioner_applications"] = (
-        check_two_level(data, coupled=coupled) if two_level or coupled else check_auto(data))
+        check_two_level(data, coupled=coupled, ras=ras) if two_level or coupled else check_auto(data))
     if coupled:
         answer["mixed_workspace_bytes"] = data["bernstein_poisson_workspace_bytes"]
     checks = validate_native(root, case, order)
@@ -200,13 +204,14 @@ def main():
     failed = []
     for case, order, suffix in (
         ("shell", 1, ""), ("shell", 2, ""), ("shell", 2, "_two_level"), ("shell", 2, "_poisson"),
+        ("shell", 2, "_ras"),
         ("ball", 1, ""), ("ball", 2, ""),
     ):
         name = f"{case}_p{order}" + suffix
         result = details[name] = {}
         try:
             run_case(args.cli, args.output, case, order, suffix == "_two_level",
-                     suffix == "_poisson", answer=result)
+                     suffix in ("_poisson", "_ras"), ras=suffix == "_ras", answer=result)
             if suffix and "checks" in details.get("shell_p2", {}):
                 baseline = details["shell_p2"]["checks"]
                 for key in ("topology_fingerprint", "p2_map_sha256", "m_sha256"):

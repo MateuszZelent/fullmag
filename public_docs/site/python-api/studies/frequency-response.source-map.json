@@ -67,6 +67,18 @@
   ],
   "sources": [
     {
+      "id": "rf-choice",
+      "path": "crates/fullmag-ir/src/study.rs",
+      "symbol": "FrequencyResponsePreconditionerIR",
+      "responsibility": "Preserve the explicit RAS choice independently of the solver method."
+    },
+    {
+      "id": "rf-choice-test",
+      "path": "crates/fullmag-plan/src/tests.rs",
+      "symbol": "mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve",
+      "responsibility": "Check the requested correction on a shared P2 airbox."
+    },
+    {
       "id": "source-1",
       "path": "packages/fullmag-py/src/fullmag/model/study.py",
       "symbol": "class FrequencyResponse",
@@ -145,7 +157,7 @@
       {"python": "FrequencyResponse.mechanical_damping_policy", "type": "`str | None`", "default": "`None`", "si_unit": "1", "validation": "`ignore` or `include` with `include_mechanics=True`", "meaning": "Treatment of mechanical damping", "backend_support": "Coupled FEM", "problem_ir": "`mechanical_damping_policy`"},
       {"python": "FrequencyResponse.dynamics", "type": "`LLG`", "default": "`LLG()`", "si_unit": "mixed", "validation": "Typed `LLG` dynamics contract", "meaning": "Gyromagnetic ratio and reference dynamics contract", "backend_support": "FEM CPU/GPU", "problem_ir": "`dynamics`"},
       {"python": "FrequencyResponseSolverPolicy.method", "type": "`str | None`", "default": "`None`", "si_unit": "1", "validation": "One of `auto`, `dense_reference`, `schur_reduced`, `cpu_sparse_direct`, `gpu_sparse_direct`, `full_coupled_field_split`, `modal_reduced`, `gpu_operator_host_krylov`, `gpu_device_krylov`", "meaning": "Requested linear solver lane", "backend_support": "FEM CPU/GPU", "problem_ir": "`solver_policy.method`"},
-      {"python": "FrequencyResponseSolverPolicy.preconditioner", "type": "`str | None`", "default": "`None`", "si_unit": "1", "validation": "One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson` (Bernstein options on FEM CPU only)", "meaning": "Requested Krylov preconditioner", "backend_support": "FEM CPU/GPU", "problem_ir": "`solver_policy.preconditioner`"},
+      {"python": "FrequencyResponseSolverPolicy.preconditioner", "type": "`str | None`", "default": "`None`", "si_unit": "1", "validation": "One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras` (Bernstein options on FEM CPU only, RAS requires oneMKL)", "meaning": "Requested Krylov preconditioner", "backend_support": "FEM CPU/GPU", "problem_ir": "`solver_policy.preconditioner`"},
       {"python": "FrequencyResponseSolverPolicy.rtol", "type": "`float | None`", "default": "`None`", "si_unit": "1", "validation": "Finite and positive", "meaning": "Relative algebraic residual tolerance", "backend_support": "FEM CPU/GPU", "problem_ir": "`solver_policy.rtol`"},
       {"python": "FrequencyResponseSolverPolicy.max_iterations", "type": "`int | None`", "default": "`None`", "si_unit": "1", "validation": "Positive integer", "meaning": "Maximum Krylov iterations per frequency", "backend_support": "FEM CPU/GPU", "problem_ir": "`solver_policy.max_iterations`"},
       {"python": "FrequencyResponseSolverPolicy.restart_iterations", "type": "`int | None`", "default": "`None`", "si_unit": "1", "validation": "Positive integer $\\le$ `max_iterations`", "meaning": "GMRES/FGMRES restart subspace dimension", "backend_support": "FEM CPU/GPU", "problem_ir": "`solver_policy.restart_iterations`"}

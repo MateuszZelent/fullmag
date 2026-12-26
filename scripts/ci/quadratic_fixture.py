@@ -84,11 +84,13 @@ def file_hash(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def prepare(directory: Path, case: str, order: int, *, two_level=False, coupled=False):
+def prepare(directory: Path, case: str, order: int, *, two_level=False, coupled=False, ras=False):
     from fullmag.meshing.gmsh_bridge import MeshData
     from fullmag.meshing._quadratic_mesh import QuadraticGeometry
     from fullmag.meshing.persistence import load_mesh_artifact, save_mesh_artifact
 
+    if ras and not coupled:
+        raise ValueError("RAS requires coupled magnetic and potential blocks")
     if order not in (1, 2) or ((two_level or coupled) and order != 2) or (two_level and coupled):
         raise ValueError("The two-level control is specific to P2")
     x, cells, nt, edges = grid(case)
@@ -101,8 +103,8 @@ def prepare(directory: Path, case: str, order: int, *, two_level=False, coupled=
         facet_roles=["exterior"]*len(f) + ["material_interface"]*len(interfaces),
         quadratic_geometry=shape,
     )
-    choice = "bernstein_poisson" if coupled else "bernstein_two_level" if two_level else ""
-    stem = f"{case}_q2_fixed_p{order}" + ("_poisson" if coupled else "_two_level" if two_level else "")
+    choice = "bernstein_poisson_ras" if ras else "bernstein_poisson" if coupled else "bernstein_two_level" if two_level else ""
+    stem = f"{case}_q2_fixed_p{order}" + ("_ras" if ras else "_poisson" if coupled else "_two_level" if two_level else "")
     target = directory / stem
     target.mkdir()
     artifact = target / f"{case}-q2.fullmag-mesh"

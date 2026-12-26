@@ -1138,7 +1138,7 @@ bool validate_driven_response_request_header(
     const std::uint32_t precond_code =
         (request.reserved_contract_flags & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
-    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON) {
+    if (precond_code > FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS) {
         std::snprintf(error_message, 128, "invalid driven response preconditioner_variant flag");
         return false;
     }
@@ -1604,6 +1604,7 @@ MfemTangentPreconditionerVariantRequest requested_mfem_tangent_preconditioner_va
                 return MfemTangentPreconditionerVariantRequest::demag_coarse;
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI:
                 return MfemTangentPreconditionerVariantRequest::block_jacobi;
+            case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS:
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON:
             case FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL:
                 return MfemTangentPreconditionerVariantRequest::bernstein_two_level;
@@ -12096,6 +12097,11 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             production_problem.moment_diagnostics = &metrics;
         }
     }
+    const bool use_ras = ((request.reserved_contract_flags &
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT) ==
+        FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS;
+    BernsteinRasStats ras_stats;
     char transfer_metadata[640]{};
     std::uint64_t coupled_workspace = 0;
     if (transfer) {
@@ -12105,14 +12111,14 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             "\"requested_solver_preconditioner\":\"%s\","
             "\"preconditioning_side\":\"right\","
             "\"bernstein_coarse_vertices\":%llu,\"bernstein_active_edges\":%llu,",
-            poisson ? "bernstein_poisson" : "bernstein_two_level",
+            use_ras ? "bernstein_poisson_ras" : poisson ? "bernstein_poisson" : "bernstein_two_level",
             static_cast<unsigned long long>(vertices),
             static_cast<unsigned long long>(rows - vertices));
     }
     const FrequencyDomainStatus solve_status = poisson
         ? solve_bernstein_poisson_cpu(production_problem, request,
               adapter.block_jacobi_effective_field_blocks, *transfer, *poisson,
-              coupled_workspace, &production_result)
+              coupled_workspace, &production_result, use_ras ? &ras_stats : nullptr)
         : transfer ? solve_bernstein_two_level_cpu(production_problem, request,
               adapter.block_jacobi_effective_field_blocks, *transfer, &production_result)
         : solve_production_cpu_driven_response(production_problem, &production_result);
@@ -12124,6 +12130,12 @@ FrequencyDomainStatus solve_mfem_production_cpu_problem(
             static_cast<unsigned long long>(poisson->q_vertices.size()),
             static_cast<unsigned>(poisson->coarse_count),
             static_cast<unsigned long long>(coupled_workspace));
+        if (use_ras) {
+            const auto offset = std::strlen(transfer_metadata);
+            std::snprintf(transfer_metadata + offset, sizeof(transfer_metadata) - offset,
+                "\"bernstein_ras_parts\":%u,\"bernstein_ras_max_dofs\":%u,",
+                static_cast<unsigned>(ras_stats.parts), static_cast<unsigned>(ras_stats.max_dofs));
+        }
     }
     if (transfer && solve_status == FrequencyDomainStatus::ok) {
         const auto count = production_result.right_preconditioner_apply_count;
@@ -18848,12 +18860,13 @@ FrequencyDomainStatus solve_driven_frequency_response_with_transfer(
     }
     out_result->total_frequency_count = request.solve_request.frequency_count;
 
-    // Code 6 is an explicit versioned selection. Do not silently dispatch a
+    // Codes 6-8 are explicit versioned selections. Do not silently dispatch a
     // GPU, validation, periodic solver or an environmental preconditioner.
     const std::uint32_t encoded = (request.reserved_contract_flags &
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK) >>
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT;
-    const bool coupled = encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON;
+    const bool coupled = encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON ||
+        encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON_RAS;
     const bool two_level = coupled ||
         encoded == FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_TWO_LEVEL;
     if (coupled != (poisson != nullptr) ||
