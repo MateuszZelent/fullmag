@@ -1,7 +1,12 @@
 """Lightweight checks for the CPU benchmark. These tests run without a solver binary."""
+import contextlib
+import io
+import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -14,15 +19,17 @@ class QuadraticReferenceTests(unittest.TestCase):
         from validate_quadratic_response import verify_handoff
 
         key = "sha256:" + "b" * 64
-        plan = {"mapped_uniform_handoff_sha256": key}
-        proof = dict(handoff_sha256=key, max_torque_apm=0.001, poisson_upper_apm=0.002,
+        plan = {"mapped_uniform_handoff_sha256": key, "demag_realization": "poisson_dirichlet"}
+        proof = dict(handoff_sha256=key, demag_realization="poisson_dirichlet",
+                     max_torque_apm=0.001, poisson_upper_apm=0.002,
                      exchange_discrepancy_apm=0.001, upper_apm=0.003)
 
         def validate(**changes):
             return verify_handoff({"mapped_equilibrium": {**proof, **changes}}, plan)
 
         self.assertEqual(validate(), 0.003)
-        for change in (dict(handoff_sha256="stale"), dict(max_torque_apm=0.0025),
+        for change in (dict(demag_realization="fredkin_koehler"),
+                       dict(handoff_sha256="stale"), dict(max_torque_apm=0.0025),
                        dict(exchange_discrepancy_apm=0.00101), dict(upper_apm=0.0031),
                        dict(poisson_upper_apm=float("nan")), dict(max_torque_apm=-1.)):
             with self.assertRaises(ValueError):
@@ -54,6 +61,7 @@ class QuadraticReferenceTests(unittest.TestCase):
         record = dict(
             requested_solver_preconditioner="bernstein_two_level",
             resolved_solver_preconditioner="bernstein_p2_p1_gs_right",
+            krylov_preconditioner_kind="bernstein_p2_p1_gs_right",
             preconditioning_side="right",
             krylov_preconditioner_applied=True,
             krylov_preconditioner_setup_status="ok",
@@ -63,6 +71,8 @@ class QuadraticReferenceTests(unittest.TestCase):
         )
         self.assertEqual(check_two_level(record), 7)
         for key, wrong in (
+            ("right_preconditioner_apply_count", True), ("right_preconditioner_apply_count", 1.5),
+            ("krylov_preconditioner_applied", 1), ("krylov_preconditioner_kind", "none"),
             ("bernstein_active_edges", 46), ("right_preconditioner_apply_count", 0),
             ("preconditioning_side", "left"), ("resolved_solver_preconditioner", "auto"),
         ):
@@ -71,9 +81,12 @@ class QuadraticReferenceTests(unittest.TestCase):
 
         mixed = dict(record, requested_solver_preconditioner="bernstein_poisson",
                      resolved_solver_preconditioner="bernstein_poisson_right",
+                     krylov_preconditioner_kind="bernstein_poisson_right",
                      bernstein_poisson_free_dofs=225, bernstein_poisson_coarse_dofs=16,
                      bernstein_poisson_workspace_bytes=46080)
         self.assertEqual(check_two_level(mixed, coupled=True), 7)
+        with self.assertRaises(ValueError):
+            check_two_level({**mixed, "bernstein_poisson_workspace_bytes": True}, coupled=True)
         for key in ("bernstein_poisson_free_dofs", "bernstein_poisson_coarse_dofs",
                     "bernstein_poisson_workspace_bytes"):
             with self.assertRaises(ValueError):
@@ -89,11 +102,126 @@ class QuadraticReferenceTests(unittest.TestCase):
                       dynamic_poisson_apply_count=12, rhs_w_norm=2., residual_w_norm=3e-10,
                       relative_residual_w_norm=1.5e-10)
         self.assertEqual(moment_residual(metric)["dynamic_poisson_applies"], 12)
+        with self.assertRaises(ValueError):
+            moment_residual(dict(metric, dynamic_poisson_apply_count=1, dynamic_demag_apply_count=True))
         for key, wrong in (("relative_residual_w_norm", 1.5e-12), ("accepted", False),
                            ("dynamic_poisson_apply_count", 0), ("dynamic_demag_apply_count", 10),
                            ("rhs_w_norm", float("inf")), ("weight_source", "unit")):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 moment_residual({**metric, key: wrong})
+
+    def test_metadata_requires_actual_booleans_and_numeric_payloads(self):
+        from validate_quadratic_response import fields, real
+
+        with self.assertRaises(ValueError):
+            fields({"mask": [True, 0]}, "P2", mask=[True, False])
+        with self.assertRaises(ValueError):
+            fields({"indices": [[0, True]]}, "Q2", indices=[[0, 1]])
+        with self.assertRaises(ValueError):
+            real([0., True, 1.], (3,), "m")
+
+    def test_auto_requires_native_execution_evidence(self):
+        from run_quadratic_response import check_auto
+
+        record = dict(krylov_preconditioner_kind="mfem_tangent_graph_demag_coarse_right",
+                      right_preconditioner_apply_count=97, krylov_preconditioner_applied=True,
+                      krylov_preconditioner_setup_status="ok")
+        self.assertEqual(check_auto(record), 97)
+        for key, wrong in (("right_preconditioner_apply_count", True),
+                           ("krylov_preconditioner_applied", 1),
+                           ("krylov_preconditioner_kind", "bernstein_poisson_right"),
+                           ("krylov_preconditioner_setup_status", "not_configured"),
+                           ("requested_solver_preconditioner", "bernstein_two_level")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_auto({**record, key: wrong})
+
+    def test_malformed_diagnostics_do_not_erase_the_primary_failure(self):
+        from run_quadratic_response import capture_diagnostics
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            path = root / "artifacts/response/diagnostics/solver.v1.json"
+            path.parent.mkdir(parents=True)
+            path.write_text('{"status":"solve_error","relative_residual_l2_norm":NaN}')
+            record = {"cli_exit_code": 15}
+            capture_diagnostics(record, root / "receipt.json", root)
+            self.assertIn("receipt_error", record)
+            self.assertIn("solver_error", record)
+            self.assertEqual(record["solver"], {"status": "solve_error"})
+            self.assertEqual(record["cli_exit_code"], 15)
+            json.dumps(record, allow_nan=False)
+
+    def test_timeout_keeps_wait4_peak_rss(self):
+        import run_quadratic_response as runner
+
+        timeout = (27, 9, mock.Mock(ru_maxrss=1234))
+        with (tempfile.TemporaryDirectory() as name,
+              mock.patch.object(runner.subprocess, "Popen") as popen,
+              mock.patch.object(runner.os, "wait4", side_effect=[(0, 0, None), timeout]),
+              mock.patch.object(runner.time, "monotonic", side_effect=[0., 421., 422.])):
+            result, record = runner.measured_cli(["test"], Path(name))
+        popen.return_value.__enter__.return_value.kill.assert_called_once()
+        self.assertEqual(result.returncode, -9)
+        self.assertIs(record["cli_timed_out"], True)
+        self.assertEqual(record["cli_elapsed_s"], 422.)
+        self.assertEqual(record["cli_maxrss_kib"], 1234)
+
+    def test_refused_cases_keep_resources_and_diagnostics_without_reading_a_wave(self):
+        import run_quadratic_response as runner
+
+        def fake_prepare(output, case, order, **_):
+            script = output / f"{case}{order}.py"
+            return script, {"script_sha256": "test"}
+
+        def refused(argv, work):
+            (work / "receipt.json").write_text(json.dumps({
+                "ids": {"run_id": "test-run"},
+                "outcome": {"status": "failed", "exit_code": 1, "error": "refused"},
+            }))
+            path = argv[-1].with_suffix(".zarr") / "artifacts/response/diagnostics/solver.v1.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(dict(
+                status="solve_error", stop_reason="max_iterations", complete=False,
+                krylov_preconditioner_kind="mfem_tangent_graph_demag_coarse_right",
+                right_preconditioner_apply_count=512, total_iteration_count=512,
+                last_recomputed_relative_residual_l2_norm=2e-6, residual_consistency_relative_gap=.01,
+                moment_residual={"accepted": False, "relative_residual_w_norm": 3e-6},
+            )))
+            return subprocess.CompletedProcess(argv, 1, "", ""), dict(cli_elapsed_s=2., cli_maxrss_kib=42)
+
+        with tempfile.TemporaryDirectory() as name:
+            cli = Path(name) / "debug/fullmag"
+            cli.parent.mkdir()
+            cli.touch()
+            output = Path(name) / "comparison"
+            with (mock.patch.dict(runner.os.environ, FM_TEMP_DIR=name, CARGO_TARGET_DIR=name,
+                                  FULLMAG_MANAGED_FEM_DEVICE="cpu"),
+                  mock.patch("sys.argv", ["test", "--cli", str(cli), "--output", str(output)]),
+                  mock.patch.object(runner, "prepare", fake_prepare),
+                  mock.patch.object(runner, "measured_cli", refused),
+                  mock.patch("validate_quadratic_response.validate_native") as wave,
+                  contextlib.redirect_stderr(io.StringIO()),
+                  self.assertRaisesRegex(RuntimeError, "Missing quadratic FEM comparisons")):
+                runner.main()
+            wave.assert_not_called()
+            cases = json.loads((output / "comparison.json").read_text())
+            self.assertEqual(len(cases), 6)
+            for record in cases.values():
+                self.assertIn("failure", record)
+                self.assertNotIn("checks", record)
+                self.assertEqual(record["cli_exit_code"], 1)
+                self.assertEqual(record["cli_elapsed_s"], 2.)
+                self.assertEqual(record["cli_maxrss_kib"], 42)
+                self.assertEqual(record["cli_status"], "failed")
+                self.assertEqual(record["cli_error"], "refused")
+                solver = record["solver"]
+                self.assertEqual(solver["status"], "solve_error")
+                self.assertEqual(solver["stop_reason"], "max_iterations")
+                self.assertEqual(solver["residual_consistency_relative_gap"], .01)
+                self.assertEqual(solver["right_preconditioner_apply_count"], 512)
+                self.assertEqual(solver["moment_residual"]["relative_residual_w_norm"], 3e-6)
+                self.assertIs(solver["moment_residual"]["accepted"], False)
+            self.assertEqual(cases["shell_p2"]["requested_preconditioner"], "auto")
 
     def test_native_map_is_a_permutation_on_magnetic_coefficients_only(self):
         from validate_quadratic_response import coefficient_map

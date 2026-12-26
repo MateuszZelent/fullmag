@@ -32,11 +32,21 @@ def check(ok, label):
         raise ValueError(label)
 
 
+def same_value(actual, expected):
+    # JSON booleans are distinct from numbers even inside masks and index tables.
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and len(actual) == len(expected)
+                and all(same_value(a, b) for a, b in zip(actual, expected)))
+    if isinstance(expected, dict):
+        return (isinstance(actual, dict) and actual.keys() == expected.keys()
+                and all(same_value(actual[k], v) for k, v in expected.items()))
+    compatible = type(actual) is type(expected) or {type(actual), type(expected)} == {float, int}
+    return compatible and actual == expected
+
+
 def fields(obj, label, **expected):
     for key, value in expected.items():
-        check(key in obj and obj[key] == value and
-              (type(obj[key]) is type(value) or
-               {type(obj[key]), type(value)} == {float, int}), f"{label}.{key}")
+        check(key in obj and same_value(obj[key], value), f"{label}.{key}")
 
 
 def read(path):
@@ -49,6 +59,7 @@ def number(value, label):
 
 
 def real(data, shape, label):
+    check(not any(isinstance(v, bool) for v in np.asarray(data, dtype=object).flat), label)
     a = np.asarray(data)
     check(a.dtype.kind in "fiu" and a.shape == shape and np.isfinite(a).all(), label)
     return a.astype("<f8", copy=False)
@@ -236,7 +247,8 @@ def moment_residual(metric):
     check(metric["weight_source"] in ("control_moments_am2", "uniform_ms_times_volume"),
           "unidentified moment weights")
     count = metric["dynamic_poisson_apply_count"]
-    check(type(count) is int and count > 0 and metric["dynamic_demag_apply_count"] == count,
+    demag_count = metric["dynamic_demag_apply_count"]
+    check(type(count) is int and count > 0 and type(demag_count) is int and demag_count == count,
           "unverified Poisson application count")
     rhs = number(metric["rhs_w_norm"], "weighted rhs")
     res = number(metric["residual_w_norm"], "weighted residual")
@@ -323,7 +335,8 @@ def verify_handoff(preflight, plan):
     proof = preflight["mapped_equilibrium"]
     fingerprint = plan["mapped_uniform_handoff_sha256"]
     check(re.fullmatch(r"sha256:[0-9a-f]{64}", fingerprint), "equilibrium binding")
-    fields(proof, "equilibrium", handoff_sha256=fingerprint)
+    fields(plan, "RF", demag_realization="poisson_dirichlet")
+    fields(proof, "equilibrium", handoff_sha256=fingerprint, demag_realization=plan["demag_realization"])
     measured = number(proof["max_torque_apm"], "fresh torque")
     poisson = number(proof["poisson_upper_apm"], "Poisson torque bound")
     delta = number(proof["exchange_discrepancy_apm"], "exchange discrepancy")
@@ -354,7 +367,8 @@ def validate_native(path, case, order):
     fields(done, "relax completion", status="completed", converged=True, reason="torque",
            metric="max_torque_apm", threshold=TORQUE)
     terminal = read(stage / "solver/terminal_observation.v1.json")
-    check(run["stages"][0]["steps"] > 0, "relaxation must move the tilted magnetization")
+    steps = run["stages"][0]["steps"]
+    check(type(steps) is int and steps > 0, "relaxation must move the tilted magnetization")
     fields(terminal, "terminal", kind="physical_observation", step=run["stages"][0]["steps"],
            demag_potential_order=2, demag_potential_true_dof_count=len(x))
     torque = number(terminal["max_torque_Apm"], "torque")
@@ -428,6 +442,7 @@ def validate_native(path, case, order):
                 reference_demag_at_native_m_J=expected, demag_relative=err_energy,
                 complex_relative=err_z, true_residual=true,
                 reference_residual=diag["true_residual"], reference_volume_m3=float(volume),
+                requested_solver_preconditioner=plan["solver_policy"].get("preconditioner", "auto"),
                 iterations=iterations, **weighted, **rf_check, **relax_check)
 
 

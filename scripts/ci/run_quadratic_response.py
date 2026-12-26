@@ -15,42 +15,69 @@ from smoke_release_solver import check_worker_exit
 def verify_run(script, provenance, report, root):
     run = json.loads((root / "fullmag-run.json").read_text(encoding="utf-8"))
     script_hash = provenance["script_sha256"]
-    if (run["status"] != "completed" or run["exit_code"] != 0
+    if (run["status"] != "completed" or type(run["exit_code"]) is not int or run["exit_code"] != 0
+            or type(report["outcome"]["exit_code"]) is not int
             or run["source"]["sha256"] != script_hash or file_hash(script) != script_hash
             or not run["run_id"] or report["ids"]["run_id"] != run["run_id"]
-            or not report["results"]["next_to_script"]):
+            or report["results"]["next_to_script"] is not True):
         raise ValueError("Script, run and CLI receipt disagree")
     for resolved in (run["resolved"], report["resolved"]):
         if (resolved["backend"] != "fem" or resolved["device"] != "cpu"
                 or resolved["precision"] != "double" or resolved["mode"] != "strict"
-                or resolved["engine_id"] != "fem_cpu_native" or resolved["fallback"]):
+                or resolved["engine_id"] != "fem_cpu_native" or resolved["fallback"] is not None):
             raise ValueError("Expected strict double-precision native FEM CPU without fallback")
     return run["run_id"]
+
+
+def positive_count(data, key):
+    value = data.get(key)
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"Expected a positive integer in {key}")
+    return value
+
+
+def check_applied(data):
+    if (data.get("krylov_preconditioner_applied") is not True
+            or data.get("krylov_preconditioner_setup_status") != "ok"):
+        raise ValueError("Missing proof of successful right preconditioning")
+    return positive_count(data, "right_preconditioner_apply_count")
+
+
+def check_auto(data):
+    # The unmodified CPU adapter records the concrete kind, not the derived
+    # Bernstein provenance keys. These three automatic choices are right-sided.
+    kind = data.get("krylov_preconditioner_kind")
+    if (kind not in ("mfem_tangent_graph_demag_coarse_right", "mfem_tangent_demag_coarse_right",
+                     "mfem_tangent_block_jacobi_right")
+            or data.get("requested_solver_preconditioner", "auto") != "auto"
+            or data.get("resolved_solver_preconditioner", kind) != kind
+            or data.get("preconditioning_side", "right") != "right"):
+        raise ValueError("Missing or inconsistent automatic CPU preconditioner")
+    return check_applied(data)
 
 
 def check_two_level(data, *, coupled=False):
     request = "bernstein_poisson" if coupled else "bernstein_two_level"
     applied = "bernstein_poisson_right" if coupled else "bernstein_p2_p1_gs_right"
-    if coupled and (data.get("bernstein_poisson_free_dofs") != 225
-                    or data.get("bernstein_poisson_coarse_dofs") != 16
-                    or not 0 < data.get("bernstein_poisson_workspace_bytes", 0) <= (5 << 30)):
+    if coupled and (positive_count(data, "bernstein_poisson_free_dofs") != 225
+                    or positive_count(data, "bernstein_poisson_coarse_dofs") != 16
+                    or positive_count(data, "bernstein_poisson_workspace_bytes") > (5 << 30)):
         raise ValueError("Missing or stale mixed Poisson spaces or workspace")
     if (data["requested_solver_preconditioner"] != request
             or data["resolved_solver_preconditioner"] != applied
+            or data.get("krylov_preconditioner_kind") != applied
             or data["preconditioning_side"] != "right"
-            or data["krylov_preconditioner_applied"] is not True
-            or data["krylov_preconditioner_setup_status"] != "ok"
-            or data["right_preconditioner_apply_count"] <= 0
-            or data["bernstein_coarse_vertices"] != 16
-            or data["bernstein_active_edges"] != 47):
+            or positive_count(data, "bernstein_coarse_vertices") != 16
+            or positive_count(data, "bernstein_active_edges") != 47):
         raise ValueError("Missing or stale two-level execution evidence for the 63-dof shell")
-    return data["right_preconditioner_apply_count"]
+    return check_applied(data)
 
 
 def measured_cli(argv, work):
     """Linux worker. Measure a single invocation including relaxation and RF."""
     out, err = work / "summary.json", work / "stderr.log"
     started = time.monotonic()
+    timed_out = False
     with out.open("xb") as stdout, err.open("xb") as stderr:
         with subprocess.Popen(argv, cwd=work, stdout=stdout, stderr=stderr) as proc:
             while True:
@@ -59,19 +86,74 @@ def measured_cli(argv, work):
                     proc.returncode = os.waitstatus_to_exitcode(status)
                     break
                 if time.monotonic() - started > 420:
+                    timed_out = True
                     proc.kill()
-                    raise subprocess.TimeoutExpired(argv, 420)
+                    _, status, usage = os.wait4(proc.pid, 0)
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                    break
                 time.sleep(.01)
     elapsed = time.monotonic() - started
     result = subprocess.CompletedProcess(
         argv, proc.returncode, out.read_text(errors="replace"), err.read_text(errors="replace"))
-    return result, {"cli_elapsed_s": elapsed, "cli_maxrss_kib": usage.ru_maxrss}
+    return result, {"cli_elapsed_s": elapsed, "cli_maxrss_kib": usage.ru_maxrss,
+                    "cli_timed_out": timed_out}
 
 
-def run_case(cli, output, case, order, two_level, coupled):
+def capture_diagnostics(answer, receipt, root):
+    """Record evidence before checking the exit code. Never require a wave on refusal."""
+    try:
+        report = json.loads(receipt.read_text(encoding="utf-8"))
+        status = report["outcome"]["status"]
+        if not isinstance(status, str):
+            raise ValueError("Invalid CLI status")
+        answer["cli_status"] = status
+        explanation = report["outcome"].get("error")
+        if isinstance(explanation, str):
+            answer["cli_error"] = explanation[:3000]
+        run_id = report["ids"]["run_id"]
+        if isinstance(run_id, str):
+            answer["receipt_run_id"] = run_id
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        answer["receipt_error"] = str(error)
+
+    try:
+        path = root / "artifacts/response/diagnostics/solver.v1.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a solver diagnostic object")
+        # No field arrays, iteration histories or inferred zeroes. A failed
+        # point may have a true residual but no frequency-point artifact.
+        record = {key: value for key, value in data.items() if (
+            key.startswith(("krylov_preconditioner_", "right_preconditioner_", "bernstein_",
+                            "residual_consistency_", "stagnation_"))
+            or key in (
+                "schema_version", "status", "complete", "stop_reason", "krylov_solver",
+                "requested_solver_preconditioner", "resolved_solver_preconditioner",
+                "preconditioning_side", "total_iteration_count", "max_iterations_for_frequency",
+                "gmres_restart_count", "operator_apply_count", "solver_relative_tolerance",
+                "rhs_l2_norm", "residual_l2_norm", "relative_residual_l2_norm",
+                "last_recomputed_relative_residual_l2_norm", "last_tracked_relative_residual_l2_norm",
+                "resolved_solver_method", "validation_fallback_used", "moment_residual",
+            )
+        )}
+        answer["solver"] = {}
+        for key, value in record.items():
+            try:
+                json.dumps(value, allow_nan=False)
+            except ValueError:
+                answer["solver_error"] = f"Nonfinite solver diagnostic in {key}"
+            else:
+                answer["solver"][key] = value
+    except (OSError, ValueError, TypeError) as error:
+        answer["solver_error"] = str(error)
+
+
+def run_case(cli, output, case, order, two_level, coupled, *, answer):
     from validate_quadratic_response import validate_native
 
     script, source = prepare(output, case, order, two_level=two_level, coupled=coupled)
+    answer.update(source=source, requested_preconditioner=(
+        "bernstein_poisson" if coupled else "bernstein_two_level" if two_level else "auto"))
     work = script.parent
     receipt = work / "receipt.json"
     root = script.with_suffix(".zarr")
@@ -81,21 +163,27 @@ def run_case(cli, output, case, order, two_level, coupled):
         "--receipt", receipt, "--expect-script-sha256", source["script_sha256"],
         "--existing-output", "error", script,
     ], work)
+    answer.update(resources, cli_exit_code=process.returncode)
+    capture_diagnostics(answer, receipt, root)
     if process.returncode:
         print(process.stderr[-3000:], file=sys.stderr, flush=True)
+    if resources.get("cli_timed_out"):
+        raise subprocess.TimeoutExpired(process.args, 420)
     report = check_worker_exit(process, receipt)
-    run_id = verify_run(script, source, report, root)
+    answer["run_id"] = verify_run(script, source, report, root)
     if file_hash(work / f"{case}-q2.fullmag-mesh") != source["mesh_sha256"]:
         raise ValueError("The frozen mesh changed during Solve")
-    answer = {"source": source, "run_id": run_id, "checks": validate_native(root, case, order)}
-    answer.update(resources)
-    if two_level or coupled:
-        path = root / "artifacts/response/diagnostics/solver.v1.json"
-        data = json.loads(path.read_text())
-        answer["preconditioner_applications"] = check_two_level(data, coupled=coupled)
-        if coupled:
-            answer["mixed_workspace_bytes"] = data["bernstein_poisson_workspace_bytes"]
-    return answer
+    if "solver_error" in answer:
+        raise ValueError(answer["solver_error"])
+    data = answer["solver"]
+    answer["preconditioner_applications"] = (
+        check_two_level(data, coupled=coupled) if two_level or coupled else check_auto(data))
+    if coupled:
+        answer["mixed_workspace_bytes"] = data["bernstein_poisson_workspace_bytes"]
+    checks = validate_native(root, case, order)
+    if checks["requested_solver_preconditioner"] != answer["requested_preconditioner"]:
+        raise ValueError("RF solver policy disagrees with the requested preconditioner")
+    answer["checks"] = checks
 
 
 def main():
@@ -115,19 +203,21 @@ def main():
         ("ball", 1, ""), ("ball", 2, ""),
     ):
         name = f"{case}_p{order}" + suffix
+        result = details[name] = {}
         try:
-            result = run_case(args.cli, args.output, case, order, suffix == "_two_level", suffix == "_poisson")
+            run_case(args.cli, args.output, case, order, suffix == "_two_level",
+                     suffix == "_poisson", answer=result)
             if suffix and "checks" in details.get("shell_p2", {}):
                 baseline = details["shell_p2"]["checks"]
                 for key in ("topology_fingerprint", "p2_map_sha256", "m_sha256"):
                     if baseline[key] != result["checks"][key]:
                         raise ValueError(f"Different {key} in the P2 comparison")
             print("PASS: curved FEM CPU", name, json.dumps(result, allow_nan=False), flush=True)
-            details[name] = result
         except Exception as error:
             traceback.print_exc()
             failed.append(name)
-            details[name] = {"failure": str(error)}
+            result.pop("checks", None)
+            result["failure"] = str(error)
         (args.output / "comparison.json").write_text(
             json.dumps(details, indent=2, allow_nan=False) + "\n", encoding="utf-8",
         )
