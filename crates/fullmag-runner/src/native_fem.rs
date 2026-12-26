@@ -3883,6 +3883,18 @@ pub(crate) fn can_materialize_preview_quantity(
             .is_some()
 }
 
+#[cfg(all(test, feature = "fem-gpu"))]
+pub(crate) fn make_llg_test_plan() -> fullmag_ir::FemPlanIR {
+    // Match the closed, outward-oriented tetrahedron of the native LLG fixture.
+    let mut plan = make_test_plan();
+    plan.mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![
+        [0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3],
+    ]);
+    plan.mesh.boundary_markers = vec![1; 4];
+    plan.mesh_source = None;
+    plan
+}
+
 #[cfg(test)]
 pub(crate) fn make_test_plan() -> fullmag_ir::FemPlanIR {
     use fullmag_ir::{
@@ -5112,7 +5124,7 @@ where
     if temperature.unwrap_or(0.0) <= 0.0 {
         return None;
     }
-    if let Some(seed) = seed_config.and_then(|c| c.seed).filter(|&s| s != 0) {
+    if let Some(seed) = seed_config.and_then(|c| c.resolved_seed()).filter(|&s| s != 0) {
         return Some(seed);
     }
     let mut x = entropy().wrapping_add(0x9e37_79b9_7f4a_7c15_u64);
@@ -5426,6 +5438,11 @@ impl NativeFemBackend {
         configure_time_domain_mechanics: bool,
         allow_dormant_gpu_bb_preconditioner: bool,
     ) -> Result<Self, RunError> {
+        if plan.temperature.is_some_and(|t| t > 0.0)
+            && plan.thermal_seed_config.as_ref().is_some_and(|config| config.has_invalid_fixed_seed())
+        {
+            return Err(RunError { message: "fixed thermal seed must be positive".into() });
+        }
         let allow_native_mechanics = (native_fem_plan_requests_gpu_mfem_device(plan)
             || plan.mfem_device_string.as_deref() == Some("cpu"))
             && plan.precision == fullmag_ir::ExecutionPrecision::Double;
@@ -6384,6 +6401,14 @@ impl NativeFemBackend {
             let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().to_string();
             unsafe { ffi::fullmag_fem_backend_destroy(handle) };
             return Err(RunError { message: msg });
+        }
+
+        if let Some(offset) = plan.thermal_seed_config.as_ref().map(|config| config.interval_offset()).filter(|offset| *offset != 0) {
+            let rc = unsafe { ffi::fullmag_fem_backend_set_thermal_interval_offset_v1(handle, offset) };
+            if rc != ffi::FULLMAG_FEM_OK {
+                unsafe { ffi::fullmag_fem_backend_destroy(handle) };
+                return Err(RunError { message: "FEM thermal interval binding failed".into() });
+            }
         }
 
         let demag_policy = plan
@@ -9226,6 +9251,15 @@ impl NativeFemBackend {
         dt: f64,
         interrupt_signal: Option<&AtomicBool>,
     ) -> Result<Option<StepStats>, RunError> {
+        self.step_interruptible_with_terminal_bound(dt, interrupt_signal, false)
+    }
+
+    pub(crate) fn step_interruptible_with_terminal_bound(
+        &mut self,
+        dt: f64,
+        interrupt_signal: Option<&AtomicBool>,
+        bounded_rk45_stage_end: bool,
+    ) -> Result<Option<StepStats>, RunError> {
         self.set_interrupt_signal(interrupt_signal)?;
         let mut stats = ffi::fullmag_fem_step_stats {
             step: 0,
@@ -9313,7 +9347,13 @@ impl NativeFemBackend {
         };
 
         let ffi_wall_start = std::time::Instant::now();
-        let rc = unsafe { ffi::fullmag_fem_backend_step(self.handle, dt, &mut stats) };
+        let rc = unsafe {
+            if bounded_rk45_stage_end {
+                ffi::fullmag_fem_backend_step_bounded_rk45_stage_end(self.handle, dt, &mut stats)
+            } else {
+                ffi::fullmag_fem_backend_step(self.handle, dt, &mut stats)
+            }
+        };
         let ffi_wall_time_ns = ffi_wall_start
             .elapsed()
             .as_nanos()
@@ -10192,17 +10232,38 @@ impl NativeFemBackend {
         Ok(())
     }
 
+    fn set_thermal_interval_offset(&mut self, offset: u64) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_set_thermal_interval_offset_v1(self.handle, offset)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM thermal interval binding failed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_thermal(
         &mut self,
         temperature_k: f64,
         thermal_seed: u64,
     ) -> Result<(), RunError> {
+        // Resolve entropy here so the native field and recorded provenance use
+        // the same seed. A zero seed asks the native setter to draw independently.
+        let resolved_seed = if temperature_k > 0.0 {
+            (thermal_seed != 0).then_some(thermal_seed)
+                .or_else(|| resolve_fem_thermal_seed(Some(temperature_k), None))
+        } else {
+            None
+        };
         let rc = unsafe {
-            ffi::fullmag_fem_backend_set_thermal_v1(self.handle, temperature_k, thermal_seed)
+            ffi::fullmag_fem_backend_set_thermal_v1(
+                self.handle, temperature_k, resolved_seed.unwrap_or(0),
+            )
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("FEM set_thermal failed"));
         }
+        self.resolved_thermal_seed = resolved_seed;
         Ok(())
     }
 
@@ -10393,12 +10454,28 @@ impl NativeFemBackend {
             demag_recovered_field_energy_joules: 0.0,
         };
 
-        let rc = unsafe {
-            if static_probe {
-                ffi::fullmag_fem_backend_static_field_probe_v1(self.handle, &mut stats)
-            } else {
-                ffi::fullmag_fem_backend_snapshot_stats(self.handle, &mut stats)
+        let rc = if static_probe {
+            unsafe { ffi::fullmag_fem_backend_static_field_probe_v1(self.handle, &mut stats) }
+        } else if self.stage_transport_provider.is_some() || self.stage_oersted_provider.is_some() {
+            // The synchronous ABI borrows independent evaluators. A snapshot must
+            // leave RK observations, warm starts and the common M2 cache untouched.
+            let mut transport = self.stage_transport_provider.as_deref()
+                .map(StageTransportProvider::for_observation);
+            let mut oersted = self.stage_oersted_provider.as_deref().map(|source| {
+                source.for_observation(transport.as_ref().and_then(StageTransportProvider::shared_source))
+            });
+            let torque_callback = transport.as_mut().map(StageTransportProvider::callback);
+            let field_callback = oersted.as_mut().map(StageOerstedProvider::callback);
+            unsafe {
+                ffi::fullmag_fem_backend_snapshot_stats_with_sources_v1(
+                    self.handle,
+                    &mut stats,
+                    torque_callback.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                    field_callback.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                )
             }
+        } else {
+            unsafe { ffi::fullmag_fem_backend_snapshot_stats(self.handle, &mut stats) }
         };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("FEM GPU snapshot_step_stats failed"));
@@ -12218,6 +12295,7 @@ pub(crate) struct PersistentNativeFemSession {
     current_integrator: fullmag_ir::IntegratorChoice,
     current_thermal_k: f64,
     current_thermal_seed: u64,
+    current_thermal_interval_offset: u64,
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -12411,6 +12489,7 @@ impl PersistentNativeFemSession {
             current_integrator: fullmag_ir::IntegratorChoice::Heun,
             current_thermal_k: 0.0,
             current_thermal_seed: 0,
+            current_thermal_interval_offset: 0,
         }
     }
 
@@ -12470,7 +12549,7 @@ impl PersistentNativeFemSession {
         })?;
         backend.set_thermal(temperature_k, seed)?;
         self.current_thermal_k = temperature_k;
-        self.current_thermal_seed = seed;
+        self.current_thermal_seed = backend.resolved_thermal_seed().unwrap_or(0);
         Ok(())
     }
 
@@ -12489,6 +12568,7 @@ impl PersistentNativeFemSession {
         self.supervisor_thermal_prepared = false;
         self.current_thermal_k = 0.0;
         self.current_thermal_seed = 0;
+        self.current_thermal_interval_offset = 0;
     }
 
     #[cfg(test)]
@@ -12688,11 +12768,15 @@ impl PersistentNativeFemSession {
             .integrator
             .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
         let desired_temp_k = runtime_plan.temperature.unwrap_or(0.0);
-        let desired_thermal_seed = runtime_plan
+        if desired_temp_k > 0.0
+            && runtime_plan.thermal_seed_config.as_ref().is_some_and(|cfg| cfg.has_invalid_fixed_seed())
+        {
+            return Err(RunError { message: "fixed thermal seed must be positive".into() });
+        }
+        let desired_thermal_interval_offset = runtime_plan
             .thermal_seed_config
             .as_ref()
-            .and_then(|cfg| cfg.seed)
-            .unwrap_or(0);
+            .map_or(0, |cfg| cfg.interval_offset());
         let key = NativeFemSessionKey::from_plan(
             engine,
             execution_mode,
@@ -12705,6 +12789,15 @@ impl PersistentNativeFemSession {
             self.clear();
             None
         };
+        // An unbound entropy policy starts a new stream on every independent
+        // stage, including when the native backend is reused. Creation resolves
+        // its own seed; reuse must resolve it before comparing with the live one.
+        let desired_thermal_seed = if existing_backend.is_some() {
+            resolve_fem_thermal_seed(runtime_plan.temperature, runtime_plan.thermal_seed_config.as_ref())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut reused_backend = false;
         let mut reused_without_upload = false;
         let mut backend = if let Some(mut backend) = existing_backend {
@@ -12715,6 +12808,13 @@ impl PersistentNativeFemSession {
                 self.current_integrator = desired_integrator;
             }
             backend.reconfigure_hysteresis_stage(&runtime_plan)?;
+            // Reconfiguration resets the local accepted-step count. Bind its
+            // absolute origin only when it changes, preserving thermal caches
+            // and the resident supervisor allocation otherwise.
+            if desired_thermal_interval_offset != self.current_thermal_interval_offset {
+                backend.set_thermal_interval_offset(desired_thermal_interval_offset)?;
+                self.current_thermal_interval_offset = desired_thermal_interval_offset;
+            }
             if runtime_plan.material.alpha_field.is_none() {
                 backend.set_uniform_damping(runtime_plan.material.damping)?;
             }
@@ -12767,12 +12867,18 @@ impl PersistentNativeFemSession {
                 backend.supervisor_prepare_thermal()?;
                 self.supervisor_thermal_prepared = true;
                 if desired_temp_k > 0.0 {
-                    backend.set_thermal(desired_temp_k, desired_thermal_seed)?;
+                    // Creation already resolved entropy for the native plan.
+                    backend.set_thermal(
+                        desired_temp_k,
+                        backend.resolved_thermal_seed().unwrap_or(desired_thermal_seed),
+                    )?;
                 }
             }
             self.current_integrator = desired_integrator;
             self.current_thermal_k = desired_temp_k;
-            self.current_thermal_seed = desired_thermal_seed;
+            self.current_thermal_seed = backend.resolved_thermal_seed().unwrap_or(0);
+            // Backend creation binds the plan's offset before the first step.
+            self.current_thermal_interval_offset = desired_thermal_interval_offset;
             self.stats.create_count += 1;
             self.stats.magnetization_upload_count += 1;
             backend
@@ -13239,6 +13345,139 @@ mod cpu_fixed_coupling_tests {
 #[cfg(all(test, feature = "fem-gpu"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llg_persistent_fem_rebinds_thermal_cursor_without_rebuilding() {
+        use crate::fem::engine::FemEngineKind;
+        use fullmag_ir::{SeedPolicy, ThermalSeedConfig, ThermalStreamState};
+
+        for (engine, device, available) in [
+            (FemEngineKind::CpuNative, "cpu", is_cpu_available()),
+            (FemEngineKind::NativeGpu, "cuda", is_gpu_available()),
+        ] {
+            if !available {
+                assert!(device != "cuda" || std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref() != Ok("1"),
+                    "CUDA FEM is required for LLG qualification");
+                continue;
+            }
+            let mut plan = make_llg_test_plan();
+            for node in &mut plan.mesh.nodes {
+                for coordinate in node {
+                    *coordinate *= 1.0e-8;
+                }
+            }
+            plan.hmax *= 1.0e-8;
+            plan.mfem_device_string = Some(device.into());
+            plan.temperature = Some(300.0);
+            plan.external_field = Some([0.0, 0.0, 1.0e5]);
+            plan.fixed_timestep = Some(1.0e-15);
+            plan.integrator = Some(fullmag_ir::IntegratorChoice::Heun);
+            plan.adaptive_timestep = None;
+            plan.thermal_seed_config = Some(ThermalSeedConfig {
+                policy: SeedPolicy::Fixed,
+                seed: Some(42),
+                runtime_stream: None,
+            });
+            let execute_run = |session: &mut PersistentNativeFemSession, plan: &FemPlanIR| {
+                let context = crate::types::FemStageExecutionContext::from_fem_plan(plan);
+                session.execute_relax_with_context(
+                    engine, plan, &context, 1.0e-15, None, fullmag_ir::ExecutionMode::Strict,
+                ).expect("thermal FEM stage")
+            };
+            let execute = |session: &mut PersistentNativeFemSession, plan: &FemPlanIR| {
+                execute_run(session, plan).result.final_magnetization
+            };
+            let mut session = PersistentNativeFemSession::new();
+            session.configure_supervisor(0, true);
+            let initial = execute(&mut session, &plan);
+            plan.thermal_seed_config.as_mut().unwrap().runtime_stream =
+                Some(ThermalStreamState { resolved_seed: 42, next_interval: 100 });
+            let continued_run = execute_run(&mut session, &plan);
+            let mut fresh = PersistentNativeFemSession::new();
+            fresh.configure_supervisor(0, true);
+            let expected_run = execute_run(&mut fresh, &plan);
+            let distance = |a: &[[f64; 3]], b: &[[f64; 3]]| {
+                if a.len() != b.len() || a.iter().flatten().chain(b.iter().flatten()).any(|x| !x.is_finite()) {
+                    return f64::INFINITY;
+                }
+                a.iter().flatten().zip(b.iter().flatten())
+                    .map(|(x, y)| (x - y).abs()).fold(0.0_f64, f64::max)
+            };
+            let continued = continued_run.result.final_magnetization;
+            let expected = expected_run.result.final_magnetization;
+            let final_distance = distance(&continued, &expected);
+            if final_distance >= 1.0e-10 {
+                let nodes = plan.mesh.nodes.len();
+                let reused_field = session.backend.as_ref().unwrap().copy_h_therm(nodes)
+                    .expect("copy reused thermal field");
+                let fresh_field = fresh.backend.as_ref().unwrap().copy_h_therm(nodes)
+                    .expect("copy fresh thermal field");
+                panic!(concat!("{}: continued stream differs from fresh: final_m={:e}, ",
+                    "initial_m={:e}, thermal_field={:e}, terminal_times={:?}/{:?}, seeds={:?}/{:?}"),
+                    device, final_distance,
+                    distance(&continued_run.initial_magnetization, &expected_run.initial_magnetization),
+                    distance(&reused_field, &fresh_field),
+                    continued_run.result.steps.last().map(|step| step.time),
+                    expected_run.result.steps.last().map(|step| step.time),
+                    session.backend.as_ref().unwrap().resolved_thermal_seed(),
+                    fresh.backend.as_ref().unwrap().resolved_thermal_seed());
+            }
+            assert!(distance(&initial, &continued) > 1.0e-9, "{device}: cursor did not change noise");
+            plan.thermal_seed_config.as_mut().unwrap().runtime_stream = None;
+            let reset = execute(&mut session, &plan);
+            assert!(distance(&initial, &reset) < 1.0e-10, "{device}: reset did not restore initial stream");
+            // A changed seed must reach both the native draw and provenance.
+            plan.thermal_seed_config.as_mut().unwrap().seed = Some(43);
+            let changed = execute(&mut session, &plan);
+            assert_eq!(session.backend.as_ref().unwrap().resolved_thermal_seed(), Some(43));
+            let mut fresh_changed = PersistentNativeFemSession::new();
+            fresh_changed.configure_supervisor(0, true);
+            let expected_changed = execute(&mut fresh_changed, &plan);
+            assert!(distance(&changed, &expected_changed) < 1.0e-10, "{device}: changed seed differs from fresh");
+
+            // Entropy on creation must be the same seed recorded in provenance.
+            plan.thermal_seed_config.as_mut().unwrap().policy = SeedPolicy::SystemEntropy;
+            plan.thermal_seed_config.as_mut().unwrap().seed = None;
+            let mut entropy = PersistentNativeFemSession::new();
+            entropy.configure_supervisor(0, true);
+            let entropy_result = execute(&mut entropy, &plan);
+            let seed = entropy.backend.as_ref().unwrap().resolved_thermal_seed().unwrap();
+            // Switching an existing session to entropy also records its actual draw.
+            let entropy_reused = execute(&mut session, &plan);
+            let reused_seed = session.backend.as_ref().unwrap().resolved_thermal_seed().unwrap();
+            let _next_entropy = execute(&mut session, &plan);
+            let next_seed = session.backend.as_ref().unwrap().resolved_thermal_seed().unwrap();
+            assert_ne!(reused_seed, next_seed, "{device}: independent entropy runs reused a seed");
+            assert_eq!(session.current_thermal_seed, next_seed);
+            plan.thermal_seed_config.as_mut().unwrap().policy = SeedPolicy::Fixed;
+            plan.thermal_seed_config.as_mut().unwrap().seed = Some(reused_seed);
+            let mut fresh_reused = PersistentNativeFemSession::new();
+            fresh_reused.configure_supervisor(0, true);
+            let replay_reused = execute(&mut fresh_reused, &plan);
+            assert!(distance(&entropy_reused, &replay_reused) < 1.0e-10, "{device}: reused entropy seed cannot replay");
+            plan.thermal_seed_config.as_mut().unwrap().seed = Some(seed);
+            let mut fresh_replay = PersistentNativeFemSession::new();
+            fresh_replay.configure_supervisor(0, true);
+            let replay = execute(&mut fresh_replay, &plan);
+            assert!(distance(&entropy_result, &replay) < 1.0e-10, "{device}: entropy seed cannot replay");
+            assert_eq!(session.stats().create_count, 1);
+            assert_eq!(session.stats().reuse_count, 5);
+
+            // A disabled thermal field must not resolve or validate a dormant seed.
+            plan.thermal_seed_config.as_mut().unwrap().seed = Some(0);
+            plan.temperature = None;
+            let _nonthermal = execute(&mut session, &plan);
+            assert_eq!(session.current_thermal_seed, 0);
+            assert_eq!(session.backend.as_ref().unwrap().resolved_thermal_seed(), None);
+            // Enabling thermal noise with a fixed zero seed is invalid on reuse too.
+            plan.temperature = Some(300.0);
+            let context = crate::types::FemStageExecutionContext::from_fem_plan(&plan);
+            let error = session.execute_relax_with_context(
+                engine, &plan, &context, 1.0e-15, None, fullmag_ir::ExecutionMode::Strict,
+            ).err().expect("fixed zero thermal seed must be rejected");
+            assert!(error.message.contains("fixed thermal seed must be positive"));
+        }
+    }
 
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     #[test]
@@ -18790,6 +19029,35 @@ mod tests {
     }
 
     #[test]
+    fn llg_fem_snapshot_keeps_reciprocal_m2_observations_and_history_unchanged() {
+        let plan = steady_transport::test_reciprocal_m2_oersted_stage_plan();
+        let coupled = StageM2CoupledProvider::from_plan(&plan).unwrap().unwrap();
+        let oersted = StageOerstedProvider::from_plan_with_coupled(&plan, Some(coupled.clone()))
+            .unwrap().unwrap();
+        let transport = StageTransportProvider::from_plan_with_coupled(&plan, Some(coupled))
+            .unwrap().unwrap();
+        let mut backend = NativeFemBackend::create(&plan).unwrap();
+        backend.install_stage_oersted_provider(Box::new(oersted)).unwrap();
+        backend.install_stage_transport_provider(Box::new(transport)).unwrap();
+        backend.begin_stage(0.0).unwrap();
+        for step in 0..=1 {
+            let torque = backend.stage_transport_telemetry().unwrap();
+            let field = backend.stage_oersted_telemetry().unwrap();
+            let first = backend.snapshot_step_stats(plan.mesh.nodes.len()).unwrap();
+            let second = backend.snapshot_step_stats(plan.mesh.nodes.len()).unwrap();
+            assert_eq!(first.step, step);
+            assert!(first.max_dm_dt.is_finite());
+            assert!((second.max_dm_dt - first.max_dm_dt).abs() <= 1e-12 * first.max_dm_dt.max(1.0));
+            assert_eq!(second.time, first.time);
+            assert_eq!(backend.stage_transport_telemetry().unwrap(), torque);
+            assert_eq!(backend.stage_oersted_telemetry().unwrap(), field);
+            if step == 0 {
+                backend.step(plan.fixed_timestep.unwrap()).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn native_fem_reciprocal_m2_shares_one_stage_solve_for_torque_and_oersted() {
         let plan = steady_transport::test_reciprocal_m2_oersted_stage_plan();
         let coupled = StageM2CoupledProvider::from_plan(&plan)
@@ -19159,6 +19427,7 @@ mod tests {
         assert_eq!(resolve_fem_thermal_seed_with(None, None, || 123), None);
         assert_eq!(resolve_fem_thermal_seed_with(Some(0.0), None, || 123), None);
         let fixed = fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(42),
         };
@@ -19167,6 +19436,7 @@ mod tests {
             Some(42)
         );
         let entropy_cfg = fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::SystemEntropy,
             seed: None,
         };

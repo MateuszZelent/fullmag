@@ -326,8 +326,8 @@ bool gpu_runtime_coefficients_update_uniform_alpha(
     if (!lifecycle.allocated || lifecycle.node_count == 0u || materials.alpha == nullptr) {
         return true;
     }
-    if (!std::isfinite(uniform_alpha) || uniform_alpha <= 0.0) {
-        error = "gpu_runtime_coefficients_update_uniform_alpha requires finite positive alpha";
+    if (!std::isfinite(uniform_alpha) || uniform_alpha < 0.0) {
+        error = "gpu_runtime_coefficients_update_uniform_alpha requires finite nonnegative alpha";
         return false;
     }
 #if FULLMAG_HAS_CUDA_RUNTIME

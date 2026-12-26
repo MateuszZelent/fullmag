@@ -3783,16 +3783,6 @@ bool context_capture_pre_step_state(Context &ctx) {
         ctx.step_transaction_accounting_valid = false;
         return false;
     }
-    if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3 &&
-        ((ctx.gpu_transport_pre_step_abm_f_n.x == nullptr &&
-          !alloc_vector_field(ctx, ctx.gpu_transport_pre_step_abm_f_n)) ||
-         (ctx.gpu_transport_pre_step_abm_f_n1.x == nullptr &&
-          !alloc_vector_field(ctx, ctx.gpu_transport_pre_step_abm_f_n1)) ||
-         (ctx.gpu_transport_pre_step_abm_f_n2.x == nullptr &&
-          !alloc_vector_field(ctx, ctx.gpu_transport_pre_step_abm_f_n2)))) {
-        ctx.step_transaction_accounting_valid = false;
-        return false;
-    }
     const size_t scalar_bytes = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
         ? sizeof(double) : sizeof(float);
     const size_t bytes = static_cast<size_t>(ctx.cell_count) * scalar_bytes;
@@ -3813,18 +3803,10 @@ bool context_capture_pre_step_state(Context &ctx) {
     }
     ctx.gpu_transport_pre_step_m_valid = true;
     if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3) {
-        if (!copy_field_d2d_async(
-                ctx, ctx.gpu_transport_pre_step_abm_f_n, ctx.abm_f_n, bytes, stream) ||
-            !copy_field_d2d_async(
-                ctx, ctx.gpu_transport_pre_step_abm_f_n1, ctx.abm_f_n1, bytes, stream) ||
-            !copy_field_d2d_async(
-                ctx, ctx.gpu_transport_pre_step_abm_f_n2, ctx.abm_f_n2, bytes, stream) ||
-            cudaStreamSynchronize(stream) != cudaSuccess) {
-            ctx.gpu_transport_pre_step_m_valid = false;
-            ctx.step_transaction_accounting_valid = false;
-            ctx.last_error = "failed to capture pre-step ABM history";
-            return false;
-        }
+        ctx.gpu_transport_pre_step_abm_handles[0] = ctx.abm_f_n;
+        ctx.gpu_transport_pre_step_abm_handles[1] = ctx.abm_f_n1;
+        ctx.gpu_transport_pre_step_abm_handles[2] = ctx.abm_f_n2;
+        ctx.gpu_transport_pre_step_abm_handles[3] = ctx.k1;
         ctx.gpu_transport_pre_step_abm_valid = true;
     }
     capture_pre_step_metadata(ctx);
@@ -3940,17 +3922,13 @@ bool context_rollback_pre_step_state(Context &ctx) {
         return false;
     }
     ctx.elasto_pre_step_valid = false;
-    if (ctx.gpu_transport_pre_step_abm_valid &&
-        (!copy_field_d2d_async(
-             ctx, ctx.abm_f_n, ctx.gpu_transport_pre_step_abm_f_n, bytes, stream) ||
-         !copy_field_d2d_async(
-             ctx, ctx.abm_f_n1, ctx.gpu_transport_pre_step_abm_f_n1, bytes, stream) ||
-         !copy_field_d2d_async(
-             ctx, ctx.abm_f_n2, ctx.gpu_transport_pre_step_abm_f_n2, bytes, stream) ||
-         cudaStreamSynchronize(stream) != cudaSuccess)) {
-        context_discard_step_transaction_rollback_sample(ctx);
-        ctx.last_error = "failed to restore pre-step ABM history";
-        return false;
+    if (ctx.gpu_transport_pre_step_abm_valid) {
+        // The trial only writes the scratch k1. A successful rotation swaps
+        // handles, so restoring the handles also restores the accepted history.
+        ctx.abm_f_n = ctx.gpu_transport_pre_step_abm_handles[0];
+        ctx.abm_f_n1 = ctx.gpu_transport_pre_step_abm_handles[1];
+        ctx.abm_f_n2 = ctx.gpu_transport_pre_step_abm_handles[2];
+        ctx.k1 = ctx.gpu_transport_pre_step_abm_handles[3];
     }
     const auto rollback_finished_at = std::chrono::steady_clock::now();
     const uint64_t rollback_latency_ns = static_cast<uint64_t>(

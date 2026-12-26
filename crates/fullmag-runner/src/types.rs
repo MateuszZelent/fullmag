@@ -4428,7 +4428,7 @@ mod fdm_gpu_execution_receipt_contract_tests {
             }),
             adaptive_numerics: Some(FdmGpuAdaptiveNumericsTelemetry {
                 embedded_error_semantics: "pre_projection_embedded_difference_v1".into(),
-                norm_defect_semantics: "post_projection_abs_unit_norm_defect_v1".into(),
+                norm_defect_semantics: "pre_projection_abs_unit_norm_defect_v1".into(),
                 spin_rotation_semantics: "attempt_geodesic_rotation_radians_v1".into(),
                 accounting_valid: true,
                 terminal_observation_count: 2,

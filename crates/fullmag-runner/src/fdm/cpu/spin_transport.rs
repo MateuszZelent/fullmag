@@ -4225,6 +4225,7 @@ mod tests {
         let mut plan = fixed_transient_plan(1.0e-4);
         plan.temperature = Some(300.0);
         plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(77),
         });
@@ -4749,6 +4750,7 @@ mod tests {
         let mut plan = fixed_transient_plan(1.0e-4);
         plan.temperature = Some(300.0);
         plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(77),
         });

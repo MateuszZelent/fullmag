@@ -575,12 +575,9 @@ void adaptive_mass_weighted_error_norm_uses_fem_measure() {
 
     check_near(
         weighted,
-        std::sqrt(3.0),
+        3.0,
         1e-15,
-        "adaptive error norm uses mass-weighted RMS over active nodes");
-    check(
-        weighted < 3.0,
-        "mass-weighted RMS must not silently reduce to the nodewise maximum");
+        "adaptive acceptance uses the maximum over active nodes");
     check(metrics.active_node_count == 2u, "weighted RMS receipt counts active nodes");
     check_near(metrics.active_measure, 4.0, 0.0, "weighted RMS receipt reports active measure");
     check_near(
@@ -589,7 +586,56 @@ void adaptive_mass_weighted_error_norm_uses_fem_measure() {
         0.0,
         "weighted RMS receipt reports its normalization denominator");
     check_near(metrics.max_scaled_error, 3.0, 0.0, "weighted RMS receipt reports max scaled error");
-    check_near(metrics.weighted_rms_error, weighted, 0.0, "weighted RMS receipt reports RMS");
+    check_near(metrics.weighted_rms_error, std::sqrt(3.0), 1e-15, "weighted RMS receipt reports RMS");
+}
+
+void bounded_rk45_terminal_attempt_obeys_the_shared_decision() {
+    fullmag::fem::Context ctx;
+    ctx.adaptive_dt.enabled = true;
+    ctx.adaptive_dt.dt_min = 1.0e-15;
+    ctx.adaptive_dt.dt_max = 2.0e-15;
+    ctx.adaptive_dt.bounded_rk45_stage_end = true;
+    const auto accepted = fullmag::fem::adaptive_pi_step(ctx, 0.5e-15, 1.0, 4);
+    check(accepted.kind == fullmag::fem::adaptive::AdaptiveDecisionKind::accepted,
+          "terminal RK45 accepts an at-tolerance short attempt");
+    check(accepted.dt_next >= ctx.adaptive_dt.dt_min, "next proposal remains bounded");
+    const auto rejected = fullmag::fem::adaptive_pi_step(ctx, 0.5e-15, 1.01, 4);
+    check(rejected.reason == fullmag::fem::adaptive::AdaptiveDecisionReason::dt_min_exhausted,
+          "terminal RK45 cannot retry below the minimum");
+    const auto other_method = fullmag::fem::adaptive_pi_step(ctx, 0.5e-15, 0.0, 2);
+    check(other_method.reason == fullmag::fem::adaptive::AdaptiveDecisionReason::invalid_timestep,
+          "short terminal exception is restricted to RK45");
+    ctx.adaptive_dt.bounded_rk45_stage_end = false;
+    const auto ordinary = fullmag::fem::adaptive_pi_step(ctx, 0.5e-15, 0.0, 4);
+    check(ordinary.reason == fullmag::fem::adaptive::AdaptiveDecisionReason::invalid_timestep,
+          "ordinary short attempts remain invalid");
+}
+
+void adaptive_max_error_rejects_a_localized_active_error() {
+    constexpr size_t n = 103;
+    std::vector<double> err(3 * n, 0.0), old(3 * n, 0.0), weights(n, 1.0);
+    std::vector<uint8_t> magnetic(n, 1u), frozen(n, 0u);
+    for (size_t i = 0; i < n; ++i) old[3 * i] = 1.0;
+    err[0] = 2.0;
+    err[3 * 101] = 100.0; magnetic[101] = 0u;
+    err[3 * 102] = 100.0; frozen[102] = 1u;
+    weights[0] = 0.001;
+    fullmag::fem::AdaptiveErrorNormMetrics metrics{};
+    const double acceptance = fullmag::fem::compute_adaptive_error_norm_mass_weighted(
+        err, old, old, weights, magnetic, frozen, 1.0, 0.0, &metrics);
+    check_near(acceptance, 2.0, 0.0, "localized active error controls acceptance");
+    check(metrics.weighted_rms_error < 0.01, "RMS remains a separate diagnostic");
+    check(metrics.active_node_count == 101u, "only free magnetic nodes contribute");
+    std::vector<double> ms(n, 1.0);
+    ms[0] = 0.0;
+    const double without_zero_ms = fullmag::fem::compute_adaptive_error_norm_mass_weighted(
+        err, old, old, weights, magnetic, frozen, 0.0, 1.0, &metrics, &ms, 1.0, true);
+    check_near(without_zero_ms, 0.0, 0.0, "zero-Ms nodes do not control acceptance");
+    check(metrics.active_node_count == 100u, "zero-Ms nodes are excluded from diagnostics");
+    const auto decision = fullmag::fem::cpu_adaptive_step_decision(
+        canonical_policy(2), {1.0e-12, acceptance, 1.0, false});
+    check(decision.kind == fullmag::fem::adaptive::AdaptiveDecisionKind::retry,
+          "localized error must reject the attempt");
 }
 
 void adaptive_mass_weighted_error_norm_excludes_airbox_and_frozen_nodes() {
@@ -1058,6 +1104,8 @@ int main() {
     runtime_adapter_uses_attempted_dt_not_stale_plan_dt();
     rejected_error_shrinks_dt_and_counts_rejection();
     adaptive_error_norm_uses_nodewise_vector_l2_scale();
+    bounded_rk45_terminal_attempt_obeys_the_shared_decision();
+    adaptive_max_error_rejects_a_localized_active_error();
     adaptive_mass_weighted_error_norm_uses_fem_measure();
     adaptive_mass_weighted_error_norm_excludes_airbox_and_frozen_nodes();
     adaptive_mass_weighted_error_norm_fails_closed_on_invalid_measure();

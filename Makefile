@@ -123,7 +123,7 @@ install-cli install-cli-dev install-cli-static:
 	native_contracts="$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}"; \
 	case "$$native_contracts" in \
 		"") ;; \
-		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|fem-cudss-poisson-budget|fdm-distributed-demag-fft) \
+		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|llg-cpu-cuda|fem-cudss-poisson-budget|fdm-distributed-demag-fft) \
 			if [ "$@" != "install-cli-dev" ] || [ "$${FULLMAG_DIRECT_COMPOSE:-0}" != "1" ] || [ "$${FULLMAG_BACKEND_CARGO_PROFILE:-}" != "backend-dev" ]; then \
 				echo "FULLMAG_INTERNAL_NATIVE_CONTRACTS requires direct Compose install-cli-dev backend-dev" >&2; exit 2; \
 			fi ;; \
@@ -328,6 +328,24 @@ install-cli install-cli-dev install-cli-static:
 				autonomous_orbit auto_oscillator spin_torque_target_tests \
 				orbit_payload spectral_stability floquet_q0 floquet_hill spectral_studies \
 				periodic_driven_2b spectral_explicit_snapshots spectral_pipeline autosave_zarr::tests; \
+		fi; \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "llg-cpu-cuda" ]; then \
+			if [ "$$build_mode" != "cuda-fem-gpu" ]; then echo "LLG requires both CPU and CUDA" >&2; exit 2; fi; \
+			echo "Testing explicit LLG CPU and CUDA paths before publication..."; llg_status=0; \
+			llg_libs="$$fem_native_root/backends/fem:$${FULLMAG_FDM_NATIVE_BUILD_ROOT:?}/backends/fdm:$${LD_LIBRARY_PATH:-}"; \
+			CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" \
+				FULLMAG_CMAKE="$$cmake_bin" CUDACXX="$$nvcc_bin" FULLMAG_USE_MFEM_STACK=ON \
+				LD_LIBRARY_PATH="$$llg_libs" FULLMAG_LLG_REQUIRE_CUDA=1 \
+				cargo +nightly test --locked $$cargo_profile_args --no-default-features \
+				-p fullmag-engine -p fullmag-ir -p fullmag-runner -p fullmag-cli --lib --bin fullmag \
+				--features "fullmag-runner/cuda fullmag-runner/fem-gpu fullmag-cli/cuda fullmag-cli/fem-gpu" \
+				--no-fail-fast -- --test-threads=1 --nocapture \
+				rk23_ rk45_ llg_ relative_error_scaling_ adaptive_cuda_ adaptive_error_reporting_ spatial_damping_only_ \
+				abm3_ thermal_ brown_ step_toward_stage_end terminal_interval adaptive_batch_limits_work continuation_preserves_entropy \
+				authored_data_cannot_override_a_fixed_seed prescribed_pulse_commits nonterminal_events_keep \
+				headless_adaptive_runner_batches public_cuda_step_rolls_back_after_every_integrator mechanical_batch_ coupled_fdm_prescribed_strain_ || llg_status=$$?; \
+			LD_LIBRARY_PATH="$$llg_libs" FULLMAG_CMAKE="$$cmake_bin" python3 -B scripts/run_llg_dev_contract.py || llg_status=$$?; \
+			if [ "$$llg_status" != "0" ]; then exit "$$llg_status"; fi; \
 		fi; \
 		echo "Building selected native contract target before packaging the library..."; \
 		FULLMAG_CMAKE="$$cmake_bin" python3 "$$contract_helper" prepare; \
