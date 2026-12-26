@@ -14726,7 +14726,7 @@
           "name": "preconditioner",
           "problem_ir": "`solver_policy.preconditioner`",
           "required": false,
-          "validation": "One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras` (Bernstein options on FEM CPU only, RAS requires oneMKL)"
+          "validation": "One of `auto`, `graph_demag_coarse`, `demag_coarse`, `block_jacobi`, `none`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras`, `bernstein_poisson_fp32` (FEM CPU for Bernstein, oneMKL for RAS and FP32 factors)"
         },
         {
           "annotation": "float | None",
@@ -14766,12 +14766,15 @@
         },
         {
           "annotation": "int | None",
-          "control": "integer",
+          "control": "quantity",
           "default_repr": "None",
           "kind": "positional_or_keyword",
-          "meaning": "Preconditioner workspace bytes parameter for FrequencyResponseSolverPolicy (int | None).",
+          "meaning": "Additional correction memory limit, default 5 GiB",
           "name": "preconditioner_workspace_bytes",
-          "required": false
+          "problem_ir": "`solver_policy.preconditioner_workspace_bytes`",
+          "required": false,
+          "unit": "B",
+          "validation": "Integer 1 to 68719476736 bytes for a coupled Poisson correction"
         }
       ],
       "summary": "Construct a Fullmag FrequencyResponseSolverPolicy model object.",
@@ -57398,6 +57401,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "9e1f42e406c3a7a617edac6b7060f5a1d9356a2632f311085542025b3db5d03d",
+  "schema_sha256": "af83812de4fdcd78439f7188c337651310f0766218d44ce41468bf67ded43a45",
   "schema_version": "dsl_schema.v1"
 }
