@@ -86,6 +86,28 @@ describe("useMicroLabRunners reservation recovery", () => {
     vi.unstubAllGlobals();
   });
 
+  it("accepts only matching personal readiness and retries the same null-project reservation", async () => {
+    api.readiness.mockResolvedValueOnce({
+      protocol: 2, project_id: null, partition: "standard", can_reserve: true,
+      existing_runner_id: null, reasons: [], lanes: ["fdm:double"],
+      release: firstRequest.expected_release, sif_sha256: firstRequest.expected_sif_sha256,
+    });
+    await act(async () => root.render(<Probe />));
+    await act(async () => { await latest.checkReadiness(null, "standard"); });
+    expect(api.readiness).toHaveBeenCalledWith("test-session-handle", null, "standard", undefined);
+    expect(latest.readiness?.project_id).toBeNull();
+    await act(async () => { await latest.checkReadiness(null, "standard"); });
+    expect(latest.error).toContain("incompatible");
+    api.reserve.mockRejectedValueOnce(new Error("network interrupted"));
+    await act(async () => { await latest.reserve({ ...firstRequest, project_id: null }); });
+    const saved = readPendingRunnerReservation(userId)?.request;
+    expect(saved?.project_id).toBeNull();
+    await act(async () => { await latest.retryPendingReservation(); });
+    expect(api.reserve.mock.calls[0]?.[1]).toEqual(saved);
+    expect(api.reserve.mock.calls[1]?.[1]).toEqual(saved);
+    expect(readPendingRunnerReservation(userId)).toBeNull();
+  });
+
   it("waits for a cold SIF verification without ever sending a reservation", async () => {
     vi.useFakeTimers();
     try {

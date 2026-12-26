@@ -32,7 +32,7 @@ import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/
 export interface MicroLabRunnerApi {
   readonly list: (handle: string, before?: number, signal?: AbortSignal) => Promise<RunnerList>;
   readonly readiness: (
-    handle: string, projectId: number, partition: MicroLabPoolPartition, signal?: AbortSignal,
+    handle: string, projectId: number | null, partition: MicroLabPoolPartition, signal?: AbortSignal,
   ) => Promise<RunnerReadiness>;
   readonly reserve: (
     handle: string, request: RunnerReserve, signal?: AbortSignal,
@@ -113,7 +113,7 @@ export interface UseMicroLabRunnersResult {
   readonly loadDetail: (runnerId: string, offset?: number, signal?: AbortSignal) => Promise<RunnerDetail | null>;
   readonly loadLog: (runnerId: string, slurmJobId: string, signal?: AbortSignal) => Promise<RunnerLog | null>;
   readonly checkReadiness: (
-    projectId: number, partition: MicroLabPoolPartition, signal?: AbortSignal,
+    projectId: number | null, partition: MicroLabPoolPartition, signal?: AbortSignal,
   ) => Promise<RunnerReadiness | null>;
   readonly reserve: (request: Omit<RunnerReserve, "request_id">) => Promise<RunnerReceipt | null>;
   readonly retryPendingReservation: () => Promise<RunnerReceipt | null>;
@@ -328,7 +328,7 @@ export function useMicroLabRunners(
   }, [canLoad, handle, identity, runnersApi, updateSnapshot]);
 
   const checkReadiness = useCallback(async (
-    projectId: number,
+    projectId: number | null,
     partition: MicroLabPoolPartition,
     signal?: AbortSignal,
   ) => {

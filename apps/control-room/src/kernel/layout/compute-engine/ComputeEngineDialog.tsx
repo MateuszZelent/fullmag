@@ -198,7 +198,7 @@ function useRoutingDraft(
       continue_run_id: undefined,
       pcss_defaults: {
         ...routed.pcss_defaults,
-        project_id: runner.project_id,
+        project_id: runner.project_id ?? undefined,
         partition: runner.configuration.partition,
         requested_device: "auto",
         num_cpus: runner.configuration.num_cpus,

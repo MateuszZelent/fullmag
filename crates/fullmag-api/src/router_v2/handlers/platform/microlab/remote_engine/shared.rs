@@ -1,4 +1,4 @@
-//! A runner belongs to one MicroLab account and PCSS project. Local live
+//! A runner belongs to one MicroLab account and may have a PCSS project. Local live
 //! sessions have independent bindings, snapshots and verified output roots.
 use super::super::runners::{invalid_reply, Client};
 use super::*;

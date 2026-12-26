@@ -94,7 +94,7 @@ function explainReadiness(reason: string): string {
     case "RUNNER_IMAGE_UNQUALIFIED_OR_UNAVAILABLE":
       return "No verified Fullmag runner image is available for this partition. Choose another partition or ask a MicroLab administrator to verify the image.";
     case "RUNNER_PROFILE_IN_USE":
-      return "This project already has a runner for this hardware profile.";
+      return "A runner already exists for this account, project selection and hardware profile.";
     case "RUNNER_DISABLED":
       return "MicroLab is not accepting shared runner reservations.";
     case "RUNNER_WORKER_OR_STORAGE_UNAVAILABLE":
@@ -156,8 +156,8 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
   const selectedPartition = preferences.partition && partitions.includes(preferences.partition)
     ? preferences.partition
     : null;
-  const readinessKey = preferences.project != null && selectedPartition
-    ? `${preferences.project}:${selectedPartition}`
+  const readinessKey = selectedPartition
+    ? `${preferences.project ?? "personal"}:${selectedPartition}`
     : null;
   const verifyingImage = checking && runners.readiness?.project_id === preferences.project &&
     runners.readiness?.partition === selectedPartition && isRunnerImageVerifying(runners.readiness);
@@ -171,7 +171,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     ? runners.items.find(item => item.runner_id === runners.readiness?.existing_runner_id)
     : undefined;
   const violations = {
-    project: !selectedProject && "Choose a project with an available Fullmag scratch directory.",
+    project: preferences.project != null && !selectedProject && "Choose an available project or no PCSS project.",
     partition: !selectedPartition && "Choose a partition reported by MicroLab.",
     name: !preferences.name.trim() && "Enter a name for this shared runner.",
     cpus: (!Number.isInteger(preferences.cpus) || preferences.cpus < PCSS_MINIMUM_NUM_CPUS || preferences.cpus > 128) &&
@@ -238,7 +238,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     probe.current?.abort();
     const controller = new AbortController();
     probe.current = controller;
-    const result = await runners.checkReadiness(preferences.project!, selectedPartition!, controller.signal);
+    const result = await runners.checkReadiness(preferences.project, selectedPartition!, controller.signal);
     if (probe.current !== controller) return;
     if (result && !controller.signal.aborted) setChecked({ key: readinessKey, at: Date.now() });
     probe.current = null;
@@ -252,7 +252,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     if (validation || !readinessFresh || !runners.readiness?.can_reserve || !image ||
       runners.readiness.existing_runner_id || runners.submitting || runners.pendingReservation) return;
     const receipt = await runners.reserve({
-      project_id: preferences.project!,
+      project_id: preferences.project,
       partition: selectedPartition!,
       name: preferences.name.trim(),
       num_cpus: preferences.cpus,
@@ -317,7 +317,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
       <DialogContent className="fm-home-dialog fm-ml-launch-sheet fm-runner-dialog">
         <DialogHeader className="fm-ml-launch-sheet__head">
           <DialogTitle>Reserve a runner</DialogTitle>
-          <DialogDescription>Choose a project and resources, then check availability on PCSS.</DialogDescription>
+          <DialogDescription>Choose resources and optionally a PCSS project, then check availability.</DialogDescription>
           <DialogClose asChild>
             <Button className="fm-ml-launch-close" aria-label="Close reservation" size="sm" type="button" variant="ghost">Close</Button>
           </DialogClose>
@@ -328,15 +328,13 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
             <div className="fm-runner-empty" role="status">Loading MicroLab projects and PCSS queues…</div>
           ) : runners.pendingReservation && !runners.submitting ? (
             <div className="fm-runner-empty" role="status">A reservation is awaiting confirmation. Close this form to review and retry the same request.</div>
-          ) : !projects.length ? (
-            <div className="fm-runner-empty" role="status">This MicroLab account has no project with an available Fullmag scratch directory.</div>
           ) : !partitions.length ? (
             <div className="fm-runner-empty" role="status">MicroLab did not report any available PCSS partitions. A queue will not be guessed.</div>
           ) : (
             <form aria-busy={runners.submitting} className="fm-runner-form" noValidate onSubmit={reserve}>
               <fieldset disabled={runners.submitting || Boolean(runners.pendingReservation)}>
                 <div className="fm-runner-form__row">
-                  <MicroLabProjectPicker id={`${id}-project`} projects={projects} select={project => update({ project })} value={preferences.project} />
+                  <MicroLabProjectPicker id={`${id}-project`} projects={projects} select={project => update({ project })} onClear={() => update({ project: null })} value={preferences.project} />
                   <label className="fm-ml-field">
                     Runner name
                     <Input {...fieldStatus("name")} autoComplete="off" maxLength={100} name="runner-name" onChange={event => update({ name: event.target.value })} required value={preferences.name} />
@@ -390,7 +388,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                 </div>
 
                 {(attempted || readinessFresh) && validation && <p className="fm-runner-validation" id={`${id}-validation`} role="alert">{validation}</p>}
-                {attempted && !readinessFresh && readinessKey && !validation && <p className="fm-runner-validation" role="alert">Check the current project and partition before reserving a node.</p>}
+                {attempted && !readinessFresh && readinessKey && !validation && <p className="fm-runner-validation" role="alert">Check the current project selection and partition before reserving a node.</p>}
                 {verifyingImage && (
                   <div className="fm-runner-readiness" role="status">
                     <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={15} />
@@ -485,7 +483,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
             <Badge variant="warning">Awaiting confirmation</Badge>
             <h3 id={`${id}-pending-title`}>A reservation request may still be processing</h3>
             <p>
-              {runners.pendingReservation.request.name} · project #{runners.pendingReservation.request.project_id} · {runners.pendingReservation.request.partition}.
+              {runners.pendingReservation.request.name} · {runners.pendingReservation.request.project_id == null ? "No PCSS project" : `project #${runners.pendingReservation.request.project_id}`} · {runners.pendingReservation.request.partition}.
               The same request ID is saved on this device. It will not be sent again until you choose Retry.
             </p>
             <code>{runners.pendingReservation.request.request_id}</code>
@@ -511,7 +509,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
         {(runners.loading || (runners.updatedAtMs == null && !runners.error)) && runners.items.length === 0 ? (
           <div className="fm-runner-empty" role="status"><LoaderCircle aria-hidden="true" className="fm-runner-spin" size={16} /> Loading runner list…</div>
         ) : runners.items.length === 0 ? (
-          <div className="fm-runner-empty"><Server aria-hidden="true" size={18} /><strong>No shared runners yet</strong><span>Choose a project and partition, then check availability.</span></div>
+          <div className="fm-runner-empty"><Server aria-hidden="true" size={18} /><strong>No shared runners yet</strong><span>Choose a partition and optionally a project, then check availability.</span></div>
         ) : (
           <ul className="fm-runner-cards" aria-label="Shared PCSS runners">
             {runners.items.map(runner => (
@@ -612,7 +610,7 @@ function RunnerCard({
       <header className="fm-runner-card__header">
         <div className="fm-runner-card__identity">
           <span className="fm-runner-card__mark"><Server aria-hidden="true" size={16} /></span>
-          <div><h4>{runner.name}</h4><p>{projectName ?? `Project #${runner.project_id}`} · {describeRunnerPartition(runner.configuration.partition)}</p></div>
+          <div><h4>{runner.name}</h4><p>{projectName ?? (runner.project_id == null ? "No PCSS project" : `Project #${runner.project_id}`)} · {describeRunnerPartition(runner.configuration.partition)}</p></div>
         </div>
         <Badge variant={statusVariant(runner.state)}>{runner.busy && runner.state === "ready" ? "Running" : readableState(runner.state)}</Badge>
       </header>

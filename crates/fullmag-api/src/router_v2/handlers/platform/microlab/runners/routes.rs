@@ -55,7 +55,9 @@ struct RunnerSummary {
     runner_id: Uuid,
     task_id: i64,
     slurm_job_id: Option<String>,
-    project_id: i64,
+    #[schema(required = true, nullable = true)]
+    #[serde(deserialize_with = "required_nullable_project")]
+    project_id: Option<i64>,
     profile: String,
     cluster: String,
     configuration: RunnerConfiguration,
@@ -93,7 +95,9 @@ struct RunnerList {
 #[derive(Deserialize, Serialize, ToSchema)]
 struct RunnerReadiness {
     protocol: u32,
-    project_id: i64,
+    #[schema(required = true, nullable = true)]
+    #[serde(deserialize_with = "required_nullable_project")]
+    project_id: Option<i64>,
     partition: Partition,
     can_reserve: bool,
     release: Option<String>,
@@ -108,7 +112,9 @@ struct RunnerReadiness {
 struct RunnerReserve {
     #[schema(value_type = String, format = "uuid")]
     request_id: Uuid,
-    project_id: i64,
+    #[schema(required = true, nullable = true)]
+    #[serde(deserialize_with = "required_nullable_project")]
+    project_id: Option<i64>,
     partition: Partition,
     name: String,
     num_cpus: u32,
@@ -119,6 +125,19 @@ struct RunnerReserve {
     expected_release: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_sif_sha256: Option<String>,
+}
+
+fn required_nullable_project<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let id = Option::<i64>::deserialize(deserializer)?;
+    if id.is_some_and(|id| id <= 0) {
+        return Err(serde::de::Error::custom(
+            "project_id must be positive or null",
+        ));
+    }
+    Ok(id)
 }
 
 fn valid_image(release: &str, digest: &str) -> bool {
@@ -144,6 +163,13 @@ impl RunnerReadiness {
 
 impl RunnerReserve {
     fn request(&self) -> Result<Value, ApiError> {
+        if self.project_id.is_some_and(|id| id <= 0) {
+            return Err(ApiError::with_status_and_code(
+                StatusCode::BAD_REQUEST,
+                "runner_invalid_project",
+                "project_id must be positive or null.",
+            ));
+        }
         let mut payload = json!(self);
         match (
             self.expected_release.as_deref(),
@@ -293,8 +319,24 @@ struct Page {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scope {
-    project_id: i64,
+    project_id: Option<i64>,
     partition: Partition,
+}
+
+fn readiness_path(scope: &Scope) -> Result<String, ApiError> {
+    if scope.project_id.is_some_and(|id| id <= 0) {
+        return Err(ApiError::with_status_and_code(
+            StatusCode::BAD_REQUEST,
+            "runner_invalid_project",
+            "project_id must be positive or omitted.",
+        ));
+    }
+    let partition = json!(scope.partition);
+    let partition = partition.as_str().ok_or_else(invalid_reply)?;
+    Ok(match scope.project_id {
+        Some(id) => format!("/readiness?project_id={id}&partition={partition}"),
+        None => format!("/readiness?partition={partition}"),
+    })
 }
 
 #[derive(Deserialize)]
@@ -332,19 +374,14 @@ async fn list(
 
 #[utoipa::path(get, path="/v2/platform/microlab/runners/readiness", tag="platform",
     operation_id="platform_get_microlab_runner_readiness",
-    params(("x-fullmag-microlab-session" = String, Header), ("project_id" = i64, Query), ("partition" = Partition, Query)),
+    params(("x-fullmag-microlab-session" = String, Header), ("project_id" = Option<i64>, Query), ("partition" = Partition, Query)),
     responses((status=200, description="Availability, qualified solver lanes and the selected image release and SHA-256", body=RunnerReadiness)))]
 async fn readiness(
     Extension(sessions): Extension<Arc<MicroLabSessions>>,
     headers: HeaderMap,
     Query(scope): Query<Scope>,
 ) -> Result<Json<RunnerReadiness>, ApiError> {
-    let partition = json!(scope.partition);
-    let path = format!(
-        "/readiness?project_id={}&partition={}",
-        scope.project_id,
-        partition.as_str().ok_or_else(invalid_reply)?
-    );
+    let path = readiness_path(&scope)?;
     let data: RunnerReadiness = send(&sessions, &headers, &path, None).await?;
     if data.protocol != 2
         || data.project_id != scope.project_id
@@ -448,6 +485,43 @@ mod tests {
     use super::*;
 
     const RELEASE: &str = "0123456789ab-0123456789abcdef0123";
+
+    #[test]
+    fn personal_runner_uses_null_in_bodies_and_omits_project_from_readiness_query() {
+        let scope: Scope = serde_json::from_value(json!({"partition":"standard"})).unwrap();
+        assert_eq!(
+            readiness_path(&scope).unwrap(),
+            "/readiness?partition=standard"
+        );
+        let scope: Scope =
+            serde_json::from_value(json!({"project_id":11,"partition":"standard"})).unwrap();
+        assert_eq!(
+            readiness_path(&scope).unwrap(),
+            "/readiness?project_id=11&partition=standard"
+        );
+        let invalid: Scope =
+            serde_json::from_value(json!({"project_id":0,"partition":"standard"})).unwrap();
+        assert!(readiness_path(&invalid).is_err());
+        let reply = json!({"protocol":2,"project_id":null,"partition":"standard",
+            "can_reserve":false,"reasons":[],"lanes":[]});
+        let parsed: RunnerReadiness = serde_json::from_value(reply.clone()).unwrap();
+        assert!(json!(parsed).get("project_id").unwrap().is_null());
+        let mut missing = reply.clone();
+        missing.as_object_mut().unwrap().remove("project_id");
+        assert!(serde_json::from_value::<RunnerReadiness>(missing).is_err());
+        let mut invalid = reply;
+        invalid["project_id"] = json!(-1);
+        assert!(serde_json::from_value::<RunnerReadiness>(invalid).is_err());
+        let body = json!({"request_id":Uuid::new_v4(),"project_id":null,"partition":"standard",
+            "name":"Test","num_cpus":10,"memory_gb":24,"time_limit":"00:30:00","idle_seconds":300});
+        let reserve: RunnerReserve = serde_json::from_value(body).unwrap();
+        assert!(reserve
+            .request()
+            .unwrap()
+            .get("project_id")
+            .unwrap()
+            .is_null());
+    }
 
     #[test]
     fn readiness_cannot_offer_an_unidentified_image() {

@@ -13,10 +13,11 @@ import { matches } from "./microLabSearch";
 
 type Catalog = Extract<MicroLabQueueReply, { operation: "catalog" }>;
 
-export function MicroLabProjectPicker({ projects, value, select, id }: {
+export function MicroLabProjectPicker({ projects, value, select, id, onClear }: {
   projects: Catalog["projects"];
   value: number | null;
   select: (project: number) => void;
+  onClear?: () => void;
   id: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -28,7 +29,7 @@ export function MicroLabProjectPicker({ projects, value, select, id }: {
       <label htmlFor={id}>Project</label>
       <Popover open={open} onOpenChange={next => { setOpen(next); setQuery(""); }}>
         <PopoverTrigger asChild>
-          <Button type="button" className="fm-ml-project" id={id} disabled={!projects.length}
+          <Button type="button" className="fm-ml-project" id={id} disabled={!projects.length && !onClear}
             onKeyDown={event => {
               if (event.key.length === 1 && event.key !== " " && !event.ctrlKey && !event.altKey && !event.metaKey) {
                 event.preventDefault();
@@ -37,7 +38,7 @@ export function MicroLabProjectPicker({ projects, value, select, id }: {
               }
             }}>
             <Folder size={15} aria-hidden="true" />
-            <span title={current?.name}>{current?.name ?? "Search projects…"}</span>
+            <span title={current?.name}>{current?.name ?? (onClear ? "No PCSS project" : "Search projects…")}</span>
             <ChevronsUpDown size={14} aria-hidden="true" />
           </Button>
         </PopoverTrigger>
@@ -50,6 +51,12 @@ export function MicroLabProjectPicker({ projects, value, select, id }: {
             <CommandInput ref={input} value={query} onValueChange={setQuery} placeholder="Project name or ID…" />
             <CommandList>
               <CommandEmpty>No projects match this search.</CommandEmpty>
+              {onClear && matches("No PCSS project sync to this computer", query) && (
+                <CommandItem value="no-pcss-project" onSelect={() => { onClear(); setOpen(false); setQuery(""); }}>
+                  <span>No PCSS project · sync to this computer</span>
+                  {value === null && <Check size={14} aria-hidden="true" />}
+                </CommandItem>
+              )}
               {projects.filter(p => matches(`${p.name} #${p.id}`, query)).map(project => (
                 <CommandItem key={project.id} value={String(project.id)}
                   onSelect={() => { select(project.id); setOpen(false); setQuery(""); }}>

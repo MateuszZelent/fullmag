@@ -45731,7 +45731,10 @@
           },
           "project_id": {
             "format": "int64",
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "protocol": {
             "format": "int32",
@@ -45822,7 +45825,10 @@
           },
           "project_id": {
             "format": "int64",
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "request_id": {
             "format": "uuid",
@@ -46030,7 +46036,10 @@
           },
           "project_id": {
             "format": "int64",
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "queued_at": {
             "type": "string"
@@ -82556,7 +82565,7 @@
           {
             "in": "query",
             "name": "project_id",
-            "required": true,
+            "required": false,
             "schema": {
               "format": "int64",
               "type": "integer"

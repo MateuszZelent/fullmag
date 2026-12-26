@@ -3237,10 +3237,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         this.requireApiInstanceCurrent();
         return readOpenApiResult<RunnerList>(result);
       },
-      readiness: async (handle: string, projectId: number, partition: RunnerPartition, signal?: AbortSignal): Promise<RunnerReadiness> => {
+      readiness: async (handle: string, projectId: number | null, partition: RunnerPartition, signal?: AbortSignal): Promise<RunnerReadiness> => {
         this.requireMicroLabTarget();
         const result = await this.transport.GET(PLATFORM_MICROLAB_RUNNERS_READINESS_PATH, {
-          params: { header: { "x-fullmag-microlab-session": handle }, query: { project_id: projectId, partition } },
+          params: { header: { "x-fullmag-microlab-session": handle }, query: { ...(projectId == null ? {} : { project_id: projectId }), partition } },
           cache: "no-store",
           redirect: "error",
           signal,

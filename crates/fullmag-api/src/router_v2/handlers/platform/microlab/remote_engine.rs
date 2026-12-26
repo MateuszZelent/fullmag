@@ -1875,6 +1875,7 @@ impl HybridEngineCoordinator {
         let mut ids = HashSet::new();
         let mut unpriced_assets = false;
         let mut any_remote = false;
+        let mut any_project_remote = false;
         let mut any_reserved = false;
 
         if let Err(err) = validate_gpu_partition(
@@ -1903,6 +1904,7 @@ impl HybridEngineCoordinator {
                 policy.resolve_stage_target(&stage.stage_id, &norm_kind, stage.target_override);
             if resolved_target.is_remote() {
                 any_remote = true;
+                any_project_remote |= resolved_target != EngineTarget::PcssRunner;
                 unpriced_assets |= !stage.input_asset_sha256s.is_empty();
             }
             if resolved_target == EngineTarget::PcssReserved {
@@ -1994,7 +1996,7 @@ impl HybridEngineCoordinator {
                     .to_string(),
             );
         }
-        if any_remote && policy.pcss_defaults.project_id.is_none_or(|id| id == 0) {
+        if any_project_remote && policy.pcss_defaults.project_id.is_none_or(|id| id == 0) {
             blockers.push("Choose a MicroLab project before computing.".into());
         }
         if any_reserved && active_reservation.is_none() {
@@ -2137,7 +2139,7 @@ impl HybridEngineCoordinator {
         let mut ids = HashSet::new();
         let mut resolved_stages = Vec::with_capacity(req.stages.len());
         let mut stage_execs = Vec::with_capacity(req.stages.len());
-        let mut any_remote = false;
+        let mut any_project_remote = false;
         let mut any_reserved = false;
 
         let scoped = policy.for_workspace(req.workspace_project_id.as_deref());
@@ -2175,8 +2177,8 @@ impl HybridEngineCoordinator {
                     "Only a supported on-demand sweep may have shards.".into(),
                 ));
             }
-            if resolved_target.is_remote() {
-                any_remote = true;
+            if resolved_target.is_remote() && resolved_target != EngineTarget::PcssRunner {
+                any_project_remote = true;
             }
             if resolved_target == EngineTarget::PcssReserved {
                 any_reserved = true;
@@ -2253,7 +2255,7 @@ impl HybridEngineCoordinator {
             });
         }
 
-        if any_remote && project_id.is_none_or(|id| id == 0) {
+        if any_project_remote && project_id.is_none_or(|id| id == 0) {
             return Err(bad_request(
                 "remote_engine_project_required",
                 "Choose a MicroLab project before computing.".into(),

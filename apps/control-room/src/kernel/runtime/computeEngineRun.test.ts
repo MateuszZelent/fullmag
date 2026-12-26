@@ -91,6 +91,19 @@ describe("Compute Engine command dispatch", () => {
     expect(submit).not.toHaveBeenCalled();
   });
 
+  it("runs a shared allocation without a PCSS project", async () => {
+    const { context, createRun, state, policy: globalPolicy } = fixture();
+    const shared = { ...setStudyRouting(globalPolicy, "pcss", "pcss_runner", [], sessionId),
+      runner_id: "runner-personal", pcss_defaults: { ...globalPolicy.pcss_defaults, project_id: undefined } };
+    state.mockResolvedValue({ policy: globalPolicy, session_policies: { [sessionId]: shared },
+      auth_preflight: { signed_in: true }, reservations: [], runs: [] });
+    expect(await routeStudyCompute(context, input)).toMatchObject({ status: "completed" });
+    const payload = createRun.mock.calls[0][1];
+    expect(payload).not.toHaveProperty("project_id");
+    expect(payload).not.toHaveProperty("reservation_id");
+    expect(payload.expected_policy).toEqual(shared);
+  });
+
   it("routes a session policy to its attached shared runner without creating a reservation", async () => {
     const { context, createRun, state, policy: globalPolicy } = fixture();
     const shared = {

@@ -36,6 +36,16 @@ function memoryStorage() {
 }
 
 describe("MicroLab runner reservation persistence", () => {
+  it("preserves a personal reservation with a null project and rejects invalid IDs", () => {
+    const storage = memoryStorage();
+    const personal = { ...request, project_id: null };
+    expect(writePendingRunnerReservation(21, personal, storage, 100)).toBe(true);
+    expect(readPendingRunnerReservation(21, storage)?.request).toEqual(personal);
+    for (const project_id of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(writePendingRunnerReservation(21, { ...request, project_id }, storage, 100)).toBe(false);
+    }
+  });
+
   it("keeps the exact idempotent request across reloads, scoped to the account", () => {
     const storage = memoryStorage();
     expect(writePendingRunnerReservation(21, request, storage, 100)).toBe(true);
