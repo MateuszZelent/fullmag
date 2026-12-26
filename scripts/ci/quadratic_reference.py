@@ -50,7 +50,7 @@ def _ball():
     return points, cells, len(magnetic), controls
 
 
-def _shell():
+def _shell(*, refined=False):
     # Explicit air on both sides, a 30 nm wall and a 60 nm axial length.
     def cartesian(q):
         r, theta, z = q.T
@@ -58,6 +58,11 @@ def _shell():
 
     axes = ([65., 125., 155., 220.], np.deg2rad([-45, -22.5, -7.5, 7.5, 22.5, 45]),
             [-94., -30., 30., 94.])
+    if refined:
+        # Keep the exterior and metal surfaces, change only the subdivisions.
+        axes = ([65., 125., 140., 155., 220.],
+                np.deg2rad([-45., -22.5, -11.25, 0., 11.25, 22.5, 45.]),
+                [-94., -30., -15., 0., 15., 30., 94.])
     q = np.array(list(product(*axes)))
     lengths = tuple(map(len, axes))
     magnetic, air = [], []
@@ -65,14 +70,14 @@ def _shell():
         for perm in permutations(range(3)):
             shift = np.vstack((np.zeros((1, 3), int), np.eye(3, dtype=int)[list(perm)].cumsum(0)))
             tet = np.ravel_multi_index((start + shift).T, lengths)
-            metal = start[0] == start[2] == 1 and start[1] in (1, 2, 3)
+            metal = all(0 < i < n-2 for i, n in zip(start, lengths))
             (magnetic if metal else air).append(tet)
     return (cartesian(q), magnetic + air, len(magnetic),
             lambda edges: cartesian(q[edges].mean(axis=1)))
 
 
 def grid(case):
-    points, cells, count, controls = {"ball": _ball, "shell": _shell}[case]()
+    points, cells, count, controls = {"ball": _ball, "shell": _shell, "refined": lambda: _shell(refined=True)}[case]()
     cells = np.array(cells)
     neg = np.linalg.det(points[cells[:, 1:]] - points[cells[:, 0, None]]) < 0
     cells[neg] = cells[neg][:, [0, 2, 1, 3]]
@@ -201,7 +206,7 @@ def integrate(case, order, n, flatK=False, flatG=False, custom=None):
 
 
 def B0(case):
-    a = {"ball": 0., "shell": np.pi / 4}[case]
+    a = {"ball": 0., "shell": np.pi / 4, "refined": np.pi / 4}[case]
     return amp * np.array([np.cos(a), np.sin(a), 0.])
 
 

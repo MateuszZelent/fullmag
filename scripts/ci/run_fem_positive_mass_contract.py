@@ -524,7 +524,7 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
     "schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_contract.v1",
     "preflight_schema": "fullmag.ci.fem.accepted_control_checkpoint_cpu_preflight.v1",
     "qualification_scope": "mfem_cpu_llg_accepted_controller_checkpoint_relaxation_and_curved_rf_source_contract_only",
-    "quadratic_fixtures": ("ball_p1", "ball_p2", "shell_p1", "shell_p2", "shell_p2_two_level", "shell_p2_poisson", "shell_p2_ras"),
+    "quadratic_fixtures": ("ball_p1", "ball_p2", "shell_p1", "shell_p2", "shell_p2_two_level", "shell_p2_poisson", "shell_p2_ras", "refined_p2_ras"),
     "tests": [{
         "name": "fem_accepted_control_checkpoint_cpu",
         "source_suffix": "backends/fem/tests/llg_time_domain_qualification.cpp",

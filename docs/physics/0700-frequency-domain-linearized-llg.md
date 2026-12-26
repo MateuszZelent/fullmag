@@ -1480,6 +1480,21 @@ $10^{-5}$ w co najwyżej 30 iteracjach przy pomiarze czasu, szczytu
 pamięci oraz liczby wywołań Poissona. Jest to cel eksperymentu.
 Mały test powłoki nie rozstrzyga wyników na pełnej strukturze.
 
+W drugiej próbie tej samej powłoki dzielimy grubość 30 nm na dwie
+części, kąt 45° na cztery części i długość 60 nm na cztery części.
+Każdy z 32 bloków Ni ma sześć czworościanów Q2. Po dodaniu powietrza
+otrzymujemy 864 czworościany. Pozostaje 75 aktywnych wierzchołków,
+330 krawędzi i 847 swobodnych współczynników potencjału. Próba P2
+z RAS musi użyć dwóch podobszarów przy limicie 400 współczynników
+magnetycznych w rdzeniu. Żaden lokalny układ nie może objąć wszystkich
+1657 niewiadomych. Stosujemy ten sam skrypt wymuszenia oraz te same progi
+równowagi, energii, wag, zespolonego wektora i czterech reszt względnych,
+co w pierwszej próbie. Porównujemy z niezależnym rozwiązaniem bezpośrednim
+dla zagęszczonej siatki i jej własnego stanu końcowego. Brak podziału lub
+odczyt danych z siatki 63 współczynników ma spowodować odmowę.
+Odróżniamy to sprawdzenie składania korekcji od pomiaru na wycinku
+1200 nm.
+
 #### Pamięć GMRES z prawostronną korekcją P2 na CPU
 
 Dla $N$ aktywnych współczynników magnetycznych i długości restartu

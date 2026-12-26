@@ -58,30 +58,39 @@ def check_auto(data):
     return check_applied(data)
 
 
-def check_two_level(data, *, coupled=False, ras=False):
+def check_two_level(data, *, coupled=False, ras=False, refined=False):
+    # Independent counts from the tensor grid, including the free air vertices.
+    vertices, edges, free, parts = (75, 330, 847, 2) if refined else (16, 47, 225, 1)
+    if refined and not (coupled and ras):
+        raise ValueError("The refined sector checks the overlapping Schwarz correction")
     request = "bernstein_poisson_ras" if ras else "bernstein_poisson" if coupled else "bernstein_two_level"
     applied = request + "_right" if coupled else "bernstein_p2_p1_gs_right"
     if not ras and any(key.startswith("bernstein_ras_") for key in data):
         raise ValueError("Unexpected restricted Schwarz diagnostics")
-    if ras and (not coupled or positive_count(data, "bernstein_ras_parts") != 1
-                or positive_count(data, "bernstein_ras_max_dofs") != 351
-                or positive_count(data, "bernstein_ras_cached_parts") != 1
+    if ras:
+        size = positive_count(data, "bernstein_ras_max_dofs")
+        # A 63-site patch covers the full system. Neither half of the 405-site
+        # model may contain all mixed unknowns, even with its overlap.
+        if not (405 < size < 1657 if refined else size == 351):
+            raise ValueError("Wrong restricted Schwarz local system size")
+    if ras and (not coupled or positive_count(data, "bernstein_ras_parts") != parts
+                or positive_count(data, "bernstein_ras_cached_parts") != parts
                 or type(data.get("bernstein_ras_refactor_count")) is not int
                 or data["bernstein_ras_refactor_count"] != 0
                 or not positive_count(data, "bernstein_poisson_workspace_bytes")
                 <= positive_count(data, "bernstein_ras_peak_estimate_bytes") <= (5 << 30)):
-        raise ValueError("Wrong restricted Schwarz subdomain or memory report for the 63-site shell")
-    if coupled and (positive_count(data, "bernstein_poisson_free_dofs") != 225
-                    or positive_count(data, "bernstein_poisson_coarse_dofs") != 16
+        raise ValueError("Wrong restricted Schwarz subdomain or memory report for the shell")
+    if coupled and (positive_count(data, "bernstein_poisson_free_dofs") != free
+                    or positive_count(data, "bernstein_poisson_coarse_dofs") != vertices
                     or positive_count(data, "bernstein_poisson_workspace_bytes") > (5 << 30)):
         raise ValueError("Missing or stale mixed Poisson spaces or workspace")
     if (data["requested_solver_preconditioner"] != request
             or data["resolved_solver_preconditioner"] != applied
             or data.get("krylov_preconditioner_kind") != applied
             or data["preconditioning_side"] != "right"
-            or positive_count(data, "bernstein_coarse_vertices") != 16
-            or positive_count(data, "bernstein_active_edges") != 47):
-        raise ValueError("Missing or stale two-level execution evidence for the 63-dof shell")
+            or positive_count(data, "bernstein_coarse_vertices") != vertices
+            or positive_count(data, "bernstein_active_edges") != edges):
+        raise ValueError("Missing or stale two-level execution evidence for the shell")
     return check_applied(data)
 
 
@@ -190,7 +199,8 @@ def run_case(cli, output, case, order, two_level, coupled, *, ras, answer):
         raise ValueError(answer["solver_error"])
     data = answer["solver"]
     answer["preconditioner_applications"] = (
-        check_two_level(data, coupled=coupled, ras=ras) if two_level or coupled else check_auto(data))
+        check_two_level(data, coupled=coupled, ras=ras, refined=case == "refined")
+        if two_level or coupled else check_auto(data))
     if coupled:
         answer["mixed_workspace_bytes"] = data["bernstein_poisson_workspace_bytes"]
     checks = validate_native(root, case, order)
@@ -214,14 +224,14 @@ def main():
     for case, order, suffix in (
         ("shell", 1, ""), ("shell", 2, ""), ("shell", 2, "_two_level"), ("shell", 2, "_poisson"),
         ("shell", 2, "_ras"),
-        ("ball", 1, ""), ("ball", 2, ""),
+        ("ball", 1, ""), ("ball", 2, ""), ("refined", 2, "_ras"),
     ):
         name = f"{case}_p{order}" + suffix
         result = details[name] = {}
         try:
             run_case(args.cli, args.output, case, order, suffix == "_two_level",
                      suffix in ("_poisson", "_ras"), ras=suffix == "_ras", answer=result)
-            if suffix and "checks" in details.get("shell_p2", {}):
+            if case == "shell" and suffix and "checks" in details.get("shell_p2", {}):
                 baseline = details["shell_p2"]["checks"]
                 for key in ("topology_fingerprint", "p2_map_sha256", "m_sha256"):
                     if baseline[key] != result["checks"][key]:

@@ -407,7 +407,7 @@ def verify_handoff(preflight, plan):
 def validate_native(path, case, order):
     """Return scalar evidence or raise on any missing or inconsistent observation."""
     check(__debug__, "run without -O so reference assertions are enabled")
-    check(case in ("ball", "shell") and type(order) is int and order in (1, 2), "case/order")
+    check(case in ("ball", "shell", "refined") and type(order) is int and order in (1, 2), "case/order")
     bundle = Path(path)
     run = read(bundle / "fullmag-run.json")
     fields(run, "run", schema="fullmag.run_manifest.v1", status="completed", exit_code=0)
@@ -512,7 +512,7 @@ def validate_native(path, case, order):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    parser.add_argument("--case", required=True, choices=["ball", "shell"])
+    parser.add_argument("--case", required=True, choices=["ball", "shell", "refined"])
     parser.add_argument("--order", type=int, required=True, choices=[1, 2])
     args = parser.parse_args()
     try:

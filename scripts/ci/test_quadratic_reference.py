@@ -58,6 +58,21 @@ class QuadraticReferenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare(Path(name), "shell", 1, two_level=True)
 
+    def test_refined_shell_requires_more_than_one_ras_core(self):
+        x, t, nt, _ = ref.grid("refined")
+        exterior, interface = ref.surfaces(t, nt)
+        self.assertEqual((len(t), nt, len(x)), (864, 192, 1521))
+        self.assertEqual((len(np.unique(t[:nt, :4])), len(np.unique(t[:nt]))), (75, 405))
+        self.assertEqual((len(exterior), len(interface)), (336, 128))
+        np.testing.assert_array_equal(ref.B0("refined"), ref.B0("shell"))
+        with tempfile.TemporaryDirectory() as name:
+            script, evidence = prepare(Path(name), "refined", 2, coupled=True, ras=True)
+            self.assertIn('solver_preconditioner="bernstein_poisson_ras"', script.read_text())
+            self.assertEqual(evidence["magnetic_cells"], 192)
+            # Same sector, with smaller boundary interpolation error.
+            volume = np.pi / 8 * (155**2 - 125**2) * 60e-27
+            self.assertLess(abs(evidence["magnetic_volume_m3"] / volume - 1), 5e-6)
+
     def test_execution_receipt_cannot_claim_a_different_or_unused_coarse_operator(self):
         from run_quadratic_response import check_two_level
         record = dict(
@@ -94,6 +109,15 @@ class QuadraticReferenceTests(unittest.TestCase):
                    bernstein_ras_cached_parts=1, bernstein_ras_refactor_count=0,
                    bernstein_ras_peak_estimate_bytes=65536)
         self.assertEqual(check_two_level(ras, coupled=True, ras=True), 7)
+        refined = dict(ras, bernstein_poisson_free_dofs=847, bernstein_poisson_coarse_dofs=75,
+                       bernstein_coarse_vertices=75, bernstein_active_edges=330,
+                       bernstein_ras_parts=2, bernstein_ras_cached_parts=2,
+                       bernstein_ras_max_dofs=1240)
+        self.assertEqual(check_two_level(refined, coupled=True, ras=True, refined=True), 7)
+        for record in (ras, dict(refined, bernstein_ras_max_dofs=1657),
+                       dict(refined, bernstein_ras_parts=1), dict(refined, bernstein_poisson_free_dofs=225)):
+            with self.assertRaises(ValueError):
+                check_two_level(record, coupled=True, ras=True, refined=True)
         for key, wrong in (("bernstein_ras_parts", True), ("bernstein_ras_max_dofs", 350),
                            ("bernstein_ras_max_dofs", 352),
                            ("bernstein_ras_cached_parts", True), ("bernstein_ras_cached_parts", 0),
@@ -229,7 +253,8 @@ class QuadraticReferenceTests(unittest.TestCase):
                 runner.main()
             wave.assert_not_called()
             cases = json.loads((output / "comparison.json").read_text())
-            self.assertEqual(len(cases), 7)
+            self.assertEqual(len(cases), 8)
+            self.assertEqual(cases["refined_p2_ras"]["requested_preconditioner"], "bernstein_poisson_ras")
             self.assertEqual(cases["shell_p2_ras"]["requested_preconditioner"], "bernstein_poisson_ras")
             for record in cases.values():
                 self.assertIn("failure", record)
