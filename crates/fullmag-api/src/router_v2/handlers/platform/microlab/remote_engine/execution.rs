@@ -269,7 +269,7 @@ pub(super) async fn local(
     }
     let previous = handoff(entry, stage).await?;
     let attempt = directory.join(Uuid::new_v4().simple().to_string());
-    write_confined_output_atomic(&attempt, "stage.py", stage.script_source.as_bytes())
+    write_result_atomic(&attempt, "stage.py", stage.script_source.as_bytes())
         .map_err(io_error)?;
     let cli = std::env::current_exe()
         .map_err(io_error)?

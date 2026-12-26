@@ -4,9 +4,11 @@ import { Clock3, Cpu, Gpu, HardDrive, Repeat2, Zap } from "lucide-react";
 import { useId } from "react";
 
 import type { PcssEngineDefaults } from "@/kernel/api/apiTypes";
-import { describeRunnerPartition, type RunnerSummary } from "@/kernel/api/microLabRunners";
+import { describeRunnerPartition, runnerImageIdentity, type RunnerSummary } from "@/kernel/api/microLabRunners";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
 import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups";
+import { RunnerImageIdentity } from "@/shared/compute/RunnerImageIdentity";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 import { Button } from "@/shared/ui/Button";
 
 import {
@@ -30,6 +32,7 @@ interface Props {
   runnerError?: string | null;
   refreshRunners?: () => void;
   openMicroLab?: () => void;
+  hasMatchingReservation?: boolean;
 }
 
 function runnerPartitionLabel(runner: RunnerSummary): string {
@@ -54,13 +57,16 @@ function runnerRemainingLabel(seconds: number | null | undefined): string | null
 export function ComputeAllocation({
   data, catalog, target, change, runners = [], selectedRunner,
   selectedRunnerId = "", selectRunner, runnerLoading = false,
-  runnerError, refreshRunners, openMicroLab, loadOlderRunners,
+  runnerError, refreshRunners, openMicroLab, loadOlderRunners, hasMatchingReservation = false,
 }: Props) {
   const id = useId();
   const reserved = target === "pcss_reserved";
   const shared = target === "pcss_runner";
   const gpu = data.partition === "proxima";
   const options = RESERVED_DURATION_PRESETS;
+  const selectedImage = selectedRunner
+    ? runnerImageIdentity({ release: selectedRunner.release, sif_sha256: selectedRunner.sif_sha256 })
+    : null;
   return (
     <section className="fm-ce__allocation" aria-label="PCSS resources">
       {!shared && <div className="fm-ce__grid">
@@ -130,6 +136,7 @@ export function ComputeAllocation({
             <div className="fm-ce__runner-summary" role="status">
               <strong>{selectedRunner.name} · task {selectedRunner.task_id}</strong>
               <p>Project {selectedRunner.project_id} · {runnerPartitionLabel(selectedRunner)} · {selectedRunner.configuration.num_cpus} CPU · {selectedRunner.configuration.memory_gb} GB · {selectedRunner.configuration.time_limit}</p>
+              <RunnerImageIdentity compact image={selectedImage} />
               <p>{runnerProgress(selectedRunner)} · {selectedRunner.ready_count} waiting · {selectedRunner.staging_count} preparing · {selectedRunner.pending_deliveries} {selectedRunner.pending_deliveries === 1 ? "result" : "results"} to collect{runnerRemainingLabel(selectedRunner.remaining_seconds) ? ` · ${runnerRemainingLabel(selectedRunner.remaining_seconds)}` : ""}</p>
               <RunnerCapabilityGroups
                 lanes={selectedRunner.lanes}
@@ -160,11 +167,11 @@ export function ComputeAllocation({
       )}
       {!shared && <div className="fm-ce__grid fm-ce__resources">
         <label className="fm-ce__field">CPU cores
-          <input type="number" min={4} max={128} required value={data.num_cpus || ""}
+          <input type="number" min={hasMatchingReservation ? Math.min(data.num_cpus, PCSS_MINIMUM_NUM_CPUS) : PCSS_MINIMUM_NUM_CPUS} max={128} required value={data.num_cpus || ""}
             onChange={e => change({ num_cpus: e.currentTarget.valueAsNumber })} />
         </label>
         <label className="fm-ce__field">Memory (GB)
-          <input type="number" min={1} max={1024} required value={data.memory_gb || ""}
+          <input type="number" min={hasMatchingReservation ? Math.min(data.memory_gb, PCSS_MINIMUM_MEMORY_GB) : PCSS_MINIMUM_MEMORY_GB} max={1024} required value={data.memory_gb || ""}
             onChange={e => change({ memory_gb: e.currentTarget.valueAsNumber })} />
         </label>
         <label className="fm-ce__field">{reserved ? "Reservation" : "Time limit"}

@@ -32,9 +32,7 @@ function pilot({ page, origin, project, offline }) {
     const tab = page.getByRole("tab", { name: /Shared runners/i });
     if (!await tab.isVisible()) await page.getByText("MicroLab", { exact: true }).first().click();
     await tab.click({ timeout: 45_000 });
-    const form = page.locator(".fm-runner-form");
-    await form.waitFor({ timeout: 45_000 });
-    return form;
+    await page.locator(".fm-runner-panel").waitFor({ timeout: 45_000 });
   };
   const slot = async (id) => {
     const tab = page.locator(`[data-tab-kind=session][data-session-id="${id}"]`);
@@ -83,7 +81,10 @@ export async function queueTwo(fixture, scenes, record) {
   assert.equal((await ctx.sessions()).length, 0, "use a fresh backend");
   await page.goto(origin + home, { waitUntil: "domcontentloaded", timeout: 120_000 });
   await page.getByRole("tab", { name: /Shared runners/i }).waitFor({ timeout: 60_000 });
-  const form = await ctx.runners();
+  await ctx.runners();
+  await button(page, "Reserve a runner").click();
+  const form = page.locator(".fm-runner-form");
+  await form.waitFor({ timeout: 45_000 });
   const projectPicker = form.locator(".fm-ml-project");
   await projectPicker.press(project.name[0]);
   const search = page.getByPlaceholder("Project name or ID…");
@@ -92,10 +93,16 @@ export async function queueTwo(fixture, scenes, record) {
   await search.fill(project.name);
   await page.getByRole("option").filter({ hasText: project.name }).click();
   await form.getByRole("radio", { name: /Standard CPU/i }).click();
-  const values = { "runner-name": "Shared FDM CPU", "num-cpus": "5", "memory-gb": "24", "time-limit": "00:30:00", "idle-seconds": "900" };
+  const values = { "runner-name": "Shared FDM CPU", "num-cpus": "10", "memory-gb": "24", "time-limit": "00:30:00", "idle-seconds": "900" };
   for (const [name, value] of Object.entries(values)) await form.locator(`[name="${name}"]`).fill(value);
   await button(form, "Check availability").click();
   await form.getByText("Ready to reserve", { exact: true }).waitFor();
+  const image = form.locator("details.fm-runner-image");
+  if (!(await image.evaluate(el => el.open))) await image.locator("summary").click();
+  const shownRelease = (await image.locator("summary code").innerText()).trim();
+  const shownDigest = (await image.locator(".fm-runner-image__digest code").innerText()).trim();
+  assert.match(shownRelease, /^[a-f0-9]{12}-[a-f0-9]{20}$/);
+  assert.match(shownDigest, /^[a-f0-9]{64}$/);
   await snapshot("reserve");
   const response = page.waitForResponse(r => r.url() === origin + root && r.request().method() === "POST");
   await button(form, "Reserve runner").click();
@@ -104,13 +111,20 @@ export async function queueTwo(fixture, scenes, record) {
   const payload = reservation.request().postDataJSON();
   assert.equal(payload.project_id, project.id);
   assert.equal(payload.partition, "standard");
+  assert.equal(payload.num_cpus, 10);
+  assert.equal(payload.memory_gb, 24);
+  assert.equal(payload.expected_release, shownRelease);
+  assert.equal(payload.expected_sif_sha256, shownDigest);
   assert.match(payload.request_id, /^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/i);
   const { runner_id: runner, task_id: task } = await reservation.json();
   assert(runner && task);
   const receipt = { runner, task, ids: [] };
   await record(receipt);
   await page.locator("#runner-" + runner).waitFor();
-  assert.equal((await readRunner(runner)).task_id, task);
+  const reserved = await readRunner(runner);
+  assert.equal(reserved.task_id, task);
+  assert.equal(reserved.release, shownRelease);
+  assert.equal(reserved.sif_sha256, shownDigest);
   await snapshot("reserved");
 
   // Create only the two input scenes through the local fixture API. All

@@ -1,7 +1,10 @@
 //! Public local bridge. Only the coordinator controls individual executions.
 //! Deserialize replies into projections to keep node paths, bearer credentials
 //! and future private fields out of browser responses.
-use super::super::{no_store, queue::Partition, session_handle, MicroLabSessions};
+use super::super::{
+    no_store, pools::meets_pcss_resource_minimum, queue::Partition, session_handle,
+    MicroLabSessions,
+};
 use super::{invalid_reply, Client};
 use crate::{error::ApiError, server_mode::ServerDeploymentMode};
 use axum::{
@@ -93,6 +96,8 @@ struct RunnerReadiness {
     project_id: i64,
     partition: Partition,
     can_reserve: bool,
+    release: Option<String>,
+    sif_sha256: Option<String>,
     existing_runner_id: Option<String>,
     reasons: Vec<String>,
     lanes: Vec<String>,
@@ -110,6 +115,62 @@ struct RunnerReserve {
     memory_gb: u32,
     time_limit: String,
     idle_seconds: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_release: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_sif_sha256: Option<String>,
+}
+
+fn valid_image(release: &str, digest: &str) -> bool {
+    let lowercase_hex = |s: &str| {
+        s.bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+    };
+    release.split_once('-').is_some_and(|(commit, build)| {
+        commit.len() == 12 && build.len() == 20 && lowercase_hex(commit) && lowercase_hex(build)
+    }) && digest.len() == 64
+        && lowercase_hex(digest)
+}
+
+impl RunnerReadiness {
+    fn has_valid_image(&self) -> bool {
+        match (self.release.as_deref(), self.sif_sha256.as_deref()) {
+            (Some(release), Some(digest)) => valid_image(release, digest),
+            (None, None) => !self.can_reserve,
+            _ => false,
+        }
+    }
+}
+
+impl RunnerReserve {
+    fn request(&self) -> Result<Value, ApiError> {
+        let mut payload = json!(self);
+        match (
+            self.expected_release.as_deref(),
+            self.expected_sif_sha256.as_deref(),
+        ) {
+            (Some(release), Some(digest)) if valid_image(release, digest) => {
+                if !meets_pcss_resource_minimum(self.num_cpus, self.memory_gb) {
+                    return Err(ApiError::with_status_and_code(
+                        StatusCode::BAD_REQUEST,
+                        "runner_invalid_resources",
+                        "New shared runner reservations require at least 10 CPUs and 24 GB of memory.",
+                    ));
+                }
+            }
+            // Recover an uncertain submission saved by an older client. An
+            // unpinned request must never create a new allocation.
+            (None, None) => payload["replay_only"] = json!(true),
+            _ => {
+                return Err(ApiError::with_status_and_code(
+                    StatusCode::BAD_REQUEST,
+                    "runner_invalid_image",
+                    "Check the image release and SHA-256 before reserving a runner.",
+                ))
+            }
+        }
+        Ok(payload)
+    }
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -272,7 +333,7 @@ async fn list(
 #[utoipa::path(get, path="/v2/platform/microlab/runners/readiness", tag="platform",
     operation_id="platform_get_microlab_runner_readiness",
     params(("x-fullmag-microlab-session" = String, Header), ("project_id" = i64, Query), ("partition" = Partition, Query)),
-    responses((status=200, description="Availability and qualified solver lanes", body=RunnerReadiness)))]
+    responses((status=200, description="Availability, qualified solver lanes and the selected image release and SHA-256", body=RunnerReadiness)))]
 async fn readiness(
     Extension(sessions): Extension<Arc<MicroLabSessions>>,
     headers: HeaderMap,
@@ -288,6 +349,7 @@ async fn readiness(
     if data.protocol != 2
         || data.project_id != scope.project_id
         || data.partition != scope.partition
+        || !data.has_valid_image()
     {
         return Err(invalid_reply());
     }
@@ -303,7 +365,7 @@ async fn reserve(
     headers: HeaderMap,
     Json(body): Json<RunnerReserve>,
 ) -> Result<Json<RunnerReceipt>, ApiError> {
-    let data: RunnerReceipt = send(&sessions, &headers, "", Some(json!(body))).await?;
+    let data: RunnerReceipt = send(&sessions, &headers, "", Some(body.request()?)).await?;
     if data.runner_id.is_nil() || data.task_id <= 0 {
         return Err(invalid_reply());
     }
@@ -379,4 +441,91 @@ async fn control(
         return Err(invalid_reply());
     }
     Ok(Json(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RELEASE: &str = "0123456789ab-0123456789abcdef0123";
+
+    #[test]
+    fn readiness_cannot_offer_an_unidentified_image() {
+        let mut reply: RunnerReadiness = serde_json::from_value(json!({
+            "protocol":2,"project_id":26,"partition":"standard",
+            "can_reserve":true,"reasons":[],"lanes":["fdm:double"]
+        }))
+        .unwrap();
+        assert!(!reply.has_valid_image());
+        reply.can_reserve = false;
+        assert!(reply.has_valid_image());
+        reply.release = Some(RELEASE.into());
+        assert!(!reply.has_valid_image());
+        reply.sif_sha256 = Some("b".repeat(64));
+        reply.can_reserve = true;
+        assert!(reply.has_valid_image());
+        assert_eq!(json!(reply)["release"], RELEASE);
+        for bad in [
+            "",
+            "BAD",
+            "abcdef012345-0123456789abcdef0123/other",
+            "0123456789ab-0123456789abcdef012G",
+        ] {
+            assert!(!valid_image(bad, &"1".repeat(64)));
+        }
+        for bad in [
+            "0".repeat(63),
+            "0".repeat(65),
+            "A".repeat(64),
+            "z".repeat(64),
+        ] {
+            assert!(!valid_image(RELEASE, &bad));
+        }
+    }
+
+    #[test]
+    fn reservation_is_bound_to_the_image_checked_by_the_user() {
+        let mut request = json!({
+            "request_id":Uuid::new_v4().to_string(),"project_id":26,"partition":"standard",
+            "name":"Test","num_cpus":4,"memory_gb":8,"time_limit":"00:30:00","idle_seconds":300
+        });
+        let legacy: RunnerReserve = serde_json::from_value(request.clone()).unwrap();
+        let recovered = legacy.request().unwrap();
+        assert_eq!(recovered["replay_only"], true);
+        assert!(recovered.get("expected_release").is_none());
+        request["expected_release"] = json!(RELEASE);
+        assert!(serde_json::from_value::<RunnerReserve>(request.clone())
+            .unwrap()
+            .request()
+            .is_err());
+        request["expected_sif_sha256"] = json!("f".repeat(64));
+        let parsed: RunnerReserve = serde_json::from_value(request.clone()).unwrap();
+        assert!(
+            parsed.request().is_err(),
+            "pinned new reservations must meet the resource floor"
+        );
+        request["num_cpus"] = json!(9);
+        request["memory_gb"] = json!(24);
+        assert!(serde_json::from_value::<RunnerReserve>(request.clone())
+            .unwrap()
+            .request()
+            .is_err());
+        request["num_cpus"] = json!(10);
+        request["memory_gb"] = json!(23);
+        assert!(serde_json::from_value::<RunnerReserve>(request.clone())
+            .unwrap()
+            .request()
+            .is_err());
+        request["num_cpus"] = json!(10);
+        request["memory_gb"] = json!(24);
+        let parsed: RunnerReserve = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(parsed.request().unwrap(), request);
+        request["expected_sif_sha256"] = json!("invalid");
+        assert!(serde_json::from_value::<RunnerReserve>(request.clone())
+            .unwrap()
+            .request()
+            .is_err());
+        request["sif_path"] = json!("untrusted");
+        assert!(serde_json::from_value::<RunnerReserve>(request).is_err());
+    }
 }

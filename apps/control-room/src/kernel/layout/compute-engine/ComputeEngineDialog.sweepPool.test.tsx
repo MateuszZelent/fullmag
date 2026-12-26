@@ -271,7 +271,7 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
     document.body.innerHTML = "";
   });
 
-  function setupEngine() {
+  function setupEngine(resources: { readonly numCpus?: number; readonly memoryGb?: number } = {}) {
     mockRunners.mockReturnValue({
       items: [],
       details: {},
@@ -296,8 +296,8 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
         project_id: 8,
         partition: "proxima" as const,
         requested_device: "gpu" as const,
-        num_cpus: 8,
-        memory_gb: 32,
+        num_cpus: resources.numCpus ?? 8,
+        memory_gb: resources.memoryGb ?? 32,
         per_compute_time_limit: "02:00:00",
         pool_max_workers: 20,
       },
@@ -332,6 +332,23 @@ describe("ComputeEngineDialog parametric study sweep PCSS pool integration", () 
       },
     });
   }
+
+  it("raises saved defaults to the Fullmag minimum for new sweep allocations", async () => {
+    activeScene = makeSweepScene({ policyKind: "independent", count: 4, maxWorkers: 2 });
+    setupEngine({ numCpus: 8, memoryGb: 16 });
+    await mountDialog();
+
+    const cpuInput = document.querySelector<HTMLInputElement>('input[aria-label="Sweep CPUs per worker"]')!;
+    const ramInput = document.querySelector<HTMLInputElement>('input[aria-label="Sweep RAM per worker"]')!;
+    expect(cpuInput).toMatchObject({ value: "10", min: "10" });
+    expect(ramInput).toMatchObject({ value: "24", min: "24" });
+
+    await act(async () => findButtonByText("Run Pilot (#0)").click());
+    expect(mockLaunchStudySweep).toHaveBeenCalledWith(expect.objectContaining({
+      num_cpus: 10,
+      memory_gb: 24,
+    }));
+  });
 
   async function mountDialog() {
     container = document.createElement("div");

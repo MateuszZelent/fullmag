@@ -44868,6 +44868,18 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "release": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sif_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -44900,6 +44912,18 @@
       "RunnerReserve": {
         "additionalProperties": false,
         "properties": {
+          "expected_release": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_sif_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "idle_seconds": {
             "format": "int32",
             "minimum": 0,
@@ -79067,7 +79091,7 @@
                 }
               }
             },
-            "description": "Availability and qualified solver lanes"
+            "description": "Availability, qualified solver lanes and the selected image release and SHA-256"
           },
           "401": {
             "content": {

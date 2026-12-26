@@ -106,7 +106,9 @@ describe("ComputeEngineDialog", () => {
       profile: "fullmag", cluster: "pcss",
       configuration: { partition: "standard", num_cpus: 8, memory_gb: 32,
         time_limit: "01:00:00", idle_seconds: 900 },
-      release: "fullmag-test", sif_sha256: "abc", lanes: ["fdm:double"],
+      release: "5024469635cc-23e0d22e34717700d49f",
+      sif_sha256: "cd8cda6cdcec029d071a920cfb0a3dc2dc2f82b436e251a7308f20ce9208c168",
+      lanes: ["fdm:double"],
       state: "running", task_status: "RUNNING", accepting: true, reason: null,
       submitted_at: "2026-12-17T12:00:00Z", queued_at: "2026-12-17T11:59:00Z",
       started_at: "2026-12-17T12:00:00Z", ended_at: null,
@@ -270,6 +272,67 @@ describe("ComputeEngineDialog", () => {
     }));
     expect(createReservation).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledWith(false);
+  });
+
+  it("enforces 10 CPU cores and 24 GB RAM for new PCSS allocations", async () => {
+    const { policy } = setup();
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: {
+      ...policy, pcss_defaults: { ...policy.pcss_defaults, project_id: 8 },
+    } });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+
+    const resources = document.querySelectorAll<HTMLInputElement>(".fm-ce__resources input[type=number]");
+    const [cpuInput, memoryInput] = resources;
+    expect(cpuInput).toMatchObject({ value: "10", min: "10" });
+    expect(memoryInput).toMatchObject({ value: "24", min: "24" });
+    const apply = [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .find(button => button.textContent?.startsWith("Apply"))!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+
+    await act(async () => {
+      setter.call(cpuInput, "9");
+      cpuInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(apply.disabled).toBe(true);
+    expect(document.body.textContent).toContain("at least 10 CPU cores");
+    await act(async () => {
+      setter.call(cpuInput, "10");
+      cpuInput.dispatchEvent(new Event("input", { bubbles: true }));
+      setter.call(memoryInput, "23");
+      memoryInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(apply.disabled).toBe(true);
+    expect(document.body.textContent).toContain("at least 24 GB RAM");
+  });
+
+  it("keeps a matching legacy reservation usable below the new minimum", async () => {
+    const { policy } = setup();
+    const oldPolicy = {
+      ...policy,
+      pcss_defaults: { ...policy.pcss_defaults, project_id: 8, num_cpus: 8, memory_gb: 16 },
+    };
+    mockRemoteEngine.mockReturnValue({ ...mockRemoteEngine(), policy: oldPolicy,
+      reservations: [{
+        ...oldPolicy.pcss_defaults,
+        reservation_id: "legacy-reservation",
+        status: "active",
+        attached_workspace_project_id: "session-1",
+        task_id: 101,
+        created_at_ms: 100,
+        expires_at_ms: null,
+      }],
+    });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    await act(async () => document.querySelectorAll<HTMLInputElement>(".fm-ce__allocation-toggle input")[1]!.click());
+
+    const [cpuInput, memoryInput] = document.querySelectorAll<HTMLInputElement>(".fm-ce__resources input[type=number]");
+    const apply = button("Apply");
+    expect(cpuInput).toMatchObject({ value: "8", min: "8" });
+    expect(memoryInput).toMatchObject({ value: "16", min: "16" });
+    expect(document.body.textContent).toContain("Using reservation #101");
+    expect(apply.disabled).toBe(false);
   });
 
   it("requires an explicit reservation action and submits a UUID only once", async () => {
@@ -448,6 +511,44 @@ describe("ComputeEngineDialog", () => {
     await act(async () => button("Apply").click());
     expect(updatePolicy).not.toHaveBeenCalled();
     expect(createReservation).not.toHaveBeenCalled();
+  });
+
+  it("shows the selected runner's exact shared image release and full SIF digest", async () => {
+    const runner = makeRunner();
+    setup({ runners: [runner] });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    const sharedTarget = [...document.querySelectorAll<HTMLLabelElement>(".fm-ce__toggle label")]
+      .find(label => label.textContent?.includes("Shared runner"))?.querySelector("input");
+    await act(async () => sharedTarget?.click());
+    const runnerSelect = document.querySelector<HTMLSelectElement>('select[name="shared-runner"]')!;
+    await act(async () => {
+      runnerSelect.value = runner.runner_id;
+      runnerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("Shared Engine image");
+    expect(document.body.textContent).toContain(runner.release);
+    expect(document.body.textContent).toContain(runner.sif_sha256);
+    expect(document.body.textContent).toContain("5024469635cc");
+    expect(button("Apply").disabled).toBe(false);
+  });
+
+  it("blocks attaching to a runner when MicroLab did not report its full image pin", async () => {
+    const { updatePolicy } = setup({ runners: [makeRunner({ sif_sha256: "broken" })] });
+    await mountDialog();
+    await act(async () => radio("pcss").click());
+    const sharedTarget = [...document.querySelectorAll<HTMLLabelElement>(".fm-ce__toggle label")]
+      .find(label => label.textContent?.includes("Shared runner"))?.querySelector("input");
+    await act(async () => sharedTarget?.click());
+    const runnerSelect = document.querySelector<HTMLSelectElement>('select[name="shared-runner"]')!;
+    await act(async () => {
+      runnerSelect.value = "runner-a";
+      runnerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("did not confirm the active Shared Engine release");
+    expect(button("Apply").disabled).toBe(true);
+    await act(async () => button("Apply").click());
+    expect(updatePolicy).not.toHaveBeenCalled();
   });
 
   it("offers continuation only for a completed run on this session and selected runner", async () => {

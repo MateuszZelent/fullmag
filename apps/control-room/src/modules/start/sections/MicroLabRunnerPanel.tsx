@@ -19,12 +19,15 @@ import { useSessionCollection } from "@/kernel/resources/useSessionCollection";
 import {
   describeRunnerPartition,
   isRunnerActive,
+  runnerImageIdentity,
   type RunnerReceipt,
   type RunnerSummary,
 } from "@/kernel/api/microLabRunners";
 import { isRunnerImageVerifying, type UseMicroLabRunnersResult } from "@/kernel/resources/useMicroLabRunners";
 import { MicroLabProjectPicker } from "@/kernel/remote/MicroLabProjectPicker";
 import { RunnerCapabilityGroups } from "@/shared/compute/RunnerCapabilityGroups";
+import { RunnerImageIdentity } from "@/shared/compute/RunnerImageIdentity";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui/AlertDialog";
 import { Badge } from "@/shared/ui/Badge";
 import { Button } from "@/shared/ui/Button";
@@ -158,6 +161,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     : null;
   const verifyingImage = checking && runners.readiness?.project_id === preferences.project &&
     runners.readiness?.partition === selectedPartition && isRunnerImageVerifying(runners.readiness);
+  const readyImage = runnerImageIdentity(runners.readiness);
   const readinessFresh = Boolean(
     readinessKey && checked?.key === readinessKey && nowMs - checked.at < 90_000 &&
     runners.readiness?.project_id === preferences.project &&
@@ -170,10 +174,10 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     project: !selectedProject && "Choose a project with an available Fullmag scratch directory.",
     partition: !selectedPartition && "Choose a partition reported by MicroLab.",
     name: !preferences.name.trim() && "Enter a name for this shared runner.",
-    cpus: (!Number.isInteger(preferences.cpus) || preferences.cpus < 4 || preferences.cpus > 128) &&
-      "Choose between 4 and 128 CPU cores.",
-    memoryGb: (!Number.isInteger(preferences.memoryGb) || preferences.memoryGb < 1 || preferences.memoryGb > 1024) &&
-      "Choose between 1 and 1024 GB of memory.",
+    cpus: (!Number.isInteger(preferences.cpus) || preferences.cpus < PCSS_MINIMUM_NUM_CPUS || preferences.cpus > 128) &&
+      `Choose between ${PCSS_MINIMUM_NUM_CPUS} and 128 CPU cores for a new Fullmag PCSS allocation.`,
+    memoryGb: (!Number.isInteger(preferences.memoryGb) || preferences.memoryGb < PCSS_MINIMUM_MEMORY_GB || preferences.memoryGb > 1024) &&
+      `Choose between ${PCSS_MINIMUM_MEMORY_GB} and 1024 GB RAM for a new Fullmag PCSS allocation.`,
     timeLimit: !parseTimeLimit(preferences.timeLimit) && "Use HH:MM:SS between 00:30:00 and 168:00:00.",
     idleSeconds: (!Number.isInteger(preferences.idleSeconds) || preferences.idleSeconds < 0 || preferences.idleSeconds > 604800) &&
       "Enter 0 to keep the runner until wall time ends, or 1 to 604800 seconds to release it when idle.",
@@ -244,7 +248,8 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
   async function reserve(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAttempted(true);
-    if (validation || !readinessFresh || !runners.readiness?.can_reserve ||
+    const image = runnerImageIdentity(runners.readiness);
+    if (validation || !readinessFresh || !runners.readiness?.can_reserve || !image ||
       runners.readiness.existing_runner_id || runners.submitting || runners.pendingReservation) return;
     const receipt = await runners.reserve({
       project_id: preferences.project!,
@@ -254,6 +259,8 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
       memory_gb: preferences.memoryGb,
       time_limit: preferences.timeLimit,
       idle_seconds: preferences.idleSeconds,
+      expected_release: image.release,
+      expected_sif_sha256: image.sif_sha256,
     });
     confirmReservation(receipt);
   }
@@ -355,11 +362,11 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                 <div className="fm-runner-form__resources">
                   <label className="fm-ml-field">
                     CPU cores
-                    <Input {...fieldStatus("cpus")} max={128} min={4} name="num-cpus" onChange={event => update({ cpus: event.target.valueAsNumber })} required type="number" value={Number.isNaN(preferences.cpus) ? "" : preferences.cpus} />
+                    <Input {...fieldStatus("cpus")} max={128} min={PCSS_MINIMUM_NUM_CPUS} name="num-cpus" onChange={event => update({ cpus: event.target.valueAsNumber })} required type="number" value={Number.isNaN(preferences.cpus) ? "" : preferences.cpus} />
                   </label>
                   <label className="fm-ml-field">
                     Memory (GB)
-                    <Input {...fieldStatus("memoryGb")} max={1024} min={1} name="memory-gb" onChange={event => update({ memoryGb: event.target.valueAsNumber })} required type="number" value={Number.isNaN(preferences.memoryGb) ? "" : preferences.memoryGb} />
+                    <Input {...fieldStatus("memoryGb")} max={1024} min={PCSS_MINIMUM_MEMORY_GB} name="memory-gb" onChange={event => update({ memoryGb: event.target.valueAsNumber })} required type="number" value={Number.isNaN(preferences.memoryGb) ? "" : preferences.memoryGb} />
                   </label>
                   <label className="fm-ml-field">
                     Wall time
@@ -394,11 +401,13 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                   </div>
                 )}
                 {readinessFresh && !validation && runners.readiness && (
-                  <div className={`fm-runner-readiness ${runners.readiness.can_reserve ? "is-ready" : "is-blocked"}`} role="status">
-                    {runners.readiness.can_reserve ? <Check aria-hidden="true" size={15} /> : <AlertTriangle aria-hidden="true" size={15} />}
+                  <div className={`fm-runner-readiness ${runners.readiness.can_reserve && readyImage ? "is-ready" : "is-blocked"}`} role="status">
+                    {runners.readiness.can_reserve && readyImage ? <Check aria-hidden="true" size={15} /> : <AlertTriangle aria-hidden="true" size={15} />}
                     <div>
-                      <strong>{runners.readiness.can_reserve ? "Ready to reserve" : "Reservation is not available"}</strong>
-                      {runners.readiness.can_reserve && (
+                      <strong>{runners.readiness.can_reserve
+                        ? readyImage ? "Ready to reserve" : "Cannot verify Shared Engine image"
+                        : "Reservation is not available"}</strong>
+                      {runners.readiness.can_reserve && readyImage && (
                         <>
                           <p>Available solvers</p>
                           <RunnerCapabilityGroups
@@ -407,6 +416,15 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                           />
                           <p>Each simulation selects its solver, precision and device. Auto uses {runners.readiness.partition === "proxima" ? "GPU" : "CPU"}.</p>
                         </>
+                      )}
+                      {readinessFresh && readyImage && (
+                        <>
+                          <p>MicroLab will launch this verified image.</p>
+                          <RunnerImageIdentity image={readyImage} />
+                        </>
+                      )}
+                      {readinessFresh && runners.readiness.can_reserve && !readyImage && (
+                        <RunnerImageIdentity image={runners.readiness} />
                       )}
                       {runners.readiness.reasons.length > 0 && (
                         <ul>
@@ -428,7 +446,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                     {checking ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <Check aria-hidden="true" size={14} />}
                     Check availability
                   </Button>
-                  <Button disabled={runners.submitting || Boolean(runners.pendingReservation) || Boolean(validation) || !readinessFresh || !runners.readiness?.can_reserve || Boolean(runners.readiness.existing_runner_id)} type="submit" variant="primary">
+                  <Button disabled={runners.submitting || Boolean(runners.pendingReservation) || Boolean(validation) || !readinessFresh || !runners.readiness?.can_reserve || !readyImage || Boolean(runners.readiness.existing_runner_id)} type="submit" variant="primary">
                     {runners.submitting ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <Server aria-hidden="true" size={14} />}
                     Reserve runner
                   </Button>
@@ -608,6 +626,10 @@ function RunnerCard({
         </span>
         <span><HardDrive aria-hidden="true" size={13} />{runner.accepting ? "Accepting work" : "Not accepting work"}</span>
       </div>
+      <RunnerImageIdentity
+        compact
+        image={{ release: runner.release, sif_sha256: runner.sif_sha256 }}
+      />
       <RunnerCapabilityGroups
         lanes={runner.lanes}
         partition={runner.configuration.partition}

@@ -37,11 +37,12 @@ use uuid::Uuid;
 use super::{
     no_store,
     pools::{
-        find_carried_output_file, is_symlink, is_valid_slurm_time_limit, read_nofollow_bounded,
-        sha256_hex, shard_output_dir, validate_shard_id, verify_gpu_execution_provenance,
-        CreatePoolRequest, FailurePolicy, MicroLabPoolDetail, PoolInputFile, PoolManager,
-        PoolShardStatus, PoolStatus, PoolTaskSpec, RequestedDevice, ShardArtifactCarrySpec,
-        ShardCompletionHook, ShardExecError, ShardStatus, MAX_INPUT_FILE_BYTES, MAX_POOL_TASKS,
+        find_carried_output_file, is_symlink, is_valid_slurm_time_limit,
+        meets_pcss_resource_minimum, read_nofollow_bounded, sha256_hex, shard_output_dir,
+        validate_shard_id, verify_gpu_execution_provenance, CreatePoolRequest, FailurePolicy,
+        MicroLabPoolDetail, PoolInputFile, PoolManager, PoolShardStatus, PoolStatus, PoolTaskSpec,
+        RequestedDevice, ShardArtifactCarrySpec, ShardCompletionHook, ShardExecError, ShardStatus,
+        MAX_INPUT_FILE_BYTES, MAX_POOL_TASKS, MIN_PCSS_CPUS, MIN_PCSS_MEMORY_GB,
     },
     queue::Partition,
     unix_time_ms, BoxFuture,
@@ -50,6 +51,30 @@ use crate::error::ApiError;
 
 const MAX_SWEEP_RUN_RECORDS: usize = 128;
 const MU_0_SI: f64 = 4.0e-7 * std::f64::consts::PI;
+
+fn validate_sweep_pcss_resources(num_cpus: u32, memory_gb: u32) -> Result<(), ApiError> {
+    if !meets_pcss_resource_minimum(num_cpus, memory_gb) || num_cpus > 256 || memory_gb > 2048 {
+        return Err(sweep_invalid(
+            "New PCSS sweeps require 10..=256 CPUs and 24..=2048 GB of memory.",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_retry_pcss_resources(
+    original_num_cpus: u32,
+    original_memory_gb: u32,
+    memory_override_gb: Option<u32>,
+) -> Result<(u32, u32), ApiError> {
+    let num_cpus = original_num_cpus.max(MIN_PCSS_CPUS);
+    let memory_gb = memory_override_gb.unwrap_or(original_memory_gb.max(MIN_PCSS_MEMORY_GB));
+    if !meets_pcss_resource_minimum(num_cpus, memory_gb) || num_cpus > 256 || memory_gb > 2048 {
+        return Err(sweep_invalid(
+            "New sweep retries require 10..=256 CPUs and 24..=2048 GB of memory.",
+        ));
+    }
+    Ok((num_cpus, memory_gb))
+}
 
 /// Host boundary for capturing a live committed `SceneDocument`.
 pub trait StudySweepHost: Clone + Send + Sync + 'static {
@@ -2169,11 +2194,7 @@ fn build_plan_and_dag<'a>(
     if req.project_id == 0 {
         return Err(sweep_invalid("project_id must be positive."));
     }
-    if !(1..=256).contains(&req.num_cpus) || !(1..=2048).contains(&req.memory_gb) {
-        return Err(sweep_invalid(
-            "num_cpus (1..=256) or memory_gb (1..=2048) is out of range.",
-        ));
-    }
+    validate_sweep_pcss_resources(req.num_cpus, req.memory_gb)?;
     if !is_valid_slurm_time_limit(&req.time_limit) {
         return Err(sweep_invalid(
             "time_limit must match HH:MM:SS or D-HH:MM:SS.",
@@ -2955,11 +2976,13 @@ impl StudyDagOrchestrator {
             }
         }
 
-        // Apply and validate optional resource overrides.
-        let memory_gb = retry_req.memory_gb.unwrap_or(orig_pool_req.memory_gb);
-        if !(1..=2048).contains(&memory_gb) {
-            return Err(sweep_invalid("retry memory_gb must be between 1 and 2048."));
-        }
+        // A retry is a new allocation. Upgrade inherited legacy resources while rejecting an
+        // explicit override below the current PCSS floor.
+        let (num_cpus, memory_gb) = resolve_retry_pcss_resources(
+            orig_pool_req.num_cpus,
+            orig_pool_req.memory_gb,
+            retry_req.memory_gb,
+        )?;
         let time_limit = retry_req
             .time_limit
             .clone()
@@ -3050,7 +3073,7 @@ impl StudyDagOrchestrator {
             project_id: orig_pool_req.project_id,
             partition: orig_pool_req.partition,
             max_workers: effective_max_workers,
-            num_cpus: orig_pool_req.num_cpus,
+            num_cpus,
             memory_gb,
             time_limit: time_limit.clone(),
             requested_device: orig_pool_req.requested_device,
@@ -3113,6 +3136,7 @@ impl StudyDagOrchestrator {
         let pilot_sizing = estimate_pilot_sizing(&retry_plan, &new_pool);
 
         let mut updated_req = orig_req;
+        updated_req.num_cpus = num_cpus;
         updated_req.memory_gb = memory_gb;
         updated_req.time_limit = time_limit;
         updated_req.max_workers = requested_workers;
@@ -3723,6 +3747,22 @@ mod tests {
             nodes: vec![StudyPipelineNode::Sweep(sweep)],
         });
         scene
+    }
+
+    #[test]
+    fn sweep_resource_floor_applies_to_new_requests_and_upgrades_legacy_retries() {
+        assert!(validate_sweep_pcss_resources(10, 24).is_ok());
+        assert!(validate_sweep_pcss_resources(256, 2048).is_ok());
+        assert!(validate_sweep_pcss_resources(9, 24).is_err());
+        assert!(validate_sweep_pcss_resources(10, 23).is_err());
+
+        assert_eq!(resolve_retry_pcss_resources(4, 16, None).unwrap(), (10, 24));
+        assert_eq!(resolve_retry_pcss_resources(8, 32, None).unwrap(), (10, 32));
+        assert_eq!(
+            resolve_retry_pcss_resources(10, 24, Some(24)).unwrap(),
+            (10, 24)
+        );
+        assert!(resolve_retry_pcss_resources(10, 24, Some(23)).is_err());
     }
 
     #[tokio::test]

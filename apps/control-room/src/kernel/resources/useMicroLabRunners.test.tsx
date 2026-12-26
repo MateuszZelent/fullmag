@@ -23,10 +23,12 @@ const firstRequest: Omit<RunnerReserve, "request_id"> = {
   project_id: 17,
   partition: "standard",
   name: "overnight runner",
-  num_cpus: 5,
-  memory_gb: 32,
+  num_cpus: 10,
+  memory_gb: 24,
   time_limit: "04:00:00",
   idle_seconds: 1800,
+  expected_release: "5024469635cc-23e0d22e34717700d49f",
+  expected_sif_sha256: "cd8cda6cdcec029d071a920cfb0a3dc2dc2f82b436e251a7308f20ce9208c168",
 };
 
 function emptyList(): RunnerList {
@@ -172,6 +174,20 @@ describe("useMicroLabRunners reservation recovery", () => {
     expect(readPendingRunnerReservation(userId)).toBeNull();
   });
 
+  it("validates and sends the expected Shared Engine pin on a new reservation", async () => {
+    vi.stubGlobal("crypto", { randomUUID: () => "46cc643e-b1a7-45fd-b7b3-2416a9c588b4" });
+    await act(async () => root.render(<Probe />));
+
+    await act(async () => { await latest.reserve(firstRequest); });
+
+    expect(api.reserve).toHaveBeenCalledOnce();
+    expect(api.reserve.mock.calls[0]?.[1]).toMatchObject({
+      expected_release: firstRequest.expected_release,
+      expected_sif_sha256: firstRequest.expected_sif_sha256,
+    });
+    expect(readPendingRunnerReservation(userId)).toBeNull();
+  });
+
   it.each([400, 403, 422])("allows correcting a rejected request after HTTP %i", async status => {
     vi.stubGlobal("crypto", { randomUUID: () => "f94e6bb2-31cb-4d33-8eac-a4e0a7e6be61" });
     api.reserve.mockRejectedValueOnce(new ControlRoomApiError("Project not available", status));
@@ -182,6 +198,95 @@ describe("useMicroLabRunners reservation recovery", () => {
     expect(latest.error).not.toContain("pending");
     await act(async () => { await latest.reserve({ ...firstRequest, project_id: 29 }); });
     expect(api.reserve).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([400, 403, 422])("preserves an unconfirmed legacy replay after HTTP %i", async status => {
+    const { expected_release: _release, expected_sif_sha256: _digest, ...legacyBody } = firstRequest;
+    const saved = { ...legacyBody, request_id: "8f9e84fb-5b16-4b33-88cc-b87bbf5ef1ce" };
+    writePendingRunnerReservation(userId, saved);
+    api.reserve.mockRejectedValueOnce(new ControlRoomApiError("Legacy server rejected this payload", status));
+    await act(async () => root.render(<Probe />));
+
+    await act(async () => { await latest.retryPendingReservation(); });
+
+    expect(api.reserve).toHaveBeenCalledOnce();
+    expect(api.reserve.mock.calls[0]?.[1]).toEqual(saved);
+    expect(readPendingRunnerReservation(userId)?.request).toEqual(saved);
+    expect(latest.error).toContain("may still be pending");
+    await act(async () => { await latest.reserve(firstRequest); });
+    expect(api.reserve).toHaveBeenCalledOnce();
+    expect(readPendingRunnerReservation(userId)?.request).toEqual(saved);
+  });
+
+  it("requires a complete current image identity before creating a new reservation", async () => {
+    await act(async () => root.render(<Probe />));
+    const { expected_release: _release, expected_sif_sha256: _digest, ...withoutImage } = firstRequest;
+    await act(async () => { await latest.reserve(withoutImage); });
+    expect(api.reserve).not.toHaveBeenCalled();
+    expect(latest.error).toContain("release and SIF SHA-256");
+  });
+
+  it.each([
+    { num_cpus: 9, memory_gb: 24 },
+    { num_cpus: 10, memory_gb: 23 },
+  ])("rejects a new shared runner below the PCSS resource minimum %#", async resources => {
+    await act(async () => root.render(<Probe />));
+    await act(async () => { await latest.reserve({ ...firstRequest, ...resources }); });
+    expect(api.reserve).not.toHaveBeenCalled();
+    expect(readPendingRunnerReservation(userId)).toBeNull();
+    expect(latest.error).toContain("10 CPU cores and 24 GB RAM");
+  });
+
+  it("clears only a release-changed pending request and requires a fresh check", async () => {
+    vi.stubGlobal("crypto", { randomUUID: () => "f94e6bb2-31cb-4d33-8eac-a4e0a7e6be61" });
+    api.reserve.mockRejectedValueOnce(new ControlRoomApiError(
+      "RUNNER_RELEASE_CHANGED", 409, null, "RUNNER_RELEASE_CHANGED",
+    ));
+    await act(async () => root.render(<Probe />));
+    await act(async () => { await latest.reserve(firstRequest); });
+    expect(api.reserve).toHaveBeenCalledOnce();
+    expect(readPendingRunnerReservation(userId)).toBeNull();
+    expect(latest.readiness).toBeNull();
+    expect(latest.error).toContain("changed after this availability check");
+    await act(async () => { await latest.retryPendingReservation(); });
+    expect(api.reserve).toHaveBeenCalledOnce();
+    const refreshedRelease = "5024469635cd-23e0d22e34717700d49f";
+    api.readiness.mockResolvedValueOnce({
+      protocol: 2, project_id: 17, partition: "standard", can_reserve: true,
+      existing_runner_id: null, reasons: [], lanes: ["fdm:strict"],
+      release: refreshedRelease, sif_sha256: firstRequest.expected_sif_sha256,
+    });
+    await act(async () => { await latest.checkReadiness(17, "standard"); });
+    expect(latest.readiness?.release).toBe(refreshedRelease);
+    await act(async () => { await latest.reserve({
+      ...firstRequest,
+      expected_release: refreshedRelease,
+      expected_sif_sha256: firstRequest.expected_sif_sha256,
+    }); });
+    expect(api.reserve).toHaveBeenCalledTimes(2);
+    expect(api.reserve.mock.calls[1]?.[1]).toMatchObject({
+      expected_release: refreshedRelease,
+      expected_sif_sha256: firstRequest.expected_sif_sha256,
+    });
+  });
+
+  it("unlocks a legacy uncertain replay only after MicroLab confirms it never existed", async () => {
+    const { expected_release: _release, expected_sif_sha256: _digest, ...legacyRequest } = firstRequest;
+    const saved = { ...legacyRequest, request_id: "f94e6bb2-31cb-4d33-8eac-a4e0a7e6be61" };
+    writePendingRunnerReservation(userId, saved);
+    api.reserve.mockRejectedValueOnce(new ControlRoomApiError(
+      "RUNNER_REPLAY_NOT_FOUND", 409, null, "RUNNER_REPLAY_NOT_FOUND",
+    ));
+    await act(async () => root.render(<Probe />));
+    expect(latest.pendingReservation?.request).toEqual(saved);
+    await act(async () => { await latest.retryPendingReservation(); });
+    expect(api.reserve).toHaveBeenCalledOnce();
+    expect(api.reserve.mock.calls[0]?.[1]).toEqual(saved);
+    expect(readPendingRunnerReservation(userId)).toBeNull();
+    expect(latest.readiness).toBeNull();
+    expect(latest.error).toContain("no matching reservation");
+    await act(async () => { await latest.retryPendingReservation(); });
+    expect(api.reserve).toHaveBeenCalledOnce();
   });
 
   it("preserves the original request when the gateway cannot confirm acceptance", async () => {
