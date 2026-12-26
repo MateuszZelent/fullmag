@@ -60,6 +60,8 @@ struct GpuExchangePeriodicReducedCsr {
     std::vector<uint32_t> col_indices;
     std::vector<double> values;
     std::vector<double> reduced_mass;
+    // Class sums of the lumped magnetic moment [A m^2]; these scale H_ex.
+    std::vector<double> reduced_moment;
     uint64_t digest = 0;
 };
 
@@ -77,6 +79,7 @@ bool build_gpu_exchange_periodic_reduced_csr(
     const std::vector<uint32_t> &col_indices,
     const std::vector<double> &values,
     const std::vector<double> &lumped_mass,
+    const std::vector<double> &lumped_moment,
     const std::vector<uint32_t> &reduced_node,
     const std::vector<uint32_t> &representative_nodes,
     uint32_t reduced_rows,

@@ -190,6 +190,7 @@ bool build_gpu_exchange_periodic_reduced_csr(
     const std::vector<uint32_t> &col_indices,
     const std::vector<double> &values,
     const std::vector<double> &lumped_mass,
+    const std::vector<double> &lumped_moment,
     const std::vector<uint32_t> &reduced_node,
     const std::vector<uint32_t> &representative_nodes,
     uint32_t reduced_rows,
@@ -201,6 +202,7 @@ bool build_gpu_exchange_periodic_reduced_csr(
         row_offsets.size() != static_cast<size_t>(rows) + 1u ||
         row_offsets.front() != 0u || row_offsets.back() != col_indices.size() ||
         col_indices.size() != values.size() || lumped_mass.size() != rows ||
+        lumped_moment.size() != rows ||
         reduced_node.size() != rows || representative_nodes.size() != reduced_rows) {
         error = "GPU periodic reduced exchange dimensions are invalid";
         return false;
@@ -208,6 +210,7 @@ bool build_gpu_exchange_periodic_reduced_csr(
     std::vector<uint8_t> class_seen(reduced_rows, 0u);
     std::vector<std::map<uint32_t, double>> rows_by_class(reduced_rows);
     out.reduced_mass.assign(reduced_rows, 0.0);
+    out.reduced_moment.assign(reduced_rows, 0.0);
     for (uint32_t row = 0; row < rows; ++row) {
         if (row_offsets[row] > row_offsets[row + 1u]) {
             error = "GPU periodic reduced exchange row offsets are not monotonic";
@@ -215,12 +218,14 @@ bool build_gpu_exchange_periodic_reduced_csr(
         }
         const uint32_t reduced_row = reduced_node[row];
         if (reduced_row >= reduced_rows || !std::isfinite(lumped_mass[row]) ||
-            lumped_mass[row] < 0.0) {
-            error = "GPU periodic reduced exchange class or mass is invalid";
+            lumped_mass[row] < 0.0 || !std::isfinite(lumped_moment[row]) ||
+            lumped_moment[row] < 0.0) {
+            error = "GPU periodic reduced exchange class, mass or moment is invalid";
             return false;
         }
         class_seen[reduced_row] = 1u;
         out.reduced_mass[reduced_row] += lumped_mass[row];
+        out.reduced_moment[reduced_row] += lumped_moment[row];
         for (uint32_t p = row_offsets[row]; p < row_offsets[row + 1u]; ++p) {
             const uint32_t col = col_indices[p];
             if (col >= rows || !std::isfinite(values[p])) {
@@ -242,8 +247,9 @@ bool build_gpu_exchange_periodic_reduced_csr(
         if (class_seen[reduced] == 0u || representative >= rows ||
             reduced_node[representative] != reduced ||
             !std::isfinite(out.reduced_mass[reduced]) ||
-            out.reduced_mass[reduced] < 0.0) {
-            error = "GPU periodic reduced exchange representative or mass is invalid";
+            out.reduced_mass[reduced] < 0.0 ||
+            !std::isfinite(out.reduced_moment[reduced])) {
+            error = "GPU periodic reduced exchange representative, mass or moment is invalid";
             return false;
         }
         // A class with zero lumped mass lies entirely in non-magnetic (air)
@@ -285,10 +291,12 @@ bool build_gpu_exchange_periodic_reduced_csr(
         std::memcpy(&bits, &value, sizeof(bits));
         hash = fnv1a_append(hash, bits);
     }
-    for (double value : out.reduced_mass) {
-        uint64_t bits = 0;
-        std::memcpy(&bits, &value, sizeof(bits));
-        hash = fnv1a_append(hash, bits);
+    for (const auto *weights : {&out.reduced_mass, &out.reduced_moment}) {
+        for (double value : *weights) {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            hash = fnv1a_append(hash, bits);
+        }
     }
     out.digest = hash;
     error.clear();

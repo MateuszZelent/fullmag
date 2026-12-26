@@ -44,6 +44,9 @@ bool gpu_exchange_upload_legacy_sparse(
     uint64_t periodic_reduced_node_len = 0,
     const uint32_t *periodic_representative_nodes = nullptr,
     uint64_t periodic_representative_nodes_len = 0,
-    uint64_t periodic_reduced_node_count = 0);
+    uint64_t periodic_reduced_node_count = 0,
+    // Lumped nodal magnetic moment [A m^2]; required with periodic classes.
+    const double *lumped_moment = nullptr,
+    uint64_t lumped_moment_len = 0);
 
 } // namespace fullmag::fem

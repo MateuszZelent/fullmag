@@ -85,15 +85,15 @@ void fullmag_cuda_periodic_legacy_sparse_exchange(
 
 /// Apply the precomputed class-level periodic CSR in O(nnz_reduced + N): one
 /// reduced XYZ apply followed by a deterministic representative lift.
+/// reduced_moment holds the class sums of the lumped magnetic moment [A m^2].
 void fullmag_cuda_periodic_reduced_exchange_xyz(
     const uint32_t *reduced_row_offsets,
     const uint32_t *reduced_col_indices,
     const double *reduced_values,
-    const double *reduced_mass,
+    const double *reduced_moment,
     const double *mx,
     const double *my,
     const double *mz,
-    const double *ms,
     const uint32_t *periodic_reduced_node,
     const uint32_t *periodic_representative_nodes,
     const uint8_t *magnetic_node_mask,
