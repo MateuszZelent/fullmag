@@ -29,7 +29,7 @@ import {
   TIME_UNITS_SI,
   TORQUE_APM_UNITS_SI,
 } from "../../panels/study/ConnectedInspectorSpec";
-import type { InspectorRowSpec, InspectorSectionSpec } from "../../template";
+import type { InspectorNotice, InspectorRowSpec, InspectorSectionSpec } from "../../template";
 import {
   type StudyExecutionTestSnapshot,
   type StudyExecutionDraft,
@@ -38,6 +38,40 @@ import {
   resolveEffectiveDeviceDisplay,
   resolveLockedSessionDiscretization,
 } from "./studyShared";
+
+export function buildFemGeometryNotices(
+  draft: StudyExecutionDraft,
+  previousOrder: StudyExecutionDraft["femGeometryOrder"],
+  incompatibleMeshOrder: boolean,
+): InspectorNotice<StudyExecutionDraft>[] {
+  if (resolveLockedSessionDiscretization(draft) !== "fem") return [];
+  const list: InspectorNotice<StudyExecutionDraft>[] = [];
+  if (incompatibleMeshOrder) {
+    list.push({
+      id: "fem-legacy-mesh-order",
+      tone: "warn",
+      text: "Set order=1 for Tet4 and Tri3 connectivity in mesh defaults and object policies before choosing geometry or magnetization order.",
+      focusFieldKey: "femGeometryOrder",
+    });
+  }
+  if (draft.femGeometryOrder === "quadratic" || draft.femGeometryOrder === "auto") {
+    list.push({
+      id: "fem-geometry-support",
+      tone: "info",
+      placement: "after-content",
+      text: "Build can prepare curved elements. Solve checks support for every selected interaction and device before starting.",
+    });
+  }
+  if (draft.femGeometryOrder !== previousOrder) {
+    list.push({
+      id: "fem-geometry-rebuild",
+      tone: "info",
+      placement: "after-content",
+      text: "After Apply, run Mesh → Build. Recompute the equilibrium if the geometry changes.",
+    });
+  }
+  return list;
+}
 
 export function buildExecutionDeviceRows({
   incompatibleMeshOrder,

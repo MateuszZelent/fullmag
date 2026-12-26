@@ -77,6 +77,7 @@ import {
 import {
   applyStudyExecutionDraftToGlobal,
   buildExecutionDeviceRows,
+  buildFemGeometryNotices,
   buildHydratedStudyExecutionBaseline,
   buildStudyDefaultSolverSection,
   buildStudyExecutionRunsBatchesSection,
@@ -396,37 +397,7 @@ function StudyExecutionInspectorPanelView({
         { id: "physics", label: "Global Physics & Solver" },
       ],
       notices: (draft): readonly InspectorNotice<StudyExecutionDraft>[] => {
-        const list: InspectorNotice<StudyExecutionDraft>[] = [];
-        if (incompatibleMeshOrder && resolveLockedSessionDiscretization(draft) === "fem") {
-          list.push({
-            id: "fem-legacy-mesh-order",
-            tone: "warn",
-            text: "Set order=1 for Tet4 and Tri3 connectivity in mesh defaults and object policies before choosing geometry or magnetization order.",
-            focusFieldKey: "femGeometryOrder",
-          });
-        }
-        if (
-          (draft.femGeometryOrder === "quadratic" || draft.femGeometryOrder === "auto") &&
-          resolveLockedSessionDiscretization(draft) === "fem"
-        ) {
-          list.push({
-            id: "fem-geometry-support",
-            tone: "info",
-            placement: "after-content",
-            text: "Build can prepare curved elements. Solve checks support for every selected interaction and device before starting.",
-          });
-        }
-        if (
-          draft.femGeometryOrder !== baseline.femGeometryOrder &&
-          resolveLockedSessionDiscretization(draft) === "fem"
-        ) {
-          list.push({
-            id: "fem-geometry-rebuild",
-            tone: "info",
-            placement: "after-content",
-            text: "After Apply, run Mesh → Build. Recompute the equilibrium if the geometry changes.",
-          });
-        }
+        const list = buildFemGeometryNotices(draft, baseline.femGeometryOrder, incompatibleMeshOrder);
         if (lastAuthoringError) {
           list.push({
             id: "exec-authoring-err",

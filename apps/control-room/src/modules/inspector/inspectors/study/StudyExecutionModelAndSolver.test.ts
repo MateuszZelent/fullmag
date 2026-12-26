@@ -8,6 +8,7 @@ import type { StudyGlobalDraft } from "../../panels/StudyGlobalAuthoringModel";
 import {
   applyStudyExecutionDraftToGlobal,
   buildExecutionDeviceRows,
+  buildFemGeometryNotices,
   buildHydratedStudyExecutionBaseline,
 } from "./StudyExecutionModelAndSolver";
 
@@ -63,6 +64,23 @@ it("applies explicit Auto to an older FEM study without pinning inferred P1", as
   }).find((item) => item.key === "femGeometryOrder");
   if (row?.type !== "segmented") throw new Error("Missing geometry selector.");
   expect(row.toPythonSnippet?.("quadratic", baseline)).toBe('study.fem_geometry_order("quadratic")');
+});
+
+it("reports geometry support and rebuild only when relevant to the active discretization", () => {
+  const draft = buildHydratedStudyExecutionBaseline({
+    globalDraft: makeGlobalDraft({ femGeometryOrder: "auto" }),
+    requestedDiscretization: "fem", sessionDiscretization: "fem",
+    runtimeStatus: null, sceneData: null, stageDrafts: [],
+  });
+  const notices = (order: typeof draft.femGeometryOrder, incompatible = false) =>
+    buildFemGeometryNotices(draft, order, incompatible).map(({ id }) => id);
+
+  expect(notices("auto")).toEqual(["fem-geometry-support"]);
+  expect(notices(undefined, true)).toEqual([
+    "fem-legacy-mesh-order", "fem-geometry-support", "fem-geometry-rebuild",
+  ]);
+  expect(buildFemGeometryNotices({ ...draft, femGeometryOrder: "linear" }, "linear", false)).toEqual([]);
+  expect(buildFemGeometryNotices({ ...draft, sessionDiscretization: "fdm" }, "linear", true)).toEqual([]);
 });
 
 function makeGlobalDraft(overrides: Partial<StudyGlobalDraft> = {}): StudyGlobalDraft {
