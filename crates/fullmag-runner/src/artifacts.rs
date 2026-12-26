@@ -1173,23 +1173,54 @@ fn thermal_execution_provenance(
     steps: &[StepStats],
     provenance: &crate::types::ExecutionProvenance,
 ) -> Option<serde_json::Value> {
-    let seed = match &plan.backend_plan {
-        BackendPlanIR::Fem(fem) => fem.thermal_seed_config.as_ref()?,
-        BackendPlanIR::Fdm(fdm) => fdm.thermal_seed_config.as_ref()?,
-        BackendPlanIR::FdmMultilayer(ml) => ml.thermal_seed_config.as_ref()?,
+    if let BackendPlanIR::FdmMultilayer(ml) = &plan.backend_plan {
+        let seed = ml.thermal_seed_config.as_ref()?;
+        let resolved_seed = provenance.random_seed.or(seed.seed);
+        let resolved_policy = if resolved_seed.is_some() {
+            fullmag_ir::SeedPolicy::Fixed
+        } else {
+            seed.policy
+        };
+        return Some(serde_json::json!({
+            "requested_seed_policy": seed.policy,
+            "resolved_seed_policy": resolved_policy,
+            "resolved_seed": resolved_seed,
+            "accepted_interval_index": steps.len(),
+        }));
+    }
+    let (temperature, seed) = match &plan.backend_plan {
+        BackendPlanIR::Fem(fem) => (fem.temperature?, fem.thermal_seed_config.as_ref()?),
+        BackendPlanIR::Fdm(fdm) => (fdm.temperature?, fdm.thermal_seed_config.as_ref()?),
         _ => return None,
     };
-    let resolved_seed = provenance.random_seed.or(seed.seed);
+    if !(temperature > 0.0) {
+        return None;
+    }
+    let resolved_seed = provenance.random_seed.or_else(|| seed.resolved_seed());
     let resolved_policy = if resolved_seed.is_some() {
         fullmag_ir::SeedPolicy::Fixed
     } else {
         seed.policy
     };
+    let local_or_global_interval = provenance.fdm_cpu_step_transaction_telemetry.as_ref()
+        .map(|telemetry| telemetry.thermal_interval_index)
+        .or_else(|| provenance.fdm_gpu_step_transaction_telemetry.as_ref()
+            .and_then(|telemetry| seed.interval_offset().checked_add(telemetry.accepted_step_index)))
+        .or_else(|| seed.interval_offset().checked_add(steps.last().map_or(0, |step| step.step)));
+    let generator_version = match &plan.backend_plan {
+        BackendPlanIR::Fem(_) if provenance.execution_engine.contains("gpu") =>
+            "fem-cuda-splitmix64-box-muller-v1",
+        BackendPlanIR::Fem(_) => "fem-cpu-mt19937-64-ordered-seed-v2",
+        BackendPlanIR::Fdm(_) if provenance.execution_engine.contains("cuda") =>
+            "fdm-cuda-philox4x32-10-v1",
+        _ => "fdm-splitmix64-box-muller-v1",
+    };
     Some(serde_json::json!({
+        "generator_version": generator_version,
         "requested_seed_policy": seed.policy,
         "resolved_seed_policy": resolved_policy,
         "resolved_seed": resolved_seed,
-        "accepted_interval_index": steps.len(),
+        "accepted_interval_index": local_or_global_interval,
     }))
 }
 
@@ -15935,6 +15966,34 @@ mod tests {
         assert_eq!(value["requested_seed_policy"], "system_entropy");
         assert_eq!(value["resolved_seed_policy"], "fixed");
         assert_eq!(value["resolved_seed"], 777);
+    }
+
+    #[test]
+    fn cuda_thermal_provenance_uses_accepted_intervals_not_output_rows() {
+        let mut plan = test_execution_plan(None);
+        let BackendPlanIR::Fdm(fdm) = &mut plan.backend_plan else { panic!("FDM plan") };
+        fdm.temperature = Some(300.0);
+        fdm.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig::default());
+        let mut provenance = crate::types::ExecutionProvenance {
+            execution_engine: "cuda_fdm".into(),
+            random_seed: Some(777),
+            fdm_gpu_step_transaction_telemetry: Some(crate::types::FdmGpuStepTransactionTelemetry {
+                accounting_valid: true, capture_count: 100, rollback_count: 0,
+                capture_d2d_bytes: 0, rollback_d2d_bytes: 0,
+                rollback_latency_total_ns: 0, rollback_latency_max_ns: 0,
+                accepted_step_index: 100, attempt_generation: 100,
+                thermal_rng_draws: 100, stale_publication_count: 0,
+            }),
+            ..Default::default()
+        };
+        let sparse = thermal_execution_provenance(&plan, &[], &provenance).unwrap();
+        assert_eq!(sparse["accepted_interval_index"], 100);
+        assert_eq!(sparse["resolved_seed"], 777);
+        assert_eq!(sparse["requested_seed_policy"], "system_entropy");
+        provenance.random_seed = Some(777);
+        let dense = thermal_execution_provenance(&plan, &[StepStats::default()], &provenance).unwrap();
+        assert_eq!(dense["accepted_interval_index"], sparse["accepted_interval_index"]);
+        assert_eq!(dense["generator_version"], "fdm-cuda-philox4x32-10-v1");
     }
 
     #[test]

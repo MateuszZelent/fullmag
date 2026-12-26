@@ -3211,6 +3211,94 @@ fn initial_script_time(stages: &[ResolvedScriptStage]) -> Result<f64> {
         .context("static_field_probe requires a finite nonnegative stage_start_time_s")
 }
 
+// Inspection and device selection leave the physical state and its thermal
+// cursor intact. Other synthetic stages replace or establish state.
+fn retains_thermal_stream_after_synthetic_action(action: &ResolvedScriptStageAction) -> bool {
+    matches!(
+        action,
+        ResolvedScriptStageAction::ChangeDevice { .. }
+            | ResolvedScriptStageAction::AntennaExternalLeadInspection { .. }
+            | ResolvedScriptStageAction::AntennaClosedLoopInspection { .. }
+    )
+}
+
+// A stage may continue the physical state while starting a fresh native context.
+// Keep the stochastic cursor separate from the local solver clock.
+fn bind_thermal_stream(
+    config: &mut fullmag_ir::ThermalSeedConfig,
+    previous: Option<&(fullmag_ir::ThermalSeedConfig, fullmag_ir::ThermalStreamState)>,
+) {
+    config.runtime_stream = previous
+        .filter(|(requested, _)| requested.policy == config.policy && requested.seed == config.seed)
+        .map(|(_, stream)| *stream);
+}
+
+#[cfg(test)]
+mod thermal_stream_tests {
+    use super::bind_thermal_stream;
+    use fullmag_ir::{SeedPolicy, ThermalSeedConfig, ThermalStreamState};
+
+    #[test]
+    fn authored_data_cannot_override_a_fixed_seed_or_bind_a_cursor() {
+        let mut config: ThermalSeedConfig = serde_json::from_value(serde_json::json!({
+            "policy": "fixed", "seed": 42,
+            "runtime_stream": { "resolved_seed": 123, "next_interval": 100 }
+        })).unwrap();
+        assert_eq!(config.runtime_stream, None);
+        config.runtime_stream = Some(ThermalStreamState { resolved_seed: 123, next_interval: 100 });
+        assert_eq!(config.resolved_seed(), Some(42));
+        assert_eq!(config.interval_offset(), 0);
+        assert!(serde_json::to_value(&config).unwrap().get("runtime_stream").is_none());
+        config.seed = Some(0);
+        assert!(config.has_invalid_fixed_seed());
+        assert_eq!(config.resolved_seed(), Some(0));
+        assert_eq!(config.interval_offset(), 0);
+    }
+
+    #[test]
+    fn synthetic_inspection_preserves_thermal_cursor_until_state_replacement() {
+        use super::{retains_thermal_stream_after_synthetic_action, ResolvedScriptStageAction};
+        let fixture: fullmag_application::script_stage_contract::ScriptExecutionConfig =
+            serde_json::from_str(include_str!(
+                "../../../tests/fixtures/runtime/antenna-standalone-pipeline.json"
+            )).unwrap();
+        let pipeline = fullmag_application::materialize_script_pipeline_with_output_policy_bounded(
+            fixture, fullmag_ir::configure_project_autosave_policy, 2,
+        ).unwrap();
+        let inspection = pipeline.executions[0].stage.action.as_ref().unwrap();
+        assert!(matches!(inspection, ResolvedScriptStageAction::AntennaExternalLeadInspection { .. }));
+        assert!(retains_thermal_stream_after_synthetic_action(inspection));
+        let change_device = ResolvedScriptStageAction::ChangeDevice { device: "gpu".into() };
+        let load_state = ResolvedScriptStageAction::LoadState {
+            artifact_name: Some("saved".into()), state_path: None, format: None,
+            dataset: None, sample_index: None,
+        };
+        assert!(retains_thermal_stream_after_synthetic_action(&change_device));
+        assert!(!retains_thermal_stream_after_synthetic_action(&load_state));
+        let request = ThermalSeedConfig { policy: SeedPolicy::Fixed, seed: Some(42), runtime_stream: None };
+        let cursor = ThermalStreamState { resolved_seed: 42, next_interval: 100 };
+        let mut next = request.clone();
+        bind_thermal_stream(&mut next, Some(&(request, cursor)));
+        assert_eq!(next.interval_offset(), 100);
+    }
+
+    #[test]
+    fn continuation_preserves_entropy_and_advances_only_matching_streams() {
+        let request = ThermalSeedConfig::default();
+        let cursor = ThermalStreamState { resolved_seed: 123, next_interval: 100 };
+        let mut next = request.clone();
+        bind_thermal_stream(&mut next, Some(&(request.clone(), cursor)));
+        assert_eq!(next.resolved_seed(), Some(123));
+        assert_eq!(next.interval_offset(), 100);
+        assert_eq!(next.policy, SeedPolicy::SystemEntropy);
+        next.policy = SeedPolicy::Fixed;
+        next.seed = Some(42);
+        bind_thermal_stream(&mut next, Some(&(request, cursor)));
+        assert_eq!(next.runtime_stream, None);
+        assert_eq!(next.resolved_seed(), Some(42));
+    }
+}
+
 fn scripted_continuation<'a>(
     stage: &ResolvedScriptStage,
     previous: Option<&'a [[f64; 3]]>,
@@ -11087,6 +11175,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         .collect::<Vec<_>>();
     let mut activated_solved_drive_ids = std::collections::BTreeSet::new();
     let mut continuation_magnetization: Option<Vec<[f64; 3]>> = None;
+    let mut continuation_thermal_stream: Option<(
+        fullmag_ir::ThermalSeedConfig, fullmag_ir::ThermalStreamState,
+    )> = None;
     let mut continuation_source: Option<ContinuationSource> = None;
     let mut saved_state_sources: HashMap<String, ContinuationSource> = HashMap::new();
     let mut continuation_fem_mesh_payload: Option<fullmag_runner::FemMeshPayload> = None;
@@ -12430,6 +12521,33 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         } else {
             fullmag_plan::plan(&stage.ir).map_err(|error| anyhow!(error.to_string()))?
         };
+        // A reset or non-dynamic stage starts a new stochastic process.
+        let thermal_continues = synthetic_action.is_none()
+            && matches!(&stage.ir.study, StudyIR::TimeEvolution { .. })
+            && stage.static_probe_full_reset != Some(true)
+            && continuation_magnetization.is_some();
+        let thermal_config = match &mut execution_plan.backend_plan {
+            BackendPlanIR::Fdm(plan) if plan.temperature.is_some_and(|t| t > 0.0) => plan.thermal_seed_config.as_mut(),
+            BackendPlanIR::Fem(plan) if plan.temperature.is_some_and(|t| t > 0.0) => plan.thermal_seed_config.as_mut(),
+            _ => None,
+        };
+        let requested_thermal_config = thermal_config.map(|config| {
+            let requested = config.clone();
+            bind_thermal_stream(config, thermal_continues.then_some(continuation_thermal_stream.as_ref()).flatten());
+            // Resolve entropy before execution so state-only runs can carry the
+            // actual seed without relying on a written metadata artifact.
+            if config.policy == fullmag_ir::SeedPolicy::SystemEntropy && config.runtime_stream.is_none() {
+                let raw = uuid::Uuid::new_v4().as_u128();
+                let seed = ((raw as u64) ^ ((raw >> 64) as u64)).max(1);
+                config.runtime_stream = Some(fullmag_ir::ThermalStreamState { resolved_seed: seed, next_interval: 0 });
+            }
+            requested
+        });
+        if !thermal_continues
+            && !synthetic_action.as_ref().is_some_and(retains_thermal_stream_after_synthetic_action)
+        {
+            continuation_thermal_stream = None;
+        }
         if reuses_source_carrier {
             current_plan_summary = fullmag_ir::ExecutionPlanSummary {
                 requested_backend: execution_plan.common.requested_backend,
@@ -13425,6 +13543,41 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 .completion
                 .as_ref()
                 .is_some_and(|completion| completion.status == "failed");
+        if stage_result.status == fullmag_runner::RunStatus::Completed && !stage_failed
+            && matches!(&stage.ir.study, StudyIR::TimeEvolution { .. })
+        {
+            continuation_thermal_stream = if let Some(requested) = requested_thermal_config {
+                let (resolved_seed, next_interval) = if args.checkpoint_only {
+                    let config = match &execution_plan.backend_plan {
+                        BackendPlanIR::Fdm(plan) => plan.thermal_seed_config.as_ref(),
+                        _ => None,
+                    }.context("state-only thermal plan has no seed configuration")?;
+                    let seed = config.resolved_seed().filter(|seed| *seed != 0)
+                        .context("state-only thermal stage has no resolved seed")?;
+                    let local_step = stage_result.steps.last().map(|step| step.step)
+                        .context("state-only thermal stage has no terminal accepted step")?;
+                    let interval = config.interval_offset().checked_add(local_step)
+                        .context("thermal interval counter overflow")?;
+                    (seed, interval)
+                } else {
+                    let metadata_path = current_stage_artifact_dir.join("metadata.json");
+                    let metadata: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(&metadata_path).with_context(|| format!(
+                            "reading thermal continuation metadata {}", metadata_path.display()
+                        ))?
+                    ).context("invalid thermal continuation metadata")?;
+                    let thermal = &metadata["execution_provenance"]["thermal"];
+                    let seed = thermal["resolved_seed"].as_u64().filter(|seed| *seed != 0)
+                        .context("completed thermal stage has no resolved seed")?;
+                    let interval = thermal["accepted_interval_index"].as_u64()
+                        .context("completed thermal stage has no accepted interval counter")?;
+                    (seed, interval)
+                };
+                Some((requested, fullmag_ir::ThermalStreamState { resolved_seed, next_interval }))
+            } else {
+                None
+            };
+        }
         solve_completed = is_final_stage
             && !stage_failed
             && stage_result.status == fullmag_runner::RunStatus::Completed;
