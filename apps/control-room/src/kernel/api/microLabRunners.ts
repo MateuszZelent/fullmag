@@ -219,7 +219,7 @@ function parsePendingRunnerReservation(value: unknown): PendingRunnerReservation
   if (!Number.isFinite(pending.saved_at_ms) || !request ||
     typeof request.request_id !== "string" ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request.request_id) ||
-    !Number.isInteger(request.project_id) ||
+    (request.project_id !== null && (!Number.isSafeInteger(request.project_id) || request.project_id! <= 0)) ||
     !["standard", "proxima-cpu", "proxima"].includes(request.partition) ||
     typeof request.name !== "string" ||
     !Number.isInteger(request.num_cpus) ||
@@ -239,7 +239,7 @@ function parsePendingRunnerReservation(value: unknown): PendingRunnerReservation
     saved_at_ms: pending.saved_at_ms!,
     request: {
       request_id: request.request_id,
-      project_id: request.project_id!,
+      project_id: request.project_id,
       partition: request.partition as RunnerPartition,
       name: request.name,
       num_cpus: request.num_cpus!,

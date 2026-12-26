@@ -64,12 +64,14 @@ pub(in super::super) fn validate_policy(policy: &RemoteEnginePolicy) -> Result<(
                 .stage_override_session_id
                 .as_deref()
                 .is_none_or(|id| !frozen::safe_id(id))
-            || policy.pcss_defaults.project_id.is_none_or(|id| id == 0)
+            || policy.pcss_defaults.project_id.is_some_and(|id| id == 0)
             || targets
                 .iter()
                 .any(|t| !matches!(t, EngineTarget::Local | EngineTarget::PcssRunner)))
     {
-        return Err(invalid("Apply one runner to one local session and its PCSS project. Mixing allocations is unsupported."));
+        return Err(invalid(
+            "Apply one runner to one local session. Mixing allocations is unsupported.",
+        ));
     }
     Ok(())
 }
@@ -166,7 +168,7 @@ fn describe(
     if value["runner_id"] != rid.to_string()
         || value["cluster"] != "pcss"
         || value["profile"] != profile
-        || value["project_id"].as_u64() != p.project_id
+        || value.get("project_id") != Some(&json!(p.project_id))
         || config["partition"] != json!(p.partition)
         || config["num_cpus"] != json!(p.num_cpus)
         || config["memory_gb"] != json!(p.memory_gb)
@@ -463,6 +465,36 @@ mod tests {
     }
 
     #[test]
+    fn personal_runner_binding_requires_an_explicit_null_project() {
+        let runner = Uuid::new_v4();
+        let policy = RemoteEnginePolicy {
+            default_target: EngineTarget::PcssRunner,
+            stage_kind_routes: BTreeMap::new(),
+            runner_id: Some(runner),
+            stage_override_session_id: Some("session".into()),
+            pcss_defaults: PcssEngineDefaults {
+                project_id: None,
+                partition: Partition::Standard,
+                requested_device: RequestedDevice::Cpu,
+                num_cpus: 10,
+                memory_gb: 24,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(policy.validate().is_ok());
+        let mut reply = json!({"runner_id":runner,"project_id":null,"profile":"cpu","cluster":"pcss",
+            "state":"ready","task_id":17,"accepting":true,
+            "configuration":{"partition":"standard","num_cpus":10,"memory_gb":24},
+            "sif_sha256":"a".repeat(64),"lanes":["fdm:double"]});
+        assert!(describe(&reply, &policy, "session", Uuid::new_v4()).is_ok());
+        reply["project_id"] = json!(11);
+        assert!(describe(&reply, &policy, "session", Uuid::new_v4()).is_err());
+        reply.as_object_mut().unwrap().remove("project_id");
+        assert!(describe(&reply, &policy, "session", Uuid::new_v4()).is_err());
+    }
+
+    #[test]
     fn two_sessions_share_an_allocation_without_sharing_a_binding_or_continuation() {
         let mut state = State::default();
         let runner = Uuid::new_v4();
@@ -612,7 +644,10 @@ mod tests {
                 ..policy.clone()
             },
             RemoteEnginePolicy {
-                pcss_defaults: PcssEngineDefaults::default(),
+                pcss_defaults: PcssEngineDefaults {
+                    project_id: Some(0),
+                    ..Default::default()
+                },
                 ..policy.clone()
             },
             RemoteEnginePolicy {

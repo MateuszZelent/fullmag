@@ -154,3 +154,36 @@ it("blocks a ready reservation when MicroLab omits either image pin", async () =
     vi.unstubAllGlobals();
   }
 });
+
+
+it("reserves a personal runner when the account has no projects", async () => {
+  const catalog = { operation: "catalog" as const, enabled: true, workers: [],
+    partitions: ["standard" as const], projects: [] };
+  const readiness = { protocol: 2 as const, project_id: null, partition: "standard" as const,
+    can_reserve: true, existing_runner_id: null, reasons: [], lanes: ["fdm:double"],
+    release: "5024469635cc-23e0d22e34717700d49f",
+    sif_sha256: "cd8cda6cdcec029d071a920cfb0a3dc2dc2f82b436e251a7308f20ce9208c168" };
+  const runners = { items: [], hasOlderRunners: false, details: {}, logs: {}, pendingReservation: null,
+    loading: false, submitting: false, updatedAtMs: null, error: null, readiness,
+    loadOlderRunners: vi.fn(), refresh: vi.fn(), loadDetail: vi.fn(), loadLog: vi.fn(),
+    checkReadiness: vi.fn(async () => readiness), reserve: vi.fn(async () => null),
+    retryPendingReservation: vi.fn(), control: vi.fn() } satisfies UseMicroLabRunnersResult;
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<MicroLabRunnerPanel accountId={22} catalog={catalog} runners={runners} />));
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Reserve a runner"]')!.click());
+    const form = document.querySelector<HTMLFormElement>('[role="dialog"] form.fm-runner-form')!;
+    expect(form.textContent).toContain("No PCSS project");
+    await act(async () => form.querySelector<HTMLButtonElement>(".fm-runner-form__actions button[type=button]")!.click());
+    expect(runners.checkReadiness).toHaveBeenCalledWith(null, "standard", expect.any(AbortSignal));
+    await act(async () => form.querySelector<HTMLButtonElement>("button[type=submit]")!.click());
+    expect(runners.reserve).toHaveBeenCalledWith(expect.objectContaining({ project_id: null,
+      expected_release: readiness.release, expected_sif_sha256: readiness.sif_sha256 }));
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
