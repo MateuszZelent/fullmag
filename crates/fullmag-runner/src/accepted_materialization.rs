@@ -587,8 +587,8 @@ pub(crate) fn evaluate_lane_observables(
                     {
                         return Err("accepted FEM representation differs from the materializer mesh".into());
                     }
-                } else if input.values.len() != exact_plan.mesh.nodes.len() {
-                    return Err("prepared FEM magnetization does not cover the resolved mesh".into());
+                } else if input.values.len() != backend.magnetic_dof_count() {
+                    return Err("prepared FEM magnetization does not cover the resolved coefficient space".into());
                 }
                 backend.upload_magnetization(input.values)
                     .map_err(|error| error.to_string())?;
@@ -596,7 +596,7 @@ pub(crate) fn evaluate_lane_observables(
                     exact_plan.time_stage.start_time_s,
                     exact_plan.time_stage.waveform_origin_time_s(),
                 ).map_err(|error| error.to_string())?;
-                let node_count = exact_plan.mesh.nodes.len();
+                let node_count = backend.magnetic_dof_count();
                 let stats = backend.snapshot_step_stats(node_count).map_err(|error| error.to_string())?;
                 let snapshots = _selected.iter().map(|quantity| {
                     backend.copy_live_preview_field(&request_for_quantity(quantity), node_count)
@@ -848,7 +848,14 @@ fn validate_execution_engine_provenance(
 fn validate_fem_snapshot_identity(
     plan: &fullmag_ir::FemPlanIR, input: &AcceptedMagnetizationInput, clock: ObservationClock,
 ) -> Result<(), String> {
-    let node_count = plan.mesh.nodes.len();
+    // Both the captured and reconstruction paths have already compared the
+    // complete signed layout. Check the native map against the same space,
+    // independently of the number of Tet4 geometry vertices.
+    let node_count = if plan.is_p2_magnetization() {
+        plan.mesh.p2_tet4_dof_count()?
+    } else {
+        plan.mesh.nodes.len()
+    };
     let receipt = input.native_state_snapshot.as_ref()
         .ok_or_else(|| "accepted native FEM snapshot receipt is missing".to_string())?;
     let map = input.native_node_map.as_ref()
@@ -862,7 +869,7 @@ fn validate_fem_snapshot_identity(
     receipt.validate_node_map(Some(map)).map_err(|error| error.to_string())?;
     map.validate().map_err(|error| error.to_string())?;
     if usize::try_from(map.local_node_count).ok() != Some(node_count) {
-        return Err("accepted FEM node map does not cover the resolved mesh".into());
+        return Err("accepted FEM node map does not cover the resolved coefficient space".into());
     }
     Ok(())
 }

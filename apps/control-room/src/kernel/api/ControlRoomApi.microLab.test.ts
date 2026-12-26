@@ -28,8 +28,10 @@ describe("MicroLab through the Fullmag API", () => {
     const id = "39b30bd5-d2c4-4628-921c-2e452572f1d8";
     const body = {
       request_id: "ed10d774-ad1d-4497-9c29-e4d3c81e7cd1", name: "CPU runner",
-      project_id: 42, partition: "standard" as const, num_cpus: 5, memory_gb: 24,
+      project_id: 42, partition: "standard" as const, num_cpus: 10, memory_gb: 24,
       time_limit: "00:30:00", idle_seconds: 900,
+      expected_release: "5024469635cc-23e0d22e34717700d49f",
+      expected_sif_sha256: "cd8cda6cdcec029d071a920cfb0a3dc2dc2f82b436e251a7308f20ce9208c168",
     };
     await runner.list(handle);
     await runner.readiness(handle, 42, "standard");
@@ -54,6 +56,10 @@ describe("MicroLab through the Fullmag API", () => {
       expect(new Headers(opts?.headers).get("x-fullmag-microlab-session")).toBe(handle);
     }
     for (const index of [2, 3]) expect(await new Response(calls[index][1]?.body).json()).toEqual(body);
+    expect(await new Response(calls[2][1]?.body).json()).toMatchObject({
+      expected_release: body.expected_release,
+      expected_sif_sha256: body.expected_sif_sha256,
+    });
     microLabModule.setEnabled(false);
     await expect(runner.reserve(handle, body)).rejects.toMatchObject({ status: 403 });
     expect(fetchImpl).toHaveBeenCalledTimes(7);

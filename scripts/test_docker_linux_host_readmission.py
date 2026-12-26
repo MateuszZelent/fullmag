@@ -449,6 +449,144 @@ class DockerLinuxHostReadmissionTests(unittest.TestCase):
                     ledger_mounts={("volume", "ledger-vol")}, allowed_ids=set(),
                 )
 
+    def test_inventory_restarts_from_scratch_after_a_short_lived_helper_exits(self):
+        def listed(identifier):
+            return SimpleNamespace(stdout=identifier.encode())
+
+        def inspect(identifier, live=True):
+            return SimpleNamespace(stdout=json.dumps([{
+                "Id": identifier, "State": {"Running": live, "Pid": 42 if live else 0},
+            }]).encode())
+
+        old, new = "a" * 64, "b" * 64
+        for change in ([listed(old), inspect(old), listed(new)],
+                       [listed(old), inspect(old, False)],
+                       [listed(old), readmission.BuildControlError("Error: No such object: " + old)]):
+            calls = change + [listed(new), inspect(new), listed(new)]
+            with self.subTest(change=change), patch.object(readmission, "docker_capture", side_effect=calls):
+                self.assertEqual([item["Id"] for item in readmission._running_inventory()], [new])
+
+    def test_unstable_or_malformed_inventory_never_grants_readmission(self):
+        live = SimpleNamespace(stdout=("a" * 64).encode())
+        gone = SimpleNamespace(stdout=json.dumps([{
+            "Id": "a" * 64, "State": {"Running": False, "Pid": 0},
+        }]).encode())
+        with patch.object(readmission, "docker_capture", side_effect=[live, gone] * 10) as capture:
+            with self.assertRaisesRegex(ValueError, "disagrees"):
+                readmission._running_inventory()
+            self.assertLessEqual(capture.call_count, 12)
+        with patch.object(readmission, "docker_capture", return_value=SimpleNamespace(stdout=b"short")) as capture:
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                readmission._running_inventory()
+            capture.assert_called_once()
+
+    def test_owner_image_checks_digest_reference_against_local_image_id(self):
+        image = "sha256:" + "d" * 64
+        ref = "nvidia/cuda:12.6.3@" + "sha256:" + "e" * 64
+        with patch("docker_build_control._exact_local_image_id", return_value=True) as inspect:
+            self.assertTrue(readmission._owner_image_matches(ref, image))
+            inspect.assert_called_once_with(ref, image)
+            inspect.return_value = False
+            self.assertFalse(readmission._owner_image_matches(ref, image))
+            inspect.reset_mock()
+            self.assertTrue(readmission._owner_image_matches(image, image))
+            self.assertFalse(readmission._owner_image_matches("cuda:latest", image))
+            self.assertFalse(readmission._owner_image_matches(ref, ref))
+            self.assertFalse(readmission._owner_image_matches(image, "sha256:" + "c" * 64))
+            inspect.assert_not_called()
+
+    def test_docker_desktop_socket_checks_both_run_paths(self):
+        item = {"Id": "f" * 64, "Mounts": [{"Type": "bind", "Source": "/var/run/docker.sock.raw",
+                                              "Destination": "/var/run/docker.sock"}]}
+
+        def verify(path):
+            readmission._assert_no_live_consumers(
+                [item], state_paths=[path], control_volume="control",
+                ledger_mounts={("volume", "ledger")}, allowed_ids=set(), local_wsl_binds=True,
+            )
+
+        with patch.object(readmission, "_run_directory_is_standard", return_value=True):
+            verify("/srv/state")
+            for protected in ("/var/run", "/run", "/run/docker.sock.raw"):
+                with self.subTest(path=protected), self.assertRaisesRegex(ValueError, "aliases|references"):
+                    verify(protected)
+
+    def test_local_wsl_unc_requires_current_distro_canonical_path_and_root_mount(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(readmission.os.environ, {"WSL_DISTRO_NAME": "LabWSL"}), \
+                patch.object(readmission.subprocess, "run") as findmnt:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            (root / "link").symlink_to(data)
+            findmnt.return_value = SimpleNamespace(returncode=0, stdout=b"/ /\n")
+            unc = r"\\wsl.localhost\LabWSL" + tmp.replace("/", "\\")
+            self.assertEqual(readmission._local_wsl_unc(unc + r"\data"), str(data))
+            for bad in (unc.replace("LabWSL", "Foreign"), unc + r"\link", unc + r"\missing",
+                        unc + r"\a\..\data", unc + r"\\data", unc.replace("wsl.localhost", "share")):
+                with self.subTest(source=bad), self.assertRaises((ValueError, OSError)):
+                    readmission._local_wsl_unc(bad)
+            findmnt.return_value = SimpleNamespace(returncode=0, stdout=b"/other /data\n")
+            with self.assertRaises(ValueError):
+                readmission._local_wsl_unc(unc + r"\data")
+
+    def test_wsl_unc_overlap_is_still_refused(self):
+        source = r"\\wsl.localhost\LabWSL\srv\state"
+        with patch.object(readmission, "_local_wsl_unc", return_value="/srv/state"):
+            with self.assertRaisesRegex(ValueError, "references"):
+                readmission._assert_no_live_consumers(
+                    [{"Id": "9" * 64, "Mounts": [{"Type": "bind", "Source": source,
+                                                   "Destination": "/data"}]}],
+                    state_paths=["/srv/state"], control_volume="control",
+                    ledger_mounts={("volume", "ledger")}, allowed_ids=set(),
+                    local_wsl_binds=True,
+                )
+
+    def test_worktree_readmission_uses_live_wsl_inode_when_foreign_receipt_is_unavailable(self):
+        alias = "/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu2/" + "a" * 64
+        item = {"Id": "9" * 64, "Mounts": [{"Type": "bind", "Destination": "/data", "Source": alias}]}
+        context = {"repo": Path("/repo"), "identity": {"checkout_kind": "worktree"}}
+
+        def verify():
+            readmission._assert_no_live_consumers(
+                [item], state_paths=["/srv/state"], control_volume="control",
+                ledger_mounts={("volume", "ledger")}, allowed_ids=set(),
+                canonicalize_foreign=lambda row: readmission._canonicalize_foreign_alias(context, row),
+            )
+
+        with patch("docker_foreign_bind_identity.canonical_bind_sources",
+                   side_effect=readmission.BuildControlError("foreign app")), \
+                patch("docker_linux_native_readmission.live_bind_path") as kernel:
+            kernel.return_value = Path("/srv/other")
+            verify()
+            kernel.assert_called_once_with(alias)
+            for path in ("/srv", "/srv/state", "/srv/state/data"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "references"):
+                    kernel.return_value = Path(path)
+                    verify()
+            kernel.side_effect = OSError("unmounted")
+            with self.assertRaisesRegex(ValueError, "unresolved"):
+                verify()
+            kernel.reset_mock()
+            context["identity"]["checkout_kind"] = "primary"
+            with self.assertRaisesRegex(ValueError, "unresolved"):
+                verify()
+            kernel.assert_not_called()
+
+    def test_worktree_readmission_never_interprets_an_unverified_alias_as_a_host_path(self):
+        context = {"repo": Path("/repo"), "identity": {"checkout_kind": "worktree"}}
+        item = {"Id": "9" * 64, "Mounts": [{"Type": "bind", "Destination": "/data", "Source": "/mnt/host/wsl/unknown"}]}
+        with patch("docker_foreign_bind_identity.canonical_bind_sources",
+                   side_effect=readmission.BuildControlError("unknown")), \
+                patch("docker_linux_native_readmission.live_bind_path") as kernel:
+            with self.assertRaises(ValueError):
+                readmission._assert_no_live_consumers(
+                    [item], state_paths=["/srv/state"], control_volume="control",
+                    ledger_mounts={("volume", "ledger")}, allowed_ids=set(),
+                    canonicalize_foreign=lambda row: readmission._canonicalize_foreign_alias(context, row),
+                )
+            kernel.assert_not_called()
+
     def test_foreign_wsl_alias_requires_readonly_canonical_mapping(self):
         alias = "/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Other/hash/state"
         container = {"Id": "9" * 64, "Mounts": [

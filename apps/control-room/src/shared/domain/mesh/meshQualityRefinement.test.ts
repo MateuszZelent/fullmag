@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { normalizeMeshQualityStatistics } from "./qualityStatistics";
-import { resolveMeshQualityRefinementState } from "./meshQualityRefinement";
+import { currentQualityGeneration, resolveMeshQualityRefinementState } from "./meshQualityRefinement";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -12,6 +12,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 describe("mesh quality refinement planning", () => {
   it("builds a local Box size field for the worst element when quality gates fail", () => {
     const statistics = normalizeMeshQualityStatistics({
+      generation_id: "ranked-generation",
       global: {
         edge_length: { mean: 4e-9 },
         element_count: 24,
@@ -29,7 +30,7 @@ describe("mesh quality refinement planning", () => {
       ],
     });
 
-    const state = resolveMeshQualityRefinementState(statistics);
+    const state = resolveMeshQualityRefinementState(statistics, "ranked-generation");
 
     expect(state.status).toBe("ready");
     expect(state.reason).toContain("gamma");
@@ -43,6 +44,7 @@ describe("mesh quality refinement planning", () => {
       compute_quality: true,
       per_element_quality: true,
       quality_refinement: {
+        generation_id: "ranked-generation",
         element_index: 7,
         kind: "worst_element_box",
         metric: "gamma",
@@ -66,8 +68,32 @@ describe("mesh quality refinement planning", () => {
     expect(params?.XMax).toBeCloseTo(1.8e-8);
   });
 
+  it("never assigns the displayed generation to an unidentified or stale ranking", () => {
+    const source = {
+      global: { edge_length: { mean: 4e-9 }, gamma: { min: 0.01 } },
+      worst_elements: [{ centroid: [0, 0, 0], element_index: 0, gamma: 0.01 }],
+    };
+    for (const [ranked, current] of [[undefined, "g1"], ["g1", null], ["g1", "g2"], ["  ", "  "]] as const) {
+      const stats = normalizeMeshQualityStatistics({ ...source, generation_id: ranked });
+      expect(resolveMeshQualityRefinementState(stats, current)).toMatchObject({
+        plan: null, status: "unavailable", reason: expect.stringMatching(/generation/i),
+      });
+    }
+  });
+
+  it("uses consistent generation evidence and rejects conflicting revisions or identities", () => {
+    const session = { resources: { domain_generation_id: "g1", mesh_revision: 7 } };
+    expect(currentQualityGeneration(session, null)).toBe("g1");
+    expect(currentQualityGeneration(null, { generation_id: "g1" })).toBe("g1");
+    expect(currentQualityGeneration(session, { generation_id: "g2", revision: 7 })).toBeNull();
+    expect(currentQualityGeneration(session, { generation_id: "g1", revision: 6 })).toBeNull();
+    expect(currentQualityGeneration({ ...session, domain: { generation_id: "g2" } }, null)).toBeNull();
+    expect(currentQualityGeneration(null, null)).toBeNull();
+  });
+
   it("does not refine when published quality thresholds are already satisfied", () => {
     const statistics = normalizeMeshQualityStatistics({
+      generation_id: "ranked-generation",
       global: {
         edge_length: { mean: 4e-9 },
         gamma: { min: 0.2 },
@@ -84,7 +110,7 @@ describe("mesh quality refinement planning", () => {
       ],
     });
 
-    const state = resolveMeshQualityRefinementState(statistics);
+    const state = resolveMeshQualityRefinementState(statistics, "ranked-generation");
 
     expect(state).toEqual({
       plan: null,
@@ -95,6 +121,7 @@ describe("mesh quality refinement planning", () => {
 
   it("builds a local repair plan for SICN-only breaches from SICN-ranked centroids", () => {
     const statistics = normalizeMeshQualityStatistics({
+      generation_id: "ranked-generation",
       global: {
         edge_length: { mean: 4e-9 },
         gamma: { min: 0.2 },
@@ -122,7 +149,7 @@ describe("mesh quality refinement planning", () => {
       },
     });
 
-    const state = resolveMeshQualityRefinementState(statistics);
+    const state = resolveMeshQualityRefinementState(statistics, "ranked-generation");
 
     expect(state.status).toBe("ready");
     expect(state.reason).toContain("sicn");
@@ -141,6 +168,7 @@ describe("mesh quality refinement planning", () => {
 
   it("does not use legacy gamma-ranked worst elements for SICN-only breaches", () => {
     const statistics = normalizeMeshQualityStatistics({
+      generation_id: "ranked-generation",
       global: {
         edge_length: { mean: 4e-9 },
         gamma: { min: 0.2 },
@@ -157,7 +185,7 @@ describe("mesh quality refinement planning", () => {
       ],
     });
 
-    const state = resolveMeshQualityRefinementState(statistics);
+    const state = resolveMeshQualityRefinementState(statistics, "ranked-generation");
 
     expect(state).toEqual({
       plan: null,

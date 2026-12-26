@@ -5,6 +5,7 @@ import type { StudyStageResult } from "@/kernel/api/apiTypes";
 import type { CommandContribution } from "@/kernel/commands/commandTypes";
 import type { ModeScalarRepresentation } from "@/shared/domain/analysis/modeDiagnostics";
 import type { PhasorConvention } from "@/shared/domain/analysis/phasorConventionAdapter";
+import type { TextureOverlaySpec } from "@/shared/domain/analysis/textureOverlay";
 import type {
   TrajectoryFormat,
   TrajectoryModeSlice2D,
@@ -23,6 +24,7 @@ export type CoreAnalyzeModuleId =
   | "analysis.eigensolve"
   | "analysis.hysteresis"
   | "analysis.time-tables"
+  | "analysis.magnetic-textures"
   | "analysis.postprocess";
 
 export type AnalyzeModuleId = CoreAnalyzeModuleId | `analysis.${string}`;
@@ -304,6 +306,19 @@ export interface AnalyzeSpatialVisualizationState {
   readonly colorbarFloatingCorner: AnalyzeSpatialColorbarCorner;
 }
 
+export interface TextureSelectionState {
+  readonly ownerKey: string;
+  readonly resultId: string | null;
+  readonly resultRevision: string | null;
+  readonly plane: ActiveResultFieldPlane;
+  readonly sliceCoordinateM: number | null;
+  readonly frameIndex: number | null;
+  readonly timeS: number | null;
+  readonly selectedTrackIds: readonly string[];
+  readonly focusedTrackId: string | null;
+  readonly followMode: "follow_live" | "inspect_frame";
+}
+
 export interface AnalysisContextState {
   readonly activeSource: AnalysisSource | null;
   readonly pinnedCompareSources: readonly AnalysisSource[];
@@ -318,6 +333,10 @@ export interface AnalysisContextState {
   readonly activeRightToolIdByModule: Readonly<Record<string, string>>;
   readonly availableSpatialQuantities: readonly AnalyzeSpatialQuantityOption[];
   readonly spatialVisualization: AnalyzeSpatialVisualizationState;
+  /** Optional vector overlay spec (core trajectories, dynamic m_z=0 contours, rings) for `SpatialModeViewerPane`. */
+  readonly spatialOverlay?: TextureOverlaySpec | null;
+  /** Canonical texture selection & live/frame cursor owned by `analysis.magnetic-textures`. */
+  readonly textureSelection?: TextureSelectionState | null;
   /** Decision 2B: auto-render explicitly badged ANALYTIC MODEL overlays when material params are known. */
   readonly analyticOverlayEnabled: boolean;
   /** Decision 2B / Review Focus #4: explicit non-blocking notice when user clicks an analytic-only point. */
@@ -454,6 +473,9 @@ export interface OpenAnalyzeForSourceInput {
   readonly activeResultFieldRef?: ActiveResultFieldRef | null;
   /** Optional constrained spatial quantity catalog for the opened field. */
   readonly availableSpatialQuantities?: readonly AnalyzeSpatialQuantityOption[];
+  /** Optional initial texture spatial overlay & selection when opening `analysis.magnetic-textures`. */
+  readonly spatialOverlay?: TextureOverlaySpec | null;
+  readonly textureSelection?: TextureSelectionState | null;
 }
 
 export type FolderBatchAggregationMode = "sweep-map" | "curve-overlay";

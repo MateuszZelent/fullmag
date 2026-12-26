@@ -96,7 +96,7 @@ describe("Compute Engine command dispatch", () => {
     const shared = {
       ...setStudyRouting(globalPolicy, "pcss", "pcss_runner", [], sessionId),
       runner_id: "runner-a",
-      pcss_defaults: { ...globalPolicy.pcss_defaults, project_id: 38 },
+      pcss_defaults: { ...globalPolicy.pcss_defaults, project_id: 38, num_cpus: 8, memory_gb: 16 },
     };
     state.mockResolvedValue({
       policy: globalPolicy,
@@ -112,6 +112,25 @@ describe("Compute Engine command dispatch", () => {
       expected_policy: shared,
     });
     expect(createRun.mock.calls[0][1]).not.toHaveProperty("reservation_id");
+  });
+
+  it.each([
+    { num_cpus: 9, memory_gb: 24 },
+    { num_cpus: 10, memory_gb: 23 },
+  ])("blocks new on-demand PCSS compute below the resource minimum %#", async resources => {
+    const { context, createRun, state, policy } = fixture();
+    state.mockResolvedValueOnce({
+      policy: { ...policy, pcss_defaults: { ...policy.pcss_defaults, ...resources } },
+      auth_preflight: { signed_in: true },
+      reservations: [],
+      runs: [],
+    });
+
+    expect(await routeStudyCompute(context, input)).toMatchObject({
+      status: "failed",
+      message: expect.stringContaining("10 CPU cores and 24 GB RAM"),
+    });
+    expect(createRun).not.toHaveBeenCalled();
   });
 
   it("does not route without a selected shared runner or when PCSS stages mix targets", async () => {

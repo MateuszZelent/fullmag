@@ -1,0 +1,120 @@
+# Ruch skyrmionu w FeGe pod wpływem prądu
+
+## Co zmierzono
+
+[Song i in., Nature Communications 15, 5614 (2024)](https://doi.org/10.1038/s41467-024-49976-6) wyznaczali prędkość z nachylenia zależności położenia od **sumy czasów włączenia prądu** dla 15–30 impulsów. Współrzędne mierzyli między impulsami w mikroskopie Lorentza. Ich stosunek odległości do czasu uwzględnia ruch swobodny. W Fullmag pojedynczy impuls trwa 5 ns. Zegar fizyczny biegnie także po jego zakończeniu. W dalszej części d = x(0) − x(t) jest dodatnie w kierunku elektronów. Wartość d(t)/5 ns ma sens jako odpowiednik prędkości doświadczalnej dopiero po ustaniu ruchu i przy powtarzalnych impulsach.
+
+| Źródło | Obserwacja | Sposób porównania |
+|---|---|---|
+| Rys. 2a | 84,7 GA/m², 17 położeń, 16 impulsów | Regresja z wyrazem wolnym daje 53,22 m/s |
+| Rys. 2b i tekst | ok. 50 m/s przy ok. 86,9 GA/m² | Punkt orientacyjny 250 nm na impuls, bez przypisywania go pojedynczemu znacznikowi |
+| Rys. 2c | ok. 8 × 10⁻¹⁰ m³/(A·s) | Nachylenie w zakresie płynięcia dla różnych długości impulsów |
+| Rys. 3c | Symulacja przy 150 mT i 57 GA/m² | Około 40 nm podczas impulsu, kolejne 85 nm po nim. Krzywa przekracza 145 nm i cofa się |
+| Suplement, S9 | Model analityczny przy 100 mT | Sprawdzenie równań i stałej czasowej |
+| Suplement, S15 | Sześć regresji, 16,76–39,12 m/s | Autorzy nie przypisali prądów poszczególnym liniom |
+
+W doświadczeniu stosowano głównie 234 mT i temperaturę bazową 95 K. Dokładne pole każdej kropki na rys. 2 nie jest podane. W symulacji przyjmujemy to samo pole dla wszystkich trzech prądów. Model jest deterministyczny, bez szumu cieplnego i ciepła Joule’a. Metody autorów pomijają energię odmagnesowania w podanym funkcjonale. Tę samą decyzję podjęto w tym teście. Średnica obszaru z ujemnym m_z w środkowej warstwie przy 234 mT to zaledwie 12,77 nm (32 komórki po 4 nm²). Porównanie tego wyniku ze średnicą kontrastu LTEM wymaga modelu obrazowania.
+
+### Odczyt rysunku
+
+[Skrypt odczytu](../../examples/digitize_fege.py) wymaga [suplementu](https://pmc-oa-opendata.s3.amazonaws.com/PMC11224351.1/41467_2024_49976_MOESM1_ESM.pdf) oraz [pliku PDF artykułu](https://pmc-oa-opendata.s3.amazonaws.com/PMC11224351.1/PMC11224351.1.pdf) o wskazanym w skrypcie SHA-256. Rys. 2a zawiera skalę 200 nm o szerokości 116 pikseli po wyrenderowaniu w 600 dpi. Zmiana odczytu długości skali o ±2 piksele zmienia prędkość do ok. 52,31–54,15 m/s. W panelu b skrypt wykrywa powtarzalny refleks na niebieskich znacznikach. Dwa piksele oryginalnego rastra odpowiadają ok. 0,38 GA/m² i 0,40 m/s. To miara czułości na odczyt, nie przedział ufności. Nakładające się znaczniki mogą być pominięte. [Współrzędne](../../public_docs/site/_static/tutorials/skyrmion-fege/song-figures.json) są odczytem wykresu. Autorzy udostępniają dalsze dane na żądanie.
+
+## Audyt implementacji
+
+- [Wejście Python](../../examples/skyrmion_fege.py) → `ProblemIR` z energią wymiany, objętościowym DMI i Zeemanem. Do `b_ext` trafia B w teslach. W obliczeniu niezależnym B = μ₀H. Zapis energii Zeemana w Methods ma znak dodatni. Zastosowaliśmy −MₛB·m, tak aby stan równoległy do dodatniego pola miał niższą energię. Z wymiaru gęstości energii wynikają A = 3,25 pJ/m, D = 0,583 mJ/m², okres spirali 4πA/|D| = 70,05 nm. W pracy jednostki obu współczynników są niespójne wymiarowo.
+- [Planer](../../crates/fullmag-plan/src/spin_torque.rs) wybiera w FDM `zhang_li.mumax3.v1`. Zgodnie z [notą 0990](../physics/0990-mumax-standard-problem-5-fdm-validation.md) [C ABI](../../backends/fdm/api/c_api.cpp) zawiera dzielnik 2, a [CUDA FP64](../../backends/fdm/gpu/cuda/integrators/llg_fp64.cu) używa niepodzielonej przez 2 różnicy sąsiadów z periodycznością x. Razem dają pochodną centralną. Dla wektora a = u∂ₓm wynik jawny wynosi [(1+αβ)a⊥ + (α−β)m×a]/(1+α²), gdzie u jest dodatnią wartością prędkości dryfu. Prąd ładunku w +x przemieszcza rdzeń w −x.
+- [Suplement, równania 1–2](https://pmc-oa-opendata.s3.amazonaws.com/PMC11224351.1/41467_2024_49976_MOESM1_ESM.pdf) oraz [dokumentacja MicroMagnetic.jl](https://magneticsimulation.github.io/MicroMagnetic.jl/stable/equations/) dają u = gPμ_BJ/(2eMₛ) co do modułu. Przyjmujemy g = 2. W operatorze kompatybilnym z MuMax3 występuje dodatkowe dzielenie przez 1+β². Dla zgodnej prędkości wejście `degree` wynosi 0,7(1+0,1336²) = 0,712494272. Fizyczne P pozostaje 0,7. Różnica skali wynosi 1,785% w stosunku do poprzedniego wariantu. Nie zmieniano wersjonowanego operatora.
+- [Niezależna kontrola](../../examples/verify_fege_fields.py) sumuje każde wiązanie i→j wzdłuż dodatniej osi e raz. Przy kroku h wkłady to Ah|mⱼ−mᵢ|² i −Dh² e·(mᵢ×mⱼ). W y i z brakuje wiązań poza próbką. Pole otrzymano przez różniczkowanie po obu spinach i podzielenie przez −Mₛh³. Sprawdzono gradient różnicami skończonymi także na brzegu i przy szwie x. W początkowej, kończącej impuls i ostatniej klatce `exp2` i `recovery5` różnica sumy z Zeemanem względem GPU nie przekracza 6 × 10⁻³¹ J. Maksimum |m×B_eff| przed impulsem to odpowiednio 9,98 i 9,94 µT przy tolerancji 10 µT.
+- W środkowej warstwie zastosowano moment ze znakiem gęstości topologicznej. Niezależnie uśredniono po całej grubości położenie z wagą max(−m_z,0), w x za pomocą średniej kołowej. Dla `exp2` po 5 ns otrzymano 47,35 wobec 47,34 nm, po 15 ns oba odczyty dają 62,01 nm. Rozrzut x między warstwami dla środka obszaru odwróconego wynosi do 0,11 nm w tych klatkach.
+
+## Kontrola fizyki powrotu
+
+W modelu sztywnego przesunięcia poprzeczny potencjał harmoniczny daje po impulsie z(t) = z(5) exp[−(t−5)/τ], gdzie z oznacza **moduł odchylenia w y**, a czas mierzymy w ns. Równanie podłużne przy braku pinningu daje d(t) + s z(t) = d∞ z s = |G|/(αDₓₓ). Wymaga powrotu na tę samą oś, braku siły w x oraz w przybliżeniu stałego kształtu. Zmiana znaku prędkości podczas swobodnego powrotu na rys. 3c przeczy opisowi tej krzywej pojedynczą eksponentą.
+
+W S9 przy 100 mT wartości G = 4π, Dₓₓ = 1,2·4π, α = 0,0167 i k = 25,6 ns⁻¹ dają τ = (G²+α²Dₓₓ²)/(αDₓₓk) = 24,50 ns. Jednocześnie z równania (13) wynika s = 49,90. Wykresy S9b–c od 8 do 80 ns pokazują orientacyjnie wzrost X z 65 do 210 nm i spadek Y z 5,5 do 0,3 nm, czyli s ≈ 28. Tych odczytów i równania nie da się jednocześnie uzgodnić podanymi stałymi. Ten test ilorazu nie zależy od P ani prądu. Różnych pól nie można porównywać przy jednej stałej czasowej.
+
+Dla niezależnej kontroli czasowej dopasowano d od z i log(z) od t wyłącznie w przedziale 5–15 ns. Przy 150 mT dopasowania przewidują po 125 ns odpowiednio 200,79 i 306,51 nm dla 57 i 86,9 GA/m². GPU daje 200,50 i 305,74 nm. Jest to test na późniejszych klatkach tych samych przebiegów. Dla 234 mT prognozę z toru 1 µm zapisano w planie przed odczytem długiej trajektorii dla okresu 200 nm.
+
+### Wynik kontroli na GPU
+
+| Kontrola | Wynik | Znaczenie |
+|---|---|---|
+| `rhs2`, dwa kroki RK45 po 10 fs, 375 000 komórek | Błąd względny normy L₂ prawej strony 3,29 × 10⁻⁸ z prądem i 2,65 × 10⁻⁷ bez prądu | Różnica końcowa podzielona przez dt wobec niezależnego równania Gilberta w znormalizowanym środku kroku. Sprawdzono zarówno pole, jak i moment spinowy po konwersji P |
+| `long2` wobec `exp2` | Różnica d poniżej 0,001 nm po 5, 10 i 15 ns | Skrócenie okresu z 1 µm do 200 nm daje pomijalny efekt w sprawdzonym oknie dla czystego toru. Brak takiej gwarancji dla powtarzanych defektów |
+| Prognoza 125 ns przy 234 mT, 86,9 GA/m² | 182,39 nm z pierwszych 15 ns, 181,34 nm z GPU, różnica 0,58% | Potwierdzona skala czasowa ruchu po impulsie |
+| `long2`, 100–125 ns | Dodatkowe 21,54 nm, czyli 11,88% odległości końcowej. Odchylenie w y nadal 3,06 nm | Warunek 5% nie jest spełniony. 36,27 m/s po podzieleniu przez 5 ns to wynik przejściowy |
+| Regresja 5–125 ns | τ = 204,01 ns, s = 54,56, d∞ = 348,54 nm | Ekstrapolacja odpowiada 69,71 m/s dla poprzedniego wariantu P. Pozostaje o 39% powyżej 50 m/s. W pełni swobodny powrót nie tłumaczy niższej prędkości doświadczalnej |
+
+Odczyt po 15 ns zaniżał odległość o 119,33 nm względem bezpośrednio policzonych 125 ns. Stanowi to 63,5% pierwotnej różnicy 250 − 62,01 nm. Przyjęcie późniejszego czasu dobranego tak, by uzyskać 250 nm na rosnącej trajektorii, nie byłoby testem zgodności. Warianty 200 nm mają kontrolę położenia po przejściu przez granicę. Odległość mierzymy z rozwiniętej współrzędnej x. Największy krok między zapisami w `long2` wynosi 47,34 nm przy półokresie 100 nm.
+
+
+## Porównanie ilościowe z doświadczeniem
+
+Dla każdego prądu w chwili wyłączenia obliczamy d + |G|·|Δy|/(αDₓₓ) i dzielimy przez 5 ns. Współczynniki G i Dₓₓ obliczamy **z magnetyzacji przed impulsem**, bez dopasowania do pomiarów. Całkujemy m·(∂ₓm × ∂ᵧm) i |∂ₓm|² w całej objętości. W ilorazie skracają się czynniki objętości i h⁻². Pochodne są centralne z periodycznym x i jednostronne na skraju y. Ten dyskretny G służy wyłącznie do projekcji. Raport Q używa kątów bryłowych. Współczynnik s = 55,07 w kontroli `long2` dobrze zgadza się z 54,56 z długiej trajektorii. Projekcja z klatki po 5 ns daje 347,89 nm, dopasowanie czasowe na 125 ns daje 348,54 nm. Oba szacunki zależą od modelu powrotu.
+
+| J (GA/m²) | d po 5 ns (nm) | d po 15 ns (nm) | Projekcja czystego toru (m/s) |
+|---:|---:|---:|---:|
+| 57,0 | 31,57 | 41,13 | 46,42 |
+| 70,0 | 38,79 | 50,64 | 56,67 |
+| 86,9 | 48,18 | 63,15 | 70,62 |
+
+Po przeliczeniu konwencji P odległość 47,34 nm wzrosła do 48,18 nm, zgodnie ze skalą poprawki. Dla tej samej pierwotnej konwencji 2,5 nm zamiast 2 nm daje odpowiednio 46,28 i 60,34 nm w czasach 5 i 15 ns. Odchylenie po 15 ns to 2,70%. Krok maksymalny skalowano z h² (0,25 i 0,16 ps), więc jest to wspólna kontrola dyskretyzacji przestrzennej i czasowej. Przy 5 nm rdzeń zanika. Nie wykazano zbieżności dla całej trajektorii ani dla każdego rozkładu defektów.
+
+Regresja przez zero dla trzech projekcji daje 8,1204 × 10⁻¹⁰ m³/(A·s), o 1,51% powyżej przybliżonej wartości z rys. 2c. Przy J w GA/m² równanie v = 0,81204 J + b ma prędkość w m/s. Doświadczalny wyraz wolny b = −22,16 m/s jest średnią reszt z 31 widocznych znaczników w zakresie 55 ≤ J < 78. Pozostałe punkty nie zmieniają ani nachylenia, ani b. Zbiór wybrano po obejrzeniu wykresu. Jest to retrospektywne sprawdzenie modelu, bez niezależnej próby doświadczalnej. Stała nie wyznacza siły pojedynczego defektu. Ekstrapolowanie do v = 0 dałoby 27,3 GA/m² zamiast znanego progu 42,4 GA/m². Model liniowy stosujemy wyłącznie w zakresie płynięcia.
+
+| Test poza dopasowaniem b | Wynik |
+|---|---|
+| Rys. 2b, 7 widocznych znaczników J ≥ 80 GA/m² | MAE 3,30 m/s, RMSE 3,63 m/s, maksymalny błąd względny 11,86% |
+| Tekst pracy, ok. 86,9 GA/m² | 48,41 wobec ok. 50 m/s, różnica −3,18% |
+| Rys. 2a, 84,7 GA/m² | 46,62 wobec 53,22 m/s z położeń, różnica −12,39% |
+
+Rys. 2a i punkt z tekstu mogą pochodzić z tej samej serii co rys. 2b. Nie należy dodawać ich do liczby niezależnych punktów testowych. Próg 20% przeszedł model po kalibracji. Osobną ocenę bezpośredniego ruchu z defektami podajemy poniżej.
+
+## Porównanie z symulacjami MicroMagnetic.jl
+
+W Methods autorzy wskazali [MicroMagnetic.jl, poz. 37](https://arxiv.org/abs/2406.16064). Poniższe wyniki uzyskano w Fullmag. W pracy brak dokładnej mapy, promienia, liczby i ziarna losowego defektów. Ich energię zapisano jako +K m_z². W [redukcji energii Fullmag](../../backends/fdm/gpu/cuda/runtime/reductions_fp64.cu) występuje −Ku1 m_z², dlatego na zadanych komórkach podano Ku1 = −K. Wartości 2 × 10⁴ w podpisie rys. 3 i 2 × 10⁵ w Methods traktujemy jako J/m³ zgodnie z wymiarem gęstości energii. W obu miejscach autorzy wydrukowali A/m³.
+
+Próby pilotażowe używają okresu 1 µm, komórek 5 nm, 1000 jednowęzłowych defektów w 3D i minimalnej odległości 15 nm także przez szew. Losowanie z odrzucaniem i ziarnem 2024 daje jedną powtarzalną mapę. Przy 150 mT i J = 57 GA/m² w każdym wariancie porównania zachowano oryginalne `degree = 0.7`, co izoluje zmianę K. Osobna próba bez defektów z przeliczeniem P daje po 125 ns 204,09 nm wobec 200,50 nm. Użycie 5 nm zamiast 2 nm w tej serii ogranicza zakres wniosków.
+
+Rys. 3c odczytano co 5 ns od 5 do 125 ns, w środku widocznego pasma znaczników, bez dopasowania osi czasu lub amplitudy. Grubość znaczników daje niepewność odczytu rzędu kilku nm. Stąd przybliżone 129 nm na końcu wykresu oraz ok. 125 nm z sumy 40 + 85 nm w tekście. Dla słabszych defektów d(5) = 35,11 nm, dalszy ruch wynosi 98,60 nm, a d(125) = 133,71 nm. Różnice względem liczb z tekstu wynoszą −12,2%, +16,0% i +7,0%. Maksimum 153,49 nm przy 65 ns poprzedza maksimum wykresu, około 150 nm przy 70–75 ns. Następuje ruch powrotny. Moduł przesunięcia poprzecznego 3,42 nm przy wyłączeniu jest o około 32% mniejszy od opisu. Nie udało się odtworzyć obu składowych z tolerancją 20%.
+
+Dla 25 czasów błąd średni bezwzględny spada z 31,41 nm bez defektów do 10,24 nm przy K = 20 kJ/m³. RMSE maleje z 39,94 do 12,06 nm. To zgodność trajektorii podłużnej w skali wykresu. Nie każdy punkt spełnia tolerancję. Po 125 ns trwa ruch oscylacyjny, więc odczyt ma znaczenie dla tej konkretnej chwili. Zwiększenie K do 200 kJ/m³ w pierwszej próbie pozostawiło 98,25 µT po relaksacji zamiast wymaganych 10 µT. Tę próbę zachowano w manifeście jako `pin200` i wyłączono z porównania.
+
+Po podniesieniu limitu kroków dla `pin200relaxed` maksimum |m×B_eff| wynosi 9,997 µT. Przy wyłączeniu prądu d = 16,76 nm, a po 125 ns d = −20,72 nm. MAE = 132,13 nm. Zmiana samej siły defektów zmienia kierunek przesunięcia końcowego. Nie dowodzi to wyboru K przez autorów.
+
+### Kontrola na S8 bez zmiany mapy
+
+Na [rys. S8](https://pmc-oa-opendata.s3.amazonaws.com/PMC11224351.1/41467_2024_49976_MOESM1_ESM.pdf#page=15) autorzy pokazali dwa kolejne przebiegi dla 5 ns. Przyjęto 150 mT jak w głównej symulacji, ponieważ podpis S8 nie wymienia pola. Ponownie użyto mapy z `pin20`. Odczytano 29 wartości od 10 do 150 ns co 5 ns, pomijając linię pionową przy wyłączeniu. W kontroli bez prądu maksymalny dryf przez 150 ns wyniósł 0,453 nm.
+
+| J (GA/m²) | Odczyt S8 po 150 ns (nm) | Fullmag po 150 ns (nm) | MAE (nm) | RMSE (nm) |
+|---:|---:|---:|---:|---:|
+| 9,5 | ≈0 | −36,87 | 32,46 | 35,45 |
+| 38 | ≈36 | 78,85 | 45,60 | 49,02 |
+
+Obie próby nie odtwarzają publikacji ilościowo. Trafienie odległości końcowej z rys. 3c na jednej mapie nie przewiduje niższych prądów. Różne lokalne minima potencjału mogą powodować taki efekt. Potrzebne byłyby pozycje i rozmiary defektów, znak i wartość K oraz wyjściowa konfiguracja użyta dla każdego impulsu. Istotna pozostaje zależność od siatki. Defekt jednowęzłowy 5 nm ma 15,625 razy większą objętość niż defekt 2 nm. Porównanie różnych rozdzielczości z defektami nie izoluje błędu siatki.
+
+### Bezpośrednia próba z defektami przy polu doświadczalnym
+
+Przy 234 mT, 86,9 GA/m² i 2 nm wybrano 200 defektów na okresie 200 nm, minimalną odległość 15 nm, seed 2024 i K = 200 kJ/m³. Gęstość liczbowa odpowiada eksperymentowi numerycznemu na torze 1 µm. Zmieniła się objętość defektów. To założenia próbne, a nie odtworzona mapa materiału. W `pinned2` uzyskano 257,48 nm po 245 ns (51,50 m/s po podzieleniu przez 5 ns), ale po wyczerpaniu 500 000 kroków przygotowania maksimum |m×B_eff| wynosiło 153,51 µT. Tę pozorną zgodność wyłączono z kwalifikacji.
+
+Interfejs zarządzanego GPU ogranicza relaksację BB w FDM do kwalifikowanego przypadku wielowarstwowego. Żądanie `pinnedZero` odrzucono przed obliczeniami. Nie wykonano `pinnedBB`. Pozostawiono LLG i ustalono położenie z **samej energii stanu bez prądu**. Dla każdego przesunięcia o n komórek w x sumowano Kh³m_z² w punktach defektów z początkowej klatki `long2`. Najbliższe minimum po stronie spadku znajdowało się przy n = −6 (−12 nm). Energia była niższa o 2,44 zJ niż w środku. W `prepared2` równoważnie przesunięto periodycznie wszystkie punkty o +6 komórek względem nieruchomego ziarna. Zachowano ich odległości i siłę. Zmieniono zatem położenie początkowe względem defektów i limit relaksacji. Nie jest to para różniąca się wyłącznie tolerancją.
+
+Po przygotowaniu osiągnięto 10 µT. W trakcie kontroli bez prądu przez 15 ns największe przesunięcie środka w czterech klatkach wyniosło 0,246 nm. Bezpośrednio przed impulsem maksimum momentu wzrosło do 45,0 µT, więc stan nie był idealnie stacjonarny. Zachowano ciągłość pola między kontrolą i impulsem. Raport rozpoczyna zegar od włączenia prądu, pomijając przygotowanie i kontrolę. Po wyłączeniu rejestrowano pola co 15 ns zamiast 5 ns, bez zmiany kroku maksymalnego 0,16 ps. Ruch mniejszy niż pół okresu między zapisami to warunek prawidłowej interpretacji trajektorii.
+
+Bezpośredni wynik `prepared2` wynosi 48,90 nm w chwili wyłączenia prądu, 198,08 nm po 125 ns i 273,18 nm po 245 ns. W końcowych 60 ns przesunięcie zwiększa się o 32,50 nm, czyli 11,90% wartości końcowej. W 245 ns pozostaje 2,26 nm odchylenia poprzecznego. Z tego względu iloraz 54,64 m/s (różnica +9,27% do 50 m/s) jest wielkością przejściową. Przetestowana mapa defektów powtarza się po 200 nm, więc podczas tej próby rdzeń wielokrotnie oddziałuje z częścią tych samych defektów. To istotne ograniczenie wobec rzeczywistej próbki o długości około 10 µm. Nie ma podstaw do twierdzenia, że bez kalibracji odtworzono średnią po 15–30 impulsach, próg depinningu, anihilację czy rozkład prędkości. Niezależne potwierdzenie wymaga pełnych danych pomiarowych i parametrów modelu defektów. Wydłużenie jednego przebiegu nie uzupełni tych informacji.
+
+W sumie zapisano 15 nowych przebiegów FDM GPU FP64. Nie zmieniano implementacji solvera. Niezależne przeliczenie energii ze skrajnych klatek w każdej próbie daje różnicę do 4 × 10⁻³¹ J. Kontrola prawej strony dotyczy dwóch krótkich kroków, więc sama nie potwierdza dokładności długiego całkowania.
+
+### Jak odtworzyć wynik
+
+Z katalogu repozytorium z działającą grupą Docker DEV, katalogiem wyjścia `examples` i portem 3496 można wykonać poniższy zestaw. Dla każdej próby należy wybrać nowy, pusty katalog. Generator odrzuca istniejące ścieżki.
+
+```bash
+python3 examples/prepare_fege_validation.py long2
+just docker-dev-script examples/fege_validation/long2/long2.py "$PWD" 3496
+python3 examples/analyze_skyrmion_fege.py examples/fege_validation/long2/long2.zarr --unwrap-x
+python3 examples/verify_fege_fields.py examples/fege_validation/long2/long2.zarr
+python3 examples/compare_skyrmion_fege.py public_docs/site/_static/tutorials/skyrmion-fege
+```
+
+Skrypt analizy wymaga pakietu Fullmag, NumPy i Zarr. Dla `rhs2` użyć tylko weryfikatora pól, gdyż próba nie ma impulsu 5 ns. W [manifeście](../../public_docs/site/_static/tutorials/skyrmion-fege/validation.json) znajdują się identyfikatory, żądana i uzyskana realizacja, skróty SHA-256, miary z pól i parametry wejściowe. [Raporty](../../public_docs/site/_static/tutorials/skyrmion-fege/) można otworzyć w module Analysis. Wyniki odnoszą się wyłącznie do FDM GPU FP64. Nie wykonano testu parytetu z FDM CPU, FEM CPU ani FEM GPU.

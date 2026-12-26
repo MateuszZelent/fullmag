@@ -4,7 +4,7 @@ import { Check, ChevronRight, Monitor, Network, Server, X } from "lucide-react";
 import { useId, useRef, useState } from "react";
 
 import type { HybridRunSummary, PcssEngineDefaults, RemoteEnginePolicy } from "@/kernel/api/apiTypes";
-import { canAttachRunner, type RunnerSummary } from "@/kernel/api/microLabRunners";
+import { canAttachRunner, runnerImageIdentity, type RunnerSummary } from "@/kernel/api/microLabRunners";
 import { useKernel } from "@/kernel/KernelContext";
 import { useMicroLabRunners } from "@/kernel/resources/useMicroLabRunners";
 import { useSceneResource } from "@/kernel/resources/geometryLifecycleResources";
@@ -227,6 +227,7 @@ function routingProblem(
   selectedRunner: RunnerSummary | undefined,
   continuationRuns: readonly HybridRunSummary[],
   sessionId?: string,
+  hasMatchingReservation = false,
 ) {
   const { stale, mode, local, policy, target } = routing;
   if (stale) return "The study, account or settings changed. Close this draft and review the current settings.";
@@ -249,9 +250,12 @@ function routingProblem(
     if (policy.continue_run_id && !continuationRuns.some(run => run.run_id === policy.continue_run_id)) {
       return "The selected previous result is no longer available for this runner and study.";
     }
+    if (!runnerImageIdentity({ release: selectedRunner.release, sif_sha256: selectedRunner.sif_sha256 })) {
+      return "MicroLab did not confirm this runner's active Shared Engine release and complete SIF SHA-256. Refresh the runner list before applying this route.";
+    }
     return null;
   }
-  return catalog ? allocationProblem(policy.pcss_defaults, target, catalog) : null;
+  return catalog ? allocationProblem(policy.pcss_defaults, target, catalog, hasMatchingReservation) : null;
 }
 
 function useComputeConfiguration(
@@ -303,15 +307,17 @@ function computeFormState({ engine, routing, signedIn, stages, activeSweep, sess
     run.workspace_project_id === sessionId && run.runner_id === policy.runner_id);
   const runnerLoading = remote && signedIn && target === "pcss_runner" &&
     runnerResource.updatedAtMs == null && !runnerResource.error;
+  const matchingLease = target === "pcss_reserved"
+    ? engine.reservations.find(r => matchesAllocation(r, p, engine.receivedAt, sessionId))
+    : undefined;
   const issue = accountLocked
     ? "This session is attached to a shared runner under a different or signed-out MicroLab account. Reconnect that account in HOME → Settings before computing."
     : stale
     ? "The study, account or settings changed. Close this draft and review the current settings."
     : routingProblem(routing, split, stages.length, remote && signedIn ? catalog : null,
-      runnerLoading, runnerResource.error, runnerChoices, selectedRunner, continuationRuns, sessionId)
+      runnerLoading, runnerResource.error, runnerChoices, selectedRunner, continuationRuns, sessionId,
+      Boolean(matchingLease))
       ?? (remote && target === "pcss_runner" && selectedRunner ? runnerStudyProblem(scene, selectedRunner) : null);
-  const matchingLease = target === "pcss_runner" ? undefined
-    : engine.reservations.find(r => matchesAllocation(r, p, engine.receivedAt, sessionId));
   const reserve = remote && target === "pcss_reserved" && !matchingLease;
   const activity = engine.runs.find(r => r.workspace_project_id === sessionId);
   const checkingRunner = remote && target === "pcss_runner" && runnerResource.loading;
@@ -360,6 +366,7 @@ function RoutingForm({ config, engine, connect, openMicroLab }: {
       )}
       {remote && signedIn && !accountLocked && <>
         <ComputeAllocation data={p} target={target} catalog={catalog} change={change}
+          hasMatchingReservation={Boolean(matchingLease)}
           runners={config.runnerChoices} selectedRunner={config.selectedRunner}
           selectedRunnerId={policy.runner_id} selectRunner={runnerId => {
             const runner = config.runnerChoices.find(item => item.runner_id === runnerId);

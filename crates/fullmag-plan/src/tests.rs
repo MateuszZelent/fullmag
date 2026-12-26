@@ -3333,6 +3333,44 @@ fn fdm_fft_policy_problem(fft_backend: &str) -> ProblemIR {
 }
 
 #[test]
+fn local_rule_cannot_be_silently_discarded_by_fdm_or_auto() {
+    let mut problem = ProblemIR::bootstrap_example();
+    problem.problem_meta.runtime_metadata.insert("mesh_workflow".into(), serde_json::json!({
+        "per_geometry": [{
+            "geometry": problem.geometry.entries[0].name(),
+            "size_fields": [{"kind": "LocalRule", "params": {
+                "id":"refinement", "name":"Refine", "enabled":true, "frame":"object",
+                "hmax":1e-9, "transition":0.0, "target":{"kind":"object"}
+            }}]
+        }]
+    }));
+    problem.backend_policy.requested_backend = BackendTarget::Auto;
+    assert_eq!(crate::validate::resolve_auto_backend(&problem), BackendTarget::Fem);
+    problem.backend_policy.requested_backend = BackendTarget::Fdm;
+    let err = plan(&problem).expect_err("FDM cannot realize local size fields");
+    assert!(err.reasons.iter().any(|reason| reason.contains("LocalRule")));
+}
+
+#[test]
+fn woodpile_auto_requires_fem_and_explicit_fdm_rejects_transformed_stack() {
+    let mut problem = ProblemIR::bootstrap_example();
+    let name = problem.geometry.entries[0].name().to_owned();
+    problem.geometry.entries[0] = fullmag_ir::GeometryEntryIR::Translate {
+        name,
+        by: [1e-8, 0.0, 0.0],
+        base: Box::new(fullmag_ir::GeometryEntryIR::Woodpile {
+            name: "stack".into(),
+            spec: fullmag_ir::WoodpileSpecIR::default(),
+        }),
+    };
+    problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Auto;
+    assert_eq!(crate::validate::resolve_auto_backend(&problem), fullmag_ir::BackendTarget::Fem);
+    problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fdm;
+    let error = plan(&problem).expect_err("woodpile has no FDM realization");
+    assert!(error.reasons.iter().any(|reason| reason.contains("Woodpile")));
+}
+
+#[test]
 fn fdm_fft_request_reaches_the_executable_plan_without_resolution_drift() {
     let planned = plan(&fdm_fft_policy_problem("rustfft"))
         .expect("qualified RustFFT request should plan for CPU FDM");
@@ -4445,6 +4483,7 @@ fn interlayer_exchange_unsupported_blocks_runtime_plan_with_public_kind() {
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -0.3e-3,
             j2: Some(0.0),
         },
@@ -10609,6 +10648,7 @@ fn fem_gpu_thermal_noise_plans_fixed_heun_and_rejects_adaptive_rk45() {
     assert_eq!(
         fem.thermal_seed_config,
         Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::SystemEntropy,
             seed: None,
         })
@@ -10831,6 +10871,7 @@ fn multilayer_planner_rejects_thermal_noise_until_rhs_coverage_exists() {
     assert_eq!(
         ml.thermal_seed_config,
         Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::SystemEntropy,
             seed: None,
         })
@@ -10851,6 +10892,7 @@ fn multilayer_planner_rejects_thermal_noise_until_rhs_coverage_exists() {
     assert_eq!(
         ml_term.thermal_seed_config,
         Some(fullmag_ir::ThermalSeedConfig {
+            runtime_stream: None,
             policy: fullmag_ir::SeedPolicy::Fixed,
             seed: Some(77),
         })
@@ -12894,7 +12936,7 @@ fn bdmm_resolves_complete_iec_surfaces_and_decouples_unlinked_objects() {
         source: CouplingEndpointIR::Surface { object: "free".into(), selector: "top".into() },
         target: CouplingEndpointIR::Surface { object: "ref".into(), selector: "bottom".into() },
         enabled: true,
-        parameters: CouplingParametersIR::InterlayerExchange { j1: -0.65e-3, j2: Some(-0.05e-3) },
+        parameters: CouplingParametersIR::InterlayerExchange { j1: -0.65e-3, j2: Some(-0.05e-3), binding: None },
         capability_policy: CouplingCapabilityPolicyIR::RequireRuntime,
     });
     let BackendPlanIR::FdmEigen(eigen) = plan(&problem).expect("touching IEC layers should plan").backend_plan else {
@@ -15942,6 +15984,90 @@ fn auto_oscillator_cpp_and_sot_masks_exclude_marker_zero_air() {
 }
 
 #[test]
+fn p2_magnetization_rejects_unmapped_samples_even_with_matching_counts_or_metadata() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 2;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    let BackendPlanIR::FemFrequencyResponse(response) = plan(&ir).unwrap().backend_plan else {
+        panic!("expected FEM frequency response");
+    };
+    assert_eq!(response.fe_order, 2);
+    // Planning creates only a template. A mapped predecessor must supply M0.
+    assert_eq!(response.equilibrium_magnetization.len(), 4);
+    let mut values = vec![[1., 0., 0.]; 10];
+    values[9] = [0., 1., 0.];
+    let mut p1 = ir.clone();
+    p1.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 1;
+    p1.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::SampledField { values: values[..4].to_vec() });
+    let BackendPlanIR::FemFrequencyResponse(response) = plan(&p1).unwrap().backend_plan else {
+        panic!("expected P1 FEM frequency response");
+    };
+    assert_eq!(response.equilibrium_magnetization, values[..4]);
+    ir.problem_meta.runtime_metadata.insert(
+        "p2_magnetization".into(),
+        serde_json::json!({"order":2, "vertex_count":4, "edge_count":6, "map_sha256":"sha256:fake"}),
+    );
+    for study in [
+        ir.study.clone(),
+        fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study,
+    ] {
+        ir.study = study;
+        for count in [4, 10] {
+            ir.magnets[0].initial_magnetization =
+                Some(InitialMagnetizationIR::SampledField { values: values[..count].to_vec() });
+            let validation = ir.validate().unwrap_err().join(" ");
+            assert!(validation.contains("P2") && validation.contains("sampled_field"), "{validation}");
+            let error = plan(&ir).unwrap_err().to_string();
+            assert!(error.contains("P2") && error.contains("sampled_field"), "{error}");
+        }
+    }
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"gpu"}),
+    );
+    assert!(plan(&ir).unwrap_err().to_string().contains("P2"));
+}
+
+#[test]
+fn p2_magnetization_accepts_one_uniform_tet4_cpu_relaxation_only_in_scope() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 2;
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study;
+    let BackendPlanIR::Fem(fem) = plan(&ir).unwrap().backend_plan else { panic!("expected FEM") };
+    assert_eq!(fem.fe_order, 2);
+    assert_eq!(fem.mesh.nodes.len(), 4);
+    assert_eq!(fem.mesh.p2_tet4_dof_count().unwrap(), 10);
+    assert_eq!(fem.use_consistent_mass, Some(false));
+    ir.magnets[0].initial_magnetization = Some(InitialMagnetizationIR::PresetTexture {
+        preset_kind: "uniform".into(),
+        preset_version: 1,
+        preset_params: BTreeMap::from([("direction".into(), serde_json::json!([0., 1., 0.]))]),
+        mapping: Default::default(),
+        texture_transform: Default::default(),
+    });
+    let BackendPlanIR::Fem(exported) = plan(&ir).unwrap().backend_plan else { panic!("expected FEM") };
+    assert_eq!(exported.initial_magnetization, vec![[0., 1., 0.]; 4]);
+    ir.problem_meta.runtime_metadata.insert(
+        "mesh_workflow".into(), serde_json::json!({"fem":{"order":2}}),
+    );
+    assert!(plan(&ir).unwrap_err().to_string().contains("mesh_workflow.fem.order"));
+    ir.problem_meta.runtime_metadata.remove("mesh_workflow");
+    ir.energy_terms.push(EnergyTermIR::BulkDmi { d: 1e-3 });
+    assert!(plan(&ir).unwrap_err().to_string().contains("P2"));
+}
+
+#[test]
 fn fem_frequency_response_with_mesh_asset_plans_successfully() {
     let ir = fem_frequency_response_mesh_asset_problem();
 
@@ -16039,6 +16165,23 @@ fn fem_frequency_response_carries_solver_policy_into_backend_plan() {
             assert_eq!(policy.restart_iterations, Some(32));
         }
         other => panic!("expected FemFrequencyResponse plan, got {other:?}"),
+    }
+}
+
+#[test]
+fn fem_frequency_response_rejects_nonuniform_ms_only_with_active_ku1() {
+    let mut ir = fem_frequency_response_mesh_asset_problem();
+    ir.materials[0].ms_field = Some(vec![4e5, 5e5, 6e5, 8e5]);
+    let planned = plan(&ir).expect("exchange supports nodal Ms");
+    let BackendPlanIR::FemFrequencyResponse(response) = planned.backend_plan else {
+        panic!("expected FEM frequency response");
+    };
+    assert_eq!(response.material.ms_field, ir.materials[0].ms_field);
+    ir.materials[0].anisotropy_axis = Some([0., 0., 1.]);
+    for ku in [2.5e4, -2.5e4] {
+        ir.materials[0].uniaxial_anisotropy = Some(ku);
+        let err = plan(&ir).expect_err("the RF descriptor carries only one anisotropy field");
+        assert!(err.reasons.iter().any(|r| r.contains("uniform magnetic Ms")), "{err:?}");
     }
 }
 
@@ -18448,20 +18591,48 @@ fn fdm_cuda_pbc_dmi_plans() {
 }
 
 #[test]
-fn fdm_bulk_dmi_rejects_open_boundaries_until_natural_boundary_is_qualified() {
+fn fdm_bulk_dmi_free_faces_require_uniform_positive_exchange_in_double() {
     let mut ir = ProblemIR::bootstrap_example();
-    ir.energy_terms.push(EnergyTermIR::BulkDmi { d: 1.0e-3 });
+    ir.backend_policy.execution_precision = ExecutionPrecision::Double;
+    ir.energy_terms.push(EnergyTermIR::BulkDmi { d: 5.83e-4 });
+    plan(&ir).expect("open cuboid has a natural boundary on every face");
 
-    let error = plan(&ir)
-        .expect_err("open-boundary BulkDmi must not plan without its natural boundary condition");
-    assert!(
-        error.reasons.iter().any(|reason| {
-            reason.contains("BulkDmi")
-                && reason.contains("natural exchange+DMI free-surface boundary condition")
-        }),
-        "unexpected planner errors: {:?}",
-        error.reasons
+    ir.pbc = Some(FdmPeriodicityIR {
+        axes: [AxisBoundary::Periodic, AxisBoundary::Open, AxisBoundary::Open],
+        demag: FdmDemagPeriodicityIR::Open,
+        image_counts: None,
+    });
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".to_string(),
+        serde_json::json!({"device": "cuda", "device_index": 0}),
     );
+    let BackendPlanIR::Fdm(track) = plan(&ir).expect("FP64 track").backend_plan else {
+        panic!("expected FDM");
+    };
+    assert_eq!(track.periodicity, ir.pbc);
+    assert_eq!(track.bulk_dmi, Some(5.83e-4));
+
+    let mut without_exchange = ir.clone();
+    // The bootstrap fixture requests H_ex and E_ex, which require Exchange.
+    if let fullmag_ir::StudyIR::TimeEvolution { sampling, .. } = &mut without_exchange.study {
+        sampling.outputs.clear();
+    }
+    without_exchange.energy_terms = vec![EnergyTermIR::Zeeman { b: [0.0, 0.0, 0.15] }];
+    plan(&without_exchange).expect("the Zeeman-only control must plan");
+    without_exchange.energy_terms.push(EnergyTermIR::BulkDmi { d: 5.83e-4 });
+    let mut zero_exchange = ir.clone();
+    zero_exchange.materials[0].exchange_stiffness = 0.0;
+    let mut single = ir;
+    single.backend_policy.execution_precision = ExecutionPrecision::Single;
+    single.pbc = None;
+    for invalid in [without_exchange, zero_exchange, single] {
+        let error = plan(&invalid).expect_err("unqualified free surface");
+        assert!(
+            error.reasons.iter().any(|reason| reason.contains("BulkDmi")),
+            "unexpected errors: {:?}",
+            error.reasons
+        );
+    }
 }
 
 #[test]
@@ -20322,6 +20493,10 @@ fn fem_planner_rejects_every_mixed_p1_execution_tuple_outside_bounded_strict_sp4
                     .and_then(|hints| hints.fem.as_mut())
                     .expect("mixed fixture has FEM hints")
                     .order = 2;
+                // Satisfy the independent P2 initialization contract so the
+                // mixed-topology gate must reject this order on its own.
+                ir.magnets[0].initial_magnetization =
+                    Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
             }
             "non_box" => {
                 ir.geometry.entries = vec![fullmag_ir::GeometryEntryIR::Cylinder {
@@ -20354,6 +20529,9 @@ fn fem_planner_rejects_every_mixed_p1_execution_tuple_outside_bounded_strict_sp4
             "case={case}: {reason}"
         );
         assert!(reason.contains("fallback=none"), "case={case}: {reason}");
+        if case == "high_order" {
+            assert!(reason.contains("fem_order_not_p1"), "{reason}");
+        }
     }
 }
 
@@ -24189,6 +24367,14 @@ mod mtj_m21_audit_plan_tests {
     }
 
     #[test]
+    fn fem_frequency_response_preserves_the_dg0_boundary() {
+        let mut ir = build_two_body_v3_problem(StackMode::TouchingConformalDg0, None);
+        ir.study = fem_frequency_response_mesh_asset_problem().study;
+        let error = plan(&ir).expect_err("mixed P1 v3 does not support magnetic frequency response");
+        assert!(error.reasons.iter().any(|r| r.contains("v3_unsupported_study")), "{error:?}");
+    }
+
+    #[test]
     fn fem_plan_eigen_conformal_v3_remaps_mesh_parts_and_preserves_dg0_jump() {
         let mut ir = build_two_body_v3_problem(StackMode::TouchingConformalDg0, None);
         ir.study = fullmag_ir::StudyIR::Eigenmodes {
@@ -24234,6 +24420,20 @@ mod mtj_m21_audit_plan_tests {
             eigen.material.ms_field.is_none() && eigen.material.a_field.is_none(),
             "conformal DG0 shared nodes must clear aliased nodal Ms/A_ex fields"
         );
+
+        // Exercise the conversion independently of the earlier public v3 scope check.
+        let mut proxy = eigen;
+        proxy.enable_exchange = false;
+        let error = crate::fem::validate_magnetic_response_material_transfer(&proxy)
+            .expect_err("elementwise Ms must survive even without exchange");
+        assert!(error.reasons.iter().any(|r| r.contains("DG0")), "{error:?}");
+        proxy.mtj_interfaces.as_mut().unwrap().ms_element_field = None;
+        crate::fem::validate_magnetic_response_material_transfer(&proxy)
+            .expect("inactive exchange does not require element coefficients");
+        proxy.enable_exchange = true;
+        let error = crate::fem::validate_magnetic_response_material_transfer(&proxy)
+            .expect_err("active elementwise exchange must survive conversion");
+        assert!(error.reasons.iter().any(|r| r.contains("DG0")), "{error:?}");
     }
 
     #[test]

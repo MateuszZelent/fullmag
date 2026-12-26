@@ -344,6 +344,59 @@ class CancelledActivationProofTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 docker_dev._parser().parse_args(common + ["--runtime-phase", "development"])
 
+    def test_initial_development_needs_identical_pins_and_failed_external_proof(self):
+        phase = "initial-development"
+        proof = _proof(runtime_phase=phase)
+        with self.assertRaises(module.CancelledActivationRecoveryError):
+            module._plan(proof)
+        proof["pin"]["attempt"] = DEV_ATTEMPT
+        args = _args(proof, runtime_phase=phase)
+        with self.assertRaises(module.CancelledActivationRecoveryError):
+            module._runtime_phase(args)
+        args.iteration_attempt = DEV_ATTEMPT
+        plan = module._plan(proof)
+        journal = module._initial_journal(args, proof, plan, proof["control"])
+        journal["drain"] = {}
+        self.assertEqual(module._record_from_journal(journal)["runtime_phase"], phase)
+        args.preparation_kind = "in-process-fdm"
+        with self.assertRaises(module.CancelledActivationRecoveryError):
+            module._runtime_phase(args)
+        proof["cancellation"] = _inprocess_fdm_proof()["cancellation"]
+        with self.assertRaises(module.CancelledActivationRecoveryError):
+            module._plan(proof)
+
+    def test_initial_development_revalidates_exact_development_terminal(self):
+        control = FakeControl()
+        receipt = {
+            "schema": "fullmag.docker-build-operation.v1", "phase": "development",
+            "state": "succeeded", "attempt": DEV_ATTEMPT, "config_sha256": CONFIG,
+            "compose_project": control.project, "control_volume": control.volume,
+            "state_root": STATE_ROOT, "backend_container": BACKEND, "frontend_container": FRONTEND,
+            "backend_started_at": "2026-10-25T09:00:00Z",
+            "inputs": {"image_id": IMAGE, "source_root": "/repo/worktree"},
+            "worker_cgroup": {"schema": "fullmag.worker-cgroup-ready.v1", "state": "ready",
+                              "root": "/opt/fullmag/worker-cgroup", "compose_project": control.project,
+                              "container_id": BACKEND, "image_id": IMAGE},
+        }
+
+        def verify(raw, attempt=DEV_ATTEMPT):
+            with patch("docker_volume_stop_diagnostic._read_raw", return_value=canonical(raw)) as read:
+                pin = module._validate_resume_terminal(
+                    control, attempt, development_attempt=DEV_ATTEMPT, config_sha256=CONFIG,
+                    previous=receipt, phase="initial-development",
+                )
+                read.assert_called_once_with(control, f"development/attempts/{DEV_ATTEMPT}/terminal.json")
+                self.assertEqual(pin["backend_container"], BACKEND)
+
+        verify(receipt)
+        with self.assertRaises(BuildControlError):
+            verify(receipt, ITERATION_ATTEMPT)
+        for key, value in (("phase", "resume"), ("state", "failed-confirmed"),
+                           ("worker_cgroup", {}), ("backend_container", None),
+                           ("inputs", {"image_id": IMAGE, "source_root": "/other"})):
+            with self.subTest(key=key), self.assertRaises(BuildControlError):
+                verify(dict(receipt, **{key: value}))
+
     def test_existing_terminal_validator_receives_exact_selected_runtime_phase(self) -> None:
         compose = {"name": FakeControl.project}
         previous = {"state_root": STATE_ROOT}

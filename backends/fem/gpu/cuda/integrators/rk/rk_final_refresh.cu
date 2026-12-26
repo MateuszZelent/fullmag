@@ -11,6 +11,7 @@
 #include "gpu/cuda/integrators/rk/rk_final_refresh.hpp"
 
 #include "context.hpp"
+#include "core/fem_rk_stage_time.hpp"
 #include "gpu/cuda/demag_fem_bem/fem_bem_dispatch.hpp"
 #include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
@@ -70,7 +71,7 @@ bool gpu_rk_finalize_accepted_step(
     std::string &reason)
 {
     auto &gpu = ctx.gpu_state.device;
-    const double endpoint_time = ctx.state.current_time + active_dt;
+    const double endpoint_time = rk_stage_time(ctx, active_dt);
     const uint64_t endpoint_signature = gpu_rk_fsal_operator_signature(ctx);
     const bool endpoint_rhs_ready =
         reuse_bs23_fsal_rhs &&
@@ -275,7 +276,7 @@ bool gpu_rk_finalize_accepted_step(
         }
     }
 
-    ctx.state.current_time += active_dt;
+    ctx.state.current_time = endpoint_time;
     ctx.state.step_count += 1;
     stats.step = ctx.state.step_count;
     stats.time_seconds = ctx.state.current_time;

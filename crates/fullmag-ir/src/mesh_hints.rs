@@ -1143,6 +1143,11 @@ impl FdmMultilayerPlanIR {
                     "interlayer_couplings[{idx}].face_areas_m2 must be finite and > 0"
                 ));
             }
+            if let Err(why) = crate::validate_iec_samples(
+                &coupling.local_samples, coupling.spacer.as_ref(), coupling.face_areas_m2.len(), 1,
+            ) {
+                errors.push(format!("interlayer_couplings[{idx}] {why}"));
+            }
             if !coupling.j1_j_per_m2.is_finite() || !coupling.j2_j_per_m2.is_finite() {
                 errors.push(format!(
                     "interlayer_couplings[{idx}] J1/J2 must be finite"
@@ -2280,6 +2285,33 @@ impl MeshIR {
             return Err("mesh.element_markers length must match mesh.cells.types length".into());
         }
         self.cells.require_tet4()
+    }
+
+    /// Tet4 local edge order shared by the MFEM map and Bernstein coefficients.
+    pub const TET4_EDGE_VERTICES: [(usize, usize); 6] =
+        [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+
+    /// Scalar dimension of unconstrained H1(P2) on a linear tetrahedral mesh.
+    /// Numbering is owned by MFEM. This independent count also includes air.
+    pub fn p2_tet4_dof_count(&self) -> Result<usize, String> {
+        if self.nodes.is_empty() || self.cell_count() == 0
+            || !self.periodic_boundary_pairs.is_empty() || !self.periodic_node_pairs.is_empty()
+        {
+            return Err("P2 requires a nonempty, nonperiodic Tet4 mesh".into());
+        }
+        let mut edges = std::collections::HashSet::new();
+        for tet in self.require_tet4_elements()? {
+            for (i, j) in Self::TET4_EDGE_VERTICES {
+                let (a, b) = (tet[i].min(tet[j]), tet[i].max(tet[j]));
+                if a == b || b as usize >= self.nodes.len() {
+                    return Err("P2 requires distinct, in-range Tet4 vertices".into());
+                }
+                edges.insert([a, b]);
+            }
+        }
+        self.nodes.len().checked_add(edges.len())
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or_else(|| "P2 scalar DOF count exceeds the MFEM map index range".into())
     }
 
     pub fn require_tri3_boundary_faces(&self) -> Result<Vec<[u32; 3]>, String> {

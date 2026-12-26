@@ -435,6 +435,34 @@ describe("automatic mesh toggle scene patch", () => {
     expect(patchedObjects[1]).toEqual(sceneWithObjects.objects[1]);
   });
 
+  it.each([false, true])("keeps local fields and regions on their owners when freezing automatic sizing (all=%s)", allToManual => {
+    const prepared = resolveFreshAutomaticMeshSettings(forcedResource, 7);
+    const sizeFields = [
+      { kind: "Box", params: { VIn: 1e-9, VOut: 4e-9, XMin: -2e-9, XMax: 2e-9 } },
+      { kind: "Ball", params: { VIn: 2e-9, VOut: 4e-9, Radius: 5e-9 } },
+    ];
+    const regions = [{ region_id: "body-a:core", owner_object: "body-a", mesh_policy: { maximum_element_size: 2e-9 } }];
+    const siblingFields = [{ kind: "Ball", params: { VIn: 3e-9, VOut: 4e-9, Radius: 2e-9 } }];
+    const objects = [
+      { id: "body-b", mesh_override: { mode: "custom", size_fields: siblingFields } },
+      { id: "body-a", regions, object_mesh: { mode: "custom", size_fields: sizeFields } },
+    ];
+    const patch = buildAutomaticMeshToggleMergePatch({
+      allToManual, bodyId: "body-a", enabled: false, scene: { ...automaticScene, objects }, prepared,
+    });
+    const updated = patch.objects as Array<Record<string, unknown>>;
+    expect(updated[1]).toMatchObject({
+      id: "body-a", regions,
+      object_mesh: { size_fields: sizeFields, maximum_element_size: String(4e-9) },
+      mesh_override: { size_fields: sizeFields },
+    });
+    if (allToManual) {
+      expect(updated[0]).toMatchObject({ id: "body-b", object_mesh: { size_fields: siblingFields } });
+    } else {
+      expect(updated[0]).toEqual(objects[0]);
+    }
+  });
+
   it("clears ignored floor and curvature overrides when switching a forced body to manual editing", () => {
     const prepared = resolveFreshAutomaticMeshSettings(forcedResource, 7);
     const sceneWithForcedBody = {

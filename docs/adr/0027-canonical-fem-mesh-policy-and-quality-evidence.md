@@ -69,6 +69,35 @@ growth graph, not a replacement for a maximum size. The report records each
 adjacent-cell ratio and the source policy. Topology policy records canonical
 cell/facet types and forbids hidden conversion in strict mode.
 
+### Persistent local constraints (2026-12-18)
+
+A `LocalRule` in an object's `size_fields` contributes an upper constraint.
+Its durable identity is the pair of `object_id` and rule `id`. Resolve
+selections on each build. Resolve exceptions and per-hit overrides before
+combining separate upper constraints. A local rule may follow the rigid
+object frame or keep authored world coordinates. Procedural crossing IDs
+refer to rod instances before Boolean operations. Any resulting OCC tags
+expire with the build. A change in the contact of the outer solids or
+their internal cavities invalidates the binding. For partitioned or
+separated rods each reported fragment has one owner and a range of
+global cell ordinals. A route that cannot carry this ownership through
+fragmentation must reject the build.
+
+An explicit [CAD selection](../specs/mesh-roundtrip-semantics-v1.md#cad-entity-selection)
+refers to geometry after Boolean operations. It can cover several owners.
+The post-Boolean curve and the pre-Boolean rod pair answer different
+geometric questions. A CAD rule can also supply a lower bound in its core.
+Resolve it with the same eligibility and conflict checks as other bounds.
+The revision-bound binary preview shares selection semantics with the
+generator. Its sampled points never enter the durable query.
+
+Keep disabled entries in the editable policy. Distinguish an exclusion, an
+unresolved selector, a missing report, an empty realized list and an applied
+field whose region contains no measured cell centroids. A sampled quality
+metric never establishes coverage of omitted hits. Section views retain
+their own generation and plane. A guide derived from a field is a static
+constraint with provenance and has no implicit transfer of solution data.
+
 ### Exact layers are not a structured in-plane mesh
 
 `exact_layers=L` means exactly $L$ three-dimensional cell layers and $L+1$

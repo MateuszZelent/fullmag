@@ -3,9 +3,7 @@ window.FullMagPrivacy = (() => {
   const CHOICE_COOKIE = "fullmag-cookie-choice-v1";
   const INTRO_COOKIE = "fullmag-intro-day";
   const CHOICE_MAX_AGE = 180 * 24 * 60 * 60;
-  const INTRO_MAX_AGE = 24 * 60 * 60;
   let unsavedChoice;
-  let presentedAt = null;
 
   function readCookie(name) {
     try {
@@ -35,33 +33,14 @@ window.FullMagPrivacy = (() => {
     return ["daily-intro", "daily-full"].includes(choice());
   }
 
-  function hasDailyIntro() {
-    return allowsDailyIntro() && readCookie(INTRO_COOKIE) === "1";
-  }
-
-  function rememberPresentation() {
-    if (!allowsDailyIntro() || presentedAt === null || hasDailyIntro()) return;
-    const remaining = INTRO_MAX_AGE - Math.floor((Date.now() - presentedAt) / 1000);
-    if (remaining > 0) writeCookie(INTRO_COOKIE, "1", remaining);
-  }
-
-  function recordIntroPresentation() {
-    if (hasDailyIntro()) return;
-    const now = Date.now();
-    if (presentedAt === null || now - presentedAt >= INTRO_MAX_AGE * 1000) presentedAt = now;
-    rememberPresentation();
-  }
-
   function setChoice(value) {
     if (!["daily-intro", "daily-full", "essential-only"].includes(value)) return;
     writeCookie(CHOICE_COOKIE, value, CHOICE_MAX_AGE);
     unsavedChoice = readCookie(CHOICE_COOKIE) === value ? undefined : value;
-    if (value === "essential-only") writeCookie(INTRO_COOKIE, "", 0);
-    else rememberPresentation();
   }
 
-  // Discard any remaining optional marker if the saved consent is absent or expired.
-  if (!allowsDailyIntro()) writeCookie(INTRO_COOKIE, "", 0);
+  // Retire the obsolete automatic-playback marker, even for existing opt-ins.
+  if (readCookie(INTRO_COOKIE) !== null) writeCookie(INTRO_COOKIE, "", 0);
 
   // Remove the obsolete permanent flag. The daily preference is a cookie.
   try { localStorage.removeItem("fullmag-intro-seen"); } catch { /* Storage is optional. */ }
@@ -129,5 +108,5 @@ window.FullMagPrivacy = (() => {
   }
 
   document.addEventListener("DOMContentLoaded", init, { once: true });
-  return { choice, hasDailyIntro, recordIntroPresentation };
+  return { choice };
 })();

@@ -126,6 +126,7 @@ from ._gmsh_fields import (
     _apply_mesh_options,
     _apply_post_mesh_options,
     _configure_mesh_size_fields,
+    _finite_cylinder_field,
     _exact_plane_cap_seed_points,
 )
 from ._gmsh_airbox import (
@@ -389,44 +390,10 @@ def _add_source_face_lower_bound_fields(
                     shape_field, f"{name}Max", center[axis] + half_size
                 )
         elif shape_kind == "cylinder":
-            axis = [
-                float(value) for value in params.get("Axis", [0.0, 0.0, 1.0])
-            ]
-            if len(axis) != 3:
-                raise ValueError(
-                    "mesh_lower_bound_shape_unsupported: cylinder axis must be 3D"
-                )
-            axis_norm = math.sqrt(sum(value * value for value in axis))
-            if not math.isfinite(axis_norm) or axis_norm <= 0.0:
-                raise ValueError("mesh_lower_bound_shape_unsupported: cylinder axis is zero")
-            axis_unit = [value / axis_norm for value in axis]
-            height = float(params["Height"]) * hscale
-            half_axis = [0.5 * height * value for value in axis_unit]
-            cylinder_fields: list[int] = []
-            for origin, direction in (
-                ([center[index] - half_axis[index] for index in range(3)], axis_unit),
-                (
-                    [center[index] + half_axis[index] for index in range(3)],
-                    [-value for value in axis_unit],
-                ),
-            ):
-                cylinder = gmsh.model.mesh.field.add("Cylinder")
-                gmsh.model.mesh.field.setNumber(cylinder, "VIn", size)
-                gmsh.model.mesh.field.setNumber(cylinder, "VOut", 0.0)
-                gmsh.model.mesh.field.setNumber(
-                    cylinder, "Radius", float(params["Radius"]) * hscale
-                )
-                gmsh.model.mesh.field.setNumber(cylinder, "XCenter", origin[0])
-                gmsh.model.mesh.field.setNumber(cylinder, "YCenter", origin[1])
-                gmsh.model.mesh.field.setNumber(cylinder, "ZCenter", origin[2])
-                for axis_name, value in zip(("XAxis", "YAxis", "ZAxis"), direction):
-                    gmsh.model.mesh.field.setNumber(
-                        cylinder, axis_name, value * height
-                    )
-                cylinder_fields.append(int(cylinder))
-            shape_field = gmsh.model.mesh.field.add("Min")
-            gmsh.model.mesh.field.setNumbers(
-                shape_field, "FieldsList", cylinder_fields
+            shape_field = _finite_cylinder_field(
+                gmsh, center=center, axis=params.get("Axis", (0., 0., 1.)),
+                radius=float(params["Radius"]) * hscale, height=float(params["Height"]) * hscale,
+                vin=size, vout=0.,
             )
         elif shape_kind == "sphere":
             shape_field = gmsh.model.mesh.field.add("Ball")

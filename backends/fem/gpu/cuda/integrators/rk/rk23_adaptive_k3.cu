@@ -10,6 +10,7 @@
 #include "gpu/cuda/integrators/rk/rk23_adaptive_k3.hpp"
 
 #include "context.hpp"
+#include "core/fem_rk_stage_time.hpp"
 #include "gpu/cuda/integrators/rk/rk_rhs_runtime.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 
@@ -35,10 +36,10 @@ bool gpu_rk_compute_rk23_adaptive_k3(
             gpu.rk.k[3],
             stream,
             n,
-            ctx.state.current_time + ctx.adaptive_dt.current_dt,
+            rk_stage_time(ctx, ctx.adaptive_dt.current_dt),
             "launch GPU RK23 BS23 k3 for adaptive error estimate",
             reason,
-            true)) {
+            true, true)) {
         gpu.rk.fsal_valid = false;
         return false;
     }

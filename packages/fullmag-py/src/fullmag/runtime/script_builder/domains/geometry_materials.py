@@ -157,6 +157,7 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
     quaternion_from_euler_xyz_deg,
@@ -1154,19 +1155,18 @@ def _render_initial_magnetization_expr_from_payload(
     return None
 
 
-def _render_region_mesh_policy_kwargs(mesh_policy: dict[str, object]) -> list[str]:
+def _region_mesh_policy_items(mesh_policy: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
     keys = [
         "maximum_element_size",
         "minimum_element_size",
         "transition_distance",
         "order",
     ]
-    kwargs: list[str] = []
-    for key in keys:
-        value = mesh_policy.get(key)
-        if value is not None:
-            kwargs.append(f"{key}={_py_literal(value)}")
-    return kwargs
+    return tuple((key, mesh_policy[key]) for key in keys if mesh_policy.get(key) is not None)
+
+
+def _render_region_mesh_policy_kwargs(mesh_policy: dict[str, object]) -> list[str]:
+    return [f"{key}={_py_literal(value)}" for key, value in _region_mesh_policy_items(mesh_policy)]
 
 
 def _render_material_transition_kwargs(transition: dict[str, object]) -> list[str]:
@@ -2780,6 +2780,21 @@ def render_geometry_spec(
         else:
             expr = f"fm.PolygonPrism({base_args})"
 
+    elif norm_kind == "woodpile":
+        from fullmag.meshing._woodpile import WoodpileSpec
+
+        spec = WoodpileSpec.from_mapping({
+            key: value for key, value in params.items()
+            if key not in {"name", "translation", "transform"}
+        })
+        base_args = ", ".join(
+            f"{key}={_py_parameter_literal(value)}" for key, value in spec.to_dict().items()
+        )
+        suffix = f", name={_py_repr(effective_name)}" if mode == "override" else (
+            name_kw if mode == "object" else ""
+        )
+        expr = f"fm.Woodpile({base_args}{suffix})"
+
     elif norm_kind in {"wrinkleshell", "wrinkle_shell"}:
         width = _finite_number(params.get("width"))
         period_y = _finite_number(params.get("period_y"))
@@ -3333,6 +3348,8 @@ def _geometry_object_to_spec(
             "z0": geometry.z0,
             **_opt_name(geometry.name, "sin_waveguide"),
         }
+    if isinstance(geometry, Woodpile):
+        return "Woodpile", {**geometry.spec.to_dict(), **_opt_name(geometry.name, "woodpile")}
     if isinstance(geometry, WrinkleShell):
         return "WrinkleShell", {
             "width": geometry.width,
@@ -4082,6 +4099,21 @@ def emit_geometry_materials(
                     meta=reg_meta,
                 )
             )
+
+            mesh_kwargs = _region_mesh_policy_items(_normalize_mapping(region.get("mesh_policy")))
+            if mesh_kwargs:
+                statements.append(
+                    CallStmt(
+                        callee=f"{reg_var}.mesh",
+                        kwargs=mesh_kwargs,
+                        meta=StatementMeta(
+                            domain="geometry_materials",
+                            entity_id=reg_id or reg_name,
+                            field_path="regions.mesh_policy",
+                            surface=surface,
+                        ),
+                    )
+                )
 
             emitted_region_params: set[str] = set()
             material_overrides = region.get("material_overrides")

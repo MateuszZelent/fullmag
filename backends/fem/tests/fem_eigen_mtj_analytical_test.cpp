@@ -1134,6 +1134,93 @@ void test_validation_guards()
     std::printf("[PASS] validation & zero-fallback guards\n");
 }
 
+void test_rkky_quadrature_contract()
+{
+    PeriodicMtjStackFixture fix;
+    fix.build(
+        {LayerSpec{0.0, 2.0e-9, 8.0e5, 16.0e-12, {1.0, 0.0, 0.0}, {0.0, 0.0, 0.0}},
+         LayerSpec{3.0e-9, 5.0e-9, 8.0e5, 16.0e-12, {-1.0, 0.0, 0.0}, {0.0, 0.0, 0.0}}},
+        1.0e-8, 0.0, 8.0e5, 16.0e-12);
+    const auto &s1 = fix.layer_slices[0];
+    const auto &s2 = fix.layer_slices[1];
+    constexpr double j1 = -0.6e-3;
+    constexpr double j2 = -0.1e-3;
+    MtjExtBuilder scalar_builder;
+    scalar_builder.add_rkky(s1.top_tri0, s2.bot_tri0, fix.tri_area(), j1, j2);
+    scalar_builder.add_rkky(s1.top_tri1, s2.bot_tri1, fix.tri_area(), j1, j2);
+    const auto scalar = scalar_builder.build(
+        fix, FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE,
+        FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS |
+            FULLMAG_FEM_MODAL_MTJ_FLAG_H_EFF0_EXCLUDES_SURFACE, false);
+
+    std::vector<FullmagFemModalRkkyFacetPairV1> samples;
+    for (const auto &pair : scalar_builder.rkky) {
+        for (unsigned q = 0u; q < FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT; ++q) {
+            samples.push_back(pair);
+        }
+    }
+    auto mapped = scalar;
+    mapped.mtj_flags |= FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE;
+    mapped.rkky_facet_pairs = samples.data();
+    mapped.rkky_facet_pair_count = samples.size();
+    char err[256]{};
+    const auto validate = [&](const FullmagFemModalMtjExtensionV1 &ext, std::uint32_t mask) {
+        return fullmag_fem_modal_mtj_extension_v1_validate(
+            &ext, mask, fix.nodes_xyz.size() / 3u, fix.cell_types.size(), err, sizeof(err));
+    };
+    check(validate(mapped, fix.lin_desc.term_presence_mask) == FULLMAG_FEM_OK, err);
+    auto bad = mapped;
+    --bad.rkky_facet_pair_count;
+    check(validate(bad, fix.lin_desc.term_presence_mask) != FULLMAG_FEM_OK,
+          "reject incomplete IEC quadrature group");
+    check(validate(mapped, fix.lin_desc.term_presence_mask &
+                             ~FULLMAG_FEM_MODAL_LINEARIZATION_TERM_INTERLAYER_EXCHANGE) != FULLMAG_FEM_OK,
+          "reject unadvertised IEC quadrature flag");
+    samples[1].area_m2 *= 2.0;
+    check(validate(mapped, fix.lin_desc.term_presence_mask) != FULLMAG_FEM_OK,
+          "reject inconsistent IEC quadrature areas");
+    samples[1].area_m2 = samples[0].area_m2;
+    std::swap(samples[1].minus_nodes[0], samples[1].minus_nodes[1]);
+    check(validate(mapped, fix.lin_desc.term_presence_mask) != FULLMAG_FEM_OK,
+          "reject inconsistent IEC quadrature nodes");
+    std::swap(samples[1].minus_nodes[0], samples[1].minus_nodes[1]);
+    samples[1].j2_j_per_m2 = std::numeric_limits<double>::quiet_NaN();
+    check(validate(mapped, fix.lin_desc.term_presence_mask) != FULLMAG_FEM_OK,
+          "reject non-finite IEC quadrature coefficient");
+    samples[1].j2_j_per_m2 = j2;
+
+    const auto assemble = [&](const FullmagFemModalMtjExtensionV1 &ext) {
+        fd::PoissonAirboxSharedDomainAssemblyResult out{};
+        check(fd::assemble_poisson_airbox_shared_domain_payload(
+                  fix.payload, &out, nullptr, 0u, nullptr, nullptr, true, &ext) ==
+                  fd::FrequencyDomainStatus::ok,
+              out.error_message);
+        std::vector<double> dense(static_cast<size_t>(out.q_dof_count * out.q_dof_count), 0.0);
+        for (std::uint64_t r = 0u; r < out.a_qq.row_count; ++r) {
+            for (std::uint32_t k = out.a_qq.row_offsets[r]; k < out.a_qq.row_offsets[r + 1u]; ++k) {
+                dense[r * out.q_dof_count + out.a_qq.column_indices[k]] += out.a_qq.values[k];
+            }
+        }
+        return dense;
+    };
+    const auto scalar_matrix = assemble(scalar);
+    const auto broadcast_matrix = assemble(mapped);
+    check(scalar_matrix.size() == broadcast_matrix.size(), "mapped IEC matrix extent");
+    for (size_t i = 0; i < scalar_matrix.size(); ++i) {
+        check_rel(broadcast_matrix[i], scalar_matrix[i], 1.0e-12, 1.0e-30,
+                  "broadcast IEC quadrature matches scalar");
+    }
+    // Change a single point on one facet. The Hessian must respond to its local J1/J2.
+    samples[0].j1_j_per_m2 *= 2.0;
+    samples[0].j2_j_per_m2 *= 3.0;
+    const auto varied_matrix = assemble(mapped);
+    bool changed = false;
+    for (size_t i = 0; i < scalar_matrix.size(); ++i) {
+        changed |= std::abs(varied_matrix[i] - scalar_matrix[i]) > 1.0e-28;
+    }
+    check(changed, "local IEC quadrature changes magnetic Hessian");
+}
+
 void test_rkky_saf_and_dg0_analytical()
 {
     // Symmetric AP SAF: m10 = +x, m20 = -x, stabilized by J_eb = H_a * mu0 * Ms * t along +/-x,
@@ -3513,6 +3600,7 @@ int main()
     test_pure_eb_and_consistent_mass_guards();
     test_inhomogeneous_nodal_ms_full_equation_jacobian_fd();
     test_dg0_touching_ms_full_equation_jacobian_fd();
+    test_rkky_quadrature_contract();
     test_rkky_saf_and_dg0_analytical();
     test_exchange_bias_analytical();
     test_ipma_vcma_analytical();

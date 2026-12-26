@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -598,7 +599,263 @@ void qualify_accepted_state_restore()
     std::puts("FEM fixed-step LLG accepted-state continuation PASS");
 }
 
-MacrospinResult qualify_macrospin(double alpha)
+std::string pulse_endpoint_diagnostics(
+    fullmag_fem_backend *backend, fullmag_fem_integrator integrator,
+    const fullmag_fem_step_stats &stats, const std::vector<double> &m,
+    const std::vector<double> &drive, const std::array<double, 3> &expected)
+{
+    const auto effective = copy_field(backend, FULLMAG_FEM_OBSERVABLE_H_EFF, "pulse diagnostic H_eff");
+    const auto exchange = copy_field(backend, FULLMAG_FEM_OBSERVABLE_H_EX, "pulse diagnostic H_ex");
+    std::ostringstream out;
+    out << std::setprecision(17) << " lane=" << (g_use_gpu ? "gpu" : "cpu")
+        << " integrator=" << static_cast<int>(integrator)
+        << " time=" << stats.time_seconds << " dt=" << stats.dt_seconds
+        << " m=(" << m[0] << "," << m[1] << "," << m[2] << ")"
+        << " expected=(" << expected[0] << "," << expected[1] << "," << expected[2] << ")"
+        << " H_drive=(" << drive[0] << "," << drive[1] << "," << drive[2] << ")"
+        << " H_eff=(" << effective[0] << "," << effective[1] << "," << effective[2] << ")"
+        << " H_ex=(" << exchange[0] << "," << exchange[1] << "," << exchange[2] << ")";
+    return out.str();
+}
+
+void qualify_rounded_pulse_boundaries()
+{
+    // This pair deliberately does not round-trip through start + (on - start).
+    constexpr double start = 2.506173241217054e-13;
+    constexpr double on = 1.5369644426185689e-12;
+    constexpr double off = 2.4e-12;
+    require(start + (on - start) > on, "rounded pulse fixture must straddle the edge");
+    const double odd = std::nextafter(1.0, 2.0);
+    const double even = std::nextafter(odd, 2.0);
+    require(odd + 0.5 * (even - odd) == even, "one-ULP midpoint must round to the pulse onset");
+    const auto run_case = [](double start, double on, double off, bool local) {
+        for (const auto integrator : {FULLMAG_FEM_INTEGRATOR_HEUN, FULLMAG_FEM_INTEGRATOR_RK4,
+                                      FULLMAG_FEM_INTEGRATOR_RK23_BS, FULLMAG_FEM_INTEGRATOR_RK45_DP54}) {
+            const auto initial = uniform_magnetization(1.0, 0.0, 0.0);
+            auto plan = base_plan(initial, 0.1, integrator, start);
+            plan.enable_exchange = 0;
+            plan.material.exchange_stiffness = 0.0;
+            plan.has_external_field = 0;
+            fullmag_fem_regional_field_drive_desc drive{};
+            drive.abi_version = FULLMAG_FEM_REGIONAL_FIELD_DRIVE_ABI_VERSION;
+            drive.struct_size = sizeof(drive);
+            drive.target.abi_version = drive.abi_version;
+            drive.target.struct_size = sizeof(drive.target);
+            drive.target.kind = FULLMAG_FEM_FIELD_TARGET_GLOBAL;
+            drive.spatial_profile.abi_version = drive.abi_version;
+            drive.spatial_profile.struct_size = sizeof(drive.spatial_profile);
+            drive.spatial_profile.kind = FULLMAG_FEM_SPATIAL_PROFILE_UNIFORM;
+            drive.amplitude_b_t = 0.1;
+            drive.direction[2] = 1.0;
+            drive.waveform.abi_version = drive.abi_version;
+            drive.waveform.struct_size = sizeof(drive.waveform);
+            drive.waveform.kind = FULLMAG_FEM_TIME_PULSE;
+            const double origin = local ? 1.0e-13 : 0.0;
+            drive.time_origin = local ? FULLMAG_FEM_TIME_STAGE_LOCAL : FULLMAG_FEM_TIME_ABSOLUTE;
+            drive.waveform.parameters.pulse = {on - origin, off - origin};
+            require(origin + drive.waveform.parameters.pulse.t_on_s == on &&
+                origin + drive.waveform.parameters.pulse.t_off_s == off,
+                "rounded pulse fixture must preserve authored absolute edges");
+            plan.regional_field_drives = &drive;
+            plan.regional_field_drive_count = 1;
+            auto *backend = fullmag_fem_backend_create(&plan);
+            require(backend != nullptr, "create rounded pulse backend");
+            require_requested_execution_lane(backend);
+            fullmag_fem_step_stats stats{};
+            require(fullmag_fem_backend_step(backend, start, &stats) == FULLMAG_FEM_OK,
+                std::string("rounded pulse warmup: ") + last_error(backend));
+            if (local) {
+                require(fullmag_fem_backend_begin_stage_v2(backend, start, origin) == FULLMAG_FEM_OK,
+                    std::string("rounded pulse local origin: ") + last_error(backend));
+            }
+            require(fullmag_fem_backend_step(backend, on - start, &stats) == FULLMAG_FEM_OK,
+                std::string("rounded pulse onset: ") + last_error(backend));
+            require(stats.max_rhs_amplitude > 1.0e10,
+                "accepted pulse onset must publish the active RHS before observation");
+            const auto at_on = copy_field(backend, FULLMAG_FEM_OBSERVABLE_M, "rounded onset M");
+            const auto field_on = copy_field(backend, FULLMAG_FEM_OBSERVABLE_H_DRIVE, "rounded onset H");
+            const auto effective_on = copy_field(backend, FULLMAG_FEM_OBSERVABLE_H_EFF, "rounded onset H_eff");
+            require(std::abs(effective_on[2] - field_on[2]) < 1e-8,
+                "accepted H_eff must use the outgoing field at pulse onset");
+            require(stats.time_seconds == on && std::abs(at_on[0] - 1.0) < 1e-12 &&
+                std::abs(at_on[1]) < 1e-12 && std::abs(at_on[2]) < 1e-12 && field_on[2] > 0.0,
+                "rounded onset must use the incoming field and publish the authored edge");
+            require(fullmag_fem_backend_step(backend, off - on, &stats) == FULLMAG_FEM_OK,
+                std::string("rounded pulse offset: ") + last_error(backend));
+            require(stats.max_rhs_amplitude == 0.0,
+                "accepted pulse offset must publish the zero RHS before observation");
+            const auto at_off = copy_field(backend, FULLMAG_FEM_OBSERVABLE_M, "rounded offset M");
+            const auto field_off = copy_field(backend, FULLMAG_FEM_OBSERVABLE_H_DRIVE, "rounded offset H");
+            const auto effective_off = copy_field(backend, FULLMAG_FEM_OBSERVABLE_H_EFF, "rounded offset H_eff");
+            require(std::abs(effective_off[2] - field_off[2]) < 1e-8,
+                "accepted H_eff must use the outgoing field at pulse offset");
+            const double omega = kGammaMu0 * (0.1 / (4.0e-7 * kPi)) / 1.01;
+            const double phi = omega * (off - on);
+            const double mz = std::tanh(0.1 * phi);
+            const double transverse = std::sqrt(1.0 - mz * mz);
+            const std::array<double, 3> expected = {
+                transverse * std::cos(phi), transverse * std::sin(phi), mz};
+            if (!(stats.time_seconds == off &&
+                std::abs(at_off[0] - expected[0]) < 3e-6 &&
+                std::abs(at_off[1] - expected[1]) < 3e-6 &&
+                std::abs(at_off[2] - expected[2]) < 3e-6 && std::abs(field_off[2]) < 1e-12)) {
+                fail("rounded offset must integrate the incoming pulse and publish the inactive field" +
+                    pulse_endpoint_diagnostics(backend, integrator, stats, at_off, field_off, expected));
+            }
+            require(fullmag_fem_backend_step(backend, 0.1e-12, &stats) == FULLMAG_FEM_OK,
+                std::string("rounded pulse continuation: ") + last_error(backend));
+            const auto after = copy_field(backend, FULLMAG_FEM_OBSERVABLE_M, "rounded continuation M");
+            require(std::abs(after[0] - at_off[0]) < 1e-12 &&
+                std::abs(after[1] - at_off[1]) < 1e-12 &&
+                std::abs(after[2] - at_off[2]) < 1e-12,
+                "rounded pulse continuation must use the outgoing field");
+            fullmag_fem_backend_destroy(backend);
+        }
+    };
+    run_case(start, on, off, false);
+    run_case(start, on, off, true);
+    run_case(odd, even, std::nextafter(even, 2.0), false);
+}
+
+void qualify_pulse_edges_and_damping_updates()
+{
+    const auto initial = uniform_magnetization(1.0, 0.0, 0.0);
+    for (const auto integrator : {FULLMAG_FEM_INTEGRATOR_HEUN, FULLMAG_FEM_INTEGRATOR_RK4,
+                                  FULLMAG_FEM_INTEGRATOR_RK23_BS, FULLMAG_FEM_INTEGRATOR_RK45_DP54}) {
+        auto plan = base_plan(initial, 0.1, integrator, 1.0e-12);
+        plan.has_external_field = 0;
+        fullmag_fem_regional_field_drive_desc drive{};
+        drive.abi_version = FULLMAG_FEM_REGIONAL_FIELD_DRIVE_ABI_VERSION;
+        drive.struct_size = sizeof(drive);
+        drive.target.abi_version = drive.abi_version;
+        drive.target.struct_size = sizeof(drive.target);
+        drive.target.kind = FULLMAG_FEM_FIELD_TARGET_GLOBAL;
+        drive.spatial_profile.abi_version = drive.abi_version;
+        drive.spatial_profile.struct_size = sizeof(drive.spatial_profile);
+        drive.spatial_profile.kind = FULLMAG_FEM_SPATIAL_PROFILE_UNIFORM;
+        drive.amplitude_b_t = 0.1;
+        drive.direction[2] = 1.0;
+        drive.waveform.abi_version = drive.abi_version;
+        drive.waveform.struct_size = sizeof(drive.waveform);
+        drive.waveform.kind = FULLMAG_FEM_TIME_PULSE;
+        drive.waveform.parameters.pulse = {1.0e-12, 2.0e-12};
+        drive.time_origin = FULLMAG_FEM_TIME_ABSOLUTE;
+        plan.regional_field_drives = &drive;
+        plan.regional_field_drive_count = 1;
+        auto *backend = fullmag_fem_backend_create(&plan);
+        require(backend != nullptr, "create pulse edge backend");
+        require_requested_execution_lane(backend);
+        fullmag_fem_step_stats stats{};
+        require(fullmag_fem_backend_step(backend, 1.0e-12, &stats) == FULLMAG_FEM_OK,
+            std::string("pulse start step: ") + last_error(backend));
+        const auto at_on = copy_field(backend, FULLMAG_FEM_OBSERVABLE_M, "pulse start M");
+        const auto field_on = copy_field(backend, FULLMAG_FEM_OBSERVABLE_H_DRIVE, "pulse start H");
+        require(std::abs(at_on[0] - 1.0) < 1e-12 && std::abs(at_on[1]) < 1e-12 &&
+            std::abs(at_on[2]) < 1e-12 && field_on[2] > 0.0,
+            "pulse start must observe the active field without pre-rotation");
+        require(fullmag_fem_backend_step(backend, 1.0e-12, &stats) == FULLMAG_FEM_OK,
+            std::string("pulse end step: ") + last_error(backend));
+        const auto at_off = copy_field(backend, FULLMAG_FEM_OBSERVABLE_M, "pulse end M");
+        const auto field_off = copy_field(backend, FULLMAG_FEM_OBSERVABLE_H_DRIVE, "pulse end H");
+        const double omega = kGammaMu0 * (0.1 / (4.0e-7 * kPi)) / 1.01;
+        const double mz = std::tanh(0.1 * omega * 1.0e-12);
+        const double transverse = std::sqrt(1.0 - mz * mz);
+        const std::array<double, 3> expected = {transverse * std::cos(omega * 1.0e-12),
+            transverse * std::sin(omega * 1.0e-12), mz};
+        if (!(std::abs(at_off[0] - expected[0]) < 3e-6 &&
+            std::abs(at_off[1] - expected[1]) < 3e-6 &&
+            std::abs(at_off[2] - expected[2]) < 3e-6 && std::abs(field_off[2]) < 1e-12)) {
+            fail("pulse end must integrate the incoming field and observe the inactive field" +
+                pulse_endpoint_diagnostics(backend, integrator, stats, at_off, field_off, expected));
+        }
+        fullmag_fem_backend_destroy(backend);
+    }
+    for (const double initial_alpha : {0.0, 0.1}) {
+        const auto m = uniform_magnetization(0.6, 0.0, 0.8);
+        auto plan = base_plan(m, initial_alpha, FULLMAG_FEM_INTEGRATOR_RK4, 1.0e-15);
+        auto *backend = fullmag_fem_backend_create(&plan);
+        require(backend != nullptr, "create damping update backend");
+        require_requested_execution_lane(backend);
+        require(fullmag_fem_backend_set_uniform_damping_v1(backend, 0.0) == FULLMAG_FEM_OK &&
+            fullmag_fem_backend_set_uniform_damping_v1(backend, 0.0) == FULLMAG_FEM_OK,
+            "zero damping must be accepted on reuse");
+        require(fullmag_fem_backend_set_uniform_damping_v1(backend, -0.1) == FULLMAG_FEM_ERR_INVALID &&
+            fullmag_fem_backend_set_uniform_damping_v1(backend, std::numeric_limits<double>::quiet_NaN()) ==
+                FULLMAG_FEM_ERR_INVALID, "invalid damping must be rejected");
+        fullmag_fem_step_stats stats{};
+        require(fullmag_fem_backend_step(backend, 1.0e-15, &stats) == FULLMAG_FEM_OK,
+            std::string("undamped step: ") + last_error(backend));
+        const auto actual = first_node_m(backend);
+        const auto expected = exact_macrospin(0.0, stats.time_seconds);
+        require(std::hypot(actual[0] - expected[0], actual[1] - expected[1], actual[2] - expected[2]) < 1e-9,
+            "zero damping must produce pure precession");
+        fullmag_fem_backend_destroy(backend);
+    }
+}
+
+void qualify_finite_spin_rotation_retries()
+{
+    const auto initial = uniform_magnetization(1.0, 0.0, 0.0);
+    auto plan = base_plan(initial, 0.1, FULLMAG_FEM_INTEGRATOR_RK23_BS, 1.5e-12);
+    plan.external_field_am[2] = 2.0e5;
+    fullmag_fem_adaptive_config_v2 adaptive{};
+    adaptive.abi_version = FULLMAG_FEM_ADAPTIVE_CONFIG_V2_ABI_VERSION;
+    adaptive.struct_size = sizeof(adaptive);
+    adaptive.base.atol = 1e-4; adaptive.base.rtol = 0.0;
+    adaptive.base.dt_initial = 1.5e-12; adaptive.base.dt_min = 1e-15; adaptive.base.dt_max = 1.5e-12;
+    adaptive.base.safety = 0.9; adaptive.base.growth_limit = 2.0; adaptive.base.shrink_limit = 0.2;
+    adaptive.base.max_reject = 50;
+    adaptive.has_max_spin_rotation = 1; adaptive.max_spin_rotation = 0.04;
+    auto *backend = fullmag_fem_backend_create_v2(&plan, &adaptive);
+    require(backend != nullptr, "create rotation guard backend");
+    require_requested_execution_lane(backend);
+    fullmag_fem_step_stats stats{};
+    require(fullmag_fem_backend_step(backend, 1.5e-12, &stats) == FULLMAG_FEM_OK,
+        std::string("finite rotation retry: ") + last_error(backend));
+    const auto actual = first_node_m(backend);
+    require(stats.rejected_attempts > 0 && stats.dt_seconds < 1.5e-12 &&
+        std::acos(std::clamp(actual[0], -1.0, 1.0)) <= 0.04 + 1e-10,
+        "finite rotation over limit must retry with a smaller step");
+    fullmag_fem_backend_destroy(backend);
+}
+
+void qualify_bounded_rk45_stage_end()
+{
+    const auto initial = uniform_magnetization(0.6, 0.0, 0.8);
+    auto plan = base_plan(initial, 0.1, FULLMAG_FEM_INTEGRATOR_RK45_DP54, 1.0e-15);
+    fullmag_fem_adaptive_config_v2 adaptive{};
+    adaptive.abi_version = FULLMAG_FEM_ADAPTIVE_CONFIG_V2_ABI_VERSION;
+    adaptive.struct_size = sizeof(adaptive);
+    adaptive.base.atol = 2.0e-10;
+    adaptive.base.rtol = 0.0;
+    adaptive.base.dt_initial = 1.0e-15;
+    adaptive.base.dt_min = 1.0e-15;
+    adaptive.base.dt_max = 1.0e-15;
+    adaptive.base.safety = 0.9;
+    adaptive.base.growth_limit = 2.0;
+    adaptive.base.shrink_limit = 0.2;
+    adaptive.base.max_reject = 50;
+    auto *backend = fullmag_fem_backend_create_v2(&plan, &adaptive);
+    require(backend != nullptr, "create bounded RK45 backend");
+    require_requested_execution_lane(backend);
+    fullmag_fem_step_stats stats{};
+    require(fullmag_fem_backend_step_bounded_rk45_stage_end(backend, 1.0e-15, &stats) ==
+        FULLMAG_FEM_ERR_INVALID, "bounded attempt must be shorter than dt_min");
+    require(fullmag_fem_backend_step(backend, 1.0e-15, &stats) == FULLMAG_FEM_OK,
+        std::string("ordinary RK45 step: ") + last_error(backend));
+    require(fullmag_fem_backend_step_bounded_rk45_stage_end(backend, 0.5e-15, &stats) == FULLMAG_FEM_OK,
+        std::string("bounded RK45 stage end: ") + last_error(backend));
+    require(stats.step == 2 && std::abs(stats.time_seconds - 1.5e-15) < 1.0e-30 &&
+        std::abs(stats.dt_seconds - 0.5e-15) < 1.0e-30,
+        "bounded RK45 must land on the physical stage end");
+    const auto actual = first_node_m(backend);
+    const auto expected = exact_macrospin(0.1, 1.5e-15);
+    require(std::hypot(actual[0] - expected[0], actual[1] - expected[1], actual[2] - expected[2]) < 1.0e-9,
+        "bounded RK45 stage end must preserve the physical solution");
+    fullmag_fem_backend_destroy(backend);
+}
+
+MacrospinResult qualify_macrospin(double alpha, int benchmark_repeat = 0)
 {
     const auto initial = uniform_magnetization(0.6, 0.0, 0.8);
     auto plan = base_plan(
@@ -626,6 +883,8 @@ MacrospinResult qualify_macrospin(double alpha)
     constexpr double target_time = 2.0e-12;
     fullmag_fem_step_stats stats{};
     uint64_t rejected_attempts = 0;
+    using BenchmarkClock = std::chrono::steady_clock;
+    const auto benchmark_start = benchmark_repeat > 0 ? BenchmarkClock::now() : BenchmarkClock::time_point{};
     while (stats.time_seconds < target_time) {
         const double remaining = target_time - stats.time_seconds;
         const double requested_dt = std::min(plan.dt_seconds, remaining);
@@ -639,11 +898,25 @@ MacrospinResult qualify_macrospin(double alpha)
         rejected_attempts += stats.rejected_attempts;
         require(stats.step < 100000, "macrospin qualification exceeded step budget");
     }
+    const auto benchmark_end = benchmark_repeat > 0 ? BenchmarkClock::now() : BenchmarkClock::time_point{};
     require(
         std::abs(stats.time_seconds - target_time) <= 1.0e-27,
         "macrospin qualification must end at the declared common physical time");
     require_strict_gpu_hot_loop(backend);
     require_strict_gpu_execution_receipt(backend);
+    fullmag_fem_gpu_performance_snapshot_v1 performance{};
+    if (g_use_gpu) {
+        performance.abi_version = FULLMAG_FEM_GPU_PERFORMANCE_SNAPSHOT_V1_ABI_VERSION;
+        performance.struct_size = sizeof(performance);
+        require(fullmag_fem_backend_gpu_performance_snapshot_v1(backend, &performance) == FULLMAG_FEM_OK &&
+            performance.available != 0u, "GPU macrospin performance snapshot unavailable");
+        std::printf("FEM GPU macrospin alpha=%.3g accepted_steps=%llu physical_control_fences=%llu "
+            "physical_control_d2h_bytes=%llu physical_adaptive_readbacks=%llu\n", alpha,
+            static_cast<unsigned long long>(stats.step),
+            static_cast<unsigned long long>(performance.physical_control_fences),
+            static_cast<unsigned long long>(performance.physical_control_d2h_bytes),
+            static_cast<unsigned long long>(performance.physical_adaptive_readbacks));
+    }
 
     const auto actual = first_node_m(backend);
     const auto exact = exact_macrospin(alpha, stats.time_seconds);
@@ -672,6 +945,18 @@ MacrospinResult qualify_macrospin(double alpha)
     require(frequency_relative_error <= 2.0e-8, "macrospin frequency error exceeds CPU FP64 budget");
     require(damping_relative_error <= 2.0e-8, "macrospin damping error exceeds CPU FP64 budget");
 
+    if (benchmark_repeat > 0) {
+        const double wall_seconds = std::chrono::duration<double>(benchmark_end - benchmark_start).count();
+        std::printf("FEM LLG benchmark lane=%s repeat=%d alpha=%.3g wall_seconds=%.9g "
+            "accepted_steps=%llu rejected_attempts=%llu vector_error=%.9g "
+            "physical_control_fences=%llu physical_control_d2h_bytes=%llu "
+            "physical_adaptive_readbacks=%llu\n", g_use_gpu ? "gpu" : "cpu", benchmark_repeat,
+            alpha, wall_seconds, static_cast<unsigned long long>(stats.step),
+            static_cast<unsigned long long>(rejected_attempts), vector_error,
+            static_cast<unsigned long long>(performance.physical_control_fences),
+            static_cast<unsigned long long>(performance.physical_control_d2h_bytes),
+            static_cast<unsigned long long>(performance.physical_adaptive_readbacks));
+    }
     MacrospinResult result{
         alpha,
         stats.time_seconds,
@@ -729,10 +1014,74 @@ std::vector<double> copy_field(
     return field;
 }
 
+void qualify_thermal_continuation()
+{
+    constexpr double dt = 1.0e-14;
+    constexpr uint64_t intervals = 8;
+    const auto initial = uniform_magnetization(0.6, 0.0, 0.8);
+    auto plan = base_plan(initial, 0.1, FULLMAG_FEM_INTEGRATOR_HEUN, dt);
+    plan.temperature = 300.0;
+    plan.thermal_seed = 1234567;
+    const auto create = [&](const std::vector<double> &m, uint64_t offset) {
+        auto local_plan = plan;
+        local_plan.initial_magnetization_xyz = m.data();
+        local_plan.initial_magnetization_len = m.size();
+        auto *backend = fullmag_fem_backend_create(&local_plan);
+        require(backend != nullptr, "create thermal continuation backend");
+        require_requested_execution_lane(backend);
+        require(fullmag_fem_backend_set_thermal_interval_offset_v1(backend, offset) == FULLMAG_FEM_OK,
+            std::string("bind thermal interval: ") + last_error(backend));
+        return backend;
+    };
+    const auto advance = [&](fullmag_fem_backend *backend, uint64_t count) {
+        fullmag_fem_step_stats stats{};
+        for (uint64_t i = 0; i < count; ++i) {
+            require(fullmag_fem_backend_step(backend, dt, &stats) == FULLMAG_FEM_OK,
+                std::string("thermal continuation step: ") + last_error(backend));
+            require(stats.dt_seconds == dt && stats.step == i + 1,
+                "thermal continuation must advance one fixed interval per step");
+        }
+        return copy_field(backend, FULLMAG_FEM_OBSERVABLE_M, "thermal continuation M");
+    };
+    auto *whole = create(initial, 0);
+    const auto expected = advance(whole, 2 * intervals);
+    fullmag_fem_backend_destroy(whole);
+    auto *first = create(initial, 0);
+    const auto checkpoint = advance(first, intervals);
+    fullmag_fem_backend_destroy(first);
+    auto *continued = create(checkpoint, intervals);
+    const auto actual = advance(continued, intervals);
+    fullmag_fem_backend_destroy(continued);
+    auto *restarted = create(checkpoint, 0);
+    const auto wrong = advance(restarted, intervals);
+    fullmag_fem_backend_destroy(restarted);
+    double continuation_error = 0.0, restarted_error = 0.0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        continuation_error = std::max(continuation_error, std::abs(actual[i] - expected[i]));
+        restarted_error = std::max(restarted_error, std::abs(wrong[i] - expected[i]));
+    }
+    require(continuation_error <= 2.0e-11, "thermal N+N must match 2N with the bound interval");
+    require(restarted_error > 1.0e-8, "thermal continuation control must distinguish a reset interval");
+
+    auto *boundary = create(initial, std::numeric_limits<uint64_t>::max() - 1u);
+    const auto before = advance(boundary, 1);
+    fullmag_fem_step_stats rejected{};
+    require(fullmag_fem_backend_step(boundary, dt, &rejected) == FULLMAG_FEM_ERR_INVALID,
+        "thermal interval overflow must be rejected before attempting a step");
+    const auto after = copy_field(boundary, FULLMAG_FEM_OBSERVABLE_M, "overflow rollback M");
+    require(before == after, "thermal interval overflow must preserve magnetization");
+    require(fullmag_fem_backend_snapshot_stats(boundary, &rejected) == FULLMAG_FEM_OK && rejected.step == 1,
+        "thermal interval overflow must preserve the accepted step count");
+    fullmag_fem_backend_destroy(boundary);
+    std::printf("FEM thermal continuation lane=%s max_abs_error=%.6g reset_error=%.6g\n",
+        g_use_gpu ? "gpu" : "cpu", continuation_error, restarted_error);
+}
+
 struct ExchangeModeDefinition {
     std::array<double, kNodeCount> shape{};
     double kappa_am = 0.0;
     double residual_relative = 0.0;
+    std::array<double, kNodeCount> field_per_amplitude_am{};
 };
 
 ExchangeModeDefinition measure_exchange_mode()
@@ -801,8 +1150,10 @@ ExchangeModeDefinition measure_exchange_mode()
     require(std::isfinite(kappa) && kappa > 0.0, "exchange mode must have positive decay stiffness");
     double residual2 = 0.0;
     double reference2 = 0.0;
+    std::array<double, kNodeCount> field_per_amplitude{};
     for (size_t node = 0; node < kNodeCount; ++node) {
-        const double residual = field[3 * node] / amplitude + kappa * mode[node];
+        field_per_amplitude[node] = field[3 * node] / amplitude;
+        const double residual = field_per_amplitude[node] + kappa * mode[node];
         residual2 += residual * residual;
         reference2 += (kappa * mode[node]) * (kappa * mode[node]);
         require(std::abs(field[3 * node + 1]) <= 1.0e-12, "exchange mode Hy must remain zero");
@@ -810,7 +1161,7 @@ ExchangeModeDefinition measure_exchange_mode()
     const double residual_relative = std::sqrt(residual2 / reference2);
     require(residual_relative <= 2.0e-6, "measured exchange vector is not an operator eigenmode");
     fullmag_fem_backend_destroy(backend);
-    return {mode, kappa, residual_relative};
+    return {mode, kappa, residual_relative, field_per_amplitude};
 }
 
 struct ExchangeRun {
@@ -822,6 +1173,7 @@ struct ExchangeRun {
     double amplitude_ratio = 0.0;
     double mode_real = 0.0;
     double mode_imag = 0.0;
+    uint64_t steps = 0;
 };
 
 ExchangeRun run_exchange_mode_fixed(
@@ -879,6 +1231,7 @@ ExchangeRun run_exchange_mode_fixed(
         amplitude_ratio,
         real,
         imag,
+        steps,
     };
 }
 
@@ -943,6 +1296,9 @@ struct FastModeResult {
     double accepted_dt = 0.0;
     double eta = 0.0;
     double amplitude_ratio = 0.0;
+    double first_eta = 0.0;
+    double initial_mode_amplitude = 0.0;
+    double accepted_mode_amplitude = 0.0;
 };
 
 FastModeResult qualify_fast_mode(const ExchangeModeDefinition &mode)
@@ -1011,8 +1367,8 @@ FastModeResult qualify_fast_mode(const ExchangeModeDefinition &mode)
         "fast-mode v2 attempt receipt ABI is incompatible");
     if (!g_use_gpu) {
         require(
-            accepted_v2.error_norm_type == FULLMAG_FEM_SOLVER_ERROR_NORM_MASS_WEIGHTED_RMS,
-            "CPU fast-mode attempt receipt must identify mass-weighted RMS");
+            accepted_v2.error_norm_type == FULLMAG_FEM_SOLVER_ERROR_NORM_MAX,
+            "CPU fast-mode attempt receipt must identify maximum local error");
         require(accepted_v2.active_node_count > 0, "CPU fast-mode receipt has no active nodes");
         require(
             std::isfinite(accepted_v2.active_measure) && accepted_v2.active_measure > 0.0 &&
@@ -1024,9 +1380,10 @@ FastModeResult qualify_fast_mode(const ExchangeModeDefinition &mode)
     require_strict_gpu_hot_loop(backend);
     require_strict_gpu_execution_receipt(backend);
     const auto final_m = copy_field(backend, FULLMAG_FEM_OBSERVABLE_M, "fast-mode M");
-    const double amplitude_ratio =
-        projected_mode_amplitude(final_m, mode.shape) /
-        projected_mode_amplitude(initial, mode.shape);
+    const double initial_amplitude = projected_mode_amplitude(initial, mode.shape);
+    const double accepted_amplitude = projected_mode_amplitude(final_m, mode.shape);
+    const double amplitude_ratio = accepted_amplitude / initial_amplitude;
+    require(attempts.front().eta > 1.0, "first fast-mode error must exceed tolerance");
     require(amplitude_ratio <= 1.0, "accepted fast exchange mode must not grow");
     const FastModeResult result{
         stats.rejected_attempts,
@@ -1034,6 +1391,9 @@ FastModeResult qualify_fast_mode(const ExchangeModeDefinition &mode)
         accepted.dt_attempt_seconds,
         accepted.eta,
         amplitude_ratio,
+        attempts.front().eta,
+        initial_amplitude,
+        accepted_amplitude,
     };
     fullmag_fem_backend_destroy(backend);
     return result;
@@ -1507,9 +1867,20 @@ void write_partial_artifact(
     file << "  ],\n"
          << "  \"exchange_eigenmode\": {\n"
          << "    \"integrator\": \"rk45\",\n"
+         << "    \"alpha\": " << json_number(0.1) << ",\n"
+         << "    \"gamma_mu0\": " << json_number(kGammaMu0) << ",\n"
          << "    \"operator_eigenvalue_am\": " << json_number(exchange.mode.kappa_am) << ",\n"
-         << "    \"operator_residual_relative\": " << json_number(exchange.mode.residual_relative) << ",\n"
-         << "    \"observed_order\": " << json_number(exchange.observed_order) << ",\n"
+         << "    \"operator_residual_relative\": " << json_number(exchange.mode.residual_relative) << ",\n";
+    const auto write_operator_vector = [&](const char *name, const auto &values) {
+        file << "    \"" << name << "\": [";
+        for (size_t i = 0; i < values.size(); ++i) {
+            file << (i == 0 ? "" : ", ") << json_number(values[i]);
+        }
+        file << "],\n";
+    };
+    write_operator_vector("operator_shape", exchange.mode.shape);
+    write_operator_vector("operator_field_per_amplitude_am", exchange.mode.field_per_amplitude_am);
+    file << "    \"observed_order\": " << json_number(exchange.observed_order) << ",\n"
          << "    \"frequency_relative_error\": " << json_number(exchange.frequency_relative_error) << ",\n"
          << "    \"decay_relative_error\": " << json_number(exchange.decay_relative_error) << ",\n"
          << "    \"dt_study\": [\n";
@@ -1517,6 +1888,7 @@ void write_partial_artifact(
         const auto &row = exchange.runs[i];
         file << "      {\"dt_s\": " << json_number(row.dt)
              << ", \"time_s\": " << json_number(row.time)
+             << ", \"steps\": " << row.steps
              << ", \"complex_error\": " << json_number(row.complex_error)
              << ", \"mode\": [" << json_number(row.mode_real) << ", "
              << json_number(row.mode_imag) << "]}";
@@ -1529,6 +1901,11 @@ void write_partial_artifact(
          << "    \"rejected_attempts\": " << fast_mode.rejected_attempts << ",\n"
          << "    \"first_dt_s\": " << json_number(fast_mode.first_dt) << ",\n"
          << "    \"accepted_dt_s\": " << json_number(fast_mode.accepted_dt) << ",\n"
+         << "    \"first_decision\": \"retry\",\n"
+         << "    \"accepted_decision\": \"accepted\",\n"
+         << "    \"first_eta\": " << json_number(fast_mode.first_eta) << ",\n"
+         << "    \"initial_mode_amplitude\": " << json_number(fast_mode.initial_mode_amplitude) << ",\n"
+         << "    \"accepted_mode_amplitude\": " << json_number(fast_mode.accepted_mode_amplitude) << ",\n"
          << "    \"eta\": " << json_number(fast_mode.eta) << ",\n"
          << "    \"amplitude_ratio\": " << json_number(fast_mode.amplitude_ratio) << "\n"
          << "  },\n"
@@ -2120,12 +2497,24 @@ int main(int argc, char **argv)
     }
     qualify_accepted_state_restore();
     qualify_accepted_control();
+    qualify_finite_spin_rotation_retries();
+    qualify_bounded_rk45_stage_end();
+    qualify_thermal_continuation();
     std::vector<MacrospinResult> results;
-    for (double alpha : {0.1, 1.0, 10.0}) {
+    results.push_back(qualify_macrospin(0.1));
+    const char *benchmark = std::getenv("FULLMAG_LLG_BENCHMARK");
+    if (benchmark != nullptr && std::strcmp(benchmark, "1") == 0) {
+        // The standard alpha=0.1 run above warms up the selected lane. Each
+        // repetition constructs its own backend before timing the step loop.
+        for (int repeat = 1; repeat <= 5; ++repeat) qualify_macrospin(0.1, repeat);
+    }
+    for (double alpha : {1.0, 10.0}) {
         results.push_back(qualify_macrospin(alpha));
     }
     const auto exchange = qualify_exchange_eigenmode();
     const auto fast_mode = qualify_fast_mode(exchange.mode);
+    qualify_rounded_pulse_boundaries();
+    qualify_pulse_edges_and_damping_updates();
     const auto relax_to_run = qualify_relax_to_run();
     write_partial_artifact(argv[1], results, exchange, fast_mode, relax_to_run);
     std::printf(

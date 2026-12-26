@@ -9,6 +9,71 @@ names are defined in
 `0831-fem-dynamic-pencil-modal-response-and-krylov.md`. The equations below are
 the physical specialization of that contract.
 
+## Rząd pola magnetyzacji na geometrii Tet4
+
+Zakres kwalifikacji obejmuje FEM CPU w podwójnej precyzji, relaksację PG-BB oraz wymuszoną odpowiedź w punkcie Γ. P1 pozostaje domyślną przestrzenią. Rząd magnetyzacji jest niezależny od rzędu interpolacji geometrii i potencjału. Wybór `study.fem_magnetization_order(2)` dotyczy całej domeny magnetycznej. Plan zawiera `fe_order=2`. Brak obsługi żądanej kombinacji wymaga jawnego błędu bez zmiany urządzenia lub rzędu. Geometria Gmsh pozostaje Tet4.
+
+Współczynniki magnetyzacji zredukowanej $\mathbf c_i$ są bezwymiarowe. Pole $\mathbf m_h=\sum_i B_i\mathbf c_i$ na każdym magnetycznym czworościanie jest ciągłe w całej magnetycznej domenie. Dla P1 funkcje $B_i=\lambda_i$ to współrzędne barycentryczne. Dla P2 używamy dodatniej bazy Bernsteina MFEM, $B_i=\lambda_i^2$ oraz $B_{ij}=2\lambda_i\lambda_j$ dla $i<j$. Suma tych dziesięciu funkcji wynosi jeden. Współczynnik krawędziowy jest wspólny dla elementów przylegających do krawędzi. Wartość w połowie krawędzi wynosi $(\mathbf c_i+2\mathbf c_{ij}+\mathbf c_j)/4$. Próbkowanie, rysowanie oraz porównanie z danymi eksperymentalnymi wymagają ewaluacji tego wielomianu. Liniowy podgląd pokazuje wyłącznie ślad w wierzchołkach.
+
+W dotychczasowym schemacie ze skupioną masą potrzebujemy dodatniej wagi $w_i=\int_{\Omega_m} B_i\,dV$ w m³. Na pojedynczym czworościanie daje to $V/4$ dla P1 i $V/10$ dla P2. Suma wiersza zwykłej macierzy masy w wierzchołkowej funkcji Lagrange'a drugiego rzędu wynosi $-V/20$. Użycie jej jako dodatniej objętości zepsułoby równanie. Mimo tej samej przestrzeni wielomianów dyskretny warunek $|\mathbf c_i|=1$ w dodatniej bazie i skupiona masa nie są tożsame z więzami oraz macierzą masy w COMSOL. Nie zakładamy też pełnej normy interpolantu między stopniami swobody. Kontrolujemy zbieżność niezależnie.
+
+Dla jednorodnego $M_s$ w $\mathrm{A\,m^{-1}}$, stałej wymiany $A$ w J/m, $\mathbf H_0$ w A/m i potencjału $u$ w A obowiązują
+
+```{math}
+:label: eq-0700-bernstein-magnetic-energy
+ E = A\int_{\Omega_m}|\nabla\mathbf m_h|^2\,dV
+ -\mu_0 M_s\int_{\Omega_m}\mathbf H_0\cdot\mathbf m_h\,dV
+ +\tfrac12\mu_0\,a(u,u),\qquad
+ a(u,v)=M_s\int_{\Omega_m}\mathbf m_h\cdot\nabla v\,dV .
+```
+
+Forma $a$ zawiera całkę $\nabla u\cdot\nabla v$ po całej domenie i istniejący człon brzegowy wybranego problemu Poissona. Sprzężenie zwrotne jest ujemnym transponowanym operatorem słabej dywergencji, podzielonym przez wagi magnetyczne. Dla $K_{ij}=\int_{\Omega_m}\nabla B_i\cdot\nabla B_j\,dV$ mamy
+$\mathbf H_i=-(\mu_0 M_s w_i)^{-1}\partial E/\partial\mathbf c_i$
+oraz $\mathbf H_{\rm ex,i}=-2A\sum_j K_{ij}\mathbf c_j/(\mu_0M_sw_i)$. Warunek wymiany jest naturalny. Kwadratura musi całkować iloczyn funkcji P2 z gradientem potencjału P2, a przy składaniu pełnej masy także wielomiany stopnia czwartego. Stałe pole ma zerowy wkład wymiany.
+
+Relaksacja minimalizuje $E$ na iloczynie sfer z warunkiem stacjonarności $\max_i|\mathbf c_i\times\mathbf H_i|$ w A/m. Odpowiedź wymuszona wykorzystuje tę samą przestrzeń i pochodną pola. Dla $\exp(+i\omega t)$ i $\gamma_0>0$ w m/(A s) wymagamy dla każdego aktywnego współczynnika
+
+```{math}
+:label: eq-0700-bernstein-forced-torque
+ i\omega(\mathbf q_i-\alpha\,\mathbf c_i\times\mathbf q_i)
+ =-\gamma_0\left[\mathbf q_i\times\mathbf H_i+
+ \mathbf c_i\times(D\mathbf H[\mathbf q]_i+\mathbf h_i)\right],
+ \qquad \mathbf q_i\cdot\mathbf c_i=0.
+```
+
+Pole wymuszające $\mathbf h$ ma jednostkę A/m, $\omega$ to częstość kołowa w rad/s, $\alpha$ to nieujemne tłumienie Gilberta. Faza względna to $\arg(z_j\overline{z_1})$ dla zespolonych wartości $q_z$ z tej samej sondy geometrycznej na kolejnych końcach. Sumy całkowe wymagają wag, a strefy przecinające elementy wymagają kwadratury lub jawnego opisu aproksymacji.
+
+Przed zakwalifikowaniem tego wariantu obowiązują [testy przestrzeni, operatorów i odpowiedzi wymuszonej](../superpowers/specs/2026-12-21-fem-magnetization-order-design.md). [Dokumentacja elementów MFEM](https://docs.mfem.org/html/classmfem_1_1H1Pos__TetrahedronElement.html) rozróżnia bazę dodatnią i węzłową. Dla próby odtworzenia [modelu Ni](https://zenodo.org/records/18552513) raportujemy również różnice względem geometrii kwadratowej, warunku zewnętrznego oraz sposobu relaksacji.
+
+### Odczyt przy znanym polu wymuszającym
+
+Przed normalizacją rozróżniamy pole i moment wymuszający. Redukcja w otwartym problemie CPU używa fizycznego pola zespolonego, łącznie z maską i fazą. Dla każdej aktywnej funkcji bazowej stosuje tę samą wagę, co równanie ze skupioną masą. Dla niezerowego wymuszenia
+
+```{math}
+:label: eq-0700-applied-field-projection
+\begin{aligned}
+S &= \sum_i w_i M_{s,i}\,\mathbf q_i\cdot\overline{\mathbf h_i},
+& D &= \sum_i w_i\,\mathbf h_i\cdot\overline{\mathbf h_i},\\
+\chi_{\parallel h} &= S/D,
+& \overline p_{\rm abs} &= -\frac{\mu_0\omega\,\operatorname{Im} S}{2\sum_i w_i}.
+\end{aligned}
+```
+
+Pole równoległe do lokalnego kierunku równowagi znika z licznika przez styczność odpowiedzi. Pozostaje w mianowniku. W bazie stycznej zorientowanej zgodnie z magnetyzacją z prawej strony równania bez czynnika objętościowego odzyskujemy składowe pola $(-b_{i2},b_{i1})/\gamma_0$. Odwzorowanie zachowuje obie kwadratury i znak. Dla zmiany globalnej fazy sumy $S$ i $D$ pozostają stałe. Raportowana podatność jest jednym rzutem. Wyznaczenie całego tensora wymaga niezależnych wymuszeń. Skończoną moc fizyczną raportujemy wyłącznie dla dodatniej objętości i przy zweryfikowanej normalizacji.
+
+| Symbol | Znaczenie | Jednostka SI |
+|---|---|---|
+| $\Omega_m$, $V$, $w_i$ | Domena magnetyczna, objętość elementu i waga magnetyczna współczynnika | $\mathrm{m^3}$ dla objętości i wagi |
+| $i,j$, $\lambda_i$, $B_i$, $B_{ij}$ | Indeksy lokalne, współrzędna barycentryczna i skalarne funkcje kształtu | $1$ |
+| $\mathbf c_i$, $\mathbf m_h$, $\mathbf q_i$ | Współczynnik równowagi, interpolant i zespolone zaburzenie | $1$ |
+| $E$, $A$, $K_{ij}$ | Energia, stała wymiany i macierz sztywności bez stałej wymiany | $\mathrm{J}$, $\mathrm{J\,m^{-1}}$, $\mathrm{m}$ |
+| $u,v$, $a(u,v)$ | Potencjał, funkcja testowa i forma biliniowa z warunkiem zewnętrznym | $\mathrm{A}$, $\mathrm{A^2\,m}$ dla formy |
+| $M_s$, $M_{s,i}$, $\mathbf H_0$, $\mathbf H_i$, $\mathbf H_{\rm ex,i}$, $\mathbf h_i$ | Magnetyzacja nasycenia oraz pola przyłożone, efektywne, wymiany i RF | $\mathrm{A\,m^{-1}}$ |
+| $D\mathbf H[\mathbf q]_i$ | Zmiana pola w kierunku zaburzenia | $\mathrm{A\,m^{-1}}$ |
+| $\mu_0$, $\gamma_0$, $b_{i1},b_{i2}$ | Przenikalność próżni, dodatni współczynnik precesji dla pola H i wymuszenie styczne po podzieleniu przez masę | $\mathrm{H\,m^{-1}}$, $\mathrm{m\,A^{-1}\,s^{-1}}$, $\mathrm{s^{-1}}$ |
+| $S,D$, $\chi_{\parallel h}$, $\overline p_{\rm abs}$ | Całki odpowiedzi i wzbudzenia, podatność oraz średnia moc pochłonięta na jednostkę objętości | $\mathrm{A^2\,m}$ dla obu całek, $1$, $\mathrm{W\,m^{-3}}$ |
+| $z_j$, $\arg(z_j\overline{z_1})$ | Zespolona składowa sygnału sondy i jej faza względem pierwszej sondy | $1$, $\mathrm{rad}$ |
+
 ## Convention
 
 Fullmag uses SI units. Effective fields are stored in `A/m`. The LLG
@@ -300,6 +365,73 @@ or its equivalent in the selected `L`/`K` formulation. A frequency-domain
 operator that includes only second energy derivatives and omits this term is
 not a valid FMR operator.
 
+### Driven FEM CPU rows and the absolute phase
+
+For an orthonormal tangent frame T, write u = T q, J v = m0 x v and
+sigma = +1 or -1 for exp(i sigma omega t). With prescribed harmonic field
+h, the magnetic strong rows of the Gilbert equation without extra torques are
+
+```text
+i sigma omega (u - alpha J u)
+    + gamma0 J [delta_H[u] - (m0 dot H_eff,0) u] = -gamma0 J h.
+```
+
+Project both sides with T^T. The weak rows multiply **both** sides by the
+nodal volume. Dividing by that same volume leaves units of 1/s on each side.
+Python FrequencyResponse converts excitation_field_t to field_au_per_m in
+ProblemIR once by division by mu0. The runner supplies the projected right
+hand side. The CPU adapter must pass L and B_alpha to the canonical pencil
+with their original signs, including when both are applied together. Flipping
+both without changing the drive reverses the complex response.
+
+For magnetic P1 tetrahedra with lumped mass, scalar exchange and free surfaces,
+
+```text
+V_i = sum_{t containing i} volume(t)/4
+K_A,ij = sum_t A_t volume(t) grad(N_i) dot grad(N_j)
+delta_H_ex,i = -2 sum_j K_A,ij (T_j q_j) / (mu0 Ms_i V_i).
+```
+
+Here V_i is in m^3, K_A in J, A_t in J/m, and all H fields in A/m.
+Air tetrahedra contribute no magnetic mass. For open boundaries, include the
+static longitudinal projections of exchange and demagnetization exactly once
+alongside Zeeman and any other active terms. Perturbations must remain linear
+and must not pass through a unit-vector normalization. Dynamic demagnetization
+acts on the reconstructed Cartesian perturbation with zero magnetization in air.
+
+For uniform first-order uniaxial anisotropy Ku1 (J/m^3) with unit axis a,
+the local transverse field and the longitudinal shift use the same coefficient
+Hk_i = 2 Ku1 / (mu0 Ms_i) in A/m. Their combined contribution before precession is
+
+```text
+Hk_i [(a dot u_i) a - (a dot m0_i)^2 u_i].
+```
+
+The magnetic driven-response descriptor carries one Hk. For active Ku1, use
+the common positive Ms of the magnetic nodes, including a uniform nodal
+override of the material default. Exclude air from this uniformity check
+using the same magnetic indices as the tangent operator. Reject varying
+magnetic Ms with active Ku1 before dispatch, including when exchange is off.
+Without Ku1 the exchange row scales retain their nodal Ms. Do not discard
+elementwise Ms or active elementwise A when lowering an eigen proxy to a
+magnetic response plan that cannot encode these coefficients. This restriction
+does not apply to the independently assembled eigenproblem. The public
+mixed P1 v3 scope already rejects FrequencyResponse as an unsupported study.
+The coefficient check protects the separate internal conversion from the
+modal representation and does not enable that study for mixed v3 meshes.
+
+For m0 = +z, H0 along +z and an x-directed drive, put
+d = gamma0 H0 + i sigma alpha omega and D = d^2 - omega^2.
+The exported solution must have u_x = gamma0 h_x d / D,
+u_y = -i sigma omega gamma0 h_x / D, u_z = 0. Check below and at resonance
+with positive damping for both phasors through the production solver. Also
+compare the full directional derivative against a central difference of the
+projected torque on a nonuniform texture with unequal masses. A separate
+reconstruction of the physical residual from exported XYZ is required for
+woodpile qualification. A Krylov residual tests the supplied matrix only.
+These requirements do not certify GPU, periodic, consistent-mass or modal
+execution. Production validation remains **NOT VERIFIED**.
+
 ## Static equilibrium requirement
 
 The input equilibrium should satisfy:
@@ -586,6 +718,7 @@ be treated as an open-space or zero-wave-vector substitute.
 (python-api)=
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
+| `study.fem_magnetization_order` | `Literal[1, 2]` | `1` | $1$ | P2 requires explicit FEM CPU double on linear Tet4 | polynomial order of magnetization | P1 as before, P2 for PG-BB and forced LLG | `backend_policy.discretization_hints.fem.order` |
 | `study.stages.add_frequency_response.frequencies_hz` | `Sequence[float]` | `required` | $\mathrm{Hz}$ | finite non-empty positive sequence | driven-frequency samples | FEM CPU/GPU authoring; runtime gated | `studies[].frequency_response.frequencies_hz` |
 
 ```python
@@ -658,4 +791,19 @@ ferromagnetic films*, J. Phys. C 19 (1986), DOI:10.1088/0022-3719/19/35/7013.
 | `apps/control-room/src/modules/analysis-eigensolve/components/EigenmodeSpectrumCard.tsx` | `EigenmodeSpectrumCard` | Show source-reported modal weights and their coverage/response limitation. |
 | `apps/control-room/src/modules/analysis-eigensolve/FmrProvenance.test.ts` | `it` | Regress source-only η, partial coverage, linewidth provenance, and qualitative-envelope admission. |
 | `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` | `apply_Aomega` | Apply the phase-aware forced dynamic pencil. |
+| `backends/fem/src/frequency_domain/driven_response_solver.cpp` | `apply_mfem_production_cpu_canonical_pencil` | Pass the magnetic field and mass rows with the phase convention of the RF drive. |
 | `crates/fullmag-runner/src/frequency_response.rs` | `try_execute_fem_frequency_response_native_production_cpu` | Dispatch the native FEM CPU response lane. |
+| `crates/fullmag-plan/src/mesh.rs` | `mixed_p1_v3_scope_failed_predicates` | Reject unsupported mixed v3 studies before lowering. |
+| `crates/fullmag-plan/src/fem.rs` | `validate_magnetic_response_material_transfer` | Guard against losing element coefficients when converting a modal proxy. |
+| `crates/fullmag-ir/src/plan.rs` | `uniaxial_response_ms` | Select uniform magnetic Ms for the scalar anisotropy field or report incompatible material data. |
+| `crates/fullmag-runner/src/frequency_response.rs` | `production_rf_uniaxial_field_uses_only_uniform_magnetic_ms` | Test signed Ku1, an air node and a nonuniform Ms refusal with and without exchange. |
+| `packages/fullmag-py/src/fullmag/model/discretization.py` | `validate_fem_magnetization_order` | Select the order of the magnetic field independently of the geometry. |
+| `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Reject unsupported quadratic magnetic workloads. |
+| `crates/fullmag-runner/src/native_fem/p2_magnetization.rs` | `p2_magnetization_space` | Bind edge coefficients and distinguish the active support from air. |
+| `backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp` | `extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v1` | Assemble signed stiffness and positive magnetic volumes on Tet4. |
+| `crates/fullmag-runner/src/frequency_response/p2_tests.rs` | `p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode` | Compare native complex response, residual, power and susceptibility with the uniform analytical solution. |
+| `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `assemble` | Assemble signed P1 stiffness and lumped row scales on magnetic tetrahedra. |
+| `crates/fullmag-runner/src/frequency_response/open_p1.rs` | `internal_longitudinal_field` | Project static internal fields in magnetic-node order. |
+| `backends/fem/cpu/frequency_domain/mfem_linearized_operator.cpp` | `apply_mfem_linearized_cpu_operator` | Apply row scaling and the longitudinal shift before precession. |
+| `backends/fem/tests/frequency_domain/driven_response_contract_test.cpp` | `void test_production_cpu_macrospin_absolute_phase` | Compare exported complex XYZ with the analytic Gilbert susceptibility. |
+| `backends/fem/tests/frequency_domain/frequency_domain_contract.cpp` | `void mfem_open_p1_rows_match_cartesian_torque_derivative` | Difference the Cartesian torque on nonparallel spins with unequal masses. |

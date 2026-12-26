@@ -8,7 +8,23 @@ use std::collections::BTreeSet;
 
 use crate::util::runtime_requests_cuda;
 
+pub(crate) fn has_local_mesh_rules(problem: &ProblemIR) -> bool {
+    let Some(workflow) = problem.problem_meta.runtime_metadata.get("mesh_workflow") else {
+        return false;
+    };
+    [workflow, &workflow["mesh_options"]].iter().any(|options| {
+        options["per_geometry"].as_array().is_some_and(|entries| entries.iter().any(|entry| {
+            entry["size_fields"].as_array().is_some_and(|fields| {
+                fields.iter().any(|field| field["kind"] == "LocalRule")
+            })
+        }))
+    })
+}
+
 pub(crate) fn resolve_auto_backend(problem: &ProblemIR) -> BackendTarget {
+    if has_local_mesh_rules(problem) || problem.geometry.entries.iter().any(|entry| entry.contains_woodpile()) {
+        return BackendTarget::Fem;
+    }
     if matches!(
         problem.study,
         fullmag_ir::StudyIR::Relaxation {
@@ -421,11 +437,12 @@ fn region_coupling_is_executable_for_backend(
             if src == dst {
                 return false;
             }
-            matches!(
-                coupling.parameters,
-                CouplingParametersIR::InterlayerExchange { j1, j2 }
-                    if j1.is_finite() && j2.is_none_or(f64::is_finite)
-            )
+            match &coupling.parameters {
+                CouplingParametersIR::InterlayerExchange { j1, j2, .. } =>
+                    j1.is_finite() && j2.is_none_or(f64::is_finite),
+                CouplingParametersIR::InterlayerExchangeTable { law, .. } => law.validate().is_ok(),
+                _ => false,
+            }
         }
         CouplingKindIR::Rkky => false,
     }
@@ -1240,6 +1257,27 @@ pub(crate) fn validate_executable_outputs_with_mtj(
                     ));
                 }
             }
+            OutputIR::TextureMonitor(monitor) => {
+                if !monitor.every_s.is_finite() || monitor.every_s <= 0.0 {
+                    errors.push(format!(
+                        "texture_monitor '{}' must have finite positive every_s",
+                        monitor.monitor_id
+                    ));
+                }
+                if monitor.analysis_device == fullmag_ir::TextureAnalysisDeviceIR::Gpu {
+                    errors.push(format!(
+                        "texture_monitor '{}' requests analysis_device='gpu', which is unsupported in v1 (CPU analysis only; fallback=none)",
+                        monitor.monitor_id
+                    ));
+                }
+                let key = format!("texture_monitor:{}", monitor.monitor_id);
+                if !seen.insert(key) {
+                    errors.push(format!(
+                        "texture_monitor '{}' is declared more than once",
+                        monitor.monitor_id
+                    ));
+                }
+            }
         }
     }
 }
@@ -1374,7 +1412,8 @@ pub(crate) fn validate_eigen_outputs(
             | OutputIR::ScalarAuto { .. }
             | OutputIR::ScalarResolvedAuto { .. }
             | OutputIR::Snapshot { .. }
-            | OutputIR::SaveQuantity { .. } => {
+            | OutputIR::SaveQuantity { .. }
+            | OutputIR::TextureMonitor(_) => {
                 errors.push(
                     "StudyIR::Eigenmodes supports only eigen_spectrum, eigen_mode, dispersion_curve, or eigen_diagnostics outputs"
                         .to_string(),
@@ -1407,7 +1446,8 @@ pub(crate) fn validate_frequency_response_outputs(outputs: &[OutputIR], errors: 
             | OutputIR::ScalarAuto { .. }
             | OutputIR::ScalarResolvedAuto { .. }
             | OutputIR::Snapshot { .. }
-            | OutputIR::SaveQuantity { .. } => {
+            | OutputIR::SaveQuantity { .. }
+            | OutputIR::TextureMonitor(_) => {
                 errors.push(
                     "StudyIR::FrequencyResponse supports only frequency_response_output entries"
                         .to_string(),

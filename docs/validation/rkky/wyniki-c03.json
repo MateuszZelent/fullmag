@@ -1,0 +1,496 @@
+{
+  "backend_image": "sha256:a538ca6bc71fb96508f43ca71ba9ccee916ca15b358a66106cf82199ded6b39a",
+  "case": null,
+  "cpu": "AMD Ryzen Threadripper 3960X 24-Core Processor",
+  "gpu": "NVIDIA GeForce RTX 4080 SUPER, 617.42",
+  "libraries": {
+    "fdm": "9086400b4bfad5470d883f0dd6535d6c600a1b125a4684e0dbf1750213e0e593",
+    "fem": "99b7b9a67303f7dc3f9900e0a030ae1defd61676e8dd69788a666e97cfd39c8e"
+  },
+  "mtj_m1_1_saf_b1": "1e6ebb5b939464f9c6f22320e443122d561f54ea4ad56d87b9f2ec668cc2f0fa",
+  "mtj_m2_1_b1_fem_saf": "b3fa6fa6913fdb54590b757d22f198e1f428361a73a5103c8497c3f5741f00e8",
+  "mtj_m2_2d2_fem_demag_sweeps": "796919a402e80f9d468d6821167a1fd88a0822ae759c9ea4342b880725778710",
+  "mtj_m2_2e_fem_gpu_parity": "1d4ff682e1a80046520e6ef4da4f99fa17ee4afe82635d3d1de34917bcaee28d",
+  "mtj_m3_1c_tier2_valet_fert_fem": "c17cef2716ff57e5d890aa8f70357e542f7c17c7c39a6cdb5e2651a8b49c9b74",
+  "mtj_m3_1d_tier2_multilayer_fdm": "71e845986d065abc4e8b427fa8910a626f0f214d2cddc0f85141c271e740a99c",
+  "package_sha256": "6c1b4843593d4914aa53ff82bb30e4a61df3216b57de2b7411e82098a569fa49",
+  "package_source_commit": "15bcdaa1daca8451c7be52b375a597111db46562",
+  "package_source_identity_sha256": "8d7ab43e385ad23aed825d09e09b6c30d448e88e40a0e3adfa2bb88711f6cdf8",
+  "passed": true,
+  "project": "fullmag-worktree-rkky-c03-verify-20261226-e9ec6281979cadea",
+  "schema": "fullmag.rkky.development.v1",
+  "source": {
+    "canonical_source_snapshot_sha256": "6661ca5be7482b3c0197798409ff0afdbbfade7a2d39a7634c781a8799c412d3",
+    "schema": "fullmag.mtj.source-identity.v1",
+    "source": {
+      "git_dirty": false,
+      "git_sha": "15bcdaa1daca8451c7be52b375a597111db46562",
+      "staged_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "submodule_identities": {
+        "external_solvers/3": {
+          "index_gitlink_sha": "899177ce99b1d2c24e8166f0f5a90bf7ab0f40a6",
+          "initialized": false,
+          "status_prefix": "-",
+          "status_sha": "899177ce99b1d2c24e8166f0f5a90bf7ab0f40a6"
+        },
+        "external_solvers/amumax": {
+          "index_gitlink_sha": "03c9bf19a5266e64db5658d6d118db10a6a4c78f",
+          "initialized": false,
+          "status_prefix": "-",
+          "status_sha": "03c9bf19a5266e64db5658d6d118db10a6a4c78f"
+        },
+        "external_solvers/neuralmag": {
+          "index_gitlink_sha": "e691c3131dc1b9f5dc9641eb4cf92ad96c7d4528",
+          "initialized": false,
+          "status_prefix": "-",
+          "status_sha": "e691c3131dc1b9f5dc9641eb4cf92ad96c7d4528"
+        },
+        "external_solvers/oommf": {
+          "index_gitlink_sha": "8880fff5446eeab030a18881b474814f1ea60687",
+          "initialized": false,
+          "status_prefix": "-",
+          "status_sha": "8880fff5446eeab030a18881b474814f1ea60687"
+        },
+        "external_solvers/plus": {
+          "index_gitlink_sha": "20d8980f3edfddfb1952f0f4bdfad92478d3ba0d",
+          "initialized": false,
+          "status_prefix": "-",
+          "status_sha": "20d8980f3edfddfb1952f0f4bdfad92478d3ba0d"
+        },
+        "external_solvers/tetmag": {
+          "index_gitlink_sha": "f89a7876e1320b1fef1b4c9c589c7522ac7ef43f",
+          "initialized": false,
+          "status_prefix": "-",
+          "status_sha": "f89a7876e1320b1fef1b4c9c589c7522ac7ef43f"
+        }
+      },
+      "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "tree_sha": "fd78ee0a590acd313a8eb4a2c57ac758fea82abc",
+      "untracked_manifest_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    "source_snapshot_id": "sha256:bc98d2d3b2fd136b7e288eade014a2dde46069bfd1ca4756361d0ed1d57d104e"
+  },
+  "suite": "all",
+  "tests": [
+    {
+      "elapsed_s": 137.568,
+      "name": "mtj planner",
+      "observations": [],
+      "passed": 31
+    },
+    {
+      "elapsed_s": 0.354,
+      "name": "legacy rkky",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 0.379,
+      "name": "NM/FM transport marker",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 104.559,
+      "name": "IEC scene",
+      "observations": [],
+      "passed": 2
+    },
+    {
+      "elapsed_s": 113.148,
+      "name": "energy gradient",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 15.604,
+      "name": "mtj_m1_1_saf_b1/benchmark_b1_saf_spin_flop_hysteresis_cpu",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.752,
+      "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cpu_minima_and_saturation",
+      "observations": [
+        "A08 cpu: start=0.6 rad final=59.999999999 deg",
+        "A08 cpu: start=2.1 rad final=59.999999995 deg",
+        "A08 cpu: start=0.6 rad final=90.000000000 deg",
+        "A08 cpu: start=2.1 rad final=90.000000000 deg",
+        "A09 cpu: tolerance=1 A/m saturation=500 mT",
+        "A09 cpu: tolerance=0.05 A/m saturation=500 mT"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 0.703,
+      "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cpu_modes",
+      "observations": [
+        "A11 cpu: dt=1e-13 s mode=2.7999999999997756 GHz",
+        "A11 cpu: dt=5e-14 s mode=2.7999999999999825 GHz",
+        "A11 cpu: dt=1e-13 s mode=16.799999928261936 GHz",
+        "A11 cpu: dt=5e-14 s mode=16.799999982391373 GHz"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.142,
+      "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cpu_shifted_demag",
+      "observations": [
+        "B05 cpu: gap=0.6 nm grid=7 Hz/Ms=0.0829478776 point=0.0827046367",
+        "B05 cpu: gap=0.6 nm grid=15 Hz/Ms=0.0825739838 point=0.0827046367",
+        "B05 cpu: gap=1.2 nm grid=7 Hz/Ms=0.0796622139 point=0.0794732107",
+        "B05 cpu: gap=1.2 nm grid=15 Hz/Ms=0.0793721789 point=0.0794732107"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.889,
+      "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cpu_thick_limit",
+      "observations": [
+        "A10 cpu: dz=4 nm h=[3.222216656456852, 3.2222208305236317, 3.222216656456852, 3.2222208305236317]",
+        "A10 cpu: dz=2 nm h=[3.857135480509531, 3.857141012522207, 3.857135480509531, 3.857141012522207]",
+        "A10 cpu: dz=1 nm h=[4.333324413560015, 4.333331102998484, 4.333324413560015, 4.333331102998484]",
+        "A10 cpu: dz=0.5 nm h=[4.636353655220895, 4.63636114101016, 4.636353655220895, 4.63636114101016]",
+        "A10 cpu: dz=0.25 nm h=[4.809513195132181, 4.80952115568083, 4.809513195132181, 4.80952115568083]",
+        "A10 cpu: dz=0.125 nm h=[4.902428062182841, 4.902436283172629, 4.902428062182841, 4.902436283172629]",
+        "A10 cpu: dz=0.0625 nm h=[4.950606139308779, 4.950614497526245, 4.950606139308779, 4.950614497526245]"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 0.365,
+      "name": "mtj_m1_1_saf_b1/mtj_planner_legality_fails_closed_for_deferred_m1_1_contracts",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.485,
+      "name": "mtj_m1_1_saf_b1/rkky_ab_cpu_numerical_qualification",
+      "observations": [
+        "A04 cpu fem=false: n=54 max_normalized_error=8.131516293641283e-17",
+        "A05 cpu fem=false: torque_sum=3.3881317890172014e-17 J/m2 at eps=0.0001",
+        "A05 cpu fem=false: derivative_errors=[1.0936458762390725e-10, 1.0937124483531048e-12, 1.1272111174152888e-14, 2.4629617464445863e-15, 5.852341045586504e-14] J/m2",
+        "A06 cpu fem=false: max_H=198943.67886486917 A/m torque=198943.67886486917 A/m",
+        "B04 cpu fem=false: d=6e-10 m AP-P=-1e-3 J/m2",
+        "B04 cpu fem=false: d=8.25e-10 m AP-P=-1e-3 J/m2",
+        "B04 cpu fem=false: d=1.2e-9 m AP-P=-1e-3 J/m2"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 0.539,
+      "name": "mtj_m1_1_saf_b1/rkky_c03_cpu_map_qualification",
+      "observations": [
+        "C03 {\"angle_deg\":60,\"backend\":\"fdm\",\"case\":\"J1\",\"device\":\"cpu\",\"dt_s\":1e-17,\"energy_density_j_m2\":0.0,\"expected_positive_half_j_m2\":-0.00012500000000000003,\"local_delta_z\":[-3.8093380867987587e-7,3.8093380868003316e-7,3.809338086798758e-7,-3.809338086800331e-7],\"local_peak\":3.8093380868003316e-7,\"negative_half_density_j_m2\":0.00012500000000000006,\"net_max\":1.450817153121136e-13,\"positive_half_density_j_m2\":-0.00012500000000000006,\"weighted_change_layer_a\":[-7.249756350802272e-14,1.2566943702945122e-13,7.864171519664145e-20],\"weighted_change_layer_b\":[7.252531908363835e-14,-1.255662240851052e-13,-7.864171519664145e-20]}",
+        "C03 {\"angle_deg\":60,\"backend\":\"fdm\",\"case\":\"J2\",\"device\":\"cpu\",\"dt_s\":1e-17,\"energy_density_j_m2\":0.0,\"expected_positive_half_j_m2\":-0.000031250000000000014,\"local_delta_z\":[-1.9046690434003045e-7,1.9046690433995183e-7,1.9046690434003045e-7,-1.904669043399518e-7],\"local_peak\":1.9046690434003045e-7,\"negative_half_density_j_m2\":0.00003125000000000002,\"net_max\":3.6375744127828386e-14,\"positive_half_density_j_m2\":-0.00003125000000000002,\"weighted_change_layer_a\":[-1.7985612998927536e-14,3.141735925736395e-14,-3.9307622708519875e-20],\"weighted_change_layer_b\":[1.8235413179468196e-14,-3.147482274812319e-14,3.9320857598320724e-20]}",
+        "C03 {\"backend\":\"fdm\",\"device\":\"cpu\",\"expected\":0.5,\"j2_to_j1_local_response\":0.5000000000000364}"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 2.349,
+      "name": "mtj_m1_1_saf_b1/rkky_c_cpu_table_qualification",
+      "observations": [
+        "C01 cpu fem=false: n=7 max_norm_energy=2.490276864927643e-15 field=9.913492249324918e-16 torque=8.585629984736442e-16 recovered=1.4619788669609224e-15 constant=9.89530235528946e-16",
+        "C02 cpu fem=false: n=1 max_norm_energy=2.4801124695605914e-15 field=9.89530235528946e-16 torque=8.549250196665525e-16 recovered=1.4907779871675686e-15 constant=9.930576275746685e-16",
+        "C04 cpu fem=false: n=28 max_norm_energy=2.1684043449710089e-16 field=1.164153218269348e-16 torque=1.164153218269348e-16 recovered=1.0842021724855044e-16 constant=0e0",
+        "C04 cpu fem=false: d_nm=0.49 remanence=0.5623849243 expected=0.5623849243"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 2.217,
+      "name": "mtj_m1_1_saf_b1/cuda_mtj_tests::cuda_heun_heterogeneous_dz_no_demag_matches_cpu_reference_with_combined_mtj_terms",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 0.385,
+      "name": "mtj_m1_1_saf_b1/cuda_mtj_tests::cuda_mtj_strict_residency_fails_closed_on_ineligible_plan",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.042,
+      "name": "mtj_m1_1_saf_b1/cuda_mtj_tests::cuda_pgbb_equal_dz_with_demag_matches_cpu_reference_with_combined_mtj_terms",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 26.47,
+      "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cuda_minima_and_saturation",
+      "observations": [
+        "A08 cuda: start=0.6 rad final=59.999999999 deg",
+        "A08 cuda: start=2.1 rad final=59.999999996 deg",
+        "A08 cuda: start=0.6 rad final=90.000000000 deg",
+        "A08 cuda: start=2.1 rad final=90.000000000 deg",
+        "A09 cuda: tolerance=1 A/m saturation=500 mT",
+        "A09 cuda: tolerance=0.05 A/m saturation=500 mT"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.832,
+      "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cuda_modes",
+      "observations": [
+        "A11 cuda: dt=1e-13 s mode=2.799999999999777 GHz",
+        "A11 cuda: dt=5e-14 s mode=2.7999999999999856 GHz",
+        "A11 cuda: dt=1e-13 s mode=16.799999928261933 GHz",
+        "A11 cuda: dt=5e-14 s mode=16.79999998239136 GHz"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 2.61,
+      "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cuda_shifted_demag",
+      "observations": [
+        "B05 cuda: gap=0.6 nm grid=7 Hz/Ms=0.0829478776 point=0.0827046367",
+        "B05 cuda: gap=0.6 nm grid=15 Hz/Ms=0.0825739838 point=0.0827046367",
+        "B05 cuda: gap=1.2 nm grid=7 Hz/Ms=0.0796622139 point=0.0794732107",
+        "B05 cuda: gap=1.2 nm grid=15 Hz/Ms=0.0793721789 point=0.0794732107"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 5.728,
+      "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cuda_thick_limit",
+      "observations": [
+        "A10 cuda: dz=4 nm h=[3.22221665640484, 3.2222208315638716, 3.22221665640484, 3.2222208315638716]",
+        "A10 cuda: dz=2 nm h=[3.8571354806569236, 3.857141013701348, 3.8571354806569236, 3.857141013701348]",
+        "A10 cuda: dz=1 nm h=[4.333324413927814, 4.333331105573078, 4.333324413927814, 4.333331105573078]",
+        "A10 cuda: dz=0.5 nm h=[4.63635365616098, 4.636361145606129, 4.63635365616098, 4.636361145606129]",
+        "A10 cuda: dz=0.25 nm h=[4.809513197146546, 4.809521165081202, 4.809513197146546, 4.809521165081202]",
+        "A10 cuda: dz=0.125 nm h=[4.902428066474937, 4.902436301269038, 4.902428066474937, 4.902436301269038]",
+        "A10 cuda: dz=0.0625 nm h=[4.950606148051932, 4.95061453344406, 4.950606148051932, 4.95061453344406]"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 14.287,
+      "name": "mtj_m1_1_saf_b1/rkky_ab_cuda_numerical_qualification",
+      "observations": [
+        "A04 cuda fem=false: n=54 max_normalized_error=1.7618285302889447e-16",
+        "A05 cuda fem=false: torque_sum=0e0 J/m2 at eps=0.0001",
+        "A05 cuda fem=false: derivative_errors=[1.0936459101203904e-10, 1.0936785670352146e-12, 1.1272111174152888e-14, 5.851093535461788e-15, 4.3120543214651e-14] J/m2",
+        "A06 cuda fem=false: max_H=198943.6788648691 A/m torque=198943.6788648691 A/m",
+        "B04 cuda fem=false: d=6e-10 m AP-P=-1e-3 J/m2",
+        "B04 cuda fem=false: d=8.25e-10 m AP-P=-1e-3 J/m2",
+        "B04 cuda fem=false: d=1.2e-9 m AP-P=-1e-3 J/m2"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 2.454,
+      "name": "mtj_m1_1_saf_b1/rkky_c03_cuda_map_qualification",
+      "observations": [
+        "C03 {\"angle_deg\":60,\"backend\":\"fdm\",\"case\":\"J1\",\"device\":\"cuda\",\"dt_s\":1e-17,\"energy_density_j_m2\":0.0,\"expected_positive_half_j_m2\":-0.00012500000000000003,\"local_delta_z\":[-3.80933808679876e-7,3.809338086800331e-7,3.809338086798758e-7,-3.8093380868003305e-7],\"local_peak\":3.809338086800331e-7,\"negative_half_density_j_m2\":0.00012500000000000006,\"net_max\":1.4511622549556223e-13,\"positive_half_density_j_m2\":-0.00012500000000000006,\"weighted_change_layer_a\":[-7.238654120556021e-14,1.2566943702945112e-13,7.856230585783636e-20],\"weighted_change_layer_b\":[7.255307465925398e-14,-1.2567724638756772e-13,-7.861524541703975e-20]}",
+        "C03 {\"angle_deg\":60,\"backend\":\"fdm\",\"case\":\"J2\",\"device\":\"cuda\",\"dt_s\":1e-17,\"energy_density_j_m2\":0.0,\"expected_positive_half_j_m2\":-0.000031250000000000014,\"local_delta_z\":[-1.904669043400304e-7,1.9046690433995175e-7,1.9046690434003045e-7,-1.904669043399518e-7],\"local_peak\":1.9046690434003045e-7,\"negative_half_density_j_m2\":0.00003125000000000002,\"net_max\":3.628599677646387e-14,\"positive_half_density_j_m2\":-0.00003125000000000002,\"weighted_change_layer_a\":[-1.8096635301390052e-14,3.141735925736392e-14,-3.9320857598320724e-20],\"weighted_change_layer_b\":[1.815214645262131e-14,-3.141931159689193e-14,3.9320857598320724e-20]}",
+        "C03 {\"backend\":\"fdm\",\"device\":\"cuda\",\"expected\":0.5,\"j2_to_j1_local_response\":0.5000000000000365}"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 35.619,
+      "name": "mtj_m1_1_saf_b1/rkky_c_cuda_table_qualification",
+      "observations": [
+        "C01 cuda fem=false: n=7 max_norm_energy=2.490276864927643e-15 field=9.89530235528946e-16 torque=8.567440090700984e-16 recovered=1.4619788669609224e-15 constant=9.913492249324918e-16",
+        "C02 cuda fem=false: n=1 max_norm_energy=2.4801124695605914e-15 field=9.822542779147625e-16 torque=8.512870408594608e-16 recovered=1.4907779871675686e-15 constant=9.930576275746685e-16",
+        "C04 cuda fem=false: n=28 max_norm_energy=2.1684043449710089e-16 field=5.82076609134674e-17 torque=5.82076609134674e-17 recovered=1.0842021724855044e-16 constant=0e0",
+        "C04 cuda fem=false: d_nm=0.49 remanence=0.5623849243 expected=0.5623849243"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.025,
+      "name": "mtj_m2_1_b1_fem_saf/fem_b1_saf_cpu_vcma_and_fail_closed_gates",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 79.529,
+      "name": "mtj_m2_1_b1_fem_saf/fem_b1_saf_v3_hysteresis_matches_fdm_multilayer_within_2_percent",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 0.879,
+      "name": "mtj_m2_1_b1_fem_saf/rkky_ab_cpu_canted_minima",
+      "observations": [
+        "A08 FEM cpu: start=0.6 rad expected=60 deg max_err=1.3320160476837373e-5 deg",
+        "A08 FEM cpu: start=2.1 rad expected=60 deg max_err=4.2123979397956646e-6 deg",
+        "A08 FEM cpu: start=0.6 rad expected=90 deg max_err=6.718407504990864e-6 deg",
+        "A08 FEM cpu: start=2.1 rad expected=90 deg max_err=1.0471662420741268e-5 deg"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 2.939,
+      "name": "mtj_m2_1_b1_fem_saf/rkky_ab_cpu_numerical_qualification",
+      "observations": [
+        "A04 cpu fem=true: n=54 max_normalized_error=4.3368086899420177e-16",
+        "A05 cpu fem=true: torque_sum=-2.541098841762901e-15 J/m2 at eps=0.0001",
+        "A05 cpu fem=true: derivative_errors=[1.0936477058302385e-10, 1.093746329670995e-12, 1.1272111174152888e-14, 3.378880088591475e-13, 6.529842652377472e-13] J/m2",
+        "A06 cpu fem=true: max_H=397887.3577297385 A/m torque=397887.3577297385 A/m",
+        "B04 cpu fem=true: d=6e-10 m AP-P=-1.0000000000000005e-3 J/m2",
+        "B04 cpu fem=true: d=8.25e-10 m AP-P=-1.0000000000000005e-3 J/m2",
+        "B04 cpu fem=true: d=1.2e-9 m AP-P=-1.0000000000000005e-3 J/m2",
+        "B03 cpu: NM=1 energy=3.360000000000001e-4 J/m2 torque=3.947042588679005e5 A/m",
+        "B03 cpu: NM=2 energy=3.360000000000001e-4 J/m2 torque=3.947042588679005e5 A/m",
+        "B03 cpu: NM=4 energy=3.360000000000001e-4 J/m2 torque=3.947042588679005e5 A/m",
+        "B03 cpu: NM=8 energy=3.360000000000001e-4 J/m2 torque=3.947042588679005e5 A/m"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 0.967,
+      "name": "mtj_m2_1_b1_fem_saf/rkky_c03_cpu_map_qualification",
+      "observations": [
+        "C03 {\"angle_deg\":60,\"backend\":\"fem\",\"case\":\"J1\",\"device\":\"cpu\",\"dt_s\":1e-17,\"energy_density_j_m2\":-1.88079096131566e-21,\"expected_positive_half_j_m2\":-0.00012500000000000003,\"local_delta_z\":[-7.618676173281793e-7,7.618676173072452e-7,7.618676173281792e-7,-7.618676173072457e-7],\"local_peak\":7.618676173281793e-7,\"negative_half_density_j_m2\":0.00012500000000000006,\"net_max\":1.5316801529087142e-13,\"positive_half_density_j_m2\":-0.00012500000000000006,\"weighted_change_layer_a\":[-7.657763312352017e-14,1.3265107241617775e-13,4.267678448882253e-19],\"weighted_change_layer_b\":[7.658688498205872e-14,-1.3264158290245595e-13,-4.2657244069360547e-19]}",
+        "C03 {\"angle_deg\":60,\"backend\":\"fem\",\"case\":\"J2\",\"device\":\"cpu\",\"dt_s\":1e-17,\"energy_density_j_m2\":3.291384182302405e-21,\"expected_positive_half_j_m2\":-0.000031250000000000014,\"local_delta_z\":[-3.8093380866545704e-7,3.8093380865153537e-7,3.8093380866545667e-7,-3.8093380865153616e-7],\"local_peak\":3.8093380866545704e-7,\"negative_half_density_j_m2\":0.000031250000000000014,\"net_max\":3.830241554047451e-14,\"positive_half_density_j_m2\":-0.000031250000000000014,\"weighted_change_layer_a\":[-1.9165224962591765e-14,3.3162768104048615e-14,-2.133750991842454e-19],\"weighted_change_layer_b\":[1.9147877727831997e-14,-3.316791286067655e-14,2.1342585093242117e-19]}",
+        "C03 {\"backend\":\"fem\",\"device\":\"cpu\",\"expected\":0.5,\"j2_to_j1_local_response\":0.5000000000017948}"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 6.213,
+      "name": "mtj_m2_1_b1_fem_saf/rkky_c_cpu_table_qualification",
+      "observations": [
+        "C01 cpu fem=true: n=7 max_norm_energy=2.5004412602946946e-15 field=1.5679688658565283e-15 torque=8.603819878771901e-16 recovered=1.4653669987499396e-15 constant=9.913492249324918e-16",
+        "C02 cpu fem=true: n=1 max_norm_energy=2.4665599424045226e-15 field=1.5788828022778033e-15 torque=8.658389560878277e-16 recovered=1.463672932855431e-15 constant=9.968061931431293e-16",
+        "C04 cpu fem=true: n=28 max_norm_energy=1.0842021724855044e-15 field=6.402842700481415e-16 torque=2.328306436538696e-16 recovered=6.505213034913027e-16 constant=0e0",
+        "C04 cpu fem=true: d_nm=0.49 remanence=0.5623850409 expected=0.5623849243"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 5.146,
+      "name": "mtj_m2_1_b1_fem_saf/cuda_fem_b1_tests::cuda_fem_b1_saf_rk4_and_pgbb_match_cpu_within_1e_8_with_zero_warm_transfers",
+      "observations": [],
+      "passed": 2
+    },
+    {
+      "elapsed_s": 1.653,
+      "name": "mtj_m2_1_b1_fem_saf/rkky_ab_cuda_canted_minima",
+      "observations": [
+        "A08 FEM gpu: start=0.6 rad expected=60 deg max_err=1.3320160476837373e-5 deg",
+        "A08 FEM gpu: start=2.1 rad expected=60 deg max_err=4.21239792558481e-6 deg",
+        "A08 FEM gpu: start=0.6 rad expected=90 deg max_err=6.718407306038898e-6 deg",
+        "A08 FEM gpu: start=2.1 rad expected=90 deg max_err=1.0471661354927164e-5 deg"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 14.744,
+      "name": "mtj_m2_1_b1_fem_saf/rkky_ab_cuda_numerical_qualification",
+      "observations": [
+        "A04 gpu fem=true: n=54 max_normalized_error=1.7618285302889447e-16",
+        "A05 gpu fem=true: torque_sum=3.3881317890172014e-17 J/m2 at eps=0.0001",
+        "A05 gpu fem=true: derivative_errors=[1.0936459101203904e-10, 1.0937124483531048e-12, 1.1272111174152888e-14, 2.4629617464445863e-15, 4.3120543214651e-14] J/m2",
+        "A06 gpu fem=true: max_H=397887.35772973846 A/m torque=397887.35772973846 A/m",
+        "B04 gpu fem=true: d=6e-10 m AP-P=-1e-3 J/m2",
+        "B04 gpu fem=true: d=8.25e-10 m AP-P=-1e-3 J/m2",
+        "B04 gpu fem=true: d=1.2e-9 m AP-P=-1e-3 J/m2",
+        "B03 gpu: NM=1 energy=3.3600000000000004e-4 J/m2 torque=3.9470425886790047e5 A/m",
+        "B03 gpu: NM=2 energy=3.3600000000000004e-4 J/m2 torque=3.9470425886790047e5 A/m",
+        "B03 gpu: NM=4 energy=3.3600000000000004e-4 J/m2 torque=3.9470425886790047e5 A/m",
+        "B03 gpu: NM=8 energy=3.3600000000000004e-4 J/m2 torque=3.9470425886790047e5 A/m"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.908,
+      "name": "mtj_m2_1_b1_fem_saf/rkky_c03_cuda_map_qualification",
+      "observations": [
+        "C03 {\"angle_deg\":60,\"backend\":\"fem\",\"case\":\"J1\",\"device\":\"gpu\",\"dt_s\":1e-17,\"energy_density_j_m2\":0.0,\"expected_positive_half_j_m2\":-0.00012500000000000003,\"local_delta_z\":[-7.618676173281792e-7,7.618676173072452e-7,7.618676173281796e-7,-7.618676173072451e-7],\"local_peak\":7.618676173281796e-7,\"negative_half_density_j_m2\":0.00012500000000000003,\"net_max\":1.5316801529087142e-13,\"positive_half_density_j_m2\":-0.00012500000000000003,\"weighted_change_layer_a\":[-7.657763312352017e-14,1.3265107241617782e-13,4.267501983684908e-19],\"weighted_change_layer_b\":[7.658688498205872e-14,-1.3264158290245595e-13,-4.267424862479102e-19]}",
+        "C03 {\"angle_deg\":60,\"backend\":\"fem\",\"case\":\"J2\",\"device\":\"gpu\",\"dt_s\":1e-17,\"energy_density_j_m2\":0.0,\"expected_positive_half_j_m2\":-0.000031250000000000014,\"local_delta_z\":[-3.8093380866545715e-7,3.809338086515356e-7,3.809338086654574e-7,-3.8093380865153537e-7],\"local_peak\":3.809338086654574e-7,\"negative_half_density_j_m2\":0.00003125000000000002,\"net_max\":3.829819401824283e-14,\"positive_half_density_j_m2\":-0.00003125000000000002,\"weighted_change_layer_a\":[-1.9081958235744878e-14,3.316276810404863e-14,-2.133728933692786e-19],\"weighted_change_layer_b\":[1.9147877727831997e-14,-3.316791286067655e-14,2.133862782524804e-19]}",
+        "C03 {\"backend\":\"fem\",\"device\":\"gpu\",\"expected\":0.5,\"j2_to_j1_local_response\":0.500000000001795}"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 31.777,
+      "name": "mtj_m2_1_b1_fem_saf/rkky_c_cuda_table_qualification",
+      "observations": [
+        "C01 gpu fem=true: n=7 max_norm_energy=2.490276864927643e-15 field=9.913492249324918e-16 torque=8.585629984736442e-16 recovered=1.4619788669609224e-15 constant=9.883556501713794e-16",
+        "C02 gpu fem=true: n=1 max_norm_energy=2.4801124695605914e-15 field=9.968061931431293e-16 torque=8.622009772807359e-16 recovered=1.4907779871675686e-15 constant=9.858922567218541e-16",
+        "C04 gpu fem=true: n=28 max_norm_energy=2.1684043449710089e-16 field=1.7462298274040223e-16 torque=2.328306436538696e-16 recovered=1.0842021724855044e-16 constant=0e0",
+        "C04 gpu fem=true: d_nm=0.49 remanence=0.5623860099 expected=0.5623849243"
+      ],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.437,
+      "name": "mtj_m2_2d2_fem_demag_sweeps/fem_m22d2_split_interface_airbox_demag_continuity_and_conformal_parity",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.408,
+      "name": "mtj_m2_2d2_fem_demag_sweeps/fem_m22d2_physical_spacer_matched_facet_pair_oersted_gap_closure",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 4.557,
+      "name": "mtj_m2_2e_fem_gpu_parity/fem_gpu_time_evolution_linear_and_nonlinear_bdr_vcma_stt_split_demag_parity",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 2.083,
+      "name": "mtj_m3_1c_tier2_valet_fert_fem/tier2_nm_fm_mixing_sml_end_to_end_cpu_gpu_parity_and_rk45",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.264,
+      "name": "mtj_m3_1c_tier2_valet_fert_fem/tier2_nm_fm_1d_z_fem_vs_fdm_reference_parity",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.039,
+      "name": "mtj_m3_1d_tier2_multilayer_fdm/tier2_unequal_dz_nm_fm_mixing_sml_cpu_gpu_parity_and_zero_warm_transfers",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "elapsed_s": 1.95,
+      "name": "mtj_m3_1d_tier2_multilayer_fdm/tier2_fdm_vs_fem_cross_backend_parity_within_one_percent",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "binary_sha256": "a49bcde1c64382e204652fc76e6ce60d996dcf6c7e077831f1485a0faa5083ed",
+      "elapsed_s": 6.022,
+      "name": "native/fem_mtj_interfaces_variational_fd_test",
+      "observations": [
+        "RKKY mapped IEC derivative [J]: field=9.4992657276635733e-21 h=1e-4:9.4992656253270543e-21 h=5e-5:9.499265701975467e-21 Richardson=9.4992657275249379e-21"
+      ],
+      "passed": 1
+    },
+    {
+      "binary_sha256": "43829004066868acc89155eb3bd2a5a388ff3a38b23b8e08b8bb8bbe1ccf9095",
+      "elapsed_s": 2.953,
+      "name": "native/fem_mtj_gpu_zero_warm_transfer_test",
+      "observations": [],
+      "passed": 1
+    },
+    {
+      "binary_sha256": "13a5414d1da75da7593f593004c26d42fafc0c98fe5000dec3a47acb1163c8ed",
+      "elapsed_s": 19.112,
+      "name": "native/fem_eigen_mtj_analytical_test",
+      "observations": [
+        "[PASS] CPU AP SAF (J1,J2): FEM=(12.6488, 23.4964) GHz vs exact=(12.6773, 23.5557) GHz",
+        "[PASS] GPU AP SAF (J1,J2): FEM=(12.6488, 23.4964) GHz vs exact=(12.6773, 23.5557) GHz"
+      ],
+      "passed": 1
+    }
+  ],
+  "thread_limits": {
+    "FULLMAG_CPU_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "RAYON_NUM_THREADS": "1"
+  }
+}

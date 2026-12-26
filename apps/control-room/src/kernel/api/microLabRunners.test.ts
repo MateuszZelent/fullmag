@@ -5,8 +5,11 @@ import {
   isRunnerActive,
   clearPendingRunnerReservation,
   readPendingRunnerReservation,
+  parsePendingRunnerReservationSnapshot,
   writePendingRunnerReservation,
   type RunnerReserve,
+  runnerImageCommit,
+  runnerImageIdentity,
 } from "./microLabRunners";
 
 const request: RunnerReserve = {
@@ -14,10 +17,12 @@ const request: RunnerReserve = {
   project_id: 17,
   partition: "standard",
   name: "overnight runner",
-  num_cpus: 5,
-  memory_gb: 32,
+  num_cpus: 10,
+  memory_gb: 24,
   time_limit: "04:00:00",
   idle_seconds: 1800,
+  expected_release: "5024469635cc-23e0d22e34717700d49f",
+  expected_sif_sha256: "cd8cda6cdcec029d071a920cfb0a3dc2dc2f82b436e251a7308f20ce9208c168",
 };
 
 function memoryStorage() {
@@ -46,6 +51,45 @@ describe("MicroLab runner reservation persistence", () => {
     const serialized = [...storage.values.values()][0]!;
     expect(serialized).not.toContain("must-not-be-persisted");
     expect(readPendingRunnerReservation(21, storage)?.request).toEqual(request);
+  });
+
+  it("retains the exact image pin in an idempotent retry", () => {
+    const storage = memoryStorage();
+    expect(writePendingRunnerReservation(21, request, storage, 100)).toBe(true);
+    expect(readPendingRunnerReservation(21, storage)?.request).toEqual(request);
+  });
+
+  it("preserves historical idempotent request payloads that predate image pins", () => {
+    const { expected_release: _release, expected_sif_sha256: _digest, ...legacyRequest } = request;
+    const storage = memoryStorage();
+    expect(writePendingRunnerReservation(21, legacyRequest, storage, 100)).toBe(true);
+    expect(readPendingRunnerReservation(21, storage)?.request).toEqual(legacyRequest);
+  });
+
+  it("parses a historical pending request without adding an image pin", () => {
+    const { expected_release: _release, expected_sif_sha256: _digest, ...legacyRequest } = request;
+    const snapshot = JSON.stringify({ saved_at_ms: 100, request: legacyRequest });
+    const pending = parsePendingRunnerReservationSnapshot(snapshot);
+    expect(pending?.request).toEqual(legacyRequest);
+    expect(pending?.request).not.toHaveProperty("expected_release");
+    expect(pending?.request).not.toHaveProperty("expected_sif_sha256");
+  });
+
+  it("rejects a partial or malformed image pin in saved request data", () => {
+    const storage = memoryStorage();
+    const key = "fullmag:microlab:runner-reservation:21";
+    const { expected_release: _release, expected_sif_sha256: _digest, ...unpinnedRequest } = request;
+    for (const patch of [
+      { expected_release: request.expected_release },
+      { expected_sif_sha256: request.expected_sif_sha256 },
+      { expected_release: "changed-release", expected_sif_sha256: "not-a-sha256" },
+    ]) {
+      storage.setItem(key, JSON.stringify({
+        saved_at_ms: 100,
+        request: { ...unpinnedRequest, ...patch },
+      }));
+      expect(readPendingRunnerReservation(21, storage)).toBeNull();
+    }
   });
 
   it("clears only after a receipt matching the saved request ID", () => {
@@ -84,5 +128,35 @@ describe("runner lifecycle", () => {
       expect(canAttachRunner({ ...ready, state })).toBe(false);
     }
     expect(canAttachRunner({ ...ready, accepting: false })).toBe(false);
+  });
+});
+
+describe("shared runner image identity", () => {
+  const image = {
+    release: "5024469635cc-23e0d22e34717700d49f",
+    sif_sha256: "cd8cda6cdcec029d071a920cfb0a3dc2dc2f82b436e251a7308f20ce9208c168",
+  };
+
+  it("accepts a complete pinned image identity from MicroLab", () => {
+    expect(runnerImageIdentity(image)).toEqual(image);
+    expect(runnerImageCommit(image.release)).toBe("5024469635cc");
+  });
+
+  it.each([
+    null,
+    undefined,
+    {},
+    { ...image, release: "" },
+    { ...image, release: "release with spaces" },
+    { ...image, release: image.release.toUpperCase() },
+    { ...image, sif_sha256: image.sif_sha256.toUpperCase() },
+    { ...image, sif_sha256: image.sif_sha256.slice(1) },
+    { ...image, sif_sha256: "not-an-image-hash" },
+  ])("rejects a missing or malformed image pin %#", value => {
+    expect(runnerImageIdentity(value as never)).toBeNull();
+  });
+
+  it("does not infer a commit from an unrelated release format", () => {
+    expect(runnerImageCommit("custom-release-id")).toBeNull();
   });
 });

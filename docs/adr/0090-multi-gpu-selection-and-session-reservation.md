@@ -50,8 +50,62 @@ Istniejące pola `selector` (`any_compatible | allow_list | required`), `device_
 
 - Rezerwacje sesyjne i biegowe są zapisywane atomowo pod blokadą plikową (`flock` / wyłączny lock systemowy) w kanonicznym storage projektu (`<storage_root>/runtime/gpu-reservations.v1.json`, z bezpiecznym fallbackiem w pamięci w izolowanych testach bez katalogu storage).
 - Każdy wpis zawiera: `reservation_id`, `gpu_uuid`, `gpu_name`, `gpu_ordinal_hint`, `owner_kind` (`session | compute_run | python_script`), `owner_id`, `owner_label`, `api_instance_id`, `host_pid`, `boot_id`, `created_at_unix_ms`, `heartbeat_at_unix_ms`, `expires_at_unix_ms`.
-- Wygasłe wpisy (TTL) oraz wpisy martwych procesów lokalnych na tym samym `boot_id` są automatycznie sprzątane przy kolejnym dostępie pod blokadą; zastąpienie lub zamknięcie sesji natychmiast zwalnia jej rezerwację.
+- Wygasłe wpisy oraz wpisy potwierdzonych martwych procesów w tej samej przestrzeni PID i po tym samym rozruchu podlegają usunięciu pod blokadą. Przy zastąpieniu lub zamknięciu sesji zwalniamy rezerwację tylko w zakresie jej właściciela, generacji i jawnie przejętych rekordów.
 - Rezerwacje z `HostResourceLedger` (aktywne zadania workerów) są łączone w jednym spójnym obrazie z `GpuReservationRegistry`. Kiedy sesja posiadająca własną rezerwację uruchamia `Compute`, jej własna rezerwacja jest bezkolizyjnie promowana/używana (bez konfliktu z samą sobą).
+
+#### Odzyskiwanie po błędzie dostępu do pliku
+
+Zamknięcie sesji i zwolnienie samej rezerwacji są odrębnymi operacjami.
+Zamknięcie wymaga potwierdzenia zwolnienia albo trwałego zapisania dokładnych
+celów. Jeśli nie uda się wykonać żadnej z tych czynności, sesja pozostaje
+otwarta. Zajęta blokada przy ponowieniu dla zamkniętej sesji nie dowodzi
+braku wpisu. API zwraca błąd, a sprawdzanie pliku odbywa się poza wątkiem
+obsługi żądań. Limit wynosi 250 ms na próbę przejęcia blokady plikowej
+zasobu sesji. Lokalny klient Python czeka do 5 s. Harmonogram obliczeń
+zachowuje własne ograniczenia czasu.
+
+Żądania GET, PUT i DELETE rezerwacji zachowują wskazaną sesję oraz
+obie wersje jej kontekstu również w zadaniu wykonującym operację.
+Rozłączenie klienta przed przejęciem blokady przejścia sesji anuluje
+oczekiwanie. Po wejściu w sekcję krytyczną to zadanie zachowuje blokadę
+do zakończenia zapisu, wycofania lub oznaczenia zaległej operacji.
+Kolejna rezerwacja tej samej sesji czeka, aż poprzedni zapis zostanie
+rozstrzygnięty. Utrata odpowiedzi wymaga odczytu bieżącego stanu.
+
+Przy `PUT` na tę samą kartę w tej samej generacji sesji rejestr zachowuje
+dotychczasowy termin ważności podczas zapisu sceny. Błąd zapisu kończy
+żądanie z pierwotnym błędem bez wycofywania odnowienia. Po zatwierdzeniu
+sceny lub gdy zapis jest zbędny, rejestr pod blokadą porównuje cały aktywny
+rekord z wpisem sprzed zapisu i dopiero wtedy ustawia nowy TTL. Przed
+potwierdzeniem API osobno odczytuje aktywne rekordy w zakresie tej sesji
+i wymaga dokładnie jednego zgodnego wpisu. Utrata lub zmiana rezerwacji,
+także przez odnowienie tego samego identyfikatora, skutkuje HTTP 409.
+Komunikat wskazuje, czy zapisano scenę. API nie wybiera wtedy innej karty.
+
+Przy `DELETE /v2/sessions/current/gpu-reservation` ze stanem na dysku
+rejestr najpierw identyfikuje dokładne rezerwacje przypisane do danej
+generacji oraz jawnie przejęte starsze wpisy. Błąd na tym etapie zachowuje
+scenę. Po zatwierdzeniu trybu `on_compute` zwolnienie może się nie udać.
+Zwykła ścieżka rejestru zapisuje wtedy listę oczekujących zwolnień v1.
+Jeśli nie można nawet pobrać pierwszej próbki transakcji zwalniającej,
+proces zapisuje zaobserwowane rekordy do osobnego pliku o unikalnej nazwie
+w `<ledger>.session-releases-v1/`. Błąd zapisu tego pliku ma oznaczenie
+`gpu_release_not_durable`. API nie potwierdza wówczas zwolnienia.
+
+Tylko transakcja rejestru w Rust pod blokadą może wykonać zwolnienie.
+Musi potwierdzić całą tożsamość każdego rekordu wraz z czasem odnowienia.
+Chroni to nowszą rezerwację oraz odnowienie tej samej karty. Sam odczyt
+statusu sesji nie konsumuje oczekujących operacji. Po błędzie rejestru
+inwentarz ma stan `unavailable`. Pusty plik jest uszkodzony. Nowy rejestr
+powstaje tylko w razie braku pliku.
+
+Format głównego pliku pozostaje zgodny z v1. Python i starszy Rust nadal
+widzą zajętą kartę do czasu skutecznego zwolnienia albo wygaśnięcia.
+Przy wycofaniu wersji trzeba zachować obok rejestru oczekujące pliki
+do odtworzenia przez obsługującą je wersję. Zabicie procesu między zapisem
+sceny a rozpoczęciem zwolnienia pozostaje oknem awarii. Nie ma wspólnej
+transakcji dla sceny i pliku rejestru. Weryfikacja obejmuje testy
+`gpu_reservation::observation_tests` i `test_gpu_reservation_ledger.py`.
 
 ### 4. Kontrakt Resource-First API v2 i Control Room UI
 

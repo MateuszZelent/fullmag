@@ -116,7 +116,8 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
     std::string &reason,
     bool fresh_demag_initial_guess = false,
     bool pass_rk_stage_time = false,
-    bool compensated_exchange = true)
+    bool compensated_exchange = true,
+    bool incoming = false)
 {
     gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
     auto &timings = ctx.gpu_state.rk_phase_timings;
@@ -216,7 +217,7 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
         gpu_execution_receipt_note_device(
             ctx.gpu_state.execution_receipt, FEM_GPU_OPERATOR_LOCAL_FIELDS);
     }
-    if (!gpu_rk_accumulate_effective_field(ctx, stream, n, evaluation_time_s, label, reason)) {
+    if (!gpu_rk_accumulate_effective_field(ctx, stream, n, evaluation_time_s, label, reason, incoming)) {
         return false;
     }
     if (ctx.llb.enabled) {
@@ -281,10 +282,11 @@ bool gpu_rk_compute_rhs_for_magnetization(
     double evaluation_time_s,
     const char *label,
     std::string &reason,
-    bool compute_metric)
+    bool compute_metric,
+    bool incoming)
 {
     if (!gpu_rk_accumulate_effective_field_for_magnetization(
-            ctx, m, stream, n, evaluation_time_s, label, reason, false, true, false)) {
+            ctx, m, stream, n, evaluation_time_s, label, reason, false, true, false, incoming)) {
         return false;
     }
 

@@ -1,7 +1,10 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace mfem {
 class Mesh;
@@ -22,6 +25,18 @@ struct FemMarkerMaps;
  * Builder acceptance therefore does not make a topology solver-executable.
  */
 #if FULLMAG_HAS_MFEM_STACK
+struct MfemBoundaryRecord {
+    uint32_t type = 0;
+    std::array<uint32_t, 4> nodes{{0, 0, 0, 0}};
+    uint32_t canonical_marker = 1u;
+    int attribute = 1;
+};
+
+bool verify_mfem_boundary_records(
+    const std::vector<MfemBoundaryRecord> &boundaries,
+    const mfem::Mesh &mesh,
+    std::string &error);
+
 bool build_mfem_mesh(
     const FemMeshRuntimeState &source,
     std::unique_ptr<mfem::Mesh> &mesh,
@@ -33,6 +48,14 @@ bool build_mfem_mesh(
 bool verify_mfem_local_node_ordering(
     const FemMeshRuntimeState &source,
     const mfem::FiniteElementSpace &space,
+    std::string &error);
+
+// H1 P2 uses positive Bernstein controls. Both P2 field spaces use the
+// canonical MFEM numbering [vertices, edge interiors] on a conforming Tet4 mesh.
+bool verify_mfem_magnetization_ordering(
+    const FemMeshRuntimeState &source,
+    const mfem::FiniteElementSpace &space,
+    uint32_t order,
     std::string &error);
 #endif
 

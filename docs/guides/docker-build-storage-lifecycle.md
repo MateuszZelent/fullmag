@@ -237,6 +237,33 @@ cache Compose, wszystkich katalogów `runs` ani dysku Docker Desktop.
 `apply=1` wymaga sprawdzenia dokładnego planu i autoryzacji; nie jest krokiem
 zwykłego restartu DEV.
 
+### Wspólny magazyn pakietów podczas startu innej grupy
+
+Start i odzyskanie pakietu używają współdzielonej blokady `.gc.lock` oraz
+wyłącznej blokady danego klucza. Gdy w logu backendu utrzymuje się
+`phase=shared-package state=waiting`, sprawdź, czy trwa konserwacja wspólnego
+magazynu albo praca nad tym samym pakietem. Sam komunikat nie rozróżnia obu
+przyczyn. Blokada magazynu pakietów jest niezależna od dziennika zasobów DEV
+i blokad sesji symulacji.
+
+W [kontroli pakietów](../../docker/all-in-one/backend_shared_store.py)
+`Store.collect` najpierw sprawdza bez czekania, czy magazyn jest wolny.
+Czyta manifesty i liczy SHA-256 pod blokadą współdzieloną. Podczas tej
+długiej fazy inna grupa może rozpocząć pracę. Następnie kontroler ponownie
+uzyskuje wyłączność i porównuje cały wykaz, tożsamość oraz metadane plików.
+Jeśli zmienił się choć jeden wpis, zajęta jest blokada albo ponowna kontrola
+przekroczyła dwie sekundy, wycofuje plan przed pierwszym przeniesieniem.
+W raporcie `fullmag.package-maintenance.v1` sprawdź też
+`shared_cache.state`. Przy `deferred-busy` raport całej operacji może mieć
+`state=succeeded`, choć sprzątanie wspólnej części odłożono.
+
+Przeniesienie do katalogu roboczego, synchronizacja katalogów i usunięcie
+dowiązań odbywają się pod blokadą wyłączną. Chroni to ponowną publikację
+prywatnego pakietu wskazującego na te same pliki. Dwie sekundy ograniczają
+czas kwalifikacji do usunięcia. Pojedyncze wywołanie systemowe, synchronizacja
+i usunięcie mogą trwać dłużej. Starszy obraz może nadal trzymać wyłączność
+przez cały odczyt. Nie kasuj pliku blokady ani nie przerywaj cudzej operacji.
+
 ## 5. Miejsce na dysku i bezpieczne utrzymanie
 
 Sprawdzamy osobno fizyczny wolny dysk hosta, wolne miejsce na dysku danych

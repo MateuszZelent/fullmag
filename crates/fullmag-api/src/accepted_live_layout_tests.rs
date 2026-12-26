@@ -239,6 +239,35 @@ fn rewrite_header_for_read_failure(fixture: &LiveFixture, update: impl FnOnce(&m
 }
 
 #[test]
+fn p2_large_active_support_round_trips_without_losing_edge_controls() {
+    let mask: Vec<bool> = (0..NODE_COUNT).map(|i| i % 3 != 0).collect();
+    let layout = json!({
+        "backend": "fem", "fe_order": 2, "geometry_node_count": 10_000, "n_nodes": NODE_COUNT,
+        "topology_fingerprint": format!("sha256:{}", "a".repeat(64)),
+        "p2_magnetization": {
+            "schema_version": "fullmag.fem.bernstein-magnetization.v1",
+            "order": 2, "basis": "bernstein", "ordering": "vertices_then_mfem_edges",
+            "vertex_count": 10_000, "edge_count": 50_000, "active_node_mask": mask,
+            "map_sha256": format!("sha256:{}", "b".repeat(64)),
+        },
+    });
+    let sha = fullmag_application::study_state_layout_sha256(&layout).unwrap();
+    let mut fixture = LiveFixture::with_layout(layout, sha, NODE_COUNT, "fem_cpu", Some(mask));
+    assert!(serde_json::to_vec(&fixture.layout).unwrap().len() as u64 > ACCEPTED_LIVE_HEADER_MAX_BYTES);
+    fixture.writer.write_header(&fixture.stats).unwrap();
+    let wire = fixture.raw_header();
+    assert!(wire.pointer("/magnetization/layout/p2_magnetization/active_node_mask").is_none());
+    assert_eq!(wire["magnetization"]["active_support_mask"]["encoding"], "fem_p2_active_coefficient_mask_lsb0.v1");
+    let observation = fixture.read(None).unwrap();
+    assert_eq!(observation.header.magnetization.unwrap().layout, fixture.layout);
+    assert_eq!(observation.magnetization_values.unwrap(), fixture.magnetization);
+    rewrite_header_for_read_failure(&fixture, |header| {
+        header["magnetization"]["layout"]["p2_magnetization"]["edge_count"] = json!(50_001);
+    });
+    assert!(fixture.read(None).is_err());
+}
+
+#[test]
 fn fem_large_active_support_round_trips_bounded_header_layout_and_m() {
     let mut fixture = LiveFixture::fem(vec![true; NODE_COUNT]);
     assert!(

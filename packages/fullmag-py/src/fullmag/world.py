@@ -37,6 +37,7 @@ import json
 import asyncio
 import math
 import os
+import sys
 import threading
 import warnings
 from contextlib import contextmanager
@@ -54,6 +55,7 @@ from fullmag.runtime.static_field_probe import (
 from fullmag._material_versions import PublishedMaterialVersion
 from fullmag._progress import emit_progress
 from fullmag._schema_meta import ParamMeta, inherit_doc
+from fullmag.meshing._gmsh_types import _NEUTRAL_OBJECT_MESH_CONTROLS, _is_default_mesh_control
 from fullmag._validation import (
     SamplingPeriod,
     as_vector3,
@@ -179,6 +181,11 @@ from fullmag.model.planar_monitor import (
     PlanarMonitor,
     StudyMonitorRegistry,
 )
+from fullmag.model.texture_monitor import (
+    TextureMonitor,
+    TextureMonitorConfig,
+    TextureSupportSpec,
+)
 from fullmag.model.output_storage import OutputStorage
 from fullmag.model.compute_resources import ComputeResources
 from fullmag.model.execution_profile import ExecutionProfile, ExecutionRequestLayer, _parallel_execution_lane
@@ -266,6 +273,7 @@ from fullmag.model.parameters import (
     ParameterLibrary,
 )
 from fullmag.model.discretization import (
+    validate_fem_magnetization_order,
     FDM,
     FDMGrid,
     FEM,
@@ -2631,14 +2639,14 @@ class _MeshSpecState:
     algorithm_3d: int | None = None
     # Optimization
     optimize_method: str | None = None
-    optimize_iterations: int = 1
-    smoothing_steps: int = 1
+    optimize_iterations: int | None = None
+    smoothing_steps: int | None = None
     # Size control
-    size_factor: float = 1.0
-    size_from_curvature: int = 0
+    size_factor: float | None = None
+    size_from_curvature: int | None = None
     curvature_factor: float | None = None
     growth_rate: float | None = None
-    narrow_regions: int = 0
+    narrow_regions: int | None = None
     narrow_region_resolution: float | None = None
     interface_hmax: float | None = None
     interface_thickness: float | None = None
@@ -2677,7 +2685,7 @@ class _MeshSpecState:
     exact_layer_count: bool | None = None
     periodic_pair_ids: list[str] = field(default_factory=list)
 
-    def is_configured(self) -> bool:
+    def is_configured(self, *, preserve_neutral: bool = False) -> bool:
         return (
             self.hmax is not None
             or self.hmin is not None
@@ -2688,13 +2696,17 @@ class _MeshSpecState:
             or self.algorithm_2d is not None
             or self.algorithm_3d is not None
             or self.optimize_method is not None
-            or self.optimize_iterations != 1
-            or self.smoothing_steps != 1
-            or not math.isclose(self.size_factor, 1.0)
-            or self.size_from_curvature != 0
+            or self.optimize_iterations not in (None, 1)
+            or self.smoothing_steps not in (None, 1)
+            or (self.size_factor is not None and not math.isclose(self.size_factor, 1.0))
+            or self.size_from_curvature not in (None, 0)
             or self.curvature_factor is not None
             or self.growth_rate is not None
-            or self.narrow_regions != 0
+            or self.narrow_regions not in (None, 0)
+            or (preserve_neutral and any(value is not None for value in (
+                self.optimize_iterations, self.smoothing_steps, self.size_factor,
+                self.size_from_curvature, self.narrow_regions,
+            )))
             or self.narrow_region_resolution is not None
             or self.interface_hmax is not None
             or self.interface_thickness is not None
@@ -3243,8 +3255,8 @@ class GeometryMeshHandle:
             Minimum element size (SI metres). ``hmin`` remains accepted as a
             compatibility alias.
         order : int, optional
-            FEM basis order used by the solver (1 = linear, 2 = quadratic).
-            The stored mesh topology remains first-order.
+            Mesh geometry order. Use 1 for linear geometry and set the
+            magnetic space separately with ``study.fem_magnetization_order()``.
         source : str, optional
             Path to external mesh file.
         calibrate_for : str, optional
@@ -3526,6 +3538,91 @@ class GeometryMeshHandle:
             self._owner._mesh_spec.algorithm_3d = dim3
         return self
 
+    def material_pairs(
+        self, other: Material | MagnetoelasticMaterial | PublishedMaterialVersion, *,
+        id: str, name: str, hmax: float, transition: float = 0.0, exclude: Sequence[str] = (),
+    ) -> "GeometryMeshHandle":
+        """Expand current whole-object material assignments into explicit interface rules.
+
+        Local materials match by instance, catalog entries by family and version.
+        Exclusions use immutable object IDs. An absent shared face never becomes a
+        gap rule. All generated rules remain editable on this policy's owner.
+        """
+        from .meshing._local_rules import validate_rule
+
+        self._owner._assert_active_context()
+        material = getattr(self._owner, "material", None)
+        if not isinstance(material, (Material, MagnetoelasticMaterial, PublishedMaterialVersion)):
+            raise ValueError("material_pairs requires a magnetic owner with an assigned material")
+        if not isinstance(other, (Material, MagnetoelasticMaterial, PublishedMaterialVersion)):
+            raise ValueError("material_pairs requires an assigned second material")
+        if not isinstance(id, str) or not id.strip() or not isinstance(name, str) or not name.strip():
+            raise ValueError("material_pairs requires an ID and name")
+        if isinstance(exclude, str) or not all(isinstance(item, str) and item for item in exclude):
+            raise ValueError("exclude requires a sequence of object IDs")
+
+        def matches(a, b):
+            return a is b or (isinstance(a, PublishedMaterialVersion) and isinstance(b, PublishedMaterialVersion)
+                              and (a.family, a.version) == (b.family, b.version))
+
+        if matches(material, other):
+            raise ValueError("material_pairs requires two distinct materials")
+        groups = [
+            {body.object_id or body._name for body in _state._magnets if matches(body.material, selected)}
+            for selected in (material, other)
+        ]
+        omitted = set(exclude)
+        if len(omitted) != len(exclude) or omitted - groups[0] - groups[1]:
+            raise ValueError("exclude contains duplicate or unknown object IDs")
+        first, second = (sorted(group - omitted) for group in groups)
+        if not first or not second:
+            raise ValueError("material_pairs requires at least one included object per material")
+        if len(first) * len(second) > 4096:
+            raise ValueError("material_pairs exceeds 4096 candidates, exclude objects or select individual pairs")
+        used = {f["params"]["id"] for f in self._owner._mesh_spec.size_fields if f["kind"] == "LocalRule"}
+        pending = []
+        for a in first:
+            for b in second:
+                key = id + "/" + json.dumps([a, b], ensure_ascii=False, separators=(",", ":"))
+                if key in used:
+                    raise ValueError(f"duplicate material pair rule ID {key}")
+                rule = dict(id=key, name=f"{name} · {a} / {b}", hmax=hmax, transition=transition,
+                            enabled=True, frame="world",
+                            target=dict(kind="pair", first_id=a, other_id=b, shared_only=True))
+                validate_rule(rule)
+                pending.append(rule)
+        for rule in pending:
+            self.local_rule(**rule)
+        return self
+
+    def local_rule(
+        self, *, id: str, name: str, target: Mapping[str, object], hmax: float,
+        transition: float = 0.0, frame: str = "object", enabled: bool = True,
+        exclude: Sequence[str] = (), overrides: Mapping[str, float] | None = None,
+        origin: Mapping[str, object] | None = None,
+        field_origin: Mapping[str, object] | None = None,
+    ) -> "GeometryMeshHandle":
+        """Attach a version-independent FEM selection to this object (lengths in m).
+
+        Crossing IDs such as L0:R1/L1:R1 follow layer and rod indices.
+        A world-space box stays fixed when its owner moves.
+        For CAD, use target={"kind": "cad", "level": "edge", "mode": "intersection",
+        "angle_deg": 45., "include": [], "exclude": [], "scope": "both",
+        "hmin": 0.5e-9, "thickness": 4e-9, "growth": 1.3}. Manual IDs are
+        returned by mesh_diagnostics.cad_catalog. They are never OCC tag numbers.
+        """
+        params = dict(id=id, name=name, target=dict(target), hmax=hmax,
+                      transition=transition, frame=frame, enabled=enabled)
+        if exclude:
+            params["exclude"] = list(exclude)
+        if overrides:
+            params["overrides"] = dict(overrides)
+        if origin is not None:
+            params["origin"] = dict(origin)
+        if field_origin is not None:
+            params["field_origin"] = dict(field_origin)
+        return self.size_field("LocalRule", **params)
+
     def size_field(self, kind: str, **params: object) -> "GeometryMeshHandle":
         """Add a Gmsh mesh size field.
 
@@ -3543,6 +3640,15 @@ class GeometryMeshHandle:
             )
         """
         self._owner._assert_active_context()
+        if kind == "LocalRule":
+            from .meshing._local_rules import bind_contact_state, validate_rule
+            validate_rule(params)
+            params = bind_contact_state(params, self._owner._shape)
+            if _state._backend == "fdm":
+                raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
+            if any(f["kind"] == kind and f["params"]["id"] == params["id"]
+                   for f in self._owner._mesh_spec.size_fields):
+                raise ValueError(f"duplicate local mesh rule ID {params['id']}")
         self._owner._mesh_spec.size_fields.append({"kind": kind, "params": json.loads(json.dumps(params, allow_nan=False))})
         return self
 
@@ -4064,6 +4170,7 @@ class _WorldState:
     _common_fdm_cell_size: tuple[float, float, float] | None = None
     _hmax: float | str | None = None
     _fem_order: int = 1
+    _fem_magnetization_order: Literal[1, 2] | None = None
     _mesh_source: str | None = None
     _fem_demag_solver_policy: FemLinearSolverPolicy | None = None
     _fem_bb_preconditioner: str | None = None
@@ -4146,6 +4253,7 @@ class _WorldState:
     _created_mask_antennas: list[MaskAntenna] = field(default_factory=list)
     _added_mask_antenna_ids: set[str] = field(default_factory=set)
     _planar_monitors: list[PlanarMonitor] = field(default_factory=list)
+    _texture_monitors: list[TextureMonitor] = field(default_factory=list)
     _spin_torques: list[SpinTorqueModule] = field(default_factory=list)
     _spin_torque_activation: dict[str, bool] = field(default_factory=dict)
     _spin_transports: list[SpinDriftDiffusion] = field(default_factory=list)
@@ -4217,6 +4325,7 @@ class _ActiveSweepFrame:
     saved_table_autosave: TableAutosave | None = None
     saved_outputs: list[Any] = field(default_factory=list)
     saved_outputs_explicit: bool = False
+    saved_texture_monitors: list[TextureMonitor] = field(default_factory=list)
     saved_extra_runtime_metadata: dict[str, Any] = field(default_factory=dict)
     saved_current_modules: list[Any] = field(default_factory=list)
     saved_spin_torque_activation: dict[str, bool] = field(default_factory=dict)
@@ -4314,6 +4423,7 @@ class _SweepContextManager:
             saved_table_autosave=_state._table_autosave,
             saved_outputs=list(_state._outputs),
             saved_outputs_explicit=_state._outputs_explicit,
+            saved_texture_monitors=list(_state._texture_monitors),
             saved_extra_runtime_metadata=copy.deepcopy(_state._extra_runtime_metadata),
             saved_current_modules=list(_state._current_modules),
             saved_spin_torque_activation=dict(_state._spin_torque_activation),
@@ -4352,6 +4462,7 @@ class _SweepContextManager:
         _state._table_autosave = frame.saved_table_autosave
         _state._outputs = frame.saved_outputs
         _state._outputs_explicit = frame.saved_outputs_explicit
+        _state._texture_monitors = frame.saved_texture_monitors
         _state._extra_runtime_metadata = frame.saved_extra_runtime_metadata
         _state._current_modules = frame.saved_current_modules
         _state._spin_torque_activation = frame.saved_spin_torque_activation
@@ -6322,9 +6433,13 @@ def _warn_unused_mask_antennas() -> None:
 def finish_script_capture() -> list[CapturedStage]:
     """Return captured flat-script execution data and clear capture mode."""
     _warn_unused_mask_antennas()
-    captured = list(_capture_binding.current().stages)
-    _capture_binding.replace(_CaptureState())
-    reset()
+    try:
+        if sys.exc_info()[0] is None:
+            _validate_all_texture_monitors_bound()
+        captured = list(_capture_binding.current().stages)
+    finally:
+        _capture_binding.replace(_CaptureState())
+        reset()
     return captured
 
 
@@ -6355,6 +6470,7 @@ def capture_workspace_problem() -> Problem | None:
 def capture_declared_stages() -> list[CapturedStage]:
     if not _capture_binding.current().enabled:
         return []
+    _validate_all_texture_monitors_bound()
     return list(_state._declared_stages)
 
 
@@ -6580,12 +6696,164 @@ def _validate_stage_autosave_clock(stage_kind: str, policy: StageAutosave) -> No
         raise ValueError("run stage autosave requires physical-time cadence")
 
 
+def _declared_magnetic_object_ids() -> set[str]:
+    ids: set[str] = set()
+    for handle in _state._magnets:
+        ids.add(handle._name)
+        if handle._object_id:
+            ids.add(handle._object_id)
+    return ids
+
+
+def _validate_texture_monitor_target(monitor: TextureMonitor) -> None:
+    if monitor.object_id is None:
+        return
+    if monitor.object_id not in _declared_magnetic_object_ids():
+        raise ValueError(
+            f"TextureMonitor {monitor.name!r} targets unknown magnetic object {monitor.object_id!r}"
+        )
+    if monitor.support.region_id is not None:
+        target_handles = [
+            h
+            for h in _state._magnets
+            if monitor.object_id in {h._name, h._object_id}
+        ]
+        found_region = any(
+            monitor.support.region_id in {reg.name, reg.region_id}
+            for h in target_handles
+            for reg in h._object_regions
+        )
+        if not found_region:
+            raise ValueError(
+                f"TextureMonitor {monitor.name!r} targets unknown region {monitor.support.region_id!r} on object {monitor.object_id!r}"
+            )
+
+
+def _sync_stage_with_texture_monitors(
+    stage: CapturedStage,
+    all_monitors: Sequence[TextureMonitor],
+) -> CapturedStage:
+    updated_meta = dict(stage.problem.runtime_metadata)
+    if all_monitors:
+        updated_meta["texture_monitors"] = [m.to_ir() for m in all_monitors]
+    updated_problem = replace(stage.problem, runtime_metadata=updated_meta)
+    if stage.action is None and isinstance(updated_problem.study, TimeEvolution):
+        existing_ids = {
+            getattr(out, "id", None)
+            for out in updated_problem.study.outputs
+            if isinstance(out, TextureMonitor)
+        }
+        matching = [
+            m
+            for m in all_monitors
+            if (m.stage_id is None or m.stage_id == stage.stage_id)
+            and m.id not in existing_ids
+        ]
+        if matching:
+            te = updated_problem.study
+            updated_problem = replace(
+                updated_problem,
+                study=TimeEvolution(
+                    dynamics=te.dynamics,
+                    outputs=(*te.outputs, *matching),
+                    constraints=te.constraints,
+                    table_autosave=te._table_autosave,
+                    mechanics=te.mechanics,
+                    mechanical_scheme=te.mechanical_scheme,
+                    mechanical_solver=te.mechanical_solver,
+                    elastic_rtol=te.elastic_rtol,
+                    mechanical_dt=te.mechanical_dt,
+                    kinematics=te.kinematics,
+                    newton_max_iterations=te.newton_max_iterations,
+                    newton_rtol=te.newton_rtol,
+                    newton_atol=te.newton_atol,
+                    load_steps=te.load_steps,
+                    mechanical_layout=te.mechanical_layout,
+                    rho_inf=te.rho_inf,
+                ),
+            )
+    return replace(stage, problem=updated_problem)
+
+
+def _register_study_texture_monitor(monitor: TextureMonitor) -> None:
+    _validate_texture_monitor_target(monitor)
+    for stage in _visible_authored_stages():
+        if monitor.stage_id is not None and stage.stage_id == monitor.stage_id:
+            if stage.action is not None or not isinstance(
+                stage.problem.study, TimeEvolution
+            ):
+                raise ValueError(
+                    f"TextureMonitor {monitor.name!r} cannot attach to non-time-evolution stage {monitor.stage_id!r} ({stage.entrypoint_kind})"
+                )
+    next_monitors = [*_state._texture_monitors, monitor]
+    for idx, stage in enumerate(_state._declared_stages):
+        updated = _sync_stage_with_texture_monitors(stage, next_monitors)
+        _state._declared_stages[idx] = updated
+        for p_idx, entry in enumerate(_state._pipeline_entries):
+            if entry[0] == "stage" and entry[1].stage_id == stage.stage_id:
+                _state._pipeline_entries[p_idx] = ("stage", updated)
+                break
+    for frame in _state._active_sweep_stack:
+        for idx, entry in enumerate(frame.children):
+            if entry[0] == "stage":
+                frame.children[idx] = (
+                    "stage",
+                    _sync_stage_with_texture_monitors(entry[1], next_monitors),
+                    entry[2],
+                )
+
+
+def _validate_all_texture_monitors_bound() -> None:
+    if not _state._texture_monitors:
+        return
+    all_stages = [
+        *_visible_authored_stages(),
+        *(
+            _capture_binding.current().stages
+            if _capture_binding.current().enabled
+            else ()
+        ),
+    ]
+    valid_time_ids = {
+        st.stage_id
+        for st in all_stages
+        if st.stage_id
+        and st.action is None
+        and isinstance(st.problem.study, TimeEvolution)
+    }
+    all_ids = {st.stage_id for st in all_stages if st.stage_id}
+    for mon in _state._texture_monitors:
+        _validate_texture_monitor_target(mon)
+        if mon.stage_id is not None:
+            if mon.stage_id in all_ids and mon.stage_id not in valid_time_ids:
+                raise ValueError(
+                    f"TextureMonitor {mon.name!r} targets incompatible non-time-evolution stage {mon.stage_id!r}"
+                )
+            if all_stages and mon.stage_id not in valid_time_ids:
+                raise ValueError(
+                    f"TextureMonitor {mon.name!r} references undeclared stage_id {mon.stage_id!r}"
+                )
+
+
 def _commit_pipeline_stage(
     captured_stage: CapturedStage,
     *,
     merged_constraints: list[FrozenSpins] | None = None,
     notify_provenance: bool = False,
 ) -> CapturedStage:
+    if _state._texture_monitors:
+        for mon in _state._texture_monitors:
+            _validate_texture_monitor_target(mon)
+            if mon.stage_id is not None and mon.stage_id == captured_stage.stage_id:
+                if captured_stage.action is not None or not isinstance(
+                    captured_stage.problem.study, TimeEvolution
+                ):
+                    raise ValueError(
+                        f"TextureMonitor {mon.name!r} cannot attach to non-time-evolution stage {captured_stage.stage_id!r} ({captured_stage.entrypoint_kind})"
+                    )
+        captured_stage = _sync_stage_with_texture_monitors(
+            captured_stage, _state._texture_monitors
+        )
     if merged_constraints is not None:
         _state._magnetization_constraints = merged_constraints
     committed = _capture_magnetization_assignments(captured_stage)
@@ -9128,6 +9396,10 @@ class StudyCouplingsHandle:
         target: object,
         *,
         J1: float,
+        execution: str | None = None,
+        spacer: str | None = None,
+        spacer_material: str | None = None,
+        spacer_thickness_m: float | None = None,
         coupling_id: str | None = None,
         enabled: bool = True,
         capability_policy: str = "require_runtime",
@@ -9136,6 +9408,10 @@ class StudyCouplingsHandle:
             source,
             target,
             J1=J1,
+            execution=execution,
+            spacer=spacer,
+            spacer_material=spacer_material,
+            spacer_thickness_m=spacer_thickness_m,
             coupling_id=coupling_id,
             enabled=enabled,
             capability_policy=capability_policy,
@@ -9147,9 +9423,14 @@ class StudyCouplingsHandle:
         source: object,
         target: object,
         *,
-        J1: float,
+        J1: float | None = None,
         J2: float | None = None,
+        law: dict[str, object] | None = None,
         surface_selector: object | None = None,
+        spacer: str | None = None,
+        spacer_material: str | None = None,
+        spacer_thickness_m: float | None = None,
+        spacer_thickness_map: dict[str, object] | None = None,
         coupling_id: str | None = None,
         enabled: bool = True,
         capability_policy: str = "require_runtime",
@@ -9159,7 +9440,12 @@ class StudyCouplingsHandle:
             target,
             J1=J1,
             J2=J2,
+            law=law,
             surface_selector=surface_selector,
+            spacer=spacer,
+            spacer_material=spacer_material,
+            spacer_thickness_m=spacer_thickness_m,
+            spacer_thickness_map=spacer_thickness_map,
             coupling_id=coupling_id,
             enabled=enabled,
             capability_policy=capability_policy,
@@ -9485,7 +9771,11 @@ class StudyBuilder:
         self.mechanical_interfaces = StudyMechanicalInterfaceRegistry()
         self.add_simpleantenna = StudySimpleAntennaFactory()
         self.terms = StudyEnergyTermRegistry()
-        self.monitors = StudyMonitorRegistry(_state._planar_monitors)
+        self.monitors = StudyMonitorRegistry(
+            _state._planar_monitors,
+            texture_storage=_state._texture_monitors,
+            texture_registrar=_register_study_texture_monitor,
+        )
         self.universe = StudyUniverseHandle(self)
         self.airbox = StudyAirboxHandle(self)
         self.objects = StudyObjectsHandle(self)
@@ -9959,6 +10249,17 @@ class StudyBuilder:
         _state._extra_runtime_metadata["output_storage"] = output_storage.to_ir()
         return self
 
+    def fem_magnetization_order(
+        self, order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")]
+    ) -> "StudyBuilder":
+        """Select P1 linear or P2 quadratic magnetization on the entire FEM study.
+
+        Args:
+            order: Magnetization order, 1 for linear or 2 for quadratic. Geometry and potential stay unchanged.
+        """
+        fem_magnetization_order(order)
+        return self
+
     def fem_bb_preconditioner(self, policy: str) -> "StudyBuilder":
         """Select the GPU projected-gradient BB direction for this study."""
         fem_bb_preconditioner(policy)
@@ -10319,6 +10620,7 @@ class StudyBuilder:
 
     def to_problem(self, *, stage_index: int | None = None) -> Problem:
         """Materialize the current study world (or one declared stage) as a Problem."""
+        _validate_all_texture_monitors_bound()
         if stage_index is not None:
             if stage_index < 0 or stage_index >= len(_state._declared_stages):
                 raise IndexError(
@@ -11287,6 +11589,26 @@ def parallel_execution(
     return resolved
 
 
+def fem_magnetization_order(
+    order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")],
+) -> None:
+    """Choose the global FEM magnetization basis, independently of mesh and potential.
+
+    The default is linear P1. Quadratic P2 requires FEM CPU double precision,
+    linear Tet4 geometry, one uniform magnet, exchange, Zeeman and Poisson
+    demagnetization for PG-BB relaxation and driven frequency response.
+
+    Args:
+        order: Magnetization order, 1 for linear or 2 for quadratic. Geometry and potential stay unchanged.
+    """
+    selected = validate_fem_magnetization_order(order)
+    if selected != _state._fem_magnetization_order and (
+        _state._declared_stages or _capture_binding.current().stages
+    ):
+        raise ValueError("Set fem_magnetization_order before adding stages to the study")
+    _state._fem_magnetization_order = selected
+
+
 def fem_bb_preconditioner(policy: str) -> str:
     """Set an explicit per-run GPU BB policy: auto, none, or exchange_mass."""
     if not isinstance(policy, str) or policy not in ("auto", "none", "exchange_mass"):
@@ -12057,6 +12379,15 @@ def _collect_flat_geometries() -> list[object]:
 
 def _resolve_flat_fem_hint() -> FEM | None:
     s = _state
+    if s._fem_magnetization_order is not None:
+        backend, _ = _parallel_execution_lane(s._extra_runtime_metadata, s._backend, s._device)
+        if backend != "fem":
+            raise ValueError("fem_magnetization_order requires an explicit FEM backend")
+        if any(
+            owner._mesh_spec.order not in (None, 1)
+            for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]
+        ):
+            raise ValueError("fem_magnetization_order requires linear geometry (order=1) on every object")
 
     def _mesh_api_explicitly_declared() -> bool:
         if s._domain_mesh_source is not None:
@@ -12077,7 +12408,7 @@ def _resolve_flat_fem_hint() -> FEM | None:
                 return True
         return False
 
-    fem_backend_requested = s._backend in {"fem", "hybrid"}
+    fem_backend_requested = s._backend in {"fem", "hybrid"} or s._fem_magnetization_order is not None
     explicit_mesh_api = _mesh_api_explicitly_declared()
     if s._backend == "fdm" and (
         s._domain_mesh_source is None
@@ -12271,7 +12602,8 @@ def _resolve_flat_fem_hint() -> FEM | None:
             resolved_fem_hint_hmax = _estimate_auto_hmax()
 
     return FEM(
-        order=shared_order or 1,
+        order=shared_order if shared_order is not None else 1,
+        magnetization_order=s._fem_magnetization_order,
         hmax=resolved_fem_hint_hmax if resolved_fem_hint_hmax is not None else resolved_hmax,
         mesh=shared_source,
         demag_solver_policy=s._fem_demag_solver_policy,
@@ -12280,10 +12612,14 @@ def _resolve_flat_fem_hint() -> FEM | None:
 
 
 def _mesh_spec_declares_override(spec: _MeshSpecState) -> bool:
-    return spec.is_configured()
+    # In the flat DSL, neutral values have never selected the shared FEM mesh.
+    # The study DSL preserves them as explicit per-object policy overrides.
+    return spec.is_configured(preserve_neutral=_state._api_surface == "study")
 
 
-def _mesh_spec_to_metadata(spec: _MeshSpecState) -> dict[str, object]:
+def _mesh_spec_to_metadata(
+    spec: _MeshSpecState, *, preserve_neutral: bool = False,
+) -> dict[str, object]:
     _validate_layered_mesh_spec(
         spec,
         context="mesh",
@@ -12312,20 +12648,20 @@ def _mesh_spec_to_metadata(spec: _MeshSpecState) -> dict[str, object]:
         payload["algorithm_3d"] = spec.algorithm_3d
     if spec.optimize_method is not None:
         payload["optimize"] = spec.optimize_method
-    if spec.optimize_iterations != 1:
+    if spec.optimize_iterations is not None and spec.optimize_iterations != 1:
         payload["optimize_iterations"] = spec.optimize_iterations
-    if spec.smoothing_steps != 1:
+    if spec.smoothing_steps is not None and spec.smoothing_steps != 1:
         payload["smoothing_steps"] = spec.smoothing_steps
-    if not math.isclose(spec.size_factor, 1.0):
+    if spec.size_factor is not None and not math.isclose(spec.size_factor, 1.0):
         payload["size_factor"] = spec.size_factor
-    if spec.size_from_curvature != 0:
+    if spec.size_from_curvature is not None and spec.size_from_curvature != 0:
         payload["size_from_curvature"] = spec.size_from_curvature
     if spec.curvature_factor is not None:
         payload["curvature_factor"] = spec.curvature_factor
     if spec.growth_rate is not None:
         payload["growth_rate"] = spec.growth_rate
         payload["maximum_element_growth_rate"] = spec.growth_rate
-    if spec.narrow_regions != 0:
+    if spec.narrow_regions is not None and spec.narrow_regions != 0:
         payload["narrow_regions"] = spec.narrow_regions
     if spec.narrow_region_resolution is not None:
         payload["narrow_region_resolution"] = spec.narrow_region_resolution
@@ -12406,11 +12742,20 @@ def _mesh_spec_to_metadata(spec: _MeshSpecState) -> dict[str, object]:
             {"kind": operation.kind, "params": dict(operation.params)}
             for operation in spec.operations
         ]
+    if preserve_neutral:
+        for name, default in _NEUTRAL_OBJECT_MESH_CONTROLS.items():
+            value = getattr(spec, name)
+            if _is_default_mesh_control(value, default):
+                payload[name] = default
+            elif value is not None:
+                payload[name] = value
     return payload
 
 
 def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
-    configured_handles = [handle for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()] if handle._mesh_spec.is_configured()]
+    owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
+    configured_handles = [handle for handle in owners if _mesh_spec_declares_override(handle._mesh_spec)]
+    study_surface = _state._api_surface == "study"
     explicit_domain_mesh = _state._domain_mesh_source is not None
     frozen_magnetic_submesh = _state._frozen_magnetic_submesh_source is not None
     operations = []
@@ -12458,7 +12803,7 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
     fem_hint = _resolve_flat_fem_hint()
 
     # Collect MeshOptions from specs
-    if _state._api_surface == "study":
+    if study_surface:
         primary_spec = _state._default_mesh_spec
     else:
         all_specs = configured_handles + [_state._default_mesh_spec] if not configured_handles else configured_handles
@@ -12481,20 +12826,20 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
         mesh_options["size_preset"] = primary_spec.size_preset
     if primary_spec.optimize_method is not None:
         mesh_options["optimize"] = primary_spec.optimize_method
-    if primary_spec.optimize_iterations != 1:
+    if primary_spec.optimize_iterations is not None and primary_spec.optimize_iterations != 1:
         mesh_options["optimize_iterations"] = primary_spec.optimize_iterations
-    if primary_spec.smoothing_steps != 1:
+    if primary_spec.smoothing_steps is not None and primary_spec.smoothing_steps != 1:
         mesh_options["smoothing_steps"] = primary_spec.smoothing_steps
-    if primary_spec.size_factor != 1.0:
+    if primary_spec.size_factor is not None and primary_spec.size_factor != 1.0:
         mesh_options["size_factor"] = primary_spec.size_factor
-    if primary_spec.size_from_curvature > 0:
+    if primary_spec.size_from_curvature is not None and primary_spec.size_from_curvature > 0:
         mesh_options["size_from_curvature"] = primary_spec.size_from_curvature
     if primary_spec.curvature_factor is not None:
         mesh_options["curvature_factor"] = primary_spec.curvature_factor
     if primary_spec.growth_rate is not None:
         mesh_options["growth_rate"] = primary_spec.growth_rate
         mesh_options["maximum_element_growth_rate"] = primary_spec.growth_rate
-    if primary_spec.narrow_regions > 0:
+    if primary_spec.narrow_regions is not None and primary_spec.narrow_regions > 0:
         mesh_options["narrow_regions"] = primary_spec.narrow_regions
     if primary_spec.narrow_region_resolution is not None:
         mesh_options["narrow_region_resolution"] = primary_spec.narrow_region_resolution
@@ -12550,6 +12895,11 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
         ]
 
     per_geometry = []
+    has_local_rules = any(
+        f["kind"] == "LocalRule" for candidate in configured_handles for f in candidate._mesh_spec.size_fields
+    )
+    if has_local_rules and _state._backend == "fdm":
+        raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
     for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()]:
         entry = {
             "geometry": (handle._resolved_geometry().geometry_name
@@ -12558,7 +12908,11 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
                          else handle._name),
             "mode": "custom" if _mesh_spec_declares_override(handle._mesh_spec) else "inherit",
         }
-        entry.update(_mesh_spec_to_metadata(handle._mesh_spec))
+        entry.update(_mesh_spec_to_metadata(handle._mesh_spec, preserve_neutral=study_surface))
+        if has_local_rules:
+            entry["object_id"] = (getattr(handle, "_object_id", None)
+                                  or _state._auxiliary_geometry_object_ids.get(handle._name)
+                                  or handle._name)
         per_geometry.append(entry)
 
     mesh_workflow = {
@@ -12569,7 +12923,7 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
             if (_state._study_universe is not None or explicit_domain_mesh or frozen_magnetic_submesh)
             else "mesh"
         ),
-        "fem": fem_hint.to_ir() if fem_hint is not None else None,
+        "fem": fem_hint.to_mesh_ir() if fem_hint is not None else None,
         "operations": operations,
         "mesh_options": mesh_options if mesh_options else None,
         "default_mesh": _mesh_spec_to_metadata(_state._default_mesh_spec),
@@ -12606,6 +12960,24 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
     return mesh_workflow
 
 
+def _archive_object_mesh_metadata(
+    spec: _MeshSpecState, competing_controls: set[str],
+) -> dict[str, object]:
+    modern = _state._api_surface == "study"
+    payload = _mesh_spec_to_metadata(spec, preserve_neutral=modern)
+    if not modern:
+        return payload
+    if not spec.is_configured() or _state._automatic_airbox is not None or _state._automatic_mesh_objects:
+        # Even neutral settings may select a custom policy or suppress automatic sizing.
+        return payload
+    for name, neutral in _NEUTRAL_OBJECT_MESH_CONTROLS.items():
+        if name not in competing_controls and _is_default_mesh_control(payload.get(name), neutral):
+            # Archives written before explicit neutral controls omitted this key.
+            # With no competing value, Gmsh uses the same fallback.
+            del payload[name]
+    return payload
+
+
 def _current_mesh_authoring_document() -> dict[str, object]:
     geometries = _collect_flat_geometries()
     geometry_payloads: list[dict[str, object]] = []
@@ -12636,11 +13008,20 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         and not any(handle._mesh_spec.is_configured() for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()])
     ):
         fem_hint = None
-    fem_payload = fem_hint.to_ir() if fem_hint is not None else None
+    fem_payload = fem_hint.to_mesh_ir() if fem_hint is not None else None
     if isinstance(fem_payload, dict):
         fem_payload.pop("mesh", None)
         # The relaxation direction changes neither mesh authoring nor topology.
         fem_payload.pop("gpu_bb_preconditioner", None)
+    owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
+    mesh_specs = [_state._default_mesh_spec, *(owner._mesh_spec for owner in owners)]
+    competing_controls = {
+        name for name, neutral in _NEUTRAL_OBJECT_MESH_CONTROLS.items()
+        if any(
+            (value := getattr(spec, name)) is not None and not _is_default_mesh_control(value, neutral)
+            for spec in mesh_specs
+        )
+    }
     return {
         "geometries": geometry_payloads,
         "fem": fem_payload,
@@ -12651,9 +13032,9 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         "per_geometry_mesh": [
             {
                 "geometry": handle._name,
-                "mesh": _mesh_spec_to_metadata(handle._mesh_spec),
+                "mesh": _archive_object_mesh_metadata(handle._mesh_spec, competing_controls),
             }
-            for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
+            for handle in owners
         ],
         "periodic_boundary_conditions": (
             _state._pbc.to_ir() if _state._pbc is not None else None
@@ -14628,6 +15009,10 @@ def _build_problem(
         runtime_metadata["wait_for_solve"] = True
     if s._adaptive_mesh is not None:
         runtime_metadata["adaptive_mesh"] = dict(s._adaptive_mesh)
+    if s._texture_monitors:
+        runtime_metadata["texture_monitors"] = [
+            monitor.to_ir() for monitor in s._texture_monitors
+        ]
     # Assemble complete visualization_hint from all sources.
     viz_hint: dict[str, object] = dict(s._visualization_hint) if s._visualization_hint else {}
     if s._geometry_visualization_hints:
@@ -15856,6 +16241,7 @@ _STUDY_BUILDER_DOC_DELEGATES: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("mode", mode),
     ("threads", threads),
     ("parallel_execution", parallel_execution),
+    ("fem_magnetization_order", fem_magnetization_order),
     ("fem_demag_solver", fem_demag_solver),
     ("cell", cell),
     ("fdm", fdm),

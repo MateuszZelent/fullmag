@@ -6,6 +6,7 @@ import hashlib
 import itertools
 import json
 import math
+from numbers import Real
 import operator
 from pathlib import Path
 import struct
@@ -544,6 +545,21 @@ _MESH_SIZE_PRESET_DEFAULTS: dict[str, dict[str, float]] = {
     "extremely_coarse": {"growth_rate": 2.4, "curvature_factor": 1.5, "narrow_region_resolution": 0.1},
 }
 
+_NEUTRAL_OBJECT_MESH_CONTROLS = {
+    "optimize_iterations": 1,
+    "smoothing_steps": 1,
+    "size_factor": 1.0,
+    "size_from_curvature": 0,
+    "narrow_regions": 0,
+}
+
+
+def _is_default_mesh_control(value: object, default: bool | int | float) -> bool:
+    if isinstance(default, bool):
+        return value is default
+    return isinstance(value, Real) and not isinstance(value, bool) and bool(value == default)
+
+
 @dataclass(frozen=True, slots=True)
 class MeshOptions:
     """Advanced mesh generation options passed through to Gmsh.
@@ -556,15 +572,15 @@ class MeshOptions:
     hmin: float | None = None
     calibrate_for: str | None = None
     size_preset: str | None = None
-    size_factor: float = 1.0
-    size_from_curvature: int = 0
+    size_factor: float = _NEUTRAL_OBJECT_MESH_CONTROLS["size_factor"]
+    size_from_curvature: int = _NEUTRAL_OBJECT_MESH_CONTROLS["size_from_curvature"]
     curvature_factor: float | None = None
     growth_rate: float | None = None
-    narrow_regions: int = 0
+    narrow_regions: int = _NEUTRAL_OBJECT_MESH_CONTROLS["narrow_regions"]
     narrow_region_resolution: float | None = None
-    smoothing_steps: int = 1
+    smoothing_steps: int = _NEUTRAL_OBJECT_MESH_CONTROLS["smoothing_steps"]
     optimize: str | None = None
-    optimize_iters: int = 1
+    optimize_iters: int = _NEUTRAL_OBJECT_MESH_CONTROLS["optimize_iterations"]
     size_fields: list[dict[str, Any]] = field(default_factory=list)
     # Scoped minimum-size floors have different eligibility from upper targets
     # and are composed through the lower-bound branch of the Gmsh field stack.

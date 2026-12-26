@@ -605,7 +605,15 @@ fn prepared_domain_publication(
     }
     let mut metadata = match snapshot.metadata.as_deref() {
         None => serde_json::Map::new(),
-        Some(Value::Object(metadata)) => metadata.clone(),
+        // These entries are always overwritten or removed below. Keep their
+        // slots (including key order) without cloning the previous FEM mesh.
+        Some(Value::Object(metadata)) => metadata.iter().map(|(key, value)| {
+            let retained = match key.as_str() {
+                "execution_plan" | "authored_damping" | "artifact_layout" => Value::Null,
+                _ => value.clone(),
+            };
+            (key.clone(), retained)
+        }).collect(),
         Some(_) => return Err(ApiError::conflict("live metadata must be an object")),
     };
     // A newly qualified preparation owns its material samples again.
@@ -756,6 +764,67 @@ fn accepted_store_read_is_transient(error: &anyhow::Error) -> bool {
                     Some(std::fs::TryLockError::WouldBlock)
                 )
         })
+}
+
+/// Keep the typed collision distinct from general 503 errors. In particular,
+/// an uncertain publication must never trigger immediate local replay.
+#[derive(Debug)]
+enum PreparationCommitFailure {
+    WriterBusy(ApiError),
+    Other(ApiError),
+}
+
+impl From<ApiError> for PreparationCommitFailure {
+    fn from(error: ApiError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl PreparationCommitFailure {
+    fn into_api_error(self) -> ApiError {
+        match self {
+            Self::WriterBusy(error) | Self::Other(error) => error,
+        }
+    }
+}
+
+// An observation already has a bounded outer poll and a pinned source.
+// Waiting for a writer here would stall a Tokio thread under the session
+// transition. One-shot callers still need the existing short retry.
+fn commit_preparation_publication<T>(
+    has_outer_poll: bool,
+    mut publish: impl FnMut() -> anyhow::Result<T>,
+) -> Result<T, PreparationCommitFailure> {
+    if has_outer_poll {
+        publish()
+    } else {
+        fullmag_runtime_control::retry_store_writer_busy(publish)
+    }
+    .map_err(|error| {
+        let retry = has_outer_poll
+            && !error.chain().any(|cause| cause.is::<fullmag_session::PublicationUncertain>())
+            && error.chain().any(|cause| cause.is::<fullmag_session::StoreWriterBusy>());
+        let error = preparation_publication_error(error);
+        if retry {
+            PreparationCommitFailure::WriterBusy(error)
+        } else {
+            PreparationCommitFailure::Other(error)
+        }
+    })
+}
+
+pub(crate) fn preparation_publication_error(error: anyhow::Error) -> ApiError {
+    if !error.chain().any(|cause| cause.is::<fullmag_session::PublicationUncertain>())
+        && (fullmag_runtime_control::is_transient_store_io(&error)
+            || error.chain().any(|cause| cause.is::<fullmag_session::StoreWriterBusy>()))
+    {
+        return ApiError::with_status_and_code(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "accepted_projection_store_pending",
+            format!("waiting to publish accepted preparation: {error:#}"),
+        );
+    }
+    ApiError::conflict(error.to_string())
 }
 
 fn accepted_preparation_store_read_error(
@@ -1212,7 +1281,7 @@ fn publish_accepted_step_output_initial_state(
     let mut fields = crate::types::LatestFields::default();
     fields.insert("m".into(), field);
     let session_id = snapshot.session.session_id.clone();
-    crate::session::apply_current_live_accepted_field_frame(
+    crate::session::apply_current_live_field_frame_to_candidate(
         snapshot,
         crate::types::CurrentLiveFieldFrameRequest {
             session_id,
@@ -1222,7 +1291,7 @@ fn publish_accepted_step_output_initial_state(
             preview_fields: None,
             clear_preview_cache: false,
         },
-        frame,
+        Some(&frame),
     )
 }
 
@@ -1664,7 +1733,8 @@ pub(crate) fn prepare_initial_magnetization(
                 (values, 0.0, layout)
             }
             fullmag_ir::BackendPlanIR::Fem(plan) => (
-                plan.initial_magnetization.clone(),
+                crate::prepared_observation_bundle::prepared_fem_coefficients(plan)
+                    .map_err(ApiError::conflict)?.into_owned(),
                 plan.time_stage.start_time_s,
                 crate::prepared_observation_bundle::prepared_fem_magnetization_layout(
                     plan.mesh.nodes.len(),
@@ -1679,7 +1749,12 @@ pub(crate) fn prepare_initial_magnetization(
                     fullmag_ir::EquilibriumSourceIR::Provided
                 ) =>
             {
-                if plan.equilibrium_magnetization.len() != plan.mesh.nodes.len() {
+                if plan.fe_order == 2 {
+                    let space = fullmag_runner::p2_magnetization_space(&plan.mesh)
+                        .map_err(|e| ApiError::conflict(e.message))?;
+                    space.validate_state(&plan.equilibrium_magnetization)
+                        .map_err(|e| ApiError::conflict(e.message))?;
+                } else if plan.equilibrium_magnetization.len() != plan.mesh.nodes.len() {
                     return Err(ApiError::conflict_with_code(
                         "accepted_preparation_initial_state_invalid",
                         "provided FEM frequency-response M0 does not match its solver mesh node count",
@@ -1710,10 +1785,23 @@ pub(crate) fn prepare_initial_magnetization(
     for value in values.iter().flatten() {
         digest.update(value.to_le_bytes());
     }
+    // Source identity above is the full M0 used by the next stage. The
+    // prepared display samples the linear geometry only at its vertices.
+    let mut layout = layout;
+    let n_display = match &execution_plan.backend_plan {
+        fullmag_ir::BackendPlanIR::Fem(p) if p.is_p2_magnetization() => p.mesh.nodes.len(),
+        fullmag_ir::BackendPlanIR::FemFrequencyResponse(p) if p.fe_order == 2 => p.mesh.nodes.len(),
+        _ => values.len(),
+    };
+    if n_display < values.len() {
+        layout["sampling"] = serde_json::json!("tet4_vertex_trace");
+        layout["source_fe_order"] = serde_json::json!(2);
+        layout["source_coefficient_count"] = serde_json::json!(values.len());
+    }
     Ok(Some(PreparedInitialMagnetization {
         start_time_s,
         values_sha256: format!("{:x}", digest.finalize()),
-        field: serde_json::json!({"values": values, "layout": layout}),
+        field: serde_json::json!({"values": &values[..n_display], "layout": layout}),
     }))
 }
 
@@ -2015,7 +2103,8 @@ pub(crate) async fn publish_accepted_preparation_for_retry(
 fn is_pending_preparation_publication(error: &ApiError) -> bool {
     matches!(
         error.code.as_deref(),
-        Some("accepted_preparation_pending" | "accepted_preparation_current_state_changed")
+        Some("accepted_preparation_pending" | "accepted_projection_store_pending"
+            | "accepted_preparation_current_state_changed")
     )
 }
 
@@ -3117,7 +3206,8 @@ async fn publish_accepted_preparation_target(
         .await;
         match publication {
             Ok(published) => return Ok(published),
-            Err(error) if error.code.as_deref() == Some("accepted_preparation_pending") => {
+            Err(error) if matches!(error.code.as_deref(),
+                Some("accepted_preparation_pending" | "accepted_projection_store_pending")) => {
                 state.development_admission.refresh_runtime_failure_fence().await;
                 if let Some(reason) = state.development_admission.runtime_failure_reason() {
                     return Err(accepted_preparation_runtime_failure(reason));
@@ -3380,6 +3470,128 @@ pub(crate) async fn restore_terminal_task_domain_for_output<'a>(
     .await
 }
 
+/// Only a live command with one unambiguous owner may reuse its candidate.
+/// A changed journal, display or previous receipt also invalidates the reuse.
+#[derive(PartialEq)]
+struct ObservationCommitPin {
+    command: Value,
+    journal_revision: u64,
+    display_revision: u64,
+    previous_receipt: Option<fullmag_session::FmsPreparationReceipt>,
+}
+
+fn observation_commit_pin(
+    state: &AppState,
+    mode: &AcceptedPreparationPublicationMode,
+) -> Option<ObservationCommitPin> {
+    let AcceptedPreparationPublicationMode::ActiveObservation(target) = mode else {
+        return None;
+    };
+    let command = {
+        let ledger = state.current_command_ledger.try_lock().ok()?;
+        let mut owners = ledger.iter().filter(|record| {
+            matches!(record.command.kind.as_str(), "run" | "relax" | "solve")
+                && record.command.execution_binding.as_ref()
+                    .is_some_and(|binding| binding.run_id == target.run_id)
+        });
+        let owner = owners.next()?;
+        let binding = owner.command.execution_binding.as_ref()?;
+        if binding.step_id.as_ref().is_some_and(|step| step != &target.step_id)
+            || fullmag_session::task_id_for_study_step(&target.run_id, &target.step_id).ok()?
+                != target.task_id
+        {
+            return None;
+        }
+        if owners.next().is_some() || !matches!(owner.status,
+            crate::types::CommandLifecycleState::Accepted
+                | crate::types::CommandLifecycleState::Dispatched
+                | crate::types::CommandLifecycleState::Running
+        ) {
+            return None;
+        }
+        serde_json::to_value(owner).ok()?
+    };
+    let journal_revision = state.current_command_journal_revision
+        .load(std::sync::atomic::Ordering::Acquire);
+    let display_revision = state.current_display_selection.try_read().ok()?.revision;
+    let previous_receipt = state.current_live_preparation_receipt.try_read().ok()?.clone();
+    Some(ObservationCommitPin { command, journal_revision, display_revision, previous_receipt })
+}
+
+/// Keep the prepared candidate in the caller, outside this loop. Each pass
+/// reacquires the transition, validates its pins and attempts one commit.
+/// The successful guard stays held through the caller's final attempt fence
+/// and atomic pointer swap. No file or session lock survives the delay.
+async fn commit_prepared_candidate<'a, T, F, Fut>(
+    state: &'a Arc<AppState>,
+    context: &CurrentLiveRequestContext,
+    fence: &AcceptedPreparationPublicationFence,
+    mesh_command_id: Option<&str>,
+    mut persist: F,
+) -> Result<(tokio::sync::MutexGuard<'a, ()>, T), ApiError>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<T, PreparationCommitFailure>>,
+{
+    let mut delays_ms = [25, 50, 100, 200, 400, 800, 1000].into_iter();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut retry = None;
+    loop {
+        let transition = state.current_live_session_transition.lock().await;
+        {
+            let current = state.current_live_state.read().await;
+            let snapshot = current
+                .as_ref()
+                .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
+            fence.validate(
+                snapshot,
+                context,
+                state.current_live_session_epoch.load(std::sync::atomic::Ordering::Acquire),
+            ).map_err(|error| {
+                if retry.is_some() { task_attempt_changed() } else { error }
+            })?;
+        }
+        if let Some(command_id) = mesh_command_id {
+            let ledger = state.current_command_ledger.lock().await;
+            if !ledger.iter().any(|record| {
+                record.command.command_id == command_id
+                    && record.status == crate::types::CommandLifecycleState::Accepted
+            }) {
+                return Err(ApiError::conflict_with_code(
+                    "accepted_preparation_run_stopped",
+                    "the command that requested this domain is no longer active",
+                ));
+            }
+        }
+        let current_pin = observation_commit_pin(state, &fence.mode);
+        let reusing_candidate = retry.is_some();
+        if let Some((previous_pin, deferred)) = retry.take() {
+            if current_pin.as_ref() != Some(&previous_pin) {
+                return Err(task_attempt_changed());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(deferred);
+            }
+        }
+        match persist(reusing_candidate).await {
+            Ok(committed) => return Ok((transition, committed)),
+            Err(PreparationCommitFailure::Other(error)) => return Err(error),
+            Err(PreparationCommitFailure::WriterBusy(error)) => {
+                drop(transition);
+                let (Some(pin), Some(ms)) = (current_pin, delays_ms.next()) else {
+                    return Err(error);
+                };
+                let wait = std::time::Duration::from_millis(ms);
+                if tokio::time::Instant::now() + wait >= deadline {
+                    return Err(error);
+                }
+                retry = Some((pin, error));
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
 async fn publish_accepted_task_preparation_with_mode(
     state: &Arc<AppState>,
     context: &CurrentLiveRequestContext,
@@ -3553,7 +3765,7 @@ async fn publish_accepted_task_preparation_with_mode(
         // reconstruct a large inline FEM plan while there is no receipt to
         // publish. Existing envelopes still require the complete immutable
         // snapshot, plan, and native evidence validation below.
-        let accepted = fullmag_runtime_control::load_accepted_study_snapshot(
+        let mut accepted = fullmag_runtime_control::load_accepted_study_snapshot(
             &store,
             &typed_run_id,
             &specification.snapshot.project_id,
@@ -3566,18 +3778,15 @@ async fn publish_accepted_task_preparation_with_mode(
                 "accepted_preparation_snapshot_invalid",
             )
         })?;
-        let execution_plan = accepted
-            .lowered
-            .steps
-            .iter()
-            .find(|step| step.step_id == step_id_for_worker)
-            .and_then(|step| step.execution_plan.clone())
-            .ok_or_else(|| {
-                ApiError::conflict_with_code(
-                    "accepted_preparation_plan_missing",
-                    "accepted preparation step has no canonical execution plan",
-                )
-            })?;
+        let missing_plan = || ApiError::conflict_with_code(
+            "accepted_preparation_plan_missing",
+            "accepted preparation step has no canonical execution plan",
+        );
+        let step_index = accepted.lowered.steps.iter()
+            .position(|step| step.step_id == step_id_for_worker)
+            .ok_or_else(missing_plan)?;
+        let execution_plan = accepted.lowered.steps[step_index].execution_plan.as_ref()
+            .ok_or_else(missing_plan)?;
         let receipt = accepted
             .read_task_preparation(&store, &task_id)
             .map_err(|error| accepted_preparation_store_read_error(
@@ -3607,14 +3816,18 @@ async fn publish_accepted_task_preparation_with_mode(
                 &accepted,
                 &task_id,
                 &step_id_for_worker,
-                &execution_plan,
+                execution_plan,
                 &receipt,
                 mode_for_worker.target_attempt().as_ref(),
             )?
         };
         let entry = accepted.catalog.entries().iter().find(|entry| entry.step_id() == step_id_for_worker)
             .ok_or_else(|| ApiError::conflict("accepted preparation has no pinned ProblemIR"))?;
-        let antenna_sampling_mesh = antenna_domain::pinned_sampling_mesh(entry.problem(), &execution_plan)?;
+        let antenna_sampling_mesh = antenna_domain::pinned_sampling_mesh(entry.problem(), execution_plan)?;
+        // Validation above needs the complete accepted study. Only now move
+        // the plan out of this worker's private copy, including its FEM arrays.
+        let execution_plan = accepted.lowered.steps[step_index].execution_plan.take()
+            .ok_or_else(missing_plan)?;
         Ok::<_, ApiError>((
             receipt,
             execution_plan,
@@ -3674,7 +3887,7 @@ async fn publish_accepted_task_preparation_with_mode(
         "status": "completed",
         "active_build": null,
         "last_build_error": null,
-        "execution_plan": execution_plan_value,
+        "execution_plan": null,
         "display_projection": display_projection,
         "accepted_run_id": run_id,
         "accepted_step_id": step_id,
@@ -3684,6 +3897,9 @@ async fn publish_accepted_task_preparation_with_mode(
             "detail": "accepted task preparation receipt ready",
         }],
     });
+    // json! serializes expressions by reference. Move the encoded plan into
+    // its slot so a second full JSON tree never lives across publication.
+    mesh_workspace["execution_plan"] = execution_plan_value;
     if let Some(command_id) = mesh_command_id {
         mesh_workspace["last_build_summary"] = serde_json::json!({
             "command_id": command_id,
@@ -3847,46 +4063,20 @@ async fn publish_accepted_task_preparation_with_mode(
         crate::current_live_realtime_state_from_snapshot(state, &prepared_snapshot, display_revision)
             .await;
 
-    // Reacquire the transition only for the final compare, immutable receipt
-    // commit, and pointer swap. The commit remains serialized with Stop and
-    // session replacement; catalog/plan/receipt materialization above does
-    // not hold this fence.
-    let transition = state.current_live_session_transition.lock().await;
-    {
-        let current = state.current_live_state.read().await;
-        let snapshot = current
-            .as_ref()
-            .ok_or_else(|| ApiError::not_found("no active local live workspace"))?;
-        fence.validate(
-            snapshot,
-            context,
-            state
-                .current_live_session_epoch
-                .load(std::sync::atomic::Ordering::Acquire),
-        )?;
-    }
-    if let Some(command_id) = mesh_command_id {
-        let ledger = state.current_command_ledger.lock().await;
-        if !ledger.iter().any(|record| {
-            record.command.command_id == command_id
-                && record.status == crate::types::CommandLifecycleState::Accepted
-        }) {
-            return Err(ApiError::conflict_with_code(
-                "accepted_preparation_run_stopped",
-                "the command that requested this domain is no longer active",
-            ));
-        }
-    }
-    let committed_receipt = persist_live_preparation_receipt_for_context_under_transition_with_source_pin(
-        state,
-        context,
-        receipt,
-        Some(scene_revision),
-        None,
-        Some(run_id),
-        Some(&validated_source),
-    )
-    .await?;
+    let (transition, committed_receipt) = commit_prepared_candidate(
+        state, context, &fence, mesh_command_id, |reusing_candidate| {
+            persist_live_preparation_receipt_for_context_under_transition_with_source_pin(
+                state,
+                context,
+                &receipt,
+                Some(scene_revision),
+                None,
+                Some(run_id),
+                Some(&validated_source),
+                reusing_candidate,
+            )
+        },
+    ).await?;
     let output_attempt_fence = match (&mode, verified_output_identity.as_ref()) {
         (AcceptedPreparationPublicationMode::ActiveObservation(identity), _) => {
             Some(hold_current_accepted_attempt_fence_async(
@@ -3966,8 +4156,22 @@ async fn publish_prepared_candidate_after_final_fence(
     final_fence: Result<Option<fullmag_session::ReadTransaction>, ApiError>,
 ) -> Result<Option<SessionStateResponse>, ApiError> {
     let final_fence = final_fence?;
-    let mut current = state.current_live_state.write().await;
-    let mut current_receipt = state.current_live_preparation_receipt.write().await;
+    // Never queue a Tokio lock while an OS read lock fences worker exit.
+    // Rebuild and revalidate the candidate on the next projection pass.
+    let pending = |_| ApiError::with_status_and_code(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "accepted_projection_store_pending",
+        "the live state or preparation receipt is in use",
+    );
+    let (mut current, mut current_receipt) = if final_fence.is_some() {
+        let current = state.current_live_state.try_write().map_err(pending)?;
+        let receipt = state.current_live_preparation_receipt.try_write().map_err(pending)?;
+        (current, receipt)
+    } else {
+        let current = state.current_live_state.write().await;
+        let receipt = state.current_live_preparation_receipt.write().await;
+        (current, receipt)
+    };
     let previous = current.replace(prepared_snapshot);
     *current_receipt = Some(receipt);
     drop(current_receipt);
@@ -4031,13 +4235,15 @@ async fn commit_live_preparation_receipt_for_context_under_transition_with_sourc
     let committed = persist_live_preparation_receipt_for_context_under_transition_with_source_pin(
         state,
         context,
-        receipt,
+        &receipt,
         expected_scene_revision,
         expected_preparation_id,
         expected_run_id,
         validated_source,
+        false,
     )
-    .await?;
+    .await
+    .map_err(PreparationCommitFailure::into_api_error)?;
     *state.current_live_preparation_receipt.write().await = Some(committed.receipt);
     Ok(committed.disposition)
 }
@@ -4076,12 +4282,13 @@ struct CommittedLivePreparationReceipt {
 async fn persist_live_preparation_receipt_for_context_under_transition_with_source_pin(
     state: &Arc<AppState>,
     context: &CurrentLiveRequestContext,
-    receipt: AcceptedPreparationReceipt,
+    receipt: &AcceptedPreparationReceipt,
     expected_scene_revision: Option<u64>,
     expected_preparation_id: Option<&str>,
     expected_run_id: Option<&str>,
     validated_source: Option<&ValidatedAcceptedPreparationSource>,
-) -> Result<CommittedLivePreparationReceipt, ApiError> {
+    reusing_candidate: bool,
+) -> Result<CommittedLivePreparationReceipt, PreparationCommitFailure> {
     let session_epoch = state
         .current_live_session_epoch
         .load(std::sync::atomic::Ordering::Acquire);
@@ -4095,7 +4302,7 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
     }) {
         return Err(ApiError::conflict(
             "current_live_preparation_materialization_scene_revision_mismatch",
-        ));
+        ).into());
     }
     if let Some(expected_preparation_id) = expected_preparation_id {
         ensure_current_preparation_id(snapshot, expected_preparation_id)?;
@@ -4129,9 +4336,9 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
     if expected_run_id.is_some_and(|expected| expected != current_run_id.as_str()) {
         return Err(ApiError::conflict(
             "current_live_preparation_materialization_run_id_mismatch",
-        ));
+        ).into());
     }
-    match &receipt {
+    match receipt {
         AcceptedPreparationReceipt::Solver(receipt) => receipt.validate(),
         AcceptedPreparationReceipt::ClosedLoop(receipt) => receipt.validate(),
         AcceptedPreparationReceipt::RetainedCurrent(receipt) => receipt.validate(),
@@ -4143,12 +4350,12 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
         .is_some_and(|preparation_id| preparation_id != receipt.preparation_id());
     drop(current);
 
-    let accepted_source = live_preparation_accepted_source(&receipt);
+    let accepted_source = live_preparation_accepted_source(receipt);
     if let Some(source) = accepted_source {
         if let Some(validated_source) = validated_source {
-            validated_source.validate_receipt(&current_run_id, &receipt)?;
+            validated_source.validate_receipt(&current_run_id, receipt)?;
         } else {
-        match &receipt {
+        match receipt {
             AcceptedPreparationReceipt::Solver(receipt) => {
                 validate_live_accepted_run_source(state, &current_run_id, receipt, source)?;
             }
@@ -4185,7 +4392,7 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
     } else if preparation_id_differs {
         return Err(ApiError::conflict(
             "current_live_preparation_receipt_id_mismatch",
-        ));
+        ).into());
     }
 
     let accepted_source_step = accepted_source.map(|source| source.step_id.clone());
@@ -4276,11 +4483,12 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
         })?;
         if stage_receipt.preparation_id != durable_receipt.preparation_id
             || stage_receipt.plan_fingerprint != durable_receipt.plan_fingerprint
+            || (reusing_candidate && task_receipt.payload != durable_receipt.payload)
         {
             return Err(ApiError::conflict_with_code(
                 "accepted_preparation_stage_receipt_mismatch",
                 "accepted stage receipt differs from the immutable task preparation receipt",
-            ));
+            ).into());
         }
 
         let stale_accepted_replacement = match previous_live_receipt.as_ref() {
@@ -4364,19 +4572,18 @@ async fn persist_live_preparation_receipt_for_context_under_transition_with_sour
             if !previous_receipt_verified {
                 return Err(ApiError::conflict(
                     "current_live_preparation_receipt_id_mismatch",
-                ));
+                ).into());
             }
         }
 
-        let stage_disposition = fullmag_runtime_control::retry_store_writer_busy(|| {
+        let has_outer_poll = validated_source.is_some();
+        let stage_disposition = commit_preparation_publication(has_outer_poll, || {
             accepted_store.commit_accepted_stage_preparation_receipt(&stage_receipt)
-        })
-        .map_err(|error| ApiError::conflict(error.to_string()))?;
+        })?;
         match previous_durable_receipt.as_ref() {
-            None => fullmag_runtime_control::retry_store_writer_busy(|| {
+            None => commit_preparation_publication(has_outer_poll, || {
                 accepted_store.commit_preparation_receipt(&durable_receipt)
-            })
-            .map_err(|error| ApiError::conflict(error.to_string()))?,
+            })?,
             Some(existing) if existing.same_immutable_payload(&durable_receipt) => {
                 fullmag_session::PreparationReceiptCommitDisposition::Replayed
             }
@@ -6739,6 +6946,40 @@ mod tests {
     }
 
     #[test]
+    fn prepared_fem_metadata_replaces_prior_plan_without_mutating_previous_snapshot() {
+        let request: CurrentLiveSnapshotRequest = serde_json::from_value(json!({
+            "session_id": "replace-plan",
+        })).unwrap();
+        let mut snapshot = crate::session::default_current_live_state(&request);
+        let previous = crate::shared_json::SharedJson::from(json!({
+            "docker_startup": { "request_id": "keep" },
+            "execution_plan": { "previous": true },
+            "authored_damping": { "revision": 17 },
+            "artifact_layout": { "previous": true },
+        }));
+        snapshot.metadata = Some(previous.clone());
+        let model = prepared_fem_read_model(true);
+        let (metadata, mesh) = prepared_domain_publication(&snapshot, &model).unwrap();
+        assert_eq!(mesh.unwrap().cells.len(), 1);
+        assert_eq!(metadata["docker_startup"], previous["docker_startup"]);
+        assert!(metadata.get("artifact_layout").is_none());
+        assert!(metadata.get("authored_damping").is_none());
+        assert_eq!(previous["execution_plan"]["previous"], true);
+        assert_eq!(previous["authored_damping"]["revision"], 17);
+        assert_eq!(previous["artifact_layout"]["previous"], true);
+        assert_eq!(snapshot.metadata.as_ref().unwrap().version(), previous.version());
+
+        let shared = crate::shared_json::SharedJson::from(metadata);
+        let decoded = shared.execution_plan().expect("prepared FEM plan must decode");
+        assert_eq!(decoded.as_ref(), &model.execution_plan);
+        let mut edited = shared.clone();
+        assert!(Arc::ptr_eq(&decoded, &edited.execution_plan().unwrap()));
+        edited["execution_plan"] = Value::Null;
+        assert!(edited.execution_plan().is_none());
+        assert!(Arc::ptr_eq(&decoded, &shared.execution_plan().unwrap()));
+    }
+
+    #[test]
     fn prepared_fem_domain_is_visible_to_existing_binary_and_material_resources_before_solve() {
         let request: CurrentLiveSnapshotRequest = serde_json::from_value(json!({
             "session_id": "prepared-domain-session",
@@ -6994,6 +7235,193 @@ mod tests {
         assert!(validate_requested_device_value("cpu", Some("gpu")).is_err());
     }
 
+    async fn observation_publication_fixture() -> (
+        Arc<AppState>,
+        CurrentLiveRequestContext,
+        AcceptedPreparationPublicationFence,
+    ) {
+        let state = crate::router_v2::tests::test_app_state_with_live_session().await;
+        state.current_live_state.write().await.as_mut().unwrap().scene_document =
+            Some(fullmag_authoring::SceneDocument::default());
+        let context = crate::capture_current_live_request_context(&state).await.unwrap();
+        let run_id = "test-run";
+        let target = AcceptedTaskAttemptIdentity {
+            run_id: run_id.into(),
+            task_id: fullmag_session::task_id_for_study_step(run_id, "step-a").unwrap(),
+            step_id: "step-a".into(),
+            attempt_id: "attempt-live".into(),
+            ownership_epoch: 1,
+        };
+        let fence = AcceptedPreparationPublicationFence::capture_with_mode(
+            state.current_live_state.read().await.as_ref().unwrap(),
+            &context,
+            context.session_epoch,
+            AcceptedPreparationPublicationMode::ActiveObservation(target),
+        ).unwrap();
+        let mut command = crate::router_v2::handlers::simulation::commands::new_session_command(
+            "compute-live".into(), "relax", 1,
+        );
+        command.execution_binding = Some(crate::schemas::commands::CommandExecutionBinding {
+            requested_target: None, run_id: run_id.into(), step_id: Some("step-a".into()),
+        });
+        state.current_command_ledger.lock().await.push_back(crate::types::TrackedCommandRecord {
+            command, request_id: None, status: crate::types::CommandLifecycleState::Accepted,
+            dispatched_at_unix_ms: None, completed_at_unix_ms: None, completion_status: None,
+            error: None,
+        });
+        (state, context, fence)
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_commit_requires_the_selected_step_and_its_task() {
+        let (state, _, mut fence) = observation_publication_fixture().await;
+        assert!(observation_commit_pin(&state, &fence.mode).is_some());
+        {
+            let mut ledger = state.current_command_ledger.lock().await;
+            let command = &mut ledger.back_mut().unwrap().command;
+            command.execution_binding.as_mut().unwrap().step_id = Some("step-b".into());
+        }
+        assert!(observation_commit_pin(&state, &fence.mode).is_none());
+        {
+            let mut ledger = state.current_command_ledger.lock().await;
+            let command = &mut ledger.back_mut().unwrap().command;
+            command.execution_binding.as_mut().unwrap().step_id = None;
+        }
+        // A whole-study command can own more than one step.
+        assert!(observation_commit_pin(&state, &fence.mode).is_some());
+        let AcceptedPreparationPublicationMode::ActiveObservation(target) = &mut fence.mode else {
+            unreachable!()
+        };
+        target.task_id = fullmag_session::task_id_for_study_step(&target.run_id, "step-b").unwrap();
+        assert!(observation_commit_pin(&state, &fence.mode).is_none());
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_commit_retains_candidate_without_holding_transition() {
+        let (state, context, fence) = observation_publication_fixture().await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = fullmag_session::SessionStore::open(temp.path().join("store")).unwrap();
+        let prepared = Arc::new(vec![1_u8, 2, 3]);
+        let calls = std::cell::Cell::new(0);
+        let mut publish = Box::pin(commit_prepared_candidate(
+            &state, &context, &fence, None, |reusing_candidate| {
+                assert_eq!(reusing_candidate, calls.get() != 0);
+                assert!(state.current_live_session_transition.try_lock().is_err());
+                // Force exactly one native SH/EX collision. No guard survives this call.
+                let _reader = (calls.get() == 0).then(|| store.read_transaction().unwrap());
+                let result = commit_preparation_publication(true, || {
+                    calls.set(calls.get() + 1);
+                    let _transaction = store.write_transaction()?;
+                    Ok(Arc::clone(&prepared))
+                });
+                std::future::ready(result)
+            },
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut publish => panic!("a definite writer collision must yield before retry"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(calls.get(), 1);
+        assert!(state.current_live_session_transition.try_lock().is_ok());
+        assert!(store.write_transaction().is_ok());
+        let (transition, committed) = publish.await.unwrap();
+        assert_eq!(calls.get(), 2);
+        assert!(Arc::ptr_eq(&prepared, &committed));
+        assert!(state.current_live_session_transition.try_lock().is_err());
+        drop(transition);
+        assert!(state.current_live_session_transition.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_commit_rechecks_stop_snapshot_and_command() {
+        for change in ["stop", "revision", "command", "receipt"] {
+            let (state, context, fence) = observation_publication_fixture().await;
+            let calls = std::cell::Cell::new(0);
+            let mut publish = Box::pin(commit_prepared_candidate(
+                &state, &context, &fence, None, |_| {
+                    calls.set(calls.get() + 1);
+                    std::future::ready(commit_preparation_publication(true, || {
+                        Err::<(), _>(anyhow::Error::new(fullmag_session::StoreWriterBusy))
+                    }))
+                },
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut publish => panic!("expected a retry boundary"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(calls.get(), 1);
+            let transition = state.current_live_session_transition.try_lock().unwrap();
+            match change {
+                "stop" => state.current_live_state.try_write().unwrap().as_mut().unwrap()
+                    .session.status = "stopping".into(),
+                "revision" => state.current_live_state.try_write().unwrap().as_mut().unwrap()
+                    .state_version += 1,
+                "command" => state.current_command_ledger.try_lock().unwrap().back_mut().unwrap()
+                    .status = crate::types::CommandLifecycleState::Failed,
+                _ => *state.current_live_preparation_receipt.try_write().unwrap() =
+                    Some(fullmag_session::FmsPreparationReceipt::new(
+                        "other", "test-run", digest('a'), json!({"changed": true}),
+                    )),
+            }
+            drop(transition);
+            let error = publish.await.err().unwrap();
+            assert!(matches!(error.code.as_deref(),
+                Some("accepted_preparation_current_state_changed" | "accepted_preparation_run_stopped")
+            ), "{change}: {error}");
+            assert_eq!(calls.get(), 1, "{change} must prevent the next write");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_busy_commit_is_bounded_and_defers_to_the_projector() {
+        let (state, context, fence) = observation_publication_fixture().await;
+        let calls = std::cell::Cell::new(0);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(8),
+            commit_prepared_candidate(&state, &context, &fence, None, |_| {
+                calls.set(calls.get() + 1);
+                std::future::ready(commit_preparation_publication(true, || {
+                    Err::<(), _>(anyhow::Error::new(fullmag_session::StoreWriterBusy))
+                }))
+            }),
+        ).await.expect("persistent contention must return to the outer projector");
+        assert_eq!(result.err().unwrap().code.as_deref(), Some("accepted_projection_store_pending"));
+        assert!((2..=8).contains(&calls.get()));
+        assert!(state.current_live_session_transition.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn live_view_continuity_local_retry_requires_a_typed_writer_collision() {
+        let (state, context, fence) = observation_publication_fixture().await;
+        for reason in ["io", "corrupt", "untyped"] {
+            let calls = std::cell::Cell::new(0);
+            let result = commit_prepared_candidate(&state, &context, &fence, None, |_| {
+                calls.set(calls.get() + 1);
+                std::future::ready(commit_preparation_publication(true, || {
+                    Err::<(), _>(match reason {
+                        "io" => anyhow::Error::new(std::io::Error::from_raw_os_error(12)),
+                        "corrupt" => anyhow::anyhow!("invalid immutable task receipt"),
+                        _ => anyhow::anyhow!("session store writer is busy"),
+                    })
+                }))
+            }).await;
+            assert!(result.is_err());
+            assert_eq!(calls.get(), 1, "{reason}");
+        }
+        // Without positive command ownership, keep the original outer-poll behavior.
+        state.current_command_ledger.lock().await.clear();
+        let calls = std::cell::Cell::new(0);
+        let result = commit_prepared_candidate(&state, &context, &fence, None, |_| {
+            calls.set(calls.get() + 1);
+            std::future::ready(commit_preparation_publication(true, || {
+                Err::<(), _>(anyhow::Error::new(fullmag_session::StoreWriterBusy))
+            }))
+        }).await;
+        assert_eq!(result.err().unwrap().code.as_deref(), Some("accepted_projection_store_pending"));
+        assert_eq!(calls.get(), 1);
+    }
+
     #[test]
     fn final_attempt_fence_rechecks_identity_after_short_native_writer_contention() {
         use std::time::Duration;
@@ -7012,8 +7440,6 @@ mod tests {
             drop(transaction);
         });
         held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(reader.read_transaction().is_err(), "expected a busy native store");
-        release_tx.send(()).unwrap();
         let expected = AcceptedTaskAttemptIdentity {
             run_id: "run-live-test".into(),
             task_id: "task-live-test".into(),
@@ -7021,10 +7447,18 @@ mod tests {
             attempt_id: "attempt-live-test".into(),
             ownership_epoch: 1,
         };
+        // Prove the busy path while the writer is still held by the channel.
+        let busy = hold_current_accepted_attempt_fence(
+            &reader, &expected, None, Duration::ZERO, "accepted_preparation_pending",
+        ).err().unwrap();
+        assert_eq!(busy.code.as_deref(), Some("accepted_preparation_pending"));
+        release_tx.send(()).unwrap();
+
+        // Allow the writer thread to be scheduled and persist its release on a busy CI host.
         // The store only contains writer metadata. A correct read must get past
         // contention and reject the nonexistent attempt; it must not publish it.
         let error = hold_current_accepted_attempt_fence(
-            &reader, &expected, None, PREPARATION_ATTEMPT_FENCE_WAIT, "accepted_preparation_pending",
+            &reader, &expected, None, Duration::from_secs(5), "accepted_preparation_pending",
         ).err().unwrap();
         writer.join().unwrap();
         assert_eq!(error.code.as_deref(), Some("accepted_preparation_current_state_changed"));
@@ -7110,6 +7544,40 @@ mod tests {
             state.current_live_preparation_receipt.read().await.as_ref().unwrap().preparation_id,
             "prep-a",
         );
+
+        // A live observation pins the store only during the pointer swap.
+        // A reader of either UI resource must never block the worker's exit.
+        let directory = tempfile::tempdir().unwrap();
+        let store = fullmag_session::SessionStore::open(directory.path().join("store")).unwrap();
+        for block_snapshot in [true, false] {
+            let snapshot_guard = if block_snapshot {
+                Some(state.current_live_state.read().await)
+            } else {
+                None
+            };
+            let receipt_guard = if block_snapshot {
+                None
+            } else {
+                Some(state.current_live_preparation_receipt.read().await)
+            };
+            let fence = store.read_transaction().unwrap();
+            let pending = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                publish_prepared_candidate_after_final_fence(
+                    &state, candidate.clone(), receipt_b.clone(), Ok(Some(fence)),
+                ),
+            ).await.expect("held native fence while waiting for a UI lock")
+                .err().expect("a busy UI cannot publish a partial pair");
+            assert_eq!(pending.code.as_deref(), Some("accepted_projection_store_pending"));
+            assert!(is_pending_preparation_publication(&pending));
+            drop(store.write_transaction().expect("native fence leaked after deferral"));
+            drop(receipt_guard);
+            drop(snapshot_guard);
+            assert_eq!(state.current_live_state.read().await.as_ref().unwrap().state_version,
+                       original.state_version);
+            assert_eq!(state.current_live_preparation_receipt.read().await.as_ref().unwrap().preparation_id,
+                       "prep-a");
+        }
 
         // Cancel after taking the snapshot lock but before the receipt lock.
         // No reader may see a snapshot from the candidate after cancellation.
@@ -7938,7 +8406,11 @@ mod tests {
         publication.metadata = Some(metadata.into());
         publication.fem_mesh = fem_mesh;
         crate::session::apply_current_live_snapshot(&mut snapshot, publication).unwrap();
+        // A field-only change must retain the private candidate's allocation.
+        assert!(!snapshot.session.session_id.is_empty());
+        let session_id_storage = snapshot.session.session_id.as_ptr();
         publish_accepted_step_output_initial_state(&mut snapshot, &read_model, effective).unwrap();
+        assert_eq!(snapshot.session.session_id.as_ptr(), session_id_storage);
 
         let field = snapshot.latest_fields.get("m").expect("accepted M0 carrier");
         assert_eq!(field["values"], json!(predecessor_values));

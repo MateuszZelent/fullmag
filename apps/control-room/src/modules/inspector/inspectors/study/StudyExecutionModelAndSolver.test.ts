@@ -5,7 +5,21 @@ import type {
   PlatformCapabilitiesResource,
 } from "@/kernel/api/apiTypes";
 import type { StudyGlobalDraft } from "../../panels/StudyGlobalAuthoringModel";
-import { buildHydratedStudyExecutionBaseline } from "./StudyExecutionModelAndSolver";
+import { applyStudyExecutionDraftToGlobal, buildHydratedStudyExecutionBaseline } from "./StudyExecutionModelAndSolver";
+
+it("hydrates P2 and applies an explicit return to P1 without changing demag", async () => {
+  const globalDraft = makeGlobalDraft({ femMagnetizationOrder: "2", requestedDevice: "cpu" });
+  const draft = buildHydratedStudyExecutionBaseline({
+    globalDraft, gpuTelemetry: null, platformCapabilities: null, requestedDiscretization: "fem",
+    runtimeStatus: null, sceneData: null, sessionDiscretization: "fem", stageDrafts: [],
+  });
+  expect(draft.femMagnetizationOrder).toBe("2");
+  await applyStudyExecutionDraftToGlobal({ ...draft, femMagnetizationOrder: "1" }, "fem", async (apply) => {
+    const updated = apply(globalDraft);
+    expect(updated).toEqual({ ...globalDraft, femMagnetizationOrder: "1" });
+    return true;
+  }, draft);
+});
 
 function makeGlobalDraft(overrides: Partial<StudyGlobalDraft> = {}): StudyGlobalDraft {
   return {

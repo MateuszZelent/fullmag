@@ -1203,7 +1203,10 @@ fn estimate_hysteresis_auto_field_from_scene(
             SceneCouplingParameters::Rkky { j1 } if j1.is_finite() => {
                 max_rkky_j_per_m2 = max_rkky_j_per_m2.max(j1.abs());
             }
-            SceneCouplingParameters::InterlayerExchange { j1, j2 } => {
+            SceneCouplingParameters::InterlayerExchangeTable { ref law, .. } => {
+                max_rkky_j_per_m2 = max_rkky_j_per_m2.max(law.field_scale_bound());
+            }
+            SceneCouplingParameters::InterlayerExchange { j1, j2, .. } => {
                 let total = j1.abs() + j2.unwrap_or(0.0).abs();
                 if total.is_finite() {
                     max_rkky_j_per_m2 = max_rkky_j_per_m2.max(total);
@@ -2224,6 +2227,19 @@ pub async fn get_solver_status(
         .filter(|entry| entry.level.eq_ignore_ascii_case("warn"))
         .map(|entry| entry.message.clone())
     {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    if let Some(failure) = snapshot.simulation_preparation.as_ref()
+        .filter(|_| snapshot.run.as_ref().is_some_and(|run| {
+            run.status == "waiting_for_compute" && run.run_id == snapshot.session.run_id
+        }))
+        .filter(|preparation| preparation.status == "failed")
+        .and_then(|preparation| preparation.failure.as_ref())
+        .filter(|failure| failure.error_code == "accepted_preparation_process_failed")
+    {
+        let warning = bounded_preparation_string(&failure.summary, 1024);
         if !warnings.contains(&warning) {
             warnings.push(warning);
         }

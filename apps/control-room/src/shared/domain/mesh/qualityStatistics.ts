@@ -40,6 +40,8 @@ export interface MeshSizeDistribution {
 }
 
 export interface MeshQualityStatistics {
+  /** Identity of the mesh used to rank the elements, if published with the ranking. */
+  generationId?: string | null;
   edgeLength: {
     max: number | null;
     mean: number | null;
@@ -270,6 +272,7 @@ export function normalizeMeshQualityStatistics(
         }
       : null,
     elementCount: asNumber(global.element_count),
+    generationId: asString(record.generation_id),
     meshName: asString(record.mesh_name),
     metrics,
     qualitySource: asString(record.quality_source),

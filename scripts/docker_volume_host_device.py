@@ -168,6 +168,29 @@ def reconcile_iteration(control, pins, proof, token):
         raise BuildControlError("Interrupted iteration CAS withheld; evidence retained")
 
 
+def _verified_resume(control, original, pins):
+    """Bind a confirmed failed first start to its exact, current successful resume."""
+    from docker_volume_activate import _linked_runtime_terminals
+
+    if (original.get("config_sha256") != pins["config_sha256"]
+            or control.read("development/current.json") != original):
+        raise BuildControlError("Host reattestation development evidence changed")
+    linked = _linked_runtime_terminals(
+        control, pins["attempt"], original, source_root=pins["source_root"],
+        image=original["inputs"]["image_id"], config_sha256=pins["config_sha256"],
+    )
+    if len(linked) != 1 or linked[0].get("phase") != "resume":
+        raise BuildControlError("Host reattestation requires one verified resume")
+    resume = linked[0]
+    if (resume != control.read("resume/current.json")
+            or resume.get("ui_mode") not in ("gui", "headless")
+            or any(resume.get(key) != original.get(key) for key in (
+                "schema", "ui_mode", "backend_container", "frontend_container", "state_root",
+            ))):
+        raise BuildControlError("Host reattestation resume identity differs")
+    return resume
+
+
 def run(args):
     from docker_dev_up import _selected_context
     import docker_volume_dev as dev
@@ -194,12 +217,15 @@ def run(args):
         document = control.read("development/attempts/" + args.attempt + "/compose.json")
         if (previous.get("schema") != "fullmag.docker-build-operation.v1"
                 or previous.get("phase") != "development" or previous.get("attempt") != args.attempt
-                or previous.get("state") != "succeeded"
+                or previous.get("state") not in ("succeeded", "failed-confirmed")
                 or previous.get("compose_project") != control.project
                 or previous.get("inputs", {}).get("source_root") != str(selected)
                 or document.get("name") != control.project
                 or sha(canonical(document)) != args.config_sha256):
             raise BuildControlError("Host reattestation retained group/config/source differs")
+        resume = None
+        if previous["state"] == "failed-confirmed":
+            resume = _verified_resume(control, previous, pins)
         rows = {}
         image = previous["inputs"]["image_id"]
         image_config = json.loads(dev.docker_text("image", "inspect", image))[0]["Config"]
@@ -219,6 +245,9 @@ def run(args):
                     or status.get("Status") != "exited" or status.get("Restarting") is not False
                     or status.get("OOMKilled") is not False or status.get("Dead") is not False):
                 raise BuildControlError("Host reattestation requires exact stopped services")
+            if resume is not None and (not status.get("StartedAt")
+                                       or status["StartedAt"] != resume.get(service + "_started_at")):
+                raise BuildControlError("Host reattestation resumed " + service + " start differs")
             dev._validate_retained_service(document, row, service, image_config)
             rows[service] = row
         state = storage.validate_path(Path(previous["state_root"]), layout["runtime_root"], "retained Linux state")
@@ -261,6 +290,8 @@ def run(args):
         proof = {"pins": pins, "state_root": str(state), "engine_id": engine,
                  "old_certificate": old_raw.decode(), "new_certificate": new_raw.decode(),
                  "containers": {key: sha(canonical(row)) for key, row in rows.items()}}
+        if resume is not None:
+            proof["resume_sha256"] = sha(canonical(resume))
         if intent is not None and intent != proof:
             raise BuildControlError("Host reattestation intent evidence changed")
         return state, old_raw, new_raw, proof

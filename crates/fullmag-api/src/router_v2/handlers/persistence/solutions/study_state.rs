@@ -34,6 +34,59 @@ use crate::{
 
 const MAX_RESULT_BYTES: u64 = fullmag_runtime_control::MAX_ACCEPTED_MODEL_DOCUMENT_BYTES;
 
+/// Called only after validating the complete coefficient layout against the
+/// pinned plan. Project the playback copy, leaving the full CAS state intact.
+fn p2_playback_trace(
+    layout: &serde_json::Value,
+    values: &mut Vec<[f64; 3]>,
+    node_count: usize,
+) -> Result<Vec<bool>, ApiError> {
+    let (vertices, _) = crate::live_accepted_projection::display_trace(layout, values.len())?;
+    if vertices != node_count {
+        return Err(ApiError::conflict("Saved P2 trace differs from its topology"));
+    }
+    let support = layout
+        .pointer("/p2_magnetization/active_node_mask")
+        .and_then(serde_json::Value::as_array)
+        .filter(|mask| mask.len() == values.len())
+        .and_then(|mask| {
+            mask[..vertices]
+                .iter()
+                .map(serde_json::Value::as_bool)
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| ApiError::conflict("Invalid saved P2 magnetic support"))?;
+    values.truncate(vertices);
+    Ok(support)
+}
+
+#[test]
+fn p2_display_trace_limits_saved_fmvp_and_fmsp_to_geometry_vertices() {
+    let mut layout = serde_json::json!({
+        "backend": "fem", "geometry_node_count": 5, "n_nodes": 14, "fe_order": 2,
+        "p2_magnetization": {"vertex_count": 5, "edge_count": 9,
+            "ordering": "vertices_then_mfem_edges", "basis": "bernstein",
+            "active_node_mask": [true, true, true, true, false,
+                true, true, true, true, true, true, false, false, false]}
+    });
+    let mut values = vec![[1., 0., 0.]; 14];
+    values[4] = [0.; 3];
+    values[5] = [0., 1., 0.];
+    values[11..].fill([0.; 3]);
+    let source = values.clone();
+    assert!(p2_playback_trace(&layout, &mut values, 14).is_err());
+    let support = p2_playback_trace(&layout, &mut values, 5).unwrap();
+    assert_eq!(values.as_slice(), &source[..5]);
+    assert_eq!(support, [true, true, true, true, false]);
+    let body = super::saved_geometry::encode_saved_support(&support).unwrap();
+    assert_eq!(&body[8..16], &5u64.to_le_bytes());
+    assert_eq!(&body[24..], &[0b1111]);
+    layout["p2_magnetization"]["active_node_mask"] = serde_json::json!(vec![true; 5]);
+    let mut values = source.clone();
+    assert!(p2_playback_trace(&layout, &mut values, 5).is_err());
+    assert_eq!(values, source);
+}
+
 struct ResultState {
     resource: StudyResultStateResource,
     magnetization: Vec<[f64; 3]>,
@@ -63,7 +116,7 @@ fn load_result_state(
         &bytes,
     )
     .map_err(|error| ApiError::unprocessable(format!("unsupported Study state: {error}")))?;
-    let DecodedStudyArtifact::MagnetizationState(magnetization) = decoded else {
+    let DecodedStudyArtifact::MagnetizationState(mut magnetization) = decoded else {
         return Err(ApiError::unprocessable(
             "Study result is not a magnetization state",
         ));
@@ -106,6 +159,14 @@ fn load_result_state(
         ));
     }
 
+    let p2_support = match &execution_plan.backend_plan {
+        BackendPlanIR::Fem(plan) if plan.is_p2_magnetization() => Some(p2_playback_trace(
+            &magnetization.layout,
+            &mut magnetization.values,
+            plan.mesh.nodes.len(),
+        )?),
+        _ => None,
+    };
     let sample_count = magnetization.values.len() as u64;
     let packed_grid = || {
         u32::try_from(sample_count)
@@ -192,15 +253,19 @@ fn load_result_state(
                 element_count: plan.mesh.cell_count() as u64,
             };
             mesh = Some(fullmag_runner::FemMeshPayload::from(plan));
-            let semantics =
-                fullmag_application::decode_magnetization_field_semantics(&magnetization).map_err(
-                    |error| ApiError::conflict(format!("invalid historical FEM support: {error}")),
-                )?;
+            let support = match p2_support {
+                Some(mask) => Some(mask),
+                None => fullmag_application::decode_magnetization_field_semantics(&magnetization)
+                    .map_err(|error| {
+                        ApiError::conflict(format!("invalid historical FEM support: {error}"))
+                    })?
+                    .map(|semantics| semantics.active_node_mask),
+            };
             (
                 geometry,
                 packed_grid()?,
                 plan.mesh.topology_fingerprint_v6(),
-                semantics.map(|semantics| semantics.active_node_mask),
+                support,
             )
         }
         _ => {
@@ -486,11 +551,12 @@ fn binary_response(
     body: Vec<u8>,
 ) -> Result<Response, ApiError> {
     let etag = stable_strong_etag(&format!(
-        "{}:{}:{}:{}:{kind}",
+        "{}:{}:{}:{}:{}:{kind}",
         resource.project_id,
         resource.source.run_id,
         resource.artifact_sha256,
         resource.topology_fingerprint,
+        resource.sample_count,
     ));
     let mut response = conditional_binary_response(headers, &etag, body);
     for (name, value) in [

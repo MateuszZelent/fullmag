@@ -1783,6 +1783,8 @@ pub const FULLMAG_FDM_EMBEDDED_ERROR_PRE_PROJECTION_DIFFERENCE:
 pub type fullmag_fdm_norm_defect_semantics_v1 = u32;
 pub const FULLMAG_FDM_NORM_DEFECT_POST_PROJECTION_ABS_UNIT: fullmag_fdm_norm_defect_semantics_v1 =
     1;
+pub const FULLMAG_FDM_NORM_DEFECT_PRE_PROJECTION_ABS_UNIT: fullmag_fdm_norm_defect_semantics_v1 =
+    2;
 pub type fullmag_fdm_spin_rotation_semantics_v1 = u32;
 pub const FULLMAG_FDM_SPIN_ROTATION_ATTEMPT_GEODESIC_RADIANS:
     fullmag_fdm_spin_rotation_semantics_v1 = 1;
@@ -2682,6 +2684,19 @@ extern "C" {
         ipma_count: u32,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_set_multilayer_mtj_v2(
+        handle: *mut fullmag_fdm_backend,
+        iecs: *const fullmag_fdm_mtj_iec_desc_v1,
+        iec_count: u32,
+        ebs: *const fullmag_fdm_mtj_eb_desc_v1,
+        eb_count: u32,
+        ipmas: *const fullmag_fdm_mtj_ipma_desc_v1,
+        ipma_count: u32,
+        iec_pair_count: u64,
+        iec_j1_j_per_m2: *const f64,
+        iec_j2_j_per_m2: *const f64,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_set_multilayer_mtj_transport_v1(
         handle: *mut fullmag_fdm_backend,
         desc: *const fullmag_fdm_mtj_transport_stack_desc_v1,
@@ -2783,6 +2798,9 @@ extern "C" {
         handle: *mut fullmag_fdm_backend,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_set_thermal_interval_offset_v1(
+        handle: *mut fullmag_fdm_backend, interval_offset: u64,
+    ) -> i32;
     pub fn fullmag_fdm_backend_set_thermal_v1(
         handle: *mut fullmag_fdm_backend,
         temperature_k: f64,

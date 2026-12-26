@@ -10,6 +10,8 @@ pub(crate) struct ResponseSourceMeshIdentity {
     pub topology_fingerprint: String,
     pub node_count: u64,
     pub indexing: String,
+    #[serde(default)]
+    pub p2_map_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,10 +29,13 @@ pub(crate) struct ResponsePointBinding {
     pub topology_fingerprint: String,
     pub equilibrium_sha256: String,
     pub magnetic_node_indices_sha256: String,
+    #[serde(default)]
+    pub p2_map_sha256: Option<String>,
 }
 
 pub(crate) fn validate_source_map(
     envelope: &ResponseInputEnvelope,
+    manifest: &serde_json::Value,
     current_topology: &str,
     current_generation: Option<&str>,
     current_node_count: usize,
@@ -42,14 +47,41 @@ pub(crate) fn validate_source_map(
         |reason: &str| ApiError::conflict(format!("response_field_source_map_invalid: {reason}"));
     let descriptor = &envelope.descriptor;
     let source = &envelope.source_mesh_identity;
+    let p2 = source.indexing == "bernstein_p2_vertices_then_mfem_edges";
+    let valid_indexing = if p2 {
+        source.node_count < descriptor.full_node_count
+            && source.p2_map_sha256.as_deref().is_some_and(|sha|
+                sha.strip_prefix("sha256:").is_some_and(|hex| {
+                    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }))
+    } else {
+        source.indexing == "full_domain_node_order"
+            && source.node_count == descriptor.full_node_count
+            && source.p2_map_sha256.is_none()
+    };
+    // FD18 can publish a verified RelaxedInitialState for P1. Only a
+    // provided equilibrium is admitted for P2. Older unverified inputs
+    // may lack both redundant manifest fields.
+    let verified = envelope.equilibrium_verified;
+    if verified || manifest.get("equilibrium_verified").is_some()
+        || manifest.get("input_provenance").is_some()
+    {
+        if (p2 && verified)
+            || manifest.get("equilibrium_verified").and_then(serde_json::Value::as_bool) != Some(verified)
+            || manifest.pointer("/input_provenance/equilibrium_verified").and_then(serde_json::Value::as_bool)
+                != Some(verified)
+            || manifest.pointer("/input_provenance/equilibrium_sha256").and_then(serde_json::Value::as_str)
+                != Some(descriptor.equilibrium_sha256.as_str())
+        {
+            return Err(invalid("equilibrium binding differs from the accepted input"));
+        }
+    }
     if envelope.schema_version != "fullmag.fem.driven_response_input.v1"
-        || envelope.equilibrium_verified
-        || source.indexing != "full_domain_node_order"
+        || !valid_indexing || point.p2_map_sha256 != source.p2_map_sha256
         || source.topology_fingerprint != current_topology
         || current_generation != Some(source.mesh_generation_id.as_str())
         || source.mesh_generation_id.is_empty()
         || usize::try_from(source.node_count).ok() != Some(current_node_count)
-        || source.node_count != descriptor.full_node_count
     {
         return Err(invalid(
             "source mesh identity differs from current prepared FEM mesh",
@@ -92,7 +124,7 @@ pub(crate) fn validate_source_map(
         return Err(invalid("ordered map byte length or SHA-256 mismatch"));
     }
     let mut previous = None;
-    descriptor
+    let mut indices = descriptor
         .magnetic_node_indices
         .iter()
         .zip(raw_map.chunks_exact(8))
@@ -113,7 +145,16 @@ pub(crate) fn validate_source_map(
             previous = Some(index);
             u32::try_from(index).map_err(|_| invalid("node index exceeds FMVP v5 capacity"))
         })
-        .collect()
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    if p2 {
+        // The entire ordered coefficient map has been authenticated. Only
+        // coefficients at vertices are nodal samples on the Tet4 viewport.
+        indices.truncate(indices.partition_point(|&i| (i as usize) < current_node_count));
+        if indices.is_empty() || indices.len() == point_count {
+            return Err(invalid("P2 magnetic map must contain vertices and edges"));
+        }
+    }
+    Ok(indices)
 }
 
 #[cfg(test)]
@@ -137,6 +178,7 @@ mod tests {
             topology_fingerprint: descriptor.topology_fingerprint.clone(),
             equilibrium_sha256: descriptor.equilibrium_sha256.clone(),
             magnetic_node_indices_sha256: descriptor.magnetic_node_indices_sha256.clone(),
+            p2_map_sha256: None,
         };
         (
             ResponseInputEnvelope {
@@ -147,6 +189,7 @@ mod tests {
                     topology_fingerprint: "payload-topology-exact".into(),
                     node_count: 5,
                     indexing: "full_domain_node_order".into(),
+                    p2_map_sha256: None,
                 },
                 equilibrium_verified: false,
             },
@@ -160,8 +203,18 @@ mod tests {
         p: &ResponsePointBinding,
         bytes: Option<&[u8]>,
     ) -> Result<Vec<u32>, ApiError> {
+        checked_with_manifest(e, p, bytes, &serde_json::json!({}))
+    }
+
+    fn checked_with_manifest(
+        e: &ResponseInputEnvelope,
+        p: &ResponsePointBinding,
+        bytes: Option<&[u8]>,
+        manifest: &serde_json::Value,
+    ) -> Result<Vec<u32>, ApiError> {
         validate_source_map(
             e,
+            manifest,
             "payload-topology-exact",
             Some("mesh-exact"),
             5,
@@ -175,6 +228,66 @@ mod tests {
     fn response_map_accepts_exact_nonprefix_native_order() {
         let (e, p, b) = fixture();
         assert_eq!(checked(&e, &p, Some(&b)).unwrap(), vec![1, 3]);
+    }
+
+    #[test]
+    fn response_map_binds_verified_p1_equilibrium_to_both_manifest_declarations() {
+        use serde_json::json;
+
+        let (mut e, p, b) = fixture();
+        let manifest = json!({
+            "equilibrium_verified": true,
+            "input_provenance": {
+                "equilibrium_verified": true,
+                "equilibrium_sha256": e.descriptor.equilibrium_sha256,
+            }
+        });
+        assert!(checked_with_manifest(&e, &p, Some(&b), &manifest).is_err());
+        e.equilibrium_verified = true;
+        assert!(checked(&e, &p, Some(&b)).is_err());
+        assert_eq!(checked_with_manifest(&e, &p, Some(&b), &manifest).unwrap(), [1, 3]);
+        for (path, value) in [
+            ("/equilibrium_verified", json!(false)),
+            ("/input_provenance/equilibrium_verified", json!("true")),
+            ("/input_provenance/equilibrium_sha256", json!("c".repeat(64))),
+        ] {
+            let mut altered = manifest.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(checked_with_manifest(&e, &p, Some(&b), &altered).is_err());
+        }
+        let mut corrupt = b;
+        corrupt[0] ^= 1;
+        assert!(checked_with_manifest(&e, &p, Some(&corrupt), &manifest).is_err());
+    }
+
+    #[test]
+    fn response_map_p2_authenticates_all_coefficients_before_selecting_vertices() {
+        let (mut e, mut p, _) = fixture();
+        e.source_mesh_identity.indexing = "bernstein_p2_vertices_then_mfem_edges".into();
+        e.descriptor.full_node_count = 11;
+        p.full_node_count = 11;
+        e.descriptor.magnetic_node_indices = vec![3, 10];
+        let mut bytes = e.descriptor.magnetic_node_indices.iter()
+            .flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>();
+        e.descriptor.magnetic_node_indices_sha256 = fullmag_session::hex_sha256(&bytes);
+        p.magnetic_node_indices_sha256 = e.descriptor.magnetic_node_indices_sha256.clone();
+        assert!(checked(&e, &p, Some(&bytes)).is_err());
+        e.source_mesh_identity.p2_map_sha256 = Some(format!("sha256:{}", "d".repeat(64)));
+        assert!(checked(&e, &p, Some(&bytes)).is_err());
+        p.p2_map_sha256 = e.source_mesh_identity.p2_map_sha256.clone();
+        assert_eq!(checked(&e, &p, Some(&bytes)).unwrap(), vec![3]);
+        e.equilibrium_verified = true;
+        let manifest = serde_json::json!({
+            "equilibrium_verified": true,
+            "input_provenance": {
+                "equilibrium_verified": true,
+                "equilibrium_sha256": e.descriptor.equilibrium_sha256,
+            }
+        });
+        assert!(checked_with_manifest(&e, &p, Some(&bytes), &manifest).is_err());
+        e.equilibrium_verified = false;
+        bytes[8] ^= 1;
+        assert!(checked(&e, &p, Some(&bytes)).is_err());
     }
 
     #[test]
@@ -213,7 +326,7 @@ mod tests {
 /// artifacts keep their historical reader; a damaged new closure cannot fall
 /// through to count-only inference.
 pub(crate) fn resolve_source_map(
-    snapshot: &crate::types::SessionStateResponse,
+    source_mesh: Option<(&fullmag_runner::FemMeshPayload, &str)>,
     artifact_dir: &std::path::Path,
     point_path: &str,
     generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
@@ -281,16 +394,20 @@ pub(crate) fn resolve_source_map(
     let envelope: ResponseInputEnvelope = serde_json::from_value(value).map_err(|e| {
         ApiError::conflict(format!("response_field_source_descriptor_invalid: {e}"))
     })?;
-    let mesh = snapshot
-        .fem_mesh
-        .as_ref()
+    let (mesh, topology) = source_mesh
         .ok_or_else(|| ApiError::conflict("response_field_source_mesh_unavailable"))?;
     let expected_bytes = envelope
         .descriptor
         .native_node_count
         .checked_mul(8)
         .ok_or_else(|| ApiError::conflict("response_field_source_map_size_overflow"))?;
-    if envelope.descriptor.native_node_count > mesh.nodes.len() as u64
+    let capacity = if envelope.source_mesh_identity.indexing == "bernstein_p2_vertices_then_mfem_edges" {
+        mesh.nodes.len().saturating_add(mesh.cell_count().saturating_mul(6))
+    } else {
+        mesh.nodes.len()
+    };
+    if envelope.descriptor.full_node_count > capacity as u64
+        || envelope.descriptor.native_node_count > envelope.descriptor.full_node_count
         || expected_bytes > 256 * 1024 * 1024
         || generation
             .commit
@@ -347,7 +464,8 @@ pub(crate) fn resolve_source_map(
     })?;
     validate_source_map(
         &envelope,
-        mesh.topology_fingerprint(),
+        &manifest,
+        topology,
         mesh.generation_id.as_deref(),
         mesh.nodes.len(),
         &binding,

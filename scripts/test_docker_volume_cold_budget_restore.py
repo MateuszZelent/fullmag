@@ -1,4 +1,4 @@
-"""Regression contract for a memory-only cold DEV budget restore."""
+"""Regression contracts for cold DEV budget restore after direct and resumed startups."""
 import copy
 import unittest
 from pathlib import Path
@@ -36,6 +36,39 @@ class BudgetContractTests(unittest.TestCase):
             'environment': {'FULLMAG_DOCKER_CPU_MILLIS': '8000',
                             'FULLMAG_DOCKER_MEMORY_BYTES': str(64 * GIB)},
         }}}
+
+    def test_direct_recreate_binds_one_bridge_and_never_accepts_resume_pins(self):
+        variant = 'cold-recreate-restore-stored-budget'
+        args = SimpleNamespace(variant=variant, recreate_attempt='b' * 32)
+        pins = {'recreate_attempt': 'b' * 32}
+        self.assertEqual(restore._recovery_args(args), pins)
+        self.assertEqual(restore._variant(pins), variant)
+        evidence = {'recreated_authority': pins}
+        self.assertEqual(restore._observed_recovery(evidence, variant), pins)
+        for stray in ({'resume_attempt': 'a' * 32}, {'recreate_attempt': None},
+                      {'recreate_attempt': 'bad'}):
+            with self.subTest(stray=stray), self.assertRaises(BuildControlError):
+                restore._recovery_args(SimpleNamespace(**{**vars(args), **stray}))
+        for invalid in ({}, {'resumed_authority': pins},
+                        {**evidence, 'resumed_authority': pins},
+                        {'recreated_authority': dict(pins, resume_attempt='a' * 32)},
+                        {'recreated_authority': {'recreate_attempt': 'bad'}}):
+            with self.subTest(invalid=invalid), self.assertRaises(BuildControlError):
+                restore._observed_recovery(invalid, variant)
+        for other in (restore.VARIANT, restore.resumed.VARIANT):
+            with self.subTest(other=other), self.assertRaises(BuildControlError):
+                restore._observed_recovery(evidence, other)
+
+    def test_direct_recreate_requires_matching_failed_terminal_and_live_container(self):
+        direct = dict(attempt='a' * 32, backend_container='b' * 64, config_sha256='e' * 64,
+                      worker_cgroup={'container_id': 'b' * 64}, inputs={'image_id': 'sha256:' + 'd' * 64})
+        pins = {'recreate_attempt': 'c' * 32}
+        with patch.object(preowner, '_load_parent', return_value=('root', b'parent', b'compose', {})) as read:
+            self.assertEqual(restore._startup(None, direct, {}, '/src', pins), (direct, None, b'parent', b'compose'))
+            self.assertEqual(read.call_args.kwargs['backend_container_id'], 'b' * 64)
+            self.assertTrue(read.call_args.kwargs['allow_legacy_root_namespace'])
+            with self.assertRaises(BuildControlError):
+                restore._startup(None, dict(direct, backend_container='e' * 64), {}, '/src', pins)
 
     def test_only_memory_increase_restores_stored_budget(self):
         self.assertEqual(restore.restore_budget(self.requested, self.stored, self.document),
@@ -764,6 +797,39 @@ class ProducerJournalTests(unittest.TestCase):
                     self.assertIn(intent, self.control.records)
                     with self.assertRaises(BuildControlError):
                         restore.retained_context(self.control, {}, {}, self.actual)
+
+
+class DirectProducerTests(unittest.TestCase):
+    setUp = ProducerJournalTests.setUp
+    patched = ProducerJournalTests.patched
+
+    def test_direct_recreate_journal_needs_its_own_receipt_and_drain_bridge(self):
+        self.args.variant = restore.DIRECT_VARIANT
+        self.args.recreate_attempt = 'e' * 32
+        self.previous.update(phase='development', state='failed-confirmed', backend_started_at='then',
+                             backend_container=self.args.backend_container_id, compose_project=self.control.project,
+                             control_volume=self.control.volume)
+        self.previous['inputs']['source_root'] = '/tmp'
+        root = 'development/attempts/' + self.previous['attempt']
+        for filename in ('terminal.json', 'receipt.json'):
+            self.control.write(root + '/' + filename, self.previous)
+        self.observation.update(parent_terminal_sha256=restore.base._sha(self.control.records[root + '/terminal.json']),
+                                recreated_authority={'recreate_attempt': self.args.recreate_attempt})
+        self.observation['history']['recreate_attempt'] = self.args.recreate_attempt
+        with self.patched(), patch.object(restore.resumed, 'load_startup', side_effect=AssertionError), \
+                patch.object(restore.resumed, 'projected_budget', return_value=self.observation['budget']), \
+                patch.object(restore.resumed, 'authenticate_archived_history') as archive:
+            preview = restore.stop(self.args)
+            self.args.apply = True
+            self.args.expected_plan_sha256 = preview['plan_sha256']
+            result = restore.stop(self.args)
+            metadata = {k: result[k] for k in ('journal_relative', 'journal_sha256')}
+            journal = restore.authenticate_journal(self.control, metadata)
+            self.assertEqual(journal['variant'], restore.DIRECT_VARIANT)
+            archive.assert_called_with(self.control, self.previous, self.observation)
+            self.control.write(root + '/receipt.json', dict(self.previous, state='succeeded'))
+            with self.assertRaises(BuildControlError):
+                restore.authenticate_journal(self.control, metadata)
 
 
 class ContinuationTests(unittest.TestCase):

@@ -121,6 +121,7 @@ def export_builder_draft(
         adaptive_policy is not None and _is_exact_max_err_policy(adaptive_policy)
     )
     pbc = base_problem.pbc
+    fem = base_problem.discretization.fem if base_problem.discretization is not None else None
     if isinstance(pbc, FdmPbc):
         pbc_ir = pbc.to_ir()
     elif pbc is None:
@@ -142,6 +143,8 @@ def export_builder_draft(
         "pbc": pbc_ir,
         "fem_demag_solver_policy": _export_fem_demag_solver_policy(base_problem),
         "fem_bb_preconditioner": _export_fem_bb_preconditioner(base_problem),
+        **({"fem_magnetization_order": fem.magnetization_order}
+           if fem is not None and fem.magnetization_order is not None else {}),
         "fem_demag_accuracy_contract": validate_authored_fem_demag_accuracy_contract(
             base_problem.runtime_metadata,
             context="runtime_metadata.fem_demag_accuracy_contract",

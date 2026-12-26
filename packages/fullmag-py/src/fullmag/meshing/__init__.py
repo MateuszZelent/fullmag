@@ -1,5 +1,6 @@
 """Geometry asset, meshing, and voxelization helpers for backend lowering."""
 
+from ._woodpile import WoodpileSpec
 from ._mesh_targets import (
     ResolvedAirboxTarget,
     ResolvedObjectPreviewTarget,
@@ -104,6 +105,7 @@ from .persistence import (
 )
 
 __all__ = [
+    "WoodpileSpec",
     "MESH_SIZE_CALIBRATIONS",
     "MESH_SIZE_PRESETS",
     "AirboxOptions",

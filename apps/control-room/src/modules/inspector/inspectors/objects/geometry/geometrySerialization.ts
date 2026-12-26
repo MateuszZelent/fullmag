@@ -2,6 +2,8 @@ import type { JsonObject, SceneResource } from "@/kernel/api/apiTypes";
 import { parseArray3DGeometry } from "@/kernel/authoring/array3dModel";
 import { resolveDraftObjectName } from "@/kernel/authoring/uniqueObjectName";
 
+import { DEFAULT_WOODPILE, readWoodpileParams } from "@/shared/domain/geometry/woodpile";
+
 import type { InspectorPanelProps } from "../../../inspectorTypes";
 import {
   eulerDegToQuat,
@@ -164,6 +166,12 @@ export function serializeGeometryPayload(draft: ObjectGeometrySpecDraft): JsonOb
       };
       break;
     }
+    case "Woodpile":
+      primitiveDescriptor = {
+        geometry_kind: "Woodpile",
+        geometry_params: { ...draft.woodpile },
+      };
+      break;
     case "WrinkleShell":
       primitiveDescriptor = {
         geometry_kind: "WrinkleShell",
@@ -355,6 +363,7 @@ export function buildBaselineFromScene(
     z0: 0,
     archRadius: 150e-9,
     archAngleRad: Math.PI / 3,
+    woodpile: { ...DEFAULT_WOODPILE },
     wrinklePeriodY: 200e-9,
     wrinkleThickness: 10e-9,
     wrinkleProfileExpr: "45e-9 * exp(-(x / 120e-9)**2)",
@@ -564,6 +573,7 @@ export function buildBaselineFromScene(
     z0: typeof params.z0 === "number" ? params.z0 : 0,
     archRadius: typeof params.arc_radius === "number" ? params.arc_radius : 150e-9,
     archAngleRad: typeof params.arc_angle_rad === "number" ? params.arc_angle_rad : Math.PI / 3,
+    woodpile: primitiveKind === "Woodpile" ? readWoodpileParams(params) : { ...DEFAULT_WOODPILE },
     wrinklePeriodY: typeof params.period_y === "number" ? params.period_y : 200e-9,
     wrinkleThickness: typeof params.thickness === "number" ? params.thickness : 10e-9,
     wrinkleProfileExpr:

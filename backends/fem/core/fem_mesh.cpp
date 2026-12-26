@@ -1185,6 +1185,7 @@ bool initialize_mesh_plan_fields(
     const fullmag_fem_mesh_desc &mesh,
     std::string &error)
 {
+    invalidate_thermal_brown_moments(ctx);
     auto saved_nm_markers = std::move(ctx.mesh.non_magnetic_solid_markers);
     auto saved_tie_pairs = std::move(ctx.mesh.scalar_potential_tie_pairs);
     if (!import_mesh_descriptor(mesh, ctx.mesh, error)) {
@@ -1223,6 +1224,27 @@ bool validate_supported_physics_topology(
         std::all_of(
             ctx.mesh.facet_types.begin(), ctx.mesh.facet_types.end(),
             [](uint32_t type) { return type == FULLMAG_FEM_FACET_TRI3; });
+    if (plan.fe_order == 2u) {
+        if (!tetrahedral || !ctx.mesh.periodic_node_pairs.empty() ||
+            !ctx.mesh.periodic_boundary_pair_markers.empty() ||
+            std::find(ctx.mesh.facet_roles.begin(), ctx.mesh.facet_roles.end(),
+                      FULLMAG_FEM_FACET_ROLE_PERIODIC_SEAM) != ctx.mesh.facet_roles.end() ||
+            !ctx.mesh.scalar_potential_tie_pairs.empty() ||
+            !ctx.mesh.non_magnetic_solid_markers.empty() ||
+            is_elastic_only_plan(plan, ctx.dmi.rotated_interfacial_enabled)) {
+            error = "P2 magnetization requires a nonperiodic magnetic Tet4 mesh with Tri3 facets";
+            return false;
+        }
+        uint32_t magnetic_marker = 0u;
+        for (const uint32_t marker : ctx.mesh.cell_markers) {
+            if (marker == 0u) continue;
+            if (magnetic_marker != 0u && marker != magnetic_marker) {
+                error = "P2 magnetization requires a single magnetic body marker";
+                return false;
+            }
+            magnetic_marker = marker;
+        }
+    }
     if (tetrahedral) {
         if (plan.precision != FULLMAG_FEM_PRECISION_DOUBLE) {
             error =
@@ -1501,6 +1523,7 @@ bool validate_supported_physics_topology(
 
 void initialize_magnetic_masks(Context &ctx)
 {
+    invalidate_thermal_brown_moments(ctx);
     ctx.mesh.magnetic_element_mask.assign(static_cast<size_t>(ctx.mesh.n_elements), 1u);
     if (!ctx.mesh.cell_markers.empty()) {
         for (size_t i = 0; i < ctx.mesh.cell_markers.size(); ++i) {

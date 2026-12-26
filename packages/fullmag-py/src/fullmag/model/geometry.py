@@ -5,7 +5,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from numbers import Real
-from typing import Annotated, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Literal, TypeAlias
+
+if TYPE_CHECKING:
+    from fullmag.meshing._woodpile import WoodpileSpec
 
 import numpy as np
 
@@ -442,9 +445,14 @@ def _apply_unit_scale(
     scale: ImportedGeometryScale,
     unit_scale: float,
 ) -> ImportedGeometryScale:
-    if isinstance(scale, (int, float)):
+    if isinstance(scale, (str, bytes, bool)):
+        raise TypeError("scale must be a positive number or 3-vector")
+    if isinstance(scale, Real):
         return float(scale) * unit_scale
-    return tuple(float(component) * unit_scale for component in scale)
+    components = tuple(scale)
+    if len(components) != 3 or any(isinstance(v, bool) or not isinstance(v, Real) for v in components):
+        raise ValueError("scale must be a positive number or 3-vector")
+    return tuple(float(component) * unit_scale for component in components)
 
 
 def _normalize_import_volume(volume: ImportedGeometryVolume | None) -> ImportedGeometryVolume:
@@ -472,7 +480,7 @@ class ImportedGeometry(_GeometryOps):
         object.__setattr__(self, "units", normalized_units)
         object.__setattr__(self, "volume", _normalize_import_volume(self.volume))
         effective_scale = _apply_unit_scale(self.scale, unit_scale)
-        if isinstance(self.scale, (int, float)):
+        if isinstance(effective_scale, float):
             object.__setattr__(self, "scale", require_positive(float(effective_scale), "scale"))
         else:
             normalized_scale = as_vector3(effective_scale, "scale")
@@ -2744,6 +2752,51 @@ def _substitute_expr_var(expr: str, var_name: str, replacement_expr: str) -> str
 
 
 @dataclass(frozen=True, slots=True)
+class Woodpile(_GeometryOps):
+    """Finite FEM stack of orthogonal, elliptically rounded rods (lengths in m).
+
+    The layer spacing is measured axis to axis. A positive shell_thickness
+    coats the common core, with radius and half_height measured outside.
+    With zero shell_thickness the rods are solid.
+    """
+
+    layers: Annotated[int, ParamMeta(unit="1", min=1)] = 2
+    rods_per_layer: Annotated[int, ParamMeta(unit="1", min=1)] = 3
+    length: Annotated[float, ParamMeta(unit="m", min=0, exclusive_min=True)] = 300e-9
+    radius: Annotated[float, ParamMeta(unit="m", min=0, exclusive_min=True)] = 30e-9
+    half_height: Annotated[float, ParamMeta(unit="m", min=0, exclusive_min=True)] = 10e-9
+    pitch: Annotated[float, ParamMeta(unit="m", min=0, exclusive_min=True)] = 90e-9
+    axis_spacing: Annotated[float, ParamMeta(unit="m", min=0, exclusive_min=True)] = 18e-9
+    shell_thickness: Annotated[float, ParamMeta(unit="m", min=0)] = 0.0
+    stagger: Annotated[float, ParamMeta(unit="m")] = 0.0
+    mode: Literal["union", "partition", "separate"] = "union"
+    name: str = "woodpile"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", require_non_empty(self.name, "name"))
+        for key, value in self.spec.to_dict().items():
+            object.__setattr__(self, key, value)
+
+    @property
+    def spec(self) -> WoodpileSpec:
+        from fullmag.meshing._woodpile import WoodpileSpec
+
+        return WoodpileSpec(
+            layers=self.layers, rods_per_layer=self.rods_per_layer, length=self.length,
+            radius=self.radius, half_height=self.half_height, pitch=self.pitch,
+            axis_spacing=self.axis_spacing, shell_thickness=self.shell_thickness,
+            stagger=self.stagger, mode=self.mode,
+        )
+
+    @property
+    def geometry_name(self) -> str:
+        return self.name
+
+    def to_ir(self) -> dict[str, object]:
+        return {"name": self.name, "kind": "woodpile", **self.spec.to_dict()}
+
+
+@dataclass(frozen=True, slots=True)
 class Ellipsoid(_GeometryOps):
     """Ellipsoid centered at origin with semi-axes (rx, ry, rz).
 
@@ -3552,6 +3605,7 @@ Geometry: TypeAlias = (
     | Cylinder
     | SinWaveguide
     | ArchWaveguide
+    | Woodpile
     | WrinkleShell
     | Ellipsoid
     | Ellipse
@@ -3572,6 +3626,23 @@ Geometry: TypeAlias = (
     | InductiveLoopLayout
     | PiecewisePath3DLayout
 )
+
+
+def contains_woodpile(geometry: object) -> bool:
+    """Check transformed and Boolean operands before any optional asset generation."""
+    if isinstance(geometry, Woodpile):
+        return True
+    if isinstance(geometry, Translate):
+        return contains_woodpile(geometry.geometry)
+    if isinstance(geometry, (Transform, Array3D, SlicePlane)):
+        return contains_woodpile(geometry.child)
+    if isinstance(geometry, Difference):
+        return contains_woodpile(geometry.base) or contains_woodpile(geometry.tool)
+    if isinstance(geometry, (Union, Intersection)):
+        return contains_woodpile(geometry.a) or contains_woodpile(geometry.b)
+    if isinstance(geometry, Xor):
+        return contains_woodpile(geometry.left) or contains_woodpile(geometry.right)
+    return False
 
 
 # ---------------------------------------------------------------------------

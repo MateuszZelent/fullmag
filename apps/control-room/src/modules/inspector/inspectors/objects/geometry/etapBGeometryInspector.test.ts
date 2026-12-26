@@ -5,7 +5,8 @@ import { describe, expect, it } from "vitest";
 import type { SceneResource } from "@/kernel/api/apiTypes";
 import { defaultArrayAxisSpec } from "@/kernel/authoring/array3dModel";
 import { resolveArray3DChildBoundsMeters } from "./Array3DLatticeTableSection";
-import { computeDraftSummaryMetrics } from "./geometrySerialization";
+import { woodpileShellPreset } from "@/shared/domain/geometry/woodpile";
+import { computeDraftSummaryMetrics, resolvePreviewOverlayDraft } from "./geometrySerialization";
 import { primitiveKindDisplayLabel } from "./geometryShared";
 import {
   analyzeDeleteObjectImpact,
@@ -22,6 +23,28 @@ import {
 } from "./index";
 
 describe("Etap B Geometry Inspector models: BooleanNode, GeometryNode, Transform3D patch, DeleteImpact", () => {
+  it("round-trips an eight-layer shell through builder, preview and committed geometry", () => {
+    const selection = {
+      kind: "builder.primitive", label: "New woodpile", moduleSource: "explorer" as const,
+      nodeId: "geometry:draft:woodpile", objectId: null, ref: null,
+    };
+    const draft = buildBaselineFromScene(selection, null, true);
+    expect(draft.primitiveKind).toBe("Woodpile");
+    expect(draft.woodpile).toMatchObject({ layers: 2, rods_per_layer: 3, axis_spacing: 18e-9 });
+    const params = woodpileShellPreset(8);
+    const shell = { ...draft, woodpile: params };
+    expect(resolvePreviewOverlayDraft(shell)).toMatchObject({ kind: "Woodpile", woodpile: params });
+    const geometry = serializeGeometryPayload(shell);
+    expect(geometry).toEqual({ geometry_kind: "Woodpile", geometry_params: params });
+    const loaded = buildBaselineFromScene({
+      ...selection, nodeId: "model:object:bars:geometry", objectId: "bars", kind: "object.geometry",
+    }, { objects: [{ id: "bars", geometry }] } as SceneResource, false);
+    expect(loaded.woodpile).toEqual(params);
+    expect(serializeGeometryPayload(loaded)).toEqual(geometry);
+    expect(computeDraftSummaryMetrics(loaded).volumeText).toBeNull();
+    expect(canBakeScaleIntoDraft({ ...loaded, scale: [1, 2, 1] }).ok).toBe(false);
+  });
+
   it("hides dimensions for invalid primitive drafts", () => {
     const selection = {
       kind: "builder.primitive",

@@ -137,6 +137,7 @@ export interface Viewport3DTopologyRenderModel<
   meshGenerationId: string | null;
   meshRevision: number | string | null;
   meshTopologyHash: string | null;
+  sectionCells?: Pick<DecodedTopology, "cellOffsets" | "cellTypes" | "cellNodes" | "indices" | "elementMarkers" | "cellMarkers">;
   nodeCount: number;
   positions: Float32Array;
 }
@@ -726,6 +727,7 @@ export function buildViewport3DTopologyRenderModel<
     meshTopologyHash: meshIdentity.meshTopologyHash ?? null,
     nodeCount: topology.nodeCount,
     positions: buildTopologyPositions(topology),
+    sectionCells: topology,
   };
 }
 

@@ -17,6 +17,7 @@ import { MfmLiftScanPanel } from "./components/MfmLiftScanPanel";
 import { PipelineBuilderCard } from "./components/PipelineBuilderCard";
 import { PostprocessLeftPanel } from "./components/PostprocessLeftPanel";
 import { POSTPROCESS_RIGHT_TOOL_PANELS } from "./components/PostprocessRightToolPanels";
+import { SkyrmionReportPanel } from "./components/SkyrmionReportPanel";
 import { TrajectoryInspectorStrip } from "./components/TrajectoryInspectorStrip";
 import {
   POSTPROCESS_ACCEPTS_DATASET_KINDS,
@@ -120,6 +121,7 @@ export function PostprocessCenterWorkspace({
       data-slot="postprocess-center-workspace"
     >
       <TrajectoryInspectorStrip controller={controller} />
+      <SkyrmionReportPanel key={activeSessionId} sessionId={activeSessionId} />
       {isFolderBatch ? (
         <>
           <FolderBatchRunnerPanel controller={controller} />

@@ -123,7 +123,7 @@ install-cli install-cli-dev install-cli-static:
 	native_contracts="$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}"; \
 	case "$$native_contracts" in \
 		"") ;; \
-		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|fem-cudss-poisson-budget) \
+		fem-demag-poisson|fem-cuda-activity-trace|fem-cuda-pgbb-reuse|fem-cuda-rk-guard|fem-cpu-pgbb-reuse|fem-cuda-object-average|fem-cpu-threads|fem-cuda-bb-exchange-mass|fem-k0-modal-gpu-adapter-scale|fem-cuda-oersted-vector-potential|fem-cpu-nonlinear|fem-gpu-nonlinear|llg-cpu-cuda|fem-cudss-poisson-budget|fdm-distributed-demag-fft) \
 			if [ "$@" != "install-cli-dev" ] || [ "$${FULLMAG_DIRECT_COMPOSE:-0}" != "1" ] || [ "$${FULLMAG_BACKEND_CARGO_PROFILE:-}" != "backend-dev" ]; then \
 				echo "FULLMAG_INTERNAL_NATIVE_CONTRACTS requires direct Compose install-cli-dev backend-dev" >&2; exit 2; \
 			fi ;; \
@@ -180,9 +180,9 @@ install-cli install-cli-dev install-cli-static:
 		cargo_feature_set="$$1"; \
 		shift; \
 		if [ -n "$$cargo_feature_set" ]; then \
-			env "$$@" CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-cli -p fullmag-api $$cargo_profile_args --no-default-features --features "$$cargo_feature_set"; \
+			env "$$@" CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-cli -p fullmag-api -p fullmag-py-core $$cargo_profile_args --no-default-features --features "$$cargo_feature_set"; \
 		else \
-			env "$$@" CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-cli -p fullmag-api $$cargo_profile_args --no-default-features; \
+			env "$$@" CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-cli -p fullmag-api -p fullmag-py-core $$cargo_profile_args --no-default-features; \
 		fi; \
 	}; \
 	build_mode="cpu"; \
@@ -201,7 +201,7 @@ install-cli install-cli-dev install-cli-static:
 		echo "Installing Rust launcher with CUDA support..."; \
 		if [ "$${FULLMAG_FORCE_LOCAL_FEM_GPU:-0}" = "1" ]; then \
 			echo "FULLMAG_FORCE_LOCAL_FEM_GPU=1 selects the container-local MFEM/CUDA FEM GPU launcher; managed host export is disabled."; \
-			echo "[backend 1-2/3] Building CLI, API, and workers..."; \
+			echo "[backend] Building CLI, API, workers, and Python core with one solver feature set..."; \
 			cargo_cli_api_build "fullmag-cli/cuda fullmag-cli/fem-gpu fullmag-cli/stage-autosave-hdf5 fullmag-api/cuda fullmag-api/fem-gpu fullmag-api/stage-autosave-hdf5" \
 				FULLMAG_USE_MFEM_STACK=ON FULLMAG_FEM_REQUIRE_GPU=1 FULLMAG_FEM_REQUIRE_CEED=1 \
 				FULLMAG_CMAKE="$$cmake_bin" CUDACXX="$$nvcc_bin"; \
@@ -265,16 +265,16 @@ install-cli install-cli-dev install-cli-static:
 			build_mode="managed-fem-gpu-host"; \
 		fi; \
 	fi; \
-	echo "[backend 3/3] Building native Python core for mesh certification..."; \
-	CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" cargo +nightly build --locked -p fullmag-py-core $$cargo_profile_args; \
 	if [ -n "$${FULLMAG_INTERNAL_NATIVE_CONTRACTS:-}" ]; then \
-		if [ -z "$$cmake_bin" ]; then echo "CMake is required for the selected FEM native contract build" >&2; exit 2; fi; \
+		if [ -z "$$cmake_bin" ]; then echo "CMake is required for the selected native contract build" >&2; exit 2; fi; \
 		fem_native_root="$${FULLMAG_FEM_NATIVE_BUILD_ROOT:-}"; \
 		contract_helper="$${FULLMAG_INTERNAL_NATIVE_CONTRACT_HELPER:-}"; \
 		contract_preparation_root="$${FULLMAG_INTERNAL_NATIVE_CONTRACT_PREPARATION_ROOT:-}"; \
-		case "$$fem_native_root" in \
+		contract_native_root="$$fem_native_root"; \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fdm-distributed-demag-fft" ]; then contract_native_root="$${FULLMAG_FDM_NATIVE_BUILD_ROOT:-}"; fi; \
+		case "$$contract_native_root" in \
 			/*) ;; \
-			*) echo "FULLMAG_FEM_NATIVE_BUILD_ROOT must be absolute for native contracts" >&2; exit 2 ;; \
+			*) echo "The selected native build root must be absolute for native contracts" >&2; exit 2 ;; \
 		esac; \
 		case "$$contract_helper" in \
 			/*) ;; \
@@ -284,10 +284,13 @@ install-cli install-cli-dev install-cli-static:
 			/*) ;; \
 			*) echo "FULLMAG_INTERNAL_NATIVE_CONTRACT_PREPARATION_ROOT must be absolute" >&2; exit 2 ;; \
 		esac; \
-		if [ ! -d "$$fem_native_root" ]; then echo "FULLMAG_FEM_NATIVE_BUILD_ROOT is not a directory: $$fem_native_root" >&2; exit 2; fi; \
+		if [ ! -d "$$contract_native_root" ]; then echo "Native build root is not a directory: $$contract_native_root" >&2; exit 2; fi; \
 		if [ ! -f "$$contract_helper" ]; then echo "Native contract helper is not a regular file: $$contract_helper" >&2; exit 2; fi; \
-		if [ "$$build_mode" != "cuda-fem-gpu" ] && [ "$$build_mode" != "fem-cpu" ]; then \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" != "fdm-distributed-demag-fft" ] && [ "$$build_mode" != "cuda-fem-gpu" ] && [ "$$build_mode" != "fem-cpu" ]; then \
 			echo "The selected FEM native contract requires a local FEM build; got $$build_mode" >&2; exit 2; \
+		fi; \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fdm-distributed-demag-fft" ] && [ "$$build_mode" != "cuda-fem-gpu" ] && [ "$$build_mode" != "cuda" ]; then \
+			echo "Distributed FDM demag qualification requires a CUDA build" >&2; exit 2; \
 		fi; \
 		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "fem-cudss-poisson-budget" ] && [ "$$build_mode" != "cuda-fem-gpu" ]; then \
 			echo "The cuDSS Poisson contract requires the CUDA FEM build" >&2; exit 2; \
@@ -326,7 +329,25 @@ install-cli install-cli-dev install-cli-static:
 				orbit_payload spectral_stability floquet_q0 floquet_hill spectral_studies \
 				periodic_driven_2b spectral_explicit_snapshots spectral_pipeline autosave_zarr::tests; \
 		fi; \
-		echo "Building selected FEM native contract target before packaging the FEM library..."; \
+		if [ "$$FULLMAG_INTERNAL_NATIVE_CONTRACTS" = "llg-cpu-cuda" ]; then \
+			if [ "$$build_mode" != "cuda-fem-gpu" ]; then echo "LLG requires both CPU and CUDA" >&2; exit 2; fi; \
+			echo "Testing explicit LLG CPU and CUDA paths before publication..."; llg_status=0; \
+			llg_libs="$$fem_native_root/backends/fem:$${FULLMAG_FDM_NATIVE_BUILD_ROOT:?}/backends/fdm:$${LD_LIBRARY_PATH:-}"; \
+			CARGO_TARGET_DIR="$$cargo_target_dir" CARGO_INCREMENTAL="$$build_incremental" \
+				FULLMAG_CMAKE="$$cmake_bin" CUDACXX="$$nvcc_bin" FULLMAG_USE_MFEM_STACK=ON \
+				LD_LIBRARY_PATH="$$llg_libs" FULLMAG_LLG_REQUIRE_CUDA=1 \
+				cargo +nightly test --locked $$cargo_profile_args --no-default-features \
+				-p fullmag-engine -p fullmag-ir -p fullmag-runner -p fullmag-cli --lib --bin fullmag \
+				--features "fullmag-runner/cuda fullmag-runner/fem-gpu fullmag-cli/cuda fullmag-cli/fem-gpu" \
+				--no-fail-fast -- --test-threads=1 --nocapture \
+				rk23_ rk45_ llg_ relative_error_scaling_ adaptive_cuda_ adaptive_error_reporting_ spatial_damping_only_ \
+				abm3_ thermal_ brown_ step_toward_stage_end terminal_interval adaptive_batch_limits_work continuation_preserves_entropy \
+				authored_data_cannot_override_a_fixed_seed prescribed_pulse_commits nonterminal_events_keep \
+				headless_adaptive_runner_batches public_cuda_step_rolls_back_after_every_integrator mechanical_batch_ coupled_fdm_prescribed_strain_ || llg_status=$$?; \
+			LD_LIBRARY_PATH="$$llg_libs" FULLMAG_CMAKE="$$cmake_bin" python3 -B scripts/run_llg_dev_contract.py || llg_status=$$?; \
+			if [ "$$llg_status" != "0" ]; then exit "$$llg_status"; fi; \
+		fi; \
+		echo "Building selected native contract target before packaging the library..."; \
 		FULLMAG_CMAKE="$$cmake_bin" python3 "$$contract_helper" prepare; \
 	fi; \
 	mkdir -p "$(FULLMAG_INTERNAL_INSTALL_ROOT)/lib"; \

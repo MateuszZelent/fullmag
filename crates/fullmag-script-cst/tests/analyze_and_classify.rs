@@ -134,6 +134,14 @@ fn sample_dsl_schema() -> DslSchema {
 }
 
 #[test]
+fn woodpile_parameters_are_edited_in_the_geometry_domain() {
+    let source = "import fullmag as fm\nstack = fm.Woodpile(layers=3, axis_spacing=1.8e-8)\n";
+    let cursor = source.find("1.8e-8").unwrap() + 1;
+    let analysis = analyze_script(source, Some(cursor), &sample_dsl_schema(), None);
+    assert_eq!(analysis.cursor_context.domain.as_deref(), Some("geometry"));
+}
+
+#[test]
 fn recovers_incomplete_half_typed_call_at_cursor() {
     let schema = sample_dsl_schema();
     let source = "import fullmag as fm\nstudy = fm.study(\"demo\")\nstudy.stages.add_run(duration=2e-9, ";

@@ -140,6 +140,7 @@ class HostDeviceTests(unittest.TestCase):
             control=Mock(project="owned")
             records={}
             def read(path, optional=False):
+                if path in records: return records[path]
                 if path.endswith("/terminal.json"): return previous
                 if path.endswith("/compose.json"): return document
                 return records.get(path)
@@ -183,6 +184,52 @@ class HostDeviceTests(unittest.TestCase):
                     recovery.run(args)
                 self.assertEqual(records,{})
                 extra.clear()
+                # A failed first boot can have a verified restart of the same pair.
+                previous.update(state="failed-confirmed", ui_mode="gui", config_sha256=config_sha)
+                resumed = {
+                    **previous, "phase": "resume", "attempt": "a"*32, "state": "succeeded",
+                    "inputs": {**previous["inputs"], "attempt": args.attempt, "config_sha256": config_sha},
+                    "finished_at": 30, "source_commit": "b"*40, "source_digest": "1"*64,
+                    "source_snapshot_sha256": "2"*64, "backend_build_receipt_sha256": "3"*64,
+                    "backend_started_at": "2026-12-26T00:13:25Z", "frontend_started_at": "2026-12-25T22:51:17Z",
+                }
+                records["development/current.json"] = previous.copy()
+                for service, inspected in rows.items():
+                    inspected["State"]["StartedAt"] = resumed[service + "_started_at"]
+                def set_resume(value):
+                    for key in ("current.json", "verified.json", "attempts/" + resumed["attempt"] + "/terminal.json"):
+                        records["resume/" + key] = value
+                args.apply = False
+                with self.assertRaises(BuildControlError):
+                    recovery.run(args)
+                set_resume(resumed)
+                self.assertEqual(recovery.run(args)["state"], "preview")
+                for change in ({"backend_container": "a"*64}, {"frontend_container": "b"*64},
+                               {"backend_started_at": "earlier"}, {"frontend_started_at": None},
+                               {"state_root": "/foreign"}, {"ui_mode": "headless"},
+                               {"inputs": {**resumed["inputs"], "source_root": "/foreign"}},
+                               {"inputs": {**resumed["inputs"], "image_id": "sha256:" + "1"*64}},
+                               {"config_sha256": "0"*64}, {"state": "starting"}):
+                    set_resume({**resumed, **change})
+                    with self.subTest(change=change), self.assertRaises(BuildControlError):
+                        recovery.run(args)
+                for key in ("resume/verified.json", "resume/current.json", "development/current.json"):
+                    set_resume(resumed)
+                    saved = records[key]
+                    records[key] = {**saved, "attempt": "b"*32}
+                    with self.subTest(key=key), self.assertRaises(BuildControlError):
+                        recovery.run(args)
+                    records[key] = saved
+                control.write.assert_not_called()
+                self.assertEqual(host.read_owned_regular(state / host.CERTIFICATE_NAME), raw)
+                args.apply = True
+                self.assertEqual(recovery.run(args)["state"], "succeeded")
+                self.assertEqual(recovery.run(args)["state"], "succeeded")
+                # Exercise the original successful-start contract with a fresh journal.
+                for name in (host.CERTIFICATE_NAME, host.OWNER_NAME):
+                    host.publish_bytes(state / name, raw)
+                records.clear()
+                previous["state"] = "succeeded"
                 self.assertEqual(recovery.run(args)["state"],"succeeded")
                 # Repeating the exact journaled operation remains safe/idempotent.
                 self.assertEqual(recovery.run(args)["state"],"succeeded")

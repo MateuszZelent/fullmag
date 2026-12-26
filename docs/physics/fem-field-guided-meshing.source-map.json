@@ -28,6 +28,42 @@
   ],
   "symbols": [
     {
+      "id": "edge-indices",
+      "latex": "i,j",
+      "meaning": "endpoint indices of one tetrahedral edge",
+      "si_unit": "1"
+    },
+    {
+      "id": "edge-directions",
+      "latex": "\\mathbf m_i,\\mathbf m_j",
+      "meaning": "magnetization directions at the endpoints",
+      "si_unit": "1"
+    },
+    {
+      "id": "edge-positions",
+      "latex": "\\mathbf x_i,\\mathbf x_j",
+      "meaning": "endpoint positions in world coordinates",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "edge-angle",
+      "latex": "\\theta_{ij}",
+      "meaning": "angle between neighbouring magnetization directions",
+      "si_unit": "\\mathrm{rad}"
+    },
+    {
+      "id": "edge-length",
+      "latex": "\\ell_{ij}",
+      "meaning": "length of the selected edge",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "clip-angle",
+      "latex": "\\operatorname{clip}",
+      "meaning": "clamping a scalar to the stated interval",
+      "si_unit": "1"
+    },
+    {
       "id": "potential-open",
       "latex": "\\phi_\\infty",
       "meaning": "open-space magnetostatic potential",
@@ -312,6 +348,55 @@
   ],
   "sources": [
     {
+      "id": "python-suggest-magnetization-angle",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_suggestions.py",
+      "symbol": "suggest_magnetization_angle",
+      "responsibility": "Create a static Python rule from current mesh or field evidence.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "python-suggest-quality",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_suggestions.py",
+      "symbol": "suggest_quality",
+      "responsibility": "Create a static Python rule from current mesh or field evidence.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "edge-angle-suggestion",
+      "path": "apps/control-room/src/modules/viewport-3d/model/localMagnetizationAngle.ts",
+      "symbol": "suggestMagnetizationAngle",
+      "responsibility": "Scan current Tet4 edges and stage a static sizing proposal.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "edge-angle-test",
+      "path": "apps/control-room/src/modules/viewport-3d/model/localMagnetizationAngle.test.ts",
+      "symbol": "magnetizationAngleFixture",
+      "responsibility": "Check angle, SI midpoint, incomplete samples and cancellation.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "local-hit-measurement",
+      "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
+      "symbol": "measure_hits",
+      "responsibility": "Local Tet4 centroid census and bounded face-connected diagnostics.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "local-resolution-comparison",
+      "path": "packages/fullmag-py/src/fullmag/mesh_diagnostics.py",
+      "symbol": "compare_resolutions",
+      "responsibility": "Compare ordered mesh observations at fixed geometry in SI units.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "local-hit-test",
+      "path": "packages/fullmag-py/tests/test_mesh_diagnostics.py",
+      "symbol": "test_quality_uses_signed_volume_and_face_connected_groups",
+      "responsibility": "Check orientation, shape, centroid coverage and adjacent weak cells.",
+      "evidence_status": "source-check"
+    },
+    {
       "id": "dsl-air",
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "class StudyAirboxHandle",
@@ -484,6 +569,34 @@
       "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
       "symbol": "_effective_settings",
       "responsibility": "Read realized local fields and resolved settings from the selected mesh.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "automatic-region-policy",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "build_geometry_assets_for_request",
+      "responsibility": "Validate region eligibility and forward regions to pilot and candidate builds.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "automatic-region-fields",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_size_field_plan.py",
+      "symbol": "_build_field_stack",
+      "responsibility": "Resolve region fields and owner-specific targets.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "automatic-forced-sizing",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_automatic_mesh.py",
+      "symbol": "_resolve_forced_sizing",
+      "responsibility": "Preserve local fields while replacing forced body targets.",
+      "evidence_status": "source-check"
+    },
+    {
+      "id": "automatic-region-test",
+      "path": "packages/fullmag-py/tests/test_geometry_mesh_build.py",
+      "symbol": "test_automatic_preparation_keeps_region_and_forced_owner_fields",
+      "responsibility": "Compare automatic pilot input against the authored region and local field.",
       "evidence_status": "source-check"
     },
     {

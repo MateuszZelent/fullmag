@@ -52,7 +52,9 @@ fn near_zero(value: f64) -> bool {
 }
 
 fn fem_plan_uses_legacy_diagnostic_topology(plan: &FemPlanIR) -> bool {
-    plan.mesh
+    // The legacy Tet4 diagnostic evaluates P1 basis functions at vertices.
+    // Leave the field diagnostics to the native operator for Bernstein P2.
+    !plan.is_p2_magnetization() && plan.mesh
         .cells
         .types
         .iter()

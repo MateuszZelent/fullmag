@@ -1040,6 +1040,9 @@ fn adaptive_numerics_telemetry_from_native(
         }
     };
     let norm_defect_semantics = match native.norm_defect_semantics {
+        ffi::FULLMAG_FDM_NORM_DEFECT_PRE_PROJECTION_ABS_UNIT => {
+            "pre_projection_abs_unit_norm_defect_v1"
+        }
         ffi::FULLMAG_FDM_NORM_DEFECT_POST_PROJECTION_ABS_UNIT => {
             "post_projection_abs_unit_norm_defect_v1"
         }
@@ -1780,7 +1783,7 @@ mod tests {
             ) as u32,
             embedded_error_semantics:
                 super::ffi::FULLMAG_FDM_EMBEDDED_ERROR_PRE_PROJECTION_DIFFERENCE,
-            norm_defect_semantics: super::ffi::FULLMAG_FDM_NORM_DEFECT_POST_PROJECTION_ABS_UNIT,
+            norm_defect_semantics: super::ffi::FULLMAG_FDM_NORM_DEFECT_PRE_PROJECTION_ABS_UNIT,
             spin_rotation_semantics: super::ffi::FULLMAG_FDM_SPIN_ROTATION_ATTEMPT_GEODESIC_RADIANS,
             accounting_valid: 1,
             terminal_observation_count: 2,
@@ -1801,7 +1804,7 @@ mod tests {
         );
         assert_eq!(
             telemetry.norm_defect_semantics,
-            "post_projection_abs_unit_norm_defect_v1"
+            "pre_projection_abs_unit_norm_defect_v1"
         );
         assert_eq!(
             telemetry.spin_rotation_semantics,

@@ -400,6 +400,7 @@ fn build_handle_timeline(
                 | "Cone"
                 | "Torus"
                 | "ArchWaveguide"
+                | "Woodpile"
                 | "PolygonPrism"
         );
         if is_entity_decl_call {
@@ -1139,6 +1140,7 @@ fn classify_surfaces_from_context(
     if joined.contains("per_magnet")
         || joined.contains("object_core_relaxation")
         || joined.contains("size_field")
+        || joined.contains("local_rule")
         || callees.iter().any(|c| {
             let lower = c.to_ascii_lowercase();
             lower.ends_with(".fdm") || lower.ends_with(".mesh") || lower == "fdm"

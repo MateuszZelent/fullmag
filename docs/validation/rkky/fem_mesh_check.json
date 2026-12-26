@@ -1,0 +1,55 @@
+{
+  "gmsh": "4.15.2",
+  "status": "accepted",
+  "schema": "mixed_layer_topology_certificate.v3",
+  "magnetic_regions": 3,
+  "spacers": [
+    {
+      "spacer_id": "spacer_1_pl_rl",
+      "spacer_kind": "metallic_ohmic",
+      "lower_object_id": "pl",
+      "upper_object_id": "rl",
+      "thickness_m": 9.999999999999999e-10,
+      "z_bounds_m": [
+        4e-09,
+        5e-09
+      ],
+      "prism_element_count": 608,
+      "volume_m3": 2.904306674714202e-23,
+      "interface_marker_name": "Gamma_pl_rl"
+    },
+    {
+      "spacer_id": "spacer_2_rl_fl",
+      "spacer_kind": "insulating",
+      "lower_object_id": "rl",
+      "upper_object_id": "fl",
+      "thickness_m": 1.0000000000000023e-09,
+      "z_bounds_m": [
+        9e-09,
+        1.0000000000000002e-08
+      ],
+      "prism_element_count": 608,
+      "volume_m3": 2.6582958397205523e-23,
+      "interface_marker_name": "Gamma_rl_fl"
+    }
+  ],
+  "interfaces": [
+    {
+      "name": "Gamma_pl_rl",
+      "pairs": 608,
+      "area_m2": 2.9043429594981244e-14,
+      "max_offset_m": 8.156490955743475e-10,
+      "kind": "matched_facet_pair"
+    },
+    {
+      "name": "Gamma_rl_fl",
+      "pairs": 608,
+      "area_m2": 2.658332124504468e-14,
+      "max_offset_m": 8.156490955743573e-10,
+      "kind": "matched_facet_pair"
+    }
+  ],
+  "nonconforming": 0,
+  "orphan": 0,
+  "nonmanifold": 0
+}

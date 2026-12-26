@@ -2453,7 +2453,7 @@ def _native_contract_receipt_matches(receipt: Mapping[str, Any], requested: tupl
     if not isinstance(artifacts, list) or not isinstance(source, Mapping):
         return False
     libraries = [record.get("sha256") for record in artifacts
-                 if isinstance(record, Mapping) and record.get("path") == "lib/libfullmag_fem.so"]
+                 if isinstance(record, Mapping) and record.get("path") == backend_native_contracts.package_library_path(requested[0])]
     if len(libraries) != 1:
         return False
     # Callers already verify the package inventory. Shared producers are
@@ -6237,7 +6237,7 @@ def _prepare_locked(
         try:
             native_contract_report = backend_native_contracts.run_contracts(
                 requested=required_contracts,
-                native_build_root=Path(environment["FULLMAG_FEM_NATIVE_BUILD_ROOT"]),
+                native_build_root=Path(environment[backend_native_contracts.native_root_key(required_contracts[0])]),
                 package_root=output, evidence_root=BACKEND_CONTROL_ROOT / "native-contracts",
                 source_snapshot_sha256=native["source_snapshot_sha256"],
                 environment=environment, jobs=jobs,
@@ -7235,8 +7235,8 @@ def _maintain_packages(args) -> int:
             try:
                 shared_result = shared.Store(Path(configured)).collect(
                     max_entries=args.max_shared_entries, max_bytes=args.max_shared_bytes)
-            except shared.StoreBusy:
-                shared_result = {"state": "deferred-busy", "reason": "another group holds a package claim"}
+            except shared.StoreBusy as error:
+                shared_result = {"state": "deferred-busy", "reason": str(error)}
             except shared.StoreError as error:
                 _fail(str(error))
         from backend_compiler_cache import BackendCompilerCacheError, collect as collect_compiler_cache

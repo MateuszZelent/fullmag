@@ -19,22 +19,18 @@ pub struct FrequencyResponseInputDescriptor {
 pub fn frequency_response_input_descriptor(
     plan: &FemFrequencyResponsePlanIR,
 ) -> Result<FrequencyResponseInputDescriptor, RunError> {
-    if plan.fe_order != 1 {
+    if !matches!(plan.fe_order, 1 | 2) {
         return Err(invalid(
-            "frequency-response input descriptor supports first-order FEM only",
+            "frequency-response input descriptor requires P1 or P2 magnetization",
         ));
     }
-    if !matches!(
-        &plan.equilibrium,
-        fullmag_ir::EquilibriumSourceIR::Provided
-            | fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-    ) {
+    if !plan.supports_accepted_equilibrium() {
         return Err(invalid(
-            "frequency-response input descriptor requires a provided or relaxed-initial-state equilibrium",
+            "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.",
         ));
     }
 
-    let full_node_count = u64::try_from(plan.mesh.nodes.len())
+    let full_node_count = u64::try_from(plan.equilibrium_magnetization.len())
         .map_err(|_| invalid("frequency-response full node count exceeds u64"))?;
     let magnetic_node_indices = super::frequency_response_magnetic_node_indices(plan).ok_or_else(
         || {
@@ -48,7 +44,7 @@ pub fn frequency_response_input_descriptor(
 
     // Validate the exact index list selected by the native compaction helper
     // before converting it into the stable, serialized u64 representation.
-    super::compact_node_index_map(plan.mesh.nodes.len(), &magnetic_node_indices).ok_or_else(
+    super::compact_node_index_map(plan.equilibrium_magnetization.len(), &magnetic_node_indices).ok_or_else(
         || {
             invalid(
                 "frequency-response native magnetic node map has an out-of-range or duplicate index",
@@ -213,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_rejects_artifact_equilibrium_and_unsupported_p2() {
+    fn descriptor_rejects_artifact_equilibrium_and_incomplete_p2() {
         let mut artifact = shared_domain_plan(4, &[0, 2]);
         artifact.equilibrium = fullmag_ir::EquilibriumSourceIR::Artifact {
             path: "state.json".to_string(),

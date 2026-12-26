@@ -311,6 +311,8 @@ pub(crate) struct LiveSessionContext {
     /// Last run that finished in this session, so that a later viewport capture
     /// of the same geometry can still become the preview of its results.
     pub finished_run_preview: Arc<RwLock<Option<crate::run_result_preview::FinishedRun>>>,
+    /// Per-session live Magnetic Textures monitors, subscriptions, and frame snapshots.
+    pub live_textures: Arc<crate::analysis::texture_jobs::LiveSessionTexturesStore>,
 }
 
 impl LiveSessionContext {
@@ -396,6 +398,7 @@ impl LiveSessionContext {
             session_thumbnail: Arc::new(RwLock::new(None)),
             scene_draft: Arc::new(Mutex::new(Default::default())),
             finished_run_preview: Arc::new(RwLock::new(None)),
+            live_textures: Arc::new(Default::default()),
         }
     }
 
@@ -472,6 +475,8 @@ pub(crate) struct AppState {
     pub feature_flags: crate::feature_flags::FeatureFlags,
     /// P4: binary projection/slice cache decoupled from the session snapshot lock.
     pub quantity_data_plane: Arc<crate::quantity_data_plane::QuantityDataPlaneStore>,
+    /// Supervised Magnetic Textures batch/spectroscopy job runner, SHA-256 result cache, and PPTX report store.
+    pub texture_jobs: Arc<crate::analysis::texture_jobs::TextureJobSupervisor>,
     /// Concurrent live session registry keyed by `session_id`.
     /// Only locked synchronously to clone an `Arc<LiveSessionContext>` or insert/remove; never held across `.await`.
     pub live_sessions: Arc<std::sync::RwLock<HashMap<String, Arc<LiveSessionContext>>>>,
@@ -3224,6 +3229,7 @@ mod tests {
             pbc: None,
             fem_demag_solver_policy: None,
             fem_bb_preconditioner: None,
+            fem_magnetization_order: None,
             fem_demag_accuracy_contract: None,
             fem_domain_mesh: None,
             exchange_enabled: true,
@@ -3285,6 +3291,7 @@ mod tests {
                 adaptive_max_passes: 5,
                 adaptive_error_tolerance: String::new(),
                 order: None,
+                periodic_pair_ids: Vec::new(),
                 domain_mesh_mode: None,
                 domain_mesh_source: None,
                 domain_region_markers: None,

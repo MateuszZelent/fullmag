@@ -146,7 +146,7 @@ void demag_fft_runs_on_context_compute_stream() {
         read_text_file(root / "gpu" / "cuda" / "runtime" / "streams.cu");
     const std::string fp64 = function_body(
         read_text_file(root / "gpu" / "cuda" / "interactions" / "demag_fp64.cu"),
-        "void launch_demag_field_fp64(Context &ctx)");
+        "void launch_demag_field_fp64_with_plan(Context &ctx, DistributedFFT2D *distributed)");
     const std::string fp32 = function_body(
         read_text_file(root / "gpu" / "cuda" / "interactions" / "demag_fp32.cu"),
         "void launch_demag_field_fp32(Context &ctx)");
@@ -202,11 +202,20 @@ void demag_launches_use_one_forward_and_inverse_batch() {
     const std::filesystem::path root = fdm_source_root();
     const std::string fp64 = function_body(
         read_text_file(root / "gpu" / "cuda" / "interactions" / "demag_fp64.cu"),
-        "void launch_demag_field_fp64(Context &ctx)");
+        "void launch_demag_field_fp64_with_plan(Context &ctx, DistributedFFT2D *distributed)");
     const std::string fp32 = function_body(
         read_text_file(root / "gpu" / "cuda" / "interactions" / "demag_fp32.cu"),
         "void launch_demag_field_fp32(Context &ctx)");
 
+    const std::string default_fp64 = function_body(
+        read_text_file(root / "gpu" / "cuda" / "interactions" / "demag_fp64.cu"),
+        "void launch_demag_field_fp64(Context &ctx)");
+    check(
+        read_text_file(root / "include" / "context.hpp").find(
+            "DistributedFFT2D *distributed_fft_2d = nullptr;") != std::string::npos &&
+            default_fp64.find("launch_demag_field_fp64_with_plan(ctx, ctx.distributed_fft_2d)") != std::string::npos &&
+            fp64.find("execute_distributed_fft_2d(ctx, *distributed)") != std::string::npos,
+        "the stock launch must keep the distributed plan opt-in");
     check(
         count_occurrences(fp64, "= cufftExecD2Z(") == 1 &&
             count_occurrences(fp64, "= cufftExecZ2D(") == 1,

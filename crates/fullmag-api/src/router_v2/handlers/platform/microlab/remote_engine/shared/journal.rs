@@ -65,7 +65,7 @@ pub(in super::super) fn initialize(entry: &HybridRunEntry) -> Result<(), String>
             {
                 return Err("Missing or invalid local study segment.".into());
             }
-            write_confined_output_atomic(
+            write_result_atomic(
                 &entry.output_directory,
                 &local_name(stage.stage_index),
                 bytes,
@@ -128,7 +128,7 @@ pub(in super::super) fn save(entry: &HybridRunEntry) -> Result<(), String> {
         "revision":revision,"inner":inner,"segments":documents,
     }))
     .map_err(|_| "Could not serialize the runner journal.")?;
-    write_confined_output_atomic(&entry.output_directory, FILE, &data)
+    write_result_atomic(&entry.output_directory, FILE, &data)
         .map_err(|e| format!("Cannot save shared runner checkpoint: {e}"))
 }
 

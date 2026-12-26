@@ -1,3 +1,5 @@
+import type { CadCatalog } from "@/shared/domain/mesh/cadSelection";
+import { decodeCadEntities } from "./codecs/cadEntitiesCodec";
 import { decodeCrossSection } from "./codecs/crossSectionCodec";
 import { decodeCrossSectionQuality } from "./codecs/crossSectionQualityCodec";
 import { decodeFieldVector } from "./codecs/fieldVectorCodec";
@@ -16,6 +18,7 @@ import type {
 } from "./codecs/types";
 
 export type BinaryDecoderKind =
+  | "cad-entities"
   | "cross-section"
   | "cross-section-quality"
   | "field-vector"
@@ -27,6 +30,7 @@ export type BinaryDecoderKind =
 
 export type BinaryDecodedPayload =
   | ArrayBuffer
+  | CadCatalog
   | DecodedCrossSection
   | DecodedCrossSectionQuality
   | DecodedFieldVector
@@ -40,6 +44,8 @@ export function decodeBinaryPayload(
   buffer: ArrayBuffer,
 ): BinaryDecodedPayload {
   switch (kind) {
+    case "cad-entities":
+      return decodeCadEntities(buffer);
     case "cross-section":
       return decodeCrossSection(buffer);
     case "cross-section-quality":

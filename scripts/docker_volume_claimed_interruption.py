@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Collect authority and explicitly prepare one dead Started claim interruption.
+"""Collect a dead worker claim and explicitly prepare or settle its evidence.
 
 Collection preserves the lease, consumed launch gate, catalog and results.
 Explicit prepare invokes native quarantine with fresh namespace admission.
-Neither phase stops containers, publishes packages, starts runtime or Solve.
+An observed v4 wait has its own verification and no-dispatch settlement.
+No phase stops containers, publishes packages, starts runtime or Solve.
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ from docker_build_control import BuildControl, BuildControlError, canonical, doc
 from docker_dev_host import require_host
 
 
-def make_build_pin(ledger, files, observed, run_id, task_id):
+def make_build_pin(ledger, files, observed, run_id, task_id, *, observed_exit=False):
     """Derive only the exact claim identity, then apply the build validator."""
     require = repair.require
     require(isinstance(ledger, dict) and isinstance(ledger.get('reservations'), list),
@@ -42,12 +43,14 @@ def make_build_pin(ledger, files, observed, run_id, task_id):
                     host_id=reservation['host_id'], reservation_request_sha256=reservation['request_sha256'],
                     runtime_generation_sha256=reservation['runtime_generation_sha256'],
                     reservation_before_sha256=digest(reservation), lease_before_sha256=digest(lease))
-    pin = dict(schema_version='fullmag.claimed-interruption-build-pin.v1', identity=identity,
+    schema = ('fullmag.observed-worker-build-pin.v1' if observed_exit
+              else 'fullmag.claimed-interruption-build-pin.v1')
+    pin = dict(schema_version=schema, identity=identity,
                consumed_launch_token=reservation.get('worker_launch_gate', {}).get('token'),
                catalog_revision=catalog.get('revision'), expected_task=tasks[0],
                files={role: dict(path=str(files[role]), sha256=hashlib.sha256(raw).hexdigest())
                       for role, raw in observed.items()})
-    repair.validate_claimed_build_snapshot(pin, ledger, observed)
+    repair.validate_claimed_build_snapshot(pin, ledger, observed, observed_exit=observed_exit)
     return pin
 
 
@@ -89,7 +92,9 @@ def collect(request):
         require(rid.get('run_id') == request['run_id'] and rid.get('task_id') == request['task_id'], 'Collector task differs')
         for value in (rid.get('resource_id'), rid.get('lease_token'), rid.get('owner', {}).get('attempt_id')):
             require(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,199}', value), 'Unsafe claim component')
+        observed_exit = request.get('observed_exit') is True
         if occupied[0].get('worker_launch_gate') == {'state':'pending'}:
+            require(not observed_exit, 'A pending admission cannot have an observed worker exit')
             run=paths.store/'runs'/request['run_id']
             files={'catalog':run/'run_catalog.json','lease':run/'resource_leases'/rid['resource_id']/(rid['lease_token']+'.json'),
                    'admission':run/'task_admissions'/request['task_id']/(rid['owner']['attempt_id']+'.json'),
@@ -118,8 +123,14 @@ def collect(request):
                     matches.append(path)
             require(len(matches) == 1, 'Collector requires one exact durable inbox')
             files['inbox'] = matches[0]
+            if observed_exit:
+                slot = files['supervisor_slot'].parent
+                files.update(observation=slot/'worker-exit-observation.v1.json',
+                             worker_identity=slot/'worker-process-identity.v1.json',
+                             cleanup=slot/'worker-tree-cleanup.v1.json')
             observed = {role: read(path) for role, path in files.items()}
-            pin = make_build_pin(ledger, files, observed, request['run_id'], request['task_id'])
+            pin = make_build_pin(ledger, files, observed, request['run_id'], request['task_id'],
+                                 observed_exit=observed_exit)
         with claimed_build_locks({'claimed_interruption_build': pin, 'diagnostic_api_only': True}, paths):
             before = pinned_evidence({**request, 'diagnostic_api_only': True, 'claimed_interruption_build': pin}, paths)
             require(pinned_evidence({**request, 'diagnostic_api_only': True, 'claimed_interruption_build': pin}, paths) == before,
@@ -165,6 +176,8 @@ def collect_build_pin(args):
     inputs = {key: getattr(args, key) for key in ('backend_container_id', 'image_id', 'process_receipt_sha256',
                                                'owner_sha256', 'run_id', 'task_id', 'collection_id')}
     inputs.update(compose_project=control.project, source_root=str(selected), backend_started_at=before['State']['StartedAt'])
+    if getattr(args, 'phase', None) == 'collect-observed-exit':
+        inputs['observed_exit'] = True
     relative = 'verification/claimed-interruption/'+args.collection_id+'/build-pin.json'
     with control.operation('claimed-interruption-collect', inputs) as operation:
         result = docker_capture('exec', args.backend_container_id, '/usr/local/bin/python3', '-B', '-c', collector_code(),
@@ -173,6 +186,8 @@ def collect_build_pin(args):
         output = _json_object(result.stdout, 'claim collector output', maximum=512*1024)
         pin = output.get('build_pin')
         repair.require(isinstance(pin, dict), 'Collector returned no build pin')
+        repair.require((pin.get('schema_version') == 'fullmag.observed-worker-build-pin.v1')
+                       == inputs.get('observed_exit', False), 'Collector returned another authority')
         after = repair.inspect_one('container', args.backend_container_id)
         repair.require(fingerprint(after) == fingerprint(before) and after['State']['StartedAt'] == inputs['backend_started_at']
                        and after['State']['Running'] is True, 'Collector backend incarnation changed')
@@ -640,7 +655,9 @@ def prepare_request(args):
         build_raw = control.read_bytes(relative, maximum=256*1024)
         repair.require(hashlib.sha256(build_raw).hexdigest() == digest, 'Verify claimed build pin CAS differs')
         build_pin = _json_object(build_raw, 'verify claimed build pin', maximum=256*1024)
-        repair.require(build_pin.get('identity') == interruption['identity'], 'Verify build pin belongs to another claim')
+        repair.require(build_pin.get('schema_version') == 'fullmag.claimed-interruption-build-pin.v1'
+                       and build_pin.get('identity') == interruption['identity'],
+                       'Verify build pin belongs to another claim or protocol')
         inputs.update(claimed_build_pin=relative, claimed_build_pin_sha256=digest,
                       claimed_interruption_build=build_pin, diagnostic_api_only=True)
     else:
@@ -676,18 +693,28 @@ def prepare_request(args):
         return dict(result, operation_root=operation['root'])
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['collect-build-pin', 'collect-request', 'prepare-request', 'verify-prepare'])
+    from docker_volume_observed_exit import run as observed_exit
+
+    actions = {'collect-build-pin': collect_build_pin, 'collect-observed-exit': collect_build_pin,
+               'collect-request': collect_request, 'prepare-request': prepare_request,
+               'verify-prepare': prepare_request, 'verify-observed-exit': observed_exit,
+               'settle-observed-exit': observed_exit}
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('phase', choices=list(actions))
     parser.add_argument('--source-root', type=Path, required=True)
     parser.add_argument('--use-installed-package', action='store_true')
     for name in ('backend-container-id', 'image-id', 'process-receipt-sha256', 'owner-sha256'):
         parser.add_argument('--'+name, required=True)
     for name in ('collection-id', 'run-id', 'task-id', 'claimed-build-pin', 'claimed-build-pin-sha256', 'candidate-basename', 'candidate-receipt-sha256', 'request-id', 'request-path', 'request-sha256'):
         parser.add_argument('--'+name)
+    for name in ('package-receipt-sha256', 'verification-attempt', 'verification-sha256'):
+        parser.add_argument('--'+name)
     args = parser.parse_args(argv)
+    action = actions[args.phase]
+    if action is not observed_exit and any(value is not None for value in (
+            args.package_receipt_sha256, args.verification_attempt, args.verification_sha256)):
+        parser.error('Installed package and verification receipts require an observed exit phase')
     try:
-        action = {'collect-build-pin': collect_build_pin, 'collect-request': collect_request,
-                  'prepare-request': prepare_request, 'verify-prepare': prepare_request}[args.phase]
         print(json.dumps(action(args), sort_keys=True))
         return 0
     except (BuildControlError, ValueError, KeyError, OSError) as error:

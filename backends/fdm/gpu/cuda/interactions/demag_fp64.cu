@@ -9,6 +9,7 @@
  */
 
 #include "context.hpp"
+#include "../demag/distributed_fft.hpp"
 #include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "../integrators/prescribed_spin_torques_fp64.cuh"
 #include "dmi_boundary.cuh"
@@ -866,7 +867,22 @@ __global__ void anisotropy_field_fp64_kernel(
 
 } // namespace
 
+void launch_partition_tensor_fp64(
+    cufftDoubleComplex *field, const cufftDoubleComplex *kernel,
+    int count, cudaStream_t stream)
+{
+    const size_t n = count;
+    const int blocks = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    tensor_convolution_fp64_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
+        field, field + n, field + 2 * n, kernel, kernel + n, kernel + 2 * n,
+        kernel + 3 * n, kernel + 4 * n, kernel + 5 * n, count);
+}
+
 void launch_demag_field_fp64(Context &ctx) {
+    launch_demag_field_fp64_with_plan(ctx, ctx.distributed_fft_2d);
+}
+
+void launch_demag_field_fp64_with_plan(Context &ctx, DistributedFFT2D *distributed) {
     if (!ctx.enable_demag) {
         return;
     }
@@ -938,51 +954,59 @@ void launch_demag_field_fp64(Context &ctx) {
             ctx.ms_field);
     }
 
-    cufftResult err = cufftExecD2Z(
-        ctx.fft_plan,
-        static_cast<cufftDoubleReal*>(ctx.fft_x),
-        static_cast<cufftDoubleComplex*>(ctx.fft_x));
-    if (err != CUFFT_SUCCESS) {
-        set_cufft_error(ctx, "cufftExecD2Z(batch, forward)", err);
-        context_end_compute_stream_work(ctx, "launch_demag_field_fp64");
-        return;
-    }
-    ++ctx.endpoint_field_cache.demag_forward_fft_count;
-
-    if (ctx.has_demag_tensor_kernel) {
-        tensor_convolution_fp64_kernel<<<grid_half, BLOCK_SIZE, 0, stream>>>(
-            static_cast<cufftDoubleComplex*>(ctx.fft_x),
-            static_cast<cufftDoubleComplex*>(ctx.fft_y),
-            static_cast<cufftDoubleComplex*>(ctx.fft_z),
-            static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.xx),
-            static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.yy),
-            static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.zz),
-            static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.xy),
-            static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.xz),
-            static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.yz),
-            total_half);
+    if (distributed) {
+        if (!execute_distributed_fft_2d(ctx, *distributed)) {
+            context_end_compute_stream_work(ctx, "launch_demag_field_fp64");
+            return;
+        }
+        ++ctx.endpoint_field_cache.demag_forward_fft_count;
     } else {
-        spectral_projection_fp64_kernel<<<grid_half, BLOCK_SIZE, 0, stream>>>(
-            static_cast<cufftDoubleComplex*>(ctx.fft_x),
-            static_cast<cufftDoubleComplex*>(ctx.fft_y),
-            static_cast<cufftDoubleComplex*>(ctx.fft_z),
-            static_cast<int>(ctx.fft_nx),
-            static_cast<int>(ctx.fft_ny),
-            static_cast<int>(ctx.fft_nz),
-            static_cast<int>(ctx.fft_half_nx),
-            ctx.dx,
-            ctx.dy,
-            ctx.dz);
-    }
+        cufftResult err = cufftExecD2Z(
+            ctx.fft_plan,
+            static_cast<cufftDoubleReal*>(ctx.fft_x),
+            static_cast<cufftDoubleComplex*>(ctx.fft_x));
+        if (err != CUFFT_SUCCESS) {
+            set_cufft_error(ctx, "cufftExecD2Z(batch, forward)", err);
+            context_end_compute_stream_work(ctx, "launch_demag_field_fp64");
+            return;
+        }
+        ++ctx.endpoint_field_cache.demag_forward_fft_count;
 
-    err = cufftExecZ2D(
-        ctx.fft_plan_inv,
-        static_cast<cufftDoubleComplex*>(ctx.fft_x),
-        static_cast<cufftDoubleReal*>(ctx.fft_x));
-    if (err != CUFFT_SUCCESS) {
-        set_cufft_error(ctx, "cufftExecZ2D(batch, inverse)", err);
-        context_end_compute_stream_work(ctx, "launch_demag_field_fp64");
-        return;
+        if (ctx.has_demag_tensor_kernel) {
+            tensor_convolution_fp64_kernel<<<grid_half, BLOCK_SIZE, 0, stream>>>(
+                static_cast<cufftDoubleComplex*>(ctx.fft_x),
+                static_cast<cufftDoubleComplex*>(ctx.fft_y),
+                static_cast<cufftDoubleComplex*>(ctx.fft_z),
+                static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.xx),
+                static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.yy),
+                static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.zz),
+                static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.xy),
+                static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.xz),
+                static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.yz),
+                total_half);
+        } else {
+            spectral_projection_fp64_kernel<<<grid_half, BLOCK_SIZE, 0, stream>>>(
+                static_cast<cufftDoubleComplex*>(ctx.fft_x),
+                static_cast<cufftDoubleComplex*>(ctx.fft_y),
+                static_cast<cufftDoubleComplex*>(ctx.fft_z),
+                static_cast<int>(ctx.fft_nx),
+                static_cast<int>(ctx.fft_ny),
+                static_cast<int>(ctx.fft_nz),
+                static_cast<int>(ctx.fft_half_nx),
+                ctx.dx,
+                ctx.dy,
+                ctx.dz);
+        }
+
+        err = cufftExecZ2D(
+            ctx.fft_plan_inv,
+            static_cast<cufftDoubleComplex*>(ctx.fft_x),
+            static_cast<cufftDoubleReal*>(ctx.fft_x));
+        if (err != CUFFT_SUCCESS) {
+            set_cufft_error(ctx, "cufftExecZ2D(batch, inverse)", err);
+            context_end_compute_stream_work(ctx, "launch_demag_field_fp64");
+            return;
+        }
     }
     ++ctx.endpoint_field_cache.demag_inverse_fft_count;
 
@@ -1145,7 +1169,7 @@ static void launch_effective_field_fp64_impl(
                 ctx.alpha_field,
                 ctx.Ms,
                 ctx.ms_field,
-                thermal_interval_key(ctx.thermal_seed, ctx.accepted_step_index));
+                thermal_interval_key(ctx.thermal_seed, ctx.thermal_interval_offset + ctx.accepted_step_index));
             ctx.thermal_noise_cache_valid = true;
             ctx.thermal_noise_cached_step_index = ctx.accepted_step_index;
             ctx.thermal_noise_cached_dt_bits = dt_bits;

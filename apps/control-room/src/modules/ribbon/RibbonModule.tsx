@@ -232,6 +232,11 @@ export default function RibbonModule({ kernel }: ModuleProps) {
       isEqual: ribbonRuntimeStatusEquals,
     },
   );
+  const activeLane = sessionStatusData?.capabilities?.active_lane;
+  const needsCommandQueue = needsRuntimeResources || (
+    activeTab === "mesh" && activeLane?.authored.discretization === "fem" &&
+    activeLane.operations.shared_mesh_build?.state === "stale"
+  );
   const meshBuildCurrent = useMeshBuildCurrent({
     enabled: shouldLoadRuntimeMeshBuild(needsMeshResources, sessionStatusData),
   });
@@ -304,7 +309,7 @@ export default function RibbonModule({ kernel }: ModuleProps) {
   );
   const commandQueue = useCommandQueueResource({
     enabled: shouldLoadRuntimeCommandQueue(
-      needsRuntimeResources,
+      needsCommandQueue,
       sessionStatusData,
     ),
   });
@@ -359,7 +364,7 @@ export default function RibbonModule({ kernel }: ModuleProps) {
       createCommandContext("ribbon", kernel, {
         resourceData: {
           ...buildRuntimeCommandControlResourceData({
-            commandQueue: needsRuntimeResources ? commandQueue.data : null,
+            commandQueue: needsCommandQueue ? commandQueue.data : null,
             geometryValidation: geometryValidation.data,
             meshBuildCurrent: meshBuildCurrent.data,
             meshManifest: meshManifest.data,
@@ -396,6 +401,7 @@ export default function RibbonModule({ kernel }: ModuleProps) {
       kernel,
       checkpointCatalog.data,
       commandQueue.data,
+      needsCommandQueue,
       meshBuildCurrent.data,
       needsRuntimeResources,
       meshBuildLatest.data,

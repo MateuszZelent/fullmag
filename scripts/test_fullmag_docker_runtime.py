@@ -1382,6 +1382,30 @@ class DockerRuntimeContract(unittest.TestCase):
         poll.assert_called_once_with()
         sleep.assert_not_called()
 
+    def test_dev_service_boot_budget_preserves_pinned_and_shared_profiles(self):
+        service = self.load_service()
+        for profile, storage, existing, budget in (
+            (service.GROUP_LEDGER_PROFILE, service.LINUX_STORAGE_PROFILE, None, 180),
+            (service.GROUP_LEDGER_PROFILE, service.LINUX_STORAGE_PROFILE, 60, 60),
+            (service.GROUP_LEDGER_PROFILE, service.LINUX_STORAGE_PROFILE, 180, 180),
+            (service.GROUP_LEDGER_PROFILE, service.WINDOWS_STORAGE_PROFILE, None, 60),
+            (service.HOST_LEDGER_PROFILE, service.LINUX_STORAGE_PROFILE, None, 60),
+        ):
+            env = {"FULLMAG_HOST_LEDGER_PROFILE": profile, "FULLMAG_SESSION_STORAGE_PROFILE": storage}
+            with (
+                self.subTest(profile=profile, storage=storage, existing=existing),
+                tempfile.TemporaryDirectory() as root,
+                patch.dict(os.environ, env, clear=True),
+                patch.object(service, "_post_build_binding_state", return_value=None),
+                patch.object(service, "initialize_host_configuration",
+                             side_effect=lambda *_: {"startup_timeout_seconds": 60}),
+            ):
+                paths = service.RuntimePaths(config=Path(root) / "runtime.json")
+                if existing is not None:
+                    service._atomic_json(paths.config, {"startup_timeout_seconds": existing}, "fixture")
+                for _ in range(2):
+                    self.assertEqual(service.ensure_configuration(paths), {"startup_timeout_seconds": budget})
+
     def test_start_forwards_process_observer_only_to_initial_api_wait(self):
         service = self.load_service()
         identity = {
@@ -1413,13 +1437,13 @@ class DockerRuntimeContract(unittest.TestCase):
         }
         poll = Mock(return_value=None)
         with patch.object(service, "prepare_storage"), \
-                patch.object(service, "ensure_configuration", return_value={}), \
+                patch.object(service, "ensure_configuration", return_value={"startup_timeout_seconds": 180}), \
                 patch.object(service, "wait_for_api", return_value=identity) as wait, \
                 patch.object(service, "_run_cli", return_value={
                     "schema_version": "runtime_service_discovery.v1",
                     "status": "ready",
                     "owner": owner,
-                }), \
+                }) as run_cli, \
                 patch.object(service, "_pin_owner"), \
                 patch.object(service, "_read_ready_owner", return_value=owner), \
                 patch.object(service, "_wait_for_api_liveness") as liveness:
@@ -1428,6 +1452,7 @@ class DockerRuntimeContract(unittest.TestCase):
                 expected_binding="a" * 64,
                 api_process_poll=poll,
             )
+        self.assertEqual(run_cli.call_args_list[0].kwargs["timeout"], 210.0)
         self.assertIs(wait.call_args.kwargs["api_process_poll"], poll)
         self.assertNotIn("api_process_poll", liveness.call_args.kwargs)
 

@@ -1,5 +1,13 @@
 import { createServer, request } from "node:http";
 
+// OCC evaluates every Boolean operand before publishing a CAD catalog.
+// Match the application's long-operation budget for this one cold GET.
+export function browserQaReadTimeout(method, url) {
+  const path = url.split("?", 1)[0];
+  return method === "GET" && /^\/v2\/sessions\/[^/]+\/meshing\/cad-entities\.bin$/.test(path)
+    ? 375_000 : 30_000;
+}
+
 /** Give the isolated browser its normal loopback origin through one fixed service. */
 export async function startBrowserQaLoopbackProxy(publicUrl, upstreamUrl) {
   const origin = new URL(publicUrl);
@@ -30,7 +38,7 @@ export async function startBrowserQaLoopbackProxy(publicUrl, upstreamUrl) {
     const forwarded = targetRequest(req);
     let clientCancelled = false;
     const cancelForward = () => { clientCancelled = true; forwarded.destroy(); };
-    forwarded.setTimeout(30_000, () => forwarded.destroy(new Error("QA frontend proxy timed out")));
+    forwarded.setTimeout(browserQaReadTimeout(req.method, req.url), () => forwarded.destroy(new Error("QA frontend proxy timed out")));
     forwarded.on("response", (response) => {
       res.writeHead(response.statusCode ?? 502, response.headers);
       response.on("error", (error) => {

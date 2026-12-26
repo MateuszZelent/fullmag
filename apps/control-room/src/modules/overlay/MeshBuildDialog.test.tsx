@@ -150,6 +150,17 @@ describe("MeshBuildDialog", () => {
     expect(fdmGridPreflightState(3, 3, 4)).toBe("stale");
   });
 
+  it("checks the live generation while a quality confirmation is open even at the same revision", () => {
+    const status = (generation_id: string) => selectMeshBuildDialogRuntimeStatus({
+      data: {
+        capabilities: { explicit_topology: true },
+        domain: { discretization: "fem", generation_id },
+        resources: { mesh_revision: 10, domain_generation_id: generation_id },
+      } as never,
+    });
+    expect(meshBuildDialogRuntimeStatusEquals(status("g1"), status("g2"))).toBe(false);
+  });
+
   it("re-renders when the resolved lane changes even if mesh revisions are stable", () => {
     const statusForLane = (lane: string) =>
       selectMeshBuildDialogRuntimeStatus({

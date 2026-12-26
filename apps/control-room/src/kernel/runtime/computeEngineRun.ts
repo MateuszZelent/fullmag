@@ -9,6 +9,7 @@ import { microLabModule } from "@/kernel/remote/microLabModule";
 import { remoteBackends } from "@/kernel/remote/remoteBackends";
 import { isEngineRunActive, publishEngineRun, updateStoreEntry } from "@/kernel/resources/computeEngineStore";
 import { getMicroLabSessionHandle } from "@/kernel/resources/useMicroLabSession";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 
 import { isRemoteBackend } from "./runtimeContext";
 
@@ -93,6 +94,11 @@ export async function routeStudyCompute(
       const remoteTargets = new Set(targets.filter(target => target !== "local"));
       if (remoteTargets.has("pcss_runner") && remoteTargets.size !== 1) {
         return settings("A study using a shared runner must route all PCSS stages through that runner.");
+      }
+      if (remoteTargets.has("pcss_per_compute") &&
+        (!Number.isInteger(policy.pcss_defaults.num_cpus) || policy.pcss_defaults.num_cpus < PCSS_MINIMUM_NUM_CPUS ||
+          !Number.isInteger(policy.pcss_defaults.memory_gb) || policy.pcss_defaults.memory_gb < PCSS_MINIMUM_MEMORY_GB)) {
+        return settings(`New on-demand PCSS allocations require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores and ${PCSS_MINIMUM_MEMORY_GB} GB RAM. Update the resources in Compute Engine first.`);
       }
       if (!handle || !state.auth_preflight.signed_in) return settings("Sign in to MicroLab before computing on PCSS.");
       const projectId = policy.pcss_defaults.project_id;

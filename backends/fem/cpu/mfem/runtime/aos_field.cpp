@@ -107,7 +107,7 @@ bool bind_periodic_node_map(
     std::string &error)
 {
     view = {};
-    const size_t nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t nodes = static_cast<size_t>(ctx.mesh.magnetization_dof_count());
     const auto &reduced = ctx.mesh.periodic_reduced_node;
     const auto &representatives = ctx.mesh.periodic_representative_nodes;
     view.local_node_count = nodes;
@@ -133,7 +133,7 @@ bool bind_periodic_node_map(
         return false;
     }
     for (uint32_t representative : representatives) {
-        if (representative >= ctx.mesh.n_nodes) {
+        if (representative >= ctx.mesh.magnetization_dof_count()) {
             error = "periodic AoS representative references a node outside the mesh";
             return false;
         }
@@ -164,7 +164,7 @@ bool bind_local_node_aos_vector_field(
     AosVectorFieldView &view,
     std::string &error)
 {
-    const size_t nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t nodes = static_cast<size_t>(ctx.mesh.magnetization_dof_count());
     if (nodes > std::numeric_limits<size_t>::max() / 3u ||
         field_xyz.size() != nodes * 3u) {
         error = "local-node AoS field length mismatch";
@@ -188,7 +188,7 @@ bool bind_local_node_aos_vector_field(
     std::string &error)
 {
     view = {};
-    const size_t nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t nodes = static_cast<size_t>(ctx.mesh.magnetization_dof_count());
     if (nodes > std::numeric_limits<size_t>::max() / 3u ||
         field_xyz.size() != nodes * 3u) {
         error = "local-node AoS field length mismatch";
@@ -234,11 +234,11 @@ bool bind_mfem_state_buffers(
         error = "MFEM state adapter requires initialized GridFunctions and true-DOF workspaces";
         return false;
     }
-    if (ctx.mesh.n_nodes > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+    if (ctx.mesh.magnetization_dof_count() > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
         error = "MFEM state adapter local extent exceeds MFEM integer range";
         return false;
     }
-    const int local_size = static_cast<int>(ctx.mesh.n_nodes);
+    const int local_size = static_cast<int>(ctx.mesh.magnetization_dof_count());
     const int true_size = fes->GetTrueVSize();
     if (fes->GetNDofs() != local_size || mx->Size() != local_size ||
         my->Size() != local_size || mz->Size() != local_size ||
@@ -415,12 +415,37 @@ void pack_components_to_aos(
     }
 }
 
+bool validate_p2_magnetization_input(
+    const Context &ctx, const std::vector<double> &m_xyz, std::string &error)
+{
+    const size_t count = ctx.mesh.magnetization_dof_count();
+    if (ctx.mesh.magnetization_edge_dofs == 0u || ctx.mesh.magnetic_node_mask.size() != count ||
+        m_xyz.size() != 3u * count) {
+        error = "P2 magnetization requires a complete V+E state and magnetic mask";
+        return false;
+    }
+    constexpr double unit_tolerance = 1.e-8;
+    for (size_t i = 0; i < count; ++i) {
+        const double x = m_xyz[3u*i], y = m_xyz[3u*i + 1u], z = m_xyz[3u*i + 2u];
+        if (ctx.mesh.magnetic_node_mask[i]) {
+            const double norm = std::sqrt(x*x + y*y + z*z);
+            if (std::isfinite(norm) && std::abs(norm - 1.) <= unit_tolerance) continue;
+        } else if (x == 0. && y == 0. && z == 0.) {
+            continue;
+        }
+        error = "P2 magnetization requires a unit vector on magnetic controls and zero in air" +
+            magnetization_node_context(ctx, i, count, x, y, z);
+        return false;
+    }
+    return true;
+}
+
 bool normalize_active_magnetization_aos(
     const Context &ctx,
     std::vector<double> &m_xyz,
     std::string &error)
 {
-    const size_t nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t nodes = static_cast<size_t>(ctx.mesh.magnetization_dof_count());
     const size_t expected_len = nodes * 3u;
     if (m_xyz.size() != expected_len) {
         error = "magnetization normalization length mismatch";

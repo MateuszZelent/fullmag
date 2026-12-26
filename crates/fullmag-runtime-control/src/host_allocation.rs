@@ -299,12 +299,12 @@ fn request(
     runtime_generation_sha256: Option<String>,
 ) -> Result<HostReservationRequest> {
     let policy = ledger.policy();
-    let node_policy_revision = ledger
-        .read()?
+    let node_policy_revision = crate::retry_store_writer_busy(|| ledger.read_admission_snapshot())?
         .node_policy
         .map(|node_policy| node_policy.revision)
         .ok_or_else(|| anyhow::anyhow!("compute host has no configured node policy"))?;
-    let compute_node_owner = ledger.current_compute_node_owner_for_admission()?;
+    let compute_node_owner =
+        crate::retry_store_writer_busy(|| ledger.current_compute_node_owner_for_admission())?;
     let (exclusive_gpu_uuids, gpu_vram_bytes_by_uuid) = match gpu {
         Some((uuid, bytes)) => (
             BTreeSet::from([uuid.clone()]),

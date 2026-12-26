@@ -483,9 +483,21 @@ impl StageTransportProvider {
                 message: "stage transport callback requires a reciprocal FEM M2 request".into(),
             });
         }
-        Ok(Some(Self {
-            request_template: prepared.request,
-            time_envelope: descriptor.time_envelope.clone(),
+        Ok(Some(Self::new(
+            prepared.request,
+            descriptor.time_envelope.clone(),
+            coupled_evaluator,
+        )))
+    }
+
+    fn new(
+        request_template: NativeFemSteadyTransportRequest,
+        time_envelope: Option<TimeEnvelopeIR>,
+        coupled_evaluator: Option<StageM2CoupledProvider>,
+    ) -> Self {
+        Self {
+            request_template,
+            time_envelope,
             coupled_evaluator,
             persistent_session: None,
             session_unavailable: false,
@@ -497,7 +509,19 @@ impl StageTransportProvider {
             commit_count: 0,
             rollback_count: 0,
             evaluate_count: 0,
-        }))
+        }
+    }
+
+    pub(super) fn for_observation(&self) -> Self {
+        Self::new(
+            self.request_template.clone(),
+            self.time_envelope.clone(),
+            self.coupled_evaluator.as_ref().map(StageM2CoupledProvider::for_observation),
+        )
+    }
+
+    pub(super) fn shared_source(&self) -> Option<StageM2CoupledProvider> {
+        self.coupled_evaluator.clone()
     }
 
     pub(crate) fn callback(&mut self) -> ffi::fullmag_fem_stage_transport_callback_v1 {

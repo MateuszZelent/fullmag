@@ -259,6 +259,14 @@ RUN set -eu; \
 # MFEM installation uses PETSc or SLEPc (MFEM_USE_PETSC/SLEPC stay off), so
 # both MFEM prefixes are built before PETSc: a PETSc/SLEPc configuration
 # change then reuses the cached MFEM CUDA layer, which is the slowest step.
+# GCC 11 ICEs during GIMPLE SRA on multiple NVCC host stubs (vecdiv and
+# vecconvection). Keep the workaround private to MFEM's CUDA host compiler.
+RUN test -s /tmp/build/mfem/CMakeLists.txt && \
+    printf '%s\n' '' \
+      'if(MFEM_USE_CUDA AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION MATCHES "^11[.]")' \
+      '  target_compile_options(mfem PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-tree-sra>")' \
+      'endif()' >> /tmp/build/mfem/CMakeLists.txt
+
 ARG FULLMAG_MFEM_BUILD_JOBS=1
 # Opt-in DEV tradeoff: faster MFEM GPU compilation may reduce kernel performance.
 # Keep 0 compatible with the default/release CUDA toolchain.
@@ -323,6 +331,14 @@ RUN git clone --no-hardlinks /tmp/build/libCEED /tmp/build/libCEED-cpu && \
     make -C /tmp/build/libCEED-cpu CUDA_DIR= ROCM_DIR= SYCL_DIR= MAGMA_DIR= -j"${FULLMAG_CPU_DEPENDENCY_BUILD_JOBS}" && \
     make -C /tmp/build/libCEED-cpu CUDA_DIR= ROCM_DIR= SYCL_DIR= MAGMA_DIR= \
       install prefix=/opt/fullmag-mfem-cpu
+
+# GCC 11 also crashes during SRA on the host-only dgtrace integrator.
+# Configure the workaround here so CPU changes preserve the CUDA build.
+RUN test -s /tmp/build/mfem/CMakeLists.txt && \
+    printf '%s\n' '' \
+      'if(NOT MFEM_USE_CUDA AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION MATCHES "^11[.]")' \
+      '  target_compile_options(mfem PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-tree-sra>")' \
+      'endif()' >> /tmp/build/mfem/CMakeLists.txt
 
 # The CPU FEM client is compiled with the host C++ compiler. Keep its MFEM
 # headers and library in a separate, CUDA-free prefix so SparseMatrix has the
@@ -539,7 +555,8 @@ RUN python_archive="Python-${PYTHON_VERSION}.tar.xz" && \
     rm -rf /tmp/python-build "/tmp/${python_archive}"
 
 RUN python3 -m pip install --no-cache-dir cmake==3.30.5
-RUN python3 -m pip install --no-cache-dir numpy gmsh meshio trimesh 'manifold3d>=3,<4' scipy h5py zarr
+# Match the Gmsh version certified for coaxial v3 spacer meshes in CI.
+RUN python3 -m pip install --no-cache-dir numpy 'gmsh==4.15.2' meshio trimesh 'manifold3d>=3,<4' scipy h5py zarr
 RUN curl https://sh.rustup.rs -sSf | bash -s -- -y --default-toolchain nightly
 RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
 

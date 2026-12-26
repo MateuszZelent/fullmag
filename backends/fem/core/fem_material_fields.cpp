@@ -222,6 +222,7 @@ bool validate_material_field_spans(
 }
 
 void initialize_material_plan_fields(Context &ctx, const fullmag_fem_plan_desc &plan) {
+    invalidate_thermal_brown_moments(ctx);
     ctx.material_fields.material = plan.material;
     copy_plan_material_fields(ctx, plan);
 }

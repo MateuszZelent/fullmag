@@ -61,6 +61,17 @@ class WebsiteBuildTest(unittest.TestCase):
                 self.assertEqual((output / "intro-renderer.mjs").read_bytes(), renderer.read_bytes())
                 self.assertIn("European Union", (output / "assets/eu-emblem.svg").read_text())
 
+    def test_homepage_distinguishes_illustration_from_solver_output(self) -> None:
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "site"
+            build(output, CURRENT_DOCS)
+            home = (output / "index.html").read_text(encoding="utf-8")
+            self.assertIn("Illustrative texture · not solver output", home)
+            self.assertIn("8.83 GHz", home)
+            self.assertIn("8.86 GHz", home)
+            self.assertIn("This does not install a solver", home)
+            self.assertIn('href="authors.html#citation"', home)
+
     def test_authors_and_citation_match_the_archived_software(self) -> None:
         with TemporaryDirectory() as directory:
             output = Path(directory) / "site"

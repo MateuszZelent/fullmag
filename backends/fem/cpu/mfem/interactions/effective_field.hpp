@@ -81,7 +81,8 @@ bool compute_effective_fields_for_magnetization(
     PhaseTimings *timings,
     std::string &error,
     uint64_t stage_identity = 0,
-    DemagFieldEvaluation demag_evaluation = DemagFieldEvaluation::FollowRefreshPolicy);
+    DemagFieldEvaluation demag_evaluation = DemagFieldEvaluation::FollowRefreshPolicy,
+    bool incoming = false);
 #endif
 
 } // namespace fullmag::fem

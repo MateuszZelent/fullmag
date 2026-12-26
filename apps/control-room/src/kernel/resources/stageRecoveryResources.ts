@@ -1,10 +1,11 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo } from "react";
 
 import { SIMULATION_STAGE_RECOVERY_PATH } from "../api/apiPaths";
 import type { StageRecoveryResource } from "../api/apiTypes";
 import { useKernel } from "../KernelContext";
+import { errorRetryDelayMs } from "../realtime/communicationPolicy";
 import {
   sessionRequestScopeKey,
   sessionResourceIdentitiesEqual,
@@ -13,7 +14,7 @@ import {
   type SessionResourceIdentity,
 } from "./sessionResourceIdentity";
 import { useSessionStatusSelector } from "./useSessionStatus";
-import { useResource } from "./useResource";
+import { DEFAULT_RESOURCE_RETRYABLE_REASON_CODES, useResource } from "./useResource";
 import type { ResourceResult } from "./resourceTypes";
 
 export interface StageRecoveryResourceState
@@ -55,6 +56,7 @@ export function stageRecoveryResourceRevision(
 export function useStageRecoveryResource(
   currentSessionIdentity: SessionResourceIdentity | null,
   enabled: boolean,
+  failureRevision: string | null = null,
 ): StageRecoveryResourceState {
   const { api, resources } = useKernel();
   const sessionIdentity = enabled ? currentSessionIdentity : null;
@@ -78,6 +80,15 @@ export function useStageRecoveryResource(
     },
     [api, scopeKey],
   );
+  // A writer may cover all fast transport retries. Use the existing resource
+  // budget for this GET only, without retrying commands or stale conflicts.
+  const retryPolicy = useMemo(() => ({
+    deadlineMs: 30_000,
+    maxAttempts: 3,
+    retryAfterMs: errorRetryDelayMs(),
+    retryableReasonCodes: [...DEFAULT_RESOURCE_RETRYABLE_REASON_CODES, "stage_recovery_evidence_unavailable"],
+    keepLoadingWhileRetrying: true,
+  }), []);
   const resource = useResource({
     abortStaleInflight: true,
     enabled: enabled && sessionIdentity !== null,
@@ -85,7 +96,16 @@ export function useStageRecoveryResource(
     notifyOnError: false,
     resourceKey,
     resolveRevision: stageRecoveryResourceRevision,
+    retryPolicy,
   });
+  // A released worker can publish its cause after an early successful GET.
+  // Refresh only on a new failed-stage snapshot, never on a healthy heartbeat.
+  useEffect(() => {
+    if (scopeKey && failureRevision !== null) {
+      resources.invalidate(resourceKey, `stage-recovery-failure:${failureRevision}`);
+    }
+  }, [failureRevision, resourceKey, resources, scopeKey]);
+
   const dataMatches =
     stageRecoveryResourceMatchesIdentity(resource.data, sessionIdentity) &&
     (!resource.data?.notice || resource.data.run_id === activeRunId);

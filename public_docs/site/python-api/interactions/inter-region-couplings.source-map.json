@@ -1,32 +1,32 @@
 {
   "document": {
     "path": "public_docs/site/python-api/interactions/inter-region-couplings.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "15bcdaa1daca8451c7be52b375a597111db46562"
   },
   "backend_matrix": [
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "documented",
-      "reason": "authoring and IR documented; runtime gated by planner capability policy"
+      "status": "partial",
+      "reason": "Constant and uniform table IEC run on certified v3 surface pairs. Region exchange overrides on adjacent FDM cells are unavailable in FEM. Unversioned active rkky is rejected."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "documented",
-      "reason": "authoring and IR documented; runtime gated by planner capability policy"
+      "status": "partial",
+      "reason": "Constant and uniform table IEC run on certified v3 surface pairs. Region exchange overrides on adjacent FDM cells are unavailable in FEM. Unversioned active rkky is rejected."
     },
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "documented",
-      "reason": "authoring, IR, and cross-cell exchange/RKKY documented"
+      "status": "partial",
+      "reason": "Constant and uniform table IEC run on facing multilayer FDM surfaces. Region exchange overrides use adjacent faces in a single layer. Unversioned active rkky is rejected."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "documented",
-      "reason": "authoring, IR, and cross-cell exchange/RKKY documented"
+      "status": "partial",
+      "reason": "Constant and uniform table IEC run on facing multilayer FDM surfaces. Region exchange overrides use adjacent faces in a single layer. Unversioned active rkky is rejected."
     }
   ],
   "equations": [],
@@ -67,6 +67,66 @@
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "class MagnetHandle",
       "responsibility": "magnet.surface(selector) endpoint helper"
+    },
+    {
+      "id": "iec-binding",
+      "path": "crates/fullmag-ir/src/model.rs",
+      "symbol": "IecBindingIR",
+      "responsibility": "Versioned request for a single surface operator and its optional spacer."
+    },
+    {
+      "id": "iec-spacer",
+      "path": "crates/fullmag-plan/src/iec_spacer.rs",
+      "symbol": "resolve",
+      "responsibility": "Checks the nonmagnetic object and physical gap against the facing surfaces."
+    },
+    {
+      "id": "iec-marker",
+      "path": "crates/fullmag-plan/src/mtj.rs",
+      "symbol": "resolve_v3_pair_interface",
+      "responsibility": "Validates magnetic body contacts, marker ownership and orientation."
+    },
+    {
+      "id": "iec-verification",
+      "path": "scripts/run_rkky_qualification.py",
+      "symbol": "main",
+      "responsibility": "Runs the CPU and GPU checks for constant and tabulated coupling."
+    },
+    {
+      "id": "iec-spatial",
+      "path": "crates/fullmag-ir/src/iec_map.rs",
+      "symbol": "IecThicknessMapIR",
+      "responsibility": "Validate the spatial grid and interpolate local thickness."
+    },
+    {
+      "id": "iec-sampling",
+      "path": "crates/fullmag-plan/src/iec_spatial.rs",
+      "symbol": "resolve_spatial",
+      "responsibility": "Sample each overlap or quadrature point and record the coefficient ranges."
+    },
+    {
+      "id": "iec-map-example",
+      "path": "examples/rkky_ru_map.py",
+      "symbol": "ru_map",
+      "responsibility": "Set up a varying Ru spacer in a Py bilayer."
+    },
+    {
+      "id": "iec-table-law",
+      "path": "crates/fullmag-ir/src/iec_table.rs",
+      "symbol": "IecTableIR",
+      "responsibility": "Validate one signed Ru series and resolve both coefficients and their bounds."
+    },
+    {
+      "id": "iec-table-python",
+      "path": "packages/fullmag-py/src/fullmag/model/iec_table.py",
+      "symbol": "snapshot_iec_table",
+      "responsibility": "Copy and check a complete calibration in SI units."
+    },
+    {
+      "id": "iec-table-qualification",
+      "path": "crates/fullmag-runner/tests/rkky_ab/table.rs",
+      "symbol": "suite",
+      "responsibility": "Compare the native energy, field and torque with an independent angular reference."
     }
   ],
   "public_api": {
@@ -124,23 +184,93 @@
       },
       {
         "python": "J1",
-        "type": "float",
-        "default": "required",
+        "type": "float | None",
+        "default": "None",
         "si_unit": "$\\mathrm{J\\,m^{-2}}$",
-        "validation": "finite float",
+        "validation": "Required for constant IEC and for rkky. Omit for a table.",
         "meaning": "bilinear RKKY / interlayer exchange constant",
-        "backend_support": "FEM/FDM CPU/GPU: IR; capability policy resolves runtime",
+        "backend_support": "Constant IEC on eligible FDM and FEM pairs on CPU and GPU",
         "problem_ir": "parameters.j1"
+      },
+      {
+        "python": "law",
+        "type": "dict | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "One iec_table.v1 Ru series. Excludes J1 and J2.",
+        "meaning": "Thickness-dependent bilinear and biquadratic exchange",
+        "backend_support": "Physical Ru spacer in FDM and FEM on CPU and GPU",
+        "problem_ir": "parameters.law"
       },
       {
         "python": "J2",
         "type": "float | None",
         "default": "None",
         "si_unit": "$\\mathrm{J\\,m^{-2}}$",
-        "validation": "finite float when supplied",
+        "validation": "Finite value when supplied",
         "meaning": "biquadratic interlayer exchange constant",
-        "backend_support": "FEM/FDM CPU/GPU: IR; capability policy resolves runtime",
+        "backend_support": "Constant IEC on eligible FDM and FEM pairs on CPU and GPU",
         "problem_ir": "parameters.j2"
+      },
+      {
+        "python": "execution",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Use `\"iec_v1\"` for `rkky` only",
+        "meaning": "Explicitly lower bilinear RKKY to constant IEC with J2 = 0",
+        "backend_support": "FDM and FEM on CPU and GPU with an eligible pair",
+        "problem_ir": "parameters.binding.requested_kind"
+      },
+      {
+        "python": "spacer",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Requires `spacer_material`",
+        "meaning": "Object ID of the nonmagnetic conductor filling the gap",
+        "backend_support": "FDM and FEM on CPU and GPU with an eligible pair",
+        "problem_ir": "parameters.binding.spacer.object_id"
+      },
+      {
+        "python": "spacer_material",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Requires `spacer`",
+        "meaning": "Nonmagnetic material label for the spacer",
+        "backend_support": "FDM and FEM on CPU and GPU with an eligible pair",
+        "problem_ir": "parameters.binding.spacer.material"
+      },
+      {
+        "python": "spacer_thickness_map",
+        "type": "dict | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "Requires law and an explicit Ru spacer. Cover the full active interface.",
+        "meaning": "Local effective thickness in global XY",
+        "backend_support": "Planar FDM and certified FEM on CPU and GPU",
+        "problem_ir": "parameters.binding.spacer.thickness_map"
+      },
+      {
+        "python": "spacer_thickness_m",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "Positive and consistent with the physical gap",
+        "meaning": "Optional nominal spacer thickness in metres",
+        "backend_support": "FDM and FEM on CPU and GPU with an eligible pair",
+        "problem_ir": "parameters.binding.spacer.thickness_m"
+      },
+      {
+        "python": "surface_selector",
+        "type": "object | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "For `interlayer_exchange` with two objects",
+        "meaning": "Select facing surfaces with `auto_facing` or specify the surface endpoints separately",
+        "backend_support": "FDM and FEM on CPU and GPU with an eligible pair",
+        "problem_ir": "source.selector and target.selector"
       },
       {
         "python": "coupling_id",

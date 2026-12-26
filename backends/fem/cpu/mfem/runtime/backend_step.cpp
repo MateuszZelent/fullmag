@@ -383,6 +383,10 @@ int run_backend_step(
     std::string &error)
 {
 #if FULLMAG_HAS_MFEM_STACK
+    if (ctx.base_plan.fe_order == 2u) {
+        error = "P2 magnetization supports PG-BB relaxation and driven frequency response only";
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (!ctx.base_plan.precession_enabled && has_relax_stop_criteria(ctx) &&
         !validate_elementwise_ms_relaxation_support(ctx, error)) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
@@ -409,6 +413,11 @@ int run_backend_step(
                 error = "prescribed FEM SOT envelope event produced a non-positive trial step";
                 return FULLMAG_FEM_ERR_INTERNAL;
             }
+        }
+        // An earlier source event is not the physical stage end. Only the
+        // caller's original terminal interval may use the short RK45 exception.
+        if (attempt_dt < active_dt) {
+            ctx.adaptive_dt.bounded_rk45_stage_end = false;
         }
         bool energy_rejected = false;
         const int status = run_backend_step_attempt(
@@ -487,6 +496,10 @@ int run_backend_relaxation_step(
 {
 #if FULLMAG_HAS_MFEM_STACK
     error.clear();
+    if (ctx.base_plan.fe_order == 2u && algorithm != FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB) {
+        error = "P2 magnetization requires projected-gradient BB relaxation";
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (ctx.llb.enabled) {
         error = "direct spherical relaxation (PGBB/NLCG/TPI) is unsupported when Brillouin-Landau LLB is enabled; integrate damped R^3 LLB dynamics instead";
         return FULLMAG_FEM_ERR_UNAVAILABLE;

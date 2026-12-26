@@ -4413,6 +4413,40 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v15(
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 
+/* Nonperiodic production CPU P1 only, without DMI. Both arrays are borrowed
+ * for this call and have node_count entries in compact magnetic node order.
+ * Exchange edge stiffness is the signed off-diagonal K_A,ij [J]. Row scales
+ * are 2/(mu0 Ms_i V_i), and the longitudinal shift is m0 dot
+ * (H_ex0 + H_demag0 + H_ani0) [A/m]. The Zeeman block handles H_ext. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_p1_cpu_v1(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
+/* Open CPU P1/P2. Same borrowed rows as v1, with physical normalization
+ * also required when exchange is disabled. Pass b = -gamma0 T^T(m0 x h)
+ * in the drive arrays, sum_i w_i |h_i|^2 [A^2 m] on the magnetic domain
+ * (including longitudinal components), and the source phase [rad].
+ * The phase convention is exp(+i omega t). */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_open_cpu_v2(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    const double *exchange_row_scale,
+    const double *internal_longitudinal_a_per_m,
+    uint64_t row_count,
+    double field_norm_sq_a2_m,
+    double excitation_phase_rad,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
 FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     fullmag_fem_frequency_domain_solve_result *out_result
@@ -4610,6 +4644,11 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_thermal_v1(
     uint64_t thermal_seed
 );
 
+/* Bind the first thermal interval of a continuing trajectory before stepping.
+ * Local step and physical clocks remain unchanged. */
+FULLMAG_FEM_API int fullmag_fem_backend_set_thermal_interval_offset_v1(
+    fullmag_fem_backend *handle, uint64_t interval_offset);
+
 /* In-place integrator switch on FEM GPU & FEM CPU without rebuilding operators
  * or reallocating GPU stage buffers. Always permits FULLMAG_FEM_INTEGRATOR_HEUN
  * or any integrator fitting within the pre-allocated RK stage workspace. */
@@ -4668,6 +4707,14 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_stage_transport_callback_v1(
     const fullmag_fem_stage_transport_callback_v1 *callback);
 
 FULLMAG_FEM_API int fullmag_fem_backend_step(
+    fullmag_fem_backend *handle,
+    double dt_seconds,
+    fullmag_fem_step_stats *out_stats
+);
+
+/* A single RK45 attempt bounded by the physical stage end. The interval must
+ * be positive and shorter than dt_min. A rejected attempt restores state. */
+FULLMAG_FEM_API int fullmag_fem_backend_step_bounded_rk45_stage_end(
     fullmag_fem_backend *handle,
     double dt_seconds,
     fullmag_fem_step_stats *out_stats
@@ -4940,6 +4987,17 @@ FULLMAG_FEM_API int fullmag_fem_backend_current_time(
 FULLMAG_FEM_API int fullmag_fem_backend_snapshot_stats(
     fullmag_fem_backend *handle,
     fullmag_fem_step_stats *out_stats
+);
+
+/* Observe CPU stages with reciprocal transport and/or Oersted callbacks.
+ * Supply one independent evaluator for each installed source, NULL otherwise.
+ * These evaluators borrow their user_data only until this call returns. Their
+ * attempt hooks are never invoked. No time, history or stream index advances. */
+FULLMAG_FEM_API int fullmag_fem_backend_snapshot_stats_with_sources_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_step_stats *out_stats,
+    const fullmag_fem_stage_transport_callback_v1 *transport,
+    const fullmag_fem_stage_oersted_callback_v1 *oersted
 );
 
 /* Evaluate the prescribed initial magnetic state without integration. A
@@ -6156,6 +6214,18 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_piezo_v1(
     double *out_strain,
     double *out_stress,
     uint64_t tensor_capacity);
+
+/* Compact magnetic control DOFs in ascending MFEM order. The sink borrows
+ * the complete symmetric CSR and positive volume weights for one call only. */
+typedef int (*fullmag_fem_rf_rows_sink_v1)(
+    void *user_data, uint64_t n, const double *volume_m3,
+    const int32_t *offsets, const int32_t *columns, const double *stiffness_j,
+    uint64_t nnz);
+FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v1(
+    const fullmag_fem_mesh_desc *mesh, double exchange_j_per_m,
+    const uint64_t *compact_to_full, uint64_t compact_count, uint64_t full_count,
+    fullmag_fem_rf_rows_sink_v1 sink, void *user_data,
+    char *error_buffer, size_t error_buffer_len);
 
 FULLMAG_FEM_API int fullmag_fem_compute_p2_tet4_edge_dofs(
     const fullmag_fem_mesh_desc *mesh,

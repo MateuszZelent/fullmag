@@ -3072,7 +3072,7 @@ fn raw_scene_survives_projection(raw: &Value, projected: &Value) -> bool {
                 ["study", "stages", "*", "max_steps"] =>
                     text.trim().parse::<u64>().ok().zip(number.as_u64())
                         .is_some_and(|(a,b)| a == b),
-                ["study", "stages", "*", "torque_tolerance"] =>
+                ["study", "stages", "*", "torque_tolerance" | "until_seconds" | "fixed_timestep" | "energy_tolerance"] =>
                     text.trim().parse::<f64>().ok().filter(|value| value.is_finite())
                         .zip(number.as_f64()).is_some_and(|(a,b)| a == b),
                 _ => false,
@@ -3118,12 +3118,17 @@ fn known_omitted_scene_default(path: &[&str], value: &Value) -> bool {
             || (empty_object && matches!(*field, "region_overrides" | "visualization_hint")),
         ["magnetization_assets", "*"] => value.is_null() && matches!(*field,
             "dataset" | "preset_kind" | "preset_params" | "preset_version"
-            | "sample_index" | "seed" | "source_format" | "source_path" | "ui_label"),
+            | "sample_index" | "seed" | "source_format" | "source_path" | "ui_label" | "value"),
+        ["study", "fdm"] => value.is_null() && matches!(*field,
+            "boundary_correction" | "boundary_delta_min" | "boundary_phi_floor"
+            | "demag" | "per_magnet" | "projection_policy"),
         ["materials", "*", "properties"] => value.is_null()
             && matches!(*field, "A_perp" | "Tc" | "Dbulk" | "Dind" | "Ku1" | "Ku2" | "Kc1" | "Kc2" | "Kc3"),
         ["objects", "*", "physics_stack", "*"] => value.is_null() && *field == "params",
-        ["study", "stages", "*"] => value.as_str() == Some("")
-            && matches!(*field, "energy_tolerance" | "until_seconds"),
+        ["study", "stages", "*"] => (value.as_str() == Some("")
+            && matches!(*field, "energy_tolerance" | "until_seconds" | "torque_tolerance"
+                | "fixed_timestep" | "max_steps"))
+            || (*field == "adaptive_timestep" && value.is_null()),
         ["study"] => (value.is_null() && matches!(*field,
             "backend" | "requested_cpu_threads" | "fem_demag_solver_policy" | "fem_bb_preconditioner"
             | "fem_demag_accuracy_contract" | "demag_realization"
@@ -3279,6 +3284,22 @@ mod authoring_open_tests {
     }
 
     #[test]
+    fn fege_tutorial_opens_all_stages_without_executing_embedded_python() {
+        let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../../public_docs/site/_static/tutorials/skyrmion-fege/fege-pulse.fms"));
+        let mut application = ProjectApplication::new(FileProjectRepository::new());
+        let opened = application.open(ProjectSource::Bytes {
+            display_name: "fege-pulse.fms".into(), bytes: bytes.to_vec(),
+        }).unwrap();
+        let scene = opened_authoring_scene(&application, &opened.view).unwrap();
+        assert_eq!(scene["study"]["stages"].as_array().unwrap().len(), 6);
+        assert_eq!(scene["study"]["requested_device"], "gpu");
+        let raw = json!({"study":{"stages":[{"fixed_timestep":"5e-13"}]}});
+        assert!(!raw_scene_survives_projection(&raw, &json!({"study":{"stages":[{"fixed_timestep":1e-12}]}})));
+        assert!(!raw_scene_survives_projection(&raw, &json!({"study":{"stages":[{}]}})));
+    }
+
+    #[test]
     fn authoring_projection_uses_owner_parsed_archive_without_changing_source() {
         let (application,view) = opened(provenance());
         let before=application.current_document().unwrap().clone();
@@ -3288,6 +3309,33 @@ mod authoring_open_tests {
         assert_eq!(application.current_document().unwrap(),&before);
         assert_eq!(view.project_id,before.definition.project_id);
         assert_eq!(view.revision,before.definition.revision);
+    }
+
+    #[test]
+    fn woodpile_uniform_texture_allows_an_empty_vector_placeholder_only() {
+        let raw = json!({
+            "version":"scene.v2", "revision":3,
+            "magnetization_assets":[{
+                "id":"mag:Ni", "name":"Ni magnetization", "kind":"preset_texture",
+                "preset_kind":"uniform", "preset_version":2,
+                "preset_params":{"direction":[1.0,0.0,0.0]}, "value":null
+            }]
+        });
+        let typed: SceneDocument = serde_json::from_value(raw.clone()).unwrap();
+        let projected = authoring_scene_wire_projection(&raw, &typed).unwrap();
+        assert!(raw_scene_survives_projection(&raw, &projected));
+        let mut missing = projected.clone();
+        let asset = missing["magnetization_assets"][0].as_object_mut().unwrap();
+        asset.remove("value");
+        assert!(raw_scene_survives_projection(&raw, &missing));
+        for value in [json!([1.,0.,0.]), json!([]), json!("")] {
+            let mut changed = raw.clone();
+            changed["magnetization_assets"][0]["value"] = value;
+            assert!(!raw_scene_survives_projection(&changed, &missing));
+        }
+        let mut other = raw.clone();
+        other["magnetization_assets"][0]["future"] = Value::Null;
+        assert!(!raw_scene_survives_projection(&other, &missing));
     }
 
     #[test]

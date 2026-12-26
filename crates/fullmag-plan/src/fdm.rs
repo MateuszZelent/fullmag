@@ -2917,6 +2917,7 @@ pub(crate) fn plan_fdm(
         .temperature
         .filter(|temperature| *temperature > 0.0)
         .map(|_| ThermalSeedConfig {
+            runtime_stream: None,
             policy: SeedPolicy::SystemEntropy,
             seed: None,
         });
@@ -3008,6 +3009,7 @@ pub(crate) fn plan_fdm(
                     );
                 }
                 thermal_seed_config = Some(ThermalSeedConfig {
+                    runtime_stream: None,
                     policy: if seed.is_some() {
                         SeedPolicy::Fixed
                     } else {
@@ -3090,17 +3092,6 @@ pub(crate) fn plan_fdm(
     if has_rotated_interfacial_dmi && (has_bulk_dmi || has_interfacial_dmi) {
         errors.push(
             "RotatedInterfacialDmi cannot be combined with InterfacialDmi or BulkDmi until independent native field and energy channels are implemented"
-                .to_string(),
-        );
-    }
-    let bulk_dmi_is_fully_periodic = problem.pbc.as_ref().is_some_and(|pbc| {
-        pbc.axes
-            .iter()
-            .all(|axis| matches!(axis, AxisBoundary::Periodic))
-    });
-    if has_bulk_dmi && !bulk_dmi_is_fully_periodic {
-        errors.push(
-            "BulkDmi requires a natural exchange+DMI free-surface boundary condition; the current executable FDM lanes do not implement it. Use periodic axes on all three dimensions or remove BulkDmi."
                 .to_string(),
         );
     }
@@ -4136,6 +4127,7 @@ pub(crate) fn plan_fdm(
             "WrinkleShell (thickness={:.3e}) voxelized to {}x{}x{} grid, {}/{} active cells",
             thickness, grid_cells[0], grid_cells[1], grid_cells[2], active_count, n_cells
         ),
+        GeometryShape::Woodpile(_) => "Woodpile requires FEM and cannot supply an FDM grid".into(),
         GeometryShape::Imported { format, .. } => format!(
             "Imported geometry ({format}) used precomputed FDM grid asset: {}x{}x{} cells, {}/{} active cells",
             grid_cells[0], grid_cells[1], grid_cells[2], active_count, n_cells
@@ -4379,6 +4371,32 @@ pub(crate) fn plan_fdm(
         projection_policy
     };
     let vdw_exchange_active = exchange_stiffness_perp.is_some() || a_perp_field_opt.is_some();
+    // The free-face bulk curl and exchange use the same missing bonds
+    // (physics note 0710, FDM free faces). Check the resolved material and mask.
+    if has_bulk_dmi && has_open_magnetic_boundary {
+        let uniform_exchange = enable_exchange
+            && material.exchange_stiffness.is_finite()
+            && material.exchange_stiffness > 0.0
+            && aex_field_opt.is_none()
+            && exchange_face_x_plus.is_none()
+            && !vdw_exchange_active;
+        let full_grid = !allow_zero_ms
+            && active_mask
+                .as_ref()
+                .is_none_or(|mask| mask.iter().all(|&active| active))
+            && boundary_correction.is_none_or(|mode| mode == "none");
+        if !uniform_exchange
+            || !full_grid
+            || problem.backend_policy.execution_precision != ExecutionPrecision::Double
+        {
+            return Err(PlanError {
+                reasons: vec![
+                    "BulkDmi with free faces requires double precision, positive uniform isotropic Exchange and a fully magnetic single grid without subcell correction"
+                        .to_string(),
+                ],
+            });
+        }
+    }
     if (vdw_exchange_active || allow_zero_ms || dind_cell_values_opt.is_some())
         && problem.backend_policy.execution_precision != ExecutionPrecision::Double
     {
@@ -5518,13 +5536,24 @@ fn fdm_multilayer_projected_bb_geometry_error(plan: &FdmMultilayerPlanIR) -> Opt
                 .to_string(),
         );
     }
-    if !algorithm_ok || !plan.enable_demag || plan.mode != "three_d"
-        || plan.planner_summary.resolved_mode != "three_d"
+    // In a two-film IEC calculation the native engines evaluate the same
+    // conservative surface gradient even when there is no demag operator.
+    // Permit only a one-to-one open grid and a single resolved interface.
+    let isolated_iec = !plan.enable_demag
+        && identity
+        && plan.layers.len() == 2
+        && plan.interlayer_couplings.len() == 1
+        && !plan.periodicity.as_ref().is_some_and(|p| p.has_any_periodic())
+        && matches!(plan.mode.as_str(), "two_d_stack" | "three_d")
+        && plan.planner_summary.resolved_mode == plan.mode;
+    let coupled_3d = plan.enable_demag && plan.mode == "three_d"
+        && plan.planner_summary.resolved_mode == "three_d";
+    if !algorithm_ok || !(coupled_3d || isolated_iec)
         || plan.precision != fullmag_ir::ExecutionPrecision::Double
         || plan.frozen_spins.is_some() || !geometry || !common || !uniform_ms || !masks_ok
         || !fdm_multilayer_cuda_containment_reason_codes(plan.enable_demag, &plan.mode, &plan.layers).is_empty()
     {
-        Some("fdm_multilayer_projected_gradient_bb_contract: PG-BB requires three_d FP64 coupled demag, equal native/convolution cell sizes, identity or centered aligned native grids, uniform Ms within each object, and no frozen spins; no device/precision/LLG fallback".into())
+        Some("fdm_multilayer_projected_gradient_bb_contract: PG-BB requires FP64 with three_d coupled demag or an isolated pair on identical open IEC grids, equal native/convolution cell sizes, identity or centered aligned native grids, uniform Ms within each object, and no frozen spins; no device/precision/LLG fallback".into())
     } else { None }
 }
 
@@ -5807,10 +5836,7 @@ pub(crate) fn plan_fdm_multilayer(
     if problem.couplings.iter().any(|coupling| {
         coupling.enabled
             && !(coupling.kind == fullmag_ir::CouplingKindIR::InterlayerExchange
-                && matches!(
-                    coupling.parameters,
-                    fullmag_ir::CouplingParametersIR::InterlayerExchange { .. }
-                ))
+                && coupling.parameters.is_iec())
     }) {
         errors.push(
             "active non-interlayer_exchange coupling is not executable in the current multilayer FDM path; planner refuses to emit a partial plan without the runner coupling realization"
@@ -5969,6 +5995,7 @@ pub(crate) fn plan_fdm_multilayer(
                     );
                 }
                 thermal_seed_config = Some(ThermalSeedConfig {
+                    runtime_stream: None,
                     policy: if seed.is_some() {
                         SeedPolicy::Fixed
                     } else {
@@ -5981,6 +6008,7 @@ pub(crate) fn plan_fdm_multilayer(
     }
     if thermal_temperature.is_some_and(|t| t > 0.0) && thermal_seed_config.is_none() {
         thermal_seed_config = Some(ThermalSeedConfig {
+            runtime_stream: None,
             policy: SeedPolicy::SystemEntropy,
             seed: None,
         });

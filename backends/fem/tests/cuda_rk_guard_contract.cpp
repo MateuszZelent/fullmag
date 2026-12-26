@@ -8,6 +8,7 @@
 #include "gpu/cuda/integrators/llg/llg_rhs_kernels.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_transaction_device.hpp"
 #include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
+#include "gpu/cuda/integrators/rk/rk_attempt_control_state.hpp"
 #include "gpu/cuda/integrators/rk/rk_workspace_memory.hpp"
 #include "gpu/cuda/runtime/gpu_state_runtime.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
@@ -430,15 +431,24 @@ void rk_workspace_allocates_only_minimal_transaction_journal()
             error),
         error.c_str());
     constexpr uint64_t component_field_count = stage_count + 5u;
+    // The pinned mirror lives on the host. Only the device packet counts as VRAM.
+    constexpr uint64_t packet_bytes = sizeof(fullmag::fem::GpuRkAttemptControlPacket);
+    static_assert(packet_bytes == 48u);
     constexpr uint64_t expected_bytes =
-        component_field_count * 3u * node_count * sizeof(double);
+        component_field_count * 3u * node_count * sizeof(double) + packet_bytes;
     check(device_bytes == expected_bytes,
-          "GPU RK workspace VRAM must include only scratch, stages, m, and k0 journal fields");
+          "GPU RK workspace VRAM must include scratch, stages, m and k0 journals, and one device control packet");
+    check(rk.attempt_control.device != nullptr &&
+              rk.attempt_control.host_pinned != nullptr && rk.attempt_control.host_pinned_owned,
+          "GPU RK workspace must own a device control packet and its pinned host mirror");
     check(rk.transaction_m.x != nullptr && rk.transaction_k0.x != nullptr,
           "minimal GPU RK transaction journal must allocate m and k0 storage");
     fullmag::fem::gpu_rk_workspace_free(rk);
     check(rk.transaction_m.x == nullptr && rk.transaction_k0.x == nullptr,
           "minimal GPU RK transaction journal must release its storage");
+    check(rk.attempt_control.device == nullptr &&
+              rk.attempt_control.host_pinned == nullptr && !rk.attempt_control.host_pinned_owned,
+          "GPU RK workspace must release both control packets");
 }
 
 void committed_transaction_and_external_upload_update_observable_validity()

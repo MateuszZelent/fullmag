@@ -1397,6 +1397,22 @@ fn verify_call_callee_matches_binding(
     let callee = compact_dotted_text(func, ctx.parse_src);
     let leaf = callee.rsplit('.').next().unwrap_or("");
     let first_seg = binding.field_path.split('.').next().unwrap_or("");
+    if let Some((expected_id, _)) = binding.field_path.strip_prefix("local_rule.")
+        .and_then(|suffix| suffix.rsplit_once('.'))
+    {
+        let actual_id = crate::provenance_join::extract_call_string_kwarg(
+            call_node, ctx.parse_src, &["id"],
+        );
+        if leaf != "local_rule" || actual_id.as_deref() != Some(expected_id) {
+            return Err(format!("Rebase target drift: local mesh rule '{expected_id}' changed"));
+        }
+        if func.child_by_field_name("object").is_some_and(|node| node.kind() == "call") {
+            let owner = crate::provenance_join::local_rule_owner(call_node, ctx.parse_src);
+            if owner.is_none() || owner != binding.entity_id {
+                return Err("Rebase target drift: local mesh rule owner changed".into());
+            }
+        }
+    }
     let expected_leaf = binding
         .field_path
         .rsplit('.')
@@ -1493,6 +1509,7 @@ fn verify_call_callee_matches_binding(
                 | "Cone"
                 | "Torus"
                 | "ArchWaveguide"
+                | "Woodpile"
                 | "PolygonPrism"
                 | "geometry"
                 | "geometry_object"
@@ -1534,6 +1551,7 @@ fn verify_call_callee_matches_binding(
             leaf,
             "mesh"
                 | "size_field"
+                | "local_rule"
                 | "object_core_relaxation"
                 | "build_domain_mesh"
                 | "FDM"
@@ -1563,6 +1581,8 @@ fn verify_call_callee_matches_binding(
                 | "SaveScalar"
                 | "add_planar"
                 | "add_planar_monitor"
+                | "add_textures"
+                | "add_texture_monitor"
         ),
         "coupling" | "couplings" | "couplings_boundaries" => matches!(
             leaf,

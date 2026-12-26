@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fullmag_ir::{
     BackendPlanIR, BackendTarget, BdmmInterfaceIR, BlochBasisIR, CouplingEndpointIR,
-    CouplingKindIR, CouplingParametersIR, EigenDampingPolicyIR, EigenOperatorIR,
+    CouplingKindIR, EigenDampingPolicyIR, EigenOperatorIR,
     EquilibriumSourceIR, ExecutionPlanIR, ExecutionPrecision, FdmDemagPeriodicityIR,
     FdmEigenPlanIR, FdmGridCertificateIR, FdmMaterialIR, FdmPlanIR, FdmRegionLegendEntryIR,
     GridDimensions, KSamplingIR, OutputIR, OutputPlanIR, ProblemIR, ProvenancePlanIR,
@@ -213,6 +213,9 @@ fn flatten_stack(
     for coupling in &stack.interlayer_couplings {
         let lo = coupling.lower_layer_index as usize;
         let hi = coupling.upper_layer_index as usize;
+        if !coupling.local_samples.is_empty() {
+            return Err(unsupported("BDMM requires laterally uniform IEC"));
+        }
         if !adjacent.contains(&(lo, hi))
             || !coupling.j1_j_per_m2.is_finite()
             || !coupling.j2_j_per_m2.is_finite()
@@ -552,10 +555,7 @@ pub(crate) fn plan_fdm_bdmm(
         || problem.couplings.iter().any(|c| {
             c.enabled
                 && !(c.kind == CouplingKindIR::InterlayerExchange
-                    && matches!(
-                        c.parameters,
-                        CouplingParametersIR::InterlayerExchange { .. }
-                    )
+                    && c.parameters.is_iec()
                     && matches!((&c.source, &c.target),
                     (CouplingEndpointIR::Surface { selector: a, .. },
                      CouplingEndpointIR::Surface { selector: b, .. })

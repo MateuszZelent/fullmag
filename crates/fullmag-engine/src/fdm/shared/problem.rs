@@ -877,6 +877,40 @@ impl ExchangeLlgProblem {
         Ok(dt)
     }
 
+    /// There is no representable intermediate time between adjacent floats.
+    /// A shorter retry cannot commit the full event's timestamp.
+    pub(crate) fn check_event_clock(&self, start: f64, dt: f64) -> Result<()> {
+        if let Some(edge) = self.next_mechanical_event_s {
+            if edge.is_finite() && start.next_up() == edge && dt < edge - start {
+                return Err(EngineError::with_code(
+                    EngineErrorCode::InvalidTimestep,
+                    "attempt shorter than the last representable interval to a physical event",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_step_bounds(&self, dt: f64, policy: StepEndpointPolicy) -> Result<()> {
+        if self.temperature > 0.0 && self.thermal_step() == u64::MAX {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidInput,
+                "thermal_interval_exhausted",
+            ));
+        }
+        if policy == StepEndpointPolicy::Ordinary
+            && self.dynamics.integrator == TimeIntegrator::RK23
+            && self.dynamics.adaptive_enabled
+            && dt < self.dynamics.adaptive.dt_min
+        {
+            return Err(EngineError::with_code(
+                EngineErrorCode::InvalidTimestep,
+                "adaptive RK23 interval is shorter than dt_min; cannot reach the requested boundary without exceeding it",
+            ));
+        }
+        Ok(())
+    }
+
     fn step_with_buffers_evaluation_policy(
         &self,
         state: &mut ExchangeLlgState,
@@ -893,6 +927,8 @@ impl ExchangeLlgProblem {
                 "dt must be finite and positive",
             ));
         }
+        self.check_step_bounds(dt, endpoint_policy)?;
+        self.check_event_clock(state.time_seconds, dt)?;
         bufs.select_layout(if self.soa_fast_path_supported() {
             FdmCpuStateLayout::Soa
         } else {
@@ -1024,6 +1060,8 @@ impl ExchangeLlgProblem {
                 "dt must be finite and positive",
             ));
         }
+        self.check_step_bounds(dt, endpoint_policy)?;
+        self.check_event_clock(state.time_seconds, dt)?;
         if !self.soa_fast_path_supported() {
             let reason = self
                 .soa_fast_path_rejection_reason()

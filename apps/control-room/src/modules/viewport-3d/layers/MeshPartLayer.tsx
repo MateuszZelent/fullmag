@@ -930,7 +930,8 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     <group
       visible={renderVisible}
       onPointerDown={handlePointerDown}
-      userData={{ viewportSemanticPickPriority: VIEWPORT_3D_PICK_PRIORITY.meshPart }}
+      userData={{ viewportSemanticPickPriority: VIEWPORT_3D_PICK_PRIORITY.meshPart,
+        meshRuleSurfaceOwner: part.object_id }}
     >
       {(modalSurfaceActive || renderPlan.surface.visible) && geometry ? (
         <>

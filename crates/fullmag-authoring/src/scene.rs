@@ -1540,6 +1540,9 @@ pub struct SceneStudyState {
     pub fem_demag_solver_policy: Option<fullmag_ir::FemLinearSolverPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_bb_preconditioner: Option<fullmag_ir::FemGpuBbPreconditionerIR>,
+    /// Omission retains legacy P1. Explicit values round-trip through the script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_magnetization_order: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_demag_accuracy_contract: Option<fullmag_ir::FemDemagAccuracyContractIR>,
     #[serde(default = "default_true")]
@@ -1604,6 +1607,18 @@ pub struct SceneStudyState {
     /// with the scene for initial viewport defaults and is not solver input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visualization_hint: Option<Value>,
+}
+
+impl SceneStudyState {
+    /// Keep mesh defaults separate from pairs implied by physical PBC. The
+    /// latter must follow subsequent edits of the axes in a loaded scene.
+    pub fn authored_shared_domain_mesh(&self) -> ScriptBuilderMeshState {
+        let mut mesh = self.shared_domain_mesh.clone();
+        if mesh.periodic_pair_ids.is_empty() {
+            mesh.periodic_pair_ids.clone_from(&self.mesh_defaults.periodic_pair_ids);
+        }
+        mesh
+    }
 }
 
 /// An authored native archive relative to the scene's asset root.
@@ -1898,6 +1913,9 @@ pub struct SceneEditorState {
     pub active_visualization_preset_ref: Option<VisualizationPresetRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_transform_scope: Option<String>,
+    /// Portable presentation preferences. Never interpreted as solver inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_ui: Option<BTreeMap<String, Value>>,
 }
 
 impl Default for SceneEditorState {
@@ -1915,6 +1933,7 @@ impl Default for SceneEditorState {
             visualization_presets: Vec::new(),
             active_visualization_preset_ref: None,
             active_transform_scope: None,
+            workspace_ui: None,
         }
     }
 }
@@ -2150,6 +2169,7 @@ fn default_mesh() -> ScriptBuilderMeshState {
         adaptive_max_passes: 5,
         adaptive_error_tolerance: String::new(),
         order: None,
+        periodic_pair_ids: Vec::new(),
         domain_mesh_mode: None,
         domain_mesh_source: None,
         domain_region_markers: None,
@@ -2566,8 +2586,12 @@ pub enum SceneCouplingEndpoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SceneCouplingParameters {
+    InterlayerExchangeTable {
+        binding: fullmag_ir::IecBindingIR,
+        law: Box<fullmag_ir::IecTableIR>,
+    },
     Exchange {
         mode: SceneExchangeCouplingMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2582,6 +2606,8 @@ pub enum SceneCouplingParameters {
     InterlayerExchange {
         #[serde(alias = "J1")]
         j1: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<fullmag_ir::IecBindingIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         j2: Option<f64>,
     },

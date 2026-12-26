@@ -138,6 +138,12 @@ bool configure_tier2_spin_transport(
     std::string &error,
     int *error_code_out = nullptr);
 
+// Copy CPU solver state for an observation without modifying the live session.
+bool clone_tier2_spin_transport_for_snapshot(
+    const Tier2SpinTransportRuntimeState &source,
+    Tier2SpinTransportRuntimeState &snapshot,
+    std::string &error);
+
 bool evaluate_tier2_spin_transport_stage(
     Context &ctx,
     const std::vector<double> &m_xyz,
