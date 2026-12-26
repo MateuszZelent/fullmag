@@ -7,6 +7,7 @@
 #include "cpu/mfem/interactions/exchange_operator.hpp"
 
 #include "context.hpp"
+#include "core/fem_mesh.hpp"
 #include "cpu/mfem/interactions/exchange_legacy_gpu_upload.hpp"
 #include "cpu/mfem/interactions/exchange_mass_projection.hpp"
 #include "cpu/mfem/runtime/curved_tet_quadrature.hpp"
@@ -554,6 +555,36 @@ bool initialize_exchange_operator_mfem(
         }
         if (!verify_mfem_magnetization_ordering(ctx.mesh, fes, ctx.base_plan.fe_order, error)) {
             return false;
+        }
+        auto &runtime = ctx.material_fields.runtime;
+        if (ctx.base_plan.fe_order == 2u &&
+            (runtime || !ctx.material_fields.A_element_field.empty() ||
+             !ctx.material_fields.Ms_element_field.empty())) {
+            if (!runtime || ctx.exchange.mfem.use_consistent_mass ||
+                ctx.material_fields.has_exchange_stiffness_perp ||
+                !ctx.material_fields.A_perp_field.empty()) {
+                error = "Mapped cellwise P2 exchange requires a scalar adapter and lumped mass";
+                return false;
+            }
+            // The canonical CAD edge table and MFEM do not promise the same
+            // ordering. Bind only after verifying the actual positive space.
+            std::vector<uint32_t> controls(mesh.GetNEdges(), 0);
+            mfem::Array<int> endpoints, dofs;
+            for (int e = 0; e < mesh.GetNEdges(); ++e) {
+                mesh.GetEdgeVertices(e, endpoints);
+                fes.GetEdgeInteriorDofs(e, dofs);
+                if (endpoints.Size() != 2 || dofs.Size() != 1 || dofs[0] < 0) {
+                    error = "Invalid MFEM material edge topology";
+                    return false;
+                }
+                const auto row = geometry_edge_index(ctx.mesh, endpoints[0], endpoints[1]);
+                if (row >= controls.size() || controls[row] != 0u) {
+                    error = "Missing or duplicate edge in the material control map";
+                    return false;
+                }
+                controls[row] = static_cast<uint32_t>(dofs[0]);
+            }
+            if (!runtime->bind_bernstein_moments(ctx.mesh, controls, error)) return false;
         }
     }
     const bool use_device = mfem::Device::IsEnabled();

@@ -57,7 +57,7 @@ pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
 
 // A conductor can have a positive canonical marker and even share every
 // vertex with magnetic cells. Select elements before compacting controls.
-fn magnetic_markers(plan: &Plan) -> Option<std::borrow::Cow<'_, [u32]>> {
+pub(super) fn magnetic_markers(plan: &Plan) -> Option<std::borrow::Cow<'_, [u32]>> {
     use fullmag_ir::{FemMeshPartRole, FemMeshPartSelector as Selector};
     use std::borrow::Cow;
     let markers = &plan.mesh.element_markers;
@@ -102,7 +102,7 @@ fn magnetic_markers(plan: &Plan) -> Option<std::borrow::Cow<'_, [u32]>> {
         .collect()))
 }
 
-pub(super) fn active(plan: &Plan) -> Option<Vec<usize>> {
+pub(super) fn validated_space(plan: &Plan) -> Option<crate::native_fem::P2MagnetizationSpace> {
     let markers = magnetic_markers(plan)?;
     let mut space = crate::native_fem::p2_magnetization_space(&plan.mesh).ok()?;
     if let std::borrow::Cow::Owned(selected) = markers {
@@ -118,6 +118,11 @@ pub(super) fn active(plan: &Plan) -> Option<Vec<usize>> {
         }
     }
     space.validate_state(&plan.equilibrium_magnetization).ok()?;
+    Some(space)
+}
+
+pub(super) fn active(plan: &Plan) -> Option<Vec<usize>> {
+    let space = validated_space(plan)?;
     let ids: Vec<_> = space.active.iter().enumerate()
         .filter_map(|(i, &enabled)| enabled.then_some(i)).collect();
     if ids.is_empty() || !plan.magnetic_response_nodes().eq(ids.iter().copied()) {
@@ -127,7 +132,7 @@ pub(super) fn active(plan: &Plan) -> Option<Vec<usize>> {
 }
 
 #[cfg(feature = "fem-gpu")]
-mod native {
+pub(super) mod native {
     use super::Plan;
     use crate::frequency_response::{
         NativeDrivenFrequencyResponseExchangeEdge as Edge, open_p1::Rows,
@@ -137,7 +142,9 @@ mod native {
 
     struct Output {
         count: usize,
-        ms: f64,
+        // v2 has a uniform Ms. v3 must deliver a separate moment array.
+        ms: Option<f64>,
+        moments: Vec<f64>,
         scales: Vec<f64>,
         volumes: Vec<f64>,
         edges: Vec<Edge>,
@@ -147,6 +154,7 @@ mod native {
         fn from_csr(
             &mut self,
             volume: &[f64],
+            moments: Option<&[f64]>,
             offsets: &[i32],
             columns: &[i32],
             entries: &[f64],
@@ -158,7 +166,12 @@ mod native {
             self.edges.try_reserve(entries.len()/2).ok()?;
             for i in 0..n {
                 let w = volume[i];
-                let scale = 2. / (4.0e-7 * std::f64::consts::PI * self.ms * w);
+                let mu0 = 4.0e-7 * std::f64::consts::PI;
+                let scale = match (self.ms, moments) {
+                    (Some(ms), None) => 2. / (mu0 * ms * w),
+                    (None, Some(m)) if m[i].is_finite() && m[i] > 0. => 2. / (mu0 * m[i]),
+                    _ => return None,
+                };
                 if !w.is_finite() || w <= 0. || !scale.is_finite() || scale <= 0. {
                     return None;
                 }
@@ -178,7 +191,12 @@ mod native {
                     }
                 }
             }
+            self.volumes.try_reserve_exact(n).ok()?;
             self.volumes.extend_from_slice(volume);
+            if let Some(m) = moments {
+                self.moments.try_reserve_exact(n).ok()?;
+                self.moments.extend_from_slice(m);
+            }
             Some(())
         }
     }
@@ -189,25 +207,158 @@ mod native {
         data: *mut c_void, n: u64, volumes: *const f64, offsets: *const i32,
         columns: *const i32, entries: *const f64, nnz: u64,
     ) -> i32 {
+        // SAFETY: v2 provides no moment array and sets an explicit uniform Ms.
+        unsafe { receive_rows(data, n, volumes, std::ptr::null(), offsets, columns, entries, nnz) }
+    }
+
+    unsafe extern "C" fn receive_rows(
+        data: *mut c_void,
+        n: u64,
+        volumes: *const f64,
+        moments: *const f64,
+        offsets: *const i32,
+        columns: *const i32,
+        entries: *const f64,
+        nnz: u64,
+    ) -> i32 {
+        // Limit the byte size too, including the n+1 offsets on 32-bit hosts.
+        let max_doubles = (isize::MAX as usize / std::mem::size_of::<f64>()) as u64;
         if data.is_null() || volumes.is_null() || offsets.is_null()
+            || n > max_doubles || nnz > max_doubles
             || columns.is_null() || entries.is_null() || n == 0 || nnz == 0
             || n > i32::MAX as u64 || nnz > i32::MAX as u64
         {
             return -1;
         }
         let output = unsafe { &mut *data.cast::<Output>() };
-        if n != output.count as u64 {
+        if n != output.count as u64 || output.ms.is_some() != moments.is_null() {
             return -1;
         }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             output.from_csr(
                 std::slice::from_raw_parts(volumes, n as usize),
+                if moments.is_null() {
+                    None
+                } else {
+                    Some(std::slice::from_raw_parts(moments, n as usize))
+                },
                 std::slice::from_raw_parts(offsets, n as usize + 1),
                 std::slice::from_raw_parts(columns, nnz as usize),
                 std::slice::from_raw_parts(entries, nnz as usize),
             )
         }));
         if matches!(outcome, Ok(Some(()))) { 0 } else { -1 }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::frequency_response) struct Dg0Rows {
+        pub(in crate::frequency_response) edges: Vec<Edge>,
+        pub(in crate::frequency_response) rows: Rows,
+        pub(in crate::frequency_response) volumes_m3: Vec<f64>,
+        pub(in crate::frequency_response) moments_am2: Vec<f64>,
+    }
+
+    /// Assembly only. A future planner must supply these DG0 arrays together
+    /// with the identity of the mesh on which their cell order was resolved.
+    /// Never infer material jumps from the RF plan's uniform scalar defaults.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::frequency_response) fn assemble_dg0(
+        plan: &Plan,
+        magnetic: &[usize],
+        source_topology_v3: &str,
+        exchange_j_per_m: &[f64],
+        ms_a_per_m: &[f64],
+    ) -> Result<Dg0Rows, String> {
+        if let Some(reason) = super::rejection(plan) {
+            return Err(reason.into());
+        }
+        let mesh = &plan.mesh;
+        let count = mesh.cell_count();
+        if mesh.quadratic_geometry.is_none()
+            || exchange_j_per_m.len() != count
+            || ms_a_per_m.len() != count
+        {
+            return Err("DG0 RF requires a mapped Tet4 mesh and both complete cell arrays".into());
+        }
+        fullmag_ir::validate_mesh_for_execution(mesh).map_err(|why| why.join(", "))?;
+        if mesh.mixed_topology_fingerprint_v3()? != source_topology_v3 {
+            return Err("DG0 RF source topology or cell order has changed".into());
+        }
+        if magnetic.is_empty()
+            || !plan.magnetic_response_nodes().eq(magnetic.iter().copied())
+            || plan.equilibrium_magnetization.len() > i32::MAX as usize
+        {
+            return Err("Inconsistent DG0 RF magnetic control map".into());
+        }
+        // The legacy magnetic mask permits truncated segment ranges. Refuse
+        // them before resolving a cell-indexed field on the shared substrate.
+        if plan.object_segments.iter().any(|segment| {
+            (segment.element_start as usize)
+                .checked_add(segment.element_count as usize)
+                .is_none_or(|end| end > count)
+        }) || (!plan.mesh_parts.is_empty() && !plan.mesh_parts.iter().any(|part| {
+            part.role == fullmag_ir::FemMeshPartRole::MagneticObject
+        })) {
+            return Err("Missing or out-of-range DG0 RF material selection".into());
+        }
+        let markers = super::magnetic_markers(plan).ok_or("Invalid DG0 RF cell selection")?;
+        for (i, &marker) in markers.iter().enumerate() {
+            let a = exchange_j_per_m[i];
+            let ms = ms_a_per_m[i];
+            if !a.is_finite() || a < 0. || !ms.is_finite()
+                || (!plan.enable_exchange && a != 0.)
+                || (marker == 0 && (a != 0. || ms != 0.))
+                || (marker != 0 && ms <= 0.)
+            {
+                return Err(format!("Invalid DG0 RF coefficients at cell {i}"));
+            }
+        }
+        let mut packed = PackedNativeMesh::new(mesh);
+        packed.normalize_v3_one_owner_material_interfaces(mesh);
+        if let std::borrow::Cow::Owned(selected) = markers {
+            packed.replace_cell_markers(&selected);
+        }
+        let desc = packed.descriptor(mesh);
+        let compact: Vec<u64> = magnetic.iter().map(|&id| id as u64).collect();
+        let mut out = Output {
+            count: magnetic.len(),
+            ms: None,
+            moments: Vec::new(),
+            scales: Vec::with_capacity(magnetic.len()),
+            edges: Vec::new(),
+            volumes: Vec::new(),
+        };
+        let mut error = [0 as std::ffi::c_char; 512];
+        // SAFETY: mesh, packed buffers, DG0 slices, compact indices and out
+        // live through the synchronous callback. Nothing is retained by C++.
+        let status = unsafe {
+            fullmag_fem_sys::fullmag_fem_bernstein_rf_rows_v3(
+                &desc, plan.fe_order,
+                exchange_j_per_m.as_ptr(), exchange_j_per_m.len() as u64,
+                ms_a_per_m.as_ptr(), ms_a_per_m.len() as u64,
+                compact.as_ptr(), compact.len() as u64,
+                plan.equilibrium_magnetization.len() as u64,
+                receive_rows, std::ptr::from_mut(&mut out).cast(),
+                error.as_mut_ptr(), error.len(),
+            )
+        };
+        if status != 0 {
+            // SAFETY: the initialized error buffer is NUL terminated by snprintf.
+            let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
+            return Err(format!("DG0 RF assembly failed: {}", detail.to_string_lossy()));
+        }
+        if out.scales.len() != magnetic.len() || out.volumes.len() != magnetic.len()
+            || out.moments.len() != magnetic.len()
+            || (out.edges.is_empty() && exchange_j_per_m.iter().any(|&a| a > 0.))
+        {
+            return Err("Incomplete native DG0 RF output".into());
+        }
+        Ok(Dg0Rows {
+            edges: out.edges,
+            rows: Rows { exchange_row_scale: out.scales },
+            volumes_m3: out.volumes,
+            moments_am2: out.moments,
+        })
     }
 
     pub(in crate::frequency_response) fn assemble(
@@ -226,7 +377,8 @@ mod native {
         let compact: Vec<u64> = magnetic.iter().map(|&i| i as u64).collect();
         let a = if plan.enable_exchange { plan.material.exchange_stiffness } else { 0. };
         let mut out = Output {
-            count: compact.len(), ms: plan.material.saturation_magnetisation,
+            count: compact.len(), ms: Some(plan.material.saturation_magnetisation),
+            moments: Vec::new(),
             scales: Vec::with_capacity(compact.len()), edges: Vec::new(),
             volumes: Vec::new(),
         };

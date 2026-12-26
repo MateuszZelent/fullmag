@@ -9,9 +9,10 @@
 namespace fullmag::fem {
 
 struct Context;
+struct FemMeshRuntimeState;
 
 /*
- * Material-owned realization adapter for one imported P1 tetrahedral mesh.
+ * Material-owned realization adapter for P1 and mapped Bernstein P2.
  *
  * It binds ordered physical topology, active magnetic element ordinals, and
  * the independent Ms/A location-tagged values after plan validation.  It owns
@@ -19,7 +20,15 @@ struct Context;
  */
 class FemMaterialRuntimeAdapter {
 public:
-    explicit FemMaterialRuntimeAdapter(P1TetrahedralMaterialRealization realization);
+    explicit FemMaterialRuntimeAdapter(
+        P1TetrahedralMaterialRealization realization, bool bernstein_p2 = false);
+
+    // Input order is the canonical geometry-edge order, values are the
+    // actual global coefficient IDs of the positive MFEM space.
+    bool bind_bernstein_moments(const FemMeshRuntimeState &mesh,
+                                const std::vector<std::uint32_t> &edge_dofs,
+                                std::string &error);
+    bool has_moment_layout(std::size_t controls, bool bernstein_p2) const noexcept;
 
     const P1TetrahedralMaterialRealization &realization() const noexcept;
     bool has_elementwise_ms() const noexcept;
@@ -40,6 +49,13 @@ public:
     std::vector<double> ms_weighted_nodal_mass() const;
 
 private:
+    MsWeightedAos3AverageReduction bernstein_average(
+        const std::vector<double> &values, const std::vector<std::uint8_t> *vertices,
+        const std::vector<std::size_t> *elements) const;
+
+    bool bernstein_p2_ = false;
+    std::vector<std::array<std::uint32_t, 6>> active_edges_;
+    std::vector<double> bernstein_moments_;
     P1TetrahedralMaterialRealization realization_;
 };
 

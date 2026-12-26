@@ -276,6 +276,9 @@ static int trace_driven_orbit_impl(
     fullmag_fem_driven_orbit_summary_v1 *summary,
     fullmag_fem_nonlinear_gpu_receipt_v1 *receipt,
     fullmag_fem_nonlinear_gpu_poisson_v1 *poisson = nullptr) {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error("Driven FEM orbit requires a backend handle");
         return FULLMAG_FEM_ERR_INVALID;

@@ -19,6 +19,13 @@ pub(super) fn validate_request(problem: &ProblemIR) -> Result<bool, PlanError> {
     if !requested(problem) {
         return Ok(false);
     }
+    validate_uniform_request(problem)?;
+    Ok(true)
+}
+
+// P1 on a mapped cell has the same initial operator scope as magnetic P2.
+// Keep the field-order decision separate from the shared validation.
+fn validate_uniform_request(problem: &ProblemIR) -> Result<(), PlanError> {
     if crate::util::mesh_workflow_metadata(problem)
         .and_then(|workflow| workflow.get("fem"))
         .and_then(|geometry| geometry.get("order"))
@@ -84,7 +91,34 @@ pub(super) fn validate_request(problem: &ProblemIR) -> Result<bool, PlanError> {
             _ => return Err(reject("supports exchange, constant Zeeman and Poisson airbox demag only")),
         }
     }
-    Ok(true)
+    Ok(())
+}
+
+pub(crate) fn validate_mapped_request(problem: &ProblemIR, mesh: &MeshIR) -> Result<(), String> {
+    validate_uniform_request(problem).map_err(|error| {
+        error.reasons.join(", ").replace("P2 magnetization:", "Mapped magnetization:")
+    })?;
+    let order = problem.backend_policy.discretization_hints.as_ref()
+        .and_then(|h| h.fem.as_ref()).map(|f| f.order);
+    if !matches!(order, Some(1 | 2)) || mesh.element_markers.len() != mesh.cell_count()
+        || !mesh.element_markers.contains(&0)
+        || !mesh.periodic_node_pairs.is_empty() || !mesh.periodic_boundary_pairs.is_empty()
+    {
+        return Err("requires nonperiodic shared-domain air and P1 or P2 magnetization".into());
+    }
+    let mut body = mesh.element_markers.iter().copied().filter(|&m| m != 0);
+    if body.next().is_none_or(|first| body.any(|marker| marker != first)) {
+        return Err("requires a single positive magnetic marker".into());
+    }
+    let terms = &problem.energy_terms;
+    if terms.len() != 3 || !terms.iter().any(|e| matches!(e, EnergyTermIR::Exchange))
+        || !terms.iter().any(|e| matches!(e, EnergyTermIR::Demag { .. }))
+        || !terms.iter().any(|e| matches!(e, EnergyTermIR::Zeeman { b } if b.iter().all(|v| v.is_finite())))
+        || matches!(&problem.study, StudyIR::FrequencyResponse { operator, .. } if !operator.include_demag)
+    {
+        return Err("requires exchange, one finite uniform Zeeman field and open Poisson demagnetization".into());
+    }
+    Ok(())
 }
 
 pub(super) fn validate_space(
@@ -92,7 +126,20 @@ pub(super) fn validate_space(
     material: &MaterialIR,
     demag: Option<ResolvedFemDemagIR>,
 ) -> Result<(), PlanError> {
-    mesh.p2_tet4_dof_count().map_err(reject)?;
+    if mesh.quadratic_geometry.is_some() {
+        if !demag.is_some_and(|d| d.is_poisson())
+            || !material.saturation_magnetisation.is_finite() || material.saturation_magnetisation <= 0.
+            || !material.exchange_stiffness.is_finite() || material.exchange_stiffness <= 0.
+        {
+            return Err(PlanError { reasons: vec![
+                "Mapped CPU requires positive Ms and A and resolved airbox Poisson. fallback=none".into(),
+            ] });
+        }
+        // validate_quadratic_geometry has already checked Tet4 and every edge.
+        // P1 need not build the edge space just to count the P2 coefficients.
+    } else {
+        mesh.p2_tet4_dof_count().map_err(reject)?;
+    }
     if demag.is_some_and(|d| !d.is_poisson()) {
         return Err(reject("only Poisson Dirichlet/Robin airbox demag is supported"));
     }

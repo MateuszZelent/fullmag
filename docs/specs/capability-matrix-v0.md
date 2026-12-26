@@ -40,11 +40,16 @@ Every product-facing feature should be described with one of these statuses:
 
 ### Geometria wspólnej siatki FEM
 
-Ustawienie `study.fem_geometry_order()` ma status `semantic_only` dla Solve.
-Parametr określa odwzorowanie współrzędnych podczas przygotowania siatki.
-Obejmuje również nieaktywne magnetycznie materiały i powietrze.
-Planer blokuje Solve dla siatki kwadratowej do czasu potwierdzenia całego
-zestawu operatorów. Tryb automatyczny na płaskim CAD może zwrócić dotychczasową
+Ustawienie `study.fem_geometry_order()` określa odwzorowanie współrzędnych
+przy przygotowaniu siatki, również dla niemagnetycznych materiałów
+i powietrza. Status `implemented` dla zakrzywionego Tet4 dotyczy wąskiej
+ścieżki FEM CPU FP64, z magnetyzacją P1 lub P2, masą skupioną, jednym
+jednorodnym materiałem i wspólną domeną Poissona. Zakres obejmuje PG-BB
+i odpowiedź wymuszoną dla wymiany, jednorodnego pola oraz demagnetyzacji
+z jednorodnym warunkiem Dirichleta lub stałym współczynnikiem Robina.
+Do kwalifikacji pozostają wykonanie w zarządzanym środowisku i konfrontacja
+wyników z niezależnym obliczeniem. Pozostałe zestawy operatorów i urządzeń
+wymagają osobnego dopuszczenia. Tryb automatyczny na płaskim CAD może zwrócić dotychczasową
 siatkę liniową. FDM CPU i GPU nie korzystają z tego parametru.
 Szczegóły zawierają [ADR 0095](../adr/0095-fem-coordinate-order.md) i
 [nota 0100](../physics/0100-mesh-and-region-discretization.md).

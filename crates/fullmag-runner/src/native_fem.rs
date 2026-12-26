@@ -5504,6 +5504,30 @@ impl NativeFemBackend {
         configure_time_domain_mechanics: bool,
         allow_dormant_gpu_bb_preconditioner: bool,
     ) -> Result<Self, RunError> {
+        // The RF tangent provider has no time-domain relaxation controls.
+        // Validate common constraints before deriving markers or a native device.
+        if plan.mesh.quadratic_geometry.is_some()
+            && (!configure_time_domain_mechanics || allow_dormant_gpu_bb_preconditioner
+                || plan.mfem_device_string.as_deref() != Some("cpu")
+                || plan.gpu_device_index.is_some() || plan.gpu_bb_preconditioner.is_some()
+                || plan.use_consistent_mass == Some(true)
+                || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+                || !plan.enable_exchange || !plan.enable_demag || plan.external_field.is_none()
+                || !plan.demag_realization.is_some_and(|d| d.is_poisson())
+                || plan.exchange_bc != fullmag_ir::ExchangeBoundaryCondition::Neumann
+                || plan.mechanics.is_some() || plan.magnetoelastic.is_some()
+                || plan.mtj_interfaces.is_some() || !plan.current_modules.is_empty()
+                || !plan.spin_transport_plans.is_empty() || !plan.charge_transport_plans.is_empty()
+                || !plan.mask_field_term_bases.is_empty() || !plan.solved_antenna_drive_bases.is_empty()
+                || !plan.field_drives.is_empty() || !plan.antenna_zeeman_masks.is_empty()
+                || !plan.mesh.element_markers.contains(&0)
+                || plan.relaxation.as_ref().is_some_and(|control|
+                    control.algorithm != fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb))
+        {
+            return Err(RunError {
+                message: "Mapped magnetic FEM requires CPU PG-BB or driven response with uniform field, exchange and shared-domain Poisson. fallback=none".into(),
+            });
+        }
         if plan.temperature.is_some_and(|t| t > 0.0)
             && plan.thermal_seed_config.as_ref().is_some_and(|config| config.has_invalid_fixed_seed())
         {
@@ -12486,7 +12510,12 @@ fn persistent_fem_plan_for_engine(
             runtime_plan.mesh.element_markers = element_markers;
         }
     }
-    if runtime_plan.gpu_device_index.is_none() {
+    if runtime_plan.mesh.quadratic_geometry.is_some() && engine != crate::dispatch::FemEngine::CpuNative {
+        return Err(RunError {
+            message: "Mapped magnetic FEM requires CPU execution. fallback=none".into(),
+        });
+    }
+    if runtime_plan.gpu_device_index.is_none() && runtime_plan.mesh.quadratic_geometry.is_none() {
         runtime_plan.gpu_device_index =
             crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
                 .and_then(|index| i32::try_from(index).ok());

@@ -1207,19 +1207,18 @@ bool require_linear_solver_geometry(const fullmag_fem_mesh_desc &mesh, std::stri
     }
     if (mesh.geometry_edges || mesh.geometry_edges_len ||
         mesh.geometry_points_m || mesh.geometry_points_m_len) {
-        error = "FEM quadratic geometry is supported for mesh preparation only. "
+        error = "FEM quadratic geometry requires a versioned CPU magnetic plan. "
                 "The requested solver has no qualified curved-element operators.";
         return false;
     }
     return true;
 }
 
-bool initialize_mesh_plan_fields(
+static bool import_solver_mesh(
     Context &ctx,
     const fullmag_fem_mesh_desc &mesh,
     std::string &error)
 {
-    if (!require_linear_solver_geometry(mesh, error)) return false;
     invalidate_thermal_brown_moments(ctx);
     auto saved_nm_markers = std::move(ctx.mesh.non_magnetic_solid_markers);
     auto saved_tie_pairs = std::move(ctx.mesh.scalar_potential_tie_pairs);
@@ -1248,6 +1247,43 @@ bool initialize_mesh_plan_fields(
     return true;
 }
 
+bool initialize_mesh_plan_fields(
+    Context &ctx,
+    const fullmag_fem_mesh_desc &mesh,
+    std::string &error)
+{
+    if (!require_linear_solver_geometry(mesh, error)) return false;
+    return import_solver_mesh(ctx, mesh, error);
+}
+
+// Called only after initialize_base_plan_fields has checked the ABI, lane and material.
+bool initialize_magnetic_mesh_plan_fields(
+    Context &ctx,
+    const fullmag_fem_plan_desc &plan,
+    const uint32_t *canonical_boundary_marker,
+    std::string &error)
+{
+    const auto &mesh = plan.mesh;
+    if (!mesh.geometry_edges && !mesh.geometry_edges_len &&
+        !mesh.geometry_points_m && !mesh.geometry_points_m_len) {
+        return initialize_mesh_plan_fields(ctx, mesh, error);
+    }
+    if (!canonical_boundary_marker || *canonical_boundary_marker == 0u ||
+        !mesh.facet_types_len || mesh.facet_markers_len != mesh.facet_types_len ||
+        mesh.cell_markers_len != mesh.cell_types_len) {
+        error = "Mapped CPU requires explicit cell markers and the canonical Poisson boundary "
+                "of a versioned magnetic plan. fallback=none";
+        return false;
+    }
+    if (!import_solver_mesh(ctx, mesh, error)) return false;
+    if (std::find(ctx.mesh.cell_markers.begin(), ctx.mesh.cell_markers.end(), 0u) ==
+        ctx.mesh.cell_markers.end()) {
+        error = "Mapped CPU requires air (marker 0) in the shared Poisson domain. fallback=none";
+        return false;
+    }
+    return true;
+}
+
 bool validate_supported_physics_topology(
     const Context &ctx,
     const fullmag_fem_plan_desc &plan,
@@ -1259,7 +1295,8 @@ bool validate_supported_physics_topology(
         std::all_of(
             ctx.mesh.facet_types.begin(), ctx.mesh.facet_types.end(),
             [](uint32_t type) { return type == FULLMAG_FEM_FACET_TRI3; });
-    if (plan.fe_order == 2u) {
+    const bool mapped = !ctx.mesh.geometry_edges.empty();
+    if (plan.fe_order == 2u || mapped) {
         if (!tetrahedral || !ctx.mesh.periodic_node_pairs.empty() ||
             !ctx.mesh.periodic_boundary_pair_markers.empty() ||
             std::find(ctx.mesh.facet_roles.begin(), ctx.mesh.facet_roles.end(),
@@ -1267,14 +1304,18 @@ bool validate_supported_physics_topology(
             !ctx.mesh.scalar_potential_tie_pairs.empty() ||
             !ctx.mesh.non_magnetic_solid_markers.empty() ||
             is_elastic_only_plan(plan, ctx.dmi.rotated_interfacial_enabled)) {
-            error = "P2 magnetization requires a nonperiodic magnetic Tet4 mesh with Tri3 facets";
+            error = mapped
+                ? "Mapped CPU requires a nonperiodic magnetic Tet4 mesh with Tri3 facets"
+                : "P2 magnetization requires a nonperiodic magnetic Tet4 mesh with Tri3 facets";
             return false;
         }
         uint32_t magnetic_marker = 0u;
         for (const uint32_t marker : ctx.mesh.cell_markers) {
             if (marker == 0u) continue;
             if (magnetic_marker != 0u && marker != magnetic_marker) {
-                error = "P2 magnetization requires a single magnetic body marker";
+                error = mapped
+                    ? "Mapped CPU requires a single magnetic body marker"
+                    : "P2 magnetization requires a single magnetic body marker";
                 return false;
             }
             magnetic_marker = marker;

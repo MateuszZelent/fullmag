@@ -25,12 +25,23 @@ namespace {
 
 // Every exterior face must carry the selected open-boundary condition.
 // A seam, a crack or an unmarked face would invalidate the surface estimate.
-bool exterior_faces_carry_attribute(mfem::Mesh &mesh, int attribute)
+bool exterior_faces_carry_attribute(mfem::Mesh &mesh, int attribute,
+                                    const FemMeshRuntimeState *source = nullptr)
 {
     std::vector<bool> marked(static_cast<std::size_t>(mesh.GetNumFaces()), false);
     for (int element = 0; element < mesh.GetNBE(); ++element) {
         if (mesh.GetBdrAttribute(element) == attribute) {
-            marked[static_cast<std::size_t>(mesh.GetBdrElementFaceIndex(element))] = true;
+            const int face = mesh.GetBdrElementFaceIndex(element);
+            if (source) {
+                if (face < 0 || face >= mesh.GetNumFaces() || mesh.FaceIsInterior(face) ||
+                    marked[static_cast<std::size_t>(face)]) return false;
+                int left = -1, right = -1;
+                mesh.GetFaceElements(face, &left, &right);
+                if (left < 0 || right >= 0 ||
+                    static_cast<size_t>(left) >= source->cell_markers.size() ||
+                    source->cell_markers[static_cast<size_t>(left)] != 0u) return false;
+            }
+            marked[static_cast<std::size_t>(face)] = true;
         }
     }
     for (int face = 0; face < mesh.GetNumFaces(); ++face) {
@@ -96,6 +107,27 @@ double curved_mass_volume_floor(mfem::ElementTransformation &map)
 
 } // namespace
 #endif
+
+bool mapped_airbox_boundary_is_complete(const Context &ctx)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    auto *mesh = static_cast<mfem::Mesh *>(ctx.mfem_context.mesh);
+    const auto &poisson = ctx.poisson_demag;
+    if (!mesh || !poisson_curved(*mesh) || poisson.potential_order != 2 ||
+        poisson.potential_true_dof_count !=
+            static_cast<uint64_t>(ctx.mesh.n_nodes) + ctx.mesh.geometry_edges.size() / 2u ||
+        poisson.boundary_marker <= 0 ||
+        static_cast<uint64_t>(poisson.boundary_marker) > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    const int attribute = ctx.mfem_context.marker_maps.boundary.attribute(
+        static_cast<uint32_t>(poisson.boundary_marker));
+    return attribute > 0 && exterior_faces_carry_attribute(*mesh, attribute, &ctx.mesh);
+#else
+    (void)ctx;
+    return false;
+#endif
+}
 
 void build_demag_poisson_error_weights(Context &ctx)
 {
@@ -182,7 +214,19 @@ void build_demag_poisson_error_weights(Context &ctx)
     }
     const int *offsets = matrix->HostReadI();
     const double *values = matrix->HostReadData();
+    // An eliminated identity row has no volume-quadrature error. Subtracting
+    // a dimensionless roundoff allowance from its SI mass floor can invalidate
+    // the whole nanometre-scale certificate. Check exact zeros below instead.
+    std::vector<bool> eliminated;
+    if (curved && !poisson.ess_tdof_list.empty()) {
+        eliminated.resize(diagonal.size(), false);
+        for (const int essential : poisson.ess_tdof_list) {
+            if (essential < 0 || essential >= size) return;
+            eliminated[static_cast<std::size_t>(essential)] = true;
+        }
+    }
     for (int row = 0; row < size; ++row) {
+        if (!eliminated.empty() && eliminated[static_cast<std::size_t>(row)]) continue;
         // Reserve the rounding of the assembled coefficients in this row.
         double magnitude = 0.0;
         for (int p = offsets[row]; p < offsets[row + 1]; ++p) {
@@ -222,6 +266,14 @@ double demag_poisson_error_norm(
         poisson.error_inverse_diagonal.empty() ||
         poisson.error_inverse_diagonal.size() != static_cast<std::size_t>(matrix->Height())) {
         return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (!ctx.mesh.geometry_edges.empty()) {
+        for (const int essential : poisson.ess_tdof_list) {
+            if (essential < 0 || essential >= matrix->Height() ||
+                rhs[essential] != 0. || solution[essential] != 0.) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+        }
     }
     return poisson_residual_dual_norm(
         matrix->Height(), matrix->HostReadI(), matrix->HostReadJ(), matrix->HostReadData(),

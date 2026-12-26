@@ -6255,6 +6255,25 @@ FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
     fullmag_fem_rf_rows_sink_v1 sink, void *user_data,
     char *error_buffer, size_t error_buffer_len);
 
+/* v3 assembles cellwise DG0 on open quadratic tetrahedra (P1 or P2).
+ * The two material arrays follow all mesh cells in their packed order.
+ * A >= 0 and Ms > 0 on active cells. Both are zero for marker 0.
+ * A single synchronous callback borrows all three outputs together:
+ * geometric volume [m^3], magnetic moment [A m^2] and symmetric CSR [J].
+ * The map must contain exactly the active MFEM indices, strictly ascending.
+ * Callers must discard all outputs on error, including callback rejection. */
+typedef int (*fullmag_fem_rf_rows_sink_v3)(
+    void *user_data, uint64_t n, const double *volume_m3, const double *moment_am2,
+    const int32_t *offsets, const int32_t *columns, const double *stiffness_j,
+    uint64_t nnz);
+FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v3(
+    const fullmag_fem_mesh_desc *mesh, uint32_t fe_order,
+    const double *exchange_j_per_m, uint64_t exchange_count,
+    const double *ms_a_per_m, uint64_t ms_count,
+    const uint64_t *compact_to_full, uint64_t compact_count, uint64_t full_count,
+    fullmag_fem_rf_rows_sink_v3 sink, void *user_data,
+    char *error_buffer, size_t error_buffer_len);
+
 FULLMAG_FEM_API int fullmag_fem_compute_p2_tet4_edge_dofs(
     const fullmag_fem_mesh_desc *mesh,
     uint32_t *out_edge_dofs,

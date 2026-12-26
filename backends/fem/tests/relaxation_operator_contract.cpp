@@ -369,6 +369,28 @@ void curved_exchange_zeeman_step_and_projection()
         for (unsigned i = 0; i < n; ++i) integral += v[i] * drive.basis_h_xyz[3*i];
         check(std::abs(integral/(h*h*h) - 27./160.) < 1.e-12, "curved clipped volume");
 
+        // N=5 and N=7 both miss this tip at the root. Rejecting only
+        // all-zero samples would incorrectly accept the full volume.
+        constexpr double d = 1./32.;
+        auto tip = box;
+        tip.center_m[1] = (1.-.5*d)*h;
+        tip.size_m[1] = d*h;
+        box.center_m[1] = 0.;
+        box.size_m[1] = 4.*h;
+        fullmag_fem_geometry_mask_node cut{};
+        cut.kind = FULLMAG_FEM_GEOMETRY_DIFFERENCE;
+        cut.child_a = 0;
+        cut.child_b = 1;
+        drive.geometry_nodes = {box, tip, cut};
+        drive.geometry_root_index = 2;
+        check_result(fullmag::fem::project_regional_field_drive_bases(ctx, error),
+                     error, "mapped excluded tip");
+        integral = 0.;
+        for (unsigned i = 0; i < n; ++i) integral += v[i] * drive.basis_h_xyz[3*i];
+        const double tip_volume = (.3-.1*d)*d*d*d;
+        check(std::abs(integral/(h*h*h) - (.2-tip_volume)) < 1.e-12,
+              "a thin excluded region reduces the projected field");
+
         drive.spatial_profile_kind = FULLMAG_FEM_SPATIAL_PROFILE_SINC;
         drive.sinc_axis = {1.,0.,0.};
         drive.sinc_period_m = h;

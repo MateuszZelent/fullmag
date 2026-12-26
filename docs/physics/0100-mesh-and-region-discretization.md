@@ -659,7 +659,7 @@ L_i=\sum_{K\in\mathcal M}Q_K[a_K\widehat B_i d_K],\\
 
 Dla $L_i=0$ wkład wynosi zero. W zgodnej projekcji materiału DG0 rozwiązujemy $W\mathbf r=\mathbf R$ na aktywnych stopniach swobody i używamy $r_i$ w miejsce ilorazu. Dla profilu jednostkowego na całej objętości magnetycznej pole jest stałe na wszystkich aktywnych współczynnikach. Miara na styku o dwóch wartościach $M_s$ uwzględnia oba materiały w mianowniku i tylko wybrane w liczniku.
 
-Podział przy przecięciu maski wykonujemy na czworościanie odniesienia. Dla każdego podobszaru obraz mieści się w otoczce wypukłej czterech odwzorowanych narożników $x_i$ i sześciu punktów kontrolnych Bernsteina $2F_K((\hat x_i+\hat x_j)/2)-(x_i+x_j)/2$. Do klasyfikacji masek stosujemy tę otoczkę. Jej wyznaczenie jedynie z wierzchołków może pominąć krzywiznę. W podobszarze $T$ dodatkowo mnożymy wagi przez wartość bezwzględną wyznacznika afinicznego odwzorowania z $\widehat K$ do $T$. Funkcje bazowe i jakobian geometrii nadal pochodzą z oryginalnego elementu. Dla gładkich profili sprawdzamy zmianę momentów przy zwiększeniu rzędu, a dla komórek przeciętych stosujemy lokalne kryterium $10^{-6}$ objętości elementu i limit głębokości 10. Te kryteria są diagnostyką kwadratury. Nie wyznaczają certyfikowanej globalnej granicy błędu nieciągłej maski. Przy braku rozstrzygnięcia trzeba zagęścić siatkę lub rozdzielić maskę w geometrii.
+Podział przy przecięciu maski wykonujemy na czworościanie odniesienia. Dla każdego podobszaru obraz mieści się w otoczce wypukłej czterech odwzorowanych narożników $x_i$ i sześciu punktów kontrolnych Bernsteina $2F_K((\hat x_i+\hat x_j)/2)-(x_i+x_j)/2$. Do klasyfikacji masek stosujemy tę otoczkę. Jej wyznaczenie jedynie z wierzchołków może pominąć krzywiznę. W podobszarze $T$ dodatkowo mnożymy wagi przez wartość bezwzględną wyznacznika afinicznego odwzorowania z $\widehat K$ do $T$. Funkcje bazowe i jakobian geometrii nadal pochodzą z oryginalnego elementu. Dla gładkich profili sprawdzamy zmianę momentów przy zwiększeniu rzędu, a dla komórek przeciętych stosujemy lokalne kryterium $10^{-6}$ objętości elementu i limit głębokości 10. Porównujemy sumę modułów zmian wszystkich momentów. Jeżeli obwiednia wskazuje potencjalne przecięcie, a dwie reguły dają wyłącznie próbki zerowe lub wyłącznie niezerowe, dzielimy podobszar do osiągnięcia progu objętości. W ten sposób sprawdzamy także wąskie wycięcia wewnątrz pobudzanego obszaru. Te kryteria są diagnostyką kwadratury. Nie wyznaczają certyfikowanej globalnej granicy błędu nieciągłej maski. Przy braku rozstrzygnięcia trzeba zagęścić siatkę lub rozdzielić maskę w geometrii.
 
 | Symbol | Znaczenie | Jednostka SI |
 |---|---|---|
@@ -677,6 +677,15 @@ Podział przy przecięciu maski wykonujemy na czworościanie odniesienia. Dla ka
 #### Python, ProblemIR i zakres
 
 W Pythonie wybór $p$ realizuje `fem_magnetization_order`, a stałe pole `Zeeman(B=...)` w teslach. Plan przekazuje rząd przez `fe_order`, pole przez `external_field` w A/m, krzywiznę przez `mesh.quadratic_geometry`, a przypisania domen przez `mesh_parts`. Nie dodajemy parametrów publicznych ani nowego kontraktu ABI. Próba operatorów wymuszonej odpowiedzi dla zakrzywionych elementów obejmuje jednorodny materiał i jednorodne pobudzenie. Lokalna projekcja profilu regionalnego w domenie czasu nie rozszerza automatycznie listy dopuszczonych źródeł RF i etapów P2.
+
+W obliczeniach RF z odwzorowaniem kwadratowym zachowujemy przewodnik w domenie
+potencjału. Komórki oznaczone jako niemagnetyczne pomijamy w źródle
+magnetostatycznym, wymianie, pracy wymuszenia oraz normie odpowiedzi.
+Przydział następuje według roli komórki przed ustaleniem aktywnych wierzchołków
+i krawędzi. Dodatni numer materiału przewodnika nie wystarcza do aktywacji.
+W pomocniczym planie demagnetyzacji kopiujemy siatkę i zerujemy znaczniki
+wyłączonych komórek. Oryginalny opis materiału i punkty krawędzi pozostają
+bez zmian. Niespójność wskazania komórek przerywa przygotowanie operatora.
 
 | Realizacja | Zakres |
 |---|---|
@@ -708,6 +717,223 @@ rzeczywistą pętlę o wspólnych końcach oraz brak rozstrzygających danych.
 Reguła dotyczy wspólnej generacji FEM CPU i FEM GPU. Kwalifikacja
 obliczeń pozostaje odrębna. Dla FDM CPU i FDM GPU nie stosuje się tej
 reguły. Format ProblemIR, wybór rzędu i jednostki SI w Pythonie są bez zmian.
+
+### Dwa materiały na wspólnym zakrzywionym elemencie brzegowym
+
+Przy idealnym kontakcie wymiennym materiały zajmują rozłączne wnętrza komórek. Na wspólnej ścianie geometria i znormalizowana magnetyzacja mają jeden ślad. Pole $\mathbf M=M_s\mathbf m$ może mieć skok. Skończone sprzężenie dwóch niezależnych śladów, przekładka i energia powierzchniowa wymagają odrębnych modeli.
+
+#### Geometria, momenty i wymiana
+
+Dla każdej aktywnej komórki $K$ przyjmujemy rzeczywiste parametry $M_{s,K}>0$ oraz $A_K\geq0$. Każdy z nich może być stały lub zadany oddzielnie na komórkach (DG0). Współczynniki materiałowe nie są uśredniane przed całkowaniem. Niech $\lambda_a$ oznaczają współrzędne barycentryczne na czworościanie odniesienia, $F_K$ wspólną kwadratową mapę Lagrange’a, $J_K$ jej pochodną i $d_K=\det J_K>0$. Oznaczamy dokładne lokalne momenty P1 przez
+
+```{math}
+:label: curved-tet-dg0-mass-moments
+
+\begin{aligned}
+Q_{ab}^K&=\int_{\widehat K}\lambda_a\lambda_b d_K\,{\rm d}\hat x,\\
+v^K_{a,1}&=\sum_bQ_{ab}^K,\qquad
+v^K_{aa,2}=Q_{aa}^K,\qquad
+v^K_{ab,2}=2Q_{ab}^K\ \ (a<b),\\
+V_i&=\sum_{K\in\mathcal M} v_{i,p}^K,\qquad
+W_i=\sum_{K\in\mathcal M} M_{s,K}v_{i,p}^K .
+\end{aligned}
+```
+
+Równości wynikają z $\sum_b\lambda_b=1$ oraz z bazy Bernsteina drugiego stopnia $\{\lambda_a^2,2\lambda_a\lambda_b\}$. Stopień iloczynu w całce $Q_{ab}^K$ jest najwyżej pięć. Do złożenia momentów używamy globalnego stopnia swobody MFEM rozpoznanego po parze końców krawędzi. Kolejność lokalna sąsiednich komórek może się różnić. Łączna waga jest równa $\sum_i W_i=\sum_K M_{s,K}|K|$. Dla zestawu komórek średnią magnetyzację obliczamy tylko z ich wkładów, również dla wspólnych krawędzi. Wybór przez wierzchołki zachowuje regułę przynależności czterech narożników. Gdy przynależność jest niejednoznaczna, należy użyć indeksów komórek.
+
+Niech $\widehat B_i$ będą funkcjami bazowymi rzędu $p$ oraz $g_i=J_K^{-T}\widehat\nabla\widehat B_i$. Dla skupionej masy i niezerowego $W_i$ obowiązuje
+
+```{math}
+:label: curved-tet-dg0-interface-operators
+
+\begin{aligned}
+S_{ij}&=\sum_{K\in\mathcal M}\int_{\widehat K} A_K g_i\cdot g_j\,d_K\,{\rm d}\hat x,\\
+E_{\rm ex}&=\sum_{ij}S_{ij}\mathbf m_i\cdot\mathbf m_j,\quad
+\mathbf H_{{\rm ex},i}=-\frac{2}{\mu_0 W_i}\sum_j S_{ij}\mathbf m_j,\quad
+E_{\rm Z}=-\mu_0\sum_i W_i\mathbf H_i\cdot\mathbf m_i,\\
+\mathbf H_{{\cal R},i}&=\mathbf H_0
+ \frac{\sum_{K\in{\cal R}\cap{\cal M}}M_{s,K}v_{i,p}^K}{W_i},\\
+\mathbf m_{\cal R}&=
+\frac{\sum_{K\in{\cal R}\cap{\cal M}}\sum_i M_{s,K}v_{i,p}^K\mathbf m_i}
+{\sum_{K\in{\cal R}\cap{\cal M}}M_{s,K}|K|}.
+\end{aligned}
+```
+
+Poza materiałem magnetycznym masa i pole magnetycznych stopni swobody są zerowe. Dodatnia macierz masy materiałowej używana w preconditionerze zachowuje pełne całki $M_{ij}=\sum_K M_{s,K}\int_{\widehat K}\widehat B_i\widehat B_j d_K\,{\rm d}\hat x$. Kontrola $\sum_jM_{ij}=W_i$ wykorzystuje niezależne obliczenia MFEM i momenty analityczne. Zgodna projekcja pola dla P2 wymaga odrębnej kwalifikacji. Po stronie odpowiedzi RF skala wiersza wymiany wynosi $2/(\mu_0 W_i)$, a norma przestrzenna pobudzenia używa $\sum_iV_i|\mathbf h_{\omega,i}|^2$. Przekazywanie $W_i$ w miejsce $V_i$ zmieniłoby jednostki odpowiedzi.
+
+| Symbol | Znaczenie | SI |
+|---|---|---|
+| $\lambda,\widehat B_i,\mathbf m,\hat x,p$ | współrzędne, baza, spin, rząd | $1$ |
+| $F_K,J_K,h$ | mapa, jej pochodna i skala elementu | $\mathrm m$ |
+| $g_i$ | gradient fizyczny | $\mathrm{m^{-1}}$ |
+| $d_K,Q_{ab}^K,v_{i,p}^K,V_i,\lvert K\rvert$ | wyznacznik i miary geometryczne | $\mathrm{m^3}$ |
+| $M_{s,K},\mathbf H,\mathbf h_\omega$ | magnetyzacja nasycenia i pola | $\mathrm{A/m}$ |
+| $W_i,M_{ij}$ | momenty magnetyczne | $\mathrm{A\,m^2}$ |
+| $A_K,\mu_0$ | współczynnik wymiany i przenikalność | $\mathrm{J/m}$, $\mathrm{N/A^2}$ |
+| $S_{ij},E_{\rm ex},E_{\rm Z}$ | macierz sztywności i energie | $\mathrm J$ |
+
+#### Test referencyjny i granice uruchomienia
+
+Dwa tetraedry o przeciwnym porządku na wspólnej ścianie otrzymują mapę $F_K=h(\xi(1+0{,}8\eta),\eta,\pm\zeta)$ z odpowiednią zamianą osi lokalnych dolnej komórki dla dodatniej orientacji. Każdy ma objętość $h^3/5$. Z całki jednomianu barycentrycznego dla stopnia $p$ i wykładnika $\alpha_y$ przy wierzchołku osi $y$ wynika $v_{i,p}^K/h^3=(1+0{,}8(1+\alpha_y)/(p+4))/(6n_p)$, gdzie $n_1=4$ i $n_2=10$. Przy $M_{s,+}=4\cdot10^5$ i $M_{s,-}=8\cdot10^5\,\mathrm{A/m}$ pole ograniczone do górnej komórki ma na wspólnych współczynnikach jedną trzecią amplitudy. Funkcja próbna $u=z/h$ daje $u^\top S u=(A_++A_-)h/5$. Dla źródła $\mathbf m=(1,0,0)$ i funkcji próbnej potencjału $\psi=x$ praca źródła Poissona jest równa $(M_{s,+}+M_{s,-})h^3/5$. Testy mają wykrywać również niepełne dane komórek, niepoprawne przypisanie krawędzi oraz niegotowe wagi P2.
+
+W Pythonie i ProblemIR rząd magnetyzacji pozostaje oddzielony od geometrii. Plan czasowy FEM ma `ms_element_field` i `a_element_field` w kolejności komórek. Ten etap zmienia operatory wewnętrzne FEM CPU. Obsługa żądań P2 z DG0 w publicznym Solve pozostaje zależna od walidacji planu, obsługi zapisu i odczytu oraz testów całego przebiegu. Plan odpowiedzi RF wymaga dodatkowego kontraktu przekazującego obie tablice DG0 i oddzielnie obie miary. Wersja v2 funkcji RF nadal przyjmuje jedną stałą wymiany. Ścieżki FEM GPU i FDM nie są tu modyfikowane.
+
+### Dopuszczenie zakrzywionego Tet4 do PG-BB i wymuszonej odpowiedzi FEM CPU
+
+Pierwszy wspólny przypadek obejmuje jeden magnes z jednorodnymi dodatnimi
+$M_s,A$, stałym polem zewnętrznym $\mathbf H_0$, masą skupioną, swobodnym
+brzegiem wymiany i zgodnym powietrzem o znaczniku objętości 0. Potencjał
+magnetostatyczny należy do przestrzeni Lagrange'a H1(P2) na całej siatce.
+Dopuszczamy jednorodny warunek Dirichleta lub Robina ze stałym dodatnim
+$\beta$ na całej zewnętrznej powierzchni. Każda ściana zewnętrzna musi
+mieć po wewnętrznej stronie komórkę powietrza. Selekcja obejmuje wyłącznie
+nieperiodyczne Tet4 z mapą Lagrange'a P2. Liczba współczynników
+magnetyzacji wynosi $N=V$ dla P1 albo $N=V+E$ dla P2. Krawędziowe
+współczynniki Bernsteina są uporządkowane według przestrzeni MFEM.
+Pozycje geometryczne są przypisane przez pary indeksów wierzchołków.
+Skalarny potencjał ma $V+E$ stopni swobody niezależnie od $N$.
+W stanie pełnym zachowujemy pozycje współczynników należących do powietrza.
+Zerujemy ich magnetyzację i wyłączamy je z pracy pola. Kompaktowy układ RF
+używa tej samej kolejności aktywnych współczynników co relaksacja.
+
+W zapisie z {eq}`curved-tet-magnetic-measures` niech $P$ oznacza macierz
+Poissona, $C$ sprzężenie o wierszach potencjału z trzema składowymi
+magnetyzacji oraz $\varphi$ potencjał. Dla $a\in\{x,y,z\}$ i aktywnych
+współczynników mamy
+
+```{math}
+:label: curved-tet-admission-field
+
+\begin{aligned}
+ C_{\ell,ia}
+  &= M_s\sum_{K\in\mathcal M} Q_K[
+     B_i(\nabla\psi_\ell)_a \det J_K],\qquad P\varphi=C\mathbf m,\\
+ E_d&=\tfrac{\mu_0}{2}\,\varphi^\top C\mathbf m,\qquad
+ H_{d,ia}=-(C^\top\varphi)_{ia}/W_i,\\
+ \mathbf H_i&=\mathbf H_0+\mathbf H_{{\rm ex},i}+\mathbf H_{d,i},
+ \qquad
+ \mathrm dE[\mathbf p]=-\mu_0\sum_{i\text{ akt.}}W_i\mathbf H_i\cdot\mathbf p_i .
+\end{aligned}
+```
+
+Równość pochodnej obowiązuje dla rozwiązania dyskretnego układu
+Poissona. W obliczeniu iteracyjnym oszacowanie niedokładności rozwiązania
+musi zostać przeniesione do testu akceptacji. Po eliminacji jednorodnego
+Dirichleta rozróżniamy dozwolone stopnie swobody $I$ i wyeliminowane $D$.
+Wiersz tożsamości na $D$ nie pochodzi z kwadratury objętościowej. Wymagamy
+$b_D=\varphi_D=0$. Dolną granicę diagonalną pomniejszamy o oszacowanie
+błędu składania wyłącznie na $I$. Definiując $r=b-P\varphi$ otrzymujemy
+
+```{math}
+:label: curved-tet-admission-bound
+
+ \|e_\varphi\|_P^2\le
+ \sum_{i\in I}\frac{|r_i|^2}{d_i},\qquad
+ 0<\operatorname{diag}(d_i)\preceq P_{II}.
+```
+
+Wagi odwrotne na $D$ są zerowe. Nie dopuszczamy PG-BB przy braku
+dodatniej granicy na $I$, niedostępnym oszacowaniu residuum, braku
+pokrycia całej granicy ani przy odroczonym odświeżaniu pola. Test na
+sferze z noty 0580 stosuje te same $W_i$, pola z obu końców kroku i
+rzeczywisty ruch współczynników. Warunkiem akceptacji pozostaje
+$\Delta E_{\rm upper}\le c_1 L<0$. Brak wiarygodnej cięciwy zatrzymuje
+krok przed próbą. Dotyczy to także przekazania współczynników P2
+spełniających tolerancję wejścia $10^{-8}$, lecz niespełniających
+warunku zaokrąglenia normy kwadratowej z noty 0580. Nie normalizujemy
+ich po cichu. Dla P1 zerujemy nieaktywne wierzchołki powietrza przy
+normalizacji aktywnego pola. Nie zastępujemy jej różnicą energii całkowitych.
+
+W wymuszonej odpowiedzi liniowej używamy tej samej relacji
+$P\,\delta\varphi=C\,\delta\mathbf m$, tego samego operatora wymiany
+i czynnika objętościowego do normalizacji. Sygnał ma konwencję
+$\operatorname{Re}(\delta\mathbf m\,e^{+i\omega t})$ z noty 0700,
+pobudzenie przestrzennie jednorodne i $\mathbf k=0$. Warunkiem przekazania
+stanu z relaksacji jest zgodność geometrii oraz rzędu i układu
+współczynników. Wartości referencyjne porównania Ni wynoszą
+$\mu_0H_0=0{,}7734693876390623\,{\rm T}$, $\phi_H=45^\circ$ i $f=14{,}263\,{\rm GHz}$.
+Nie są one kryterium dopuszczenia modelu ani wynikiem walidacji.
+
+| Symbol | Znaczenie | SI |
+|---|---|---|
+| $V,E,N,I,D,\mathbf m,\mathbf p,B_i,\psi_\ell,c_1$ | Liczności, zbiory indeksów, magnetyzacja zredukowana, wariacja, funkcje bazowe, parametr Armijo | $1$ |
+| $M_s,\mathbf H_i,\mathbf H_0,\mathbf H_{d,i}$ | Magnetyzacja nasycenia i pola | $\mathrm{A/m}$ |
+| $A,\beta,\omega$ | Wymiana, parametr Robina i częstość kątowa | $\mathrm{J/m}$, $\mathrm{m^{-1}}$, $\mathrm{rad/s}$ |
+| $P,d_i,C,W_i$ | Macierz Poissona i granica diagonalna, sprzężenie, skupiony moment | $\mathrm{m}$, $\mathrm{m}$, $\mathrm{A\,m}$, $\mathrm{A\,m^2}$ |
+| $\varphi,e_\varphi,b,r$ | Potencjał, jego błąd, prawa strona i residuum | $\mathrm{A}$, $\mathrm{A}$, $\mathrm{A\,m}$, $\mathrm{A\,m}$ |
+| $E_d,\Delta E_{\rm upper},L$ | Energia, górne ograniczenie przyrostu, praca liniowa | $\mathrm J$ |
+
+W Pythonie pozostają obowiązujące ustawienia geometrii, rzędu
+magnetyzacji, wymiany, pola, realizacji demagnetyzacji oraz etapów.
+W ProblemIR rozróżniamy żądany rząd geometrii i magnetyzacji.
+W MeshIR obecność kompletnej tabeli `quadratic_geometry` uruchamia
+walidację materiału, etapów i urządzenia. Wymagamy jawnego FEM CPU
+w podwójnej precyzji z MFEM, MPI i Hypre. FEM GPU, FDM CPU, FDM GPU, eigensolve, obsługa
+anizotropii i DMI oraz lokalnych źródeł nie uzyskują tego dopuszczenia.
+Żadna z odmów nie zmienia opisu siatki ani urządzenia na inne.
+
+
+Testy obejmują odmowy dla nieobsługiwanych wejść przy bezpośrednim
+wywołaniu API, zgodność rozmiarów P1 i P2, aktywne współczynniki
+krawędziowe, istnienie oszacowania Poissona i świadectwa Armijo po
+zaakceptowanym kroku. W teście 13 komórek jedna komórka magnetyczna
+jest całkowicie otoczona powietrzem. Mapa $F/h=(x+0{,}2xy,y,z)$
+ma dodatni wyznacznik $h^3(1+0{,}2y)$ dla $x,y,z$ bezwymiarowych
+oraz $h=12\,\mathrm{nm}$. Osiem wierzchołków i 22 krawędzie dają
+30 współczynników potencjału, w tym 10 na powierzchni zewnętrznej.
+Sprawdzamy wzajemność $\mathbf u^\top W H_d(\mathbf v)=
+\mathbf v^\top W H_d(\mathbf u)$ i ujemną pracę własną pola.
+Przed kwalifikacją pełnej geometrii konieczne są
+odrębne pomiary zbieżności względem siatki i tolerancji, przejście
+przez zarządzany runtime oraz porównanie pól zespolonych.
+
+### Złożenie macierzy RF dla dwóch materiałów w FEM CPU
+
+W odpowiedzi wymuszonej z noty 0700 używamy momentów zdefiniowanych w równaniu {eq}`curved-tet-dg0-mass-moments`. Wariant dotyczy nieperiodycznej siatki Tet4 z kwadratową mapą geometrii oraz magnetyzacji P1 lub P2 w bazie Bernsteina. Idealne połączenie wymienne ma jeden ślad znormalizowanej magnetyzacji. Magnetyzacja nasycenia i współczynnik wymiany mogą mieć skoki.
+
+#### Kontrakt całkowania i skali
+
+Przy oznaczeniach $B_i$ dla bazowych funkcji magnetyzacji w przestrzeni fizycznej oraz $\mathcal M$ dla komórek aktywnych, w każdej aktywnej komórce obowiązuje $M_{s,K}>0$, $A_K\geq 0$. W obszarach wykluczonych wartości obu tablic wynoszą zero. Każda tablica zachowuje kolejność wszystkich komórek, łącznie z powietrzem.
+
+```{math}
+:label: curved-tet-rf-dg0-abi-v3
+
+\begin{aligned}
+V_i&=\sum_{K\in\mathcal M}\int_K B_i\,{\rm d}V,\qquad
+W_i=\sum_{K\in\mathcal M} M_{s,K}\int_K B_i\,{\rm d}V,\\
+S_{ij}&=\sum_{K\in\mathcal M}A_K\int_K\nabla B_i\cdot\nabla B_j\,{\rm d}V,\\
+s_i&=\frac{2}{\mu_0 W_i},\quad
+\delta\mathbf H_{{\rm ex},i}=-s_i\sum_{j\ne i} S_{ij}(\delta\mathbf m_j-\delta\mathbf m_i),\\
+\lVert \mathbf h_\omega\rVert^2_V&=\sum_i V_i\lvert\mathbf h_{\omega,i}\rvert^2.
+\end{aligned}
+```
+
+Rozkład jedynki daje $\sum_j S_{ij}=0$. Dlatego przy symetrycznej macierzy po stronie Rust wystarczy pojedynczy wpis dla każdej pary $i<j$, z zachowaniem znaku. Wagi objętości mają jednostkę $\mathrm{m^3}$, momenty $\mathrm{A\,m^2}$, a elementy macierzy $\mathrm J$. Współczynnik $s_i$ przelicza dżule na $\mathrm{A/m}$. Norma kwadratowa pola RF ma jednostkę $\mathrm{A^2\,m}$. Dla stałego $M_s$ odzyskujemy $W_i=M_sV_i$. Na styku iloraz $W_i/V_i$ nie wystarcza do złożenia źródła Poissona.
+
+#### Warunki przekazania
+
+Nowa funkcja C `fullmag_fem_bernstein_rf_rows_v3` dostaje obie tablice DG0 z niezależnymi licznościami oraz rosnącą mapę wszystkich aktywnych współczynników na globalną numerację MFEM. Po sprawdzeniu obu miar i złożeniu macierzy pojedyncze synchroniczne wywołanie przekazuje komplet CSR, $V$ i $W$. Rust sprawdza zgodność topologii z odciskiem v3 siatki użytej do wyznaczenia DG0, w tym kolejność komórek, znaczniki i punkty krawędzi. Odcisk identyfikuje geometrię. Za treść i aktualność tablic materiałowych odpowiada etap, który rozstrzyga przypisania materiałów.
+
+| Symbol | Znaczenie | SI |
+|---|---|---|
+| $V_i$ | Waga objętości współczynnika | $\mathrm{m^3}$ |
+| $W_i$ | Waga momentu magnetycznego współczynnika | $\mathrm{A\,m^2}$ |
+| $B_i$ | Funkcja bazowa Bernsteina | 1 |
+| $S_{ij}$ | Element macierzy wymiany z uwzględnieniem materiału | $\mathrm{J}$ |
+| $A_K$ | Współczynnik wymiany komórki | $\mathrm{J/m}$ |
+| $M_{s,K}$ | Magnetyzacja nasycenia komórki | $\mathrm{A/m}$ |
+| $s_i$ | Skala wymiany | $\mathrm{A/(J\,m)}$ |
+| $\mu_0$ | Przenikalność magnetyczna próżni | $\mathrm{H/m}$ |
+| $\delta\mathbf H_{{\rm ex},i}$ | Przyrost pola wymiany | $\mathrm{A/m}$ |
+| $\delta\mathbf m_i$ | Przyrost znormalizowanej magnetyzacji | 1 |
+| $\mathbf h_{\omega,i}$ | Zespolona amplituda pola wzbudzającego | $\mathrm{A/m}$ |
+| $\mathcal M$ | Zbiór komórek magnetycznych | 1 |
+
+Weryfikacja obejmuje dwie komórki o przeciwnej kolejności wierzchołków na interfejsie, objętościach $h^3/5$, $A_\pm=(7,22)\,\mathrm{pJ/m}$ oraz $M_{s,\pm}=(400,800)\,\mathrm{kA/m}$. Dla wszystkich wspólnych współczynników P1 i P2 oczekujemy $W_i/V_i=600\,\mathrm{kA/m}$. Próba $u=z/h$ ma energię $u^\top S u=(A_++A_-)h/5$. Zmiana samego $M_s$ pozostawia $S$ i $V$ bez zmian. Przypadek jednorodny powinien odtworzyć skalę i macierz wariantu v2 z dokładnością kwadratury i zaokrągleń. Dane niepełne, niefinitywne, niezgodne z aktywnością komórki, utrata dodatniości momentów, obcy odcisk lub błędna mapa współczynników muszą zatrzymać złożenie.
+
+Dla $h=20\,\mathrm{nm}$ niezależne całkowanie w NumPy dało $\sum V_i=3{,}2\cdot10^{-24}\,\mathrm{m^3}$ oraz $\sum W_i=1{,}92\cdot10^{-18}\,\mathrm{A\,m^2}$ dla obu rzędów. Współczynnik $u^\top S u/[h(A_++A_-)]$ z wpisów pozadiagonalnych wyniósł $0{,}2$ z błędem bezwzględnym poniżej $2\cdot10^{-16}$. W wariancie jednorodnym tłumaczenie wagi na skalę przy użyciu $M_sV_i$ lub $W_i$ dało maksymalną różnicę względną $2{,}23\cdot10^{-16}$. To kontrola wzorów i progów odniesienia. Testy natywne wymagają osobnego wykonania.
+
+Włączenie tej ścieżki do obliczeń dynamiki wymaga identycznego przypisania DG0 w relaksacji, polu statycznym i dynamicznym Poissona, metryce preconditionera i obserwablach. Potrzebne są także testy planu, odtwarzania stanu równowagi oraz odpowiedzi zespolonej. Ten etap nie rozszerza dopuszczenia Solve, GPU ani FDM.
 
 ### Reguła lokalna i przedział przejścia
 
@@ -1250,9 +1476,10 @@ oba wskaźniki są puste i obie długości zerowe. Klient i biblioteka muszą
 uzgodnić wersję i rozmiar struktury przed odczytem. MFEM uzyskuje odrębne
 pole współrzędnych rzędu drugiego po ustaleniu numeracji na całym obszarze.
 W tej ścieżce przygotowania wymagane są komórki Tet4, ściany Tri3 i brak
-periodyczności. Planer i natywna warstwa obliczeń odrzucają bezpośredni
-Solve na tej geometrii do czasu dopuszczenia operatorów. Sama zmiana rzędu
-pola nie usuwa ograniczenia.
+periodyczności. Planer i natywna warstwa obliczeń sprawdzają dopuszczenie każdego
+operatora i etapu. Zakres weryfikowanej ścieżki FEM CPU opisują równania
+{eq}`curved-tet-admission-field` i {eq}`curved-tet-admission-bound`.
+Sama zmiana rzędu pola nie usuwa ograniczeń.
 
 ### 8.1 FDM CPU and GPU
 
@@ -1561,9 +1788,22 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-local-chord | `backends/fem/cpu/mfem/interactions/anisotropy_uniaxial.cpp` | `uniaxial_anisotropy_energy_difference` | Przyrost energii jednoosiowej po cięciwie | FEM CPU | `curved_local_interactions_contract` |
 | tet10-local-dmi | `backends/fem/cpu/mfem/interactions/curved_dmi.hpp` | `compute_curved_dmi_field` | Trzy niezmienniki DMI i projekcja | FEM CPU | `curved_local_interactions_contract` |
 | tet10-zeeman | `backends/fem/cpu/mfem/interactions/zeeman_regional_field.cpp` | `project_mapped_field` | Projekcja pola regionalnego na rzeczywistych współrzędnych | FEM CPU | `curved_exchange_zeeman_step_and_projection` |
+| tet10-rf-demag-mask | `crates/fullmag-runner/src/frequency_response.rs` | `frequency_response_demag_backend_plan_for_lane` | Wybór źródeł pola w pełnej domenie potencjału RF | FEM CPU | `mapped_rf_excludes_conductor_cells_from_mass_and_drive` |
 | tet10-rf-mask | `crates/fullmag-runner/src/frequency_response/open_p2.rs` | `magnetic_markers` | Wybór objętości magnetycznych RF | FEM CPU | `mapped_rf_excludes_conductor_cells_from_mass_and_drive` |
 | occ-collapsed-curve | `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `is_collapsed_occ_curve` | Rozpoznanie zdegenerowanego brzegu ściany | Python / OCC | `test_unknown_curve_requires_a_collapsed_occ_pole` |
 | occ-sphere-air | `packages/fullmag-py/tests/test_gmsh_quadratic.py` | `test_real_occ_sphere_and_surrounding_air_share_curved_interface` | Porównanie objętości kuli i pudełka | Python / OCC | `test_real_occ_sphere_and_surrounding_air_share_curved_interface` |
+| tet10-dg0-mass | `backends/fem/core/fem_material_runtime.cpp` | `bind_bernstein_moments` | Momenty Bernsteina z lokalnej macierzy masy P1 i przypisania krawędzi | FEM CPU | `curved_two_material_contract` |
+| tet10-dg0-rf | `backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp` | `assemble_bernstein_dg0_rf_rows` | Oddzielne miary geometryczne i magnetyczne oraz A na komórkach | FEM CPU | `curved_two_material_contract` |
+| tet10-dg0-test | `backends/fem/tests/mesh_space_preparation_contract.cpp` | `main` | Styk dwóch komórek o różnych parametrach | FEM CPU | `curved_two_material_contract` |
+| curved-tet-scope | `crates/fullmag-plan/src/mesh.rs` | `reject_unsupported_mixed_topology` | Selekcja geometrii i badania, zachowanie żądania RF | FEM CPU | `mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve` |
+| curved-tet-native | `backends/fem/core/fem_context_builder.cpp` | `build_context_from_plan` | Import z walidacją przed inicjalizacją MFEM | FEM CPU | `curved_cpu_admission_contract` |
+| curved-tet-armijo | `backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp` | `run_projected_gradient_bb_step` | Wymaganie wiarygodnej cięciwy | FEM CPU | `curved_cpu_admission_contract` |
+| curved-tet-poisson-proof | `backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.cpp` | `build_demag_poisson_error_weights` | Granica po eliminacji Dirichleta | FEM CPU | `curved_cpu_admission_contract` |
+| curved-tet-driven | `crates/fullmag-runner/src/frequency_response.rs` | `frequency_response_demag_backend_plan_for_lane` | Plan sprzężenia pola RF z potencjałem | FEM CPU | `mapped_rf_excludes_conductor_cells_from_mass_and_drive` |
+| tet10-rf-v3-abi | `native/include/fullmag_fem.h` | `fullmag_fem_bernstein_rf_rows_v3` | Przekazanie obu miar i macierzy w jednym wywołaniu | FEM CPU | `curved_rf_v3_contract` |
+| tet10-rf-v3-cpu | `backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp` | `assemble_bernstein_dg0_rf_rows` | Sprawdzenie rozmiarów i całkowanie na aktywnych komórkach | FEM CPU | `curved_rf_v3_contract` |
+| tet10-rf-v3-runner | `crates/fullmag-runner/src/frequency_response/open_p2.rs` | `assemble_dg0` | Spójność odcisku geometrii oraz dodatnich wag | FEM CPU | `mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment` |
+| tet10-rf-v3-test | `crates/fullmag-runner/src/frequency_response/p2_tests.rs` | `mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment` | Pomiar objętości, wag momentu oraz energii wymiany | FEM CPU | `mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |

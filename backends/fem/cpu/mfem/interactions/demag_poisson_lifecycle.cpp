@@ -11,6 +11,7 @@
 
 #include "context.hpp"
 #include "cpu/mfem/interactions/demag_poisson_boundary.hpp"
+#include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
 #include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "cpu/mfem/interactions/demag_poisson_periodic.hpp"
 #include "cpu/mfem/interactions/demag_poisson_tie.hpp"
@@ -204,6 +205,12 @@ bool context_initialize_poisson(Context &ctx, std::string &error)
             return false;
         }
 
+        if (!ctx.mesh.geometry_edges.empty() && !mapped_airbox_boundary_is_complete(ctx)) {
+            error = "Mapped Poisson requires P2 on every cell and one complete exterior marker. "
+                    "fallback=none";
+            rollback_setup();
+            return false;
+        }
         if (!initialize_demag_poisson_boundary_operator(
                 ctx,
                 *mesh,

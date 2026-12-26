@@ -20849,6 +20849,111 @@ fn auto_backend_rejects_mixed_fem_topology_for_all_modes_and_devices() {
 }
 
 #[test]
+fn mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve() {
+    let mut ir = fem_eigen_shared_domain_open_airbox_test_problem(false);
+    let eigen = ir.study.clone();
+    ir.problem_meta.runtime_metadata.insert(
+        "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
+    );
+    ir.magnets[0].initial_magnetization =
+        Some(InitialMagnetizationIR::Uniform { value: [1., 0., 0.] });
+    let field = 0.7734693876390623 / 2.0_f64.sqrt();
+    ir.energy_terms = vec![
+        EnergyTermIR::Exchange,
+        EnergyTermIR::Zeeman { b: [field, field, 0.] },
+        EnergyTermIR::Demag { realization: fullmag_ir::RequestedFemDemagIR::PoissonRobin },
+    ];
+    let mesh = ir.geometry_assets.as_mut().unwrap().fem_domain_mesh_asset.as_mut()
+        .unwrap().mesh.as_mut().unwrap();
+    // Four successive splits replace all four vertices of the interior cell.
+    // The surrounding twelve air tetrahedra share the same polynomial map.
+    mesh.nodes.truncate(4);
+    let mut inner = [0u32, 1, 2, 3];
+    let mut cells = Vec::new();
+    for k in 0..4 {
+        let v = mesh.nodes.len() as u32;
+        let centre = std::array::from_fn(|axis| {
+            inner.iter().map(|&i| 0.25 * mesh.nodes[i as usize][axis]).sum::<f64>()
+        });
+        mesh.nodes.push(centre);
+        for i in 0..4 {
+            if i != k {
+                let mut cell = inner;
+                cell[i] = v;
+                cells.push(cell);
+            }
+        }
+        inner[k] = v;
+    }
+    cells.push(inner);
+    let mut edges = std::collections::BTreeSet::new();
+    for cell in &cells {
+        for &a in cell {
+            for &b in cell {
+                if a < b {
+                    edges.insert([a, b]);
+                }
+            }
+        }
+    }
+    mesh.set_tet4_cells(cells);
+    mesh.element_markers = vec![0; 13];
+    mesh.element_markers[12] = 1;
+    mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![]);
+    mesh.boundary_markers.clear();
+    complete_test_airbox_boundaries(mesh);
+    let h = 12.0e-9;
+    let map = |[x, y, z]: [f64; 3]| [h*x*(1. + 0.2*y), h*y, h*z];
+    let points_m = edges.iter().map(|&[a,b]| {
+        map(std::array::from_fn(|i| (mesh.nodes[a as usize][i] + mesh.nodes[b as usize][i])*0.5))
+    }).collect();
+    mesh.nodes = mesh.nodes.iter().copied().map(map).collect();
+    mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+        edges: edges.into_iter().collect(), points_m,
+    });
+    let positions = mesh.quadratic_geometry.as_ref().unwrap().points_m.clone();
+    for order in [1, 2] {
+        ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = order;
+        ir.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study;
+        let BackendPlanIR::Fem(relax) = plan(&ir).unwrap().backend_plan else { panic!("FEM") };
+        // The magnetic region can be packed before air during planning.
+        let packed = relax.mesh.quadratic_geometry.as_ref().unwrap();
+        assert_eq!(packed.points_m.len(), 22);
+        assert!(positions.iter().all(|p| packed.points_m.contains(p)));
+        assert_eq!(relax.fe_order, order);
+        assert_eq!(relax.use_consistent_mass, Some(false));
+        assert_eq!(relax.mfem_device_string.as_deref(), Some("cpu"));
+        assert!(relax.gpu_device_index.is_none());
+
+        ir.study = fem_frequency_response_mesh_asset_problem().study;
+        let StudyIR::FrequencyResponse { operator, frequencies_hz, .. } = &mut ir.study else {
+            unreachable!()
+        };
+        operator.include_demag = true;
+        frequencies_hz.values_hz = vec![14.263e9];
+        let BackendPlanIR::FemFrequencyResponse(rf) = plan(&ir).unwrap().backend_plan else {
+            panic!("expected driven FEM")
+        };
+        assert_eq!(rf.mesh.quadratic_geometry, relax.mesh.quadratic_geometry);
+        assert_eq!(rf.fe_order, order);
+        assert!(rf.enable_exchange && rf.enable_demag);
+        let mut bad = ir.clone();
+        bad.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".into(), serde_json::json!({"device":"gpu"}),
+        );
+        assert!(plan(&bad).is_err());
+        bad = ir.clone();
+        bad.energy_terms.pop();
+        assert!(plan(&bad).is_err());
+        bad = ir.clone();
+        bad.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::NonlinearCg).study;
+        assert!(plan(&bad).is_err());
+        ir.study = eigen.clone();
+        assert!(plan(&ir).is_err());
+    }
+}
+
+#[test]
 fn fem_planner_rejects_unqualified_quadratic_operators_before_flattening() {
     let ir = fem_minimal_test_ir();
     let mut mesh = ir.geometry_assets.as_ref().unwrap()

@@ -422,6 +422,9 @@ static int configure_mtj_interfaces_impl(
     const double *iec_j1_j_per_m2,
     const double *iec_j2_j_per_m2)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_mtj_configure_interfaces_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;

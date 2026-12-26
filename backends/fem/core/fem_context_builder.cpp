@@ -83,7 +83,7 @@ bool build_context_from_plan(
     if (!copy_regional_field_drive_plan(ctx, plan, error)) {
         return false;
     }
-    if (!initialize_mesh_plan_fields(ctx, plan.mesh, error)) {
+    if (!initialize_magnetic_mesh_plan_fields(ctx, plan, canonical_boundary_marker, error)) {
         return false;
     }
     fem_memory_trace_phase("builder:mesh_imported");
@@ -140,6 +140,10 @@ bool build_context_from_plan(
         return false;
     }
 #else
+    if (!ctx.mesh.geometry_edges.empty()) {
+        error = "Mapped magnetic FEM requires the native MFEM stack. fallback=none";
+        return false;
+    }
     if (plan.fe_order == 2u) {
         error = "P2 magnetization requires the native MFEM stack";
         return false;

@@ -479,8 +479,13 @@ struct MappedFieldProjection {
         return relation;
     }
 
+    struct Coverage {
+        bool nonzero = false;
+        bool zero = false;
+    };
+
     ControlMoments integrate(const Tetra &cell, const mfem::IntegrationRule &rule,
-                             double &volume)
+                             double &volume, Coverage *coverage)
     {
         const double reference_scale = 6. * tetra_volume(cell);
         ControlMoments values{};
@@ -501,6 +506,10 @@ struct MappedFieldProjection {
             if (!(weight > 0.) || !std::isfinite(weight) || !std::isfinite(value)) {
                 throw std::runtime_error("Invalid regional field profile or mapped Jacobian");
             }
+            if (coverage) {
+                coverage->nonzero |= value != 0.;
+                coverage->zero |= value == 0.;
+            }
             volume += weight;
             field.CalcShape(ip, shape);
             for (int i = 0; i < field.GetDof(); ++i) values[i] += weight*value*shape[i];
@@ -513,23 +522,26 @@ struct MappedFieldProjection {
         const auto relation = classify(cell);
         if (relation == CellRelation::Outside) return;
         double volume = 0.;
-        auto high = integrate(cell, curved_tet_rule<5>(), volume);
+        Coverage sampled;
+        auto *coverage = relation == CellRelation::Boundary ? &sampled : nullptr;
+        auto high = integrate(cell, curved_tet_rule<5>(), volume, coverage);
         if (depth == 0) root_volume = volume;
         auto compare = [&](const mfem::IntegrationRule &rule, double tolerance) {
             double ignored = 0.;
-            const auto next = integrate(cell, rule, ignored);
+            const auto next = integrate(cell, rule, ignored, coverage);
             double change = 0.;
             for (int i = 0; i < field.GetDof(); ++i) {
-                change = std::max(change, std::abs(next[i] - high[i]));
+                change += std::abs(next[i] - high[i]);
             }
             high = next;
             return change <= tolerance;
         };
         if (relation == CellRelation::Boundary) {
             const double threshold = 1.e-6*root_volume;
-            // Do not discard a thin mask just because both rules missed it.
+            // Both rules can miss the same thin inclusion or exclusion.
+            // One-sided samples alone do not certify a cut cell.
             if (volume > threshold && (!compare(curved_tet_rule<7>(), threshold) ||
-                std::all_of(high.begin(), high.end(), [](double v){ return v == 0.; }))) {
+                !sampled.nonzero || !sampled.zero)) {
                 if (depth == 10) throw std::runtime_error("Unresolved field mask at depth 10");
                 for (const auto &child : subdivide_tetra(cell)) add(child, out, depth+1, root_volume);
                 return;

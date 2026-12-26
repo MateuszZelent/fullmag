@@ -1,4 +1,4 @@
-#include "fullmag_fem.h"
+#include "cpu/frequency_domain/operators/bernstein_exchange_rows.hpp"
 #include "core/fem_mesh.hpp"
 
 #include <algorithm>
@@ -81,10 +81,23 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v1(
                                              message, message_size);
 }
 
-extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
+namespace {
+
+struct CellwiseRfData {
+    const double *exchange;
+    uint64_t exchange_count;
+    const double *ms;
+    uint64_t ms_count;
+    fullmag_fem_rf_rows_sink_v3 sink;
+    // The internal C++ caller can also receive W by swap after its v1 sink.
+    std::vector<double> *moments;
+};
+
+int assemble_bernstein_rf_rows(
     const fullmag_fem_mesh_desc *input,
     uint32_t fe_order,
     double exchange_j_per_m,
+    const CellwiseRfData *cells,
     const uint64_t *compact_to_full,
     uint64_t compact_count,
     uint64_t full_count,
@@ -100,7 +113,8 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
         return -1;
     };
 #if FULLMAG_HAS_MFEM_STACK
-    if ((fe_order != 1u && fe_order != 2u) || !input || !compact_to_full || !sink || !user_data ||
+    if ((fe_order != 1u && fe_order != 2u) || !input || !compact_to_full ||
+        (!sink && !(cells && cells->sink)) || !user_data ||
         !std::isfinite(exchange_j_per_m) || exchange_j_per_m < 0. ||
         compact_count == 0 || compact_count > full_count ||
         full_count > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
@@ -116,6 +130,11 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
             return fail(error.c_str());
         }
         const bool curved = !source.geometry_edges.empty();
+        if (cells && (!curved || !cells->exchange || !cells->ms ||
+                      cells->exchange_count != source.n_elements || cells->ms_count != source.n_elements ||
+                      !input->cell_markers || input->cell_markers_len != source.n_elements)) {
+            return fail("Cellwise RF needs a mapped tetrahedral mesh and complete DG0 arrays");
+        }
         if (curved && mfem::Device::IsConfigured() && mfem::Device::Allows(mfem::Backend::CUDA_MASK)) {
             return fail("Curved RF row assembly requires CPU MFEM");
         }
@@ -157,7 +176,9 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
         // when there are no geometric edge coordinates.
         const int n = static_cast<int>(compact_count);
         mfem::SparseMatrix stiffness(n);
-        mfem::ConstantCoefficient a(exchange_j_per_m);
+        // DG0 coefficients are constant on the cell. Integrate the unit
+        // diffusion matrix with the same mapped rule, then scale locally.
+        mfem::ConstantCoefficient a(cells ? 1. : exchange_j_per_m);
         std::unique_ptr<mfem::DiffusionIntegrator> diffusion;
         mfem::MassIntegrator volume;
         if (curved) {
@@ -171,9 +192,17 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
         mfem::DenseMatrix local, mass;
         mfem::Array<int> dofs, compact_dofs(arity);
         std::vector<double> volumes(n, 0.);
+        std::vector<double> moments(cells ? n : 0, 0.);
         for (int e = 0; e < mesh->GetNE(); ++e) {
             if (mesh->GetElementType(e) != mfem::Element::TETRAHEDRON) {
                 return fail("RF requires only Tet4 cells");
+            }
+            if (cells && (!std::isfinite(cells->exchange[e]) || cells->exchange[e] < 0. ||
+                          !std::isfinite(cells->ms[e]) || cells->ms[e] < 0. ||
+                          (source.cell_markers[e] != 0u
+                              ? !(cells->ms[e] > 0.)
+                              : cells->ms[e] != 0. || cells->exchange[e] != 0.))) {
+                return fail("Invalid cellwise RF material");
             }
             if (source.cell_markers[e] == 0u) {
                 continue;
@@ -196,8 +225,21 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
                 }
                 if (!std::isfinite(w) || w <= 0.) return fail("Invalid RF magnetic mass");
                 volumes[compact_dofs[i]] += w;
+                if (cells) {
+                    const double contribution = w * cells->ms[e];
+                    if (!std::isfinite(contribution) || contribution <= 0.) {
+                        return fail("Invalid cellwise RF moment");
+                    }
+                    moments[compact_dofs[i]] += contribution;
+                }
             }
             diffusion->AssembleElementMatrix(fe, transformation, local);
+            if (cells) {
+                for (int j = 0; j < arity; ++j) for (int i = 0; i < arity; ++i) {
+                    local(i,j) *= cells->exchange[e];
+                    if (!std::isfinite(local(i,j))) return fail("Invalid cellwise RF stiffness");
+                }
+            }
             stiffness.AddSubMatrix(compact_dofs, compact_dofs, local, 0);
         }
         stiffness.Finalize(0);
@@ -209,11 +251,22 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
                 return fail("Inactive RF coefficient in magnetic index map");
             }
         }
-        static_assert(sizeof(int) == sizeof(int32_t));
-        if (sink(user_data, compact_count, volumes.data(), stiffness.GetI(),
-                 stiffness.GetJ(), stiffness.GetData(), stiffness.NumNonZeroElems()) != 0) {
-            return fail("Invalid compact RF rows");
+        for (double moment : moments) {
+            if (!std::isfinite(moment) || moment <= 0.) return fail("Invalid RF magnetic moment");
         }
+        if (cells) {
+            for (int i = 0; i < stiffness.NumNonZeroElems(); ++i) {
+                if (!std::isfinite(stiffness.GetData()[i])) return fail("Invalid RF stiffness sum");
+            }
+        }
+        static_assert(sizeof(int) == sizeof(int32_t));
+        const int status = cells && cells->sink
+            ? cells->sink(user_data, compact_count, volumes.data(), moments.data(), stiffness.GetI(),
+                          stiffness.GetJ(), stiffness.GetData(), stiffness.NumNonZeroElems())
+            : sink(user_data, compact_count, volumes.data(), stiffness.GetI(),
+                   stiffness.GetJ(), stiffness.GetData(), stiffness.NumNonZeroElems());
+        if (status != 0) return fail("Invalid compact RF rows");
+        if (cells && cells->moments) cells->moments->swap(moments);
         return 0;
     } catch (const std::exception &e) {
         return fail(e.what());
@@ -224,6 +277,7 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
     (void)input;
     (void)fe_order;
     (void)exchange_j_per_m;
+    (void)cells;
     (void)compact_to_full;
     (void)compact_count;
     (void)full_count;
@@ -231,4 +285,50 @@ extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
     (void)user_data;
     return fail("RF requires the native MFEM stack");
 #endif
+}
+
+} // namespace
+
+extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
+    const fullmag_fem_mesh_desc *input,
+    uint32_t fe_order,
+    double exchange_j_per_m,
+    const uint64_t *compact_to_full,
+    uint64_t compact_count,
+    uint64_t full_count,
+    fullmag_fem_rf_rows_sink_v1 sink,
+    void *user_data,
+    char *message,
+    size_t message_size)
+{
+    return assemble_bernstein_rf_rows(input, fe_order, exchange_j_per_m, nullptr,
+        compact_to_full, compact_count, full_count, sink, user_data, message, message_size);
+}
+
+extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v3(
+    const fullmag_fem_mesh_desc *input, uint32_t fe_order,
+    const double *exchange_j_per_m, uint64_t exchange_count,
+    const double *ms_a_per_m, uint64_t ms_count,
+    const uint64_t *compact_to_full, uint64_t compact_count, uint64_t full_count,
+    fullmag_fem_rf_rows_sink_v3 sink, void *user_data,
+    char *message, size_t message_size)
+{
+    const CellwiseRfData cells{exchange_j_per_m, exchange_count, ms_a_per_m, ms_count,
+                               sink, nullptr};
+    return assemble_bernstein_rf_rows(input, fe_order, 0., &cells,
+        compact_to_full, compact_count, full_count, nullptr, user_data, message, message_size);
+}
+
+int fullmag::fem::assemble_bernstein_dg0_rf_rows(
+    const fullmag_fem_mesh_desc &mesh, std::uint32_t order,
+    const std::vector<double> &exchange_j_per_m,
+    const std::vector<double> &ms_a_per_m,
+    const std::vector<std::uint64_t> &compact_to_full,
+    std::uint64_t full_count, fullmag_fem_rf_rows_sink_v1 sink, void *user_data,
+    std::vector<double> &moments_am2, char *message, std::size_t message_size)
+{
+    const CellwiseRfData cells{exchange_j_per_m.data(), exchange_j_per_m.size(),
+                               ms_a_per_m.data(), ms_a_per_m.size(), nullptr, &moments_am2};
+    return assemble_bernstein_rf_rows(&mesh, order, 0., &cells,
+        compact_to_full.data(), compact_to_full.size(), full_count, sink, user_data, message, message_size);
 }

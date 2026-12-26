@@ -4177,6 +4177,30 @@ extern "C" {
         error_buffer: *mut std::ffi::c_char,
         error_buffer_len: usize,
     ) -> i32;
+    pub fn fullmag_fem_bernstein_rf_rows_v3(
+        mesh: *const fullmag_fem_mesh_desc,
+        fe_order: u32,
+        exchange_j_per_m: *const f64,
+        exchange_count: u64,
+        ms_a_per_m: *const f64,
+        ms_count: u64,
+        compact_to_full: *const u64,
+        compact_count: u64,
+        full_count: u64,
+        sink: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            u64,
+            *const f64,
+            *const f64,
+            *const i32,
+            *const i32,
+            *const f64,
+            u64,
+        ) -> i32,
+        user_data: *mut std::ffi::c_void,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
     pub fn fullmag_fem_compute_p2_tet4_edge_dofs(
         mesh: *const fullmag_fem_mesh_desc,
         out_edge_dofs: *mut u32,

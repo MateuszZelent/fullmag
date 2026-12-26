@@ -402,7 +402,8 @@
         "tet10-relaxation",
         "tet10-stiffness",
         "tet10-rf-mask",
-        "tet10-rf-rows"
+        "tet10-rf-rows",
+        "tet10-rf-demag-mask"
       ]
     },
     {
@@ -418,6 +419,94 @@
       ],
       "sources": [
         "tet10-zeeman"
+      ]
+    },
+    {
+      "id": "curved-tet-dg0-mass-moments",
+      "symbols": [
+        "tet10_dg0_1",
+        "tet10_dg0_2",
+        "tet10_dg0_4",
+        "tet10_dg0_5",
+        "tet10_dg0_6"
+      ],
+      "sources": [
+        "tet10-dg0-mass",
+        "tet10-relaxation",
+        "tet10-dg0-test"
+      ]
+    },
+    {
+      "id": "curved-tet-dg0-interface-operators",
+      "symbols": [
+        "tet10_dg0_1",
+        "tet10_dg0_2",
+        "tet10_dg0_3",
+        "tet10_dg0_4",
+        "tet10_dg0_5",
+        "tet10_dg0_6",
+        "tet10_dg0_7",
+        "tet10_dg0_8"
+      ],
+      "sources": [
+        "tet10-dg0-mass",
+        "tet10-relaxation",
+        "tet10-dg0-rf",
+        "tet10-dg0-test"
+      ]
+    },
+    {
+      "id": "curved-tet-admission-field",
+      "symbols": [
+        "tet10_admission_1",
+        "tet10_admission_2",
+        "tet10_admission_3",
+        "tet10_admission_4",
+        "tet10_admission_5",
+        "tet10_admission_6"
+      ],
+      "sources": [
+        "curved-tet-scope",
+        "curved-tet-native",
+        "curved-tet-armijo",
+        "curved-tet-driven",
+        "tet10-poisson-operator"
+      ]
+    },
+    {
+      "id": "curved-tet-admission-bound",
+      "symbols": [
+        "tet10_admission_1",
+        "tet10_admission_4",
+        "tet10_admission_5",
+        "tet10_admission_6"
+      ],
+      "sources": [
+        "curved-tet-armijo",
+        "curved-tet-poisson-proof"
+      ]
+    },
+    {
+      "id": "curved-tet-rf-dg0-abi-v3",
+      "symbols": [
+        "tet10_v3_1",
+        "tet10_v3_2",
+        "tet10_v3_3",
+        "tet10_v3_4",
+        "tet10_v3_5",
+        "tet10_v3_6",
+        "tet10_v3_7",
+        "tet10_v3_8",
+        "tet10_v3_9",
+        "tet10_v3_10",
+        "tet10_v3_11",
+        "tet10_v3_12"
+      ],
+      "sources": [
+        "tet10-rf-v3-abi",
+        "tet10-rf-v3-cpu",
+        "tet10-rf-v3-runner",
+        "tet10-rf-v3-test"
       ]
     }
   ],
@@ -1009,6 +1098,162 @@
       "latex": "N_{\\rm RF}",
       "meaning": "kwadrat normy przestrzennej pola RF",
       "si_unit": "\\mathrm{A^2 m}"
+    },
+    {
+      "id": "tet10_dg0_1",
+      "latex": "\\lambda,\\widehat B_i,\\mathbf m,\\hat x,p",
+      "meaning": "współrzędne, baza, spin, rząd",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_dg0_2",
+      "latex": "F_K,J_K,h",
+      "meaning": "mapa, jej pochodna i skala elementu",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "tet10_dg0_3",
+      "latex": "g_i",
+      "meaning": "gradient fizyczny",
+      "si_unit": "\\mathrm{m^{-1}}"
+    },
+    {
+      "id": "tet10_dg0_4",
+      "latex": "d_K,Q_{ab}^K,v_{i,p}^K,V_i,\\lvert K\\rvert",
+      "meaning": "wyznacznik i miary geometryczne",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_dg0_5",
+      "latex": "M_{s,K},\\mathbf H,\\mathbf h_\\omega",
+      "meaning": "magnetyzacja nasycenia i pola",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_dg0_6",
+      "latex": "W_i,M_{ij}",
+      "meaning": "momenty magnetyczne",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_dg0_7",
+      "latex": "A_K,\\mu_0",
+      "meaning": "współczynnik wymiany i przenikalność",
+      "si_unit": "$\\mathrm{J/m}$, $\\mathrm{N/A^2}$"
+    },
+    {
+      "id": "tet10_dg0_8",
+      "latex": "S_{ij},E_{\\rm ex},E_{\\rm Z}",
+      "meaning": "macierz sztywności i energie",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "tet10_admission_1",
+      "latex": "V,E,N,I,D,\\mathbf m,\\mathbf p,B_i,\\psi_\\ell,c_1",
+      "meaning": "Liczności, zbiory indeksów, magnetyzacja zredukowana, wariacja, funkcje bazowe, parametr Armijo",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_admission_2",
+      "latex": "M_s,\\mathbf H_i,\\mathbf H_0,\\mathbf H_{d,i}",
+      "meaning": "Magnetyzacja nasycenia i pola",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_admission_3",
+      "latex": "A,\\beta,\\omega",
+      "meaning": "Wymiana, parametr Robina i częstość kątowa",
+      "si_unit": "$\\mathrm{J/m}$, $\\mathrm{m^{-1}}$, $\\mathrm{rad/s}$"
+    },
+    {
+      "id": "tet10_admission_4",
+      "latex": "P,d_i,C,W_i",
+      "meaning": "Macierz Poissona i granica diagonalna, sprzężenie, skupiony moment",
+      "si_unit": "$\\mathrm{m}$, $\\mathrm{m}$, $\\mathrm{A\\,m}$, $\\mathrm{A\\,m^2}$"
+    },
+    {
+      "id": "tet10_admission_5",
+      "latex": "\\varphi,e_\\varphi,b,r",
+      "meaning": "Potencjał, jego błąd, prawa strona i residuum",
+      "si_unit": "$\\mathrm{A}$, $\\mathrm{A}$, $\\mathrm{A\\,m}$, $\\mathrm{A\\,m}$"
+    },
+    {
+      "id": "tet10_admission_6",
+      "latex": "E_d,\\Delta E_{\\rm upper},L",
+      "meaning": "Energia, górne ograniczenie przyrostu, praca liniowa",
+      "si_unit": "\\mathrm J"
+    },
+    {
+      "id": "tet10_v3_1",
+      "latex": "V_i",
+      "meaning": "Waga objętości współczynnika",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "tet10_v3_2",
+      "latex": "W_i",
+      "meaning": "Waga momentu magnetycznego współczynnika",
+      "si_unit": "\\mathrm{A\\,m^2}"
+    },
+    {
+      "id": "tet10_v3_3",
+      "latex": "B_i",
+      "meaning": "Funkcja bazowa Bernsteina",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_v3_4",
+      "latex": "S_{ij}",
+      "meaning": "Element macierzy wymiany z uwzględnieniem materiału",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "tet10_v3_5",
+      "latex": "A_K",
+      "meaning": "Współczynnik wymiany komórki",
+      "si_unit": "\\mathrm{J/m}"
+    },
+    {
+      "id": "tet10_v3_6",
+      "latex": "M_{s,K}",
+      "meaning": "Magnetyzacja nasycenia komórki",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_v3_7",
+      "latex": "s_i",
+      "meaning": "Skala wymiany",
+      "si_unit": "\\mathrm{A/(J\\,m)}"
+    },
+    {
+      "id": "tet10_v3_8",
+      "latex": "\\mu_0",
+      "meaning": "Przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{H/m}"
+    },
+    {
+      "id": "tet10_v3_9",
+      "latex": "\\delta\\mathbf H_{{\\rm ex},i}",
+      "meaning": "Przyrost pola wymiany",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_v3_10",
+      "latex": "\\delta\\mathbf m_i",
+      "meaning": "Przyrost znormalizowanej magnetyzacji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_v3_11",
+      "latex": "\\mathbf h_{\\omega,i}",
+      "meaning": "Zespolona amplituda pola wzbudzającego",
+      "si_unit": "\\mathrm{A/m}"
+    },
+    {
+      "id": "tet10_v3_12",
+      "latex": "\\mathcal M",
+      "meaning": "Zbiór komórek magnetycznych",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -1513,6 +1758,97 @@
       "symbol": "test_real_occ_sphere_and_surrounding_air_share_curved_interface",
       "responsibility": "Porównanie objętości kuli i pudełka",
       "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-rf-demag-mask",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "frequency_response_demag_backend_plan_for_lane",
+      "responsibility": "Wybór źródeł pola w pełnej domenie potencjału RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-dg0-mass",
+      "path": "backends/fem/core/fem_material_runtime.cpp",
+      "symbol": "bind_bernstein_moments",
+      "responsibility": "Momenty Bernsteina z lokalnej macierzy masy P1 i przypisania krawędzi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-dg0-rf",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp",
+      "symbol": "assemble_bernstein_dg0_rf_rows",
+      "responsibility": "Oddzielne miary geometryczne i magnetyczne oraz A na komórkach",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-dg0-test",
+      "path": "backends/fem/tests/mesh_space_preparation_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Styk dwóch komórek o różnych parametrach",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-scope",
+      "path": "crates/fullmag-plan/src/mesh.rs",
+      "symbol": "reject_unsupported_mixed_topology",
+      "responsibility": "Selekcja geometrii i badania, zachowanie żądania RF",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-native",
+      "path": "backends/fem/core/fem_context_builder.cpp",
+      "symbol": "build_context_from_plan",
+      "responsibility": "Import z walidacją przed inicjalizacją MFEM",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-armijo",
+      "path": "backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp",
+      "symbol": "run_projected_gradient_bb_step",
+      "responsibility": "Wymaganie wiarygodnej cięciwy",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-poisson-proof",
+      "path": "backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.cpp",
+      "symbol": "build_demag_poisson_error_weights",
+      "responsibility": "Granica po eliminacji Dirichleta",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "curved-tet-driven",
+      "path": "crates/fullmag-runner/src/frequency_response.rs",
+      "symbol": "frequency_response_demag_backend_plan_for_lane",
+      "responsibility": "Plan sprzężenia pola RF z potencjałem",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-v3-abi",
+      "path": "native/include/fullmag_fem.h",
+      "symbol": "fullmag_fem_bernstein_rf_rows_v3",
+      "responsibility": "Przekazanie obu miar i macierzy w jednym wywołaniu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-v3-cpu",
+      "path": "backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp",
+      "symbol": "assemble_bernstein_dg0_rf_rows",
+      "responsibility": "Sprawdzenie rozmiarów i całkowanie na aktywnych komórkach",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-v3-runner",
+      "path": "crates/fullmag-runner/src/frequency_response/open_p2.rs",
+      "symbol": "assemble_dg0",
+      "responsibility": "Spójność odcisku geometrii oraz dodatnich wag",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-rf-v3-test",
+      "path": "crates/fullmag-runner/src/frequency_response/p2_tests.rs",
+      "symbol": "mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment",
+      "responsibility": "Pomiar objętości, wag momentu oraz energii wymiany",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {

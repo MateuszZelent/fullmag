@@ -462,6 +462,10 @@ bool normalize_active_magnetization_aos(
         const bool active = ctx.mesh.magnetic_node_mask.empty() ||
             ctx.mesh.magnetic_node_mask[node] != 0u;
         if (!active) {
+            if (!ctx.mesh.geometry_edges.empty()) {
+                // Inactive air is still present in the full state layout.
+                m_xyz[base] = m_xyz[base + 1u] = m_xyz[base + 2u] = 0.;
+            }
             continue;
         }
         const double x = m_xyz[base + 0u];

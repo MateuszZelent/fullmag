@@ -1,7 +1,15 @@
 #include "fullmag_fem.h"
 #include "backend_handle.hpp"
 #include "core/fem_mesh.hpp"
+#include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
 #include "core/fem_material_runtime.hpp"
+#include "core/fem_field_buffers.hpp"
+#include "cpu/frequency_domain/operators/bernstein_exchange_rows.hpp"
+#include "cpu/mfem/interactions/demag_poisson_recovery.hpp"
+#include "cpu/mfem/interactions/demag_poisson_rhs.hpp"
+#include "cpu/mfem/interactions/zeeman.hpp"
+#include "cpu/mfem/relaxation/projected_gradient_bb.hpp"
+#include "cpu/mfem/runtime/snapshot.hpp"
 #include "cpu/mfem/interactions/anisotropy_cubic.hpp"
 #include "cpu/mfem/interactions/anisotropy_uniaxial.hpp"
 #include "cpu/mfem/interactions/dmi.hpp"
@@ -90,7 +98,7 @@ int collect_rows(void *data, uint64_t n, const double *weights, const int32_t *o
 {
     auto &result = *static_cast<MagneticRows *>(data);
     ++result.calls;
-    if (n > 10 || offsets[0] != 0 || static_cast<uint64_t>(offsets[n]) != nnz) return -1;
+    if (n > 14 || offsets[0] != 0 || static_cast<uint64_t>(offsets[n]) != nnz) return -1;
     result.weights.assign(weights, weights + n);
     result.stiffness.assign(n*n, 0.);
     for (uint64_t i = 0; i < n; ++i) {
@@ -511,6 +519,564 @@ void curved_magnetic_assembly_contract(
           rejected.calls == 0, "inconclusive stiffness quadrature must not publish partial rows");
 }
 
+// A manufactured linear potential checks both sides of the transfer with
+// a discontinuous Ms. The source is uniform, the material is not.
+void curved_interface_poisson_contract(fullmag::fem::Context &ctx, double total_moment)
+{
+    using namespace fullmag::fem;
+    mfem::H1_FECollection collection(2, 3);
+    mfem::FiniteElementSpace space(ctx.mfem_context.mesh, &collection);
+    mfem::GridFunction potential(&space);
+    mfem::FunctionCoefficient x([](const mfem::Vector &v) { return v[0]; });
+    potential.ProjectCoefficient(x);
+    mfem::Vector u;
+    potential.GetTrueDofs(u);
+    std::string error;
+    if (!initialize_demag_poisson_rhs_workspace(ctx, space, error) ||
+        !initialize_demag_poisson_recovery_workspace(ctx, space, error)) {
+        check(false, error.c_str());
+    } else {
+        const auto &m = ctx.state.m_xyz;
+        for (bool cached : {false, true}) {
+            mfem::Vector *rhs = nullptr;
+            auto assemble = cached ? assemble_demag_poisson_rhs : assemble_demag_poisson_rhs_quadrature;
+            auto recover = cached ? recover_demag_poisson_field : recover_demag_poisson_field_quadrature;
+            if (!assemble(ctx, m, rhs, error) || !rhs) {
+                check(false, error.c_str());
+                break;
+            }
+            check(std::abs((*rhs * u)/total_moment - 1.) < 1.e-11, "two-material Poisson work");
+            std::vector<double> field;
+            double energy = 0.;
+            uint64_t ns = 0;
+            if (!recover(ctx, u, field, energy, m, &ns, error, rhs) || field.size() != m.size()) {
+                check(false, error.c_str());
+                break;
+            }
+            for (std::size_t i = 0; i < field.size(); ++i) {
+                check(std::abs(field[i]+m[i]) < 1.e-11, "DG0 recovery of -grad(x) at the interface");
+            }
+        }
+    }
+    destroy_demag_poisson_recovery_workspace(ctx);
+    destroy_demag_poisson_rhs_workspace(ctx);
+}
+
+struct Dg0RfResult {
+    MagneticRows rows;
+    std::vector<double> moments;
+};
+
+int collect_dg0_rows(void *data, uint64_t n, const double *volumes, const double *moments,
+                     const int32_t *offsets, const int32_t *columns, const double *entries,
+                     uint64_t nnz)
+{
+    auto &out = *static_cast<Dg0RfResult *>(data);
+    if (!volumes || !moments || volumes == moments || n > 14) return -1;
+    out.moments.assign(moments, moments+n);
+    return collect_rows(&out.rows, n, volumes, offsets, columns, entries, nnz);
+}
+
+void curved_rf_v3_contract(
+    const fullmag_fem_mesh_desc &descriptor, unsigned order, const std::vector<double> &a,
+    const std::vector<double> &ms, const std::vector<uint64_t> &ids,
+    const MagneticRows &reference, const std::vector<double> &expected_moments)
+{
+    char message[512]{};
+    Dg0RfResult out;
+    const auto run = [&](const fullmag_fem_mesh_desc &mesh, const std::vector<double> &exchange,
+                         const std::vector<double> &saturation, const std::vector<uint64_t> &index) {
+        return fullmag_fem_bernstein_rf_rows_v3(&mesh, order,
+            exchange.data(), exchange.size(), saturation.data(), saturation.size(),
+            index.data(), index.size(), ids.size(), collect_dg0_rows, &out, message, sizeof(message));
+    };
+    auto duplicate = ids;
+    duplicate[1] = duplicate[0];
+    auto incomplete = ids;
+    incomplete.pop_back();
+    auto invalid = descriptor;
+    invalid.geometry_points_m_len -= 3;
+    auto inactive = descriptor;
+    const uint32_t markers[] = {3, 0};
+    inactive.cell_markers = markers;
+    check(fullmag_fem_bernstein_rf_rows_v3(&descriptor, order, a.data(), a.size(),
+              nullptr, ms.size(), ids.data(), ids.size(), ids.size(),
+              collect_dg0_rows, &out, message, sizeof(message)) != 0 &&
+          fullmag_fem_bernstein_rf_rows_v3(&descriptor, order, a.data(), a.size(),
+              ms.data(), ms.size(), ids.data(), ids.size(), ids.size(),
+              nullptr, &out, message, sizeof(message)) != 0 &&
+          run(descriptor, {a[0]}, ms, ids) != 0 &&
+          run(descriptor, a, {ms[0]}, ids) != 0 &&
+          run(descriptor, {a[0], -a[1]}, ms, ids) != 0 &&
+          run(descriptor, a, {ms[0], 0.}, ids) != 0 &&
+          run(descriptor, a, {ms[0], std::numeric_limits<double>::quiet_NaN()}, ids) != 0 &&
+          run(descriptor, a, {ms[0], std::numeric_limits<double>::min()}, ids) != 0 &&
+          run(descriptor, a, ms, duplicate) != 0 &&
+          run(descriptor, a, ms, incomplete) != 0 &&
+          run(invalid, a, ms, ids) != 0 &&
+          run(inactive, a, ms, ids) != 0 &&
+          out.rows.calls == 0 && out.moments.empty(),
+          "v3 must not publish incomplete, unmapped, underflowed or stale DG0 data");
+    check(run(descriptor, a, ms, ids) == 0 && out.rows.calls == 1 &&
+          out.rows.weights == reference.weights && out.moments == expected_moments &&
+          out.rows.stiffness == reference.stiffness,
+          "v3 publishes V, W and the full two-material CSR together");
+}
+
+void curved_two_material_contract(fullmag_fem_mesh_desc descriptor, double h)
+{
+    using namespace fullmag::fem;
+    const uint32_t markers[] = {3, 5};
+    descriptor.cell_markers = markers;
+    const double h3 = h*h*h;
+    const std::vector<double> a{7.e-12, 22.e-12}, ms{4.e5, 8.e5};
+    const double total_moment = (ms[0]+ms[1])*.2*h3;
+    for (unsigned order : {1u, 2u}) {
+        Context ctx;
+        std::string error;
+        if (!import_mesh_descriptor(descriptor, ctx.mesh, error)) {
+            check(false, error.c_str());
+            return;
+        }
+        ctx.base_plan.fe_order = order;
+        ctx.mfem_device.device_string_override = "cpu";
+        ctx.exchange.enabled = true;
+        ctx.exchange.mfem.use_consistent_mass = false;
+        ctx.demag.enabled = false;
+        ctx.material_fields.material.saturation_magnetisation = 1.4e6;
+        ctx.material_fields.material.exchange_stiffness = 3.e-12;
+        ctx.material_fields.material.damping = .5;
+        ctx.material_fields.material.gyromagnetic_ratio = 2.211e5;
+        ctx.material_fields.Ms_element_field = ms;
+        ctx.material_fields.A_element_field = a;
+        ctx.zeeman.has_external_field = true;
+        ctx.zeeman.external_field_am = {2.e4, 8.e4, 0.};
+        initialize_magnetic_masks(ctx);
+        PreparedMfemMagnetization prepared;
+        if (order == 2) {
+            ctx.exchange.mfem.use_consistent_mass = true;
+            check(!initialize_material_runtime(ctx, error), "P2 DG0 does not imply a consistent projection");
+            ctx.exchange.mfem.use_consistent_mass = false;
+            ctx.material_fields.Ms_element_field.pop_back();
+            check(!initialize_material_runtime(ctx, error), "reject incomplete DG0 Ms");
+            ctx.material_fields.Ms_element_field = ms;
+            error.clear();
+        }
+        if (!initialize_material_runtime(ctx, error)) {
+            check(false, error.c_str());
+            return;
+        }
+        std::vector<double> moments;
+        if (order == 2) {
+            check(!compute_ms_weighted_nodal_mass(ctx, moments, error),
+                  "P2 must never publish provisional vertex-only material weights");
+            error.clear();
+            if (!prepare_quadratic_magnetization(ctx, prepared, error)) {
+                check(false, error.c_str());
+                return;
+            }
+            std::vector<uint32_t> aliased(9, 5);
+            check(!ctx.material_fields.runtime->bind_bernstein_moments(ctx.mesh, aliased, error),
+                  "reject aliased P2 control indices");
+            error.clear();
+        } else if (!compute_node_volumes(ctx, &error)) {
+            check(false, error.c_str());
+            return;
+        }
+        const unsigned n = ctx.mesh.magnetization_dof_count();
+        ctx.state.m_xyz.assign(3*n, 0.);
+        for (unsigned i = 0; i < n; ++i) ctx.state.m_xyz[3*i] = 1.;
+        initialize_uniform_zeeman_field(ctx);
+        initialize_context_field_buffers(ctx);
+        if (!context_initialize_mfem(ctx, error, order == 2 ? &prepared : nullptr) ||
+            !compute_ms_weighted_nodal_mass(ctx, moments, error) || moments.size() != n) {
+            check(false, error.c_str());
+            context_destroy_mfem(ctx);
+            return;
+        }
+        fullmag_fem_step_stats stats{};
+        check(context_snapshot_stats_mfem(ctx, stats, error) &&
+              std::abs(stats.external_energy_joules/(-kMu0*2.e4*total_moment)-1.) < 2.e-12,
+              "Zeeman energy uses both DG0 moments");
+        curved_interface_poisson_contract(ctx, total_moment);
+        std::vector<uint64_t> ids(n);
+        for (unsigned i = 0; i < n; ++i) ids[i] = i;
+        char message[512]{};
+        MagneticRows rf;
+        std::vector<double> rf_moments{42.};
+        check(assemble_bernstein_dg0_rf_rows(descriptor, order, a, {ms[0]}, ids, n, collect_rows,
+                  &rf, rf_moments, message, sizeof(message)) != 0 &&
+                  rf.calls == 0 && rf_moments == std::vector<double>{42.},
+              "incomplete material cannot publish RF rows or moments");
+        if (assemble_bernstein_dg0_rf_rows(descriptor, order, a, ms, ids, n, collect_rows,
+                &rf, rf_moments, message, sizeof(message)) != 0 ||
+            rf.calls != 1 || rf_moments.size() != n || rf.weights.size() != n) {
+            check(false, message);
+            context_destroy_mfem(ctx);
+            return;
+        }
+        curved_rf_v3_contract(descriptor, order, a, ms, ids, rf, rf_moments);
+        ctx.zeeman.regional_drives.emplace_back();
+        auto &drive = ctx.zeeman.regional_drives.back();
+        drive.target_kind = FULLMAG_FEM_FIELD_TARGET_ELEMENT_MARKERS;
+        drive.target_element_markers = {markers[0]};
+        drive.amplitude_b_t = kMu0;
+        drive.direction = {1., 0., 0.};
+        if (!project_regional_field_drive_bases(ctx, error)) {
+            check(false, error.c_str());
+            context_destroy_mfem(ctx);
+            return;
+        }
+        auto &mesh = *ctx.mfem_context.mesh;
+        std::vector<double> u(n);
+        mfem::Vector unit(n), column(n);
+        const auto &forms = ctx.exchange.mfem;
+        const double scale = (a[0]+a[1])*h;
+        std::vector<double> upper_probe(3*n, 0.);
+        std::vector<std::uint8_t> upper_vertices(n, 0);
+        std::fill_n(upper_vertices.begin(), 4, 1);
+        for (unsigned i = 0; i < n; ++i) {
+            int lo = i, hi = i;
+            if (i >= 5u) {
+                mfem::Array<int> ends;
+                mesh.GetEdgeVertices(static_cast<int>(i)-5, ends);
+                lo = ends[0];
+                hi = ends[1];
+            }
+            const bool upper = lo != 4 && hi != 4;
+            const bool lower = lo != 3 && hi != 3;
+            const double local_ms = ms[0]*upper + ms[1]*lower;
+            const int alpha_y = order == 1 ? (i == 2u) : (lo == 2)+(hi == 2);
+            const double share = h3*(1.+.8*(1.+alpha_y)/(4.+order))/(order == 1 ? 24. : 60.);
+            const double w = local_ms*share;
+            check(std::abs(moments[i]/w-1.) < 2.e-12 && std::abs(rf_moments[i]/w-1.) < 2.e-12,
+                  "Ms-weighted exchange and RF control moment");
+            check(std::abs(rf.weights[i]/share-(upper+lower)) < 2.e-12,
+                  "RF volume must not contain Ms");
+            check(std::abs(drive.basis_h_xyz[3*i] - (upper ? ms[0]/local_ms : 0.)) < 2.e-12,
+                  "a drive in the upper material is one third at every shared control");
+            u[i] = .5*((lo == 3)+(hi == 3)-(lo == 4)-(hi == 4));
+            upper_probe[3*i] = u[i];
+            unit = 0.;
+            unit[i] = 1.;
+            forms.exchange_form->Mult(unit, column);
+            for (unsigned j = 0; j < n; ++j) {
+                check(std::abs((rf.stiffness[n*i+j]-column[j])/scale) < 1.e-11,
+                      "DG0 RF stiffness agrees with relaxation");
+            }
+        }
+        double energy = 0.;
+        for (unsigned i = 0; i < n; ++i) for (unsigned j = 0; j < n; ++j) {
+            energy += u[i]*rf.stiffness[n*i+j]*u[j];
+        }
+        check(std::abs(energy/scale-.2) < 1.e-11, "DG0 energy of the physical coordinate z/h");
+        const auto &runtime = *ctx.material_fields.runtime;
+        const auto all = runtime.ms_weighted_aos3_average_reduction(upper_probe);
+        const auto by_nodes = runtime.ms_weighted_aos3_average_reduction_for_node_set(
+            upper_probe, upper_vertices);
+        const auto by_cell = runtime.ms_weighted_aos3_average_reduction_for_element_set(
+            upper_probe, {0, 0});
+        const double upper_integral = (1./24.+.8/120.)*h3;
+        check(std::abs(all.denominator/total_moment - 1.) < 2.e-12 &&
+              std::abs(all.weighted_component_integrals[0]/((ms[0]-ms[1])*upper_integral)-1.) < 2.e-12 &&
+              std::abs(by_cell.denominator/(ms[0]*.2*h3)-1.) < 2.e-12 &&
+              std::abs(by_cell.weighted_component_integrals[0]/(ms[0]*upper_integral)-1.) < 2.e-12 &&
+              std::abs(by_nodes.weighted_component_integrals[0]/(ms[0]*upper_integral)-1.) < 2.e-12,
+              "global and selected averages preserve separate cell contributions");
+        ctx.zeeman.regional_drives.clear();
+        ctx.relaxation.step_size = 1.e-8;
+        fullmag_fem_step_stats trial{};
+        check(run_projected_gradient_bb_step(ctx, trial, error) == FULLMAG_FEM_OK &&
+              trial.total_energy_joules < stats.total_energy_joules &&
+              ctx.relaxation.accepted_energy_proof.available,
+              "two-material exchange and Zeeman PG-BB step");
+        context_destroy_mfem(ctx);
+    }
+}
+
+void curved_cpu_admission_contract(const fullmag_fem_mesh_desc &mesh, double h)
+{
+    // Four successive barycentric splits leave the last tetrahedron
+    // completely enclosed by air. Use the same polynomial map on all 13 cells.
+    using Point = std::array<double,3>;
+    std::array<Point,8> ref{};
+    for (int i = 0; i < 3; ++i) ref[i+1][i] = 1.;
+    std::array<uint32_t,4> inner{0,1,2,3};
+    std::vector<uint32_t> corners;
+    for (uint32_t k = 0; k < 4; ++k) {
+        for (auto v : inner) {
+            for (int j = 0; j < 3; ++j) ref[4+k][j] += .25*ref[v][j];
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i == k) continue;
+            auto cell = inner;
+            cell[i] = 4+k;
+            corners.insert(corners.end(), cell.begin(), cell.end());
+        }
+        inner[k] = 4+k;
+    }
+    corners.insert(corners.end(), inner.begin(), inner.end());
+    std::array<uint32_t,13> cells{}, regions{};
+    std::array<uint64_t,13> ids{};
+    std::array<uint32_t,14> starts{};
+    std::array<std::array<bool,8>,8> edges{};
+    for (size_t t = 0; t < cells.size(); ++t) {
+        cells[t] = FULLMAG_FEM_CELL_TET4;
+        ids[t] = t;
+        starts[t+1] = static_cast<uint32_t>(4*(t+1));
+        for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
+            edges[corners[4*t+i]][corners[4*t+j]] = true;
+        }
+    }
+    regions.back() = 3;
+    std::vector<double> vertices, points;
+    std::vector<uint32_t> pairs;
+    auto append = [&](std::vector<double> &dst, double x, double y, double z) {
+        dst.insert(dst.end(), {h*x*(1.+.2*y), h*y, h*z});
+    };
+    for (uint32_t i = 0; i < ref.size(); ++i) {
+        const auto &a = ref[i];
+        append(vertices, a[0], a[1], a[2]);
+        for (uint32_t j = i+1; j < ref.size(); ++j) {
+            if (!edges[i][j]) continue;
+            const auto &b = ref[j];
+            pairs.insert(pairs.end(), {i,j});
+            append(points, .5*(a[0]+b[0]), .5*(a[1]+b[1]), .5*(a[2]+b[2]));
+        }
+    }
+    const uint32_t tri = FULLMAG_FEM_FACET_TRI3, ext = FULLMAG_FEM_FACET_ROLE_EXTERIOR;
+    const uint32_t material = FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE;
+    const uint32_t types[] = {tri,tri,tri,tri,tri,tri,tri,tri};
+    const uint32_t roles[] = {ext,ext,ext,ext,material,material,material,material};
+    const uint32_t offsets[] = {0,3,6,9,12,15,18,21,24};
+    const uint32_t faces[] = {1,2,3, 0,3,2, 0,1,3, 0,2,1, 5,6,7, 4,7,6, 4,5,7, 4,6,5};
+    const uint32_t markers[] = {17,17,17,17,18,18,18,18};
+    fullmag_fem_plan_desc_v4 request{};
+    request.abi_version = FULLMAG_FEM_PLAN_DESC_V4_ABI_VERSION;
+    request.struct_size = sizeof(request);
+    request.poisson_boundary_marker = 17;
+    request.base.abi_version = FULLMAG_FEM_PLAN_DESC_V3_ABI_VERSION;
+    request.base.struct_size = sizeof(request.base);
+    request.base.base.abi_version = FULLMAG_FEM_PLAN_DESC_V2_ABI_VERSION;
+    request.base.base.struct_size = sizeof(request.base.base);
+    auto &plan = request.base.base.base;
+    plan.mesh = mesh;
+    auto &sub = plan.mesh;
+    sub.nodes_xyz = vertices.data();
+    sub.nodes_xyz_len = vertices.size();
+    sub.cell_types = cells.data();
+    sub.cell_offsets = starts.data();
+    sub.cell_nodes = corners.data();
+    sub.cell_markers = regions.data();
+    sub.cell_global_ordinals = ids.data();
+    sub.cell_types_len = sub.cell_markers_len = sub.cell_global_ordinals_len = cells.size();
+    sub.cell_offsets_len = starts.size();
+    sub.cell_nodes_len = corners.size();
+    sub.geometry_edges = pairs.data();
+    sub.geometry_edges_len = pairs.size();
+    sub.geometry_points_m = points.data();
+    sub.geometry_points_m_len = points.size();
+    sub.facet_types = types;
+    sub.facet_roles = roles;
+    sub.facet_offsets = offsets;
+    sub.facet_global_ordinals = ids.data();
+    sub.facet_markers = markers;
+    sub.facet_nodes = faces;
+    sub.facet_types_len = sub.facet_roles_len = 8;
+    sub.facet_global_ordinals_len = sub.facet_markers_len = 8;
+    sub.facet_offsets_len = 9;
+    sub.facet_nodes_len = 24;
+    plan.material.saturation_magnetisation = 400.e3;
+    plan.material.exchange_stiffness = 8.e-12;
+    plan.material.damping = .008;
+    plan.material.gyromagnetic_ratio = 2.211e5;
+    plan.precision = FULLMAG_FEM_PRECISION_DOUBLE;
+    plan.integrator = FULLMAG_FEM_INTEGRATOR_HEUN;
+    plan.gpu_device_index = -1;
+    plan.mfem_device_string = "cpu";
+    plan.hmax = h;
+    plan.dt_seconds = 1.e-15;
+    plan.has_precession_enabled = 1;
+    plan.enable_exchange = plan.has_external_field = plan.enable_demag = 1;
+    plan.external_field_am[0] = plan.external_field_am[1] =
+        .7734693876390623 / (fullmag::fem::kMu0 * std::sqrt(2.));
+    plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+    plan.poisson_boundary_marker = 17;
+    plan.robin_beta_mode = 2;
+    plan.demag_solver.solver = FULLMAG_FEM_LINEAR_SOLVER_CG;
+    plan.demag_solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_JACOBI;
+    plan.demag_solver.relative_tolerance = 1.e-12;
+    plan.demag_solver.max_iterations = 500;
+
+    uint32_t edge_dofs[13*6]{};
+    char message[256]{};
+    uint64_t count = 0;
+    if (fullmag_fem_compute_p2_tet4_edge_dofs(&plan.mesh, edge_dofs, 13*6, &count,
+            message, sizeof(message)) != 0 || count != 30) {
+        check(false, "P2 edge map must survive the curved native import");
+        return;
+    }
+    const auto rejected = [](const fullmag_fem_plan_desc_v4 &bad, const char *why) {
+        auto *handle = fullmag_fem_backend_create_v5(&bad, nullptr);
+        check(!handle && fullmag_fem_backend_last_error(nullptr) &&
+              *fullmag_fem_backend_last_error(nullptr), why);
+        if (handle) fullmag_fem_backend_destroy(handle);
+    };
+    for (const uint32_t order : {1u,2u}) {
+        plan.fe_order = order;
+        const size_t n = order == 2 ? count : 8u;
+        std::vector<double> m(3*n, 0.);
+        for (int i = 4; i < 8; ++i) m[3*i] = 1.;
+        if (order == 2) {
+            for (int i = 0; i < 6; ++i) m.at(3*edge_dofs[12*6+i]) = 1.;
+        }
+        plan.initial_magnetization_xyz = m.data();
+        plan.initial_magnetization_len = m.size();
+        auto bad = request;
+        auto &base = bad.base.base.base;
+        base.mfem_device_string = "cuda";
+        rejected(bad, "explicit CUDA may not be routed to mapped CPU");
+        bad = request;
+        base.use_consistent_mass = 1;
+        rejected(bad, "mapped CPU requires lumped mass");
+        bad = request;
+        base.enable_demag = 0;
+        rejected(bad, "missing common Poisson operator");
+        bad = request;
+        base.has_uniaxial_anisotropy = 1;
+        rejected(bad, "local operator tests must not widen admission");
+        bad = request;
+        bad.base.base.has_rotated_interfacial_dmi = 1;
+        rejected(bad, "versioned physics extension must not bypass admission");
+        bad = request;
+        base.field_refresh.has_demag_interval_s = 1;
+        base.field_refresh.demag_interval_s = 1.e-12;
+        rejected(bad, "frozen demag cannot certify every chord endpoint");
+        bad = request;
+        base.robin_beta_mode = 4;
+        rejected(bad, "a spatial Robin beta has no certified coercivity here");
+        bad = request;
+        base.initial_magnetization_len -= 3;
+        rejected(bad, "incomplete coefficient table cannot change field order");
+        bad = request;
+        base.mesh.geometry_points_m_len -= 3;
+        rejected(bad, "incomplete geometry cannot be flattened");
+        bad = request;
+        auto two_magnets = regions;
+        two_magnets.front() = 4;
+        base.mesh.cell_markers = two_magnets.data();
+        rejected(bad, "a single magnetic material is required");
+        two_magnets.fill(3);
+        rejected(bad, "an air domain is required");
+
+        bad = request;
+        const uint32_t partial[] = {17,17,17,19,18,18,18,18};
+        base.mesh.facet_markers = partial;
+        rejected(bad, "RF and PG-BB both require complete exterior coverage");
+        auto *legacy = fullmag_fem_backend_create_v4(&request.base, nullptr);
+        check(!legacy, "legacy creation without a canonical Poisson selector must fail closed");
+        if (legacy) fullmag_fem_backend_destroy(legacy);
+#ifndef MFEM_USE_MPI
+        rejected(request, "mapped Poisson requires an MPI/Hypre-enabled runtime");
+        continue;
+#endif
+        auto *handle = fullmag_fem_backend_create_v5(&request, nullptr);
+        if (!handle) {
+            check(false, fullmag_fem_backend_last_error(nullptr));
+            continue;
+        }
+        auto &ctx = handle->context;
+        check(ctx.mesh.geometry_edges.size() == sub.geometry_edges_len &&
+              ctx.mesh.magnetization_dof_count() == n && ctx.poisson_demag.potential_order == 2 &&
+              ctx.poisson_demag.potential_true_dof_count == count, "independent geometry and field order");
+        fullmag_fem_step_stats stats{};
+        check(fullmag_fem_backend_step(handle, 1.e-15, &stats) != FULLMAG_FEM_OK &&
+              fullmag_fem_backend_relax_step(handle, FULLMAG_FEM_RELAX_NONLINEAR_CG, &stats) != FULLMAG_FEM_OK &&
+              fullmag_fem_backend_set_thermal_v1(handle, 2., 1u) != FULLMAG_FEM_OK &&
+              fullmag_fem_backend_set_gpu_execution_request_v1(handle,
+                  FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) != FULLMAG_FEM_OK &&
+              ctx.state.step_count == 0 && ctx.state.m_xyz == m,
+              "an admitted handle cannot be reused for unqualified physics");
+        std::vector<double> delta(m.size(), 0.), response(m.size());
+        for (size_t i = 0; i < n; ++i) delta[3*i+1] = m[3*i];
+        check(fullmag_fem_backend_apply_demag_tangent_f64(handle, delta.data(), delta.size(),
+                  response.data(), response.size()) == FULLMAG_FEM_OK &&
+              std::all_of(response.begin(), response.end(), [](double x) { return std::isfinite(x); }) &&
+              std::any_of(response.begin(), response.end(), [](double x) { return x != 0.; }),
+              "mapped Poisson provides a nonzero RF tangent action");
+        std::vector<double> localized(m.size(), 0.), image(m.size());
+        localized[3*4+1] = 1.;
+        const auto &weights = ctx.integration_weights.mfem_lumped_mass;
+        const int action = fullmag_fem_backend_apply_demag_tangent_f64(
+            handle, localized.data(), localized.size(), image.data(), image.size());
+        double mutual = 0., self = 0., scale = 0.;
+        for (size_t i = 0; i < n; ++i) {
+            mutual += weights.at(i)*delta[3*i+1]*image[3*i+1];
+            self += weights.at(i)*delta[3*i+1]*response[3*i+1];
+            scale += weights.at(i)*(std::abs(response[3*i+1]) + std::abs(image[3*i+1]));
+        }
+        check(action == FULLMAG_FEM_OK && self < 0. && scale > 0. &&
+              std::abs(mutual - weights.at(4)*response[3*4+1]) < 1.e-8*scale,
+              "mapped Poisson tangent must be reciprocal in the same PG-BB measure");
+        ctx.relaxation.step_size = 1.e-8;
+        const int rc = fullmag_fem_backend_relax_step(
+            handle, FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB, &stats);
+        const auto &proof = ctx.relaxation.accepted_energy_proof;
+        check(rc == FULLMAG_FEM_OK && stats.step == 1 && proof.available &&
+              proof.delta_upper_j <= proof.armijo_rhs_j && proof.armijo_rhs_j < 0. &&
+              fullmag::fem::demag_poisson_error_norm_available(ctx),
+              "mapped PG-BB accepts only a certified step with a bounded Poisson residual");
+        const auto accepted = ctx.state.m_xyz;
+        const auto step = ctx.state.step_count;
+        ctx.poisson_demag.error_inverse_diagonal.clear();
+        check(fullmag_fem_backend_relax_step(handle, FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB,
+                                            &stats) != FULLMAG_FEM_OK &&
+              step == ctx.state.step_count && ctx.state.m_xyz == accepted && !proof.available,
+              "losing the residual bound cannot downgrade the chord or advance PG-BB");
+        fullmag_fem_backend_destroy(handle);
+
+        if (order == 2u) {
+            // Accepted by the layout loader (1e-8), outside the sphere
+            // roundoff budget. It must not be silently renormalized.
+            m[3*4] += 3.e-9;
+            handle = fullmag_fem_backend_create_v5(&request, nullptr);
+            check(handle && fullmag_fem_backend_relax_step(
+                      handle, FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB, &stats) != FULLMAG_FEM_OK &&
+                  !handle->context.relaxation.accepted_energy_proof.available &&
+                  handle->context.state.m_xyz == m && handle->context.state.step_count == 0,
+                  "mapped P2 may not take a stored-coordinate first step");
+            if (handle) fullmag_fem_backend_destroy(handle);
+        }
+    }
+#ifdef MFEM_USE_MPI
+    // Dirichlet eliminates the four outer vertices and six outer edges.
+    std::array<double,24> m{};
+    for (size_t i = 0; i < 8; ++i) m[3*i] = 1.;
+    plan.fe_order = 1;
+    plan.initial_magnetization_xyz = m.data();
+    plan.initial_magnetization_len = m.size();
+    plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET;
+    plan.robin_beta_mode = 0;
+    auto *handle = fullmag_fem_backend_create_v5(&request, nullptr);
+    if (!handle) {
+        check(false, fullmag_fem_backend_last_error(nullptr));
+        return;
+    }
+    auto &ctx = handle->context;
+    fullmag::fem::build_demag_poisson_error_weights(ctx);
+    const auto &weights = ctx.poisson_demag.error_inverse_diagonal;
+    std::vector<double> rhs(count, 0.), x(count, 0.);
+    check(ctx.state.m_xyz.at(9) == 0. && weights.size() == count &&
+          std::count(weights.begin(), weights.end(), 0.) == 10 &&
+          fullmag::fem::demag_poisson_error_norm(ctx, rhs.data(), x.data()) == 0.,
+          "separate twenty free and ten eliminated Dirichlet controls and zero inactive air");
+    x[0] = 1.e-30;
+    check(!std::isfinite(fullmag::fem::demag_poisson_error_norm(ctx, rhs.data(), x.data())),
+          "a nonzero eliminated potential cannot carry a certificate");
+    fullmag_fem_backend_destroy(handle);
+#endif
+}
+
 void quadratic_geometry_contract()
 {
     // One magnetic cell and one air cell have opposite local ordering on 012.
@@ -560,8 +1126,10 @@ void quadratic_geometry_contract()
         check(std::abs(realized->GetElementVolume(e)/(h*h*h) - .2) < 1.e-12,
               "MFEM integrates the analytic mapped volume");
     }
+    curved_two_material_contract(mesh, h);
     curved_magnetic_assembly_contract(mesh, source, *realized, h);
     curved_local_interactions_contract(source, *realized, h);
+    curved_cpu_admission_contract(mesh, h);
 
     auto scaled = source;
     for (auto &x : scaled.nodes_xyz) x /= h;

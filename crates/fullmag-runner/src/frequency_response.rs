@@ -634,6 +634,37 @@ fn materialize_frequency_response_equilibrium_plan<'a>(
     }
 }
 
+fn validate_mapped_response_scope(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    resolved_use_gpu: Option<bool>,
+) -> Result<(), RunError> {
+    if plan.mesh.quadratic_geometry.is_none() {
+        return Ok(());
+    }
+    if plan.requested_device != fullmag_ir::ExecutionDevice::Cpu || resolved_use_gpu == Some(true)
+        || plan.operator.kind != fullmag_ir::EigenOperatorIR::LinearizedLlg
+        || !plan.enable_exchange || !plan.enable_demag || !plan.operator.include_demag
+        || plan.external_field.is_none_or(|b| b.iter().any(|v| !v.is_finite()))
+        || plan.domain_mesh_mode != fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir
+        || !plan.demag_realization.is_some_and(|d| d.is_poisson())
+        || !plan.mesh.element_markers.contains(&0)
+    {
+        return Err(RunError {
+            message: "Mapped RF requires explicit CPU linearized LLG, exchange, uniform field and shared-domain Poisson. fallback=none".into(),
+        });
+    }
+    let mut body = plan.mesh.element_markers.iter().copied().filter(|&m| m != 0);
+    if body.next().is_none_or(|first| body.any(|marker| marker != first)) {
+        return Err(RunError {
+            message: "Mapped RF requires a single magnetic body and explicit air. fallback=none".into(),
+        });
+    }
+    if let Some(reason) = production_cpu_frequency_response_rejection_reason(plan) {
+        return Err(RunError { message: format!("{reason}. fallback=none") });
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     outputs: &[fullmag_ir::OutputIR],
@@ -647,7 +678,9 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     let materialized_plan = materialize_frequency_response_equilibrium_plan(plan)?;
     let plan = materialized_plan.as_ref();
     validate_frequency_response_artifact_identity(plan, artifact_identity)?;
-    if plan.fe_order == 2 && !plan.include_mechanics && plan.mechanical_plan.is_none() {
+    if plan.mesh.quadratic_geometry.is_some() {
+        validate_mapped_response_scope(plan, resolved_use_gpu)?;
+    } else if plan.fe_order == 2 && !plan.include_mechanics && plan.mechanical_plan.is_none() {
         if resolved_use_gpu == Some(true) {
             return Err(RunError { message: "P2 RF cannot execute on the selected GPU".into() });
         }
@@ -2965,7 +2998,7 @@ impl NativeBackendDemagTangentProvider {
         payload: &NativeProductionCpuPayload,
         resolved_gpu: bool,
     ) -> Result<Self, RunError> {
-        let backend_plan = frequency_response_demag_backend_plan_for_lane(plan, resolved_gpu);
+        let backend_plan = frequency_response_demag_backend_plan_for_lane(plan, resolved_gpu)?;
         let trace_enabled = frequency_response_trace_enabled();
         let create_start = Instant::now();
         if trace_enabled {
@@ -3249,28 +3282,44 @@ fn build_frequency_response_region_materials(
     out
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(test)]
 fn frequency_response_demag_backend_plan(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> fullmag_ir::FemPlanIR {
     frequency_response_demag_backend_plan_for_lane(
         plan,
         plan.requested_device == fullmag_ir::ExecutionDevice::Gpu,
-    )
+    ).expect("valid demag fixture")
 }
 
 #[cfg(any(feature = "fem-gpu", test))]
 fn frequency_response_demag_backend_plan_for_lane(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     resolved_gpu: bool,
-) -> fullmag_ir::FemPlanIR {
+) -> Result<fullmag_ir::FemPlanIR, RunError> {
+    if plan.mesh.quadratic_geometry.is_some()
+        && (resolved_gpu || plan.requested_device != fullmag_ir::ExecutionDevice::Cpu)
+    {
+        return Err(RunError { message: "Mapped RF Poisson requires explicit CPU. fallback=none".into() });
+    }
     let mfem_device_string =
         frequency_response_demag_provider_mfem_device_for_lane(plan, resolved_gpu).to_string();
-    fullmag_ir::FemPlanIR {
+    let mut mesh = plan.mesh.clone();
+    if mesh.quadratic_geometry.is_some() {
+        // Keep the entire potential domain. Only the magnetic source and
+        // target masks change, exactly as for exchange and the RF norm.
+        let markers = open_p2::magnetic_markers(plan).ok_or_else(|| RunError {
+            message: "Invalid magnetic domain selection for mapped RF demagnetization".into(),
+        })?;
+        if let std::borrow::Cow::Owned(selected) = markers {
+            mesh.element_markers = selected;
+        }
+    }
+    Ok(fullmag_ir::FemPlanIR {
         gpu_bb_preconditioner: None,
         mesh_name: plan.mesh_name.clone(),
         mesh_source: plan.mesh_source.clone(),
-        mesh: plan.mesh.clone(),
+        mesh,
         object_segments: plan.object_segments.clone(),
         mesh_parts: plan.mesh_parts.clone(),
         mesh_build_report: plan.mesh_build_report.clone(),
@@ -3343,20 +3392,20 @@ fn frequency_response_demag_backend_plan_for_lane(
         ),
         thermal_seed_config: None,
         oersted_realization: None,
-        gpu_device_index: if plan.fe_order == 2 {
+        gpu_device_index: if plan.fe_order == 2 || plan.mesh.quadratic_geometry.is_some() {
             None
         } else {
             crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
                 .and_then(|index| i32::try_from(index).ok())
         },
         mfem_device_string: Some(mfem_device_string),
-        use_consistent_mass: (plan.fe_order == 2).then_some(false),
+        use_consistent_mass: (plan.fe_order == 2 || plan.mesh.quadratic_geometry.is_some()).then_some(false),
         mtj_interfaces: None,
         voronoi_realizations: Vec::new(),
         exchange_normal_field: None,
         allow_zero_ms: false,
         llb: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -4221,9 +4270,7 @@ fn frequency_response_input_preflight_diagnostics(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<serde_json::Value> {
     let p2 = if plan.fe_order == 2 {
-        let space = crate::native_fem::p2_magnetization_space(&plan.mesh).ok()?;
-        space.validate_state(&plan.equilibrium_magnetization).ok()?;
-        Some(space)
+        Some(open_p2::validated_space(plan)?)
     } else {
         None
     };

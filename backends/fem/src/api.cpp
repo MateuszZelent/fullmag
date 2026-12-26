@@ -6427,6 +6427,18 @@ static fullmag_fem_backend *create_versioned_plan_backend(
         fullmag_fem_set_global_error("fullmag_fem_backend_create_v4 base plan ABI version/size mismatch");
         return nullptr;
     }
+    const auto &mesh = base.base.mesh;
+    if (mesh.abi_version == FULLMAG_FEM_MESH_DESC_ABI_VERSION &&
+        mesh.struct_size == sizeof(mesh) &&
+        (mesh.geometry_edges || mesh.geometry_edges_len ||
+         mesh.geometry_points_m || mesh.geometry_points_m_len) &&
+        (gpu_demag_solver_strategy != fullmag::fem::GpuDemagSolverStrategy::Auto ||
+         base.has_rotated_interfacial_dmi || non_magnetic_solid_marker_count ||
+         scalar_potential_tie_pair_count || plan->mixed_body_certificate_v2 || vdw_thermo_llb_ext)) {
+        fullmag_fem_set_global_error(
+            "Mapped magnetic FEM cannot use GPU policies or extended materials. fallback=none");
+        return nullptr;
+    }
     if (gpu_demag_solver_strategy == fullmag::fem::GpuDemagSolverStrategy::CudssFp32 &&
         (!base.base.enable_demag || base.base.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
          base.base.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
@@ -6984,6 +6996,9 @@ int fullmag_fem_backend_reconfigure_hysteresis_stage_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_hysteresis_stage_config_v1 *config)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 received null handle");
@@ -7283,6 +7298,9 @@ int fullmag_fem_backend_supervisor_alloc_ring_v1(
     fullmag_fem_backend *handle,
     uint32_t slot_count)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_supervisor_alloc_ring_v1 received null handle");
@@ -7349,6 +7367,9 @@ int fullmag_fem_backend_supervisor_perturb_v1(
     uint32_t mode_flags,
     uint64_t seed)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_supervisor_perturb_v1 received null handle");
@@ -7373,6 +7394,9 @@ int fullmag_fem_backend_supervisor_perturb_v1(
 int fullmag_fem_backend_supervisor_prepare_thermal_v1(
     fullmag_fem_backend *handle)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_supervisor_prepare_thermal_v1 received null handle");
@@ -7414,6 +7438,10 @@ int fullmag_fem_backend_set_thermal_v1(
     double temperature_k,
     uint64_t thermal_seed)
 {
+    if ((temperature_k != 0.) &&
+        fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_set_thermal_v1 received null handle");
@@ -7460,6 +7488,10 @@ int fullmag_fem_backend_set_gpu_execution_request_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_gpu_execution_request_v1 request)
 {
+    if ((request == FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) &&
+        fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_set_gpu_execution_request_v1 received null handle");
@@ -7495,6 +7527,10 @@ int fullmag_fem_backend_reconfigure_regional_field_drives(
     uint64_t drive_count,
     double stage_start_time_s)
 {
+    if ((drive_count != 0) &&
+        fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr || !std::isfinite(stage_start_time_s) ||
         ((drive_count == 0) != (drives == nullptr))) {
         fullmag_fem_set_handle_error(handle, "regional drive reconfigure requires valid handle, time, and null/count pair");
@@ -7603,6 +7639,9 @@ int fullmag_fem_backend_set_dmi_normal_field_v1(
     const double *nz,
     uint64_t len)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_set_dmi_normal_field_v1 received null handle");
@@ -7688,6 +7727,10 @@ int fullmag_fem_backend_set_stage_oersted_callback_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_stage_oersted_callback_v1 *callback)
 {
+    if ((callback != nullptr) &&
+        fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_set_stage_oersted_callback_v1 received null handle");
@@ -7714,6 +7757,9 @@ int fullmag_fem_backend_set_oersted_scaled_field_v1(
     uint64_t basis_h_len,
     const fullmag_fem_sot_envelope_desc *envelope)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_set_oersted_scaled_field_v1 received null handle");
@@ -7738,6 +7784,10 @@ int fullmag_fem_backend_set_stage_transport_callback_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_stage_transport_callback_v1 *callback)
 {
+    if ((callback != nullptr) &&
+        fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_set_stage_transport_callback_v1 received null handle");
@@ -7942,6 +7992,9 @@ int fullmag_fem_backend_export_demag_poisson_sparse_blocks(
         return FULLMAG_FEM_ERR_INVALID;
     }
     *out_blocks = {};
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_export_demag_poisson_sparse_blocks received null handle");
@@ -8734,6 +8787,9 @@ int fullmag_fem_backend_static_field_probe_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_step_stats *out_stats)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr || out_stats == nullptr) {
         fullmag_fem_set_handle_error(handle, "static field probe requires handle and output");
         return FULLMAG_FEM_ERR_INVALID;
@@ -9882,6 +9938,9 @@ int fullmag_fem_backend_upload_strain(
     uint64_t len,
     int uniform
 ) {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_backend_upload_strain received null handle");
         return FULLMAG_FEM_ERR_INVALID;
@@ -10578,6 +10637,9 @@ int fullmag_fem_backend_configure_mechanics_v22_v1(
     const fullmag_fem_mechanics_v21_ext_v1 *v21,
     const fullmag_fem_mechanics_v22_ext_v1 *v22
 ) {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_configure_mechanics_v22_v1 received null handle");
@@ -11152,6 +11214,9 @@ int fullmag_fem_backend_configure_mechanics_piezo_v1(
     const fullmag_fem_mechanics_ext_v1 *ext,
     const fullmag_fem_mechanics_piezo_ext_v1 *piezo
 ) {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
             "fullmag_fem_backend_configure_mechanics_piezo_v1 received null handle");

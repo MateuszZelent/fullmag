@@ -121,6 +121,13 @@ bool initialize_mesh_plan_fields(
     const fullmag_fem_mesh_desc &mesh,
     std::string &error);
 
+// Called only after initialize_base_plan_fields has checked the ABI, lane and material.
+bool initialize_magnetic_mesh_plan_fields(
+    Context &ctx,
+    const fullmag_fem_plan_desc &plan,
+    const uint32_t *canonical_boundary_marker,
+    std::string &error);
+
 /*
  * The native create ABI installs mechanics separately. Recognize the pure
  * elastic plan before interpreting the positive volume markers as magnetic.

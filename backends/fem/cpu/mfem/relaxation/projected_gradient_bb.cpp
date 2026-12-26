@@ -235,6 +235,18 @@ int run_projected_gradient_bb_step(
             error)) {
         return FULLMAG_FEM_ERR_INTERNAL;
     }
+    // Establish the sphere contract before a stage can report convergence.
+    // The stored-coordinate alternative cannot certify this mapped Poisson solve.
+    const bool mapped = !ctx.mesh.geometry_edges.empty();
+    CpuArmijoChordModel mapped_chord{};
+    if (mapped) {
+        mapped_chord = cpu_minimizer_chord(ctx, ctx.state.m_xyz);
+        if (!mapped_chord.unit_sphere()) {
+            error = "Mapped PG-BB requires unit controls and a finite Poisson error bound. "
+                    "Check state norms and airbox coercivity. fallback=none";
+            return FULLMAG_FEM_ERR_UNAVAILABLE;
+        }
+    }
     fullmag_fem_step_stats profile_stats{};
     relaxation::accumulate_relaxation_profile_sample(profile_stats, current_stats);
     if (complete_stage_from_current_stats(ctx, current_stats)) {
@@ -259,7 +271,7 @@ int run_projected_gradient_bb_step(
         previous_h_demag = ctx.demag.h_xyz;
         previous_h_eff = ctx.effective_field.h_xyz;
     }
-    const auto chord = cpu_minimizer_chord(ctx, previous_m);
+    const auto chord = mapped ? mapped_chord : cpu_minimizer_chord(ctx, previous_m);
     std::vector<double> previous_gradient;
     double g_norm_sq = 0.0;
     bool current_gradient_valid = false;

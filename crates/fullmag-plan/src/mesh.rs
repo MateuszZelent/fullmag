@@ -3247,11 +3247,14 @@ pub(crate) fn reject_unsupported_mixed_topology(
     }
     if mesh.quadratic_geometry.is_some() {
         mesh.validate_quadratic_geometry()?;
-        return Err(
-            "fem_quadratic_geometry_operator_unsupported: the selected operators require linear geometry. \
-             Rebuild a conforming mesh with a linear geometric approximation. Changing the magnetization \
-             order does not change the geometry. fallback=none".into(),
-        );
+        let scope = if authored_runtime_device(problem) != "cpu" || effective_runtime_device(problem) != "cpu" {
+            Err("requires explicit FEM CPU execution without a device override to GPU".into())
+        } else {
+            crate::fem::p2::validate_mapped_request(problem, mesh)
+        };
+        scope.map_err(|reason| format!(
+            "fem_quadratic_geometry_operator_unsupported: {reason}. fallback=none"
+        ))?;
     }
     let Some((cell_families, facet_families)) = mixed_topology_families(mesh) else {
         return Ok(());
@@ -3429,6 +3432,14 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
     problem: &ProblemIR,
     solver_supports_conformal: bool,
 ) -> Result<Option<ResolvedFemDomainMeshAsset>, String> {
+    resolve_fem_domain_mesh_asset_for_study(problem, solver_supports_conformal, None)
+}
+
+pub(crate) fn resolve_fem_domain_mesh_asset_for_study(
+    problem: &ProblemIR,
+    solver_supports_conformal: bool,
+    response_source: Option<&ProblemIR>,
+) -> Result<Option<ResolvedFemDomainMeshAsset>, String> {
     let Some(asset) = problem
         .geometry_assets
         .as_ref()
@@ -3438,7 +3449,9 @@ pub(crate) fn resolve_fem_domain_mesh_asset(
     };
     let mesh = load_fem_domain_mesh_asset(asset)?;
     validate_domain_object_region_identity(&mesh, problem, asset)?;
-    reject_unsupported_mixed_topology(problem, &mesh, asset.build_report.as_ref())?;
+    // A modal planning proxy does not authorize a standalone eigensolve.
+    let scope = response_source.filter(|_| mesh.quadratic_geometry.is_some()).unwrap_or(problem);
+    reject_unsupported_mixed_topology(scope, &mesh, asset.build_report.as_ref())?;
     let source_certificate = asset
         .build_report
         .as_ref()

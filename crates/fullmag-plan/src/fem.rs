@@ -6764,7 +6764,7 @@ pub(crate) fn plan_fem(
         (legacy_magnetoelastic, legacy_mechanics)
     };
 
-    if magnetic_p2 {
+    if magnetic_p2 || mesh.quadratic_geometry.is_some() {
         if ms_element_field.is_some() || a_element_field.is_some() || requires_consistent_mass_exchange {
             return Err(PlanError {
                 reasons: vec!["P2 magnetization requires scalar material coefficients and lumped mass".into()],
@@ -6868,7 +6868,7 @@ pub(crate) fn plan_fem(
         llb,
     };
 
-    if magnetic_p2 {
+    if magnetic_p2 || fem_plan.mesh.quadratic_geometry.is_some() {
         fem_plan.gpu_device_index = None;
         fem_plan.mfem_device_string = Some("cpu".into());
         fem_plan.use_consistent_mass = Some(false);
@@ -7915,7 +7915,7 @@ pub(crate) fn plan_fem_eigen(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
-    plan_fem_eigen_with_mechanics_proxy(problem, resolved_backend, false, false)
+    plan_fem_eigen_with_mechanics_proxy(problem, resolved_backend, false, false, None)
 }
 
 fn plan_fem_eigen_with_mechanics_proxy(
@@ -7923,6 +7923,7 @@ fn plan_fem_eigen_with_mechanics_proxy(
     resolved_backend: BackendTarget,
     allow_coupled_mechanics_proxy: bool,
     magnetic_p2_response: bool,
+    response_source: Option<&ProblemIR>,
 ) -> Result<ExecutionPlanIR, PlanError> {
     let mut errors = Vec::new();
     crate::mtj::validate_mtj_problem_legality(problem, resolved_backend, false)?;
@@ -8091,9 +8092,10 @@ fn plan_fem_eigen_with_mechanics_proxy(
         .collect();
 
     let resolved_domain_mesh_asset =
-        resolve_fem_domain_mesh_asset(problem, true).map_err(|message| PlanError {
-            reasons: vec![message],
-        })?;
+        crate::mesh::resolve_fem_domain_mesh_asset_for_study(problem, true, response_source)
+            .map_err(|message| PlanError {
+                reasons: vec![message],
+            })?;
     let requested_demag_realization = requested_fem_demag_realization(problem);
     // Commit 4: fail early when study_universe requires a shared domain mesh
     // but no fem_domain_mesh_asset was provided (eigen path).
@@ -8697,7 +8699,8 @@ fn plan_fem_eigen_with_mechanics_proxy(
     let mesh_build_report = resolved_domain_mesh_asset
         .as_ref()
         .and_then(|asset| asset.build_report.clone());
-    reject_unsupported_mixed_topology(problem, &mesh, mesh_build_report.as_ref()).map_err(
+    let scope = response_source.filter(|_| mesh.quadratic_geometry.is_some()).unwrap_or(problem);
+    reject_unsupported_mixed_topology(scope, &mesh, mesh_build_report.as_ref()).map_err(
         |reason| PlanError {
             reasons: vec![reason],
         },
@@ -9065,7 +9068,7 @@ fn plan_fem_eigen_with_mechanics_proxy(
         None
     };
 
-    if magnetic_p2_response {
+    if magnetic_p2_response || mesh.quadratic_geometry.is_some() {
         p2::validate_space(&mesh, &material, resolved_demag_realization)?;
     }
     let fem_plan = FemEigenPlanIR {
@@ -9568,6 +9571,7 @@ pub(crate) fn plan_fem_frequency_response(
         resolved_backend,
         *include_mechanics,
         magnetic_p2,
+        Some(problem),
     )?;
     let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");

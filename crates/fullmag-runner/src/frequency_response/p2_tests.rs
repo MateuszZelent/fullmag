@@ -42,12 +42,9 @@ fn p2_rejects_vertex_only_equilibrium_gpu_and_nonuniform_exchange() {
 }
 
 #[cfg(feature = "fem-gpu")]
-#[test]
-fn mapped_rf_excludes_conductor_cells_from_mass_and_drive() {
-    use fullmag_ir::{FemMeshPartIR, FemMeshPartRole, FemMeshPartSelector as Selector};
+fn mapped_two_tet() -> fullmag_ir::FemFrequencyResponsePlanIR {
     let mut plan = one_tet();
     let h = plan.mesh.nodes[1][0];
-    plan.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
     plan.mesh.nodes.push([0., 0., -h]);
     plan.mesh.set_tet4_cells(vec![[0,1,2,3], [0,2,1,4]]);
     plan.mesh.element_markers = vec![1, 2];
@@ -63,6 +60,110 @@ fn mapped_rf_excludes_conductor_cells_from_mass_and_drive() {
             [0.,0.5*h,0.5*h],[0.,0.5*h,-0.5*h],
         ],
     });
+    plan
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn mapped_rf_v3_binds_dg0_to_cell_order_and_separates_volume_from_moment() {
+    use super::open_p2::{assemble, native::assemble_dg0};
+    let mut plan = mapped_two_tet();
+    let topology = plan.mesh.mixed_topology_fingerprint_v3().unwrap();
+    let h = plan.mesh.nodes[1][0];
+    let a = [7e-12, 22e-12];
+    let ms = [4e5, 8e5];
+    let p2 = crate::native_fem::p2_magnetization_space(&plan.mesh).unwrap();
+    for order in [1, 2] {
+        plan.fe_order = order;
+        let n = if order == 1 { 5 } else { 14 };
+        let ids: Vec<_> = (0..n).collect();
+        plan.equilibrium_magnetization = vec![[0., 0., 1.]; n];
+        let dg = assemble_dg0(&plan, &ids, &topology, &a, &ms).unwrap();
+        assert_eq!(dg.volumes_m3.len(), n);
+        assert_eq!(dg.moments_am2.len(), n);
+        assert!((dg.volumes_m3.iter().sum::<f64>() / h.powi(3) - 0.4).abs() < 1e-13);
+        assert!((dg.moments_am2.iter().sum::<f64>() / h.powi(3) / 2.4e5 - 1.).abs() < 1e-13);
+
+        let mut u: Vec<f64> = plan.mesh.nodes.iter().map(|p| p[2] / h).collect();
+        if order == 2 {
+            u.resize(n, 0.);
+            let cells = plan.mesh.require_tet4_elements().unwrap();
+            for (tet, dofs) in cells.iter().zip(&p2.edge_dofs) {
+                for ((i, j), &id) in fullmag_ir::MeshIR::TET4_EDGE_VERTICES.into_iter().zip(dofs) {
+                    u[id as usize] = 0.5 * (u[tet[i] as usize] + u[tet[j] as usize]);
+                }
+            }
+        }
+        let energy: f64 = dg.edges.iter().map(|edge| {
+            -edge.stiffness * (u[edge.node_i as usize] - u[edge.node_j as usize]).powi(2)
+        }).sum();
+        assert!((energy / (h * (a[0] + a[1])) - 0.2).abs() < 1e-11);
+        assert_eq!(u.iter().filter(|&&value| value == 0.).count(), if order == 1 { 3 } else { 6 });
+        for (i, &height) in u.iter().enumerate() {
+            let expected = if height > 0. { ms[0] } else if height < 0. { ms[1] } else { 6e5 };
+            assert!((dg.moments_am2[i] / (expected * dg.volumes_m3[i]) - 1.).abs() < 2e-13);
+            let scale = 2. / (4e-7 * std::f64::consts::PI * dg.moments_am2[i]);
+            assert!((dg.rows.exchange_row_scale[i] / scale - 1.).abs() < 1e-14);
+        }
+
+        // V and S are independent of Ms. Compare against the actual legacy path
+        // in the uniform limit rather than reconstructing v2 in the test.
+        let changed = assemble_dg0(&plan, &ids, &topology, &a, &[ms[0]; 2]).unwrap();
+        assert_eq!(changed.volumes_m3, dg.volumes_m3);
+        assert_ne!(changed.moments_am2, dg.moments_am2);
+        assert_eq!(changed.edges.len(), dg.edges.len());
+        for (left, right) in changed.edges.iter().zip(&dg.edges) {
+            assert_eq!(left.stiffness, right.stiffness);
+        }
+        let a0 = plan.material.exchange_stiffness;
+        let ms0 = plan.material.saturation_magnetisation;
+        let uniform = assemble_dg0(&plan, &ids, &topology, &[a0; 2], &[ms0; 2]).unwrap();
+        let (edges, rows, volumes) = assemble(&plan, &ids).unwrap();
+        assert_eq!(volumes, uniform.volumes_m3);
+        for (v2, v3) in rows.exchange_row_scale.iter().zip(&uniform.rows.exchange_row_scale) {
+            assert!((v2 / v3 - 1.).abs() < 1e-13);
+        }
+        let mut delta = vec![0.; n*n];
+        for (entries, sign) in [(&edges, 1.), (&uniform.edges, -1.)] {
+            for edge in entries {
+                delta[n * edge.node_i as usize + edge.node_j as usize] += sign * edge.stiffness;
+            }
+        }
+        assert!(delta.iter().all(|d| (d / (a0*h)).abs() < 1e-11));
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn mapped_rf_v3_rejects_stale_geometry_missing_cells_and_nonpositive_moments() {
+    use super::open_p2::native::assemble_dg0;
+    let mut plan = mapped_two_tet();
+    let topology = plan.mesh.mixed_topology_fingerprint_v3().unwrap();
+    let a = [7e-12, 22e-12];
+    let ms = [4e5, 8e5];
+    plan.fe_order = 1;
+    plan.equilibrium_magnetization = vec![[0., 0., 1.]; 5];
+    let ids = [0, 1, 2, 3, 4];
+    assert!(assemble_dg0(&plan, &ids, &topology, &a[..1], &ms).is_err());
+    assert!(assemble_dg0(&plan, &ids, &topology, &a, &ms[..1]).is_err());
+    assert!(assemble_dg0(&plan, &ids, &topology, &a, &[ms[0], 0.]).is_err());
+    assert!(assemble_dg0(&plan, &ids, &topology, &[a[0], f64::NAN], &ms).is_err());
+    assert!(assemble_dg0(&plan, &ids, &topology, &a, &[ms[0], f64::MIN_POSITIVE]).is_err());
+    assert!(assemble_dg0(&plan, &ids[..4], &topology, &a, &ms).is_err());
+    plan.mesh.element_markers.swap(0, 1);
+    assert!(assemble_dg0(&plan, &ids, &topology, &a, &ms).is_err());
+    plan.mesh.element_markers.swap(0, 1);
+    plan.mesh.quadratic_geometry.as_mut().unwrap().points_m[4][0] *= 0.99;
+    assert!(assemble_dg0(&plan, &ids, &topology, &a, &ms).is_err());
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
+fn mapped_rf_excludes_conductor_cells_from_mass_and_drive() {
+    use fullmag_ir::{FemMeshPartIR, FemMeshPartRole, FemMeshPartSelector as Selector};
+    let mut plan = mapped_two_tet();
+    let h = plan.mesh.nodes[1][0];
+    plan.domain_mesh_mode = fullmag_ir::FemDomainMeshModeIR::SharedDomainMeshWithAir;
     let part = |name: &str, role, marker| FemMeshPartIR {
         id: name.into(),
         label: name.into(),
@@ -96,14 +197,55 @@ fn mapped_rf_excludes_conductor_cells_from_mass_and_drive() {
             }
         }
         plan.equilibrium_magnetization = state;
+
+        // A form can be assembled on a subset without admitting that model
+        // for an actual driven solve. Check the narrower execution contract.
+        let mut open = plan.clone();
+        open.mesh.element_markers[1] = 0;
+        open.mesh_parts.clear();
+        open.enable_demag = true;
+        open.operator.include_demag = true;
+        open.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+        super::validate_mapped_response_scope(&open, Some(false)).unwrap();
+        assert!(super::validate_mapped_response_scope(&open, Some(true)).is_err());
+        let demag = super::frequency_response_demag_backend_plan_for_lane(&open, false).unwrap();
+        assert_eq!(demag.fe_order, order);
+        assert!(demag.gpu_device_index.is_none());
+        assert_eq!(demag.use_consistent_mass, Some(false));
+        assert_eq!(demag.mesh.quadratic_geometry, plan.mesh.quadratic_geometry);
+        assert!(super::frequency_response_demag_backend_plan_for_lane(&open, true).is_err());
+        open.requested_device = fullmag_ir::ExecutionDevice::Auto;
+        assert!(super::validate_mapped_response_scope(&open, Some(false)).is_err());
+        open.requested_device = fullmag_ir::ExecutionDevice::Cpu;
+        open.equilibrium_magnetization.pop();
+        assert!(super::validate_mapped_response_scope(&open, None).is_err());
+        assert!(super::validate_mapped_response_scope(&plan, None).is_err());
+
         let op = super::build_native_production_cpu_payload(&plan).expect("mapped magnetic subset");
         let volumes = op.observable_node_volumes_m3.as_ref().unwrap();
         assert_eq!(volumes.len(), if order == 1 { 4 } else { 10 });
+        let topology = plan.mesh.mixed_topology_fingerprint_v3().unwrap();
+        let magnetic: Vec<_> = plan.magnetic_response_nodes().collect();
+        let partial = super::open_p2::native::assemble_dg0(
+            &plan, &magnetic, &topology, &[7e-12, 0.], &[4e5, 0.],
+        ).unwrap();
+        assert_eq!(&partial.volumes_m3, volumes);
+        assert!(super::open_p2::native::assemble_dg0(
+            &plan, &magnetic, &topology, &[7e-12, 22e-12], &[4e5, 8e5],
+        ).is_err());
         assert!((volumes.iter().sum::<f64>() / h.powi(3) - 0.2).abs() < 1e-13);
         assert!((op.field_norm_sq_a2_m.unwrap() / (h.powi(3)*op.drive_norm.powi(2)) - 0.2).abs() < 1e-13);
+        let check = super::frequency_response_input_preflight_diagnostics(&plan)
+            .expect("preflight and assembly must agree about the conductor");
+        assert_eq!(check["magnetic_node_count"], volumes.len());
+        let demag = super::frequency_response_demag_backend_plan_for_lane(&plan, false).unwrap();
+        assert_eq!(demag.mesh.element_markers, [1, 0]);
+        assert_eq!(demag.mesh.quadratic_geometry, plan.mesh.quadratic_geometry);
+        assert_eq!(plan.mesh.element_markers, [1, 2]);
         let mut invalid = plan.clone();
         invalid.mesh_parts[0].element_selector = Selector::ElementRange { start: 1, count: 4 };
         assert!(super::build_native_production_cpu_payload(&invalid).is_none());
+        assert!(super::frequency_response_demag_backend_plan_for_lane(&invalid, false).is_err());
     }
 }
 
