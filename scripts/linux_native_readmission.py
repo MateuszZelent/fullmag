@@ -245,8 +245,9 @@ def _certificate_bytes(value):
     return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _planned_new_bytes(plan):
-    old_certificate = plan.get("old_certificate")
+def _planned_new_bytes(plan, old_certificate):
+    # The control journal sorts JSON keys. Rebuild the proposed host file in
+    # the original order of the already hash-checked certificate bytes.
     new_certificate = plan.get("new_certificate")
     if not isinstance(old_certificate, Mapping) or not isinstance(new_certificate, Mapping):
         raise ValueError("Linux readmission plan certificates are missing")
@@ -357,7 +358,7 @@ def _validate_readback(plan, state, engine_id, old_device, new_device, inode,
     if not _same_json_value(plan.get("identity_pins"), _identity_pins(
             certificate, old_device, new_device, inode, engine_id, filesystem_uuid)):
         raise ValueError("Readmission plan identity/provenance pins differ from retained certificate")
-    _planned_new_bytes(plan)
+    _planned_new_bytes(plan, certificate)
     _check_restart_evidence(certificate, documents, old_device, inode)
     final_volume, final_metadata = _volume_identity(state, new_device)
     if (final_volume != volume or final_metadata.st_dev != metadata.st_dev
@@ -410,7 +411,7 @@ def classify_pair(plan):
             old_value, _old_device, new_device, inode, _engine, _filesystem_uuid)):
         raise ValueError("Readmission plan identity/provenance pins differ from its archived certificate")
     _check_restart_evidence(old_value, archived, _old_device, inode)
-    new_bytes = _planned_new_bytes(plan)
+    new_bytes = _planned_new_bytes(plan, old_value)
     current_documents = _read_documents(state)
     for name in ("sentinel", "restart", "probe"):
         if current_documents[name] != archived[name]:
