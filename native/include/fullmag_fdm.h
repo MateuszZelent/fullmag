@@ -1999,6 +1999,10 @@ int fullmag_fdm_backend_set_thermal_v1(
     double temperature_k,
     uint64_t thermal_seed);
 
+/* Bind the first thermal interval before stepping, independently of local time. */
+int fullmag_fdm_backend_set_thermal_interval_offset_v1(
+    fullmag_fdm_backend *handle, uint64_t interval_offset);
+
 /* In-place integrator switch without reallocating stage buffers or cuFFT plans.
  * Always permits switching to FULLMAG_FDM_INTEGRATOR_HEUN (for fixed-step sLLG
  * thermal kicks) or to any integrator whose stage buffers were pre-allocated

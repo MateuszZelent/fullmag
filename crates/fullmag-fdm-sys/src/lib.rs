@@ -2785,6 +2785,9 @@ extern "C" {
         handle: *mut fullmag_fdm_backend,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_set_thermal_interval_offset_v1(
+        handle: *mut fullmag_fdm_backend, interval_offset: u64,
+    ) -> i32;
     pub fn fullmag_fdm_backend_set_thermal_v1(
         handle: *mut fullmag_fdm_backend,
         temperature_k: f64,

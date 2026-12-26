@@ -1493,6 +1493,15 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
     if (!ctx) return nullptr;
     ctx->enable_async_preview_pool = enable_async_preview_pool;
     ctx->static_field_probe = static_field_probe;
+    if (plan->integrator == FULLMAG_FDM_INTEGRATOR_ABM3 &&
+        plan->has_oersted_cylinder && plan->oersted_time_dep_kind != 0) {
+        ctx->last_error = "abm3_time_dependent_source_unsupported: Oersted cylinder current must be constant";
+        return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+    }
+    if (plan->integrator == FULLMAG_FDM_INTEGRATOR_ABM3 && plan->temperature > 0.0) {
+        ctx->last_error = "abm3_thermal_unsupported: Brown noise requires a qualified fixed-step stochastic integrator";
+        return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+    }
     const bool has_frozen_spins = (plan->frozen_mask != nullptr
         || plan->frozen_mask_len != 0
         || plan->frozen_reference_xyz != nullptr
@@ -4050,7 +4059,7 @@ static bool valid_prescribed_rk45_endpoint(
     const double remaining = target - ctx.current_time;
     if (ctx.has_multilayer_plan_v2 || !ctx.adaptive_enabled ||
         ctx.integrator != FULLMAG_FDM_INTEGRATOR_DP45 ||
-        !ctx.has_magnetoelastic || ctx.elasto_ws != nullptr || ctx.gpu_transport_rhs.active ||
+        ctx.elasto_ws != nullptr || ctx.gpu_transport_rhs.active ||
         !std::isfinite(proposal) || !std::isfinite(target) ||
         !(proposal >= ctx.adaptive_dt_min && proposal <= ctx.adaptive_dt_max) ||
         !(remaining > 0.0 && remaining < ctx.adaptive_dt_min) ||
@@ -4067,6 +4076,20 @@ static bool valid_prescribed_rk45_endpoint(
            next_local_current_event(ctx, ctx.current_time) >= target;
 }
 #endif
+
+// The cursor after the accepted step must remain representable as well as
+// the interval used by the noise generator. Check before starting a transaction.
+static bool thermal_interval_steps_available(Context &ctx, uint64_t count)
+{
+    if (ctx.temperature <= 0.0) return true;
+    const uint64_t available = UINT64_MAX - ctx.thermal_interval_offset;
+    if (ctx.accepted_step_index > available ||
+        count > available - ctx.accepted_step_index) {
+        ctx.last_error = "thermal_interval_exhausted";
+        return false;
+    }
+    return true;
+}
 
 static int step_single_impl(
     fullmag_fdm_backend *handle,
@@ -4094,6 +4117,7 @@ static int step_single_impl(
         ctx->last_error = "FDM step requires dt_seconds > 0";
         return FULLMAG_FDM_ERR_INVALID;
     }
+    if (!thermal_interval_steps_available(*ctx, 1)) return FULLMAG_FDM_ERR_INVALID;
     GpuWorkspaceStepAccountingGuard workspace_step_accounting(*ctx);
     fullmag_fdm_step_stats trial_stats{};
     // A rejected or failed attempt is retryable. Its diagnostic remains
@@ -4238,6 +4262,7 @@ static int step_adaptive_batch_impl(
         // cached graph retain their original proposal bounds.
         initial_dt_seconds = remaining;
     }
+    if (!thermal_interval_steps_available(*ctx, max_steps)) return FULLMAG_FDM_ERR_INVALID;
     if (!context_adaptive_step_graph_configuration_supported(*ctx)) {
         return FULLMAG_FDM_ERR_INVALID;
     }
@@ -6461,6 +6486,26 @@ int fullmag_fdm_backend_supervisor_prepare_thermal_v1(
 #endif
 }
 
+int fullmag_fdm_backend_set_thermal_interval_offset_v1(
+    fullmag_fdm_backend *handle, uint64_t interval_offset)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->step_count != 0u || ctx->accepted_step_index != 0u || ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "set_thermal_interval_offset")) {
+        ctx->last_error = "thermal interval offset must be bound before stepping";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    ctx->thermal_interval_offset = interval_offset;
+    ctx->thermal_noise_cache_valid = false;
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle; (void)interval_offset;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
 int fullmag_fdm_backend_set_thermal_v1(
     fullmag_fdm_backend *handle,
     double temperature_k,
@@ -6472,6 +6517,10 @@ int fullmag_fdm_backend_set_thermal_v1(
     if (ctx->static_field_probe) {
         ctx->last_error = "static field probes cannot update thermal bath";
         return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->integrator == FULLMAG_FDM_INTEGRATOR_ABM3 && temperature_k > 0.0) {
+        ctx->last_error = "abm3_thermal_unsupported: Brown noise requires a qualified fixed-step stochastic integrator";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
     }
     if (ctx->has_llb) {
         ctx->last_error = "set_thermal_v1 is unsupported when LLB is active";
@@ -6581,6 +6630,14 @@ int fullmag_fdm_backend_set_integrator_v1(
         return FULLMAG_FDM_ERR_INVALID;
     }
 
+    if (integrator == FULLMAG_FDM_INTEGRATOR_ABM3 &&
+        ((ctx->has_oersted_cylinder && ctx->oersted_time_dep_kind != 0) ||
+         ctx->regional_field_drive_count != 0 ||
+         !ctx->slonczewski_time_program.empty() || ctx->temperature > 0.0)) {
+        ctx->last_error = "abm3_time_dependent_source_unsupported";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+
     if (ctx->has_multilayer_plan_v2) {
         if (integrator != FULLMAG_FDM_INTEGRATOR_HEUN &&
             integrator != FULLMAG_FDM_INTEGRATOR_RK4 &&
@@ -6670,6 +6727,10 @@ static int set_regional_field_drives_impl(
     }
     auto *ctx = reinterpret_cast<Context *>(handle);
     if (reject_step_transaction_mutation(*ctx, "regional_field_drive_change")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->integrator == FULLMAG_FDM_INTEGRATOR_ABM3 && drive_count != 0) {
+        ctx->last_error = "abm3_regional_field_drive_unsupported";
         return FULLMAG_FDM_ERR_INVALID;
     }
     const uint64_t allocation_count_before =
@@ -6808,13 +6869,12 @@ int fullmag_fdm_backend_set_slonczewski_time_expression_v1(
         ctx.integrator == FULLMAG_FDM_INTEGRATOR_HEUN ||
         ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK4 ||
         ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
-        ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45 ||
-        ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3;
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45;
     if (ctx.has_multilayer_plan_v2 ||
         ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE ||
         !supported_integrator) {
         ctx.last_error =
-            "slonczewski_time_expression_unsupported: requires single-grid FP64 (Heun, RK4, RK23, DP45, or ABM3)";
+            "slonczewski_time_expression_unsupported: requires single-grid FP64 (Heun, RK4, RK23, or DP45)";
         return FULLMAG_FDM_ERR_INVALID;
     }
     if (!ctx.has_slonczewski_stt || ctx.current_time != 0.0 ||

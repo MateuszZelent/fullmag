@@ -57,13 +57,13 @@ int main() {
         single_magnetization_payload_bytes == UINT64_C(3) * 7 * sizeof(float) &&
         context_step_transaction_payload_bytes(
             7, sizeof(float), true, single_abm3_payload_bytes) &&
-        single_abm3_payload_bytes == UINT64_C(12) * 7 * sizeof(float) &&
+        single_abm3_payload_bytes == UINT64_C(3) * 7 * sizeof(float) &&
         context_step_transaction_payload_bytes(
             7, sizeof(double), false, magnetization_payload_bytes) &&
         magnetization_payload_bytes == UINT64_C(3) * 7 * sizeof(double) &&
         context_step_transaction_payload_bytes(
             7, sizeof(double), true, abm3_payload_bytes) &&
-        abm3_payload_bytes == UINT64_C(12) * 7 * sizeof(double) &&
+        abm3_payload_bytes == UINT64_C(3) * 7 * sizeof(double) &&
         !context_step_transaction_payload_bytes(
             UINT64_MAX, sizeof(double), true, overflow_payload_bytes) &&
         overflow_payload_bytes == UINT64_C(0xa5a5a5a5a5a5a5a5);

@@ -174,6 +174,25 @@ int main() {
           "semantic incompatibility is visible through deferred creation error");
     fullmag_fdm_backend_destroy(handle);
 
+    for (const auto precision : {FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_PRECISION_SINGLE}) {
+        auto pulse = invalid.base;
+        pulse.precision = precision;
+        pulse.integrator = FULLMAG_FDM_INTEGRATOR_ABM3;
+        pulse.has_oersted_cylinder = 1;
+        pulse.oersted_axis[2] = 1.0;
+        pulse.oersted_radius = 1.0e-9;
+        pulse.oersted_current = 1.0e-3;
+        pulse.oersted_time_dep_kind = 2;
+        pulse.oersted_time_dep_t_on = 3.25e-14;
+        pulse.oersted_time_dep_t_off = 3.75e-14;
+        auto *abm = fullmag_fdm_backend_create(&pulse);
+        check(abm != nullptr, "unsupported ABM3 drive must return a diagnostic handle");
+        const char *why = fullmag_fdm_backend_last_error(abm);
+        check(why && std::string(why).find("abm3_time_dependent_source_unsupported") != std::string::npos,
+              "an Oersted pulse between accepted times must not be silently skipped");
+        fullmag_fdm_backend_destroy(abm);
+    }
+
     const uint8_t empty_active_mask[1] = {0};
     auto empty_domain = invalid;
     empty_domain.base.integrator = FULLMAG_FDM_INTEGRATOR_RK23;
@@ -550,7 +569,7 @@ int main() {
                   numerics.embedded_error_semantics ==
                       FULLMAG_FDM_EMBEDDED_ERROR_PRE_PROJECTION_DIFFERENCE &&
                   numerics.norm_defect_semantics ==
-                      FULLMAG_FDM_NORM_DEFECT_POST_PROJECTION_ABS_UNIT &&
+                      FULLMAG_FDM_NORM_DEFECT_PRE_PROJECTION_ABS_UNIT &&
                   numerics.spin_rotation_semantics ==
                       FULLMAG_FDM_SPIN_ROTATION_ATTEMPT_GEODESIC_RADIANS &&
                   numerics.accounting_valid == 1 &&

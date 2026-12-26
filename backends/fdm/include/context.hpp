@@ -660,6 +660,7 @@ struct Context {
     double current_dt = 1e-13;   // Current timestep for thermal sigma computation
     double trial_dt = 0.0;       // Internal attempt dt; never authoritative/public
     uint64_t thermal_seed = 0;   // Resolved counter-based Brown-noise seed
+    uint64_t thermal_interval_offset = 0;
 
     // Zhang-Li STT (CIP)
     bool has_zhang_li_stt = false;
@@ -909,6 +910,9 @@ struct Context {
     DeviceVectorField gpu_transport_pre_step_abm_f_n;
     DeviceVectorField gpu_transport_pre_step_abm_f_n1;
     DeviceVectorField gpu_transport_pre_step_abm_f_n2;
+    // ABM history rotates field handles after a successful trial. Retain the
+    // original handles for rollback; the history data remains untouched.
+    DeviceVectorField gpu_transport_pre_step_abm_handles[4]{};
     bool gpu_transport_pre_step_m_valid = false;
     // The nonlinear/Verlet integrator owns this snapshot. Only the matching
     // transaction may restore it after a late failure.
@@ -1858,14 +1862,8 @@ inline bool context_step_transaction_payload_bytes(
             cell_count, scalar_bytes, payload_bytes)) {
         return false;
     }
-    if (include_abm_history) {
-        constexpr uint64_t captured_vector_fields = 4;
-        if (payload_bytes >
-            std::numeric_limits<uint64_t>::max() / captured_vector_fields) {
-            return false;
-        }
-        payload_bytes *= captured_vector_fields;
-    }
+    // ABM3 history is retained by handle rotation and requires no D2D copy.
+    (void)include_abm_history;
     out_bytes = payload_bytes;
     return true;
 }
@@ -3395,9 +3393,12 @@ inline void restore_m_from_tmp(Context &ctx) {
     const size_t bytes =
         static_cast<size_t>(ctx.cell_count) *
         (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE ? sizeof(double) : sizeof(float));
-    cudaMemcpy(ctx.m.x, ctx.tmp.x, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.m.y, ctx.tmp.y, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.m.z, ctx.tmp.z, bytes, cudaMemcpyDeviceToDevice);
+    const DeviceVectorField &original =
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3 && ctx.gpu_transport_pre_step_m_valid
+            ? ctx.gpu_transport_pre_step_m : ctx.tmp;
+    cudaMemcpy(ctx.m.x, original.x, bytes, cudaMemcpyDeviceToDevice);
+    cudaMemcpy(ctx.m.y, original.y, bytes, cudaMemcpyDeviceToDevice);
+    cudaMemcpy(ctx.m.z, original.z, bytes, cudaMemcpyDeviceToDevice);
 }
 
 namespace elastodynamics {

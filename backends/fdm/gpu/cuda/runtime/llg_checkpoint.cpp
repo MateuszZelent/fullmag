@@ -11,6 +11,9 @@
 #include <limits>
 #include <vector>
 
+extern "C" void fullmag_fdm_gpu_transport_checkpoint_sha256_internal_v1(
+    const void *payload, uint64_t payload_size, uint8_t digest[32]);
+
 namespace fullmag::fdm {
 namespace {
 
@@ -306,6 +309,24 @@ bool checkpoint_execution_receipt_v3_exportable(const Context &ctx)
         (receipt.executed_device_operator_mask & required) == required;
 }
 
+// Bind the absolute thermal interval origin to the existing v4 dependency
+// identity. Offset zero retains the original digest for existing checkpoints.
+void bind_thermal_interval_offset(
+    fullmag_fdm_workspace_dependency_identity_v1 &identity, uint64_t interval_offset)
+{
+    if (interval_offset == 0) return;
+    constexpr char domain[] = "fullmag.fdm.checkpoint.thermal-offset.v1";
+    uint8_t input[sizeof(domain) - 1 + sizeof(identity.dependency_sha256) + 8]{};
+    std::memcpy(input, domain, sizeof(domain) - 1);
+    std::memcpy(input + sizeof(domain) - 1, identity.dependency_sha256,
+                sizeof(identity.dependency_sha256));
+    for (unsigned i = 0; i < 8; ++i) {
+        input[sizeof(input) - 8 + i] = static_cast<uint8_t>(interval_offset >> (8 * i));
+    }
+    fullmag_fdm_gpu_transport_checkpoint_sha256_internal_v1(
+        input, sizeof(input), identity.dependency_sha256);
+}
+
 fullmag_fdm_llg_checkpoint_info_v4 checkpoint_info_v4(
     const Context &ctx, uint64_t payload_bytes, uint32_t mask)
 {
@@ -315,6 +336,7 @@ fullmag_fdm_llg_checkpoint_info_v4 checkpoint_info_v4(
     info.struct_size = sizeof(info);
     info.execution_identity = legacy.execution_identity;
     info.workspace_dependency_identity = ctx.workspace_dependency_identity_v1;
+    bind_thermal_interval_offset(info.workspace_dependency_identity, ctx.thermal_interval_offset);
     static_assert(
         sizeof(info) - offsetof(fullmag_fdm_llg_checkpoint_info_v4, array_mask) ==
         sizeof(legacy) - offsetof(fullmag_fdm_llg_checkpoint_info_v3, array_mask));

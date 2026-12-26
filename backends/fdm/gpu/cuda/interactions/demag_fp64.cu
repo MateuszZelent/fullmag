@@ -1145,7 +1145,7 @@ static void launch_effective_field_fp64_impl(
                 ctx.alpha_field,
                 ctx.Ms,
                 ctx.ms_field,
-                thermal_interval_key(ctx.thermal_seed, ctx.accepted_step_index));
+                thermal_interval_key(ctx.thermal_seed, ctx.thermal_interval_offset + ctx.accepted_step_index));
             ctx.thermal_noise_cache_valid = true;
             ctx.thermal_noise_cached_step_index = ctx.accepted_step_index;
             ctx.thermal_noise_cached_dt_bits = dt_bits;
