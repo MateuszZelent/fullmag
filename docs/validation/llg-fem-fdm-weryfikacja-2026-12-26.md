@@ -216,3 +216,37 @@ python3 -B scripts/compare_fem_llg_time_domain_qualification.py \
   --cpu "$RESULTS/cpu.json" --gpu "$RESULTS/gpu.json" \
   --output "$RESULTS/parity-recomputed.json"
 ```
+
+### Kontrole bez uruchamiania solvera
+
+Poniższe dwa zestawy używają Pythona z zależnościami testowymi projektu. Pierwszy obejmuje kontrakty fizyczne, sterownik prób i konfigurację CI. Drugi sprawdza launcher. W sesji kontrolnej drugą grupę uruchomiono w Pythonie 3.10, udostępniając `tomli` pod nazwą `tomllib`. Poniższe polecenie zakłada Python 3.11 lub nowszy z wbudowanym `tomllib`.
+
+```sh
+PYTHONPATH=packages/fullmag-py/src:scripts python3 -B -m pytest -q -p no:cacheprovider --tb=short \
+  packages/fullmag-py/tests/test_llg_solver_contract.py \
+  scripts/test_compare_fem_llg_time_domain_qualification.py \
+  scripts/test_validate_llg_qualification_registry.py \
+  scripts/test_validate_fem_periodic_antidot_llg_qualification_runtime.py \
+  packages/fullmag-py/tests/test_regional_thermal_roundtrip.py \
+  packages/fullmag-py/tests/test_regional_field_drive.py \
+  scripts/test_validate_fem_llg_time_domain_qualification.py \
+  scripts/test_validate_fem_regional_field_drive_rk_order.py \
+  scripts/test_collect_fem_regional_field_drive_rk_order.py \
+  scripts/test_query_fem_mesh_abi.py \
+  scripts/test_run_llg_dev_contract.py \
+  scripts/test_bootstrap_workflow_contract.py
+
+PYTHONPATH=scripts python3 -B -m pytest -q -p no:cacheprovider --tb=short \
+  scripts/test_backend_native_contracts.py \
+  scripts/test_docker_native_contract_integration.py \
+  scripts/test_docker_dev_up.py \
+  scripts/test_just_orphan_recovery_shell.py \
+  scripts/test_backend_dev_build_policy.py \
+  scripts/test_docker_volume_dev_runtime_state.py
+
+python3 -B scripts/check_llg_time_domain_contract_docs.py
+python3 -B scripts/validate_llg_qualification_registry.py benchmarks/fem-llg/qualification-registry-v1.json
+python3 -B backends/fdm/tests/generate_fdm_gpu_transfer_manifest.py --check --self-test
+```
+
+Dla kontroli wyników należy sprawdzić zgodność `source_identity.source_snapshot_sha256` pomiędzy plikami, skróty plików oraz identyfikatory rzeczywiście wykonanych operatorów. Porównanie należy wykonywać wewnątrz jednej próby. Przykładowo dla siódmej próby oczekujemy `status = pass`, `precision = fp64`, `executed = cuda_fem`, `fallback_count = 0` i identycznych masek wymaganych i wykonanych operatorów urządzenia.
