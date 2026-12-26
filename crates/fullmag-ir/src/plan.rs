@@ -1694,7 +1694,8 @@ pub struct BoundaryGeometryIR {
     pub delta_ym: Vec<f64>,
     pub delta_zp: Vec<f64>,
     pub delta_zm: Vec<f64>,
-    /// Sparse demag correction data (T0+T1).
+    /// Reserved for a future qualified T1 near-field operator. Empty for T0.
+    /// Deserialize old plans so execution can reject stale sparse corrections.
     #[serde(default)]
     pub demag_corr_target_idx: Vec<i32>,
     #[serde(default)]

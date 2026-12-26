@@ -3614,33 +3614,13 @@ impl NativeFdmBackend {
                 .boundary_geometry
                 .as_ref()
                 .map_or(std::ptr::null(), |bg| bg.delta_zm.as_ptr()),
-            has_demag_boundary_corr: plan.boundary_geometry.as_ref().map_or(0, |bg| {
-                if bg.demag_corr_target_idx.is_empty() {
-                    0
-                } else {
-                    1
-                }
-            }),
-            demag_corr_target_idx: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(std::ptr::null(), |bg| bg.demag_corr_target_idx.as_ptr()),
-            demag_corr_source_idx: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(std::ptr::null(), |bg| bg.demag_corr_source_idx.as_ptr()),
-            demag_corr_tensor: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(std::ptr::null(), |bg| bg.demag_corr_tensor.as_ptr()),
-            demag_corr_target_count: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(0, |bg| bg.demag_corr_target_idx.len() as u32),
-            demag_corr_stencil_size: plan
-                .boundary_geometry
-                .as_ref()
-                .map_or(0, |bg| bg.demag_corr_stencil_size),
+            // Reserved ABI slots. No qualified tier accepts sparse tensors.
+            has_demag_boundary_corr: 0,
+            demag_corr_target_idx: std::ptr::null(),
+            demag_corr_source_idx: std::ptr::null(),
+            demag_corr_tensor: std::ptr::null(),
+            demag_corr_target_count: 0,
+            demag_corr_stencil_size: 0,
             initial_magnetization_xyz: m_flat.as_ptr(),
             initial_magnetization_len: m_flat.len() as u64,
             periodic_x: plan
@@ -5580,6 +5560,7 @@ impl NativeFdmBackend {
         plan: &fullmag_ir::FdmPlanIR,
         stats_policy: NativeStatsPolicy,
     ) -> Result<(), RunError> {
+        ensure_cuda_boundary_correction_supported(plan)?;
         let integrator_choice = plan
             .integrator
             .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
@@ -6683,7 +6664,7 @@ fn ensure_cuda_heterogeneous_material_supported(
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 /// T1 (`boundary_correction="full"`) is not qualified (note 0400, T1 consistency):
 /// its stencil over-couples grid-aligned free faces by 4/3. Fail before any
 /// allocation; the C ABI repeats the check.
@@ -6698,7 +6679,88 @@ fn ensure_cuda_boundary_correction_supported(
                 .to_string(),
         });
     }
+    if plan.boundary_geometry.as_ref().is_some_and(|bg| {
+        !bg.demag_corr_target_idx.is_empty()
+            || !bg.demag_corr_source_idx.is_empty()
+            || !bg.demag_corr_tensor.is_empty()
+            || bg.demag_corr_stencil_size != 0
+    }) {
+        return Err(RunError {
+            message: "fdm_sparse_demag_unqualified: rebuild the plan; T0 uses only volume-weighted FFT sources"
+                .to_string(),
+        });
+    }
+    if plan.boundary_correction.as_deref() == Some("volume") {
+        // The ABI has only one length for all seven buffers. Validate every
+        // Rust slice before exposing a pointer to native code.
+        let invalid = || RunError {
+            message: "fdm_boundary_geometry_invalid: T0 requires one volume fraction and six face links per cell"
+                .to_string(),
+        };
+        let bg = plan.boundary_geometry.as_ref().ok_or_else(invalid)?;
+        let count = plan
+            .grid
+            .cells
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d as usize))
+            .filter(|&n| n > 0)
+            .ok_or_else(invalid)?;
+        for values in [
+            &bg.volume_fraction,
+            &bg.face_link_xp,
+            &bg.face_link_xm,
+            &bg.face_link_yp,
+            &bg.face_link_ym,
+            &bg.face_link_zp,
+            &bg.face_link_zm,
+        ] {
+            if values.len() != count {
+                return Err(invalid());
+            }
+        }
+    }
     Ok(())
+}
+
+#[test]
+fn cuda_t0_rejects_stale_sparse_demag_and_incomplete_geometry_before_ffi() {
+    let mut plan = fullmag_ir::FdmPlanIR::default();
+    plan.grid.cells = [1; 3];
+    plan.boundary_correction = Some("volume".to_string());
+    let check_error = |plan: &fullmag_ir::FdmPlanIR, code: &str| {
+        let err = ensure_cuda_boundary_correction_supported(plan).unwrap_err();
+        assert!(err.message.contains(code), "{}", err.message);
+    };
+    check_error(&plan, "fdm_boundary_geometry_invalid");
+    let clean = fullmag_plan::boundary_geometry::compute_boundary_geometry(
+        &|x, _, _| x - 0.5,
+        1,
+        1,
+        1,
+        1.0,
+        1.0,
+        1.0,
+        false,
+    );
+    plan.boundary_geometry = Some(clean.clone());
+    ensure_cuda_boundary_correction_supported(&plan).unwrap();
+    let mut malformed = clean.clone();
+    malformed.face_link_ym.clear();
+    plan.boundary_geometry = Some(malformed);
+    check_error(&plan, "fdm_boundary_geometry_invalid");
+    for field in 0..4 {
+        let mut stale = clean.clone();
+        match field {
+            0 => stale.demag_corr_target_idx.push(0),
+            1 => stale.demag_corr_source_idx.push(0),
+            2 => stale.demag_corr_tensor.push(0.5),
+            _ => stale.demag_corr_stencil_size = 1,
+        }
+        plan.boundary_geometry = Some(stale);
+        check_error(&plan, "fdm_sparse_demag_unqualified");
+    }
+    plan.boundary_correction = Some("full".to_string());
+    check_error(&plan, "fdm_boundary_correction_t1_unqualified");
 }
 
 #[cfg(test)]

@@ -870,7 +870,8 @@ typedef struct {
     const double              *delta_zp;
     const double              *delta_zm;
 
-    /* Sparse demag boundary correction (precomputed correction tensors) */
+    /* Reserved for a future qualified T1 near-field operator. T0 uses
+     * only volume-weighted FFT sources. Leave these fields zero/null. */
     int                        has_demag_boundary_corr;
     const int32_t             *demag_corr_target_idx; /* int32[target_count] */
     const int32_t             *demag_corr_source_idx; /* int32[target_count × stencil_size] */

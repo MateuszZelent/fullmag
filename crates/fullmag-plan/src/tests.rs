@@ -17889,6 +17889,43 @@ fn fem_domain_mesh_asset_accepts_optional_build_report() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
+fn fdm_t0_plans_volume_and_links_without_sparse_demag() {
+    let mut ir = ProblemIR::bootstrap_example();
+    ir.geometry.entries = vec![GeometryEntryIR::Sphere {
+        name: "sphere".to_string(),
+        radius: 8e-9,
+    }];
+    ir.regions[0].geometry = "sphere".to_string();
+    ir.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
+        fdm: Some(fullmag_ir::FdmHintsIR {
+            cell: [2e-9; 3],
+            default_cell: None,
+            per_magnet: None,
+            demag: None,
+            boundary_correction: Some("volume".to_string()),
+            boundary_phi_floor: None,
+            boundary_delta_min: None,
+            projection_policy: None,
+        }),
+        fem: None,
+        hybrid: None,
+    });
+    let planned = plan(&ir).expect("T0 sphere should plan successfully");
+    let BackendPlanIR::Fdm(fdm) = &planned.backend_plan else {
+        panic!("expected FDM plan");
+    };
+    assert_eq!(fdm.boundary_correction.as_deref(), Some("volume"));
+    let bg = fdm.boundary_geometry.as_ref().unwrap();
+    let partial = |&v: &f64| v > 0.0 && v < 1.0;
+    assert!(bg.volume_fraction.iter().any(partial));
+    assert!(bg.face_link_xp.iter().any(partial));
+    assert!(bg.demag_corr_target_idx.is_empty());
+    assert!(bg.demag_corr_source_idx.is_empty());
+    assert!(bg.demag_corr_tensor.is_empty());
+    assert_eq!(bg.demag_corr_stencil_size, 0);
+}
+
+#[test]
 fn fdm_boundary_params_passthrough_phi_floor_and_delta_min() {
     let mut ir = ProblemIR::bootstrap_example();
     // Use a Cylinder geometry so boundary_correction SDF is available.
@@ -18185,14 +18222,46 @@ fn cylinder_axis_controls_oriented_bounds_and_containment() {
         .expect("diagonal cylinder should compile");
     let (diagonal_min, diagonal_max) =
         shape_local_bounds(&diagonal_shape).expect("diagonal bounds should be analytic");
-    let extent = (1.0_f64 * (1.0_f64 - 1.0_f64 / 3.0_f64)
-        + 4.0_f64 * 4.0_f64 / 4.0_f64 * (1.0_f64 / 3.0_f64))
-        .sqrt();
+    let extent = (2.0 + 2.0_f64.sqrt()) / 3.0_f64.sqrt();
     for component in diagonal_min.iter().chain(diagonal_max.iter()) {
         assert!((component.abs() - extent).abs() < 1e-12);
     }
     assert!(diagonal_predicate.contains([1.0, 1.0, 1.0]).unwrap());
     assert!(!diagonal_predicate.contains([2.0, -2.0, 0.0]).unwrap());
+}
+
+#[test]
+fn tilted_cylinder_bounds_and_voxels_include_the_cap_rims() {
+    let nm = 1e-9;
+    let extent = 20.0 * 2.0_f64.sqrt() * nm;
+    for axis in [[1.0, 0.0, 1.0], [-1.0, 0.0, -1.0], [1.0, 0.0, -1.0]] {
+        let shape = ir_to_shape(&GeometryEntryIR::Cylinder {
+            name: "tilted".to_string(),
+            radius: 20.0 * nm,
+            height: 40.0 * nm,
+            axis,
+        })
+        .unwrap();
+        let (min, max) = shape_local_bounds(&shape).unwrap();
+        let mut errors = Vec::new();
+        let (size, mask, cells, origin) = voxelize_shape(&shape, [nm; 3], &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        for (i, b) in [extent, 20.0 * nm, extent].into_iter().enumerate() {
+            assert!((max[i] - b).abs() < 1e-12 * b);
+            assert!((min[i] + b).abs() < 1e-12 * b);
+            assert!((origin[i] + b).abs() < 1e-12 * b);
+            assert!((size[i] - 2.0 * b).abs() < 1e-12 * b);
+        }
+        assert_eq!(cells, [57, 40, 57]);
+        let mask = mask.expect("cylinder must have a mask");
+        let index = |x: usize, z: usize| x + 57 * (20 + 40 * z);
+        // Points near the four cap rims lie outside the former 40 nm box.
+        for (x, z) in [(2, 28), (54, 28), (28, 2), (28, 54)] {
+            assert!(mask[index(x, z)], "missed rim ({x},{z}) for {axis:?}");
+        }
+        assert!(!mask[index(2, 2)]);
+        assert!(!mask[index(54, 54)]);
+    }
 }
 
 #[test]
