@@ -28,7 +28,9 @@ SOURCE_HASH = "a" * 64
 
 
 def execution_receipt() -> dict[str, object]:
-    mask = sum(comparator.GPU_OPERATOR_BITS.values())
+    names = [name for name in comparator.GPU_OPERATOR_BITS
+             if name not in ("direct_solve", "direct_torques")]
+    mask = sum(comparator.GPU_OPERATOR_BITS[name] for name in names)
     return {
         "schema_version": "fullmag.fem_gpu_execution_receipt.native_projection.v1",
         "native_abi_version": 1,
@@ -56,7 +58,7 @@ def execution_receipt() -> dict[str, object]:
         "hot_loop_compute_d2h_bytes": 0,
         "hot_loop_compute_host_sync_count": 0,
         "accounting_valid": True,
-        "operator_ids": list(comparator.GPU_OPERATOR_BITS),
+        "operator_ids": names,
     }
 
 
@@ -145,6 +147,30 @@ class ComparatorBehaviorTests(unittest.TestCase):
                     receipt[key] &= ~comparator.GPU_OPERATOR_BITS[name]
                 with self.assertRaisesRegex(RuntimeError, "missing.*" + name):
                     comparator.validate_gpu_execution_receipt(gpu)
+
+    def test_direct_factorization_replaces_only_the_krylov_preconditioner(self):
+        gpu = qualification("gpu")
+        receipt = gpu["execution_receipt"]
+        keys = ("required_operator_mask", "resolved_device_operator_mask",
+                "executed_device_operator_mask")
+        # Actual strict CUDA receipt for the four-node v1 Robin fixture.
+        for key in keys:
+            receipt[key] = 4575
+        names = receipt["operator_ids"]
+        names.remove("preconditioner")
+        names.append("direct_solve")
+        comparator.validate_gpu_execution_receipt(gpu)
+        for key in keys:
+            receipt[key] |= 1 << 9
+        names.append("preconditioner")
+        with self.assertRaisesRegex(RuntimeError, "both"):
+            comparator.validate_gpu_execution_receipt(gpu)
+        for key in keys:
+            receipt[key] = 4575 & ~(1 << 2)
+        names.remove("preconditioner")
+        names.remove("demag_solve")
+        with self.assertRaisesRegex(RuntimeError, "missing.*demag_solve"):
+            comparator.validate_gpu_execution_receipt(gpu)
 
     def test_cli_accepts_complete_versioned_receipt(self) -> None:
         result = run_cli(
