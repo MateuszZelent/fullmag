@@ -628,6 +628,7 @@ def _quadratic_cpu_commands(profile: dict[str, Any]) -> list[str]:
     return [
         'test "$FULLMAG_MANAGED_FEM_DEVICE" = cpu',
         'test ! -e "$FM_RUN_DIR/curved-geometry"',
+        'test ! -e "$FM_TEMP_DIR/curved-geometry"',
         'export FULLMAG_REPO_ROOT=/workspace FULLMAG_PROJECT_STORAGE_ROOT=/fullmag-storage',
         'export FULLMAG_PYTHON="$(command -v python3)" PYTHONPATH=/workspace/packages/fullmag-py/src',
         'export PYTHONDONTWRITEBYTECODE=1 FULLMAG_STATE_ROOT="$FM_TEMP_DIR/fixture-state"',
@@ -636,7 +637,20 @@ def _quadratic_cpu_commands(profile: dict[str, Any]) -> list[str]:
         'python3 -B scripts/ci/test_quadratic_reference.py -q',
         'cargo build --locked --no-default-features --features fem-gpu -j1 -p fullmag-cli --bin fullmag',
         'python3 -B scripts/ci/run_quadratic_response.py --cli "$CARGO_TARGET_DIR/debug/fullmag" '
-        '--output "$FM_RUN_DIR/curved-geometry"',
+        '--output "$FM_TEMP_DIR/curved-geometry" '
+        '|| { code=$?; if (( rust_failure == 0 )); then rust_failure=$code; fi; }',
+        # The CLI creates private 0600 files as the container user. Give the
+        # runner a single readable archive including hidden Zarr metadata.
+        # This tree contains only the synthetic fixtures of this CI attempt.
+        'report_dir="$FM_RUN_DIR/curved-geometry"',
+        'fixture_dir="$FM_TEMP_DIR/curved-geometry"',
+        'mkdir "$report_dir"',
+        'chmod 0755 "$report_dir"',
+        'if test -f "$fixture_dir/comparison.json"; then '
+        'install -m 0644 "$fixture_dir/comparison.json" "$report_dir/comparison.json"; fi',
+        'if test -d "$fixture_dir"; then '
+        'tar -C "$fixture_dir" -cf "$report_dir/fixtures.tar" .; '
+        'chmod 0644 "$report_dir/fixtures.tar"; fi',
     ]
 
 
@@ -1843,6 +1857,7 @@ def _execute_contract(args: Any) -> int:
                 raise ContractRunError("Incomplete curved CPU response comparison")
             receipt["test"]["quadratic_fixtures"] = {
                 "names": list(comparisons), "report_sha256": _sha256_file(report_path),
+                "fixtures_sha256": _sha256_file(report_path.with_name("fixtures.tar")),
                 "cli_sha256": _sha256_file(native_build_dir / "cargo-test/debug/fullmag"),
             }
         _assert_source_identity(

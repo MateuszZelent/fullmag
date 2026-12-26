@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tarfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -150,6 +151,37 @@ class FemContractFailureReceiptTests(unittest.TestCase):
                         "(exit 7)" + first, "(exit 9)" + second, "printf CLI", script.splitlines()[-1]]
             result = subprocess.run(["bash"], input="\n".join(commands), text=True, capture_output=True)
             self.assertEqual((result.returncode, result.stdout), (expected, output))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux CPU profile")
+    def test_private_cli_outputs_are_archived_even_on_refusal(self):
+        profile = contract.CONTRACT_PROFILES["accepted-control-cpu"]
+        commands = contract._quadratic_cpu_commands(profile)
+        tail = commands[commands.index('report_dir="$FM_RUN_DIR/curved-geometry"'):]
+        for status in (0, 7):
+            with tempfile.TemporaryDirectory() as root:
+                run, tmp = Path(root) / "evidence", Path(root) / "work"
+                run.mkdir()
+                work = tmp / "curved-geometry"
+                work.mkdir(parents=True)
+                payload = work / "fixture.fullmag-mesh"
+                payload.write_bytes(b"synthetic mesh")
+                payload.chmod(0o600)
+                (work / "comparison.json").write_bytes(b'{"synthetic": true}')
+                (work / "field.zarr").mkdir()
+                (work / "field.zarr/.zattrs").write_bytes(b'{}')
+                script = ["set -euo pipefail", "umask 077", "rust_failure=" + str(status),
+                          "FM_RUN_DIR=" + shlex.quote(str(run)), "FM_TEMP_DIR=" + shlex.quote(str(tmp)),
+                          *tail, 'exit "$rust_failure"']
+                result = subprocess.run(["bash"], input="\n".join(script), text=True, capture_output=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+                report = run / "curved-geometry"
+                self.assertEqual((report.stat().st_mode & 0o777), 0o755)
+                for name in ("comparison.json", "fixtures.tar"):
+                    self.assertEqual((report / name).stat().st_mode & 0o777, 0o644)
+                self.assertEqual(payload.stat().st_mode & 0o777, 0o600)
+                with tarfile.open(report / "fixtures.tar") as archive:
+                    self.assertEqual(archive.extractfile("./fixture.fullmag-mesh").read(), payload.read_bytes())
+                    self.assertIn("./field.zarr/.zattrs", archive.getnames())
 
     def test_curved_solve_is_bound_to_the_same_cpu_job_and_fresh_output(self):
         for name, profile in contract.CONTRACT_PROFILES.items():

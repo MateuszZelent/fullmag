@@ -1,4 +1,4 @@
-"""Exercise six pinned inputs in the managed FEM CPU source contract only."""
+"""Exercise pinned inputs in the managed FEM CPU source contract only."""
 import argparse
 import json
 import os
