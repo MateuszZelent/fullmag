@@ -1094,6 +1094,25 @@ moc i normę reszty obliczoną pełnym operatorem P2 przy tych samych progach.
 Dla FEM GPU i obu realizacji FDM ta korekta jest niedostępna.
 Żądanie urządzenia nie może zostać zmienione w celu wykonania korekty.
 
+### Przekazanie relaksacji do odpowiedzi wymuszonej w sesji
+
+Dla jawnego żądania `equilibrium_source="relax"` w parze etapów
+PG-BB i RF źródłem jest dokładnie końcowy stan pierwszego etapu.
+Wykonanie wykorzystuje port `final_state` i pełny zestaw współczynników
+w przestrzeni P1 lub P2. Zachowujemy żądanie użytkownika oddzielnie
+od sposobu przekazania danych. Nie zastępujemy niezależnego jawnego
+stanu P1 z `provided` wynikiem poprzedniego etapu.
+
+Przed użyciem tego stanu potwierdzamy zakończenie odpowiedniego zadania,
+zgodność zapisanej próbki oraz spełnienie kryterium relaksacji.
+Wymagany jest zgodny powód zatrzymania, metryka oraz skończona wartość
+nieprzekraczająca progu momentu lub rozstępu energii. W szczególności
+samo osiągnięcie limitu kroków nie wystarcza. Przy braku dowodu przerywamy
+przekazanie. Na geometrii kwadratowej dodatkowo obowiązuje zgodność
+modelu oraz świeży pomiar momentu w operatorze RF z progiem
+$0{,}003\,\mathrm{A/m}$, również po zatrzymaniu na plateau energii.
+Te reguły dotyczą wymuszenia i nie zmieniają certyfikacji modów własnych.
+
 ### Dwa małe wzorce odpowiedzi na tej samej siatce
 
 Natywny test FEM CPU korzysta z niezależnego złożenia macierzy w NumPy i SciPy.

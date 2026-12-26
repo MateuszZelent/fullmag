@@ -118,6 +118,156 @@ fn validate_terminal_frequency_count(
     Ok(completed)
 }
 
+fn requires_relaxation_proof(problem: &fullmag_ir::ProblemIR) -> bool {
+    problem.problem_meta.runtime_metadata.get("frequency_response_equilibrium_request")
+        .and_then(serde_json::Value::as_str) == Some("relaxed_initial_state")
+}
+
+pub(crate) fn relaxed_source_step(
+    ports: &[fullmag_authoring::StudyInputPort],
+    has_overlay: bool,
+) -> Result<&str> {
+    use fullmag_authoring::{StudyInputPort, StudyInputSource};
+    if has_overlay {
+        bail!("equilibrium_source='relax' forbids a magnetization overlay");
+    }
+    match ports {
+        [StudyInputPort {
+            required: true,
+            port_id,
+            data_kind: StudyPortDataKind::State,
+            source: StudyInputSource::StepOutput { step_id, port, case_id },
+        }] if port_id == "initial_state" && port == "final_state" && case_id == "default" => Ok(step_id),
+        _ => bail!("equilibrium_source='relax' requires one mandatory StepOutput from PG-BB final_state/default"),
+    }
+}
+
+fn matching_pg_bb_plan(fem: &fullmag_ir::FemPlanIR, response_order: u32) -> bool {
+    matches!(response_order, 1 | 2)
+        && fem.fe_order == response_order
+        && fem.mechanics.is_none()
+        && fem.relaxation.as_ref().is_some_and(|control|
+            control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb)
+}
+
+fn check_relaxation_dependency(
+    accepted: &AcceptedStudySnapshot,
+    step: &AcceptedWorkerStep,
+    target: &fullmag_authoring::StudyStep,
+    predecessor: &str,
+) -> Result<()> {
+    use fullmag_authoring::{StudyPrimitiveStageKind, StudyStepKind};
+
+    if accepted.run.specification.run_id != step.claim.run_id
+        || target.inputs != step.study_inputs
+        || !target.completion_dependencies.iter().any(|id| id == predecessor)
+    {
+        bail!("equilibrium_source='relax' requires a completion dependency in the accepted run");
+    }
+    let source = accepted.lowered.steps.iter().find(|candidate| candidate.step_id == predecessor)
+        .context("relaxation predecessor is absent from the accepted study")?;
+    let plan = source.execution_plan.as_ref().context("missing accepted relaxation plan")?;
+    let (BackendPlanIR::Fem(fem), BackendPlanIR::FemFrequencyResponse(rf)) =
+        (&plan.backend_plan, &step.execution_plan.backend_plan)
+    else {
+        bail!("equilibrium_source='relax' requires a FEM relaxation and FEM driven response");
+    };
+    if !source.enabled
+        || !matches!(&source.status, fullmag_plan::StudyStepLoweringStatus::Planned)
+        || !matches!(&source.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
+        || !source.outputs.iter().any(|p| p.port_id == "final_state" && p.data_kind == StudyPortDataKind::State)
+        || plan.common.resolved_backend != BackendTarget::Fem
+        || !matching_pg_bb_plan(fem, rf.fe_order)
+        || rf.mechanical_plan.is_some()
+        || rf.equilibrium != fullmag_ir::EquilibriumSourceIR::Provided
+    {
+        bail!("equilibrium_source='relax' requires a planned magnetic FEM PG-BB final_state of the same order");
+    }
+    Ok(())
+}
+
+// The state bytes and the exact P1/P2 layout were already checked by the
+// shared materializer. Read only the pinned manifest and completion metadata.
+fn verify_relaxed_final_state(
+    store: &SessionStore,
+    task: &fullmag_session::FmsTaskCatalogEntry,
+    catalog: &fullmag_session::FmsArtifactCatalog,
+    step_id: &str,
+    input: &fullmag_runtime_control::AcceptedWorkerStateInputProvenance,
+    equilibrium_sha256: &str,
+) -> Result<()> {
+    use fullmag_session::{FmsArtifactStatus, FmsTaskLifecycle};
+
+    if task.lifecycle != FmsTaskLifecycle::Succeeded
+        || task.task_id != fullmag_session::task_id_for_study_step(&catalog.run_id, step_id)?
+    {
+        bail!("equilibrium_source='relax' requires a successful predecessor in this run");
+    }
+    // Both digests cover every component as little-endian f64, before magnetic compaction.
+    if input.values_sha256 != equilibrium_sha256 {
+        bail!("the driven equilibrium coefficients differ from PG-BB final_state");
+    }
+    let artifact = &input.artifact;
+    let published = catalog.entries.iter().filter(|entry| {
+        (entry.artifact_id == artifact.artifact_id || entry.artifact_type == "study_output_manifest")
+            && entry.task_id == task.task_id
+            && Some(entry.attempt_id.as_str()) == task.attempt_id.as_deref()
+            && Some(entry.ownership_epoch) == task.ownership_epoch
+            && entry.status == FmsArtifactStatus::Published
+            && task.artifact_ids.contains(&entry.artifact_id)
+    });
+    if !published.clone().any(|entry| {
+        entry.artifact_id == artifact.artifact_id
+            && entry.artifact_type == "state" && artifact.data_kind == "state"
+            && entry.content_sha256 == artifact.object_ref
+            && entry.object_ref.as_deref() == Some(artifact.object_ref.as_str())
+            && entry.study_output.as_ref().is_some_and(|output| {
+                output.step_id == step_id && output.port_id == "final_state" && output.case_id == "default"
+            })
+    }) {
+        bail!("the accepted PG-BB attempt does not pin the consumed final_state");
+    }
+    let mut manifests = published.filter(|entry| entry.artifact_type == "study_output_manifest");
+    let pin = manifests.next().context("missing PG-BB output manifest")?;
+    if manifests.next().is_some() || pin.object_ref.as_deref() != Some(pin.content_sha256.as_str()) {
+        bail!("ambiguous or unpinned PG-BB output manifest");
+    }
+    let bytes = store.cas().get_bounded(
+        &pin.content_sha256, fullmag_session::MAX_TERMINAL_CATALOG_METADATA_BYTES,
+    )?.context("PG-BB output manifest is missing from CAS")?;
+    let manifest = fullmag_runtime_control::read_study_output_manifest_projection(&bytes)?;
+    if manifest.run_id != catalog.run_id || manifest.task_id != task.task_id
+        || manifest.step_id != step_id || manifest.attempt_id != pin.attempt_id
+        || manifest.ownership_epoch != pin.ownership_epoch
+        || !manifest.outputs.iter().any(|out| {
+            out.port_id == "final_state" && out.case_id == "default"
+                && out.artifact_id == artifact.artifact_id && out.object_ref == artifact.object_ref
+                && out.data_kind == artifact.data_kind && out.codec_id == artifact.codec_id
+                && out.codec_version == artifact.codec_version
+        })
+    {
+        bail!("PG-BB output manifest does not bind the exact consumed final_state");
+    }
+    let source = manifest.accepted_state_ref.as_ref().context("PG-BB final_state has no accepted identity")?;
+    let evidence = crate::accepted_field_materialization_worker::terminal_completion_for_final_state(
+        store, catalog, task, step_id, source, &artifact.object_ref,
+    ).context("equilibrium_source='relax' has no unique valid completion proof for this PG-BB final_state")?;
+    if evidence.clock.accepted_step != input.producer_step
+        || evidence.clock.time_seconds.to_bits() != input.producer_time_s.to_bits()
+        || evidence.solver_dt_s.to_bits() != input.producer_solver_dt_s.to_bits()
+    {
+        bail!("PG-BB completion clock differs from the consumed final_state");
+    }
+    let completion = &evidence.completion;
+    if !completion.qualifies_driven_equilibrium() {
+        bail!(
+            "PG-BB did not converge for equilibrium_source='relax': reason={:?}, metric={:?}, value={:?}, threshold={:?}",
+            completion.reason, completion.metric, completion.metric_value, completion.threshold,
+        );
+    }
+    Ok(())
+}
+
 /// Pure accepted-input preflight. No attempt files or native solver calls.
 pub(crate) fn prepare(
     store: &SessionStore,
@@ -205,8 +355,23 @@ pub(crate) fn prepare(
     {
         bail!("driven response requires exactly one native H1 preparation certificate");
     }
-    let execution_plan =
-        crate::accepted_study_worker::materialize_resolved_study_inputs(store, step)?;
+    let (execution_plan, relaxed_input) = if requires_relaxation_proof(&step.problem) {
+        let predecessor = relaxed_source_step(
+            &step.study_inputs,
+            step.initial_state_overlay.is_some() || study_step.initial_state_overlay.is_some(),
+        )?;
+        check_relaxation_dependency(accepted, step, study_step, predecessor)?;
+        let materialized = fullmag_runtime_control::materialize_accepted_worker_execution_plan_with_source(
+            store, step,
+        )?;
+        let source = materialized.state_input.context("missing materialized PG-BB final_state")?;
+        if source.input_port != step.study_inputs[0] {
+            bail!("materialized PG-BB final_state differs from the accepted dependency");
+        }
+        (materialized.execution_plan, Some((predecessor, source)))
+    } else {
+        (crate::accepted_study_worker::materialize_resolved_study_inputs(store, step)?, None)
+    };
     let BackendPlanIR::FemFrequencyResponse(plan) = &execution_plan.backend_plan else {
         bail!("accepted driven response requires its dedicated FEM frequency-response plan");
     };
@@ -228,6 +393,15 @@ pub(crate) fn prepare(
     validate_declared_outputs(&study_step.outputs, plan.frequencies_hz.values_hz.len())?;
     let descriptor = fullmag_runner::frequency_response_input_descriptor(plan)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    if let Some((predecessor, source)) = relaxed_input {
+        let run_id = step.claim.run_id.as_str();
+        let task_id = fullmag_session::task_id_for_study_step(run_id, predecessor)?;
+        let run = store.read_run_catalog(run_id)?.context("missing accepted PG-BB run catalog")?;
+        let task = run.tasks.iter().find(|t| t.task_id == task_id)
+            .context("missing PG-BB task in the accepted run")?;
+        let artifacts = store.read_artifact_catalog(run_id)?.context("missing PG-BB artifact catalog")?;
+        verify_relaxed_final_state(store, task, &artifacts, predecessor, &source, &descriptor.equilibrium_sha256)?;
+    }
     let plan_digest = if step.resolved_input.plan_fingerprint.starts_with("sha256:") {
         step.resolved_input.plan_fingerprint.clone()
     } else {
@@ -914,6 +1088,184 @@ pub(crate) fn validate_declared_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn final_state_port() -> fullmag_authoring::StudyInputPort {
+        fullmag_authoring::StudyInputPort {
+            port_id: "initial_state".into(),
+            required: true,
+            data_kind: StudyPortDataKind::State,
+            source: fullmag_authoring::StudyInputSource::StepOutput {
+                step_id: "step".into(), port: "final_state".into(), case_id: "default".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn only_a_relaxed_request_requires_the_unmodified_step_output() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        assert!(!requires_relaxation_proof(&problem));
+        let key = "frequency_response_equilibrium_request";
+        problem.problem_meta.runtime_metadata.insert(key.into(), serde_json::json!("provided"));
+        assert!(!requires_relaxation_proof(&problem));
+        problem.problem_meta.runtime_metadata.insert(key.into(), serde_json::json!("relaxed_initial_state"));
+        assert!(requires_relaxation_proof(&problem));
+
+        let port = final_state_port();
+        assert_eq!(relaxed_source_step(&[port.clone()], false).unwrap(), "step");
+        assert!(relaxed_source_step(&[], false).is_err());
+        assert!(relaxed_source_step(&[port.clone()], true).is_err());
+        assert!(relaxed_source_step(&[port.clone(), port.clone()], false).is_err());
+        let mut optional = port.clone();
+        optional.required = false;
+        assert!(relaxed_source_step(&[optional], false).is_err());
+        for source in [
+            fullmag_authoring::StudyInputSource::PinnedArtifact {
+                artifact_id: "other".into(), content_sha256: "f".repeat(64),
+            },
+            fullmag_authoring::StudyInputSource::StepOutput {
+                step_id: "step".into(), port: "other".into(), case_id: "default".into(),
+            },
+            fullmag_authoring::StudyInputSource::StepOutput {
+                step_id: "step".into(), port: "final_state".into(), case_id: "other".into(),
+            },
+        ] {
+            let other = fullmag_authoring::StudyInputPort { source, ..port.clone() };
+            assert!(relaxed_source_step(&[other], false).is_err());
+        }
+    }
+
+    #[test]
+    fn relaxed_response_requires_magnetic_pg_bb_at_the_same_order() {
+        use fullmag_ir::{FemPlanIR, RelaxationAlgorithmIR, RelaxationControlIR, RelaxStopIR};
+        let mut producer = FemPlanIR::default();
+        for order in [1, 2] {
+            producer.fe_order = order;
+            producer.relaxation = Some(RelaxationControlIR {
+                algorithm: RelaxationAlgorithmIR::ProjectedGradientBb,
+                stop: RelaxStopIR {
+                    torque_tolerance_apm: Some(0.003), energy_tolerance_j: None,
+                    max_steps: Some(100), max_relaxation_time_s: None,
+                },
+            });
+            assert!(matching_pg_bb_plan(&producer, order));
+            assert!(!matching_pg_bb_plan(&producer, 3 - order));
+            producer.relaxation.as_mut().unwrap().algorithm = RelaxationAlgorithmIR::LlgOverdamped;
+            assert!(!matching_pg_bb_plan(&producer, order));
+            producer.relaxation = None;
+            assert!(!matching_pg_bb_plan(&producer, order));
+        }
+    }
+
+    #[test]
+    fn response_requires_the_exact_succeeded_state_clock_and_converged_completion() {
+        use crate::accepted_field_materialization_worker::completion_tests::{entry_for, fixture};
+        use fullmag_ir::StageStopReason::{Energy, MaxSteps, Torque};
+        use fullmag_session::{FmsArtifactCatalog, FmsArtifactCatalogEntry, FmsArtifactStatus,
+            FmsTaskCatalogEntry, FmsTaskLifecycle};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path().join("store")).unwrap();
+        for (reason, converged) in [(Torque, true), (Energy, true), (MaxSteps, false)] {
+            let (mut record, _) = fixture(reason, converged);
+            record.task_id = fullmag_session::task_id_for_study_step(&record.run_id, &record.step_id).unwrap();
+            let proof = entry_for(&record);
+            store.cas().put(&serde_json::to_vec(&record).unwrap()).unwrap();
+            let input = fullmag_runtime_control::AcceptedWorkerStateInputProvenance {
+                input_port: final_state_port(),
+                artifact: fullmag_application::ResolvedStudyArtifact {
+                    artifact_id: "state".into(), object_ref: record.state_object_ref.clone(),
+                    data_kind: "state".into(),
+                    codec_id: fullmag_application::STUDY_MAGNETIZATION_CODEC_ID.into(),
+                    codec_version: fullmag_application::STUDY_MAGNETIZATION_CODEC_VERSION.into(),
+                },
+                producer_step: record.clock.accepted_step,
+                producer_time_s: record.clock.time_seconds,
+                producer_solver_dt_s: record.solver_dt_s,
+                layout_sha256: "c".repeat(64), values_sha256: "a".repeat(64),
+            };
+            let state = FmsArtifactCatalogEntry {
+                artifact_id: input.artifact.artifact_id.clone(),
+                task_id: record.task_id.clone(), attempt_id: record.attempt_id.clone(),
+                ownership_epoch: record.ownership_epoch, logical_path: "outputs/state.bin".into(),
+                artifact_type: "state".into(), content_sha256: record.state_object_ref.clone(),
+                object_ref: Some(record.state_object_ref.clone()), status: FmsArtifactStatus::Published,
+                required: true, study_output: Some(fullmag_session::FmsStudyArtifactOutput {
+                    step_id: record.step_id.clone(), port_id: "final_state".into(), case_id: "default".into(),
+                }),
+            };
+            let manifest = json!({
+                "schema_version": fullmag_session::FMS_STUDY_OUTPUT_MANIFEST_SCHEMA,
+                "run_id": record.run_id, "task_id": record.task_id, "step_id": record.step_id,
+                "attempt_id": record.attempt_id, "ownership_epoch": record.ownership_epoch,
+                "accepted_state_ref": record.source, "outputs": [{
+                    "port_id": "final_state", "case_id": "default", "data_kind": "state",
+                    "codec_id": input.artifact.codec_id, "codec_version": input.artifact.codec_version,
+                    "artifact_id": state.artifact_id, "object_ref": state.content_sha256,
+                    "content_sha256": state.content_sha256
+                }]
+            });
+            let digest = store.cas().put(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let pin = FmsArtifactCatalogEntry {
+                artifact_id: "manifest".into(), artifact_type: "study_output_manifest".into(),
+                logical_path: "outputs/manifest.json".into(),
+                object_ref: Some(digest.clone()), content_sha256: digest, study_output: None,
+                ..state.clone()
+            };
+            let catalog = FmsArtifactCatalog {
+                schema_version: fullmag_session::FMS_ARTIFACT_CATALOG_SCHEMA.into(),
+                run_id: record.run_id.clone(), revision: 1, updated_at: chrono::Utc::now(),
+                entries: vec![state, pin, proof],
+            };
+            catalog.validate().unwrap();
+            let task: FmsTaskCatalogEntry = serde_json::from_value(json!({
+                "task_id": record.task_id, "input_fingerprint": record.input_fingerprint,
+                "resolved_input_fingerprint": record.resolved_input_fingerprint,
+                "lifecycle": FmsTaskLifecycle::Succeeded, "attempt_id": record.attempt_id,
+                "ownership_epoch": record.ownership_epoch,
+                "artifact_ids": catalog.entries.iter().map(|e| &e.artifact_id).collect::<Vec<_>>(),
+            })).unwrap();
+            let check = |task: &FmsTaskCatalogEntry, catalog: &FmsArtifactCatalog,
+                         source: &fullmag_runtime_control::AcceptedWorkerStateInputProvenance| {
+                verify_relaxed_final_state(&store, task, catalog, &record.step_id, source, &input.values_sha256)
+            };
+            // Only metadata is available: the already materialized state is never re-read.
+            let result = check(&task, &catalog, &input);
+            if !converged {
+                assert!(result.unwrap_err().to_string().contains("did not converge"));
+                continue;
+            }
+            result.unwrap();
+            let mut missing = catalog.clone();
+            missing.entries.pop();
+            assert!(check(&task, &missing, &input).is_err());
+            let mut foreign_manifest = manifest.clone();
+            foreign_manifest["accepted_state_ref"]["id"]["state_digest"] =
+                json!(format!("sha256:{}", "f".repeat(64)));
+            let digest = store.cas().put(&serde_json::to_vec(&foreign_manifest).unwrap()).unwrap();
+            let mut foreign_catalog = catalog.clone();
+            foreign_catalog.entries[1].object_ref = Some(digest.clone());
+            foreign_catalog.entries[1].content_sha256 = digest;
+            assert!(check(&task, &foreign_catalog, &input).is_err());
+            let mut other = task.clone();
+            other.ownership_epoch = Some(2);
+            assert!(check(&other, &catalog, &input).is_err());
+            let mut stale = task.clone();
+            stale.resolved_input_fingerprint = Some("d".repeat(64));
+            assert!(check(&stale, &catalog, &input).is_err());
+            for change in 0..5 {
+                let mut foreign = input.clone();
+                match change {
+                    0 => foreign.producer_step += 1,
+                    1 => foreign.producer_time_s = 1e-12,
+                    2 => foreign.producer_solver_dt_s = 1e-15,
+                    3 => foreign.artifact.object_ref = "f".repeat(64),
+                    _ => foreign.values_sha256 = "f".repeat(64),
+                }
+                assert!(check(&task, &catalog, &foreign).is_err());
+            }
+        }
+    }
 
     fn ports(n: usize) -> Vec<StudyOutputPort> {
         std::iter::once("response".to_owned())

@@ -64,7 +64,7 @@ The stiffness matrix $\mathsf K$ and the gyrotropic and damping matrix $\mathsf 
 | Choice | Mathematical meaning | What it does not mean |
 | --- | --- | --- |
 | `frequencies_hz=[1e9, 2e9, ...]` | Solves the independent linear system $\mathsf{A}(2\pi f_j)\widehat{\mathbf{q}} = \widehat{\mathbf{b}}$ at each positive frequency $f_j > 0$. | Does not run a time-domain transient simulation or nonlinear harmonic-balance expansion. |
-| `equilibrium_source="relax"` | Relaxes the initial state to an accepted equilibrium $\mathbf{m}_0$ before linearizing the operator. | Does not linearize around an unrelaxed transient state unless `equilibrium_source="provided"` is explicitly chosen. |
+| `equilibrium_source="relax"` | Requires an accepted equilibrium $\mathbf{m}_0$ from relaxation before linearization. | Reaching the step limit alone does not qualify the state. |
 | `solver_policy=FrequencyResponseSolverPolicy(...)` | Supplies requested solver method (`auto`, `gpu_sparse_direct`, `gpu_operator_host_krylov`, `schur_reduced`, etc.), preconditioner, relative tolerance, and Krylov iteration limits. | Does not bypass planner capability checks, VRAM preflight, or true-residual verification. |
 
 (python-api-studies-frequency-response-python-api)=
@@ -143,6 +143,23 @@ study.stages.add_frequency_response(
 | `FrequencyResponseSolverPolicy.rtol` | `float \| None` | `None` | $1$ | Finite and positive | Relative algebraic residual tolerance | FEM CPU/GPU | `solver_policy.rtol` |
 | `FrequencyResponseSolverPolicy.max_iterations` | `int \| None` | `None` | $1$ | Positive integer | Maximum Krylov iterations per frequency | FEM CPU/GPU | `solver_policy.max_iterations` |
 | `FrequencyResponseSolverPolicy.restart_iterations` | `int \| None` | `None` | $1$ | Positive integer $\le$ `max_iterations` | GMRES/FGMRES restart subspace dimension | FEM CPU/GPU | `solver_policy.restart_iterations` |
+
+### Transfer a relaxed state into a driven study
+
+For a two-stage magnetic FEM study in Control Room, put **Relax** with
+**LLG Projected Gradient (BB)** immediately before **Frequency Response**.
+Use the same magnetization order and geometry for both stages. Choose
+`equilibrium_source="relax"` to require the completed state from that
+run. The worker checks the source, convergence metric and threshold
+before using its coefficients. P2 includes the edge coefficients.
+
+On a curved mesh, RF additionally checks the material, DC bias field,
+demagnetizing field model and the torque in its own operator. Even a
+relaxation that passed the energy plateau test must satisfy the
+0.003 A/m torque limit for this response. If the geometry or bias
+changes, relax the new model first. A separate `provided` P1 input
+retains its own source. A curved RF run also requires the matching
+PG-BB state and cannot use an arbitrary field snapshot.
 
 ### Choose a correction for a P2 response
 

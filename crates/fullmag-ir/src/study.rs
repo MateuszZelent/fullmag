@@ -1062,6 +1062,23 @@ pub struct StageCompletionIR {
 }
 
 impl StageCompletionIR {
+    /// A named Relax source must meet its own stopping criterion. Mapped
+    /// RF also checks stationarity again with its own physical operator.
+    pub fn qualifies_driven_equilibrium(&self) -> bool {
+        self.status == "completed"
+            && self.converged
+            && matches!(
+                (self.reason, self.metric),
+                (Some(StageStopReason::Torque), Some(StageMetricKind::MaxTorqueApm))
+                    | (Some(StageStopReason::Energy), Some(StageMetricKind::TotalEnergyPlateauRangeJ))
+            )
+            && matches!(
+                (self.metric_value, self.threshold),
+                (Some(value), Some(threshold))
+                    if value.is_finite() && threshold.is_finite() && value >= 0.0 && value <= threshold
+            )
+    }
+
     pub fn metric_unit(&self) -> Option<&'static str> {
         self.metric.map(StageMetricKind::unit)
     }

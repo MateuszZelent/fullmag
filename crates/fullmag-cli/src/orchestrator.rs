@@ -3126,26 +3126,7 @@ fn ensure_frequency_response_relaxed_continuation_is_qualified(
             stage.entrypoint_kind
         );
     };
-    let coherent_equilibrium_metric = matches!(
-        (completion.reason, completion.metric),
-        (
-            Some(fullmag_ir::StageStopReason::Torque),
-            Some(fullmag_ir::StageMetricKind::MaxTorqueApm)
-        ) | (
-            Some(fullmag_ir::StageStopReason::Energy),
-            Some(fullmag_ir::StageMetricKind::TotalEnergyPlateauRangeJ)
-        )
-    );
-    let threshold_satisfied = matches!(
-        (completion.metric_value, completion.threshold),
-        (Some(value), Some(threshold))
-            if value.is_finite() && threshold.is_finite() && value <= threshold
-    );
-    if completion.status == "completed"
-        && completion.converged
-        && coherent_equilibrium_metric
-        && threshold_satisfied
-    {
+    if completion.qualifies_driven_equilibrium() {
         return Ok(());
     }
 
@@ -21712,6 +21693,16 @@ mod tests {
                 .expect_err("completed+converged max_steps must not qualify equilibrium");
 
         assert!(error.to_string().contains("refusing to linearize"));
+        let mut completion = stage_completion(fullmag_ir::StageStopReason::Torque);
+        assert!(completion.qualifies_driven_equilibrium());
+        completion.reason = Some(fullmag_ir::StageStopReason::Energy);
+        assert!(!completion.qualifies_driven_equilibrium());
+        completion.metric = Some(fullmag_ir::StageMetricKind::TotalEnergyPlateauRangeJ);
+        assert!(completion.qualifies_driven_equilibrium());
+        for v in [f64::NAN, f64::INFINITY, -1.0, f64::MAX] {
+            completion.metric_value = Some(v);
+            assert!(!completion.qualifies_driven_equilibrium());
+        }
     }
 
     #[test]
