@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -93,6 +94,11 @@ struct CellwiseRfData {
     std::vector<double> *moments;
 };
 
+struct TransferTarget {
+    const std::vector<fullmag::fem::frequency_domain::TangentFrameNode> &frames;
+    fullmag::fem::frequency_domain::BernsteinTangentTransfer &output;
+};
+
 int assemble_bernstein_rf_rows(
     const fullmag_fem_mesh_desc *input,
     uint32_t fe_order,
@@ -104,7 +110,8 @@ int assemble_bernstein_rf_rows(
     fullmag_fem_rf_rows_sink_v1 sink,
     void *user_data,
     char *message,
-    size_t message_size)
+    size_t message_size,
+    const TransferTarget *transfer = nullptr)
 {
     const auto fail = [&](const char *detail) {
         if (message != nullptr && message_size > 0) {
@@ -113,6 +120,9 @@ int assemble_bernstein_rf_rows(
         return -1;
     };
 #if FULLMAG_HAS_MFEM_STACK
+    if (transfer && (fe_order != 2u || !cells || transfer->frames.size() != compact_count)) {
+        return fail("Bernstein RF transfer needs a frame per active P2 coefficient and DG0 data");
+    }
     if ((fe_order != 1u && fe_order != 2u) || !input || !compact_to_full ||
         (!sink && !(cells && cells->sink)) || !user_data ||
         !std::isfinite(exchange_j_per_m) || exchange_j_per_m < 0. ||
@@ -259,6 +269,35 @@ int assemble_bernstein_rf_rows(
                 if (!std::isfinite(stiffness.GetData()[i])) return fail("Invalid RF stiffness sum");
             }
         }
+        frequency_domain::BernsteinTangentTransfer pending;
+        if (transfer) {
+            // verify_mfem_magnetization_ordering established full=NV+edge.
+            // Use this very same mesh: no second import, chord-based search
+            // or inference from the sparsity pattern of the exchange matrix.
+            using Transfer = frequency_domain::BernsteinTangentTransfer;
+            std::vector<Transfer::Endpoints> pairs;
+            const auto nv = static_cast<std::uint64_t>(mesh->GetNV());
+            const auto first = std::lower_bound(compact_to_full, compact_to_full+compact_count, nv);
+            const auto magnetic_vertices = static_cast<std::uint64_t>(first-compact_to_full);
+            pairs.reserve(compact_count-magnetic_vertices);
+            mfem::Array<int> ends;
+            for (std::uint64_t i = magnetic_vertices; i < compact_count; ++i) {
+                mesh->GetEdgeVertices(static_cast<int>(compact_to_full[i]-nv), ends);
+                if (ends.Size() != 2 || ends[0] < 0 || ends[1] < 0 ||
+                    ends[0] >= mesh->GetNV() || ends[1] >= mesh->GetNV() ||
+                    index[ends[0]] < 0 || index[ends[1]] < 0) {
+                    return fail("Missing active endpoint of a Bernstein RF edge");
+                }
+                const auto a = static_cast<std::uint32_t>(index[ends[0]]);
+                const auto b = static_cast<std::uint32_t>(index[ends[1]]);
+                pairs.push_back({std::min(a,b),std::max(a,b)});
+            }
+            char reason[128]{};
+            if (pending.prepare(pairs,transfer->frames,volumes,moments,reason)
+                != frequency_domain::FrequencyDomainStatus::ok) {
+                return fail(reason);
+            }
+        }
         static_assert(sizeof(int) == sizeof(int32_t));
         const int status = cells && cells->sink
             ? cells->sink(user_data, compact_count, volumes.data(), moments.data(), stiffness.GetI(),
@@ -267,6 +306,7 @@ int assemble_bernstein_rf_rows(
                    stiffness.GetJ(), stiffness.GetData(), stiffness.NumNonZeroElems());
         if (status != 0) return fail("Invalid compact RF rows");
         if (cells && cells->moments) cells->moments->swap(moments);
+        if (transfer) transfer->output = std::move(pending);
         return 0;
     } catch (const std::exception &e) {
         return fail(e.what());
@@ -278,6 +318,7 @@ int assemble_bernstein_rf_rows(
     (void)fe_order;
     (void)exchange_j_per_m;
     (void)cells;
+    (void)transfer;
     (void)compact_to_full;
     (void)compact_count;
     (void)full_count;
@@ -331,4 +372,24 @@ int fullmag::fem::assemble_bernstein_dg0_rf_rows(
                                ms_a_per_m.data(), ms_a_per_m.size(), nullptr, &moments_am2};
     return assemble_bernstein_rf_rows(&mesh, order, 0., &cells,
         compact_to_full.data(), compact_to_full.size(), full_count, sink, user_data, message, message_size);
+}
+
+int fullmag::fem::assemble_bernstein_transfer_rf_rows(
+    const fullmag_fem_mesh_desc &mesh,
+    const std::vector<double> &exchange_j_per_m,
+    const std::vector<double> &ms_a_per_m,
+    const std::vector<std::uint64_t> &compact_to_full,
+    std::uint64_t full_count,
+    const std::vector<frequency_domain::TangentFrameNode> &frames,
+    frequency_domain::BernsteinTangentTransfer &transfer,
+    fullmag_fem_rf_rows_sink_v1 sink, void *user_data,
+    char *message, std::size_t message_size)
+{
+    transfer = {};
+    const TransferTarget target{frames, transfer};
+    const CellwiseRfData cells{exchange_j_per_m.data(), exchange_j_per_m.size(),
+                               ms_a_per_m.data(), ms_a_per_m.size(), nullptr, nullptr};
+    return assemble_bernstein_rf_rows(&mesh, 2u, 0., &cells,
+        compact_to_full.data(), compact_to_full.size(), full_count, sink, user_data,
+        message, message_size, &target);
 }

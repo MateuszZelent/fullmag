@@ -232,6 +232,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/operators/floquet_magnetic_operator.cpp
     cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp
     cpu/frequency_domain/operators/bernstein_exchange_rows.cpp
+    cpu/frequency_domain/operators/bernstein_tangent_transfer.cpp
     cpu/frequency_domain/poisson_airbox_modal_eigen.cpp
     cpu/frequency_domain/poisson_airbox_schur_matshell.cpp
     cpu/frequency_domain/dense_driven_response.cpp
@@ -247,6 +248,7 @@ set(FEM_SOURCES
     cpu/frequency_domain/mfem_modal_operator_payload.cpp
     cpu/frequency_domain/production_cpu_modal_eigen.cpp
     cpu/frequency_domain/production_cpu_driven_response.cpp
+    cpu/frequency_domain/bernstein_two_level.cpp
     cpu/frequency_domain/slepc_modal_eigen.cpp
     cpu/frequency_domain/spectral_transform.cpp
     src/frequency_domain/conservative_orbit_abi.cpp
@@ -1581,6 +1583,14 @@ add_fem_source_facade_contract(
 # The source checks open repository-relative paths, including in out-of-tree CI builds.
 set_tests_properties(fem_frequency_domain_contract PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+)
+add_fem_source_facade_contract(
+    fem_bernstein_two_level_contract
+    tests/frequency_domain/bernstein_two_level_contract.cpp
+)
+add_fem_source_facade_contract(
+    fem_bernstein_tangent_transfer_contract
+    tests/frequency_domain/bernstein_tangent_transfer_contract.cpp
 )
 add_fem_source_facade_contract(
     fem_frequency_domain_checked_extent_contract
