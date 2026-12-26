@@ -705,8 +705,11 @@ pub(crate) fn validate_native_output_path(root: &Path, frequency_count: usize) -
     let text = longest
         .to_str()
         .context("native driven-response output path must be UTF-8")?;
-    if !root.is_absolute() || text.as_bytes().len() >= 255 || text.as_bytes().contains(&0) {
-        bail!("native driven-response output path exceeds the fixed 256-byte writer buffer");
+    if !root.is_absolute() || text.as_bytes().contains(&0) {
+        bail!("native driven-response output needs an absolute path without a NUL byte");
+    }
+    if text.len() >= 4096 {
+        bail!("native driven-response output path exceeds 4095 bytes including the frequency payload suffix");
     }
     Ok(())
 }
@@ -1537,15 +1540,16 @@ mod tests {
     #[test]
     fn response_native_output_path_checks_bytes_and_largest_frequency_index() {
         let suffix = "response/field_payloads.zarr/frequency_0000/vector_tangent_complex/.zarray";
-        let root_length = 254 - suffix.len() - 1;
-        let at_limit = std::path::PathBuf::from(format!("/{}", "x".repeat(root_length - 1)));
-        assert!(validate_native_output_path(&at_limit, 1).is_ok());
-        let too_long = std::path::PathBuf::from(format!("/{}", "x".repeat(root_length)));
-        assert!(validate_native_output_path(&too_long, 1).is_err());
-        assert!(validate_native_output_path(&at_limit, 100_001).is_err());
-        assert!(
-            validate_native_output_path(Path::new(&format!("/{}", "é".repeat(100))), 1).is_err()
-        );
+        let root_length = 4095 - suffix.len() - 1;
+        // Use valid directory components, including multibyte names.
+        let prefix = "/é".repeat((root_length - 2) / 3);
+        let at_limit = format!("{prefix}/{}", "x".repeat(root_length - prefix.len() - 1));
+        assert_eq!(Path::new(&at_limit).join(suffix).to_str().unwrap().len(), 4095);
+        assert!(validate_native_output_path(Path::new(&at_limit), 1).is_ok());
+        assert!(validate_native_output_path(Path::new(&format!("{at_limit}x")), 1).is_err());
+        assert!(validate_native_output_path(Path::new(&at_limit), 100_001).is_err());
+        assert!(validate_native_output_path(Path::new(&format!("/{}", "é".repeat(100))), 1).is_ok());
+        assert!(validate_native_output_path(Path::new("/bad\0path"), 1).is_err());
         assert!(validate_native_output_path(Path::new("relative"), 1).is_err());
         assert!(validate_native_output_path(Path::new("/short"), 0).is_err());
     }

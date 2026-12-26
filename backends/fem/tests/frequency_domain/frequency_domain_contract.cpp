@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -12409,6 +12410,48 @@ void production_cpu_lane_writes_matrix_free_response_artifacts()
         "production CPU diagnostics records temporal phasor convention");
 
     fd::release_driven_frequency_response_result(&result);
+
+#if defined(__linux__)
+    // Exercise the real writer down to the deepest Zarr member. Keep every
+    // component below NAME_MAX and vary only the complete path length.
+    const std::string deepest =
+        "/response/field_payloads.zarr/frequency_0000/vector_tangent_complex/.zarray";
+    const std::string sandbox = std::string(output_directory) + "/long-rf-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    check(std::filesystem::create_directory(sandbox), "create private RF path test root");
+    std::string root = sandbox;
+    while (root.size() + deepest.size() + 200 < 4095) {
+        root += "/" + std::string(160, 'p');
+    }
+    std::filesystem::create_directories(root);
+    root += "/" + std::string(4095 - deepest.size() - root.size() - 1, 'n');
+    check(root.size() + deepest.size() == 4095, "long RF fixture spans 4095 bytes");
+
+    request.output_directory = root.c_str();
+    check(fd::solve_driven_frequency_response(request, &result) == fd::FrequencyDomainStatus::ok,
+          "production CPU writes RF fields at the path limit");
+    const auto full_manifest = root + "/frequency_domain/manifest.v1.json";
+    check(result.artifact_manifest_path && full_manifest == result.artifact_manifest_path &&
+          result.result_json && contains(result.result_json, full_manifest.c_str()) &&
+          file_exists(full_manifest.c_str()), "RF manifest and JSON keep the complete path");
+    const auto group = root + "/response/field_payloads.zarr/frequency_0000";
+    check(file_exists((root + deepest).c_str()) &&
+          file_exists((group + "/vector_tangent_complex/.zattrs").c_str()) &&
+          file_exists((root + "/response/frequency_points/frequency_0000.json").c_str()) &&
+          file_size_bytes((group + "/vector_tangent_complex/0.0.0").c_str()) == 4 * sizeof(double) &&
+          file_size_bytes((group + "/vector_xyz_complex/0.0.0").c_str()) == 6 * sizeof(double),
+          "RF point, Zarr metadata and both complex payloads are complete");
+    fd::release_driven_frequency_response_result(&result);
+
+    root += "x";
+    request.output_directory = root.c_str();
+    check(fd::solve_driven_frequency_response(request, &result) == fd::FrequencyDomainStatus::artifact_error &&
+          result.error_message && contains(result.error_message, "4095") &&
+          !std::filesystem::exists(root),
+          "reject a 4096-byte Zarr member before writing any partial RF artifacts");
+    fd::release_driven_frequency_response_result(&result);
+    std::filesystem::remove_all(sandbox);
+#endif
 }
 
 void production_cpu_lane_writes_large_matrix_free_field_payload()
