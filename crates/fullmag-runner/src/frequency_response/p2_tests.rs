@@ -43,6 +43,72 @@ fn p2_rejects_vertex_only_equilibrium_gpu_and_nonuniform_exchange() {
 
 #[cfg(feature = "fem-gpu")]
 #[test]
+fn curved_rf_p1_and_p2_preserve_native_weights() {
+    for order in [1, 2] {
+        let mut p = one_tet();
+        let h = p.mesh.nodes[1][0];
+        let h3 = h.powi(3);
+        // F(x,y,z) = h (x(1+0.8y), y, z). The only displaced point is on edge 12.
+        p.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![
+                [0.5*h, 0., 0.], [0., 0.5*h, 0.], [0., 0., 0.5*h],
+                [0.7*h, 0.5*h, 0.], [0.5*h, 0., 0.5*h], [0., 0.5*h, 0.5*h],
+            ],
+        });
+        p.fe_order = order;
+        let n = if order == 2 { 10 } else { 4 };
+        p.equilibrium_magnetization.truncate(n);
+        let op = super::build_native_production_cpu_payload(&p).expect("curved CPU rows");
+        let volumes = op.observable_node_volumes_m3.as_ref().unwrap();
+        let scales = &op.p1_cpu_rows.as_ref().unwrap().exchange_row_scale;
+        assert_eq!((volumes.len(), scales.len()), (n, n));
+        assert!((volumes.iter().sum::<f64>() / h3 - 0.2).abs() < 1e-13);
+        let mut linear = vec![0.; n];
+        linear[1] = 1.;
+        let mut exponent_y = vec![0; n];
+        exponent_y[2] = order;
+        if order == 2 {
+            let space = crate::native_fem::p2_magnetization_space(&p.mesh).unwrap();
+            for (edge, vertices) in space.edge_vertices.iter().enumerate() {
+                if vertices.contains(&1) {
+                    linear[4 + edge] = 0.5;
+                }
+                if vertices.contains(&2) {
+                    exponent_y[4 + edge] = 1;
+                }
+            }
+        }
+        let ms = p.material.saturation_magnetisation;
+        for i in 0..n {
+            let reference = (1. + 0.8 * f64::from(1 + exponent_y[i]) / f64::from(order + 4))
+                / (6. * n as f64);
+            assert!((volumes[i] / h3 - reference).abs() < 1e-13, "P{order} DOF {i}");
+            let scale = 2. / (4.0e-7 * std::f64::consts::PI * ms * volumes[i]);
+            assert_eq!(scales[i], scale);
+        }
+        let energy: f64 = op.exchange_edges.iter().map(|edge| {
+            let d: f64 = linear[edge.node_i as usize] - linear[edge.node_j as usize];
+            -edge.stiffness * d * d
+        }).sum();
+        let normalized = energy / (p.material.exchange_stiffness * h);
+        assert!((normalized - 0.150_540_699_735_299_16).abs() < 1e-9);
+        assert!(super::production_gpu_frequency_response_rejection_reason(&p).is_some());
+        assert!(super::build_native_production_payload(&p).is_none());
+        let mut invalid = p.clone();
+        invalid.equilibrium_magnetization.pop();
+        assert!(super::production_cpu_frequency_response_rejection_reason(&invalid).is_some());
+        invalid = p.clone();
+        invalid.material.a_field = Some(vec![1e-11; n]);
+        assert!(super::build_native_production_cpu_payload(&invalid).is_none());
+        invalid = p.clone();
+        invalid.mesh.quadratic_geometry.as_mut().unwrap().points_m.pop();
+        assert!(super::build_native_production_cpu_payload(&invalid).is_none());
+    }
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
 fn p2_rf_exchange_integrates_quadratic_mode_and_preserves_uniform_response() {
     let p = one_tet();
     let h = p.mesh.nodes[1][0];

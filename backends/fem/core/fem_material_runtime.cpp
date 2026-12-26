@@ -3,6 +3,7 @@
 #include "core/fem_material_runtime.hpp"
 
 #include "context.hpp"
+#include "core/fem_mesh.hpp"
 #include "fem_common.hpp"
 
 #include <algorithm>
@@ -165,7 +166,22 @@ bool build_mixed_realization_from_context(
             node_ids[a] = ctx.mesh.cell_nodes[base + a];
         }
         MixedP1ElementMaterialTopology entry{};
-        if (!build_mixed_p1_element_topology(
+        if (!ctx.mesh.geometry_edges.empty()) {
+            std::array<double, 16> mass;
+            if (!quadratic_tet_p1_mass(ctx.mesh, element, mass, error)) {
+                error = "Curved P1 mass at element " + std::to_string(element) + ": " + error;
+                return false;
+            }
+            entry.kind = MixedElementKind::tet4;
+            entry.node_ids = node_ids;
+            entry.arity = 4;
+            entry.mapped_mass = true;
+            std::copy(mass.begin(), mass.end(), entry.mass_matrix_m3.begin());
+            for (std::size_t i = 0; i < 4; ++i) {
+                for (std::size_t j = 0; j < 4; ++j) entry.nodal_volumes_m3[i] += mass[4*i+j];
+                entry.volume_m3 += entry.nodal_volumes_m3[i];
+            }
+        } else if (!build_mixed_p1_element_topology(
                 kind,
                 node_ids.data(),
                 arity,
@@ -195,6 +211,10 @@ bool compute_ms_weighted_nodal_mass(
     std::vector<double> &out_weights,
     std::string &error)
 {
+    if (ctx.base_plan.fe_order == 2u && !ctx.mesh.geometry_edges.empty() && ctx.material_fields.runtime.has_value()) {
+        error = "P2 cannot use the P1 DG0 mass adapter";
+        return false;
+    }
     if (ctx.material_fields.runtime.has_value()) {
         out_weights = ctx.material_fields.runtime->ms_weighted_nodal_mass();
         return true;
@@ -271,6 +291,10 @@ bool initialize_material_runtime(Context &ctx, std::string &error) {
         // reserved for sharp element-DG0 coefficients.
         return true;
     }
+    if (!ctx.mesh.geometry_edges.empty() && ctx.base_plan.fe_order == 2u) {
+        error = "Curved element-DG0 material projection currently requires P1";
+        return false;
+    }
     const bool all_tet4 = std::all_of(
         ctx.mesh.cell_types.begin(),
         ctx.mesh.cell_types.end(),
@@ -282,7 +306,7 @@ bool initialize_material_runtime(Context &ctx, std::string &error) {
     }
 
     try {
-        if (tetrahedral_csr) {
+        if (tetrahedral_csr && ctx.mesh.geometry_edges.empty()) {
             std::vector<P1TetrahedronMaterialTopology> topology;
             std::vector<std::size_t> active;
             topology.reserve(ctx.mesh.n_elements);
@@ -313,7 +337,7 @@ bool initialize_material_runtime(Context &ctx, std::string &error) {
             return true;
         }
 
-        // Admitted prism6 and mixed tet4/prism6/pyramid5 DG0 realization.
+        // Mapped Tet4 and mixed DG0 require full moments, not equal vertex shares.
         std::vector<MixedP1ElementMaterialTopology> topology;
         std::vector<std::size_t> active;
         if (!build_mixed_realization_from_context(ctx, topology, active, error)) {

@@ -111,17 +111,21 @@ void require_coefficient(
             " have length " + std::to_string(coefficient.values.size()) +
             " but expected " + std::to_string(expected));
     }
+    // A dense curved mesh may contain millions of DG0 elements. The runtime
+    // emits active ordinals in increasing order. Validate those in one pass.
+    const bool sorted = std::is_sorted(active_element_ordinals.begin(), active_element_ordinals.end());
+    auto active = active_element_ordinals.begin();
     for (std::size_t value = 0; value < coefficient.values.size(); ++value) {
         const double current = coefficient.values[value];
         bool require_positive_here = strictly_positive;
         if (strictly_positive &&
             coefficient.location == MaterialCoefficientLocation::element_dg0) {
-            require_positive_here = false;
-            for (const std::size_t active : active_element_ordinals) {
-                if (active == value) {
-                    require_positive_here = true;
-                    break;
-                }
+            if (sorted) {
+                require_positive_here = active != active_element_ordinals.end() && *active == value;
+                if (require_positive_here) ++active;
+            } else {
+                require_positive_here = std::find(active_element_ordinals.begin(),
+                    active_element_ordinals.end(), value) != active_element_ordinals.end();
             }
         }
         if (!std::isfinite(current) || (require_positive_here ? current <= 0.0 : current < 0.0)) {
@@ -433,7 +437,8 @@ P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
             throw std::invalid_argument(
                 "active mixed element requires tet4 or prism6 geometry with positive volume");
         }
-        for (std::size_t p = 0; p < i; ++p) {
+        const auto first = active_element_ordinals_sorted_ && i > 0 ? i - 1 : 0u;
+        for (std::size_t p = first; p < i; ++p) {
             if (ordinal == active_element_ordinals_[p]) {
                 throw std::invalid_argument("active-element scope contains a duplicate ordinal");
             }
@@ -458,6 +463,13 @@ P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
             hash_u64(digest, topo.node_ids[a]);
         }
         hash_double(digest, topo.volume_m3);
+        if (topo.mapped_mass) {
+            // Equal volumes need not have equal moments on curved cells.
+            hash_u64(digest, 0x54455431304d4153ULL);
+            for (std::size_t i = 0; i < topo.arity * topo.arity; ++i) {
+                hash_double(digest, topo.mass_matrix_m3[i]);
+            }
+        }
     }
     hash_u64(digest, static_cast<std::uint64_t>(active_element_ordinals_.size()));
     for (const std::size_t ordinal : active_element_ordinals_) {

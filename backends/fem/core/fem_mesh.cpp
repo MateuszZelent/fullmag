@@ -1932,7 +1932,7 @@ bool validate_periodic_scalar_field_classes(
     return true;
 }
 
-void compute_node_volumes(Context &ctx) {
+bool compute_node_volumes(Context &ctx, std::string *failure) {
     if (std::any_of(
             ctx.mesh.cell_types.begin(),
             ctx.mesh.cell_types.end(),
@@ -1941,7 +1941,7 @@ void compute_node_volumes(Context &ctx) {
         // rule. Mixed P1 waits for the generic MFEM magnetic mass row sums,
         // which synchronize this view after operator assembly.
         ctx.mesh.node_volumes.clear();
-        return;
+        return true;
     }
     const size_t n = static_cast<size_t>(ctx.mesh.n_nodes);
     ctx.mesh.node_volumes.assign(n, 0.0);
@@ -1953,6 +1953,21 @@ void compute_node_volumes(Context &ctx) {
         }
         const uint32_t start = ctx.mesh.cell_offsets[static_cast<size_t>(elem)];
         const uint32_t end = ctx.mesh.cell_offsets[static_cast<size_t>(elem) + 1u];
+        if (!ctx.mesh.geometry_edges.empty()) {
+            // Startup P1 weights are needed before MFEM publishes its row sums.
+            std::array<double, 16> mass;
+            std::string error;
+            if (!quadratic_tet_p1_mass(ctx.mesh, elem, mass, error)) {
+                ctx.mesh.node_volumes.clear();
+                if (failure) *failure = "P1 startup mass at element " + std::to_string(elem) + ": " + error;
+                return false;
+            }
+            for (int i = 0; i < 4; ++i) {
+                double &w = ctx.mesh.node_volumes[ctx.mesh.cell_nodes[start+i]];
+                for (int j = 0; j < 4; ++j) w += mass[4*i+j];
+            }
+            continue;
+        }
         std::vector<std::array<double, 3>> coordinates;
         coordinates.reserve(end - start);
         for (uint32_t cursor = start; cursor < end; ++cursor) {
@@ -1966,6 +1981,7 @@ void compute_node_volumes(Context &ctx) {
             ctx.mesh.node_volumes[ctx.mesh.cell_nodes[cursor]] += nodal_share;
         }
     }
+    return true;
 }
 
 } // namespace fullmag::fem

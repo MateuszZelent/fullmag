@@ -36,7 +36,8 @@ double norm(const Point &a)
 }
 
 bool certify_cell(const FemMeshRuntimeState &mesh, const uint32_t *vertices,
-                  std::vector<uint8_t> &used, std::string &error)
+                  std::vector<uint8_t> *used, std::string &error,
+                  std::array<double, 16> *p1_mass = nullptr)
 {
     // Subtract the first vertex before computing second differences. Keep
     // SI scaling identical in both the affine determinant and its bound.
@@ -57,12 +58,12 @@ bool certify_cell(const FemMeshRuntimeState &mesh, const uint32_t *vertices,
     for (int i = 0; i < 4; ++i) {
         for (int j = i + 1; j < 4; ++j) {
             const auto index = geometry_edge_index(mesh, vertices[i], vertices[j]);
-            if (index >= used.size()) {
+            if (index >= mesh.geometry_edges.size()/2 || index >= mesh.geometry_points_m.size()/3) {
                 error = "missing geometry edge (" + std::to_string(vertices[i]) +
                         ", " + std::to_string(vertices[j]) + ")";
                 return false;
             }
-            used[index] = 1;
+            if (used) (*used)[index] = 1;
             const auto *point = mesh.geometry_points_m.data() + 3*index;
             for (int d = 0; d < 3; ++d) {
                 offset[i][j][d] = 4*(point[d] - origin[d]) - 2*(x[i][d] + x[j][d]);
@@ -103,6 +104,21 @@ bool certify_cell(const FemMeshRuntimeState &mesh, const uint32_t *vertices,
                     return false;
                 }
                 sum += coefficient;
+                if (p1_mass) {
+                    // Multiply each cubic Bernstein basis by lambda_a lambda_b
+                    // and integrate on the unit tetrahedron (note 0100).
+                    int alpha[4]{};
+                    ++alpha[i];
+                    ++alpha[j];
+                    ++alpha[k];
+                    const double unit = coefficient / (120. * 7. * 8.);
+                    for (int a = 0; a < 4; ++a) {
+                        for (int b = 0; b < 4; ++b) {
+                            (*p1_mass)[4*a+b] += unit *
+                                ((alpha[a]+1) * (alpha[b]+1+(a == b)));
+                        }
+                    }
+                }
             }
         }
     }
@@ -126,6 +142,33 @@ std::size_t geometry_edge_index(const FemMeshRuntimeState &mesh, uint32_t a, uin
         else last = mid;
     }
     return first < count && edge_at(mesh, first) == key ? first : count;
+}
+
+bool quadratic_tet_p1_mass(const FemMeshRuntimeState &mesh, std::size_t element,
+                           std::array<double, 16> &mass, std::string &error)
+{
+    if (element >= mesh.cell_types.size() || mesh.cell_types[element] != FULLMAG_FEM_CELL_TET4 ||
+        element+1 >= mesh.cell_offsets.size() || mesh.cell_offsets[element+1] > mesh.cell_nodes.size() ||
+        mesh.cell_offsets[element+1] - mesh.cell_offsets[element] != 4u) {
+        error = "Curved P1 mass requires a validated Tet4 cell";
+        return false;
+    }
+    const auto *v = mesh.cell_nodes.data() + mesh.cell_offsets[element];
+    for (int i = 0; i < 4; ++i) {
+        if (v[i] >= mesh.nodes_xyz.size()/3) {
+            error = "Curved P1 mass has an invalid vertex";
+            return false;
+        }
+    }
+    mass.fill(0.);
+    if (!certify_cell(mesh, v, nullptr, error, &mass)) return false;
+    for (double entry : mass) {
+        if (!std::isfinite(entry) || !(entry > 0.)) {
+            error = "Curved P1 mass is outside the positive finite FP64 range";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool validate_quadratic_geometry(const FemMeshRuntimeState &mesh, std::string &error)
@@ -191,7 +234,7 @@ bool validate_quadratic_geometry(const FemMeshRuntimeState &mesh, std::string &e
             missing.erase(face(v[0], v[2], v[3]));
             missing.erase(face(v[1], v[2], v[3]));
         }
-        if (!certify_cell(mesh, v, used, error)) {
+        if (!certify_cell(mesh, v, &used, error)) {
             error = "FEM quadratic geometry at cell " + std::to_string(e) + ": " + error;
             return false;
         }

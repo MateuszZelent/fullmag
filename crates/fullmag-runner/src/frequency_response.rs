@@ -567,6 +567,11 @@ fn materialize_frequency_response_equilibrium_plan<'a>(
             message: "FEM frequency response requested equilibrium='relax', but no converged relaxation stage handoff was materialized; refusing to linearize around unrelaxed initial_magnetization".to_string(),
         }),
         fullmag_ir::EquilibriumSourceIR::Artifact { path } => {
+            if plan.mesh.quadratic_geometry.is_some() {
+                return Err(RunError {
+                    message: "Raw equilibrium artifacts do not bind quadratic geometry. Use a layout-verified study handoff.".into(),
+                });
+            }
             let expected_nodes = plan.mesh.nodes.len();
             let max_bytes = (expected_nodes as u64)
                 .saturating_mul(128)
@@ -3710,6 +3715,9 @@ fn build_native_production_payload_for_rows(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     open_cpu: bool,
 ) -> Option<NativeProductionCpuPayload> {
+    if plan.mesh.quadratic_geometry.is_some() && !open_cpu {
+        return None;
+    }
     let trace_enabled = frequency_response_trace_enabled();
     let build_start = Instant::now();
     let h_ext_a_per_m = plan.external_field.unwrap_or([0.0, 0.0, 0.0]);
@@ -3785,19 +3793,13 @@ fn build_native_production_payload_for_rows(
     // assemblers return K_ij and twice the inverse lumped magnetic mass.
     // The C adapter converts these rows when constructing the v15 pencil.
     let (exchange_edges, p1_cpu_rows, nodal_volumes, exchange_inv_mu0_ms_volume) = if open_cpu {
-        let (edges, rows) = match plan.fe_order {
+        let (edges, rows, volumes) = match plan.fe_order {
             1 => open_p1::assemble(plan, &node_index_map, &magnetic_node_indices)?,
             2 => open_p2::assemble(plan, &magnetic_node_indices)?,
             _ => return None,
         };
-        let volumes = (!plan.mesh.cells.is_empty()).then(|| {
-            rows.exchange_row_scale.iter().enumerate().map(|(i, scale)| {
-                let ms = observable_ms_field.as_ref().map_or(
-                    plan.material.saturation_magnetisation, |field| field[i],
-                );
-                2.0 / (4.0e-7 * std::f64::consts::PI * ms * scale)
-            }).collect::<Vec<_>>()
-        });
+        // Preserve the actual quadrature weights for RF normalization and observables.
+        let volumes = (!plan.mesh.cells.is_empty()).then_some(volumes);
         let inv = plan.enable_exchange.then(|| {
             rows.exchange_row_scale.iter().map(|s| s * 0.5).collect::<Vec<_>>()
         });
@@ -4641,7 +4643,7 @@ fn collect_mesh_part_node_indices(
 fn production_cpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
-    if plan.fe_order == 2 {
+    if plan.fe_order == 2 || plan.mesh.quadratic_geometry.is_some() {
         if let Some(reason) = open_p2::rejection(plan) {
             return Some(reason);
         }
@@ -4738,6 +4740,9 @@ fn production_cpu_frequency_response_rejection_reason(
 pub(crate) fn production_gpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
+    if plan.mesh.quadratic_geometry.is_some() {
+        return Some("Production GPU frequency response does not support quadratic geometry");
+    }
     if plan.fe_order != 1 {
         return Some(
             "production GPU frequency response currently supports only first-order P1 tetrahedral FEM meshes",

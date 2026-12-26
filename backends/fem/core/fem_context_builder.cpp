@@ -162,7 +162,7 @@ bool build_context_from_plan(
 
     // P1 thermal noise needs vertex dual volumes at startup. P2 publishes
     // magnetic row sums directly from the assembled Bernstein mass matrix.
-    if (plan.fe_order == 1u) compute_node_volumes(ctx);
+    if (plan.fe_order == 1u && !compute_node_volumes(ctx, &error)) return false;
 
     initialize_uniform_zeeman_field(ctx);
     initialize_context_field_buffers(ctx);

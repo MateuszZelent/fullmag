@@ -1748,6 +1748,140 @@ void floquet_positive_tangent_mass_matches_independent_phase_reduction()
 #endif
 
 #if FULLMAG_HAS_MFEM_STACK
+void curved_tet_modal_edge_geometry()
+{
+    const double points[] = {0,0,0, 1,0,0, 0,1,0, 0,0,1, 0,0,-1};
+    const std::uint32_t types[] = {FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4};
+    const std::uint32_t offsets[] = {0,4,8}, vertices[] = {0,1,2,3, 0,2,1,4};
+    const std::uint64_t ordinals[] = {0,1};
+    const std::uint32_t markers[] = {3,0}, facets[] = {0};
+    const std::uint32_t edges[] = {0,1, 0,2, 0,3, 0,4, 1,2, 1,3, 1,4, 2,3, 2,4};
+    const double nodes[] = {
+        .5,0,0, 0,.5,0, 0,0,.5, 0,0,-.5,
+        .7,.5,0, .5,0,.5, .5,0,-.5, 0,.5,.5, 0,.5,-.5};
+    fullmag_fem_mesh_desc mesh{
+        FULLMAG_FEM_MESH_DESC_ABI_VERSION, sizeof(fullmag_fem_mesh_desc),
+        points, 15, types, 2, offsets, 3, vertices, 8, ordinals, 2, markers, 2,
+        nullptr, 0, nullptr, 0, facets, 1, nullptr, 0, nullptr, 0,
+        nullptr, 0, nullptr, 0, nullptr, 0};
+    mesh.geometry_edges = edges;
+    mesh.geometry_edges_len = 18;
+    mesh.geometry_points_m = nodes;
+    mesh.geometry_points_m_len = 27;
+    fullmag::fem::FemMeshRuntimeState source;
+    std::string message;
+    if (!fd::import_modal_shared_domain_mesh(mesh, source, message)) check(false, message.c_str());
+    std::uint32_t dofs[12]{};
+    std::uint64_t count = 0;
+    char error[512]{};
+    check(fullmag_fem_compute_p2_tet4_edge_dofs(&mesh, dofs, 12, &count,
+                                               error, sizeof(error)) == 0, error);
+    check(count == 14 && dofs[3] == dofs[9] && dofs[0] == dofs[7] && dofs[1] == dofs[6],
+          "P2 edge DOFs agree across a curved magnetic/air interface");
+    void *workspace = nullptr;
+    std::uint64_t elements = 0;
+    check(fullmag_fem_p2_volume_average_gradient_workspace_create_v1(
+              &mesh, &workspace, &count, &elements, error, sizeof(error)) == 0, error);
+    check(count == 14 && elements == 2, "curved P2 gradient workspace");
+    // Interpolate the physical coordinate x. Affine geometry with this same
+    // potential would give a nonconstant gradient due to the shared edge.
+    std::vector<double> real(count, 0.), imag(count, 0.), h(6*elements);
+    real[1] = 1.;
+    for (const int slot : {0, 3, 4, 7, 9, 11}) real.at(dofs[slot]) = .5;
+    real.at(dofs[3]) = .7;
+    check(fullmag_fem_p2_volume_average_gradient_workspace_evaluate_v1(
+              workspace, real.data(), imag.data(), count,
+              h.data(), h.size(), error, sizeof(error)) == 0, error);
+    for (std::size_t i = 0; i < h.size(); ++i) {
+        check(std::abs(h[i] + (i % 6 == 0 ? 1. : 0.)) < 1.e-12, "curved P2 -grad(x)");
+    }
+    fullmag_fem_p2_volume_average_gradient_workspace_destroy_v1(workspace);
+    // Exercise the actual K=0 block assembly, including a nonmagnetic cell,
+    // a compact magnetic subset and independent P1/P2 scalar potentials.
+    std::unique_ptr<mfem::Mesh> realized;
+    if (!fullmag::fem::build_mfem_mesh(source, realized, message)) check(false, message.c_str());
+    mfem::H1_FECollection m_fec(1, 3), phi_fec(2, 3);
+    mfem::FiniteElementSpace scalar(realized.get(), &m_fec), phi(realized.get(), &phi_fec);
+    std::array<fd::TangentFrameNode,5> frames{};
+    for (auto &frame : frames) {
+        frame.m[2] = 1.;
+        frame.e1[0] = 1.;
+        frame.e2[1] = 1.;
+    }
+    const std::uint32_t scalar_nodes[5] = {0,1,2,3,4};
+    const std::uint32_t magnetic_nodes[5] = {0,1,2,3,std::numeric_limits<std::uint32_t>::max()};
+    const std::uint8_t magnetic_cells[2] = {1,0};
+    const std::uint32_t rows[11]{};
+    const fd::CsrMatrixView zero{10,10,rows,11,nullptr,0,nullptr,0};
+    fd::PoissonAirboxSharedDomainAssemblyRequest request{};
+    request.scalar_space = &scalar;
+    request.tangent_frames = frames.data();
+    request.tangent_frame_count = frames.size();
+    request.magnetic_element_mask = magnetic_cells;
+    request.magnetic_element_count = 2;
+    request.uniform_saturation_magnetization_a_per_m = 1.;
+    request.gamma0_m_per_a_s = 1.;
+    request.mu0_T_m_A = 1.;
+    request.magnetic_a_qq_csr = &zero;
+    request.scalar_reduced_node = scalar_nodes;
+    request.scalar_reduced_node_count = 5;
+    request.magnetic_reduced_node = magnetic_nodes;
+    request.magnetic_reduced_node_count = 4;
+    request.equivalence_classes_complete = true;
+    std::string first_digest;
+    double first_diagonal = 0.;
+    for (int order : {1,2}) {
+        request.potential_space = order == 2 ? &phi : &scalar;
+        fd::PoissonAirboxSharedDomainAssemblyResult result{};
+        check(fd::assemble_poisson_airbox_shared_domain(request, &result) ==
+                  fd::FrequencyDomainStatus::ok, result.error_message);
+        check(result.q_dof_count == 8 && result.phi_dof_count == (order == 2 ? 14u : 5u),
+              "only magnetic vertices supply torque, all cells carry potential");
+        check(std::abs(result.k0_demag_probe.magnetic_volume_m3 - .2) < 1.e-12,
+              "K=0 integrates the mapped magnetic volume");
+        check(result.quadrature_provenance_json.find("tet10_duffy_volume7_face8") !=
+                  std::string::npos, "K=0 publishes curved quadrature");
+        if (order == 1) {
+            first_digest = result.operator_digest;
+            first_diagonal = matrix_value(result.p, 1, 1);
+        } else {
+            double work = 0., stiffness = 0.;
+            for (std::size_t i = 0; i < real.size(); ++i) {
+                for (std::size_t j = 0; j < real.size(); ++j) {
+                    stiffness += real[i] * matrix_value(result.p, i, j) * real[j];
+                }
+                for (int j = 0; j < 4; ++j) {
+                    work += real[i] * matrix_value(result.a_phiq, i, 2*j);
+                }
+            }
+            check(std::abs(stiffness - .4) < 1.e-11, "K=0 stiffness of x includes air");
+            check(std::abs(work + .2) < 1.e-11, "K=0 source work includes magnet only");
+        }
+    }
+    // Change only the physical position at the shared edge 12.
+    std::array<double,27> shifted{};
+    std::copy_n(nodes, shifted.size(), shifted.begin());
+    shifted[12] = .6;
+    mesh.geometry_points_m = shifted.data();
+    if (!fd::import_modal_shared_domain_mesh(mesh, source, message)) check(false, message.c_str());
+    std::unique_ptr<mfem::Mesh> moved_mesh;
+    if (!fullmag::fem::build_mfem_mesh(source, moved_mesh, message)) check(false, message.c_str());
+    mfem::FiniteElementSpace moved(moved_mesh.get(), &m_fec);
+    request.scalar_space = request.potential_space = &moved;
+    fd::PoissonAirboxSharedDomainAssemblyResult changed{};
+    check(fd::assemble_poisson_airbox_shared_domain(request, &changed) ==
+              fd::FrequencyDomainStatus::ok, changed.error_message);
+    check(std::abs(changed.k0_demag_probe.magnetic_volume_m3 - 4.4/24.) < 1.e-12 &&
+              first_digest != changed.operator_digest &&
+              std::abs(matrix_value(changed.p, 1, 1) - first_diagonal) > 1.e-6,
+          "P1 potential, stiffness and provenance respond to a moved geometry node");
+
+    --mesh.geometry_points_m_len;
+    check(fullmag_fem_compute_p2_tet4_edge_dofs(&mesh, dofs, 12, &count,
+                                               error, sizeof(error)) != 0,
+          "incomplete edge geometry must not silently become affine");
+}
+
 void p2_volume_average_gradient_workspace_uses_prism_face_dofs()
 {
     const std::vector<double> nodes = {
@@ -1877,6 +2011,7 @@ int main()
 #if FULLMAG_HAS_MFEM_STACK
     floquet_positive_tangent_mass_matches_independent_phase_reduction();
     std::printf("PASS: floquet_positive_tangent_mass_matches_independent_phase_reduction\n");
+    curved_tet_modal_edge_geometry();
     p2_volume_average_gradient_workspace_uses_prism_face_dofs();
     std::printf("PASS: p2_volume_average_gradient_workspace_uses_prism_face_dofs\n");
     mfem::Mesh mesh = mfem::Mesh::MakeCartesian3D(

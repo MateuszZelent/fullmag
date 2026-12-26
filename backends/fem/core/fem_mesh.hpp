@@ -2,6 +2,7 @@
 
 #include "fullmag_fem.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -82,6 +83,10 @@ bool require_linear_solver_geometry(const fullmag_fem_mesh_desc &mesh, std::stri
 
 // Requires a validated vertex CSR. Recheck after changes to either coordinate array.
 bool validate_quadratic_geometry(const FemMeshRuntimeState &source, std::string &error);
+
+// Consistent row-major P1 mass on a validated quadratic tetrahedron, in m^3.
+bool quadratic_tet_p1_mass(const FemMeshRuntimeState &source, std::size_t element,
+                           std::array<double, 16> &mass, std::string &error);
 
 // Lookup by global endpoints. Returns geometry_edges.size()/2 if absent.
 std::size_t geometry_edge_index(const FemMeshRuntimeState &source, uint32_t a, uint32_t b);
@@ -171,6 +176,6 @@ bool validate_periodic_scalar_field_classes(
     const char *field_name,
     std::string &error);
 
-void compute_node_volumes(Context &ctx);
+bool compute_node_volumes(Context &ctx, std::string *failure = nullptr);
 
 } // namespace fullmag::fem

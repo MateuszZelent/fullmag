@@ -2096,6 +2096,9 @@ pub(crate) struct NativeFemBackend {
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
 #[derive(Debug)]
 struct Dg0EnergyProjection {
+    // Row-major upper triangles (00,01,02,03,11,12,13,22,23,33).
+    // Only stored for consistent P1 projections on curved elements.
+    curved_mass: Option<Vec<[f64; 10]>>,
     nodes: Arc<[[f64; 3]]>,
     elements: Arc<[[u32; 4]]>,
     magnetic_elements: Arc<[bool]>,
@@ -4273,6 +4276,7 @@ mod live_observation_copy_cache_tests {
         }
 
         let projection = Dg0EnergyProjection {
+            curved_mass: None,
             nodes: vec![
                 [0.0, 0.0, 0.0],
                 [1.0, 0.0, 0.0],
@@ -4469,11 +4473,56 @@ fn native_fem_plan_has_cubic_anisotropy(plan: &fullmag_ir::FemPlanIR) -> bool {
             .is_some_and(|values| !values.is_empty())
 }
 
+/// Per-cell P1 moments in canonical vertex order, including air. Request
+/// four row sums for DG0 averaging, or ten independent entries for a weak product.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn curved_p1_cell_weights<const N: usize>(
+    mesh: &fullmag_ir::MeshIR,
+) -> Result<Option<Vec<[f64; N]>>, RunError> {
+    if mesh.quadratic_geometry.is_none() {
+        return Ok(None);
+    }
+    mesh.validate_quadratic_geometry().map_err(|message| RunError { message })?;
+    if !matches!(N, 4 | 10) || mesh.element_markers.len() != mesh.cell_count() {
+        return Err(RunError {
+            message: "Invalid curved P1 moment request or cell markers".into(),
+        });
+    }
+    let mut packed = PackedNativeMesh::new(mesh);
+    packed.normalize_v3_one_owner_material_interfaces(mesh);
+    let desc = packed.descriptor(mesh);
+    let mut weights = vec![[0.0; N]; mesh.cell_count()];
+    let flat = weights.as_flattened_mut();
+    let mut error = [0 as std::ffi::c_char; 512];
+    // SAFETY: packed and mesh own all inputs through the synchronous call.
+    // The unique output slice and error buffer both carry their scalar lengths.
+    let rc = unsafe {
+        ffi::fullmag_fem_curved_p1_cell_weights_v1(
+            &desc, N as u32, flat.as_mut_ptr(), flat.len() as u64,
+            error.as_mut_ptr(), error.len(),
+        )
+    };
+    if rc != 0 {
+        // SAFETY: the initialized error buffer is written with bounded snprintf.
+        let reason = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
+        return Err(RunError {
+            message: format!("Curved P1 integration failed: {}", reason.to_string_lossy()),
+        });
+    }
+    if flat.iter().any(|w| !w.is_finite() || *w <= 0.) {
+        return Err(RunError {
+            message: "Curved P1 integration returned a nonpositive or nonfinite moment".into(),
+        });
+    }
+    Ok(Some(weights))
+}
+
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn project_element_scalars_to_nodes(
     mesh: &fullmag_ir::MeshIR,
     element_values: &[f64],
 ) -> Result<Vec<f64>, RunError> {
+    let curved = curved_p1_cell_weights::<4>(mesh)?;
     if mesh
         .cells
         .types
@@ -4501,7 +4550,7 @@ fn project_element_scalars_to_nodes(
     let mut weighted_values = vec![0.0; mesh.nodes.len()];
     let mut lumped_volumes = vec![0.0; mesh.nodes.len()];
     for (element_index, (element, value)) in elements.iter().zip(element_values).enumerate() {
-        if mixed_air_domain
+        if (mixed_air_domain || curved.is_some())
             && mesh
                 .element_markers
                 .get(element_index)
@@ -4515,6 +4564,13 @@ fn project_element_scalars_to_nodes(
                     "native FEM DG0 projection coefficient at element {element_index} must be finite and non-negative"
                 ),
             });
+        }
+        if let Some(weights) = &curved {
+            for (&node, &weight) in element.iter().zip(&weights[element_index]) {
+                weighted_values[node as usize] += weight * *value;
+                lumped_volumes[node as usize] += weight;
+            }
+            continue;
         }
         let [a, b, c, d] = element.map(|index| {
             mesh.nodes
@@ -5568,6 +5624,7 @@ impl NativeFemBackend {
                                 ),
                             })?;
                     Ok(Arc::new(Dg0EnergyProjection {
+                        curved_mass: curved_p1_cell_weights::<10>(&plan.mesh)?,
                         nodes: plan.mesh.nodes.clone().into(),
                         elements: elements.into(),
                         magnetic_elements: plan
@@ -10870,8 +10927,12 @@ impl NativeFemBackend {
                 let mut ku2_w_sum = vec![0.0_f64; node_count];
                 let mut vol_sum = vec![0.0_f64; node_count];
                 let mut axis_w_sum = vec![[0.0_f64; 3]; node_count];
+                let curved = curved_p1_cell_weights::<4>(&plan.mesh)?;
                 for elem_idx in 0..plan.mesh.cells.types.len() {
                     let marker = plan.mesh.element_markers.get(elem_idx).copied().unwrap_or(0);
+                    if marker == 0 && curved.is_some() {
+                        continue;
+                    }
                     let Some(mat) = marker_map.get(&marker).copied() else {
                         continue;
                     };
@@ -10886,20 +10947,25 @@ impl NativeFemBackend {
                         mat.anisotropy_axis.unwrap_or(default_axis),
                         default_axis,
                     );
-                    let pts: Vec<[f64; 3]> = nodes
-                        .iter()
-                        .filter_map(|&nid| plan.mesh.nodes.get(nid as usize).copied())
-                        .collect();
-                    let vol = if pts.len() == nodes.len() {
-                        fullmag_ir::cell_volume(plan.mesh.cells.types[elem_idx], &pts)
-                            .ok()
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            .unwrap_or(1.0)
+                    let equal_share = if curved.is_none() {
+                        let pts: Vec<[f64; 3]> = nodes
+                            .iter()
+                            .filter_map(|&nid| plan.mesh.nodes.get(nid as usize).copied())
+                            .collect();
+                        let vol = if pts.len() == nodes.len() {
+                            fullmag_ir::cell_volume(plan.mesh.cells.types[elem_idx], &pts)
+                                .ok()
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(1.0)
+                        } else {
+                            1.0
+                        };
+                        vol / nodes.len() as f64
                     } else {
-                        1.0
+                        0.
                     };
-                    let w = vol / (nodes.len() as f64);
-                    for &nid in nodes {
+                    for (local, &nid) in nodes.iter().enumerate() {
+                        let w = curved.as_ref().map_or(equal_share, |m| m[elem_idx][local]);
                         let idx = nid as usize;
                         if idx < node_count {
                             ku2_w_sum[idx] += w * elem_ku2;
@@ -11484,10 +11550,12 @@ fn conservative_dg0_p1_dot_projection(
     elements: &[[u32; 4]],
     magnetic_elements: &[bool],
     saturation_magnetisation_by_element: &[f64],
+    curved_mass: Option<&[[f64; 10]]>,
     left: &[[f64; 3]],
     right: &[[f64; 3]],
 ) -> Result<Vec<f64>, RunError> {
-    if elements.len() != magnetic_elements.len()
+    if curved_mass.is_some_and(|mass| mass.len() != elements.len())
+        || elements.len() != magnetic_elements.len()
         || elements.len() != saturation_magnetisation_by_element.len()
         || left.len() != nodes.len()
         || right.len() != nodes.len()
@@ -11511,6 +11579,44 @@ fn conservative_dg0_p1_dot_projection(
             });
         }
         if ms == 0.0 {
+            continue;
+        }
+        if let Some(mass) = curved_mass {
+            let ids = element.map(|id| id as usize);
+            if ids.iter().any(|&i| i >= nodes.len()) {
+                return Err(RunError {
+                    message: format!("Curved DG0 cell {element_index} references an absent node"),
+                });
+            }
+            // Integrate the scalar product with all ten moments, then assign
+            // the cell mean with the actual P1 row sums. This preserves the
+            // weak integral after re-integration of the nodal projection.
+            let mut energy = 0.;
+            let mut weights = [0.; 4];
+            let mut next = 0;
+            for i in 0..4 {
+                for j in i..4 {
+                    let entry = mass[element_index][next];
+                    next += 1;
+                    energy += entry * dot(left[ids[i]], right[ids[j]]);
+                    weights[i] += entry;
+                    if i != j {
+                        energy += entry * dot(left[ids[j]], right[ids[i]]);
+                        weights[j] += entry;
+                    }
+                }
+            }
+            let volume = weights.iter().sum::<f64>();
+            let mean = ms * energy / volume;
+            if !volume.is_finite() || volume <= 0. || !mean.is_finite() {
+                return Err(RunError {
+                    message: format!("Invalid curved DG0 energy or volume at cell {element_index}"),
+                });
+            }
+            for (node, weight) in ids.into_iter().zip(weights) {
+                nodal_energy[node] += mean * weight;
+                nodal_lumped_volume[node] += weight;
+            }
             continue;
         }
         let volume = tetrahedron_volume(nodes, element)?;
@@ -11563,6 +11669,7 @@ fn accumulate_dg0_field_dot_energy_density(
         &projection.elements,
         &projection.magnetic_elements,
         &projection.saturation_magnetisation_by_element,
+        projection.curved_mass.as_deref(),
         magnetization,
         field,
     )?;
@@ -11756,6 +11863,50 @@ mod task5_energy_density_tests {
     }
 
     #[test]
+    fn curved_dg0_projection_uses_cell_moments() {
+        let elements = [[0, 1, 2, 3], [0, 2, 1, 4]];
+        let mut mesh = fullmag_ir::MeshIR::from_legacy_tet4(
+            "curved-dg0".into(),
+            vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0., 0., -1.]],
+            elements.to_vec(), vec![1, 2], vec![], vec![], vec![], vec![], Default::default(),
+        );
+        let edges = vec![
+            [0, 1], [0, 2], [0, 3], [0, 4], [1, 2], [1, 3], [1, 4], [2, 3], [2, 4],
+        ];
+        let mut points_m: Vec<_> = edges.iter().map(|&[a, b]| {
+            std::array::from_fn(|j| 0.5 * (mesh.nodes[a as usize][j] + mesh.nodes[b as usize][j]))
+        }).collect();
+        // det J_0 = 1 + .8(lambda_0 - lambda_3), det J_1 = 1.
+        // Cell volumes agree, but the local masses do not.
+        points_m[2][2] = 0.7;
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR { edges, points_m });
+        let ms = [2., 8.];
+        let projected = project_element_scalars_to_nodes(&mesh, &ms).unwrap();
+        let expected = [(1.16 * 2. + 8.) / 2.16, 5., 5., 2., 8.];
+        for (actual, target) in projected.iter().zip(expected) {
+            assert!((actual - target).abs() < 1e-12);
+        }
+        let mut field = [[0.; 3]; 5];
+        field[0] = [1., 0., 0.];
+        let local = curved_p1_cell_weights::<10>(&mesh).unwrap().unwrap();
+        let density = conservative_dg0_p1_dot_projection(
+            &mesh.nodes, &elements, &[true, true], &ms, Some(&local), &field, &field,
+        ).unwrap();
+        // Integrate the projected scalar with independently derived row sums.
+        let weights = [2.16, 2., 2., 0.84, 1.];
+        let integral = density.iter().zip(weights).map(|(d, w)| d * w / 24.).sum::<f64>();
+        let exact = (2. * (1. + 0.8 / 3.) + 8.) / 60.;
+        assert!((integral - exact).abs() < 1e-13);
+        assert!(conservative_dg0_p1_dot_projection(
+            &mesh.nodes, &elements, &[true, true], &ms, Some(&local[..1]), &field, &field,
+        ).is_err());
+        mesh.element_markers[1] = 0;
+        assert_eq!(project_element_scalars_to_nodes(&mesh, &ms).unwrap(), vec![2., 2., 2., 2., 0.]);
+        mesh.quadratic_geometry.as_mut().unwrap().points_m[2][2] = 0.751;
+        assert!(project_element_scalars_to_nodes(&mesh, &ms).is_err());
+    }
+
+    #[test]
     fn task5_dg0_ms_projection_is_volume_lumped_at_shared_nodes() {
         let mesh = fullmag_ir::MeshIR {
             mesh_name: "two-tetrahedra".to_string(),
@@ -11828,6 +11979,7 @@ mod task5_energy_density_tests {
             &elements,
             &[true, true],
             &ms_element,
+            None,
             &magnetization,
             &field,
         )
@@ -11843,6 +11995,7 @@ mod task5_energy_density_tests {
             .collect::<Vec<_>>();
         let external_field = vec![[0.4, -0.2, 0.1]; nodes.len()];
         let projection = Dg0EnergyProjection {
+            curved_mass: None,
             nodes: nodes.clone().into(),
             elements: elements.clone().into(),
             magnetic_elements: vec![true, true].into(),

@@ -4142,8 +4142,30 @@ extern "C" {
     pub fn fullmag_fem_modal_gpu_path_cache_end_v1();
     pub fn fullmag_fem_modal_eigen_gpu_runtime_finalize() -> i32;
     pub fn fullmag_fem_process_runtime_finalize_v1() -> i32;
+    pub fn fullmag_fem_curved_p1_cell_weights_v1(
+        mesh: *const fullmag_fem_mesh_desc,
+        entries_per_cell: u32,
+        weights_m3: *mut f64,
+        weights_len: u64,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
     pub fn fullmag_fem_bernstein_rf_rows_v1(
         mesh: *const fullmag_fem_mesh_desc,
+        exchange_j_per_m: f64,
+        compact_to_full: *const u64,
+        compact_count: u64,
+        full_count: u64,
+        sink: unsafe extern "C" fn(
+            *mut std::ffi::c_void, u64, *const f64, *const i32, *const i32, *const f64, u64,
+        ) -> i32,
+        user_data: *mut std::ffi::c_void,
+        error_buffer: *mut std::ffi::c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    pub fn fullmag_fem_bernstein_rf_rows_v2(
+        mesh: *const fullmag_fem_mesh_desc,
+        fe_order: u32,
         exchange_j_per_m: f64,
         compact_to_full: *const u64,
         compact_count: u64,

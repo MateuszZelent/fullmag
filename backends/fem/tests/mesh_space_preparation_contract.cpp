@@ -1,6 +1,11 @@
 #include "fullmag_fem.h"
 #include "backend_handle.hpp"
 #include "core/fem_mesh.hpp"
+#include "core/fem_material_runtime.hpp"
+#include "cpu/mfem/runtime/curved_tet_quadrature.hpp"
+#include "cpu/mfem/interactions/exchange_operator.hpp"
+#include "cpu/mfem/interactions/operator_dependency.hpp"
+#include "cpu/mfem/runtime/mfem_context.hpp"
 #include "cpu/mfem/runtime/mfem_mesh_builder.hpp"
 
 #include <mfem.hpp>
@@ -10,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -70,6 +76,246 @@ bool valid_fingerprint(
     return true;
 }
 
+struct MagneticRows {
+    std::vector<double> weights, stiffness;
+    int calls = 0;
+};
+
+int collect_rows(void *data, uint64_t n, const double *weights, const int32_t *offsets,
+                 const int32_t *columns, const double *entries, uint64_t nnz)
+{
+    auto &result = *static_cast<MagneticRows *>(data);
+    ++result.calls;
+    if (n > 10 || offsets[0] != 0 || static_cast<uint64_t>(offsets[n]) != nnz) return -1;
+    result.weights.assign(weights, weights + n);
+    result.stiffness.assign(n*n, 0.);
+    for (uint64_t i = 0; i < n; ++i) {
+        for (int j = offsets[i]; j < offsets[i+1]; ++j) {
+            if (columns[j] < 0 || static_cast<uint64_t>(columns[j]) >= n) return -1;
+            result.stiffness[i*n + columns[j]] += entries[j];
+        }
+    }
+    return 0;
+}
+
+void curved_magnetic_assembly_contract(
+    const fullmag_fem_mesh_desc &descriptor,
+    const fullmag::fem::FemMeshRuntimeState &source,
+    mfem::Mesh &mesh, double h)
+{
+    using namespace fullmag::fem;
+    constexpr double a = 8.e-12, ms = 400.e3;
+    const double h3 = h*h*h;
+    char message[512]{};
+    const uint64_t vertices[] = {0, 1, 2, 3};
+    std::array<double, 8> moments{};
+    check(fullmag_fem_curved_p1_cell_weights_v1(&descriptor, 4u, moments.data(), 7u,
+              message, sizeof(message)) != 0 && moments[0] == 0.,
+          "partial element moment buffers cannot publish output");
+    check(fullmag_fem_curved_p1_cell_weights_v1(&descriptor, 4u, moments.data(), moments.size(),
+              message, sizeof(message)) == 0, "P1 projection receives every local moment");
+    for (std::size_t i = 0; i < moments.size(); ++i) {
+        const double ref = (1. + .8 * (1 + (source.cell_nodes[i] == 2u))/5.) / 24.;
+        check(std::abs(moments[i]/h3 - ref) < 1.e-13,
+              "permuted air and magnetic cell moments preserve source connectivity");
+    }
+    std::array<double, 20> packed{};
+    check(fullmag_fem_curved_p1_cell_weights_v1(&descriptor, 4u, packed.data(), packed.size(),
+              message, sizeof(message)) != 0 && packed[0] == 0.,
+          "a malformed row sum request cannot change to a full matrix");
+    check(fullmag_fem_curved_p1_cell_weights_v1(&descriptor, 10u, packed.data(), packed.size(),
+              message, sizeof(message)) == 0, "P1 projection receives every mass entry");
+    std::size_t next = 0;
+    for (int e = 0; e < 2; ++e) {
+        for (int i = 0; i < 4; ++i) {
+            for (int j = i; j < 4; ++j) {
+                const auto y = (source.cell_nodes[4*e+i] == 2u) + (source.cell_nodes[4*e+j] == 2u);
+                const double ref = (1 + (i == j)) * (1. + .8 * (1 + y)/6.) / 120.;
+                check(std::abs(packed[next++]/h3 - ref) < 1.e-13,
+                      "packed P1 moments integrate every pair on each side of the interface");
+            }
+        }
+    }
+    MagneticRows rejected;
+    check(fullmag_fem_bernstein_rf_rows_v1(&descriptor, a, vertices, 4, 5, collect_rows,
+              &rejected, message, sizeof(message)) != 0,
+          "v1 cannot reinterpret a truncated P2 field as P1");
+    for (uint32_t order : {0u, 2u, 3u}) {
+        check(fullmag_fem_bernstein_rf_rows_v2(&descriptor, order, a, vertices, 4, 5,
+                  collect_rows, &rejected, message, sizeof(message)) != 0,
+              "RF requires the full declared field order");
+    }
+    check(rejected.calls == 0, "invalid field layouts cannot publish rows");
+
+    for (uint32_t p : {1u, 2u}) {
+        Context ctx;
+        ctx.mesh = source;
+        ctx.base_plan.fe_order = p;
+        ctx.exchange.enabled = true;
+        initialize_magnetic_masks(ctx);
+        std::string error;
+        if (p == 1u) {
+            check(compute_node_volumes(ctx, &error), "mapped startup moments are available");
+            ctx.material_fields.Ms_element_field = {ms, 0.};
+            ctx.material_fields.A_element_field = {a, 0.};
+            if (!initialize_material_runtime(ctx, error)) {
+                check(false, error.c_str());
+                return;
+            }
+            const auto &dg0 = ctx.material_fields.runtime->realization();
+            const auto weights = dg0.ms_weighted_nodal_mass();
+            const std::vector<double> basis{1., 0., 0., 0., 0.};
+            check(std::abs(dg0.ms_weighted_mass_bilinear(basis, basis)/(ms*h3)
+                          - (1. + .8/6.) / 60.) < 1.e-13,
+                  "DG0 consistent P1 mass integrates the displaced edge");
+            check(weights.size() == 5 && weights[4] == 0. && ctx.mesh.node_volumes.size() == 5,
+                  "DG0 and startup mass exclude the air cell");
+            for (int i = 0; i < 4; ++i) {
+                const double exact = (1. + .8 * (1 + (i == 2))/5.) / 24.;
+                check(std::abs(weights.at(i)/(ms*h3) - exact) < 1.e-13 &&
+                      std::abs(ctx.mesh.node_volumes.at(i)/h3 - exact) < 1.e-13,
+                      "startup and DG0 use the P1 moments of the mapped element");
+            }
+        }
+        mfem::H1_FECollection fec(p, 3, p == 2 ? mfem::BasisType::Positive : mfem::BasisType::GaussLobatto);
+        mfem::FiniteElementSpace space(&mesh, &fec);
+        mfem::Array<int> dofs;
+        space.GetElementDofs(0, dofs);
+        std::vector<uint64_t> magnetic(dofs.GetData(), dofs.GetData() + dofs.Size());
+        std::sort(magnetic.begin(), magnetic.end());
+        const int n = dofs.Size();
+        const int full = space.GetNDofs();
+        ctx.mesh.magnetization_edge_dofs = full - mesh.GetNV();
+        ctx.mesh.magnetic_node_mask.assign(full, 0u);
+        for (auto k : magnetic) ctx.mesh.magnetic_node_mask[k] = 1u;
+        mfem::ConstantCoefficient exchange(a), saturation(ms);
+        if (!initialize_exchange_operator_mfem(ctx, mesh, space, exchange, saturation, error)) {
+            check(false, error.c_str());
+            return;
+        }
+        MagneticRows rf;
+        const int status = fullmag_fem_bernstein_rf_rows_v2(
+            &descriptor, p, a, magnetic.data(), n, full, collect_rows, &rf, message, sizeof(message));
+        if (status != 0 || rf.calls != 1 || rf.weights.size() != magnetic.size()) {
+            check(false, message);
+            context_destroy_mfem(ctx);
+            return;
+        }
+
+        const auto &weights = ctx.integration_weights.mfem_lumped_mass;
+        const auto &forms = ctx.exchange.mfem;
+        std::vector<double> u(n, 0.);
+        double volume = 0.;
+        for (int i = 0; i < full; ++i) {
+            if (!ctx.mesh.magnetic_node_mask[i]) check(weights.at(i) == 0., "zero mass on air-only DOFs");
+        }
+        for (int i = 0; i < n; ++i) {
+            const int id = static_cast<int>(magnetic[i]);
+            int lo = id, hi = id;
+            if (id >= mesh.GetNV()) {
+                mfem::Array<int> endpoints;
+                mesh.GetEdgeVertices(id - mesh.GetNV(), endpoints);
+                lo = endpoints[0];
+                hi = endpoints[1];
+            }
+            // Integral of B_alpha y divided by integral B_alpha is
+            // (alpha_2+1)/(p+4). The control field u is exactly lambda_1.
+            const int alpha_y = p == 1 ? (id == 2) : (lo == 2) + (hi == 2);
+            const double expected = (1. + .8*(1. + alpha_y)/(p + 4.)) / (6.*n);
+            u[i] = .5 * ((lo == 1) + (hi == 1));
+            check(std::abs(weights.at(id)/h3 - expected) < 1.e-13 &&
+                  std::abs(rf.weights[i]/h3 - expected) < 1.e-13,
+                  "each Bernstein row integrates its local Jacobian");
+            volume += rf.weights[i];
+        }
+        check(std::abs(volume/h3 - .2) < 1.e-13, "mass is the magnetic volume, excluding air");
+        mfem::Vector unit(full), response(full);
+        unit = 0.;
+        unit[0] = 1.;
+        forms.mass_form->Mult(unit, response);
+        const double diagonal = p == 1 ? (1. + .8/6.) / 60. : (1. + .8/8.) / 210.;
+        check(std::abs(response[0]/(ms*h3) - diagonal) < 1.e-13,
+              "consistent material mass integrates the square of a basis function");
+
+        double energy = 0.;
+        for (int i = 0; i < n; ++i) {
+            unit = 0.;
+            unit[magnetic[i]] = 1.;
+            forms.exchange_form->Mult(unit, response);
+            double sum = 0.;
+            for (int j = 0; j < n; ++j) {
+                const double kij = rf.stiffness[i*n+j]/(a*h);
+                check(std::abs(kij - response[magnetic[j]]/(a*h)) < 2.e-12,
+                      "curved RF and relaxation stiffness agree and are symmetric");
+                sum += kij;
+                energy += u[i]*kij*u[j];
+            }
+            check(std::abs(sum) < 2.e-12, "uniform spin has zero exchange residual");
+        }
+        // Integral from y=0 to 1 of ((1-y)^2/2 + .8^2(1-y)^4/12)/(1+.8y).
+        check(std::abs(energy - .15054069973529915683) < 2.e-11,
+              "mapped gradient exchange matches the independent rational integral");
+        const auto original = make_exchange_operator_dependency_key(ctx, mesh, false);
+        ctx.mesh.geometry_points_m[12] = .6*h;
+        check(original.mesh_geometry_revision !=
+              make_exchange_operator_dependency_key(ctx, mesh, false).mesh_geometry_revision,
+              "changed geometry invalidates exchange even with unchanged corners");
+        context_destroy_mfem(ctx);
+    }
+
+    // Three independent nonlinear coordinates yield a genuinely cubic
+    // determinant. B_0^2 * (1+B_0) * det J then reaches total degree nine.
+    auto cubic = source;
+    for (std::size_t i = 0; i < cubic.geometry_points_m.size(); ++i) {
+        const auto lo = cubic.geometry_edges[2 * (i/3)];
+        const auto hi = cubic.geometry_edges[2 * (i/3) + 1];
+        cubic.geometry_points_m[i] = .4*(cubic.nodes_xyz[3*lo + i%3] + cubic.nodes_xyz[3*hi + i%3]);
+    }
+    std::unique_ptr<mfem::Mesh> mapped;
+    std::string error;
+    if (!build_mfem_mesh(cubic, mapped, error)) {
+        check(false, error.c_str());
+        return;
+    }
+    mfem::H1_FECollection fec(2, 3, mfem::BasisType::Positive);
+    mfem::FiniteElementSpace space(mapped.get(), &fec);
+    mfem::GridFunction field(&space);
+    field = 1.;
+    field[0] = 2.;
+    mfem::GridFunctionCoefficient material(&field);
+    mfem::MassIntegrator mass(material);
+    mass.SetIntRule(&curved_tet_mass_rule(2, true));
+    mfem::DenseMatrix local;
+    mass.AssembleElementMatrix(*space.GetFE(0), *space.GetElementTransformation(0), local);
+    mfem::Array<int> dofs;
+    space.GetElementDofs(0, dofs);
+    const int vertex = dofs.Find(0);
+    // Integrate lambda_0^k * product_{i=1..3}(.6 + .8 lambda_i) using
+    // integral(lambda^alpha) = product(alpha_i!) / (3 + sum(alpha_i))!.
+    check(vertex >= 0 && std::abs(local(vertex, vertex)/h3 -
+              (3833./2362500. + 923./1485000.)) < 1.e-14,
+          "P2 material mass integrates degree nine under a cubic determinant");
+
+    const auto &face = curved_tri_rule<5>();
+    double face_moment = 0.;
+    for (int q = 0; q < face.GetNPoints(); ++q) {
+        const auto &point = face.IntPoint(q);
+        check(point.weight > 0., "triangle rule uses positive weights");
+        face_moment += point.weight * std::pow(point.x, 8);
+    }
+    check(std::abs(face_moment - 1./90.) < 1.e-14,
+          "five-point product rule integrates degree eight on the reference triangle");
+
+    auto extreme = descriptor;
+    std::vector<double> changed(source.geometry_points_m);
+    changed[12] = .250000025*h; // det J/h^3 = 1 - .9999999 y, still positive.
+    extreme.geometry_points_m = changed.data();
+    check(fullmag_fem_bernstein_rf_rows_v2(&extreme, 1u, a, vertices, 4, 5,
+              collect_rows, &rejected, message, sizeof(message)) != 0 &&
+          std::string(message).find("did not converge at curved element 0") != std::string::npos &&
+          rejected.calls == 0, "inconclusive stiffness quadrature must not publish partial rows");
+}
+
 void quadratic_geometry_contract()
 {
     // One magnetic cell and one air cell have opposite local ordering on 012.
@@ -119,6 +365,8 @@ void quadratic_geometry_contract()
         check(std::abs(realized->GetElementVolume(e)/(h*h*h) - .2) < 1.e-12,
               "MFEM integrates the analytic mapped volume");
     }
+    curved_magnetic_assembly_contract(mesh, source, *realized, h);
+
     auto scaled = source;
     for (auto &x : scaled.nodes_xyz) x /= h;
     for (auto &x : scaled.geometry_points_m) x /= h;

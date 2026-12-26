@@ -190,6 +190,293 @@ wszystkich współczynników z równania {eq}`eq-tet10-bernstein` w każdej dome
 Nierozstrzygnięta orientacja wymaga zmiany siatki. Oryginalny kandydat
 pozostaje dostępny do diagnostyki.
 
+### Masy i wymiana w zakrzywionych czworościanach FEM CPU
+
+W równaniu {eq}`eq-tet10-map` geometria ma własne współrzędne Lagrange'a.
+Funkcje skalarne pola magnetyzacji stopnia $p\in\{1,2\}$ to dla P1
+$\lambda_i$, a dla P2 $\lambda_i^2$ i $2\lambda_i\lambda_j$ na krawędzi
+$i<j$. Tworzą nieujemny rozkład jedności. Całkujemy tylko elementy
+magnetyczne. Współczynniki na styku z powietrzem wchodzą do sumy przez
+elementy magnetyczne przylegające do styku. Wiersze wyłącznie powietrzne
+mają wagę zero i nie wchodzą do zwartego układu odpowiedzi wymuszonej.
+
+```{math}
+:label: eq-tet10-magnetic-mass
+
+M^{(q)}_{ab}=\sum_{e\in\mathcal T_m}\int_{\hat T}
+  q_e B_a B_b\,\det J\,\mathrm d\hat V,\qquad
+w_a=\sum_b M^{(1)}_{ab},\qquad \sum_a w_a=\sum_{e\in\mathcal T_m}V_e .
+```
+
+Dla $q_e=1$ wagi mają wymiar objętości. Masa zgodna ważona materiałem
+używa $q_e=M_s$. W projekcji skupionej dla stałego lub węzłowego $M_s$
+obowiązuje dotychczasowe $W_a=M_{s,a}w_a$. Dla stałego w każdej komórce
+pola DG0 używamy $W_a=\sum_b M^{(M_s)}_{ab}$, bez uśredniania materiałów
+przez granicę. Dla izotropowej wymiany $\mathsf A=A\mathsf I$.
+Zapis macierzowy obejmuje także symetryczny tensor wymiany.
+
+```{math}
+:label: eq-tet10-magnetic-stiffness
+
+g_a=J^{-1}\hat\nabla B_a,\qquad
+K_{ab}=\sum_{e\in\mathcal T_m}\int_{\hat T}
+  g_a^{\mathsf T}\mathsf A g_b\,\det J\,\mathrm d\hat V,\qquad
+E_{\rm ex}=\sum_{ab}K_{ab}\,\mathbf m_a\cdot\mathbf m_b,\qquad
+\mathbf H_{{\rm ex},a}=-\frac{2}{\mu_0W_a}
+  \sum_b K_{ab}\,\mathbf m_b\quad (W_a>0).
+```
+
+Definicja wierszy $J$ pochodzi z {eq}`eq-tet10-bernstein`. W konwencji
+MFEM macierz pochodnych jest transponowana względem $J$. Dla masy zgodnej
+zamiast dzielenia przez $W_a$ rozwiązuje się układ z $M^{(M_s)}$.
+Macierz $K$ zeruje pole stałe. Interfejs RF zwraca podpisane wpisy
+macierzy w dżulach i wagi $w_a$. Dla jednorodnego $M_s$ skalowanie
+wierszy używa tych samych $W_a$ co projekcja skupiona w relaksacji.
+
+Na wczesnym etapie P1 z DG0 materiału nie ma jeszcze obiektu MFEM.
+Rozwinięcie $\det J$ w bazie Bernsteina stopnia trzeciego pozwala
+wyznaczyć lokalne wpisy masy także na tym etapie. Dla wielowskaźnika
+$\alpha$ z {eq}`eq-tet10-bernstein` całka funkcji Bernsteina wynosi
+$1/120$. Pomnożenie jej przez dwie funkcje barycentryczne zwiększa ich
+wykładniki o jeden. Iloraz całek jednomianów daje
+
+```{math}
+:label: eq-tet10-dg0-mass
+
+M^{(1)}_{e,ij}=\sum_{|\alpha|=3}
+ c_\alpha\frac{(\alpha_i+1)(\alpha_j+1+\delta_{ij})}{120\cdot7\cdot8}.
+```
+
+Kwadratura z dodatnimi wagami wykorzystuje transformację kostki
+jednostkowej na czworościan odniesienia i gaussowską regułę odcinkową
+w każdym z trzech kierunków.
+
+```{math}
+:label: eq-tet10-magnetic-duffy
+
+(\lambda_1,\lambda_2,\lambda_3)=
+ (r,(1-r)s,(1-r)(1-s)t),\qquad
+ \mathrm d\hat V=(1-r)^2(1-s)\,\mathrm dr\,\mathrm ds\,\mathrm dt.
+```
+
+Jednomian stopnia łącznego $d$ przechodzi w wielomian stopnia najwyżej
+$d+2$ w każdej zmiennej po uwzględnieniu miary. Wystarcza
+$2n-1\ge d+2$. Dla masy objętościowej $d=2p+3$, dla materiałowej
+$d\le 3p+3$ przy interpolacji materiału stopnia do $p$. Używamy
+odpowiednio $n=p+3$ i $n=p+4$. Wymiana zawiera odwrotność jakobianu.
+Na każdym elemencie porównujemy lokalne macierze dla kolejnych liczb
+punktów w osi $4,6,8,12,16,24$. Zostawiamy dokładniejszy wynik, jeśli
+
+```{math}
+:label: eq-tet10-exchange-refinement
+
+\max_{ab}|K^{(n)}_{e,ab}-K^{(n')}_{e,ab}|
+\le 10^{-8}\max_{ab}|K^{(n)}_{e,ab}|.
+```
+
+To lokalny wskaźnik zbieżności kwadratury. Nie ogranicza błędu
+dyskretyzacji siatki ani błędu fazy przy rezonansie. Wartość nieliczbowa, przepełnienie
+lub brak zbieżności do ostatniej pary reguł kończy montaż z numerem
+elementu. Sprawdzenie znaku jakobianu na całym elemencie pozostaje
+obowiązkowe przed kwadraturą.
+
+| Symbol | Znaczenie | SI |
+|---|---|---|
+| $p,d,n,n'$ | Stopień pola, stopień integrandu wielomianowego, większa i mniejsza liczba punktów reguły w osi | $1$ |
+| $a,b,i,j,\alpha_i,\delta_{ij}$ | Indeksy bazy i wierzchołków, składowa wielowskaźnika, delta Kroneckera | $1$ |
+| $\mathcal T_m,e,\hat T$ | Zbiór komórek magnetycznych, komórka, czworościan odniesienia | $1$ |
+| $r,s,t,\mathrm d\hat V,B_a,\hat\nabla$ | Parametry kostki, miara odniesienia, funkcja bazy, gradient odniesienia | $1$ |
+| $g_a$ | Gradient fizyczny funkcji bazy | $\mathrm m^{-1}$ |
+| $q_e$ | Współczynnik masy objętościowej lub materiałowej | $1$ lub $\mathrm{A\,m^{-1}}$ |
+| $M_s,M_{s,a}$ | Magnetyzacja nasycenia i jej wartość w stopniu swobody | $\mathrm{A\,m^{-1}}$ |
+| $M^{(1)}_{ab},M^{(1)}_{e,ij},w_a$ | Masa objętościowa globalna, lokalna i skupiona | $\mathrm{m^3}$ |
+| $M^{(M_s)}_{ab},W_a$ | Masa materiałowa zgodna i skupiona | $\mathrm{A\,m^2}$ |
+| $\mathsf I,\mathbf m_a$ | Macierz jednostkowa oraz współczynnik zredukowanej magnetyzacji | $1$ |
+| $\mathsf A,A$ | Tensor wymiany i stała wymiany izotropowej | $\mathrm{J\,m^{-1}}$ |
+| $K_{ab},K^{(n)}_{e,ab},E_{\rm ex}$ | Sztywność globalna, lokalna w regule o $n$ punktach na oś, energia wymiany | $\mathrm J$ |
+| $\mu_0,\mathbf H_{{\rm ex},a}$ | Przenikalność próżni i pole wymiany | $\mathrm{N\,A^{-2}}$, $\mathrm{A\,m^{-1}}$ |
+
+Brak nowych parametrów publicznego Pythona i ProblemIR. Nadal obowiązują
+`quadratic_geometry`, jawny rząd pola oraz żądane urządzenie. Opis dotyczy montażu operatora. Wywołanie `fullmag_fem_bernstein_rf_rows_v2` przyjmuje
+jawny rząd 1 lub 2 i stałe skalarne $A$. Funkcja v1 pozostaje wyłącznie P2.
+Nie wolno odgadywać rzędu z błędnego rozmiaru bufora. Tożsamość
+operatora obejmuje położenia na krawędziach. Publikacja nowego stanu i
+odblokowanie Solve wymagają osobnego sprawdzenia pozostałych operatorów.
+
+| Realizacja | Stan po tej zmianie |
+|---|---|
+| FEM CPU | P1 i P2 w montażu mas i wymiany, P1 DG0, jednorodny materiał w ABI RF. Kwalifikacja pełnego solvera pozostaje otwarta. |
+| FEM GPU | Brak dopuszczenia zakrzywionej geometrii. |
+| FDM CPU | Metoda nie wykorzystuje mapowania Tet10. |
+| FDM GPU | Metoda nie wykorzystuje mapowania Tet10. |
+
+Walidację opieramy na komórce z mapowaniem
+$h(x(1+0.8y),y,z)$, gdzie $x,y,z$ to trzy bezwymiarowe współrzędne
+odniesienia, a $h$ jest długością w metrach. Całka objętości wynosi
+$h^3/5$. Oprócz sumy sprawdzamy poszczególne wagi, masę zgodną, pole
+stałe, wymianę pola niestałego, oddzielne obszary magnetyczne i powietrze
+oraz odrzucenie błędnego rzędu. Kontrakt wymaga wykonania w MFEM.
+Wyniki przybliżenia FMR i zgodność z publikacją nie wynikają z tego testu.
+
+
+### Przenoszenie pól i wielkości obserwowanych do odpowiedzi wymuszonej CPU
+
+Przy montażu RF o jawnym rzędzie pola zachowujemy $w_a$ z generatora
+wierszy. Te same liczby opisują objętości obserwacji w podatności i mocy.
+Przy projekcji skalarnej wartości stałej w elemencie na wierzchołki P1
+używamy lokalnych momentów $M^{(1)}_{e,ij}$ z {eq}`eq-tet10-dg0-mass`.
+Ze zbioru uwzględniamy wyłącznie elementy o wymaganym znaczniku. Dla
+niezerowej sumy wag definicja średniej i skalowania wierszy RF przy
+jednorodnym materiale jest następująca.
+
+```{math}
+:label: eq-tet10-dg0-projection
+
+w_{ei}=\sum_j M^{(1)}_{e,ij},\qquad
+\bar q_i=\frac{\sum_{e\ni i}w_{ei} q_e}{\sum_{e\ni i} w_{ei}},\qquad
+s_a=\frac{2}{\mu_0 M_s w_a}.
+```
+
+| Symbol | Znaczenie | SI |
+|---|---|---|
+| $w_{ei}$ | Lokalna waga wierzchołka | $\mathrm{m^3}$ |
+| $\bar q_i$ | Średnia materiałowa o tych samych jednostkach co pole komórki | Dla $M_s$ $\mathrm{A\,m^{-1}}$, dla drugiej stałej anizotropii $\mathrm{J\,m^{-3}}$, dla składowych osi $1$ |
+| $s_a$ | Przelicznik z dżuli na pole wymiany w wierszu RF | $\mathrm{A\,m^{-1}\,J^{-1}}$ |
+
+Przy zgodnej masie DG0 projekcja iloczynu pól P1 na gęstość energii
+zachowuje całkę słabą. Obliczamy średnią elementową iloczynu skalarnego
+z użyciem pełnej macierzy symetrycznej. Następnie stosujemy
+{eq}`eq-tet10-dg0-projection` dla $q_e=D_e$.
+
+```{math}
+:label: eq-tet10-dg0-dot
+
+V_e=\sum_i w_{ei},\qquad
+D_e=\frac{M_{s,e}}{V_e}\sum_{ij}M^{(1)}_{e,ij}\,\mathbf m_i\cdot\mathbf H_j,
+\qquad
+\sum_i w_i\bar D_i=\sum_e V_e D_e.
+```
+
+Objętość $V_e$ jest w $\mathrm{m^3}$, $M_{s,e}$ i $\mathbf H_j$
+w $\mathrm{A\,m^{-1}}$, a $\mathbf m_i$ jest bezwymiarowa. Średnie
+$D_e$ i $\bar D_i$ mają wymiar $\mathrm{A^2\,m^{-2}}$. Po przemnożeniu
+przez $\mu_0$ i odpowiedni bezwymiarowy współczynnik wyrazu energii
+otrzymujemy $\mathrm{J\,m^{-3}}$. W ABI żądamy jawnie czterech sum
+wierszy albo dziesięciu wpisów górnego trójkąta w kolejności wierszy.
+Sam rozmiar bufora nie decyduje o postaci danych.
+
+Projekcja służy wyznaczaniu wielkości obserwowanych. Zachowujemy źródłowe
+wartości DG0 w operatorach. Własność geometryczną stopnia swobody na
+krawędzi wyznacza para indeksów jej końców. Pozycją pomocniczą w P2 jest
+obraz środka odniesienia z {eq}`eq-tet10-map`, czyli odpowiedni
+`geometry_points_m`, również w powietrzu. Przy przekazaniu zaakceptowanego
+stanu liczą się tożsamość siatki uwzględniająca te współrzędne, kolejność
+MFEM i pełny zbiór współczynników. Zmiana samego położenia środka
+unieważnia zgodność wcześniejszego stanu. Identyczność mapy numerów
+krawędzi lub samego rozmiaru bufora nie wystarcza. Przeliczenie kierunku
+z dwóch końców pozostaje dozwolone tylko dla inicjalizacji świeżego stanu.
+
+
+Transformację opisuje M. G. Duffy, *Quadrature Over a Pyramid or Cube of Integrands with a Singularity at a Vertex*,
+[SIAM J. Numer. Anal. 19, 1260–1262 (1982)](https://doi.org/10.1137/0719090).
+[MFEM 4.7, DiffusionIntegrator](https://docs.mfem.org/4.7/classmfem_1_1DiffusionIntegrator.html).
+
+### Równanie Poissona na wspólnej siatce magnesu i powietrza w FEM CPU
+
+Rozszerzamy postać dyskretną z not 0520 i 0580 na geometrię Tet10. Weryfikacja wykonania w zarządzanym backendzie jest wymagana osobno. Topologia ma nadal cztery narożniki komórki i trzy narożniki fasety. Współrzędne sześciu dodatkowych punktów Lagrange’a definiują geometrię, niezależnie od przestrzeni pola.
+
+#### Postać dyskretna i miary
+
+Niech $\widehat K$ będzie jednostkowym czworościanem odniesienia, $\Omega$ całą domeną z powietrzem, a $\Omega_m$ sumą komórek magnetycznych. $F_K$ jest wspólną mapą Lagrange’a drugiego stopnia, zgodną na ścianach. Używamy dodatniego jakobianu na całym elemencie, według testu z noty 0100. $\widehat B_i$ to nieujemna baza magnetyzacji P1 lub Bernsteina P2. $\widehat N_j$ to węzłowa baza potencjału Lagrange’a P1 lub P2. W tym podrozdziale $J_K$ to macierz w konwencji MFEM, transponowana względem $J$ z równania {eq}`eq-tet10-bernstein`. Dla każdej komórki
+
+```{math}
+:label: fem-tet10-poisson-forms
+
+\begin{aligned}
+J_K&=\partial_{\hat x}F_K,\quad d_K=\det J_K>0,\quad
+g_j=J_K^{-T}\widehat\nabla\widehat N_j,\\
+A_{ij}&=\sum_{K\subset\Omega}Q_K[d_K g_i\cdot g_j]
++\sum_{f\subset\partial\Omega}Q_f[\beta\,\widehat N_i\widehat N_j\,s_f],\\
+s_f&=\|\partial_1F_f\times\partial_2F_f\|,\qquad
+C_{ji\ell}=\sum_{K\subset\Omega_m} Q_K[d_K M_s\widehat B_i(g_j)_\ell],\\
+b_j&=\sum_{i,\ell} C_{ji\ell}m_{i\ell},\quad A u=b,\qquad
+H_{i\ell}=-W_i^{-1}\sum_j C_{ji\ell}u_j,\qquad
+E_d=\frac{\mu_0}{2}u^\top b .
+\end{aligned}
+```
+
+Dla jednorodnego $M_s$ i danych węzłowych $W_i=M_{s,i}\sum_{K\subset\Omega_m} Q_K[d_K\widehat B_i]$. Dla stałych odcinkami materiałów $W_i=\sum_{K\subset\Omega_m}Q_K[d_K M_{s,K}\widehat B_i]$. Wagi dotyczą aktywnych współczynników z $W_i>0$. Fizyczna projekcja korzysta z transpozycji tego samego sprzężenia, także po wyłączeniu pamięci podręcznej transferu. Potencjał obejmuje wszystkie komórki. Na jednorodnej granicy Dirichleta usuwamy wyznaczone stopnie swobody i pomijamy całkę brzegową. Dla lokalnego przybliżenia dipolowego stosujemy
+
+```{math}
+:label: fem-tet10-poisson-centroid
+
+x_c=\frac{\sum_{K\subset\Omega_m}Q_K[d_K F_K]}
+{\sum_{K\subset\Omega_m}Q_K[d_K]},\qquad
+\beta(x)=c\max\left(0,\frac{(x-x_c)\cdot n}{\|x-x_c\|^2}\right).
+```
+
+Geometryczny środek objętości jest wspólny dla obu rzędów magnetyzacji. Reguła z czterech jednakowych wag wierzchołkowych nie daje go na ogólnym zakrzywionym elemencie. Kierunek normalnej wynika z orientacji ściany względem komórki, a jej wartość z pochodnych mapy w punkcie kwadratury.
+
+| Symbol | Znaczenie | Jednostka SI |
+|---|---|---|
+| $\widehat K,\hat x,\widehat\nabla,\widehat B_i,\widehat N_j,Q_K,Q_f$ | element i współrzędne odniesienia, gradient, funkcje bazowe, dodatnie sumy kwadraturowe w przestrzeni odniesienia | $1$ |
+| $F_K,F_f,x,x_c,J_K$ | mapa komórki i ściany, położenie, środek i pochodna mapy | $\mathrm m$ |
+| $K,\Omega,\Omega_m,d_K$ | komórka, domeny i wyznacznik jakobianu, z miarą objętości | $\mathrm{m^3}$ |
+| $f,s_f$ | ściana i powierzchniowy czynnik zmiany zmiennych | $\mathrm{m^2}$ |
+| $g_j,\beta$ | gradient bazy fizycznej, współczynnik Robina | $\mathrm{m^{-1}}$ |
+| $i,j,\ell,n,c,m_{i\ell}$ | indeksy, jednostkowa normalna zewnętrzna, mnożnik dipolowy, współczynnik składowej znormalizowanej magnetyzacji | $1$ |
+| $A_{ij},D_j$ | macierz Poissona i diagonalna dolna granica | $\mathrm m$ |
+| $C_{ji\ell},b_j,r_j$ | sprzężenie, źródło, residuum | $\mathrm{A\,m}$ |
+| $M_s,M_{s,i},M_{s,K},H_{i\ell}$ | magnetyzacja nasycenia, jej dane węzłowe i komórkowe, pole odmagnesowania | $\mathrm{A\,m^{-1}}$ |
+| $W_i,u,u_j$ | waga momentu, potencjał i jego współczynniki | odpowiednio $\mathrm{A\,m^2}$ i $\mathrm A$ |
+| $\mu_0,E_d$ | przenikalność próżni i energia odmagnesowania | $\mathrm{N\,A^{-2}}$, $\mathrm J$ |
+
+#### Kwadratura i zakres dowodu błędu algebraicznego
+
+Dla Tet10 wybieramy dodatnią regułę iloczynową Gaussa po transformacji Duffy’ego. Pięć punktów w każdym kierunku całkuje dokładnie wielomiany stopnia całkowitego do 7 w objętości i 8 na ścianie. Wynika to ze stopnia 9 w zmiennej jednowymiarowej i czynników jakobianu transformacji o stopniach 2 oraz 1. Wielomian $d_K$ ma stopień najwyżej 3, a $d_K g_j=\operatorname{cof}(J_K)\widehat\nabla\widehat N_j$ najwyżej 3. Stopień źródła z interpolacją P2 dla $M_s$ i $m$ wynosi najwyżej 7. Operator dyfuzji porównuje lokalne macierze dla 4 i 6 punktów w osi (zachowujemy macierz z wyższego rzędu), a w razie potrzeby kolejno dla 8, 12, 16 i 24 punktów. Próg zmiany wynosi $10^{-8}$ maksymalnego modułu elementu bieżącej macierzy. Brak zbieżności kończy montaż błędem. Jest to test numeryczny zbieżności kwadratury. Dyfuzja i norma wektora powierzchniowego na ogół nie są wielomianami. Ich błąd kwadratury wymaga niezależnego pomiaru przy zwiększeniu rzędu i zagęszczaniu geometrii. Żaden wynik testu residuum nie określa tego błędu.
+
+Ustalmy dowolny środek $x_0$ i promień $R$ obejmujący obrazy wszystkich użytych punktów objętościowych i brzegowych. Otoczka wypukła wierzchołków $x_i$ i punktów kontrolnych Bernsteina $2x_{ij}-(x_i+x_j)/2$ zawiera cały element, gdzie $x_{ij}$ to obraz środka krawędzi w metrach. Promień kuli wokół $x_0$ wyznaczamy z tej otoczki. Dla jednorodnej granicy Dirichleta przyjmujemy $\beta=+\infty$ w poniższym minimum. Dla stałego dodatniego Robina $\beta$ musi odpowiadać rzeczywistemu operatorowi na całej granicy zewnętrznej.
+
+```{math}
+:label: fem-tet10-poisson-discrete-lower-bound
+
+\begin{aligned}
+y&=x-x_0,\qquad \eta=\min\{3/(2R^2),\beta/R\},\qquad
+\Lambda=3\eta-\eta^2R^2,\\
+\sum_K Q_K[d_K(3u^2+2u\,y\cdot\nabla u)]
+&=\sum_{f\subset\partial\Omega}Q_f[u^2(y\cdot n)s_f],\\
+u^\top A u&\ge\Lambda\sum_K Q_K[d_Ku^2]\ge\sum_j D_j u_j^2,\\
+D_j&\le\Lambda c_p\sum_{K\ni j}\frac{\min_{q\in Q_K}d_K(q)}6,\qquad
+\rho^2=\sum_{j\ {\rm swobodny}}(b_j-(Au)_j)^2/D_j .
+\end{aligned}
+```
+
+Drugi wiersz to twierdzenie Gaussa dla $y u^2$. Całka objętościowa po sprowadzeniu do elementu odniesienia ma stopień najwyżej $3+4=7$ lub $2+2+3=7$. Całka brzegowa zawiera normalną pomnożoną przez $s_f$, zatem jej stopień nie przekracza $4+2+2=8$. Wkłady wnętrza znoszą się dzięki zgodności śladów. Z dodatniości sumy $Q_K[d_K\|\nabla u+\eta yu\|^2]$ oraz $\eta R\le\beta$ wynika pierwsza nierówność. Druga korzysta z dodatnich wag, minimalnego wyznacznika w punktach oraz najmniejszej wartości własnej referencyjnej macierzy masy węzłowej. Pozostawiamy $c_1=0{,}0499$ i $c_2=0{,}00727$ z noty 0580. Nawet jeśli dyfuzja wymaga wyższej kwadratury, całka z $u^2d_K$ jest dokładna już dla pięciu punktów w osi. Minimum w ograniczeniu masy bierzemy z tej stałej reguły. Średnia objętość komórki nie może tu zastąpić minimum. Od $D_j$ odejmujemy margines zaokrągleń. Niedodatnia lub nieskończona bądź nieokreślona wartość blokuje publikację oszacowania. Zmienne $\beta$, szwy periodyczne, wiązania, niezgodne ściany i brak kompletności granicy pozostają poza tym dowodem.
+
+| Symbol | Znaczenie | Jednostka SI |
+|---|---|---|
+| $x_0,y,R$ | środek oszacowania, przesunięcie, promień | $\mathrm m$ |
+| $\eta,\Lambda$ | parametr nierówności i stała koercywności | $\mathrm{m^{-2}}$ |
+| $p,c_p,q$ | stopień potencjału, dolne ograniczenie dla znormalizowanej macierzy masy, punkt odniesienia | $1$ |
+| $\rho$ | górne ograniczenie normy energetycznej błędu algebraicznego | $\mathrm{A\,m^{1/2}}$ |
+
+Granica pracy z noty 0580 korzysta z dodatnich funkcji bazowych magnetyzacji i wag objętościowych zgodnych z tą samą mapą. Zakres dowodu pozostaje algebraiczny. Nie obejmuje dokładności odwzorowania CAD, błędu zaokrągleń samego montażu ani przybliżenia otwartej granicy.
+
+#### Python, ProblemIR i kwalifikacja
+
+Wybór `study.fem_geometry_order()` dla geometrii CAD i `mesh.quadratic_geometry.{edges,points_m}` w ProblemIR określają mapę geometrii. Jednostką współrzędnych jest metr. `fem_magnetization_order(1)` lub `fem_magnetization_order(2)` w Pythonie i `fe_order` w planie określają rząd magnetyzacji, a pole potencjału wynika z osobnego wyboru realizacji. Zapisujemy faktyczną regułę kwadratury dla operatora częstotliwościowego. Zakres nie dodaje parametrów DSL i nie zmienia decyzji planera ani urządzenia.
+
+| Realizacja | Status |
+|---|---|
+| FDM CPU | Nie dotyczy siatki kartezjańskiej. |
+| FDM GPU | Nie dotyczy siatki kartezjańskiej. |
+| FEM CPU | Projekt do weryfikacji. Pole magnetyczne P1 lub Bernsteina P2 w standardowym runtime, wspólne powietrze. Osobny operator modalny ma magnetyzację P1 i potencjał P1 lub P2. |
+| FEM GPU | Brak kwalifikacji geometrii zakrzywionej. Bez automatycznej zmiany urządzenia. |
+
+Test analityczny wykorzystuje mapę $F(\xi,\eta',\zeta)=(\xi(1+a\eta'),\eta',\zeta)$ w metrach, gdzie $a=0{,}8$ i współrzędne odniesienia są bezwymiarowe. Objętość w jednostkach $\mathrm{m^3}$ wynosi $(4+a)/24=1/5$. Pierwszy moment w kierunku $x$ wynosi $(1/24+a/60+a^2/360)\,\mathrm{m^4}$. Dla potencjału $u=x\,\mathrm{A/m}$ i $\mathbf M=(1,0,0)\,\mathrm{A/m}$ w komórce magnetycznej oczekujemy $H_x=-1\,\mathrm{A/m}$ i $u^\top b=0{,}2\,\mathrm{A^2 m}$. Kontrolujemy oba rzędy pola, tę samą geometrię przy przeciwnych numeracjach lokalnych, zgodność transferu i kwadratury, zmianę macierzy po przesunięciu punktu, warunek $A\succeq D$ na próbach oraz nieobecność oszacowania dla zmiennego Robina. Osobnej próby wymaga zbieżność pola i odpowiedzi wymuszonej względem kwadratury i rozmiaru siatki.
+
+Niezależna kontrola obliczeniowa w NumPy 1.26.3 dla tego przypadku i komórki powietrza odbitej względem $z=0$ dała $u^\top K u=0{,}40000000000000085\,\mathrm{A^2 m}$ dla potencjału P2, gdzie $K$ oznacza część objętościową macierzy $A$. Maksymalny błąd odzyskanego pola na kontrolach magnetycznych P1 i P2 wyniósł odpowiednio $1{,}34\cdot10^{-15}$ i $1{,}45\cdot10^{-15}\,\mathrm{A/m}$ po zaokrągleniu w górę. Dla $\beta=1\,\mathrm{m^{-1}}$, środka $(0{,}5,0{,}5,0)\,\mathrm m$ i promienia otoczki Bernsteina najmniejsza wartość własna $A-D$ przekroczyła $0{,}39\,\mathrm m$ dla potencjału P1 oraz $0{,}127\,\mathrm m$ dla potencjału P2. Ten test wzorów nie zastępuje testu kodu MFEM.
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -1017,6 +1304,26 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-artifact | `packages/fullmag-py/src/fullmag/meshing/persistence.py` | `_geometry_from_npz` | Weryfikacja pary tablic binarnych i rzędu geometrii | FEM CPU/GPU, przygotowanie | `test_quadratic_persistence.py` |
 | tet10-ir | `crates/fullmag-ir/src/quadratic_geometry.rs` | `QuadraticGeometryIR` | Walidacja strukturalna i identyfikacja geometrii | FEM CPU/GPU, przygotowanie | `quadratic_geometry::tests` |
 | tet10-native | `backends/fem/core/fem_quadratic_geometry.cpp` | `validate_quadratic_geometry` | Natywna walidacja i ograniczenie jakobianu | FEM CPU/GPU, przygotowanie | `fem_mesh_contract` |
+| tet10-mass | `backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp` | `curved_tet_mass_rule` | Dodatnia kwadratura mas | FEM CPU | `curved_magnetic_assembly_contract` |
+| tet10-stiffness | `backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp` | `CurvedTetDiffusionIntegrator::AssembleElementMatrix` | Zbieżność lokalnej sztywności | FEM CPU | `curved_magnetic_assembly_contract` |
+| tet10-relaxation | `backends/fem/cpu/mfem/interactions/exchange_operator.cpp` | `initialize_exchange_operator_mfem` | Montaż mas i wymiany w relaksacji | FEM CPU | `curved_magnetic_assembly_contract` |
+| tet10-dg0 | `backends/fem/core/fem_quadratic_geometry.cpp` | `quadratic_tet_p1_mass` | Dokładne wpisy macierzy dla DG0 | FEM CPU | `curved_magnetic_assembly_contract` |
+| tet10-rf | `backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp` | `extern "C" FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2` | Jawny rząd pola i zwarty układ magnetyczny | FEM CPU | `curved_magnetic_assembly_contract` |
+| tet10-duffy | `backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp` | `curved_simplex_rule` | Dodatnie reguły produktowe trójkąta i czworościanu | FEM CPU | `curved_magnetic_assembly_contract` |
+| tet10-weights | `backends/fem/cpu/frequency_domain/operators/bernstein_exchange_rows.cpp` | `extern "C" FULLMAG_FEM_API int fullmag_fem_curved_p1_cell_weights_v1` | Momenty P1 lub macierz zgodna na komórkę w kolejności CSR | FEM CPU | `curved_magnetic_assembly_contract` |
+| tet10-native-dg0 | `crates/fullmag-runner/src/native_fem.rs` | `curved_p1_cell_weights` | Spójna projekcja DG0 i wartości regionalnych | FEM CPU | `curved_dg0_projection_uses_cell_moments` |
+| tet10-dg0-energy | `crates/fullmag-runner/src/native_fem.rs` | `conservative_dg0_p1_dot_projection` | Zachowanie całki słabej w gęstości energii | FEM CPU | `curved_dg0_projection_uses_cell_moments` |
+| tet10-rf-rows | `crates/fullmag-runner/src/frequency_response/open_p2.rs` | `from_csr` | Wagi przekazywane wprost i skala RF | FEM CPU | `curved_rf_p1_and_p2_preserve_native_weights` |
+| tet10-handoff | `crates/fullmag-runner/src/lib.rs` | `materialize_study_magnetization_input_with_overlay` | Pełna zgodność geometrii i układu stopni swobody | FEM CPU | `curved_rf_handoff_rejects_moved_support_with_the_same_dof_map` |
+| tet10-p2-layout | `crates/fullmag-runner/src/native_fem/p2_magnetization.rs` | `from_dofs` | Pozycje pomocnicze w rzeczywistej kolejności MFEM | FEM CPU | `p2_support_positions_follow_global_geometry` |
+| tet10-poisson-rule | `backends/fem/cpu/mfem/runtime/curved_tet_quadrature.hpp` | `curved_tet_rule` | Dodatnie reguły objętości i powierzchni | FEM CPU | `curved_tet_poisson_transfer_and_bound` |
+| tet10-poisson-measure | `backends/fem/cpu/mfem/interactions/curved_poisson.hpp` | `poisson_curved_centroid` | Miary i orientacja | FEM CPU | `curved_tet_poisson_transfer_and_bound` |
+| tet10-poisson-operator | `backends/fem/cpu/mfem/interactions/demag_poisson_lifecycle.cpp` | `context_initialize_poisson` | Operator potencjału | FEM CPU | `curved_tet_poisson_transfer_and_bound` |
+| tet10-poisson-boundary | `backends/fem/cpu/mfem/interactions/demag_poisson_boundary.cpp` | `magnetic_volume_centroid_for_mesh` | Środek i brzeg | FEM CPU | `curved_tet_poisson_transfer_and_bound` |
+| tet10-poisson-source | `backends/fem/cpu/mfem/interactions/demag_poisson_rhs.cpp` | `PoissonRhsWorkspace` | Źródło | FEM CPU | `curved_tet_poisson_transfer_and_bound` |
+| tet10-poisson-field | `backends/fem/cpu/mfem/interactions/demag_poisson_recovery.cpp` | `recover_demag_poisson_field_impl` | Odzyskanie pola | FEM CPU | `curved_tet_poisson_transfer_and_bound` |
+| tet10-poisson-bound | `backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.cpp` | `build_demag_poisson_error_weights` | Dolna granica i odmowa oszacowania | FEM CPU | `curved_tet_poisson_transfer_and_bound` |
+| tet10-poisson-rf | `backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp` | `import_modal_shared_domain_mesh` | Topologia, potencjał i sprzężenia | FEM CPU | `curved_tet_modal_edge_geometry` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |

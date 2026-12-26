@@ -10536,6 +10536,54 @@ mod tests {
 
     #[cfg(any(feature = "fem-native", feature = "fem-gpu"))]
     #[test]
+    fn curved_rf_handoff_rejects_moved_support_with_the_same_dof_map() {
+        for order in [1, 2] {
+            let (mut plan, linear) = fem_frequency_response_plan_and_input_layout();
+            let BackendPlanIR::FemFrequencyResponse(response) = &mut plan.backend_plan else {
+                unreachable!();
+            };
+            response.fe_order = order;
+            let mesh = &mut response.mesh;
+            let mut edges = Vec::new();
+            for cell in mesh.require_tet4_elements().unwrap() {
+                for (i, j) in fullmag_ir::MeshIR::TET4_EDGE_VERTICES {
+                    edges.push([cell[i].min(cell[j]), cell[i].max(cell[j])]);
+                }
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            let mut points_m: Vec<_> = edges.iter().map(|&[a, b]| {
+                std::array::from_fn(|j| 0.5 * (mesh.nodes[a as usize][j] + mesh.nodes[b as usize][j]))
+            }).collect();
+            points_m[0][0] += 1e-11;
+            mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR { edges, points_m });
+            let mut values = unit_fem_frequency_response_m0(&linear);
+            if order == 2 {
+                let space = p2_magnetization_space(mesh).unwrap();
+                // Use a non-interpolated edge coefficient for an actual handoff.
+                values = space.expand_initial(&[[1., 0., 0.]; 8]).unwrap();
+                values[space.edge_dofs[0][0] as usize] = [0., 1., 0.];
+            }
+            let source = study_magnetization_layout_for_plan(&plan).unwrap();
+            let accepted = materialize_study_magnetization_input(&plan, &source, &values).unwrap();
+            let BackendPlanIR::FemFrequencyResponse(accepted) = accepted.backend_plan else {
+                unreachable!();
+            };
+            assert_eq!(accepted.equilibrium_magnetization, values);
+            let BackendPlanIR::FemFrequencyResponse(response) = &mut plan.backend_plan else {
+                unreachable!();
+            };
+            response.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] += 1e-11;
+            let moved = study_magnetization_layout_for_plan(&plan).unwrap();
+            assert_eq!(source["n_nodes"], moved["n_nodes"]);
+            assert_eq!(source["p2_magnetization"], moved["p2_magnetization"]);
+            assert_ne!(source["topology_fingerprint"], moved["topology_fingerprint"]);
+            assert!(materialize_study_magnetization_input(&plan, &source, &values).is_err());
+        }
+    }
+
+    #[cfg(any(feature = "fem-native", feature = "fem-gpu"))]
+    #[test]
     fn p2_magnetization_handoff_preserves_edge_coefficients_and_rejects_incompatible_maps() {
         let mut problem = fem_frequency_response_air_support_problem();
         problem.problem_meta.runtime_metadata.insert(

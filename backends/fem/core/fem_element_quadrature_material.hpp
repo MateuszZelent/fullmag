@@ -36,6 +36,7 @@ struct MixedP1ElementMaterialTopology {
     // Supports straight and tapered frustum prism6 elements exactly.
     std::array<double, 8> nodal_volumes_m3{};
     std::array<double, 64> mass_matrix_m3{};
+    bool mapped_mass = false;
 };
 
 bool build_mixed_p1_element_topology(

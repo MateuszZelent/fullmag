@@ -6232,8 +6232,25 @@ typedef int (*fullmag_fem_rf_rows_sink_v1)(
     void *user_data, uint64_t n, const double *volume_m3,
     const int32_t *offsets, const int32_t *columns, const double *stiffness_j,
     uint64_t nnz);
+/* P1 volume moments (m^3) per curved cell in canonical cell_nodes order.
+ * entries_per_cell: 4 row sums or 10 row-major upper-triangle mass entries.
+ * Includes air. weights_len counts scalars. Only success publishes weights. */
+FULLMAG_FEM_API int fullmag_fem_curved_p1_cell_weights_v1(
+    const fullmag_fem_mesh_desc *mesh, uint32_t entries_per_cell,
+    double *weights_m3, uint64_t weights_len,
+    char *error_buffer, size_t error_buffer_len);
+
 FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v1(
     const fullmag_fem_mesh_desc *mesh, double exchange_j_per_m,
+    const uint64_t *compact_to_full, uint64_t compact_count, uint64_t full_count,
+    fullmag_fem_rf_rows_sink_v1 sink, void *user_data,
+    char *error_buffer, size_t error_buffer_len);
+
+/* P1 or Bernstein P2 on the same geometry. v1 always requests P2.
+ * full_count is checked against the declared order, including air DOFs.
+ * The scalar stiffness is uniform. Zero cell markers are nonmagnetic. */
+FULLMAG_FEM_API int fullmag_fem_bernstein_rf_rows_v2(
+    const fullmag_fem_mesh_desc *mesh, uint32_t fe_order, double exchange_j_per_m,
     const uint64_t *compact_to_full, uint64_t compact_count, uint64_t full_count,
     fullmag_fem_rf_rows_sink_v1 sink, void *user_data,
     char *error_buffer, size_t error_buffer_len);

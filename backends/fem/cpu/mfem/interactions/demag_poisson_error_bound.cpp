@@ -7,6 +7,7 @@
  */
 
 #include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
+#include "cpu/mfem/interactions/curved_poisson.hpp"
 
 #include "context.hpp"
 
@@ -40,6 +41,59 @@ bool exterior_faces_carry_attribute(mfem::Mesh &mesh, int attribute)
     return true;
 }
 
+// Tetrahedral P2 maps lie in the convex hull of their Bernstein controls.
+// Use the actual map at the ten reference nodes. The mesh vertex array can
+// be stale after an MFEM coordinate GridFunction has been transformed.
+bool extend_curved_radius(mfem::ElementTransformation &map,
+                          const mfem::Vector &lower, const mfem::Vector &upper,
+                          double &radius_squared)
+{
+    if (map.Order() != 2) return false;
+    mfem::Vector x(3);
+    std::array<std::array<double, 3>, 4> vertices{};
+    for (int i = 0; i < 4; ++i) {
+        for (int j = i; j >= 0; --j) {
+            mfem::IntegrationPoint ref;
+            ref.Set3(.5 * ((i == 1) + (j == 1)), .5 * ((i == 2) + (j == 2)),
+                     .5 * ((i == 3) + (j == 3)));
+            map.Transform(ref, x);
+            double distance = 0.;
+            for (int axis = 0; axis < 3; ++axis) {
+                const double centered = x[axis] - .5 * (lower[axis] + upper[axis]);
+                if (i == j) vertices[i][axis] = centered;
+                const double control = i == j ? centered :
+                    2. * centered - .5 * (vertices[i][axis] + vertices[j][axis]);
+                distance += control * control;
+            }
+            if (!std::isfinite(distance)) return false;
+            radius_squared = std::max(radius_squared, distance);
+        }
+    }
+    return true;
+}
+
+// The mapped mass integrand det(J) u^2 has degree <= 7. Lower-bound
+// that exact positive quadrature by the minimum determinant times the
+// reference mass. Mean volume would overestimate this floor on Tet10.
+double curved_mass_volume_floor(mfem::ElementTransformation &map)
+{
+    const auto &rule = curved_tet_rule<5>();
+    const double reserve = relaxation::reduction_roundoff_bound(128u);
+    double minimum = std::numeric_limits<double>::infinity();
+    for (int q = 0; q < rule.GetNPoints(); ++q) {
+        map.SetIntPoint(&rule.IntPoint(q));
+        const auto &jacobian = map.Jacobian();
+        double scale = 0.;
+        for (int j = 0; j < 3; ++j) {
+            for (int i = 0; i < 3; ++i) scale += jacobian(i,j) * jacobian(i,j);
+        }
+        const double determinant = jacobian.Det() - reserve * scale * std::sqrt(scale);
+        if (!std::isfinite(determinant) || !(determinant > 0.)) return 0.;
+        minimum = std::min(minimum, determinant);
+    }
+    return minimum / 6.;
+}
+
 } // namespace
 #endif
 
@@ -67,7 +121,7 @@ void build_demag_poisson_error_weights(Context &ctx)
         static_cast<std::uint64_t>(poisson.boundary_marker) >
             std::numeric_limits<std::uint32_t>::max() ||
         mesh->Dimension() != 3 || mesh->SpaceDimension() != 3 ||
-        mesh->GetNodes() != nullptr || mesh->Nonconforming() ||
+        (mesh->GetNodes() != nullptr && !poisson_curved(*mesh)) || mesh->Nonconforming() ||
         fes->GetNDofs() != fes->GetTrueVSize() || matrix->Height() != fes->GetNDofs()) {
         return;
     }
@@ -85,7 +139,14 @@ void build_demag_poisson_error_weights(Context &ctx)
     mfem::Vector lower, upper;
     mesh->GetBoundingBox(lower, upper);
     double radius_squared = 0.0;
-    for (int vertex = 0; vertex < mesh->GetNV(); ++vertex) {
+    const bool curved = poisson_curved(*mesh);
+    if (curved) {
+        for (int element = 0; element < mesh->GetNE(); ++element) {
+            if (!extend_curved_radius(*mesh->GetElementTransformation(element),
+                                      lower, upper, radius_squared)) return;
+        }
+    }
+    for (int vertex = 0; !curved && vertex < mesh->GetNV(); ++vertex) {
         const double *x = mesh->GetVertex(vertex);
         double distance = 0.0;
         for (int axis = 0; axis < 3; ++axis) {
@@ -95,7 +156,7 @@ void build_demag_poisson_error_weights(Context &ctx)
         radius_squared = std::max(radius_squared, distance);
     }
     const double radius = std::sqrt(radius_squared) *
-        (1.0 + relaxation::reduction_roundoff_bound(16u));
+        (1.0 + relaxation::reduction_roundoff_bound(curved ? 128u : 16u));
     const double coercivity = poisson_airbox_coercivity(
         radius, dirichlet ? std::numeric_limits<double>::infinity()
                           : poisson.robin_effective_beta);
@@ -107,7 +168,9 @@ void build_demag_poisson_error_weights(Context &ctx)
     std::vector<double> diagonal(static_cast<std::size_t>(size), 0.0);
     mfem::Array<int> dofs;
     for (int element = 0; element < mesh->GetNE(); ++element) {
-        const double volume = mesh->GetElementVolume(element);
+        const double volume = curved
+            ? curved_mass_volume_floor(*mesh->GetElementTransformation(element))
+            : mesh->GetElementVolume(element);
         if (!std::isfinite(volume) || !(volume > 0.0)) {
             return;
         }
@@ -126,7 +189,9 @@ void build_demag_poisson_error_weights(Context &ctx)
             magnitude += std::abs(values[p]);
         }
         double &entry = diagonal[static_cast<std::size_t>(row)];
-        entry -= relaxation::reduction_roundoff_bound(64u) * magnitude;
+        // A curved local diffusion sum uses at most 24^3 positive points.
+        const std::size_t terms = curved ? 2u * 24u * 24u * 24u + 128u : 64u;
+        entry -= relaxation::reduction_roundoff_bound(terms) * magnitude;
         if (!std::isfinite(entry) || !(entry > 0.0)) {
             return;
         }

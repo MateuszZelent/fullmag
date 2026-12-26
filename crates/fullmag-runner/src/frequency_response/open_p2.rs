@@ -1,18 +1,27 @@
-//! Quadratic magnetic coefficients on a linear Tet4 domain. Geometry and
-//! potential DOFs must not determine the size of the magnetic state.
+//! Native CPU magnetic rows for P2 and for mapped P1. The declared field
+//! order determines the state layout independently of geometry and potential.
 use fullmag_ir::{FemFrequencyResponsePlanIR as Plan, ResolvedFemDemagIR};
 
 pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
     use fullmag_ir::{ExecutionDevice, ExecutionPrecision, FrequencyResponseSolverMethodIR};
     if plan.precision != ExecutionPrecision::Double || plan.requested_device == ExecutionDevice::Gpu {
-        return Some("P2 magnetization requires double-precision FEM CPU");
+        return Some("Mapped P1 and P2 RF require double-precision FEM CPU");
     }
-    if plan.mesh.nodes.len() >= plan.equilibrium_magnetization.len()
-        || plan.mesh.cells.is_empty()
-        || plan.mesh.require_tet4_elements().is_err()
+    if plan.mesh.cells.is_empty()
         || plan.mesh.element_markers.len() != plan.mesh.cell_count()
+        || plan.mesh.validate_quadratic_geometry().is_err()
     {
-        return Some("P2 magnetization requires Tet4 and a full vertex + edge equilibrium");
+        return Some("Native RF requires a valid Tet4 mesh with a marker on each cell");
+    }
+    let vertices = plan.mesh.nodes.len();
+    let expected = match (plan.fe_order, &plan.mesh.quadratic_geometry) {
+        (1, Some(_)) => Some(vertices),
+        (2, Some(geometry)) => vertices.checked_add(geometry.edges.len()),
+        (2, None) => plan.mesh.p2_tet4_dof_count().ok(),
+        _ => None,
+    };
+    if expected != Some(plan.equilibrium_magnetization.len()) {
+        return Some("Native RF requires V coefficients for P1 or V+E for P2, including air");
     }
     if !plan.magnetostatic_bc.is_open()
         || plan.spin_wave_bc.kind() != fullmag_ir::SpinWaveBoundaryKindIR::Free
@@ -23,7 +32,7 @@ pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
         || plan.k_sampling.as_ref().is_some_and(|k| !k.is_single_gamma())
         || !matches!(plan.demag_realization, None | Some(ResolvedFemDemagIR::PoissonRobin | ResolvedFemDemagIR::PoissonDirichlet))
     {
-        return Some("P2 magnetization requires free exchange and open nonperiodic Poisson magnetostatics");
+        return Some("Mapped P1 and P2 RF require free exchange and open nonperiodic Poisson magnetostatics");
     }
     let m = &plan.material;
     if plan.excitation.spatial_profile.is_some() || plan.include_mechanics || plan.mechanical_plan.is_some()
@@ -36,12 +45,12 @@ pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
         || m.cubic_anisotropy_kc3.is_some() || m.ku_field.is_some() || m.ku2_field.is_some()
         || m.kc1_field.is_some() || m.kc2_field.is_some() || m.kc3_field.is_some()
     {
-        return Some("P2 RF requires a uniform material and drive, exchange, Zeeman and optional Poisson demagnetization");
+        return Some("Mapped P1 and P2 RF require a uniform material and drive, exchange, Zeeman and optional Poisson demagnetization");
     }
     if !cfg!(feature = "fem-gpu")
         || plan.solver_policy.as_ref().and_then(|p| p.method) == Some(FrequencyResponseSolverMethodIR::DenseReference)
     {
-        return Some("P2 magnetization requires the native CPU driven operator; dense reference is unavailable");
+        return Some("Mapped P1 and P2 RF require the native CPU driven operator; dense reference is unavailable");
     }
     None
 }
@@ -70,6 +79,7 @@ mod native {
         count: usize,
         ms: f64,
         scales: Vec<f64>,
+        volumes: Vec<f64>,
         edges: Vec<Edge>,
     }
 
@@ -108,6 +118,7 @@ mod native {
                     }
                 }
             }
+            self.volumes.extend_from_slice(volume);
             Some(())
         }
     }
@@ -142,7 +153,7 @@ mod native {
     pub(in crate::frequency_response) fn assemble(
         plan: &Plan,
         magnetic: &[usize],
-    ) -> Option<(Vec<Edge>, Rows)> {
+    ) -> Option<(Vec<Edge>, Rows, Vec<f64>)> {
         if super::rejection(plan).is_some() {
             return None;
         }
@@ -154,26 +165,27 @@ mod native {
         let mut out = Output {
             count: compact.len(), ms: plan.material.saturation_magnetisation,
             scales: Vec::with_capacity(compact.len()), edges: Vec::new(),
+            volumes: Vec::new(),
         };
         let mut error = [0 as std::ffi::c_char; 512];
         // All borrows live past the synchronous callback. The native
         // assembler never stores the output pointer or compact map.
         let rc = unsafe {
-            fullmag_fem_sys::fullmag_fem_bernstein_rf_rows_v1(
-                &desc, a, compact.as_ptr(), compact.len() as u64,
+            fullmag_fem_sys::fullmag_fem_bernstein_rf_rows_v2(
+                &desc, plan.fe_order, a, compact.as_ptr(), compact.len() as u64,
                 plan.equilibrium_magnetization.len() as u64, receive,
                 std::ptr::from_mut(&mut out).cast(), error.as_mut_ptr(), error.len(),
             )
         };
         if rc != 0 {
             let reason = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) };
-            eprintln!("P2 RF assembly failed: {}", reason.to_string_lossy());
+            eprintln!("P{} RF assembly failed: {}", plan.fe_order, reason.to_string_lossy());
             return None;
         }
         if out.scales.len() != magnetic.len() || (a > 0. && out.edges.is_empty()) {
             return None;
         }
-        Some((out.edges, Rows { exchange_row_scale: out.scales }))
+        Some((out.edges, Rows { exchange_row_scale: out.scales }, out.volumes))
     }
 }
 
