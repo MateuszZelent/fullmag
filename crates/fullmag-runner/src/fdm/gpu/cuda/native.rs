@@ -8672,21 +8672,26 @@ mod tests {
     #[test]
     fn public_cuda_step_rolls_back_after_every_integrator_and_final_stats_poll() {
         for precision in [ExecutionPrecision::Single, ExecutionPrecision::Double] {
-            for integrator in [
-                IntegratorChoice::Heun,
-                IntegratorChoice::Rk4,
-                IntegratorChoice::Abm3,
-                IntegratorChoice::Rk23,
-                IntegratorChoice::Rk45,
+            for (integrator, warmup_steps) in [
+                (IntegratorChoice::Heun, 0),
+                (IntegratorChoice::Rk4, 0),
+                (IntegratorChoice::Abm3, 0),
+                // Exercise both the predictor and corrector with a full history.
+                (IntegratorChoice::Abm3, 3),
+                (IntegratorChoice::Rk23, 0),
+                (IntegratorChoice::Rk45, 0),
             ] {
                 let mut plan = make_masked_test_plan(false, precision);
                 plan.enable_exchange = false;
                 plan.external_field = Some([1.5e3, -2.0e3, 7.5e2]);
                 plan.integrator = Some(integrator);
-                plan.fixed_timestep = Some(1.0e-15);
+                plan.fixed_timestep = Some(if warmup_steps == 0 { 1.0e-15 } else { 1.0e-12 });
                 let dt = plan.fixed_timestep.expect("fault-matrix timestep");
 
                 let mut baseline = NativeFdmBackend::create(&plan).expect("baseline backend");
+                for _ in 0..warmup_steps {
+                    baseline.step(dt).expect("baseline ABM3 startup");
+                }
                 baseline.step(dt).expect("baseline accepted step");
                 let expected = baseline
                     .copy_m(plan.initial_magnetization.len())
@@ -8697,6 +8702,9 @@ mod tests {
                 for fail_at in 1..=32u32 {
                     let mut backend =
                         NativeFdmBackend::create(&plan).expect("fault-injected backend");
+                    for _ in 0..warmup_steps {
+                        backend.step(dt).expect("fault matrix ABM3 startup");
+                    }
                     let initial = backend
                         .copy_m(plan.initial_magnetization.len())
                         .expect("initial magnetization");
@@ -8753,6 +8761,9 @@ mod tests {
                     interrupted_polls >= 2,
                     "{integrator:?}/{precision:?} must expose integrator and final-stats polls"
                 );
+                if warmup_steps > 0 {
+                    assert!(interrupted_polls >= 4, "ABM3 must poll after both updates and RHS stages");
+                }
                 assert!(
                     completed_without_injection,
                     "fault poll matrix must terminate"
