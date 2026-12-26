@@ -81,7 +81,11 @@ def run(lane, model, steps, mesh):
             assert abs(table["j1_j_per_m2"] - (-60. + 49. / 19.) * 1e-6) < 1e-15
             assert abs(table["j2_j_per_m2"] - (-27. - 119. / 19.) * 1e-6) < 1e-15
         else:
-            assert "iec_tables" not in prov
+            key = "iec12" if engine == "fdm" else "saf_ru_rkky"
+            assert list(prov["iec_tables"]) == [key]
+            volume = prov["iec_tables"][key]
+            assert volume["material"] == "Ru"
+            assert not volume.get("table") and not volume.get("spatial")
         final = json.loads((stage / "m_final.json").read_text())
         initial = json.loads((stage / "m_initial.json").read_text())
         assert final["step"] == steps and abs(final["time"] - steps * 1e-14) < 1e-24

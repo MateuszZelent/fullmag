@@ -179,7 +179,19 @@ Dla $c=\mathbf m_1\cdot\mathbf m_2$ energia na jednostkę pola powierzchni wynos
 
 Pola identyfikujące serię to `version`, `series_id`, `material`, `stack`, `source`, `conditions`, `interpolation`, `thickness_unit` i `energy_unit`. Wymagane są co najmniej dwa punkty `d_m, j1, j2` uporządkowane według ściśle rosnącej dodatniej grubości. Opcjonalne `temperature_k` opisuje warunki serii. Prawo nie interpoluje w temperaturze. W metadanych etapu odczytaj `metadata.json → execution_provenance → iec_tables → <coupling_id> → table`. Znajdziesz tam m.in. `series_id`, `law_sha256`, `thickness_m`, `bracket_m`, `weights`, `j1_j_per_m2`, `j2_j_per_m2` i granice wraz ze znakami. Skrót pochodzi z serializacji całej zweryfikowanej struktury, w tym niewykorzystanych węzłów. Suma pliku JSON obejmuje również jego formatowanie.
 
-Przedział niepewności bierze pod uwagę końce $d\pm\Delta d$ i wszystkie węzły wewnątrz tego odcinka. Wyznacza obwiednię interpolowanych $J_b\pm\Delta J_b$. Jeśli obejmuje zero, znak ma status `indeterminate`. Bez kompletnych wartości `thickness_uncertainty_m` i odpowiednich `j1_error` lub `j2_error`, a także przy wyjściu samego przedziału poza dziedzinę, status to `unknown`. Brak niepewności nie oznacza zera. Grubość nominalna poza zakresem powoduje błąd.
+Grubość zapytania i odcięte węzłów mają niezależne granice $\Delta d$.
+Dla wagi $u$ błąd interpolowanej odciętej wynosi co najwyżej
+$(1-u)\Delta d + u\Delta d$. Przesunięcie obu węzłów w tym samym
+kierunku osiąga tę granicę. Wraz z błędem zapytania daje to przedział
+$d\pm 2\Delta d$. Obwiednia obejmuje końce odcinka i wszystkie zawarte w nim
+węzły z ich granicami $J_b\pm\Delta J_b$. Dla 0,445 nm w tabeli Py zakres
+J₁ wynosi od −30,50 do +216,17 µJ/m². Znak jest nieokreślony
+(`indeterminate`). Przycięcie do dziedziny oznaczamy
+`clipped_at_domain_boundary`, zachowując obliczalną część obwiedni.
+Znak ma wtedy status `unknown`, podobnie jak przy niepełnych granicach
+niepewności. Nie ekstrapolujemy nominalnej grubości. Przy różnicy dwóch
+współrzędnych z dopuszczamy na końcach tabeli błąd zaokrąglenia zależny
+od skali tych współrzędnych, ograniczony tolerancją geometryczną.
 
 ### Sprawdzian danych C04
 
@@ -273,11 +285,11 @@ Każda oś musi rosnąć, zawierać co najmniej dwie skończone liczby i mieć o
 
 Dla $c=\mathbf m_1\cdot\mathbf m_2$ lokalna energia powierzchniowa wynosi $e=-J_1(d)c-J_2(d)c^2$. Wkład do pola po obu stronach zawiera $J_1(d)+2J_2(d)c$. Solver wykorzystuje te same próbki w energii i polu. W operatorze modalnym FEM uwzględnia je również w drugiej pochodnej.
 
-- **FDM** wyznacza środek prostokąta wspólnego dla aktywnej pary komórek. Waga odpowiada rzeczywistemu polu części wspólnej. Maska wyłącza nieaktywne pary. Dwa kierunki odczytu pola korzystają z tych samych współczynników.
+- **FDM** wyznacza prostokąt wspólny dla aktywnej pary komórek. Dla mapy biliniowej próbkuje środek prostokąta. Przy mapie stałej kawałkami oblicza przecięcia z pikselami i średnią J₁ i J₂ ważoną polami przecięć. Przy kilku pikselach zapisuje `fdm_overlap_area_weighted`. Średnia grubość służy wyłącznie do opisu próbki. Prawo stosuje się przed uśrednieniem współczynników. Maska wyłącza nieaktywne pary. Dwa kierunki odczytu pola korzystają z tych samych współczynników.
 - **FEM** wymaga certyfikowanej pary trójkątów i jawnej, niemagnetycznej objętości Ru. Dla odpowiadających sobie punktów obu ścian odczytuje mapę w rzucie środka łączącego je odcinka na XY. Działa to także przy różnych promieniach przekładki stożkowej. Obie ściany muszą mieścić się w mapie. Waga powierzchniowa jest średnią pól obu trójkątów. Dla każdej pary solver stosuje sześć punktów [kwadratury Dunavanta stopnia czwartego](https://doi.org/10.1002/nme.1620210612). To skończone próbkowanie. Na nieciągłości należy dopasować krawędzie siatki do skoku lub sprawdzić zbieżność po zagęszczeniu.
 - **CPU i GPU** dostają próbki z tego samego planu. Wersja v2 funkcji konfiguracji przenosi lokalne J₁ i J₂, a v1 zostaje dla przypadku skalarnego. W układzie mieszanym pary skalarne dostają powtórzone stałe. Po inicjalizacji wartości pozostają w pamięci urządzenia. Operator modalny używa bitu 7 i grup po sześć rekordów.
 
-Pełne wejście jest w `parameters.binding.spacer.thickness_map` i `parameters.law`. Metadane etapu pod `execution_provenance.iec_tables[id].spatial` podają metodę, wymiary, serię, liczbę próbek i zakresy obliczonych wartości. `map_sha256` i `law_sha256` identyfikują typowane wejścia po serializacji w Rust. `samples_sha256` identyfikuje kolejne trójki liczb FP64 (d, J₁, J₂) w porządku little-endian. Kolejność zależy od par i kwadratury, więc porównujemy CPU z GPU przy tej samej dyskretyzacji. Minima i maksima próbek opisują zróżnicowanie przestrzenne. Do szacowania niepewności materiałowej potrzebne są dodatkowe dane.
+Pełne wejście jest w `parameters.binding.spacer.thickness_map` i `parameters.law`. Metadane etapu pod `execution_provenance.iec_tables[id].spatial` podają metodę, wymiary, serię, liczbę próbek i zakresy obliczonych wartości. `map_sha256` i `law_sha256` identyfikują typowane wejścia po serializacji w Rust. `samples_sha256` identyfikuje kolejne trójki liczb FP64 (d, J₁, J₂) w porządku little-endian. Kolejność zależy od par i kwadratury, więc porównujemy CPU z GPU przy tej samej dyskretyzacji. Minima i maksima opisują zróżnicowanie przestrzenne przed uśrednieniem pikseli. Odrębne granice niepewności obejmują cały wykorzystany zakres grubości, także wartości pośrednie. Dla stałej przekładki B rekord zawiera geometrię bez tabeli i mapy.
 
 **Granice modelu.** Profil efektywny zmienia wyłącznie wymianę międzywarstwową. Geometria, demagnetyzacja i transport nadal korzystają z płaskiej szczeliny odniesienia. Metoda nie odtwarza ruchu granicy ani struktury elektronowej. Redukcja B-DMM zakłada jednorodność boczną i odrzuca tę mapę.
 
@@ -296,6 +308,11 @@ Od wyniku odejmujemy przebieg o zerowym IEC. Po kroku RK4 o długości 10⁻¹�
 **Częstotliwości.** W FDM wyznaczamy szybkość zmiany fazy średniej magnetyzacji po 128 krokach przy 0,3 T, dla zaburzeń zgodnych i przeciwnych. W przypadku niejednorodnym jest to krótki pomiar fazy, który może zawierać wiele modów. W FEM po minimalizacji rozwiązujemy problem własny i wybieramy jeden mod w pobliżu zadanej częstotliwości docelowej 0,6 GHz. GPU musi zgłosić `production_gpu`. Próg względnej różnicy CPU–GPU wynosi 10⁻⁶ w FDM i 10⁻⁴ w FEM. Dla zmiennej mapy wymagamy też zmiany powyżej 10⁻⁴ względem wyniku jednorodnego w serii przeciwfazowej FDM i w wybranym modzie FEM. Dwa modele mają inne geometrie i obserwable. Porównania CPU–GPU wykonujemy osobno dla każdej metody.
 
 ### Wyniki C03
+
+Poniższe tabele i pomiar powtarzalności opisują pierwotną kwalifikację
+C03 na wskazanej dalej rewizji. Bieżące testy obejmują także niecentryczne
+cięcie komórek przez mapę schodkową. Na nowej rewizji pełne wyniki
+kontroli pól i przykłady `Box` wchodzą do [raportu C04](c04/qualification.json).
 
 | Metoda | Urządzenie | Maks. moduł energii netto dla J₁ lub J₂ [J/m²] | Maks. lokalne Δm_z (moduł) dla J₁ | Norma średniej Δm dla J₁ | Maks. norma różnicy wektorów CPU–GPU |
 |---|---|---:|---:|---:|---:|
@@ -366,22 +383,110 @@ Grubości w nazwach stosów podano w nm. Nie przenosimy dopasowania pomiędzy st
 | Py(30, 30) | 0,49 | −0,283 / −0,377 | −0,450 / −0,513 |
 | Py(30, 30) | 1,48 | −0,1072 / −0,113 | −0,0228 / −0,026 |
 
-Dla **5 z 10** współczynników granice obserwacji pozwalają ocenić znak. Wszystkie pięć nominalnych prognoz ma właściwy znak. W pozostałych pięciu przypadkach brakuje granic. Pięć dostępnych par przedziałów amplitud ma część wspólną. Samo nakładanie się przedziałów nie gwarantuje dobrej amplitudy. Na przykład dla Co(2, 2) przy 0,60 nm różnica J₁ wynosi 0,890 mJ/m².
+Dla **5 z 10** współczynników granice obserwacji pozwalają ocenić znak. Wszystkie pięć nominalnych prognoz ma właściwy znak. Po uwzględnieniu również granic prognozy zgodność da się potwierdzić dla **3 z 10** współczynników. W pięciu przypadkach brakuje granic odczytu. Dla J₂ w Py przy 0,49 nm odczyt −0,513 mJ/m² leży poza przedziałem prognozy od −0,47633 do −0,425 mJ/m². Bez granic obserwacji nie da się rozstrzygnąć, czy przedziały są rozłączne. Pięć dostępnych par przedziałów amplitud ma część wspólną. Samo nakładanie się przedziałów nie gwarantuje dobrej amplitudy. Na przykład dla Co(2, 2) przy 0,60 nm różnica J₁ wynosi 0,890 mJ/m².
 
 W serii Co(3, 7) odcinek kalibracyjny 0,57–1,16 nm daje **d₀ = 0,95559 nm** w przedziale odłożonych punktów 0,87–1,02 nm. Obwiednia zera 0,88236–1,02882 nm wystaje poza ten przedział. Obie prognozy J₁ dla tego bloku dopuszczają oba znaki. Potrzeba dokładniejszej serii z niepewnościami grubości, J₁, J₂ i odpowiedzi dla tego samego stosu.
 
 ### Pętla i mody Py/Ru/Py
 
-Dla obu warstw Py przyjęto po 30 nm, Mₛ = 800 kA/m, A = 13 pJ/m, γ/(2π) = 28 GHz/T oraz pole anizotropii 5 Oe. Wartości Mₛ, A i γ są założeniami próbki numerycznej. Nie dostrajano ich do odłożonych punktów. Przeliczenie pola w próżni wynosi 10⁻⁴ T/Oe. Jawna przekładka Ru określa odległość i wiązanie. Nie dodajemy do niej magnetyzacji.
+W obydwu warstwach Py używamy grubości 30 nm, $M_s=800$ kA/m i $A=13$ pJ/m.
+Z [publikacji Belmeguenai i in.](https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf#page=6)
+przyjmujemy dla Py $\gamma/(2\pi)=29{,}5$ GHz/T. Pole anizotropii 5 Oe
+odpowiada opisowi rys. 2b. To jawne założenia dla serii. Parametr
+$\mu_0 M_\mathrm{eff}$ podany dla osobnego przykładu z rys. 5 nie zastępuje
+$\mu_0 M_s$ w tym doświadczeniu numerycznym. Punkty z rys. 1b są wynikami
+dopasowania. Brak niezależnych błędów pomiaru ogranicza siłę wniosku.
 
-- **0,49 nm, oś łatwa.** Z ciągłego śladu VSM pobrano 42 punkty. Pominięto przesuniętą krzywą osi trudnej. Porównujemy obie gałęzie z 14 niezależnie zrelaksowanymi stanami w polach ±25, ±75, ±150, ±300, ±500, ±800 i ±1200 Oe, razem 28 odchyłek. Dodatkowy stan w zerze określa remanencję wybranego minimum. Każdy start ma przeciwne składowe poprzeczne. Metoda gradientu rzutowanego Barzilaia–Borweina ma próg 0,1 A/m i limit 2000 kroków. Obsługa przejścia przez zero wymaga historii pola i modelu przełączania. Dlatego 14 odczytów w stromym odcinku pokazujemy osobno, bez oceny koercji. Granice odczytu to ±6,2 Oe i ±0,006 dla M/Mₛ.
-- **1,48 nm, powyżej nasycenia.** Użyto ośmiu otwartych symboli VNA-FMR, po cztery dla każdej symetrii przy polach około 286, 361, 482 i 604 Oe. Zachowano osobne współrzędne H dla obu modów. Granice odczytu to ±6,5 Oe i ±0,09 GHz. Wykluczono krzywe modelowe i symbole PIMM.
-- **Projekcja LLG.** Przy nasyceniu wzdłuż x wykonujemy po jednym kroku RK4 (10⁻¹⁶ s) bez tłumienia dla zaburzeń ±10⁻⁴ wzdłuż y oraz z. Składowe są zgodne w obu warstwach dla modu akustycznego i przeciwne dla optycznego. Z centralnych różnic średnich warstwowych wyznaczamy dwie sztywności w teslach. W FEM używamy wag objętościowych pryzmatów. Pole kształtu jednorodnej błony zastępuje lokalna energia ½μ₀Mₛ²m_z². To projekcja na dwa ruchy jednorodne w warstwach. Nie obejmuje pełnego widma przestrzennego ani szerokości linii.
-- **Wzorzec.** Dla s = +1 (mod akustyczny) albo −1 (optyczny) pierwsza sztywność wynosi k = μ₀(H + Hₖ) + (1 − s)(J₁ + 2J₂)/(Mₛt), druga k + μ₀Mₛ. Częstotliwość to γ/(2π) razy pierwiastek z iloczynu sztywności. Każda zmierzona sztywność ma być dodatnia i odtwarzać wzorzec z błędem względnym ≤ 10⁻⁵. Porównanie CPU–GPU dopuszcza 10⁻⁶ względnie dla częstotliwości i 10⁻⁴ dla normy różnicy wektorów warstwowych.
+**Statyka.** Dla Ru 0,49 nm przykładamy pole wzdłuż osi łatwej. Zaczynamy
+od +4000 Oe, schodzimy do −4000 Oe i wracamy. Poza pierwszym punktem wykorzystujemy
+pełny wektor poprzedniej relaksacji. Po obrocie dolnej warstwy o 0,01 rad
+przenosimy kąty na siatkę o 16 przedziałach na warstwę. Na tej siatce
+szukamy malejącego energetycznie kroku Newtona z ograniczeniem 0,35 rad.
+Do stanu wejściowego na pełnej siatce dodajemy interpolowane **przyrosty**
+kątów. W ten sposób zachowujemy szczegóły profilu pominięte przez rzadszą
+siatkę. Przybliżenie korzysta z tego samego prawa po usunięciu danych
+walidacyjnych. Pomaga przejść przez utratę stabilności przy nasyceniu
+i powolny wspólny obrót przy małym polu. Właściwą relaksację PG-BB
+wykonuje Fullmag. W raporcie rozdzielamy magnetyzację przed i po korekcji.
+Jest to kontynuacja równowag w modelu płaskim. Nie wyznacza czasu
+przełączenia ani jednoznacznego przebiegu nukleacji w próbce rzeczywistej.
+W obliczeniu występują wszystkie
+42 współrzędne pola z [rys. 1a](c04/fig1a_easy_axis.csv) i punkty kontrolne
+w zerze oraz na krańcach. Każdą gałąź porównujemy wyłącznie z odpowiadającymi
+jej odczytami. Dla jednorodnej bocznie warstwy o magnetyzacji płaskiej
+pole odmagnesowania w modelu nieskończonego filmu jest równe zeru.
 
-Dla sześciu odłożonych grubości osobny test operatora na geometrii referencyjnej 2 i 4 nm sprawdza energię przy 0°, 60°, 90° i 180° oraz pole i moment przy 60°. Odejmuje próbę z wyłączonym sprzężeniem, porównuje z prawem stałym i odzyskuje J₁ = (E₁₈₀ − E₀)/2 oraz J₂ = E₉₀ − (E₀ + E₁₈₀)/2 z energii na jednostkę pola powierzchni. Granica 10⁻⁸ dotyczy błędów unormowanych przez 10⁻³ J/m² lub 10⁶ A/m. Ta próba sprawdza realizację współczynników niezależnie od grubości ferromagnetyków w eksperymencie.
+Po relaksacji niezależnie od solvera odtwarzamy pochodną energii po kącie
+każdej płaszczyzny. Sprawdzamy dodatnią określoność trójdiagonalnego hesjanu
+kątowego przez rozkład $LDL^\mathsf{T}$. Para o różnicy kątów $\delta$
+wnosi do krzywizny $J_1\cos\delta+2J_2\cos(2\delta)$.
+Pomiędzy kolejnymi płaszczyznami tego samego ferromagnetyka stosujemy
+$J_1=2A/\Delta z$ oraz $J_2=0$. Na brzegach obszaru P1 używamy połowy
+masy wewnętrznej. Ten test wykrywa niestabilny wspólny obrót, choć moment
+siły może być zerowy. Sprawdza zaburzenia kątowe w płaszczyźnie, przy
+jednorodności w XY. Nie rozstrzyga o stabilności względem ścian domenowych.
+
+**Dynamika.** Dla Ru 1,48 nm wzbudzamy najniższy profil o zadanej symetrii
+zaburzeniem $10^{-5}$ w kierunku poprzecznym. Rozwiązujemy równanie
+różnicowe od swobodnego brzegu do powierzchni IEC. Dla modu optycznego
+sprzężenie na tej powierzchni zmienia profil wraz z głębokością.
+Składowa rozmagnesowania $H_z=-M_s m_z$ jest dokładna dla
+$k_{xy}=0$ w nieskończonym filmie. Wprowadzamy ją przez równoważny
+lokalny człon łatwej płaszczyzny. Pole anizotropii osi łatwej
+wchodzi do podłużnego pola liniowego.
+
+Fullmag wykonuje całkowanie LLG metodą RK4 bez tłumienia.
+Na obu urządzeniach i w obu metodach przyjmujemy $T=16$ ps
+i $N=\max(128,2N_z^2)$ kroków na okno. Dla $N_z=32$ daje to
+2048 kroków po 7,8125 fs. Wybór uwzględnia ograniczenie stabilności wymiany
+w planerze FEM. Z amplitud $y$
+otrzymanych przez zgodną lub przeciwną kombinację średnich warstwowych
+dla chwil $0,T,2T$ obliczamy
+$f=\arccos[y(T)/y(0)]/(2\pi T)$ i sprawdzamy
+$y(2T)/y(0)=2[y(T)/y(0)]^2-1$. Oba końce obliczamy od tego samego
+stanu początkowego. Niezależna kontrola wykorzystuje iloraz Rayleigha
+macierzy wymiany i residuum wektora własnego na wszystkich poziomach.
+Dodatkową kontrolą jest rozwiązanie ciągłe dla symetrycznej pary warstw.
+Dla $J=J_1+2J_2<0$ i współrzędnej $z$ od powierzchni swobodnej do złącza
+profil optyczny $u=\cosh(\kappa z)$ spełnia $Au'(t)+Ju(t)=0$.
+Rozwiązujemy $x\tanh x=-Jt/A$, gdzie $x=\kappa t$. Przesunięcie pola
+w teslach wynosi $-2A\kappa^2/M_s$. Dla pierwszego pola gałęzi optycznej
+wymagamy malejącego błędu względem tej granicy dla 4, 8, 16 i 32 przedziałów.
+
+Okno rozróżnienia częstotliwości kończy się przy $1/(2T)$. Ten pomiar
+stosuje się do wyizolowanego modu w stabilnym stanie równoległym.
+Pełne widmo, tłumienie, mody stanu skantowanego, niejednorodność boczna
+i oddziaływanie brzegów skończonej próbki wymagają odrębnych obliczeń.
+
+**Kryteria oceny.** [Protokół v2](c04/protocol.json) zamraża SHA-256 źródeł,
+parametry i progi. Punkty odległe o mniej niż 0,005 nm nie mogą trafić
+do różnych części podziału. Skrypt odrzuca m.in. obce wersje wejść, niepełne
+serie, podwójnie policzony proces potomny i niespójny zapis urządzenia.
+Pełna próba obejmuje także uruchomienia obu publicznych przykładów
+z bryłami `Box` przez [CLI](check_cli_box.py). Zmieniamy wyłącznie wybór
+silnika i urządzenia. Skrypt sprawdza typ modelu Ru, 1000 kroków RK4,
+czas końcowy 10 ps, zgodność stanu początkowego i końcową różnicę
+wektorów CPU–GPU do $10^{-8}$.
+
+Dla wszystkich czterech kątów każdej grubości sprawdza wykonanie i odzysk
+współczynników. W FDM CUDA weryfikuje miejsce przechowywania danych
+i transfery wielowarstwowe. W FEM CUDA sprawdza natywne maski operatorów
+i liczniki. Zerowa liczba kroków jest dopuszczalna tylko dla potwierdzonego
+stanu początkowego spełniającego warunek zatrzymania.
+
+Próg średniego błędu bezwzględnego odczytu wynosi 0,006 dla M/Mₛ i 0,09 GHz
+osobno dla każdej gałęzi rezonansu. Wartości odpowiadają pionowym granicom
+odczytu. Skrypt zachowuje także niepewność osi pola, lecz nie dopasowuje
+przesunięcia pola. Te granice służą do wykrywania rozbieżności z rysunkiem.
+Kwalifikacja materiałowa dodatkowo wymaga niezależnych niepewności
+pomiarowych, potwierdzonych znaków, zgodnych amplitud i obwiedni miejsca
+zerowego wewnątrz odłożonego przedziału. Opcja `--require-material`
+zwraca kod błędu, jeżeli choć jedno z kryteriów materiałowych nie jest
+spełnione. Błąd numeryczny lub błędny raport przerywa ocenę w obu trybach.
 
 ### Wynik obliczeń
+
+Dane poniżej odpowiadają poprzedniemu protokołowi do czasu wygenerowania nowego raportu.
 
 Pełne wykonanie obejmuje 49 grup i 81 zaliczonych testów. Użyto AMD Ryzen Threadripper 3960X i karty NVIDIA GeForce RTX 4080 SUPER ze sterownikiem 617.42. Rewizja testów to [`2faff6baac6b5d1fa1babf3c193919d289e9a33b`](https://github.com/MateuszZelent/fullmag/commit/2faff6baac6b5d1fa1babf3c193919d289e9a33b). Pakiet natywny z rewizji `72b6d8eeb2f2f63f861cd947ba6c435ba04ff29b` ma identyczne źródła w `backends` oraz `native/include`. Skrypt potwierdza to przed uruchomieniem. Cztery grupy C04 dały po 29 rekordów FP64 bez przejścia na inny silnik.
 
@@ -425,3 +530,58 @@ cmp "$D/matrix.csv" "$OUT/matrix.csv"
 ```
 
 Skrypt [plot.py](c04/plot.py) wymaga Matplotlib. Weryfikacja odczytów jest opcjonalna i niezależna od uruchomienia solverów. [bloemen.py](c04/bloemen.py) z `--pdf plik.pdf --crop wykres.png` odtwarza wycinek skanu przez pypdfium2. Współrzędne trójkątów wskazano ręcznie. [digitize.py](c04/digitize.py) z `--check` sprawdza serię Co(2, 2), a [extract_c04.py](c04/extract_c04.py) z `--pdf plik.pdf` odtwarza dwa pliki CSV z [pracy o Py](https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf). Oba skrypty korzystają z pypdf. Skrypty sprawdzają SHA-256 źródłowych PDF. Odtwarzanie wejścia `calibration.py --write` jest potrzebne wyłącznie po świadomej zmianie protokołu lub danych kalibracyjnych.
+
+## Weryfikacja uwag z przeglądu RKKY
+
+Punktem odniesienia jest [wersja po C04](https://github.com/MateuszZelent/fullmag/tree/2806259c827461ba869602ca4b2ad1c5158c87f2).
+Na tej wersji z dopasowaną biblioteką natywną odtworzyliśmy błąd testu
+`fem_mtj_interfaces_variational_fd_test`. PG-BB na CPU zwrócił
+$5{,}406609\cdot 10^{-19}$ J, a na CUDA $8{,}048996\cdot 10^{-19}$ J.
+Samo odtworzenie limitu obrotu z CPU zmniejszyło różnicę do
+$6{,}227166\cdot 10^{-20}$ J. W trybie skupionej masy prawa strona układu
+prekondycjonera również wymagała mnożenia przez węzłowe $M_s V$.
+Wariant z macierzą spójną zachowuje działanie pełnej macierzy.
+Test porównuje wynik obu implementacji przy oryginalnej tolerancji.
+
+[Mapa zweryfikowanych źródeł](review-source-map.json) obejmuje bieżące
+deklaracje, kod numeryczny, warstwę aplikacji i testy. Dawne
+[odsyłacze do kodu](../Fullmag-RKKY.source-map.json) wskazują stan z dnia
+przygotowania planu. Służą do odtworzenia tamtego audytu.
+
+| Uwaga | Rozstrzygnięcie i zakres |
+|---|---|
+| P1-01 | Raport dla nazwanej rewizji wymaga czystego drzewa, zgodności pakietu z Git i odcisku źródeł. Próbne uruchomienia `snapshot` pozostają diagnostyczne. |
+| P1-02 | C04 mierzy ewolucję LLG dla profilu wgłębnego. Osobno sprawdza dyskretny wektor własny, częstość, drugie okno czasowe i wpływ podziału w z. |
+| P1-03 | Relaksacja przechodzi przez oba kierunki pola z pełną historią, zaburzeniem symetrii i kontrolą dodatniej krzywizny także w zerze. |
+| P1-04 | Ocena oblicza oddzielne wyniki numeryczne i materiałowe. Zmiana danych wejściowych wymaga aktualizacji protokołu. |
+| P1-05 | `CpuNativeHpc` odrzuca wielowarstwową mechanikę z nieobsłużonymi interfejsami. Referencyjna ścieżka CPU nadal wykonuje IEC. |
+| P1-06 | Przy odejmowaniu przesuniętych współrzędnych z planer uwzględnia błąd zaokrąglenia na końcach serii. Grubości spoza zakresu, przekraczające tę granicę, są odrzucane. |
+| P1-07 | Testy Gmsh obejmują certyfikat v3 dla `Box` z przekładką i regresję `Cone`. Jakość siatki otoczenia powietrznego nadal podlega kontroli. |
+| P1-08 | Oba edytory tworzą powierzchnie magnetyczne i poprawną wersję wiązania RKKY. Zmiana typu podmienia kompletny wariant parametrów. Stare rekordy zachowują swój format. |
+| P2-01 | NCG CUDA uwzględnia wariacyjny wkład MTJ, zmianę sygnatury interfejsów oraz niedozwolone momenty siły. Test natywny zmienia parametry na tym samym obiekcie. |
+| P2-02 | Potwierdzono rozrzut $A_a/V_a$ na Tet4. Poniżej podajemy kryterium całkowe i ograniczenie użycia wyników punktowych. |
+| P2-03 | Wspólna konwencja włącza IEC do `e_ex` i jednokrotnie do `e_total`. Pola `eden_ex` i `eden_total` dzielą energię powierzchniową po połowie między ślady, z wagami powierzchni i objętości. Dotyczy IEC. Inne człony MTJ mają własne kontrakty. |
+| P2-04 | Przyjęto parametr żyromagnetyczny Py z publikacji, z zastrzeżeniem omówionym w C04. |
+| P2-05 | Skala automatycznego pola uwzględnia $\lvert J_1\rvert+2\lvert J_2\rvert$ także dla stałego sprzężenia, w planerze i API. |
+| P2-06 | Przedział uwzględnia niepewność grubości węzłów i zapytania. C03 publikuje obwiednię i informację o przycięciu do dziedziny. |
+| P2-07 | FDM całkuje dokładnie mapy stałe kawałkami. Planer blokuje przewodzącą przekładkę w nieobsługiwanej części domeny transportu tunelowego. Oddzielny solver transportu spinowego zachowuje swój zakres. |
+| P2-08 | Test C03 kontroluje znak lokalnej odpowiedzi na krótki krok LLG. C04 zachowuje informacje o faktycznej realizacji GPU również dla poszczególnych kątów. |
+| P2-09 | Rozdzielono znak nominalny, znaki rozstrzygnięte po obu stronach, pokrycie punktu i przecięcie przedziałów. Obowiązuje odstęp kalibracji od odłożonego bloku. |
+| P2-10 | Liczymy końcowe podsumowanie zewnętrznego testu Rust i sprawdzamy błędy podprocesu. Historyczne 81 obejmowało jeden powtórzony test, czyli 80 różnych testów, w tym 4 C04. W Pythonie pełny rekord tworzy `to_coupling()`. Zachowano dotychczasowe `to_ir()` ze względu na zgodność. |
+| P3-01 | Obowiązkowy runtime, zapis stałej przekładki B i odczyt lokalnego $M_s$ w jądrze IEC są jawne. Bufor materiału jest typu FP64 również przy spinach FP32. Nie rozszerza to kwalifikacji przestrzennych materiałów na FP32. |
+
+**Siatki Tet4.** Dla sześcianu podzielonego na sześć czworościanów Kuhna
+test `tet4_kuhn_trace_conserves_both_halves_despite_unequal_nodal_loads`
+wyznacza $(A_a/V_a)h$ od $4/3$ do $4$. Obie całki objętościowe odtwarzają
+po połowie energię powierzchni. Nierówność jest konsekwencją dyskretnego
+rzutowania obciążenia brzegowego na skupioną masę. Ujednolicenie współczynników
+węzłowych zmieniłoby pochodną energii. Dlatego nie wprowadziliśmy ogólnego
+zakazu Tet4. Dla gładkiej warstwy porównujemy całki i zbieżność po zagęszczeniu.
+Gdy istotne jest lokalne maksimum momentu, należy sprawdzić wrażliwość na
+triangulację i porównać wynik z siatką warstwową. Próby C04 używają Prism6.
+
+**Pozostałe uwagi P3.** W C03 próbki są indeksowane względem kolejności
+węzłów ściany minus. Dopasowanie permutuje węzły po drugiej stronie.
+Powtórne przestawienie sześciu próbek zmieniałoby całkę. W sprawdzonej wersji
+`referencje.py` ma końce wierszy LF. W jądrze wielowarstwowym FDM nie ma
+wskazanego bloku `interactions_extension->iec_pairs`.

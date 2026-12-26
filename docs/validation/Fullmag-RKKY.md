@@ -3,6 +3,12 @@
 **Raport techniczny i plan wdrożenia • 25.12.2026 • wersja 1.0**
 Zakres obejmuje statykę i dynamikę deterministyczną dwóch ferromagnetyków (FM) rozdzielonych niemagnetyczną warstwą (NM). IEC oznacza wymianę międzywarstwową. RKKY jest jednym z mikroskopowych mechanizmów IEC w metalach. Dokument jest załącznikiem do noty `docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md`. Nie zmienia statusu kwalifikacji ani publicznego API.
 
+[Przegląd wdrożenia A–C04](rkky/README.md#weryfikacja-uwag-z-przeglądu-rkky)
+i [mapa aktualnych źródeł](rkky/review-source-map.json) uzupełniają pierwotny
+plan poniżej. C04 v2 rozdziela testy operatora, odtworzenie odpowiedzi filmu
+i kryteria dopuszczenia parametrów materiałowych. Stan implementacji oraz
+ograniczenia poszczególnych ścieżek podaje [raport weryfikacji](rkky/README.md).
+
 > **Stan wdrożenia po audycie.** [Wyniki A i B oraz etapu C dla jednorodnej i przestrzennie zmiennej grubości Ru](rkky/README.md) i [tabela Py/Ru/Py w SI](rkky/ru-py-2007.json) uzupełniają ten plan. Statusy w pierwotnych tabelach dotyczą rewizji audytowanej. Etap C03 rozszerza statyczną wymianę o mapę grubości. [Etap C04](rkky/README.md#etap-c04-walidacja-na-odłożonych-grubościach) sprawdza trzy serie po odłożeniu grubości oraz odczyty pętli i modów Py/Ru/Py. Brakuje danych z pełnymi niepewnościami do kwalifikacji materiałowej.
 
 (problem-statement)=

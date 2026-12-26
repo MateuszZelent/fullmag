@@ -929,5 +929,14 @@ fn rkky_ab_cuda_numerical_qualification() {
 
 fn rkky_refresh(_: &mut ProblemIR) {}
 
+fn rkky_refine(p: &mut ProblemIR, t: f64, _gap: f64, nz: u32) {
+    let hints = p.backend_policy.discretization_hints.as_mut().unwrap().fdm.as_mut().unwrap();
+    hints.cell[2] = t / f64::from(nz);
+    hints.default_cell = Some(hints.cell);
+    for grid in hints.per_magnet.as_mut().unwrap().values_mut() {
+        grid.cell = hints.cell;
+    }
+}
+
 #[path = "rkky_ab/fdm_physics.rs"]
 mod fdm_physics;

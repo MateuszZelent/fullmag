@@ -88,16 +88,17 @@ def main():
         )
     for name, color, ls in [("fdm", NAVY, "-"), ("fem", TEAL, "--")]:
         lane = r["lanes"][name + "-cpu"]
-        rows = {v["h_Oe"]: v["predicted"] for v in lane["loop"]}
-        for sign in (-1, 1):
-            segment = sorted(h for h in rows if h * sign > 0)
+        for branch in ["decreasing_H", "increasing_H"]:
+            rows = {v["h_Oe"]: v["predicted"] for v in lane["loop"] if v["branch"] == branch}
+            rows[0.0] = lane["zero_field"][branch]
+            segment = sorted(rows)
             b.plot(
                 segment,
                 [rows[h] for h in segment],
                 ls,
                 color=color,
                 lw=1.6,
-                label=name.upper() if sign == 1 else None,
+                label=name.upper() if branch == "decreasing_H" else None,
             )
     b.set_ylim(-1.14, 1.14)
     b.legend(loc="upper left")

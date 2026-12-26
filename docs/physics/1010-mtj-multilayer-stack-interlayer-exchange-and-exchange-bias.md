@@ -246,7 +246,12 @@ E = -\sum_{p,q} A_p w_q [J_1(d_{pq})c_{pq}+J_2(d_{pq})c_{pq}^2],\quad
 c_{pq}=\mathbf m^-_{pq}\cdot\mathbf m^+_{pq}.
 ```
 
-FDM samples each active overlap rectangle at its centre with unit weight.
+For a piecewise-constant map, FDM intersects the overlap rectangle with
+each covered bin and averages $J_1$ and $J_2$ separately with weights
+$A_{\mathrm{bin}\cap p}/A_p$. This integrates an off-centre jump exactly
+for cellwise constant spins. Averaging thickness before lookup would
+change the result across a table knot. For bilinear thickness FDM uses
+the midpoint rule on each overlap rectangle.
 FEM uses six points of the degree-four [Dunavant rule](https://doi.org/10.1002/nme.1620210612)
 per certified triangle pair. At the same barycentric coordinates on each
 trace, project the midpoint of the two corresponding points into XY.
@@ -266,6 +271,24 @@ Ni81Fe19(30 nm)/Ru/Ni81Fe19(30 nm) series in
 Its sign convention agrees with §2.1. Do not transfer a fitted series
 between different stacks, temperatures or preparation conditions.
 
+
+**Minimization and checks on the material model.** Include the surface
+energy once in both endpoints of a direct minimizer step. Changes to the
+interface invalidate a reused evaluation. Reject magnetization-dependent
+nonconservative voltage or transport torques. For FEM PG-BB, CPU and CUDA
+bound the angle of the *actual* descent direction $\mathbf p$ on free nodes.
+With $s=\max_i|\mathbf p_i|/|\mathbf m_i|$,
+$b=\max_i(0,-\mathbf m_i\cdot\mathbf p_i/|\mathbf m_i|^2)$ and
+$u=\tan(0.25\,\mathrm{rad})$ rounded conservatively, require
+$\alpha(s+ub)\le u$ before backtracking, also after preconditioning.
+
+Vanishing torque alone does not establish a minimum. In a planar layer
+model the interface contributes $J_1\cos\Delta+2J_2\cos(2\Delta)$ to
+the curvature in relative angle $\Delta$. A common rotation leaves that
+angle fixed and can expose a saddle at zero field. A projected transverse
+response at one time step checks the local operator. A resonance spectrum
+requires a dynamical or eigenmode calculation with the stated thickness
+resolution and field model.
 
 **Constant IEC and a physical nonmagnetic spacer (RKKY A/B).** Both modes use
 the same signed areal constants and the energy and variational fields of §2.
