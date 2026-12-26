@@ -82,13 +82,6 @@ __global__ void abm3_corrector_fp32_kernel(
     out_x[idx] = px * inv; out_y[idx] = py * inv; out_z[idx] = pz * inv;
 }
 
-static void abm3_copy_m_to_tmp_async_fp32(Context &ctx, size_t bytes) {
-    const cudaStream_t stream = context_orchestration_stream(ctx);
-    cudaMemcpyAsync(ctx.tmp.x, ctx.m.x, bytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(ctx.tmp.y, ctx.m.y, bytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(ctx.tmp.z, ctx.m.z, bytes, cudaMemcpyDeviceToDevice, stream);
-}
-
 static void abm3_rotate_history_swap_fp32(Context &ctx) {
     // Zero-copy pointer rotation across identically allocated device fields:
     //   abm_f_n2 <- abm_f_n1 <- abm_f_n <- k1 (accepted endpoint RHS)
@@ -168,20 +161,18 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     const double step_start_time = ctx.current_time;
     launch_project_frozen_fp32(ctx, nullptr);
 
-    if (ctx.abm_last_dt > 0.0 && fabs(dt - ctx.abm_last_dt) / ctx.abm_last_dt > 0.1) {
-        ctx.abm_startup = 0;
+    if (context_abm3_step_size_changed(ctx.abm_last_dt, dt)) {
+        context_invalidate_abm3_history(ctx);
     }
 
     if (ctx.abm_startup < 3) {
-        size_t bytes = ctx.cell_count * sizeof(float);
-        abm3_copy_m_to_tmp_async_fp32(ctx, bytes);
 
         if (!compute_abm3_rhs_fp32(
                 ctx, ctx.k1, n, grid, gamma_bar_f, alpha_f,
                 step_start_time)) return;
 
         heun_predictor_fp32_kernel<<<grid, 256>>>(
-            static_cast<const float*>(ctx.tmp.x), static_cast<const float*>(ctx.tmp.y), static_cast<const float*>(ctx.tmp.z),
+            static_cast<const float*>(ctx.gpu_transport_pre_step_m.x), static_cast<const float*>(ctx.gpu_transport_pre_step_m.y), static_cast<const float*>(ctx.gpu_transport_pre_step_m.z),
             static_cast<const float*>(ctx.k1.x), static_cast<const float*>(ctx.k1.y), static_cast<const float*>(ctx.k1.z),
             static_cast<float*>(ctx.m.x), static_cast<float*>(ctx.m.y), static_cast<float*>(ctx.m.z),
             n, dt_f);
@@ -194,7 +185,7 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         heun_corrector_fp32_kernel<<<grid, 256>>>(
             static_cast<float*>(ctx.m.x), static_cast<float*>(ctx.m.y), static_cast<float*>(ctx.m.z),
-            static_cast<const float*>(ctx.tmp.x), static_cast<const float*>(ctx.tmp.y), static_cast<const float*>(ctx.tmp.z),
+            static_cast<const float*>(ctx.gpu_transport_pre_step_m.x), static_cast<const float*>(ctx.gpu_transport_pre_step_m.y), static_cast<const float*>(ctx.gpu_transport_pre_step_m.z),
             static_cast<const float*>(ctx.k1.x), static_cast<const float*>(ctx.k1.y), static_cast<const float*>(ctx.k1.z),
             static_cast<const float*>(ctx.h_ex.x), static_cast<const float*>(ctx.h_ex.y), static_cast<const float*>(ctx.h_ex.z),
             n, 0.5f * dt_f);
@@ -215,11 +206,9 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         return;
     }
 
-    size_t bytes = ctx.cell_count * sizeof(float);
-    abm3_copy_m_to_tmp_async_fp32(ctx, bytes);
 
     abm3_predictor_fp32_kernel<<<grid, 256>>>(
-        static_cast<const float*>(ctx.m.x), static_cast<const float*>(ctx.m.y), static_cast<const float*>(ctx.m.z),
+        static_cast<const float*>(ctx.gpu_transport_pre_step_m.x), static_cast<const float*>(ctx.gpu_transport_pre_step_m.y), static_cast<const float*>(ctx.gpu_transport_pre_step_m.z),
         static_cast<const float*>(ctx.abm_f_n.x), static_cast<const float*>(ctx.abm_f_n.y), static_cast<const float*>(ctx.abm_f_n.z),
         static_cast<const float*>(ctx.abm_f_n1.x), static_cast<const float*>(ctx.abm_f_n1.y), static_cast<const float*>(ctx.abm_f_n1.z),
         static_cast<const float*>(ctx.abm_f_n2.x), static_cast<const float*>(ctx.abm_f_n2.y), static_cast<const float*>(ctx.abm_f_n2.z),
@@ -233,7 +222,7 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             context_step_end_time(ctx, step_start_time, dt))) return;
 
     abm3_corrector_fp32_kernel<<<grid, 256>>>(
-        static_cast<const float*>(ctx.tmp.x), static_cast<const float*>(ctx.tmp.y), static_cast<const float*>(ctx.tmp.z),
+        static_cast<const float*>(ctx.gpu_transport_pre_step_m.x), static_cast<const float*>(ctx.gpu_transport_pre_step_m.y), static_cast<const float*>(ctx.gpu_transport_pre_step_m.z),
         static_cast<const float*>(ctx.k1.x), static_cast<const float*>(ctx.k1.y), static_cast<const float*>(ctx.k1.z),
         static_cast<const float*>(ctx.abm_f_n.x), static_cast<const float*>(ctx.abm_f_n.y), static_cast<const float*>(ctx.abm_f_n.z),
         static_cast<const float*>(ctx.abm_f_n1.x), static_cast<const float*>(ctx.abm_f_n1.y), static_cast<const float*>(ctx.abm_f_n1.z),

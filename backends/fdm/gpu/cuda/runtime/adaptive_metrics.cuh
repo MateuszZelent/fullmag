@@ -1,5 +1,7 @@
 #pragma once
 
+#include "adaptive_candidate.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -19,7 +21,8 @@ __device__ __forceinline__ AdaptiveLocalMetrics adaptive_local_metrics(
     Scalar m0z,
     Scalar m1x,
     Scalar m1y,
-    Scalar m1z)
+    Scalar m1z,
+    double raw_norm)
 {
     const double x0 = static_cast<double>(m0x);
     const double y0 = static_cast<double>(m0y);
@@ -29,14 +32,15 @@ __device__ __forceinline__ AdaptiveLocalMetrics adaptive_local_metrics(
     const double z1 = static_cast<double>(m1z);
     const double norm0 = sqrt(x0 * x0 + y0 * y0 + z0 * z0);
     const double norm1 = sqrt(x1 * x1 + y1 * y1 + z1 * z1);
-    if (!isfinite(norm0) || !isfinite(norm1) || !(norm0 > 0.0) ||
+    if (!isfinite(norm0) || !isfinite(norm1) || !isfinite(raw_norm) ||
+        !(raw_norm > 0.0) || !(norm0 > 0.0) ||
         !(norm1 > 0.0)) {
         return {CUDART_INF, CUDART_INF};
     }
     const double cosine = fmin(
         1.0,
         fmax(-1.0, (x0 * x1 + y0 * y1 + z0 * z1) / (norm0 * norm1)));
-    return {fabs(norm1 - 1.0), acos(cosine)};
+    return {fabs(raw_norm - 1.0), acos(cosine)};
 }
 
 template <int BlockSize>

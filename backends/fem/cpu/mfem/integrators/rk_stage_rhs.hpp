@@ -9,6 +9,14 @@ namespace fullmag::fem {
 struct Context;
 struct PhaseTimings;
 struct StepperWorkspace;
+struct SttWorkspace;
+
+// Compose the same constrained RHS for a stage or a current-state snapshot.
+// Transport sources must already be materialized for the requested state.
+void compose_rk_rhs_from_fields(
+    Context &ctx, const std::vector<double> &m_state,
+    const std::vector<double> &h_eff, double evaluation_time_s,
+    SttWorkspace &stt_workspace, std::vector<double> &out_k, double &max_rhs);
 
 /*
  * Evaluate one explicit Runge-Kutta RHS stage for the native FEM LLG solver.
@@ -33,7 +41,7 @@ bool evaluate_rk_stage_rhs(
     double *out_exchange_energy,
     double *out_demag_energy,
     PhaseTimings *timings,
-    std::string &error);
+    std::string &error, bool incoming = false);
 #endif
 
 } // namespace fullmag::fem

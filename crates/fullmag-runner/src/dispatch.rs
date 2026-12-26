@@ -5262,8 +5262,13 @@ mod tests {
         let expected_current_source_id = plan.spin_transport_plans[0].current_source_id.clone();
         let executed = execute_fdm(FdmEngine::CudaFdm, &plan, 1.0e-13, &[], None, None)
             .expect("public GPU M1 plan must execute solved charge/spin torque in LLG");
-        assert_eq!(executed.result.steps.len(), 1);
-        assert_eq!(executed.result.steps[0].step, 1);
+        // The default scalar trace includes the initial state and the terminal
+        // state. Exactly one interval is accepted between these records.
+        assert_eq!(executed.result.steps.len(), 2);
+        let origin = &executed.result.steps[0];
+        let terminal = &executed.result.steps[1];
+        assert_eq!((origin.step, origin.time), (0, 0.0));
+        assert_eq!((terminal.step, terminal.time, terminal.dt), (1, 1.0e-13, 1.0e-13));
         assert_eq!(executed.provenance.execution_engine, "cuda_fdm");
         assert_eq!(executed.provenance.transport_modules.len(), 1);
         let transport = &executed.provenance.transport_modules[0];

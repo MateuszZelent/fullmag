@@ -10,8 +10,10 @@
 #include "context.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
 #include "cpu/mfem/interactions/stt.hpp"
+#include "cpu/mfem/interactions/transport_stage.hpp"
+#include "cpu/mfem/transport/tier2_spin_transport.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
-#include "cpu/mfem/integrators/llg_rhs.hpp"
+#include "cpu/mfem/integrators/rk_stage_rhs.hpp"
 #include "cpu/mfem/interactions/demag_poisson.hpp"
 #include "cpu/mfem/runtime/interrupt.hpp"
 #include "cpu/mfem/runtime/state_io.hpp"
@@ -45,6 +47,25 @@ bool strict_gpu_snapshot_path(const fullmag::fem::Context &ctx)
 {
     return ctx.gpu_state.device.lifecycle.allocated;
 }
+
+// Diagnostic calculations may update their scratch state even when they fail.
+template <typename State>
+class ScopedSnapshotState {
+public:
+    ScopedSnapshotState(State &slot, State replacement)
+        : slot_(slot), saved_(std::move(slot))
+    {
+        slot_ = std::move(replacement);
+    }
+
+    ~ScopedSnapshotState() { slot_ = std::move(saved_); }
+    ScopedSnapshotState(const ScopedSnapshotState &) = delete;
+    ScopedSnapshotState &operator=(const ScopedSnapshotState &) = delete;
+
+private:
+    State &slot_;
+    State saved_;
+};
 
 class ScopedFreshDemagInitialGuessIntent {
 public:
@@ -255,6 +276,33 @@ bool context_snapshot_stats_mfem(
         return false;
     }
 
+    // A normal stage callback may update external history. Only the explicitly
+    // read-only evaluator may be used for a diagnostic observation.
+    if (ctx.stage_transport.has_stage_callback &&
+        ctx.stage_transport.snapshot_callback.evaluate == nullptr) {
+        error = "FEM snapshot requires a read-only stage transport evaluator";
+        return false;
+    }
+    const bool has_stage_transport = ctx.stage_transport.has_stage_callback;
+    TransportStageRuntimeState snapshot_transport;
+    if (has_stage_transport) {
+        snapshot_transport.has_stage_callback = true;
+        snapshot_transport.stage_callback = ctx.stage_transport.snapshot_callback;
+    }
+    ScopedSnapshotState<TransportStageRuntimeState> transport_scope(
+        ctx.stage_transport, std::move(snapshot_transport));
+
+    Tier2SpinTransportRuntimeState snapshot_tier2;
+    if (ctx.tier2_spin_transport.enabled &&
+        !clone_tier2_spin_transport_for_snapshot(ctx.tier2_spin_transport, snapshot_tier2, error)) {
+        return false;
+    }
+    ScopedSnapshotState<Tier2SpinTransportRuntimeState> tier2_scope(
+        ctx.tier2_spin_transport, std::move(snapshot_tier2));
+    if (!evaluate_tier2_spin_transport_stage(ctx, ctx.state.m_xyz, ctx.state.current_time, 0u, error)) {
+        return false;
+    }
+
     std::vector<double> h_ex_current;
     std::vector<double> h_demag_current;
     std::vector<double> h_eff_current;
@@ -283,30 +331,19 @@ bool context_snapshot_stats_mfem(
     ctx.effective_field.h_xyz = std::move(h_eff_current);
     ctx.exchange.mfem.ready = true;
 
+    if (has_stage_transport && !materialize_transport_stage_rhs(
+            ctx, ctx.state.m_xyz, ctx.state.current_time, 0u, error)) {
+        return false;
+    }
+
     std::vector<double> rhs_current;
     double max_rhs_current = 0.0;
     {
         ScopedPhaseTimer timer(&timings.rhs_wall_time_ns);
-        llg_rhs_aos(
-            ctx.state.m_xyz,
-            ctx.effective_field.h_xyz,
-            ctx.material_fields.material.gyromagnetic_ratio,
-            ctx.material_fields.material.damping,
-            ctx.material_fields.alpha_field.empty() ? nullptr : &ctx.material_fields.alpha_field,
-            ctx.base_plan.precession_enabled,
-            rhs_current,
-            max_rhs_current,
-            &ctx.mesh.magnetic_node_mask);
-        add_stt_rhs_aos(ctx, ctx.state.m_xyz, rhs_current, max_rhs_current);
-        add_sot_rhs_aos(
-            ctx,
-            ctx.state.m_xyz,
-            rhs_current,
-            max_rhs_current,
-            ctx.state.current_time,
-            ctx.zeeman.stage_start_time_s);
-        zero_non_magnetic_nodes_aos(rhs_current, ctx.mesh.magnetic_node_mask);
-        max_rhs_current = max_norm_aos_masked(rhs_current, ctx.mesh.magnetic_node_mask);
+        SttWorkspace stt_workspace;
+        prepare_stt_workspace(stt_workspace, ctx.state.m_xyz.size(), ctx.state.m_xyz.size() / 3u);
+        compose_rk_rhs_from_fields(ctx, ctx.state.m_xyz, ctx.effective_field.h_xyz,
+            ctx.state.current_time, stt_workspace, rhs_current, max_rhs_current);
     }
 
     stats.step = ctx.state.step_count;

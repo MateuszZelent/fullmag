@@ -13,6 +13,7 @@
 #include "gpu/cuda/interactions/thermal/thermal_kernels.hpp"
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -392,6 +393,64 @@ void seeded_replay_is_deterministic_for_same_time_and_dt() {
         "fixed Brown seed replay keeps the same sigma diagnostic");
 }
 
+void seeded_stream_separates_seed_and_interval_roles() {
+    std::vector<std::vector<double>> draws;
+    for (uint64_t seed = 1; seed <= 100; ++seed) {
+        for (uint64_t interval = 1; interval <= 100; ++interval) {
+            fullmag::fem::Context ctx;
+            configure_thermal_context(ctx);
+            ctx.thermal_brown.seed = seed;
+            ctx.state.step_count = interval;
+            fullmag::fem::refresh_thermal_brown_field(ctx);
+            draws.push_back(ctx.thermal_brown.xi_xyz);
+        }
+    }
+    std::sort(draws.begin(), draws.end());
+    check(std::adjacent_find(draws.begin(), draws.end()) == draws.end(),
+          "seed and interval pairs must not repeat raw draws in the 100x100 grid");
+
+    fullmag::fem::Context first, replay;
+    configure_thermal_context(first);
+    configure_thermal_context(replay);
+    first.thermal_brown.seed = replay.thermal_brown.seed = 17;
+    first.state.step_count = replay.state.step_count = 23;
+    fullmag::fem::refresh_thermal_brown_field(first);
+    fullmag::fem::refresh_thermal_brown_field(replay);
+    check(first.thermal_brown.xi_xyz == replay.thermal_brown.xi_xyz,
+          "identical seed and interval must replay");
+}
+
+void seeded_streams_have_low_cross_correlation_and_continue() {
+    fullmag::fem::Context a, b;
+    configure_thermal_context(a);
+    configure_thermal_context(b);
+    a.thermal_brown.seed = 13;
+    b.thermal_brown.seed = 29;
+    double aa = 0.0, bb = 0.0, ab = 0.0;
+    for (uint64_t interval = 0; interval < 4096; ++interval) {
+        a.state.step_count = b.state.step_count = interval;
+        fullmag::fem::refresh_thermal_brown_field(a);
+        fullmag::fem::refresh_thermal_brown_field(b);
+        const double x = a.thermal_brown.xi_xyz[0];
+        const double y = b.thermal_brown.xi_xyz[0];
+        aa += x * x;
+        bb += y * y;
+        ab += x * y;
+    }
+    check(std::abs(ab / std::sqrt(aa * bb)) < 0.08, "distinct seeds have low raw-draw correlation");
+
+    fullmag::fem::Context continued, whole;
+    configure_thermal_context(continued);
+    configure_thermal_context(whole);
+    continued.thermal_brown.interval_offset = 100;
+    continued.state.step_count = 3;
+    whole.state.step_count = 103;
+    fullmag::fem::refresh_thermal_brown_field(continued);
+    fullmag::fem::refresh_thermal_brown_field(whole);
+    check(continued.thermal_brown.xi_xyz == whole.thermal_brown.xi_xyz,
+          "continued stage uses the next global thermal interval");
+}
+
 void retry_reuses_raw_normal_and_rescales_thermal_field() {
     fullmag::fem::Context ctx;
     configure_thermal_context(ctx);
@@ -609,6 +668,24 @@ double recover_node_sigma(const fullmag::fem::Context &ctx, size_t node) {
     return 0.0;
 }
 
+void thermal_moments_are_reused_and_invalidated() {
+    fullmag::fem::Context ctx;
+    setup_two_tet_dg0_context(ctx, true, 7.0e5, 1.1e6);
+    fullmag::fem::initialize_thermal_brown_field(ctx);
+    fullmag::fem::refresh_thermal_brown_field(ctx);
+    const auto first = ctx.thermal_brown.h_xyz;
+    check(ctx.thermal_brown.moment_assembly_count == 1, "first thermal moment assembly");
+    ++ctx.state.step_count;
+    fullmag::fem::refresh_thermal_brown_field(ctx);
+    check(ctx.thermal_brown.moment_assembly_count == 1, "unchanged material reuses thermal moments");
+    ctx.material_fields.Ms_element_field[0] *= 2.0;
+    fullmag::fem::invalidate_thermal_brown_moments(ctx);
+    --ctx.state.step_count;
+    fullmag::fem::refresh_thermal_brown_field(ctx);
+    check(ctx.thermal_brown.moment_assembly_count == 2, "changed material reassembles moments");
+    check(ctx.thermal_brown.h_xyz != first, "changed Ms changes field scale");
+}
+
 void dg0_thermal_uses_variational_ms_weighted_nodal_mass_without_nonmagnetic_dilution() {
     const double l = 1.0e-8;
     const double tet_vol = (l * l * l) / 6.0;
@@ -808,11 +885,14 @@ int main() {
     sigma_formula_matches_brown_field_contract();
     refresh_uses_per_node_sigma_mask_and_cache();
     seeded_replay_is_deterministic_for_same_time_and_dt();
+    seeded_stream_separates_seed_and_interval_roles();
+    seeded_streams_have_low_cross_correlation_and_continue();
     retry_reuses_raw_normal_and_rescales_thermal_field();
     sampled_variance_scales_with_accepted_dt();
     disabled_or_invalid_state_clears_thermal_field();
     thermal_field_adds_to_effective_field();
     thermal_plan_import_sets_temperature_seed_and_initializes_buffer();
+    thermal_moments_are_reused_and_invalidated();
     dg0_thermal_uses_variational_ms_weighted_nodal_mass_without_nonmagnetic_dilution();
 #if FULLMAG_HAS_CUDA_RUNTIME
     gpu_thermal_kernel_matches_brown_variance_replay_mask_and_dg0_moment();

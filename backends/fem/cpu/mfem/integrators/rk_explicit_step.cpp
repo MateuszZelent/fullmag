@@ -9,6 +9,7 @@
 #include "cpu/mfem/integrators/rk_explicit_step.hpp"
 
 #include "context.hpp"
+#include "core/fem_rk_stage_time.hpp"
 #include "cpu/mfem/interactions/demag_poisson.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
 #include "cpu/mfem/interactions/oersted.hpp"
@@ -56,8 +57,17 @@ void apply_phase_timings(
     stats.snapshot_wall_time_ns = timings.snapshot_wall_time_ns;
 }
 
+bool rk_has_pulse_drive(const fullmag::fem::Context &ctx)
+{
+    return std::any_of(ctx.zeeman.regional_drives.begin(), ctx.zeeman.regional_drives.end(),
+        [](const auto &drive) { return drive.waveform.kind == FULLMAG_FEM_TIME_PULSE; });
+}
+
 bool rk_rhs_allows_fsal_reuse(const fullmag::fem::Context &ctx)
 {
+    // The incoming derivative at a pulse edge differs from the next step's
+    // outgoing derivative even when the magnetization and time are identical.
+    if (rk_has_pulse_drive(ctx)) return false;
     if (ctx.thermal_brown.temperature > 0.0) {
         return false;
     }
@@ -456,7 +466,7 @@ bool context_step_explicit_rk_mfem(
             if (!evaluate_rk_stage_rhs(
                                        ctx,
                                        ws.m_stage,
-                                       ctx.state.current_time + tab.c[s] * dt,
+                                       rk_stage_time(ctx, dt, tab.c[s]),
                                        stage_identity(target_step, attempt_identity, static_cast<uint64_t>(s)),
                                        ws,
                                        ws.k[s],
@@ -464,7 +474,8 @@ bool context_step_explicit_rk_mfem(
                                        stage_exchange_energy,
                                        stage_demag_energy,
                                        &timings,
-                                       error)) {
+                                       error,
+                                       rk_incoming_stage(ctx, dt, tab.c[s]))) {
                 if (ctx.interrupt.step_interrupted) {
                     ws.fsal_valid = false;
                     return true;
@@ -522,7 +533,10 @@ bool context_step_explicit_rk_mfem(
                 frozen_node_mask,
                 ctx.adaptive_dt.atol,
                 ctx.adaptive_dt.rtol,
-                &norm_metrics);
+                &norm_metrics,
+                &ctx.material_fields.Ms_field,
+                ctx.material_fields.material.saturation_magnetisation,
+                ctx.material_fields.allow_zero_ms);
             if (!compute_adaptive_attempt_guard_metric(
                     ctx.adaptive_dt,
                     err_norm,
@@ -569,7 +583,7 @@ bool context_step_explicit_rk_mfem(
                 tab.order_est,
             });
             auto &attempt_record = ctx.stepper.attempt_trace.records.back();
-            attempt_record.error_norm_type = 2u; // mass_weighted_rms
+            attempt_record.error_norm_type = FULLMAG_FEM_SOLVER_ERROR_NORM_MAX;
             attempt_record.active_node_count = norm_metrics.active_node_count;
             attempt_record.active_measure = norm_metrics.active_measure;
             attempt_record.normalization_denominator =
@@ -716,7 +730,7 @@ bool context_step_explicit_rk_mfem(
                 if (!evaluate_rk_stage_rhs(
                         ctx,
                         ws.m_candidate,
-                        ctx.state.current_time + dt,
+                        rk_stage_time(ctx, dt),
                         stage_identity(target_step, attempt_identity, 0x200u),
                         ws,
                         k_cand_aos,
@@ -743,7 +757,7 @@ bool context_step_explicit_rk_mfem(
 
             ElastodynamicsStepDiagnostics mech_diag{};
             if (!rt.dynamic_stepper.advance_step(
-                    ctx.state.current_time + dt,
+                    rk_stage_time(ctx, dt),
                     dt,
                     m_cand_soa.data(),
                     n_nodes,
@@ -797,9 +811,10 @@ bool context_step_explicit_rk_mfem(
                             ctx.frozen_spins.project_onto_reference(ws.m_stage);
                         }
                         if (!evaluate_rk_stage_rhs(
-                                ctx, ws.m_stage, ctx.state.current_time + tab.c[s] * dt,
+                                ctx, ws.m_stage, rk_stage_time(ctx, dt, tab.c[s]),
                                 stage_identity(target_step, attempt_identity, 0x100u + static_cast<uint64_t>(s)),
-                                ws, ws.k[s], nullptr, nullptr, nullptr, &timings, error)) {
+                                ws, ws.k[s], nullptr, nullptr, nullptr, &timings, error,
+                                rk_incoming_stage(ctx, dt, tab.c[s]))) {
                             ws.fsal_valid = false;
                             if (ctx.interrupt.step_interrupted) {
                                 return true;
@@ -854,7 +869,7 @@ bool context_step_explicit_rk_mfem(
                     rec.demag_linear_residual = ctx.poisson_demag.last_residual;
                     rec.rhs_evaluations = total_rhs - rhs_before_attempt;
                     if (final_norm_metrics != nullptr) {
-                        rec.error_norm_type = 2u; // mass_weighted_rms
+                        rec.error_norm_type = FULLMAG_FEM_SOLVER_ERROR_NORM_MAX;
                         rec.active_node_count = final_norm_metrics->active_node_count;
                         rec.active_measure = final_norm_metrics->active_measure;
                         rec.normalization_denominator =
@@ -886,7 +901,10 @@ bool context_step_explicit_rk_mfem(
                         frozen_node_mask,
                         ctx.adaptive_dt.atol,
                         ctx.adaptive_dt.rtol,
-                        &dc_norm_metrics);
+                        &dc_norm_metrics,
+                        &ctx.material_fields.Ms_field,
+                        ctx.material_fields.material.saturation_magnetisation,
+                        ctx.material_fields.allow_zero_ms);
                     AdaptiveAttemptGuardMetrics dc_guard{};
                     double dc_acceptance = 0.0;
                     if (!compute_adaptive_attempt_guard_metric(
@@ -1026,7 +1044,7 @@ bool context_step_explicit_rk_mfem(
                         if (!evaluate_rk_stage_rhs(
                                 ctx,
                                 ws.m_candidate,
-                                ctx.state.current_time + dt,
+                                rk_stage_time(ctx, dt),
                                 stage_identity(target_step, attempt_identity, 0x300u),
                                 ws,
                                 k_cand_aos,
@@ -1050,7 +1068,7 @@ bool context_step_explicit_rk_mfem(
                         }
                     }
                     if (!rt.dynamic_stepper.advance_step(
-                            ctx.state.current_time + dt,
+                            rk_stage_time(ctx, dt),
                             dt,
                             m_cand_soa.data(),
                             n_nodes,
@@ -1123,7 +1141,7 @@ bool context_step_explicit_rk_mfem(
             // deterministically reusable as long as the state m matches the
             // last-stage sample.  A zero revision is the legacy unknown
             // sentinel requiring a full refresh.
-            validity.dynamic_sources = validity.time &&
+            validity.dynamic_sources = validity.time && !rk_has_pulse_drive(ctx) &&
                 (!ctx.oersted.has_stage_callback ||
                  ctx.oersted.stage_source_state_revision != 0);
             validity.transport = validity.time &&
@@ -1176,7 +1194,7 @@ bool context_step_explicit_rk_mfem(
         if (!evaluate_tunnel_transport_stage(
                 ctx,
                 ws.m_candidate,
-                ctx.state.current_time + dt,
+                rk_stage_time(ctx, dt),
                 stage_identity(target_step, attempt_identity, 0xffffu),
                 error)) {
             if (ctx.interrupt.step_interrupted) {
@@ -1188,7 +1206,7 @@ bool context_step_explicit_rk_mfem(
         if (!evaluate_tier2_spin_transport_stage(
                 ctx,
                 ws.m_candidate,
-                ctx.state.current_time + dt,
+                rk_stage_time(ctx, dt),
                 stage_identity(target_step, attempt_identity, 0xffffu),
                 error)) {
             if (ctx.interrupt.step_interrupted) {
@@ -1200,7 +1218,7 @@ bool context_step_explicit_rk_mfem(
         if (!compute_effective_fields_for_magnetization(
                 ctx,
                 ws.m_candidate,
-                ctx.state.current_time + dt,
+                rk_stage_time(ctx, dt),
                 ws.h_ex_tmp,
                 ws.h_demag_tmp,
                 ws.h_eff_tmp,
@@ -1244,7 +1262,7 @@ bool context_step_explicit_rk_mfem(
         ctx.frozen_spins.project_onto_reference(ctx.state.m_xyz);
     }
     commit_tunnel_transport_accepted_step(ctx, ctx.state.current_time, dt);
-    ctx.state.current_time += dt;
+    ctx.state.current_time = rk_stage_time(ctx, dt);
     ctx.state.step_count += 1;
     ctx.exchange.mfem.ready = true;
 
@@ -1263,28 +1281,8 @@ bool context_step_explicit_rk_mfem(
             return false;
         }
         ScopedPhaseTimer timer(&timings.rhs_wall_time_ns);
-        llg_rhs_aos(ctx.state.m_xyz, ctx.effective_field.h_xyz,
-                    ctx.material_fields.material.gyromagnetic_ratio, ctx.material_fields.material.damping,
-                    ctx.material_fields.alpha_field.empty() ? nullptr : &ctx.material_fields.alpha_field,
-                    ctx.base_plan.precession_enabled,
-                    ws.k[0], max_rhs_final, &ctx.mesh.magnetic_node_mask);
-        add_stt_rhs_aos(ctx, ctx.state.m_xyz, ws.k[0], max_rhs_final, ws.stt);
-        add_sot_rhs_aos(
-            ctx,
-            ctx.state.m_xyz,
-            ws.k[0],
-            max_rhs_final,
-            ctx.state.current_time,
-            ctx.zeeman.stage_start_time_s);
-        add_transport_stage_rhs(ctx, ctx.state.m_xyz, ws.k[0], max_rhs_final);
-        add_cpu_barnett_direct_torque_aos(ctx, ctx.state.m_xyz, ws.k[0], max_rhs_final);
-        add_interface_stt_rhs_aos(ctx, ctx.tunnel_transport.stt, ctx.state.m_xyz, ws.k[0], max_rhs_final);
-        add_tier2_spin_transport_rhs_aos(ctx, ctx.state.m_xyz, ws.k[0], max_rhs_final);
-        zero_non_magnetic_nodes_aos(ws.k[0], ctx.mesh.magnetic_node_mask);
-        if (ctx.frozen_spins.enabled()) {
-            ctx.frozen_spins.zero_frozen_rhs(ws.k[0]);
-        }
-        max_rhs_final = max_norm_aos_masked(ws.k[0], ctx.mesh.magnetic_node_mask);
+        compose_rk_rhs_from_fields(ctx, ctx.state.m_xyz, ctx.effective_field.h_xyz,
+            ctx.state.current_time, ws.stt, ws.k[0], max_rhs_final);
         total_rhs += 1;
         endpoint_telemetry.final_rhs_evaluations += 1u;
     }

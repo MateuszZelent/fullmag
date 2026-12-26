@@ -201,6 +201,31 @@ impl StageOerstedProvider {
         }))
     }
 
+    pub(super) fn for_observation(&self, shared: Option<StageM2CoupledProvider>) -> Self {
+        Self {
+            request_template: self.request_template.clone(),
+            view_template: self.view_template.clone(),
+            coupled_evaluator: self.coupled_evaluator.as_ref().map(|source| {
+                shared.unwrap_or_else(|| source.for_observation())
+            }),
+            time_envelope: self.time_envelope.clone(),
+            method: self.method,
+            target_points: self.target_points.clone(),
+            magnetic_node_indices: self.magnetic_node_indices.clone(),
+            attempt_active: false,
+            pending_observation: None,
+            accepted_observation: None,
+            last_observation: None,
+            begin_count: 0,
+            commit_count: 0,
+            rollback_count: 0,
+            evaluate_count: 0,
+            separable_cache: self.separable_cache.clone(),
+            separable_solve_count: 0,
+            separable_hit_count: 0,
+        }
+    }
+
     pub(crate) fn callback(&mut self) -> ffi::fullmag_fem_stage_oersted_callback_v1 {
         ffi::fullmag_fem_stage_oersted_callback_v1 {
             abi_version: ffi::FULLMAG_FEM_STAGE_OERSTED_CALLBACK_ABI_VERSION,

@@ -179,7 +179,10 @@ double compute_adaptive_error_norm_mass_weighted(
     const std::vector<uint8_t> &frozen_node_mask,
     double atol,
     double rtol,
-    AdaptiveErrorNormMetrics *metrics)
+    AdaptiveErrorNormMetrics *metrics,
+    const std::vector<double> *ms_field,
+    double uniform_ms,
+    bool allow_zero_ms)
 {
     if (metrics != nullptr) {
         *metrics = {};
@@ -192,13 +195,15 @@ double compute_adaptive_error_norm_mass_weighted(
     const size_t n = err.size() / 3u;
     if (node_weights.size() != n ||
         (!magnetic_node_mask.empty() && magnetic_node_mask.size() != n) ||
-        (!frozen_node_mask.empty() && frozen_node_mask.size() != n)) {
+        (!frozen_node_mask.empty() && frozen_node_mask.size() != n) ||
+        (allow_zero_ms && ms_field != nullptr && !ms_field->empty() && ms_field->size() != n)) {
         return std::numeric_limits<double>::infinity();
     }
 
     long double weighted_error_sq = 0.0L;
     long double normalization_measure = 0.0L;
     size_t eligible_nodes = 0u;
+    double max_scaled_error = 0.0;
     for (size_t i = 0; i < n; ++i) {
         if (!magnetic_node_mask.empty() && magnetic_node_mask[i] == 0u) {
             continue;
@@ -207,6 +212,10 @@ double compute_adaptive_error_norm_mass_weighted(
             continue;
         }
 
+        if (allow_zero_ms) {
+            const double ms = ms_field != nullptr && !ms_field->empty() ? (*ms_field)[i] : uniform_ms;
+            if (!(ms > 0.0)) continue;
+        }
         const double weight = node_weights[i];
         if (!std::isfinite(weight) || weight <= 0.0) {
             return std::numeric_limits<double>::infinity();
@@ -227,9 +236,10 @@ double compute_adaptive_error_norm_mass_weighted(
             return std::numeric_limits<double>::infinity();
         }
 
+        max_scaled_error = std::max(max_scaled_error, scaled);
         if (metrics != nullptr) {
             metrics->active_node_count += 1u;
-            metrics->max_scaled_error = std::max(metrics->max_scaled_error, scaled);
+            metrics->max_scaled_error = max_scaled_error;
         }
 
         const long double weighted = static_cast<long double>(weight) *
@@ -264,7 +274,7 @@ double compute_adaptive_error_norm_mass_weighted(
         metrics->normalization_denominator = metrics->active_measure;
         metrics->weighted_rms_error = rms;
     }
-    return rms;
+    return max_scaled_error;
 }
 
 bool compute_adaptive_attempt_guard_metric(
@@ -420,7 +430,9 @@ AdaptiveResult adaptive_pi_step(
         ctx.adaptive_dt.prev_error_norm,
         ctx.adaptive_dt.has_prev_error_norm,
     };
-    const AdaptiveResult decision = cpu_adaptive_step_decision(policy, input);
+    const AdaptiveResult decision = ctx.adaptive_dt.bounded_rk45_stage_end && dt_attempt < ctx.adaptive_dt.dt_min
+        ? adaptive::decide(policy, input, adaptive::AttemptInterval::bounded_rk45_stage_end)
+        : cpu_adaptive_step_decision(policy, input);
     if (decision.kind == adaptive::AdaptiveDecisionKind::accepted) {
         if (error_norm > 0.0) {
             ctx.adaptive_dt.prev_error_norm = error_norm;

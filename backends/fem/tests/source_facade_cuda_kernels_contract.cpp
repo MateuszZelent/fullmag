@@ -1035,23 +1035,27 @@ void gpu_rk_rhs_runtime_is_owned_by_cuda_rk_module() {
                 std::string::npos &&
             rhs_source.find("gpu_rk_compute_demag_for_device_stage(ctx, m, stream, reason)") !=
                 std::string::npos &&
+            rhs_source.find("gpu_rk_compute_demag_for_device_stage_fresh(ctx, m, stream, reason)") !=
+                std::string::npos &&
+            rhs_source.find("ctx.gpu_state.device.rk.active_step_dt_s") !=
+                std::string::npos &&
             rhs_source.find("#include \"gpu/cuda/integrators/rk/rk_dmi_fields.hpp\"") !=
                 std::string::npos &&
             rhs_source.find("gpu_rk_compute_dmi_field_contributions(ctx, m, stream, n, reason)") !=
                 std::string::npos &&
             rhs_source.find("#include \"gpu/cuda/integrators/rk/rk_local_fields.hpp\"") !=
                 std::string::npos &&
-            rhs_source.find("gpu_rk_compute_local_field_contributions(ctx, m, stream, n, reason)") !=
+            rhs_source.find("gpu_rk_compute_local_field_contributions(ctx, m, stream, n, evaluation_time_s, reason)") !=
                 std::string::npos &&
             rhs_source.find("#include \"gpu/cuda/integrators/rk/rk_effective_field.hpp\"") !=
                 std::string::npos &&
-            rhs_source.find("gpu_rk_accumulate_effective_field(ctx, stream, n, evaluation_time_s, label, reason)") !=
+            rhs_source.find("gpu_rk_accumulate_effective_field(ctx, stream, n, evaluation_time_s, label, reason, incoming)") !=
                 std::string::npos &&
             rhs_source.find("#include \"gpu/cuda/integrators/rk/rk_direct_torques.hpp\"") !=
                 std::string::npos &&
             rhs_source.find("gpu_rk_add_direct_torques(ctx, m, rhs, stream, n, evaluation_time_s, reason)") !=
                 std::string::npos &&
-            rhs_source.find("gpu_rk_compute_llg_rhs(ctx, m, rhs, stream, n, reason)") !=
+            rhs_source.find("gpu_rk_compute_llg_rhs(ctx, m, rhs, stream, n, reason, fuse_llg_metric)") !=
                 std::string::npos,
         "GPU CUDA RK RHS runtime source must own exchange, demag dispatch, local-field contribution dispatch, and LLG RHS orchestration");
     check(
@@ -1241,7 +1245,11 @@ void gpu_rk_local_fields_are_owned_by_cuda_rk_module() {
                 std::string::npos &&
             local_source.find("gpu_rk_compute_anisotropy_field_contributions(ctx, m, stream, n, reason)") !=
                 std::string::npos &&
-            local_source.find("gpu_rk_compute_magnetoelastic_field_contribution(ctx, m, stream, n, reason)") !=
+            local_source.find("gpu_rk_compute_magnetoelastic_field_contribution(ctx, m, stream, n, evaluation_time_s, reason)") !=
+                std::string::npos &&
+            local_source.find("#include \"gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp\"") !=
+                std::string::npos &&
+            local_source.find("gpu_mtj_compute_fields(ctx, m, stream, n, reason)") !=
                 std::string::npos &&
             local_source.find("gpu_rk_compute_thermal_field_contribution(ctx, stream, n, reason)") !=
                 std::string::npos,
@@ -1887,7 +1895,11 @@ void gpu_observable_kernels_are_owned_by_cuda_observables_module() {
                 std::string::npos &&
             observables_source.find("torque_norm = sqrt(tx * tx + ty * ty + tz * tz)") !=
                 std::string::npos &&
-            observables_source.find("local_count = 1.0") !=
+            observables_source.find("local_weight = node_volumes[i] * ms[i]") !=
+                std::string::npos &&
+            observables_source.find("local_x = local_weight * mx[i]") !=
+                std::string::npos &&
+            observables_source.find("block_weight[blockIdx.x] = count_sum") !=
                 std::string::npos &&
             observables_source.find("fullmag_cuda_field_metric_blocks(") !=
                 std::string::npos &&

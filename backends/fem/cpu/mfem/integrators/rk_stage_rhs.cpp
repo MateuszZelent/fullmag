@@ -26,6 +26,55 @@
 namespace fullmag::fem {
 
 #if FULLMAG_HAS_MFEM_STACK
+void compose_rk_rhs_from_fields(
+    Context &ctx, const std::vector<double> &m_state,
+    const std::vector<double> &h_eff, double evaluation_time_s,
+    SttWorkspace &stt_workspace, std::vector<double> &out_k, double &max_rhs)
+{
+    if (ctx.llb.enabled) {
+        llb_rhs_aos(
+            ctx,
+            m_state,
+            h_eff,
+            ctx.adaptive_dt.current_dt,
+            ctx.state.step_count,
+            out_k,
+            max_rhs);
+    } else {
+        llg_rhs_aos(m_state, h_eff,
+                    ctx.material_fields.material.gyromagnetic_ratio, ctx.material_fields.material.damping,
+                    ctx.material_fields.alpha_field.empty() ? nullptr : &ctx.material_fields.alpha_field,
+                    ctx.base_plan.precession_enabled,
+                    out_k, max_rhs, &ctx.mesh.magnetic_node_mask, false);
+    }
+    add_stt_rhs_aos(ctx, m_state, out_k, max_rhs, stt_workspace);
+    add_sot_rhs_aos(
+        ctx, m_state, out_k, max_rhs, evaluation_time_s, ctx.zeeman.stage_start_time_s);
+    add_transport_stage_rhs(ctx, m_state, out_k, max_rhs);
+    add_cpu_barnett_direct_torque_aos(ctx, m_state, out_k, max_rhs);
+    add_interface_stt_rhs_aos(ctx, ctx.tunnel_transport.stt, m_state, out_k, max_rhs);
+    add_tier2_spin_transport_rhs_aos(ctx, m_state, out_k, max_rhs);
+    zero_non_magnetic_nodes_aos(out_k, ctx.mesh.magnetic_node_mask);
+    if (ctx.material_fields.allow_zero_ms) {
+        const size_t node_count = out_k.size() / 3u;
+        const double uniform_ms = ctx.material_fields.material.saturation_magnetisation;
+        for (size_t node = 0; node < node_count; ++node) {
+            const double ms_i = scalar_field_value(
+                ctx.material_fields.Ms_field, node, uniform_ms);
+            if (!(ms_i > 0.0)) {
+                const size_t base = node * 3u;
+                out_k[base + 0] = 0.0;
+                out_k[base + 1] = 0.0;
+                out_k[base + 2] = 0.0;
+            }
+        }
+    }
+    if (ctx.frozen_spins.enabled()) {
+        ctx.frozen_spins.zero_frozen_rhs(out_k);
+    }
+    max_rhs = max_norm_aos_masked(out_k, ctx.mesh.magnetic_node_mask);
+}
+
 bool evaluate_rk_stage_rhs(
     Context &ctx,
     const std::vector<double> &m_state,
@@ -37,7 +86,7 @@ bool evaluate_rk_stage_rhs(
     double *out_exchange_energy,
     double *out_demag_energy,
     PhaseTimings *timings,
-    std::string &error)
+    std::string &error, bool incoming)
 {
     if (!evaluate_tunnel_transport_stage(
             ctx,
@@ -67,7 +116,9 @@ bool evaluate_rk_stage_rhs(
             true,
             timings,
             error,
-            stage_identity)) {
+            stage_identity,
+            DemagFieldEvaluation::FollowRefreshPolicy,
+            incoming)) {
         return false;
     }
     if (!materialize_transport_stage_rhs(
@@ -81,48 +132,8 @@ bool evaluate_rk_stage_rhs(
     double max_rhs = 0.0;
     {
         ScopedPhaseTimer timer(timings != nullptr ? &timings->rhs_wall_time_ns : nullptr);
-        if (ctx.llb.enabled) {
-            llb_rhs_aos(
-                ctx,
-                m_state,
-                ws.h_eff_tmp,
-                ctx.adaptive_dt.current_dt,
-                ctx.state.step_count,
-                out_k,
-                max_rhs);
-        } else {
-            llg_rhs_aos(m_state, ws.h_eff_tmp,
-                        ctx.material_fields.material.gyromagnetic_ratio, ctx.material_fields.material.damping,
-                        ctx.material_fields.alpha_field.empty() ? nullptr : &ctx.material_fields.alpha_field,
-                        ctx.base_plan.precession_enabled,
-                        out_k, max_rhs, &ctx.mesh.magnetic_node_mask);
-        }
-        add_stt_rhs_aos(ctx, m_state, out_k, max_rhs, ws.stt);
-        add_sot_rhs_aos(
-            ctx, m_state, out_k, max_rhs, evaluation_time_s, ctx.zeeman.stage_start_time_s);
-        add_transport_stage_rhs(ctx, m_state, out_k, max_rhs);
-        add_cpu_barnett_direct_torque_aos(ctx, m_state, out_k, max_rhs);
-        add_interface_stt_rhs_aos(ctx, ctx.tunnel_transport.stt, m_state, out_k, max_rhs);
-        add_tier2_spin_transport_rhs_aos(ctx, m_state, out_k, max_rhs);
-        zero_non_magnetic_nodes_aos(out_k, ctx.mesh.magnetic_node_mask);
-        if (ctx.material_fields.allow_zero_ms) {
-            const size_t node_count = out_k.size() / 3u;
-            const double uniform_ms = ctx.material_fields.material.saturation_magnetisation;
-            for (size_t node = 0; node < node_count; ++node) {
-                const double ms_i = scalar_field_value(
-                    ctx.material_fields.Ms_field, node, uniform_ms);
-                if (!(ms_i > 0.0)) {
-                    const size_t base = node * 3u;
-                    out_k[base + 0] = 0.0;
-                    out_k[base + 1] = 0.0;
-                    out_k[base + 2] = 0.0;
-                }
-            }
-        }
-        if (ctx.frozen_spins.enabled()) {
-            ctx.frozen_spins.zero_frozen_rhs(out_k);
-        }
-        max_rhs = max_norm_aos_masked(out_k, ctx.mesh.magnetic_node_mask);
+        compose_rk_rhs_from_fields(ctx, m_state, ws.h_eff_tmp, evaluation_time_s,
+                                   ws.stt, out_k, max_rhs);
     }
     if (out_max_rhs != nullptr) {
         *out_max_rhs = max_rhs;
