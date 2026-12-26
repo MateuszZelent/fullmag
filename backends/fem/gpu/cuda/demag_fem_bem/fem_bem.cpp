@@ -1426,7 +1426,24 @@ bool compute_device_demag_fem_bem_for_device_stage(
             return false;
         }
     }
-    if (!solve_linear_system(
+    // poisson_solution, its predictor history, and rollback resets all hold the
+    // lifted unknown w = u2 - g, which is zero on the boundary. Clear those rows
+    // anyway: the interior-only ||b||_2 leaves no tolerance for a stale value.
+    fullmag_cuda_zero_indexed_values(
+        gpu.demag_poisson.poisson_solution,
+        workspace->d_boundary_tdofs,
+        boundary_rows,
+        stream);
+    if (!cuda_ok(cudaGetLastError(), "launch Fredkin-Koehler u2 lift boundary zero", reason)) {
+        return false;
+    }
+    // Without interior rows the lifted system is identically zero and w = 0 is
+    // exact. HYPRE returns from a zero RHS without reporting convergence.
+    const bool u2_has_interior_rows = boundary_rows < scalar_rows;
+    if (!u2_has_interior_rows) {
+        workspace->u2_iterations = 0;
+        workspace->u2_residual = 0.0;
+    } else if (!solve_linear_system(
             ctx,
             *workspace,
             workspace->u2_system,
@@ -1456,6 +1473,8 @@ bool compute_device_demag_fem_bem_for_device_stage(
     fullmag_cuda_fem_bem_combine_potentials(
         workspace->d_u1_solution,
         gpu.demag_poisson.poisson_solution,
+        workspace->d_boundary_global_to_row,
+        workspace->d_bem_boundary_values,
         gpu.demag_poisson.poisson_solution_full,
         scalar_rows,
         stream);

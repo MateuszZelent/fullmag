@@ -364,7 +364,8 @@ jest równy liczbie spójnych składowych $C$ ciała magnetycznego:
 - Dla $u_2$ eliminacja `EliminateRowCol` obejmuje wszystkie unikalne węzły
   brzegowe $\Gamma=\partial\Omega_m$, dając blokową strukturę
   $K_{\mathrm{dirichlet}}=\mathrm{diag}(K_{\mathrm{int,int}},I_\Gamma)\succ 0$
-  (ściśle SPD), z prawą stroną nadpisywaną wartościami brzegowymi na $\Gamma$.
+  (ściśle SPD), z prawą stroną $b_w$ zerową na $\Gamma$ (postać z liftem
+  poniżej).
 
 ```{math}
 :label: eq-fem-bem-spd-operators
@@ -377,6 +378,35 @@ K_{\mathrm{dirichlet}} = K_{\mathrm{dirichlet}}^T \succ 0,
 
 Ścisła dodatnia określoność gwarantuje matematyczną poprawność faktoryzacji
 Cholesky’ego `CUDSS_MTYPE_SPD` dla obu układów.
+
+#### Lift wartości brzegowych $u_2$ na urządzeniu
+
+Tor GPU rozwiązuje ten sam układ z liftem co CPU
+({eq}`eq-fem-bem-cpu-lift`), z tego samego powodu: potencjał na $\Gamma$ w
+prawej stronie zdominowałby $\lVert b_2\rVert_2$ i norma euklidesowa nie
+mierzyłaby rezyduum wnętrza. Podział pracy w hot loop:
+
+1. `fullmag_cuda_fem_bem_build_dirichlet_rhs` zapisuje $-(Kg)_i$ w wierszach
+   wewnętrznych i $0$ w wierszach brzegowych.
+2. Bufor `poisson_solution` przechowuje niewiadomą $w$, a nie $u_2$. Przed
+   każdym solve wiersze brzegowe przybliżenia początkowego są zerowane na
+   urządzeniu. Historia predyktora ciepłego startu również zawiera $w$;
+   ekstrapolacja liniowa zachowuje zero na $\Gamma$. Wycofanie kroku i
+   unieważnienie predyktora nie zmieniają tej reprezentacji, a odrzucony solve
+   zeruje bufor.
+3. `fullmag_cuda_fem_bem_combine_potentials` składa $u=u_1+w+g$ na urządzeniu,
+   biorąc $g$ z bufora wyniku BEM. Żaden krok nie dodaje transferu host–device
+   ani bariery.
+
+Certyfikacja {eq}`eq-fem-bem-residual-cert` dla $u_2$ używa więc
+$\lVert K_{\mathrm{dirichlet}}w-b_w\rVert_2/\lVert b_w\rVert_2$, czyli
+rezyduum względem obciążenia wnętrza. Próg się nie zmienia. To samo kryterium
+obowiązuje dla HYPRE Krylov i `cuDSS`.
+
+Jeżeli siatka nie ma węzłów wewnętrznych (na przykład film o grubości jednego
+elementu), to $b_w\equiv 0$ i $w=0$ jest rozwiązaniem dokładnym. Solve $u_2$
+jest wtedy pomijany z zerową liczbą iteracji, ponieważ HYPRE PCG kończy pracę
+dla zerowej prawej strony bez ustawienia flagi zbieżności.
 
 #### Atomowy preflight VRAM pary `(u1, u2)`, `HypreStreamInterop` i certyfikacja `ScaledNormPair`
 
@@ -417,7 +447,7 @@ bez `break;`, deterministyczny fallback stronicowalny pod
 :label: eq-fem-bem-residual-cert
 \frac{\lVert K_{\mathrm{neumann}} u_1 - b_1 \rVert_2}{\lVert b_1 \rVert_2} \le \varepsilon_{\mathrm{rtol}},
 \qquad
-\frac{\lVert K_{\mathrm{dirichlet}} u_2 - b_2 \rVert_2}{\lVert b_2 \rVert_2} \le \varepsilon_{\mathrm{rtol}},
+\frac{\lVert K_{\mathrm{dirichlet}} w - b_w \rVert_2}{\lVert b_w \rVert_2} \le \varepsilon_{\mathrm{rtol}},
 \qquad
 \varepsilon_{\mathrm{solver}} = 0.1\,\varepsilon_{\mathrm{rtol}}.
 ```
@@ -517,9 +547,22 @@ kompilacji ani dowód, że istnieje funkcja build, nie jest takim przejściem.
   niezależny profil P2 wymaga all-tet; nie wolno mieszać tych statusów;
 - brak aktualnego artefaktu lub nieudany runtime oznacza NOT VERIFIED, nie
   „prawdopodobnie poprawne”;
-- tor GPU nadal wpisuje potencjały brzegowe do prawej strony $u_2$, więc jego
-  względne rezyduum $u_2$ jest odniesione głównie do wartości na $\Gamma$;
-  dotyczy to wariantu HYPRE Krylov, a nie bezpośredniej faktoryzacji cuDSS.
+- w etapach RK tor GPU z HYPRE Krylov przyjmuje rezyduum zgłoszone przez
+  solver (norma euklidesowa, próg $0.1\,\varepsilon_{\mathrm{rtol}}$);
+  niezależne $\lVert b-Ax\rVert_2$ jest liczone przy odświeżaniu obserwabli,
+  w oracle walidacji i pod `FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1`. GPU nie
+  ma restartów z bieżącego przybliżenia, które stosuje CPU;
+- granica rezyduum w normie euklidesowej nie ogranicza błędu pola w każdym
+  węźle. Runner porównuje pole przyjęte z polem przeliczonym punktowo, z granicą
+  $10^{-8}\max|H|$, taką samą jak domyślne $\varepsilon_{\mathrm{rtol}}$.
+  W torze GPU z HYPRE Krylov każde przeliczenie wykonuje co najmniej jedną
+  iterację od poprzedniego rozwiązania, więc dwa poprawne wyniki mogą się różnić
+  bardziej. Dla jednorodnie namagnesowanej kuli przy
+  $\varepsilon_{\mathrm{rtol}}=10^{-8}$ przebieg jest przyjmowany przy
+  $h = 5$ i $4{,}2$ nm, a odrzucany przy $h = 3{,}3$ i $2{,}5$ nm (różnica
+  1,6 i 1,4 razy ponad granicę), choć oba rezydua są poniżej $10^{-9}$. Przy
+  $\varepsilon_{\mathrm{rtol}}=10^{-9}$ oba przebiegi są przyjmowane. CPU
+  i domyślny na GPU cuDSS przechodzą przy $10^{-8}$.
 
 Odroczone są: analityczny error bound i adaptacja hierarchii, FMM,
 automatyczny wybór rzędu, większa macierz filmu oraz pełna kwalifikacja filmu
@@ -552,6 +595,8 @@ na managed CPU i GPU.
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_boundary_values.cpp | prepare_demag_fem_bem_dirichlet_rhs | lift wartości brzegowych i RHS $u_2$ |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_potential.cpp | combine_demag_fem_bem_total_potential | suma potencjałów u1 i u2 |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_energy.cpp | demag_fem_bem_energy_from_field | energia demagnetyzacji |
+| backends/fem/gpu/cuda/demag_fem_bem/fem_bem_kernels.cu | fullmag_cuda_fem_bem_build_dirichlet_rhs | RHS układu z liftem: $-(Kg)_i$ we wnętrzu, zero na $\Gamma$ |
+| backends/fem/gpu/cuda/demag_fem_bem/fem_bem_kernels.cu | fullmag_cuda_fem_bem_combine_potentials | suma $u_1+w+g$ na urządzeniu |
 | backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp | gpu_demag_fem_bem_initialize | inicjalizacja GPU FK, `HypreStreamInterop`, `validation_scratch` i atomowy preflight pary `cuDSS` |
 | backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp | configure_amg | konfiguracja i weryfikacja `HYPRE_BoomerAMGSetCycleRelaxType(amgraw, 18, 3)` dla $u_1$ i $u_2$ |
 | backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp | solve_linear_system | mostek `HypreStreamInterop`, `solve_demag_cudss_direct` na `hypre_stream`, wspólna certyfikacja i warunkowe bity recepty |
