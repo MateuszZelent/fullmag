@@ -159,6 +159,21 @@ export function deriveSupportedModules(
     modules.add("analysis.postprocess");
   }
 
+  if (
+    sourceKind === "active-study" ||
+    sourceKind === "saved-run" ||
+    sourceKind === "standalone-file" ||
+    sourceKind === "folder-batch" ||
+    has("core_trajectory") ||
+    has("time_trajectory") ||
+    has("eigen_spectrum") ||
+    has("fmr_spectrum") ||
+    has("stft_spectrogram") ||
+    has("folder_sweep_map")
+  ) {
+    modules.add("analysis.magnetic-textures");
+  }
+
   return Array.from(modules);
 }
 

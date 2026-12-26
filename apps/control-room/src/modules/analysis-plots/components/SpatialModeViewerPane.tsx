@@ -46,7 +46,16 @@ import {
 } from "@/kernel/analysis";
 import { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
 import { resolveSpatialModeFieldRequestIdentity, spatialModeFieldFetchKey } from "./spatialModeFieldIdentity";
-import { StandalonePlanarFieldViewer } from "@/modules/field-map/public";
+import {
+  PlanarTextureOverlay,
+  StandalonePlanarFieldViewer,
+} from "@/modules/field-map/public";
+import {
+  buildTextureOverlayModel,
+  renderTextureOverlay2DToCanvas,
+  type TextureOverlaySpec,
+  type TextureOverlayThemePalette,
+} from "@/shared/domain/analysis/textureOverlay";
 import {
   captureStandaloneViewport3DCanvas,
   captureStandaloneViewport3DPng,
@@ -116,6 +125,7 @@ import {
   type SpatialMode3DExportInput,
 } from "./spatialModeExport";
 import {
+  computeAspectFittedViewport,
   computeModeSliceDifference,
   computeSharedCompareColorRange,
   formatFrequencyGHz,
@@ -189,6 +199,7 @@ export interface SpatialModeViewerPaneProps {
   readonly secondaryFieldRef?: ActiveResultFieldRef | null;
   readonly primaryData?: SpatialModeFieldData | null;
   readonly secondaryData?: SpatialModeFieldData | null;
+  readonly overlaySpec?: TextureOverlaySpec | null;
   readonly roiBrushingEnabled?: boolean;
   readonly onRoiBoxSelect?: (roiBox: [number, number, number, number] | null) => void;
   readonly className?: string;
@@ -519,6 +530,7 @@ export function SpatialModeViewerPane({
   secondaryFieldRef: secondaryFieldRefProp,
   primaryData: primaryDataProp,
   secondaryData: secondaryDataProp,
+  overlaySpec: overlaySpecProp,
   roiBrushingEnabled = false,
   onRoiBoxSelect,
   className,
@@ -528,6 +540,9 @@ export function SpatialModeViewerPane({
   const kernel = useContext(KernelContext);
   const storePrimaryRef = useAnalysisContextSelector((s) => s.activeResultFieldRef, { store });
   const storeSecondaryRef = useAnalysisContextSelector((s) => s.secondaryResultFieldRef, { store });
+  const storeSpatialOverlay = useAnalysisContextSelector((s) => s.spatialOverlay ?? null, { store });
+  const effectiveOverlaySpec =
+    overlaySpecProp !== undefined ? overlaySpecProp : storeSpatialOverlay;
   const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice, { store });
   const analyticOnlyNoticeMessage = useAnalysisContextSelector(
     (s) => s.analyticOnlyNoticeMessage,
@@ -714,10 +729,81 @@ export function SpatialModeViewerPane({
 
   const isSquareNanodisk = useMemo(
     () =>
+      Boolean(effectiveOverlaySpec?.enforceIsotropicAspect) ||
       isCircularNanodiskGeometry(primaryResolved.data, primarySlice) ||
       isCircularNanodiskGeometry(secondaryResolved.data, secondarySlice),
-    [primaryResolved.data, primarySlice, secondaryResolved.data, secondarySlice],
+    [
+      effectiveOverlaySpec?.enforceIsotropicAspect,
+      primaryResolved.data,
+      primarySlice,
+      secondaryResolved.data,
+      secondarySlice,
+    ],
   );
+
+  // Build validated 2D & 3D texture overlay models (strictly guarded against source/revision mismatch)
+  const overlayModel2D = useMemo(
+    () =>
+      effectiveOverlaySpec && effectiveOverlaySpec.support.plane === plane
+        ? buildTextureOverlayModel(effectiveOverlaySpec, {
+            activeSourceId: primaryRef?.sourceId ?? null,
+            activeRevision: primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null,
+            phaseTauRad: phaseClock.uniform.value,
+            modeSliceForDynamicContour: primarySlice,
+          })
+        : null,
+    [
+      effectiveOverlaySpec,
+      phaseClock.uniform.value,
+      plane,
+      primaryRef?.datasetRevision,
+      primaryRef?.fieldRevision,
+      primaryRef?.sourceId,
+      primarySlice,
+    ],
+  );
+
+  const overlayModel3D = useMemo(() => {
+    if (!effectiveOverlaySpec || mode !== "3d") return null;
+    const rawSpan =
+      primaryResolved.data?.kind === "fdm-grid" && primaryResolved.data.bounds
+        ? Math.max(
+            Math.abs(primaryResolved.data.bounds[1] - primaryResolved.data.bounds[0]),
+            Math.abs(primaryResolved.data.bounds[3] - primaryResolved.data.bounds[2]),
+            Math.abs(primaryResolved.data.bounds[5] - primaryResolved.data.bounds[4]),
+          )
+        : primarySlice
+          ? Math.max(
+              Math.abs(primarySlice.uMax - primarySlice.uMin),
+              Math.abs(primarySlice.vMax - primarySlice.vMin),
+            )
+          : 0;
+    const worldCoordScale = rawSpan > 0 && rawSpan <= 0.1 ? 1e6 : 1;
+    return buildTextureOverlayModel(
+      {
+        ...effectiveOverlaySpec,
+        support: {
+          ...effectiveOverlaySpec.support,
+          worldCoordScale,
+        },
+      },
+      {
+        activeSourceId: primaryRef?.sourceId ?? null,
+        activeRevision: primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null,
+        phaseTauRad: phaseClock.uniform.value,
+        modeSliceForDynamicContour: primarySlice,
+      },
+    );
+  }, [
+    effectiveOverlaySpec,
+    mode,
+    phaseClock.uniform.value,
+    primaryRef?.datasetRevision,
+    primaryRef?.fieldRevision,
+    primaryRef?.sourceId,
+    primaryResolved.data,
+    primarySlice,
+  ]);
 
   const projection = useMemo<SpatialModeProjection>(
     () => ({
@@ -937,6 +1023,28 @@ export function SpatialModeViewerPane({
         const effectiveCompareRangeMode = sharedCompareRange ? "manual" : spatialViz.rangeMode;
         const effectiveCompareRange = sharedCompareRange ?? explicitRange;
 
+        const overlayPalette: TextureOverlayThemePalette = {
+          accent: themeColors.roiStrokeCss,
+          polarityPositive: themeColors.roiStrokeCss,
+          polarityNegative: themeColors.chordImStrokeCss,
+          polarityNeutral: themeColors.arrowStrokeCss,
+          selectedStroke: themeColors.roiStrokeCss,
+          contourStroke: themeColors.chordReStrokeCss,
+          ringStroke: themeColors.wireframeStrokeCss,
+          labelBackground: themeColors.backdropCss,
+          labelText: themeColors.arrowStrokeCss,
+          labelBorder: themeColors.wireframeStrokeCss,
+        };
+        const liveCompareOverlayA =
+          effectiveOverlaySpec && effectiveOverlaySpec.support.plane === plane
+            ? buildTextureOverlayModel(effectiveOverlaySpec, {
+                activeSourceId: primaryRef?.sourceId ?? null,
+                activeRevision: primaryRef?.fieldRevision ?? primaryRef?.datasetRevision ?? null,
+                phaseTauRad: phaseRad,
+                modeSliceForDynamicContour: primarySlice,
+              })
+            : null;
+
         const canvasA = compareACanvasRef.current;
         const prepA = canvasA
           ? prepareHiDpiCanvas(canvasA, compareAHostRef.current, 220, 200)
@@ -960,9 +1068,40 @@ export function SpatialModeViewerPane({
             forceSquare: isSquareNanodisk,
             theme: themeColors,
           });
+          if (liveCompareOverlayA) {
+            const fitBoxA = computeAspectFittedViewport(
+              prepA.width,
+              prepA.height,
+              primarySlice.uMax - primarySlice.uMin,
+              primarySlice.vMax - primarySlice.vMin,
+              isSquareNanodisk,
+              6,
+            );
+            renderTextureOverlay2DToCanvas(
+              prepA.ctx,
+              liveCompareOverlayA,
+              [primarySlice.uMin, primarySlice.uMax, primarySlice.vMin, primarySlice.vMax],
+              fitBoxA,
+              overlayPalette,
+            );
+          }
         }
 
         if (secondarySlice) {
+          const liveCompareOverlayB =
+            effectiveOverlaySpec && effectiveOverlaySpec.support.plane === plane
+              ? buildTextureOverlayModel(effectiveOverlaySpec, {
+                  activeSourceId: secondaryRef?.sourceId ?? primaryRef?.sourceId ?? null,
+                  activeRevision:
+                    secondaryRef?.fieldRevision ??
+                    secondaryRef?.datasetRevision ??
+                    primaryRef?.fieldRevision ??
+                    primaryRef?.datasetRevision ??
+                    null,
+                  phaseTauRad: phaseRad,
+                  modeSliceForDynamicContour: secondarySlice,
+                })
+              : null;
           const canvasB = compareBCanvasRef.current;
           const prepB = canvasB
             ? prepareHiDpiCanvas(canvasB, compareBHostRef.current, 220, 200)
@@ -986,6 +1125,23 @@ export function SpatialModeViewerPane({
               forceSquare: isSquareNanodisk,
               theme: themeColors,
             });
+            if (liveCompareOverlayB) {
+              const fitBoxB = computeAspectFittedViewport(
+                prepB.width,
+                prepB.height,
+                secondarySlice.uMax - secondarySlice.uMin,
+                secondarySlice.vMax - secondarySlice.vMin,
+                isSquareNanodisk,
+                6,
+              );
+              renderTextureOverlay2DToCanvas(
+                prepB.ctx,
+                liveCompareOverlayB,
+                [secondarySlice.uMin, secondarySlice.uMax, secondarySlice.vMin, secondarySlice.vMax],
+                fitBoxB,
+                overlayPalette,
+              );
+            }
           }
 
           const diffCanvas = compareDiffCanvasRef.current;
@@ -1027,16 +1183,24 @@ export function SpatialModeViewerPane({
       chordFraction,
       effectiveColormap,
       effectiveComponent,
+      effectiveOverlaySpec,
       effectiveRepresentation,
       explicitRange,
       isSquareNanodisk,
       mode,
+      plane,
+      primaryRef?.datasetRevision,
+      primaryRef?.fieldRevision,
       primaryRef?.phasorConvention,
+      primaryRef?.sourceId,
       primaryRef?.sourceKind,
       primaryResolved.data?.m0Dir,
       primarySlice,
       secondaryRef?.component,
+      secondaryRef?.datasetRevision,
+      secondaryRef?.fieldRevision,
       secondaryRef?.phasorConvention,
+      secondaryRef?.sourceId,
       secondaryRef?.sourceKind,
       secondaryResolved.data?.m0Dir,
       secondarySlice,
@@ -2032,6 +2196,14 @@ export function SpatialModeViewerPane({
                     colorbarVisible={spatialViz.colorbarVisible}
                     colormap={effectiveColormap}
                     component={effectiveViewerComponent}
+                    fieldOverlayContent={
+                      overlayModel2D ? (
+                        <PlanarTextureOverlay
+                          model={overlayModel2D}
+                          viewportBoundsUvM={inputs.bounds}
+                        />
+                      ) : null
+                    }
                     mask={inputs.mask}
                     plane={plane}
                     quantityId={quantityId}
@@ -2247,6 +2419,7 @@ export function SpatialModeViewerPane({
                       showColor={spatialViz.showColor}
                       surfaceRenderStyle={spatialViz.surfaceRenderStyle3D}
                       targetLabel={titleLabel}
+                      textureOverlay={overlayModel3D}
                       vectorBudget={spatialViz.vectorBudget}
                       vectorColorMode={spatialViz.vectorColorMode}
                       vectorLengthMode={spatialViz.vectorLengthMode}

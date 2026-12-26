@@ -2526,3 +2526,504 @@ export interface ParametricCubeModeFieldMetadata {
 }
 
 export type { DecodedParametricCube } from "../../shared/codecs/parametricCubeCodec";
+
+// ── Magnetic Textures & Topological Excitation Spectroscopy / PPTX Report DTOs ─
+
+export type TextureQualityReasonCodeV2 =
+  | "ok"
+  | "under_resolved"
+  | "ambiguous"
+  | "edge_clipped"
+  | "missing_frame"
+  | "unsupported_geometry"
+  | "insufficient_sampling"
+  | "insufficient_reference"
+  | "not_identifiable";
+
+export type TextureStoragePolicyV2 = "tracks" | "replayable" | "transient_buffer";
+
+export interface TextureExecutionProvenanceV2 {
+  readonly requested_execution: string;
+  readonly resolved_execution: string;
+  readonly discretization: "fdm" | "fem";
+  readonly analysis_device: "cpu" | "gpu";
+  readonly field_revision?: string | number | null;
+  readonly mesh_revision?: string | number | null;
+  readonly python_script?: string | null;
+}
+
+export interface TextureMonitorSummaryV2 {
+  readonly monitor_id: string;
+  readonly name: string;
+  readonly stage_id?: string | null;
+  readonly object_id?: string | null;
+  readonly plane: "xy" | "xz" | "yz";
+  readonly slice_coordinate_m?: number | null;
+  readonly every_s: number;
+  readonly storage_policy: string;
+  readonly latest_frame_id?: string | null;
+  readonly latest_sequence: number;
+  readonly latest_time_s?: number | null;
+  readonly lag_frames: number;
+  readonly dropped_frames: number;
+  readonly gap_count: number;
+  readonly active_track_count: number;
+}
+
+export interface TextureLiveStatusResourceV2 {
+  readonly revision: number;
+  readonly session_id?: string | null;
+  readonly ownership_epoch?: string | number | null;
+  readonly run_id?: string | null;
+  readonly monitors: readonly TextureMonitorSummaryV2[];
+  readonly capabilities: {
+    readonly live_tracking: boolean;
+    readonly replayable_storage: boolean;
+    readonly analysis_devices: readonly ("cpu" | "gpu")[];
+  };
+}
+
+export type TextureJobSourceSpecV2 =
+  | {
+      readonly kind: "active_session";
+      readonly stage_id?: string | null;
+      readonly monitor_id?: string | null;
+      readonly expected_scene_revision?: number | null;
+      readonly expected_field_revision?: number | null;
+    }
+  | {
+      readonly kind: "saved_run";
+      readonly run_id: string;
+      readonly stage_id?: string | null;
+      readonly dataset_id?: string | null;
+      readonly expected_dataset_revision?: string | null;
+    }
+  | {
+      readonly kind: "artifact_path";
+      readonly path: string;
+      readonly stage_id?: string | null;
+      readonly dataset_id?: string | null;
+    };
+
+export interface TextureLiveSubscriptionRequestV2 {
+  readonly monitor_id?: string | null;
+  readonly object_id?: string | null;
+  readonly plane?: "xy" | "xz" | "yz";
+  readonly slice_coordinate_m?: number | null;
+  readonly max_trail_samples?: number;
+  readonly support?: Readonly<Record<string, unknown>> | null;
+  readonly texture_family?: "auto" | "vortex" | "skyrmion" | "lattice";
+  readonly analysis_device?: "cpu" | "gpu" | "auto";
+}
+
+export interface TextureLiveSubscriptionResourceV2 {
+  readonly subscription_id: string;
+  readonly monitor_id: string;
+  readonly revision: number;
+  readonly created_at_iso?: string;
+}
+
+export interface TextureDetectionWireV2 {
+  readonly detection_id: string;
+  readonly object_id?: string | null;
+  readonly texture_class: string;
+  readonly center_m: readonly [number, number];
+  readonly center_method: string;
+  readonly q_local: number | null;
+  readonly winding: number | null;
+  readonly polarity: -1 | 0 | 1 | null;
+  readonly circulation: -1 | 0 | 1 | null;
+  readonly helicity_rad: number | null;
+  readonly radius_m: number | null;
+  readonly axes_m?: readonly [number, number] | null;
+  readonly orientation_rad?: number | null;
+  readonly uncertainty_m?: number | null;
+  readonly quality_code: TextureQualityReasonCodeV2;
+}
+
+export interface TextureTrackSampleWireV2 {
+  readonly analysis_id?: string;
+  readonly track_id: string;
+  readonly segment_id: string;
+  readonly frame_id: string;
+  readonly detection_id: string | null;
+  readonly sequence?: number;
+  readonly time_s: number;
+  readonly wrapped_m: readonly [number, number] | null;
+  readonly unwrapped_m?: readonly [number, number] | null;
+  readonly image_shift?: readonly [number, number] | null;
+  readonly velocity_m_s?: readonly [number, number] | null;
+  readonly polarity?: -1 | 0 | 1 | null;
+  readonly q_local?: number | null;
+  readonly radius_m?: number | null;
+  readonly association_cost?: number | null;
+  readonly ambiguity_margin?: number | null;
+  readonly quality_code?: TextureQualityReasonCodeV2;
+}
+
+export type TextureEventKindV2 =
+  | "birth"
+  | "exit_roi"
+  | "edge_escape"
+  | "annihilation_candidate"
+  | "polarity_switch"
+  | "pair_creation"
+  | "pair_annihilation"
+  | "merged_detection"
+  | "lost";
+
+export interface TextureEventWireV2 {
+  readonly event_id: string;
+  readonly kind: TextureEventKindV2;
+  readonly status: "candidate" | "confirmed" | "unresolved";
+  readonly t_begin_s: number;
+  readonly t_end_s: number;
+  readonly before_ids: readonly string[];
+  readonly after_ids: readonly string[];
+  readonly confidence?: number | null;
+  readonly reason_codes: readonly string[];
+}
+
+export interface TextureSupportWireV2 {
+  readonly object_id?: string | null;
+  readonly plane: "xy" | "xz" | "yz";
+  readonly origin_m: readonly [number, number, number];
+  readonly u_axis?: readonly [number, number, number];
+  readonly v_axis?: readonly [number, number, number];
+  readonly normal?: readonly [number, number, number];
+  readonly slice_offset_m?: number;
+  readonly cell_size_m?: readonly [number, number] | null;
+  readonly periodic_axes?: readonly ("u" | "v")[];
+  readonly periodic_bounds_uv_m?: readonly [number, number, number, number] | null;
+}
+
+export interface TextureLiveFrameResourceV2 {
+  readonly monitor_id: string;
+  readonly frame_id: string;
+  readonly revision: number;
+  readonly sequence: number;
+  readonly source_step: number;
+  readonly source_time_s: number;
+  readonly field_revision?: string | number | null;
+  readonly mesh_revision?: string | number | null;
+  readonly support: TextureSupportWireV2;
+  readonly detections: readonly TextureDetectionWireV2[];
+  readonly track_samples: readonly TextureTrackSampleWireV2[];
+  readonly events: readonly TextureEventWireV2[];
+  readonly overlay_block_id?: string | null;
+}
+
+export type TextureAnalysisJobOperationV2 =
+  | "detect"
+  | "track"
+  | "lattice"
+  | "collective"
+  | "waveguide"
+  | "classify_modes"
+  | "thiele_fit"
+  | "bicoherence_3ms";
+
+export interface TextureAnalysisJobRequestV2 {
+  readonly operation: TextureAnalysisJobOperationV2;
+  readonly source?: TextureJobSourceSpecV2 | null;
+  readonly reference_source?: TextureJobSourceSpecV2 | null;
+  readonly object_id?: string | null;
+  readonly support?: Readonly<Record<string, unknown>> | null;
+  readonly phasor_convention?: "exp_plus_i_omega_t" | "exp_minus_i_omega_t" | null;
+  readonly run_id?: string | null;
+  readonly stage_id?: string | null;
+  readonly dataset_id?: string | null;
+  readonly folder_path?: string | null;
+  readonly trajectory_path?: string | null;
+  readonly analysis_device?: "cpu" | "gpu" | "auto";
+  readonly parameters?: Readonly<Record<string, unknown>>;
+}
+
+export interface TextureAnalysisJobAcceptedV2 {
+  readonly job_id: string;
+  readonly operation: TextureAnalysisJobOperationV2;
+  readonly status: "queued" | "running" | "completed";
+  readonly result_id?: string | null;
+  readonly cache_hit?: boolean;
+}
+
+export interface TextureAnalysisJobStatusResourceV2 {
+  readonly job_id: string;
+  readonly operation: TextureAnalysisJobOperationV2;
+  readonly status: "queued" | "running" | "completed" | "cancelled" | "failed";
+  readonly progress_fraction?: number | null;
+  readonly result_id?: string | null;
+  readonly error_code?: string | null;
+  readonly error_message?: string | null;
+  readonly warnings?: readonly string[];
+}
+
+export interface TopologicalModeRecordWireV2 {
+  readonly mode_id: string;
+  readonly frequency_hz: number;
+  readonly n_r: number;
+  readonly m: number;
+  readonly m_lab_plus?: number | null;
+  readonly m_lab_minus?: number | null;
+  readonly n_z: number | null;
+  readonly rotary_sense: "ccw" | "cw" | "standing" | "radial" | "hybrid";
+  readonly purity: number;
+  readonly rotary_asymmetry: number;
+  readonly classification_confidence: number;
+  readonly classification_status:
+    | "classified"
+    | "hybrid_unclassified"
+    | "under_resolved"
+    | "unsupported";
+  readonly core_localization_eta: number;
+  readonly top_harmonics: readonly { readonly m: number; readonly weight: number }[];
+  readonly radial_nodes_m: readonly number[];
+  readonly rf_coupling?: {
+    readonly eta_x: number;
+    readonly eta_y: number;
+    readonly eta_z: number;
+    readonly eta_plus: number;
+    readonly eta_minus: number;
+  } | null;
+  readonly ellipticity_factor?: number | null;
+  readonly alpha_eff?: number | null;
+  readonly quality_factor?: number | null;
+  readonly veff_ratio?: number | null;
+  readonly krein_symplectic_norm?: number | null;
+  readonly radial_profile?: {
+    readonly r_m: readonly number[];
+    readonly c_re: readonly number[];
+    readonly c_im: readonly number[];
+    readonly c_abs: readonly number[];
+  } | null;
+}
+
+export interface TopologicalModeClassificationRequestV2 {
+  readonly run_id?: string | null;
+  readonly folder_path?: string | null;
+  readonly trajectory_path?: string | null;
+  readonly stage_id?: string | null;
+  readonly dataset_id?: string | null;
+  readonly drive_y_stage_id?: string | null;
+  readonly susceptibility_tensor_dataset_id?: string | null;
+  readonly phasor_convention?: "exp_plus_i_omega_t" | "exp_minus_i_omega_t";
+  readonly center_mode?: "auto_core" | "manual";
+  readonly center_xy_m?: readonly [number, number] | null;
+  readonly r_min_m?: number;
+  readonly r_max_m?: number;
+  readonly m_max?: number;
+  readonly n_r?: number;
+  readonly n_phi?: number;
+  readonly projection?: "tangent_psi" | "mz";
+  readonly purity_threshold?: number;
+  readonly standing_asymmetry_threshold?: number;
+  readonly radial_node_noise_rel?: number;
+  readonly z_mode?: "midplane" | "mean" | "profile_nz";
+  readonly include_profiles?: boolean;
+}
+
+export interface TopologicalModeClassificationResourceV2 {
+  readonly schema_version: "topological_modes.v1";
+  readonly cache_key: string;
+  readonly phasor_convention: "exp_plus_i_omega_t" | "exp_minus_i_omega_t";
+  readonly texture_invariants: {
+    readonly q: number | null;
+    readonly trust: "qualified" | "diagnostic" | "unavailable";
+    readonly p: -1 | 0 | 1 | null;
+    readonly c: -1 | 0 | 1 | null;
+    readonly w: number | null;
+    readonly helicity_rad: number | null;
+    readonly texture_class: string;
+    readonly center_xy_m: readonly [number, number] | null;
+    readonly core_radius_m: number | null;
+    readonly core_local_energy_j: number | null;
+    readonly multi_core_detected: boolean;
+  };
+  readonly modes: readonly TopologicalModeRecordWireV2[];
+  readonly doublets: readonly {
+    readonly n_r: number;
+    readonly abs_m: number;
+    readonly mode_plus_id: string;
+    readonly mode_minus_id: string;
+    readonly splitting_hz: number;
+  }[];
+  readonly circular_dichroism?: {
+    readonly frequencies_hz: readonly number[];
+    readonly chi_plus_imag: readonly number[];
+    readonly chi_minus_imag: readonly number[];
+    readonly d_cd: readonly number[];
+  } | null;
+  readonly provenance: TextureExecutionProvenanceV2;
+  readonly warnings: readonly string[];
+}
+
+export interface ThieleTrajectoryFitRequestV2 {
+  readonly result_id?: string | null;
+  readonly track_id: string;
+  readonly t_min_s?: number | null;
+  readonly t_max_s?: number | null;
+  readonly include_mass_term?: boolean;
+  readonly savgol_window?: number;
+  readonly savgol_polyorder?: number;
+  readonly calibrated_force_scale_n?: number | null;
+}
+
+export interface ThieleTrajectoryFitResourceV2 {
+  readonly schema_version: "thiele_fit.v1";
+  readonly gyromagnetic_z: number | null;
+  readonly mass_kg: number | null;
+  readonly dissipation_tensor_2x2: readonly [readonly [number, number], readonly [number, number]];
+  readonly spring_tensor_2x2: readonly [readonly [number, number], readonly [number, number]];
+  readonly skyrmion_hall_angle_rad: number | null;
+  readonly hall_angle_qualified: boolean;
+  readonly hall_angle_gate_reason?: string | null;
+  readonly std_errors: Readonly<Record<string, number | null>>;
+  readonly r_squared: number;
+  readonly residual_rms_n: number | null;
+  readonly fit_regime: "massless_steady" | "massive_gyrotropic" | "ratio_only_uncalibrated";
+  readonly condition_number?: number | null;
+  readonly provenance: TextureExecutionProvenanceV2;
+}
+
+export interface ThreeMagnonBicoherenceRequestV2 {
+  readonly result_id?: string | null;
+  readonly track_id?: string | null;
+  readonly segment_length?: number;
+  readonly overlap_fraction?: number;
+  readonly window?: "hann" | "hamming" | "blackman";
+  readonly significance_alpha?: number;
+}
+
+export interface ThreeMagnonBicoherenceResourceV2 {
+  readonly schema_version: "bicoherence_3ms.v1";
+  readonly f_axis_hz: readonly number[];
+  readonly bicoherence_sq: readonly number[];
+  readonly segment_count: number;
+  readonly significance_threshold_95: number;
+  readonly detected_channels: readonly {
+    readonly f_pump_hz: number;
+    readonly f_1_hz: number;
+    readonly f_2_hz: number;
+    readonly b2_peak: number;
+    readonly m_pump: number | null;
+    readonly m_1: number | null;
+    readonly m_2: number | null;
+    readonly selection_rule_residual_hz: number;
+    readonly common_drive_rejected?: boolean;
+  }[];
+  readonly provenance: TextureExecutionProvenanceV2;
+}
+
+export interface TextureResultManifestResourceV2 {
+  readonly schema_version: "fullmag.magnetic_textures.v1";
+  readonly result_id: string;
+  readonly revision: string;
+  readonly source_id: string;
+  readonly support: TextureSupportWireV2;
+  readonly frame_count: number;
+  readonly track_count: number;
+  readonly event_count: number;
+  readonly gap_count: number;
+  readonly q_total_mean?: number | null;
+  readonly blocks: readonly {
+    readonly block_id: string;
+    readonly kind: string;
+    readonly codec: string;
+    readonly dtype: string;
+    readonly shape: readonly number[];
+    readonly unit: string;
+    readonly byte_length: number;
+    readonly sha256: string;
+  }[];
+  readonly mode_classification?: TopologicalModeClassificationResourceV2 | null;
+  readonly thiele_fit?: ThieleTrajectoryFitResourceV2 | null;
+  readonly bicoherence?: ThreeMagnonBicoherenceResourceV2 | null;
+  readonly provenance: TextureExecutionProvenanceV2;
+  readonly warnings: readonly string[];
+}
+
+export interface TextureTrackPageQueryV2 {
+  readonly track_id?: string;
+  readonly t_min_s?: number;
+  readonly t_max_s?: number;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+export interface TextureTrackPageResourceV2 {
+  readonly result_id: string;
+  readonly revision: string;
+  readonly items: readonly TextureTrackSampleWireV2[];
+  readonly next_cursor?: string | null;
+}
+
+export interface TextureEventPageResourceV2 {
+  readonly result_id: string;
+  readonly revision: string;
+  readonly items: readonly TextureEventWireV2[];
+  readonly next_cursor?: string | null;
+}
+
+export interface DecodedTextureBlockPayload {
+  readonly magic: string;
+  readonly version: number;
+  readonly dtype: "f64" | "f32" | "i32" | "u8";
+  readonly shape: readonly number[];
+  readonly values: Float64Array | Float32Array | Int32Array | Uint8Array;
+  readonly byteLength: number;
+  readonly payloadSha256?: string;
+}
+
+export type PptxReportThemeV2 = "publication_light" | "presentation_dark";
+
+export type PptxReportSectionIdV2 =
+  | "title_provenance"
+  | "equilibrium_topology"
+  | "spectrum_multiplets"
+  | "classification_table"
+  | "mode_deep_dive_cards"
+  | "nonlinear_lattice_waveguide"
+  | "validity_limitations_bibliography";
+
+export interface PptxUiCaptureAttachmentV2 {
+  readonly slot_id: string;
+  readonly png_base64: string;
+  readonly sha256: string;
+  readonly label: string;
+  readonly provenance_kind?: "ui_capture";
+}
+
+export interface TopologicalPptxExportRequestV2 {
+  readonly result_id?: string | null;
+  readonly source?: TextureJobSourceSpecV2 | null;
+  readonly run_id?: string | null;
+  readonly folder_path?: string | null;
+  readonly output_filename: string;
+  readonly output_dir?: string | null;
+  readonly theme: PptxReportThemeV2;
+  readonly overwrite: boolean;
+  readonly include_sections: readonly PptxReportSectionIdV2[];
+  readonly selected_mode_ids?: readonly string[];
+  readonly compare_run_ids?: readonly string[];
+  readonly ui_capture_attachments?: readonly PptxUiCaptureAttachmentV2[];
+  readonly title?: string | null;
+}
+
+export interface TopologicalPptxExportReceiptV2 {
+  readonly schema_version: "fullmag.topological_report_pptx.v1";
+  readonly report_id: string;
+  readonly download_path?: string;
+  readonly output_path: string;
+  readonly size_bytes: number;
+  readonly sha256: string;
+  readonly slide_count: number;
+  readonly notes_count: number;
+  readonly embedded_image_count: number;
+  readonly verified_zip_integrity: boolean;
+  readonly theme: PptxReportThemeV2;
+  readonly plot_provenance_summary: {
+    readonly data_render_count: number;
+    readonly ui_capture_count: number;
+  };
+  readonly warnings: readonly string[];
+}

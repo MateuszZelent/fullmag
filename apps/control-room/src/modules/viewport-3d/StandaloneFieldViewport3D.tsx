@@ -50,8 +50,10 @@ import {
   scalarColorRgb,
 } from "@/shared/visualization/scalarColorPalette";
 
+import type { TextureOverlayModel } from "@/shared/domain/analysis/textureOverlay";
 import { useViewport3DColors } from "./hooks/useViewport3DColors";
 import { ClipPlaneLayer } from "./layers/ClipPlaneLayer";
+import { TextureTracksLayer } from "./layers/TextureTracksLayer";
 import { Viewport3DCaptureSource } from "./layers/Viewport3DCaptureSource";
 import { Viewport3DBackground } from "./layers/Viewport3DBackground";
 import { Viewport3DLightingRig } from "./layers/Viewport3DLightingRig";
@@ -156,6 +158,8 @@ export interface StandaloneFieldViewport3DProps {
   readonly onColorbarHide?: () => void;
   readonly onRangeChange?: (next: PlanarColorRangeUpdate) => void;
   readonly onColormapChange?: (colormap: string) => void;
+  readonly textureOverlay?: TextureOverlayModel | null;
+  readonly onSelectTextureTrack?: (trackId: string, additive: boolean) => void;
   readonly className?: string;
 }
 
@@ -1356,6 +1360,8 @@ export function StandaloneFieldViewport3D({
   onColorbarHide,
   onRangeChange,
   onColormapChange,
+  textureOverlay = null,
+  onSelectTextureTrack,
   className,
 }: StandaloneFieldViewport3DProps) {
   const tabHidden = useInstanceTabHidden();
@@ -1680,6 +1686,14 @@ export function StandaloneFieldViewport3D({
                 vectorOpacity={vectorOpacity}
                 vectorScale={vectorScale}
                 vectorThickness={vectorThickness}
+              />
+            ) : null}
+            {textureOverlay ? (
+              <TextureTracksLayer
+                colors={colors}
+                model={textureOverlay}
+                onSelectTrack={onSelectTextureTrack}
+                tracker={tracker}
               />
             ) : null}
           </Viewport3DCanvas>

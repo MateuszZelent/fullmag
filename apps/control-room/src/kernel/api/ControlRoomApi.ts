@@ -122,6 +122,19 @@ import {
   DATA_ARTIFACT_PATH,
   DATA_ARTIFACTS_PATH,
   MODEL_SCRIPT_SAVE_AS_PATH,
+  SESSION_TEXTURES_FRAME_PATH,
+  SESSION_TEXTURES_STATUS_PATH,
+  SESSION_TEXTURES_SUBSCRIPTION_PATH,
+  SESSION_TEXTURES_SUBSCRIPTIONS_PATH,
+  ANALYSIS_TEXTURES_JOB_CANCEL_PATH,
+  ANALYSIS_TEXTURES_JOB_PATH,
+  ANALYSIS_TEXTURES_JOBS_PATH,
+  ANALYSIS_TEXTURES_RESULT_BLOCK_PATH,
+  ANALYSIS_TEXTURES_RESULT_EVENTS_PATH,
+  ANALYSIS_TEXTURES_RESULT_PATH,
+  ANALYSIS_TEXTURES_RESULT_TRACKS_PATH,
+  ANALYSIS_REPORT_PPTX_DOWNLOAD_PATH,
+  ANALYSIS_REPORTS_PPTX_PATH,
   PERSISTENCE_ASSET_IMPORT_FROM_SESSION_PATH,
   PERSISTENCE_IMPORT_INSPECTIONS_FROM_PATH_PATH,
   PERSISTENCE_IMPORTS_FROM_PATH_PATH,
@@ -451,6 +464,26 @@ import type {
 import type {
   BinaryRequestOptions,
   BinaryResourceResult,
+  DecodedTextureBlockPayload,
+  TextureAnalysisJobAcceptedV2,
+  TextureAnalysisJobRequestV2,
+  TextureAnalysisJobStatusResourceV2,
+  TextureEventPageResourceV2,
+  TextureLiveFrameResourceV2,
+  TextureLiveStatusResourceV2,
+  TextureLiveSubscriptionRequestV2,
+  TextureLiveSubscriptionResourceV2,
+  TextureResultManifestResourceV2,
+  TextureTrackPageQueryV2,
+  TextureTrackPageResourceV2,
+  ThieleTrajectoryFitRequestV2,
+  ThieleTrajectoryFitResourceV2,
+  ThreeMagnonBicoherenceRequestV2,
+  ThreeMagnonBicoherenceResourceV2,
+  TopologicalModeClassificationRequestV2,
+  TopologicalModeClassificationResourceV2,
+  TopologicalPptxExportReceiptV2,
+  TopologicalPptxExportRequestV2,
   AuthoringTransactionRequest,
   AuthoringTransactionResponse,
   MaterialClass,
@@ -1169,8 +1202,636 @@ import { recordVisualizationDebugPerformanceMetric } from "@/kernel/performance/
 
 type FetchLike = typeof fetch;
 type PathParams = Record<string, string | number>;
-type StudyResultBinaryPath = typeof PROJECT_STUDY_RESULT_MAGNETIZATION_PATH |
-  typeof PROJECT_STUDY_RESULT_TOPOLOGY_PATH | typeof PROJECT_STUDY_RESULT_SUPPORT_PATH;
+type StudyResultBinaryPath =
+  | typeof PROJECT_STUDY_RESULT_MAGNETIZATION_PATH
+  | typeof PROJECT_STUDY_RESULT_TOPOLOGY_PATH
+  | typeof PROJECT_STUDY_RESULT_SUPPORT_PATH
+  | typeof ANALYSIS_TEXTURES_RESULT_BLOCK_PATH;
+
+type PendingMagneticTexturesJsonGetPath =
+  | typeof SESSION_TEXTURES_STATUS_PATH
+  | typeof SESSION_TEXTURES_FRAME_PATH
+  | typeof ANALYSIS_TEXTURES_JOB_PATH
+  | typeof ANALYSIS_TEXTURES_RESULT_PATH
+  | typeof ANALYSIS_TEXTURES_RESULT_TRACKS_PATH
+  | typeof ANALYSIS_TEXTURES_RESULT_EVENTS_PATH;
+
+type PendingMagneticTexturesJsonPostPath =
+  | typeof SESSION_TEXTURES_SUBSCRIPTIONS_PATH
+  | typeof ANALYSIS_TEXTURES_JOBS_PATH
+  | typeof ANALYSIS_TEXTURES_JOB_CANCEL_PATH
+  | typeof ANALYSIS_REPORTS_PPTX_PATH;
+
+type PendingMagneticTexturesJsonDeletePath =
+  typeof SESSION_TEXTURES_SUBSCRIPTION_PATH;
+
+export function decodeTextureBinaryBlock(buffer: ArrayBuffer): DecodedTextureBlockPayload {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.byteLength < 24) {
+    throw new ControlRoomApiError("Texture binary block payload is truncated (< 24 bytes).", 0);
+  }
+
+  // Canonical `FMTB.v1\0` wire format from `crates/fullmag-api/src/analysis/texture_jobs.rs`:
+  // [0..8] = "FMTB.v1\0", [8..12] = dtype u32 LE (1 = float64_le), [12..16] = ndim u32 LE,
+  // [16 .. 16+8*ndim] = shape u64[ndim] LE, [16+8*ndim .. 48+8*ndim] = 32-byte payload SHA-256,
+  // [48+8*ndim ..] = raw payload bytes.
+  const magic8 = String.fromCharCode(
+    bytes[0]!,
+    bytes[1]!,
+    bytes[2]!,
+    bytes[3]!,
+    bytes[4]!,
+    bytes[5]!,
+    bytes[6]!,
+  );
+  if (magic8 === "FMTB.v1" && bytes[7] === 0) {
+    const view = new DataView(buffer);
+    const dtypeCode = view.getUint32(8, true);
+    const ndim = view.getUint32(12, true);
+    if (ndim > 16) {
+      throw new ControlRoomApiError(`Unsupported FMTB.v1 ndim: ${ndim}`, 0);
+    }
+    const headerLen = 8 + 4 + 4 + ndim * 8 + 32;
+    if (bytes.byteLength < headerLen) {
+      throw new ControlRoomApiError("FMTB.v1 binary block header is truncated.", 0);
+    }
+    const shape: number[] = [];
+    let elementCount = 1;
+    for (let d = 0; d < ndim; d += 1) {
+      const dim = Number(view.getBigUint64(16 + d * 8, true));
+      shape.push(dim);
+      elementCount *= dim;
+    }
+    const digestOffset = 16 + ndim * 8;
+    let payloadSha256 = "";
+    for (let i = 0; i < 32; i += 1) {
+      payloadSha256 += (bytes[digestOffset + i] ?? 0).toString(16).padStart(2, "0");
+    }
+    const payloadSlice = buffer.slice(headerLen);
+    let dtype: DecodedTextureBlockPayload["dtype"] = "f64";
+    let values: DecodedTextureBlockPayload["values"];
+    if (dtypeCode === 1) {
+      dtype = "f64";
+      values = new Float64Array(
+        payloadSlice,
+        0,
+        Math.min(elementCount, Math.floor(payloadSlice.byteLength / 8)),
+      );
+    } else if (dtypeCode === 2) {
+      dtype = "f32";
+      values = new Float32Array(
+        payloadSlice,
+        0,
+        Math.min(elementCount, Math.floor(payloadSlice.byteLength / 4)),
+      );
+    } else if (dtypeCode === 3) {
+      dtype = "i32";
+      values = new Int32Array(
+        payloadSlice,
+        0,
+        Math.min(elementCount, Math.floor(payloadSlice.byteLength / 4)),
+      );
+    } else if (dtypeCode === 4) {
+      dtype = "u8";
+      values = new Uint8Array(payloadSlice, 0, Math.min(elementCount, payloadSlice.byteLength));
+    } else {
+      dtype = "f64";
+      values = new Float64Array(
+        payloadSlice,
+        0,
+        Math.min(elementCount, Math.floor(payloadSlice.byteLength / 8)),
+      );
+    }
+    return {
+      magic: "FMTB.v1",
+      version: 1,
+      dtype,
+      shape,
+      values,
+      byteLength: buffer.byteLength,
+      payloadSha256,
+    };
+  }
+
+  const magic = String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!);
+  if (magic !== "FMTB" && magic !== "FMVP") {
+    throw new ControlRoomApiError(`Unsupported texture binary block magic: ${magic}`, 0);
+  }
+  const view = new DataView(buffer);
+  const version = view.getUint16(4, true);
+  const dtypeCode = view.getUint8(6);
+  const ndim = view.getUint8(7);
+  const headerLen = 8 + ndim * 4;
+  const alignedHeader = Math.ceil(headerLen / 8) * 8;
+  if (bytes.byteLength < alignedHeader) {
+    throw new ControlRoomApiError("Texture binary block shape header is truncated.", 0);
+  }
+  const shape: number[] = [];
+  let elementCount = 1;
+  for (let d = 0; d < ndim; d += 1) {
+    const dim = view.getUint32(8 + d * 4, true);
+    shape.push(dim);
+    elementCount *= dim;
+  }
+  const payloadSlice = buffer.slice(alignedHeader);
+  let dtype: DecodedTextureBlockPayload["dtype"] = "f64";
+  let values: DecodedTextureBlockPayload["values"];
+  if (dtypeCode === 1) {
+    dtype = "f32";
+    values = new Float32Array(payloadSlice, 0, Math.min(elementCount, Math.floor(payloadSlice.byteLength / 4)));
+  } else if (dtypeCode === 2) {
+    dtype = "i32";
+    values = new Int32Array(payloadSlice, 0, Math.min(elementCount, Math.floor(payloadSlice.byteLength / 4)));
+  } else if (dtypeCode === 3) {
+    dtype = "u8";
+    values = new Uint8Array(payloadSlice, 0, Math.min(elementCount, payloadSlice.byteLength));
+  } else {
+    dtype = "f64";
+    values = new Float64Array(payloadSlice, 0, Math.min(elementCount, Math.floor(payloadSlice.byteLength / 8)));
+  }
+  return {
+    magic,
+    version,
+    dtype,
+    shape,
+    values,
+    byteLength: buffer.byteLength,
+  };
+}
+
+function asWireRecord(val: unknown): Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : {};
+}
+
+export function normalizeTextureJobSourceWire(input: {
+  readonly source?: import("./apiTypes").TextureJobSourceSpecV2 | null;
+  readonly run_id?: string | null;
+  readonly stage_id?: string | null;
+  readonly dataset_id?: string | null;
+  readonly folder_path?: string | null;
+  readonly trajectory_path?: string | null;
+}): import("./apiTypes").TextureJobSourceSpecV2 {
+  if (input.source) return input.source;
+  const artifactPath = input.trajectory_path?.trim() || input.folder_path?.trim() || "";
+  if (artifactPath.length > 0) {
+    return {
+      kind: "artifact_path",
+      path: artifactPath,
+      ...(input.stage_id != null ? { stage_id: input.stage_id } : {}),
+      ...(input.dataset_id != null ? { dataset_id: input.dataset_id } : {}),
+    };
+  }
+  const runId = input.run_id?.trim() || "";
+  if (
+    runId.length > 0 &&
+    runId !== "current" &&
+    runId !== "run:current" &&
+    !runId.startsWith("active-study:")
+  ) {
+    return {
+      kind: "saved_run",
+      run_id: runId,
+      ...(input.stage_id != null ? { stage_id: input.stage_id } : {}),
+      ...(input.dataset_id != null ? { dataset_id: input.dataset_id } : {}),
+    };
+  }
+  return {
+    kind: "active_session",
+    ...(input.stage_id != null ? { stage_id: input.stage_id } : {}),
+  };
+}
+
+export function normalizeTextureJobRequestWire(
+  request: TextureAnalysisJobRequestV2,
+): Record<string, unknown> {
+  return {
+    operation: request.operation,
+    source: normalizeTextureJobSourceWire(request),
+    ...(request.reference_source ? { reference_source: request.reference_source } : {}),
+    ...(request.object_id != null ? { object_id: request.object_id } : {}),
+    ...(request.support != null ? { support: request.support } : {}),
+    analysis_device: request.analysis_device ?? "cpu",
+    ...(request.phasor_convention != null
+      ? { phasor_convention: request.phasor_convention }
+      : {}),
+    ...(request.parameters !== undefined ? { parameters: request.parameters } : {}),
+  };
+}
+
+export function normalizePptxExportRequestWire(
+  request: TopologicalPptxExportRequestV2,
+): Record<string, unknown> {
+  const hasExplicitSourceInputs =
+    Boolean(request.source) ||
+    Boolean(request.run_id?.trim()) ||
+    Boolean(request.folder_path?.trim());
+  const source =
+    request.source ??
+    (!request.result_id && hasExplicitSourceInputs
+      ? normalizeTextureJobSourceWire({
+          run_id: request.run_id,
+          folder_path: request.folder_path,
+        })
+      : undefined);
+
+  return {
+    ...(request.result_id != null ? { result_id: request.result_id } : {}),
+    ...(source ? { source } : {}),
+    output_filename: request.output_filename,
+    ...(request.output_dir != null ? { output_dir: request.output_dir } : {}),
+    theme: request.theme,
+    overwrite: request.overwrite,
+    include_sections: [...request.include_sections],
+    ui_capture_attachments: (request.ui_capture_attachments ?? []).map((att) => ({
+      slot_id: att.slot_id,
+      png_base64: att.png_base64,
+      sha256: att.sha256,
+      label: att.label,
+    })),
+    ...(request.title != null ? { title: request.title } : {}),
+  };
+}
+
+function normalizeTextureProvenanceWire(raw: unknown): import("./apiTypes").TextureExecutionProvenanceV2 {
+  const rec = asWireRecord(raw);
+  const formatLane = (lane: unknown, fallback: string): string => {
+    if (typeof lane === "string" && lane.length > 0) return lane;
+    const l = asWireRecord(lane);
+    if (typeof l.backend === "string" && typeof l.device === "string") {
+      return `${l.backend}:${l.device}`;
+    }
+    return fallback;
+  };
+  const disc = rec.discretization === "fem" ? "fem" : "fdm";
+  const dev =
+    rec.analysis_device === "gpu" || rec.resolved_analysis_device === "gpu" ? "gpu" : "cpu";
+  return {
+    requested_execution: formatLane(rec.requested_execution, "auto"),
+    resolved_execution: formatLane(rec.resolved_execution, `${disc}:${dev}`),
+    discretization: disc,
+    analysis_device: dev,
+    field_revision: (rec.field_revision as string | number | null | undefined) ?? null,
+    mesh_revision: (rec.mesh_revision as string | number | null | undefined) ?? null,
+    python_script: (rec.python_script as string | null | undefined) ?? null,
+  };
+}
+
+function normalizeTextureSupportWire(raw: unknown): import("./apiTypes").TextureSupportWireV2 {
+  const rec = asWireRecord(raw);
+  const plane: "xy" | "xz" | "yz" =
+    rec.plane === "xz" || rec.plane === "yz" ? rec.plane : "xy";
+  const origin_m: readonly [number, number, number] = Array.isArray(rec.origin_m) &&
+    rec.origin_m.length === 3
+      ? [Number(rec.origin_m[0] ?? 0), Number(rec.origin_m[1] ?? 0), Number(rec.origin_m[2] ?? 0)]
+      : [0, 0, 0];
+  const slice_offset_m =
+    typeof rec.slice_offset_m === "number"
+      ? rec.slice_offset_m
+      : typeof rec.slice_coordinate_m === "number"
+        ? rec.slice_coordinate_m
+        : 0;
+
+  let periodic_axes: readonly ("u" | "v")[] | undefined;
+  if (Array.isArray(rec.periodic_axes)) {
+    if (rec.periodic_axes.every((v) => typeof v === "boolean")) {
+      const bools = rec.periodic_axes as boolean[];
+      const uIdx = plane === "yz" ? 1 : 0;
+      const vIdx = plane === "xy" ? 1 : 2;
+      const mapped: ("u" | "v")[] = [];
+      if (bools[uIdx]) mapped.push("u");
+      if (bools[vIdx]) mapped.push("v");
+      periodic_axes = mapped;
+    } else {
+      periodic_axes = rec.periodic_axes.filter(
+        (v): v is "u" | "v" => v === "u" || v === "v",
+      );
+    }
+  }
+
+  let periodic_bounds_uv_m: readonly [number, number, number, number] | null = null;
+  if (Array.isArray(rec.periodic_bounds_uv_m) && rec.periodic_bounds_uv_m.length === 4) {
+    periodic_bounds_uv_m = [
+      Number(rec.periodic_bounds_uv_m[0] ?? 0),
+      Number(rec.periodic_bounds_uv_m[1] ?? 0),
+      Number(rec.periodic_bounds_uv_m[2] ?? 0),
+      Number(rec.periodic_bounds_uv_m[3] ?? 0),
+    ];
+  } else if (rec.roi_bounds_m && typeof rec.roi_bounds_m === "object") {
+    const roi = asWireRecord(rec.roi_bounds_m);
+    if (
+      typeof roi.u_min_m === "number" &&
+      typeof roi.u_max_m === "number" &&
+      typeof roi.v_min_m === "number" &&
+      typeof roi.v_max_m === "number"
+    ) {
+      periodic_bounds_uv_m = [roi.u_min_m, roi.u_max_m, roi.v_min_m, roi.v_max_m];
+    }
+  }
+
+  return {
+    object_id: typeof rec.object_id === "string" ? rec.object_id : null,
+    plane,
+    origin_m,
+    ...(Array.isArray(rec.u_axis) && rec.u_axis.length === 3
+      ? { u_axis: [Number(rec.u_axis[0]), Number(rec.u_axis[1]), Number(rec.u_axis[2])] as const }
+      : {}),
+    ...(Array.isArray(rec.v_axis) && rec.v_axis.length === 3
+      ? { v_axis: [Number(rec.v_axis[0]), Number(rec.v_axis[1]), Number(rec.v_axis[2])] as const }
+      : {}),
+    ...(Array.isArray(rec.normal) && rec.normal.length === 3
+      ? { normal: [Number(rec.normal[0]), Number(rec.normal[1]), Number(rec.normal[2])] as const }
+      : {}),
+    slice_offset_m,
+    cell_size_m:
+      Array.isArray(rec.cell_size_m) && rec.cell_size_m.length === 2
+        ? [Number(rec.cell_size_m[0]), Number(rec.cell_size_m[1])]
+        : null,
+    ...(periodic_axes !== undefined ? { periodic_axes } : {}),
+    periodic_bounds_uv_m,
+  };
+}
+
+export function normalizeLiveTextureStatusWire(raw: unknown): TextureLiveStatusResourceV2 {
+  const rec = asWireRecord(raw);
+  const monitorsRaw = Array.isArray(rec.monitors) ? rec.monitors : [];
+  const capRec = asWireRecord(rec.capabilities);
+  const rawDevices = Array.isArray(capRec.analysis_devices)
+    ? capRec.analysis_devices
+    : Array.isArray(capRec.supported_analysis_devices)
+      ? capRec.supported_analysis_devices
+      : ["cpu"];
+  const filteredDevices = rawDevices.filter(
+    (d): d is "cpu" | "gpu" => d === "cpu" || d === "gpu",
+  );
+
+  return {
+    revision: Number(rec.revision ?? rec.resource_revision ?? 0),
+    session_id: typeof rec.session_id === "string" ? rec.session_id : null,
+    ownership_epoch:
+      (rec.ownership_epoch as string | number | null | undefined) ??
+      (rec.session_epoch as string | number | null | undefined) ??
+      null,
+    run_id: typeof rec.run_id === "string" ? rec.run_id : null,
+    monitors: monitorsRaw.map((item) => {
+      const m = asWireRecord(item);
+      const sup = asWireRecord(m.support);
+      const rawPlane = m.plane ?? sup.plane;
+      const plane: "xy" | "xz" | "yz" =
+        rawPlane === "xz" || rawPlane === "yz" ? rawPlane : "xy";
+      return {
+        monitor_id: String(m.monitor_id ?? ""),
+        name: String(m.name ?? m.monitor_id ?? ""),
+        stage_id: typeof m.stage_id === "string" ? m.stage_id : null,
+        object_id: typeof m.object_id === "string" ? m.object_id : null,
+        plane,
+        slice_coordinate_m:
+          typeof m.slice_coordinate_m === "number"
+            ? m.slice_coordinate_m
+            : typeof sup.slice_coordinate_m === "number"
+              ? sup.slice_coordinate_m
+              : null,
+        every_s: Number(m.every_s ?? 0),
+        storage_policy: String(m.storage_policy ?? "replayable"),
+        latest_frame_id: typeof m.latest_frame_id === "string" ? m.latest_frame_id : null,
+        latest_sequence: Number(m.latest_sequence ?? 0),
+        latest_time_s:
+          typeof m.latest_time_s === "number"
+            ? m.latest_time_s
+            : typeof m.latest_source_time_s === "number"
+              ? m.latest_source_time_s
+              : null,
+        lag_frames: Number(m.lag_frames ?? 0),
+        dropped_frames: Number(m.dropped_frames ?? m.dropped_frame_count ?? 0),
+        gap_count: Number(m.gap_count ?? 0),
+        active_track_count: Number(m.active_track_count ?? 0),
+      };
+    }),
+    capabilities: {
+      live_tracking: Boolean(capRec.live_tracking ?? capRec.live_tracking_supported ?? true),
+      replayable_storage: Boolean(capRec.replayable_storage ?? true),
+      analysis_devices: filteredDevices.length > 0 ? filteredDevices : ["cpu"],
+    },
+  };
+}
+
+export function normalizeLiveTextureFrameWire(raw: unknown): TextureLiveFrameResourceV2 {
+  const rec = asWireRecord(raw);
+  const samplesRaw = Array.isArray(rec.track_samples) ? rec.track_samples : [];
+  const detsRaw = Array.isArray(rec.detections) ? rec.detections : [];
+  const eventsRaw = Array.isArray(rec.events) ? rec.events : [];
+
+  return {
+    monitor_id: String(rec.monitor_id ?? ""),
+    frame_id: String(rec.frame_id ?? ""),
+    revision: Number(rec.revision ?? rec.sequence ?? 0),
+    sequence: Number(rec.sequence ?? rec.revision ?? 0),
+    source_step: Number(rec.source_step ?? 0),
+    source_time_s: Number(rec.source_time_s ?? 0),
+    field_revision: (rec.field_revision as string | number | null | undefined) ?? null,
+    mesh_revision: (rec.mesh_revision as string | number | null | undefined) ?? null,
+    support: normalizeTextureSupportWire(rec.support),
+    detections: detsRaw.map((item) => {
+      const d = asWireRecord(item);
+      const posUnc = d.position_uncertainty_m;
+      const uncertainty =
+        typeof d.uncertainty_m === "number"
+          ? d.uncertainty_m
+          : Array.isArray(posUnc) && posUnc.length >= 2
+            ? Math.hypot(Number(posUnc[0] ?? 0), Number(posUnc[1] ?? 0))
+            : null;
+      return {
+        ...(d as unknown as import("./apiTypes").TextureDetectionWireV2),
+        uncertainty_m: uncertainty,
+      };
+    }),
+    track_samples: samplesRaw.map((item) => {
+      const s = asWireRecord(item);
+      return {
+        ...(s as unknown as import("./apiTypes").TextureTrackSampleWireV2),
+        time_s: Number(s.time_s ?? s.source_time_s ?? 0),
+      };
+    }),
+    events: eventsRaw as import("./apiTypes").TextureEventWireV2[],
+    overlay_block_id: typeof rec.overlay_block_id === "string" ? rec.overlay_block_id : null,
+  };
+}
+
+export function normalizeTextureResultManifestWire(
+  raw: unknown,
+): TextureResultManifestResourceV2 {
+  const rec = asWireRecord(raw);
+  const srcRec = asWireRecord(rec.source);
+  const compRec = asWireRecord(rec.completeness);
+  const blocksRaw = Array.isArray(rec.blocks) ? rec.blocks : [];
+
+  let modeClass = rec.mode_classification as
+    | import("./apiTypes").TopologicalModeClassificationResourceV2
+    | null
+    | undefined;
+  if (modeClass && typeof modeClass === "object") {
+    const mcRec = asWireRecord(modeClass);
+    const invRec = asWireRecord(mcRec.texture_invariants);
+    modeClass = {
+      ...modeClass,
+      provenance: normalizeTextureProvenanceWire(mcRec.provenance),
+      texture_invariants: {
+        ...(modeClass.texture_invariants ?? {}),
+        q: typeof invRec.q === "number" ? invRec.q : null,
+        trust:
+          invRec.trust === "qualified" || invRec.trust === "diagnostic"
+            ? invRec.trust
+            : "unavailable",
+        p: ((invRec.p ?? invRec.polarity ?? null) as -1 | 0 | 1 | null),
+        c: ((invRec.c ?? invRec.circulation ?? null) as -1 | 0 | 1 | null),
+        w: typeof (invRec.w ?? invRec.winding) === "number" ? Number(invRec.w ?? invRec.winding) : null,
+        helicity_rad: typeof invRec.helicity_rad === "number" ? invRec.helicity_rad : null,
+        texture_class: String(invRec.texture_class ?? "Uniform / Unresolved"),
+        center_xy_m:
+          Array.isArray(invRec.center_xy_m) && invRec.center_xy_m.length === 2
+            ? [Number(invRec.center_xy_m[0]), Number(invRec.center_xy_m[1])]
+            : null,
+        core_radius_m: typeof invRec.core_radius_m === "number" ? invRec.core_radius_m : null,
+        core_local_energy_j:
+          typeof invRec.core_local_energy_j === "number" ? invRec.core_local_energy_j : null,
+        multi_core_detected: Boolean(invRec.multi_core_detected),
+      },
+    };
+  }
+
+  const rawBic = rec.bicoherence ?? rec.bicoherence_3ms;
+  let bicNorm: import("./apiTypes").ThreeMagnonBicoherenceResourceV2 | null = null;
+  if (rawBic && typeof rawBic === "object") {
+    const bRec = asWireRecord(rawBic);
+    bicNorm = {
+      schema_version: "bicoherence_3ms.v1",
+      f_axis_hz: Array.isArray(bRec.f_axis_hz) ? (bRec.f_axis_hz as number[]) : [],
+      bicoherence_sq: Array.isArray(bRec.bicoherence_sq) ? (bRec.bicoherence_sq as number[]) : [],
+      segment_count: Number(bRec.segment_count ?? 0),
+      significance_threshold_95: Number(bRec.significance_threshold_95 ?? 0),
+      detected_channels: Array.isArray(bRec.detected_channels)
+        ? (bRec.detected_channels as import("./apiTypes").ThreeMagnonBicoherenceResourceV2["detected_channels"])
+        : [],
+      provenance: normalizeTextureProvenanceWire(bRec.provenance),
+    };
+  }
+
+  const rawThiele = rec.thiele_fit;
+  let thieleNorm: import("./apiTypes").ThieleTrajectoryFitResourceV2 | null = null;
+  if (rawThiele && typeof rawThiele === "object") {
+    const tRec = asWireRecord(rawThiele);
+    const regime =
+      tRec.fit_regime === "massless_steady" || tRec.fit_regime === "ratio_only_uncalibrated"
+        ? tRec.fit_regime
+        : "massive_gyrotropic";
+    const to2x2 = (
+      val: unknown,
+    ): readonly [readonly [number, number], readonly [number, number]] => {
+      if (Array.isArray(val) && Array.isArray(val[0]) && Array.isArray(val[1])) {
+        const r0 = val[0] as unknown[];
+        const r1 = val[1] as unknown[];
+        return [
+          [Number(r0[0] ?? 0), Number(r0[1] ?? 0)],
+          [Number(r1[0] ?? 0), Number(r1[1] ?? 0)],
+        ];
+      }
+      return [
+        [0, 0],
+        [0, 0],
+      ];
+    };
+    thieleNorm = {
+      schema_version: "thiele_fit.v1",
+      gyromagnetic_z: typeof tRec.gyromagnetic_z === "number" ? tRec.gyromagnetic_z : null,
+      mass_kg: typeof tRec.mass_kg === "number" ? tRec.mass_kg : null,
+      dissipation_tensor_2x2: to2x2(tRec.dissipation_tensor_2x2),
+      spring_tensor_2x2: to2x2(tRec.spring_tensor_2x2),
+      skyrmion_hall_angle_rad:
+        typeof tRec.skyrmion_hall_angle_rad === "number" ? tRec.skyrmion_hall_angle_rad : null,
+      hall_angle_qualified: Boolean(
+        tRec.hall_angle_qualified ?? (typeof tRec.skyrmion_hall_angle_rad === "number"),
+      ),
+      hall_angle_gate_reason:
+        typeof tRec.hall_angle_gate_reason === "string" ? tRec.hall_angle_gate_reason : null,
+      std_errors: (typeof tRec.std_errors === "object" && tRec.std_errors !== null
+        ? tRec.std_errors
+        : {}) as Readonly<Record<string, number | null>>,
+      r_squared: Number(tRec.r_squared ?? 0),
+      residual_rms_n: typeof tRec.residual_rms_n === "number" ? tRec.residual_rms_n : null,
+      fit_regime: regime,
+      condition_number: typeof tRec.condition_number === "number" ? tRec.condition_number : null,
+      provenance: normalizeTextureProvenanceWire(tRec.provenance),
+    };
+  }
+
+  return {
+    schema_version: "fullmag.magnetic_textures.v1",
+    result_id: String(rec.result_id ?? ""),
+    revision: String(rec.revision ?? rec.cache_key ?? rec.result_id ?? "0"),
+    source_id: String(rec.source_id ?? srcRec.source_id ?? ""),
+    support: normalizeTextureSupportWire(rec.support),
+    frame_count: Number(rec.frame_count ?? compRec.recorded_sample_count ?? 0),
+    track_count: Number(rec.track_count ?? 0),
+    event_count: Number(rec.event_count ?? 0),
+    gap_count: Number(rec.gap_count ?? compRec.gap_count ?? 0),
+    q_total_mean: typeof rec.q_total_mean === "number" ? rec.q_total_mean : null,
+    blocks: blocksRaw.map((item) => {
+      const b = asWireRecord(item);
+      return {
+        block_id: String(b.block_id ?? ""),
+        kind: String(b.kind ?? ""),
+        codec: String(b.codec ?? "FMTB.v1"),
+        dtype: String(b.dtype ?? "float64_le"),
+        shape: Array.isArray(b.shape) ? b.shape.map((n) => Number(n)) : [],
+        unit: String(b.unit ?? b.units ?? ""),
+        byte_length: Number(b.byte_length ?? 0),
+        sha256: String(b.sha256 ?? ""),
+      };
+    }),
+    mode_classification: modeClass ?? null,
+    thiele_fit: thieleNorm,
+    bicoherence: bicNorm,
+    provenance: normalizeTextureProvenanceWire(rec.provenance),
+    warnings: Array.isArray(rec.warnings) ? rec.warnings.map((w) => String(w)) : [],
+  };
+}
+
+export function normalizeTextureTracksPageWire(raw: unknown): TextureTrackPageResourceV2 {
+  const rec = asWireRecord(raw);
+  const rawList = Array.isArray(rec.items)
+    ? rec.items
+    : Array.isArray(rec.samples)
+      ? rec.samples
+      : [];
+  return {
+    result_id: String(rec.result_id ?? ""),
+    revision: String(rec.revision ?? rec.result_id ?? "0"),
+    items: rawList.map((item) => {
+      const s = asWireRecord(item);
+      return {
+        ...(s as unknown as import("./apiTypes").TextureTrackSampleWireV2),
+        time_s: Number(s.time_s ?? s.source_time_s ?? 0),
+      };
+    }),
+    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor : null,
+  };
+}
+
+export function normalizeTextureEventsPageWire(raw: unknown): TextureEventPageResourceV2 {
+  const rec = asWireRecord(raw);
+  const rawList = Array.isArray(rec.items)
+    ? rec.items
+    : Array.isArray(rec.events)
+      ? rec.events
+      : [];
+  return {
+    result_id: String(rec.result_id ?? ""),
+    revision: String(rec.revision ?? rec.result_id ?? "0"),
+    items: rawList as import("./apiTypes").TextureEventWireV2[],
+    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor : null,
+  };
+}
 
 function studyResultPath(result: Pick<StudyStageResult, "project_id" | "source" | "artifact_id">): PathParams {
   return {
@@ -1556,7 +2217,9 @@ export interface ScriptApplyOptions extends RequestOptions {
 
 export type ControlRoomMutationPath =
   | OpenApiV2Path
-  | typeof MESH_BUILD_CURRENT_CANCEL_PATH;
+  | typeof MESH_BUILD_CURRENT_CANCEL_PATH
+  | PendingMagneticTexturesJsonPostPath
+  | PendingMagneticTexturesJsonDeletePath;
 
 export interface BeforeModelMutationContext {
   readonly method: "POST" | "PATCH" | "PUT" | "DELETE";
@@ -3555,6 +4218,208 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
             },
           ),
       },
+    },
+    textures: {
+      liveStatus: async (options?: RequestOptions) =>
+        normalizeLiveTextureStatusWire(
+          await this.requestJson<unknown>(
+            SESSION_TEXTURES_STATUS_PATH,
+            options,
+          ),
+        ),
+      createSubscription: async (
+        request: TextureLiveSubscriptionRequestV2,
+        options?: RequestOptions,
+      ) => {
+        const wireBody = {
+          ...(request.monitor_id != null ? { monitor_id: request.monitor_id } : {}),
+          object_id: request.object_id ?? "default",
+          support: request.support ?? {
+            plane: request.plane ?? "xy",
+            slice_mode: request.slice_coordinate_m != null ? "coordinate" : "midplane",
+            slice_coordinate_m: request.slice_coordinate_m ?? null,
+          },
+          ...(request.texture_family ? { texture_family: request.texture_family } : {}),
+          ...(request.analysis_device ? { analysis_device: request.analysis_device } : {}),
+        };
+        const raw = await this.postJson<Record<string, unknown>, Record<string, unknown>>(
+          SESSION_TEXTURES_SUBSCRIPTIONS_PATH,
+          wireBody,
+          options,
+          undefined,
+          { "x-idempotency-key": safeRandomUuid() },
+        );
+        return {
+          subscription_id: String(raw.subscription_id ?? ""),
+          monitor_id: String(raw.monitor_id ?? ""),
+          revision: Number(raw.revision ?? raw.resource_revision ?? 0),
+          ...(typeof raw.created_at_iso === "string" ? { created_at_iso: raw.created_at_iso } : {}),
+        } satisfies TextureLiveSubscriptionResourceV2;
+      },
+      deleteSubscription: async (
+        subscriptionId: string,
+        options?: RequestOptions,
+      ) => {
+        const raw = await this.deleteJson<Record<string, unknown>>(
+          SESSION_TEXTURES_SUBSCRIPTION_PATH,
+          options,
+          { path: { subscription_id: subscriptionId } },
+        );
+        return {
+          deleted: Boolean(raw.deleted ?? raw.released ?? true),
+        };
+      },
+      liveFrame: async (
+        monitorId: string,
+        frameId: string,
+        options?: RequestOptions,
+      ) =>
+        normalizeLiveTextureFrameWire(
+          await this.requestJson<unknown>(
+            SESSION_TEXTURES_FRAME_PATH,
+            options,
+            { path: { monitor_id: monitorId, frame_id: frameId } },
+          ),
+        ),
+      submitJob: (
+        request: TextureAnalysisJobRequestV2,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<TextureAnalysisJobAcceptedV2, Record<string, unknown>>(
+          ANALYSIS_TEXTURES_JOBS_PATH,
+          normalizeTextureJobRequestWire(request),
+          options,
+          undefined,
+          { "x-idempotency-key": safeRandomUuid() },
+        ),
+      getJob: (jobId: string, options?: RequestOptions) =>
+        this.requestJson<TextureAnalysisJobStatusResourceV2>(
+          ANALYSIS_TEXTURES_JOB_PATH,
+          options,
+          { path: { job_id: jobId } },
+        ),
+      cancelJob: (jobId: string, options?: RequestOptions) =>
+        this.postJson<TextureAnalysisJobStatusResourceV2, Record<string, never>>(
+          ANALYSIS_TEXTURES_JOB_CANCEL_PATH,
+          {},
+          options,
+          { path: { job_id: jobId } },
+        ),
+      result: async (resultId: string, options?: RequestOptions) =>
+        normalizeTextureResultManifestWire(
+          await this.requestJson<unknown>(
+            ANALYSIS_TEXTURES_RESULT_PATH,
+            options,
+            { path: { result_id: resultId } },
+          ),
+        ),
+      tracks: async (
+        resultId: string,
+        query: TextureTrackPageQueryV2 = {},
+        options?: RequestOptions,
+      ) =>
+        normalizeTextureTracksPageWire(
+          await this.requestJson<unknown>(
+            ANALYSIS_TEXTURES_RESULT_TRACKS_PATH,
+            options,
+            { path: { result_id: resultId }, query },
+          ),
+        ),
+      events: async (
+        resultId: string,
+        query: { readonly limit?: number; readonly cursor?: string; readonly offset?: number } = {},
+        options?: RequestOptions,
+      ) =>
+        normalizeTextureEventsPageWire(
+          await this.requestJson<unknown>(
+            ANALYSIS_TEXTURES_RESULT_EVENTS_PATH,
+            options,
+            { path: { result_id: resultId }, query },
+          ),
+        ),
+      block: (
+        resultId: string,
+        blockId: string,
+        options?: BinaryRequestOptions,
+      ) =>
+        this.requestBinaryResource<DecodedTextureBlockPayload>(
+          ANALYSIS_TEXTURES_RESULT_BLOCK_PATH,
+          "raw-bytes",
+          decodeTextureBinaryBlock,
+          options,
+          { result_id: resultId, block_id: blockId },
+        ),
+      classifyModes: (
+        request: TopologicalModeClassificationRequestV2,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<TextureAnalysisJobAcceptedV2, Record<string, unknown>>(
+          ANALYSIS_TEXTURES_JOBS_PATH,
+          normalizeTextureJobRequestWire({
+            operation: "classify_modes",
+            run_id: request.run_id ?? null,
+            stage_id: request.stage_id ?? null,
+            dataset_id: request.dataset_id ?? null,
+            folder_path: request.folder_path ?? null,
+            trajectory_path: request.trajectory_path ?? null,
+            phasor_convention: request.phasor_convention ?? null,
+            parameters: { ...request },
+          }),
+          options,
+          undefined,
+          { "x-idempotency-key": safeRandomUuid() },
+        ),
+      fitThiele: (
+        request: ThieleTrajectoryFitRequestV2,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<TextureAnalysisJobAcceptedV2, Record<string, unknown>>(
+          ANALYSIS_TEXTURES_JOBS_PATH,
+          normalizeTextureJobRequestWire({
+            operation: "thiele_fit",
+            parameters: { ...request },
+          }),
+          options,
+          undefined,
+          { "x-idempotency-key": safeRandomUuid() },
+        ),
+      computeBicoherence: (
+        request: ThreeMagnonBicoherenceRequestV2,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<TextureAnalysisJobAcceptedV2, Record<string, unknown>>(
+          ANALYSIS_TEXTURES_JOBS_PATH,
+          normalizeTextureJobRequestWire({
+            operation: "bicoherence_3ms",
+            parameters: { ...request },
+          }),
+          options,
+          undefined,
+          { "x-idempotency-key": safeRandomUuid() },
+        ),
+    },
+    reports: {
+      exportPptx: (
+        request: TopologicalPptxExportRequestV2,
+        options?: RequestOptions,
+      ) =>
+        this.postJson<TopologicalPptxExportReceiptV2, Record<string, unknown>>(
+          ANALYSIS_REPORTS_PPTX_PATH,
+          normalizePptxExportRequestWire(request),
+          options,
+          undefined,
+          { "x-idempotency-key": safeRandomUuid() },
+        ),
+      downloadPptx: (
+        reportId: string,
+        fallbackFileName = "fullmag-magnetic-textures-report.pptx",
+        options?: RequestOptions,
+      ) =>
+        this.downloadBinaryToDevice(ANALYSIS_REPORT_PPTX_DOWNLOAD_PATH, {
+          ...options,
+          fallbackFileName,
+          pathParams: { report_id: reportId },
+        }),
     },
     hysteresis: {
       points: (stageId: string, options?: RequestOptions) =>
@@ -6877,8 +7742,12 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
   }
 
   private async requestJson<T>(
-    path: OpenApiV2Path | typeof SIMULATION_STAGES_RESULTS_PATH |
-      typeof PROJECT_STUDY_RESULT_STATE_PATH | typeof PROJECT_STUDY_RESULT_SCALARS_PATH,
+    path:
+      | OpenApiV2Path
+      | typeof SIMULATION_STAGES_RESULTS_PATH
+      | typeof PROJECT_STUDY_RESULT_STATE_PATH
+      | typeof PROJECT_STUDY_RESULT_SCALARS_PATH
+      | PendingMagneticTexturesJsonGetPath,
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<T> {
@@ -6970,7 +7839,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
   }
 
   private async postJsonWithResponseMeta<TResponse, TBody>(
-    path: OpenApiV2Path | typeof MESH_BUILD_CURRENT_CANCEL_PATH,
+    path:
+      | OpenApiV2Path
+      | typeof MESH_BUILD_CURRENT_CANCEL_PATH
+      | PendingMagneticTexturesJsonPostPath,
     body: TBody,
     options: RequestOptions = {},
     params?: Record<string, unknown>,
@@ -6999,7 +7871,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
   }
 
   private async postJson<TResponse, TBody>(
-    path: OpenApiV2Path | typeof MESH_BUILD_CURRENT_CANCEL_PATH,
+    path:
+      | OpenApiV2Path
+      | typeof MESH_BUILD_CURRENT_CANCEL_PATH
+      | PendingMagneticTexturesJsonPostPath,
     body: TBody,
     options: RequestOptions = {},
     params?: Record<string, unknown>,
@@ -7089,7 +7964,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
   }
 
   private async deleteJson<TResponse>(
-    path: OpenApiV2Path,
+    path: OpenApiV2Path | PendingMagneticTexturesJsonDeletePath,
     options: RequestOptions = {},
     params?: Record<string, unknown>,
   ): Promise<TResponse> {

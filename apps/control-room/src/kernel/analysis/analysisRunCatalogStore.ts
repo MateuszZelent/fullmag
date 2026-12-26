@@ -58,6 +58,8 @@ export function getModuleRunLabelPrefix(moduleId: AnalyzeModuleId): string {
       return "Hysteresis";
     case "analysis.time-tables":
       return "Table Run";
+    case "analysis.magnetic-textures":
+      return "Textures";
     case "analysis.postprocess":
       return "Postprocess";
     default:
@@ -80,6 +82,13 @@ export function isRunCompatibleWithModule(
       return run.capabilities.has_hysteresis;
     case "analysis.time-tables":
       return run.capabilities.has_tables;
+    case "analysis.magnetic-textures":
+      return (
+        run.capabilities.has_tables ||
+        run.capabilities.has_eigenmodes ||
+        run.capabilities.has_fourier_spectrum ||
+        run.capabilities.has_response
+      );
     case "analysis.postprocess":
       return (
         run.capabilities.has_tables ||
