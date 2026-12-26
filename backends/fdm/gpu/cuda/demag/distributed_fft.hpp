@@ -21,7 +21,7 @@ bool measure_demag_fft_2d(
 
 struct Context;
 struct DistributedFFT2D;
-void launch_demag_field_fp64(Context &ctx, DistributedFFT2D *distributed);
+void launch_demag_field_fp64_with_plan(Context &ctx, DistributedFFT2D *distributed);
 bool execute_distributed_fft_2d(Context &ctx, DistributedFFT2D &plan);
 
 #if FULLMAG_HAS_CUDA

@@ -309,7 +309,7 @@ bool measure_demag_fft_2d(
         if (parts > 1) plan.prepare(devices);
         context_invalidate_observables(ctx);
         const auto evaluate = [&]() {
-            launch_demag_field_fp64(ctx, parts == 1 ? nullptr : &plan);
+            launch_demag_field_fp64_with_plan(ctx, parts == 1 ? nullptr : &plan);
             if (!ctx.last_error.empty()) throw std::runtime_error(ctx.last_error);
             check(cudaStreamSynchronize(stream), "complete demag field");
         };
