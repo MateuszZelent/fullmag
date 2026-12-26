@@ -16,6 +16,7 @@ import type { MeshEditorCapabilityModel } from "@/shared/domain/mesh/meshEditorC
 import type { MeshQualityRefinementState } from "@/shared/domain/mesh/meshQualityRefinement";
 import type {
   MeshQualityHistogramBin,
+  MeshGeometryDiagnostics,
   MeshQualityMetric,
   MeshQualityStatistics,
   MeshSizeDistribution,
@@ -294,6 +295,57 @@ export function QualityGatesSpecView({
         </div>
       ) : null}
     </div>
+  );
+}
+
+export function MeshGeometryDiagnosticsView({
+  geometry,
+}: {
+  geometry: MeshGeometryDiagnostics;
+}): ReactNode {
+  const attempts = geometry.attempts;
+  return (
+    <section className="fm-mesh-detail-list" aria-label="Mesh geometry">
+      <div className="fm-mesh-detail-list__item">
+        <strong>Geometry order {geometry.order} · {geometry.order === 2 ? "Tet10" : "Tet4"}</strong>
+        <span>{attempts !== null
+          ? `${formatCountClean(attempts)} OCC attempt${attempts === 1 ? "" : "s"}`
+          : "OCC attempts unavailable"}</span>
+        {geometry.minDetJ !== null && geometry.minRelativeDetJ !== null ? (
+          <span>
+            Minimum det J bound {geometry.minDetJ.toExponential(3)} m³ ·{" "}
+            relative minimum {geometry.minRelativeDetJ.toPrecision(4)}
+          </span>
+        ) : <span>Jacobian bound unavailable</span>}
+      </div>
+      {(["curve", "surface"] as const).map((kind) => {
+        const sample = geometry[kind];
+        if (!sample) return null;
+        return (
+          <div className="fm-mesh-detail-list__item" key={kind}>
+            <strong>{formatCountClean(sample.samples)} {kind} samples</strong>
+            <span>Maximum CAD deviation {sample.maximum.toExponential(4)} m</span>
+            <span>With CAD resolution {sample.upperEstimate.toExponential(4)} m</span>
+          </div>
+        );
+      })}
+      {geometry.surface || geometry.curve ? (
+        <small role="note">Estimates apply only to sampled points. Shell thickness remains unverified.</small>
+      ) : <small>No CAD samples recorded.</small>}
+      {geometry.domains.length > 0 && (
+        <details>
+          <summary>Cells by domain · {formatCountClean(geometry.domains.length)}</summary>
+          <dl className="grid min-w-0 grid-cols-2 gap-1">
+            {geometry.domains.map(({ marker, count }) => (
+              <div className="contents" key={marker}>
+                <dt>{marker === 0 ? "Air" : `Domain ${marker}`}</dt>
+                <dd className="text-right tabular-nums">{formatCountClean(count)}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      )}
+    </section>
   );
 }
 
@@ -668,6 +720,12 @@ export function MeshBuildHistorySpecView({
                 {formatBuildQualitySummary(entry)}
                 {entry.qualityDataAvailable ? " · FMMQ" : ""}
               </small>
+              {entry.geometry && (
+                <details>
+                  <summary>Geometry order {entry.geometry.order}</summary>
+                  <MeshGeometryDiagnosticsView geometry={entry.geometry} />
+                </details>
+              )}
               <small>
                 build {entry.buildId ?? entry.id} · command{" "}
                 {entry.commandId ?? "direct"}

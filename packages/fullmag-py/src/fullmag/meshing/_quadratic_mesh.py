@@ -71,6 +71,17 @@ def _mesh(nodes_m: object, elements: object) -> tuple[NDArray[np.float64], NDArr
             _indices(elements, 4, len(nodes), "Tet10 cells"))
 
 
+class QuadraticJacobianError(ValueError):
+    """Only this failure warrants regenerating a new OCC candidate."""
+
+    def __init__(self, message: str, failed_cells: NDArray) -> None:
+        super().__init__(message)
+        self.failed_cells = failed_cells
+
+    def __reduce__(self) -> tuple:
+        return type(self), (str(self), self.failed_cells)
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class QuadraticGeometry:
     """Lagrange edge points in metres, keyed solely by sorted global vertex pairs."""
@@ -141,6 +152,7 @@ class QuadraticGeometry:
         keys = _keys(self.edges[:, 0], self.edges[:, 1])
         used = np.zeros(len(keys), dtype=bool)
         results = np.empty((4, len(cells)))
+        minimum_det_j = float("inf")
         for start in range(0, len(cells), _CHUNK):
             batch = cells[start:start + _CHUNK]
             idx = _lookup(keys, _local_keys(batch, _TET), "Tet10")
@@ -150,12 +162,13 @@ class QuadraticGeometry:
                 q = tet10_quality(local)
             except ValueError as exc:
                 raise ValueError(f"Tet10 block starting at cell {start}: {exc}") from exc
+            minimum_det_j = min(minimum_det_j, q.minimum_det_j_m3)
             results[:, start:start + len(batch)] = (
                 q.lower_bound, q.minimum_corner, q.roundoff_margin, q.volume_m3
             )
         if not used.all():
             raise ValueError("Quadratic geometry contains unused edges")
-        return Tet10Quality(*results)
+        return Tet10Quality(*results, minimum_det_j_m3=minimum_det_j)
 
     def validate(self, nodes_m: object, elements: object, markers: object) -> Tet10Quality:
         """Fail on an inverted or uncertified cell in any material, including air."""
@@ -168,10 +181,14 @@ class QuadraticGeometry:
             i = failed[0]
             cause = ("inverted at a corner" if q.minimum_corner[i] < 0
                      else "positive orientation not established")
-            raise ValueError(
+            worst = failed[np.argmin(q.lower_bound[failed])]
+            raise QuadraticJacobianError(
                 f"Tet10 cell {i} (marker {labels[i]}): {cause}, "
                 f"relative determinant bound {q.lower_bound[i]:.6g}, "
-                f"{len(failed)} cells failed. Check CAD projection and refine locally."
+                f"{len(failed)} cells failed. Worst bound {q.lower_bound[worst]:.6g} "
+                f"at cell {worst} (marker {labels[worst]}), "
+                f"margin {q.roundoff_margin[worst]:.6g}. Check CAD projection and refine locally.",
+                failed,
             )
         return q
 

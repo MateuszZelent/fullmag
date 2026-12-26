@@ -35,6 +35,7 @@ class Tet10Quality:
     minimum_corner: NDArray[np.float64]
     roundoff_margin: NDArray[np.float64]
     volume_m3: NDArray[np.float64]
+    minimum_det_j_m3: float
 
     @property
     def positive(self) -> NDArray[np.bool_]:
@@ -54,6 +55,7 @@ def tet10_quality(nodes_m: NDArray[np.float64]) -> Tet10Quality:
     if nodes.ndim != 3 or nodes.shape[1:] != (10, 3) or not len(nodes):
         raise ValueError("Expected a nonempty array of Tet10 positions (n, 10, 3) in metres")
     values = np.empty((4, len(nodes)))
+    minimum_det_j = float("inf")
     i, j = _EDGES
     for start in range(0, len(nodes), _CHUNK):
         batch = nodes[start:start + _CHUNK]
@@ -95,6 +97,9 @@ def tet10_quality(nodes_m: NDArray[np.float64]) -> Tet10Quality:
             result[1] = corner_min / reference
             result[2] = margin
             result[3] = coeff.mean(axis=1) / 6
+            # Reduce while the affine determinant is available. The minimum
+            # relative bound need not occur on the smallest physical cell.
+            minimum_det_j = min(minimum_det_j, float(np.min((result[0] - margin) * reference)))
         if not np.isfinite(result).all():
             raise ValueError("Tet10 determinant outside finite FP64 range")
-    return Tet10Quality(*values)
+    return Tet10Quality(*values, minimum_det_j_m3=minimum_det_j)

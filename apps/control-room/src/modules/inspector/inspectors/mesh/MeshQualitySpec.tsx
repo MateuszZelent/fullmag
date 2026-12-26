@@ -17,6 +17,7 @@ import { currentQualityGeneration, resolveMeshQualityRefinementState } from "@/s
 import { MESHING_SHARED_DOMAIN_MANIFEST_PATH } from "@/kernel/api/apiPaths";
 import {
   normalizeMeshQualityStatistics,
+  normalizeMeshGeometryDiagnostics,
   type MeshQualityMetric,
   type MeshQualityStatistics,
   type MeshWorstElement,
@@ -24,6 +25,7 @@ import {
 
 import {
   MeshQualityStatisticsSpecView,
+  MeshGeometryDiagnosticsView,
   QualityGatesSpecView,
   sanitizeMeshDisplayText,
 } from "../../panels/mesh-details/MeshQualityAndHistorySpecViews";
@@ -179,12 +181,19 @@ export function MeshQualityInspectorSpecPanel({
     });
   }, [rawData?.gates]);
 
+  const currentManifest = manifestRes.status === "ready" && !manifestRes.refreshError ? manifestRes.data : null;
+  const currentGeneration = currentQualityGeneration(runtimeStatus, currentManifest);
+  const primarySource =
+    asRecord(asRecord(semanticsRes.data)?.mesh_build_diagnostics)?.mesh_statistics ??
+    asRecord(asRecord(sharedReportRes.data)?.report)?.mesh_statistics ??
+    asRecord(sharedQualityRes.data)?.quality ??
+    null;
+  const geometry = useMemo(
+    () => normalizeMeshGeometryDiagnostics(primarySource, currentGeneration),
+    [primarySource, currentGeneration],
+  );
+
   const qualityStatistics = useMemo<MeshQualityStatistics | null>(() => {
-    const primarySource =
-      asRecord(asRecord(semanticsRes.data)?.mesh_build_diagnostics)?.mesh_statistics ??
-      asRecord(asRecord(sharedReportRes.data)?.report)?.mesh_statistics ??
-      asRecord(sharedQualityRes.data)?.quality ??
-      null;
     const normalizedPrimary = normalizeMeshQualityStatistics(primarySource);
     if (normalizedPrimary && normalizedPrimary.metrics.length > 0) {
       return normalizedPrimary;
@@ -193,10 +202,8 @@ export function MeshQualityInspectorSpecPanel({
       adaptQualityGatesStatisticsFallback(asRecord(rawData?.statistics)) ??
       normalizedPrimary
     );
-  }, [rawData?.statistics, semanticsRes.data, sharedQualityRes.data, sharedReportRes.data]);
+  }, [rawData?.statistics, primarySource]);
 
-  const currentManifest = manifestRes.status === "ready" && !manifestRes.refreshError ? manifestRes.data : null;
-  const currentGeneration = currentQualityGeneration(runtimeStatus, currentManifest);
   const refinementState = useMemo(
     () => resolveMeshQualityRefinementState(qualityStatistics, currentGeneration),
     [qualityStatistics, currentGeneration],
@@ -437,6 +444,18 @@ export function MeshQualityInspectorSpecPanel({
         {
           defaultOpen: true,
           icon: Gauge,
+          id: "mesh-geometry",
+          rows: [{
+            render: () => geometry && <MeshGeometryDiagnosticsView geometry={geometry} />,
+            type: "custom",
+            wide: true,
+          }],
+          showWhen: () => geometry !== null,
+          title: "Geometry mapping",
+        },
+        {
+          defaultOpen: true,
+          icon: Gauge,
           id: "quality-distribution",
           rows: [
             {
@@ -496,6 +515,7 @@ export function MeshQualityInspectorSpecPanel({
     [
       checks,
       elementCount,
+      geometry,
       handleHoverSizeBin,
       handleRefineWorstElement,
       handleSelectMetric,

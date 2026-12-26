@@ -36,7 +36,8 @@ from fullmag.model.geometry import (
     Xor,
 )
 from ._gmsh_types import MeshData, SharedDomainMeshResult
-from ._gmsh_quadratic import CAD_SUFFIXES, GeometryOrder, apply_occ_geometry, geometry_order_options
+from ._gmsh_adaptive import generate_certified_occ_mesh
+from ._gmsh_quadratic import CAD_SUFFIXES, GeometryOrder, geometry_order_options
 from ._region_geometry import world_region_shape
 from ._gmsh_infra import _quality_volumes_in_si
 from ._airbox_feature_fields import add_airbox_feature_fields
@@ -1135,50 +1136,66 @@ def generate_shared_domain_mesh_via_occ(
             orphan_entities = [entry for entry in orphan_entities
                                if entry["dimension"] != 0 or entry["tag"] not in auxiliary]
 
-        # 8 - Generate 3D mesh
-        with _GmshProgressLogger(gmsh):
-            gmsh.model.mesh.generate(3)
-
-        _apply_post_mesh_options(gmsh, opts)
-
-        # 9 - Extract MeshData and scale back to SI meters
-        quality, _pdq = (
-            _extract_quality_metrics(gmsh, opts)
-            if opts.compute_quality
-            else (None, None)
-        )
+        # Rebuild ranges and measurements from the accepted partition only.
         volume_cell_ranges: dict[int, tuple[int, int, int]] = {}
-        mesh = _extract_mesh_data(
-            gmsh,
-            **({"volume_cell_ranges": volume_cell_ranges} if rod_fragments or cad_fields else {}),
-            quality=quality,
-            has_physical_groups=True,
-            per_domain_quality=_pdq,
-            periodic_pair_specs=periodic_pair_specs,
-        )
+        staged_hits = []
 
-        scaled_mesh = _dc_replace(
-            mesh,
-            nodes=mesh.nodes / SCALE,
-            quality=_quality_volumes_in_si(mesh.quality, SCALE),
-            per_domain_quality=(
-                {marker: _quality_volumes_in_si(report, SCALE)
-                 for marker, report in mesh.per_domain_quality.items()}
-                if mesh.per_domain_quality is not None else None
-            ),
-            periodic_boundary_pairs=_scale_periodic_boundary_pairs(
-                mesh.periodic_boundary_pairs,
-                scale=SCALE,
-            ),
-        )
+        def generate_linear() -> MeshData:
+            with _GmshProgressLogger(gmsh):
+                gmsh.model.mesh.generate(3)
 
+            _apply_post_mesh_options(gmsh, opts)
+
+            # 9 - Extract MeshData and scale back to SI meters
+            quality, _pdq = (
+                _extract_quality_metrics(gmsh, opts)
+                if opts.compute_quality
+                else (None, None)
+            )
+            volume_cell_ranges.clear()
+            mesh = _extract_mesh_data(
+                gmsh,
+                **({"volume_cell_ranges": volume_cell_ranges} if rod_fragments or cad_fields else {}),
+                quality=quality,
+                has_physical_groups=True,
+                per_domain_quality=_pdq,
+                periodic_pair_specs=periodic_pair_specs,
+            )
+
+            scaled_mesh = _dc_replace(
+                mesh,
+                nodes=mesh.nodes / SCALE,
+                quality=_quality_volumes_in_si(mesh.quality, SCALE),
+                per_domain_quality=(
+                    {marker: _quality_volumes_in_si(report, SCALE)
+                     for marker, report in mesh.per_domain_quality.items()}
+                    if mesh.per_domain_quality is not None else None
+                ),
+                periodic_boundary_pairs=_scale_periodic_boundary_pairs(
+                    mesh.periodic_boundary_pairs,
+                    scale=SCALE,
+                ),
+            )
+
+            if cad_fields:
+                from ._cad_fields import measure_cad_hits
+
+                # CAD measurements need the linear Line2/Tri3 blocks before
+                # elevation. Do not append rejected trials to the Build report.
+                staged_hits[:] = [
+                    ({}, row, allowed, dict(hit)) for _, row, allowed, hit in hits
+                ]
+                measure_cad_hits(gmsh.model, staged_hits, scaled_mesh, volume_cell_ranges, SCALE)
+            return scaled_mesh
+
+        scaled_mesh = generate_certified_occ_mesh(
+            gmsh, generate_linear, geometry_order=geometry_order,
+            scale_to_m=1.0 / SCALE, sizing=report,
+        )
         if cad_fields:
-            from ._cad_fields import measure_cad_hits
-
-            measure_cad_hits(gmsh.model, hits, scaled_mesh, volume_cell_ranges, SCALE)
-        scaled_mesh = apply_occ_geometry(
-            gmsh, scaled_mesh, geometry_order=geometry_order, scale_to_m=1.0 / SCALE,
-        )
+            for (field, _, _, _), (_, _, _, hit) in zip(hits, staged_hits, strict=True):
+                field.setdefault("_cad_hits", []).append(hit)
+                field["_gmsh_status"] = "applied"
         return SharedDomainMeshResult(
             mesh=scaled_mesh,
             component_marker_tags=component_marker_tags,

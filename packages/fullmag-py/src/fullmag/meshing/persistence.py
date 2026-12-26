@@ -42,6 +42,7 @@ from ._gmsh_extraction import _derive_facet_roles
 from ._gmsh_infra import _import_meshio
 from ._gmsh_types import (
     MeshData,
+    OccGeometryBuild,
     _canonical_marker_array,
     MeshQualityReport,
     MeshRealizationReport,
@@ -146,6 +147,7 @@ def mesh_data_from_ir(payload: Mapping[str, object]) -> MeshData:
     per_domain_quality = payload.get("per_domain_quality", {})
     return MeshData(
         nodes=payload["nodes"],
+        occ_build=OccGeometryBuild.from_statistics(payload.get("mesh_statistics")),
         quadratic_geometry=(
             QuadraticGeometry.from_ir(payload["quadratic_geometry"])
             if "quadratic_geometry" in payload else None
@@ -314,6 +316,8 @@ def _serialize_mesh(mesh: MeshData) -> bytes:
                     "periodic_boundary_pairs": mesh.periodic_boundary_pairs,
                     "periodic_node_pairs": mesh.periodic_node_pairs,
                     "periodic_mesh_certificate": mesh.periodic_mesh_certificate,
+                    **({"geometry_diagnostics": mesh.occ_build.to_dict()}
+                       if mesh.occ_build is not None else {}),
                     "quality": _quality_to_dict(mesh.quality),
                     "per_domain_quality": {
                         str(marker): _quality_to_dict(report)
@@ -384,6 +388,7 @@ def _deserialize_mesh_with_detached_certificate(
         mesh = MeshData(
             nodes=data["nodes"],
             quadratic_geometry=geometry,
+            occ_build=OccGeometryBuild.from_statistics(metadata),
             cell_types=data["cell_types"],
             cell_offsets=data["cell_offsets"],
             cell_nodes=data["cell_nodes"],
@@ -1819,6 +1824,7 @@ def _remap_mesh_markers(
     return MeshData(
         nodes=mesh.nodes,
         quadratic_geometry=mesh.quadratic_geometry,
+        occ_build=mesh.occ_build,
         cell_types=mesh.cell_types,
         cell_offsets=mesh.cell_offsets,
         cell_nodes=mesh.cell_nodes,

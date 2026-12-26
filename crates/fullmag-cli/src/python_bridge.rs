@@ -429,7 +429,7 @@ impl<'de> serde::Deserialize<'de> for RemeshCliResponse {
             .topology
             .normalize()
             .map_err(serde::de::Error::custom)?;
-        let shared_domain_build_report = wire
+        let mut shared_domain_build_report: Option<fullmag_ir::FemSharedDomainBuildReportIR> = wire
             .mesh_provenance
             .as_ref()
             .and_then(|value| value.get("shared_domain_build_report"))
@@ -438,6 +438,12 @@ impl<'de> serde::Deserialize<'de> for RemeshCliResponse {
             .map(serde_json::from_value)
             .transpose()
             .map_err(serde::de::Error::custom)?;
+        // The CLI and live Build use the same compact Python envelope.
+        if let (Some(report), Some(stats)) = (&mut shared_domain_build_report, &wire.mesh_statistics) {
+            if stats.get("geometry_diagnostics").is_some() {
+                report.mesh_statistics = Some(stats.clone());
+            }
+        }
         Ok(Self {
             mesh_name: wire.mesh_name,
             quadratic_geometry: wire.quadratic_geometry,
@@ -3246,6 +3252,11 @@ mod tests {
             "boundary_faces": [[0, 1, 2]],
             "boundary_markers": [7],
             "quality": null,
+            "mesh_provenance": {"shared_domain_build_report": {"build_mode": "manual"}},
+            "mesh_statistics": {"geometry_diagnostics": {
+                "schema_version": "mesh_geometry_diagnostics.v1",
+                "resolved_order": 1, "attempt_count": 1,
+            }},
             "quality_data_artifact": {
                 "kind": "fmmq.v1",
                 "schema_version": 1,
@@ -3258,6 +3269,11 @@ mod tests {
         .to_string();
 
         let parsed = parse_remesh_cli_response(stdout.as_bytes(), "test remesh output").unwrap();
+        assert!(parsed.mesh_statistics.is_some());
+        assert_eq!(
+            parsed.shared_domain_build_report.as_ref().and_then(|r| r.mesh_statistics.as_ref()),
+            parsed.mesh_statistics.as_ref(),
+        );
         let artifact = parsed
             .quality_data_artifact
             .expect("quality data artifact metadata should survive parsing");

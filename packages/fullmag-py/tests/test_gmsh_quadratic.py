@@ -304,6 +304,7 @@ class TestGmshQuadratic(unittest.TestCase):
         source = ImportedGeometry("rod.step", scale=scale)
         geometry = Translate(geometry=source, offset=offset)
         gmsh = FakeGmsh()
+        from fullmag.meshing._gmsh_cad_distance import CadDeviation
         gmsh.add = gmsh.initialize = gmsh.generate = Mock()
         gmsh.finalize = Mock()
         gmsh.occ = SimpleNamespace(importShapes=Mock(return_value=[(3, 50)]), synchronize=Mock())
@@ -311,13 +312,17 @@ class TestGmshQuadratic(unittest.TestCase):
         def certify(mesh, candidate, *, cad_faces):
             self.assertEqual(len(cad_faces), len(_FACES))
             self.assertFalse(gmsh.finalize.called)
+            gmsh.options["Geometry.Tolerance"] = 1e-8
             np.testing.assert_array_equal(mesh.nodes, _XYZ * scale)
             return candidate
 
         with patch.dict("sys.modules", {
             "fullmag.meshing._quadratic_projection":
                 SimpleNamespace(certify_quadratic_candidate=certify),
-        }), patch.multiple(
+        }), patch(
+            "fullmag.meshing._gmsh_adaptive.measure_cad_deviation",
+            return_value=(CadDeviation(2, 35, 101, 2e-10, 12),),
+        ) as measure, patch.multiple(
             generators,
             _import_gmsh=Mock(return_value=gmsh),
             _configure_gmsh_threads=Mock(),
@@ -329,7 +334,12 @@ class TestGmshQuadratic(unittest.TestCase):
             mesh = generate_mesh(geometry, hmax=1e-9, order=1, geometry_order="auto",
                                  options=MeshOptions(compute_quality=False))
         gmsh.finalize.assert_called_once()
+        self.assertEqual(measure.call_count, 1)
+        np.testing.assert_array_equal(measure.call_args.kwargs["scale_to_m"], scale)
         np.testing.assert_array_equal(mesh.nodes, _XYZ * scale + offset)
+        report = mesh.statistics_ir("imported")["geometry_diagnostics"]
+        self.assertEqual(report["surface"]["samples"], 12)
+        self.assertAlmostEqual(report["resolution_m"], 3e-16, delta=1e-26)
         for edge, point in zip(mesh.quadratic_geometry.edges, mesh.quadratic_geometry.points_m):
             expected = gmsh.points[gmsh.edge_tags[tuple(edge)]] * scale + offset
             np.testing.assert_array_equal(point, expected)

@@ -631,6 +631,80 @@
         "tet10-static-transfer",
         "tet10-static-check"
       ]
+    },
+    {
+      "id": "eq-occ-local-retry",
+      "symbols": [
+        "tet10_retry_1",
+        "tet10_retry_2",
+        "tet10_retry_3",
+        "tet10_retry_4",
+        "tet10_retry_5",
+        "tet10_retry_6",
+        "tet10_retry_7",
+        "tet10_retry_8",
+        "tet10_retry_9"
+      ],
+      "sources": [
+        "tet10-retry-invalid",
+        "tet10-retry-step",
+        "tet10-retry-entity"
+      ]
+    },
+    {
+      "id": "eq-occ-retry-sizing",
+      "symbols": [
+        "tet10_retry_4",
+        "tet10_retry_10",
+        "tet10_retry_11",
+        "tet10_retry_12",
+        "tet10_retry_13"
+      ],
+      "sources": [
+        "tet10-retry-size",
+        "tet10-retry-step"
+      ]
+    },
+    {
+      "id": "eq-occ-sampled-gap",
+      "symbols": [
+        "tet10_retry_1",
+        "tet10_retry_14",
+        "tet10_retry_15",
+        "tet10_retry_16",
+        "tet10_retry_17"
+      ],
+      "sources": [
+        "tet10-retry-sample"
+      ]
+    },
+    {
+      "id": "occ-report-sample-estimate",
+      "symbols": [
+        "occreport_1",
+        "occreport_2",
+        "occreport_3",
+        "occreport_4",
+        "occreport_5"
+      ],
+      "sources": [
+        "occ-report-value",
+        "occ-report-check",
+        "occ-report-test",
+        "occ-report-ui"
+      ]
+    },
+    {
+      "id": "occ-report-minimum-jacobian",
+      "symbols": [
+        "occreport_6",
+        "occreport_7"
+      ],
+      "sources": [
+        "occ-report-value",
+        "occ-report-test",
+        "occ-report-ui"
+      ]
     }
   ],
   "symbols": [
@@ -1647,6 +1721,150 @@
       "latex": "(x,y,z)",
       "meaning": "Współrzędne czworościanu odniesienia",
       "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_1",
+      "latex": "S",
+      "meaning": "Skala osi względem współrzędnych modelu",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_retry_2",
+      "latex": "s",
+      "meaning": "Mnożnik wielkości elementu w Gmsh",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_3",
+      "latex": "\\mathbf x_i",
+      "meaning": "Położenie fizyczne narożnika",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_retry_4",
+      "latex": "\\mathbf y_i",
+      "meaning": "Narożnik w układzie modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_5",
+      "latex": "\\mathbf c_e",
+      "meaning": "Średnia współrzędnych narożników w modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_6",
+      "latex": "d_e",
+      "meaning": "Średnica czworościanu w układzie modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_7",
+      "latex": "u_e",
+      "meaning": "Lokalny cel kolejnej próby w modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_8",
+      "latex": "u_{\\min}",
+      "meaning": "Minimalny cel przed przeskalowaniem",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_9",
+      "latex": "u_{\\max}",
+      "meaning": "Maksymalny cel przed przeskalowaniem",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_10",
+      "latex": "L",
+      "meaning": "Pole ograniczeń dolnych w modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_11",
+      "latex": "U",
+      "meaning": "Pole ograniczeń górnych w modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_12",
+      "latex": "B_j",
+      "meaning": "Lokalne pole wielkości dla grupy elementów",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_13",
+      "latex": "u",
+      "meaning": "Łączne pole wielkości w układzie modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_14",
+      "latex": "g_F",
+      "meaning": "Największa odległość w zbadanym zbiorze próbek",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_retry_15",
+      "latex": "\\Lambda_F",
+      "meaning": "Próbki barycentryczne przypisane do encji",
+      "si_unit": "1"
+    },
+    {
+      "id": "tet10_retry_16",
+      "latex": "\\mathbf p",
+      "meaning": "Punkt na odwzorowanej krawędzi lub ścianie",
+      "si_unit": "m"
+    },
+    {
+      "id": "tet10_retry_17",
+      "latex": "\\Pi_F",
+      "meaning": "Rzut na encję we współrzędnych modelu",
+      "si_unit": "1"
+    },
+    {
+      "id": "occreport_1",
+      "latex": "d,P_d,N_d",
+      "meaning": "Wymiar, zbiór punktów kontrolnych i ich liczba",
+      "si_unit": "1"
+    },
+    {
+      "id": "occreport_2",
+      "latex": "x_p,c_p,X_{a,j}",
+      "meaning": "Próbka, rzut na CAD, współrzędna węzła",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "occreport_3",
+      "latex": "D_d,u,U_d",
+      "meaning": "Największa odległość próbki, rozdzielczość i ich suma",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "occreport_4",
+      "latex": "\\tau_{\\mathrm{OCC}},\\epsilon_{64}",
+      "meaning": "Tolerancja w jednostkach modelu i precyzja maszyny",
+      "si_unit": "1"
+    },
+    {
+      "id": "occreport_5",
+      "latex": "s_j",
+      "meaning": "Przelicznik współrzędnych modelu na metry",
+      "si_unit": "\\mathrm{m}"
+    },
+    {
+      "id": "occreport_6",
+      "latex": "l_K,l_*,\\rho_K",
+      "meaning": "Względne ograniczenia oraz margines obliczeń",
+      "si_unit": "1"
+    },
+    {
+      "id": "occreport_7",
+      "latex": "b_{K,r},\\det J_K^0,L_*",
+      "meaning": "Współczynnik Bernsteina, liniowy wyznacznik i ograniczenie globalne",
+      "si_unit": "\\mathrm{m^3}"
     }
   ],
   "sources": [
@@ -2326,6 +2544,69 @@
       "symbol": "mapped_dg0_handoff_requires_independent_finite_upper_bound",
       "responsibility": "Sprawdzenie odrzucenia niepotwierdzonego progu",
       "backend": "FEM CPU"
+    },
+    {
+      "id": "tet10-retry-invalid",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py",
+      "symbol": "validate",
+      "responsibility": "Indeksy wszystkich niepotwierdzonych komórek",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-retry-size",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py",
+      "symbol": "_apply_mesh_options",
+      "responsibility": "Łączenie pól dolnych i górnych",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-retry-step",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_adaptive.py",
+      "symbol": "generate_certified_occ_mesh",
+      "responsibility": "Zachowanie CAD i ograniczenia liczby prób",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-retry-entity",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py",
+      "symbol": "generate_shared_domain_mesh_via_occ",
+      "responsibility": "Wspólna siatka i wybory",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "tet10-retry-sample",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_cad_distance.py",
+      "symbol": "measure_cad_deviation",
+      "responsibility": "Rzut próbek na odpowiadające encje OCC",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-report-value",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
+      "symbol": "_geometry_diagnostics",
+      "responsibility": "Redukcja bez przesyłania próbek",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-report-check",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_cad_distance.py",
+      "symbol": "measure_cad_deviation",
+      "responsibility": "Weryfikacja próbek krzywych i powierzchni",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-report-test",
+      "path": "packages/fullmag-py/tests/test_quadratic_adaptive.py",
+      "symbol": "test_build_statistics_use_only_the_final_samples_and_final_domain_markers",
+      "responsibility": "Kontrola po ponowieniu budowy",
+      "backend": "Python / OCC"
+    },
+    {
+      "id": "occ-report-ui",
+      "path": "apps/control-room/src/shared/domain/mesh/qualityStatistics.ts",
+      "symbol": "normalizeMeshGeometryDiagnostics",
+      "responsibility": "Odczyt po walidacji wspólnych danych i liczby komórek",
+      "backend": "Python / OCC"
     }
   ],
   "public_api": {

@@ -4887,6 +4887,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             classified_mesh = MeshData(
                 nodes=mesh.nodes,
                 quadratic_geometry=mesh.quadratic_geometry,
+                occ_build=mesh.occ_build,
                 vertex_identity=mesh.vertex_identity,
                 cell_types=mesh.cell_types,
                 cell_offsets=mesh.cell_offsets,

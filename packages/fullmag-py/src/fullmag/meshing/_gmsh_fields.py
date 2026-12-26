@@ -68,6 +68,10 @@ class MeshOptionsApplicationReport:
     algorithm_3d_requested: int | None = None
     algorithm_3d_effective: int | None = None
     algorithm_3d_fallback_reason: str | None = None
+    # Model-local IDs, only meaningful before Gmsh finalization. A local
+    # upper target must not bypass any lower branch of the sizing policy.
+    background_field: int | None = None
+    minimum_field: int | None = None
 
 
 FIELD_SCHEMAS: dict[str, set[str]] = {
@@ -331,6 +335,8 @@ def _apply_mesh_options(
         gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
         gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
 
+    background_field = None
+    minimum_fields: list[int] = []
     if (
         opts.size_fields
         or opts.lower_bound_fields
@@ -340,7 +346,7 @@ def _apply_mesh_options(
         # A lower-only policy is still a complete background field and must
         # reach the same final pointwise composition as upper fields.
         emit_progress("Gmsh: configuring mesh size fields")
-        _configure_mesh_size_fields(
+        background_field = _configure_mesh_size_fields(
             gmsh,
             opts.size_fields,
             hscale,
@@ -351,8 +357,11 @@ def _apply_mesh_options(
             lower_bound_fields=opts.lower_bound_fields,
             ball_centers=ball_centers,
             default_upper_size=effective_hmax,
+            minimum_fields=minimum_fields,
         )
     return MeshOptionsApplicationReport(
+        background_field=background_field,
+        minimum_field=minimum_fields[0] if minimum_fields else None,
         selector_resolution=selector_resolution,
         boundary_layer_result=boundary_layer_result,
         algorithm_3d_requested=int(opts.algorithm_3d),
@@ -1571,6 +1580,7 @@ def _configure_mesh_size_fields(
     default_upper_size: float | None = None,
     set_background: bool = True,
     ball_centers: dict[int, tuple[int, ...]] | None = None,
+    minimum_fields: list[int] | None = None,
 ) -> int | None:
     """Configure Gmsh mesh size fields from JSON-serializable configs.
 
@@ -2237,6 +2247,8 @@ def _configure_mesh_size_fields(
         else:
             size_lower_field = resolved_lower_bound_field_ids[0]
 
+    if minimum_fields is not None and size_lower_field is not None:
+        minimum_fields.append(size_lower_field)
     composed_field: int | None
     if size_upper_field is not None and size_lower_field is not None:
         composed_field = gmsh.model.mesh.field.add("Max")

@@ -1169,6 +1169,214 @@ Do kwalifikacji natywnej służą test C++ `mesh_space_preparation_contract` ora
 | $h$ | Długość odniesienia testu | m |
 | $(x,y,z)$ | Współrzędne czworościanu odniesienia | 1 |
 
+### Ponowna generacja siatki OCC po odrzuceniu Tet10
+
+Procedura dotyczy wyłącznie swobodnego siatkowania
+czworościennego z bieżącym modelem OCC. Python przekazuje istniejące
+`geometry_order` do odpowiednich generatorów. Nie zmieniamy wartości
+domyślnej, rzędu magnetyzacji, ProblemIR ani kwalifikacji CPU i GPU.
+Dla `"linear"` i automatycznego rozpoznania afinicznego CAD nie ma prób
+naprawy. Import gotowych siatek, brak CAD, topologia periodyczna, błąd
+tożsamości węzłów i wadliwa topologia nie upoważniają do ponownego
+siatkowania. Dotychczasowy walidator obejmuje każdą komórkę powietrza.
+
+Po niepowodzeniu korekty wewnętrznej z równania {eq}`eq-tet10-projection`
+wybieramy wszystkie komórki, dla których dolne ograniczenie
+$\ell_e$ względnego wyznacznika z równania {eq}`eq-tet10-bernstein`
+nie przekracza marginesu $\eta_e$. Obie wielkości są bezwymiarowe.
+Znak ujemny w narożniku dowodzi lokalnego odwrócenia. Sam wynik
+$\ell_e\le\eta_e$ wymaga poprawy siatki, lecz nie dowodzi odwrócenia.
+Akceptacja nadal wymaga $\ell_e>\eta_e$ dla każdego elementu.
+Nie przyjmujemy łagodniejszego warunku na podstawie próbek.
+
+Niech $S$ będzie dodatnim diagonalnym przelicznikiem ze współrzędnych
+modelu na metry, $s$ bezwymiarowym `Mesh.MeshSizeFactor`, a
+$u_{\min},u_{\max}$ granicami Gmsh w jednostkach modelu przed mnożeniem
+przez $s$. W modelach mikrometrowych $S=10^{-6}I$ m. W importowanym
+CAD skale trzech osi mogą być różne. Obliczamy w jednostkach modelu
+
+```{math}
+:label: eq-occ-local-retry
+
+\mathbf y_i=S^{-1}\mathbf x_i,\qquad
+\mathbf c_e=\tfrac14\sum_{i=1}^4\mathbf y_i,\qquad
+d_e=\max_{i<j}\|\mathbf y_i-\mathbf y_j\|,\qquad
+u_e=\max\left(u_{\min},\tfrac12\min(u_{\max},d_e/s)\right).
+```
+
+Ograniczenia lokalne łączymy w niewielkie obszary przestrzenne. W obrębie
+jednej grupy komórki mają zbliżone rozmiary. Promień kuli obejmuje
+środki elementów i zapas co najmniej jednej ich średnicy. Dla każdej
+kuli ustawiamy górny cel równy najmniejszemu $u_e$ w grupie. Kule są
+wyłącznie polami rozmiaru. Nie dodają ani nie zastępują żadnej encji CAD.
+Nie wyznaczają też krzywych przecięcia. Poza nimi obowiązuje poprzedni
+cel. Przy górnych polach $U$, dolnych $L$ i lokalnych $B_k$ stosujemy
+
+```{math}
+:label: eq-occ-retry-sizing
+
+u(\mathbf y)=\max\left(L(\mathbf y),\min\left(U(\mathbf y),
+       B_1(\mathbf y),\ldots,B_q(\mathbf y)\right)\right).
+```
+
+Pozostawiamy aktywne globalne ograniczenia Gmsh i pola z wcześniejszych
+prób. Gmsh dąży do zadanego rozmiaru. Poszczególne krawędzie mogą mieć inną długość. Przy ograniczeniach lokalnych lub braku postępu
+uzyskanie dodatniego ograniczenia może być niemożliwe.
+
+Każda próba usuwa tylko węzły i elementy za pomocą `model.mesh.clear()`.
+Regenerujemy **całą zgodną siatkę** z lokalnie zmienionym polem na
+niezmienionym modelu po operacjach boolowskich. Zachowujemy encje OCC,
+grupy fizyczne oraz odniesienia wyborów. Po każdej próbie sprawdzamy
+ich tożsamość i zestawy znaczników. Odczytujemy nowe identyfikatory
+węzłów, zakresy komórek poszczególnych objętości i miary wyborów.
+Pomiary odnoszące się do poprzedniego podziału tracą ważność. Przy
+podnoszeniu rzędu w każdej próbie obowiązuje zerowy limit przesunięcia
+punktów na wszystkich ścianach CAD i skokach znaczników.
+
+Stosujemy najwyżej dwie ponowne generacje. Do jednej generacji dodajemy
+najwyżej 512 lokalnych pól. Po regeneracji porównujemy liczbę komórek
+z limitem $N_0+\max(N_0,4096)$ względem pierwszej siatki, przed ponownym
+podniesieniem rzędu. Te limity ograniczają koszt ponownego siatkowania. Nie gwarantują maksymalnego RSS procesu Gmsh
+podczas pojedynczego wywołania. Nie uruchamiamy ponownie tego samego
+podziału przy niezmienionych komórkach bez możliwości poprawy.
+Wyczerpanie prób lub zasobów, niemożliwe zmniejszenie rozmiaru,
+algorytm niewspierający dodatkowych pól bądź utrata encji powodują
+dokładną diagnostykę. Nie ma przejścia na prostą geometrię.
+
+#### Pomiar odległości śladu od CAD
+
+Dla elementu brzegowego przypisanego do konkretnej encji OCC $F$
+korzystamy z jej identyfikatora oraz wspólnych punktów na krawędziach
+gotowej siatki. Ograniczenie mapy {eq}`eq-tet10-map` do Line3 albo Tri6
+daje dla próbki barycentrycznej $\lambda$ punkt $\mathbf p(\lambda)$ [m].
+Dla krzywych próbkujemy $t=1/4,1/2,3/4$, dla trójkątów środek i trzy
+permutacje $(1/2,1/4,1/4)$. Wartości poza węzłami wychwytują także
+odchylenia interpolacji między dokładnie rzutowanymi węzłami.
+
+```{math}
+:label: eq-occ-sampled-gap
+
+g_F=\max_{\lambda\in\Lambda_F}\left\|\mathbf p(\lambda)-
+   S\Pi_F(S^{-1}\mathbf p(\lambda))\right\|_2 .
+```
+
+$\Pi_F$ oznacza rzut na wskazaną encję w układzie OCC. Weryfikujemy
+kompletność i skończoność wyników oraz przynależność rzutów do przyciętej
+encji. Dla niejednakowych skal wynik jest odległością od konkretnego
+punktu CAD i daje górne oszacowanie minimalnej odległości **w tej
+próbce**. Maksimum z próbek nie daje certyfikatu dla całej powierzchni,
+grubości ani iniektywności. Przy jawnym limicie w metrach nie wolno
+potwierdzić dokładności, jeśli porównanie jest nierozstrzygnięte. Nie
+wyprowadzamy uniwersalnego progu z nieznanej lokalnej grubości powłoki.
+
+Wewnętrzny limit `tolerance_m` dotyczy tylko próbek. Bez niego
+publikujemy w zdarzeniach postępu maksimum dla każdego wymiaru,
+liczność próbek, numer encji oraz numer elementu. Dla jawnego limitu
+wymagamy $g_F+\delta\le\mathrm{tolerance\_m}$, gdzie
+$\delta=\max(\max S_{ii}\,\mathrm{Geometry.Tolerance},
+64\epsilon_{64}\max_{j,k}|x_{jk}|)$ w metrach. To kontrola rozdzielczości
+arytmetyki i żądanej tolerancji generatora. Nie dowodzi dokładności
+wewnętrznej reprezentacji importowanego CAD. Próbki liczymy partiami
+do 4096 elementów tej samej encji. Koszt projekcji w OCC rośnie z liczbą
+próbek i zależy od stopnia komplikacji powierzchni, zwłaszcza splajnów.
+
+#### Źródła i walidacja
+
+- [Gmsh API, model](https://gmsh.info/doc/texinfo/gmsh.html#Namespace-gmsh_002fmodel)
+  opisuje rzuty i ograniczenie ich dziedziny przez `isInside`.
+  [Operacje na siatce](https://gmsh.info/doc/texinfo/gmsh.html#Namespace-gmsh_002fmodel_002fmesh)
+  rozdzielają usuwanie topologii siatki i modyfikację modelu.
+- Dla łuku o promieniu 2,525 µm, cięciwie 1 µm i strzałce
+  0,05 µm odchyłka w połowie jest zerowa, lecz w ćwiartkach
+  $|2{,}525-\sqrt{0{,}25^2+2{,}5125^2}|$ µm wynosi
+  0,09282349 nm. W trójkącie o wierzchołkach na płaszczyźnie
+  i jednym węźle krawędzi odsuniętym o 50 nm największa odchyłka
+  w wybranych próbkach wewnętrznych wynosi 25 nm. To celowy przykład
+  ograniczenia maksimum próbkowanego.
+- Wymagane sprawdzenia obejmują zmianę rozmiaru i numeracji w kolejnej
+  próbie, zachowanie znaczników i pól dolnych, jednoznaczną odmowę po
+  osiągnięciu limitu, wadliwe rzuty oraz okrąg i powierzchnię o znanej
+  odchyłce w metrach. Niezależny test z Gmsh ma wymusić odrzucenie
+  pierwszej siatki przy niezmienionym CAD materiału i powietrza.
+- Dane testowe i status wykonania trzeba rozdzielić od walidacji fizyki
+  relaksacji lub odpowiedzi częstotliwościowej.
+
+| Symbol | Znaczenie | SI |
+|---|---|---|
+| $S$ | Skala osi względem współrzędnych modelu | m |
+| $s$ | Mnożnik wielkości elementu w Gmsh | 1 |
+| $\mathbf x_i$ | Położenie fizyczne narożnika | m |
+| $\mathbf y_i$ | Narożnik w układzie modelu | 1 |
+| $\mathbf c_e$ | Średnia współrzędnych narożników w modelu | 1 |
+| $d_e$ | Średnica czworościanu w układzie modelu | 1 |
+| $u_e$ | Lokalny cel kolejnej próby w modelu | 1 |
+| $u_{\min}$ | Minimalny cel przed przeskalowaniem | 1 |
+| $u_{\max}$ | Maksymalny cel przed przeskalowaniem | 1 |
+| $L$ | Pole ograniczeń dolnych w modelu | 1 |
+| $U$ | Pole ograniczeń górnych w modelu | 1 |
+| $B_j$ | Lokalne pole wielkości dla grupy elementów | 1 |
+| $u$ | Łączne pole wielkości w układzie modelu | 1 |
+| $g_F$ | Największa odległość w zbadanym zbiorze próbek | m |
+| $\Lambda_F$ | Próbki barycentryczne przypisane do encji | 1 |
+| $\mathbf p$ | Punkt na odwzorowanej krawędzi lub ścianie | m |
+| $\Pi_F$ | Rzut na encję we współrzędnych modelu | 1 |
+
+### Raport odwzorowania geometrycznego po Build
+
+Ta część uzupełnia notę o dyskretyzacji siatki FEM. Opisuje geometrię zrealizowaną po ostatnim przyjętym kroku generatora. Nie zmienia zamówionego trybu `geometry_order`, rzędu magnetyzacji, przyjęcia przez solver ani zasad kwalifikacji materiałów. Raport dotyczy całej wspólnej siatki wraz z powietrzem.
+
+#### Co mierzy generator
+
+Liczbę prób dla jednej realizacji OCC liczymy od pierwszej siatki Tet4. Każda ponowna lokalna generacja po odrzuceniu Tet10 powiększa ją o jeden. Próbki CAD pochodzą tylko z przyjętej siatki i z bieżącego modelu OCC. Dla odzyskanej geometrii bez historii generacji liczba prób lub wynik próbkowania mogą być niedostępne. Nie zastępujemy ich zerem. Rząd 2 oznacza zapis pełnego odwzorowania z punktami krawędzi Tet10. Rząd 1 oznacza geometrię Tet4 z liniowymi krawędziami, także gdy pole magnetyzacji jest kwadratowe.
+
+Stosujemy osobne zbiory próbek $P_d$ dla krawędzi $d=1$ i powierzchni $d=2$. Dla punktu $p$ o położeniu $x_p$ w metrach, wyniku zwróconego przez rzutowanie na przypisaną encję $c_p$ w metrach i wektora przeliczenia jednostek $s$ z układu OCC na metry podajemy
+
+```{math}
+:label: occ-report-sample-estimate
+
+\begin{aligned}
+N_d &= |P_d|,\qquad
+D_d = \max_{p\in P_d}\|x_p-c_p\|_2,\\
+u&=\max\bigl(\tau_{\mathrm{OCC}}\max_j s_j,\;
+64\epsilon_{64}\max_{a,j}|X_{a,j}|\bigr),\qquad U_d=D_d+u .
+\end{aligned}
+```
+
+$N_d$ to liczba próbek, $X_{a,j}$ to składowe współrzędnych narożników w metrach, $\tau_{\mathrm{OCC}}$ to wartość `Geometry.Tolerance` w jednostkach CAD, $\epsilon_{64}$ to precyzja maszynowa FP64. $D_d,u,U_d$ podajemy w metrach. $U_d$ jest szacunkiem dla badanych punktów po dodaniu rozdzielczości użytej przy sprawdzeniu tolerancji. Przy skalowaniu anizotropowym rzut OCC odbywa się w jednostkach modelu. Najbliższy punkt w tej metryce nie musi być najbliższym w SI. Próbkowanie jest jednostronne i skończone. Nie daje ograniczenia błędu Hausdorffa całej powierzchni, dokładności grubości powłoki ani odwzorowania styku pomiędzy próbkami.
+
+#### Ograniczenie lokalnego jakobianu
+
+Dla mapy kwadratowej z sympleksu odniesienia do elementu $K$ wyznacznik jakobianu jest wielomianem stopnia co najwyżej trzy. Niech $b_{K,r}$ będą jego współczynnikami w bazie Bernsteina, a $J_K^0$ jakobianem liniowym wyznaczonym z narożników. Istniejący warunek wymaga dodatniego $\det J_K^0$ oraz $l_K>\rho_K$ dla każdego $K$, gdzie $\rho_K$ jest bezwymiarowym marginesem numerycznym obliczonym przez `tet10_quality`. W raporcie uwzględniamy ten margines.
+
+```{math}
+:label: occ-report-minimum-jacobian
+
+\begin{aligned}
+l_K &= \min_r b_{K,r}/\det J_K^0,\qquad
+l_*=\min_K(l_K-\rho_K),\\
+L_* &= \min_K \bigl[(l_K-\rho_K)\det J_K^0\bigr].
+\end{aligned}
+```
+
+$l_*$ jest bezwymiarowe, $L_*$ ma jednostkę $\mathrm{m^3}$. Niezależne minima mogą pochodzić z różnych komórek. Dla Tet4 ograniczenie wyznacznika pochodzi bezpośrednio z dodatniej orientacji liniowego elementu. Nie publikujemy dodatniego wyniku przy wykryciu nieprawidłowej wartości. To numeryczna kontrola lokalnej regularności, bez dowodu przedziałowego i bez gwarancji globalnej różnowartościowości.
+
+#### Zapis i odczyt
+
+Python DSL → ProblemIR → wspólny generator OCC → ostatnia przyjęta `MeshData` → `mesh_statistics.geometry_diagnostics` → `FemSharedDomainBuildReportIR.mesh_statistics` → istniejący zasób semantyki lub raportu wspólnej domeny → Inspector siatki. Do JSON nie dokładamy współrzędnych, tablic jakości, list komórek ani próbek. Liczby komórek pobieramy z obecnych `mesh_statistics.scopes[].element_count` po ostatecznej klasyfikacji markerów. Marker 0 obejmuje powietrze. Suma liczb dla wszystkich markerów musi odpowiadać globalnej liczbie komórek.
+
+Realizacje FDM CPU i FDM GPU nie korzystają z tej diagnostyki. Dla FEM CPU i FEM GPU raport dotyczy przygotowania geometrii. Dostępność raportu nie potwierdza wykonania któregokolwiek backendu. Starsze raporty bez rozszerzenia mają zachować dotychczasowe zachowanie. Testy obejmują ponowienie po odrzuceniu, rozdzielczość w SI, zanik próbek po zmianie geometrii, odtworzenie zachowanego raportu, zgodność markerów, dane niepełne i widok w Inspectorze.
+
+
+| Symbol | Znaczenie w tej części | Jednostka SI |
+|---|---|---|
+| $d,P_d,N_d$ | Wymiar, zbiór punktów kontrolnych i ich liczba | $1$ |
+| $x_p,c_p,X_{a,j}$ | Próbka, rzut na CAD, współrzędna węzła | $\mathrm{m}$ |
+| $D_d,u,U_d$ | Największa odległość próbki, rozdzielczość i ich suma | $\mathrm{m}$ |
+| $\tau_{\mathrm{OCC}},\epsilon_{64}$ | Tolerancja w jednostkach modelu i precyzja maszyny | $1$ |
+| $s_j$ | Przelicznik współrzędnych modelu na metry | $\mathrm{m}$ |
+| $l_K,l_*,\rho_K$ | Względne ograniczenia oraz margines obliczeń | $1$ |
+| $b_{K,r},\det J_K^0,L_*$ | Współczynnik Bernsteina, liniowy wyznacznik i ograniczenie globalne | $\mathrm{m^3}$ |
+
 ### Reguła lokalna i przedział przejścia
 
 Dla statycznej siatki FEM CPU i GPU użytkownik wybiera zbiór $S$ w układzie świata
@@ -2050,6 +2258,15 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | tet10-static-source | `crates/fullmag-ir/src/plan.rs` | `from_mapped_fem_plan` | Identyfikacja komórkowych danych materiałowych | FEM CPU | `mapped_rf_plan_feeds_exchange_poisson_observables_and_equilibrium_identity` |
 | tet10-static-transfer | `crates/fullmag-runner/src/frequency_response.rs` | `verify_mapped_dg0_equilibrium_handoff` | Niezależna kontrola przekazania stanu | FEM CPU | `mapped_dg0_handoff_requires_independent_finite_upper_bound` |
 | tet10-static-check | `crates/fullmag-runner/src/native_fem.rs` | `mapped_dg0_handoff_requires_independent_finite_upper_bound` | Sprawdzenie odrzucenia niepotwierdzonego progu | FEM CPU | `mapped_dg0_handoff_requires_independent_finite_upper_bound` |
+| tet10-retry-invalid | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `validate` | Indeksy wszystkich niepotwierdzonych komórek | Python / OCC | `test_real_occ_retries_on_same_fragments_and_rebuilds_air_interface` |
+| tet10-retry-size | `packages/fullmag-py/src/fullmag/meshing/_gmsh_fields.py` | `_apply_mesh_options` | Łączenie pól dolnych i górnych | Python / OCC | `test_quadratic_adaptive.py` |
+| tet10-retry-step | `packages/fullmag-py/src/fullmag/meshing/_gmsh_adaptive.py` | `generate_certified_occ_mesh` | Zachowanie CAD i ograniczenia liczby prób | Python / OCC | `test_real_occ_retries_on_same_fragments_and_rebuilds_air_interface` |
+| tet10-retry-entity | `packages/fullmag-py/src/fullmag/meshing/_gmsh_occ.py` | `generate_shared_domain_mesh_via_occ` | Wspólna siatka i wybory | Python / OCC | `test_real_occ_retries_on_same_fragments_and_rebuilds_air_interface` |
+| tet10-retry-sample | `packages/fullmag-py/src/fullmag/meshing/_gmsh_cad_distance.py` | `measure_cad_deviation` | Rzut próbek na odpowiadające encje OCC | Python / OCC | `test_interpolation_between_exact_arc_nodes_and_face_gap_are_in_si` |
+| occ-report-value | `packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py` | `_geometry_diagnostics` | Redukcja bez przesyłania próbek | Python / OCC | `test_build_statistics_use_only_the_final_samples_and_final_domain_markers` |
+| occ-report-check | `packages/fullmag-py/src/fullmag/meshing/_gmsh_cad_distance.py` | `measure_cad_deviation` | Weryfikacja próbek krzywych i powierzchni | Python / OCC | `test_build_statistics_use_only_the_final_samples_and_final_domain_markers` |
+| occ-report-test | `packages/fullmag-py/tests/test_quadratic_adaptive.py` | `test_build_statistics_use_only_the_final_samples_and_final_domain_markers` | Kontrola po ponowieniu budowy | Python / OCC | `test_linear_build_and_unmeasured_import_never_invent_cad_samples` |
+| occ-report-ui | `apps/control-room/src/shared/domain/mesh/qualityStatistics.ts` | `normalizeMeshGeometryDiagnostics` | Odczyt po walidacji wspólnych danych i liczby komórek | Python / OCC | `test_build_statistics_use_only_the_final_samples_and_final_domain_markers` |
 | tet10-mfem | `backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp` | `install_quadratic_geometry` | Osobna przestrzeń współrzędnych Lagrange’a w MFEM | FEM CPU/GPU, przygotowanie | `fem_mesh_space_preparation_contract` |
 | local-section_mesh | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `section_mesh` | World-space plane intersections for Tet4 cells. | FEM CPU/GPU | `test_mesh_section.py` |
 | local-line_probe | `packages/fullmag-py/src/fullmag/meshing/_section.py` | `line_probe` | Ordered positive-length intervals by marker. | FEM CPU/GPU | `test_mesh_section.py` |

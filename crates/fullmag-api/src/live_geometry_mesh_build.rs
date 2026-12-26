@@ -1111,7 +1111,7 @@ fn geometry_mesh_publication(
     )
     .map_err(|reason| ApiError::unprocessable_with_code("geometry_mesh_packing_failed", reason))?;
     let provenance = output.mesh_provenance.unwrap_or(Value::Null);
-    let build_report = provenance
+    let mut build_report = provenance
         .get("shared_domain_build_report")
         .cloned()
         .and_then(|report| match serde_json::from_value::<FemSharedDomainBuildReportIR>(report) {
@@ -1125,6 +1125,14 @@ fn geometry_mesh_publication(
                 None
             }
         });
+    // Manual Build sends the statistics once, alongside the typed build
+    // report. Reattach them before packing so the reusable ProblemIR asset
+    // carries the same geometry evidence as the current mesh and history.
+    if let (Some(report), Some(stats)) = (&mut build_report, &output.mesh_statistics) {
+        if stats.get("geometry_diagnostics").is_some() {
+            report.mesh_statistics = Some(stats.clone());
+        }
+    }
     // Keep source-order evidence on the reusable asset. Only the displayed mesh
     // and its workspace/history use packed indices.
     let mut published_report = build_report.clone();
@@ -2704,11 +2712,23 @@ mod tests {
             quality_data_artifact: None,
             mesh_statistics: Some(json!({
                 "worst_elements": [{"element_index": 0, "marker": 0}],
+                "geometry_diagnostics": {
+                    "schema_version": "mesh_geometry_diagnostics.v1",
+                    "resolved_order": 1, "attempt_count": 1, "min_det_j_m3": 1e-24,
+                    "min_relative_det_j": 1.,
+                },
+                "global": {"element_count": 2},
+                "scopes": [
+                    {"marker": 0, "element_count": 1},
+                    {"marker": 1, "element_count": 1},
+                ],
                 "worst_elements_by_metric": {
                     "gamma": [{"element_index": 0}], "sicn": [{"element_index": 1}]
                 }
             })),
-            mesh_provenance: None,
+            mesh_provenance: Some(json!({
+                "shared_domain_build_report": {"build_mode": "manual"},
+            })),
         };
         let published = geometry_mesh_publication(
             output, &BTreeMap::new(), "cmd", 4, "sha-input", Vec::new(), json!({}),
@@ -2720,6 +2740,18 @@ mod tests {
         assert_eq!(stats["worst_elements_by_metric"]["gamma"][0]["element_index"], 1);
         assert_eq!(stats["worst_elements_by_metric"]["sicn"][0]["element_index"], 0);
         assert_eq!(workspace["mesh_history"][0]["mesh_statistics"], *stats);
+        let stored = serde_json::to_value(&published.mesh_asset).unwrap();
+        let restored: FemDomainMeshAssetIR = serde_json::from_value(stored).unwrap();
+        let source = restored.build_report.unwrap().mesh_statistics.unwrap();
+        let displayed = published.fem_mesh.build_report.as_ref().unwrap()
+            .mesh_statistics.as_ref().unwrap();
+        for report in [&source, displayed] {
+            assert_eq!(report["geometry_diagnostics"], stats["geometry_diagnostics"]);
+            assert_eq!(report["scopes"], stats["scopes"]);
+            assert_eq!(report["geometry_diagnostics"]["attempt_count"], 1);
+        }
+        assert_eq!(source["worst_elements"][0]["element_index"], 0);
+        assert_eq!(displayed["worst_elements"][0]["element_index"], 1);
         assert_eq!(published.fem_mesh.element_markers, vec![1, 0]);
         assert_eq!(published.mesh_asset.mesh.as_ref().unwrap().element_markers, vec![0, 1]);
     }
