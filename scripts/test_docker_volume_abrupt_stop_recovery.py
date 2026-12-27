@@ -950,6 +950,40 @@ class AbruptStopTests(unittest.TestCase):
                 (ledger/'HOST_RESOURCE_LEDGER.json').write_text(json.dumps({'policy':{},'reservations':[{'state':'active'}]}))
                 with self.assertRaisesRegex(r.ContainerRecoveryError,'reservations'): r._ledger_and_store_snapshot(SimpleNamespace(project='fullmag-master'),backend,retained_terminal_runs=[pin])
 
+    def test_terminal_batch_bounds_unique_outputs_by_verified_inventory(self):
+        # Exercise the helper's actual accounting loop with synthetic object
+        # lengths. The neighbouring tests read and hash real sparse files.
+        import textwrap
+
+        function = ast.parse(inspect.getsource(r._ledger_and_store_snapshot))
+        script = next(node.value.value for node in ast.walk(function)
+                      if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                      and isinstance(node.value.value, str)
+                      and any(isinstance(t, ast.Name) and t.id == "script" for t in node.targets))
+        start = script.index("    remaining_outputs=")
+        end = script.index("# This binds the discovery pins", start)
+        code = compile(textwrap.dedent(script[start:end]), "<terminal-output-accounting>", "exec")
+
+        def consume(run_count, sizes):
+            def charge(path, ref, remaining, object_limit=128 * 2**20):
+                if sizes[ref] > min(object_limit, remaining):
+                    raise ValueError("Exceeded simulated budget")
+                return sizes[ref]
+
+            env = dict(store=Path("cas"), run_records=list(range(run_count)),
+                       final_states=set(sizes), field_payloads={"field", "shared"},
+                       referenced={"shared"}, hash_cas_object=charge)
+            exec(code, env)
+            return env["remaining_outputs"]
+
+        for runs, count in ((1, 8), (2, 16), (4, 32), (9, 32), (128, 32)):
+            with self.subTest(runs=runs):
+                sizes = {str(i): 256 * 2**20 for i in range(count - 1)}
+                sizes.update(field=128 * 2**20, last=128 * 2**20)
+                self.assertEqual(consume(runs, sizes), 0)
+                with self.assertRaisesRegex(ValueError, "budget"):
+                    consume(runs, dict(sizes, extra=1))
+
     def test_terminal_state_has_a_separate_bounded_streaming_budget(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

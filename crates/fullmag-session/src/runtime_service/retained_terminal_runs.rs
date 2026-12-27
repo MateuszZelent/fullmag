@@ -74,12 +74,12 @@ pub fn validate_retained_terminal_runs(
     if pins.is_empty() || pins.len() > retained_cancelled_runs::MAX_RETAINED_CANCELLED_RUN_PINS {
         bail!("retained terminal-run pin count must be between 1 and 128");
     }
-    let mut budget = ReadBudget::for_terminal_prepared();
-    let actual = retained_cancelled_runs::list_run_inventory(store, &mut budget)?;
     let expected = pins
         .iter()
         .map(|pin| pin.run_id.clone())
         .collect::<BTreeSet<_>>();
+    let mut budget = ReadBudget::for_terminal_prepared(expected.len());
+    let actual = retained_cancelled_runs::list_run_inventory(store, &mut budget)?;
     if actual.into_iter().collect::<BTreeSet<_>>() != expected {
         bail!("retained terminal-run pins do not exactly match the durable run inventory");
     }

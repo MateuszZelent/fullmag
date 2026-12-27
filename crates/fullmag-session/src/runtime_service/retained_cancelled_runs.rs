@@ -34,7 +34,8 @@ const MAX_OBSERVED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MANUAL_HELD_V4_AGGREGATE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TERMINAL_PREPARED_AGGREGATE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TERMINAL_STATE_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_TERMINAL_OUTPUTS_TOTAL: u64 = 2 * 1024 * 1024 * 1024;
+const TERMINAL_OUTPUT_BYTES_PER_RUN: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_TERMINAL_BUDGET_RUNS: usize = 4;
 const MAX_CAS_PIN_BYTES: usize = 4096;
 const MAX_TASK_CANCELLATION_INTENT_BYTES: usize = 256 * 1024;
 const MAX_TASK_ADMISSION_RECORD_BYTES: usize = 1024 * 1024;
@@ -63,6 +64,7 @@ pub(super) struct ReadBudget {
     file_bytes: u64,
     terminal_outputs: Option<BTreeMap<String, u64>>,
     output_bytes: u64,
+    output_limit: u64,
     aggregate_limit: u64,
     file_limit: usize,
 }
@@ -75,6 +77,7 @@ impl Default for ReadBudget {
             file_bytes: 0,
             terminal_outputs: None,
             output_bytes: 0,
+            output_limit: 0,
             aggregate_limit: MAX_OBSERVED_FILE_BYTES,
             file_limit: MAX_OBSERVED_FILES,
         }
@@ -86,10 +89,13 @@ impl ReadBudget {
     /// This bounds aggregate preservation I/O, not simulation memory; the
     /// input cap remains 128 MiB. Published state and field payloads have
     /// a separate streaming budget, with 256 MiB permitted for final states.
-    pub(super) fn for_terminal_prepared() -> Self {
+    /// Only unique runs in the exact inventory contribute, up to 8 GiB.
+    pub(super) fn for_terminal_prepared(run_count: usize) -> Self {
         Self {
             aggregate_limit: MAX_TERMINAL_PREPARED_AGGREGATE_BYTES,
             terminal_outputs: Some(BTreeMap::new()),
+            output_limit: TERMINAL_OUTPUT_BYTES_PER_RUN
+                * run_count.min(MAX_TERMINAL_BUDGET_RUNS) as u64,
             ..Self::default()
         }
     }
@@ -195,7 +201,7 @@ impl ReadBudget {
             bail!("retained-run file {relative} is not regular or exceeds its byte limit");
         }
         let (total, limit) = if output {
-            (&mut self.output_bytes, MAX_TERMINAL_OUTPUTS_TOTAL)
+            (&mut self.output_bytes, self.output_limit)
         } else {
             (&mut self.file_bytes, self.aggregate_limit)
         };
@@ -792,7 +798,7 @@ mod scoped_budget_tests {
     fn v3_outputs_have_separate_fixed_bytes_and_share_the_file_count() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let mut budget = ReadBudget::for_terminal_prepared();
+        let mut budget = ReadBudget::for_terminal_prepared(1);
         sparse(root, "input", MAX_OBSERVED_FILE_BYTES);
         budget
             .observe_file(root, "input", MAX_OBSERVED_FILE_BYTES as usize)
@@ -810,7 +816,23 @@ mod scoped_budget_tests {
         assert!(budget
             .observe_output(root, "extra", MAX_OBSERVED_FILE_BYTES)
             .is_err());
-        let mut fresh = ReadBudget::for_terminal_prepared();
+        // Use sparse metadata to cover the multi-run ceiling without allocating
+        // or reading the corresponding field data.
+        for (runs, states) in [(2, 16), (4, 32), (9, 32), (128, 32)] {
+            let mut batch = ReadBudget::for_terminal_prepared(runs);
+            for index in 0..states {
+                let path = format!("state-{index}");
+                sparse(root, &path, MAX_TERMINAL_STATE_BYTES);
+                batch
+                    .observe_output(root, &path, MAX_TERMINAL_STATE_BYTES)
+                    .unwrap();
+            }
+            assert_eq!(batch.inspected_file_bytes(), states * 256 * 1024 * 1024);
+            assert!(batch
+                .observe_output(root, "extra", MAX_OBSERVED_FILE_BYTES)
+                .is_err());
+        }
+        let mut fresh = ReadBudget::for_terminal_prepared(1);
         sparse(root, "oversize", 256 * 1024 * 1024 + 1);
         assert!(fresh
             .observe_output(root, "oversize", MAX_TERMINAL_STATE_BYTES)

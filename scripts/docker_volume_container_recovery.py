@@ -1950,7 +1950,9 @@ if observation.get('terminal_mode') or v4:
     for ref in sorted(referenced):
         total+=hash_cas_object(store/'objects/sha256'/ref,ref,cas_budget-total)
     # V3 only. Shared input/output references always use the stricter input budget.
-    remaining_outputs=2*1024*1024*1024
+    # One verified run contributes 2 GiB to the shared streaming budget.
+    # run_records is the exact unique on-disk inventory, never a request count.
+    remaining_outputs=min(4,len(run_records))*2*1024*1024*1024
     for ref in sorted(field_payloads-referenced):
         remaining_outputs-=hash_cas_object(store/'objects/sha256'/ref,ref,remaining_outputs)
     for ref in sorted(final_states-referenced-field_payloads):

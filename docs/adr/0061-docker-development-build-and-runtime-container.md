@@ -1176,8 +1176,17 @@ W badaniu FeGe trzy stany mają po 168 MiB. Komplet 419 obiektów zajmuje
 zadań i zwolnienia dzierżaw.
 
 Host i native zachowują budżet 1 GiB na wejścia i metadane V3, w tym
-limit 128 MiB na obiekt wejściowy. Osobny budżet do 2 GiB dotyczy
-opublikowanych pól `accepted_quantity_payload` (do 128 MiB na plik) i stanów
+limit 128 MiB na obiekt wejściowy. Dla unikalnych wyników stosujemy
+wspólny budżet 2 GiB × min(liczba różnych przebiegów, 4), najwyżej 8 GiB.
+Liczbę przebiegów ustala porównanie pełnego zestawu przypiętych identyfikatorów
+z katalogami na dysku. Powtórzenie identyfikatora, więcej zadań w tym samym
+przebiegu ani zwiększenie liczby odwołań do obiektu nie dodaje budżetu.
+Początkowy limit 2 GiB wystarczał do odzyskania siedmiu przebiegów. Po
+dwóch dodatkowych etapach dziewiątego przebiegu unikalne wyniki zajmowały
+już 2 841 261 329 bajtów. Nowy limit ogranicza sumę odczytów, a zużycie
+pamięci przy hashowaniu pozostaje ograniczone do bufora strumienia.
+
+Osobny budżet wyników dotyczy opublikowanych pól `accepted_quantity_payload` (do 128 MiB na plik) i stanów
 typu `state` z portu `final_state` (do 256 MiB na plik). Wymagamy zgodnego
 zadania, próby, epoki, zwolnionej dzierżawy, przypiętego katalogu i pełnej
 kontroli SHA-256. Obiekt wspólny z wejściem lub innym wynikiem podlega
