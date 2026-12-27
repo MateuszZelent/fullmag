@@ -711,6 +711,67 @@ include the requested and resolved GPU settings, input and report digests,
 and the shared initial field digest. The completed 57 GA/m² repeat has a
 `_rerun` suffix. Its script differs from the generated study only in that name.
 
+#### Separate defect size from position
+
+Keep the pulse at 38 GA/m². In **Analyze Studio**, open the 38 GA/m²
+report above, then the {download}`smaller defects <../_static/tutorials/skyrmion-fege/two-nm/smaller.skyrmion.json>`
+report. Compare the positions at 5 ns and 40 ns. With the same 1,000
+centres on map 2954, removing the 12 edge neighbours from each defect
+changes the distance by just 0.10 nm during the pulse. By 40 ns the
+difference has grown to **42.04 nm**. The first core has turned back.
+The second is still moving forwards.
+
+```{figure} ../_static/tutorials/skyrmion-fege/two-nm/defects.png
+:alt: The paths coincide during the pulse. After switch-off the core turns back for 19 cells on map 2954 and travels farther with smaller or relocated defects.
+:width: 690px
+
+The blue band marks the pulse. Diamonds show the authors’ S8b simulation.
+The lower panel measures the change in defect energy relative to each
+map’s own starting field. One zeptojoule (zJ) is $10^{-21}$ J.
+```
+
+| Map | Cells per defect | At 5 ns (nm) | At 40 ns (nm) | Mean absolute error (nm) |
+|---|---:|---:|---:|---:|
+| 2954 | 19 | 26.05 | 37.14 | 9.99 |
+| 2954 | 7 | 26.15 | 79.18 | 23.85 |
+| 2955, step limit | 19 | 25.93 | 99.77 | 36.10 |
+
+S8b gives 42.4 nm at 40 ns. The error here uses the seven readings
+from 10 to 40 ns. The 6.21 nm error above uses all 29 readings to 150 ns.
+
+**Check the starting field before interpreting the dashed curve.**
+Changing the random seed to 2955 keeps 19 cells per defect and moves
+the centres. The {download}`first run on map 2955 <../_static/tutorials/skyrmion-fege/two-nm/relocated.skyrmion.json>`
+reached the relaxation limit of two million steps. Its maximum
+$|\mathbf m\times\mathbf B_\mathrm{eff}|$ was 16.15 µT, above the 10 µT target.
+The result includes the effect of this residual torque.
+
+From the extracted {download}`validation ZIP <../_static/tutorials/skyrmion-fege/fege-validation.zip>`,
+run the following with NumPy and Matplotlib. The
+{download}`analysis script <../../../examples/fege_defects.py>` checks the
+{download}`trajectories and energies <../_static/tutorials/skyrmion-fege/two-nm/defects.csv>`
+against the tracking reports and prints the initial torque for each run.
+
+```bash
+python3 fege_defects.py reports --plot defects.png
+```
+
+To generate the two controls in your checkout, use the commands below.
+Run each resulting script as in the 57 GA/m² example. Keep the 150 mT
+field, the 5 ns pulse and the same anisotropy in all three studies.
+
+```bash
+python3 examples/prepare_fege_2nm.py --current-ga 38 --seed 2954 --shell 1 --k 20000 --shift 435 --end-ns 40
+python3 examples/prepare_fege_2nm.py --current-ga 38 --seed 2955 --shell 2 --k 20000 --shift 435 --end-ns 40
+```
+
+With Fullmag and Zarr installed, add `--zarr path/to/study.zarr` to
+the analysis command to check your own 3D fields. Keep the original
+input script beside the Zarr directory. The script compares the
+{download}`input digests <../_static/tutorials/skyrmion-fege/two-nm/defects.json>`,
+checks continuity at switch-off and recomputes the exchange, bulk DMI,
+Zeeman and defect terms. Only their sum must decrease after switch-off.
+
 (fege-solvers)=
 ### Compare FDM and FEM on an open segment
 

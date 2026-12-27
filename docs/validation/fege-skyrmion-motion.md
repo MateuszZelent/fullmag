@@ -137,6 +137,29 @@ Dla Ms = 384 kA/m, P = 0,7 i β = 0,1336 w równaniu 2 suplementu prędkość sp
 
 Wszystkie trzy przebiegi spełniają progi MAE i błędu końcowego po 10 nm. Ważona liczbą próbek MAE zmalała z 30,36 do 4,83 nm. Zmieniono jednocześnie siatkę, model defektów i przelicznik prądu. W 14 z 83 punktów odchylenie przekracza 10 nm. Przy 38 GA/m² okres dopasowany w przedziale 35–150 ns wynosi około 24 ns wobec 33 ns w S8b. Przy 57 GA/m² maksimum w zapisanych klatkach występuje o 10 ns za wcześnie, a poprzeczne przesunięcie po 5 ns wynosi 3,45 nm wobec około 5 nm. Zgodność ta opisuje dokładność kalibracji, bez niezależnej walidacji na innym prądzie.
 
+### Wpływ objętości i rozmieszczenia defektów
+
+W próbach 38 GA/m² zachowano parametry z S8b, w tym 150 mT, 5 ns impulsu i $K=20$ kJ/m³. Każdy przebieg liczy drogę $d=x(0)-x(t)$ od własnej pozycji przed włączeniem prądu. Dla kontroli objętości 7000 komórek mapy 2954 stanowi podzbiór pierwotnych 19 000. Defekt o objętości 56 nm³ obejmuje środek i sześciu sąsiadów połączonych ścianą. Wariant 152 nm³ obejmuje dodatkowo dwunastu sąsiadów połączonych krawędzią. Po zmianie ziarna na 2955 wspólnych jest 216 z 19 000 komórek. Próbki pochodzą z przekroju 37. Do MAE wykorzystano siedem znaczników symulacji S8b od 10 do 40 ns, z interpolacją do czasów z publikacji.
+
+| Ziarno | Komórki na defekt | d po 5 ns [nm] | d po 40 ns [nm] | MAE [nm] | Spadek E od 5 do 40 ns [zJ] |
+|---|---:|---:|---:|---:|---:|
+| 2954 | 19 | 26,054 | 37,138 | 9,986 | 5,588 |
+| 2954 | 7 | 26,151 | 79,180 | 23,849 | 6,818 |
+| 2955, limit kroków | 19 | 25,934 | 99,773 | 36,101 | 13,374 |
+
+Zmniejszenie objętości zwiększyło drogę w 5 ns o 0,097 nm, a w 40 ns o 42,042 nm. Większość różnicy narasta bez prądu. W [tabeli składowych](../../public_docs/site/_static/tutorials/skyrmion-fege/two-nm/defects.csv) porównujemy zmiany energii wewnątrz danego przebiegu, bo objętość defektów wpływa na wartość tła. Nieznana mapa w pracy Song i in. ogranicza zakres wniosków z pojedynczych realizacji.
+
+[Skrypt](../../examples/fege_defects.py) sumuje dodatnio zorientowane wiązania jednokrotnie, ze szwem tylko w x. Dla kroku $h=2$ nm, zbioru komórek defektów $S$ i chwilowej tekstury liczy
+
+$$
+U(\delta)=K h^3 \sum_{i\in S} m_z(x_i+\delta,y_i,z_i)^2,
+\qquad F_d(a)=\frac{U(-a)-U(a)}{2a}.
+$$
+
+Współrzędna $d$ rośnie ku malejącym x, stąd znak przesunięcia w argumencie $m_z$. Różnica przy $a=h$ lub $2h$ przybliża składową siły od defektów przy sztywnym przesunięciu. Nie uwzględnia odkształcenia, wpływu brzegów ani członu żyroskopowego. W 35 ns dla mapy 2954 i 19 komórek otrzymano −1,171 i −0,958 pN. Po zmniejszeniu objętości znak odwrócił się do +0,366 i +0,319 pN. W 27 klatkach suma wymiany, DMI, energii Zeemana i $U(0)$ zgadza się z energią całkowitą do $7{,}89\cdot10^{-31}$ J. Po wyłączeniu prądu energia całkowita maleje we wszystkich trzech próbach, a $|Q+1|<0{,}00012$. Sprawdzono skróty SHA-256 pól na styku etapów i odczyt każdego pola z archiwum.
+
+**Ograniczenie pierwszej próby 2955.** W stanie po 160 ns [kryterium relaksacji](../../crates/fullmag-runner/src/relaxation/convergence.rs) nie zostało spełnione. Osiągnięcie 2 mln kroków może zakończyć etap ze znacznikiem `converged = false`. Obowiązująca tu [polityka przyjęcia kroku](../../crates/fullmag-application/src/script_pipeline_acceptance.rs) dopuszcza dalszą dynamikę. Z pełnego pola obliczono $\max|\mathbf m\times\mathbf B_\mathrm{eff}|=16{,}155$ µT wobec 10 µT. Początkowa prędkość poprzeczna bez prądu wyznaczona z prawej strony równania Gilberta i różniczkowania środka ładunku wynosiła 0,0209 m/s, a po włączeniu prądu 0,5437 m/s. Wpływu tego dryfu na późniejszy ruch nie wyznacza sama wartość w chwili początkowej. Model sztywnego rdzenia przewidywał 100,938 nm w 40 ns, przy MAE 0,749 nm względem ośmiu klatek GPU po starcie. Jest to test prognozy względem tej symulacji.
+
 ## Porównanie FDM i FEM przy otwartych końcach
 
 [Walidator FEM](../../backends/fem/core/fem_mesh.cpp) wyklucza pary periodyczne w połączeniu z STT. Dlatego obie metody dostają czysty odcinek 200 × 100 × 150 nm bez periodyczności. Pozostałe warunki to Bz = 150 mT, prąd 57 GA/m² przez 5 ns i 10 ns bez prądu. FDM ma 375 000 komórek, FEM 391 476 węzłów i 2 250 000 tetraedrów P1. Rozstaw osiowy wynosi 2 nm. Najdłuższa krawędź ma $2\sqrt{3}$ nm. Każda metoda relaksuje teksturę osobno do maksimum $|\mathbf m\times \mathbf B_\mathrm{eff}|$ poniżej 10 µT. Otrzymano 9,990 µT w FDM (tłumione LLG) i 9,619 µT w FEM (gradient rzutowany BB). Dynamika w obu przypadkach używa RK45, tolerancji $10^{-5}$ i limitu kroku 0,16 ps. Wszystkie etapy ukończono w trybie GPU FP64 strict.
@@ -153,6 +176,10 @@ W całym przekroju próg $|Q+1|<0{,}05$ zawodzi już przed impulsem. W FDM czter
 Po 5 ns cały przekrój daje 44,799 i 44,272 nm, natomiast dysk 37,449 i 37,154 nm. Lokalna różnica wynosi 0,295 nm (0,79%). W chwili 12,5 ns osiąga 1,061 nm, a po 15 ns 1,113 nm. W tych dwóch klatkach przekracza większą z wartości 1 nm i 5% modułu przesunięcia FDM. Maksymalna różnica poprzeczna wynosi 0,166 nm. Po przesunięciu pól tak, by środki rdzeni się pokrywały, odchylenie kątowe RMS wewnątrz dysku 26 nm po 15 ns maleje z 5,287° do 0,908° (interpolacja kubiczna). Różnica położenia odpowiada około 0,21 ns ruchu powrotnego. Zegary ostatnich klatek są zgodne.
 
 Kontrola FDM z limitem kroku dynamiki 0,08 ps zachowała identyczne pole na początku impulsu (SHA-256). Największa różnica odczytów położenia w siedmiu parach wynosi 0,000368 nm przy maksymalnej rozbieżności zegarów 0,04871 ps. W 15 ns różnica podłużna jest poniżej $10^{-9}$ nm. Krok czasowy FDM nie wyjaśnia różnicy 1,113 nm. Niezależne przeliczenie energii z sześciu stanów obu solverów daje błąd do $1{,}24\times10^{-31}$ J. Zmiana kierunku przekątnej podziału względem tekstury wpływa na pole FEM w teście statycznym. Jej wpływu na całą dynamikę nie oszacowano. Kontrola kroku jednej metody nie potwierdza zbieżności przestrzennej ani czasowej FEM.
+
+### Zakres późniejszych poprawek LLG
+
+Sprawdzono zapisane wejścia obu solverów, wariant FDM z krokiem 0,08 ps oraz trzy periodyczne przebiegi FDM. Dla RK45 z $\mathrm{rtol}=0$ i $\mathrm{atol}=10^{-5}$ mianownik błędu nie zależy od normy kandydata. Nie włączono `norm_tolerance` ani `max_spin_rotation`. Dla skończonych, niezerowych wektorów [poprawka normy przed normalizacją w FDM CUDA](https://github.com/MateuszZelent/fullmag/commit/354e8af95717a6eab5ef4bce7474eb5fa986e343) nie tłumaczy tej różnicy. Nie zapisano wszystkich pośrednich kandydatów odrzuconych przez integrator. [Poprawka w FEM](https://github.com/MateuszZelent/fullmag/commit/cd406314d09de50cdb9b58c717e86f7d1082e66b) obejmuje nieciągłości w wymuszeniu pola i lokalne kryterium błędu na CPU. W naszej parze GPU pole Zeemana jest stałe, a przełączenie STT następuje między etapami. Na otwartym odcinku nie działają [wagi wymiany periodycznej FEM](https://github.com/MateuszZelent/fullmag/commit/29c94d000f264b1f9dd24ab168248d287818a10e). Ten przegląd dotyczy parametrów i źródeł. Nie powtarzano pary na nowszej wersji. Niezależna kontrola zbieżności przestrzennej pozostaje otwarta.
 
 ## Od pojedynczego impulsu do pomiaru przy 234 mT
 

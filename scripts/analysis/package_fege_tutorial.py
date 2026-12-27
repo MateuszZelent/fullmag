@@ -8,7 +8,7 @@ REPORTS = ROOT / "public_docs/site/_static/tutorials/skyrmion-fege"
 PILOT = ("skyrmion_fege.py", "analyze_skyrmion_fege.py", "plot_skyrmion_fege.py")
 VALIDATION = ("prepare_fege_validation.py", "prepare_fege_2nm.py", "verify_fege_fields.py",
               "digitize_fege.py", "compare_skyrmion_fege.py", "plot_fege_validation.py",
-              "fege_pulse_train.py", "fege_pair/build_mesh.py", "fege_pair/measure.py",
+              "fege_pulse_train.py", "fege_defects.py", "fege_pair/build_mesh.py", "fege_pair/measure.py",
               "fege_pair/open_fdm_200x100x150_h2/open_fdm_200x100x150_h2.py",
               "fege_pair/open_fdm_200x100x150_h2_halfdt/open_fdm_200x100x150_h2_halfdt.py",
               "fege_pair/open_fem_200x100x150_h2/open_fem_200x100x150_h2.py")
