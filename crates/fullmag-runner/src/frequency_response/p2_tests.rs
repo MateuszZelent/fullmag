@@ -804,7 +804,22 @@ fn lagrange_cpu_newton_publishes_one_verified_driven_point() {
     let relaxed = crate::fem::relax::lagrange::execute(producer, &context, None, None).unwrap();
     assert_eq!(relaxed.result.status, RunStatus::Completed);
     assert!(relaxed.result.steps.len() >= 2);
-    assert!(relaxed.result.steps.last().unwrap().max_torque_Apm <= 0.001);
+    let endpoint = relaxed.result.steps.last().unwrap();
+    assert!(endpoint.max_torque_Apm <= 0.001);
+    // The scripted producer must pass the same nonmodal check as a saved study.
+    let mut markers = relaxed.auxiliary_artifacts.iter().filter(|artifact| {
+        artifact.relative_path == "equilibrium/certification_unavailable.v1.json"
+    });
+    let marker: serde_json::Value = serde_json::from_slice(&markers.next().unwrap().bytes).unwrap();
+    assert!(markers.next().is_none());
+    let reason = crate::validate_fem_relaxation_producer_source_scope(producer).unwrap_err();
+    assert_eq!(marker, serde_json::json!({
+        "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
+        "reason": reason.message,
+        "accepted_step": endpoint.step,
+        "time_seconds": endpoint.time,
+        "state_role": "time_domain_observation_only",
+    }));
 
     let layout = crate::study_magnetization_layout_for_plan(&source).unwrap();
     let input = &relaxed.result.final_magnetization;

@@ -119,13 +119,20 @@ pub(crate) fn execute(
         solution.snapshot.ok_or_else(|| error("Missing Lagrange P2 endpoint binding"))?,
         last.active_nodes, &solution.m, last.steps.into(), plan.time_stage.start_time_s,
     )?;
+    let unavailable = crate::validate_fem_relaxation_producer_source_scope(plan)
+        .err()
+        .ok_or_else(|| error("Expected a nonmodal Lagrange P2 endpoint"))?;
+    let marker = super::finalize::certification_unavailable_artifact(
+        Some(&unavailable.message),
+        steps.last().ok_or_else(|| error("Missing accepted Newton step"))?,
+    )?;
     let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
     Ok(ExecutedRun {
         result: RunResult {
             status: RunStatus::Completed, steps, final_magnetization: solution.m, completion: Some(completion),
         },
         initial_magnetization: plan.initial_magnetization.clone(),
-        field_snapshots, field_snapshot_count, auxiliary_artifacts: vec![diagnostic, map, receipt], provenance,
+        field_snapshots, field_snapshot_count, auxiliary_artifacts: vec![diagnostic, map, receipt, marker], provenance,
     })
 }
 
