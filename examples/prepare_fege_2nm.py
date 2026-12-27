@@ -58,17 +58,26 @@ def indices(points, shell: int, shift: int = 0) -> list[int]:
 
 
 def prepare(root: Path, *, current_ga: float, seed: int, shell: int, k: int, shift: int = 0,
-            probe: bool = False) -> Path:
+            probe: bool = False, end_ns: int | None = None) -> Path:
     if current_ga not in CURRENTS or k not in STRENGTHS:
         raise ValueError("Choose one of the published current and anisotropy values")
     name = f"j{round(current_ga*10)}_map{seed}_r{shell}_k{k}_x{shift % NX}"
+    if end_ns is not None and probe:
+        raise ValueError("A probe has a fixed duration")
+    default_end = 125 if current_ga == 57 else 150
+    if end_ns is None:
+        end_ns = default_end
+    elif type(end_ns) is not int or not 5 < end_ns <= default_end or end_ns % 5:
+        raise ValueError(f"end_ns must be a multiple of 5 from 10 to {default_end}")
+    elif end_ns != default_end:
+        name += f"_t{end_ns}"
     if probe:
         name += "_probe"
     cells = indices(centres(seed), shell, shift)
     # render(song=True) changes degree only. P stays 0.7 and the physical J is unchanged.
     source = render(name, length_nm=1000, cell_nm=2, current=current_ga*1e9,
                     field=0.15, song=True, relax_steps=2000000, probe=probe,
-                    end_ns=125 if current_ga == 57 else 150)
+                    end_ns=end_ns)
     pinning = f"""
 # +K*mz**2 in Song corresponds to -Ku1*mz**2 with Ku1 = -K.
 track.Ku1 = 0.0
@@ -99,4 +108,5 @@ if __name__ == "__main__":
     parser.add_argument("--k", type=int, choices=STRENGTHS, required=True)
     parser.add_argument("--shift", type=int, default=0, help="Offset in cells along x")
     parser.add_argument("--probe", action="store_true", help="Two 10 fs steps after relaxation")
+    parser.add_argument("--end-ns", type=int, help="Stop at an earlier saved frame, including the 5 ns pulse")
     print(prepare(**vars(parser.parse_args())))
