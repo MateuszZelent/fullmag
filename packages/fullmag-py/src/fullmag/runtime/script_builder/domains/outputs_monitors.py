@@ -547,6 +547,102 @@ def _render_scene_sampling_outputs(value: object, magnet_vars: dict[str, str]) -
     return ["study.clear_outputs()", *_render_output_specs(outputs, magnet_vars, surface="study"), *table_lines]
 
 
+def _emit_scene_sampling_outputs(
+    value: object,
+    magnet_vars: Mapping[str, str],
+    *,
+    stage_id: str | None,
+    stage_kind: str,
+    meta: StatementMeta,
+) -> list[StatementNode]:
+    """Emit typed builder calls for stage-local sampling before the stage is captured."""
+    if value is None:
+        return []
+    if not isinstance(value, Mapping):
+        raise ValueError(f"SceneDocument {stage_kind} sampling must be an object")
+
+    # Keep one validator for the string and StatementIR renderers so unknown fields
+    # or unsupported policies cannot be accepted by only one path.
+    _render_scene_sampling_outputs(value, dict(magnet_vars))
+    statements: list[StatementNode] = [
+        CallStmt(callee="study.clear_outputs", meta=meta),
+    ]
+    raw_outputs = value.get("outputs", [])
+    for raw in raw_outputs:
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"SceneDocument {stage_kind} sampling outputs must contain objects")
+        output_kind = raw.get("kind")
+        if output_kind == "texture_monitor":
+            monitor_id = raw.get("monitor_id", raw.get("id"))
+            kwargs: list[tuple[str, object]] = []
+            if isinstance(monitor_id, str) and monitor_id.strip():
+                kwargs.append(("monitor_id", monitor_id))
+            kwargs.append(("name", str(raw.get("name", ""))))
+            kwargs.append(("stage_id", raw.get("stage_id")))
+            kwargs.append(("support", _normalize_mapping(raw.get("support"))))
+            if isinstance(raw.get("every_s"), (int, float)) and not isinstance(raw.get("every_s"), bool):
+                kwargs.append(("every_s", raw["every_s"]))
+            kwargs.append(("storage", str(raw.get("storage_policy", raw.get("storage", "replayable")))))
+            config = _normalize_mapping(raw.get("config"))
+            if config:
+                kwargs.append(("config", config))
+            kwargs.append(("analysis_device", str(raw.get("analysis_device", "cpu"))))
+            statements.append(
+                CallStmt(callee="study.monitors.add_textures", kwargs=tuple(kwargs), meta=meta)
+            )
+            continue
+        every = _requested_sampling_period_from_ir(raw, "every_seconds")
+        if every is None:
+            raise ValueError(f"SceneDocument {stage_kind} sampling output requires cadence")
+        if output_kind in {"field", "field_auto", "field_resolved_auto", "scalar", "scalar_auto", "scalar_resolved_auto"}:
+            name = _text_value(raw.get("name"))
+            if not name:
+                raise ValueError(f"SceneDocument {stage_kind} sampling output requires name")
+            statements.append(
+                CallStmt(
+                    callee="study.save",
+                    args=(name,),
+                    kwargs=(("every", every),),
+                    meta=meta,
+                )
+            )
+        elif output_kind == "snapshot":
+            field_name = str(raw.get("field") or "m")
+            component = raw.get("component")
+            quantity = f"{field_name}_{component}" if component else field_name
+            layer = raw.get("layer")
+            if layer is not None and str(layer) not in magnet_vars:
+                raise ValueError(f"SceneDocument {stage_kind} snapshot references an unknown layer")
+            args: tuple[object, ...] = (
+                (RawExpr(str(magnet_vars[str(layer)])), quantity)
+                if layer is not None
+                else (quantity,)
+            )
+            statements.append(
+                CallStmt(
+                    callee="study.snapshot",
+                    args=args,
+                    kwargs=(("every", every),),
+                    meta=meta,
+                )
+            )
+        else:
+            raise ValueError(
+                f"SceneDocument {stage_kind} sampling output kind {output_kind!r} is unsupported"
+            )
+
+    raw_table = value.get("table_autosave")
+    if raw_table is None:
+        statements.append(
+            CallStmt(callee="study.tableautosave", kwargs=(("enabled", False),), meta=meta)
+        )
+    else:
+        if not isinstance(raw_table, Mapping):
+            raise ValueError(f"SceneDocument {stage_kind} table_autosave must be an object")
+        statements.extend(_emit_table_autosave_from_mapping(raw_table, surface="study"))
+    return statements
+
+
 def _render_outputs(problem: Problem, magnet_vars: dict[str, str], *, surface: str) -> list[str]:
     if problem.study is None:
         return []

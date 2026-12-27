@@ -3210,6 +3210,136 @@ def _apply_mtj_builder_collections(study: Any, builder: Mapping[str, object]) ->
         study.add(ExternalCircuit(**circ_kw))  # type: ignore[arg-type]
 
 
+def _apply_scene_stage_sampling(
+    study: Any,
+    sampling: object,
+    *,
+    handles_by_name: Mapping[str, Any],
+    stage_kind: str,
+) -> None:
+    """Apply stage-local outputs and table policy before a captured stage is added."""
+    if sampling is None:
+        return
+    from .domains.outputs_monitors import (
+        _reject_unrendered_scene_nested_fields,
+        _requested_sampling_period_from_ir,
+    )
+
+    if not isinstance(sampling, Mapping):
+        raise ValueError(f"SceneDocument {stage_kind} sampling must be an object")
+    _reject_unrendered_scene_nested_fields(
+        sampling,
+        context=f"{stage_kind}_sampling",
+        rendered_fields={"outputs", "table_autosave"},
+    )
+    study.clear_outputs()
+    raw_outputs = sampling.get("outputs", [])
+    if not isinstance(raw_outputs, list):
+        raise ValueError(f"SceneDocument {stage_kind} sampling outputs must be a list")
+    for output in raw_outputs:
+        if not isinstance(output, Mapping):
+            raise ValueError(f"SceneDocument {stage_kind} sampling outputs must contain objects")
+        output_kind = output.get("kind")
+        allowed_fields = {
+            "kind",
+            "name",
+            "every_seconds",
+            "sample_period_policy",
+            "resolved_sample_period_s",
+            "requested_policy",
+        }
+        if output_kind == "snapshot":
+            allowed_fields = {"kind", "field", "component", "layer", "every_seconds"}
+        _reject_unrendered_scene_nested_fields(
+            output,
+            context=f"{stage_kind}_sampling_output",
+            rendered_fields=allowed_fields,
+        )
+        every = _requested_sampling_period_from_ir(dict(output), "every_seconds")
+        if every is None:
+            raise ValueError(f"SceneDocument {stage_kind} sampling output requires cadence")
+        if output_kind in {
+            "field",
+            "field_auto",
+            "field_resolved_auto",
+            "scalar",
+            "scalar_auto",
+            "scalar_resolved_auto",
+        }:
+            name = _text(output.get("name"))
+            if not name:
+                raise ValueError(f"SceneDocument {stage_kind} sampling output requires name")
+            study.save(name, every=every)
+        elif output_kind == "snapshot":
+            field = _text(output.get("field")) or "m"
+            component = _text(output.get("component"))
+            quantity = f"{field}_{component}" if component else field
+            layer = output.get("layer")
+            if layer is not None:
+                if str(layer) not in handles_by_name:
+                    raise ValueError(f"SceneDocument {stage_kind} snapshot references an unknown layer")
+                study.snapshot(handles_by_name[str(layer)], quantity, every=every)
+            else:
+                study.snapshot(quantity, every=every)
+        else:
+            raise ValueError(
+                f"SceneDocument {stage_kind} sampling output kind {output_kind!r} is unsupported"
+            )
+
+    raw_table = sampling.get("table_autosave")
+    if raw_table is None:
+        study.tableautosave(enabled=False)
+        return
+    if not isinstance(raw_table, Mapping):
+        raise ValueError(f"SceneDocument {stage_kind} table_autosave must be an object")
+    _reject_unrendered_scene_nested_fields(
+        raw_table,
+        context=f"{stage_kind}_table_autosave",
+        rendered_fields={
+            "kind",
+            "table_id",
+            "every_steps",
+            "quantities",
+            "expressions",
+            "sample_period_s",
+            "sample_period_policy",
+            "resolved_sample_period_s",
+            "requested_policy",
+        },
+    )
+    if "every_steps" in raw_table and (
+        type(raw_table["every_steps"]) is not int or raw_table["every_steps"] <= 0
+    ):
+        raise ValueError(
+            f"SceneDocument {stage_kind} table_autosave requires positive every_steps"
+        )
+    for key in ("quantities", "expressions"):
+        if key in raw_table and not isinstance(raw_table[key], list):
+            raise ValueError(f"SceneDocument {stage_kind} table_autosave {key} must be a list")
+    if "table_id" in raw_table and (
+        not isinstance(raw_table["table_id"], str) or not raw_table["table_id"].strip()
+    ):
+        raise ValueError(f"SceneDocument {stage_kind} table_autosave table_id must be a nonempty string")
+    table_kwargs: dict[str, object] = {}
+    if isinstance(raw_table.get("quantities"), list):
+        table_kwargs["quantities"] = list(raw_table["quantities"])
+    if raw_table.get("table_id") not in (None, "default"):
+        table_kwargs["table_id"] = str(raw_table["table_id"])
+    every_steps = _positive_int(raw_table.get("every_steps"))
+    period = _requested_sampling_period_from_ir(dict(raw_table), "sample_period_s")
+    if every_steps is not None:
+        study.tableautosave(every_steps=every_steps, **table_kwargs)
+    elif period is not None:
+        study.tableautosave(period, **table_kwargs)
+    else:
+        raise ValueError(
+            f"SceneDocument {stage_kind} table_autosave requires a supported kind and cadence"
+        )
+    if isinstance(raw_table.get("expressions"), list):
+        for expression in raw_table["expressions"]:
+            study.tableadd(str(expression))
+
+
 def _apply_stage(
     study: Any,
     stage: Mapping[str, object],
@@ -3348,116 +3478,12 @@ def _apply_stage(
                 f"SceneDocument stages[{index}] run requires positive until_seconds"
             )
         _apply_solver(study, stage)
-        # Apply stage-local sampling outputs & table_autosave (exact mirror of _render_scene_sampling_outputs)
-        raw_sampling = stage.get("sampling")
-        if raw_sampling is not None:
-            if not isinstance(raw_sampling, Mapping):
-                raise ValueError("SceneDocument run sampling must be an object")
-            _reject_unrendered_scene_nested_fields(
-                raw_sampling,
-                context="run_sampling",
-                rendered_fields={"outputs", "table_autosave"},
-            )
-            study.clear_outputs()
-            raw_outputs = raw_sampling.get("outputs", [])
-            if not isinstance(raw_outputs, list):
-                raise ValueError("SceneDocument run sampling outputs must be a list")
-            for out_item in raw_outputs:
-                if not isinstance(out_item, Mapping):
-                    raise ValueError("SceneDocument run sampling outputs must contain objects")
-                okind = out_item.get("kind")
-                allowed_fields = {
-                    "kind",
-                    "name",
-                    "every_seconds",
-                    "sample_period_policy",
-                    "resolved_sample_period_s",
-                    "requested_policy",
-                }
-                if okind == "snapshot":
-                    allowed_fields = {"kind", "field", "component", "layer", "every_seconds"}
-                _reject_unrendered_scene_nested_fields(
-                    out_item,
-                    context="run_sampling_output",
-                    rendered_fields=allowed_fields,
-                )
-                every = _requested_sampling_period_from_ir(dict(out_item), "every_seconds")
-                if every is None:
-                    raise ValueError("SceneDocument run sampling output requires cadence")
-                if okind in {
-                    "field",
-                    "field_auto",
-                    "field_resolved_auto",
-                    "scalar",
-                    "scalar_auto",
-                    "scalar_resolved_auto",
-                }:
-                    name = _text(out_item.get("name"))
-                    if not name:
-                        raise ValueError("SceneDocument run sampling output requires name")
-                    study.save(name, every=every)
-                elif okind == "snapshot":
-                    fld = _text(out_item.get("field")) or "m"
-                    comp = _text(out_item.get("component"))
-                    qty = f"{fld}_{comp}" if comp else fld
-                    layer = out_item.get("layer")
-                    if layer is not None:
-                        if str(layer) not in handles_by_name:
-                            raise ValueError("SceneDocument run snapshot references an unknown layer")
-                        study.snapshot(handles_by_name[str(layer)], qty, every=every)
-                    else:
-                        study.snapshot(qty, every=every)
-                else:
-                    raise ValueError(f"SceneDocument run sampling output kind {okind!r} is unsupported")
-
-            raw_table = raw_sampling.get("table_autosave")
-            if raw_table is None:
-                study.tableautosave(enabled=False)
-            else:
-                if not isinstance(raw_table, Mapping):
-                    raise ValueError("SceneDocument run table_autosave must be an object")
-                _reject_unrendered_scene_nested_fields(
-                    raw_table,
-                    context="run_table_autosave",
-                    rendered_fields={
-                        "kind",
-                        "table_id",
-                        "every_steps",
-                        "quantities",
-                        "expressions",
-                        "sample_period_s",
-                        "sample_period_policy",
-                        "resolved_sample_period_s",
-                        "requested_policy",
-                    },
-                )
-                if "every_steps" in raw_table and (
-                    type(raw_table["every_steps"]) is not int or raw_table["every_steps"] <= 0
-                ):
-                    raise ValueError("SceneDocument run table_autosave requires positive every_steps")
-                for key in ("quantities", "expressions"):
-                    if key in raw_table and not isinstance(raw_table[key], list):
-                        raise ValueError(f"SceneDocument run table_autosave {key} must be a list")
-                if "table_id" in raw_table and (
-                    not isinstance(raw_table["table_id"], str) or not raw_table["table_id"].strip()
-                ):
-                    raise ValueError("SceneDocument run table_autosave table_id must be a nonempty string")
-                ta_kw: dict[str, object] = {}
-                if isinstance(raw_table.get("quantities"), list):
-                    ta_kw["quantities"] = list(raw_table["quantities"])
-                if raw_table.get("table_id") not in (None, "default"):
-                    ta_kw["table_id"] = str(raw_table["table_id"])
-                es = _positive_int(raw_table.get("every_steps"))
-                sp = _requested_sampling_period_from_ir(dict(raw_table), "sample_period_s")
-                if es is not None:
-                    study.tableautosave(every_steps=es, **ta_kw)
-                elif sp is not None:
-                    study.tableautosave(sp, **ta_kw)
-                else:
-                    raise ValueError("SceneDocument run table_autosave requires a supported kind and cadence")
-                if isinstance(raw_table.get("expressions"), list):
-                    for expr in raw_table["expressions"]:
-                        study.tableadd(str(expr))
+        _apply_scene_stage_sampling(
+            study,
+            stage.get("sampling"),
+            handles_by_name=handles_by_name,
+            stage_kind=kind,
+        )
         run_kwargs: dict[str, object] = {"until": until_seconds, **stage_id_kw}
         run_mech = _text(stage.get("mechanics"))
         if run_mech:
@@ -4255,7 +4281,7 @@ def _apply_stage(
                 "auto_field_schedule",
                 "minor_loops", "record_electrical", "per_layer_magnetization",
                 "dc_bias_current", "circuit_id", "bias_field_mT",
-                "supervisor",
+                "supervisor", "sampling",
                 "torque_tolerance", "hysteresis_torque_tolerance",
             },
         )
@@ -4321,6 +4347,12 @@ def _apply_stage(
                         pipeline_copy["default"] = {**raw_default, "steps": patched_default_steps}
                 stage_for_build["settle_pipeline"] = pipeline_copy
         _apply_solver(study, stage_for_build)
+        _apply_scene_stage_sampling(
+            study,
+            stage.get("sampling"),
+            handles_by_name=handles_by_name,
+            stage_kind=kind,
+        )
         study.stages.add_hysteresis_sweep(**_build_hysteresis_kwargs(stage_for_build))
         return
 
@@ -4337,6 +4369,12 @@ def _apply_stage(
         from .domains.stages import _iv_sweep_kwargs_items
 
         _apply_solver(study, stage)
+        _apply_scene_stage_sampling(
+            study,
+            stage.get("sampling"),
+            handles_by_name=handles_by_name,
+            stage_kind=kind,
+        )
         study.stages.add_iv_sweep(**dict(_iv_sweep_kwargs_items(stage, stage_id=stage_id)))
         return
 
@@ -4353,6 +4391,12 @@ def _apply_stage(
         from .domains.stages import _bias_current_sweep_kwargs_items
 
         _apply_solver(study, stage)
+        _apply_scene_stage_sampling(
+            study,
+            stage.get("sampling"),
+            handles_by_name=handles_by_name,
+            stage_kind=kind,
+        )
         study.stages.add_bias_current_sweep(
             **dict(_bias_current_sweep_kwargs_items(stage, stage_id=stage_id))
         )
@@ -4372,6 +4416,12 @@ def _apply_stage(
         from .domains.stages import _rf_frequency_sweep_kwargs_items
 
         _apply_solver(study, stage)
+        _apply_scene_stage_sampling(
+            study,
+            stage.get("sampling"),
+            handles_by_name=handles_by_name,
+            stage_kind=kind,
+        )
         study.stages.add_rf_frequency_sweep(
             **dict(_rf_frequency_sweep_kwargs_items(stage, stage_id=stage_id))
         )

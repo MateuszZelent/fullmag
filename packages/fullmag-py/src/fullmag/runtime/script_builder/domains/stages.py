@@ -42,6 +42,7 @@ from fullmag.runtime.script_builder.domains.mechanics import (
 )
 from fullmag.runtime.script_builder.domains.outputs_monitors import (
     _apply_autosave_output_action,
+    _emit_scene_sampling_outputs,
     _has_scene_stage_content,
     _py_sampling_period,
     _reject_unrendered_scene_nested_fields,
@@ -929,22 +930,34 @@ def _render_stages(
         if isinstance(study, IvSweep):
             if not is_study_surface:
                 raise ValueError("canonical iv_sweep rewrite requires the study API surface")
+            stage_ir = study.to_ir()
+            lines.extend(_render_scene_sampling_outputs(
+                stage_override.get("sampling", stage_ir.get("sampling")), magnet_vars
+            ))
             lines.append(
-                f"study.stages.add_iv_sweep({', '.join(_render_iv_sweep_payload_args(study.to_ir(), stage_id=stage.stage_id))})"
+                f"study.stages.add_iv_sweep({', '.join(_render_iv_sweep_payload_args(stage_ir, stage_id=stage.stage_id))})"
             )
             continue
         if isinstance(study, BiasCurrentSweep):
             if not is_study_surface:
                 raise ValueError("canonical bias_current_sweep rewrite requires the study API surface")
+            stage_ir = study.to_ir()
+            lines.extend(_render_scene_sampling_outputs(
+                stage_override.get("sampling", stage_ir.get("sampling")), magnet_vars
+            ))
             lines.append(
-                f"study.stages.add_bias_current_sweep({', '.join(_render_bias_current_sweep_payload_args(study.to_ir(), stage_id=stage.stage_id))})"
+                f"study.stages.add_bias_current_sweep({', '.join(_render_bias_current_sweep_payload_args(stage_ir, stage_id=stage.stage_id))})"
             )
             continue
         if isinstance(study, RfFrequencySweep):
             if not is_study_surface:
                 raise ValueError("canonical rf_frequency_sweep rewrite requires the study API surface")
+            stage_ir = study.to_ir()
+            lines.extend(_render_scene_sampling_outputs(
+                stage_override.get("sampling", stage_ir.get("sampling")), magnet_vars
+            ))
             lines.append(
-                f"study.stages.add_rf_frequency_sweep({', '.join(_render_rf_frequency_sweep_payload_args(study.to_ir(), stage_id=stage.stage_id))})"
+                f"study.stages.add_rf_frequency_sweep({', '.join(_render_rf_frequency_sweep_payload_args(stage_ir, stage_id=stage.stage_id))})"
             )
             continue
         if isinstance(study, (FieldOnly, AntennaFieldSolve)):
@@ -1084,6 +1097,7 @@ def _render_stages(
         if isinstance(study, Hysteresis):
             if not is_study_surface:
                 raise ValueError("canonical hysteresis rewrite requires the study API surface")
+            sampling = study.to_ir().get("sampling")
             if stage_override and stage_override.get("kind") in (None, "hysteresis"):
                 merged_payload: dict[str, object] = dict(study.to_ir())
                 for ov_key, ov_val in stage_override.items():
@@ -1093,11 +1107,13 @@ def _render_stages(
                         merged_payload.pop(ov_key, None)
                     else:
                         merged_payload[ov_key] = ov_val
+                sampling = merged_payload.get("sampling")
                 h_args = _render_hysteresis_payload_args(
                     _normalize_hysteresis_stage_torque_tolerance(merged_payload)
                 )
             else:
                 h_args = _render_hysteresis_stage_args(study)
+            lines.extend(_render_scene_sampling_outputs(sampling, magnet_vars))
             lines.append(f"study.stages.add_hysteresis_sweep({', '.join(h_args)})")
             continue
 
@@ -4876,6 +4892,15 @@ def emit_stages(
                 raise ValueError("canonical hysteresis rewrite requires the study API surface")
             stage_for_emit = _normalize_hysteresis_stage_torque_tolerance(stage)
             h_args = _render_hysteresis_payload_args(stage_for_emit)
+            statements.extend(
+                _emit_scene_sampling_outputs(
+                    stage.get("sampling"),
+                    magnet_vars,
+                    stage_id=stage_id,
+                    stage_kind=kind,
+                    meta=meta,
+                )
+            )
             statements.append(
                 CallStmt(
                     callee="study.stages.add_hysteresis_sweep",
@@ -4887,6 +4912,15 @@ def emit_stages(
         if kind == "iv_sweep":
             if not is_study:
                 raise ValueError("canonical iv_sweep rewrite requires the study API surface")
+            statements.extend(
+                _emit_scene_sampling_outputs(
+                    stage.get("sampling"),
+                    magnet_vars,
+                    stage_id=stage_id,
+                    stage_kind=kind,
+                    meta=meta,
+                )
+            )
             statements.append(
                 CallStmt(
                     callee="study.stages.add_iv_sweep",
@@ -4898,6 +4932,15 @@ def emit_stages(
         if kind == "bias_current_sweep":
             if not is_study:
                 raise ValueError("canonical bias_current_sweep rewrite requires the study API surface")
+            statements.extend(
+                _emit_scene_sampling_outputs(
+                    stage.get("sampling"),
+                    magnet_vars,
+                    stage_id=stage_id,
+                    stage_kind=kind,
+                    meta=meta,
+                )
+            )
             statements.append(
                 CallStmt(
                     callee="study.stages.add_bias_current_sweep",
@@ -4909,6 +4952,15 @@ def emit_stages(
         if kind == "rf_frequency_sweep":
             if not is_study:
                 raise ValueError("canonical rf_frequency_sweep rewrite requires the study API surface")
+            statements.extend(
+                _emit_scene_sampling_outputs(
+                    stage.get("sampling"),
+                    magnet_vars,
+                    stage_id=stage_id,
+                    stage_kind=kind,
+                    meta=meta,
+                )
+            )
             statements.append(
                 CallStmt(
                     callee="study.stages.add_rf_frequency_sweep",
@@ -6195,7 +6247,7 @@ def _render_scene_stage_bootstrap(
                 "auto_field_schedule",
                 "minor_loops", "record_electrical", "per_layer_magnetization",
                 "dc_bias_current", "circuit_id", "bias_field_mT",
-                "supervisor",
+                "supervisor", "sampling",
                 "torque_tolerance", "hysteresis_torque_tolerance",
             },
         )
@@ -6248,6 +6300,7 @@ def _render_scene_stage_bootstrap(
         solver_call = _render_scene_solver_call(stage_for_render)
         return [
             *([solver_call] if solver_call is not None else []),
+            *_render_scene_sampling_outputs(stage.get("sampling"), magnet_vars),
             f"study.stages.add_hysteresis_sweep({hysteresis_args})",
         ]
 
@@ -6265,6 +6318,7 @@ def _render_scene_stage_bootstrap(
         iv_args = ", ".join(_render_iv_sweep_payload_args(stage, stage_id=stage_id))
         return [
             *([solver_call] if solver_call is not None else []),
+            *_render_scene_sampling_outputs(stage.get("sampling"), magnet_vars),
             f"study.stages.add_iv_sweep({iv_args})",
         ]
 
@@ -6282,6 +6336,7 @@ def _render_scene_stage_bootstrap(
         bc_args = ", ".join(_render_bias_current_sweep_payload_args(stage, stage_id=stage_id))
         return [
             *([solver_call] if solver_call is not None else []),
+            *_render_scene_sampling_outputs(stage.get("sampling"), magnet_vars),
             f"study.stages.add_bias_current_sweep({bc_args})",
         ]
 
@@ -6300,6 +6355,7 @@ def _render_scene_stage_bootstrap(
         rf_args = ", ".join(_render_rf_frequency_sweep_payload_args(stage, stage_id=stage_id))
         return [
             *([solver_call] if solver_call is not None else []),
+            *_render_scene_sampling_outputs(stage.get("sampling"), magnet_vars),
             f"study.stages.add_rf_frequency_sweep({rf_args})",
         ]
 

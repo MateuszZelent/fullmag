@@ -310,6 +310,9 @@ def _infer_pipeline_stage_kind(stage_draft: dict[str, object]) -> str:
         "table_autosave",
         "autosave",
         "fft_response",
+        "iv_sweep",
+        "bias_current_sweep",
+        "rf_frequency_sweep",
     }:
         return kind
     entrypoint = str(stage_draft.get("entrypoint_kind") or "").strip().lower()
