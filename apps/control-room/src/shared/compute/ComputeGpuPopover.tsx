@@ -12,6 +12,7 @@ import {
   usePlatformGpuInventoryResource,
   useSessionGpuReservationResource,
 } from "@/kernel/resources/runtimeExplorerResources";
+import { useComputeForeground } from "@/kernel/resources/useComputeSampling";
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import {
   SESSION_STATUS_RESOURCE_KEY,
@@ -52,9 +53,10 @@ export function ComputeGpuPopover() {
   const [busyAction, setBusyAction] = useState<"compute" | "reserve" | "release" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const foreground = useComputeForeground();
   const inventory = usePlatformGpuInventoryResource({
     enabled: open || Boolean(statusReservation?.gpu_uuid),
-    pollIntervalMs: open ? 4_000 : 0,
+    pollIntervalMs: open && foreground ? 4_000 : 0,
   });
   const sessionReservation = useSessionGpuReservationResource({
     enabled: open && sessionIdentity !== null,
