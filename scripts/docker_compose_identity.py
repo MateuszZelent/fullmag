@@ -38,6 +38,11 @@ def compose_network_name(project_name: str) -> str:
     return _NETWORK_ALIAS_PREFIX + hashlib.sha256(project.encode("utf-8")).hexdigest()[:16]
 
 
+def worktree_project_segment(worktree_id: str) -> str:
+    """Return the Compose-safe part of a worktree project name, possibly empty."""
+    return re.sub(r"[^a-z0-9_-]+", "-", worktree_id).strip("-")
+
+
 def compose_project_identity(layout: Mapping[str, object]) -> dict[str, str]:
     """Return the only Compose identity allowed for one registered checkout.
 
@@ -70,7 +75,7 @@ def compose_project_identity(layout: Mapping[str, object]) -> dict[str, str]:
         project_name = "fullmag-master"
     else:
         checkout_kind = "worktree"
-        project_segment = re.sub(r"[^a-z0-9_-]+", "-", worktree_id).strip("-")
+        project_segment = worktree_project_segment(worktree_id)
         if not project_segment:
             raise ValueError("Registered worktree id has no Compose-safe project segment")
         project_name = f"fullmag-worktree-{project_segment}"
