@@ -941,8 +941,37 @@ and 4.25 m/s over the 18 markers at or above 70 GA/m². The 3D runs at
 150 mT still use 20 kJ/m³.
 
 At 86.9 GA/m² the model gives 48.66 m/s, close to the roughly
-50 m/s quoted in the paper. At 38 GA/m² it still predicts 5.29 m/s.
-It misses the reported onset of motion near 42.4 GA/m².
+50 m/s quoted in the paper. It misses the reported onset of motion
+near 42.4 GA/m².
+
+#### Does a positive fitted speed mean that the core keeps moving?
+
+At 38 GA/m² the core can travel for several pulses before it gets
+trapped. Fit a line through the first 15 pulses and the mean slope
+is positive. Extend the fit to 30 pulses and it drops by about a third.
+
+| Current (GA/m²) | 15 pulses (m/s) | 30 pulses (m/s) | Maps with sustained motion |
+|---:|---:|---:|---:|
+| 38 | 5.29 | 3.60 | 0 of 10 |
+| 42.4 | 8.28 | 4.68 | 0 of 10 |
+| 57 | 26.57 | 21.62 | 1 of 10 |
+| 84.7 | 48.75 | 47.93 | 10 of 10 |
+| 86.9 | 48.66 | 48.79 | 10 of 10 |
+
+The last column describes the **periodic model**. After each pulse,
+record the well in which the core settles. When a well repeats, check
+whether the core has crossed a full 10 µm period. At 38 GA/m² seven
+maps end in a single well. The other three cycle between wells with
+zero net displacement. At 57 GA/m² one trajectory takes 76 pulses
+to reach its repeating pattern.
+
+The 30-pulse fit raises the mean absolute error across the 39 markers
+to 4.55 m/s. Keep the 16-pulse fit for the actual images in Fig. 2a.
+The {download}`extended series <../_static/tutorials/skyrmion-fege/pulse-train/duration.csv>`
+give the distance from the start after pulses 17–30, the number of
+pulses before a cycle starts, its length and its net travel in periods.
+These cycles depend on the assumed repetition of the same defects and
+complete relaxation between pulses.
 
 To check the fit, extract the validation ZIP and run the first command
 below with NumPy. The second command repeats the reduced calculation
@@ -950,7 +979,7 @@ from the ten saved energy profiles at two time steps. It needs SciPy
 and Matplotlib. Neither command starts a 3D solver.
 
 ```bash
-python3 fege_pulse_train.py reports
+python3 fege_pulse_train.py reports --duration
 python3 fege_pulse_train.py reports --verify --plot pulses.png
 ```
 

@@ -25,8 +25,8 @@ def speed(positions):
     return (x - x.mean(axis=-1, keepdims=True)) @ t / (t @ t)
 
 
-def simulate(energy, currents, params, step_ns):
-    """Map each minimum to its next resting site, then follow 16 pulses."""
+def pulse_map(energy, currents, params, step_ns):
+    """Map each minimum to its next resting site for each current."""
     from scipy.interpolate import CubicSpline
 
     if step_ns not in (0.25, 0.5):
@@ -94,15 +94,62 @@ def simulate(energy, currents, params, step_ns):
     relative = (wells + period / 2) % period - period / 2
     first = np.argmin(abs(relative))
     start = relative[first]
-    state = np.full(len(currents), first + round((start - wells[first]) / period) * n)
-    trajectory = [np.zeros(len(currents))]
-    for _ in range(16):
-        target = transfer[np.arange(len(currents)), state % n]
+    return transfer, wells, period, first + round((start - wells[first]) / period) * n
+
+
+def cycle(targets, initial):
+    """Return transient length, cycle length and signed periods per cycle."""
+    n = len(targets)
+    state = int(initial)
+    seen = {}
+    while state % n not in seen:
+        turn, site = divmod(state, n)
+        seen[site] = len(seen), turn
+        target = int(targets[site])
+        if target == -10 * n:
+            return None
+        state = turn * n + target
+    start, first_turn = seen[state % n]
+    return start, len(seen) - start, state // n - first_turn
+
+
+def follow(transfer, wells, period, first, pulses):
+    """Follow a sequence of fully damped pulses on an unwrapped track."""
+    count, n = transfer.shape
+    state = np.full(count, first)
+    start = wells[first % n] + (first // n) * period
+    trajectory = [np.zeros(count)]
+    for _ in range(pulses):
+        target = transfer[np.arange(count), state % n]
         if np.any(target == -10 * n):
             raise ValueError("A visited well did not settle within 12 microseconds")
         state = (state // n) * n + target
         trajectory.append(wells[state % n] + (state // n) * period - start)
     return np.asarray(trajectory)
+
+
+def simulate(energy, currents, params, step_ns):
+    return follow(*pulse_map(energy, currents, params, step_ns), 16)
+
+
+def read_duration(path, model, series):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != model["duration_sha256"]:
+        raise ValueError("duration.csv failed its SHA-256 check")
+    header = ["seed", "current_GA_m2", "transient_pulses", "cycle_pulses", "net_periods"]
+    if raw.splitlines()[0].decode().split(",") != header + [f"d{k}_nm" for k in range(17, 31)]:
+        raise ValueError("Invalid duration table columns")
+    table = np.loadtxt(raw.splitlines(), delimiter=",", skiprows=1)
+    j = series["current_GA_m2"]
+    if (table.shape != (10 * len(j), 19) or not np.isfinite(table).all()
+            or not np.array_equal(table[:, 0], np.repeat(series["seed"], len(j)))
+            or not np.array_equal(table[:, 1], np.tile(j, 10))
+            or not np.array_equal(table[:, 2:5], np.round(table[:, 2:5]))
+            or np.any(table[:, 2] < 0) or np.any(table[:, 3] < 1)):
+        raise ValueError("Invalid duration table")
+    values = table.reshape(10, len(j), -1)
+    series["cycles"] = values[:, :, 2:5].astype(int)
+    series["post16_nm"] = values[:, :, 5:].transpose(0, 2, 1)
 
 
 def read_series(folder: Path) -> dict:
@@ -131,6 +178,7 @@ def read_series(folder: Path) -> dict:
             or not np.isfinite(positions).all() or not np.isfinite(markers).all()
             or not np.isin(np.r_[markers[:, 0], 38., 42.4, 57., 84.7, 86.9], j).all()):
         raise ValueError("Missing or mismatched Fig. 2 reference data")
+    read_duration(src / "duration.csv", model, result)
     result.update(fig2a_nm=positions - positions[0], fig2b=markers)
     return result
 
@@ -161,12 +209,44 @@ def compare(data: dict) -> dict:
                 speed_38_m_s=mean[np.searchsorted(j, 38.)])
 
 
+def duration(data: dict) -> dict:
+    """Compare two finite observation windows with the eventual periodic orbit."""
+    j = data["current_GA_m2"]
+    traces = np.concatenate((data["traces_nm"], data["post16_nm"]), axis=1)
+    v15 = speed(traces[:, :16].transpose(0, 2, 1)).mean(axis=0)
+    v30 = speed(traces.transpose(0, 2, 1)).mean(axis=0)
+    current, measured = data["fig2b"].T
+    error = v30[np.searchsorted(j, current)] - measured
+    rows = []
+    for i, density in enumerate(j):
+        transient, p, w = data["cycles"][:, i].T
+        drift = data["params"]["period_nm"] * w / (5 * p)
+        rows.append(dict(current_GA_m2=density, speed15_m_s=v15[i], speed30_m_s=v30[i],
+                         max_transient=int(transient.max()), cycle_speed_m_s=drift.mean(),
+                         fixed=int(np.sum((p == 1) & (w == 0))),
+                         local_cycles=int(np.sum((p > 1) & (w == 0))), transport=int(np.sum(w != 0))))
+    return dict(samples=len(error), mae30_m_s=np.mean(abs(error)),
+                high_current_mae30_m_s=np.mean(abs(error[current >= 70])), currents=rows)
+
+
 def verify(data: dict):
     """Repeat the ODE integration from both sets of time steps without refitting."""
     for k, energy in enumerate(data["energy_zJ"]):
         for step in (0.5, 0.25):
-            x = simulate(energy, data["current_GA_m2"], data["params"], step)
-            np.testing.assert_allclose(x, data["traces_nm"][k], atol=1e-6, rtol=0)
+            mapping = pulse_map(energy, data["current_GA_m2"], data["params"], step)
+            transfer, wells, period, first = mapping
+            if period != data["params"]["period_nm"]:
+                raise ValueError("Energy profile and map period disagree")
+            loops = [cycle(row, first) for row in transfer]
+            if any(loop is None for loop in loops):
+                raise ValueError("A reachable well did not settle within 12 microseconds")
+            np.testing.assert_array_equal(loops, data["cycles"][k])
+            expected = np.vstack((data["traces_nm"][k], data["post16_nm"][k]))
+            x = follow(*mapping, max(30, 2 * len(wells)))
+            np.testing.assert_allclose(x[:31], expected, atol=1e-6, rtol=0)
+            for i, (start, p, winding) in enumerate(loops):
+                delta = x[start+p:, i] - x[start:-p, i]
+                np.testing.assert_allclose(delta, period * winding, atol=1e-8, rtol=0)
         print(f"Verified both step sizes for seed {data['seed'][k]}")
 
 
@@ -213,9 +293,12 @@ if __name__ == "__main__":
     parser.add_argument("reports", type=Path, help="Folder containing pulse-train/ and song-figures.json")
     parser.add_argument("--verify", action="store_true", help="Repeat the reduced model with SciPy")
     parser.add_argument("--plot", type=Path, help="Plot both series with Matplotlib")
+    parser.add_argument("--duration", action="store_true", help="Compare 15 and 30 pulses with long-time drift")
     args = parser.parse_args()
     saved = read_series(args.reports)
     print(json.dumps(compare(saved), indent=2, allow_nan=False))
+    if args.duration:
+        print(json.dumps(duration(saved), indent=2, allow_nan=False))
     if args.verify:
         verify(saved)
     if args.plot:

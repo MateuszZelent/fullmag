@@ -26,7 +26,7 @@ def build(folder):
                 files += sorted((REPORTS / "two-nm").glob("*.csv"))
                 files += [REPORTS / "two-nm" / "fields" / f"{solver}.npz" for solver in ("fdm", "fem", "halfdt")]
                 files += [REPORTS / "pulse-train" / filename
-                          for filename in ("model.json", "series.npz", "landscapes.npz")]
+                          for filename in ("model.json", "series.npz", "landscapes.npz", "duration.csv")]
                 for report in files:
                     name_in_zip = "reports/" + report.relative_to(REPORTS).as_posix()
                     archive.writestr(ZipInfo(name_in_zip), report.read_bytes(), compress_type=ZIP_DEFLATED)

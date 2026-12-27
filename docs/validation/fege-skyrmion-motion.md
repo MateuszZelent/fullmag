@@ -179,6 +179,22 @@ W rys. 2b uwzględniamy osobno wszystkie 39 widocznych znaczników. Średnią z 
 
 [Skrypt](../../examples/fege_pulse_train.py) odczytuje [metadane](../../public_docs/site/_static/tutorials/skyrmion-fege/pulse-train/model.json), profile energii i historie 33 prądów. Weryfikacja obejmuje dwie pary kroków RK4 (impuls i przerwa, w ns) 0,1 i 0,5 oraz 0,05 i 0,25. Pierwszych 15 impulsów dla wcześniejszych 32 prądów dało odchylenie od pierwotnego zapisu poniżej $10^{-9}$ nm. Dla 16 impulsów przy 33 prądach otrzymano identyczne studnie przy obu rozdzielczościach. Zmiana kroku nie usuwa niezgodności z doświadczeniem. Wyniki są testem modelu zredukowanego przy pełnym wytłumieniu między impulsami. Pełnej dynamiki 3D w 95 K dla całej serii nie wykonano.
 
+### Długość pomiaru i ruch przejściowy
+
+Dla rys. 2b autorzy podają 15–30 impulsów. W granicach tego przedziału powtórzono regresję położenia od skumulowanego czasu przepływu prądu z wyrazem wolnym. Do obliczeń weszło po 16 i 31 położeń, w tym start. Użyto tych samych map i parametrów, bez ponownego dopasowania. [Tabela](../../public_docs/site/_static/tutorials/skyrmion-fege/pulse-train/duration.csv) uzupełnia pierwotne serie o położenia po impulsach 17–30 i parametry cykli. Po zmianie długości z 15 na 30 impulsów MAE dla 39 pomiarów rośnie z 4,095 do 4,552 m/s, a RMSE z 4,822 do 5,653 m/s. Dla 18 punktów o większych prądach MAE maleje z 4,248 do 4,106 m/s. Dla rys. 2a nadal używamy 16 impulsów.
+
+Pełne uspokojenie po impulsie i brak szumu pozwalają opisać ruch przez przejście od minimum do następnego minimum. Dla $N$ studni na okresie $L=10\,000$ nm i globalnego indeksu $i$ stosujemy $T(i)=N\lfloor i/N\rfloor+T(i\bmod N)$. Przechowujemy również liczbę przebytych okresów. Po pierwszym powtórzeniu studni modulo $N$ następuje cykl o długości $p$ impulsów i przesunięciu $w$ okresów. Średnia prędkość w cyklu w przeliczeniu na czas przepływu prądu wynosi $wL/(5p\,\mathrm{ns})$. Dla każdej mapy i gęstości prądu sprawdzono przyrost $wL$ przez bezpośrednią iterację do $2N$ impulsów. Oba kroki całkowania dały identyczne 30 pozycji po starcie, liczbę impulsów przed powtórzeniem, $p$ i $w$ dla wszystkich 330 kombinacji. Nie było nierozstrzygniętego przejścia z osiągalnego minimum.
+
+| J [GA/m²] | 15 impulsów [m/s] | 30 impulsów [m/s] | Cykl [m/s] | Liczba map z transportem na 10 |
+|---:|---:|---:|---:|---:|
+| 38 | 5,29 | 3,60 | 0 | 0 |
+| 42,4 | 8,28 | 4,68 | 0 | 0 |
+| 57 | 26,57 | 21,62 | 2,60 | 1 |
+| 84,7 | 48,75 | 47,93 | 48,22 | 10 |
+| 86,9 | 48,66 | 48,79 | 49,77 | 10 |
+
+Przy 38 GA/m² siedem map daje postój w jednej studni, a trzy cykl lokalny bez transportu. Przy 42,4 GA/m² wszystkie kończą w pojedynczej studni po maksymalnie 40 impulsach przejściowych. Przy 57 GA/m² najdłuższy odcinek przejściowy obejmuje 76 impulsów. Prędkość z krótkiej obserwacji może być dodatnia nawet bez transportu w granicy wielu impulsów. Ta granica zależy od powtarzania co 10 µm tej samej mapy przy 0 K. Nie należy jej używać do szacowania eksperymentalnego progu ruchu ani zamieniać nią prędkości z 15–30 impulsów.
+
 ### Kontrola szwu periodycznego przy 150 mT
 
 Raporty dla trzech przebiegów 2 nm biorą cały środkowy przekrój bez dodatkowej kolumny. Żaden rdzeń nie zbliża się do szwu. Dla porównania włączono tryb `--unwrap-x` na tych samych polach. Przesuwa on cięcie na przeciwną stronę toru, dołącza pierwszą kolumnę i rozwija współrzędną x. Ponowny odczyt 103 elementów archiwum po sprawdzeniu SHA-256 dał 88 klatek po usunięciu powtórzeń przy przełączaniu prądu w trzech przebiegach. Maksymalna zmiana przesunięcia wyniosła 0,037, 0,1925 i 0,191 nm lub mniej odpowiednio dla 9,5, 38 i 57 GA/m². Maksymalna zmiana Q wyniosła $1{,}26\times10^{-5}$. Łączna MAE dla 83 odczytów spadła z 4,832 do 4,796 nm. Wybór szwu nie wyjaśnia różnicy okresu oscylacji.

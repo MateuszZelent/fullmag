@@ -38,6 +38,7 @@
   "original_trains_sha256": "f2c8275d5b2f3e8b5b0bc8dd10bf9aed8a26768c2baf3806fb180a531618bb37",
   "series_sha256": "2dda8b21bb82b0b2d8d92594c52c3bcc032902c77d2ca9c916ae129f9ca06bff",
   "landscapes_sha256": "682691cd1c21f0945e97d847838ccdba3f3beda6f815e67229b76fa4b7488afc",
+  "duration_sha256": "02629deacd28080289b9a20c50e6bbeb8b8eb9eb5ebe41379c12289e84d59b04",
   "model": "Fixed 0 K collective coordinate model derived from long2, not a 3D pulse train",
   "step_free_ns": [
     0.5,
