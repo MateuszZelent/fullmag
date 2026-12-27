@@ -36,3 +36,9 @@ Ten etap przenosi do repozytorium kryteria zapisane przed obliczeniami w `plan.m
 ### Stan po odzyskaniu sesji
 
 Zapis danych i testów porównania w `907df7249c6ddb3c338d12b47f768a5f2a8782d8` obejmuje pięć przebiegów, dwa zestawy CSV i wykres. Weryfikacja obejmowała dziewięć testów porównania oraz odtworzenie czterech wykresów z ZIP. Na tym samym porcie i w tym samym środowisku zachowano siedem oryginalnych przebiegów. Nie powtarzamy zakończonych obliczeń. Tylko trzy kontrole z punktów 2 i 3 wymagają nowych zadań.
+
+## Kontrola długości serii impulsów przy 234 mT
+
+Dla rys. 2a porównać wszystkie 17 położeń po 0–16 impulsach przy 84,7 GA/m². Zachować wcześniej wybrane $K_\mathrm{eff}=10$ kJ/m³, mapy 3200–3209 oraz wszystkie parametry i sposób inicjalizacji wcześniejszej serii 15 impulsów. Pokazać odległość od pierwszej pozycji i nachylenie prostej z wyrazem wolnym względem sumy czasów włączenia. Nie zmieniać przesunięcia ani skali osi, aby zmniejszyć błąd. Sprawdzić również 86,9 GA/m² jako orientacyjny punkt z tekstu. Dla rys. 2b zachować 15 impulsów i 39 odczytów, w tym 21 użytych do wyboru K oraz 18 przy J ≥ 70 GA/m². Liczyć błąd dla poszczególnych odczytów, także powtarzających się przy tym samym J.
+
+Kryteria numeryczne są niezależne od stopnia dopasowania. Sprawdzić zgodność 15 wcześniejszych przemieszczeń do $10^{-6}$ nm, identyczność końcowych studni przy zmniejszeniu obu kroków o połowę, zerowy ruch dla J = 0 i pełną kontrolę barier. W raporcie podać błąd nachylenia, pozycji końcowej, MAE i rozrzut między mapami. Wyniki opisują model zredukowany zasilany polem Fullmag. Nie są nowym przebiegiem 3D LLG ani niezależnym wyznaczeniem wartości K.

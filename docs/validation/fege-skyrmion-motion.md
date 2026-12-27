@@ -153,3 +153,32 @@ W całym przekroju próg $|Q+1|<0{,}05$ zawodzi już przed impulsem. W FDM czter
 Po 5 ns cały przekrój daje 44,799 i 44,272 nm, natomiast dysk 37,449 i 37,154 nm. Lokalna różnica wynosi 0,295 nm (0,79%). W chwili 12,5 ns osiąga 1,061 nm, a po 15 ns 1,113 nm. W tych dwóch klatkach przekracza większą z wartości 1 nm i 5% modułu przesunięcia FDM. Maksymalna różnica poprzeczna wynosi 0,166 nm. Po przesunięciu pól tak, by środki rdzeni się pokrywały, odchylenie kątowe RMS wewnątrz dysku 26 nm po 15 ns maleje z 5,287° do 0,908° (interpolacja kubiczna). Różnica położenia odpowiada około 0,21 ns ruchu powrotnego. Zegary ostatnich klatek są zgodne.
 
 Kontrola FDM z limitem kroku dynamiki 0,08 ps zachowała identyczne pole na początku impulsu (SHA-256). Największa różnica odczytów położenia w siedmiu parach wynosi 0,000368 nm przy maksymalnej rozbieżności zegarów 0,04871 ps. W 15 ns różnica podłużna jest poniżej $10^{-9}$ nm. Krok czasowy FDM nie wyjaśnia różnicy 1,113 nm. Niezależne przeliczenie energii z sześciu stanów obu solverów daje błąd do $1{,}24\times10^{-31}$ J. Zmiana kierunku przekątnej podziału względem tekstury wpływa na pole FEM w teście statycznym. Jej wpływu na całą dynamikę nie oszacowano. Kontrola kroku jednej metody nie potwierdza zbieżności przestrzennej ani czasowej FEM.
+
+## Od pojedynczego impulsu do pomiaru przy 234 mT
+
+W modelu pomocniczym $x$ rośnie zgodnie z kierunkiem przepływu elektronów, $j=J/(57\,\mathrm{GA/m^2})$, $v$ jest składową podlegającą tłumieniu. Obie współrzędne ewoluują według równań
+
+$$
+\dot x = v + j u_0,\qquad
+\eta\tau\dot v=-\eta v-E'(x)+\eta j(\mu-u_0).
+$$
+
+Jednostkami są nm, ns, zJ i pN. W tych jednostkach nm/ns = m/s. W obliczeniu bez szumu podczas przerwy energia $E(x)+\eta\tau v^2/2$ maleje z szybkością $\eta v^2$. Gdy spadnie poniżej obu sąsiednich barier, przyjmujemy całkowite wytłumienie i rozpoczynamy kolejny impuls od minimum w tej samej studni. Nie zakładamy znajomości faktycznych odstępów czasowych między zdjęciami.
+
+Profil pochodzi z pierwszego pola dynamiki `long2` (Fullmag FDM GPU FP64, czysty tor, 234 mT, 2 nm). W ruchu sztywnym $E(x)=K_\mathrm{eff}h^3\sum_i [m_z^2(\mathbf r_i+x\hat{\mathbf x})-m_{z,\mathrm{tło}}^2(\mathbf r_i)]$, gdzie $i$ przebiega komórki defektów, a tło to średnia wartości $m_z^2$ z końców profilu na tej samej wysokości i współrzędnej poprzecznej. Na okresie 10 µm jest 10 000 środków (19 komórek na środek), z odstępem co najmniej 15 nm. Energia jest interpolowana okresowym splajnem kubicznym co 2 nm. Startujemy w minimum najbliższym środkowi toru.
+
+Dla tłumienia $\eta=\alpha M_s\int |\partial_x\mathbf m|^2\,dV/|\gamma|$ pochodną policzono spektralnie z usunięciem składowej normalnej do sfery. Otrzymano 0,07452 pN·s/m. Rzut centralnej różnicy na tę pochodną daje współczynnik 0,96749. Po przeliczeniu napędu na równanie 2 suplementu $\mu=46{,}552$ m/s. Dopasowanie zaniku do odległości po wyłączeniu prądu w `long2` daje $\tau=202{,}99$ ns. Z warunku odtworzenia odległości po 5 ns wynika $u_0=5{,}823$ m/s po tej samej korekcie skali prądu. Wielkości te opisują ruch rdzenia, nie bezpośrednio współczynnik operatora STT.
+
+Przegląd dziewięciu wartości K na pięciu mapach z użyciem 21 punktów rys. 2b poniżej 70 GA/m² wskazał 10 kJ/m³ przy 0 K. Podział na zakresy prądu nastąpił po zapoznaniu się z danymi. Dla kolejnych dziesięciu map (3200–3209) parametr pozostaje stały. Temperatura doświadczenia to 95 K. Nie należy traktować parametru efektywnego jako pomiaru anizotropii defektów. Ograniczenia modelu obejmują brak lokalnego grzania, ruchu poprzecznego i odkształcenia profilu. Tej kalibracji nie stosowano w 3D przy 150 mT.
+
+### Wyniki kontroli serii impulsów
+
+Dla rys. 2a dopasowanie do 17 położeń po 0–16 impulsach przy 84,7 GA/m² daje w doświadczeniu 53,22 m/s. Średnia z modelu to 48,61 m/s (−8,7%), a odchylenie standardowe populacji dziesięciu map wynosi 2,43 m/s. Ostatnie położenie po odjęciu początkowego to 4151,74 nm z obrazu i 3867,67 nm ze średniej po mapach. Oznacza to błąd −284,07 nm (−6,84%). MAE średniej trajektorii dla 16 chwil po impulsach wynosi 135,23 nm. Pozycja startowa jest wspólna z definicji, więc nie wchodzi do tego błędu.
+
+W rys. 2b uwzględniamy osobno wszystkie 39 widocznych znaczników. Średnią z dziesięciu map porównujemy z każdym pomiarem przy danym prądzie. Dla 15 impulsów MAE wynosi 4,095 m/s, RMSE 4,822 m/s, a MAE dla 18 punktów przy J ≥ 70 GA/m² wynosi 4,248 m/s. Przy 57 GA/m² otrzymano 26,57 ± 4,79 m/s. Przy 86,9 GA/m² wartość 48,66 m/s można porównać jedynie z przybliżonym 50 m/s z tekstu pracy. Model daje 5,29 m/s dla 38 GA/m² i 8,28 m/s dla 42,4 GA/m². Nie odtworzył progu depinningu.
+
+[Skrypt](../../examples/fege_pulse_train.py) odczytuje [metadane](../../public_docs/site/_static/tutorials/skyrmion-fege/pulse-train/model.json), profile energii i historie 33 prądów. Weryfikacja obejmuje dwie pary kroków RK4 (impuls i przerwa, w ns) 0,1 i 0,5 oraz 0,05 i 0,25. Pierwszych 15 impulsów dla wcześniejszych 32 prądów dało odchylenie od pierwotnego zapisu poniżej $10^{-9}$ nm. Dla 16 impulsów przy 33 prądach otrzymano identyczne studnie przy obu rozdzielczościach. Zmiana kroku nie usuwa niezgodności z doświadczeniem. Wyniki są testem modelu zredukowanego przy pełnym wytłumieniu między impulsami. Pełnej dynamiki 3D w 95 K dla całej serii nie wykonano.
+
+### Kontrola szwu periodycznego przy 150 mT
+
+Raporty dla trzech przebiegów 2 nm biorą cały środkowy przekrój bez dodatkowej kolumny. Żaden rdzeń nie zbliża się do szwu. Dla porównania włączono tryb `--unwrap-x` na tych samych polach. Przesuwa on cięcie na przeciwną stronę toru, dołącza pierwszą kolumnę i rozwija współrzędną x. Ponowny odczyt 103 elementów archiwum po sprawdzeniu SHA-256 dał 88 klatek po usunięciu powtórzeń przy przełączaniu prądu w trzech przebiegach. Maksymalna zmiana przesunięcia wyniosła 0,037, 0,1925 i 0,191 nm lub mniej odpowiednio dla 9,5, 38 i 57 GA/m². Maksymalna zmiana Q wyniosła $1{,}26\times10^{-5}$. Łączna MAE dla 83 odczytów spadła z 4,832 do 4,796 nm. Wybór szwu nie wyjaśnia różnicy okresu oscylacji.

@@ -689,6 +689,20 @@ just docker-dev-script "$study_path.py" "$PWD" 3497
 PYTHONPATH=packages/fullmag-py/src python3 examples/analyze_skyrmion_fege.py "$study_path.zarr"
 ```
 
+These three reports measure the signed moment in the original window.
+The core stays far from the cut. For a second measurement that includes
+the triangles across the periodic boundary, run the command below. It
+writes a separate `.unwrapped.skyrmion.json` report.
+
+```bash
+PYTHONPATH=packages/fullmag-py/src python3 examples/analyze_skyrmion_fege.py "$study_path.zarr" --unwrap-x
+```
+
+Including the seam changes the displacement by at most 0.193 nm across
+the 88 saved frames. The mean absolute error at the 83 published times
+changes from 4.83 to 4.80 nm. Use the unwrapped coordinate whenever the
+core can cross the end of the grid.
+
 For the other two pulses, use `--current-ga 9.5` or `--current-ga 38`
 and use the path printed by the generator. The prefix changes to `j95`
 or `j380`. Each study starts with a fresh relaxation. The
@@ -876,6 +890,60 @@ At 84.7 GA/m² the prediction is 46.62 m/s compared with 53.22 m/s from
 the 16-pulse sequence in Fig. 2a. The split is retrospective. The offset absorbs
 unmodelled effects and cannot identify the pinning force. Do not use
 this line to predict the depinning threshold.
+
+### Compare a sequence of pulses with the microscope images
+
+Fig. 2a gives a direct check of the distance after **16 pulses** at
+84.7 GA/m² and 234 mT. Mark the initial position as zero. Each new
+image adds 5 ns of current-on time. Fit a straight line with a free
+intercept to the 17 positions. The measured slope is **53.22 m/s**.
+
+To estimate a whole series, we used the relaxed 3D field and the
+recovery time from the `long2` Fullmag run in a **reduced model**.
+The profile moves through a different pinning potential on each of ten
+10 µm tracks. Between pulses it settles in the first well it can no
+longer escape. The model keeps the core shape fixed. It omits thermal
+noise, heating and sideways motion. The experiment was at 95 K.
+
+```{figure} ../_static/tutorials/skyrmion-fege/pulse-train/pulses.png
+:alt: The mean model trajectory ends about 0.28 micrometres below the last measured point. The predicted speed is already positive at 38 GA per square metre.
+:width: 690px
+
+A. Thin lines show the ten maps. The thick line shows their mean.
+B. The shaded band measures variation across maps. Open circles are
+readings from Fig. 2. A line between model points only guides the eye.
+```
+
+| Measurement at 84.7 GA/m² | Experiment | Reduced model |
+|---|---:|---:|
+| Speed fitted to the 17 positions | 53.22 m/s | 48.61 ± 2.43 m/s |
+| Distance after 16 pulses | 4.152 µm | 3.868 µm |
+
+The mean speed is 8.7% low. The ± value is one standard deviation
+across the maps. The mean absolute position error over the 16
+post-pulse images is 135 nm.
+
+For Fig. 2b, the paper reports 15–30 pulses per series. We chose the
+first 15 pulses of each model trajectory. We selected an effective
+defect strength of 10 kJ/m³ on five other maps using 21 points below
+70 GA/m². The split was retrospective. With this value held fixed,
+the mean absolute speed error is 4.10 m/s over all 39 visible markers
+and 4.25 m/s over the 18 markers at or above 70 GA/m². The 3D runs at
+150 mT still use 20 kJ/m³.
+
+At 86.9 GA/m² the model gives 48.66 m/s, close to the roughly
+50 m/s quoted in the paper. At 38 GA/m² it still predicts 5.29 m/s.
+It misses the reported onset of motion near 42.4 GA/m².
+
+To check the fit, extract the validation ZIP and run the first command
+below with NumPy. The second command repeats the reduced calculation
+from the ten saved energy profiles at two time steps. It needs SciPy
+and Matplotlib. Neither command starts a 3D solver.
+
+```bash
+python3 fege_pulse_train.py reports
+python3 fege_pulse_train.py reports --verify --plot pulses.png
+```
 
 ### Does the simulated core stop at 250 nm?
 
