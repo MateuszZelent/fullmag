@@ -1,0 +1,73 @@
+{
+  "baseline": {
+    "cpu": "AMD Ryzen Threadripper 3960X 24-Core Processor",
+    "gpu": "NVIDIA GeForce RTX 4080 SUPER, 617.42",
+    "package_source_commit": "2806259c827461ba869602ca4b2ad1c5158c87f2",
+    "package_source_identity_sha256": "474a8b8529e1ea7d709ba10bda548f1038deeabd145ea387acd04feb08a25966",
+    "package_sha256": "131d6fa4ebc4a536c3b3178b3964142d8da500e537df7f7a10601f837ed9bb6a",
+    "libraries": {
+      "fdm": "763b3a38ed0ae80f335fcb14b1ef6fc9fda915d64dc665dcd0ecea13cf33e798",
+      "fem": "7f255390fa5f82b90736c17d6ae38639a770bb75de5004604b7052c760328cf3"
+    },
+    "suite": "all",
+    "passed": false,
+    "commit": "2806259c827461ba869602ca4b2ad1c5158c87f2",
+    "git_dirty": false,
+    "completed_groups": 46,
+    "test": "fem_mtj_interfaces_variational_fd_test"
+  },
+  "observations": [
+    {
+      "case": "pgbb_original",
+      "source": "baseline",
+      "energy_GPU_J": 8.048996395014412e-19,
+      "energy_CPU_J": 5.406608923143389e-19,
+      "abs_error_J": 2.6423874718710234e-19,
+      "output": "FAIL (GPU<->CPU PG-BB total_energy_joules): actual=8.0489963950144122e-19 expected=5.4066089231433888e-19 diff=2.6423874718710234e-19"
+    },
+    {
+      "case": "pgbb_step_cap_only",
+      "source": "diagnostic_snapshot",
+      "energy_GPU_J": 6.029325522403561e-19,
+      "energy_CPU_J": 5.406608923143389e-19,
+      "abs_error_J": 6.227165992601725e-20,
+      "output": "FAIL (GPU<->CPU PG-BB total_energy_joules): actual=6.0293255224035613e-19 expected=5.4066089231433888e-19 diff=6.2271659926017253e-20"
+    },
+    {
+      "case": "ncg_after_update_before_history_invalidation",
+      "source": "diagnostic_snapshot",
+      "energy_GPU_J": -3.0185628550526137e-20,
+      "energy_CPU_J": 1.299369645715199e-19,
+      "abs_error_J": 1.6012259312204603e-19,
+      "output": "FAIL (GPU<->CPU NCG total_energy_joules): actual=-3.0185628550526137e-20 expected=1.2993696457151991e-19 diff=1.6012259312204603e-19",
+      "history": [
+        "NCG device=-1 law=0 initial=1.2767380810618485e-18 energy=1.3891789853732813e-19 dt=4.9999999999999998e-07 torque=5071829.4995237151",
+        "NCG device=-1 law=1 initial=1.3379635744756883e-19 energy=1.2993696457151991e-19 dt=4.9999999999999998e-07 torque=3540860.0769214784",
+        "NCG device=0 law=0 initial=1.2767380810618487e-18 energy=1.3891789853732805e-19 dt=4.9999999999999998e-07 torque=5071829.499523716",
+        "NCG device=0 law=1 initial=1.3379635744756873e-19 energy=-3.0185628550526137e-20 dt=4.9999999999999998e-07 torque=4616059.7593555134"
+      ]
+    }
+  ],
+  "fdm_cancellation": {
+    "commit": "61d723e5d28118a22c3ab25225683b2ce488a953",
+    "package_source_commit": "61d723e5d28118a22c3ab25225683b2ce488a953",
+    "passed": false,
+    "receipt_sha256": "e27458e18583957955d8a90e9e80561bbf584b16ad5591efa845213ed7824219",
+    "failure": "IEC runtime execution: RunError { message: \"native multilayer snapshot H_eff mismatch for 'layer:pl' at cell 0, component 0: native=-0.000000000008834874115176434, canonical_sum=-0.000000000010784758441377486, tolerance=0.000000000000014210854715202004\" }",
+    "passed_test_in_new_receipt": "mtj_m1_1_saf_b1/rkky_ab_cuda_numerical_qualification"
+  },
+  "passed_test_in_new_receipt": "native/fem_mtj_interfaces_variational_fd_test",
+  "convergence_probe": {
+    "source_commit": "c067c5632fc7766d94831b0dd7e58b498d21faf4",
+    "native_package": "c067c5632fc7766d94831b0dd7e58b498d21faf4",
+    "qualification_sha256": "e1d08f48bac8e32b0af80d06ae73eef8f0323a2a34ceb72aca2c306e1fe9473e",
+    "relaxation_torque_A_m": 1.0,
+    "max_layer_vector_delta_fdm": 1.748036760728917e-05,
+    "fdm_peak": {
+      "branch": "increasing_H",
+      "H_Oe": -8.1,
+      "nz": 32
+    },
+    "design_change": "Require 0.25 A/m throughout the loop and refinement study. Reject maximum CPU to GPU layer-vector differences at or above 1e-5."
+  }
+}

@@ -1,6 +1,9 @@
 # Fullmag • RKKY • pakiet weryfikacyjny
 
-**Stan na 25 grudnia 2026 r.** Dokumentacja i wzorce dla rewizji `63a6e201ceef94d136b14bcde331691c1bfe5803`. Raport PDF można czytać samodzielnie.
+**Aktualizacja z 27 grudnia 2026 r.** [Wynik C04](#wynik-obliczeń) zawiera
+ponowną kwalifikację po przeglądzie wszystkich etapów. [Ocena 19 uwag](#weryfikacja-uwag-z-przeglądu-rkky)
+wskazuje poprawki i granice modelu. Pierwotne wzorce i raport PDF odnoszą się do
+rewizji `63a6e201ceef94d136b14bcde331691c1bfe5803` z 25 grudnia.
 
 **Aktualny zakres.** [Stałe sprzężenie i fizyczna przekładka](#wdrożenie-a-i-b), [zależność J₁ i J₂ od grubości Ru](#etap-c-zależność-j₁-i-j₂-od-grubości-ru), [lokalna mapa C03](#etap-c03-lokalna-grubość-ru) oraz [walidacja C04](#etap-c04-walidacja-na-odłożonych-grubościach) mają osobne procedury i wyniki poniżej. PDF i pierwotne wzorce opisują stan przed tymi wdrożeniami.
 
@@ -12,7 +15,7 @@
 2. [Fullmag-RKKY.md](../Fullmag-RKKY.md) zawiera pełną analizę, równania MyST, przykład, kontrakt API, tabelę testów, źródła i kryteria odbioru. Obok jest mapa źródeł dla walidatora Fullmag. Jej ścieżki są względne wobec głównego katalogu repozytorium z dołączonym dokumentem. Dokument i mapa są w katalogu nadrzędnym.
 3. **Macierz-RKKY.csv** zawiera 30 przypadków. Kodowanie UTF-8 z BOM, separator średnik. Ostatnie kolumny są przeznaczone na dane z przyszłych pomiarów. „Wzorzec” wyznacza wartość oczekiwaną.
 4. **wzorce/** zawiera sześć tabel liczbowych i podsumowanie JSON. Pliki liczbowe używają przecinka jako separatora pól i kropki jako separatora dziesiętnego. Wiersze dla wielu podziałów NM w przekladka.csv definiują warunek niezmienniczości. Nie pochodzą z natywnego solvera.
-5. **blob_diff.json** porównuje identyfikatory ośmiu plików Git z rewizją kwalifikowaną. **fem_mesh_check.json** zawiera pomiar geometrii ze scenariusza stożkowego, zaś **problem_iec.json** pełny zapis przykładu z dwiema warstwami FM.
+5. **blob_diff.json** zachowuje osiem porównań z pierwszego audytu. [Bieżąca mapa](review-source-map.json) wiąże definicje z rewizją próby oraz identyfikatorami plików sprzed i po poprawkach. **fem_mesh_check.json** zawiera pomiar geometrii ze scenariusza stożkowego, zaś **problem_iec.json** pełny zapis przykładu z dwiema warstwami FM.
 
 ## Powtarzanie obliczeń
 
@@ -486,26 +489,113 @@ spełnione. Błąd numeryczny lub błędny raport przerywa ocenę w obu trybach.
 
 ### Wynik obliczeń
 
-Dane poniżej odpowiadają poprzedniemu protokołowi do czasu wygenerowania nowego raportu.
+[Rewizja źródeł i pakietu natywnego `3e016c3194a12e24af3a3843e309ba5eea443e7e`](https://github.com/MateuszZelent/fullmag/commit/3e016c3194a12e24af3a3843e309ba5eea443e7e)
+przeszła **98 testów w 54 grupach**. Dwa testy CLI liczymy po jednym razie
+niezależnie od liczby uruchomień w macierzy. Każda z czterech prób C04
+zawiera 70 rekordów FP64. Grupa publicznego CLI C03 obejmuje 22 przypadki.
+Sprzęt użyty do obliczeń to AMD Ryzen Threadripper 3960X 24-Core Processor i NVIDIA GeForce RTX 4080 SUPER, 617.42.
+W ośmiu uruchomieniach testu obu przykładów z bryłami `Box`
+największa norma różnicy końcowych wektorów CPU–GPU wyniosła
+8,758·10⁻¹⁵.
+Metadane wykonania dla obu ścieżek GPU potwierdzają pracę bez przełączenia
+solverów na CPU.
 
-Pełne wykonanie obejmuje 49 grup i 81 zaliczonych testów. Użyto AMD Ryzen Threadripper 3960X i karty NVIDIA GeForce RTX 4080 SUPER ze sterownikiem 617.42. Rewizja testów to [`2faff6baac6b5d1fa1babf3c193919d289e9a33b`](https://github.com/MateuszZelent/fullmag/commit/2faff6baac6b5d1fa1babf3c193919d289e9a33b). Pakiet natywny z rewizji `72b6d8eeb2f2f63f861cd947ba6c435ba04ff29b` ma identyczne źródła w `backends` oraz `native/include`. Skrypt potwierdza to przed uruchomieniem. Cztery grupy C04 dały po 29 rekordów FP64 bez przejścia na inny silnik.
+**Zgodność energii.** W C03 całkujemy zapisane pola `eden_ex` i `eden_total`
+po dwóch warstwach. Na każdą metodę i urządzenie przypada siedem układów
+z dwoma polami. Wśród 56 porównań z odpowiednią kolumną tabeli największa
+różnica wyniosła 6,019·10⁻³⁶ J. Próg 1,000·10⁻³¹ J
+jest równy $10^{-12}$ skali $10^{-3}$ J/m² pomnożonej przez pole złącza
+$10^{-16}$ m². Skala pozostaje dodatnia także przy znoszeniu się wkładów.
+Wartości dla każdej próby zapisano w wierszach `C03 density` raportu.
 
-![Odłożone sprzężenie Co, obwiednia pętli Py i dwie gałęzie dyspersji](c04/comparison.png)
+![Odłożone sprzężenie Co, dwie gałęzie pętli Py i częstości modów](c04/comparison.png)
 
-Na pierwszym wykresie pasmo oznacza przedział położenia zera. Środkowy pokazuje oba przebiegi pomiaru oraz stany równowagi dla CPU. Linie łączą próbki osobno po obu stronach zera. Prawy panel pokazuje odczyty oraz projekcję FDM CPU. Pozostałe trzy wykonania dają te same częstotliwości w skali wykresu.
+Pierwszy wykres pokazuje obwiednię położenia zera. Środkowy porównuje
+obie gałęzie z obserwacjami z rys. 1a. Prawy zestawia odczyty z rys. 2b
+z częstościami zmierzonymi w dynamice FDM CPU.
 
-| Metoda | Urządzenie | Maks. błąd odzyskania J [J/m²] | Mᵣ/Mₛ | MAE M/Mₛ | MAE akustyczny [GHz] | MAE optyczny [GHz] |
+| Metoda | Urządzenie | Maks. błąd odzyskania J [J/m²] | Mᵣ/Mₛ przy zejściu z +H | MAE M/Mₛ | MAE akustyczny [GHz] | MAE optyczny [GHz] |
 |---|---|---:|---:|---:|---:|---:|
-| FDM | CPU | 4,228·10⁻¹⁸ | 0,58831 | 0,04108 | 0,35714 | 0,05651 |
-| FDM | GPU | 4,228·10⁻¹⁸ | 0,58831 | 0,04108 | 0,35714 | 0,05651 |
-| FEM | CPU | 4,174·10⁻¹⁸ | 0,58965 | 0,02744 | 0,35714 | 0,05651 |
-| FEM | GPU | 4,283·10⁻¹⁸ | 0,58965 | 0,02744 | 0,35714 | 0,05651 |
+| FDM | CPU | 4,228·10⁻¹⁸ | -2,733·10⁻¹¹ | 0,06781 | 0,03837 | 0,16587 |
+| FDM | GPU | 4,228·10⁻¹⁸ | -2,729·10⁻¹¹ | 0,06781 | 0,03837 | 0,16587 |
+| FEM | CPU | 4,174·10⁻¹⁸ | -2,745·10⁻¹¹ | 0,06724 | 0,03837 | 0,15751 |
+| FEM | GPU | 4,283·10⁻¹⁸ | -2,745·10⁻¹¹ | 0,06724 | 0,03837 | 0,15751 |
 
-MAE to średni błąd bezwzględny względem odczytów, liczony osobno dla 28 wartości M/Mₛ i czterech punktów każdego modu. Różnice względem doświadczenia obejmują założenia fizyczne, dyskretyzację i odczyt. Nie są miarą błędu arytmetyki GPU.
+**Co mierzymy w zerze pola.** W kolumnie Mᵣ/Mₛ podajemy rzut średniej
+magnetyzacji na kierunek pola $x$. W obu kierunkach przemiatania jest on
+bliski zeru. W ośmiu stanach przy $H=0$ wartość bezwzględna składowej
+poprzecznej $|M_y|/M_s$ wynosi od 0,58085 do 0,58093. Znak jest dodatni
+przy zmniejszaniu pola i ujemny przy jego zwiększaniu. Wynik można odtworzyć
+z połowy sumy składowych wektorów `equilibrium.mean_a` i `equilibrium.mean_b`.
+Osobna próba dwóch makrospinów w `table.rs` mierzy **moduł** wypadkowej
+bez anizotropii i bez historii przemiatania, o wartości około 0,562385.
+Porównanie tego modułu z podłużną remanencją pętli prowadziłoby
+do błędnego wniosku o zgodności z doświadczeniem.
 
-W FDM największa różnica wektorów CPU–GPU wyniosła 1,115·10⁻¹², a względna różnica częstotliwości 4,441·10⁻¹⁶. W FEM największa różnica wektorów CPU–GPU wyniosła 5,766·10⁻⁷, a względna różnica częstotliwości 1,887·10⁻¹⁴.
+MAE oznacza średni błąd bezwzględny względem 42 odczytów M/Mₛ
+i czterech częstości każdej gałęzi. Wartości obejmują wpływ modelu fizycznego,
+dyskretyzacji i odczytu. We wszystkich czterech przebiegach błąd pętli przekracza 0,006, a błąd
+gałęzi optycznej przekracza 0,09 GHz. Gałąź akustyczna spełnia próg.
+Dla tych danych ocena materiałowa pozostaje ujemna. Kolejna tabela porównuje
+wyłącznie wyniki numeryczne.
 
-**Wpływ dyskretyzacji.** FDM ma jedną komórkę na każdą warstwę magnetyczną. FEM ma dwie płaszczyzny po dziewięć węzłów na warstwę i pozwala na skręcenie magnetyzacji względem interfejsu. Przy |H| = 800 Oe skręcenie w FEM osiąga 14,35°. [Niezależna kontrola](c04/assess.py) różniczkuje energię w kątach płaszczyzn. Uwzględnia Zeemana, anizotropię, IEC na interfejsie i w FEM energię wymiany 2A[1 − cos(Δθ)]/t na warstwę i jednostkę powierzchni. Po podzieleniu przez μ₀Mₛ i grubość przypisaną do płaszczyzny największa reszta wyniosła 0,08286 A/m dla 60 stanów. To sprawdzenie równowagi dwóch różnych dyskretyzacji. Ocena zbieżności względem grubości komórki wymaga osobnego zagęszczenia siatki.
+| Metoda | Maks. różnica wektorów warstw CPU–GPU | Maks. różnica względna częstości | Maks. niezależne residuum [A/m] | Najmniejszy współczynnik diagonalny D [J/m²] |
+|---|---:|---:|---:|---:|
+| FDM | 3,775·10⁻⁶ | 3,693·10⁻¹³ | 0,249886 | 3,475·10⁻⁷ |
+| FEM | 3,803·10⁻⁸ | 4,219·10⁻¹⁵ | 0,248344 | 3,581·10⁻⁷ |
+
+**Progi numeryczne.** Przy wcześniejszym warunku zakończenia relaksacji
+1 A/m [próba wstępna](https://github.com/MateuszZelent/fullmag/commit/c067c5632fc7766d94831b0dd7e58b498d21faf4)
+dała różnicę wektorów warstw FDM CPU–GPU $1{,}748\cdot10^{-5}$ na gałęzi
+rosnącej przy $-8{,}1$ Oe. W całej serii końcowej, łącznie z zagęszczaniem
+siatki, wymagamy momentu najwyżej 0,25 A/m. Na każdej siatce sprawdzamy
+różnice CPU–GPU wektorów poniżej $10^{-5}$ i względne różnice częstości
+poniżej $10^{-10}$. Dla kątowych prób IEC maksymalny błąd znormalizowany
+względem wzorca ma nie przekraczać $10^{-10}$. Dla pętli na 32 przedziałach
+w każdej warstwie porównujemy średnią (do 0,002) oraz maksimum różnic
+FDM–FEM (poniżej 0,003) w tych samych punktach obu gałęzi. Dla modów
+optycznych na tej siatce wymagamy różnicy poniżej 0,02 GHz.
+
+| Urządzenie | Maks. różnica M/Mₛ FDM–FEM | Maks. różnica częstości optycznej FDM–FEM [GHz] |
+|---|---:|---:|
+| CPU | 0,00243262 | 0,01085732 |
+| GPU | 0,00243292 | 0,01085732 |
+
+**Wpływ podziału w z.** Na podstawowej siatce obie warstwy mają po 32
+przedziały. Średnia różnica M/Mₛ pomiędzy FDM i FEM liczona dla tych samych
+42 odczytów wynosi 0,001051 na CPU i 0,001051 na GPU.
+Dla pierwszego pola gałęzi optycznej ciągły model filmu daje 3,609915 GHz.
+Przy 32 przedziałach błąd względny na CPU wynosi 0,3028% dla FDM i 0,0020% dla FEM.
+Poniżej podajemy niezależne serie zagęszczania na CPU. Kreska oznacza brak
+próby dynamicznej dla 64 przedziałów.
+
+| Przedziały na warstwę | FDM M/Mₛ przy 300 Oe | FEM M/Mₛ przy 300 Oe | FDM optyczny [GHz] | FEM optyczny [GHz] |
+|---:|---:|---:|---:|---:|
+| 4 | 0,818502 | 0,836206 | 3,686839 | 3,614537 |
+| 8 | 0,827884 | 0,837251 | 3,651277 | 3,611078 |
+| 16 | 0,832709 | 0,837513 | 3,631373 | 3,610206 |
+| 32 | 0,835147 | 0,837579 | 3,620845 | 3,609988 |
+| 64 | 0,836372 | 0,837595 | — | — |
+
+Wyniki odnoszą się do konkretnego podziału tej serii i modelu filmu.
+Nie stanowią kwalifikacji parametrów nowej próbki ani wydania całego modułu MTJ.
+Pełna lista przyczyn decyzji materiałowej jest w polu
+`material_blockers` w [raporcie](c04/results.json).
+
+**Próby negatywne.** W [13 testach](c04/test_review_mutations.py) odtwarzamy
+sześć klas błędów opisanych w przeglądzie. Każdy test musi wychwycić
+zamierzoną niespójność. Stosujemy kopie danych, zapisanych wyników i osobne
+wywołania funkcji oceniających. Próby M2 sprawdzają wrażliwość równania
+na brak czynnika dwa przy $J_2$ przez podstawienie $J_2/2$ do niezależnego
+wzorca dla już zmierzonego stanu. Kod solvera pozostaje niezmieniony.
+
+| Identyfikatory | Sprawdzona reakcja |
+|---|---|
+| M1a, M1b | Odrzucono błędny znak członu z J₂ w energii i zmianę znaku J₂ w danych Co. |
+| M2a, M2b | Zmiana sztywności naruszyła równanie profilu własnego i warunek równowagi obrotowej. |
+| M3, M4a, M4b | Wykryto podwójne pole powierzchni, niezgodną jednostkę i przemnożenie energii przez 1000. |
+| M5a, M5b, M5c | Wykryto brak FEM CUDA, przejście na CPU, błędne etykiety wykonania w 24 wierszach i brak skrótów bibliotek. |
+| M6a, M6b, M6c | Wykryto domieszkę 0,49 nm, sąsiada 0,4901 nm i zmiany w odłożonych danych J₁ oraz FMR. |
 
 ### Odtwarzanie C04
 
@@ -529,6 +619,9 @@ cmp "$D/matrix.csv" "$OUT/matrix.csv"
 (cd "$D/.." && sha256sum --quiet -c SHA256SUMS.txt)
 ```
 
+Dla tego zbioru polecenie `python3 -B "$D/assess.py" "$D/qualification.json" --out "$OUT" --require-material`
+zwraca kod 1. Przyczyny można sprawdzić w polu `material_blockers`.
+
 Skrypt [plot.py](c04/plot.py) wymaga Matplotlib. Weryfikacja odczytów jest opcjonalna i niezależna od uruchomienia solverów. [bloemen.py](c04/bloemen.py) z `--pdf plik.pdf --crop wykres.png` odtwarza wycinek skanu przez pypdfium2. Współrzędne trójkątów wskazano ręcznie. [digitize.py](c04/digitize.py) z `--check` sprawdza serię Co(2, 2), a [extract_c04.py](c04/extract_c04.py) z `--pdf plik.pdf` odtwarza dwa pliki CSV z [pracy o Py](https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf). Oba skrypty korzystają z pypdf. Skrypty sprawdzają SHA-256 źródłowych PDF. Odtwarzanie wejścia `calibration.py --write` jest potrzebne wyłącznie po świadomej zmianie protokołu lub danych kalibracyjnych.
 
 ## Weryfikacja uwag z przeglądu RKKY
@@ -542,6 +635,14 @@ $6{,}227166\cdot 10^{-20}$ J. W trybie skupionej masy prawa strona układu
 prekondycjonera również wymagała mnożenia przez węzłowe $M_s V$.
 Wariant z macierzą spójną zachowuje działanie pełnej macierzy.
 Test porównuje wynik obu implementacji przy oryginalnej tolerancji.
+Przy rekonfiguracji NCG sama korekta bilansu energii również nie wystarczała.
+Poprzedni kierunek sprzężony odpowiadał innym współczynnikom. W drugim
+kroku tego samego obiektu różnica energii wynosiła
+$1{,}601226\cdot10^{-19}$ J. Aktualizacja interfejsu po zatwierdzeniu nowych
+parametrów unieważnia historię, zachowując magnetyzację.
+[Zapis diagnostyczny](review-baseline.json) rozdziela pierwotną próbę
+z czystej rewizji i dwie pośrednie wersje robocze. Ostateczny test
+wariacyjny jest w [raporcie kwalifikacji](c04/qualification.json).
 
 **Znoszenie pola IEC w FDM.** Przy $J_1=-J_2=0{,}2$ mJ/m² i kącie
 $60^\circ$ pochodna $J_1+2J_2c$ powinna zniknąć. W teście $c$ jest jednak
@@ -566,7 +667,7 @@ przygotowania planu. Służą do odtworzenia tamtego audytu.
 | P1-03 | Relaksacja przechodzi przez oba kierunki pola z pełną historią, zaburzeniem symetrii i kontrolą dodatniej krzywizny także w zerze. |
 | P1-04 | Ocena oblicza oddzielne wyniki numeryczne i materiałowe. Zmiana danych wejściowych wymaga aktualizacji protokołu. |
 | P1-05 | `CpuNativeHpc` odrzuca wielowarstwową mechanikę z nieobsłużonymi interfejsami. Referencyjna ścieżka CPU nadal wykonuje IEC. |
-| P1-06 | Przy odejmowaniu przesuniętych współrzędnych z planer uwzględnia błąd zaokrąglenia na końcach serii. Grubości spoza zakresu, przekraczające tę granicę, są odrzucane. |
+| P1-06 | Przy odejmowaniu przesuniętych współrzędnych na osi $z$ planer uwzględnia błąd zaokrąglenia na końcach serii. Grubości spoza zakresu, przekraczające tę granicę, są odrzucane. |
 | P1-07 | Testy Gmsh obejmują certyfikat v3 dla `Box` z przekładką i regresję `Cone`. Jakość siatki otoczenia powietrznego nadal podlega kontroli. |
 | P1-08 | Oba edytory tworzą powierzchnie magnetyczne i poprawną wersję wiązania RKKY. Zmiana typu podmienia kompletny wariant parametrów. Stare rekordy zachowują swój format. |
 | P2-01 | NCG CUDA uwzględnia wariacyjny wkład MTJ, zmianę sygnatury interfejsów oraz niedozwolone momenty siły. Test natywny zmienia parametry na tym samym obiekcie. |
@@ -581,6 +682,23 @@ przygotowania planu. Służą do odtworzenia tamtego audytu.
 | P2-10 | Liczymy końcowe podsumowanie zewnętrznego testu Rust i sprawdzamy błędy podprocesu. Historyczne 81 obejmowało jeden powtórzony test, czyli 80 różnych testów, w tym 4 C04. W Pythonie pełny rekord tworzy `to_coupling()`. Zachowano dotychczasowe `to_ir()` ze względu na zgodność. |
 | P3-01 | Obowiązkowy runtime, zapis stałej przekładki B i odczyt lokalnego $M_s$ w jądrze IEC są jawne. Bufor materiału jest typu FP64 również przy spinach FP32. Nie rozszerza to kwalifikacji przestrzennych materiałów na FP32. |
 
+**Zakres kontroli interfejsu P1-08.** Dwa testy API potwierdziły wymianę
+wariantu parametrów i usunięcie pominiętych pól opcjonalnych. W Chromium
+z symulowanym API sprawdziliśmy jedno żądanie utworzenia sprzężenia z parą
+magnetycznych powierzchni `auto_facing`, powiązaniem `constant_iec.v1`
+oraz $J_2=0$. Lista i edytor zmieściły się w panelach o szerokości 280
+i 440 px w obu motywach. Sprawdzenie Object i Airbox przeszło dwukrotnie
+przy dwóch częstotliwościach w danych testowych i czasie na start do 180 s.
+Dla 20 interakcji panel wysłał 12 żądań PATCH.
+
+W pierwotnej próbie z jedną częstotliwością stopka wygenerowała dwa klucze
+Reacta `12.500 GHz` dla punktu i zakresu, co wywołało pętlę aktualizacji.
+Dodatkowe próby z działającym API na rewizji `4886c8f336` nie przeszły
+w całości. Zapis i odtworzenie obiektu zwróciły HTTP 200 z zachowaniem
+fokusu i przewinięcia. Test ACK odrzucił dodatkowe żądania modyfikujące
+stan, a próba Airbox przekroczyła limit 120 s przy symulowanym ładowaniu
+wskaźnika jakości. Próby interfejsu są poza liczbą 98 testów numerycznych.
+
 **Siatki Tet4.** Dla sześcianu podzielonego na sześć czworościanów Kuhna
 test `tet4_kuhn_trace_conserves_both_halves_despite_unequal_nodal_loads`
 wyznacza $(A_a/V_a)h$ od $4/3$ do $4$. Obie całki objętościowe odtwarzają
@@ -594,5 +712,12 @@ triangulację i porównać wynik z siatką warstwową. Próby C04 używają Pris
 **Pozostałe uwagi P3.** W C03 próbki są indeksowane względem kolejności
 węzłów ściany minus. Dopasowanie permutuje węzły po drugiej stronie.
 Powtórne przestawienie sześciu próbek zmieniałoby całkę. W sprawdzonej wersji
-`referencje.py` ma końce wierszy LF. W jądrze wielowarstwowym FDM nie ma
-wskazanego bloku `interactions_extension->iec_pairs`.
+`referencje.py` ma końce wierszy LF. W solverze modalnym FEM pozostawiliśmy
+`interactions_extension->iec_pairs`. Standardowy planer Rust przekazuje
+pusty wektor dawnych par węzłowych, a IEC liczy po ścianach. Osobny test
+natywny [operatora A_qq](https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp#L5427)
+ustawia parę przez starsze rozszerzenie i sprawdza zanikanie wkładu dla modu
+akustycznego oraz $4 A (J_1+2J_2)$ dla optycznego. Usunięcie tej ścieżki
+naruszyłoby istniejący kontrakt. Na rewizji kwalifikacji wykonaliśmy cały
+test `poisson_airbox_shared_domain_test.cpp` z włączonym MFEM. Zakończył
+się kodem 0.
