@@ -36,6 +36,7 @@ fn touching_tets_mesh() -> fullmag_ir::MeshIR {
     ]);
     facets.roles[0] = fullmag_ir::FemFacetRoleIR::MaterialInterface;
     fullmag_ir::MeshIR {
+        quadratic_geometry: None,
         mesh_name: "two-markers-one-owner".to_string(),
         nodes: vec![
             [1e-9, 0.0, 0.0],

@@ -906,6 +906,11 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
                 and study.solver_policy.preconditioner is not None
                 else ""
             ),
+            **(
+                {"frequency_solver_preconditioner_workspace_bytes": study.solver_policy.preconditioner_workspace_bytes}
+                if study.solver_policy is not None and study.solver_policy.preconditioner_workspace_bytes is not None
+                else {}
+            ),
             "frequency_solver_rtol": _text_number(
                 study.solver_policy.rtol if study.solver_policy is not None else None
             ),

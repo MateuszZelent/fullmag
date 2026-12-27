@@ -5,20 +5,82 @@ import type {
   PlatformCapabilitiesResource,
 } from "@/kernel/api/apiTypes";
 import type { StudyGlobalDraft } from "../../panels/StudyGlobalAuthoringModel";
-import { applyStudyExecutionDraftToGlobal, buildHydratedStudyExecutionBaseline } from "./StudyExecutionModelAndSolver";
+import {
+  applyStudyExecutionDraftToGlobal,
+  buildExecutionDeviceRows,
+  buildFemGeometryNotices,
+  buildHydratedStudyExecutionBaseline,
+} from "./StudyExecutionModelAndSolver";
 
 it("hydrates P2 and applies an explicit return to P1 without changing demag", async () => {
-  const globalDraft = makeGlobalDraft({ femMagnetizationOrder: "2", requestedDevice: "cpu" });
+  const globalDraft = makeGlobalDraft({
+    femGeometryOrder: "quadratic", femMagnetizationOrder: "2", requestedDevice: "cpu",
+  });
   const draft = buildHydratedStudyExecutionBaseline({
     globalDraft, gpuTelemetry: null, platformCapabilities: null, requestedDiscretization: "fem",
     runtimeStatus: null, sceneData: null, sessionDiscretization: "fem", stageDrafts: [],
   });
+  expect(draft.femGeometryOrder).toBe("quadratic");
   expect(draft.femMagnetizationOrder).toBe("2");
   await applyStudyExecutionDraftToGlobal({ ...draft, femMagnetizationOrder: "1" }, "fem", async (apply) => {
     const updated = apply(globalDraft);
     expect(updated).toEqual({ ...globalDraft, femMagnetizationOrder: "1" });
     return true;
   }, draft);
+});
+
+it("keeps an omitted geometry order unset when changing other fields", async () => {
+  const globalDraft = makeGlobalDraft({ requestedDevice: "cpu" });
+  const baseline = buildHydratedStudyExecutionBaseline({
+    globalDraft, requestedDiscretization: "fem", sessionDiscretization: "fem",
+    runtimeStatus: null, sceneData: null, stageDrafts: [],
+  });
+  expect(baseline.femGeometryOrder).toBeUndefined();
+  await applyStudyExecutionDraftToGlobal(
+    { ...baseline, cpuThreadsText: "3" }, "fem", async (apply) => {
+      const updated = apply(globalDraft);
+      expect(updated.requestedCpuThreads).toBe("3");
+      expect(updated).not.toHaveProperty("femGeometryOrder");
+      expect(apply({ ...globalDraft, femGeometryOrder: "linear" }).femGeometryOrder).toBe("linear");
+      return true;
+    }, baseline,
+  );
+});
+
+it("applies explicit Auto to an older FEM study without pinning inferred P1", async () => {
+  const globalDraft = makeGlobalDraft();
+  const baseline = buildHydratedStudyExecutionBaseline({
+    globalDraft, requestedDiscretization: "fem", sessionDiscretization: "fem",
+    runtimeStatus: null, sceneData: null, stageDrafts: [],
+  });
+  await applyStudyExecutionDraftToGlobal(
+    { ...baseline, femGeometryOrder: "auto" }, "fem", async (apply) => {
+      expect(apply(globalDraft)).toEqual({ ...globalDraft, femGeometryOrder: "auto" });
+      return true;
+    }, baseline,
+  );
+  const row = buildExecutionDeviceRows({
+    incompatibleMeshOrder: false, requestedBackendHint: "fem", hasAuthoredOrder: false,
+  }).find((item) => item.key === "femGeometryOrder");
+  if (row?.type !== "segmented") throw new Error("Missing geometry selector.");
+  expect(row.toPythonSnippet?.("quadratic", baseline)).toBe('study.fem_geometry_order("quadratic")');
+});
+
+it("reports geometry support and rebuild only when relevant to the active discretization", () => {
+  const draft = buildHydratedStudyExecutionBaseline({
+    globalDraft: makeGlobalDraft({ femGeometryOrder: "auto" }),
+    requestedDiscretization: "fem", sessionDiscretization: "fem",
+    runtimeStatus: null, sceneData: null, stageDrafts: [],
+  });
+  const notices = (order: typeof draft.femGeometryOrder, incompatible = false) =>
+    buildFemGeometryNotices(draft, order, incompatible).map(({ id }) => id);
+
+  expect(notices("auto")).toEqual(["fem-geometry-support"]);
+  expect(notices(undefined, true)).toEqual([
+    "fem-legacy-mesh-order", "fem-geometry-support", "fem-geometry-rebuild",
+  ]);
+  expect(buildFemGeometryNotices({ ...draft, femGeometryOrder: "linear" }, "linear", false)).toEqual([]);
+  expect(buildFemGeometryNotices({ ...draft, sessionDiscretization: "fdm" }, "linear", true)).toEqual([]);
 });
 
 function makeGlobalDraft(overrides: Partial<StudyGlobalDraft> = {}): StudyGlobalDraft {

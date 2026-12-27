@@ -536,6 +536,15 @@ pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec
         });
     }
 
+    if plan.mesh.quadratic_geometry.is_some()
+        && (plan.ms_element_field.is_some() || plan.a_element_field.is_some())
+    {
+        // Keep the material markers used by the PG-BB and RF geometry binding.
+        fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(plan)
+            .map_err(|message| RunError { message })?;
+        return Ok(markers.clone());
+    }
+
     // Preserve distinct FM and NM solid body markers for multi-material bidirectional mechanics
     // (e.g., conforming FM/NM bilayers such as Ni/Al or YIG/GGG).
     let preserve_mech_body_markers = plan.mechanics.as_ref().is_some_and(|m| {
@@ -662,7 +671,7 @@ pub(crate) fn normalized_fem_plan_for_runtime(plan: &FemPlanIR) -> Result<FemPla
         normalized.initial_magnetization = space.expand_initial(&normalized.initial_magnetization)?;
         return Ok(normalized);
     }
-    if normalized.gpu_device_index.is_none() {
+    if normalized.gpu_device_index.is_none() && normalized.mesh.quadratic_geometry.is_none() {
         normalized.gpu_device_index =
             crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
                 .and_then(|index| i32::try_from(index).ok());
@@ -2031,6 +2040,13 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     preview_enabled: bool,
 ) -> Result<FemPlanEngineResolution, RunError> {
     let requested_device = effective_fem_device_request_for_plan(problem, plan);
+    if plan.mesh.quadratic_geometry.is_some()
+        && (requested_device != "cpu" || fem_gpu_execution_forced() || strict_fem_gpu_requested(problem))
+    {
+        return Err(RunError {
+            message: "Mapped magnetic FEM requires explicit CPU execution. fallback=none".into(),
+        });
+    }
     let bidirectional_mechanics = plan
         .mechanics
         .as_ref()
@@ -3150,6 +3166,15 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
     if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::NonlinearDispersion {
         return Err(RunError {
             message: "nonlinear_dispersion must use the dedicated periodic LLG orbit runner".into(),
+        });
+    }
+    if plan.mesh.quadratic_geometry.is_some()
+        && (engine != FemEngine::CpuNative
+            || !plan.relaxation.as_ref().is_some_and(|control|
+                control.algorithm == RelaxationAlgorithmIR::ProjectedGradientBb))
+    {
+        return Err(RunError {
+            message: "Mapped FEM time-domain execution requires native CPU PG-BB. fallback=none".into(),
         });
     }
     if plan.is_p2_magnetization() && engine != FemEngine::CpuNative {
@@ -5571,6 +5596,16 @@ mod tests {
             .expect("FEM plan normalization must propagate thread-local gpu_device_index");
         assert_eq!(normalized.gpu_device_index, Some(2));
 
+        let mut mapped = tiny_fem_plan();
+        mapped.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0,1], [0,2], [0,3], [1,2], [1,3], [2,3]],
+            points_m: vec![
+                [0.5,0.,0.], [0.,0.5,0.], [0.,0.,0.5],
+                [0.7,0.5,0.], [0.5,0.,0.5], [0.,0.5,0.5],
+            ],
+        });
+        assert!(normalized_fem_plan_for_runtime(&mapped).unwrap().gpu_device_index.is_none());
+
         let mut explicit_plan = plan.clone();
         explicit_plan.gpu_device_index = Some(1);
         let normalized_explicit = normalized_fem_plan_for_runtime(&explicit_plan)
@@ -5838,6 +5873,7 @@ mod tests {
                 projection_policy: None,
             }),
             fem: Some(FemHintsIR {
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,
@@ -5863,6 +5899,7 @@ mod tests {
             mesh_name: "unit_tet".to_string(),
             mesh_source: None,
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit_tet".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],

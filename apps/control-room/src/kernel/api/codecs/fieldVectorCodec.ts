@@ -465,6 +465,7 @@ function decodeFieldVectorScopeKind(
 ): DecodedFieldVectorScopeKind | null {
   if (value.length === 0) return null;
   switch (value) {
+    case "bernstein_p2_midpoints_v1":
     case "airbox":
     case "full":
     case "magnetic_only":

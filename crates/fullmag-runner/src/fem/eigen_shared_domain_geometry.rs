@@ -469,6 +469,7 @@ mod tests {
             });
         }
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "boundary_routing_test".to_string(),
             nodes: vec![
                 [-50.0e-9, -50.0e-9, -25.0e-9],
@@ -992,6 +993,7 @@ mod canonical_periodic_map_tests {
 
     fn topology() -> MeshTopology {
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "canonical_periodic_map_fixture".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

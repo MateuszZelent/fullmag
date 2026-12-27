@@ -119,6 +119,7 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
             fem_demag_solver_policy: builder.fem_demag_solver_policy.clone(),
             fem_bb_preconditioner: builder.fem_bb_preconditioner,
             fem_magnetization_order: builder.fem_magnetization_order,
+            fem_geometry_order: builder.fem_geometry_order,
             fem_demag_accuracy_contract: builder.fem_demag_accuracy_contract.clone(),
             exchange_enabled: builder.exchange_enabled,
             demag_enabled: builder.demag_enabled,
@@ -280,6 +281,7 @@ pub fn scene_document_to_script_builder(
         fem_demag_solver_policy: normalized_scene.study.fem_demag_solver_policy.clone(),
         fem_bb_preconditioner: normalized_scene.study.fem_bb_preconditioner,
         fem_magnetization_order: normalized_scene.study.fem_magnetization_order,
+        fem_geometry_order: normalized_scene.study.fem_geometry_order,
         fem_demag_accuracy_contract: normalized_scene.study.fem_demag_accuracy_contract.clone(),
         exchange_enabled: normalized_scene.study.exchange_enabled,
         demag_enabled: normalized_scene.study.demag_enabled,
@@ -858,6 +860,7 @@ pub fn scene_document_to_script_builder_overrides(
             "fem_demag_solver_policy": scene.study.fem_demag_solver_policy,
             "fem_bb_preconditioner": scene.study.fem_bb_preconditioner,
             "fem_magnetization_order": scene.study.fem_magnetization_order,
+            "fem_geometry_order": scene.study.fem_geometry_order,
             "fem_demag_accuracy_contract": scene.study.fem_demag_accuracy_contract,
             "explicit_selection": scene.study.requested_backend != "auto"
                 || scene.study.requested_device != "auto"
@@ -3593,6 +3596,7 @@ mod tests {
             fem_demag_solver_policy: Some(fullmag_ir::FemLinearSolverPolicy::default()),
             fem_bb_preconditioner: None,
             fem_magnetization_order: None,
+            fem_geometry_order: None,
             fem_demag_accuracy_contract: None,
             fem_domain_mesh: None,
             exchange_enabled: true,
@@ -4680,6 +4684,27 @@ mod tests {
                 .message
                 .contains("study.study_pipeline.nodes[0].children[0]")
         );
+    }
+
+    #[test]
+    fn geometry_order_survives_scene_draft_and_overrides() {
+        use fullmag_ir::FemGeometryOrderIR::{Auto, Linear, Quadratic};
+
+        let mut builder = sample_builder();
+        builder.requested_backend = Some("fem".into());
+        builder.mesh.order = Some(1);
+        for order in [None, Some(Auto), Some(Linear), Some(Quadratic)] {
+            builder.fem_geometry_order = order;
+            let scene = scene_document_from_script_builder(&builder);
+            let wire = serde_json::to_value(&scene).unwrap();
+            assert_eq!(wire["study"].get("fem_geometry_order").is_some(), order.is_some());
+            let restored: SceneDocument = serde_json::from_value(wire).unwrap();
+            let draft = scene_document_to_script_builder(&restored).unwrap();
+            assert_eq!(draft.fem_geometry_order, order);
+            assert_eq!(draft.mesh.order, Some(1));
+            let overrides = scene_document_to_script_builder_overrides(&restored).unwrap();
+            assert_eq!(overrides["runtime_selection"]["fem_geometry_order"], serde_json::json!(order));
+        }
     }
 
     #[test]

@@ -88,10 +88,28 @@ geometry.json musi być kanonicznym istniejącym SavedFemP1FieldGeometry (schema
 
 FEM wymaga jawnego field_layout. aos_node_major oznacza [sample,3*N] i trójki xyz kolejnych kanonicznych węzłów. soa_component_major obsługuje natywny [sample,3,N] oraz spłaszczony [sample,3*N]; czytnik konwertuje bloki składowych do AoS tylko na wyjściu HTTP. dtype/chunki/kompresja są ograniczone jak dla FDM. Obecne pola semantyczne .zattrs nie mogą przeczyć zadeklarowanemu układowi ani nodalnemu scope. Natywny writer zachowuje historyczną etykietę trzeciej osi cell także przy location=node; importer przyjmuje ten konkretny alias tylko z jawnym location=node. Autosave etapowy może mieć wyłącznie quantity/dimension_order i provenance; wtedy jawne field_layout w deskryptorze pozostaje obowiązkowe. N jest pełną liczbą węzłów, również poza aktywnym wsparciem; wartości nie są kompaktowane lub mapowane według domysłów.
 
-GET /v2/workspace/items/{id}/playback/geometry?revision=...&part=topology|support zwraca istniejący format FMMT v2 lub FMSP. Manifest niesie jedynie liczby elementów, długości i sumy kontrolne; hook zasobu sprawdza integralność i używa wspólnych kodeków. Rewizja jest obowiązkowa dla geometrii i pola.
+GET /v2/workspace/items/{id}/playback/geometry?revision=...&part=topology|support zwraca FMMT v2 dla geometrii liniowej,
+[FMMT v3](resource-first-control-room-api-v2.md#geometria-kwadratowa-w-fmmt-v3)
+dla kwadratowej albo FMSP dla maski. Przy zmianie położenia punktu na
+krawędzi zmieniają się rewizja i suma kontrolna topologii. Rozmiar pola P1
+i maski pozostaje związany z pierwotnymi wierzchołkami. Punkty krawędziowe
+służą do rysowania ścian i interpolacji wartości. Manifest niesie jedynie liczby elementów, długości i sumy kontrolne; hook zasobu sprawdza integralność i używa wspólnych kodeków. Rewizja jest obowiązkowa dla geometrii i pola.
 
 Adapter wizualizacji wyznacza powierzchnię komórek, których wszystkie węzły są w zapisanym aktywnym wsparciu, włącznie z granicą pomiędzy nimi i pozostałymi komórkami. Jest to wybór wizualizacji wsparcia węzłowego, nie ponowna klasyfikacja materiałów na podstawie markerów. Gdy nie ma takich komórek, UI podaje jawny błąd. Automatyczna skala uwzględnia tylko aktywne wartości. Po zmianie czasu aktualizowany jest wyłącznie kolor; geometria i kamera pozostają stabilne.
 
 Zapis geometryczny representation_evidence=not_verified pozostaje zachowany. Import nie nadaje kwalifikacji natywnej mapie DOF, fizyce solvera ani wyższym rzędom FEM. Obsługiwane jest zapisane rzeczywiste pole m H1/P1; pola zespolone, inne rzędy i niejawne mapy są odrzucane.
 
 W lokalnym storage nie znaleziono ukończonej serii FEM do kwalifikacji. Przykład fem_playback_fixture tworzy jawnie syntetyczny, deterministyczny folder do sprawdzenia rzeczywistego HTTP/UI; taki dowód nie jest wynikiem symulacji FEM. Oryginalny YIG pozostaje osobnym rzeczywistym zapisem FDM.
+
+## Zapisany stan końcowy Study z magnetyzacją P2
+
+Wynik Study pozostaje związany z zaakceptowanym planem oraz pełnym
+wektorem współczynników w CAS. Playback i Analyze mogą poprosić
+o [próbki na krawędziach](resource-first-control-room-api-v2.md#opcjonalne-próbki-bernsteina-p2).
+Maska FMSP nadal opisuje wyłącznie wierzchołki. Dla rozszerzonego FMVP
+każda widoczna komórka wymaga czterech aktywnych wierzchołków i sześciu
+aktywnych punktów na krawędziach. Automatyczna skala i eksport
+uwzględniają otrzymane próbki. Gdy dostępny jest wyłącznie dotychczasowy
+odczyt, interfejs oznacza próbki wierzchołkowe. Wymagania walidacji
+domeny i zgodności mapy MFEM pozostają w mocy. Import sekwencji
+klatek H1/P1 z folderu nadal korzysta z osobnego kontraktu.

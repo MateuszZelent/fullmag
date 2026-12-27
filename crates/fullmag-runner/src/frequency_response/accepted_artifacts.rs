@@ -101,6 +101,10 @@ pub struct AcceptedFrequencyResponsePoint {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AcceptedFrequencyResponseResourceEstimate {
+    /// Minimum simultaneous iteration buffers, independent of publication.
+    pub bernstein_gmres_min_bytes: u64,
+    /// Iterations plus the simultaneous mixed correction allowance, if selected.
+    pub bernstein_solver_reserved_bytes: u64,
     pub native_output_bytes_upper_bound: u64,
     pub native_dense_json_peak_bytes_upper_bound: u64,
     pub publisher_output_bytes_upper_bound: u64,
@@ -135,10 +139,29 @@ pub fn frequency_response_equilibrium_verified(plan: &FemFrequencyResponsePlanIR
         .is_some_and(|provenance| provenance.accepted)
 }
 
+impl AcceptedFrequencyResponseResourceEstimate {
+    /// Live admission only. A predecessor will replace the sizing state in
+    /// the frozen JSON plan. The worker sizes the materialized plan exactly.
+    pub fn for_pending_state_input(
+        plan: &FemFrequencyResponsePlanIR,
+        limits: AcceptedFrequencyResponseArtifactLimits,
+    ) -> Result<Self, RunError> {
+        estimate_artifact_resources(plan, limits, true)
+    }
+}
+
 /// Estimate the full native-writer and collection working sets before Solve.
 pub fn preflight_frequency_response_artifact_resources(
     plan: &FemFrequencyResponsePlanIR,
     limits: AcceptedFrequencyResponseArtifactLimits,
+) -> Result<AcceptedFrequencyResponseResourceEstimate, RunError> {
+    estimate_artifact_resources(plan, limits, false)
+}
+
+fn estimate_artifact_resources(
+    plan: &FemFrequencyResponsePlanIR,
+    limits: AcceptedFrequencyResponseArtifactLimits,
+    pending_state: bool,
 ) -> Result<AcceptedFrequencyResponseResourceEstimate, RunError> {
     validate_limits(limits)?;
     validate_plan_contract(plan, limits)?;
@@ -149,7 +172,15 @@ pub fn preflight_frequency_response_artifact_resources(
     let native_nodes = descriptor.native_node_count;
 
     let mesh_bytes = serialized_len(&plan.mesh)?;
-    let plan_bytes = serialized_len(plan)?;
+    let mut plan_bytes = serialized_len(plan)?;
+    if pending_state {
+        // Replace only the JSON vector list. Binary M0, mesh, map and
+        // descriptor already have final extents for this validated layout.
+        let current = serialized_len(&plan.equilibrium_magnetization)?;
+        let bound = pending_m0_json_bytes(full_nodes, native_nodes)?;
+        plan_bytes = checked_add(plan_bytes, bound.saturating_sub(current), "pending M0")?;
+        plan_bytes = checked_add(plan_bytes, pending_handoff_growth(plan)?, "pending M0 handoff")?;
+    }
     let source_mesh = planned_source_mesh_identity(plan)?;
     let descriptor_bytes = serialized_len(&InputDescriptorEnvelope {
         schema_version: "fullmag.fem.driven_response_input.v1",
@@ -278,7 +309,27 @@ pub fn preflight_frequency_response_artifact_resources(
     )?;
     let peak_working_bytes = native_dense_json_peak_bytes.max(publisher_peak);
 
+    let bernstein_gmres_min_bytes = if super::requests_bernstein_two_level(plan) {
+        let policy = plan.solver_policy.as_ref().ok_or_else(|| invalid("Missing P2 solver policy"))?;
+        crate::native_fem::bernstein_gmres_floor(native_nodes, policy).map_err(invalid)?
+    } else {
+        0
+    };
+    if let Some(policy) = &plan.solver_policy {
+        policy.validate_preconditioner_workspace().map_err(invalid)?;
+    }
+    let budget = if super::requests_bernstein_poisson(plan) {
+        plan.solver_policy.as_ref().and_then(|p| p.preconditioner_workspace_bytes)
+            .unwrap_or(fullmag_ir::FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES)
+    } else {
+        0
+    };
+    let bernstein_solver_reserved_bytes = crate::native_fem::bernstein_reservation(
+        bernstein_gmres_min_bytes, budget,
+    ).map_err(invalid)?;
     let estimate = AcceptedFrequencyResponseResourceEstimate {
+        bernstein_gmres_min_bytes,
+        bernstein_solver_reserved_bytes,
         native_output_bytes_upper_bound: native_output_bytes,
         native_dense_json_peak_bytes_upper_bound: native_dense_json_peak_bytes,
         publisher_output_bytes_upper_bound: publisher_output_bytes,
@@ -601,6 +652,13 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         if !residual.is_finite() || residual < 0.0 || residual > solver_relative_tolerance {
             return Err(invalid(format!("native point relative residual gate failed at index {index}")));
         }
+        let moment = native_point.moment_residual.as_ref();
+        if moment.is_some_and(|m| !m.valid_for(plan, frequency_index, expected_frequency))
+            || sweep_v1.points[index].moment_residual.as_ref() != moment
+            || sweep_v2.points[index].moment_residual.as_ref() != moment
+        {
+            return Err(invalid(format!("native moment residual metadata mismatch at index {index}")));
+        }
         validate_native_observables(&native_point, index)?;
         if sweep_v1.points[index].susceptibility_tensor != native_point.susceptibility_tensor
             || sweep_v2.points[index].susceptibility_tensor != native_point.susceptibility_tensor
@@ -633,6 +691,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             response_amplitude: native_point.response_amplitude,
             response_phase: native_point.response_phase,
             residual_l2_norm: native_point.residual_l2_norm,
+            moment_residual: moment,
             susceptibility_tensor: native_point.susceptibility_tensor,
             susceptibility_tensor_provenance: native_point.susceptibility_tensor_provenance.as_ref(),
             absorbed_power_density: native_point.absorbed_power_density,
@@ -904,6 +963,38 @@ fn checked_add(left: u64, right: u64, label: &str) -> Result<u64, RunError> {
 fn checked_mul(left: u64, right: u64, label: &str) -> Result<u64, RunError> {
     left.checked_mul(right)
         .ok_or_else(|| invalid(format!("{label} aggregate size overflow")))
+}
+
+fn pending_m0_json_bytes(full: u64, active: u64) -> Result<u64, RunError> {
+    // Compact serde_json emits up to 17 significant digits. Allow a sign,
+    // decimal point, signed exponent through e-324 and short fixed notation.
+    // Inactive coefficients must be zero, including the legal spelling -0.0.
+    const F64_BYTES: u64 = 25;
+    let air = full.checked_sub(active).ok_or_else(|| invalid("invalid pending M0 support"))?;
+    // Each [x,y,z] adds four punctuation bytes plus a list separator.
+    // The outer brackets replace the last separator in a nonempty array.
+    let magnetic = checked_mul(active, 3 * F64_BYTES + 5, "magnetic M0 JSON")?;
+    let inactive = checked_mul(air, 3 * 4 + 5, "inactive M0 JSON")?;
+    let values = checked_add(magnetic, inactive, "M0 JSON")?;
+    checked_add(values, if full == 0 { 2 } else { 1 }, "M0 JSON")
+}
+
+fn pending_handoff_growth(plan: &FemFrequencyResponsePlanIR) -> Result<u64, RunError> {
+    // Materialization adds exactly one digest in a nonempty object on
+    // mapped meshes. Account for the key, colon and comma only if absent.
+    let (key, previous) = if let Some(data) = &plan.dg0_material {
+        ("handoff_sha256", &data.handoff_sha256)
+    } else if plan.mesh.quadratic_geometry.is_some() {
+        ("mapped_uniform_handoff_sha256", &plan.mapped_uniform_handoff_sha256)
+    } else {
+        return Ok(0);
+    };
+    let digest = serialized_len(&PLACEHOLDER_SHA256)?;
+    if let Some(previous) = previous {
+        return Ok(digest.saturating_sub(serialized_len(previous)?));
+    }
+    let member = checked_add(digest, serialized_len(&key)?, "M0 handoff key")?;
+    checked_add(member, 2, "M0 handoff punctuation")
 }
 
 fn native_dense_point_json_upper_bound(native_nodes: u64) -> Result<u64, RunError> {
@@ -1254,6 +1345,47 @@ struct NativeSweepV2 {
     points: Vec<NativePoint>,
 }
 
+// Only compact per-point metadata owns this optional record. Duplicating
+// it into the v3 index would shrink the available 4 KiB row budget.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeMomentResidual {
+    schema_version: String,
+    frequency_index: u64,
+    frequency_hz: f64,
+    accepted: bool,
+    weight_source: String,
+    rhs_w_norm: f64,
+    residual_w_norm: f64,
+    relative_residual_w_norm: f64,
+    dynamic_demag_apply_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dynamic_poisson_apply_count: Option<u64>,
+}
+
+impl NativeMomentResidual {
+    fn valid_for(&self, plan: &FemFrequencyResponsePlanIR, index: u64, hz: f64) -> bool {
+        let valid_source = match self.weight_source.as_str() {
+            "control_moments_am2" => true,
+            "uniform_ms_times_volume" => plan.dg0_material.is_none() && plan.material.ms_field.is_none(),
+            _ => false,
+        };
+        let poisson = plan.mesh.quadratic_geometry.is_some() && plan.enable_demag
+            && plan.demag_realization.is_some_and(|d| d.is_poisson());
+        let ratio = self.residual_w_norm / self.rhs_w_norm;
+        self.schema_version == "fullmag.fem.frequency_response_moment_residual.v1"
+            && plan.requested_device != fullmag_ir::ExecutionDevice::Gpu
+            && self.frequency_index == index && self.frequency_hz == hz && self.accepted
+            && valid_source
+            && self.rhs_w_norm.is_finite() && self.rhs_w_norm > 0.
+            && self.residual_w_norm.is_finite() && self.residual_w_norm >= 0.
+            && self.relative_residual_w_norm.is_finite() && self.relative_residual_w_norm >= 0.
+            && ratio.is_finite()
+            && (ratio - self.relative_residual_w_norm).abs() <= 16. * f64::EPSILON * ratio
+            && self.dynamic_poisson_apply_count == poisson.then_some(self.dynamic_demag_apply_count)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct NativePoint {
     #[serde(default)]
@@ -1270,6 +1402,8 @@ struct NativePoint {
     response_phase: Option<f64>,
     #[serde(default)]
     residual_l2_norm: Option<f64>,
+    #[serde(default)]
+    moment_residual: Option<NativeMomentResidual>,
     relative_residual_l2_norm: f64,
     #[serde(default)]
     susceptibility_tensor: Option<[[f64; 2]; 1]>,
@@ -1406,6 +1540,8 @@ struct CompactPointMetadata<'a> {
     response_phase: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     residual_l2_norm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moment_residual: Option<&'a NativeMomentResidual>,
     #[serde(skip_serializing_if = "Option::is_none")]
     susceptibility_tensor: Option<[[f64; 2]; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3189,6 +3325,37 @@ mod output_publication_tests {
     }
 
     #[test]
+    fn optional_moment_residual_cannot_replace_the_l2_gate_or_claim_poisson() {
+        let metric = json!({
+            "schema_version": "fullmag.fem.frequency_response_moment_residual.v1",
+            "frequency_index": 0, "frequency_hz": 1.0e9, "accepted": true,
+            "weight_source": "uniform_ms_times_volume",
+            "rhs_w_norm": 2., "residual_w_norm": 0.02, "relative_residual_w_norm": 0.01,
+            "dynamic_demag_apply_count": 12,
+        });
+        let mut plan = fixture_plan();
+        plan.requested_device = fullmag_ir::ExecutionDevice::Cpu;
+        let check = |value: &Value| {
+            let item: NativeMomentResidual = serde_json::from_value(value.clone()).unwrap();
+            item.valid_for(&plan, 0, 1.0e9)
+        };
+        // Its magnitude is diagnostic, not another convergence tolerance.
+        assert!(check(&metric));
+        for (key, wrong) in [
+            ("frequency_index", json!(1)), ("accepted", json!(false)),
+            ("dynamic_poisson_apply_count", json!(12)), ("rhs_w_norm", json!(0.)),
+            ("relative_residual_w_norm", json!(1e-14)),
+        ] {
+            let mut bad = metric.clone();
+            bad[key] = wrong;
+            assert!(!check(&bad));
+        }
+        let (_temp, native, published) = temp_roots();
+        rewrite_json(&native.join(POINT_PATHS[0]), |point| point["moment_residual"] = metric);
+        expect_error_contains(&native, &published, "moment residual", default_limits());
+    }
+
+    #[test]
     fn rejects_frequency_order_and_residual_gate_failures() {
         let (_temp, native, published) = temp_roots();
         rewrite_json(&native.join(POINT_PATHS[0]), |point| point["frequency_hz"] = json!(2.0e9));
@@ -3227,6 +3394,40 @@ mod output_publication_tests {
     }
 
     #[test]
+    fn pending_m0_bound_covers_finite_exponents_signed_zero_and_overflow() {
+        let air = [-0.0_f64; 3];
+        for exponent in 0..0x7ff_u64 {
+            for mantissa in [1, (1 << 52) - 1] {
+                let x = f64::from_bits((exponent << 52) | mantissa);
+                let values = [[x, -x, -f64::MIN_POSITIVE], air];
+                assert!(serialized_len(&values).unwrap() <= pending_m0_json_bytes(2, 1).unwrap());
+                assert!(serialized_len(&[[-x; 3]]).unwrap() <= pending_m0_json_bytes(1, 1).unwrap());
+            }
+        }
+        assert_eq!(serialized_len(&[air]).unwrap(), pending_m0_json_bytes(1, 0).unwrap());
+        assert!(pending_m0_json_bytes(1, 2).is_err());
+        assert!(pending_m0_json_bytes(u64::MAX, u64::MAX).is_err());
+        assert!(pending_m0_json_bytes(u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn pending_m0_respects_output_and_peak_limits_before_materialization() {
+        let plan = fixture_plan();
+        let pending = AcceptedFrequencyResponseResourceEstimate::for_pending_state_input;
+        let reserve = pending(&plan, default_limits()).unwrap();
+        let actual = preflight_frequency_response_artifact_resources(&plan, default_limits()).unwrap();
+        assert!(reserve.publisher_output_bytes_upper_bound > actual.publisher_output_bytes_upper_bound);
+        let mut limits = default_limits();
+        limits.max_total_output_bytes = reserve.publisher_output_bytes_upper_bound - 1;
+        preflight_frequency_response_artifact_resources(&plan, limits).unwrap();
+        assert!(pending(&plan, limits).unwrap_err().message.contains("aggregate output"));
+        limits = default_limits();
+        limits.max_peak_working_bytes = reserve.peak_working_bytes_upper_bound - 1;
+        preflight_frequency_response_artifact_resources(&plan, limits).unwrap();
+        assert!(pending(&plan, limits).unwrap_err().message.contains("working set"));
+    }
+
+    #[test]
     fn preflight_rejects_aggregate_overflow_before_native_solve() {
         let mut limits = default_limits();
         limits.max_peak_working_bytes = 1;
@@ -3247,6 +3448,7 @@ mod output_publication_tests {
         plan.solver_policy = Some(fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect),
             preconditioner: None,
+            preconditioner_workspace_bytes: None,
             rtol: Some(1.0e-8),
             max_iterations: None,
             restart_iterations: None,

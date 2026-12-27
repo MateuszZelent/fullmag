@@ -38,12 +38,20 @@ const PARALLEL_MAX_MEMORY_RESERVE_BYTES = PARALLEL_MAX_SAFE_INTEGER;
 export const FDM_SINGLE_GRID_MULTI_BODY_REASON =
   "multi-body FDM currently supports only the multilayer_convolution strategy; 'single_grid' for multiple magnets is not yet executable";
 
+export type FemGeometryOrder = "auto" | "linear" | "quadratic";
+
+export function isFemGeometryOrder(value: unknown): value is FemGeometryOrder {
+  return value === "auto" || value === "linear" || value === "quadratic";
+}
+
 export interface StudyGlobalDraft {
   demagEnabled: boolean;
   demagRealization: string;
   externalField: string;
   exchangeEnabled: boolean;
   femDemagSolverPolicy: string;
+  /** Absence preserves an existing mesh recipe. Explicit Auto is a real choice. */
+  femGeometryOrder?: FemGeometryOrder | "invalid";
   /** Omitted legacy requests use P1 and remain unpinned on unrelated edits. */
   femMagnetizationOrder?: string;
   fdm?: StudyFdmDraft;
@@ -161,13 +169,17 @@ export function isExplicitFdmStudy({
   return normalizeDiscretization(sessionDiscretization) === "fdm";
 }
 
-export function isOnlyMagnetizationOrderChange<T extends { femMagnetizationOrder?: string }>(
-  draft: T,
-  baseline: T,
-): boolean {
-  if (draft.femMagnetizationOrder === baseline.femMagnetizationOrder) return false;
-  const withoutOrder = (value: T) => JSON.stringify({ ...value, femMagnetizationOrder: undefined });
-  return withoutOrder(draft) === withoutOrder(baseline);
+export function isOnlyFemOrderChange<
+  T extends Pick<StudyGlobalDraft, "femGeometryOrder" | "femMagnetizationOrder">,
+>(draft: T, baseline: T): boolean {
+  if (
+    draft.femGeometryOrder === baseline.femGeometryOrder &&
+    draft.femMagnetizationOrder === baseline.femMagnetizationOrder
+  ) return false;
+  const withoutOrders = (value: T) => JSON.stringify({
+    ...value, femGeometryOrder: undefined, femMagnetizationOrder: undefined,
+  });
+  return withoutOrders(draft) === withoutOrders(baseline);
 }
 
 function isSoleFdmDefaultCellChange(
@@ -213,6 +225,7 @@ const DEFAULT_STUDY_GLOBAL_DRAFT: StudyGlobalDraft = {
 
 export function createStudyGlobalDraft(scene: unknown): StudyGlobalDraft {
   const study = asRecord(asRecord(scene)?.study);
+  const geometryOrder = study?.fem_geometry_order;
   const magneticOrder = study?.fem_magnetization_order;
   const requestedBackend = stringValue(
     study?.requested_backend,
@@ -246,6 +259,9 @@ export function createStudyGlobalDraft(scene: unknown): StudyGlobalDraft {
     ),
     exchangeEnabled: booleanValue(study?.exchange_enabled, true),
     femDemagSolverPolicy: objectText(study?.fem_demag_solver_policy),
+    ...(geometryOrder == null ? {} : {
+      femGeometryOrder: isFemGeometryOrder(geometryOrder) ? geometryOrder : "invalid" as const,
+    }),
     ...(magneticOrder == null ? {} : {
       femMagnetizationOrder: magneticOrder === 1 || magneticOrder === 2 ? String(magneticOrder) : "invalid",
     }),
@@ -320,6 +336,18 @@ export function hasNonlinearFemMeshOrder(scene: unknown): boolean {
   });
 }
 
+export function femGeometryOrderIssue(
+  order: unknown,
+  backend: string | null,
+): string | null {
+  if (order === undefined) return null;
+  if (!isFemGeometryOrder(order)) return "Select geometry order Auto, Linear or Quadratic.";
+  if (backend !== null && backend.trim().toLowerCase() !== "fem") {
+    return "Geometry order requires an explicit FEM backend.";
+  }
+  return null;
+}
+
 export function femMagnetizationOrderIssue(
   order: string | undefined,
   backend: string,
@@ -344,6 +372,7 @@ export function femMagnetizationOrderIssue(
 export function validateStudyGlobalDraft(
   draft: StudyGlobalDraft,
   capabilities?: {
+    baselineDraft?: StudyGlobalDraft;
     activeLane?: ActiveLaneCapabilitySnapshot | null;
     algorithmsAvailable?: readonly string[];
     executionProfileBound?: boolean;
@@ -356,7 +385,12 @@ export function validateStudyGlobalDraft(
   },
 ): StudyGlobalDraftValidation[] {
   const issues: StudyGlobalDraftValidation[] = [];
-  if (capabilities?.activeLane !== undefined) {
+  // Match the narrow merge patch. Editing FEM orders neither authors a
+  // transient solver nor requires the ability to execute one. An explicitly
+  // unavailable lane still fails closed, as do edits to any other setting.
+  const ordersOnly = capabilities?.baselineDraft !== undefined &&
+    isOnlyFemOrderChange(draft, capabilities.baselineDraft);
+  if (capabilities?.activeLane !== undefined && (!ordersOnly || !capabilities.activeLane)) {
     const operationReasons = new Set<string>();
     for (const operationId of [
       "study.relaxation",
@@ -407,6 +441,10 @@ export function validateStudyGlobalDraft(
   }
   validateParallelExecutionDraft(issues, draft.parallelExecution);
   const profileLane = capabilities?.executionProfileBound ? capabilities.activeLane?.requested : null;
+  const geometryIssue = femGeometryOrderIssue(
+    draft.femGeometryOrder, profileLane?.backend ?? draft.requestedBackend,
+  );
+  if (geometryIssue) issues.push({ message: geometryIssue, severity: "error" });
   const orderIssue = femMagnetizationOrderIssue(
     draft.femMagnetizationOrder,
     profileLane?.backend ?? draft.requestedBackend,
@@ -434,7 +472,7 @@ export function validateStudyGlobalDraft(
       ...validateAdaptiveWorkflow(capabilities?.studyStages, capabilities?.studyStageDrafts),
     );
   }
-  validateSolverDraft(issues, draft.solver, draft, capabilities);
+  if (!ordersOnly) validateSolverDraft(issues, draft.solver, draft, capabilities);
   const explicitFdm = isExplicitFdmStudy({
     requestedBackend: capabilities?.executionProfileBound
       ? null
@@ -559,6 +597,12 @@ export function buildStudyGlobalMergePatch(
     sessionDiscretization: context.sessionDiscretization,
   } satisfies StudyExecutionDiscretizationContext;
   const explicitFdm = isExplicitFdmStudy(laneContext);
+  const geometryOrder = draft.femGeometryOrder;
+  // A bound profile's requested backend is checked by validateStudyGlobalDraft.
+  const geometryIssue = femGeometryOrderIssue(
+    geometryOrder, explicitFdm ? "fdm" : context.executionProfileBound ? null : draft.requestedBackend,
+  );
+  if (geometryIssue) throw new Error(geometryIssue);
   const magneticOrder = draft.femMagnetizationOrder;
   if (!context.executionProfileBound) {
     const issue = femMagnetizationOrderIssue(
@@ -571,14 +615,18 @@ export function buildStudyGlobalMergePatch(
   if (explicitFdm && magneticOrder !== undefined) {
     throw new Error("Magnetization order requires an explicit FEM backend.");
   }
-  if (
-    magneticOrder !== undefined && context.baselineDraft &&
-    isOnlyMagnetizationOrderChange(draft, context.baselineDraft)
-  ) {
+  const orders: JsonObject = {};
+  if (geometryOrder !== undefined && geometryOrder !== context.baselineDraft?.femGeometryOrder) {
+    orders.fem_geometry_order = geometryOrder;
+  }
+  if (magneticOrder !== undefined && magneticOrder !== context.baselineDraft?.femMagnetizationOrder) {
+    orders.fem_magnetization_order = Number(magneticOrder);
+  }
+  if (context.baselineDraft && isOnlyFemOrderChange(draft, context.baselineDraft)) {
     return {
       kind: "merge_patch",
       ...(context.baseRevision == null ? {} : { base_revision: context.baseRevision }),
-      merge_patch: { study: { fem_magnetization_order: Number(magneticOrder) } },
+      merge_patch: { study: orders },
     };
   }
   if (
@@ -604,13 +652,11 @@ export function buildStudyGlobalMergePatch(
     laneContext,
   );
   const study: JsonObject = {
+    ...orders,
     demag_enabled: draft.demagEnabled,
     demag_realization: explicitFdm ? null : normalizedDemagRealization,
     exchange_enabled: draft.exchangeEnabled,
   };
-  if (magneticOrder !== undefined && magneticOrder !== context.baselineDraft?.femMagnetizationOrder) {
-    study.fem_magnetization_order = Number(magneticOrder);
-  }
   if (!context.executionProfileBound) {
     study.requested_backend = requiredText(draft.requestedBackend, "auto");
     study.requested_device = requiredText(draft.requestedDevice, "auto");

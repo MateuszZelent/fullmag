@@ -28,8 +28,10 @@ pub fn p2_magnetization_space(mesh: &MeshIR) -> Result<P2MagnetizationSpace, Run
 impl P2MagnetizationSpace {
     fn from_dofs(mesh: &MeshIR, edge_dofs: Vec<[u32; 6]>, count: usize) -> Result<Self, RunError> {
         let vertex_count = mesh.nodes.len();
+        mesh.validate_quadratic_geometry().map_err(invalid)?;
         if count != mesh.p2_tet4_dof_count().map_err(invalid)?
             || edge_dofs.len() != mesh.cell_count()
+            || mesh.element_markers.len() != mesh.cell_count()
         {
             return Err(invalid("P2 MFEM map does not match the canonical Tet4 mesh"));
         }
@@ -65,9 +67,17 @@ impl P2MagnetizationSpace {
             }
             hash.update(a.to_le_bytes());
             hash.update(b.to_le_bytes());
-            coordinates.push(std::array::from_fn(|j| {
-                0.5 * (mesh.nodes[a as usize][j] + mesh.nodes[b as usize][j])
-            }));
+            let point = if let Some(geometry) = &mesh.quadratic_geometry {
+                // Global MFEM edge numbering need not follow canonical pair order.
+                let row = geometry.edges.binary_search(&[a, b])
+                    .map_err(|_| invalid("P2 support position is missing from quadratic geometry"))?;
+                geometry.points_m[row]
+            } else {
+                std::array::from_fn(|j| {
+                    0.5 * (mesh.nodes[a as usize][j] + mesh.nodes[b as usize][j])
+                })
+            };
+            coordinates.push(point);
         }
         Ok(Self {
             vertex_count,
@@ -153,6 +163,36 @@ mod tests {
             vec![1, 0],
             vec![], vec![], vec![], vec![], Default::default(),
         )
+    }
+
+    #[test]
+    fn p2_support_positions_follow_global_geometry() {
+        let mut mesh = mesh();
+        let dofs = vec![[5, 6, 7, 8, 9, 10], [6, 5, 11, 8, 12, 13]];
+        let edges = vec![
+            [0, 1], [0, 2], [0, 3], [0, 4], [1, 2], [1, 3], [1, 4], [2, 3], [2, 4],
+        ];
+        let mut points_m: Vec<_> = edges.iter().map(|&[a, b]| {
+            std::array::from_fn(|j| 0.5 * (mesh.nodes[a as usize][j] + mesh.nodes[b as usize][j]))
+        }).collect();
+        points_m[4] = [0.7, 0.5, 0.];
+        points_m[3] = [0., 0., -0.45];
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR { edges, points_m });
+        let space = P2MagnetizationSpace::from_dofs(&mesh, dofs.clone(), 14).unwrap();
+        assert_eq!(space.coordinates[8], [0.7, 0.5, 0.]);
+        assert_eq!(space.coordinates[11], [0., 0., -0.45]);
+        assert!(space.active[8] && !space.active[11]);
+        let mut state = space.expand_initial(&[[1., 0., 0.]; 5]).unwrap();
+        state[8] = [0., 1., 0.];
+        assert_eq!(space.expand_initial(&state).unwrap(), state);
+        let fingerprint = mesh.topology_fingerprint_v6();
+        mesh.quadratic_geometry.as_mut().unwrap().points_m[4][0] = 0.65;
+        let moved = P2MagnetizationSpace::from_dofs(&mesh, dofs.clone(), 14).unwrap();
+        assert_eq!(moved.map_sha256, space.map_sha256);
+        assert_ne!(mesh.topology_fingerprint_v6(), fingerprint);
+        assert_ne!(moved.coordinates[8], space.coordinates[8]);
+        mesh.quadratic_geometry.as_mut().unwrap().points_m.pop();
+        assert!(P2MagnetizationSpace::from_dofs(&mesh, dofs, 14).is_err());
     }
 
     #[test]

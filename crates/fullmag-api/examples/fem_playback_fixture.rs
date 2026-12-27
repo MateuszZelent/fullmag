@@ -135,6 +135,7 @@ fn write_json(path: &Path, value: &Value) -> Result<(), Box<dyn Error>> {
 
 fn build_geometry() -> Result<SavedFemP1FieldGeometry, Box<dyn Error>> {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "synthetic-two-tet-fem-playback".into(),
         nodes: vec![
             [0.0, 0.0, 0.0],

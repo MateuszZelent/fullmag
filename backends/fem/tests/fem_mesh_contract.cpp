@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-static_assert(sizeof(fullmag_fem_mesh_desc) == 232u, "typed mesh ABI size");
+static_assert(sizeof(fullmag_fem_mesh_desc) == 264u, "typed mesh ABI size");
 static_assert(alignof(fullmag_fem_mesh_desc) == 8u, "typed mesh ABI alignment");
 static_assert(offsetof(fullmag_fem_mesh_desc, abi_version) == 0u, "abi_version offset");
 static_assert(offsetof(fullmag_fem_mesh_desc, struct_size) == 4u, "struct_size offset");
@@ -44,7 +44,11 @@ static_assert(offsetof(fullmag_fem_mesh_desc, periodic_node_pairs) == 200u, "per
 static_assert(offsetof(fullmag_fem_mesh_desc, periodic_node_pairs_len) == 208u, "periodic_node_pairs_len offset");
 static_assert(offsetof(fullmag_fem_mesh_desc, periodic_boundary_pair_markers) == 216u, "periodic_boundary_pair_markers offset");
 static_assert(offsetof(fullmag_fem_mesh_desc, periodic_boundary_pair_markers_len) == 224u, "periodic_boundary_pair_markers_len offset");
-static_assert(sizeof(fullmag_fem_mesh_abi_layout) == 360u, "mesh ABI query size");
+static_assert(offsetof(fullmag_fem_mesh_desc, geometry_edges) == 232u, "geometry_edges offset");
+static_assert(offsetof(fullmag_fem_mesh_desc, geometry_edges_len) == 240u, "geometry_edges_len offset");
+static_assert(offsetof(fullmag_fem_mesh_desc, geometry_points_m) == 248u, "geometry_points_m offset");
+static_assert(offsetof(fullmag_fem_mesh_desc, geometry_points_m_len) == 256u, "geometry_points_m_len offset");
+static_assert(sizeof(fullmag_fem_mesh_abi_layout) == 392u, "mesh ABI query size");
 static_assert(alignof(fullmag_fem_mesh_abi_layout) == 8u, "mesh ABI query alignment");
 static_assert(offsetof(fullmag_fem_mesh_abi_layout, abi_version) == 0u, "mesh ABI query version offset");
 static_assert(offsetof(fullmag_fem_mesh_abi_layout, struct_size) == 4u, "mesh ABI query size offset");
@@ -53,8 +57,8 @@ static_assert(offsetof(fullmag_fem_mesh_abi_layout, mesh_desc_struct_size) == 12
 static_assert(offsetof(fullmag_fem_mesh_abi_layout, field_count) == 16u, "mesh ABI field count offset");
 static_assert(offsetof(fullmag_fem_mesh_abi_layout, reserved) == 20u, "mesh ABI reserved offset");
 static_assert(offsetof(fullmag_fem_mesh_abi_layout, field_offsets) == 24u, "mesh ABI offsets offset");
-static_assert(offsetof(fullmag_fem_mesh_abi_layout, layout_fingerprint) == 264u, "mesh ABI fingerprint offset");
-static_assert(sizeof(fullmag_fem_mesh_abi_record) == 416u, "mesh ABI record size");
+static_assert(offsetof(fullmag_fem_mesh_abi_layout, layout_fingerprint) == 296u, "mesh ABI fingerprint offset");
+static_assert(sizeof(fullmag_fem_mesh_abi_record) == 448u, "mesh ABI record size");
 static_assert(alignof(fullmag_fem_mesh_abi_record) == 8u, "mesh ABI record alignment");
 static_assert(offsetof(fullmag_fem_mesh_abi_record, magic) == 0u, "mesh ABI record magic offset");
 static_assert(offsetof(fullmag_fem_mesh_abi_record, record_version) == 40u, "mesh ABI record version offset");
@@ -69,13 +73,13 @@ static_assert(
         8u + sizeof(fullmag_fem_plan_desc_v2),
     "mixed-body certificate pointer must append after plan v2");
 
-static_assert(sizeof(fullmag_fem_plan_desc) == 1616u, "legacy plan ABI size");
-static_assert(sizeof(fullmag_fem_plan_desc_v2) == 1640u, "legacy v2 plan ABI size");
-static_assert(sizeof(fullmag_fem_plan_desc_v3) == 1656u, "legacy v3 plan ABI size");
+static_assert(sizeof(fullmag_fem_plan_desc) == 1648u, "legacy plan ABI size");
+static_assert(sizeof(fullmag_fem_plan_desc_v2) == 1672u, "legacy v2 plan ABI size");
+static_assert(sizeof(fullmag_fem_plan_desc_v3) == 1688u, "legacy v3 plan ABI size");
 static_assert(offsetof(fullmag_fem_plan_desc_v4, base) == 8u, "canonical marker v4 prefix offset");
 static_assert(offsetof(fullmag_fem_plan_desc_v4, poisson_boundary_marker) ==
     8u + sizeof(fullmag_fem_plan_desc_v3), "canonical u32 selector must append after v3");
-static_assert(sizeof(fullmag_fem_plan_desc_v4) == 1672u, "canonical marker v4 ABI size");
+static_assert(sizeof(fullmag_fem_plan_desc_v4) == 1704u, "canonical marker v4 ABI size");
 
 namespace {
 
@@ -205,13 +209,20 @@ void typed_mesh_import_copies_every_canonical_buffer() {
 
 void exported_mesh_abi_query_matches_compiled_layout() {
     fullmag_fem_mesh_abi_layout layout{};
+    layout.abi_version = 1u;
+    layout.struct_size = 360u;
+    check(fullmag_fem_get_mesh_abi_layout(&layout) == FULLMAG_FEM_ERR_INVALID,
+          "old layout buffer cannot hold the new field offsets");
+    check(layout.struct_size == 360u, "wrong ABI layout stays untouched");
+    layout.abi_version = FULLMAG_FEM_MESH_ABI_LAYOUT_VERSION;
+    layout.struct_size = sizeof(layout);
     check(fullmag_fem_get_mesh_abi_layout(&layout) == FULLMAG_FEM_OK, "mesh ABI query succeeds");
-    check(layout.abi_version == 1u, "mesh ABI query version");
+    check(layout.abi_version == 2u, "mesh ABI query version");
     check(layout.struct_size == sizeof(layout), "mesh ABI query struct size");
     check(layout.mesh_desc_abi_version == FULLMAG_FEM_MESH_DESC_ABI_VERSION, "mesh ABI descriptor version");
     check(layout.mesh_desc_struct_size == sizeof(fullmag_fem_mesh_desc), "mesh ABI descriptor size");
-    check(layout.field_count == 30u, "mesh ABI field count");
-    const uint64_t expected[] = {0,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224};
+    check(layout.field_count == 34u, "mesh ABI field count");
+    const uint64_t expected[] = {0,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256};
     check(std::equal(std::begin(expected), std::end(expected), layout.field_offsets), "mesh ABI field offsets");
     check(std::string(layout.layout_fingerprint) == FULLMAG_FEM_MESH_DESC_ABI_LAYOUT_FINGERPRINT, "mesh ABI fingerprint");
     check(std::string(fullmag_fem_mesh_abi_record_v1.magic) == FULLMAG_FEM_MESH_ABI_RECORD_MAGIC,
@@ -1061,10 +1072,55 @@ void typed_mesh_import_accepts_empty_optional_buffers() {
     check(ctx.mesh.periodic_node_pairs.empty(), "empty periodic nodes remain empty");
 }
 
+void quadratic_geometry_import_precedes_solver_qualification() {
+    const MeshBuffers source;
+    auto mesh = source.desc();
+    const uint32_t edges[] = {0,1, 0,2, 0,3, 1,2, 1,3, 2,3};
+    double points[] = {.5,0,0, 0,.5,0, 0,0,.5, .7,.5,0, .5,0,.5, 0,.5,.5};
+    mesh.geometry_edges = edges;
+    mesh.geometry_edges_len = 12;
+    mesh.geometry_points_m = points;
+    mesh.geometry_points_m_len = 18;
+
+    fullmag::fem::FemMeshRuntimeState imported;
+    std::string error;
+    check(!fullmag::fem::import_mesh_descriptor(mesh, imported, error) &&
+          error.find("Tet4") != std::string::npos, "quadratic mixed-cell mesh is unsupported");
+
+    // Restrict the fixture to its first tetrahedron and first marked triangle.
+    mesh.nodes_xyz_len = 12;
+    mesh.cell_types_len = mesh.cell_markers_len = mesh.cell_global_ordinals_len = 1;
+    mesh.cell_offsets_len = 2;
+    mesh.cell_nodes_len = 4;
+    mesh.facet_types_len = mesh.facet_roles_len = mesh.facet_global_ordinals_len = 1;
+    mesh.facet_markers_len = 1;
+    mesh.facet_offsets_len = 2;
+    mesh.facet_nodes_len = 3;
+    mesh.periodic_node_pairs = mesh.periodic_boundary_pair_markers = nullptr;
+    mesh.periodic_node_pairs_len = mesh.periodic_boundary_pair_markers_len = 0;
+    check(fullmag::fem::import_mesh_descriptor(mesh, imported, error), error.c_str());
+    check(imported.n_nodes == 4 && imported.geometry_edges.size() == 12 &&
+          imported.geometry_points_m.size() == 18 && imported.geometry_points_m[9] == .7,
+          "geometry imports separately from vertex coordinates");
+    expect_rejected(mesh, "quadratic geometry");
+    fullmag_fem_plan_desc plan{};
+    plan.mesh = mesh;
+    check(fullmag_fem_backend_create(&plan) == nullptr &&
+          std::strstr(fullmag_fem_backend_last_error(nullptr), "quadratic geometry"),
+          "unqualified native solver refuses curved input before reading physical fields");
+    points[0] = .751;
+    check(!fullmag::fem::import_mesh_descriptor(mesh, imported, error) &&
+          error.find("Jacobian") != std::string::npos, "reject a fold invisible to Gauss samples");
+    check(imported.geometry_points_m[0] == .5, "invalid geometry cannot replace a valid import");
+}
+
 void typed_mesh_import_rejects_bad_version_pointers_and_lengths() {
     MeshBuffers source;
     auto mesh = source.desc();
     mesh.abi_version = 1u;
+    expect_rejected(mesh, "ABI version");
+    mesh.abi_version = 2u;
+    mesh.struct_size = 232u;
     expect_rejected(mesh, "ABI version");
     mesh = source.desc();
     mesh.struct_size -= 1u;
@@ -1266,6 +1322,7 @@ int main() {
     native_mixed_body_certificate_rejects_shared_nodes_bridges_and_contact();
     native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain();
     typed_mesh_import_accepts_empty_optional_buffers();
+    quadratic_geometry_import_precedes_solver_qualification();
     typed_mesh_import_rejects_bad_version_pointers_and_lengths();
     typed_mesh_import_rejects_invalid_csr_enums_indices_duplicates_and_jacobians();
     typed_mesh_import_validates_surface_geometry();

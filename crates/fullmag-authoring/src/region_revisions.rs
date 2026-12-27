@@ -61,6 +61,7 @@ pub fn classify_region_realization_impact(
     let mut impact = RegionRealizationImpact::default();
 
     if before.study.requested_backend != after.study.requested_backend
+        || before.study.fem_geometry_order != after.study.fem_geometry_order
         || before.study.pbc != after.study.pbc
         || fdm_grid_inputs(before) != fdm_grid_inputs(after)
     {
@@ -309,6 +310,22 @@ mod tests {
         let mut region_name = scene();
         region_name.objects[0].regions[0].name = "Renamed core".to_string();
         assert!(classify_region_realization_impact(&scene(), &region_name).is_empty());
+    }
+
+    #[test]
+    fn geometry_order_invalidates_the_mesh_and_dependent_state() {
+        let before = scene();
+        let mut after = before.clone();
+        after.study.fem_geometry_order = Some(fullmag_ir::FemGeometryOrderIR::Quadratic);
+        assert_eq!(
+            classify_region_realization_impact(&before, &after),
+            RegionRealizationImpact {
+                topology: true,
+                membership: true,
+                coefficients: true,
+                initial_state: true,
+            }
+        );
     }
 
     #[test]

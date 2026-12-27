@@ -18,6 +18,10 @@ int fullmag_fem_tier2_configure_spin_transport_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_tier2_spin_config_v1 *config)
 {
+    if ((config) &&
+        fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     fullmag_fem_clear_global_error();
     if (handle == nullptr) {
         fullmag_fem_set_global_error(

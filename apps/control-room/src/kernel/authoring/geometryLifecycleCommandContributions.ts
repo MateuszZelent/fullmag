@@ -2,6 +2,8 @@ import { DEFAULT_WOODPILE } from "@/shared/domain/geometry/woodpile";
 
 import { ControlRoomApiError } from "../api/ControlRoomApi";
 import {
+  DATA_DOMAIN_META_PATH,
+  DATA_DOMAIN_TOPOLOGY_PATH,
   MESHING_BUILDS_PATH,
   MESHING_BUILDS_CURRENT_PATH,
   MESHING_BUILDS_LATEST_SUCCESSFUL_PATH,
@@ -739,6 +741,7 @@ function invalidateSharedDomainMeshResources(
   context: CommandContext,
   revision: string | number,
   commandId: string,
+  kind: ObservableMeshCommandKind,
 ): void {
   const completionToken = `mesh-completion:${commandId}:${revision}`;
   context.resources?.invalidate(MESHING_BUILDS_PATH, revision);
@@ -759,6 +762,12 @@ function invalidateSharedDomainMeshResources(
     MESHING_SHARED_DOMAIN_REALIZED_SIZE_FIELDS_PATH,
     revision,
   );
+  if (kind === "mesh_build") {
+    // The viewport also needs fresh bytes after a disconnected build.
+    // Scene and mesh revisions are not a common monotone sequence.
+    context.resources?.invalidate(DATA_DOMAIN_META_PATH, completionToken);
+    context.resources?.invalidate(DATA_DOMAIN_TOPOLOGY_PATH, completionToken);
+  }
   // Use an opaque token so MODEL_SCENE_PATH always refetches cleared mesh:dirty tags
   // even when scene_revision is numerically larger than mesh_revision.
   context.resources?.invalidate(MODEL_SCENE_PATH, completionToken);
@@ -936,7 +945,7 @@ async function observeMeshBuildOperation(
   if (terminal.status === "completed") {
     meshRevision = authoritativeMeshCommandRevision(terminal.detail);
     if (objectId) invalidateObjectMeshResources(context, objectId, meshRevision, commandId);
-    else invalidateSharedDomainMeshResources(context, meshRevision, commandId);
+    else invalidateSharedDomainMeshResources(context, meshRevision, commandId, operation.commandKind);
   } else if (terminal.detail) {
     invalidateMeshBuildStatus(context, terminal.detail.seq);
   }

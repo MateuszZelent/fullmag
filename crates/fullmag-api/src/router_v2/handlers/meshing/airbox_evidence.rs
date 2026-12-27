@@ -138,6 +138,7 @@ mod tests {
 
     fn mesh() -> FemMeshPayload {
         FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "airbox-evidence".into(),
             mesh_id: "airbox-evidence:1".into(),
             nodes: vec![[0.0; 3]; 5],

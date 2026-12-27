@@ -5204,6 +5204,7 @@ mod tests {
             global_ordinals: (0..13).collect(),
         };
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "fem-m21-v3-tapered".to_string(),
             nodes,
             cells,
@@ -5985,6 +5986,7 @@ mod tests {
             global_ordinals: (0..10).collect(),
         };
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "fem-m22c-split".to_string(),
             nodes,
             cells,

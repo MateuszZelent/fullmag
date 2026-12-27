@@ -123,6 +123,8 @@ export interface Export3DVtkVolumeCells {
   cellNodes: Export3DIndexArray;
   cellOffsets?: Export3DIndexArray | null;
   cellTypes?: Export3DIndexArray | null;
+  /** Parent markers in cell order, including for VTK_QUADRATIC_TETRA (24). */
+  cellMarkers?: Uint32Array;
   cellCount?: number;
 }
 
@@ -174,7 +176,10 @@ export interface Export3DFemMeshTargetInput extends Export3DTargetBase {
   surfaceIndices?: Export3DIndexArray | null;
   normals?: Export3DNumericArray | null;
   volumeCells?: Export3DVtkVolumeCells | null;
+  /** Global FMVP ordinals for the original vertices only. */
   nodeIndices?: Export3DIndexArray | null;
+  /** Local endpoint pairs for the extra geometry points, in appended point order. */
+  geometryEdgeVertices?: Uint32Array;
 }
 
 export interface Export3DSurfaceGeometryTargetInput extends Export3DTargetBase {

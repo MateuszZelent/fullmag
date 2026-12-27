@@ -190,6 +190,50 @@ pub(crate) fn diff_scenes_to_patch_ops(
         }
     }
 
+    let before = base.study.fem_geometry_order;
+    let after = target.study.fem_geometry_order;
+    if before != after {
+        // Shared parameter names are ambiguous. Only use geometry-specific bindings.
+        let field_path = resolve_bound_field_path_candidates(
+            known_bindings,
+            "base",
+            None,
+            &[
+                "fem_geometry_order",
+                "study.fem_geometry_order",
+            ],
+        );
+        let mut order_bindings = known_bindings
+            .iter()
+            .filter(|b| b.scope == "base" && b.entity_id.is_none() && b.field_path == field_path)
+            .peekable();
+        let bound = order_bindings.peek().is_some();
+        // A pre-metadata keyword binding can cover the entire argument list. Never
+        // let UpdateValue treat that as a missing kwarg and append a second setting.
+        let scalar_spans = order_bindings.all(|b| b.value_span.end < b.span.end);
+        match (before, after, bound) {
+            (Some(_), Some(order), true) if scalar_spans => {
+                ops.push(ScenePatchOp::UpdateValue {
+                    scope: "base".into(),
+                    entity_id: None,
+                    field_path,
+                    value: json!(order),
+                    const_strategy,
+                    force_override,
+                });
+            }
+            (None, Some(order), false) => ops.push(ScenePatchOp::InsertEntity {
+                domain: "runtime_solver".into(),
+                payload: json!({"include_study_header": false, "fem_geometry_order": order}),
+            }),
+            _ => unmapped_diffs.push(unmapped_scene_diff(
+                None,
+                "study.fem_geometry_order",
+                "Cannot safely match the FEM geometry order to the applied script. Edit or reapply the script.",
+            )),
+        }
+    }
+
     // Index materials by id for object material diffing and residual audit.
     let base_materials: BTreeMap<&str, Value> = base
         .materials
@@ -552,6 +596,7 @@ fn collect_residual_scene_diffs(
                 key,
                 "requested_backend" | "requested_device" | "requested_precision"
                     | "fem_magnetization_order"
+                    | "fem_geometry_order"
             ) {
                 continue;
             }

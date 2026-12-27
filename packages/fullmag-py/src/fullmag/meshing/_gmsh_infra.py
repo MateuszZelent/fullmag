@@ -117,6 +117,10 @@ def _scale_mesh_nodes(mesh: MeshData, scale_xyz: NDArray[np.float64]) -> MeshDat
         )
     scaled = MeshData(
         nodes=np.asarray(mesh.nodes, dtype=np.float64) * scale_xyz.reshape(1, 3),
+        quadratic_geometry=(
+            mesh.quadratic_geometry.transformed(scale=scale_xyz)
+            if mesh.quadratic_geometry is not None else None
+        ),
         vertex_identity=mesh.vertex_identity,
         cell_types=mesh.cell_types,
         cell_offsets=mesh.cell_offsets,

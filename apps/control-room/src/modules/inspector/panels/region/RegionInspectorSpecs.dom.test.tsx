@@ -1001,7 +1001,7 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
     expect(mounted.host.textContent).toContain("Maximum element size");
     expect(mounted.host.textContent).toContain("Minimum element size");
     expect(mounted.host.textContent).toContain("Transition distance");
-    expect(mounted.host.textContent).toContain("Geometry order");
+    expect(mounted.host.textContent).toContain("Connectivity order");
     expect(mounted.host.textContent).not.toContain("Overlap conflict resolution");
   });
 
@@ -1559,7 +1559,7 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
     );
   });
 
-  it("blocks setting a higher geometry order on a linear FEM region", () => {
+  it("separates fixed region connectivity from the geometry choice in Study", () => {
     mocks.activeLane = { lane: "fem" };
     const region = mocks.sceneData.objects[0]!.regions[0]!;
     region.mesh_policy = { ...(region.mesh_policy as object), order: 1 };
@@ -1573,7 +1573,8 @@ describe("RegionInspectorSpecs & Constraints/Extensions (Task 16 + Wave 4 Slice 
     };
     mounted = mountWave4TestElement(<ObjectRegionMeshInspectorPanel selection={meshSel} />);
     const row = findElement(mounted.host, (el) => el.getAttribute("data-row") === "order");
-    expect(row?.textContent).toContain("Geometry order");
+    expect(row?.textContent).toContain("Connectivity order");
+    expect(row?.textContent).toContain("Study → Execution");
     const input = findElement(row!, (el) => el.tagName === "INPUT");
     expect(input?.hasAttribute("disabled")).toBe(true);
     expect(mocks.patchObjectRegion).not.toHaveBeenCalled();
