@@ -668,6 +668,58 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         }
     };
 
+    // Spatial energy densities live on the scalar carrier. Always use the
+    // full observed state, including the IEC quadrature, at the same clock
+    // as the other fields. Mechanical totals have a separate schedule.
+    let record_magnetic_fields = |
+        states: &[ExchangeLlgState],
+        obs: &StateObservables,
+        step: u64,
+        time: f64,
+        dt: f64,
+        schedules: &mut [crate::schedules::OutputSchedule],
+        artifacts: &mut ArtifactRecorder,
+        terminal: bool,
+    | -> Result<(), RunError> {
+        if !terminal && !schedules.iter().any(|s| matches!(s.name.as_str(), "eden_ex" | "eden_total")) {
+            return record_due_fields_on_clock(obs, step, time, dt, schedules, artifacts, output_clock);
+        }
+        for schedule in schedules {
+            let due = if terminal {
+                schedule.last_sampled_time != Some(time)
+            } else {
+                output_clock.output_due(schedule, time)
+            };
+            if !due {
+                continue;
+            }
+            let name = match schedule.name.as_str() {
+                "eden_ex" => "eden_ex",
+                "eden_total" => "eden_total",
+                _ => {
+                    if terminal {
+                        // This local schedule will not be resumed after finalization.
+                        schedule.next_time = time;
+                    }
+                    record_due_fields_on_clock(
+                        obs, step, time, dt, std::slice::from_mut(schedule), artifacts, output_clock,
+                    )?;
+                    continue;
+                }
+            };
+            let mut fields = build_multilayer_scalar_fields(plan, &contexts, states, obs, &[name])?;
+            let values = fields.remove(name).ok_or_else(|| RunError {
+                message: format!("missing multilayer scalar field '{name}'"),
+            })?;
+            artifacts.record_field_snapshot(FieldSnapshot::spatial_scalar(name, step, time, dt, values))?;
+            if !terminal {
+                output_clock.advance_outputs(std::slice::from_mut(schedule), time);
+            }
+            schedule.last_sampled_time = Some(time);
+        }
+        Ok(())
+    };
+
     let record_ml_mech_fields = |mech: &mut Option<(
         FdmCpuElastodynamicsEngine,
         StaggeredMechanicalState,
@@ -832,14 +884,15 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
             output_clock.advance_outputs(&mut scalar_schedules, current_time(&states));
         }
     }
-    record_due_fields_on_clock(
+    record_magnetic_fields(
+        &states,
         &initial_observables,
         step_count,
         current_time(&states),
         0.0,
         &mut field_schedules,
         &mut artifacts,
-        output_clock,
+        false,
     )?;
     record_ml_mech_fields(
         &mut mech_coupled,
@@ -953,14 +1006,15 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 output_clock.advance_outputs(&mut scalar_schedules, latest_stats.time);
             }
 
-            record_due_fields_on_clock(
+            record_magnetic_fields(
+                &states,
                 &observables,
                 latest_stats.step,
                 latest_stats.time,
                 latest_stats.dt,
                 &mut field_schedules,
                 &mut artifacts,
-                output_clock,
+                false,
             )?;
             record_ml_mech_fields(
                 &mut mech_coupled,
@@ -1157,14 +1211,15 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
                 steps.push(stats);
                 output_clock.advance_outputs(&mut scalar_schedules, time);
             }
-            record_due_fields_on_clock(
+            record_magnetic_fields(
+                &states,
                 &observables,
                 step_count,
                 time,
                 0.0,
                 &mut field_schedules,
                 &mut artifacts,
-                output_clock,
+                false,
             )?;
             record_ml_mech_fields(
                 &mut mech_coupled,
@@ -1233,28 +1288,16 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         artifacts.record_scalar(&final_stats)?;
         steps.push(final_stats.clone());
     }
-    for schedule in &mut field_schedules {
-        if schedule.last_sampled_time == Some(final_stats.time) {
-            continue;
-        }
-        let values = select_state_observable_field(
-            &final_observables,
-            &schedule.name,
-            !final_observables.oersted_field.is_empty(),
-        )?;
-        artifacts.record_field_snapshot(FieldSnapshot {
-            name: schedule.name.clone(),
-            step: final_stats.step,
-            time: final_stats.time,
-            solver_dt: final_stats.dt,
-            component_count: 3,
-            component_order: "xyz".into(),
-            location: "sample".into(),
-            scope: "full".into(),
-            revision: (final_stats.step as u64).saturating_add(1),
-            values: FieldSnapshot::flatten_vec3(values),
-        })?;
-    }
+    record_magnetic_fields(
+        &states,
+        &final_observables,
+        final_stats.step,
+        final_stats.time,
+        final_stats.dt,
+        &mut field_schedules,
+        &mut artifacts,
+        true,
+    )?;
     record_ml_mech_fields(
         &mut mech_coupled,
         &states,
@@ -2959,6 +3002,27 @@ fn coupled_multilayer_total_density(
     Ok(densities.into_iter().flatten().collect())
 }
 
+/// Distribute each IEC face energy equally to its two native cells.
+/// The interface visitor already applies the half-pair factor in joules.
+pub(crate) fn interlayer_energy_density(
+    views: &[fullmag_engine::multilayer_mtj::MtjLayerView<'_>],
+    couplings: &[fullmag_ir::ResolvedFdmInterlayerCouplingIR],
+) -> Vec<Vec<f64>> {
+    let mut density: Vec<_> = views.iter()
+        .map(|view| vec![0.0; view.magnetization.len()]).collect();
+    if !couplings.is_empty() {
+        fullmag_engine::multilayer_mtj::visit_multilayer_mtj_face_energies(
+            views, couplings, &[], &[], None,
+            |layer, cell, joules| density[layer][cell] += joules / views[layer].cell_volume_m3,
+        );
+    }
+    density
+}
+
+#[cfg(test)]
+#[path = "multilayer_iec_density_tests.rs"]
+mod multilayer_iec_density_tests;
+
 fn build_multilayer_scalar_fields(
     plan: &FdmMultilayerPlanIR,
     contexts: &[LayerContext],
@@ -3128,6 +3192,18 @@ fn build_multilayer_scalar_fields(
                 .extend((0..count).map(|index| context.problem.alpha_at(index)));
         }
         offset += count;
+    }
+    if (need_total || fields.contains_key("eden_ex")) && !plan.interlayer_couplings.is_empty() {
+        let magnetizations: Vec<_> = states.iter().map(ExchangeLlgState::magnetization).collect();
+        let views = build_mtj_layer_views(contexts, &magnetizations);
+        let density = interlayer_energy_density(&views, &plan.interlayer_couplings);
+        for name in ["eden_ex", "eden_total"] {
+            if let Some(values) = fields.get_mut(name) {
+                for (value, interface) in values.iter_mut().zip(density.iter().flatten()) {
+                    *value += interface;
+                }
+            }
+        }
     }
     Ok(fields)
 }

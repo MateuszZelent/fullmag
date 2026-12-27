@@ -178,7 +178,10 @@ fn visit_mtj_interfaces(
             }
             let ml = lower_view.magnetization[cl];
             let mu = upper_view.magnetization[cu];
-            let m_dot = dot3(ml, mu);
+            // Match the CUDA IEC dot product and single rounding of the
+            // derivative. Near J1 + 2 J2 c = 0 the residual can be one ulp
+            // of J1, so a rounded product before the sum is not equivalent.
+            let m_dot = ml[2].mul_add(mu[2], ml[1].mul_add(mu[1], ml[0] * mu[0]));
             let face_energy = -area * (j1 * m_dot + j2 * m_dot * m_dot);
             add_energy(li, cl, 0.5 * face_energy);
             add_energy(ui, cu, 0.5 * face_energy);
@@ -187,7 +190,7 @@ fn visit_mtj_interfaces(
             };
             pair_energy += face_energy;
 
-            let d_coeff = area * (j1 + 2.0 * j2 * m_dot);
+            let d_coeff = area * (2.0 * j2).mul_add(m_dot, j1);
             let scale_l = d_coeff / (MU0 * ms_l * lower_view.cell_volume_m3);
             let scale_u = d_coeff / (MU0 * ms_u * upper_view.cell_volume_m3);
 
@@ -331,6 +334,44 @@ mod tests {
             "normal_unit": normal_unit,
         }))
         .expect("valid ResolvedFdmInterfacialAnisotropyIR test fixture")
+    }
+
+    #[test]
+    fn mtj_multilayer_energy_gradient_adjacent_to_iec_cancellation() {
+        let j = 0.2e-3;
+        let area = 1e-16;
+        let ms = 1e6;
+        let thickness = 4e-9;
+        let pair = ResolvedFdmInterlayerCouplingIR {
+            coupling_id: "canted".into(),
+            lower_layer_index: 0,
+            upper_layer_index: 1,
+            lower_cell_ids: vec![0],
+            upper_cell_ids: vec![0],
+            face_areas_m2: vec![area],
+            j1_j_per_m2: j,
+            j2_j_per_m2: -j,
+            local_samples: vec![],
+            spacer: None,
+        };
+        let half = 0.5_f64;
+        for c in [f64::from_bits(half.to_bits() - 1), half, f64::from_bits(half.to_bits() + 1)] {
+            let spins = [[[1.0, 0.0, 0.0]], [[c, (1.0 - c * c).sqrt(), 0.0]]];
+            let layers = spins.each_ref().map(|m| MtjLayerView {
+                magnetization: m,
+                active_mask: None,
+                ms_scalar: ms,
+                ms_field: None,
+                cell_volume_m3: area * thickness,
+            });
+            let fields = accumulate_multilayer_mtj_fields_and_energies(
+                &layers, std::slice::from_ref(&pair), &[], &[],
+            ).fields;
+            // Independent factorization. Subtracting these adjacent binary64
+            // cosines is exact, including the zero at the canted minimum.
+            let expected = -2.0 * j * (c - half) / (MU0 * ms * thickness);
+            assert!((fields[1][0][0] - expected).abs() <= 4.0 * f64::EPSILON * expected.abs());
+        }
     }
 
     #[test]

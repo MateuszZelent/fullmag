@@ -25,6 +25,7 @@ struct Errors {
     torque: f64,
     recovered: f64,
     constant: f64,
+    runs: Vec<Value>,
 }
 
 #[path = "material.rs"]
@@ -71,14 +72,14 @@ fn table_sample(
     device: &str,
     theta: f64,
     point: Point,
-) -> fullmag_runner::StepStats {
+) -> (fullmag_runner::StepStats, Value) {
     p.magnets[0].initial_magnetization = Some(InitialMagnetizationIR::Uniform {
         value: [1., 0., 0.],
     });
     p.magnets[1].initial_magnetization = Some(InitialMagnetizationIR::Uniform {
         value: [theta.cos(), theta.sin(), 0.],
     });
-    super::run_sample(p, fem, device, Some((point.j1, point.j2)))
+    super::recorded_sample(p, fem, device, Some((point.j1, point.j2)))
 }
 
 fn check_error(label: &str, actual: f64, expected: f64, scale: f64) -> f64 {
@@ -104,7 +105,8 @@ fn measure(
     let control = make(point.d, T1, T2, true);
     let mut energies = [0.; 3];
     for (i, theta) in [0., PI / 3., PI / 2., PI].into_iter().enumerate() {
-        let s = table_sample(p.clone(), fem, device, theta, point);
+        let (s, record) = table_sample(p.clone(), fem, device, theta, point);
+        errors.runs.push(record);
         let off = super::sample(
             control.clone(),
             fem,
@@ -117,6 +119,12 @@ fn measure(
         let c = theta.cos();
         let density = (s.e_total - off.e_total) / AREA;
         let expected = -point.j1 * c - point.j2 * c * c;
+        check_error(
+            "IEC in exchange energy",
+            (s.e_ex - off.e_ex) / AREA,
+            expected,
+            1e-3,
+        );
         errors.energy = errors
             .energy
             .max(check_error("C energy", density, expected, 1e-3));
@@ -258,8 +266,8 @@ pub fn suite(make: fn(f64, f64, f64, bool) -> ProblemIR, fem: bool, device: &str
     updated.couplings[0].parameters = table_problem(make, changed_point.d, &changed).couplings[0]
         .parameters
         .clone();
-    let before = table_sample(original, fem, device, PI / 3., original_point);
-    let after = table_sample(updated, fem, device, PI / 3., changed_point);
+    let (before, _) = table_sample(original, fem, device, PI / 3., original_point);
+    let (after, _) = table_sample(updated, fem, device, PI / 3., changed_point);
     let delta = (after.e_total - before.e_total) / AREA;
     let c = (PI / 3.).cos();
     check_error(

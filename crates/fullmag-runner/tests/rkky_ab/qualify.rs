@@ -57,7 +57,16 @@ fn prepare(mut p: ProblemIR, fem: bool, device: &str) -> ProblemIR {
     let sampling = SamplingIR {
         table_autosave: None,
         stage_autosave: None,
-        outputs: vec![],
+        // An explicit FDM observation forces the native transfer counters
+        // to attest to an actual full state, including the initial sample.
+        outputs: if fem {
+            Vec::new()
+        } else {
+            vec![OutputIR::Field {
+                name: "m".into(),
+                every_seconds: 1e-14,
+            }]
+        },
     };
     p.study = if fem {
         StudyIR::Relaxation {
@@ -95,6 +104,38 @@ fn run_sample(
     device: &str,
     expected: Option<(f64, f64)>,
 ) -> fullmag_runner::StepStats {
+    recorded_sample(p, fem, device, expected).0
+}
+
+// Values come from the finished run, never from the requested backend.
+// Retain the native counters needed to audit host/device routing offline.
+fn execution_record(prov: &serde_json::Value, coupling: &str) -> serde_json::Value {
+    use serde_json::json;
+    // Keep the entire receipt. Multilayer CUDA supplies transfer telemetry.
+    // FEM minimizers nest native counters under "accounting".
+    let gpu = [
+        &prov["fdm_multilayer_transfer_telemetry"],
+        &prov["fem_gpu_execution_receipt"],
+        &prov["fem_gpu_minimizer_execution_receipt"],
+    ]
+    .into_iter()
+    .find(|r| r.is_object());
+    let table = &prov["iec_tables"][coupling]["table"];
+    json!({
+        "engine":prov["execution_engine"], "precision":prov["precision"],
+        "fallback": !prov["resolved_fallback"].is_null() || prov["lossy_fallback_used"] == true,
+        "used_gpu":gpu.is_some(), "gpu_execution_receipt":gpu,
+        "law_sha256":table["law_sha256"],"series_id":table["series_id"],
+        "j1": table["j1_j_per_m2"], "j2":table["j2_j_per_m2"],
+    })
+}
+
+fn recorded_sample(
+    p: ProblemIR,
+    fem: bool,
+    device: &str,
+    expected: Option<(f64, f64)>,
+) -> (fullmag_runner::StepStats, serde_json::Value) {
     let p = prepare(p, fem, device);
     if let Some((j1, j2)) = expected {
         let plan = fullmag_plan::plan(&p).expect("table IEC planning");
@@ -165,6 +206,13 @@ fn run_sample(
         assert_eq!(volume["material"], "Ru");
         assert!(volume.get("table").is_none());
         assert_eq!(volume["spatial"]["version"], "ru_thickness_map.v1");
+    } else if matches!(&p.couplings[0].parameters,
+        CouplingParametersIR::InterlayerExchange {binding: Some(binding), ..}
+        if binding.spacer.is_some())
+    {
+        let volume = &prov["iec_tables"][&p.couplings[0].coupling_id];
+        assert_eq!(volume["material"], "Ru");
+        assert!(volume["table"].is_null() && volume["spatial"].is_null());
     } else {
         assert!(prov.get("iec_tables").is_none());
     }
@@ -180,9 +228,10 @@ fn run_sample(
         prov.get("resolved_fallback").is_none_or(|v| v.is_null()),
         "{prov}"
     );
-    initial
+    let stats = initial
         .or_else(|| r.steps.iter().find(|s| s.step == 0).cloned())
-        .expect("unrelaxed physical step")
+        .expect("unrelaxed physical step");
+    (stats, execution_record(prov, &p.couplings[0].coupling_id))
 }
 
 fn close(label: &str, actual: f64, expected: f64, scale: f64, tol: f64) {

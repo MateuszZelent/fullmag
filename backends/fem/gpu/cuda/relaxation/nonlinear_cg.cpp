@@ -20,6 +20,7 @@
 #include "gpu/cuda/relaxation/bb_exchange_mass.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/interactions/mtj/interlayer_exchange_kernels.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/runtime/nvtx_ranges.hpp"
 
@@ -169,6 +170,7 @@ uint64_t ncg_solver_signature(const Context &ctx) noexcept
 uint64_t ncg_configuration_signature(const Context &ctx) noexcept
 {
     uint64_t signature = 0x94d049bb133111ebULL;
+    signature = mix_signature(signature, gpu_mtj_interfaces_signature(ctx));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.demag.enabled));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.demag.realization));
     signature = mix_signature(
@@ -732,10 +734,12 @@ bool gpu_relax_compute_effective_field_energy_gradient_and_direction(
                 stream,
                 "cudaMemcpyAsync GPU nonlinear-CG packed current metrics device->host",
                 packed_scalars.data(),
-                kGpuFinalScalarSlots + kNcgCurrentScalarTailCount,
+                gpu_mtj_any_variational_active(ctx)
+                    ? FEM_GPU_SCALAR_RESULT_SLOTS
+                    : kGpuFinalScalarSlots + kNcgCurrentScalarTailCount,
                 reason) ||
             !gpu_unpack_direct_energy_snapshot(
-                ctx, packed_scalars.data(), energy_snapshot, reason)) {
+                ctx, packed_scalars, energy_snapshot, reason)) {
             return false;
         }
         std::copy_n(
@@ -1612,6 +1616,9 @@ int gpu_relax_nonlinear_cg_step(
     if (!gpu_relax_ncg_preflight(ctx, reason)) {
         error = reason;
         return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
+    if (!gpu_check_variational_relaxation(ctx, "GPU nonlinear-CG", error)) {
+        return FULLMAG_FEM_ERR_INVALID;
     }
 
     auto &gpu = ctx.gpu_state.device;

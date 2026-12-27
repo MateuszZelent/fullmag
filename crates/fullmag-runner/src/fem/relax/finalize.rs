@@ -1155,7 +1155,16 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
             continue;
         }
         let copy_start = std::time::Instant::now();
-        if engine == FemEngine::CpuNative
+        if let Some(snapshot) = super::snapshots::energy_snapshot(
+            backend, node_count, &schedule.name, &final_stats,
+        )? {
+            if copy_diagnostic {
+                diagnostic_field_snapshots.push(snapshot.clone());
+            }
+            if enqueue_payload {
+                artifacts.record_field_sample(snapshot, targets)?;
+            }
+        } else if engine == FemEngine::CpuNative
             && super::snapshots::is_antenna_field_snapshot(&schedule.name)
         {
             if enqueue_payload {

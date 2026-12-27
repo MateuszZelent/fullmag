@@ -132,15 +132,31 @@ fn attach_b1_swept_prism_v3_mesh_with_z(ir: &mut ProblemIR, z_planes: [f64; 4]) 
 }
 
 fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32) {
-    assert!(subdivisions > 0);
+    attach_layered_mesh(ir, z_planes, subdivisions, 1);
+}
+
+fn rkky_refine(p: &mut ProblemIR, t: f64, gap: f64, nz: u32) {
+    attach_layered_mesh(p, [0., t, t + gap, 2. * t + gap], 1, nz);
+}
+
+fn attach_layered_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32, nz: u32) {
+    assert!(subdivisions > 0 && nz > 0);
     let xy = [-5.0e-9_f64, 0.0, 5.0e-9];
-    let top = subdivisions + 1;
+    let top = subdivisions + nz;
+    let end_plane = top + nz;
+    let fm_prisms = 8 * u64::from(nz);
+    let fm_nodes = 9 * (nz + 1);
     let spacer_prisms = 8 * u64::from(subdivisions);
     let mut nodes = Vec::with_capacity((top as usize + 2) * 9);
     let [bottom, lo, hi, end] = z_planes;
     let interior = (1..subdivisions)
         .map(|i| lo + (hi - lo) * f64::from(i) / f64::from(subdivisions));
-    for z in [bottom, lo].into_iter().chain(interior).chain([hi, end]) {
+    let planes = |a: f64, b: f64| (0..=nz).map(|i| {
+        if i == nz { b } else { a + (b - a) * f64::from(i) / f64::from(nz) }
+    }).collect::<Vec<_>>();
+    let lower = planes(bottom, lo);
+    let upper = planes(hi, end);
+    for z in lower.iter().copied().chain(interior).chain(upper.iter().copied()) {
         for &y in &xy {
             for &x in &xy {
                 nodes.push([x, y, z]);
@@ -167,10 +183,10 @@ fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32)
     let mut cell_parts = Vec::with_capacity(24);
     let mut element_markers = Vec::with_capacity(24);
 
-    for slab_idx in 0..=top {
-        let (marker, part) = if slab_idx == 0 {
+    for slab_idx in 0..end_plane {
+        let (marker, part) = if slab_idx < nz {
             (1u32, FemCellMeshPartIR::Magnetic)
-        } else if slab_idx == top {
+        } else if slab_idx >= top {
             (2u32, FemCellMeshPartIR::Magnetic)
         } else {
             (0u32, FemCellMeshPartIR::TransitionAir)
@@ -203,9 +219,9 @@ fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32)
 
     let tri_planes = [
         (0u32, 101u32, FemFacetRoleIR::MaterialInterface),
-        (1u32, 102u32, FemFacetRoleIR::MaterialInterface),
+        (nz, 102u32, FemFacetRoleIR::MaterialInterface),
         (top, 103u32, FemFacetRoleIR::MaterialInterface),
-        (top + 1, 104u32, FemFacetRoleIR::MaterialInterface),
+        (end_plane, 104u32, FemFacetRoleIR::MaterialInterface),
     ];
     for (plane_idx, bmarker, role) in tri_planes {
         let off = plane_idx * 9;
@@ -234,7 +250,7 @@ fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32)
         (6, 3),
         (3, 0),
     ];
-    for slab_idx in 0..=top {
+    for slab_idx in 0..end_plane {
         let b0 = slab_idx * 9;
         let b1 = (slab_idx + 1) * 9;
         for &(u, v) in &perim_edges {
@@ -303,12 +319,12 @@ fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32)
     let sjmin = all_scaled.iter().copied().min_by(f64::total_cmp).unwrap();
     let sjp05 = p05_sorted(all_scaled);
 
-    let nodes_pl: BTreeSet<u32> = (0..18).collect();
-    let nodes_rl: BTreeSet<u32> = (top * 9..top * 9 + 18).collect();
+    let nodes_pl: BTreeSet<u32> = (0..fm_nodes).collect();
+    let nodes_rl: BTreeSet<u32> = (top * 9..top * 9 + fm_nodes).collect();
     let nod_pl = mixed_v3_node_order_digest(&nodes_pl);
     let nod_rl = mixed_v3_node_order_digest(&nodes_rl);
-    let eod_pl = mixed_v3_element_order_digest(&(0..8u64).collect::<Vec<_>>());
-    let eod_rl = mixed_v3_element_order_digest(&(8 + spacer_prisms..16 + spacer_prisms).collect::<Vec<_>>());
+    let eod_pl = mixed_v3_element_order_digest(&(0..fm_prisms).collect::<Vec<_>>());
+    let eod_rl = mixed_v3_element_order_digest(&(fm_prisms + spacer_prisms..2 * fm_prisms + spacer_prisms).collect::<Vec<_>>());
 
     let tri_at = |ord: usize| -> [u32; 3] {
         let s = mesh.facets.item_nodes(ord).unwrap();
@@ -451,18 +467,18 @@ fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32)
                 geometry_kind: "box".to_string(),
                 frustum_radii_m: None,
                 material_basis: "body_owned_p1".to_string(),
-                cell_family_counts: BTreeMap::from([("prism6".to_string(), 8)]),
-                node_count: 18,
-                element_count: 8,
+                cell_family_counts: BTreeMap::from([("prism6".to_string(), fm_prisms)]),
+                node_count: u64::from(fm_nodes),
+                element_count: fm_prisms,
                 volume_m3: v_pl,
                 node_order_digest: nod_pl.clone(),
                 element_order_digest: eod_pl.clone(),
                 exact_sweep: Some(ExactSweepEvidenceV3IR {
                     sweep_direction_requested: "z".to_string(),
                     sweep_direction_resolved: "z".to_string(),
-                    requested_layer_count: 1,
-                    realized_layer_count: 1,
-                    magnetic_plane_coordinates_m: vec![z_planes[0], z_planes[1]],
+                    requested_layer_count: nz,
+                    realized_layer_count: nz,
+                    magnetic_plane_coordinates_m: lower,
                     plane_tolerance_m: 1.0e-12,
                     topology_fingerprint_version: "v3".to_string(),
                     topology_fingerprint: topo.clone(),
@@ -476,18 +492,18 @@ fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32)
                 geometry_kind: "box".to_string(),
                 frustum_radii_m: None,
                 material_basis: "body_owned_p1".to_string(),
-                cell_family_counts: BTreeMap::from([("prism6".to_string(), 8)]),
-                node_count: 18,
-                element_count: 8,
+                cell_family_counts: BTreeMap::from([("prism6".to_string(), fm_prisms)]),
+                node_count: u64::from(fm_nodes),
+                element_count: fm_prisms,
                 volume_m3: v_rl,
                 node_order_digest: nod_rl.clone(),
                 element_order_digest: eod_rl.clone(),
                 exact_sweep: Some(ExactSweepEvidenceV3IR {
                     sweep_direction_requested: "z".to_string(),
                     sweep_direction_resolved: "z".to_string(),
-                    requested_layer_count: 1,
-                    realized_layer_count: 1,
-                    magnetic_plane_coordinates_m: vec![z_planes[2], z_planes[3]],
+                    requested_layer_count: nz,
+                    realized_layer_count: nz,
+                    magnetic_plane_coordinates_m: upper,
                     plane_tolerance_m: 1.0e-12,
                     topology_fingerprint_version: "v3".to_string(),
                     topology_fingerprint: topo.clone(),
@@ -572,15 +588,15 @@ fn attach_spacer_mesh(ir: &mut ProblemIR, z_planes: [f64; 4], subdivisions: u32)
         effective_gmsh_thread_count: 1,
         cell_family_counts_by_marker: BTreeMap::from([
             ("0".to_string(), BTreeMap::from([("prism6".to_string(), spacer_prisms)])),
-            ("1".to_string(), BTreeMap::from([("prism6".to_string(), 8)])),
-            ("2".to_string(), BTreeMap::from([("prism6".to_string(), 8)])),
+            ("1".to_string(), BTreeMap::from([("prism6".to_string(), fm_prisms)])),
+            ("2".to_string(), BTreeMap::from([("prism6".to_string(), fm_prisms)])),
         ]),
         cell_family_counts_by_part: BTreeMap::from([
-            ("magnetic".to_string(), BTreeMap::from([("prism6".to_string(), 16)])),
+            ("magnetic".to_string(), BTreeMap::from([("prism6".to_string(), 2 * fm_prisms)])),
             ("transition_air".to_string(), BTreeMap::from([("prism6".to_string(), spacer_prisms)])),
         ]),
         facet_family_counts_by_role_marker: BTreeMap::from([
-            ("exterior:2".to_string(), BTreeMap::from([("quad4".to_string(), 16 + spacer_prisms)])),
+            ("exterior:2".to_string(), BTreeMap::from([("quad4".to_string(), 2 * fm_prisms + spacer_prisms)])),
             ("material_interface:101".to_string(), BTreeMap::from([("tri3".to_string(), 8)])),
             ("material_interface:102".to_string(), BTreeMap::from([("tri3".to_string(), 8)])),
             ("material_interface:103".to_string(), BTreeMap::from([("tri3".to_string(), 8)])),
@@ -916,6 +932,8 @@ fn interpolate_crossing_mt(
 #[test]
 fn fem_b1_saf_v3_hysteresis_matches_fdm_multilayer_within_2_percent() {
     if !is_native_fem_cpu_available() {
+        assert_ne!(std::env::var("FULLMAG_REQUIRE_CUDA_TESTS").as_deref(), Ok("1"),
+                   "required FEM parity test needs the native CPU reference");
         eprintln!("skipping FEM B1 CPU test: native FEM CPU stack unavailable in this build");
         return;
     }
@@ -1169,6 +1187,8 @@ fn fem_b1_saf_cpu_vcma_and_fail_closed_gates() {
     );
 
     if !is_native_fem_cpu_available() {
+        assert_ne!(std::env::var("FULLMAG_REQUIRE_CUDA_TESTS").as_deref(), Ok("1"),
+                   "required FEM parity test needs the native CPU reference");
         return;
     }
 

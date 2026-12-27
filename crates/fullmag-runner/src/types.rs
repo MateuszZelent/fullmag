@@ -5746,6 +5746,27 @@ pub(crate) struct FieldSnapshot {
 }
 
 impl FieldSnapshot {
+    pub(crate) fn spatial_scalar(
+        name: &str,
+        step: u64,
+        time: f64,
+        solver_dt: f64,
+        values: Vec<f64>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            step,
+            time,
+            solver_dt,
+            component_count: 1,
+            component_order: "scalar".into(),
+            location: "sample".into(),
+            scope: "full".into(),
+            revision: step.saturating_add(1),
+            values,
+        }
+    }
+
     pub(crate) fn component_major_values(values: &[f64], components: usize) -> impl Iterator<Item = f64> + '_ {
         let values = &values[..values.len() / components * components];
         (0..components).flat_map(move |axis| values.iter().skip(axis).step_by(components).copied())

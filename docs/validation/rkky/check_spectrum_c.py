@@ -96,7 +96,9 @@ st.stages.add_eigenmodes(
     if model == "table":
         assert prov["iec_tables"]["saf_ru_rkky"]["table"]["series_id"].startswith("belmeguenai-2007-")
     else:
-        assert "iec_tables" not in prov
+        volume = prov["iec_tables"]["saf_ru_rkky"]
+        assert volume["material"] == "Ru"
+        assert not volume.get("table") and not volume.get("spatial")
     diag = json.loads((spectrum.parent / "diagnostics/solver.v1.json").read_text())
     if device == "gpu":
         assert prov["execution_engine"] == "fem_eigen_native_gpu"

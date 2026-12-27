@@ -1240,7 +1240,54 @@ __global__ void ncg_update_preconditioned_direction_from_reduced_pr_plus_kernel(
     }
 }
 
+// The retraction direction is -g. Reduce its speed and inward radial
+// component independently, including projection roundoff at each free node.
+__global__ void pgbb_angle_maxima_kernel(
+    const double *mx, const double *my, const double *mz,
+    const double *gx, const double *gy, const double *gz,
+    const uint8_t *mask, double *maxima, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double speed_sq = 0.0;
+    double inward = 0.0;
+    if (i < n && active_node(mask, i)) {
+        const double norm_sq = mx[i]*mx[i] + my[i]*my[i] + mz[i]*mz[i];
+        const double inv = 1.0 / norm_sq;
+        speed_sq = (gx[i]*gx[i] + gy[i]*gy[i] + gz[i]*gz[i]) * inv;
+        inward = (mx[i]*gx[i] + my[i]*gy[i] + mz[i]*gz[i]) * inv;
+        if (!(norm_sq > 0.0) || !isfinite(norm_sq) ||
+            !isfinite(speed_sq) || !isfinite(inward)) {
+            speed_sq = CUDART_INF;
+        }
+        inward = inward > 0.0 ? inward : 0.0;
+    }
+    // All values are non-negative, so the bit patterns sort as unsigned integers.
+    for (int offset = 16; offset > 0; offset /= 2) {
+        speed_sq = fmax(speed_sq, __shfl_down_sync(0xffffffffu, speed_sq, offset));
+        inward = fmax(inward, __shfl_down_sync(0xffffffffu, inward, offset));
+    }
+    if ((threadIdx.x & 31) == 0) {
+        auto *bits = reinterpret_cast<unsigned long long *>(maxima);
+        atomicMax(bits, static_cast<unsigned long long>(__double_as_longlong(speed_sq)));
+        atomicMax(bits + 1, static_cast<unsigned long long>(__double_as_longlong(inward)));
+    }
+}
+
 } // namespace
+
+cudaError_t fullmag_cuda_relax_pgbb_angle_maxima(
+    const double *mx, const double *my, const double *mz,
+    const double *gx, const double *gy, const double *gz,
+    const uint8_t *mask, double *maxima, int n, cudaStream_t stream)
+{
+    const cudaError_t status = cudaMemsetAsync(maxima, 0, 2 * sizeof(double), stream);
+    if (status != cudaSuccess) {
+        return status;
+    }
+    pgbb_angle_maxima_kernel<<<(n + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        mx, my, mz, gx, gy, gz, mask, maxima, n);
+    return cudaPeekAtLastError();
+}
 
 void fullmag_cuda_relax_project_tangent_field(
     const double *mx, const double *my, const double *mz,

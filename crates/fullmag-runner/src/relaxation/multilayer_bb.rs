@@ -372,8 +372,8 @@ pub(crate) fn execute_multilayer_bb(
                 break;
             }
             return Err(failure(format!(
-                "multilayer PG-BB Armijo line search exhausted; accepted state restored; accepted_energy={:.17e} J; trial_energy={:.17e} J; lambda={:.17e} m/A; backtracks={backtracks}",
-                current.total_energy, last_trial_energy, trial_lambda,
+                "multilayer PG-BB Armijo line search exhausted; accepted state restored; accepted_energy={:.17e} J; trial_energy={:.17e} J; lambda={:.17e} m/A; backtracks={backtracks}; max_torque={:.8e} A/m",
+                current.total_energy, last_trial_energy, trial_lambda, stats.max_torque_Apm,
             )));
         };
         let mut next_gradient =

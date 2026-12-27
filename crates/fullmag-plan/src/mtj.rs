@@ -1655,6 +1655,29 @@ pub fn validate_mtj_problem_legality(
     }
 }
 
+// A physical IEC spacer is a conductor. The tunnel-only charge solvers
+// currently omit its volume, so admitting a connected pair changes resistance.
+fn physical_iec_endpoints(c: &fullmag_ir::CouplingIR) -> Option<(&str, &str)> {
+    if !c.enabled || c.kind != CouplingKindIR::InterlayerExchange {
+        return None;
+    }
+    let binding = match &c.parameters {
+        fullmag_ir::CouplingParametersIR::InterlayerExchange { binding, .. } => binding.as_ref()?,
+        fullmag_ir::CouplingParametersIR::InterlayerExchangeTable { binding, .. } => binding,
+        _ => return None,
+    };
+    binding.spacer.as_ref()?;
+    match (&c.source, &c.target) {
+        (CouplingEndpointIR::Surface { object: a, .. }, CouplingEndpointIR::Surface { object: b, .. }) =>
+            Some((a, b)),
+        _ => None,
+    }
+}
+
+fn unsupported_transport_spacer(id: &str, coupling: &str) -> String {
+    format!("{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: tunnel barrier '{id}' and physical IEC spacer on coupling '{coupling}' require a conductive spacer in the charge domain; the tunnel-only solver does not support metallic_ohmic spacers")
+}
+
 fn find_layer_index(layers: &[FdmLayerPlanIR], target: &str) -> Result<usize, String> {
     let mut matches = layers
         .iter()
@@ -2183,6 +2206,18 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                 sigma_scalar_spm,
                 sigma_cell_spm: None,
             });
+        }
+
+        // The FDM charge stack connects adjacent magnetic layers. A physical
+        // spacer between such layers must not be silently collapsed.
+        for coupling in &problem.couplings {
+            let Some((a, b)) = physical_iec_endpoints(coupling) else { continue };
+            let (Ok(ai), Ok(bi)) = (find_layer_index(layers, a), find_layer_index(layers, b)) else { continue };
+            if mag_to_charge[ai].abs_diff(mag_to_charge[bi]) == 1 {
+                return Err(PlanError { reasons: vec![unsupported_transport_spacer(
+                    &enabled_barriers[0].id, &coupling.coupling_id,
+                )] });
+            }
         }
 
         let has_interface_cpp_module = problem.spin_torque_modules.iter().any(|module| {
@@ -3522,6 +3557,21 @@ pub fn resolve_fem_mtj_tunnel_transport(
         });
     };
 
+    // FEM tunnel transport currently assigns conductivity only to the two
+    // electrode markers. Ignore independent IEC objects outside that domain.
+    for coupling in &problem.couplings {
+        let Some((a, b)) = physical_iec_endpoints(coupling) else { continue };
+        let (Some(a), Some(b)) = (
+            resolve_v3_object_id(problem, cert, a),
+            resolve_v3_object_id(problem, cert, b),
+        ) else { continue };
+        if a == src_obj || a == dst_obj || b == src_obj || b == dst_obj {
+            return Err(PlanError { reasons: vec![unsupported_transport_spacer(
+                &tb.id, &coupling.coupling_id,
+            )] });
+        }
+    }
+
     let (marker, flipped) =
         resolve_v3_pair_interface(cert, src_obj, dst_obj, src_sel, "auto", &tb.id)
             .map_err(|err| PlanError { reasons: vec![err] })?;
@@ -4420,7 +4470,7 @@ mod tests {
             .any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)));
     }
 
-    fn mtj_m12_three_layer_problem() -> ProblemIR {
+    pub(super) fn mtj_m12_three_layer_problem() -> ProblemIR {
         let mut ir = saf_two_layer_problem();
         ir.regions.push(RegionIR {
             name: "fl_reg".to_string(),
@@ -5606,7 +5656,7 @@ mod tests {
         );
     }
 
-    fn fem_m22a_split_pair_fixture() -> (ProblemIR, MeshIR, MixedLayerTopologyCertificateV3IR) {
+    pub(super) fn fem_m22a_split_pair_fixture() -> (ProblemIR, MeshIR, MixedLayerTopologyCertificateV3IR) {
         let mut ir = fem_m21_v3_spacer_problem();
         {
             let domain_asset = ir
@@ -7147,3 +7197,38 @@ mod tests {
 
 #[cfg(test)]
 mod rkky_tests;
+
+#[cfg(test)]
+mod tunnel_spacer_tests {
+    use super::*;
+
+    #[test]
+    fn fem_rejects_connected_physical_spacer_but_accepts_disabled_coupling() {
+        let (mut p, mesh, cert) = tests::fem_m22a_split_pair_fixture();
+        let mut coupling = tests::saf_two_layer_problem().couplings.remove(0);
+        coupling.parameters = serde_json::from_value(serde_json::json!({
+            "kind": "interlayer_exchange", "j1": -0.0005, "j2": 0.0,
+            "binding": {"version": "constant_iec.v1", "requested_kind": "rkky",
+                "spacer": {"object_id": "ru", "material": "Ru", "thickness_m": 8.25e-10}}
+        })).unwrap();
+        p.couplings.push(coupling);
+        let err = resolve_fem_mtj_tunnel_transport(&p, &mesh, &cert).unwrap_err();
+        assert!(err.reasons.iter().any(|r| r.contains("metallic_ohmic")));
+        p.couplings.last_mut().unwrap().enabled = false;
+        assert!(resolve_fem_mtj_tunnel_transport(&p, &mesh, &cert).is_ok());
+    }
+
+    #[test]
+    fn only_enabled_physical_iec_spacers_require_transport_qualification() {
+        let mut p = tests::saf_two_layer_problem();
+        assert!(physical_iec_endpoints(&p.couplings[0]).is_none());
+        p.couplings[0].parameters = serde_json::from_value(serde_json::json!({
+            "kind": "interlayer_exchange", "j1": -0.0005, "j2": 0.0,
+            "binding": {"version": "constant_iec.v1", "requested_kind": "rkky",
+                "spacer": {"object_id": "ru", "material": "Ru", "thickness_m": 8.25e-10}}
+        })).unwrap();
+        assert!(physical_iec_endpoints(&p.couplings[0]).is_some());
+        p.couplings[0].enabled = false;
+        assert!(physical_iec_endpoints(&p.couplings[0]).is_none());
+    }
+}

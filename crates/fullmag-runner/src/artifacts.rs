@@ -187,7 +187,8 @@ struct MetadataExecutionProvenance<'a> {
     iec_tables: std::collections::BTreeMap<&'a str, &'a fullmag_ir::ResolvedIecSpacerIR>,
 }
 
-/// Record exactly the plan that was run, without duplicating per-cell or per-facet arrays.
+/// Record the physical spacer even for a constant law. Table and spatial
+/// provenance remain optional. No per-cell or per-facet arrays are copied.
 fn plan_iec_tables(
     plan: &fullmag_ir::ExecutionPlanIR,
 ) -> std::collections::BTreeMap<&str, &fullmag_ir::ResolvedIecSpacerIR> {
@@ -195,7 +196,7 @@ fn plan_iec_tables(
     let fem = match &plan.backend_plan {
         BackendPlanIR::FdmMultilayer(ml) => {
             for c in &ml.interlayer_couplings {
-                if let Some(spacer) = c.spacer.as_ref().filter(|s| s.table.is_some() || s.spatial.is_some()) {
+                if let Some(spacer) = c.spacer.as_ref() {
                     tables.insert(c.coupling_id.as_str(), spacer);
                 }
             }
@@ -207,7 +208,7 @@ fn plan_iec_tables(
     };
     if let Some(mtj) = fem {
         for c in &mtj.interlayer_couplings {
-            if let Some(spacer) = c.spacer.as_ref().filter(|s| s.table.is_some() || s.spatial.is_some()) {
+            if let Some(spacer) = c.spacer.as_ref() {
                 tables.insert(c.coupling_id.as_str(), spacer);
             }
         }

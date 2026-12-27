@@ -330,7 +330,8 @@ constexpr double kMinStepSize = 1.0e-15;
 constexpr double kMaxStepSize = 1.0e-3;
 constexpr double kArmijoCoefficient = 1.0e-4;
 constexpr uint32_t kMaxBacktracks = 20;
-constexpr size_t kGpuPgbbAcceptedTailSlots = 5;
+constexpr size_t kGpuPgbbAcceptedTailSlots = 7;
+static_assert(kGpuFinalScalarSlots + kGpuPgbbAcceptedTailSlots <= kGpuMtjVariationalEnergySlot);
 static_assert(
     kFemGpuAcceptedEnergyTermSlots == kGpuFinalScalarSlots,
     "GPU PG-BB cached energy term buffer must match final scalar slot count");
@@ -595,6 +596,8 @@ bool gpu_relax_compute_current_metrics(
             cached_token.cached_max_demag_field_amplitude;
         metrics.energy_snapshot.terms_j[static_cast<size_t>(GpuFinalScalarSlot::MaxTorque)] =
             cached_token.cached_max_torque_apm;
+        metrics.max_speed_sq = cached_token.cached_max_speed_sq;
+        metrics.max_inward = cached_token.cached_max_inward;
         metrics.gradient_norm_sq = cached_token.cached_gradient_norm_sq;
         metrics.projected_gradient_norm_sq =
             cached_token.cached_projected_gradient_norm_sq;
@@ -647,6 +650,13 @@ bool gpu_relax_compute_current_metrics(
         gpu.reductions.scalar_workspace,
         n,
         stream);
+    if (fullmag_cuda_relax_pgbb_angle_maxima(
+            gpu.magnetization.m.x, gpu.magnetization.m.y, gpu.magnetization.m.z,
+            gradient.x, gradient.y, gradient.z,
+            gpu_relax_pgbb_node_mask(ctx), gpu.reductions.scalar_result + kGpuPgbbCurrentSpeedSqSlot, n, stream) != cudaSuccess) {
+        reason = "failed to reduce GPU PG-BB angular step bounds";
+        return false;
+    }
     fullmag_cuda_relax_energy_weighted_dot_blocks(
         gradient.x,
         gradient.y,
@@ -848,6 +858,13 @@ bool gpu_relax_enqueue_accepted_bb_curvature_and_next_norms(
         gpu.reductions.scalar_workspace,
         n,
         stream);
+    if (fullmag_cuda_relax_pgbb_angle_maxima(
+            gpu.magnetization.m.x, gpu.magnetization.m.y, gpu.magnetization.m.z,
+            gpu.rk.k[1].x, gpu.rk.k[1].y, gpu.rk.k[1].z,
+            gpu_relax_pgbb_node_mask(ctx), tail + 5, n, stream) != cudaSuccess) {
+        reason = "failed to reduce GPU PG-BB angular step bounds";
+        return false;
+    }
     fullmag_cuda_relax_energy_weighted_dot_blocks(
         gpu.rk.k[1].x,
         gpu.rk.k[1].y,
@@ -950,24 +967,7 @@ int gpu_relax_projected_gradient_bb_step(
         error = reason;
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
-    if (ctx.interfacial_anisotropy.enabled &&
-        ctx.interfacial_anisotropy.m_dependent_nonvariational) {
-        error =
-            "GPU projected-gradient BB relaxation refuses m-dependent non-variational BarrierVoltageView";
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    if (ctx.tunnel_transport.enabled &&
-        (ctx.tunnel_transport.interface_stt_enabled ||
-         ctx.tunnel_transport.oersted_enabled ||
-         ctx.tunnel_transport.circuit_enabled ||
-         ctx.tunnel_transport.vcma_bound)) {
-        error =
-            "GPU projected-gradient BB relaxation refuses non-variational MTJ tunnel transport terms";
-        return FULLMAG_FEM_ERR_INVALID;
-    }
-    if (ctx.tier2_spin_transport.enabled && ctx.tier2_spin_transport.apply_torque_in_rk) {
-        error =
-            "GPU projected-gradient BB relaxation refuses non-variational Tier-2 Valet-Fert spin torque";
+    if (!gpu_check_variational_relaxation(ctx, "GPU projected-gradient BB", error)) {
         return FULLMAG_FEM_ERR_INVALID;
     }
 
@@ -1100,6 +1100,7 @@ int gpu_relax_projected_gradient_bb_step(
     // and stopping. Only the retraction direction is preconditioned.
     const FemGpuComponentField *trial_gradient = &gpu.rk.k[0];
     double active_descent_dot_gradient = energy_gradient_norm_sq;
+    double angle_maxima[2] = {current_metrics.max_speed_sq, current_metrics.max_inward};
     GpuBbExchangeMassStatus bb_status{};
     gpu_bb_exchange_mass_resolve(ctx, bb_status);
     if (bb_status.requested_policy == 2u && !bb_status.resolved_enabled) {
@@ -1139,7 +1140,8 @@ int gpu_relax_projected_gradient_bb_step(
                 reinterpret_cast<void *>(stream),
                 ctx.transfer_audit.audit,
                 direction_dot_gradient,
-                reason)) {
+                reason,
+                angle_maxima)) {
             return gpu_relax_restore_previous_magnetization_after_failure(
                 ctx, stream, "exchange-mass direction solve failure", reason, error);
         }
@@ -1158,6 +1160,11 @@ int gpu_relax_projected_gradient_bb_step(
         return gpu_relax_restore_previous_magnetization_after_failure(
             ctx, stream, "exchange-mass unavailable", reason, error);
 #endif
+    }
+    trial_step = relaxation::pgbb_step_from_maxima(trial_step, angle_maxima[0], angle_maxima[1]);
+    if (!std::isfinite(trial_step) || trial_step <= 0.0) {
+        return gpu_relax_restore_previous_magnetization_after_failure(
+            ctx, stream, "invalid GPU PG-BB direction", "invalid angular step bound", error);
     }
     uint32_t backtracks = 0;
     uint32_t logical_rhs_evaluations = 1u;
@@ -1588,6 +1595,8 @@ int gpu_relax_projected_gradient_bb_step(
                 out_stats.max_effective_field_amplitude;
             token.cached_max_demag_field_amplitude =
                 out_stats.max_demag_field_amplitude;
+            token.cached_max_speed_sq = accepted_tail[5];
+            token.cached_max_inward = accepted_tail[6];
             token.cached_gradient_norm_sq = next_gradient_norm_sq;
             token.cached_projected_gradient_norm_sq = next_projected_gradient_norm_sq;
         }

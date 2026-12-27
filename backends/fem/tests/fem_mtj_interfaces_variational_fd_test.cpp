@@ -975,6 +975,7 @@ struct CpuParityReference {
     fullmag_fem_mtj_interfaces_state_v1 mapped_state{};
     double rk_total_energy_joules = 0.0;
     double relax_total_energy_joules = 0.0;
+    std::array<double, 2> ncg_energies{};
 };
 
 void test_c_abi_cpu_and_gpu_parity()
@@ -1098,6 +1099,55 @@ void test_c_abi_cpu_and_gpu_parity()
     cfg.ipma_terms = &ipma;
     cfg.mixed_certificate_v3 = &stack.cert;
     cfg.refresh_effective_fields = 1;
+
+    // Change the law on a resident backend. Reusing the previous endpoint
+    // energy or omitting the packed MTJ slot corrupts the next line search.
+    auto ncg_energies = [&](int device) {
+        auto *backend = make_backend(device);
+        check(backend != nullptr, "create NCG backend");
+        if (device >= 0) {
+            check(fullmag_fem_backend_set_gpu_execution_request_v1(
+                      backend, FULLMAG_FEM_GPU_EXECUTION_REQUEST_STRICT_DEVICE) == FULLMAG_FEM_OK,
+                  "strict NCG device request");
+        }
+        std::array<double, 2> accepted{};
+        for (size_t i = 0; i < accepted.size(); ++i) {
+            const int configured = i == 0
+                ? fullmag_fem_mtj_configure_interfaces_v1(backend, &cfg)
+                : fullmag_fem_mtj_configure_interfaces_v2(
+                      backend, &cfg, 6u, kParityMapJ1.data(), kParityMapJ2.data());
+            check(configured == FULLMAG_FEM_OK, "NCG configure IEC law");
+            check(backend->context.relaxation.nonlinear_cg_direction.empty() &&
+                      !backend->context.gpu_state.device.relaxation.nonlinear_cg_direction_valid &&
+                      !backend->context.relaxation.cached_current_stats_valid,
+                  "new IEC objective invalidates CPU and GPU search history");
+            fullmag_fem_step_stats before{}, step{}, after{};
+            check(fullmag_fem_backend_snapshot_stats(backend, &before) == FULLMAG_FEM_OK,
+                  "NCG initial energy");
+            const int rc = fullmag_fem_backend_relax_step(
+                backend, FULLMAG_FEM_RELAX_NONLINEAR_CG, &step);
+            if (rc != FULLMAG_FEM_OK) {
+                std::fprintf(stderr, "NCG device=%d law=%zu: %s\n", device, i,
+                             fullmag_fem_backend_last_error(backend));
+            }
+            check(rc == FULLMAG_FEM_OK, "NCG with variational interfaces");
+            check(fullmag_fem_backend_snapshot_stats(backend, &after) == FULLMAG_FEM_OK,
+                  "NCG accepted energy");
+            check(step.total_energy_joules < before.total_energy_joules, "NCG energy descent");
+            check_near_rel(step.total_energy_joules, after.total_energy_joules,
+                           1.0e-12, 1.0e-30, "NCG step vs snapshot E_total");
+            accepted[i] = step.total_energy_joules;
+        }
+        if (device >= 0) {
+            backend->context.interfacial_anisotropy.m_dependent_nonvariational = true;
+            fullmag_fem_step_stats rejected{};
+            check(fullmag_fem_backend_relax_step(
+                      backend, FULLMAG_FEM_RELAX_NONLINEAR_CG, &rejected) == FULLMAG_FEM_ERR_INVALID,
+                  "GPU NCG rejects m-dependent non-variational VCMA");
+        }
+        fullmag_fem_backend_destroy(backend);
+        return accepted;
+    };
 
     // Public MFEM/HYPRE backend creation mutates process-wide mfem::Device and
     // HYPRE_SetMemoryLocation (HOST vs DEVICE). Run the CPU C-ABI checks and
@@ -1324,6 +1374,7 @@ void test_c_abi_cpu_and_gpu_parity()
             "CPU PG-BB step vs post-step snapshot E_total");
         ref.relax_total_energy_joules = cpu_relax.total_energy_joules;
         fullmag_fem_backend_destroy(cpu_ref);
+        ref.ncg_energies = ncg_energies(-1);
 
         const bool ok = write_all(pipe_fds[1], &ref, sizeof(ref));
         close(pipe_fds[1]);
@@ -1507,6 +1558,11 @@ void test_c_abi_cpu_and_gpu_parity()
             "GPU<->CPU PG-BB total_energy_joules");
 
         fullmag_fem_backend_destroy(gpu);
+        const auto gpu_ncg = ncg_energies(0);
+        for (size_t i = 0; i < gpu_ncg.size(); ++i) {
+            check_near_rel(gpu_ncg[i], cpu_ref_out.ncg_energies[i], 1.0e-11, 1.0e-28,
+                           "GPU<->CPU NCG total_energy_joules");
+        }
     } else if (require_cuda_tests_env()) {
         fail("FULLMAG_REQUIRE_CUDA_TESTS=1 set but no usable CUDA device is present");
     }
