@@ -2901,6 +2901,7 @@ def _load_recovery_transition(
     authorization: Mapping[str, object],
     project: str,
     compose: Mapping[str, object] | None = None,
+    *, network_failure=None,
 ) -> dict[str, object] | None:
     """Load an interrupted transition and prove its current boundary.
 
@@ -2916,6 +2917,8 @@ def _load_recovery_transition(
     root = f"{RECOVERY_RELATIVE_ROOT}/{authorization['request_id']}"
     prepared, prepared_raw = _control_json(control, root + "/prepared.json", optional=True)
     absence, absence_raw = _control_json(control, root + "/absence.json", optional=True)
+    if network_failure is not None and (prepared is None or absence is None):
+        _fail("Network retry requires the original completed pair removal")
     if prepared is None and absence is None:
         return None
     if prepared is None or prepared_raw is None:
@@ -3059,7 +3062,11 @@ def _load_recovery_transition(
         for identifier in old_ids:
             _assert_container_absent(identifier)
         network_state = _verify_network_after_removal(network_name, old_ids, project, abrupt=_is_abrupt(authorization))
-        if absence.get("network_state") != network_state:
+        if network_failure is not None:
+            from docker_container_recovery_network import verify
+            verify(control, authorization, compose, network_name, absence, absence_raw,
+                   network_state, network_failure)
+        elif absence.get("network_state") != network_state:
             _fail("recovery transition network absence proof changed")
     else:
         network_state = None
@@ -3081,6 +3088,7 @@ def _load_recovery_transition(
         "network_name": network_name,
         "present": present,
         "network_state": network_state,
+        **({"network_failure": network_failure} if network_failure is not None else {}),
     }
 
 
@@ -3270,7 +3278,9 @@ def _revalidate_recovery_boundary(
         _validate_pre_admission_stop_journal(journal, authorization, attempt)
 
     current_transition = _load_recovery_transition(
-        control, authorization, project, current_compose
+        control, authorization, project, current_compose,
+        **({"network_failure": transition["network_failure"]}
+           if transition is not None and "network_failure" in transition else {}),
     )
     if (transition is None) != (current_transition is None):
         _fail("recovery transition state changed before the destructive boundary")
@@ -3605,8 +3615,11 @@ def recover(args: argparse.Namespace) -> None:
     retained_native_contracts, retained_include_untracked = _retained_start_selections(
         args, terminal, compose
     )
+    from docker_container_recovery_network import pins as network_failure_pins
+    network_failure = network_failure_pins(args)
     transition = _load_recovery_transition(
-        control, authorization, control.project, compose
+        control, authorization, control.project, compose,
+        **({"network_failure": network_failure} if network_failure is not None else {}),
     )
     if transition is None:
         backend, frontend = _inspect_pair(authorization, control.project, compose)
@@ -3693,6 +3706,7 @@ def recover(args: argparse.Namespace) -> None:
         "gpu_preflight": "PASS" if device_access == "gpu" else "NOT_REQUIRED",
         **({"native_contracts": list(retained_native_contracts)} if retained_native_contracts else {}),
         **operator_probe,
+        **({"network_failure": network_failure} if network_failure is not None else {}),
         "container_recovery": {
             "authorization_sha256": _sha256(authorization_raw),
             "stop_journal_sha256": authorization["stop_journal_sha256"],

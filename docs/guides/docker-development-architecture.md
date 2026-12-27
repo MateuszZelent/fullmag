@@ -936,6 +936,34 @@ Inwentarz historii aktywacji traktuje `bootstrap-namespace-proof` i
 odwołania do aktywacji nadal blokują archiwizację; nie należą do wykluczonych
 danych technicznych. Nieznany root control nadal powoduje odmowę kwalifikacji.
 
+### Przywrócenie tej samej sesji po błędzie puli adresów
+
+Przy odtwarzaniu kontenerów `recreate-volume --recovery-authorization`
+przenosi podsieć z potwierdzonego dokumentu Compose. Kontroler sprawdza,
+czy inna sieć Dockera nie zajęła tego zakresu. Pierwszą kontrolę wykonuje
+przed usunięciem kontenerów. Druga następuje przy starcie usług.
+Starszy dokument bez jawnej podsieci zachowuje dotychczasowe ustawienia.
+
+Jeśli poprzednia wersja Compose usunęła pustą sieć grupy i wyczerpała pulę
+przy próbie utworzenia nowej, najpierw sprawdź zapis nieudanego startu.
+Do `docker_volume_network_failure_reconcile.py` podaj identyfikator żądania
+`--container-recovery-id` wraz z pełnymi wartościami `--source-root`,
+`--attempt`, `--receipt-sha256`, `--compose-sha256` i `--engine-id`.
+Te dwa skróty dotyczą oryginalnych bajtów plików nieudanej próby.
+Bez `--apply` polecenie sprawdza dowody. Opcja `--apply` potwierdza
+wyłącznie niepowodzenie. Kontroler zachowuje ostatnie udane uruchomienie,
+dokumenty właściciela, metadane procesów, sesje i wyniki.
+
+Aby wznowić tę samą operację, użyj pierwotnego `recreate-volume` z
+tym samym wskazaniem `--recovery-authorization` i dodaj
+`--recovery-network-failure-attempt` z identyfikatorem nieudanej próby
+oraz `--recovery-network-failure-sha256` z SHA-256 jej potwierdzonego
+`terminal.json`. Wymagane są dowody usunięcia pustej sieci przez Compose,
+braku obu starych kontenerów i bieżącej nieobecności sieci.
+Zmiana silnika, katalogu danych, żądania lub dowodu przerywa operację.
+Wznowienie korzysta z istniejącego zapisu usunięcia kontenerów i nie
+ponawia tej czynności.
+
 ### Przygotowana, nieopublikowana awaria tworzenia sieci
 
 `scripts/docker_volume_network_failure_reconcile.py` może wznowić kompletny

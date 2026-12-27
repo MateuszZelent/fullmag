@@ -610,6 +610,25 @@ class AbruptStopTests(unittest.TestCase):
         }
         return proof, auth, compose, control, transition
 
+    def test_removed_bridge_requires_same_failure_pin_in_every_observation(self):
+        from docker_build_control import BuildControlError
+        from docker_prepared_backend_reference import PreparedBackendReference
+
+        proof, auth, compose, control, transition = self.prepared_reference_fixture()
+        pin = {'attempt': 'd' * 32, 'terminal_sha256': 'e' * 64}
+        transition.update(network_state='absent', network_failure=pin)
+        with patch.object(r, '_control_json', return_value=(compose, b'{}')), \
+             patch.object(r, '_docker_engine_sha', return_value='f'*64), \
+             patch.object(r, '_load_recovery_transition', return_value=transition) as load, \
+             patch('docker_volume_cancelled_recovery._absence_observation'):
+            reference = PreparedBackendReference(
+                control, auth, compose, transition, proof['containers'], 'f'*64)
+            self.assertEqual(load.call_args.kwargs['network_failure'], pin)
+            self.assertEqual(reference.evidence()['network_failure'], pin)
+            del transition['network_failure']
+            with self.assertRaisesRegex(BuildControlError, 'transition'):
+                reference.revalidate()
+
     def test_removed_backend_reference_rechecks_exact_pair_absence_and_transition(self):
         from docker_bind_overlap_probe import _archive_recovery_foreign_proof, _recovery_backend_inspector
         from docker_build_control import BuildControlError
