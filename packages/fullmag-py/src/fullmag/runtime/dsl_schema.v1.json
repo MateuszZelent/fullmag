@@ -12873,9 +12873,11 @@
           "control": "select",
           "default_repr": "None",
           "kind": "keyword_only",
-          "meaning": "Optional P2 basis, norm constraints and mass formulation.",
+          "meaning": "Omission preserves lumped Bernstein P2. Consistent P2 uses Lagrange nodal values, full mass and a quadrature multiplier.",
           "name": "p2_formulation",
-          "required": false
+          "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`",
+          "required": false,
+          "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`."
         },
         {
           "annotation": "FemGeometryOrder | None",
@@ -36188,10 +36190,13 @@
           ],
           "control": "select",
           "kind": "positional_or_keyword",
-          "meaning": "bernstein_lumped or lagrange_consistent.",
+          "meaning": "Select the formulation for relaxation and driven response across the study.",
           "name": "formulation",
+          "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`",
           "required": true,
-          "scene_field": "fem_p2_formulation"
+          "scene_field": "fem_p2_formulation",
+          "unit": "1",
+          "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. Set it before any stage."
         }
       ],
       "summary": "Choose the P2 mass formulation before adding any stages.",
@@ -48746,10 +48751,13 @@
           ],
           "control": "select",
           "kind": "positional_or_keyword",
-          "meaning": "Standard lumped Bernstein or consistent Lagrange with unit nodal values.",
+          "meaning": "Select the formulation for relaxation and driven response across the study.",
           "name": "formulation",
+          "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`",
           "required": true,
-          "scene_field": "fem_p2_formulation"
+          "scene_field": "fem_p2_formulation",
+          "unit": "1",
+          "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. Set it before any stage."
         }
       ],
       "summary": "Choose the formulation for all quadratic FEM magnetization stages.",
@@ -57485,6 +57493,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "1e67e4e36bf240e665b9a7ea9c3149a8683ec55a0cbd2f1f8e8c93b98f05ecaa",
+  "schema_sha256": "d582e026c1eec0a27d61630d87189b49c2c1705f248f133b80cc90e2d26261bb",
   "schema_version": "dsl_schema.v1"
 }
