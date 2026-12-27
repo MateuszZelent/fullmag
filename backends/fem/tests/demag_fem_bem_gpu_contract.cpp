@@ -174,6 +174,23 @@ void fem_bem_gpu_source_contract() {
             stage_body.find("workspace->d_bem_boundary_values", combine_pos) !=
                 std::string::npos,
         "GPU FEM/BEM must solve u2 in lifted form and add the boundary lift on the device");
+
+    // Only the state snapshot may ask the solver to keep a converged guess: the
+    // check costs a matvec and a readback that the RK hot loop must not pay.
+    const auto rk_root = root / "gpu" / "cuda" / "integrators" / "rk";
+    check(
+        read_text_file(rk_root / "rk_snapshot.cu")
+                .find("/*accept_converged_demag_guess=*/true") != std::string::npos,
+        "GPU snapshot must let the demag solver keep a converged initial guess");
+    for (const auto &entry : std::filesystem::directory_iterator(rk_root)) {
+        if (entry.path().filename() == "rk_snapshot.cu") {
+            continue;
+        }
+        check(
+            read_text_file(entry.path()).find("accept_converged_demag_guess=*/true") ==
+                std::string::npos,
+            "GPU RK stages must not request the converged-guess check");
+    }
 }
 
 #if FULLMAG_HAS_CUDA_RUNTIME
@@ -792,6 +809,60 @@ void run_gpu_fem_bem_case(
             "GPU FEM/BEM RK H_demag download");
         check(max_relative_field_error(rk_h_demag, cpu_h_demag) <= 1.0e-8,
               "GPU FEM/BEM IntermediateRkStage H_demag must match CPU FEM/BEM within 1e-8");
+    }
+
+    // Refresh at an unchanged state: a converged Krylov guess is certified once and
+    // kept, so the recomputed field cannot drift from the accepted one.
+    if (!is_direct) {
+        const auto download_h = [&](std::vector<double> &out) {
+            check(cudaStreamSynchronize(stream) == cudaSuccess, "GPU FEM/BEM refresh stream sync");
+            check_result(
+                fullmag::fem::gpu_state_download_component_aos(
+                    ctx.gpu_state.device,
+                    ctx.gpu_state.device.fields.h_demag,
+                    out,
+                    ctx.transfer_audit.audit,
+                    "GPU FEM/BEM refresh H_demag",
+                    error),
+                error,
+                "GPU FEM/BEM refresh H_demag download");
+        };
+        const auto refresh = [&](bool reset, bool accept_guess) {
+            fullmag::fem::TransferAuditScope hot_loop(
+                ctx.transfer_audit.audit,
+                fullmag::fem::TransferAuditScopeKind::HotLoop);
+            check_result(
+                fullmag::fem::compute_device_demag_fem_bem_for_device_stage(
+                    ctx,
+                    ctx.gpu_state.device.magnetization.m,
+                    stream,
+                    reset,
+                    false,
+                    error,
+                    accept_guess),
+                error,
+                "GPU FEM/BEM refresh solve");
+        };
+        std::vector<double> accepted_h;
+        std::vector<double> refreshed_h;
+        refresh(true, true);
+        check(ctx.poisson_demag.last_iterations > 0,
+              "GPU FEM/BEM refresh from a zero guess must run the solver");
+        download_h(accepted_h);
+        const auto iterations_before = ctx.poisson_demag.linear_iterations_current_step;
+        const auto audit_refresh_before =
+            fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        refresh(false, true);
+        const auto audit_refresh_after =
+            fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        download_h(refreshed_h);
+        check(ctx.poisson_demag.linear_iterations_current_step == iterations_before &&
+                  audit_refresh_after.hot_loop_control_scalar_host_sync_count -
+                          audit_refresh_before.hot_loop_control_scalar_host_sync_count ==
+                      2u,
+              "GPU FEM/BEM refresh of a converged state must take 0 iterations and 2 fences");
+        check(max_relative_field_error(refreshed_h, accepted_h) <= 1.0e-13,
+              "GPU FEM/BEM refresh of a converged state must reproduce the accepted field");
     }
 
     // Strict audit env override restores independent certification even on cuDSS/RK stages.

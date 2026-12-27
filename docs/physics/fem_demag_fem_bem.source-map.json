@@ -54,6 +54,11 @@
       "sources": ["workspace", "gpu-fem-bem-cudss-pair"]
     },
     {
+      "id": "eq-fem-bem-refresh-accept",
+      "symbols": ["K_fk", "eps_tol"],
+      "sources": ["gpu-fem-bem-refresh-accept", "gpu-snapshot-refresh"]
+    },
+    {
       "id": "eq-fem-bem-cudss-pair-budget",
       "symbols": ["M_peak_fk", "M_stable_1", "B_vram"],
       "sources": ["gpu-fem-bem-init", "gpu-fem-bem-cudss-pair"]
@@ -268,6 +273,18 @@
       "path": "backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp",
       "symbol": "solve_linear_system",
       "responsibility": "Synchronizacja HypreStreamInterop, solve_demag_cudss_direct na hypre_stream, wspólna certyfikacja rezyduum oraz warunkowe bity recepty DIRECT_SOLVE/PRECONDITIONER."
+    },
+    {
+      "id": "gpu-fem-bem-refresh-accept",
+      "path": "backends/fem/gpu/cuda/demag_fem_bem/fem_bem.cpp",
+      "symbol": "demag_initial_guess_is_converged",
+      "responsibility": "Kryterium przyjęcia przybliżenia początkowego HYPRE Krylov przy odświeżaniu niezmienionego stanu."
+    },
+    {
+      "id": "gpu-snapshot-refresh",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_snapshot.cu",
+      "symbol": "gpu_rk_snapshot_current_state",
+      "responsibility": "Odświeżenie pól w bieżącym stanie ze zgodą na przyjęcie zbieżnego przybliżenia początkowego."
     },
     {
       "id": "gpu-fem-bem-stage",

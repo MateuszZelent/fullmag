@@ -202,11 +202,19 @@ $w = u_2 - g$, where $g$ equals $g_2$ on $\Gamma_m$ and zero at interior nodes. 
 is $-Kg$ in the interior and zero on the boundary, and $g$ is added after the solve. `rtol` then
 bounds the residual relative to the interior load for HYPRE Krylov and for `cuDSS`.
 
-A residual bound is not a bound on the field error at every node. The runner compares the accepted
-and recomputed fields node by node, within $10^{-8}\max|H|$. On fine meshes the HYPRE Krylov path can
-fail that comparison at the default `rtol=1e-8` with the error
-`native_linearization_recompute_h_demag0_mismatch`. Use `rtol=1e-9` with `gpu_strategy="cg_amg"`; the
-default `cuDSS` path does not need it.
+A residual bound is not a bound on the field error at every node. Tighten `rtol` when you need higher
+pointwise accuracy.
+
+### Refreshing fields at an unchanged state
+
+At the end of a run the runner refreshes the fields at the accepted state and compares them with the
+accepted fields node by node, within $10^{-6}\,\mathrm{A/m} + 10^{-8}\max|H|$. With
+`gpu_strategy="cg_amg"`, the refresh first evaluates the residual of the stored $u_1$ and $w$ against
+right-hand sides assembled again from the current magnetization. If the residual already meets the
+solver tolerance (`0.1 * rtol`, or `atol`), the stored solution is kept and the solve reports zero
+iterations. Otherwise the solve runs as usual. HYPRE PCG always performs at least one iteration, so
+without this check a refresh would replace one valid solution with a slightly different one. Time steps
+and relaxation steps do not perform the extra check.
 
 (demag-bem-python-api)=
 ## 5. Python API and complete solver parameters
