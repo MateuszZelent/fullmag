@@ -208,13 +208,13 @@ pointwise accuracy.
 ### Refreshing fields at an unchanged state
 
 At the end of a run the runner refreshes the fields at the accepted state and compares them with the
-accepted fields node by node, within $10^{-6}\,\mathrm{A/m} + 10^{-8}\max|H|$. With
-`gpu_strategy="cg_amg"`, the refresh first evaluates the residual of the stored $u_1$ and $w$ against
-right-hand sides assembled again from the current magnetization. If the residual already meets the
-solver tolerance (`0.1 * rtol`, or `atol`), the stored solution is kept and the solve reports zero
-iterations. Otherwise the solve runs as usual. HYPRE PCG always performs at least one iteration, so
-without this check a refresh would replace one valid solution with a slightly different one. Time steps
-and relaxation steps do not perform the extra check.
+accepted fields node by node, within $10^{-6}\,\mathrm{A/m} + 10^{-8}\max|H|$. On the CPU, and on the
+GPU with `gpu_strategy="cg_amg"`, the refresh first evaluates the residual of the stored potentials
+($u_1$, and $u_2$ in its lifted form) against right-hand sides assembled again from the current
+magnetization. If the residual already meets the solver tolerance (`0.1 * rtol`, or `atol`), the stored
+solution is kept and the solve reports zero iterations. Otherwise the solve runs as usual. HYPRE PCG
+always performs at least one iteration, so without this check a refresh would replace one valid
+solution with a slightly different one. Time steps and relaxation steps do not perform the extra check.
 
 (demag-bem-python-api)=
 ## 5. Python API and complete solver parameters

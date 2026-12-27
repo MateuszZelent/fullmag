@@ -8649,7 +8649,8 @@ int fullmag_fem_backend_snapshot_stats(
     // accepted field must not add another Relax energy or torque sample.
     const auto completion = handle->context.stage_completion;
     const bool available = fullmag::fem::context_snapshot_stats_mfem(
-        handle->context, *out_stats, handle->last_error);
+        handle->context, *out_stats, handle->last_error,
+        /*accept_converged_demag_guess=*/true);
     handle->context.stage_completion = completion;
     if (!available) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;

@@ -34,7 +34,8 @@ bool context_compute_demag_fem_bem(
     double &demag_energy,
     bool allow_interrupt,
     PhaseTimings *timings,
-    std::string &error)
+    std::string &error,
+    bool accept_converged_initial_guess)
 {
     auto *workspace = demag_fem_bem_workspace(ctx);
     if (!ctx.demag_fem_bem.ready || workspace == nullptr) {
@@ -58,6 +59,7 @@ bool context_compute_demag_fem_bem(
         *workspace->u1 = 0.0;
         *workspace->u2 = 0.0;
         workspace->fresh_initial_guess_required = false;
+        accept_converged_initial_guess = false;
     }
     mfem::Vector rhs_neumann(rhs->Size());
     if (!prepare_demag_fem_bem_neumann_rhs(
@@ -79,7 +81,8 @@ bool context_compute_demag_fem_bem(
             workspace->last_u1_iterations,
             workspace->last_u1_residual,
             workspace->u1_hypre_cache,
-            error)) {
+            error,
+            accept_converged_initial_guess)) {
         return false;
     }
     const uint64_t u1_solve_ns = elapsed_ns(u1_solve_start);
@@ -122,7 +125,8 @@ bool context_compute_demag_fem_bem(
             workspace->last_u2_iterations,
             workspace->last_u2_residual,
             workspace->u2_hypre_cache,
-            error) ||
+            error,
+            accept_converged_initial_guess) ||
         !apply_demag_fem_bem_dirichlet_values(
             workspace->boundary_tdofs_by_row,
             *workspace->boundary_values_global,

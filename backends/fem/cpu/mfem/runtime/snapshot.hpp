@@ -18,6 +18,11 @@ struct Context;
  *
  * It does not own steady-state integration, state I/O primitives, common step
  * metrics, or field-refresh policy.
+ *
+ * accept_converged_demag_guess lets the CPU Fredkin-Koehler solver keep the
+ * stored potentials when they already meet the solver tolerance, so a refresh
+ * at an accepted state reproduces its field. Minimizers snapshot trial states
+ * and must not request the extra residual evaluation.
  */
 #if FULLMAG_HAS_MFEM_STACK
 bool context_static_field_probe_mfem(
@@ -28,7 +33,8 @@ bool context_static_field_probe_mfem(
 bool context_snapshot_stats_mfem(
     Context &ctx,
     fullmag_fem_step_stats &stats,
-    std::string &error);
+    std::string &error,
+    bool accept_converged_demag_guess = false);
 #endif
 
 } // namespace fullmag::fem
