@@ -127,7 +127,10 @@ export function toRelaxStudyStageDraft(
   base?: StudyStageDraft,
 ): StudyStageDraft {
   const seed = base ?? createDefaultStudyStageDraft("relax", 0);
-  const isOverdamped = draft.method === "llg_overdamped";
+  // Imported consistent P2 is script-owned. Do not serialize the editor's
+  // fallback method over its paired Newton and direct RF stages.
+  const algorithm = seed.algorithm === "tangent_newton" ? seed.algorithm : draft.method;
+  const isOverdamped = algorithm === "llg_overdamped";
   const effectiveMaxRelaxTime =
     draft.maxRelaxationTimeS > 0
       ? String(draft.maxRelaxationTimeS)
@@ -148,7 +151,7 @@ export function toRelaxStudyStageDraft(
     kind: "relax",
     stageId: draft.stageId,
     stageEnabled: serializeStageEnabled(draft.stageEnabled, base),
-    algorithm: draft.method,
+    algorithm,
     torqueTolerance: String(draft.torqueToleranceApm),
     energyTolerance:
       draft.energyToleranceJ > 0 ? String(draft.energyToleranceJ) : "",

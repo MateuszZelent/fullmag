@@ -738,6 +738,7 @@ fn validate_direct_minimizer_realization(
         fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
             | fullmag_ir::RelaxationAlgorithmIR::NonlinearCg
             | fullmag_ir::RelaxationAlgorithmIR::TangentPlaneImplicit
+            | fullmag_ir::RelaxationAlgorithmIR::TangentNewton
     ) {
         return Ok(());
     }
@@ -1666,6 +1667,24 @@ fn fem_cpu_relaxation_algorithm_policy_metadata(
                 tangent_operator: None,
                 direction_update: Some("polak_ribiere_plus_projected_restart".to_string()),
                 step_update: None,
+                gpu_status,
+            })
+        }
+        fullmag_ir::RelaxationAlgorithmIR::TangentNewton => {
+            Some(FemCpuRelaxationAlgorithmPolicyMetadata {
+                realization: provenance.energy_minimizer_realization.clone(),
+                time_integrator: None,
+                precession_policy: None,
+                rhs_policy: Some("lagrange_p2_quadrature_multiplier".into()),
+                metric: Some("consistent_tangent_mass".into()),
+                gradient_metric: None, gradient_units: None, search_direction_units: None,
+                line_search_step_units: None, armijo_slope_units: None,
+                armijo_decrement_units: None, armijo_derivative_units: None, line_search: None,
+                preconditioner: Some("coupled_poisson_fp32".into()),
+                linear_solver_policy: Some("fp64_true_residual_refinement".into()),
+                tangent_operator: Some("frozen_quadrature_multiplier".into()),
+                direction_update: None,
+                step_update: Some("lagrange_nodal_retraction".into()),
                 gpu_status,
             })
         }
@@ -3647,6 +3666,7 @@ fn should_write_solver_diagnostics(
                     fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
                         | fullmag_ir::RelaxationAlgorithmIR::NonlinearCg
                         | fullmag_ir::RelaxationAlgorithmIR::TangentPlaneImplicit
+                        | fullmag_ir::RelaxationAlgorithmIR::TangentNewton
                 ))
         )
 }
@@ -7151,7 +7171,17 @@ pub fn p2_magnetization_layout(
     mesh_source: &Option<String>,
     hmax: f64,
 ) -> Result<serde_json::Value, crate::types::RunError> {
+    p2_layout_for_basis(mesh, mesh_source, hmax, false)
+}
+
+pub(crate) fn p2_layout_for_basis(
+    mesh: &fullmag_ir::MeshIR,
+    mesh_source: &Option<String>,
+    hmax: f64,
+    lagrange: bool,
+) -> Result<serde_json::Value, crate::types::RunError> {
     let space = crate::p2_magnetization_space(mesh)?;
+    let metadata = if lagrange { space.lagrange_layout_metadata() } else { space.layout_metadata() };
     Ok(serde_json::json!({
         "backend": "fem",
         "mesh_name": mesh.mesh_name,
@@ -7162,7 +7192,7 @@ pub fn p2_magnetization_layout(
         "geometry_node_count": space.vertex_count,
         "n_nodes": space.active.len(),
         "n_elements": mesh.cell_count(),
-        "p2_magnetization": space.layout_metadata(),
+        "p2_magnetization": metadata,
     }))
 }
 
@@ -7173,19 +7203,24 @@ pub(crate) fn bind_mapped_equilibrium_layout(
     layout: &mut serde_json::Value,
 ) -> Result<(), crate::types::RunError> {
     let invalid = |message| crate::types::RunError { message };
+    let lagrange = match plan {
+        BackendPlanIR::Fem(fem) => fem.is_lagrange_consistent(),
+        BackendPlanIR::FemFrequencyResponse(rf) => rf.is_lagrange_consistent(),
+        _ => false,
+    };
     let uniform = match plan {
         BackendPlanIR::FemFrequencyResponse(rf)
-            if rf.mesh.quadratic_geometry.is_some() && rf.dg0_material.is_none() =>
+            if (lagrange || rf.mesh.quadratic_geometry.is_some()) && rf.dg0_material.is_none() =>
             Some((&rf.material, rf.external_field, &rf.demag_realization,
                   &rf.air_box_config, &rf.exchange_bc, rf.enable_exchange, rf.enable_demag)),
-        BackendPlanIR::Fem(fem) if fem.mesh.quadratic_geometry.is_some()
+        BackendPlanIR::Fem(fem) if (lagrange || fem.mesh.quadratic_geometry.is_some())
             && fem.ms_element_field.is_none() && fem.a_element_field.is_none() => {
-            if fem.relaxation.as_ref().is_none_or(|control|
-                control.algorithm != fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb)
+            if (!lagrange && fem.relaxation.as_ref().is_none_or(|control|
+                control.algorithm != fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb))
                 || fem.mfem_device_string.as_deref() != Some("cpu")
                 || fem.precision != fullmag_ir::ExecutionPrecision::Double
             {
-                return Err(invalid("Mapped RF requires a double-precision CPU PG-BB producer".into()));
+                return Err(invalid("Mapped RF requires a double-precision CPU PG-BB producer or Lagrange tangent Newton".into()));
             }
             Some((&fem.material, fem.external_field, &fem.demag_realization,
                   &fem.air_box_config, &fem.exchange_bc, fem.enable_exchange, fem.enable_demag))
@@ -7201,7 +7236,7 @@ pub(crate) fn bind_mapped_equilibrium_layout(
             return Err(invalid("Mapped RF requires positive Ms and A, finite field and Poisson demagnetization".into()));
         }
         layout["mapped_uniform_equilibrium"] = serde_json::json!({
-            "producer": "fem_cpu_pg_bb_v1",
+            "producer": if lagrange { "fem_cpu_lagrange_tangent_newton_v1" } else { "fem_cpu_pg_bb_v1" },
             "saturation_magnetisation": material.saturation_magnetisation,
             "exchange_stiffness": material.exchange_stiffness,
             "external_field": field,
@@ -7402,7 +7437,7 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
         }
         BackendPlanIR::Fem(fem) => {
             let mut layout = if fem.is_p2_magnetization() {
-                p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
+                p2_layout_for_basis(&fem.mesh, &fem.mesh_source, fem.hmax, fem.is_lagrange_consistent())
                     .unwrap_or_else(|error| serde_json::json!({
                         "backend": "fem", "fe_order": 2, "layout_error": error.message
                     }))
@@ -7449,7 +7484,7 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             "coordinate": "orbital_phase",
         }),
         BackendPlanIR::FemFrequencyResponse(fem) if fem.fe_order == 2 && !fem.include_mechanics => {
-            let mut layout = p2_magnetization_layout(&fem.mesh, &fem.mesh_source, fem.hmax)
+            let mut layout = p2_layout_for_basis(&fem.mesh, &fem.mesh_source, fem.hmax, fem.is_lagrange_consistent())
                 .unwrap_or_else(|error| serde_json::json!({
                     "fe_order": 2, "layout_error": error.message
                 }));

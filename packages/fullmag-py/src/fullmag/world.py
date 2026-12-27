@@ -274,6 +274,8 @@ from fullmag.model.parameters import (
 )
 from fullmag.model.discretization import (
     validate_fem_magnetization_order,
+    FemP2Formulation,
+    validate_fem_p2_formulation,
     validate_fem_geometry_order,
     FDM,
     FDMGrid,
@@ -334,6 +336,7 @@ RelaxationAlgorithmLiteral = Literal[
     "projected_gradient_bb",
     "nonlinear_cg",
     "tangent_plane_implicit",
+    "tangent_newton",
 ]
 
 _MESH_SIZE_CALIBRATIONS = (
@@ -4172,6 +4175,7 @@ class _WorldState:
     _hmax: float | str | None = None
     _fem_order: int = 1
     _fem_magnetization_order: Literal[1, 2] | None = None
+    _fem_p2_formulation: FemP2Formulation | None = None
     _fem_geometry_order: Literal["auto", "linear", "quadratic"] | None = None
     _mesh_source: str | None = None
     _fem_demag_solver_policy: FemLinearSolverPolicy | None = None
@@ -4303,6 +4307,21 @@ class _WorldState:
 _RELAXATION_DEFAULT_TORQUE_TOLERANCE_APM = DEFAULT_RELAXATION_TORQUE_TOLERANCE_APM
 _RELAXATION_DEFAULT_TORQUE_TOLERANCE_T = DEFAULT_RELAXATION_TORQUE_TOLERANCE_T
 _RELAX_UNSET = object()
+
+
+class _DefaultRelaxationAlgorithm(str):
+    """Keep the legacy DSL default while distinguishing an explicit LLG request."""
+
+
+_DEFAULT_RELAX_ALGORITHM = _DefaultRelaxationAlgorithm("llg_overdamped")
+
+
+def _resolve_relax_algorithm(algorithm: str) -> str:
+    if algorithm is _DEFAULT_RELAX_ALGORITHM:
+        return "tangent_newton" if _state._fem_p2_formulation == "lagrange_consistent" else "llg_overdamped"
+    if _state._fem_p2_formulation == "lagrange_consistent" and algorithm != "tangent_newton":
+        raise ValueError("lagrange_consistent requires algorithm='tangent_newton'")
+    return algorithm
 
 
 @dataclass
@@ -5335,6 +5354,9 @@ def _resolve_flat_relax_stop(
         raise ValueError("tol has been removed; use tolT or tolA")
     if tolA is not _RELAX_UNSET and tolT is not _RELAX_UNSET:
         raise ValueError("provide only one of tolT or tolA")
+    if (_state._fem_p2_formulation == "lagrange_consistent" and stop is None
+            and tolA is _RELAX_UNSET and tolT is _RELAX_UNSET):
+        tolA = 1e-3
     if tolA is _RELAX_UNSET:
         tol_tesla = (
             _RELAXATION_DEFAULT_TORQUE_TOLERANCE_T
@@ -5416,7 +5438,7 @@ def relax_stage(
     tolA: object = _RELAX_UNSET,
     tolT: object = _RELAX_UNSET,
     max_steps: object = _RELAX_UNSET,
-    algorithm: str = "llg_overdamped",
+    algorithm: str = _DEFAULT_RELAX_ALGORITHM,
     energy_tolerance: object = _RELAX_UNSET,
     max_relaxation_time_s: object = _RELAX_UNSET,
     max_pseudotime_s: object = _RELAX_UNSET,
@@ -5460,6 +5482,7 @@ def relax_stage(
         max_pseudotime_s=max_pseudotime_s,
         max_physical_time_s=max_physical_time_s,
     )
+    algorithm = _resolve_relax_algorithm(algorithm)
     resolved_relax_alpha = (
         1.0
         if relax_alpha is _RELAX_UNSET and algorithm == "llg_overdamped"
@@ -5701,6 +5724,10 @@ def _frequency_response_solver_policy(
     solver_restart_iterations: int | None,
     MAX_ITERATIONS: int | None,
 ) -> FrequencyResponseSolverPolicy | None:
+    if _state._fem_p2_formulation == "lagrange_consistent":
+        if solver_method not in (None, "lagrange_direct_fp32"):
+            raise ValueError("lagrange_consistent requires solver_method='lagrange_direct_fp32'")
+        solver_method = "lagrange_direct_fp32"
     if MAX_ITERATIONS is not None:
         if solver_max_iterations is not None and solver_max_iterations != MAX_ITERATIONS:
             raise ValueError(
@@ -7022,7 +7049,7 @@ class StudyStagesBuilder:
         algorithm: Annotated[
             RelaxationAlgorithmLiteral | str,
             ParamMeta(choices_ref="SUPPORTED_RELAXATION_ALGORITHMS"),
-        ] = "llg_overdamped",
+        ] = _DEFAULT_RELAX_ALGORITHM,
         energy_tolerance: Annotated[object, ParamMeta(unit="J", min=0.0, group="tolerance_controls")] = _RELAX_UNSET,
         max_relaxation_time_s: Annotated[object, ParamMeta(unit="s", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
         max_pseudotime_s: Annotated[object, ParamMeta(unit="s", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
@@ -10283,6 +10310,17 @@ class StudyBuilder:
         fem_magnetization_order(order)
         return self
 
+    def fem_p2_formulation(
+        self, formulation: Annotated[FemP2Formulation, ParamMeta(scene_field="fem_p2_formulation")]
+    ) -> "StudyBuilder":
+        """Choose the formulation for all quadratic FEM magnetization stages.
+
+        Args:
+            formulation: Standard lumped Bernstein or consistent Lagrange with unit nodal values.
+        """
+        fem_p2_formulation(formulation)
+        return self
+
     def fem_bb_preconditioner(self, policy: str) -> "StudyBuilder":
         """Select the GPU projected-gradient BB direction for this study."""
         fem_bb_preconditioner(policy)
@@ -11087,7 +11125,7 @@ class StudyBuilder:
         tolA: object = _RELAX_UNSET,
         tolT: object = _RELAX_UNSET,
         max_steps: object = _RELAX_UNSET,
-        algorithm: str = "llg_overdamped",
+        algorithm: str = _DEFAULT_RELAX_ALGORITHM,
         energy_tolerance: object = _RELAX_UNSET,
         max_relaxation_time_s: object = _RELAX_UNSET,
         max_pseudotime_s: object = _RELAX_UNSET,
@@ -11653,6 +11691,28 @@ def fem_magnetization_order(
     ):
         raise ValueError("Set fem_magnetization_order before adding stages to the study")
     _state._fem_magnetization_order = selected
+
+
+def fem_p2_formulation(
+    formulation: Annotated[FemP2Formulation, ParamMeta(scene_field="fem_p2_formulation")],
+) -> None:
+    """Choose the P2 mass formulation before adding any stages.
+
+    Set fem_magnetization_order(2) independently. The default is bernstein_lumped.
+    lagrange_consistent selects tangent Newton equilibrium and a refined
+    FP32 direct RF solve on FEM CPU with double precision. The default torque
+    tolerance is 0.001 A/m. Use one uniform RF drive with zero phase and a
+    preceding relaxation (equilibrium_source="relax").
+
+    Args:
+        formulation: bernstein_lumped or lagrange_consistent.
+    """
+    selected = validate_fem_p2_formulation(formulation)
+    if selected != _state._fem_p2_formulation and (
+        _state._declared_stages or _capture_binding.current().stages
+    ):
+        raise ValueError("Set fem_p2_formulation before adding stages to the study")
+    _state._fem_p2_formulation = selected
 
 
 def fem_bb_preconditioner(policy: str) -> str:
@@ -12432,6 +12492,8 @@ def _resolve_flat_fem_hint() -> FEM | None:
         if any(owner._mesh_spec.order not in (None, 1)
                for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]):
             raise ValueError("fem_geometry_order requires Tet4 connectivity (order=1)")
+    if s._fem_p2_formulation is not None and s._fem_magnetization_order != 2:
+        raise ValueError("fem_p2_formulation requires fem_magnetization_order(2)")
     if s._fem_magnetization_order is not None:
         backend, _ = _parallel_execution_lane(s._extra_runtime_metadata, s._backend, s._device)
         if backend != "fem":
@@ -12660,6 +12722,7 @@ def _resolve_flat_fem_hint() -> FEM | None:
     return FEM(
         order=shared_order if shared_order is not None else 1,
         magnetization_order=s._fem_magnetization_order,
+        p2_formulation=s._fem_p2_formulation,
         geometry_order=s._fem_geometry_order,
         hmax=resolved_fem_hint_hmax if resolved_fem_hint_hmax is not None else resolved_hmax,
         mesh=shared_source,
@@ -15969,7 +16032,7 @@ def relax(
     tolA: object = _RELAX_UNSET,
     tolT: object = _RELAX_UNSET,
     max_steps: object = _RELAX_UNSET,
-    algorithm: str = "llg_overdamped",
+    algorithm: str = _DEFAULT_RELAX_ALGORITHM,
     energy_tolerance: object = _RELAX_UNSET,
     max_relaxation_time_s: object = _RELAX_UNSET,
     max_pseudotime_s: object = _RELAX_UNSET,
@@ -15995,7 +16058,7 @@ def relax(
         Maximum number of relaxation steps.
     algorithm : str
         Relaxation algorithm: ``"llg_overdamped"``, ``"projected_gradient_bb"``,
-        ``"nonlinear_cg"``, or ``"tangent_plane_implicit"``.
+        ``"nonlinear_cg"``, ``"tangent_plane_implicit"`` or ``"tangent_newton"``.
     energy_tolerance : float, optional
         Energy convergence tolerance (|ΔE| between steps).
     relax_alpha : float or None
@@ -16036,6 +16099,7 @@ def relax(
         max_pseudotime_s=max_pseudotime_s,
         max_physical_time_s=max_physical_time_s,
     )
+    algorithm = _resolve_relax_algorithm(algorithm)
     resolved_relax_alpha = (
         1.0
         if relax_alpha is _RELAX_UNSET and algorithm == "llg_overdamped"
@@ -16299,6 +16363,7 @@ _STUDY_BUILDER_DOC_DELEGATES: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("threads", threads),
     ("parallel_execution", parallel_execution),
     ("fem_magnetization_order", fem_magnetization_order),
+    ("fem_p2_formulation", fem_p2_formulation),
     ("fem_geometry_order", fem_geometry_order),
     ("fem_demag_solver", fem_demag_solver),
     ("cell", cell),

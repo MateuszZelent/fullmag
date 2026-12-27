@@ -212,6 +212,11 @@ fn validate_scene_document_with_mode(
         validate_scene_v1_has_no_region_owned_payloads(scene)?;
     }
     validate_execution_profile_intent(&scene.study)?;
+    if scene.study.fem_p2_formulation.is_some() && scene.study.fem_magnetization_order != Some(2) {
+        return Err(SceneDocumentValidationError::new(
+            "study.fem_p2_formulation requires study.fem_magnetization_order=2",
+        ));
+    }
     if scene.study.fem_magnetization_order.is_some() || scene.study.fem_geometry_order.is_some() {
         if scene.study.fem_magnetization_order.is_some_and(|order| !matches!(order, 1 | 2)) {
             return Err(SceneDocumentValidationError::new(

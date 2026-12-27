@@ -2882,6 +2882,9 @@ fn scene_problem_patch_for_mesh(scene: &SceneDocument) -> Result<serde_json::Val
     if let Some(order) = scene.study.fem_magnetization_order {
         patch["runtime_selection"]["fem_magnetization_order"] = serde_json::json!(order);
     }
+    if let Some(formulation) = scene.study.fem_p2_formulation {
+        patch["runtime_selection"]["fem_p2_formulation"] = serde_json::json!(formulation);
+    }
     Ok(patch)
 }
 

@@ -4165,6 +4165,9 @@ fn execution_semantic_section(snapshot: &SessionStateResponse) -> serde_json::Va
         if let Some(order) = scene.study.fem_magnetization_order {
             section["fem_magnetization_order"] = serde_json::json!(order);
         }
+        if let Some(formulation) = scene.study.fem_p2_formulation {
+            section["fem_p2_formulation"] = serde_json::json!(formulation);
+        }
         if let Some(order) = scene.study.fem_geometry_order {
             section["fem_geometry_order"] = serde_json::json!(order);
         }

@@ -755,6 +755,33 @@ fn uniform_handoff(order: u32) -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::Exec
 
 #[cfg(feature = "fem-gpu")]
 #[test]
+fn lagrange_handoff_rejects_bernstein_and_different_static_problem() {
+    use fullmag_ir::{BackendPlanIR, EquilibriumSourceIR, FrequencyResponseSolverMethodIR};
+    let (mut source, mut target) = uniform_handoff(2);
+    let old = crate::study_magnetization_layout_for_plan(&source).unwrap();
+    let BackendPlanIR::Fem(plan) = &mut source.backend_plan else { unreachable!() };
+    plan.relaxation.as_mut().unwrap().algorithm = fullmag_ir::RelaxationAlgorithmIR::TangentNewton;
+    plan.use_consistent_mass = Some(true);
+    let BackendPlanIR::FemFrequencyResponse(rf) = &mut target.backend_plan else { unreachable!() };
+    rf.excitation.phase_rad = 0.;
+    let policy = rf.solver_policy.as_mut().unwrap();
+    policy.method = Some(FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+    policy.max_iterations = Some(10);
+    policy.restart_iterations = None;
+    rf.equilibrium = EquilibriumSourceIR::RelaxedInitialState;
+    let values = rf.equilibrium_magnetization.clone();
+    let layout = crate::study_magnetization_layout_for_plan(&source).unwrap();
+    assert_eq!(layout["p2_magnetization"]["basis"], "lagrange");
+    assert!(crate::materialize_study_magnetization_input(&target, &old, &values).is_err());
+    let bound = crate::materialize_study_magnetization_input(&target, &layout, &values).unwrap();
+    let BackendPlanIR::FemFrequencyResponse(mut plan) = bound.backend_plan else { unreachable!() };
+    assert!(super::materialize_frequency_response_equilibrium_plan(&plan).is_ok());
+    plan.material.exchange_stiffness *= 1.01;
+    assert!(super::materialize_frequency_response_equilibrium_plan(&plan).is_err());
+}
+
+#[cfg(feature = "fem-gpu")]
+#[test]
 fn pending_m0_bounds_mapped_p1_p2_and_counts_each_materialized_plan_once() {
     use fullmag_ir::BackendPlanIR;
     for order in [1, 2] {

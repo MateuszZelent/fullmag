@@ -6813,10 +6813,14 @@ pub(crate) fn plan_fem(
             || requires_consistent_mass_exchange
         {
             return Err(PlanError {
-                reasons: vec!["P2 magnetization requires scalar material coefficients and lumped mass".into()],
+                reasons: vec![if problem.requests_lagrange_consistent() {
+                    "lagrange_consistent requires uniform scalar material coefficients".into()
+                } else {
+                    "P2 magnetization requires scalar material coefficients and lumped mass".into()
+                }],
             });
         }
-        p2::validate_space(&mesh, &material, resolved_demag_realization)?;
+        p2::validate_space(&mesh, &material, resolved_demag_realization, problem.requests_lagrange_consistent())?;
     }
     let mut fem_plan = FemPlanIR {
         gpu_bb_preconditioner: fem_hints.gpu_bb_preconditioner,
@@ -6917,7 +6921,7 @@ pub(crate) fn plan_fem(
     if magnetic_p2 || fem_plan.mesh.quadratic_geometry.is_some() {
         fem_plan.gpu_device_index = None;
         fem_plan.mfem_device_string = Some("cpu".into());
-        fem_plan.use_consistent_mass = Some(false);
+        fem_plan.use_consistent_mass = Some(problem.requests_lagrange_consistent());
     }
 
     // Hand-written mask terms at the mesh nodes (physics note 0922, section 8.3).
@@ -8745,7 +8749,8 @@ fn plan_fem_eigen_with_mechanics_proxy(
     let mesh_build_report = resolved_domain_mesh_asset
         .as_ref()
         .and_then(|asset| asset.build_report.clone());
-    let scope = response_source.filter(|_| mesh.quadratic_geometry.is_some()).unwrap_or(problem);
+    let scope = response_source.filter(|rf| mesh.quadratic_geometry.is_some() || rf.requests_lagrange_consistent())
+        .unwrap_or(problem);
     reject_unsupported_mixed_topology(scope, &mesh, mesh_build_report.as_ref()).map_err(
         |reason| PlanError {
             reasons: vec![reason],
@@ -9135,7 +9140,7 @@ fn plan_fem_eigen_with_mechanics_proxy(
         }
     }
     if magnetic_p2_response || mesh.quadratic_geometry.is_some() {
-        p2::validate_space(&mesh, &material, resolved_demag_realization)?;
+        p2::validate_space(&mesh, &material, resolved_demag_realization, problem.requests_lagrange_consistent())?;
     }
     let fem_plan = FemEigenPlanIR {
         mesh_name: mesh_name.clone(),

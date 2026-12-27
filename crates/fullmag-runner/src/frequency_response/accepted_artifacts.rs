@@ -130,6 +130,10 @@ pub struct AcceptedFrequencyResponseArtifacts {
 /// Whether the frequency-response plan carries an independently accepted
 /// relaxed equilibrium provenance certificate.
 pub fn frequency_response_equilibrium_verified(plan: &FemFrequencyResponsePlanIR) -> bool {
+    if plan.is_lagrange_consistent() {
+        return plan.supports_accepted_equilibrium() && plan.mapped_uniform_handoff_sha256.is_some()
+            && super::mapped_uniform_handoff_sha256(plan).ok() == plan.mapped_uniform_handoff_sha256;
+    }
     matches!(
         plan.equilibrium,
         fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
@@ -318,7 +322,7 @@ fn estimate_artifact_resources(
     if let Some(policy) = &plan.solver_policy {
         policy.validate_preconditioner_workspace().map_err(invalid)?;
     }
-    let budget = if super::requests_bernstein_poisson(plan) {
+    let budget = if plan.is_lagrange_consistent() || super::requests_bernstein_poisson(plan) {
         plan.solver_policy.as_ref().and_then(|p| p.preconditioner_workspace_bytes)
             .unwrap_or(fullmag_ir::FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES)
     } else {
@@ -659,7 +663,12 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
         {
             return Err(invalid(format!("native moment residual metadata mismatch at index {index}")));
         }
-        validate_native_observables(&native_point, index)?;
+        validate_native_observables(&native_point, index, plan.is_lagrange_consistent())?;
+        if plan.is_lagrange_consistent() && (native_point.mean_dm != sweep_v1.points[index].mean_dm
+            || native_point.mean_dm != sweep_v2.points[index].mean_dm)
+        {
+            return Err(invalid("Lagrange P2 volume average differs between RF point and sweep"));
+        }
         if sweep_v1.points[index].susceptibility_tensor != native_point.susceptibility_tensor
             || sweep_v2.points[index].susceptibility_tensor != native_point.susceptibility_tensor
             || sweep_v1.points[index].susceptibility_tensor_provenance.as_ref()
@@ -692,6 +701,7 @@ pub fn collect_publish_accepted_frequency_response_artifacts(
             response_phase: native_point.response_phase,
             residual_l2_norm: native_point.residual_l2_norm,
             moment_residual: moment,
+            mean_dm: native_point.mean_dm,
             susceptibility_tensor: native_point.susceptibility_tensor,
             susceptibility_tensor_provenance: native_point.susceptibility_tensor_provenance.as_ref(),
             absorbed_power_density: native_point.absorbed_power_density,
@@ -984,7 +994,7 @@ fn pending_handoff_growth(plan: &FemFrequencyResponsePlanIR) -> Result<u64, RunE
     // mapped meshes. Account for the key, colon and comma only if absent.
     let (key, previous) = if let Some(data) = &plan.dg0_material {
         ("handoff_sha256", &data.handoff_sha256)
-    } else if plan.mesh.quadratic_geometry.is_some() {
+    } else if plan.is_lagrange_consistent() || plan.mesh.quadratic_geometry.is_some() {
         ("mapped_uniform_handoff_sha256", &plan.mapped_uniform_handoff_sha256)
     } else {
         return Ok(0);
@@ -1105,7 +1115,12 @@ struct SourceMeshIdentity {
 fn source_indexing(plan: &FemFrequencyResponsePlanIR) -> Result<(&'static str, Option<String>), RunError> {
     if plan.fe_order == 2 {
         let map = crate::p2_magnetization_space(&plan.mesh)?;
-        return Ok(("bernstein_p2_vertices_then_mfem_edges", Some(map.map_sha256)));
+        let indexing = if plan.is_lagrange_consistent() {
+            "lagrange_p2_vertices_then_mfem_edges"
+        } else {
+            "bernstein_p2_vertices_then_mfem_edges"
+        };
+        return Ok((indexing, Some(map.map_sha256)));
     }
     Ok(("full_domain_node_order", None))
 }
@@ -1404,6 +1419,8 @@ struct NativePoint {
     residual_l2_norm: Option<f64>,
     #[serde(default)]
     moment_residual: Option<NativeMomentResidual>,
+    #[serde(default)]
+    mean_dm: Option<[[f64; 2]; 3]>,
     relative_residual_l2_norm: f64,
     #[serde(default)]
     susceptibility_tensor: Option<[[f64; 2]; 1]>,
@@ -1542,6 +1559,8 @@ struct CompactPointMetadata<'a> {
     residual_l2_norm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     moment_residual: Option<&'a NativeMomentResidual>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_dm: Option<[[f64; 2]; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     susceptibility_tensor: Option<[[f64; 2]; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1769,7 +1788,24 @@ fn validate_sweeps(
     Ok(())
 }
 
-fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), RunError> {
+fn validate_native_observables(point: &NativePoint, index: usize, lagrange: bool) -> Result<(), RunError> {
+    let reduction = if lagrange {
+        let quadrature = "lagrange_p2_volume_quadrature";
+        if point.moment_residual.is_some()
+            || !point.mean_dm.is_some_and(|mean| mean.iter().flatten().all(|v| v.is_finite()))
+            || !point.susceptibility_tensor_provenance.as_ref().is_some_and(|p|
+                p.basis == "applied_field_a_per_m" && p.ms_source.as_deref() == Some("uniform")
+                && p.spatial_reduction.as_deref() == Some(quadrature))
+            || !point.absorbed_power_density_provenance.as_ref().is_some_and(|p|
+                p.basis == "applied_field_a_per_m" && p.ms_source.as_deref() == Some("uniform")
+                && p.spatial_reduction.as_deref() == Some(quadrature))
+        {
+            return Err(invalid("Lagrange P2 RF requires signed volume quadrature and the mixed-system residual"));
+        }
+        quadrature
+    } else {
+        "magnetic_lumped_mass"
+    };
     if point.susceptibility_tensor.is_some()
         != point.susceptibility_tensor_provenance.is_some()
     {
@@ -1781,7 +1817,7 @@ fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), 
         }
     }
     if let Some(provenance) = &point.susceptibility_tensor_provenance {
-        validate_susceptibility_tensor_provenance(provenance, index)?;
+        validate_susceptibility_tensor_provenance(provenance, index, reduction)?;
         if serialized_len(provenance)? > MAX_NATIVE_OBSERVABLE_PROVENANCE_BYTES {
             return Err(invalid(format!("native susceptibility provenance exceeds its bounded size at point {index}")));
         }
@@ -1795,7 +1831,7 @@ fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), 
         return Err(invalid(format!("native absorption is non-finite at point {index}")));
     }
     if let Some(provenance) = &point.absorbed_power_density_provenance {
-        validate_absorption_provenance(provenance, index)?;
+        validate_absorption_provenance(provenance, index, reduction)?;
         if serialized_len(provenance)? > MAX_NATIVE_OBSERVABLE_PROVENANCE_BYTES {
             return Err(invalid(format!("native absorption provenance exceeds its bounded size at point {index}")));
         }
@@ -1825,6 +1861,7 @@ fn validate_native_observables(point: &NativePoint, index: usize) -> Result<(), 
 fn validate_susceptibility_tensor_provenance(
     provenance: &NativeSusceptibilityTensorProvenance,
     index: usize,
+    reduction: &str,
 ) -> Result<(), RunError> {
     let has_ms = provenance.kind == "drive_projected_si_susceptibility";
     let valid_physical_h_rf = has_ms
@@ -1844,7 +1881,7 @@ fn validate_susceptibility_tensor_provenance(
     }
     let weighted = provenance.basis == "applied_field_a_per_m"
         && provenance.volume_weighted == Some(true)
-        && provenance.spatial_reduction.as_deref() == Some("magnetic_lumped_mass");
+        && provenance.spatial_reduction.as_deref() == Some(reduction);
     let legacy = provenance.basis == "local_tangent_drive"
         && provenance.volume_weighted.is_none() && provenance.spatial_reduction.is_none();
     let valid_common = (legacy || (weighted && has_ms))
@@ -1881,6 +1918,7 @@ fn validate_susceptibility_tensor_provenance(
 fn validate_absorption_provenance(
     provenance: &NativeAbsorbedPowerDensityProvenance,
     index: usize,
+    reduction: &str,
 ) -> Result<(), RunError> {
     let applied = match (provenance.mu0_ms_factor_applied, provenance.ms_factor_applied) {
         (Some(value), None) => value,
@@ -1894,7 +1932,7 @@ fn validate_absorption_provenance(
         && !provenance.requires_mu0_ms_factor && applied
         && matches!(provenance.ms_source.as_deref(), Some("per_node_field" | "uniform"))
         && provenance.volume_weighted == Some(true)
-        && provenance.spatial_reduction.as_deref() == Some("magnetic_lumped_mass")
+        && provenance.spatial_reduction.as_deref() == Some(reduction)
         && provenance.normalization == "-0.5*mu0*omega*imag(sum(w*Ms*dot(q,conj(h))))/sum(w)"
     {
         return Ok(());
@@ -2198,6 +2236,13 @@ fn native_diagnostic_paths(artifacts: &serde_json::Map<String, Value>) -> Result
     if paths.is_empty() {
         return Err(invalid("native manifest does not explicitly reference response diagnostics"));
     }
+    if let Some(preflight) = artifacts.get("input_preflight_v1_path") {
+        let path = "response/diagnostics/input_preflight.v1.json";
+        if preflight.as_str() != Some(path) {
+            return Err(invalid("native RF preflight path is not a known writer path"));
+        }
+        paths.insert(path.to_string());
+    }
     Ok(paths.into_iter().collect())
 }
 
@@ -2399,7 +2444,18 @@ fn validate_native_manifest(
         return Err(invalid("native manifest frequency count differs from the accepted plan"));
     }
     let resolved = object_field(manifest, "resolved_execution", "native manifest")?;
-    if resolved.get("native_backend").and_then(Value::as_str) != Some("native_mfem_matrix_free")
+    let backend = if plan.is_lagrange_consistent() {
+        if resolved.get("p2_formulation").and_then(Value::as_str) != Some("lagrange_consistent")
+            || resolved.get("solver_method").and_then(Value::as_str) != Some("lagrange_direct_fp32")
+            || resolved.get("resolved_execution_lane").and_then(Value::as_str) != Some("production_cpu")
+        {
+            return Err(invalid("Lagrange P2 RF requires its native CPU direct solver"));
+        }
+        "native_mfem_lagrange_p2"
+    } else {
+        "native_mfem_matrix_free"
+    };
+    if resolved.get("native_backend").and_then(Value::as_str) != Some(backend)
         || resolved.get("production_solver").and_then(Value::as_bool) != Some(true)
     {
         return Err(invalid("native response was not produced by the production MFEM solver"));
@@ -2859,6 +2915,18 @@ mod output_publication_tests {
     }
 
     #[test]
+    fn input_preflight_is_inventoried_with_solver_diagnostics_only_at_the_known_path() {
+        let path = "response/diagnostics/input_preflight.v1.json";
+        let mut refs = json!({"input_preflight_v1_path": path});
+        assert!(native_diagnostic_paths(refs.as_object().unwrap()).is_err());
+        let solver = "response/diagnostics/solver.v1.json";
+        refs["response_diagnostics_v1_path"] = json!(solver);
+        assert_eq!(native_diagnostic_paths(refs.as_object().unwrap()).unwrap(), [path, solver]);
+        refs["input_preflight_v1_path"] = json!("response/other.json");
+        assert!(native_diagnostic_paths(refs.as_object().unwrap()).is_err());
+    }
+
+    #[test]
     fn coupled_native_response_is_rejected_only_for_accepted_artifact_ownership() {
         let mut plan = fixture_plan();
         super::super::validate_accepted_frequency_response_physics(&plan).unwrap();
@@ -2944,12 +3012,12 @@ mod output_publication_tests {
             power[key] = json!(false);
             v["absorbed_power_density_provenance"] = power.clone();
             let point = serde_json::from_value::<NativePoint>(v.clone()).unwrap();
-            validate_native_observables(&point, 0).unwrap();
+            validate_native_observables(&point, 0, false).unwrap();
             assert_eq!(serde_json::to_value(point.absorbed_power_density_provenance).unwrap(), power);
         }
         v["absorbed_power_density_provenance"]["ms_factor_applied"] = json!(false);
         let point = serde_json::from_value::<NativePoint>(v).unwrap();
-        assert!(validate_native_observables(&point, 0).is_err());
+        assert!(validate_native_observables(&point, 0, false).is_err());
     }
 
     #[test]
@@ -2957,7 +3025,7 @@ mod output_publication_tests {
         let mut v = point_json(0, 1e9);
         let validate = |v: &Value| {
             let point = serde_json::from_value::<NativePoint>(v.clone()).unwrap();
-            validate_native_observables(&point, 0)
+            validate_native_observables(&point, 0, false)
         };
         validate(&v).unwrap();
         let chi = &mut v["susceptibility_tensor_provenance"];
@@ -2976,6 +3044,20 @@ mod output_publication_tests {
         power["volume_weighted"] = json!(true);
         power["spatial_reduction"] = json!("magnetic_lumped_mass");
         validate(&v).unwrap();
+        let mut consistent = v.clone();
+        let validate_lagrange = |v: &Value| {
+            let point = serde_json::from_value::<NativePoint>(v.clone()).unwrap();
+            validate_native_observables(&point, 0, true)
+        };
+        consistent["mean_dm"] = json!([[0.0, 0.1], [0.2, 0.3], [0.4, 0.5]]);
+        assert!(validate_lagrange(&consistent).is_err());
+        for key in ["susceptibility_tensor_provenance", "absorbed_power_density_provenance"] {
+            consistent[key]["spatial_reduction"] = json!("lagrange_p2_volume_quadrature");
+        }
+        validate_lagrange(&consistent).unwrap();
+        assert!(validate(&consistent).is_err());
+        consistent["mean_dm"] = Value::Null;
+        assert!(validate_lagrange(&consistent).is_err());
         v["absorbed_power_density_provenance"]["ms_source"] = json!("per_node_field");
         assert!(validate(&v).is_err());
     }

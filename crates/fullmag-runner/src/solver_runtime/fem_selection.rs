@@ -299,6 +299,7 @@ mod tests {
                 projection_policy: None,
             }),
             fem: Some(FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,

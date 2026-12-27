@@ -397,6 +397,7 @@ export function toFrequencyResponseStudyStageDraft(
   base?: StudyStageDraft,
 ): StudyStageDraft {
   const seed = base ?? createDefaultStudyStageDraft("frequency_response", 0);
+  const preserveDirect = seed.solverMethod === "lagrange_direct_fp32";
   const isFloquetBc =
     draft.lateralBc === "floquet" ||
     (draft.lateralBc === "custom" && isFloquetSpinWaveBc(draft.customBcText));
@@ -438,10 +439,14 @@ export function toFrequencyResponseStudyStageDraft(
     excitationField: draft.excitationFieldApm.join(", "),
     excitationPhaseRad: String(draft.excitationPhaseRad),
     frequenciesHz,
-    solverMethod: draft.solverMethod,
-    solverPreconditioner: draft.solverPreconditioner ?? seed.solverPreconditioner,
-    solverPreconditionerWorkspaceBytes:
-      draft.solverPreconditionerWorkspaceBytes ?? seed.solverPreconditionerWorkspaceBytes,
+    // Direct P2 has no editable preconditioner. Preserve the script's policy on save.
+    solverMethod: preserveDirect ? seed.solverMethod : draft.solverMethod,
+    solverPreconditioner: preserveDirect
+      ? seed.solverPreconditioner
+      : draft.solverPreconditioner ?? seed.solverPreconditioner,
+    solverPreconditionerWorkspaceBytes: preserveDirect
+      ? seed.solverPreconditionerWorkspaceBytes
+      : draft.solverPreconditionerWorkspaceBytes ?? seed.solverPreconditionerWorkspaceBytes,
     normalization: draft.normalization,
     observable:
       draft.observable === "custom"

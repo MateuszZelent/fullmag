@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from fullmag.model.discretization import (
     validate_fem_geometry_order,
     validate_fem_magnetization_order,
+    validate_fem_p2_formulation,
 )
 
 from fullmag.runtime.script_builder.authoring_doc import AuthoringDoc, scene_pbc_from_ir
@@ -690,6 +691,14 @@ def _render_runtime(
     if magnetic_order is not None:
         order = validate_fem_magnetization_order(magnetic_order)
         lines.append(f"{_surface_call(surface, 'fem_magnetization_order')}({order})")
+
+    p2_formulation = runtime_override.get(
+        "fem_p2_formulation",
+        overrides.get("fem_p2_formulation", fem.p2_formulation if fem is not None else None),
+    )
+    if p2_formulation is not None:
+        formulation = validate_fem_p2_formulation(p2_formulation)
+        lines.append(f"{_surface_call(surface, 'fem_p2_formulation')}({formulation!r})")
 
     bb_policy = _validate_fem_bb_preconditioner(
         runtime_override.get("fem_bb_preconditioner", overrides.get("fem_bb_preconditioner", _export_fem_bb_preconditioner(problem))))
@@ -1711,6 +1720,16 @@ def emit_runtime_solver(
                 callee=f"{root}.fem_magnetization_order",
                 args=(validate_fem_magnetization_order(magnetic_order),),
                 meta=StatementMeta(domain="runtime_solver", field_path="study.fem_magnetization_order", surface=surface),
+            )
+        )
+
+    p2_formulation = runtime.get("fem_p2_formulation")
+    if p2_formulation is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.fem_p2_formulation",
+                args=(validate_fem_p2_formulation(p2_formulation),),
+                meta=StatementMeta(domain="runtime_solver", field_path="study.fem_p2_formulation", surface=surface),
             )
         )
 

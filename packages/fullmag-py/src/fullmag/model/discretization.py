@@ -489,6 +489,17 @@ def validate_fem_geometry_order(order: object) -> FemGeometryOrder:
     return order
 
 
+FemP2Formulation = Literal["bernstein_lumped", "lagrange_consistent"]
+
+
+def validate_fem_p2_formulation(value: object) -> FemP2Formulation:
+    if isinstance(value, str) and value == "bernstein_lumped":
+        return "bernstein_lumped"
+    if isinstance(value, str) and value == "lagrange_consistent":
+        return "lagrange_consistent"
+    raise ValueError("fem_p2_formulation must be 'bernstein_lumped' or 'lagrange_consistent'")
+
+
 def validate_fem_magnetization_order(order: object) -> Literal[1, 2]:
     if isinstance(order, bool) or not isinstance(order, Integral) or order not in (1, 2):
         raise ValueError("fem_magnetization_order must be the integer 1 (P1) or 2 (P2)")
@@ -504,6 +515,7 @@ class FEM:
 
     Attributes:
         magnetization_order: Global P1 (1) or P2 (2) magnetization with Tet4 connectivity.
+        p2_formulation: Optional P2 basis, norm constraints and mass formulation.
         geometry_order: Coordinate map for all FEM domains (auto, linear or quadratic).
     """
 
@@ -513,6 +525,7 @@ class FEM:
     demag_solver_policy: FemLinearSolverPolicy | None = None
     gpu_bb_preconditioner: str | None = None
     magnetization_order: Literal[1, 2] | None = None
+    p2_formulation: FemP2Formulation | None = None
     geometry_order: FemGeometryOrder | None = None
 
     def __init__(
@@ -525,6 +538,7 @@ class FEM:
         demag_solver_policy: FemLinearSolverPolicy | None = None,
         gpu_bb_preconditioner: str | None = None,
         magnetization_order: Literal[1, 2] | None = None,
+        p2_formulation: FemP2Formulation | None = None,
         geometry_order: FemGeometryOrder | None = None,
     ) -> None:
         resolved_maximum_element_size = (
@@ -545,6 +559,7 @@ class FEM:
         object.__setattr__(self, "demag_solver_policy", demag_solver_policy)
         object.__setattr__(self, "gpu_bb_preconditioner", gpu_bb_preconditioner)
         object.__setattr__(self, "magnetization_order", magnetization_order)
+        object.__setattr__(self, "p2_formulation", p2_formulation)
         object.__setattr__(self, "geometry_order", geometry_order)
         self.__post_init__()
 
@@ -566,6 +581,10 @@ class FEM:
             object.__setattr__(
                 self, "magnetization_order", validate_fem_magnetization_order(self.magnetization_order)
             )
+        if self.p2_formulation is not None:
+            validate_fem_p2_formulation(self.p2_formulation)
+            if self.magnetization_order != 2:
+                raise ValueError("fem_p2_formulation requires fem_magnetization_order(2)")
         require_positive(self.maximum_element_size, "maximum_element_size")
         if self.gpu_bb_preconditioner is not None and self.gpu_bb_preconditioner not in ("auto", "none", "exchange_mass"):
             raise ValueError("gpu_bb_preconditioner must be auto, none, or exchange_mass")
@@ -577,6 +596,8 @@ class FEM:
         ir = self.to_mesh_ir()
         if self.magnetization_order is not None:
             ir["order"] = self.magnetization_order
+        if self.p2_formulation is not None:
+            ir["p2_formulation"] = self.p2_formulation
         return ir
 
     def to_mesh_ir(self) -> dict[str, object]:

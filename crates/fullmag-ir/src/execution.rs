@@ -166,6 +166,8 @@ pub enum RelaxationAlgorithmIR {
     /// FEM-only linearly implicit tangent-plane relaxation.  Public-executable
     /// on the native CPU/MFEM backend; GPU/libCEED execution is still pending.
     TangentPlaneImplicit,
+    /// FEM CPU consistent Lagrange P2 equilibrium with a quadrature multiplier.
+    TangentNewton,
 }
 
 // ── Exchange and axis boundary conditions ─────────────────────────────────────
@@ -684,6 +686,7 @@ impl RelaxationAlgorithmIR {
             RelaxationAlgorithmIR::ProjectedGradientBb => "projected_gradient_bb",
             RelaxationAlgorithmIR::NonlinearCg => "nonlinear_cg",
             RelaxationAlgorithmIR::TangentPlaneImplicit => "tangent_plane_implicit",
+            RelaxationAlgorithmIR::TangentNewton => "tangent_newton",
         }
     }
 
@@ -694,7 +697,8 @@ impl RelaxationAlgorithmIR {
     pub fn default_integrator(self) -> Option<IntegratorChoice> {
         match self {
             Self::LlgOverdamped => Some(IntegratorChoice::Rk23),
-            Self::ProjectedGradientBb | Self::NonlinearCg | Self::TangentPlaneImplicit => None,
+            Self::ProjectedGradientBb | Self::NonlinearCg | Self::TangentPlaneImplicit
+            | Self::TangentNewton => None,
         }
     }
 }

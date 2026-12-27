@@ -4614,6 +4614,7 @@ fn fem_shared_domain_ir_for_magnetoelastic() -> ProblemIR {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -5013,6 +5014,7 @@ fn fem_backend_with_mesh_asset_plans_successfully() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -5107,6 +5109,7 @@ fn fem_static_time_domain_plans_exchange_only_periodic_mesh_pairs() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -5496,6 +5499,7 @@ fn fem_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mode() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -5574,6 +5578,7 @@ fn fem_plan_serializes_mesh_parts() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -5750,6 +5755,7 @@ fn fem_backend_with_air_elements_lowers_study_universe_to_air_box_config() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -5867,6 +5873,7 @@ fn fem_backend_with_air_elements_accepts_marker_99_in_strict_mode() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -5980,6 +5987,7 @@ fn fem_backend_with_air_elements_rejects_unknown_boundary_marker_in_strict_mode(
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -6043,6 +6051,7 @@ fn fem_backend_without_air_elements_rejects_missing_shared_airbox_mesh() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -6117,6 +6126,7 @@ fn fem_backend_fredkin_koehler_demag_plans_on_body_only_mesh_without_airbox() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -6213,6 +6223,7 @@ fn fem_backend_rejects_requested_shared_domain_without_air_elements() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -6291,6 +6302,7 @@ fn fem_backend_populates_domain_frame_and_domain_mesh_mode() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -6391,6 +6403,7 @@ fn fem_backend_prefers_domain_frame_declared_universe_over_legacy_study_universe
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -6479,6 +6492,7 @@ fn fem_backend_with_mesh_source_json_plans_successfully() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -6527,6 +6541,7 @@ fn fem_backend_multibody_merges_disjoint_mesh_assets() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -9073,6 +9088,7 @@ fn single_precision_is_rejected_for_phase_one_cpu_execution() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -9148,6 +9164,7 @@ fn single_precision_is_rejected_with_gpu_specific_reason_when_cuda_device_reques
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -11917,6 +11934,7 @@ fn fem_eigen_backend_with_mesh_asset_plans_successfully() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -13828,6 +13846,7 @@ fn fem_eigen_backend_interfacial_dmi_defaults_interface_normal_to_z_in_strict_mo
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -13929,6 +13948,7 @@ fn fem_eigen_auto_demag_resolves_to_poisson_robin_on_shared_domain_mesh_with_air
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -14058,6 +14078,7 @@ fn fem_eigen_periodic_bc_requires_periodic_node_pairs() {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -14141,6 +14162,7 @@ fn fem_eigen_periodic_bc_with_pairs_plans_successfully() {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -14250,6 +14272,7 @@ fn fem_floquet_magnetic_fixture() -> ProblemIR {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -14439,6 +14462,7 @@ fn fem_floquet_airbox_fixture() -> ProblemIR {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -15039,6 +15063,7 @@ fn fem_eigen_floquet_dynamic_demag_explicit_gpu_single_k_nearest_contract() {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -15284,6 +15309,7 @@ fn fem_eigen_surface_anisotropy_requires_positive_ks_and_axis() {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -17038,6 +17064,7 @@ fn fem_frequency_response_mesh_asset_problem() -> ProblemIR {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -17417,6 +17444,7 @@ fn fem_plan_fails_when_shared_domain_requested_but_no_domain_mesh_asset() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -17507,6 +17535,7 @@ fn fem_plan_succeeds_when_shared_domain_has_domain_mesh_asset() {
             projection_policy: None,
         }),
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -19273,6 +19302,7 @@ fn fem_minimal_test_ir() -> ProblemIR {
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -21170,10 +21200,8 @@ fn mapped_rf_material_packs_cells_not_shared_vertices() {
     assert!(data.cell_fields(&mesh, 0.01).is_err());
 }
 
-#[test]
-fn mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve() {
+fn mapped_cpu_airbox_problem() -> ProblemIR {
     let mut ir = fem_eigen_shared_domain_open_airbox_test_problem(false);
-    let eigen = ir.study.clone();
     ir.problem_meta.runtime_metadata.insert(
         "runtime_selection".into(), serde_json::json!({"device":"cpu"}),
     );
@@ -21233,6 +21261,89 @@ fn mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve()
     mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
         edges: edges.into_iter().collect(), points_m,
     });
+    ir
+}
+
+#[test]
+fn lagrange_cpu_p2_is_explicit_for_both_mapped_and_affine_airboxes() {
+    use fullmag_ir::{FemP2FormulationIR, RequestedFemDemagIR};
+    for (mapped, boundary) in [
+        (true, RequestedFemDemagIR::PoissonDirichlet),
+        (false, RequestedFemDemagIR::PoissonRobin),
+    ] {
+        let mut ir = mapped_cpu_airbox_problem();
+        if !mapped {
+            ir.geometry_assets.as_mut().unwrap().fem_domain_mesh_asset.as_mut().unwrap()
+                .mesh.as_mut().unwrap().quadratic_geometry = None;
+        }
+        ir.energy_terms[2] = EnergyTermIR::Demag { realization: boundary };
+        let hints = ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap();
+        hints.order = 2;
+        hints.p2_formulation = Some(FemP2FormulationIR::LagrangeConsistent);
+        ir.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::TangentNewton).study;
+        let planned = plan(&ir).expect("consistent P2 equilibrium");
+        assert!(planned.provenance.notes.iter().any(|note| note.contains("lagrange_consistent")));
+        let BackendPlanIR::Fem(relax) = planned.backend_plan else { panic!("FEM") };
+        assert!(relax.is_lagrange_consistent());
+        assert_eq!(relax.use_consistent_mass, Some(true));
+
+        let mut conflicting = ir.clone();
+        conflicting.study = fem_demag_relaxation_policy_ir(RelaxationAlgorithmIR::ProjectedGradientBb).study;
+        assert!(plan(&conflicting).is_err());
+        let mut bad = ir.clone();
+        bad.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = 1;
+        assert!(plan(&bad).is_err());
+        let mut bad = ir.clone();
+        bad.energy_terms.pop();
+        assert!(plan(&bad).is_err());
+
+        ir.study = fem_frequency_response_mesh_asset_problem().study;
+        let StudyIR::FrequencyResponse {
+            operator, frequencies_hz, equilibrium, solver_policy, excitation, ..
+        } = &mut ir.study else { unreachable!() };
+        operator.include_demag = true;
+        frequencies_hz.values_hz = vec![14.263e9];
+        excitation.phase_rad = 0.0;
+        *equilibrium = fullmag_ir::EquilibriumSourceIR::RelaxedInitialState;
+        *solver_policy = Some(serde_json::from_value(serde_json::json!({
+            "method": "lagrange_direct_fp32", "rtol": 1e-9, "max_iterations": 10
+        })).unwrap());
+        let BackendPlanIR::FemFrequencyResponse(rf) = plan(&ir).unwrap().backend_plan else {
+            panic!("expected driven P2")
+        };
+        assert!(rf.is_lagrange_consistent() && rf.supports_accepted_equilibrium());
+        assert_eq!(rf.mesh, relax.mesh);
+
+        let mut bad = ir.clone();
+        bad.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".into(), serde_json::json!({"device":"gpu"}),
+        );
+        assert!(plan(&bad).is_err());
+        let mut bad = ir.clone();
+        bad.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().p2_formulation = None;
+        assert!(plan(&bad).is_err());
+        for case in 0..4 {
+            let mut bad = ir.clone();
+            let StudyIR::FrequencyResponse {
+                equilibrium, excitation, frequencies_hz, solver_policy, ..
+            } = &mut bad.study else { unreachable!() };
+            match case {
+                0 => *equilibrium = fullmag_ir::EquilibriumSourceIR::Provided,
+                1 => excitation.phase_rad = 0.3,
+                2 => frequencies_hz.values_hz.push(15e9),
+                _ => *solver_policy = None,
+            }
+            assert!(plan(&bad).is_err(), "unexpected acceptance for case {case}");
+        }
+    }
+}
+
+#[test]
+fn mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve() {
+    let mut ir = mapped_cpu_airbox_problem();
+    let eigen = ir.study.clone();
+    let mesh = ir.geometry_assets.as_ref().unwrap().fem_domain_mesh_asset.as_ref()
+        .unwrap().mesh.as_ref().unwrap();
     let positions = mesh.quadratic_geometry.as_ref().unwrap().points_m.clone();
     for order in [1, 2] {
         ir.backend_policy.discretization_hints.as_mut().unwrap().fem.as_mut().unwrap().order = order;
@@ -25329,6 +25440,7 @@ fn fem_eigen_shared_domain_open_airbox_test_problem(periodic: bool) -> ProblemIR
     ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,
@@ -25786,6 +25898,7 @@ fn fem_eigen_heterogeneous_magnets_match_relax_material_fields() {
     relax_ir.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
         fdm: None,
         fem: Some(fullmag_ir::FemHintsIR {
+            p2_formulation: None,
             geometry_order: None,
             gpu_bb_preconditioner: None,
             order: 1,

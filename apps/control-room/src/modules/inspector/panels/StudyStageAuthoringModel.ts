@@ -188,10 +188,11 @@ export function usesCoupledPoissonWorkspace(choice?: string): boolean {
   return choice === "bernstein_poisson" || choice === "bernstein_poisson_ras" || choice === "bernstein_poisson_fp32";
 }
 
-export function frequencyWorkspaceError(choice?: string, value?: string): string | null {
+export function frequencyWorkspaceError(choice?: string, value?: string, method?: string): string | null {
   const raw = value?.trim();
   if (!raw) return null;
-  if (!usesCoupledPoissonWorkspace(choice)) {
+  const direct = method === "lagrange_direct_fp32" && !choice;
+  if (!direct && !usesCoupledPoissonWorkspace(choice)) {
     return "A workspace limit requires a coupled Bernstein + Poisson preconditioner.";
   }
   if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 68_719_476_736) {
@@ -202,6 +203,7 @@ export function frequencyWorkspaceError(choice?: string, value?: string): string
 
 const SUPPORTED_FREQUENCY_SOLVER_METHODS = [
   "auto",
+  "lagrange_direct_fp32",
   "dense_reference",
   "cpu_sparse_direct",
   "gpu_sparse_direct",
@@ -2301,7 +2303,7 @@ export function validateStudyStageDraft(
       );
     }
     const workspaceError = frequencyWorkspaceError(
-      draft.solverPreconditioner, draft.solverPreconditionerWorkspaceBytes,
+      draft.solverPreconditioner, draft.solverPreconditionerWorkspaceBytes, draft.solverMethod,
     );
     if (workspaceError) issues.push({ severity: "error", message: workspaceError });
     const isBernstein =
@@ -4753,7 +4755,7 @@ function spectralSceneStage(
     }
     const workspace = draft.solverPreconditionerWorkspaceBytes?.trim();
     if (workspace) {
-      const error = frequencyWorkspaceError(draft.solverPreconditioner, workspace);
+      const error = frequencyWorkspaceError(draft.solverPreconditioner, workspace, draft.solverMethod);
       if (error) throw new Error(error);
       stage.frequency_solver_preconditioner_workspace_bytes = Number(workspace);
       stage.solver_preconditioner_workspace_bytes = Number(workspace);

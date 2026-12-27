@@ -75,6 +75,7 @@ pub(crate) fn sample_scene_document() -> fullmag_authoring::SceneDocument {
         fem_bb_preconditioner: None,
         fem_magnetization_order: None,
         fem_geometry_order: None,
+        fem_p2_formulation: None,
         fem_demag_accuracy_contract: None,
         fem_domain_mesh: None,
         exchange_enabled: true,

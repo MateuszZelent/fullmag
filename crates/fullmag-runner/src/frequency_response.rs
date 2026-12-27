@@ -1,6 +1,9 @@
 #[cfg(feature = "fem-gpu")]
 mod open_p1;
 mod open_p2;
+mod lagrange;
+#[cfg(feature = "fem-native")]
+mod lagrange_artifacts;
 #[cfg(test)]
 mod p2_tests;
 #[cfg(all(test, feature = "fem-gpu"))]
@@ -235,6 +238,7 @@ fn frequency_response_solver_method_name(
     method: fullmag_ir::FrequencyResponseSolverMethodIR,
 ) -> &'static str {
     match method {
+        fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32 => "lagrange_direct_fp32",
         fullmag_ir::FrequencyResponseSolverMethodIR::Auto => "auto",
         fullmag_ir::FrequencyResponseSolverMethodIR::DenseReference => "dense_reference",
         fullmag_ir::FrequencyResponseSolverMethodIR::CpuSparseDirect => "cpu_sparse_direct",
@@ -403,6 +407,9 @@ fn frequency_response_solver_method_rejection_reason_for_device(
         || plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox;
 
     match method {
+        fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32 => {
+            (!plan.is_lagrange_consistent() || gpu_eligible).then(|| "Lagrange P2 requires the native CPU engine".into())
+        }
         fullmag_ir::FrequencyResponseSolverMethodIR::Auto => None,
         fullmag_ir::FrequencyResponseSolverMethodIR::GpuOperatorHostKrylov if gpu_eligible => None,
         fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect if gpu_eligible => None,
@@ -474,6 +481,11 @@ pub(crate) fn execute_fem_frequency_response_validation_with_context(
 pub fn validate_accepted_frequency_response_physics(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Result<(), RunError> {
+    if lagrange::requested(plan) {
+        if let Some(reason) = lagrange::rejection(plan) {
+            return Err(RunError { message: format!("{reason}. fallback=none") });
+        }
+    }
     if let Some(message) = bernstein_two_level_rejection(plan, None) {
         return Err(RunError { message });
     }
@@ -497,6 +509,7 @@ pub(crate) fn validate_frequency_response_artifact_identity(
         message: format!("invalid frequency-domain artifact identity: {error}"),
     })?;
     validate_accepted_frequency_response_physics(plan)?;
+    if plan.is_lagrange_consistent() { return Ok(()); }
     #[cfg(test)]
     if lifecycle_test_oscillator::selected(plan) {
         return Ok(());
@@ -666,6 +679,16 @@ fn parse_equilibrium_artifact_vectors(
 fn materialize_frequency_response_equilibrium_plan<'a>(
     plan: &'a fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Result<std::borrow::Cow<'a, fullmag_ir::FemFrequencyResponsePlanIR>, RunError> {
+    if plan.is_lagrange_consistent() {
+        if !plan.supports_accepted_equilibrium()
+            || plan.mapped_uniform_handoff_sha256.as_deref() != Some(&mapped_uniform_handoff_sha256(plan)?)
+        {
+            return Err(RunError {
+                message: "Lagrange P2 RF requires a matching tangent Newton handoff (mesh, basis, state, Ms, A, bias and boundary conditions)".into(),
+            });
+        }
+        return Ok(std::borrow::Cow::Borrowed(plan));
+    }
     match &plan.equilibrium {
         fullmag_ir::EquilibriumSourceIR::Provided => Ok(std::borrow::Cow::Borrowed(plan)),
         fullmag_ir::EquilibriumSourceIR::RelaxedInitialState => Err(RunError {
@@ -849,6 +872,16 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     let materialized_plan = materialize_frequency_response_equilibrium_plan(plan)?;
     let plan = materialized_plan.as_ref();
     validate_frequency_response_artifact_identity(plan, artifact_identity)?;
+    if lagrange::requested(plan) {
+        validate_accepted_frequency_response_physics(plan)?;
+        if resolved_use_gpu == Some(true) {
+            return Err(RunError { message: "Lagrange P2 is CPU only. fallback=none".into() });
+        }
+        #[cfg(feature = "fem-native")]
+        return lagrange::execute(plan, stage_context, artifact_identity, output_dir, interrupt_requested, on_step);
+        #[cfg(not(feature = "fem-native"))]
+        return Err(RunError { message: "Missing native Lagrange P2 solver. fallback=none".into() });
+    }
     if let Some(message) = bernstein_two_level_rejection(plan, resolved_use_gpu) {
         return Err(RunError { message });
     }
@@ -5154,10 +5187,10 @@ fn frequency_response_input_preflight_diagnostics(
         None
     };
 
-    Some(serde_json::json!({
+    let mut report = serde_json::json!({
         "schema_version": "frequency_response_input_preflight.v1",
         "magnetization_order": plan.fe_order,
-        "magnetization_basis": if p2.is_some() { "bernstein" } else { "lagrange" },
+        "magnetization_basis": if p2.is_some() && !plan.is_lagrange_consistent() { "bernstein" } else { "lagrange" },
         "geometry_node_count": plan.mesh.nodes.len(),
         "coefficient_map_sha256": p2.as_ref().map(|s| s.map_sha256.as_str()),
         "status": status,
@@ -5200,7 +5233,11 @@ fn frequency_response_input_preflight_diagnostics(
         },
         "issues": issues,
         "warnings": warnings,
-    }))
+    });
+    if plan.is_lagrange_consistent() {
+        report["p2_formulation"] = serde_json::json!("lagrange_consistent");
+    }
+    Some(report)
 }
 
 #[cfg(feature = "fem-gpu")]
@@ -5278,6 +5315,9 @@ fn collect_mesh_part_node_indices(
 fn production_cpu_frequency_response_rejection_reason(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<&'static str> {
+    if lagrange::requested(plan) {
+        return lagrange::rejection(plan);
+    }
     if plan.dg0_material.is_some() && plan.mesh.quadratic_geometry.is_none() {
         return Some("DG0 RF requires a mapped CPU mesh");
     }

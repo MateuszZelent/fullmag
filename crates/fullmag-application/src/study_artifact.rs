@@ -549,7 +549,7 @@ fn decode_magnetization_state(bytes: &[u8]) -> Result<MagnetizationStateArtifact
         ));
     }
     if layout_backend == "fem" && payload.layout.get("fe_order").and_then(Value::as_u64) == Some(2) {
-        validate_bernstein_state(&payload.layout, &payload.values)?;
+        validate_p2_state(&payload.layout, &payload.values)?;
     } else {
         if payload.layout.get("p2_magnetization").is_some() {
             return Err(invalid("unexpected P2 coefficient layout for a non-P2 state"));
@@ -613,14 +613,29 @@ fn validate_native_magnetization_snapshot(
         .map_err(invalid)
 }
 
-/// The outer state codec carries either the original P1 nodal field or
-/// a separately identified Bernstein coefficient layout. Never infer the
-/// latter from the number of samples alone.
+/// The original P2 descriptor predates the formulation field. A Lagrange
+/// state must identify all three tags, including in compact live layouts.
+pub fn p2_magnetization_formulation(
+    schema_version: &str,
+    basis: &str,
+    formulation: Option<&str>,
+) -> Option<fullmag_ir::FemP2FormulationIR> {
+    use fullmag_ir::FemP2FormulationIR::{BernsteinLumped, LagrangeConsistent};
+    match (schema_version, basis, formulation) {
+        ("fullmag.fem.bernstein-magnetization.v1", "bernstein", None) => Some(BernsteinLumped),
+        ("fullmag.fem.lagrange-magnetization.v1", "lagrange", Some("lagrange_consistent")) => {
+            Some(LagrangeConsistent)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BernsteinLayout {
+struct P2Layout {
     schema_version: String,
     basis: String,
+    p2_formulation: Option<String>,
     order: u32,
     vertex_count: usize,
     edge_count: usize,
@@ -629,14 +644,14 @@ struct BernsteinLayout {
     active_node_mask: Vec<bool>,
 }
 
-fn validate_bernstein_state(layout: &Value, values: &[[f64; 3]]) -> Result<(), ExecutionError> {
+fn validate_p2_state(layout: &Value, values: &[[f64; 3]]) -> Result<(), ExecutionError> {
     let descriptor = layout.get("p2_magnetization")
-        .ok_or_else(|| invalid("FEM order two requires a Bernstein coefficient layout"))?;
-    let p2 = BernsteinLayout::deserialize(descriptor)
+        .ok_or_else(|| invalid("FEM order two requires a P2 magnetization layout"))?;
+    let p2 = P2Layout::deserialize(descriptor)
         .map_err(|e| invalid(format!("invalid P2 magnetization layout: {e}")))?;
     let count = values.len();
-    if p2.schema_version != "fullmag.fem.bernstein-magnetization.v1"
-        || p2.order != 2 || p2.basis != "bernstein" || p2.ordering != "vertices_then_mfem_edges"
+    if p2_magnetization_formulation(&p2.schema_version, &p2.basis, p2.p2_formulation.as_deref()).is_none()
+        || p2.order != 2 || p2.ordering != "vertices_then_mfem_edges"
         || p2.vertex_count < 4 || p2.edge_count < 6
         || p2.vertex_count.checked_add(p2.edge_count) != Some(count)
         || p2.active_node_mask.len() != count
@@ -1090,6 +1105,22 @@ mod tests {
             ("schema_version", json!("v0")),
         ] {
             let mut bad = state.clone();
+            bad["layout"]["p2_magnetization"][key] = wrong;
+            assert!(decode(bad).is_err(), "{key}");
+        }
+        let mut nodal = state.clone();
+        let space = &mut nodal["layout"]["p2_magnetization"];
+        space["schema_version"] = json!("fullmag.fem.lagrange-magnetization.v1");
+        space["basis"] = json!("lagrange");
+        space["p2_formulation"] = json!("lagrange_consistent");
+        let lagrange = decode(nodal.clone()).unwrap();
+        assert_ne!(lagrange.space_fingerprint, decoded.space_fingerprint);
+        for (key, wrong) in [
+            ("basis", json!("bernstein")), ("p2_formulation", json!("bernstein_lumped")),
+            ("p2_formulation", Value::Null),
+            ("schema_version", json!("fullmag.fem.bernstein-magnetization.v1")),
+        ] {
+            let mut bad = nodal.clone();
             bad["layout"]["p2_magnetization"][key] = wrong;
             assert!(decode(bad).is_err(), "{key}");
         }

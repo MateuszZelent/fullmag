@@ -53,7 +53,7 @@ pub(super) fn rejection(plan: &Plan) -> Option<&'static str> {
     {
         return Some("Mapped P1 and P2 RF require scalar or certified DG0 exchange and Ms, uniform drive, Zeeman and optional Poisson demagnetization");
     }
-    if !cfg!(feature = "fem-gpu")
+    if !(cfg!(feature = "fem-gpu") || (cfg!(feature = "fem-native") && plan.is_lagrange_consistent()))
         || plan.solver_policy.as_ref().and_then(|p| p.method) == Some(FrequencyResponseSolverMethodIR::DenseReference)
     {
         return Some("Mapped P1 and P2 RF require the native CPU driven operator; dense reference is unavailable");

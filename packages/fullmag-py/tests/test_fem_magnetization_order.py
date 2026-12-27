@@ -203,6 +203,113 @@ class FemMagnetizationOrderTest(unittest.TestCase):
         self.assertEqual(self.assert_order(relax, 2), self.assert_order(rf, 2))
         self.assertEqual(rf["study"]["equilibrium"], {"kind": "relaxed_initial_state"})
 
+    def consistent_model(self):
+        return SCRIPT.format(selection=(
+            'study.fem_geometry_order("quadratic")\n'
+            'study.fem_magnetization_order(2)\n'
+            'study.fem_p2_formulation("lagrange_consistent")'
+        )).replace("projected_gradient_bb", "tangent_newton").replace(
+            "poisson_robin", "poisson_dirichlet"
+        ).replace('equilibrium_source="provided"', 'equilibrium_source="relax"').replace(
+            'bc="free",', 'bc="free", solver_method="lagrange_direct_fp32", '
+            'solver_preconditioner_workspace_bytes=30064771072,'
+        )
+
+    def test_p2_formulation_reaches_both_stages_and_roundtrips(self):
+        loaded = self.load(self.consistent_model())
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        self.assertEqual(scene["study"]["fem_p2_formulation"], "lagrange_consistent")
+        for idx, script in enumerate((
+            render_scene_document_as_script(scene), render_loaded_problem_as_script(loaded)
+        )):
+            self.assertEqual(script.count("fem_p2_formulation("), 1)
+            restored = self.load(script, f"lagrange{idx}.py")
+            relax, rf = (s.problem.to_ir(include_geometry_assets=False) for s in restored.stages)
+            for ir in (relax, rf):
+                workflow = self.assert_order(ir, 2)
+                self.assertNotIn("p2_formulation", workflow["fem"])
+                hints = ir["backend_policy"]["discretization_hints"]["fem"]
+                self.assertEqual(hints["p2_formulation"], "lagrange_consistent")
+                self.assertEqual(hints["geometry_order"], "quadratic")
+            self.assertEqual(relax["study"]["algorithm"], "tangent_newton")
+            self.assertEqual(rf["study"]["equilibrium"]["kind"], "relaxed_initial_state")
+            self.assertEqual(rf["study"]["solver_policy"]["method"], "lagrange_direct_fp32")
+            self.assertEqual(rf["study"]["solver_policy"]["preconditioner_workspace_bytes"], 28 << 30)
+
+    def test_p2_formulation_alone_selects_consistent_methods_for_linear_or_mapped_mesh(self):
+        for geometry, demag in (("linear", "poisson_robin"), ("quadratic", "poisson_dirichlet")):
+            source = self.consistent_model().replace("quadratic", geometry).replace(
+                "poisson_dirichlet", demag
+            ).replace('algorithm="tangent_newton", ', "").replace(
+                'solver_method="lagrange_direct_fp32", ', ""
+            )
+            with self.subTest(geometry=geometry, demag=demag):
+                loaded = self.load(source)
+                relax, rf = (s.problem.to_ir(include_geometry_assets=False) for s in loaded.stages)
+                self.assertEqual(relax["study"]["algorithm"], "tangent_newton")
+                self.assertEqual(relax["study"]["stop"]["torque_tolerance_apm"], 0.001)
+                self.assertEqual(rf["study"]["solver_policy"]["method"], "lagrange_direct_fp32")
+                self.assertEqual(rf["study"]["solver_policy"]["preconditioner_workspace_bytes"], 28 << 30)
+
+    def test_p2_formulation_binding_survives_preparation_and_script_editing(self):
+        commands = json.loads(DSL_SCHEMA_V1_PATH.read_text(encoding="utf-8"))["commands"]
+        for owner in ("study", "fm"):
+            binding, = commands[f"{owner}.fem_p2_formulation"]["params"]
+            self.assertEqual(binding["scene_field"], "fem_p2_formulation")
+            self.assertEqual(set(binding["choices"]), {"lagrange_consistent", "bernstein_lumped"})
+        code = render_domain_fragment("runtime_solver", {
+            "include_study_header": False, "fem_p2_formulation": "lagrange_consistent",
+        })
+        self.assertIn("study.fem_p2_formulation(", code)
+        model = self.load(self.consistent_model())
+        scene = build_scene_document_from_builder(export_builder_draft(model))
+        config = scene_document_to_execution_config(
+            scene, requested_backend="fem", requested_device="cpu",
+            requested_precision="double", requested_mode="strict", source_root=self.root,
+        )
+        self.assertEqual(
+            config["ir"]["backend_policy"]["discretization_hints"]["fem"]["p2_formulation"],
+            "lagrange_consistent",
+        )
+
+    def test_p2_formulation_is_explicit_not_a_default_for_old_inputs(self):
+        for suffix, expected in (("", None), ('\nstudy.fem_p2_formulation("bernstein_lumped")', "bernstein_lumped")):
+            model = self.load(SCRIPT.format(selection='study.fem_magnetization_order(2)' + suffix))
+            scene = build_scene_document_from_builder(export_builder_draft(model))
+            self.assertEqual(scene["study"].get("fem_p2_formulation"), expected)
+            script = render_scene_document_as_script(scene)
+            self.assertEqual(script.count("fem_p2_formulation("), int(expected is not None))
+            for stage in self.load(script).stages:
+                ir = stage.problem.to_ir(include_geometry_assets=False)
+                hints = ir["backend_policy"]["discretization_hints"]["fem"]
+                if expected is None:
+                    self.assertNotIn("p2_formulation", hints)
+                else:
+                    self.assertEqual(hints["p2_formulation"], expected)
+
+    def test_p2_formulation_does_not_coerce_mismatched_methods(self):
+        template = self.consistent_model()
+        for before, after in (
+            ("lagrange_consistent", "other"),
+            ("lagrange_consistent", "bernstein_lumped"),
+            ("fem_magnetization_order(2)", "fem_magnetization_order(1)"),
+            ("tangent_newton", "projected_gradient_bb"),
+            ("tangent_newton", "llg_overdamped"),
+            ("max_steps=2", "max_steps=2, tolA=0.01"),
+            ("max_steps=2", "max_steps=2, energy_tolerance=1e-21"),
+            ("14.26e9],", "14.26e9], excitation_phase_rad=1.0,"),
+            ("lagrange_direct_fp32", "cpu_sparse_direct"),
+            ('equilibrium_source="relax"', 'equilibrium_source="provided"'),
+            ('frequencies_hz=[14.26e9]', 'frequencies_hz=[14.26e9, 15e9]'),
+            ('solver_method="lagrange_direct_fp32",', 'solver_method="lagrange_direct_fp32", solver_restart_iterations=64,'),
+            ('solver_method="lagrange_direct_fp32",', 'solver_method="lagrange_direct_fp32", solver_preconditioner="bernstein_poisson_fp32",'),
+        ):
+            with self.subTest(before=before, after=after):
+                self.assertIn(before, template)
+                with self.assertRaisesRegex(ValueError, "p2_formulation|lagrange_consistent|lagrange_direct_fp32|tangent_newton"):
+                    for stage in self.load(template.replace(before, after)).stages:
+                        stage.problem.to_ir(include_geometry_assets=False)
+
     def test_p2_rejects_gpu_auto_and_single_precision_overrides(self):
         source = SCRIPT.format(selection="study.fem_magnetization_order(2)")
         loaded = self.load(source)

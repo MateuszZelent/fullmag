@@ -3168,7 +3168,7 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             message: "nonlinear_dispersion must use the dedicated periodic LLG orbit runner".into(),
         });
     }
-    if plan.mesh.quadratic_geometry.is_some()
+    if plan.mesh.quadratic_geometry.is_some() && !plan.is_lagrange_consistent()
         && (engine != FemEngine::CpuNative
             || !plan.relaxation.as_ref().is_some_and(|control|
                 control.algorithm == RelaxationAlgorithmIR::ProjectedGradientBb))
@@ -3181,6 +3181,17 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
         return Err(RunError { message: "P2 magnetization requires the native FEM CPU engine".into() });
     }
     let normalized_plan = normalized_fem_plan_for_runtime(plan)?;
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    if normalized_plan.is_lagrange_consistent() {
+        return crate::fem::relax::lagrange::execute(
+            &normalized_plan, stage_context, live, artifact_writer,
+        );
+    }
+    if normalized_plan.relaxation.as_ref().is_some_and(|r| r.algorithm == RelaxationAlgorithmIR::TangentNewton)
+        || (normalized_plan.is_p2_magnetization() && normalized_plan.use_consistent_mass == Some(true))
+    {
+        return Err(RunError { message: "Tangent Newton and consistent P2 require the dedicated FEM CPU backend".into() });
+    }
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     if normalized_plan.is_elastic_only() {
         let _ = (stage_context, physics_execution_context, execution_mode);
@@ -5873,6 +5884,7 @@ mod tests {
                 projection_policy: None,
             }),
             fem: Some(FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
