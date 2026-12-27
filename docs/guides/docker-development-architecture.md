@@ -907,6 +907,13 @@ dystrybucji i bezpośredniego położenia obu ścieżek na głównym systemie
 plików WSL. Dowiązania, brakujący cel, zagnieżdżone montowanie lub wspólny
 zakres z chronionym magazynem zatrzymują odzyskiwanie.
 
+Jeśli obcy kontener zniknie podczas kontroli, launcher wymaga odmowy
+inspekcji dla jego pełnego identyfikatora oraz pustego wyniku `docker ps -a`
+dla tego identyfikatora. Następnie sprawdza aktualny spis i ponownie
+weryfikuje nowe lub zmienione kontenery. Błąd uprawnień, ponowne pojawienie
+się tego samego identyfikatora lub niestabilna lista przerywają procedurę.
+Niepełna odpowiedź zbiorcza z `docker inspect` nie stanowi dowodu izolacji.
+
 Bezpośredni wariant wymaga stanu `failed-confirmed`, oryginalnych plików
 `process-failure.json` i `readiness-failure.json`, zgodności pierwszego z żywym
 receiptem procesu oraz koperty błędu rzeczywistego producenta. Zachowuje pełne

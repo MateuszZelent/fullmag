@@ -2266,10 +2266,12 @@ def _worktree_wsl_unc_source(control, backend, compose, source):
 
 
 def _read_foreign_docker_consumers(excluded):
+    from docker_bind_overlap_probe import missing_inspect_ids
+
     # Short-lived helpers can disappear between ps and bulk inspect. Restart
     # the entire read only when the inventory actually changed; never accept
     # a partial inspect or reinterpret an unchanged permission/daemon failure.
-    for observation in range(3):
+    for observation in range(8):
         listed = docker_capture("ps", "-aq", "--no-trunc", timeout=60).stdout.decode().split()
         if len(listed) != len(set(listed)):
             _fail("Docker consumer inventory contains duplicate IDs")
@@ -2282,9 +2284,12 @@ def _read_foreign_docker_consumers(excluded):
             _require_container(identifier, "foreign Docker consumer ID")
         try:
             raw = docker_capture("inspect", *foreign, timeout=90).stdout
-        except BuildControlError:
+        except BuildControlError as error:
+            missing = missing_inspect_ids(error)
+            if not missing or not missing.issubset(foreign) or observation == 7:
+                raise
             after = docker_capture("ps", "-aq", "--no-trunc", timeout=60).stdout.decode().split()
-            if observation == 2 or set(after) == set(listed):
+            if len(after) != len(set(after)) or missing.intersection(after):
                 raise
             continue
         records = json.loads(raw)
@@ -2378,7 +2383,9 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
     if missing_owner_reconciliation is not None:
         from docker_volume_missing_owner_failure import authenticated_control_helpers
         own.update(authenticated_control_helpers(control, missing_owner_reconciliation))
+    from docker_bind_overlap_probe import ForeignConsumerDisappeared
     records = _read_foreign_docker_consumers(own)
+    missing = set()
 
     def qualify(item):
         alias_mapping = None
@@ -2474,6 +2481,13 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
                     from docker_bind_overlap_probe import validate_foreign_alias_disjoint_proof
                     validate_foreign_alias_disjoint_proof(
                         proof, alias=alias, container_id=item.get("Id"))
+                except ForeignConsumerDisappeared as error:
+                    if error.identifier != item["Id"]:
+                        _fail("missing foreign consumer does not match the inspected ID")
+                    from docker_volume_cancelled_recovery import _absence_observation
+                    _absence_observation(_require_container(error.identifier, "missing foreign consumer ID"))
+                    missing.add(error.identifier)
+                    return
                 except Exception as error:
                     _fail("foreign Docker Desktop bind alias has unresolved storage identity: " + str(error))
                 continue
@@ -2488,22 +2502,26 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
 
     for item in records:
         qualify(item)
-    if prepared_reference is not None:
+    worktree = getattr(control, "identity", {}).get("checkout_kind") == "worktree"
+    if prepared_reference is not None or missing or worktree:
         from docker_windows_bind_isolation import _container_pin as consumer_pin
 
-        # A scan may take minutes when Windows hosts many junctions. Reprove
-        # only consumers whose full critical pin changed. Each round still
-        # checks a complete inventory and the authenticated removed pair.
+        # A physical proof can outlive an unrelated short-lived helper.
+        # Compare full critical pins, including new clients and restarts, in
+        # fresh complete inventories. Never infer absence from a probe error.
         observed = {item["Id"]: (consumer_pin(item), item.get("RestartCount")) for item in records}
         for round_index in range(4):
-            prepared_reference.revalidate()
+            if prepared_reference is not None:
+                prepared_reference.revalidate()
             current = _read_foreign_docker_consumers(own)
+            if any(item["Id"] in missing for item in current):
+                _fail("foreign Docker consumer reappeared after a confirmed absence")
             pins = {item["Id"]: (consumer_pin(item), item.get("RestartCount")) for item in current}
             changed = [item for item in current if pins[item["Id"]] != observed.get(item["Id"])]
             if not changed:
                 return
             if round_index == 3:
-                _fail("prepared recovery Docker consumer inventory did not stabilize after fresh proofs: "
+                _fail("recovery Docker consumer inventory did not stabilize after fresh proofs: "
                       + ", ".join(item["Id"] for item in changed[:8]))
             for item in changed:
                 qualify(item)

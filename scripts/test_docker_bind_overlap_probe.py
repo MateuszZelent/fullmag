@@ -872,6 +872,21 @@ class WorktreeForeignAliasProbeTests(unittest.TestCase):
             overlap.validate_foreign_alias_disjoint_proof(
                 proof, alias=values["candidate_alias"], container_id=values["foreign"]["Id"])
 
+    def test_only_exact_foreign_not_found_can_trigger_a_fresh_inventory(self):
+        identifier = "b" * 64
+        missing = "error: no such object: " + identifier
+        for label, detail in (("worktree foreign consumer", missing),
+                              ("selected worktree backend", missing),
+                              ("worktree foreign consumer", "permission denied"),
+                              ("worktree foreign consumer", missing + " additional failure"),
+                              ("worktree foreign consumer", "error: no such object: " + "c"*64)):
+            with self.subTest(label=label, detail=detail), \
+                 patch.object(overlap, "docker_capture", side_effect=BuildControlError(detail)), \
+                 self.assertRaises(BuildControlError) as failure:
+                overlap._inspect_exact_container(identifier, label)
+            self.assertEqual(isinstance(failure.exception, overlap.ForeignConsumerDisappeared),
+                             label == "worktree foreign consumer" and detail == missing)
+
     def test_standalone_wsl_buildkit_still_requires_a_stable_kernel_proof(self):
         with tempfile.TemporaryDirectory() as temporary:
             values = self._worktree_inputs(Path(temporary))

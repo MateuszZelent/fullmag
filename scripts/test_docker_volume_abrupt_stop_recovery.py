@@ -671,6 +671,70 @@ class AbruptStopTests(unittest.TestCase):
             with self.assertRaisesRegex(BuildControlError, 'absent, original stopped pair'):
                 reference.revalidate()
 
+    def test_bulk_inspect_only_retries_confirmed_inventory_loss(self):
+        survivor = "a" * 64
+        def stdout(data):
+            return SimpleNamespace(stdout=data.encode())
+        def listed(missing):
+            return stdout(survivor + "\n" + missing)
+        def lost(identifier):
+            return r.BuildControlError("error: no such object: " + identifier)
+        responses = []
+        for digit in "123":
+            identifier = digit * 64
+            responses.extend([listed(identifier), lost(identifier), stdout(survivor)])
+        responses.extend([stdout(survivor), stdout(json.dumps([{"Id": survivor}]))])
+        with patch.object(r, "docker_capture", side_effect=responses):
+            self.assertEqual(r._read_foreign_docker_consumers(set()), [{"Id": survivor}])
+        for failure, after in ((r.BuildControlError("permission denied"), stdout(survivor)),
+                               (lost("1"*64), listed("1"*64)), (lost("2"*64), stdout(survivor))):
+            with patch.object(r, "docker_capture", side_effect=[listed("1"*64), failure, after]), \
+                 self.assertRaises(r.BuildControlError):
+                r._read_foreign_docker_consumers(set())
+
+    def test_disappeared_alias_requires_exact_absence_and_a_fresh_inventory(self):
+        from docker_bind_overlap_probe import ForeignConsumerDisappeared
+
+        proof, _, compose = self.fixture()
+        backend, frontend = proof['containers'].values()
+        control = SimpleNamespace(project="fullmag-worktree-selected")
+        def consumer(digit):
+            item = copy.deepcopy(backend)
+            item.update(Id=digit*64, Mounts=[{'Type': 'bind', 'Destination': '/data',
+                 'Source': '/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/' + digit*64}])
+            item["State"].update(OOMKilled=False, Dead=False, Error='')
+            return item
+        live, gone, new = map(consumer, 'def')
+        observed = []
+        def check(item, alias):
+            observed.append(item['Id'])
+            if item is gone:
+                raise ForeignConsumerDisappeared(item['Id'])
+            return _typed_foreign_alias_proof(alias, item['Id'])
+        def run():
+            r._assert_no_foreign_storage_consumers(
+                control, backend, frontend, compose, prove_foreign_disjoint=check)
+        changed = dict(live, RestartCount=1)
+        with patch('docker_foreign_bind_identity.canonical_bind_sources', return_value=None), \
+             patch('docker_volume_cancelled_recovery._absence_observation') as absent, \
+             patch.object(r, "_read_foreign_docker_consumers") as read:
+            read.side_effect = [[live, gone], [changed, new], [changed, new]]
+            run()
+            self.assertEqual(observed, [live['Id'], gone['Id'], live['Id'], new['Id']])
+            absent.assert_called_once_with(gone['Id'])
+            read.side_effect = [[gone], [gone]]
+            with self.assertRaisesRegex(r.ContainerRecoveryError, 'reappeared'):
+                run()
+            overlap = copy.deepcopy(new)
+            overlap['Mounts'][0]['Source'] = backend['Mounts'][0]['Source']
+            read.side_effect = [[gone], [overlap]]
+            with self.assertRaisesRegex(r.ContainerRecoveryError, "control/ledger"):
+                run()
+            read.side_effect = [[gone]]
+            absent.side_effect = r.BuildControlError("absence not confirmed")
+            with self.assertRaisesRegex(r.BuildControlError, 'absence not confirmed'):
+                run()
+
     def test_removed_worktree_retry_refreshes_both_proofs_and_requalifies_changed_consumers(self):
         from docker_build_control import BuildControlError
         from docker_prepared_backend_reference import PreparedBackendReference
