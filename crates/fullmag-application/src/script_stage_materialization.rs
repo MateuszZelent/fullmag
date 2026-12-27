@@ -5828,6 +5828,19 @@ fn payload_frequency_solver_policy(
 }
 
 #[test]
+fn pipeline_preserves_lagrange_method_and_factorization_budget_without_preconditioner() {
+    let payload = BTreeMap::from([
+        ("frequency_solver_method".to_string(), Value::from("lagrange_direct_fp32")),
+        ("frequency_solver_preconditioner_workspace_bytes".to_string(), Value::from(28u64 << 30)),
+    ]);
+    let policy = payload_frequency_solver_policy(&payload, None).unwrap().unwrap();
+    assert_eq!(policy.method, Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32));
+    assert_eq!(policy.preconditioner_workspace_bytes, Some(28u64 << 30));
+    assert_eq!(policy.preconditioner, None);
+    assert_eq!(policy.restart_iterations, None);
+}
+
+#[test]
 fn pipeline_preserves_an_explicit_mixed_preconditioner_budget() {
     let key = "frequency_solver_preconditioner_workspace_bytes";
     let mut payload = BTreeMap::from([(key.to_owned(), Value::from(28u64 << 30))]);

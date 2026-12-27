@@ -406,6 +406,7 @@ _DOMAIN_BY_METHOD_PREFIX: tuple[tuple[tuple[str, ...], str], ...] = (
             "resources",
             "fem_demag_solver",
             "fem_magnetization_order",
+            "fem_p2_formulation",
             "fem_geometry_order",
             "fem_bb_preconditioner",
             "solver",
@@ -968,6 +969,9 @@ _CURATED_ENUM_LABELS: dict[str, str] = {
     "projected_gradient_bb": "Projected Gradient (Barzilai-Borwein)",
     "nonlinear_cg": "Nonlinear Conjugate Gradient",
     "tangent_plane_implicit": "Tangent-Plane Implicit",
+    "tangent_newton": "Tangent Newton",
+    "bernstein_lumped": "Bernstein (lumped mass)",
+    "lagrange_consistent": "Lagrange (consistent mass)",
     "prescribed_strain": "Prescribed Strain",
     "quasistatic": "Quasistatic Elasticity",
     "elastodynamics": "Full Elastodynamics",
@@ -992,6 +996,7 @@ _CURATED_ENUM_LABELS: dict[str, str] = {
     "periodic_airbox_k0": "Periodic Airbox (k=0)",
     "floquet_airbox": "Floquet-Bloch Airbox",
     "cpu_sparse_direct": "CPU Sparse Direct",
+    "lagrange_direct_fp32": "Lagrange FP32 with FP64 refinement",
     "gpu_sparse_direct": "GPU Sparse Direct (cuDSS)",
     "gpu_device_krylov": "GPU Device Krylov",
     "gpu_operator_host_krylov": "GPU Operator + Host Krylov",
@@ -1755,6 +1760,9 @@ def _params_from_fn_ast(
     ) -> dict[str, object]:
         inner_ann, meta = _extract_param_meta(arg.annotation)
         ann_str = ast.unparse(inner_ann) if inner_ann is not None else None
+        # Omitted relaxation still defaults to LLG for the standard formulation.
+        if isinstance(default_node, ast.Name) and default_node.id == "_DEFAULT_RELAX_ALGORITHM":
+            default_node = ast.Constant("llg_overdamped")
         has_default = default_node is not None
         ok_default, default_val = _safe_json_literal(default_node)
         default_repr = ast.unparse(default_node) if default_node is not None else None

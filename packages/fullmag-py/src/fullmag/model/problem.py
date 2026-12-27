@@ -4354,6 +4354,40 @@ class Problem:
             for geometry in self._collect_geometries()
         ]
         discretization = self._resolve_discretization(runtime.backend_target)
+        fem = discretization.fem if discretization is not None else None
+        lagrange = fem is not None and fem.p2_formulation == "lagrange_consistent"
+        newton = isinstance(self.study, Relaxation) and self.study.algorithm == "tangent_newton"
+        direct = (
+            isinstance(self.study, FrequencyResponse)
+            and self.study.solver_policy is not None
+            and self.study.solver_policy.method == "lagrange_direct_fp32"
+        )
+        if lagrange and isinstance(self.study, FrequencyResponse) and (
+            self.study.equilibrium_source != "relax"
+            or len(self.study.frequencies_hz) != 1
+            or self.study.excitation_spatial_profile is not None
+            or self.study.excitation_phase_rad != 0.0
+            or self.study.damping_policy != "include"
+            or not self.study.include_demag
+        ):
+            raise ValueError(
+                "lagrange_consistent requires equilibrium_source='relax', a single uniform RF "
+                "frequency at zero phase, damping and demagnetization"
+            )
+        # The workspace carries the staged Study until the Rust materializer
+        # binds each physical stage. It is not itself a time integration.
+        pipeline = study_pipeline if study_pipeline is not None else self.runtime_metadata.get("study_pipeline")
+        carrier = (
+            isinstance(self.study, TimeEvolution)
+            and entrypoint_kind in ("flat_workspace", "flat_sequence")
+            and "active_stage_id" not in self.runtime_metadata
+            and isinstance(pipeline, Mapping) and bool(pipeline.get("nodes"))
+        )
+        if lagrange != (newton or direct) and not carrier:
+            raise ValueError(
+                "fem_p2_formulation('lagrange_consistent') requires tangent_newton relaxation "
+                "or lagrange_direct_fp32 frequency response, and vice versa"
+            )
         if (discretization is not None and discretization.fem is not None
                 and (discretization.fem.magnetization_order is not None
                      or discretization.fem.geometry_order is not None)):

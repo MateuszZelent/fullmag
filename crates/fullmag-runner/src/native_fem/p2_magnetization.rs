@@ -102,6 +102,16 @@ impl P2MagnetizationSpace {
         })
     }
 
+    /// The MFEM map and support are shared. Edge values in this descriptor
+    /// are samples at mapped nodal midpoints, not Bernstein control vectors.
+    pub fn lagrange_layout_metadata(&self) -> serde_json::Value {
+        let mut layout = self.layout_metadata();
+        layout["schema_version"] = "fullmag.fem.lagrange-magnetization.v1".into();
+        layout["basis"] = "lagrange".into();
+        layout["p2_formulation"] = fullmag_ir::FemP2FormulationIR::LagrangeConsistent.as_str().into();
+        layout
+    }
+
     /// Full equilibrium or restart states must already carry every coefficient.
     pub fn validate_state(&self, values: &[[f64; 3]]) -> Result<(), RunError> {
         if values.len() != self.active.len() {
@@ -163,6 +173,22 @@ mod tests {
             vec![1, 0],
             vec![], vec![], vec![], vec![], Default::default(),
         )
+    }
+
+    #[test]
+    fn p2_descriptors_distinguish_the_basis_even_on_an_identical_mfem_map() {
+        let dofs = vec![[5, 6, 7, 8, 9, 10], [6, 5, 11, 8, 12, 13]];
+        let space = P2MagnetizationSpace::from_dofs(&mesh(), dofs, 14).unwrap();
+        let legacy = space.layout_metadata();
+        let nodal = space.lagrange_layout_metadata();
+        assert_eq!(legacy["basis"], "bernstein");
+        assert!(legacy.get("p2_formulation").is_none());
+        assert_eq!(nodal["schema_version"], "fullmag.fem.lagrange-magnetization.v1");
+        assert_eq!(nodal["basis"], "lagrange");
+        assert_eq!(nodal["p2_formulation"], "lagrange_consistent");
+        for key in ["map_sha256", "vertex_count", "edge_count", "ordering", "active_node_mask"] {
+            assert_eq!(legacy[key], nodal[key]);
+        }
     }
 
     #[test]

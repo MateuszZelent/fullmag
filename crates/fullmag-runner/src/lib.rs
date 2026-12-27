@@ -4571,7 +4571,7 @@ pub fn study_magnetization_layout_for_plan(
             if response.mechanical_plan.is_some() {
                 return Err(RunError { message: "P2 magnetic RF handoff does not support mechanics".into() });
             }
-            let mut layout = artifacts::p2_magnetization_layout(&response.mesh, &response.mesh_source, response.hmax)?;
+            let mut layout = artifacts::p2_layout_for_basis(&response.mesh, &response.mesh_source, response.hmax, response.is_lagrange_consistent())?;
             artifacts::bind_mapped_equilibrium_layout(&plan.backend_plan, &mut layout)?;
             return Ok(layout);
         }
@@ -4858,7 +4858,7 @@ pub fn materialize_study_magnetization_input_with_overlay(
             if let Some(data) = response.dg0_material.as_mut() {
                 data.handoff_sha256 = Some(binding);
             }
-        } else if response.mesh.quadratic_geometry.is_some() {
+        } else if response.is_lagrange_consistent() || response.mesh.quadratic_geometry.is_some() {
             response.mapped_uniform_handoff_sha256 =
                 Some(frequency_response::mapped_uniform_handoff_sha256(response)?);
         }
@@ -10315,6 +10315,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
@@ -15027,6 +15028,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,

@@ -411,6 +411,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "fem_demag_solver_policy": copy.deepcopy(runtime.get("fem_demag_solver_policy")),
         "fem_bb_preconditioner": copy.deepcopy(runtime.get("fem_bb_preconditioner")),
         "fem_magnetization_order": runtime.get("fem_magnetization_order"),
+        "fem_p2_formulation": runtime.get("fem_p2_formulation"),
         "fem_geometry_order": runtime.get("fem_geometry_order"),
         "fem_demag_accuracy_contract": copy.deepcopy(runtime.get("fem_demag_accuracy_contract")),
         "exchange_enabled": runtime.get("exchange_enabled", True),
@@ -4840,6 +4841,7 @@ def materialize_loaded_problem(
                     max_iterations=demag_policy.max_iterations,
                     print_level=demag_policy.print_level,
                     gpu_strategy=demag_policy.gpu_strategy,
+                    newton_workspace_bytes=demag_policy.newton_workspace_bytes,
                 )
 
         initial_intent = validate_execution_intent_fields(builder, context="builder")
@@ -4847,6 +4849,8 @@ def materialize_loaded_problem(
 
         if builder.get("fem_magnetization_order") is not None:
             study.fem_magnetization_order(builder["fem_magnetization_order"])
+        if builder.get("fem_p2_formulation") is not None:
+            study.fem_p2_formulation(builder["fem_p2_formulation"])
         if builder.get("fem_geometry_order") is not None:
             study.fem_geometry_order(builder["fem_geometry_order"])
         bb_policy = _validate_fem_bb_preconditioner(builder.get("fem_bb_preconditioner"))

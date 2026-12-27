@@ -12865,6 +12865,21 @@
           "validation": "`1` or `2` with Tet4 connectivity. Omit for legacy settings."
         },
         {
+          "annotation": "FemP2Formulation | None",
+          "choices": [
+            "bernstein_lumped",
+            "lagrange_consistent"
+          ],
+          "control": "select",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Omission preserves lumped Bernstein P2. Consistent P2 uses Lagrange nodal values, full mass and a quadrature multiplier.",
+          "name": "p2_formulation",
+          "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`",
+          "required": false,
+          "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`."
+        },
+        {
           "annotation": "FemGeometryOrder | None",
           "choices": [
             "auto",
@@ -13092,6 +13107,18 @@
           "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy`",
           "required": false,
           "validation": "One of `\"auto\"`, `\"cg_amg\"`, `\"cudss\"`, or `\"cudss_fp32\"`."
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit.",
+          "name": "newton_workspace_bytes",
+          "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes`",
+          "required": false,
+          "unit": "B",
+          "validation": "Integer from 1 to 68719476736 for `lagrange_consistent` only."
         }
       ],
       "summary": "Native FEM demag/Poisson linear-solver policy.",
@@ -14692,6 +14719,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -26021,6 +26049,7 @@
             "llg_overdamped",
             "nonlinear_cg",
             "projected_gradient_bb",
+            "tangent_newton",
             "tangent_plane_implicit"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -26291,7 +26320,7 @@
           "validation": "`lebedev_4grid` for 3D small strain"
         }
       ],
-      "summary": "Energy minimization study that drives the system toward a (meta)stable",
+      "summary": "Find a constrained equilibrium for the selected magnetic formulation.",
       "surface": [
         "study",
         "flat",
@@ -36064,6 +36093,16 @@
           "meaning": "Gpu strategy parameter for fm.fem_demag_solver (str).",
           "name": "gpu_strategy",
           "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton workspace bytes parameter for fm.fem_demag_solver (B).",
+          "name": "newton_workspace_bytes",
+          "required": false,
+          "unit": "B"
         }
       ],
       "summary": "Set the native FEM demag/Poisson linear-solver policy.",
@@ -36152,6 +36191,37 @@
         }
       ],
       "summary": "Compatibility alias for ``fm.object_mesh_defaults(order=...)``.",
+      "surface": [
+        "flat"
+      ]
+    },
+    "fm.fem_p2_formulation": {
+      "aliases": [
+        "fem_p2_formulation"
+      ],
+      "domain": "runtime_solver",
+      "id": "fm.fem_p2_formulation",
+      "name": "fem_p2_formulation",
+      "owner": "fullmag",
+      "params": [
+        {
+          "annotation": "FemP2Formulation",
+          "choices": [
+            "bernstein_lumped",
+            "lagrange_consistent"
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Select the formulation for relaxation and driven response across the study.",
+          "name": "formulation",
+          "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`",
+          "required": true,
+          "scene_field": "fem_p2_formulation",
+          "unit": "1",
+          "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. Set it before any stage."
+        }
+      ],
+      "summary": "Choose the P2 mass formulation before adding any stages.",
       "surface": [
         "flat"
       ]
@@ -36837,6 +36907,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -37117,6 +37188,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -39827,6 +39899,7 @@
             "llg_overdamped",
             "nonlinear_cg",
             "projected_gradient_bb",
+            "tangent_newton",
             "tangent_plane_implicit"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -39834,7 +39907,7 @@
           "default": "llg_overdamped",
           "default_repr": "'llg_overdamped'",
           "kind": "keyword_only",
-          "meaning": "str Relaxation algorithm: ``\"llg_overdamped\"``, ``\"projected_gradient_bb\"``, ``\"nonlinear_cg\"``, or ``\"tangent_plane_implicit\"``.",
+          "meaning": "str Relaxation algorithm: ``\"llg_overdamped\"``, ``\"projected_gradient_bb\"``, ``\"nonlinear_cg\"``, ``\"tangent_plane_implicit\"`` or ``\"tangent_newton\"``.",
           "name": "algorithm",
           "required": false
         },
@@ -40016,6 +40089,7 @@
             "llg_overdamped",
             "nonlinear_cg",
             "projected_gradient_bb",
+            "tangent_newton",
             "tangent_plane_implicit"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -48587,6 +48661,16 @@
           "meaning": "Gpu strategy parameter for study.fem_demag_solver (str).",
           "name": "gpu_strategy",
           "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton workspace bytes parameter for study.fem_demag_solver (B).",
+          "name": "newton_workspace_bytes",
+          "required": false,
+          "unit": "B"
         }
       ],
       "summary": "Set the native FEM demag/Poisson linear-solver policy.",
@@ -48677,6 +48761,38 @@
         }
       ],
       "summary": "Compatibility alias for ``fm.object_mesh_defaults(order=...)``.",
+      "surface": [
+        "study",
+        "build_fn"
+      ]
+    },
+    "study.fem_p2_formulation": {
+      "aliases": [
+        "StudyBuilder.fem_p2_formulation"
+      ],
+      "domain": "runtime_solver",
+      "id": "study.fem_p2_formulation",
+      "name": "fem_p2_formulation",
+      "owner": "StudyBuilder",
+      "params": [
+        {
+          "annotation": "FemP2Formulation",
+          "choices": [
+            "bernstein_lumped",
+            "lagrange_consistent"
+          ],
+          "control": "select",
+          "kind": "positional_or_keyword",
+          "meaning": "Select the formulation for relaxation and driven response across the study.",
+          "name": "formulation",
+          "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`",
+          "required": true,
+          "scene_field": "fem_p2_formulation",
+          "unit": "1",
+          "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. Set it before any stage."
+        }
+      ],
+      "summary": "Choose the formulation for all quadratic FEM magnetization stages.",
       "surface": [
         "study",
         "build_fn"
@@ -48890,6 +49006,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -50858,6 +50975,7 @@
             "llg_overdamped",
             "nonlinear_cg",
             "projected_gradient_bb",
+            "tangent_newton",
             "tangent_plane_implicit"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
@@ -52701,6 +52819,7 @@
             "gpu_device_krylov",
             "gpu_operator_host_krylov",
             "gpu_sparse_direct",
+            "lagrange_direct_fp32",
             "modal_reduced",
             "schur_reduced"
           ],
@@ -53961,7 +54080,8 @@
             "llg_overdamped",
             "projected_gradient_bb",
             "nonlinear_cg",
-            "tangent_plane_implicit"
+            "tangent_plane_implicit",
+            "tangent_newton"
           ],
           "choices_ref": "SUPPORTED_RELAXATION_ALGORITHMS",
           "control": "select",
@@ -56046,7 +56166,7 @@
       ]
     },
     "FIELD_COMPONENT": {
-      "description": "Promoted choices from fullmag/world.py:315",
+      "description": "Promoted choices from fullmag/world.py:317",
       "id": "FIELD_COMPONENT",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -56090,7 +56210,7 @@
       ]
     },
     "GEOMETRY_SCOPE": {
-      "description": "Promoted choices from fullmag/world.py:312",
+      "description": "Promoted choices from fullmag/world.py:314",
       "id": "GEOMETRY_SCOPE",
       "labels": {
         "full": "Full boundary correction",
@@ -56168,7 +56288,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_FORMATS": {
-      "description": "Promoted choices from fullmag/model/study.py:525",
+      "description": "Promoted choices from fullmag/model/study.py:540",
       "id": "SUPPORTED_AUTOSAVE_FORMATS",
       "labels": {
         "hdf5": "HDF5 Archive",
@@ -56182,7 +56302,7 @@
       ]
     },
     "SUPPORTED_AUTOSAVE_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:524",
+      "description": "Promoted choices from fullmag/model/study.py:539",
       "id": "SUPPORTED_AUTOSAVE_LAYOUTS",
       "labels": {
         "continuous": "Continuous Timeline",
@@ -56194,7 +56314,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3815",
+      "description": "Promoted choices from fullmag/model/study.py:3838",
       "id": "SUPPORTED_AUTO_FIELD_ANGULAR_POLICIES",
       "labels": {
         "per_variant": "Per Variant",
@@ -56206,7 +56326,7 @@
       ]
     },
     "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3814",
+      "description": "Promoted choices from fullmag/model/study.py:3837",
       "id": "SUPPORTED_AUTO_FIELD_SCHEDULE_MODES",
       "labels": {
         "physics_and_probe": "Physics And Probe",
@@ -56296,7 +56416,7 @@
       ]
     },
     "SUPPORTED_EIGEN_DAMPING_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:61",
+      "description": "Promoted choices from fullmag/model/study.py:62",
       "id": "SUPPORTED_EIGEN_DAMPING_POLICIES",
       "labels": {
         "ignore": "Ignore Damping (Conservative)",
@@ -56308,7 +56428,7 @@
       ]
     },
     "SUPPORTED_EIGEN_NORMALIZATIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:60",
+      "description": "Promoted choices from fullmag/model/study.py:61",
       "id": "SUPPORTED_EIGEN_NORMALIZATIONS",
       "labels": {
         "unit_l2": "Unit L2 Norm",
@@ -56320,7 +56440,7 @@
       ]
     },
     "SUPPORTED_EIGEN_OPERATORS": {
-      "description": "Promoted choices from fullmag/model/study.py:57",
+      "description": "Promoted choices from fullmag/model/study.py:58",
       "id": "SUPPORTED_EIGEN_OPERATORS",
       "labels": {
         "full_2x2": "Full 2x2 Linearized Operator",
@@ -56332,7 +56452,7 @@
       ]
     },
     "SUPPORTED_EIGEN_TARGETS": {
-      "description": "Promoted choices from fullmag/model/study.py:58",
+      "description": "Promoted choices from fullmag/model/study.py:59",
       "id": "SUPPORTED_EIGEN_TARGETS",
       "labels": {
         "frequency_window": "Frequency Window",
@@ -56346,7 +56466,7 @@
       ]
     },
     "SUPPORTED_ELASTIC_KINEMATICS": {
-      "description": "Promoted choices from fullmag/model/study.py:73",
+      "description": "Promoted choices from fullmag/model/study.py:74",
       "id": "SUPPORTED_ELASTIC_KINEMATICS",
       "labels": {
         "green_lagrange": "Green Lagrange",
@@ -56358,7 +56478,7 @@
       ]
     },
     "SUPPORTED_EQUILIBRIUM_SOURCES": {
-      "description": "Promoted choices from fullmag/model/study.py:59",
+      "description": "Promoted choices from fullmag/model/study.py:60",
       "id": "SUPPORTED_EQUILIBRIUM_SOURCES",
       "labels": {
         "artifact": "Artifact",
@@ -56372,7 +56492,7 @@
       ]
     },
     "SUPPORTED_FIELD_ORIENTATION_PRESETS": {
-      "description": "Promoted choices from fullmag/model/study.py:410",
+      "description": "Promoted choices from fullmag/model/study.py:425",
       "id": "SUPPORTED_FIELD_ORIENTATION_PRESETS",
       "labels": {
         "in_plane_x": "In-Plane (+x)",
@@ -56388,7 +56508,7 @@
       ]
     },
     "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:201",
+      "description": "Promoted choices from fullmag/model/study.py:202",
       "id": "SUPPORTED_FIELD_SEGMENT_ENDPOINT_POLICIES",
       "labels": {
         "include_both": "Include Both",
@@ -56402,7 +56522,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS": {
-      "description": "Promoted choices from fullmag/model/study.py:248",
+      "description": "Promoted choices from fullmag/model/study.py:250",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_PRECONDITIONERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56428,7 +56548,7 @@
       ]
     },
     "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS": {
-      "description": "Promoted choices from fullmag/model/study.py:236",
+      "description": "Promoted choices from fullmag/model/study.py:237",
       "id": "SUPPORTED_FREQUENCY_RESPONSE_SOLVER_METHODS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56438,6 +56558,7 @@
         "gpu_device_krylov": "GPU Device Krylov",
         "gpu_operator_host_krylov": "GPU Operator + Host Krylov",
         "gpu_sparse_direct": "GPU Sparse Direct (cuDSS)",
+        "lagrange_direct_fp32": "Lagrange FP32 with FP64 refinement",
         "modal_reduced": "Modal Reduced-Order",
         "schur_reduced": "Schur Reduced"
       },
@@ -56449,12 +56570,13 @@
         "gpu_device_krylov",
         "gpu_operator_host_krylov",
         "gpu_sparse_direct",
+        "lagrange_direct_fp32",
         "modal_reduced",
         "schur_reduced"
       ]
     },
     "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS": {
-      "description": "Promoted choices from fullmag/model/study.py:3927",
+      "description": "Promoted choices from fullmag/model/study.py:3950",
       "id": "SUPPORTED_GRAINS_AXIS_DISTRIBUTIONS",
       "labels": {
         "cone": "Cone",
@@ -56472,7 +56594,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_BRANCH_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:428",
+      "description": "Promoted choices from fullmag/model/study.py:443",
       "id": "SUPPORTED_HYSTERESIS_BRANCH_MODES",
       "labels": {
         "major_loop": "Major Hysteresis Loop",
@@ -56488,7 +56610,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS": {
-      "description": "Promoted choices from fullmag/model/study.py:421",
+      "description": "Promoted choices from fullmag/model/study.py:436",
       "id": "SUPPORTED_HYSTERESIS_INITIAL_PROTOCOLS",
       "labels": {
         "as_authored": "As Authored",
@@ -56506,7 +56628,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES": {
-      "description": "Promoted choices from fullmag/model/study.py:416",
+      "description": "Promoted choices from fullmag/model/study.py:431",
       "id": "SUPPORTED_HYSTERESIS_MEASUREMENT_AXES",
       "labels": {
         "easy_axis": "Easy Axis",
@@ -56520,7 +56642,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:434",
+      "description": "Promoted choices from fullmag/model/study.py:449",
       "id": "SUPPORTED_HYSTERESIS_MINOR_LOOP_CONTINUATION_POLICIES",
       "labels": {
         "branch_only": "Branch Only",
@@ -56534,7 +56656,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION": {
-      "description": "Promoted choices from fullmag/model/study.py:439",
+      "description": "Promoted choices from fullmag/model/study.py:454",
       "id": "SUPPORTED_HYSTERESIS_STORAGE_MAGNETIZATION",
       "labels": {
         "every_n": "Every N",
@@ -56552,7 +56674,7 @@
       ]
     },
     "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES": {
-      "description": "Promoted choices from fullmag/model/study.py:3913",
+      "description": "Promoted choices from fullmag/model/study.py:3936",
       "id": "SUPPORTED_HYSTERESIS_SUPERVISOR_MODES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56636,7 +56758,7 @@
       ]
     },
     "SUPPORTED_MAGNETOSTATIC_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:198",
+      "description": "Promoted choices from fullmag/model/study.py:199",
       "id": "SUPPORTED_MAGNETOSTATIC_BCS",
       "labels": {
         "floquet_airbox": "Floquet-Bloch Airbox",
@@ -56652,7 +56774,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_LAYOUTS": {
-      "description": "Promoted choices from fullmag/model/study.py:74",
+      "description": "Promoted choices from fullmag/model/study.py:75",
       "id": "SUPPORTED_MECHANICAL_LAYOUTS",
       "labels": {
         "lebedev_4grid": "Lebedev 4grid"
@@ -56662,7 +56784,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_SCHEMES": {
-      "description": "Promoted choices from fullmag/model/study.py:65",
+      "description": "Promoted choices from fullmag/model/study.py:66",
       "id": "SUPPORTED_MECHANICAL_SCHEMES",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56682,7 +56804,7 @@
       ]
     },
     "SUPPORTED_MECHANICAL_SOLVERS": {
-      "description": "Promoted choices from fullmag/model/study.py:64",
+      "description": "Promoted choices from fullmag/model/study.py:65",
       "id": "SUPPORTED_MECHANICAL_SOLVERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56710,7 +56832,7 @@
       ]
     },
     "SUPPORTED_NUCLEATION_SPOT_PARAMETERS": {
-      "description": "Promoted choices from fullmag/model/study.py:3934",
+      "description": "Promoted choices from fullmag/model/study.py:3957",
       "id": "SUPPORTED_NUCLEATION_SPOT_PARAMETERS",
       "labels": {
         "auto": "Auto (recommended)",
@@ -56730,17 +56852,19 @@
         "llg_overdamped": "LLG Overdamped Dynamics",
         "nonlinear_cg": "Nonlinear Conjugate Gradient",
         "projected_gradient_bb": "Projected Gradient (Barzilai-Borwein)",
+        "tangent_newton": "Tangent Newton",
         "tangent_plane_implicit": "Tangent-Plane Implicit"
       },
       "values": [
         "llg_overdamped",
         "nonlinear_cg",
         "projected_gradient_bb",
+        "tangent_newton",
         "tangent_plane_implicit"
       ]
     },
     "SUPPORTED_RELAX_MECHANICS": {
-      "description": "Promoted choices from fullmag/model/study.py:62",
+      "description": "Promoted choices from fullmag/model/study.py:63",
       "id": "SUPPORTED_RELAX_MECHANICS",
       "labels": {
         "none": "None",
@@ -56754,7 +56878,7 @@
       ]
     },
     "SUPPORTED_RUN_MECHANICS": {
-      "description": "Promoted choices from fullmag/model/study.py:63",
+      "description": "Promoted choices from fullmag/model/study.py:64",
       "id": "SUPPORTED_RUN_MECHANICS",
       "labels": {
         "elastodynamics": "Full Elastodynamics",
@@ -56770,7 +56894,7 @@
       ]
     },
     "SUPPORTED_SATURATION_FAILURE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:232",
+      "description": "Promoted choices from fullmag/model/study.py:233",
       "id": "SUPPORTED_SATURATION_FAILURE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -56782,7 +56906,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO": {
-      "description": "Promoted choices from fullmag/model/study.py:208",
+      "description": "Promoted choices from fullmag/model/study.py:209",
       "id": "SUPPORTED_SETTLE_APPLIES_TO",
       "labels": {
         "all_points": "All Points",
@@ -56808,7 +56932,7 @@
       ]
     },
     "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS": {
-      "description": "Promoted choices from fullmag/model/study.py:219",
+      "description": "Promoted choices from fullmag/model/study.py:220",
       "id": "SUPPORTED_SETTLE_APPLIES_TO_OBJECT_KINDS",
       "labels": {
         "all_points": "All Points",
@@ -56838,7 +56962,7 @@
       ]
     },
     "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:202",
+      "description": "Promoted choices from fullmag/model/study.py:203",
       "id": "SUPPORTED_SETTLE_NON_CONVERGENCE_POLICIES",
       "labels": {
         "continue_with_warning": "Continue With Warning",
@@ -56854,7 +56978,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA": {
-      "description": "Promoted choices from fullmag/model/study.py:223",
+      "description": "Promoted choices from fullmag/model/study.py:224",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA",
       "labels": {
         "energy_delta_below": "Energy Delta Below",
@@ -56874,7 +56998,7 @@
       ]
     },
     "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS": {
-      "description": "Promoted choices from fullmag/model/study.py:231",
+      "description": "Promoted choices from fullmag/model/study.py:232",
       "id": "SUPPORTED_SETTLE_STOP_CRITERIA_GROUPS",
       "labels": {
         "all_of": "All Of",
@@ -56886,7 +57010,7 @@
       ]
     },
     "SUPPORTED_SPIN_WAVE_BCS": {
-      "description": "Promoted choices from fullmag/model/study.py:197",
+      "description": "Promoted choices from fullmag/model/study.py:198",
       "id": "SUPPORTED_SPIN_WAVE_BCS",
       "labels": {
         "floquet": "Floquet",
@@ -56904,7 +57028,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_REALISM_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3921",
+      "description": "Promoted choices from fullmag/model/study.py:3944",
       "id": "SUPPORTED_SUPERVISOR_REALISM_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -56920,7 +57044,7 @@
       ]
     },
     "SUPPORTED_SUPERVISOR_TOOL_POLICIES": {
-      "description": "Promoted choices from fullmag/model/study.py:3920",
+      "description": "Promoted choices from fullmag/model/study.py:3943",
       "id": "SUPPORTED_SUPERVISOR_TOOL_POLICIES",
       "labels": {
         "advise": "Advise",
@@ -56934,7 +57058,7 @@
       ]
     },
     "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES": {
-      "description": "Promoted choices from fullmag/model/study.py:464",
+      "description": "Promoted choices from fullmag/model/study.py:479",
       "id": "SUPPORTED_TABLE_AUTOSAVE_QUANTITIES",
       "labels": {
         "dt": "Dt",
@@ -57038,7 +57162,7 @@
       ]
     },
     "SURFACE_COLOR_SOURCE": {
-      "description": "Promoted choices from fullmag/world.py:303",
+      "description": "Promoted choices from fullmag/world.py:305",
       "id": "SURFACE_COLOR_SOURCE",
       "labels": {
         "colormap": "Colormap",
@@ -57060,7 +57184,7 @@
       ]
     },
     "VECTOR_COLOR_MODE": {
-      "description": "Promoted choices from fullmag/world.py:314",
+      "description": "Promoted choices from fullmag/world.py:316",
       "id": "VECTOR_COLOR_MODE",
       "labels": {
         "magnitude": "Magnitude |v|",
@@ -57080,7 +57204,7 @@
       ]
     },
     "VECTOR_DOMAIN": {
-      "description": "Promoted choices from fullmag/world.py:313",
+      "description": "Promoted choices from fullmag/world.py:315",
       "id": "VECTOR_DOMAIN",
       "labels": {
         "airbox_only": "Airbox Only",
@@ -57096,7 +57220,7 @@
       ]
     },
     "VISUALIZATION_MODE": {
-      "description": "Promoted choices from fullmag/world.py:302",
+      "description": "Promoted choices from fullmag/world.py:304",
       "id": "VISUALIZATION_MODE",
       "labels": {
         "points": "Point Cloud",
@@ -57401,6 +57525,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "b5e88fb2068739b2e4595bd45433db53d677df14c2b528c1abdf85b62c6dac22",
+  "schema_sha256": "02878ba1f9e8f3c795f92decbe9667a7267a2aa075a3e6b87d03431fc0ca8531",
   "schema_version": "dsl_schema.v1"
 }

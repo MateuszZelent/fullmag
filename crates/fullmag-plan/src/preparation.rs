@@ -1060,7 +1060,7 @@ impl PreparationMaterialization {
         };
         if !response.supports_accepted_equilibrium() {
             return Err(PreparationPlanError::Contract(
-                "FEM frequency-response P1 requires Provided or RelaxedInitialState. P2 requires Provided with vertex and edge coefficients.".into(),
+                "FEM frequency-response P1 requires Provided or RelaxedInitialState. Bernstein P2 requires Provided with vertex and edge coefficients. Consistent Lagrange P2 requires RelaxedInitialState.".into(),
             ));
         }
         Self::from_native_fem_mesh_with_identity(

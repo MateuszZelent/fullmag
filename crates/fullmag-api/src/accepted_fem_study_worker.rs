@@ -400,8 +400,13 @@ pub(crate) fn cpu_endpoint_snapshot(
         if plan.is_p2_magnetization() {
             let space = fullmag_runner::p2_magnetization_space(&plan.mesh)?;
             space.validate_state(&state.values)?;
-            if state.layout.get("p2_magnetization") != Some(&space.layout_metadata()) {
-                bail!("accepted Bernstein field has a different MFEM edge map or magnetic support");
+            let expected = if plan.is_lagrange_consistent() {
+                space.lagrange_layout_metadata()
+            } else {
+                space.layout_metadata()
+            };
+            if state.layout.get("p2_magnetization") != Some(&expected) {
+                bail!("accepted P2 field differs in formulation, MFEM edge map or magnetic support");
             }
         }
     }
@@ -886,6 +891,9 @@ mod source_contract_tests {
         ));
         assert!(!accepted_gpu_relaxation_algorithm(
             RelaxationAlgorithmIR::TangentPlaneImplicit
+        ));
+        assert!(!accepted_gpu_relaxation_algorithm(
+            RelaxationAlgorithmIR::TangentNewton
         ));
     }
 

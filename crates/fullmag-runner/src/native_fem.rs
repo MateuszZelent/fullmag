@@ -37,6 +37,8 @@ mod mtj_interfaces;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) mod mtj_transport;
 mod plan;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) mod lagrange_p2;
 mod p2_magnetization;
 pub use p2_magnetization::{p2_magnetization_space, P2MagnetizationSpace};
 #[cfg(any(test, feature = "fem-gpu", feature = "fem-native"))]
@@ -9975,6 +9977,9 @@ impl NativeFemBackend {
             }
             fullmag_ir::RelaxationAlgorithmIR::NonlinearCg => {
                 ffi::fullmag_fem_relax_algorithm::FULLMAG_FEM_RELAX_NONLINEAR_CG
+            }
+            fullmag_ir::RelaxationAlgorithmIR::TangentNewton => {
+                return Err(RunError { message: "Tangent Newton requires the dedicated Lagrange P2 ABI".into() });
             }
             fullmag_ir::RelaxationAlgorithmIR::TangentPlaneImplicit => {
                 ffi::fullmag_fem_relax_algorithm::FULLMAG_FEM_RELAX_TANGENT_PLANE_IMPLICIT

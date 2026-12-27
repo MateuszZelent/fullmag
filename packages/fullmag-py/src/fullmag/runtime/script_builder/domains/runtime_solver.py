@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from fullmag.model.discretization import (
     validate_fem_geometry_order,
     validate_fem_magnetization_order,
+    validate_fem_p2_formulation,
 )
 
 from fullmag.runtime.script_builder.authoring_doc import AuthoringDoc, scene_pbc_from_ir
@@ -691,6 +692,14 @@ def _render_runtime(
         order = validate_fem_magnetization_order(magnetic_order)
         lines.append(f"{_surface_call(surface, 'fem_magnetization_order')}({order})")
 
+    p2_formulation = runtime_override.get(
+        "fem_p2_formulation",
+        overrides.get("fem_p2_formulation", fem.p2_formulation if fem is not None else None),
+    )
+    if p2_formulation is not None:
+        formulation = validate_fem_p2_formulation(p2_formulation)
+        lines.append(f"{_surface_call(surface, 'fem_p2_formulation')}({formulation!r})")
+
     bb_policy = _validate_fem_bb_preconditioner(
         runtime_override.get("fem_bb_preconditioner", overrides.get("fem_bb_preconditioner", _export_fem_bb_preconditioner(problem))))
     if bb_policy is not None:
@@ -972,7 +981,9 @@ def _render_fem_demag_solver_call(policy: FemLinearSolverPolicy, *, surface: str
         f"atol={_py_literal(policy.atol)}, "
         f"max_iterations={policy.max_iterations}, "
         f"print_level={policy.print_level}, "
-        f"gpu_strategy={_py_repr(policy.gpu_strategy)})"
+        f"gpu_strategy={_py_repr(policy.gpu_strategy)}"
+        + (f", newton_workspace_bytes={policy.newton_workspace_bytes}" if policy.newton_workspace_bytes is not None else "")
+        + ")"
     )
 
 
@@ -1681,7 +1692,7 @@ def emit_runtime_solver(
     fem_demag_policy = runtime.get("fem_demag_solver_policy")
     if isinstance(fem_demag_policy, Mapping) and fem_demag_policy:
         demag_policy_kwargs: list[tuple[str, object]] = []
-        for key in ("solver", "preconditioner", "rtol", "atol", "max_iterations", "print_level", "gpu_strategy"):
+        for key in ("solver", "preconditioner", "rtol", "atol", "max_iterations", "print_level", "gpu_strategy", "newton_workspace_bytes"):
             val = fem_demag_policy.get(key)
             if val is not None:
                 demag_policy_kwargs.append((key, val))
@@ -1711,6 +1722,16 @@ def emit_runtime_solver(
                 callee=f"{root}.fem_magnetization_order",
                 args=(validate_fem_magnetization_order(magnetic_order),),
                 meta=StatementMeta(domain="runtime_solver", field_path="study.fem_magnetization_order", surface=surface),
+            )
+        )
+
+    p2_formulation = runtime.get("fem_p2_formulation")
+    if p2_formulation is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.fem_p2_formulation",
+                args=(validate_fem_p2_formulation(p2_formulation),),
+                meta=StatementMeta(domain="runtime_solver", field_path="study.fem_p2_formulation", surface=surface),
             )
         )
 

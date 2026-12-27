@@ -58,7 +58,8 @@ def frequency_workspace_bytes(stage: Mapping[str, object]) -> int | None:
     for key in ("frequency_solver_preconditioner_workspace_bytes", "solver_preconditioner_workspace_bytes"):
         value = stage.get(key)
         if value is not None:
-            size = validate_preconditioner_workspace(selected, value)
+            method = stage.get("frequency_solver_method") or stage.get("solver_method")
+            size = validate_preconditioner_workspace(selected, value, method=method)
             if budget is not None and size != budget:
                 raise ValueError("conflicting solver_preconditioner_workspace_bytes")
             budget = size
@@ -1107,6 +1108,7 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
         "fem_demag_solver_policy": copy.deepcopy(study.get("fem_demag_solver_policy")),
         "fem_bb_preconditioner": copy.deepcopy(study.get("fem_bb_preconditioner")),
         "fem_magnetization_order": study.get("fem_magnetization_order"),
+        "fem_p2_formulation": study.get("fem_p2_formulation"),
         "fem_geometry_order": study.get("fem_geometry_order"),
         "fem_demag_accuracy_contract": copy.deepcopy(
             study.get("fem_demag_accuracy_contract")
@@ -1310,6 +1312,7 @@ def authoring_doc_from_builder_draft(
         "fem_demag_solver_policy": copy.deepcopy(merged.get("fem_demag_solver_policy")),
         "fem_bb_preconditioner": copy.deepcopy(merged.get("fem_bb_preconditioner")),
         "fem_magnetization_order": merged.get("fem_magnetization_order"),
+        "fem_p2_formulation": merged.get("fem_p2_formulation"),
         "fem_geometry_order": merged.get("fem_geometry_order"),
         "fem_demag_accuracy_contract": copy.deepcopy(
             merged.get("fem_demag_accuracy_contract")

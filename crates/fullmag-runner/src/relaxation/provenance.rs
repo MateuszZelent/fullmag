@@ -17,6 +17,7 @@ fn direct_energy_minimizer_name(algorithm: RelaxationAlgorithmIR) -> Option<&'st
     match algorithm {
         RelaxationAlgorithmIR::ProjectedGradientBb => Some("projected_gradient_bb"),
         RelaxationAlgorithmIR::NonlinearCg => Some("nonlinear_cg"),
+        RelaxationAlgorithmIR::TangentNewton => Some("tangent_newton"),
         RelaxationAlgorithmIR::TangentPlaneImplicit => Some("tangent_plane_implicit"),
         RelaxationAlgorithmIR::LlgOverdamped => None,
     }
@@ -72,7 +73,7 @@ pub(crate) fn cuda_fdm_direct_minimizer_realization(
         RelaxationAlgorithmIR::ProjectedGradientBb | RelaxationAlgorithmIR::NonlinearCg => {
             native_direct_minimizer_realization(algorithm, true)
         }
-        RelaxationAlgorithmIR::TangentPlaneImplicit | RelaxationAlgorithmIR::LlgOverdamped => None,
+        RelaxationAlgorithmIR::TangentNewton | RelaxationAlgorithmIR::TangentPlaneImplicit | RelaxationAlgorithmIR::LlgOverdamped => None,
     }
 }
 
@@ -85,6 +86,7 @@ pub(crate) fn native_direct_minimizer_realization(
         (RelaxationAlgorithmIR::ProjectedGradientBb, true) => Some("native_cuda_pgbb"),
         (RelaxationAlgorithmIR::NonlinearCg, false) => Some("native_mfem_nonlinear_cg"),
         (RelaxationAlgorithmIR::NonlinearCg, true) => Some("native_cuda_nonlinear_cg"),
+        (RelaxationAlgorithmIR::TangentNewton, false) => Some("native_mfem_tangent_newton"),
         (RelaxationAlgorithmIR::TangentPlaneImplicit, false) => Some("native_mfem_tpi"),
         _ => None,
     }

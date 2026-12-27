@@ -1571,6 +1571,7 @@ fn tier2_fdm_vs_fem_cross_backend_parity_within_one_percent() {
         discretization_hints: Some(DiscretizationHintsIR {
             fdm: None,
             fem: Some(FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,

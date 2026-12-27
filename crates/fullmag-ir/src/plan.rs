@@ -3091,6 +3091,12 @@ impl FdmFrequencyResponsePlanIR {
 }
 
 impl FemPlanIR {
+    pub fn is_lagrange_consistent(&self) -> bool {
+        self.is_p2_magnetization() && self.relaxation.as_ref().is_some_and(|relax| {
+            relax.algorithm == crate::RelaxationAlgorithmIR::TangentNewton
+        })
+    }
+
     /// Mechanical order two uses its own displacement space.
     pub fn is_p2_magnetization(&self) -> bool {
         self.fe_order == 2 && self.mechanics.is_none()
@@ -3118,9 +3124,17 @@ impl FemEigenPlanIR {
 }
 
 impl FemFrequencyResponsePlanIR {
-    /// Accepted P2 stages receive all coefficients through the Provided
-    /// port. Only P1 supports the relaxed-equilibrium certificate path.
+    pub fn is_lagrange_consistent(&self) -> bool {
+        self.fe_order == 2 && self.solver_policy.as_ref().and_then(|policy| policy.method)
+            == Some(crate::FrequencyResponseSolverMethodIR::LagrangeDirectFp32)
+    }
+
+    /// Lagrange P2 preserves the requested relaxation through the signed
+    /// field handoff. Bernstein P2 still binds its coefficients via Provided.
     pub fn supports_accepted_equilibrium(&self) -> bool {
+        if self.is_lagrange_consistent() {
+            return matches!(self.equilibrium, EquilibriumSourceIR::RelaxedInitialState);
+        }
         matches!(
             (self.fe_order, &self.equilibrium),
             (1 | 2, EquilibriumSourceIR::Provided)

@@ -51,7 +51,13 @@ fn validate_uniform_request(problem: &ProblemIR) -> Result<(), PlanError> {
     {
         return Err(reject("requires FEM CPU in double precision without GPU options"));
     }
+    if problem.requests_lagrange_consistent() {
+        validate_lagrange_request(problem)?;
+    }
     match &problem.study {
+        StudyIR::Relaxation {
+            algorithm: RelaxationAlgorithmIR::TangentNewton, mechanics: None, ..
+        } if problem.requests_lagrange_consistent() => {}
         StudyIR::Relaxation {
             algorithm: RelaxationAlgorithmIR::ProjectedGradientBb, mechanics: None, ..
         } => {}
@@ -88,6 +94,9 @@ fn validate_uniform_request(problem: &ProblemIR) -> Result<(), PlanError> {
     match problem.magnets[0].initial_magnetization.as_ref() {
         Some(InitialMagnetizationIR::Uniform { .. }) => {}
         Some(InitialMagnetizationIR::PresetTexture { preset_kind, .. }) if preset_kind == "uniform" => {}
+        Some(InitialMagnetizationIR::SampledField { .. }) if problem.requests_lagrange_consistent() => return Err(reject(
+            "sampled_field lacks a verified P2 Lagrange basis and formulation",
+        )),
         Some(InitialMagnetizationIR::SampledField { .. }) if !requested(problem) => return Err(reject(
             "sampled_field has no mapped P1 support mask or curved topology identity. Use a uniform initializer and a mapped study handoff",
         )),
@@ -103,6 +112,47 @@ fn validate_uniform_request(problem: &ProblemIR) -> Result<(), PlanError> {
                 | RequestedFemDemagIR::PoissonRobin | RequestedFemDemagIR::PoissonDirichlet } => {}
             _ => return Err(reject("supports exchange, constant Zeeman and Poisson airbox demag only")),
         }
+    }
+    Ok(())
+}
+
+fn validate_lagrange_request(problem: &ProblemIR) -> Result<(), PlanError> {
+    let device = problem.problem_meta.runtime_metadata.get("runtime_selection")
+        .and_then(|selection| selection.get("device")).and_then(|device| device.as_str());
+    if problem.backend_policy.discretization_hints.as_ref().and_then(|hints| hints.fem.as_ref())
+        .and_then(|fem| fem.demag_solver_policy.as_ref())
+        .is_some_and(|policy| !policy.gpu_strategy.trim().eq_ignore_ascii_case("auto"))
+    {
+        return Err(reject("lagrange_consistent does not support a GPU demagnetization strategy"));
+    }
+    if device != Some("cpu") || problem.magnets.len() != 1 {
+        return Err(reject("lagrange_consistent requires explicit CPU and one uniform magnetic material"));
+    }
+    match &problem.study {
+        StudyIR::Relaxation {
+            algorithm: RelaxationAlgorithmIR::TangentNewton, dynamics: None, stop,
+            mechanics: None, ..
+        } => {
+            if !stop.torque_tolerance_apm.is_some_and(|tol| tol > 0.0 && tol <= 0.003)
+                || stop.energy_tolerance_j.is_some() || stop.max_relaxation_time_s.is_some()
+            {
+                return Err(reject("tangent_newton requires a torque stop <= 0.003 A/m and no energy or time stop"));
+            }
+        }
+        StudyIR::FrequencyResponse {
+            equilibrium: EquilibriumSourceIR::RelaxedInitialState,
+            frequencies_hz, excitation, damping_policy: fullmag_ir::EigenDampingPolicyIR::Include,
+            solver_policy: Some(policy), ..
+        } if policy.method == Some(fullmag_ir::FrequencyResponseSolverMethodIR::LagrangeDirectFp32) => {
+            if frequencies_hz.values_hz.len() != 1 || excitation.spatial_profile.is_some()
+                || excitation.phase_rad != 0.0 || excitation.field_au_per_m.iter().all(|&v| v == 0.0)
+            {
+                return Err(reject("lagrange_direct_fp32 requires one frequency and a uniform nonzero RF drive at zero phase"));
+            }
+        }
+        _ => return Err(reject(
+            "lagrange_consistent requires tangent_newton or lagrange_direct_fp32 with a relaxed predecessor and damping",
+        )),
     }
     Ok(())
 }
@@ -142,12 +192,16 @@ pub(super) fn validate_space(
     mesh: &MeshIR,
     material: &MaterialIR,
     demag: Option<ResolvedFemDemagIR>,
+    lagrange: bool,
 ) -> Result<(), PlanError> {
+    let physical_airbox = demag.is_some_and(|d| d.is_poisson())
+        && material.saturation_magnetisation.is_finite() && material.saturation_magnetisation > 0.
+        && material.exchange_stiffness.is_finite() && material.exchange_stiffness > 0.;
+    if lagrange && (!physical_airbox || !material.damping.is_finite() || material.damping < 0.) {
+        return Err(reject("lagrange_consistent requires positive Ms and A, constant damping and a Dirichlet or Robin Poisson airbox"));
+    }
     if mesh.quadratic_geometry.is_some() {
-        if !demag.is_some_and(|d| d.is_poisson())
-            || !material.saturation_magnetisation.is_finite() || material.saturation_magnetisation <= 0.
-            || !material.exchange_stiffness.is_finite() || material.exchange_stiffness <= 0.
-        {
+        if !physical_airbox {
             return Err(PlanError { reasons: vec![
                 "Mapped CPU requires positive Ms and A and resolved airbox Poisson. fallback=none".into(),
             ] });

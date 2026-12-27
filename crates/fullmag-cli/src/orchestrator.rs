@@ -1639,7 +1639,8 @@ enum TorqueDisplayMode {
 fn torque_display_mode(problem: &ProblemIR) -> Option<TorqueDisplayMode> {
     if let StudyIR::Relaxation { algorithm, .. } = &problem.study {
         match algorithm {
-            RelaxationAlgorithmIR::ProjectedGradientBb | RelaxationAlgorithmIR::NonlinearCg => {
+            RelaxationAlgorithmIR::ProjectedGradientBb | RelaxationAlgorithmIR::NonlinearCg
+            | RelaxationAlgorithmIR::TangentNewton => {
                 return Some(TorqueDisplayMode::DirectTorque);
             }
             RelaxationAlgorithmIR::LlgOverdamped => {}
@@ -3053,6 +3054,28 @@ fn qualify_scripted_frequency_response_input(
     source: Option<&ContinuationSource>,
 ) -> Result<()> {
     ensure_frequency_response_relaxed_continuation_is_qualified(stage, completion)?;
+    if stage.ir.requests_lagrange_consistent() && matches!(stage.ir.study, StudyIR::FrequencyResponse { .. }) {
+        if !stage_requires_relaxed_frequency_response_equilibrium(stage)
+            || !completion.is_some_and(|c| {
+                c.reason == Some(fullmag_ir::StageStopReason::Torque)
+                    && c.threshold.is_some_and(|tol| tol > 0.0 && tol <= 0.003)
+            })
+        {
+            bail!("lagrange_consistent RF requires an immediately preceding torque-qualified relaxation at <= 0.003 A/m");
+        }
+        let Some(ContinuationSource::FemP2 { layout }) = source else {
+            bail!("lagrange_consistent RF requires a signed P2 predecessor");
+        };
+        let space = &layout["p2_magnetization"];
+        if space["schema_version"] != "fullmag.fem.lagrange-magnetization.v1"
+            || space["basis"] != "lagrange" || space["p2_formulation"] != "lagrange_consistent"
+        {
+            bail!("lagrange_consistent RF requires a verified Lagrange basis and formulation");
+        }
+        // Keep the relaxed request intact. The runner must also bind the exact
+        // map, field and material before accepting the coefficients.
+        return Ok(());
+    }
     let p2 = stage.ir.requests_p2_magnetization();
     if !p2 && !matches!(source, Some(ContinuationSource::FemMappedP1 { .. })) {
         return Ok(());
@@ -3105,7 +3128,7 @@ fn bind_mapped_fem_continuation(
                 bail!("mapped FEM P1 continuation has no producer support mask");
             }
         } else if layout.get("p2_magnetization").is_none() {
-            bail!("P2 continuation has no Bernstein coefficient map");
+            bail!("P2 continuation has no signed coefficient map");
         }
         *plan = fullmag_runner::materialize_study_magnetization_input(plan, layout, values)
             .map_err(|error| anyhow!("mapped FEM continuation: {}", error.message))?;
@@ -4046,7 +4069,7 @@ fn initial_live_state_manifest_from_backend_plan(
             if (initial_magnetization.len() != v || continuation_magnetization.is_some())
                 && initial_magnetization.len() != mesh.p2_tet4_dof_count().map_err(anyhow::Error::msg)?
             {
-                bail!("initial P2 live state has an incomplete Bernstein coefficient array");
+                bail!("initial P2 live state has an incomplete coefficient array");
             }
             &initial_magnetization[..v]
         } else {
@@ -4505,19 +4528,31 @@ fn apply_scene_discretization_patch(
 // The remesher and every staged solver must see the same authored orders.
 // Never infer magnetic order from the requested coordinate interpolation.
 fn apply_remesh_fem_orders(problem: &mut ProblemIR, selection: &serde_json::Value) -> Result<()> {
-    let geometry = selection.get("fem_geometry_order")
+    let geometry = selection.get("fem_geometry_order").filter(|v| !v.is_null())
         .map(|v| serde_json::from_value::<fullmag_ir::FemGeometryOrderIR>(v.clone()))
         .transpose().context("invalid remesh FEM geometry order")?;
-    let magnetic = selection.get("fem_magnetization_order")
+    let magnetic = selection.get("fem_magnetization_order").filter(|v| !v.is_null())
         .map(|v| v.as_u64().filter(|n| matches!(*n, 1 | 2))
             .ok_or_else(|| anyhow!("invalid remesh FEM magnetization order")))
         .transpose()?;
-    if geometry.is_none() && magnetic.is_none() {
+    let formulation = selection.get("fem_p2_formulation")
+        .map(|v| serde_json::from_value::<Option<fullmag_ir::FemP2FormulationIR>>(v.clone()))
+        .transpose().context("invalid remesh FEM P2 formulation")?;
+    if geometry.is_none() && magnetic.is_none() && formulation.is_none() {
         return Ok(());
     }
     let hints = problem.backend_policy.discretization_hints.as_mut()
         .and_then(|hints| hints.fem.as_mut())
         .context("explicit remesh FEM orders require an existing FEM discretization")?;
+    // A P1 selection clears any former P2-only hint. A partial geometry
+    // edit must retain the selected magnetic formulation.
+    let requested = formulation.unwrap_or_else(|| {
+        if magnetic == Some(1) { None } else { hints.p2_formulation }
+    });
+    if requested.is_some() && magnetic.unwrap_or(u64::from(hints.order)) != 2 {
+        bail!("fem_p2_formulation requires magnetic order 2");
+    }
+    hints.p2_formulation = requested;
     if let Some(order) = geometry {
         hints.geometry_order = Some(order);
     }
@@ -7534,6 +7569,7 @@ fn apply_current_fem_overrides(
             Some(fem) => fem.hmax = hmax,
             None => {
                 hints.fem = Some(FemHintsIR {
+                    p2_formulation: None,
                     geometry_order: None,
                     gpu_bb_preconditioner: None,
                     order: 1,
@@ -9023,6 +9059,9 @@ fn apply_initial_magnetization_state_override(
     state: Option<&LoadedInitialMagnetizationState>,
 ) -> Result<()> {
     if let Some(state) = state {
+        if problem.requests_lagrange_consistent() {
+            bail!("--initial-magnetization-state lacks a verified P2 Lagrange basis and formulation");
+        }
         if problem.requests_p2_magnetization() {
             bail!("--initial-magnetization-state cannot import P2 magnetization without a verified Bernstein coefficient map; use a mapped study handoff");
         }
@@ -12611,12 +12650,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         previous_final_magnetization,
                     );
                 }
-                if let StudyIR::FrequencyResponse { equilibrium, .. } = &mut stage.ir.study {
-                    if matches!(
-                        equilibrium,
-                        fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-                    ) {
-                        *equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+                if !stage.ir.requests_lagrange_consistent() {
+                    if let StudyIR::FrequencyResponse { equilibrium, .. } = &mut stage.ir.study {
+                        if matches!(equilibrium, fullmag_ir::EquilibriumSourceIR::RelaxedInitialState) {
+                            *equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+                        }
                     }
                 }
             }
@@ -15184,12 +15222,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 } else {
                     apply_continuation_initial_state(&mut stage.ir, previous_final_magnetization)?;
                 }
-                if let StudyIR::FrequencyResponse { equilibrium, .. } = &mut stage.ir.study {
-                    if matches!(
-                        equilibrium,
-                        fullmag_ir::EquilibriumSourceIR::RelaxedInitialState
-                    ) {
-                        *equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+                if !stage.ir.requests_lagrange_consistent() {
+                    if let StudyIR::FrequencyResponse { equilibrium, .. } = &mut stage.ir.study {
+                        if matches!(equilibrium, fullmag_ir::EquilibriumSourceIR::RelaxedInitialState) {
+                            *equilibrium = fullmag_ir::EquilibriumSourceIR::Provided;
+                        }
                     }
                 }
             }
@@ -21408,6 +21445,7 @@ mod tests {
         ir.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
                 order: 1, geometry_order: None, hmax: 2e-9, mesh: None,
                 gpu_bb_preconditioner: None, demag_solver_policy: None,
             }),
@@ -21647,6 +21685,7 @@ mod tests {
         let mut stage = frequency_response_relaxed_stage();
         stage.ir.backend_policy.discretization_hints.as_mut().unwrap().fem =
             Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 order: 2, hmax: 1e-8, mesh: None, demag_solver_policy: None, gpu_bb_preconditioner: None,
             });
@@ -21675,6 +21714,38 @@ mod tests {
         stage.ir.problem_meta.runtime_metadata.remove("frequency_response_equilibrium_request");
         super::qualify_scripted_frequency_response_input(&mut stage, None, Some(&source)).unwrap();
         assert!(!stage.ir.problem_meta.runtime_metadata.contains_key("frequency_response_equilibrium_request"));
+    }
+
+    #[test]
+    fn lagrange_relaxation_keeps_typed_equilibrium_and_refuses_bernstein_or_lax_completion() {
+        let mut stage = frequency_response_relaxed_stage();
+        stage.ir.backend_policy.discretization_hints.as_mut().unwrap().fem =
+            Some(fullmag_ir::FemHintsIR {
+                p2_formulation: Some(fullmag_ir::FemP2FormulationIR::LagrangeConsistent),
+                geometry_order: None, order: 2, hmax: 1e-8, mesh: None,
+                demag_solver_policy: None, gpu_bb_preconditioner: None,
+            });
+        let source = |basis: &str| super::ContinuationSource::FemP2 {
+            layout: std::sync::Arc::new(serde_json::json!({"p2_magnetization": {
+                "schema_version": "fullmag.fem.lagrange-magnetization.v1",
+                "basis": basis, "p2_formulation": "lagrange_consistent", "map_sha256": "map",
+            }})),
+        };
+        let mut converged = stage_completion(fullmag_ir::StageStopReason::Torque);
+        assert!(super::qualify_scripted_frequency_response_input(
+            &mut stage, Some(&converged), Some(&source("bernstein")),
+        ).is_err());
+        converged.threshold = Some(0.01);
+        assert!(super::qualify_scripted_frequency_response_input(
+            &mut stage, Some(&converged), Some(&source("lagrange")),
+        ).is_err());
+        converged.threshold = Some(0.003);
+        super::qualify_scripted_frequency_response_input(
+            &mut stage, Some(&converged), Some(&source("lagrange")),
+        ).unwrap();
+        assert!(matches!(stage.ir.study, StudyIR::FrequencyResponse {
+            equilibrium: EquilibriumSourceIR::RelaxedInitialState, ..
+        }));
     }
 
     #[test]
@@ -23244,6 +23315,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 order: 2, hmax: 1e-8, mesh: None, demag_solver_policy: None, gpu_bb_preconditioner: None,
             }),
@@ -23414,6 +23486,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(DiscretizationHintsIR {
             fdm: None, hybrid: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
                 order: 1, geometry_order: Some(Auto), hmax: 2e-9, mesh: None,
                 gpu_bb_preconditioner: None, demag_solver_policy: None,
             }),
@@ -23431,6 +23504,25 @@ mod tests {
             assert_eq!(problem.backend_policy.discretization_hints.as_ref().unwrap()
                 .fem.as_ref().unwrap().order, magnetic);
         }
+        super::apply_remesh_fem_orders(&mut problem, &serde_json::json!({
+            "fem_p2_formulation": "lagrange_consistent"
+        })).unwrap();
+        assert!(problem.requests_lagrange_consistent());
+        assert!(super::apply_remesh_fem_orders(&mut problem, &serde_json::json!({
+            "fem_p2_formulation": "bad"
+        })).is_err());
+        super::apply_remesh_fem_orders(&mut problem, &serde_json::json!({
+            "fem_geometry_order": null, "fem_magnetization_order": null
+        })).unwrap();
+        assert!(problem.requests_lagrange_consistent());
+        assert!(super::apply_remesh_fem_orders(&mut problem, &serde_json::json!({
+            "fem_p2_formulation":"lagrange_consistent", "fem_magnetization_order":1
+        })).is_err());
+        assert!(problem.requests_lagrange_consistent());
+        super::apply_remesh_fem_orders(&mut problem, &serde_json::json!({
+            "fem_magnetization_order":1
+        })).unwrap();
+        assert!(!problem.requests_lagrange_consistent());
         let invalid = serde_json::json!({"fem_geometry_order":"linear", "fem_magnetization_order":3});
         assert!(super::apply_remesh_fem_orders(&mut problem, &invalid).is_err());
         assert_eq!(super::remesh_geometry_request(&problem, &plan), (1, Some(Quadratic)));

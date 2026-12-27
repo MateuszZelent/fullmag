@@ -580,6 +580,26 @@ fn certify_native_linearization_recompute(
     Ok(certificate)
 }
 
+/// Bind a nonmodal endpoint to the accepted scalar row used by the artifact writer.
+pub(crate) fn certification_unavailable_artifact(
+    reason: Option<&str>,
+    endpoint: &StepStats,
+) -> Result<AuxiliaryArtifact, RunError> {
+    Ok(AuxiliaryArtifact {
+        relative_path: "equilibrium/certification_unavailable.v1.json".into(),
+        bytes: serde_json::to_vec(&serde_json::json!({
+            "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
+            "reason": reason,
+            "accepted_step": endpoint.step,
+            "time_seconds": endpoint.time,
+            "state_role": "time_domain_observation_only",
+        }))
+        .map_err(|error| RunError {
+            message: format!("encode FEM certification availability: {error}"),
+        })?,
+    })
+}
+
 pub(crate) fn finalize_native_fem_relaxation(
     backend: &mut NativeFemBackend,
     engine: FemEngine,
@@ -1275,18 +1295,10 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
                 }
                 (recomputed.magnetization, recomputed.representation)
             } else {
-                equilibrium_artifacts.push(AuxiliaryArtifact {
-                    relative_path: "equilibrium/certification_unavailable.v1.json".into(),
-                    bytes: serde_json::to_vec(&serde_json::json!({
-                        "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
-                        "reason": certification_unavailable,
-                        "accepted_step": final_stats.step, "time_seconds": final_stats.time,
-                        "state_role": "time_domain_observation_only",
-                    }))
-                    .map_err(|error| RunError {
-                        message: format!("encode FEM certification availability: {error}"),
-                    })?,
-                });
+                equilibrium_artifacts.push(certification_unavailable_artifact(
+                    certification_unavailable.as_deref(),
+                    &final_stats,
+                )?);
                 (
                     copy_native_fem_field_snapshot(backend, "m", node_count)?,
                     backend.representation_receipt()?,

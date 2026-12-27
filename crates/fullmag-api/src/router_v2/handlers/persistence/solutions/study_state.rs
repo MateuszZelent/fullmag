@@ -170,7 +170,7 @@ fn load_result_state(
     // with the exact pinned plan. Evaluate before projecting the legacy copy.
     let display = match &execution_plan.backend_plan {
         BackendPlanIR::Fem(plan) if prefer_midpoints && plan.is_p2_magnetization()
-            && plan.mesh.quadratic_geometry.is_some() => {
+            && !plan.is_lagrange_consistent() && plan.mesh.quadratic_geometry.is_some() => {
             if magnetization.values.len() as u64 > MAX_RESULT_BYTES / 28 {
                 return Err(ApiError::unprocessable("Study P2 display exceeds the response budget"));
             }

@@ -19,6 +19,7 @@ from fullmag.model.geometry import RigidTransform
 from fullmag.model.discretization import (
     validate_fem_geometry_order,
     validate_fem_magnetization_order,
+    validate_fem_p2_formulation,
 )
 from fullmag.model.study import _MAX_FEM_EIGEN_SOLVER_ITERATIONS
 from fullmag.model.compute_resources import ComputeResources
@@ -157,6 +158,8 @@ def _fem_order_fields(source: Mapping[str, object]) -> dict[str, int | str]:
     result: dict[str, int | str] = {}
     if (value := source.get("fem_magnetization_order")) is not None:
         result["fem_magnetization_order"] = validate_fem_magnetization_order(value)
+    if (value := source.get("fem_p2_formulation")) is not None:
+        result["fem_p2_formulation"] = validate_fem_p2_formulation(value)
     if (geometry := source.get("fem_geometry_order")) is not None:
         result["fem_geometry_order"] = validate_fem_geometry_order(geometry)
     return result

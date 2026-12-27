@@ -1151,6 +1151,9 @@ pub(crate) fn apply_continuation_initial_state(
     problem: &mut ProblemIR,
     final_magnetization: &[[f64; 3]],
 ) -> Result<()> {
+    if problem.requests_lagrange_consistent() {
+        bail!("P2 continuation requires a verified Lagrange coefficient layout with matching formulation");
+    }
     if problem.requests_p2_magnetization() {
         bail!("P2 continuation requires a mapped Bernstein coefficient layout; bare vectors cannot identify MFEM edges");
     }
@@ -1331,7 +1334,7 @@ pub(crate) enum ContinuationSource {
     /// On a quadratic mesh even P1 nodal data needs the exact support mask
     /// and curved topology of the producing plan.
     FemMappedP1 { layout: std::sync::Arc<serde_json::Value> },
-    /// Bernstein coefficients are transferable only on the identical MFEM map.
+    /// P2 coefficients require the identical basis, formulation and MFEM map.
     FemP2 { layout: std::sync::Arc<serde_json::Value> },
     /// The producing backend has no qualified continuation contract.
     Unsupported(String),
@@ -1386,7 +1389,7 @@ pub(crate) fn continuation_source_from_execution_plan(
     plan: &fullmag_ir::ExecutionPlanIR,
 ) -> ContinuationSource {
     if let BackendPlanIR::Fem(fem) = &plan.backend_plan {
-        if fem.mesh.quadratic_geometry.is_some() {
+        if fem.mesh.quadratic_geometry.is_some() || fem.is_lagrange_consistent() {
             // Derive this once, from the producer. This also binds DG0 material,
             // field and boundary data for both orders when present.
             return match fullmag_runner::study_magnetization_layout_for_plan(plan) {
@@ -1422,7 +1425,7 @@ pub(crate) fn continuation_source_from_backend_plan(
         BackendPlanIR::FdmMultilayer(_) => ContinuationSource::Unsupported(
             "FDM-multilayer continuation is not supported".to_string(),
         ),
-        BackendPlanIR::Fem(plan) if plan.mesh.quadratic_geometry.is_some() =>
+        BackendPlanIR::Fem(plan) if plan.mesh.quadratic_geometry.is_some() || plan.is_lagrange_consistent() =>
             ContinuationSource::Unsupported("mapped FEM requires the complete producer plan".into()),
         BackendPlanIR::Fem(plan) if plan.is_p2_magnetization() => {
             match fullmag_runner::p2_magnetization_layout(&plan.mesh, &plan.mesh_source, plan.hmax) {
@@ -6711,6 +6714,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                p2_formulation: None,
                 geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
