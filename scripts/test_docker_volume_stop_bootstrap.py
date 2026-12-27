@@ -50,6 +50,24 @@ class DirectFailureTests(unittest.TestCase):
             return stop._validate_development_failure(self.args, self.control, Path('/source'),
                 previous, previous['inputs'], raw, self.process_raw)
 
+    def test_api_worker_tid_is_not_a_previous_process_leader(self):
+        import os
+        import threading
+        import sys
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux thread groups require procfs")
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(threading.get_native_id).result()
+            api = os.getpid()
+            self.assertTrue(stop._historical_process_absent(worker, api))
+            self.assertFalse(stop._historical_process_absent(api, api))
+            self.assertFalse(stop._historical_process_absent(worker, os.getppid()))
+            self.assertFalse(stop._historical_process_absent(os.getppid(), api))
+            self.assertFalse(stop._historical_process_absent(0, api))
+            self.assertFalse(stop._historical_process_absent(True, api))
+        compile(stop._probe_script(), "<bootstrap guest>", "exec")
+
     def test_actual_admission_envelope_accepts_real_sidecars(self):
         result = self.validate()
         self.assertEqual(result['backend_container'], 'b'*64)

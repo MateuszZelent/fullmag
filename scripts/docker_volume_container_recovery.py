@@ -2017,7 +2017,10 @@ def _assert_request_matches_abrupt_retained_pins(
     request: Mapping[str, object], proof: Mapping[str, object]
 ) -> None:
     bootstrap_proof = proof.get("schema") == ABRUPT_PROOF_BOOTSTRAP_SCHEMA and "bootstrap_stop" in proof
-    if bootstrap_proof and request.get("schema_version") != TERMINAL_REQUEST_SCHEMA:
+    if bootstrap_proof and proof.get("retained_terminal_runs") is None:
+        if request.get("schema_version") != REQUEST_SCHEMA or "retained_terminal_runs" in request:
+            _fail("empty bootstrap stop requires native empty recovery v1")
+    elif bootstrap_proof and request.get("schema_version") != TERMINAL_REQUEST_SCHEMA:
         _fail("bootstrap stop proof requires native terminal recovery v3")
     if request.get("retained_terminal_runs") != proof.get("retained_terminal_runs"):
         _fail("prepared request terminal pins differ from abrupt proof")
@@ -2241,6 +2244,19 @@ def _prove_foreign_windows_bind(control, backend, item, source, compose, *, prep
                   + "; absent-stopped proof: " + str(absent_error))
 
 
+def _qualify_independent_consumers(records, qualify):
+    """Bound concurrent Docker reads. Join every probe before returning or failing."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(qualify, item) for item in records]
+        try:
+            for future in futures:
+                future.result()
+        finally:
+            for future in futures:
+                future.cancel()
+
+
 def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=None, *,
                                          prove_foreign_disjoint=None, prepared_reference=None,
                                          failure_reconciliation_helpers=None, missing_owner_reconciliation=None):
@@ -2293,6 +2309,17 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
             kind = mount.get("Type")
             if kind == "bind":
                 source = mount.get("Source")
+                if isinstance(source, str) and source.startswith("\\\\"):
+                    # Neither the UNC spelling nor a Desktop alias is a host
+                    # identity. Resolve both sides before comparing the paths.
+                    from docker_linux_host_readmission import _local_wsl_unc
+                    try:
+                        source = _local_wsl_unc(source)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        _fail("foreign WSL share is unresolved for " + str(item.get("Id")) + ": " + str(error))
+                    state = _retained_compose_state_root(backend, compose, project=control.project)
+                    if _posix_paths_overlap(PurePosixPath(source), state):
+                        _fail("a foreign Docker container references the recovery store/control/ledger")
                 if isinstance(source, str) and re.fullmatch(r"[A-Za-z]:[\\/].+", source):
                     windows_source = PureWindowsPath(source)
                     if any(kind == "bind" and isinstance(path, str)
@@ -2374,7 +2401,8 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
                     validate_foreign_alias_disjoint_proof(
                         proof, alias=alias, container_id=item.get("Id"))
                 except Exception as error:
-                    _fail("foreign Docker Desktop bind alias has unresolved storage identity: " + str(error))
+                    _fail("foreign Docker Desktop bind alias has unresolved storage identity: "
+                          + str(item.get("Id")) + " " + str(mount.get("Destination")) + ": " + str(error))
                 continue
             overlap = key in protected
             if key[0] == "bind" and isinstance(key[1], str):
@@ -2385,8 +2413,13 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
             if overlap:
                 _fail("a foreign Docker container references the recovery store/control/ledger")
 
-    for item in records:
-        qualify(item)
+    if (len(records) > 1 and prove_foreign_disjoint is None
+            and failure_reconciliation_helpers is None and missing_owner_reconciliation is None
+            and getattr(control, "identity", {}).get("checkout_kind") == "worktree"):
+        _qualify_independent_consumers(records, qualify)
+    else:
+        for item in records:
+            qualify(item)
     if prepared_reference is not None:
         from docker_windows_bind_isolation import _container_pin as consumer_pin
 
@@ -2430,8 +2463,9 @@ def prepare_abrupt_stop_proof(
     if bootstrap_stop_reference is not None:
         if retained_held_manual_runs is not None or retained_attempt_histories is not None:
             _fail("bootstrap stop proof supports only terminal recovery v3")
-        expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA,
-                                   "retained_terminal_runs": retained_terminal_runs})
+        if retained_terminal_runs is not None:
+            expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA,
+                                       "retained_terminal_runs": retained_terminal_runs})
         from docker_volume_bootstrap_recovery import collect
         bootstrap = collect(control, bootstrap_stop_reference,
                             historical_namespace_reference=historical_namespace_reference)
@@ -2484,6 +2518,8 @@ def prepare_abrupt_stop_proof(
     if bootstrap is not None:
         from docker_volume_bootstrap_recovery import validate
         validated = validate(bootstrap, pins, raw_records, backend, control=control)
+        if retained_terminal_runs is None and not validated.get("same_build_refused"):
+            _fail("empty bootstrap requires an authenticated same-build refusal")
         if frontend.get("State", {}).get("StartedAt") != validated["frontend_started_at"]:
             _fail("bootstrap recovery frontend incarnation differs from failed resume")
     _assert_no_foreign_storage_consumers(control, backend, frontend, compose,
@@ -2550,9 +2586,13 @@ def validate_abrupt_stop_proof(proof, authorization, *, control=None, compose=No
     held_pins = proof.get("retained_held_manual_runs")
     history_pins = proof.get("retained_attempt_histories")
     if bootstrap_proof:
-        expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA, "retained_terminal_runs": terminal_pins})
         storage = _require_mapping(proof.get("storage_proof"), "bootstrap storage proof")
-        if storage.get("run_records") != sorted(terminal_pins, key=lambda item: item["run_id"]):
+        if terminal_pins is None:
+            if storage.get("run_records") != [] or storage.get("run_directories") != []:
+                _fail("empty bootstrap requires an empty verified store")
+        else:
+            expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA, "retained_terminal_runs": terminal_pins})
+        if storage.get("run_records") != sorted(terminal_pins or [], key=lambda item: item["run_id"]):
             _fail("bootstrap storage proof does not cover its terminal pin inventory")
     pending_pins = proof.get("retained_pending_inboxes")
     absent_pins = proof.get("retained_absent_inboxes")
@@ -2861,6 +2901,7 @@ def _load_recovery_transition(
     authorization: Mapping[str, object],
     project: str,
     compose: Mapping[str, object] | None = None,
+    *, network_failure=None,
 ) -> dict[str, object] | None:
     """Load an interrupted transition and prove its current boundary.
 
@@ -2876,6 +2917,8 @@ def _load_recovery_transition(
     root = f"{RECOVERY_RELATIVE_ROOT}/{authorization['request_id']}"
     prepared, prepared_raw = _control_json(control, root + "/prepared.json", optional=True)
     absence, absence_raw = _control_json(control, root + "/absence.json", optional=True)
+    if network_failure is not None and (prepared is None or absence is None):
+        _fail("Network retry requires the original completed pair removal")
     if prepared is None and absence is None:
         return None
     if prepared is None or prepared_raw is None:
@@ -3019,7 +3062,11 @@ def _load_recovery_transition(
         for identifier in old_ids:
             _assert_container_absent(identifier)
         network_state = _verify_network_after_removal(network_name, old_ids, project, abrupt=_is_abrupt(authorization))
-        if absence.get("network_state") != network_state:
+        if network_failure is not None:
+            from docker_container_recovery_network import verify
+            verify(control, authorization, compose, network_name, absence, absence_raw,
+                   network_state, network_failure)
+        elif absence.get("network_state") != network_state:
             _fail("recovery transition network absence proof changed")
     else:
         network_state = None
@@ -3041,6 +3088,7 @@ def _load_recovery_transition(
         "network_name": network_name,
         "present": present,
         "network_state": network_state,
+        **({"network_failure": network_failure} if network_failure is not None else {}),
     }
 
 
@@ -3158,6 +3206,8 @@ def _validate_proof_process_owner(process, owner, proof, authorization, *, contr
     records = _require_mapping(proof.get("raw_records"), "bootstrap runtime records")
     result = validate(proof.get("bootstrap_stop"), _abrupt_authorization_pins(authorization),
                       records, containers.get("backend"), control=control)
+    if proof.get("retained_terminal_runs") is None and not result.get("same_build_refused"):
+        _fail("empty bootstrap requires an authenticated same-build refusal")
     if (process != _parse_json(records["process_receipt"]["raw_utf8"].encode("utf-8"), "bootstrap process")
             or owner != _parse_json(records["owner"]["raw_utf8"].encode("utf-8"), "bootstrap owner")):
         _fail("bootstrap process/owner differ from frozen native records")
@@ -3228,7 +3278,9 @@ def _revalidate_recovery_boundary(
         _validate_pre_admission_stop_journal(journal, authorization, attempt)
 
     current_transition = _load_recovery_transition(
-        control, authorization, project, current_compose
+        control, authorization, project, current_compose,
+        **({"network_failure": transition["network_failure"]}
+           if transition is not None and "network_failure" in transition else {}),
     )
     if (transition is None) != (current_transition is None):
         _fail("recovery transition state changed before the destructive boundary")
@@ -3551,11 +3603,23 @@ def recover(args: argparse.Namespace) -> None:
     retained_operation = terminal.get("inputs")
     if not isinstance(retained_operation, Mapping):
         _fail("retained development attempt has no operation inputs")
+    # A same-store recovery renders a new Compose document. Preserve the
+    # authenticated private bridge so Compose cannot drop it for default IPAM.
+    # start() checks availability again at the actual creation boundary.
+    from docker_dev_network import check_requested_subnet_available, retained_requested_subnet
+    subnet = retained_requested_subnet(compose, getattr(args, "network_subnet", None))
+    if subnet is not None:
+        check_requested_subnet_available(subnet, identity["network_name"])
+        args = copy.copy(args)
+        args.network_subnet = subnet
     retained_native_contracts, retained_include_untracked = _retained_start_selections(
         args, terminal, compose
     )
+    from docker_container_recovery_network import pins as network_failure_pins
+    network_failure = network_failure_pins(args)
     transition = _load_recovery_transition(
-        control, authorization, control.project, compose
+        control, authorization, control.project, compose,
+        **({"network_failure": network_failure} if network_failure is not None else {}),
     )
     if transition is None:
         backend, frontend = _inspect_pair(authorization, control.project, compose)
@@ -3642,6 +3706,7 @@ def recover(args: argparse.Namespace) -> None:
         "gpu_preflight": "PASS" if device_access == "gpu" else "NOT_REQUIRED",
         **({"native_contracts": list(retained_native_contracts)} if retained_native_contracts else {}),
         **operator_probe,
+        **({"network_failure": network_failure} if network_failure is not None else {}),
         "container_recovery": {
             "authorization_sha256": _sha256(authorization_raw),
             "stop_journal_sha256": authorization["stop_journal_sha256"],

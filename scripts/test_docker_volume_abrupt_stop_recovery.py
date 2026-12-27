@@ -186,6 +186,41 @@ class AbruptStopTests(unittest.TestCase):
         with patch.object(r,'docker_capture',side_effect=[SimpleNamespace(stdout=('a'*64).encode()), SimpleNamespace(stdout=json.dumps([foreign]).encode())]):
             with self.assertRaisesRegex(r.ContainerRecoveryError,'foreign'): r._assert_no_foreign_storage_consumers(SimpleNamespace(),b,f)
 
+    def test_wsl_unc_requires_local_proof_and_a_pinned_state_path(self):
+        proof, _, compose = self.fixture()
+        backend, frontend = proof['containers'].values()
+        control = SimpleNamespace(project=compose['name'])
+        mount = {'Type': 'bind', 'Source': r'\\wsl.localhost\Ubuntu2\home\other'}
+        records = [{'Id': 'a'*64, 'Mounts': [mount]}]
+        with patch.object(r, '_read_foreign_docker_consumers', return_value=records), \
+                patch.object(r, '_retained_compose_state_root', return_value=Path('/state/source')) as root, \
+                patch('docker_linux_host_readmission._local_wsl_unc', return_value='/home/other') as local:
+            r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+            local.assert_called_once_with(mount['Source'])
+            root.assert_called_once_with(backend, compose, project=compose['name'])
+            for local.return_value in ('/state/source', '/state', '/state/source/child'):
+                with self.assertRaisesRegex(r.ContainerRecoveryError, 'references'):
+                    r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+            for problem in (ValueError('another distro'), OSError('missing')):
+                local.side_effect = problem
+                with self.assertRaisesRegex(r.ContainerRecoveryError, 'foreign WSL'):
+                    r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+
+    def test_concurrent_consumer_checks_join_and_propagate_refusals(self):
+        import threading
+        first = threading.Barrier(2, timeout=5)
+        finished = threading.Event()
+
+        def qualify(item):
+            first.wait()
+            if item == 1:
+                raise r.ContainerRecoveryError('unsafe mount')
+            finished.set()
+
+        with self.assertRaisesRegex(r.ContainerRecoveryError, 'unsafe mount'):
+            r._qualify_independent_consumers([1, 2], qualify)
+        self.assertTrue(finished.is_set())
+
     def test_only_exact_authenticated_operation_helper_is_exempt(self):
         proof,_,_=self.fixture(); b,f=proof['containers'].values()
         helper='1'*64; lookalike='2'*64; operation={}
@@ -574,6 +609,25 @@ class AbruptStopTests(unittest.TestCase):
             'network_state': 'empty',
         }
         return proof, auth, compose, control, transition
+
+    def test_removed_bridge_requires_same_failure_pin_in_every_observation(self):
+        from docker_build_control import BuildControlError
+        from docker_prepared_backend_reference import PreparedBackendReference
+
+        proof, auth, compose, control, transition = self.prepared_reference_fixture()
+        pin = {'attempt': 'd' * 32, 'terminal_sha256': 'e' * 64}
+        transition.update(network_state='absent', network_failure=pin)
+        with patch.object(r, '_control_json', return_value=(compose, b'{}')), \
+             patch.object(r, '_docker_engine_sha', return_value='f'*64), \
+             patch.object(r, '_load_recovery_transition', return_value=transition) as load, \
+             patch('docker_volume_cancelled_recovery._absence_observation'):
+            reference = PreparedBackendReference(
+                control, auth, compose, transition, proof['containers'], 'f'*64)
+            self.assertEqual(load.call_args.kwargs['network_failure'], pin)
+            self.assertEqual(reference.evidence()['network_failure'], pin)
+            del transition['network_failure']
+            with self.assertRaisesRegex(BuildControlError, 'transition'):
+                reference.revalidate()
 
     def test_removed_backend_reference_rechecks_exact_pair_absence_and_transition(self):
         from docker_bind_overlap_probe import _archive_recovery_foreign_proof, _recovery_backend_inspector

@@ -641,6 +641,96 @@ class BootstrapProofIntegrationTests(unittest.TestCase):
             "abrupt_stop_proof": "verification/bootstrap-proof.json",
             "abrupt_stop_proof_sha256": digest(canonical(self.proof))})
 
+    def _same_build_failure(self, *, change=None):
+        f = self.fixture
+        error = ("runtime service ownership was not confirmed: runtime CLI failed: [fullmag] version: "
+                 "0.1.0-dev.20261226.g0123456789ab+9856 | build: 2026-12-26T09:48:50Z | commit: "
+                 + f.current_build_commit + " | clean | source snapshot: " + f.current_build_snapshot
+                 + "\nError: native service unreachable; outcome unknown, restart refused"
+                 "\n\nCaused by:\n    Connection refused (os error 111)")
+        f.owner.update(build_commit=f.current_build_commit, build_snapshot=f.current_build_snapshot)
+        f.development.update(state="succeeded", backend_container=f.backend_id, frontend_container=f.frontend_id)
+        f.resume.update(error="Runtime admission failed; services retained: " + error,
+                        backend_container=f.backend_id, frontend_container=f.frontend_id)
+        for process in (f.before_process, f.process):
+            process["error"] = error
+        f.fence["reason"] = error
+        if change:
+            change(f)
+        f._rebuild()
+        pins = {**f.pins, "request_id": self.auth["request_id"]}
+        self.proof.update(authorization_pins=pins, raw_records=f.runtime_records, bootstrap_stop=f.collect(),
+                          retained_terminal_runs=None, storage_proof={"run_directories": [], "run_records": []})
+        self.auth = self.r.validate_operator_authorization({
+            **pins, "schema_version": self.r.ABRUPT_OPERATOR_SCHEMA,
+            "abrupt_stop_proof": "verification/empty-bootstrap.json",
+            "abrupt_stop_proof_sha256": digest(canonical(self.proof))})
+
+    def test_same_build_refusal_accepts_only_an_empty_namespace_and_a_v1_native_request(self):
+        self._same_build_failure()
+        self.r.validate_abrupt_stop_proof(self.proof, self.auth)
+        self.r._assert_request_matches_abrupt_retained_pins({"schema_version": self.r.REQUEST_SCHEMA}, self.proof)
+        with self.assertRaises(BuildControlError):
+            self.r._assert_request_matches_abrupt_retained_pins(
+                {"schema_version": self.r.TERMINAL_REQUEST_SCHEMA, "retained_terminal_runs": []}, self.proof)
+        for change in ({"run_records": self.terminal}, {"run_directories": ["other"]}, {"run_directories": None}):
+            with self.subTest(change=change), self.assertRaises(BuildControlError):
+                self.r.validate_abrupt_stop_proof(
+                    {**self.proof, "storage_proof": {**self.proof["storage_proof"], **change}}, self.auth)
+
+    def test_same_build_refusal_requires_the_exact_prior_owner_and_failed_resume(self):
+        for change in (lambda f: f.owner.update(build_snapshot="a" * 64),
+                       lambda f: f.resume.update(error=f.resume["error"] + " extra"),
+                       lambda f: f.resume.update(frontend_container="7" * 64),
+                       lambda f: f.development.update(state="failed-confirmed"),
+                       lambda f: f.launch.update(state="spawned")):
+            with self.subTest(change=change), self.assertRaises(BuildControlError):
+                self._same_build_failure(change=change)
+                self.r.validate_abrupt_stop_proof(self.proof, self.auth)
+
+    def test_running_diagnostic_probe_must_agree_with_the_failed_resume_and_exclude_active_work(self):
+        import base64
+
+        self._same_build_failure()
+        f = self.fixture
+        files = f.control.files
+        before = raw_json(f.before_process)
+        files["runtime-control/runtime-service/process-tree.json"] = before
+        pins = {"failure_origin": {"phase": "resume"}, "failure_process_raw": before}
+
+        def b64(raw):
+            return base64.b64encode(raw).decode("ascii")
+
+        probe = {
+            "runtime_config": b64(files["runtime-control/runtime-service/docker-all.json"]),
+            "owner": b64(files["runtime-control/runtime-services/OWNER.json"]),
+            "process_receipt": b64(before), "failure_fence": b64(files[stop._runtime_relative(f.api_failure_fence)]),
+            "api_failure_fence": f.api_failure_fence, "api_pid": f.api_pid, "api_instance_id": f.api_instance_id,
+            "health_status": "degraded", "active_session": False, "current_session_status": 404,
+            "runtime_service_state": "observation_unknown", "runtime_service_reason_code": "live_probe_failed",
+            "current_build_commit": f.current_build_commit, "current_build_snapshot": f.current_build_snapshot,
+            "owner_pids_absent": sorted([f.owner["pid"], *(child["pid"] for child in f.owner["children"])]),
+            "process_ids": [1, 21, f.api_pid, 5000],
+            "provenance": b64(raw_json({"commit": f.current_build_commit, "native_source_identity": {
+                "source_snapshot_sha256": f.current_build_snapshot}})),
+        }
+        self.assertEqual(stop._probe_evidence(f.control, pins, probe)["owner"], f.owner)
+        for override in ({"active_session": True}, {"runtime_service_reason_code": "owner_invalid"},
+                         {"runtime_service_state": "ready"}, {"owner_pids_absent": []}, {"current_session_status": 200}):
+            with self.subTest(override=override), self.assertRaises(BuildControlError):
+                stop._probe_evidence(f.control, pins, {**probe, **override})
+
+    def test_unreachable_owner_does_not_match_an_arbitrary_cli_failure(self):
+        self._same_build_failure()
+        text = self.fixture.before_process["error"]
+        self.assertTrue(stop._matches_refused_owner(text, self.fixture.current_build_commit,
+                                                    self.fixture.current_build_snapshot))
+        for bad in (text.replace("111", "112"), text.replace("clean", "dirty"), text + "\n",
+                    text.replace("Connection refused", "Connection reset"), "x" + text):
+            with self.subTest(bad=bad):
+                self.assertFalse(stop._matches_refused_owner(bad, self.fixture.current_build_commit,
+                                                             self.fixture.current_build_snapshot))
+
     def test_explicit_bootstrap_proof_validates_real_receipt_chain_without_fabricating_owner(self):
         original = copy.deepcopy(self.proof)
         self.r.validate_abrupt_stop_proof(self.proof, self.auth)

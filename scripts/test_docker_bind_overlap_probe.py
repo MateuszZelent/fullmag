@@ -134,6 +134,28 @@ class BindOverlapProbeTests(unittest.TestCase):
         foreign = self._foreign_probe_container(alias)
         return marker_sha, result, foreign
 
+    def test_independent_probes_retain_every_verified_archive_reference(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        operation = {"root": "recovery/attempts/" + "a" * 32, "receipt": {}}
+        control = self._probe_control(operation)
+        start = threading.Barrier(4, timeout=5)
+
+        def publish(index):
+            start.wait()
+            overlap._archive_foreign_proof(control, {"candidate": index})
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(publish, range(4)))
+        references = operation["receipt"]["foreign_bind_proofs"]
+        self.assertEqual(len(references), 4)
+        archived = set()
+        for ref in references:
+            raw = control.read_bytes(ref["path"])
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), ref["sha256"])
+            archived.add(json.loads(raw)["candidate"])
+        self.assertEqual(archived, set(range(4)))
+
     def test_foreign_alias_wrapper_requires_disjoint_proof_and_archives_only_in_operation(self):
         alias = WSL_ALIAS + "Ubuntu2/mongo/mongod.conf"
         with tempfile.TemporaryDirectory() as temporary:
@@ -823,6 +845,91 @@ class WorktreeForeignAliasProbeTests(unittest.TestCase):
             }),
         ]
         return stack
+
+    def test_wsl_library_overlay_may_be_writable_on_the_host_only_with_known_backing_paths(self):
+        manifest = (b"82 85 0:36 / /usr/lib/wsl/drivers ro,nosuid,nodev - 9p drivers ro,aname=drivers\n"
+                    b"113 85 0:57 / /usr/lib/wsl/lib rw,nosuid,nodev - overlay none "
+                    b"rw,lowerdir=/gpu_lib_packaged:/gpu_lib_inbox,upperdir=/gpu_lib/rw/upper,"
+                    b"workdir=/gpu_lib/rw/work,uuid=on\n")
+        host = {"/candidate": ["8:48", 12], "/candidate/drivers": ["0:36", 34], "/candidate/lib": ["0:57", 2]}
+        with patch.object(overlap, "_wsl_library_identity", return_value=host), patch.object(Path, "read_bytes") as read:
+            read.return_value = manifest
+            self.assertEqual(overlap._host_wsl_libraries(), host)
+            for unsafe in (manifest.replace(b"upperdir=/gpu_lib", b"upperdir=/home/state"),
+                           manifest.replace(b"drivers ro,", b"drivers rw,"),
+                           manifest.replace(b"0:57", b"0:56"), manifest.replace(b"9p drivers", b"9p other")):
+                read.return_value = unsafe
+                with self.assertRaises(BuildControlError):
+                    overlap._host_wsl_libraries()
+
+    def test_only_the_two_pinned_wsl_driver_mounts_may_cross_devices(self):
+        ref = _line(10, 1, "8:48", "/home/user/storage/run", "/reference")
+        root = _line(20, 1, "8:48", "/usr/lib/wsl", "/candidate")
+        drivers = _line(21, 20, "0:36", "/", "/candidate/drivers")
+        libs = _line(22, 20, "0:57", "/", "/candidate/lib")
+        dev = os.makedev(8, 48)
+        expected = {"/candidate/drivers": "0:36", "/candidate/lib": "0:57"}
+        good = _mountinfo(ref, root, drivers, libs)
+        with self.assertRaises(ValueError):
+            overlap._classify_mountinfo(good, dev)
+        result = overlap._classify_mountinfo(good, dev, expected)
+        self.assertEqual(len(result["candidate_mounts"]), 3)
+        for rows in ((ref, root, drivers), (ref, root, libs, drivers.replace("0:36", "0:35")),
+                     (ref, root.replace("/usr/lib/wsl", "/home/user/storage"), drivers, libs),
+                     (ref, root, drivers, libs.replace("0:57 / ", "0:57 /other ")),
+                     (ref, root, drivers, libs, _line(23, 22, "8:48", "/data", "/candidate/lib/extra"))):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                overlap._classify_mountinfo(_mountinfo(*rows), dev, expected)
+
+    def _desktop_buildkit(self, parent):
+        values = self._worktree_inputs(parent)
+        alias = WSL_ALIAS + "Ubuntu2/" + hashlib.sha256(b"/usr/lib/wsl").hexdigest()
+        values["candidate_alias"] = alias
+        candidate = values["kernel_result"]["candidate_mounts"][0]
+        candidate["root"] = "/usr/lib/wsl"
+        for index, (suffix, device) in enumerate((("drivers", "0:36"), ("lib", "0:57")), 1):
+            values["kernel_result"]["candidate_mounts"].append(
+                {"mount_id": 20 + index, "parent_id": 20, "root": "/", "device": device,
+                 "mountpoint": "/candidate/" + suffix})
+        values["foreign"].update({
+            "Name": "/buildx_buildkit_default", "Path": "/usr/bin/buildkitd-entrypoint",
+            "Config": {"Image": "moby/buildkit:buildx-stable-1", "Labels": {"desktop.docker.io/wsl-distro": "Ubuntu2"}},
+            "HostConfig": {"Binds": None, "Mounts": [
+                {"Type": "volume", "Source": "buildx_buildkit_default_state", "Target": "/var/lib/buildkit"},
+                {"Type": "bind", "Source": alias, "Target": "/usr/lib/wsl", "ReadOnly": True}]},
+            "Mounts": [{"Type": "bind", "Source": alias, "Destination": "/usr/lib/wsl", "RW": False},
+                       {"Type": "volume", "Name": "buildx_buildkit_default_state", "Destination": "/var/lib/buildkit",
+                        "RW": True, "Driver": "local"}],
+        })
+        return values
+
+    def test_buildx_wsl_libraries_still_require_the_physical_overlap_probe(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            values = self._desktop_buildkit(Path(temporary))
+            stack.enter_context(patch.object(overlap, "_host_wsl_libraries", return_value={
+                "/candidate": ["8:48", 300], "/candidate/drivers": ["0:36", 1], "/candidate/lib": ["0:57", 2]}))
+            for patcher in self._patched_probe(values):
+                stack.enter_context(patcher)
+            proof = overlap.prove_worktree_foreign_alias_disjoint(
+                values["control"], values["backend"], values["foreign"],
+                values["candidate_alias"], values["reference_root"], compose=values["compose"])
+            self.assertEqual(proof["kernel_proof"]["candidate_alias_sha256"],
+                             hashlib.sha256(values["candidate_alias"].encode()).hexdigest())
+            self.assertEqual(proof["decision"], "disjoint")
+
+    def test_partial_or_writable_foreign_alias_cannot_use_the_buildx_identity(self):
+        for mutate in (lambda row: row["Config"]["Labels"].update({"com.docker.compose.project": "other"}),
+                       lambda row: row["Config"]["Labels"].update({"org.fullmag.compose.project": "selected"}),
+                       lambda row: row["Config"]["Labels"].update({"desktop.docker.io/wsl-distro": "other"}),
+                       lambda row: row["Mounts"][0].update(RW=True),
+                       lambda row: row["HostConfig"]["Mounts"][1].update(ReadOnly=False),
+                       lambda row: row["Mounts"].append(dict(row["Mounts"][0])),
+                       lambda row: row.update(Path="/usr/bin/other")):
+            with self.subTest(mutate=mutate), tempfile.TemporaryDirectory() as temporary:
+                values = self._desktop_buildkit(Path(temporary))
+                mutate(values["foreign"])
+                with self.assertRaises(BuildControlError):
+                    overlap._worktree_foreign_container_pin(values["foreign"], values["candidate_alias"], "selected")
 
     def test_registered_worktree_context_proves_disjoint_master_consumer(self):
         with tempfile.TemporaryDirectory() as temporary:
