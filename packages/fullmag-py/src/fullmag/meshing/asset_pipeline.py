@@ -3140,6 +3140,9 @@ def _resolve_coaxial_swept_frustum_stack(
         elif is_box_stack != isinstance(prim, Box):
             return None
         if isinstance(prim, Box):
+            # Preserve the dedicated single-film path and its local size fields.
+            if len(geometries) == 1:
+                return None
             sx, sy, h = (float(v) for v in prim.size)
             if box_size_xy is None:
                 box_size_xy = (sx, sy)

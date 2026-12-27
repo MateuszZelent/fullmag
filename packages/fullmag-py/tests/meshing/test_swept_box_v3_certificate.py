@@ -79,6 +79,20 @@ def test_box_stack_certifies_physical_spacer_and_facets(use_gmsh):
     assert mesh.to_ir("stack")["mixed_layer_topology_certificate"]["schema_version"] == MIXED_CERTIFICATE_V3_SCHEMA_VERSION
 
 
+@pytest.mark.parametrize("translated", [False, True])
+def test_single_box_keeps_thin_film_mesher(translated):
+    film = Box(500e-9, 125e-9, 3e-9, name="film")
+    if translated:
+        film = Translate(film, (0.0, 0.0, 1.5e-9), name="film")
+    # SP4 uses a single swept thin film with local size fields. Only a
+    # multi-layer box should enter the stack-specific validation path.
+    assert _resolve_coaxial_swept_frustum_stack(
+        [film],
+        surface_mesh_options=MeshOptions(mesh_strategy="swept_prism"),
+        body_material_fields={"film": _materials()["lower"]},
+    ) is None
+
+
 def test_box_stack_pipeline_with_airbox():
     pytest.importorskip("gmsh")
     mesh, markers, report = realize_fem_domain_mesh_asset_from_components_with_report(
