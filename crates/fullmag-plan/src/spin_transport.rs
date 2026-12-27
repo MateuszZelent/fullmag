@@ -10054,6 +10054,7 @@ mod tests {
         let facet_count = facet_types.len();
 
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "tier2-nm-fm-split".into(),
             nodes,
             cells,

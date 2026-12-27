@@ -700,7 +700,12 @@ fn sha256_mesh_source(mesh: &MeshIR, source_element_mask: &[bool]) -> Result<Str
     .map_err(|error| RunError {
         message: format!("serialize FEM Oersted mesh source identity: {error}"),
     })?;
-    Ok(format!("sha256:{:x}", Sha256::digest(payload)))
+    let digest = Sha256::digest(payload);
+    let digest = match &mesh.quadratic_geometry {
+        Some(geometry) => geometry.topology_digest(digest),
+        None => digest,
+    };
+    Ok(format!("sha256:{digest:x}"))
 }
 
 fn add_flat_field(target: &mut [f64], source: &[f64]) -> Result<(), RunError> {
@@ -1371,7 +1376,11 @@ fn rt0_solve_cache_key(
             }
         }
     }
-    Some(hasher.finalize().into())
+    let digest = hasher.finalize();
+    Some(match &request.mesh.quadratic_geometry {
+        Some(geometry) => geometry.topology_digest(digest),
+        None => digest,
+    }.into())
 }
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NativeFemSurfaceRt0Profile {
@@ -4124,6 +4133,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn moving_only_an_edge_changes_solver_and_transport_identities() {
+        let mut transport = request();
+        let (_, view) = external_lead_request_and_view();
+        let identities = |req: &NativeFemSteadyTransportRequest| {
+            (
+                crate::artifacts::solver_mesh_signature(&req.mesh),
+                sha256_mesh_source(&req.mesh, &[true]).unwrap(),
+                rt0_solve_cache_key(
+                    req,
+                    &view,
+                    NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
+                    None,
+                ).unwrap(),
+            )
+        };
+        let linear = identities(&transport);
+        transport.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![
+                [0.625, 0.0, 0.0],
+                [0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.5],
+                [0.5, 0.5, 0.0],
+                [0.5, 0.0, 0.5],
+                [0.0, 0.5, 0.5],
+            ],
+        });
+        let curved = identities(&transport);
+        transport.mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] = 0.6;
+        let moved = identities(&transport);
+        for other in [&linear, &moved] {
+            assert_ne!(curved.0, other.0);
+            assert_ne!(curved.1, other.1);
+            assert_ne!(curved.2, other.2);
+        }
+        transport.mesh.quadratic_geometry = None;
+        assert_eq!(identities(&transport), linear);
     }
 
     #[test]

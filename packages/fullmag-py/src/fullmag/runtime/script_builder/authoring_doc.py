@@ -20,6 +20,7 @@ from fullmag.model.current_transport import (
 )
 from fullmag.model.energy import RotatedInterfacialDMI
 from fullmag.model.problem import FdmPbc
+from fullmag.model.study import validate_preconditioner_workspace
 
 
 INTERACTION_ORDER: tuple[str, ...] = (
@@ -48,6 +49,20 @@ _ADAPTIVE_TIMESTEP_NUMERIC_FIELDS: tuple[str, ...] = (
     "max_spin_rotation",
     "norm_tolerance",
 )
+
+
+def frequency_workspace_bytes(stage: Mapping[str, object]) -> int | None:
+    """Preserve exact byte counts across both scene aliases and script exports."""
+    selected = stage.get("frequency_solver_preconditioner") or stage.get("solver_preconditioner")
+    budget = None
+    for key in ("frequency_solver_preconditioner_workspace_bytes", "solver_preconditioner_workspace_bytes"):
+        value = stage.get(key)
+        if value is not None:
+            size = validate_preconditioner_workspace(selected, value)
+            if budget is not None and size != budget:
+                raise ValueError("conflicting solver_preconditioner_workspace_bytes")
+            budget = size
+    return budget
 
 
 def validate_fem_domain_mesh_reference(
@@ -1092,6 +1107,7 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
         "fem_demag_solver_policy": copy.deepcopy(study.get("fem_demag_solver_policy")),
         "fem_bb_preconditioner": copy.deepcopy(study.get("fem_bb_preconditioner")),
         "fem_magnetization_order": study.get("fem_magnetization_order"),
+        "fem_geometry_order": study.get("fem_geometry_order"),
         "fem_demag_accuracy_contract": copy.deepcopy(
             study.get("fem_demag_accuracy_contract")
         ),
@@ -1294,6 +1310,7 @@ def authoring_doc_from_builder_draft(
         "fem_demag_solver_policy": copy.deepcopy(merged.get("fem_demag_solver_policy")),
         "fem_bb_preconditioner": copy.deepcopy(merged.get("fem_bb_preconditioner")),
         "fem_magnetization_order": merged.get("fem_magnetization_order"),
+        "fem_geometry_order": merged.get("fem_geometry_order"),
         "fem_demag_accuracy_contract": copy.deepcopy(
             merged.get("fem_demag_accuracy_contract")
         ),

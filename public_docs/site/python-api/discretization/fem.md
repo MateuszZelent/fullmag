@@ -22,7 +22,7 @@ Python and Control Room record the requested mesh policy. Gmsh generates the sha
 
 Fullmag FEM meshing has four policy levels:
 
-1. `FEM(...)` supplies separate mesh and magnetization orders, default maximum element size, optional
+1. `FEM(...)` supplies separate connectivity, geometry and magnetization orders, default maximum element size, optional
    imported mesh reference, optional demagnetization linear-solver policy (`FemLinearSolverPolicy`),
    and optional FEM GPU Barzilai–Borwein preconditioning policy (`gpu_bb_preconditioner`).
 2. `study.universe.mesh(...)` controls the nonmagnetic exterior/airbox size field and the global
@@ -57,7 +57,7 @@ backend automatically elevates the magnetostatic scalar potential $\phi$ to quad
 `H1_WedgeElement(2)` (P2) elements on both CPU and GPU to eliminate the P1 prism aspect-ratio
 demagnetization bias.
 
-On each linear tetrahedron the two magnetic spaces have the interpolants
+On each reference tetrahedron the two magnetic spaces have the interpolants
 
 ```{math}
 :label: eq-python-fem-bernstein-magnetization
@@ -169,6 +169,31 @@ actually ran. They must not be collapsed into one field.
 (python-api-discretization-fem-python-api)=
 ## Python API
 
+### Choose the coordinate map independently
+
+Set `study.fem_geometry_order("auto")` before the first stage. Choose FEM
+explicitly and keep `order=1` for Tet4 and Tri3 connectivity in the study and
+object mesh settings. The coordinate map applies to every material and the air.
+At a shared edge both regions use the same point in metres.
+
+| Geometry order | What to expect at Build |
+|---|---|
+| **Auto** | Inspect the final CAD after the Boolean operations. A curved edge or face selects quadratic geometry throughout the conforming mesh. A planar box with straight edges stays linear. |
+| **Linear** | Connect vertices with chords. Use this as a reference when measuring sensitivity to geometric approximation. |
+| **Quadratic** | Require a quadratic coordinate map, including the edge points of straight elements. Use an eligible CAD source or a mesh with stored geometry. |
+
+A triangle file alone cannot recover the original curved surface. Keep
+the CAD if you plan to refine it. Leaving the option unset preserves the
+legacy recipe. Reopening a saved mesh preserves its coordinates.
+
+A quadratic edge point locates the physical midpoint of the reference
+edge. A P2 magnetic coefficient controls the field there. Evaluate the
+magnetic basis at the reference midpoint to get the field value. The
+two choices allow a P1 calculation on curved geometry and a P2 calculation
+on straight elements. Solver eligibility is checked separately for the
+device, material layout, stages and interactions. A successful **Build**
+does not certify those combinations for **Solve**.
+
 ### Change only the magnetic order
 
 This example requests a nickel film with a uniform bias and a transverse
@@ -184,6 +209,7 @@ study = fm.study("nickel_tet4")
 study.engine("fem")
 study.device("cpu", precision="double")
 study.mode("strict")
+study.fem_geometry_order("auto")
 study.fem_magnetization_order(2)
 
 # %% Size the linear tetrahedra independently
@@ -227,16 +253,18 @@ The scripted CLI also accepts `equilibrium_source="relax"` for P2. It
 requires a converged relaxation and checks that the preceding state uses
 the same mesh and Bernstein coefficient layout. Keep both stages in the
 same study. A vertex-only snapshot cannot supply the edge coefficients.
-The flat API `fm.fem_magnetization_order(order)` accepts the same integers
-as the study method.
+The flat functions `fm.fem_magnetization_order(order)` and
+`fm.fem_geometry_order(order)` accept the same arguments as their study methods.
 
 ### `FEM` constructor
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---:|---:|---|---|---|---|
 | `FEM.order` | `int` | required | $1$ | Positive integer. Use `1` with an explicit magnetization order. | Mesh order, also used as the legacy field order if no separate order is set. | FEM CPU and GPU | `problem_meta.runtime_metadata.mesh_workflow.fem.order` |
-| `FEM.magnetization_order` | `Literal[1, 2] \| None` | `None` | $1$ | `1` or `2` on linear geometry. Omit for legacy settings. | Polynomial order of reduced magnetization. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `FEM.magnetization_order` | `Literal[1, 2] \| None` | `None` | $1$ | `1` or `2` with Tet4 connectivity. Omit for legacy settings. | Polynomial order of reduced magnetization. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
 | `StudyBuilder.fem_magnetization_order.order` | `Literal[1, 2]` | required when called | $1$ | Integer `1` or `2`. Boolean, float and string values fail. | Global magnetization order across the study. Omission retains P1 on linear meshes. | P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4. | `backend_policy.discretization_hints.fem.order` |
+| `FEM.geometry_order` | `Literal["auto", "linear", "quadratic"] \| None` | `None` | $1$ | Exact lowercase value. Select FEM before the first stage. Use connectivity order 1. | Coordinate map for materials and air. Omission preserves the previous recipe. | FEM Build. Curved Solve requires explicit operator and device support. | `backend_policy.discretization_hints.fem.geometry_order` |
+| `StudyBuilder.fem_geometry_order.order` | `Literal["auto", "linear", "quadratic"]` | required when called | $1$ | Exact lowercase value. Select FEM before the first stage. Use connectivity order 1. | Coordinate map for materials and air. Omission preserves the previous recipe. | FEM Build. Curved Solve requires explicit operator and device support. | `backend_policy.discretization_hints.fem.geometry_order` |
 | `FEM.maximum_element_size` | `float` | required unless `hmax` is supplied | $\mathrm{m}$ | finite and > 0 | canonical study-level maximum-size target | FEM | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.hmax` | `float \| None` | `None` | $\mathrm{m}$ | alias; must equal `maximum_element_size` when both are present | compatibility spelling of the same target | FEM | `backend_policy.discretization_hints.fem.hmax` |
 | `FEM.mesh` | `str \| None` | `None` | $1$ | nonempty when present | imported/prebuilt mesh reference | FEM import/extraction path | `backend_policy.discretization_hints.fem.mesh` |
@@ -353,6 +381,7 @@ The active FEM mesh controls are split by semantic owner:
 
 | UI selection/panel | What it edits | Backend resource/command |
 |---|---|---|
+| Study → Execution → Hardware & Lane → Geometry order | Auto, Linear or Quadratic for the shared domain | Apply writes `study.fem_geometry_order`. Run Mesh → Build to regenerate the coordinates. |
 | Study → Execution → Hardware & Lane → Magnetization order | Linear P1 or quadratic P2 for the entire FEM study | Apply writes `study.fem_magnetization_order` in the scene transaction |
 | `Mesh` root (`MeshRootSpec.tsx`) | study discretization summary and mesh root controls | study mesh root resource |
 | selected magnetic object -> `Object Mesh Policy` (`ObjectMeshSpecPanel.tsx`) | one object override and local refinement | object mesh policy replace resource |
@@ -375,17 +404,21 @@ The nickel example emits the following two objects at
 `problem_meta.runtime_metadata.mesh_workflow.fem`, respectively.
 
 ```json
-{"order": 2, "hmax": 5e-09, "mesh": null}
+{"order": 2, "hmax": 5e-09, "mesh": null, "geometry_order": "auto"}
 ```
 
 ```json
-{"order": 1, "hmax": 5e-09, "mesh": null}
+{"order": 1, "hmax": 5e-09, "mesh": null, "geometry_order": "auto"}
 ```
 
 The planner uses the first order as `fe_order`. The mesh workflow uses
-the second for geometry and its cache identity. A saved `.fms` project
-retains the explicit choice in `study.fem_magnetization_order` and in
-the editable Python export. An omitted selector stays omitted.
+the second for connectivity. Both retain the requested `geometry_order`.
+This planar example resolves to straight elements. On a curved build,
+`mesh.quadratic_geometry.edges` pairs the endpoint indices and
+`mesh.quadratic_geometry.points_m` holds one corresponding position per edge.
+Changing a position invalidates the mesh identity. Recompute the equilibrium
+before running the response. A saved `.fms` project preserves both order
+choices in the scene and in the editable Python export. An omitted selector stays omitted.
 
 The canonical request contains study-level discretization hints plus derived mesh-workflow metadata.
 The object and universe resources preserve their own revision numbers. Resolved execution adds:
@@ -512,7 +545,7 @@ A production mesh study should include:
 
 | Claim | Lane | Path | Stable symbol | Responsibility | Evidence | Evidence status | Immutable revision |
 |---|---|---|---|---|---|---|---|
-| Magnetic order | FEM authoring | `packages/fullmag-py/src/fullmag/world.py` | `_resolve_flat_fem_hint` | Validate the study-wide choice and keep linear mesh geometry independent. | Source inspection | runtime qualification pending | Source map |
+| Magnetic order | FEM authoring | `packages/fullmag-py/src/fullmag/world.py` | `_resolve_flat_fem_hint` | Validate the study-wide choice independently of the coordinate map. | Source inspection | runtime qualification pending | Source map |
 | Study Inspector | FEM authoring | `apps/control-room/src/modules/inspector/panels/StudyGlobalAuthoringModel.ts` | `buildStudyGlobalMergePatch` | Write the global order to the scene when the user applies the draft. | Source inspection | runtime qualification pending | Source map |
 | P2 restrictions | FEM CPU | `crates/fullmag-plan/src/fem/p2.rs` | `validate_request` | Restrict quadratic magnetization to the supported CPU double problem. | Source inspection | runtime qualification pending | Source map |
 | API equilibrium | FEM CPU | `crates/fullmag-api/src/accepted_fem_frequency_response_worker.rs` | `validate_plan_scope` | Require a supplied state for accepted P1 and P2 response stages. | Source inspection | runtime qualification pending | Source map |
@@ -530,3 +563,7 @@ A production mesh study should include:
 | realized report | FEM CPU/GPU shared mesh | `packages/fullmag-py/src/fullmag/meshing/mesh_build_report.py` | `_build_shared_domain_build_report` | requested/resolved provenance | meshing fallback and report tests | source-backed | [reviewed source](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/meshing/mesh_build_report.py#L32) |
 | Control Room canonicalization | Control Room, FEM | `apps/control-room/src/modules/inspector/panels/ObjectMeshPolicyPanelModel.ts` | `buildObjectMeshPolicyReplaceRequest` | typed draft to canonical JSON | model/DOM tests | source-backed | [reviewed source](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/apps/control-room/src/modules/inspector/panels/ObjectMeshPolicyPanelModel.ts#L504) |
 | airbox transaction | Control Room, FEM | `apps/control-room/src/modules/inspector/panels/airbox/airboxMeshPolicyDraft.ts` | `buildAirboxMeshPolicyReplaceRequest` | universe policy and FEM-only filtering | panel/model tests | source-backed | [reviewed source](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/apps/control-room/src/modules/inspector/panels/airbox/airboxMeshPolicyDraft.ts#L291) |
+| Geometry order | FEM authoring | `packages/fullmag-py/src/fullmag/model/discretization.py` | `validate_fem_geometry_order` | Validate the three coordinate map choices. | Source inspection | runtime qualification pending | Source map |
+| Geometry order | FEM authoring | `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `curved_occ_entities` | Identify curved CAD entities across the final volumes. | Source inspection | runtime qualification pending | Source map |
+| Geometry order | FEM authoring | `apps/control-room/src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx` | `buildExecutionDeviceRows` | Author the coordinate map separately from the magnetic order. | Source inspection | runtime qualification pending | Source map |
+| Geometry order | FEM authoring | `packages/fullmag-py/tests/test_fem_geometry_order.py` | `class FemGeometryOrderTest` | Check the scene, script, cache key and ProblemIR for both magnetic orders. | Source inspection | runtime qualification pending | Source map |

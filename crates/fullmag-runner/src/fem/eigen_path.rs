@@ -1018,6 +1018,7 @@ pub(crate) mod test_support {
     /// physical-validation proof.
     fn bias_field_fixture_periodic_mesh() -> fullmag_ir::MeshIR {
         fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "bias_field_artifact_pipeline_mesh".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

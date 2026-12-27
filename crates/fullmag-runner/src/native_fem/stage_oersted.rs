@@ -838,6 +838,7 @@ mod tests {
             drive_id: "drive".into(),
             outer_electrode_potential_drop_v: 0.2,
             lead_mesh: fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "external_lead".into(),
                 nodes: vec![[0.0, 0.0, 0.0]; 4],
                 cells: fullmag_ir::FemConnectivityIR {

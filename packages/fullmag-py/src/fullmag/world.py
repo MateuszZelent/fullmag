@@ -274,6 +274,7 @@ from fullmag.model.parameters import (
 )
 from fullmag.model.discretization import (
     validate_fem_magnetization_order,
+    validate_fem_geometry_order,
     FDM,
     FDMGrid,
     FEM,
@@ -3255,7 +3256,7 @@ class GeometryMeshHandle:
             Minimum element size (SI metres). ``hmin`` remains accepted as a
             compatibility alias.
         order : int, optional
-            Mesh geometry order. Use 1 for linear geometry and set the
+            Mesh connectivity order. Use 1 for Tet4 and set the
             magnetic space separately with ``study.fem_magnetization_order()``.
         source : str, optional
             Path to external mesh file.
@@ -4171,6 +4172,7 @@ class _WorldState:
     _hmax: float | str | None = None
     _fem_order: int = 1
     _fem_magnetization_order: Literal[1, 2] | None = None
+    _fem_geometry_order: Literal["auto", "linear", "quadratic"] | None = None
     _mesh_source: str | None = None
     _fem_demag_solver_policy: FemLinearSolverPolicy | None = None
     _fem_bb_preconditioner: str | None = None
@@ -5648,6 +5650,7 @@ def frequency_response_stage(
     magnetostatic_bc: str = "open",
     solver_method: str | None = None,
     solver_preconditioner: str | None = None,
+    solver_preconditioner_workspace_bytes: int | None = None,
     solver_rtol: float | None = None,
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
@@ -5659,6 +5662,7 @@ def frequency_response_stage(
     solver_policy = _frequency_response_solver_policy(
         solver_method=solver_method,
         solver_preconditioner=solver_preconditioner,
+        solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         solver_rtol=solver_rtol,
         solver_max_iterations=solver_max_iterations,
         solver_restart_iterations=solver_restart_iterations,
@@ -5691,6 +5695,7 @@ def _frequency_response_solver_policy(
     *,
     solver_method: str | None,
     solver_preconditioner: str | None,
+    solver_preconditioner_workspace_bytes: int | None,
     solver_rtol: float | None,
     solver_max_iterations: int | None,
     solver_restart_iterations: int | None,
@@ -5705,6 +5710,7 @@ def _frequency_response_solver_policy(
     if (
         solver_method is None
         and solver_preconditioner is None
+        and solver_preconditioner_workspace_bytes is None
         and solver_rtol is None
         and solver_max_iterations is None
         and solver_restart_iterations is None
@@ -5713,6 +5719,7 @@ def _frequency_response_solver_policy(
     return FrequencyResponseSolverPolicy(
         method=solver_method,
         preconditioner=solver_preconditioner,
+        preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         rtol=solver_rtol,
         max_iterations=solver_max_iterations,
         restart_iterations=solver_restart_iterations,
@@ -8228,6 +8235,7 @@ class StudyStagesBuilder:
         magnetostatic_bc: str = "open",
         solver_method: str | None = None,
         solver_preconditioner: str | None = None,
+        solver_preconditioner_workspace_bytes: int | None = None,
         solver_rtol: float | None = None,
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
@@ -8255,6 +8263,7 @@ class StudyStagesBuilder:
                 magnetostatic_bc=magnetostatic_bc,
                 solver_method=solver_method,
                 solver_preconditioner=solver_preconditioner,
+                solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
                 solver_rtol=solver_rtol,
                 solver_max_iterations=solver_max_iterations,
                 solver_restart_iterations=solver_restart_iterations,
@@ -10249,6 +10258,20 @@ class StudyBuilder:
         _state._extra_runtime_metadata["output_storage"] = output_storage.to_ir()
         return self
 
+    def fem_geometry_order(
+        self,
+        order: Annotated[
+            Literal["auto", "linear", "quadratic"], ParamMeta(scene_field="fem_geometry_order")
+        ],
+    ) -> "StudyBuilder":
+        """Choose the coordinate map for every FEM domain, including air.
+
+        Args:
+            order: Use auto to inspect CAD, linear for chords or quadratic for a required curved map.
+        """
+        fem_geometry_order(order)
+        return self
+
     def fem_magnetization_order(
         self, order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")]
     ) -> "StudyBuilder":
@@ -11182,6 +11205,7 @@ class StudyBuilder:
         magnetostatic_bc: str = "open",
         solver_method: str | None = None,
         solver_preconditioner: str | None = None,
+        solver_preconditioner_workspace_bytes: int | None = None,
         solver_rtol: float | None = None,
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
@@ -11204,6 +11228,7 @@ class StudyBuilder:
             magnetostatic_bc=magnetostatic_bc,
             solver_method=solver_method,
             solver_preconditioner=solver_preconditioner,
+            solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
             solver_rtol=solver_rtol,
             solver_max_iterations=solver_max_iterations,
             solver_restart_iterations=solver_restart_iterations,
@@ -11232,6 +11257,7 @@ def frequency_response(
     magnetostatic_bc: str = "open",
     solver_method: str | None = None,
     solver_preconditioner: str | None = None,
+    solver_preconditioner_workspace_bytes: int | None = None,
     solver_rtol: float | None = None,
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
@@ -11243,6 +11269,7 @@ def frequency_response(
     solver_policy = _frequency_response_solver_policy(
         solver_method=solver_method,
         solver_preconditioner=solver_preconditioner,
+        solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         solver_rtol=solver_rtol,
         solver_max_iterations=solver_max_iterations,
         solver_restart_iterations=solver_restart_iterations,
@@ -11589,14 +11616,33 @@ def parallel_execution(
     return resolved
 
 
+def fem_geometry_order(
+    order: Annotated[
+        Literal["auto", "linear", "quadratic"], ParamMeta(scene_field="fem_geometry_order")
+    ],
+) -> None:
+    """Choose one geometry order for all FEM materials independently of field order.
+
+    Args:
+        order: Use auto to inspect CAD, linear for chords or quadratic for a required curved map.
+    """
+    selected = validate_fem_geometry_order(order)
+    if selected != _state._fem_geometry_order and (
+        _state._declared_stages or _capture_binding.current().stages
+    ):
+        raise ValueError("Set fem_geometry_order before adding stages to the study")
+    _state._fem_geometry_order = selected
+
+
 def fem_magnetization_order(
     order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")],
 ) -> None:
     """Choose the global FEM magnetization basis, independently of mesh and potential.
 
     The default is linear P1. Quadratic P2 requires FEM CPU double precision,
-    linear Tet4 geometry, one uniform magnet, exchange, Zeeman and Poisson
+    Tet4 connectivity, one uniform magnet, exchange, Zeeman and Poisson
     demagnetization for PG-BB relaxation and driven frequency response.
+    Curved geometry requires separate operator support.
 
     Args:
         order: Magnetization order, 1 for linear or 2 for quadratic. Geometry and potential stay unchanged.
@@ -12379,6 +12425,13 @@ def _collect_flat_geometries() -> list[object]:
 
 def _resolve_flat_fem_hint() -> FEM | None:
     s = _state
+    if s._fem_geometry_order is not None:
+        backend, _ = _parallel_execution_lane(s._extra_runtime_metadata, s._backend, s._device)
+        if backend != "fem":
+            raise ValueError("fem_geometry_order requires an explicit FEM backend")
+        if any(owner._mesh_spec.order not in (None, 1)
+               for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]):
+            raise ValueError("fem_geometry_order requires Tet4 connectivity (order=1)")
     if s._fem_magnetization_order is not None:
         backend, _ = _parallel_execution_lane(s._extra_runtime_metadata, s._backend, s._device)
         if backend != "fem":
@@ -12387,7 +12440,7 @@ def _resolve_flat_fem_hint() -> FEM | None:
             owner._mesh_spec.order not in (None, 1)
             for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]
         ):
-            raise ValueError("fem_magnetization_order requires linear geometry (order=1) on every object")
+            raise ValueError("fem_magnetization_order requires Tet4 connectivity (order=1) on every object")
 
     def _mesh_api_explicitly_declared() -> bool:
         if s._domain_mesh_source is not None:
@@ -12408,7 +12461,10 @@ def _resolve_flat_fem_hint() -> FEM | None:
                 return True
         return False
 
-    fem_backend_requested = s._backend in {"fem", "hybrid"} or s._fem_magnetization_order is not None
+    fem_backend_requested = (
+        s._backend in {"fem", "hybrid"}
+        or s._fem_magnetization_order is not None or s._fem_geometry_order is not None
+    )
     explicit_mesh_api = _mesh_api_explicitly_declared()
     if s._backend == "fdm" and (
         s._domain_mesh_source is None
@@ -12604,6 +12660,7 @@ def _resolve_flat_fem_hint() -> FEM | None:
     return FEM(
         order=shared_order if shared_order is not None else 1,
         magnetization_order=s._fem_magnetization_order,
+        geometry_order=s._fem_geometry_order,
         hmax=resolved_fem_hint_hmax if resolved_fem_hint_hmax is not None else resolved_hmax,
         mesh=shared_source,
         demag_solver_policy=s._fem_demag_solver_policy,
@@ -16242,6 +16299,7 @@ _STUDY_BUILDER_DOC_DELEGATES: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("threads", threads),
     ("parallel_execution", parallel_execution),
     ("fem_magnetization_order", fem_magnetization_order),
+    ("fem_geometry_order", fem_geometry_order),
     ("fem_demag_solver", fem_demag_solver),
     ("cell", cell),
     ("fdm", fdm),

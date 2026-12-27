@@ -2588,140 +2588,6 @@ mod mtj_ffi_bridge {
         }
     }
 
-    struct PackedSharedDomainMeshFfi {
-        nodes_xyz: Vec<f64>,
-        cell_types: Vec<u32>,
-        cell_offsets: Vec<u32>,
-        cell_nodes: Vec<u32>,
-        cell_global_ordinals: Vec<u64>,
-        cell_markers: Vec<u32>,
-        facet_types: Vec<u32>,
-        facet_roles: Vec<u32>,
-        facet_offsets: Vec<u32>,
-        facet_nodes: Vec<u32>,
-        facet_global_ordinals: Vec<u64>,
-        facet_markers: Vec<u32>,
-        periodic_node_pairs: Vec<u32>,
-        periodic_boundary_pair_markers: Vec<u32>,
-    }
-
-    impl PackedSharedDomainMeshFfi {
-        fn new(mesh: &fullmag_ir::MeshIR, cell_markers: Vec<u32>) -> Result<Self, RunError> {
-            if cell_markers.len() != mesh.cells.types.len() {
-                return Err(RunError {
-                    message: format!(
-                        "MTJ FFI mesh cell_markers length {} does not match cell count {}",
-                        cell_markers.len(),
-                        mesh.cells.types.len()
-                    ),
-                });
-            }
-            let mut nodes_xyz = Vec::with_capacity(mesh.nodes.len() * 3);
-            for &[x, y, z] in &mesh.nodes {
-                nodes_xyz.extend_from_slice(&[x, y, z]);
-            }
-            let cell_types = mesh
-                .cells
-                .types
-                .iter()
-                .map(|kind| match kind {
-                    fullmag_ir::FemCellTypeIR::Tet4 => ffi::FULLMAG_FEM_CELL_TET4,
-                    fullmag_ir::FemCellTypeIR::Prism6 => ffi::FULLMAG_FEM_CELL_PRISM6,
-                    fullmag_ir::FemCellTypeIR::Pyramid5 => ffi::FULLMAG_FEM_CELL_PYRAMID5,
-                    fullmag_ir::FemCellTypeIR::Hex8 => ffi::FULLMAG_FEM_CELL_HEX8,
-                })
-                .collect();
-            let facet_types = mesh
-                .facets
-                .types
-                .iter()
-                .map(|kind| match kind {
-                    fullmag_ir::FemFacetTypeIR::Tri3 => ffi::FULLMAG_FEM_FACET_TRI3,
-                    fullmag_ir::FemFacetTypeIR::Quad4 => ffi::FULLMAG_FEM_FACET_QUAD4,
-                })
-                .collect();
-            let facet_roles = mesh
-                .facets
-                .roles
-                .iter()
-                .map(|role| match role {
-                    fullmag_ir::FemFacetRoleIR::Exterior => ffi::FULLMAG_FEM_FACET_ROLE_EXTERIOR,
-                    fullmag_ir::FemFacetRoleIR::MaterialInterface => {
-                        ffi::FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE
-                    }
-                    fullmag_ir::FemFacetRoleIR::PeriodicSeam => {
-                        ffi::FULLMAG_FEM_FACET_ROLE_PERIODIC_SEAM
-                    }
-                })
-                .collect();
-            let mut periodic_node_pairs = Vec::with_capacity(mesh.periodic_node_pairs.len() * 2);
-            for pair in &mesh.periodic_node_pairs {
-                periodic_node_pairs.push(pair.node_a);
-                periodic_node_pairs.push(pair.node_b);
-            }
-            let mut periodic_boundary_pair_markers =
-                Vec::with_capacity(mesh.periodic_boundary_pairs.len() * 2);
-            for pair in &mesh.periodic_boundary_pairs {
-                periodic_boundary_pair_markers.push(pair.marker_a);
-                periodic_boundary_pair_markers.push(pair.marker_b);
-            }
-            Ok(Self {
-                nodes_xyz,
-                cell_types,
-                cell_offsets: mesh.cells.offsets.clone(),
-                cell_nodes: mesh.cells.nodes.clone(),
-                cell_global_ordinals: mesh.cells.global_ordinals.clone(),
-                cell_markers,
-                facet_types,
-                facet_roles,
-                facet_offsets: mesh.facets.offsets.clone(),
-                facet_nodes: mesh.facets.nodes.clone(),
-                facet_global_ordinals: mesh.facets.global_ordinals.clone(),
-                facet_markers: mesh.boundary_markers.clone(),
-                periodic_node_pairs,
-                periodic_boundary_pair_markers,
-            })
-        }
-
-        fn descriptor(&self) -> ffi::fullmag_fem_mesh_desc {
-            ffi::fullmag_fem_mesh_desc {
-                abi_version: ffi::FULLMAG_FEM_MESH_DESC_ABI_VERSION,
-                struct_size: std::mem::size_of::<ffi::fullmag_fem_mesh_desc>() as u32,
-                nodes_xyz: slice_ptr_or_null(&self.nodes_xyz),
-                nodes_xyz_len: self.nodes_xyz.len() as u64,
-                cell_types: slice_ptr_or_null(&self.cell_types),
-                cell_types_len: self.cell_types.len() as u64,
-                cell_offsets: slice_ptr_or_null(&self.cell_offsets),
-                cell_offsets_len: self.cell_offsets.len() as u64,
-                cell_nodes: slice_ptr_or_null(&self.cell_nodes),
-                cell_nodes_len: self.cell_nodes.len() as u64,
-                cell_global_ordinals: slice_ptr_or_null(&self.cell_global_ordinals),
-                cell_global_ordinals_len: self.cell_global_ordinals.len() as u64,
-                cell_markers: slice_ptr_or_null(&self.cell_markers),
-                cell_markers_len: self.cell_markers.len() as u64,
-                facet_types: slice_ptr_or_null(&self.facet_types),
-                facet_types_len: self.facet_types.len() as u64,
-                facet_roles: slice_ptr_or_null(&self.facet_roles),
-                facet_roles_len: self.facet_roles.len() as u64,
-                facet_offsets: slice_ptr_or_null(&self.facet_offsets),
-                facet_offsets_len: self.facet_offsets.len() as u64,
-                facet_nodes: slice_ptr_or_null(&self.facet_nodes),
-                facet_nodes_len: self.facet_nodes.len() as u64,
-                facet_global_ordinals: slice_ptr_or_null(&self.facet_global_ordinals),
-                facet_global_ordinals_len: self.facet_global_ordinals.len() as u64,
-                facet_markers: slice_ptr_or_null(&self.facet_markers),
-                facet_markers_len: self.facet_markers.len() as u64,
-                periodic_node_pairs: slice_ptr_or_null(&self.periodic_node_pairs),
-                periodic_node_pairs_len: self.periodic_node_pairs.len() as u64,
-                periodic_boundary_pair_markers: slice_ptr_or_null(
-                    &self.periodic_boundary_pair_markers,
-                ),
-                periodic_boundary_pair_markers_len: self.periodic_boundary_pair_markers.len()
-                    as u64,
-            }
-        }
-    }
-
     struct OwnedCertV6ViewFfi {
         view_kind: u32,
         part_role: u32,
@@ -3096,11 +2962,19 @@ mod mtj_ffi_bridge {
             });
         }
 
-        let packed_mesh = PackedSharedDomainMeshFfi::new(
-            problem.mesh,
-            problem.certificate_binding_v6.cell_markers().to_vec(),
-        )?;
-        let mesh_desc = packed_mesh.descriptor();
+        let markers = problem.certificate_binding_v6.cell_markers();
+        if markers.len() != problem.mesh.cells.types.len() {
+            return Err(RunError {
+                message: format!(
+                    "MTJ FFI mesh cell_markers length {} does not match cell count {}",
+                    markers.len(),
+                    problem.mesh.cells.types.len()
+                ),
+            });
+        }
+        let mut packed_mesh = crate::native_fem::PackedNativeMesh::new(problem.mesh);
+        packed_mesh.replace_cell_markers(markers);
+        let mesh_desc = packed_mesh.descriptor(problem.mesh);
 
         let make_cstr = |label: &str, value: &str| -> Result<CString, RunError> {
             CString::new(value.as_bytes()).map_err(|_| RunError {

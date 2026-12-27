@@ -20,6 +20,9 @@ FIXTURES = {
         ("woodpile_mesh_qa", "fem_woodpile_mesh_qa.py", ("woodpile-coupon",)),
         ("woodpile_ni_cad_28", "fem_woodpile_ni_28.py", ("woodpile-ni",)),
     ),
+    "quadratic-geometry": (
+        ("quadratic_geometry_qa", "fem_quadratic_geometry_qa.py", ("quadratic-cylinder",)),
+    ),
     "airbox": (
         ("airbox_inspector_mixed", "airbox_inspector_mixed.py",
          ("mixed_p1_box_prism", "mixed_p1_tet_ring")),
@@ -129,7 +132,7 @@ def seed(origin, case):
         require(not request(origin, "sessions")["sessions"], "Airbox CI requires an empty backend")
     written = []
     for index, fixture in enumerate(FIXTURES[case]):
-        if case == "woodpile" and index == 0:
+        if case in ("woodpile", "quadratic-geometry") and index == 0:
             session, saved = wait_for_script_coupon(origin, fixture)
         else:
             authored = fixture_scene(ROOT, fixture)

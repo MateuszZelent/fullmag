@@ -21,6 +21,7 @@ from .authoring_doc import (
     AuthoringDoc,
     PinnedFemMeshSourceOutsideRoot,
     canonical_material_constitutive_hint,
+    frequency_workspace_bytes,
     normalize_adaptive_timestep_fields,
     normalize_stage_mechanics_fields,
     scene_pbc_from_ir,
@@ -410,6 +411,7 @@ def _builder_from_authoring_doc(doc: AuthoringDoc) -> dict[str, object]:
         "fem_demag_solver_policy": copy.deepcopy(runtime.get("fem_demag_solver_policy")),
         "fem_bb_preconditioner": copy.deepcopy(runtime.get("fem_bb_preconditioner")),
         "fem_magnetization_order": runtime.get("fem_magnetization_order"),
+        "fem_geometry_order": runtime.get("fem_geometry_order"),
         "fem_demag_accuracy_contract": copy.deepcopy(runtime.get("fem_demag_accuracy_contract")),
         "exchange_enabled": runtime.get("exchange_enabled", True),
         "demag_enabled": runtime.get("demag_enabled", True),
@@ -4087,6 +4089,7 @@ def _apply_stage(
                 "frequency_magnetostatic_bc", "magnetostatic_bc",
                 "frequency_solver_method", "solver_method",
                 "frequency_solver_preconditioner", "solver_preconditioner",
+                "frequency_solver_preconditioner_workspace_bytes", "solver_preconditioner_workspace_bytes",
                 "frequency_solver_max_iterations", "solver_max_iterations",
                 "frequency_solver_restart_iterations", "solver_restart_iterations",
                 "frequency_k_vector", "k_vector",
@@ -4162,6 +4165,9 @@ def _apply_stage(
         )
         if isinstance(raw_eq_mech, Mapping):
             fr_kw["equilibrium_mechanics"] = EquilibriumMechanicalState.from_ir(raw_eq_mech)
+        workspace = frequency_workspace_bytes(stage)
+        if workspace is not None:
+            fr_kw["solver_preconditioner_workspace_bytes"] = workspace
         max_it = _positive_int(
             stage.get("frequency_solver_max_iterations")
             if stage.get("frequency_solver_max_iterations") not in (None, "")
@@ -4841,6 +4847,8 @@ def materialize_loaded_problem(
 
         if builder.get("fem_magnetization_order") is not None:
             study.fem_magnetization_order(builder["fem_magnetization_order"])
+        if builder.get("fem_geometry_order") is not None:
+            study.fem_geometry_order(builder["fem_geometry_order"])
         bb_policy = _validate_fem_bb_preconditioner(builder.get("fem_bb_preconditioner"))
         if bb_policy is not None:
             study.fem_bb_preconditioner(bb_policy)

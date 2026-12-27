@@ -1768,6 +1768,7 @@ mod tests {
                 projection_policy: None,
             }),
             fem: Some(FemHintsIR {
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,
@@ -1782,6 +1783,7 @@ mod tests {
             fem_domain_mesh_asset: Some(FemDomainMeshAssetIR {
                 mesh_source: None,
                 mesh: Some(MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "strip".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -1891,6 +1893,7 @@ mod tests {
     #[test]
     fn initial_step_update_bootstraps_fem_mesh_and_magnetization() {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "tiny".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

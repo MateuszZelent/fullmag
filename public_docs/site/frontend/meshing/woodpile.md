@@ -314,12 +314,35 @@ many of the same tetrahedra. In the measured cap core, 126,704 of
 that varies through the thickness, inspect a section and repeat the
 calculation with more resolution across the shell.
 
+### Separate the shape of the cap from the magnetic field
+
+1. Open **Study → Execution** and select **FEM**. Keep the study and object
+   mesh orders at 1 for tetrahedral connectivity.
+2. Select **Geometry order → Auto**, press **Apply**, then run **Mesh → Build**.
+   For a curved CAD cap this requests quadratic geometry in nickel and air.
+   Keep the same edge refinement rules at the crossings.
+3. Inspect a section through a cap. Measure the distance between the inner
+   and outer skins along several surface normals, including oblique directions.
+   A single cut can miss variations of the shell thickness. Check the
+   Jacobian diagnostics on both sides of the interface. A positive
+   Jacobian establishes local orientation. Thickness needs a separate check.
+4. Save the mesh and compare P1 and P2 magnetization on that same geometry.
+   To isolate the effect of geometry, repeat the build with **Linear** and
+   the same magnetic order. Recompute the equilibrium on each new mesh.
+   Keep the applied field, drive frequency, damping and boundary conditions
+   fixed. A failed solver check leaves the comparison open.
+
+A surface imported as triangles has already lost the underlying CAD curvature.
+Start from the solids or an imported mesh that includes its quadratic map.
+The Python setting is `study.fem_geometry_order("auto")`. See
+[coordinate maps and solver limits](../../python-api/discretization/fem.md).
+
 ### Compare magnetization orders
 
 For this single, uniform Ni body, choose **Study → Execution** and
 select **FEM**, **CPU** and **double** precision. Under **Magnetization
 order**, choose **P1 linear** or **P2 quadratic**, then **Apply**.
-Keep the geometric mesh at order 1. In Python the corresponding setting
+Keep the same geometry order and Tet4 connectivity. In Python the corresponding setting
 is `study.fem_magnetization_order(2)`. For the P2 comparison use
 projected-gradient BB relaxation with exchange, a static applied field
 and Poisson demagnetization with a Robin boundary. For a P2 driven
@@ -418,3 +441,6 @@ comparison with a different boundary condition. [Model and GIF archive](https://
 | `apps/control-room/src/kernel/events/cadPreview.ts` | `observeCadPreview` | Restore the current selection on return to 3D |
 | `tests/fem_woodpile_validation/verify_ni_caps.py` | `main` | Distances on all 56 caps and across the shell |
 | `tests/fem_woodpile_validation/native_comparison.py` | `compare_cases` | State, torque, energy and volume comparison |
+| `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `curved_occ_entities` | Identify curved CAD entities across the final volumes. |
+| `apps/control-room/src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx` | `buildExecutionDeviceRows` | Author the coordinate map separately from the magnetic order. |
+| `packages/fullmag-py/tests/test_fem_geometry_order.py` | `class FemGeometryOrderTest` | Check the scene, script, cache key and ProblemIR for both magnetic orders. |

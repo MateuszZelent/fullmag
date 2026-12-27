@@ -1714,6 +1714,8 @@ export interface RequestOptions {
 }
 
 export interface BinaryRequestOptions extends RequestOptions {
+  /** Opt into verified edge samples only for consumers of FMMT v3. */
+  preferFemMidpoints?: boolean;
   /** Optional hard body cap enforced while reading, before binary decoding. */
   maxResponseBytes?: number;
   etag?: string | null;

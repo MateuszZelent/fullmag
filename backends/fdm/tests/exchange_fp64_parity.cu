@@ -4,7 +4,8 @@
  * Tests:
  *   1. Uniform magnetization → H_ex = 0, E_ex = 0
  *   2. Small 3×1×1 strip with known stencil → exact field comparison
- *   3. Small random grid → field and energy comparison within Tier A tolerance
+ *   3. T0 exchange and T1 rejection
+ *   4. T0 demag weights and rejection of obsolete sparse corrections
  */
 
 #include "fullmag_fdm.h"
@@ -270,6 +271,82 @@ int main() {
               "T1 boundary correction must be rejected at creation");
         if (t1_handle) fullmag_fdm_backend_destroy(t1_handle);
         std::printf("  PASS\n");
+    }
+
+    // T0 demag: a synthetic stencil with self coefficient 1/3 and
+    // neighbours -1/6. Its Fourier symbol is (1 - cos(kx))/3.
+    {
+        const double ms = 600e3;
+        const double dx = 2e-9;
+        const double m[] = {1, 0, 0, 1, 0, 0};
+        const uint8_t active[] = {1, 0};
+        const double phi[] = {0.5, 0.25};
+        const double faces[] = {0.0, 0.0};
+        const double zero[16] = {};
+        const double xx[] = {
+            0, 0, 1.0 / 3, 0, 2.0 / 3, 0, 1.0 / 3, 0,
+            0, 0, 1.0 / 3, 0, 2.0 / 3, 0, 1.0 / 3, 0,
+        };
+        fullmag_fdm_plan_desc plan = {};
+        plan.grid = {2, 1, 1, dx, dx, dx};
+        plan.material = {ms, 13e-12, 0.5, 2.211e5};
+        plan.precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        plan.integrator = FULLMAG_FDM_INTEGRATOR_HEUN;
+        plan.enable_demag = 1;
+        plan.demag_fft_nx = 4;
+        plan.demag_fft_ny = 2;
+        plan.demag_fft_nz = 1;
+        plan.demag_kernel_spectrum_len = 16;
+        plan.demag_kernel_xx_spectrum = xx;
+        plan.demag_kernel_yy_spectrum = plan.demag_kernel_zz_spectrum = zero;
+        plan.demag_kernel_xy_spectrum = plan.demag_kernel_xz_spectrum = zero;
+        plan.demag_kernel_yz_spectrum = zero;
+        plan.initial_magnetization_xyz = m;
+        plan.initial_magnetization_len = 6;
+        plan.active_mask = active;
+        plan.active_mask_len = 2;
+        plan.boundary_correction = FULLMAG_FDM_BOUNDARY_VOLUME;
+        plan.volume_fraction = phi;
+        plan.volume_fraction_len = 2;
+        plan.face_link_xp = plan.face_link_xm = faces;
+        plan.face_link_yp = plan.face_link_ym = faces;
+        plan.face_link_zp = plan.face_link_zm = faces;
+
+        auto *handle = fullmag_fdm_backend_create(&plan);
+        check(handle && !fullmag_fdm_backend_last_error(handle), "T0 demag creation failed");
+        double h[6] = {};
+        check(fullmag_fdm_backend_copy_field_f64(
+                  handle, FULLMAG_FDM_OBSERVABLE_H_DEMAG, h, 6) == FULLMAG_FDM_OK,
+              "copy T0 demag failed");
+        check(std::isfinite(h[0]) && std::isfinite(h[3]), "non-finite T0 field");
+        check_close(h[0], -ms * phi[0] / 3, "T0 source must include phi exactly once");
+        check_close(h[3], ms * phi[0] / 6, "vacuum receives visual field but cannot source it");
+        fullmag_fdm_step_stats stats = {};
+        check(fullmag_fdm_backend_snapshot_stats(handle, &stats) == FULLMAG_FDM_OK,
+              "snapshot T0 demag energy failed");
+        const double mu0 = 4.0 * 3.14159265358979323846e-7;
+        const double energy = mu0 * dx * dx * dx * ms * ms * phi[0] * phi[0] / 6;
+        check(std::fabs(stats.demag_energy_joules / energy - 1.0) < 1e-10,
+              "T0 energy needs the target volume fraction exactly once");
+        fullmag_fdm_backend_destroy(handle);
+
+        auto reject = [&](const char *code) {
+            auto *bad = fullmag_fdm_backend_create(&plan);
+            const char *error = bad ? fullmag_fdm_backend_last_error(bad) : nullptr;
+            check(error && std::strstr(error, code), code);
+            if (bad) fullmag_fdm_backend_destroy(bad);
+        };
+        plan.volume_fraction_len = 1;
+        reject("fdm_boundary_geometry_invalid");
+        plan.volume_fraction_len = 2;
+        plan.has_demag_boundary_corr = 1;
+        reject("fdm_sparse_demag_unqualified");
+        plan.has_demag_boundary_corr = 0;
+        plan.demag_corr_target_count = 1;
+        reject("fdm_sparse_demag_unqualified");
+        plan.demag_corr_target_count = 0;
+        plan.demag_corr_stencil_size = 1;
+        reject("fdm_sparse_demag_unqualified");
     }
 
     std::printf("=== ALL PASS ===\n");

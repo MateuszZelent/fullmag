@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace as _dc_replace
 import itertools
 import math
+from pathlib import Path
 
 from fullmag.model.geometry import (
     ANTENNA_LAYOUT_TYPES,
@@ -35,6 +36,8 @@ from fullmag.model.geometry import (
     Xor,
 )
 from ._gmsh_types import MeshData, SharedDomainMeshResult
+from ._gmsh_adaptive import generate_certified_occ_mesh
+from ._gmsh_quadratic import CAD_SUFFIXES, GeometryOrder, geometry_order_options
 from ._region_geometry import world_region_shape
 from ._gmsh_infra import _quality_volumes_in_si
 from ._airbox_feature_fields import add_airbox_feature_fields
@@ -130,10 +133,18 @@ def _entity_bounds(
 AUTOMATIC_AIR_OWNER = "__fullmag_airbox__"
 
 
-def is_occ_compatible(geometries: list[Geometry]) -> bool:
+def is_occ_compatible(
+    geometries: list[Geometry], *, allow_cad_imports: bool = False,
+) -> bool:
     """Check if all geometries are standard shapes compatible with native OCC pipeline."""
+    def compatible(children: list[Geometry]) -> bool:
+        return is_occ_compatible(children, allow_cad_imports=allow_cad_imports)
+
     for geometry in geometries:
         if isinstance(geometry, ImportedGeometry):
+            if (allow_cad_imports and geometry.volume == "full"
+                    and Path(geometry.source).suffix.lower() in CAD_SUFFIXES):
+                continue
             return False
         if isinstance(geometry, Cylinder):
             continue
@@ -155,33 +166,33 @@ def is_occ_compatible(geometries: list[Geometry]) -> bool:
         ):
             continue
         if isinstance(geometry, Translate):
-            if not is_occ_compatible([geometry.geometry]):
+            if not compatible([geometry.geometry]):
                 return False
             continue
         if isinstance(geometry, (Transform, SlicePlane)):
-            if not is_occ_compatible([geometry.child]):
+            if not compatible([geometry.child]):
                 return False
             continue
         if isinstance(geometry, Array3D):
             if geometry.total_instances > MAX_ARRAY_INSTANCES_FEM_OCC:
                 return False
-            if not is_occ_compatible([geometry.child]):
+            if not compatible([geometry.child]):
                 return False
             continue
         if isinstance(geometry, Difference):
-            if not is_occ_compatible([geometry.base, geometry.tool]):
+            if not compatible([geometry.base, geometry.tool]):
                 return False
             continue
         if isinstance(geometry, Union):
-            if not is_occ_compatible([geometry.a, geometry.b]):
+            if not compatible([geometry.a, geometry.b]):
                 return False
             continue
         if isinstance(geometry, Intersection):
-            if not is_occ_compatible([geometry.a, geometry.b]):
+            if not compatible([geometry.a, geometry.b]):
                 return False
             continue
         if isinstance(geometry, Xor):
-            if not is_occ_compatible([geometry.left, geometry.right]):
+            if not compatible([geometry.left, geometry.right]):
                 return False
             continue
         return False
@@ -567,6 +578,7 @@ def generate_shared_domain_mesh_via_occ(
     *,
     hmax: float,
     order: int = 1,
+    geometry_order: GeometryOrder = "linear",
     airbox: AirboxOptions | None = None,
     options: MeshOptions | None = None,
     object_regions: list[dict[str, object]] | None = None,
@@ -579,6 +591,7 @@ def generate_shared_domain_mesh_via_occ(
     if not geometries:
         raise ValueError("at least one geometry is required")
 
+    geometry_order_options(geometry_order)
     gmsh = _import_gmsh()
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
@@ -1123,47 +1136,66 @@ def generate_shared_domain_mesh_via_occ(
             orphan_entities = [entry for entry in orphan_entities
                                if entry["dimension"] != 0 or entry["tag"] not in auxiliary]
 
-        # 8 - Generate 3D mesh
-        with _GmshProgressLogger(gmsh):
-            gmsh.model.mesh.generate(3)
-
-        _apply_post_mesh_options(gmsh, opts)
-
-        # 9 - Extract MeshData and scale back to SI meters
-        quality, _pdq = (
-            _extract_quality_metrics(gmsh, opts)
-            if opts.compute_quality
-            else (None, None)
-        )
+        # Rebuild ranges and measurements from the accepted partition only.
         volume_cell_ranges: dict[int, tuple[int, int, int]] = {}
-        mesh = _extract_mesh_data(
-            gmsh,
-            **({"volume_cell_ranges": volume_cell_ranges} if rod_fragments or cad_fields else {}),
-            quality=quality,
-            has_physical_groups=True,
-            per_domain_quality=_pdq,
-            periodic_pair_specs=periodic_pair_specs,
-        )
+        staged_hits = []
 
-        scaled_mesh = _dc_replace(
-            mesh,
-            nodes=mesh.nodes / SCALE,
-            quality=_quality_volumes_in_si(mesh.quality, SCALE),
-            per_domain_quality=(
-                {marker: _quality_volumes_in_si(report, SCALE)
-                 for marker, report in mesh.per_domain_quality.items()}
-                if mesh.per_domain_quality is not None else None
-            ),
-            periodic_boundary_pairs=_scale_periodic_boundary_pairs(
-                mesh.periodic_boundary_pairs,
-                scale=SCALE,
-            ),
-        )
+        def generate_linear() -> MeshData:
+            with _GmshProgressLogger(gmsh):
+                gmsh.model.mesh.generate(3)
 
+            _apply_post_mesh_options(gmsh, opts)
+
+            # 9 - Extract MeshData and scale back to SI meters
+            quality, _pdq = (
+                _extract_quality_metrics(gmsh, opts)
+                if opts.compute_quality
+                else (None, None)
+            )
+            volume_cell_ranges.clear()
+            mesh = _extract_mesh_data(
+                gmsh,
+                **({"volume_cell_ranges": volume_cell_ranges} if rod_fragments or cad_fields else {}),
+                quality=quality,
+                has_physical_groups=True,
+                per_domain_quality=_pdq,
+                periodic_pair_specs=periodic_pair_specs,
+            )
+
+            scaled_mesh = _dc_replace(
+                mesh,
+                nodes=mesh.nodes / SCALE,
+                quality=_quality_volumes_in_si(mesh.quality, SCALE),
+                per_domain_quality=(
+                    {marker: _quality_volumes_in_si(report, SCALE)
+                     for marker, report in mesh.per_domain_quality.items()}
+                    if mesh.per_domain_quality is not None else None
+                ),
+                periodic_boundary_pairs=_scale_periodic_boundary_pairs(
+                    mesh.periodic_boundary_pairs,
+                    scale=SCALE,
+                ),
+            )
+
+            if cad_fields:
+                from ._cad_fields import measure_cad_hits
+
+                # CAD measurements need the linear Line2/Tri3 blocks before
+                # elevation. Do not append rejected trials to the Build report.
+                staged_hits[:] = [
+                    ({}, row, allowed, dict(hit)) for _, row, allowed, hit in hits
+                ]
+                measure_cad_hits(gmsh.model, staged_hits, scaled_mesh, volume_cell_ranges, SCALE)
+            return scaled_mesh
+
+        scaled_mesh = generate_certified_occ_mesh(
+            gmsh, generate_linear, geometry_order=geometry_order,
+            scale_to_m=1.0 / SCALE, sizing=report,
+        )
         if cad_fields:
-            from ._cad_fields import measure_cad_hits
-
-            measure_cad_hits(gmsh.model, hits, scaled_mesh, volume_cell_ranges, SCALE)
+            for (field, _, _, _), (_, _, _, hit) in zip(hits, staged_hits, strict=True):
+                field.setdefault("_cad_hits", []).append(hit)
+                field["_gmsh_status"] = "applied"
         return SharedDomainMeshResult(
             mesh=scaled_mesh,
             component_marker_tags=component_marker_tags,

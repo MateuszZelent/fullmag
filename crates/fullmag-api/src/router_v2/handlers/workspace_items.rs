@@ -470,7 +470,7 @@ pub async fn get_item_playback_frame(
         WorkspacePlaybackGeometryQuery,
     ),
     responses(
-        (status = 200, description = "Revision-pinned saved FEM topology (FMMT v2) or active-node support (FMSP v1)", content_type = "application/octet-stream"),
+        (status = 200, description = "Revision-pinned saved FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) or active-node support (FMSP v1)", content_type = "application/octet-stream"),
         (status = 400, description = "Invalid item id or geometry part"),
         (status = 403, description = "Item path lies outside server DataRootPolicy"),
         (status = 404, description = "The item or geometry file is missing"),

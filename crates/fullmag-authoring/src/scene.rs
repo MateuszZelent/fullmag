@@ -1544,6 +1544,8 @@ pub struct SceneStudyState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_magnetization_order: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_geometry_order: Option<fullmag_ir::FemGeometryOrderIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_demag_accuracy_contract: Option<fullmag_ir::FemDemagAccuracyContractIR>,
     #[serde(default = "default_true")]
     pub exchange_enabled: bool,

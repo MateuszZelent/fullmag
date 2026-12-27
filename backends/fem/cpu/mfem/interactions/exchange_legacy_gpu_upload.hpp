@@ -11,6 +11,8 @@ class SparseMatrix;
 namespace fullmag::fem {
 
 struct Context;
+struct FemGpuState;
+struct TransferAudit;
 
 bool canonicalize_legacy_exchange_graph_laplacian(
     const std::vector<uint32_t> &row_offsets,
@@ -35,5 +37,14 @@ bool upload_legacy_sparse_exchange_to_gpu_state(
     Context &ctx,
     mfem::SparseMatrix &exchange_spmat,
     std::string &error);
+
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME
+// Internal qualification only. No mutation of the accepted execution state.
+bool upload_mapped_exchange_csr(
+    const Context &ctx,
+    FemGpuState &device,
+    TransferAudit &audit,
+    std::string &error);
+#endif
 
 } // namespace fullmag::fem

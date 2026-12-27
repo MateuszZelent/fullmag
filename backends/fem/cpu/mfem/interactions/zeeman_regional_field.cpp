@@ -3,6 +3,7 @@
 
 #include "context.hpp"
 #include "core/fem_element_quadrature_material.hpp"
+#include "cpu/mfem/runtime/curved_tet_quadrature.hpp"
 #include "fem_common.hpp"
 
 #include <algorithm>
@@ -129,10 +130,11 @@ bool geometry_contains(
 
 enum class CellRelation { Outside, Inside, Boundary };
 
+template <size_t N>
 CellRelation geometry_cell_relation(
     const RegionalFieldDriveRuntime &drive,
     uint32_t index,
-    const Tetra &tetra)
+    const std::array<Point, N> &tetra)
 {
     const auto &node = drive.geometry_nodes[index];
     const auto all_inside = [&]() {
@@ -181,12 +183,12 @@ CellRelation geometry_cell_relation(
             node.axis[2] * inv_axis_norm,
         };
         const double half_height = 0.5 * node.height_m;
-        std::array<Point, 4> radial{};
+        std::array<Point, N> radial{};
         double min_axial = std::numeric_limits<double>::infinity();
         double max_axial = -std::numeric_limits<double>::infinity();
         double max_scale = std::max(node.radius_m, half_height);
         Point mean_radial{0.0, 0.0, 0.0};
-        for (size_t k = 0; k < 4u; ++k) {
+        for (size_t k = 0; k < N; ++k) {
             const Point delta{
                 tetra[k][0] - node.center_m[0],
                 tetra[k][1] - node.center_m[1],
@@ -204,7 +206,7 @@ CellRelation geometry_cell_relation(
                 delta[2] - axial * unit_axis[2],
             };
             for (size_t axis = 0; axis < 3u; ++axis) {
-                mean_radial[axis] += 0.25 * radial[k][axis];
+                mean_radial[axis] += radial[k][axis] / static_cast<double>(N);
                 max_scale = std::max(max_scale, std::abs(delta[axis]));
             }
         }
@@ -221,7 +223,7 @@ CellRelation geometry_cell_relation(
             const Point unit{dir[0] / norm, dir[1] / norm, dir[2] / norm};
             double min_proj = std::numeric_limits<double>::infinity();
             double max_proj = -std::numeric_limits<double>::infinity();
-            for (size_t k = 0; k < 4u; ++k) {
+            for (size_t k = 0; k < N; ++k) {
                 const double proj =
                     radial[k][0] * unit[0] +
                     radial[k][1] * unit[1] +
@@ -250,8 +252,8 @@ CellRelation geometry_cell_relation(
         if (separated_by_radial_direction(e1) || separated_by_radial_direction(e2)) {
             return CellRelation::Outside;
         }
-        for (size_t i = 0; i < 4u; ++i) {
-            for (size_t j = i + 1u; j < 4u; ++j) {
+        for (size_t i = 0; i < N; ++i) {
+            for (size_t j = i + 1u; j < N; ++j) {
                 const Point edge{
                     radial[j][0] - radial[i][0],
                     radial[j][1] - radial[i][1],
@@ -270,7 +272,7 @@ CellRelation geometry_cell_relation(
         return CellRelation::Boundary;
     }
     case FULLMAG_FEM_GEOMETRY_TRANSLATE: {
-        Tetra translated = tetra;
+        auto translated = tetra;
         for (auto &point : translated) for (size_t axis = 0; axis < 3; ++axis) {
             point[axis] -= node.translation_m[axis];
         }
@@ -418,6 +420,229 @@ bool integrate_profile_adaptive(
     return true;
 }
 
+#if FULLMAG_HAS_MFEM_STACK
+using ControlMoments = std::array<double, 10>;
+
+struct MappedFieldProjection {
+    const RegionalFieldDriveRuntime &drive;
+    const mfem::FiniteElement &field;
+    mfem::ElementTransformation &map;
+    mfem::Vector shape, x;
+
+    MappedFieldProjection(const RegionalFieldDriveRuntime &d,
+                          const mfem::FiniteElement &fe, mfem::ElementTransformation &tr)
+        : drive(d), field(fe), map(tr), shape(fe.GetDof()), x(3) {}
+
+    Point physical(const Point &reference)
+    {
+        mfem::IntegrationPoint ip;
+        ip.Set3(reference[0], reference[1], reference[2]);
+        map.Transform(ip, x);
+        return {x[0], x[1], x[2]};
+    }
+
+    CellRelation classify(const Tetra &cell)
+    {
+        const bool mask = drive.spatial_profile_kind == FULLMAG_FEM_SPATIAL_PROFILE_GEOMETRY_MASK;
+        const bool window = drive.sinc_period_m > 0. && drive.sinc_width_m > 0. &&
+            (mask || drive.spatial_profile_kind == FULLMAG_FEM_SPATIAL_PROFILE_SINC);
+        if (!mask && !window) return CellRelation::Inside;
+        // The entire mapped subcell lies inside these Bernstein controls.
+        std::array<Point,10> hull;
+        size_t next = 4;
+        for (size_t i = 0; i < 4; ++i) {
+            hull[i] = physical(cell[i]);
+            for (size_t j = 0; j < i; ++j) {
+                const auto p = physical(midpoint(cell[i], cell[j]));
+                for (int k = 0; k < 3; ++k) {
+                    hull[next][k] = 2.*p[k] - .5*(hull[i][k] + hull[j][k]);
+                }
+                ++next;
+            }
+        }
+        auto relation = mask ? geometry_cell_relation(drive, drive.geometry_root_index, hull)
+                             : CellRelation::Inside;
+        if (window) {
+            double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+            for (const auto &point : hull) {
+                double d = -drive.sinc_center_m;
+                for (int k = 0; k < 3; ++k) d += point[k]*drive.sinc_axis[k];
+                lo = std::min(lo, d);
+                hi = std::max(hi, d);
+            }
+            const double half = drive.sinc_width_m * .5;
+            if (hi <= -half || lo >= half) return CellRelation::Outside;
+            if (relation != CellRelation::Outside && (lo < -half || hi > half)) {
+                relation = CellRelation::Boundary;
+            }
+        }
+        return relation;
+    }
+
+    struct Coverage {
+        bool nonzero = false;
+        bool zero = false;
+    };
+
+    ControlMoments integrate(const Tetra &cell, const mfem::IntegrationRule &rule,
+                             double &volume, Coverage *coverage)
+    {
+        const double reference_scale = 6. * tetra_volume(cell);
+        ControlMoments values{};
+        volume = 0.;
+        for (int q = 0; q < rule.GetNPoints(); ++q) {
+            const auto &p = rule.IntPoint(q);
+            const double bary[4] = {1.-p.x-p.y-p.z, p.x, p.y, p.z};
+            Point local{};
+            for (int k = 0; k < 4; ++k) {
+                for (int j = 0; j < 3; ++j) local[j] += bary[k]*cell[k][j];
+            }
+            mfem::IntegrationPoint ip;
+            ip.Set3(local[0], local[1], local[2]);
+            map.SetIntPoint(&ip);
+            map.Transform(ip, x);
+            const double weight = p.weight * reference_scale * map.Jacobian().Det();
+            const double value = spatial_profile_value(drive, {x[0],x[1],x[2]});
+            if (!(weight > 0.) || !std::isfinite(weight) || !std::isfinite(value)) {
+                throw std::runtime_error("Invalid regional field profile or mapped Jacobian");
+            }
+            if (coverage) {
+                coverage->nonzero |= value != 0.;
+                coverage->zero |= value == 0.;
+            }
+            volume += weight;
+            field.CalcShape(ip, shape);
+            for (int i = 0; i < field.GetDof(); ++i) values[i] += weight*value*shape[i];
+        }
+        return values;
+    }
+
+    void add(const Tetra &cell, ControlMoments &out, unsigned depth = 0, double root_volume = 0.)
+    {
+        const auto relation = classify(cell);
+        if (relation == CellRelation::Outside) return;
+        double volume = 0.;
+        Coverage sampled;
+        auto *coverage = relation == CellRelation::Boundary ? &sampled : nullptr;
+        auto high = integrate(cell, curved_tet_rule<5>(), volume, coverage);
+        if (depth == 0) root_volume = volume;
+        auto compare = [&](const mfem::IntegrationRule &rule, double tolerance) {
+            double ignored = 0.;
+            const auto next = integrate(cell, rule, ignored, coverage);
+            double change = 0.;
+            for (int i = 0; i < field.GetDof(); ++i) {
+                change += std::abs(next[i] - high[i]);
+            }
+            high = next;
+            return change <= tolerance;
+        };
+        if (relation == CellRelation::Boundary) {
+            const double threshold = 1.e-6*root_volume;
+            // Both rules can miss the same thin inclusion or exclusion.
+            // One-sided samples alone do not certify a cut cell.
+            if (volume > threshold && (!compare(curved_tet_rule<7>(), threshold) ||
+                !sampled.nonzero || !sampled.zero)) {
+                if (depth == 10) throw std::runtime_error("Unresolved field mask at depth 10");
+                for (const auto &child : subdivide_tetra(cell)) add(child, out, depth+1, root_volume);
+                return;
+            }
+        } else if (drive.spatial_profile_kind == FULLMAG_FEM_SPATIAL_PROFILE_GAUSSIAN_PLANE_WAVE ||
+                   drive.sinc_period_m > 0.) {
+            const double tolerance = 1.e-10*volume;
+            if (!compare(curved_tet_rule<7>(), tolerance) &&
+                !compare(curved_tet_rule<10>(), tolerance) &&
+                !compare(curved_tet_rule<14>(), tolerance) &&
+                !compare(curved_tet_rule<20>(), tolerance)) {
+                throw std::runtime_error("Unresolved smooth field profile, refine the element");
+            }
+        }
+        for (int i = 0; i < field.GetDof(); ++i) out[i] += high[i];
+    }
+};
+
+bool project_mapped_field(Context &ctx, const RegionalFieldDriveRuntime &drive,
+                          const std::unordered_set<uint32_t> &markers,
+                          std::vector<double> &profile, std::string &error)
+{
+    auto *fes = ctx.mfem_context.fes;
+    auto *mesh = ctx.mfem_context.mesh;
+    const size_t count = profile.size();
+    if (!mesh || !mesh->GetNodes() || !fes || fes->GetMesh() != mesh ||
+        static_cast<size_t>(fes->GetNDofs()) != count ||
+        mesh->GetNE() != static_cast<int>(ctx.mesh.n_elements) ||
+        ctx.mesh.magnetic_element_mask.size() != ctx.mesh.n_elements ||
+        ctx.mesh.cell_markers.size() != ctx.mesh.n_elements ||
+        (mfem::Device::IsConfigured() && mfem::Device::Allows(mfem::Backend::CUDA_MASK))) {
+        error = "Curved regional field requires matching CPU MFEM geometry, controls and domains";
+        return false;
+    }
+    const auto &runtime = ctx.material_fields.runtime;
+    const bool dg0 = runtime && runtime->has_elementwise_ms();
+    if (!runtime && !ctx.material_fields.Ms_element_field.empty()) {
+        error = "Curved regional field requires the DG0 material projection";
+        return false;
+    }
+    int e = 0;
+    try {
+        constexpr Tetra reference{{{0,0,0},{1,0,0},{0,1,0},{0,0,1}}};
+        mfem::Array<int> dofs;
+        for (; e < mesh->GetNE(); ++e) {
+            if (!ctx.mesh.magnetic_element_mask[e] ||
+                (drive.target_kind != FULLMAG_FEM_FIELD_TARGET_GLOBAL &&
+                 !markers.count(ctx.mesh.cell_markers[e]))) continue;
+            const auto &fe = *fes->GetFE(e);
+            auto &map = *mesh->GetElementTransformation(e);
+            fes->GetElementDofs(e, dofs);
+            if (map.Order() != 2 || fe.GetGeomType() != mfem::Geometry::TETRAHEDRON ||
+                fe.GetDof() != (ctx.base_plan.fe_order == 2 ? 10 : 4) ||
+                dofs.Size() != fe.GetDof()) {
+                throw std::runtime_error("Expected a mapped P1 or Bernstein P2 tetrahedron");
+            }
+            const double scale = dg0 ? runtime->realization().ms_a_per_m(e) : 1.;
+            if (!std::isfinite(scale) || scale < 0.) throw std::runtime_error("Invalid cell Ms");
+            ControlMoments contributions{};
+            MappedFieldProjection(drive, fe, map).add(reference, contributions);
+            for (int j = 0; j < dofs.Size(); ++j) {
+                profile.at(static_cast<size_t>(dofs[j])) += scale*contributions[j];
+            }
+        }
+        if (dg0 && ctx.exchange.mfem.use_consistent_mass) {
+            auto *solver = ctx.exchange.mfem.consistent_mass_solver;
+            if (!solver || solver->Height() != fes->GetNDofs()) {
+                throw std::runtime_error("Missing material mass solver for regional field");
+            }
+            mfem::Vector rhs(profile.data(), fes->GetNDofs()), projected(fes->GetNDofs());
+            projected = 0.;
+            solver->Mult(rhs, projected);
+            if (!solver->GetConverged()) throw std::runtime_error("Regional field mass solve failed");
+            std::copy_n(projected.HostRead(), count, profile.begin());
+        } else {
+            std::vector<double> moments;
+            if (dg0) moments = runtime->ms_weighted_nodal_mass();
+            const auto &weights = dg0 ? moments : ctx.mesh.node_volumes;
+            if (weights.size() != count) throw std::runtime_error("Incorrect regional mass layout");
+            for (size_t i = 0; i < count; ++i) {
+                if (!std::isfinite(weights[i]) || weights[i] < 0. ||
+                    (weights[i] == 0. && profile[i] != 0.)) {
+                    throw std::runtime_error("Invalid regional mass normalization");
+                }
+                profile[i] = weights[i] > 0. ? profile[i]/weights[i] : 0.;
+            }
+        }
+        if (!std::all_of(profile.begin(), profile.end(), [](double x){ return std::isfinite(x); })) {
+            throw std::runtime_error("Nonfinite projected regional field");
+        }
+        return true;
+    } catch (const std::exception &exception) {
+        error = "Curved regional field";
+        if (e < mesh->GetNE()) error += " on element " + std::to_string(e);
+        error += ": ";
+        error += exception.what();
+        return false;
+    }
+}
+#endif
+
 } // namespace
 
 bool copy_regional_field_drive_plan(
@@ -544,7 +769,7 @@ bool copy_regional_field_drive_plan(
             }
         }
         if (preprojected) {
-            const uint64_t expected = static_cast<uint64_t>(ctx.mesh.n_nodes) * 3u;
+            const uint64_t expected = static_cast<uint64_t>(ctx.mesh.magnetization_dof_count()) * 3u;
             if (source.spatial_profile.preprojected_h_xyz_a_per_m == nullptr ||
                 source.spatial_profile.preprojected_h_value_count != expected) {
                 error = "preprojected regional field basis pointer/count does not match mesh nodes";
@@ -583,7 +808,8 @@ bool project_regional_field_drive_bases(Context &ctx, std::string &error)
 {
     constexpr double mu0 = 1.2566370614359172953850573533118e-6;
     const size_t nodes = ctx.mesh.magnetization_dof_count();
-    if (ctx.base_plan.fe_order == 2u && !ctx.zeeman.regional_drives.empty()) {
+    const bool mapped = !ctx.mesh.geometry_edges.empty();
+    if (!mapped && ctx.base_plan.fe_order == 2u && !ctx.zeeman.regional_drives.empty()) {
         error = "P2 magnetization requires a spatially uniform applied field";
         return false;
     }
@@ -593,6 +819,10 @@ bool project_regional_field_drive_bases(Context &ctx, std::string &error)
     }
     for (auto &drive : ctx.zeeman.regional_drives) {
         if (drive.spatial_profile_kind == FULLMAG_FEM_SPATIAL_PROFILE_PREPROJECTED_NODAL) {
+            if (drive.preprojected_h_xyz.size() != 3u*nodes) {
+                error = "Preprojected external field must cover all magnetic controls";
+                return false;
+            }
             drive.basis_h_xyz = drive.preprojected_h_xyz;
             for (size_t pair = 0; pair + 1 < ctx.mesh.periodic_node_pairs.size(); pair += 2) {
                 const size_t a = ctx.mesh.periodic_node_pairs[pair];
@@ -637,7 +867,14 @@ bool project_regional_field_drive_bases(Context &ctx, std::string &error)
         std::vector<double> target_mass(nodes, 0.0);
         const std::unordered_set<uint32_t> markers(
             drive.target_element_markers.begin(), drive.target_element_markers.end());
-        for (uint32_t element = 0; element < ctx.mesh.n_elements; ++element) {
+        if (mapped) {
+#if FULLMAG_HAS_MFEM_STACK
+            if (!project_mapped_field(ctx, drive, markers, target_mass, error)) return false;
+#else
+            error = "Curved regional field requires the CPU MFEM runtime";
+            return false;
+#endif
+        } else for (uint32_t element = 0; element < ctx.mesh.n_elements; ++element) {
             const bool selected = drive.target_kind == FULLMAG_FEM_FIELD_TARGET_GLOBAL ||
                 (!ctx.mesh.cell_markers.empty() && markers.count(ctx.mesh.cell_markers[element]) != 0u);
             if (!selected || (!ctx.mesh.magnetic_element_mask.empty() &&
@@ -671,7 +908,7 @@ bool project_regional_field_drive_bases(Context &ctx, std::string &error)
         }
         const double amplitude_h = drive.amplitude_b_t / mu0;
         for (size_t node = 0; node < nodes; ++node) {
-            const double denominator = ctx.mesh.node_volumes[node];
+            const double denominator = mapped ? 1.0 : ctx.mesh.node_volumes[node];
             const double weight = denominator > 0.0 ? target_mass[node] / denominator : 0.0;
             const size_t base = node * 3u;
             for (size_t c = 0; c < 3u; ++c) {
@@ -754,7 +991,7 @@ void materialize_regional_field_drive(Context &ctx, double evaluation_time_s, bo
         std::fill(ctx.zeeman.h_drive_xyz.begin(), ctx.zeeman.h_drive_xyz.end(), 0.0);
     }
 
-    const size_t n_nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t n_nodes = static_cast<size_t>(ctx.mesh.magnetization_dof_count());
     const bool has_magnetic_mask = ctx.mesh.magnetic_node_mask.size() == n_nodes;
     bool all_finite = true;
     for (size_t index = 0; index < ctx.zeeman.regional_drives.size(); ++index) {

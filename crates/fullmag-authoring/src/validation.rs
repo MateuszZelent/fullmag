@@ -212,12 +212,17 @@ fn validate_scene_document_with_mode(
         validate_scene_v1_has_no_region_owned_payloads(scene)?;
     }
     validate_execution_profile_intent(&scene.study)?;
-    if let Some(order) = scene.study.fem_magnetization_order {
-        if !matches!(order, 1 | 2) {
+    if scene.study.fem_magnetization_order.is_some() || scene.study.fem_geometry_order.is_some() {
+        if scene.study.fem_magnetization_order.is_some_and(|order| !matches!(order, 1 | 2)) {
             return Err(SceneDocumentValidationError::new(
                 "study.fem_magnetization_order must be 1 (P1) or 2 (P2)",
             ));
         }
+        let setting = if scene.study.fem_magnetization_order.is_some() {
+            "study.fem_magnetization_order"
+        } else {
+            "study.fem_geometry_order"
+        };
         let profile = materialized_profile_request(&scene.study)?;
         let explicit_fem = profile.as_ref().map_or_else(
             || scene.study.requested_backend.eq_ignore_ascii_case("fem"),
@@ -225,7 +230,7 @@ fn validate_scene_document_with_mode(
         );
         if !explicit_fem {
             return Err(SceneDocumentValidationError::new(
-                "study.fem_magnetization_order requires an explicit FEM backend",
+                format!("{setting} requires an explicit FEM backend"),
             ));
         }
         if scene.study.shared_domain_mesh.order.is_some_and(|value| value != 1)
@@ -236,7 +241,7 @@ fn validate_scene_document_with_mode(
             })
         {
             return Err(SceneDocumentValidationError::new(
-                "study.fem_magnetization_order requires linear geometry (mesh order=1)",
+                format!("{setting} requires Tet4 connectivity (mesh order=1)"),
             ));
         }
         let cpu_double = profile.as_ref().map_or_else(
@@ -245,7 +250,7 @@ fn validate_scene_document_with_mode(
             |request| request.device == fullmag_ir::ExecutionDevice::Cpu
                 && request.precision == fullmag_ir::ExecutionPrecision::Double,
         );
-        if order == 2 && !cpu_double {
+        if scene.study.fem_magnetization_order == Some(2) && !cpu_double {
             return Err(SceneDocumentValidationError::new(
                 "study.fem_magnetization_order=2 requires explicit FEM CPU double precision",
             ));

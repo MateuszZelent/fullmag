@@ -956,7 +956,7 @@ export function validateObjectRegionDraft(
       !Number.isInteger(draft.meshPolicy.order) ||
       draft.meshPolicy.order < 1
     ) {
-      errors.push("Mesh order must be an integer at least 1.");
+      errors.push("Connectivity order must be a positive integer.");
     }
   }
   for (const override of draft.materialOverrides) {

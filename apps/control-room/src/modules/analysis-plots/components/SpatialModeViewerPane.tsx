@@ -332,6 +332,8 @@ function useResolvedSpatialField(
         }
         if (!ref.runId || !fieldRequest?.quantityId) return;
         const isAnalysisComplexField = fieldRequest.isComplex;
+        const preferFemMidpoints = ref.discretization === "fem" &&
+          fieldRequest.quantityId.startsWith("analysis:frequency-response:frequency-");
         const liveSessionScopeKey = api?.getSessionScopeKey?.() ?? null;
         const isTargetActiveLiveRun =
           ref.runId === "current" ||
@@ -361,6 +363,7 @@ function useResolvedSpatialField(
             {
               sessionScopeKey: liveSessionScopeKey ?? undefined,
               signal: controller.signal,
+              ...(preferFemMidpoints ? { preferFemMidpoints } : {}),
             },
           );
           decoded = liveVec.status === "ready" ? (liveVec.data ?? null) : null;
@@ -369,6 +372,7 @@ function useResolvedSpatialField(
             {
               runId: ref.runId,
               quantityId: fieldRequest.quantityId,
+              ...(preferFemMidpoints ? { preferFemMidpoints } : {}),
               ...(fieldRequest.view ? { view: fieldRequest.view } : {}),
               folderPath: ref.folderPath,
               projectId: ref.projectId,
@@ -1654,7 +1658,8 @@ export function SpatialModeViewerPane({
     (secondaryRef?.kVectorRadPerM ? formatBlochWavevector(secondaryRef.kVectorRadPerM) : null);
   const discretizationTag =
     primaryResolved.data?.kind === "fem-surface"
-      ? "FEM surface"
+      ? primaryResolved.data.midpointMapSha256 ? "FEM surface · P2 edge samples"
+        : primaryResolved.data.quadraticExport ? "FEM surface · Vertex samples only" : "FEM surface"
       : primaryResolved.data?.kind === "fdm-grid"
         ? "FDM grid"
         : primaryRef?.discretization?.toUpperCase() ?? "Field";
