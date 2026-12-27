@@ -24422,7 +24422,7 @@ export interface components {
             waveform: components["schemas"]["TimeDependenceResource"];
         };
         /** @enum {string} */
-        RelaxationAlgorithm: "llg_overdamped" | "projected_gradient_bb" | "nonlinear_cg" | "tangent_plane_implicit";
+        RelaxationAlgorithm: "llg_overdamped" | "projected_gradient_bb" | "nonlinear_cg" | "tangent_plane_implicit" | "tangent_newton";
         /** @enum {string} */
         RequestedDevice: "auto" | "gpu" | "cpu";
         RequestedExecutionPreviewSchema: {

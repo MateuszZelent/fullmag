@@ -1163,7 +1163,7 @@ mod tests {
             &state_bytes(p2_layout),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("requires a Bernstein coefficient layout"));
+        assert!(error.to_string().contains("FEM order two requires a P2 magnetization layout"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/discretization/fem.md",
-    "reviewed_revision": "3cb09932dc2d57e6988fda83b07b6972ca1ad8c1"
+    "reviewed_revision": "e9d204635e6bf9e128f984749677d9f7a3be96bd"
   },
   "backend_matrix": [
     {
@@ -88,7 +88,7 @@
       "id": "accepted_response_source",
       "path": "crates/fullmag-ir/src/plan.rs",
       "symbol": "supports_accepted_equilibrium",
-      "responsibility": "P1 accepts provided or relaxed input. P2 requires provided vertex and edge coefficients."
+      "responsibility": "Check provided or relaxed P1, provided Bernstein P2 and relaxed Lagrange P2 inputs."
     },
     {
       "id": "scripted_response_input",
@@ -181,6 +181,12 @@
       "responsibility": "Exercise script, scene, stage and mesh identity round trips."
     },
     {
+      "id": "consistent_p2",
+      "path": "crates/fullmag-plan/src/fem/p2.rs",
+      "symbol": "validate_lagrange_request",
+      "responsibility": "Require one CPU material, tangent Newton and the matching driven solver for consistent P2."
+    },
+    {
       "id": "positive_space",
       "path": "backends/fem/cpu/mfem/runtime/mfem_context.cpp",
       "symbol": "prepare_quadratic_magnetization",
@@ -248,6 +254,26 @@
         "meaning": "Global magnetization order across the study. Omission retains P1 on linear meshes.",
         "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
         "problem_ir": "`backend_policy.discretization_hints.fem.order`"
+      },
+      {
+        "python": "FEM.p2_formulation",
+        "type": "`FemP2Formulation | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`.",
+        "meaning": "Omission preserves lumped Bernstein P2. Consistent P2 uses Lagrange nodal values, full mass and a quadrature multiplier.",
+        "backend_support": "FEM CPU double on Tet4 with air.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`"
+      },
+      {
+        "python": "StudyBuilder.fem_p2_formulation.formulation",
+        "type": "`FemP2Formulation`",
+        "default": "required when called",
+        "si_unit": "$1$",
+        "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. Set it before any stage.",
+        "meaning": "Select the formulation for relaxation and driven response across the study.",
+        "backend_support": "FEM CPU double on Tet4 with air.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`"
       },
       {
         "python": "FEM.geometry_order",
