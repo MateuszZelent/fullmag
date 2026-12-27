@@ -1,4 +1,5 @@
 import builtins
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +74,10 @@ def test_sweep_sampling_is_rendered_before_stage_registration() -> None:
         ("bias_current_sweep", {"currents_a": [1e-3, 2e-3]}),
         ("rf_frequency_sweep", {"frequencies_hz": [1e9, 2e9]}),
     )
+    source = Path(__file__).resolve().parents[3] / "examples" / "fdm_hysteresis_smoke.py"
+    base_scene = build_scene_document_from_builder(
+        export_builder_draft(fm.load_problem_from_script(source, lightweight_assets=True))
+    )
     for kind, fields in cases:
         code = render_domain_fragment(
             "stages",
@@ -82,6 +87,17 @@ def test_sweep_sampling_is_rendered_before_stage_registration() -> None:
         assert code.index("study.clear_outputs()") < code.index(stage_call)
         assert code.index('study.save("m", every=2e-12)') < code.index(stage_call)
         assert code.index('study.tableautosave(3e-12') < code.index(stage_call)
+
+        scene = copy.deepcopy(base_scene)
+        node = scene["study"]["study_pipeline"]["nodes"][0]
+        stage_id = f"{kind}-1"
+        node["stage_kind"] = kind
+        node["id"] = stage_id
+        node["payload"] = {"kind": kind, **fields, "sampling": sampling, "stage_id": stage_id}
+        rendered = render_scene_document_as_script(scene, _source_root=source.parent)
+        call_index = rendered.index(stage_call)
+        assert rendered.index('study.save("m", every=2e-12)') < call_index
+        assert rendered.index('study.tableautosave(3e-12, quantities=["t", "mx"])') < call_index
 
 
 def test_fdm_hysteresis_sampling_survives_scene_script_roundtrip(tmp_path: Path) -> None:

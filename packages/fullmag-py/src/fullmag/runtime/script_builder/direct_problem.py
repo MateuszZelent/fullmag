@@ -3250,12 +3250,33 @@ def _apply_scene_stage_sampling(
         }
         if output_kind == "snapshot":
             allowed_fields = {"kind", "field", "component", "layer", "every_seconds"}
+        elif output_kind == "texture_monitor":
+            allowed_fields = {
+                "kind", "monitor_id", "name", "stage_id", "object_id", "support",
+                "every_s", "storage_policy", "texture_family", "analysis_device", "config",
+            }
         _reject_unrendered_scene_nested_fields(
             output,
             context=f"{stage_kind}_sampling_output",
             rendered_fields=allowed_fields,
         )
         every = _requested_sampling_period_from_ir(dict(output), "every_seconds")
+        if output_kind == "texture_monitor":
+            from fullmag.model.texture_monitor import TextureMonitor
+
+            monitor = TextureMonitor.from_ir(output)
+            study.monitors.add_textures(
+                name=monitor.name,
+                stage_id=monitor.stage_id,
+                object_id=monitor.object_id,
+                support=monitor.support,
+                every_s=monitor.every_s,
+                storage=monitor.storage,
+                config=monitor.config,
+                analysis_device=monitor.analysis_device,
+                monitor_id=monitor.monitor_id,
+            )
+            continue
         if every is None:
             raise ValueError(f"SceneDocument {stage_kind} sampling output requires cadence")
         if output_kind in {

@@ -551,7 +551,6 @@ def _emit_scene_sampling_outputs(
     value: object,
     magnet_vars: Mapping[str, str],
     *,
-    stage_id: str | None,
     stage_kind: str,
     meta: StatementMeta,
 ) -> list[StatementNode]:

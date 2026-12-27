@@ -4896,7 +4896,6 @@ def emit_stages(
                 _emit_scene_sampling_outputs(
                     stage.get("sampling"),
                     magnet_vars,
-                    stage_id=stage_id,
                     stage_kind=kind,
                     meta=meta,
                 )
@@ -4916,7 +4915,6 @@ def emit_stages(
                 _emit_scene_sampling_outputs(
                     stage.get("sampling"),
                     magnet_vars,
-                    stage_id=stage_id,
                     stage_kind=kind,
                     meta=meta,
                 )
@@ -4936,7 +4934,6 @@ def emit_stages(
                 _emit_scene_sampling_outputs(
                     stage.get("sampling"),
                     magnet_vars,
-                    stage_id=stage_id,
                     stage_kind=kind,
                     meta=meta,
                 )
@@ -4956,7 +4953,6 @@ def emit_stages(
                 _emit_scene_sampling_outputs(
                     stage.get("sampling"),
                     magnet_vars,
-                    stage_id=stage_id,
                     stage_kind=kind,
                     meta=meta,
                 )
