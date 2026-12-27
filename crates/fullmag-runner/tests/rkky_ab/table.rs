@@ -32,6 +32,10 @@ struct Errors {
 mod material;
 pub use material::suite as material_suite;
 
+#[path = "finite.rs"]
+mod finite;
+pub use finite::suite as finite_suite;
+
 fn synthetic() -> Value {
     json!({
         "version": "iec_table.v1", "material": "Ru",

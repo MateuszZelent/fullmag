@@ -1,9 +1,10 @@
 # Fullmag • RKKY • pakiet weryfikacyjny
 
-**Aktualizacja z 27 grudnia 2026 r.** [Wynik C04](#wynik-obliczeń) zawiera
-ponowną kwalifikację po przeglądzie wszystkich etapów. [Ocena 19 uwag](#weryfikacja-uwag-z-przeglądu-rkky)
-wskazuje poprawki i granice modelu. Pierwotne wzorce i raport PDF odnoszą się do
-rewizji `63a6e201ceef94d136b14bcde331691c1bfe5803` z 25 grudnia.
+**Aktualizacja z 27 grudnia 2026 r.** [Rozszerzenie C04 o magnetostatykę 3D](c04_3d/README.md)
+zawiera 124 symulacje płytek Py/Ru/Py z płaskimi i schodkowymi powierzchniami.
+[Wynik materiałowy C04](#wynik-obliczeń) oraz [ocena 19 uwag](#weryfikacja-uwag-z-przeglądu-rkky)
+pozostają osobnymi punktami odniesienia. Pierwotne wzorce i raport PDF
+odnoszą się do rewizji `63a6e201ceef94d136b14bcde331691c1bfe5803` z 25 grudnia.
 
 **Aktualny zakres.** [Stałe sprzężenie i fizyczna przekładka](#wdrożenie-a-i-b), [zależność J₁ i J₂ od grubości Ru](#etap-c-zależność-j₁-i-j₂-od-grubości-ru), [lokalna mapa C03](#etap-c03-lokalna-grubość-ru) oraz [walidacja C04](#etap-c04-walidacja-na-odłożonych-grubościach) mają osobne procedury i wyniki poniżej. PDF i pierwotne wzorce opisują stan przed tymi wdrożeniami.
 
@@ -623,6 +624,32 @@ Dla tego zbioru polecenie `python3 -B "$D/assess.py" "$D/qualification.json" --o
 zwraca kod 1. Przyczyny można sprawdzić w polu `material_blockers`.
 
 Skrypt [plot.py](c04/plot.py) wymaga Matplotlib. Weryfikacja odczytów jest opcjonalna i niezależna od uruchomienia solverów. [bloemen.py](c04/bloemen.py) z `--pdf plik.pdf --crop wykres.png` odtwarza wycinek skanu przez pypdfium2. Współrzędne trójkątów wskazano ręcznie. [digitize.py](c04/digitize.py) z `--check` sprawdza serię Co(2, 2), a [extract_c04.py](c04/extract_c04.py) z `--pdf plik.pdf` odtwarza dwa pliki CSV z [pracy o Py](https://epub.uni-regensburg.de/14927/1/Belmeguenai-PRB07.pdf). Oba skrypty korzystają z pypdf. Skrypty sprawdzają SHA-256 źródłowych PDF. Odtwarzanie wejścia `calibration.py --write` jest potrzebne wyłącznie po świadomej zmianie protokołu lub danych kalibracyjnych.
+
+## C04 w trzech wymiarach
+
+[Raport](c04_3d/README.md) i [protokół](c04_3d/Metoda.md) dotyczą
+skończonego układu Py (30 nm) / Ru (1,48 nm) / Py (30 nm) z podstawą
+20 × 20 nm². Badamy uskok o wysokości 1 nm i powierzchni 10 × 10 nm²,
+wspólny dla obu warstw. Pionowy odstęp oraz J₁ i J₂ pozostają stałe.
+Zmiana pola pochodzi z geometrii. Pole odmagnesowania obliczamy
+splotem 3D w FDM i z równania Poissona na wspólnej domenie w FEM.
+Dla stanów początkowych o kątach 73,74° i 106,26° śledzimy średnie
+obu warstw oraz energię w ruchu LLG.
+
+W [pełnej próbie](c04_3d/qualification.json) wykonaliśmy po 26 symulacji
+FDM i po 36 FEM na CPU i GPU. Wszystkie cztery ścieżki spełniły
+[progi numeryczne](c04_3d/results.json). Niezależna całka dała
+zmianę efektywnego sprzężenia magnetostatycznego +3,8426 µJ/m².
+Na gęstej siatce FDM wynik wyniósł +3,8426 µJ/m², a w FEM +4,1968 µJ/m².
+[Poprawka tensora Newella](c04_3d/Newell.md) usuwa zbyt wczesne przejście
+na pole dipolowe w otwartej trójwymiarowej siatce anizotropowej.
+[Macierz](c04_3d/matrix.csv) rozdziela parytet urządzeń, błąd względem
+całki, wpływ podziału, kroku czasu i rozmiaru domeny powietrza.
+
+Jest to krótka próba ewolucji ze stanów wychylonych. Uskok utworzono
+w planie testowym. Pozostają otwarte walidacja na zmierzonej topografii,
+pełne widmo dynamiki i niezależna kwalifikacja materiałowa. Liczby testów
+w rozdziale o przeglądzie odnoszą się do wcześniejszego raportu.
 
 ## Weryfikacja uwag z przeglądu RKKY
 

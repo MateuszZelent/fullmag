@@ -424,7 +424,7 @@ pub fn suite(make: impl Fn(f64, f64, f64, bool) -> ProblemIR, fem: bool, device:
 
 #[path = "table.rs"]
 mod table;
-pub use table::{material_suite, suite as table_suite};
+pub use table::{finite_suite, material_suite, suite as table_suite};
 
 #[path = "spatial.rs"]
 mod spatial;

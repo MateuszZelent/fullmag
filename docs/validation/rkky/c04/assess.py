@@ -52,14 +52,7 @@ def digest(value, digits=64):
 
 
 def check_execution(row, lane, law, hashes):
-    gpu = lane[1] == "gpu"
-    require(
-        row.get("engine") == ENGINES[lane]
-        and row.get("precision") == "double"
-        and row.get("used_gpu") is gpu
-        and row.get("fallback") is False,
-        "execution engine, residency, precision or fallback",
-    )
+    check_backend(row, lane)
     require(
         digest(row.get("law_sha256")) and row.get("series_id") == law["series_id"],
         "invalid IEC law identity",
@@ -67,6 +60,17 @@ def check_execution(row, lane, law, hashes):
     require(
         hashes.setdefault(law["series_id"], row["law_sha256"]) == row["law_sha256"],
         "different calibration digest for the same series",
+    )
+
+
+def check_backend(row, lane):
+    gpu = lane[1] == "gpu"
+    require(
+        row.get("engine") == ENGINES[lane]
+        and row.get("precision") == "double"
+        and row.get("used_gpu") is gpu
+        and row.get("fallback") is False,
+        "execution engine, residency, precision or fallback",
     )
     rec = row.get("gpu_execution_receipt")
     require(

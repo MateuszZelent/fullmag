@@ -366,3 +366,39 @@ fn shifted_cross_field_is_nonzero() {
         "shifted cross field must be nonzero, got {field:?}"
     );
 }
+
+#[test]
+fn self_field_uses_physical_distance_for_anisotropic_3d_cells() {
+    // The thin axis can extend past the table while still in the near field.
+    // The last case also exercises the cached stencil outside the index sphere.
+    for (cell, lag) in [
+        ([1.0, 0.8, 0.15], [1_isize, -1, 41]),
+        ([0.15, 1.0, 0.8], [-41, 1, -1]),
+        ([0.8, 0.15, 1.0], [-1, 41, 1]),
+        ([1.0, 0.8, 0.15], [1, 10, -39]),
+    ] {
+        let n = lag.map(|v| v.unsigned_abs() + 1);
+        let kernel = compute_newell_kernels(n[0], n[1], n[2], cell[0], cell[1], cell[2]);
+        let r = std::array::from_fn(|i| lag[i] as f64 * cell[i]);
+        let expected = cubature_cell_pair_tensor(cell, cell, r);
+        assert_tensor_close(
+            kernel_tensor_at(&kernel, lag),
+            expected,
+            &format!("cell={cell:?} lag={lag:?}"),
+        );
+    }
+}
+
+#[test]
+fn self_field_switches_to_the_dipole_at_the_physical_radius() {
+    let kernel = compute_newell_kernels(2, 2, 81, 1.0, 0.8, 0.5);
+    for sign in [-1, 1] {
+        let actual = kernel_tensor_at(&kernel, [0, 0, sign * 80]);
+        let expected = point_dipole_tensor(0.4, [0.0, 0.0, sign as f64 * 40.0]);
+        for ((_, value), (_, reference)) in
+            actual.components().into_iter().zip(expected.components())
+        {
+            assert!((value - reference).abs() <= 1.0e-18);
+        }
+    }
+}

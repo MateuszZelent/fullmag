@@ -883,6 +883,20 @@ fn rkky_fixture(gap: f64, t1: f64, t2: f64, explicit: bool) -> ProblemIR {
     p
 }
 
+#[path = "rkky_ab/terrace_fdm.rs"]
+mod terrace;
+
+#[test]
+fn rkky_c04_3d_cpu_qualification() {
+    rkky_qualify::finite_suite(false, "cpu");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn rkky_c04_3d_cuda_qualification() {
+    rkky_qualify::finite_suite(false, "cuda");
+}
+
 #[test]
 fn rkky_c04_cpu_material_qualification() {
     rkky_qualify::material_suite(rkky_fixture, false, "cpu");
