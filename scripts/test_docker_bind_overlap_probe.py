@@ -134,6 +134,28 @@ class BindOverlapProbeTests(unittest.TestCase):
         foreign = self._foreign_probe_container(alias)
         return marker_sha, result, foreign
 
+    def test_independent_probes_retain_every_verified_archive_reference(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        operation = {"root": "recovery/attempts/" + "a" * 32, "receipt": {}}
+        control = self._probe_control(operation)
+        start = threading.Barrier(4, timeout=5)
+
+        def publish(index):
+            start.wait()
+            overlap._archive_foreign_proof(control, {"candidate": index})
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(publish, range(4)))
+        references = operation["receipt"]["foreign_bind_proofs"]
+        self.assertEqual(len(references), 4)
+        archived = set()
+        for ref in references:
+            raw = control.read_bytes(ref["path"])
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), ref["sha256"])
+            archived.add(json.loads(raw)["candidate"])
+        self.assertEqual(archived, set(range(4)))
+
     def test_foreign_alias_wrapper_requires_disjoint_proof_and_archives_only_in_operation(self):
         alias = WSL_ALIAS + "Ubuntu2/mongo/mongod.conf"
         with tempfile.TemporaryDirectory() as temporary:

@@ -186,6 +186,41 @@ class AbruptStopTests(unittest.TestCase):
         with patch.object(r,'docker_capture',side_effect=[SimpleNamespace(stdout=('a'*64).encode()), SimpleNamespace(stdout=json.dumps([foreign]).encode())]):
             with self.assertRaisesRegex(r.ContainerRecoveryError,'foreign'): r._assert_no_foreign_storage_consumers(SimpleNamespace(),b,f)
 
+    def test_wsl_unc_requires_local_proof_and_a_pinned_state_path(self):
+        proof, _, compose = self.fixture()
+        backend, frontend = proof['containers'].values()
+        control = SimpleNamespace(project=compose['name'])
+        mount = {'Type': 'bind', 'Source': r'\\wsl.localhost\Ubuntu2\home\other'}
+        records = [{'Id': 'a'*64, 'Mounts': [mount]}]
+        with patch.object(r, '_read_foreign_docker_consumers', return_value=records), \
+                patch.object(r, '_retained_compose_state_root', return_value=Path('/state/source')) as root, \
+                patch('docker_linux_host_readmission._local_wsl_unc', return_value='/home/other') as local:
+            r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+            local.assert_called_once_with(mount['Source'])
+            root.assert_called_once_with(backend, compose, project=compose['name'])
+            for local.return_value in ('/state/source', '/state', '/state/source/child'):
+                with self.assertRaisesRegex(r.ContainerRecoveryError, 'references'):
+                    r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+            for problem in (ValueError('another distro'), OSError('missing')):
+                local.side_effect = problem
+                with self.assertRaisesRegex(r.ContainerRecoveryError, 'foreign WSL'):
+                    r._assert_no_foreign_storage_consumers(control, backend, frontend, compose)
+
+    def test_concurrent_consumer_checks_join_and_propagate_refusals(self):
+        import threading
+        first = threading.Barrier(2, timeout=5)
+        finished = threading.Event()
+
+        def qualify(item):
+            first.wait()
+            if item == 1:
+                raise r.ContainerRecoveryError('unsafe mount')
+            finished.set()
+
+        with self.assertRaisesRegex(r.ContainerRecoveryError, 'unsafe mount'):
+            r._qualify_independent_consumers([1, 2], qualify)
+        self.assertTrue(finished.is_set())
+
     def test_only_exact_authenticated_operation_helper_is_exempt(self):
         proof,_,_=self.fixture(); b,f=proof['containers'].values()
         helper='1'*64; lookalike='2'*64; operation={}

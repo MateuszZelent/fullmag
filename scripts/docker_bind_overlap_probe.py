@@ -16,6 +16,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import unicodedata
 import uuid
 from collections.abc import Mapping
@@ -1028,7 +1029,17 @@ def _archive_recovery_foreign_proof(control, proof, prepared_reference):
     _archive_foreign_proof(control, proof)
 
 
+_ARCHIVE_LOCK = threading.Lock()
+
+
 def _archive_foreign_proof(control, proof):
+    # Independent probes share an operation receipt. Its read, append and
+    # durable write must remain one critical section, including readback.
+    with _ARCHIVE_LOCK:
+        _archive_foreign_proof_serial(control, proof)
+
+
+def _archive_foreign_proof_serial(control, proof):
     operation = getattr(control, "_active_operation", None)
     if operation is None:
         return

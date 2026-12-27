@@ -2244,6 +2244,19 @@ def _prove_foreign_windows_bind(control, backend, item, source, compose, *, prep
                   + "; absent-stopped proof: " + str(absent_error))
 
 
+def _qualify_independent_consumers(records, qualify):
+    """Bound concurrent Docker reads. Join every probe before returning or failing."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(qualify, item) for item in records]
+        try:
+            for future in futures:
+                future.result()
+        finally:
+            for future in futures:
+                future.cancel()
+
+
 def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=None, *,
                                          prove_foreign_disjoint=None, prepared_reference=None,
                                          failure_reconciliation_helpers=None, missing_owner_reconciliation=None):
@@ -2296,6 +2309,17 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
             kind = mount.get("Type")
             if kind == "bind":
                 source = mount.get("Source")
+                if isinstance(source, str) and source.startswith("\\\\"):
+                    # Neither the UNC spelling nor a Desktop alias is a host
+                    # identity. Resolve both sides before comparing the paths.
+                    from docker_linux_host_readmission import _local_wsl_unc
+                    try:
+                        source = _local_wsl_unc(source)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        _fail("foreign WSL share is unresolved for " + str(item.get("Id")) + ": " + str(error))
+                    state = _retained_compose_state_root(backend, compose, project=control.project)
+                    if _posix_paths_overlap(PurePosixPath(source), state):
+                        _fail("a foreign Docker container references the recovery store/control/ledger")
                 if isinstance(source, str) and re.fullmatch(r"[A-Za-z]:[\\/].+", source):
                     windows_source = PureWindowsPath(source)
                     if any(kind == "bind" and isinstance(path, str)
@@ -2377,7 +2401,8 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
                     validate_foreign_alias_disjoint_proof(
                         proof, alias=alias, container_id=item.get("Id"))
                 except Exception as error:
-                    _fail("foreign Docker Desktop bind alias has unresolved storage identity: " + str(error))
+                    _fail("foreign Docker Desktop bind alias has unresolved storage identity: "
+                          + str(item.get("Id")) + " " + str(mount.get("Destination")) + ": " + str(error))
                 continue
             overlap = key in protected
             if key[0] == "bind" and isinstance(key[1], str):
@@ -2388,8 +2413,13 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
             if overlap:
                 _fail("a foreign Docker container references the recovery store/control/ledger")
 
-    for item in records:
-        qualify(item)
+    if (len(records) > 1 and prove_foreign_disjoint is None
+            and failure_reconciliation_helpers is None and missing_owner_reconciliation is None
+            and getattr(control, "identity", {}).get("checkout_kind") == "worktree"):
+        _qualify_independent_consumers(records, qualify)
+    else:
+        for item in records:
+            qualify(item)
     if prepared_reference is not None:
         from docker_windows_bind_isolation import _container_pin as consumer_pin
 
