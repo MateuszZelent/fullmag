@@ -405,12 +405,21 @@ def validate(evidence, pins, runtime_records, backend, *, control=None):
           and backend.get("State", {}).get("StartedAt") == terminal["backend_started_at"], "backend incarnation differs")
 
     process, owner, fence = runtime["process_receipt"], runtime["owner"], decoded["fence"]
+    refused = stop._matches_refused_owner(before.get("error"), terminal["current_build_commit"],
+                                           terminal["current_build_snapshot"])
+    if refused:
+        stop._require_refused_resume(development, resume, before["error"])
+        _need(evidence.get("schema") == SCHEMA and runtime["launch"].get("state") == "ready"
+              and all(development.get(role + "_container") == pins[role + "_container_id"]
+                      for role in ("backend", "frontend")),
+              "same-build refusal must pin the original pair and launch")
     _need(process.get("schema") == before.get("schema") == "fullmag.docker-process-tree.v1"
           and before.get("state") == "failed_outcome_retained" and process.get("state") == "shutdown_unknown"
           and process.get("api_diagnostic_only") is True and before.get("api_diagnostic_only") is True
           and not {"service_owner", "runtime_pid", "terminal_service_owner", "startup_activation"}.intersection(process)
           and not {"service_owner", "runtime_pid", "terminal_service_owner", "startup_activation"}.intersection(before)
-          and stop._matches_target_build_failure(before.get("error")), "process is not the exact diagnostic stop")
+          and (refused or stop._matches_target_build_failure(before.get("error"))),
+          "process is not the exact diagnostic stop")
     _need(process.get("shutdown_error") == terminal.get("shutdown_error") == stop.EXPECTED_SHUTDOWN_ERROR
           and type(process.get("api_exit_code")) is int and process["api_exit_code"] == terminal.get("api_exit_code"), "unknown shutdown result differs")
     ignored = {"state", "api_exit_code", "shutdown_error"}
@@ -426,8 +435,9 @@ def validate(evidence, pins, runtime_records, backend, *, control=None):
           and launch.get("state") in ("spawned", "ready")
           and type(launch.get("pid")) is int and launch["pid"] == owner["pid"],
           "LAUNCH is not the exact historical owner")
-    _need(owner.get("target_id") == "docker-all"
-          and (owner.get("build_commit"), owner.get("build_snapshot")) != (terminal["current_build_commit"], terminal["current_build_snapshot"]), "owner is not the historical build")
+    same_build = (owner.get("build_commit"), owner.get("build_snapshot")) == (
+        terminal["current_build_commit"], terminal["current_build_snapshot"])
+    _need(owner.get("target_id") == "docker-all" and same_build == refused, "owner is not the historical build")
     _need(preflight.get("owner_pids_absent") == sorted([owner["pid"], *(child["pid"] for child in owner["children"])]), "absence proof differs from the retained owner")
     _need(fence.get("schema") == "fullmag.api-runtime-failure-fence.v1" and fence.get("stage") == "runtime_startup"
           and fence.get("reason") == before.get("error") and type(before.get("api_pid")) is int
@@ -439,4 +449,5 @@ def validate(evidence, pins, runtime_records, backend, *, control=None):
           and runtime["config"].get("target_id") == "docker-all"
           and runtime["config"].get("store_root") == "/state/runs/docker-all/session-store", "runtime store binding differs")
     validate_owner_namespace(evidence, pins, runtime_records, backend, control=control)
-    return {"frontend_started_at": resume.get("frontend_started_at"), "stop_attempt": attempt}
+    return {"frontend_started_at": resume.get("frontend_started_at"), "stop_attempt": attempt,
+            **({"same_build_refused": True} if refused else {})}

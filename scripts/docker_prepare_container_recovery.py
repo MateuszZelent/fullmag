@@ -152,7 +152,7 @@ def main(argv=None):
     parser.add_argument("--retained-held-manual-runs", type=Path)
     parser.add_argument("--retained-attempt-histories", type=Path)
     parser.add_argument("--bootstrap-stop-reference", type=Path,
-                        help="Explicit JSON {attempt, sha256} of a successful diagnostic bootstrap stop; terminal recovery only")
+                        help="Explicit JSON {attempt, sha256} of a successful diagnostic stop for terminal runs or an empty same-build refusal")
     parser.add_argument("--retained-pending-inboxes", type=Path)
     parser.add_argument("--retained-absent-inboxes", type=Path)
     parser.add_argument("--publish", action="store_true", help="Publish evidence and operator capability under the group lease; never start services")

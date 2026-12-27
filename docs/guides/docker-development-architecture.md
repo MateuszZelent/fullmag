@@ -896,6 +896,22 @@ sesje i lease pozostają zachowane, a native execution pozostaje `unknown`.
 Zatrzymanie diagnostycznego API nie stanowi dowodu native drain i nie uprawnia
 do archiwizacji namespace wymagającej rzeczywistego stanu Drained.
 
+Po przerwaniu WSL stary proces może nadal mieć w pliku `OWNER.json` stan
+`ready`. Jeśli wznowienie tej samej wersji zakończyło się odmową połączenia
+Linuksa (errno 111), `stop-bootstrap-volume` sprawdza poprzedni udany start,
+oba identyfikatory kontenerów, wersję programu i skrót źródeł. Rozpoznaje
+wyłącznie błąd zapisany przez tę samą próbę wznowienia. Wymaga braku otwartej
+sesji i potwierdzenia, że jedyną usługą aplikacji w kontenerze jest zablokowane
+API. Numer dawnego procesu może należeć do wątku API. Kontrola sprawdza wtedy
+jego grupę wątków w `/proc`, w tym przynależność do dokładnie tego API.
+
+Po potwierdzonym zatrzymaniu obu usług można przekazać
+`--bootstrap-stop-reference` do `docker_prepare_container_recovery.py`.
+Dla pustego magazynu w tym wariancie pomija się listy zadań. Próba wymaga
+pustego wykazu uruchomień i kontroli magazynu przez silnik w protokole v1.
+Dla zachowanych zadań zakończonych nadal obowiązują pełne dowody v3.
+Sam błąd połączenia nie upoważnia do wznowienia obliczeń ani usunięcia blokad.
+
 Wąski wariant recovery z historycznym ownerem dopuszcza osobny dowód
 `fullmag.docker-bootstrap-historical-namespace-absence.v1`. Dotyczy sytuacji,
 gdy zachowany `OWNER.host` wskazuje wcześniejszy, usunięty kontener tej samej

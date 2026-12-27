@@ -2017,7 +2017,10 @@ def _assert_request_matches_abrupt_retained_pins(
     request: Mapping[str, object], proof: Mapping[str, object]
 ) -> None:
     bootstrap_proof = proof.get("schema") == ABRUPT_PROOF_BOOTSTRAP_SCHEMA and "bootstrap_stop" in proof
-    if bootstrap_proof and request.get("schema_version") != TERMINAL_REQUEST_SCHEMA:
+    if bootstrap_proof and proof.get("retained_terminal_runs") is None:
+        if request.get("schema_version") != REQUEST_SCHEMA or "retained_terminal_runs" in request:
+            _fail("empty bootstrap stop requires native empty recovery v1")
+    elif bootstrap_proof and request.get("schema_version") != TERMINAL_REQUEST_SCHEMA:
         _fail("bootstrap stop proof requires native terminal recovery v3")
     if request.get("retained_terminal_runs") != proof.get("retained_terminal_runs"):
         _fail("prepared request terminal pins differ from abrupt proof")
@@ -2430,8 +2433,9 @@ def prepare_abrupt_stop_proof(
     if bootstrap_stop_reference is not None:
         if retained_held_manual_runs is not None or retained_attempt_histories is not None:
             _fail("bootstrap stop proof supports only terminal recovery v3")
-        expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA,
-                                   "retained_terminal_runs": retained_terminal_runs})
+        if retained_terminal_runs is not None:
+            expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA,
+                                       "retained_terminal_runs": retained_terminal_runs})
         from docker_volume_bootstrap_recovery import collect
         bootstrap = collect(control, bootstrap_stop_reference,
                             historical_namespace_reference=historical_namespace_reference)
@@ -2484,6 +2488,8 @@ def prepare_abrupt_stop_proof(
     if bootstrap is not None:
         from docker_volume_bootstrap_recovery import validate
         validated = validate(bootstrap, pins, raw_records, backend, control=control)
+        if retained_terminal_runs is None and not validated.get("same_build_refused"):
+            _fail("empty bootstrap requires an authenticated same-build refusal")
         if frontend.get("State", {}).get("StartedAt") != validated["frontend_started_at"]:
             _fail("bootstrap recovery frontend incarnation differs from failed resume")
     _assert_no_foreign_storage_consumers(control, backend, frontend, compose,
@@ -2550,9 +2556,13 @@ def validate_abrupt_stop_proof(proof, authorization, *, control=None, compose=No
     held_pins = proof.get("retained_held_manual_runs")
     history_pins = proof.get("retained_attempt_histories")
     if bootstrap_proof:
-        expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA, "retained_terminal_runs": terminal_pins})
         storage = _require_mapping(proof.get("storage_proof"), "bootstrap storage proof")
-        if storage.get("run_records") != sorted(terminal_pins, key=lambda item: item["run_id"]):
+        if terminal_pins is None:
+            if storage.get("run_records") != [] or storage.get("run_directories") != []:
+                _fail("empty bootstrap requires an empty verified store")
+        else:
+            expected_recovery_outcome({"schema_version": TERMINAL_REQUEST_SCHEMA, "retained_terminal_runs": terminal_pins})
+        if storage.get("run_records") != sorted(terminal_pins or [], key=lambda item: item["run_id"]):
             _fail("bootstrap storage proof does not cover its terminal pin inventory")
     pending_pins = proof.get("retained_pending_inboxes")
     absent_pins = proof.get("retained_absent_inboxes")
@@ -3158,6 +3168,8 @@ def _validate_proof_process_owner(process, owner, proof, authorization, *, contr
     records = _require_mapping(proof.get("raw_records"), "bootstrap runtime records")
     result = validate(proof.get("bootstrap_stop"), _abrupt_authorization_pins(authorization),
                       records, containers.get("backend"), control=control)
+    if proof.get("retained_terminal_runs") is None and not result.get("same_build_refused"):
+        _fail("empty bootstrap requires an authenticated same-build refusal")
     if (process != _parse_json(records["process_receipt"]["raw_utf8"].encode("utf-8"), "bootstrap process")
             or owner != _parse_json(records["owner"]["raw_utf8"].encode("utf-8"), "bootstrap owner")):
         _fail("bootstrap process/owner differ from frozen native records")
