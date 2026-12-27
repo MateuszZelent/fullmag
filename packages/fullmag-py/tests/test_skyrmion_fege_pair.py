@@ -126,3 +126,49 @@ def test_frame_analysis_refuses_a_mismatched_comparison(tmp_path):
     (tmp_path / "open-track.csv").write_text(csv.replace("37.44925", "38.44925", 1))
     with pytest.raises(ValueError, match="moment"):
         module["compare"](tmp_path)
+
+
+def test_step_control_separates_sampling_skew_from_return_error():
+    module = runpy.run_path(str(PAIR / "measure.py"))
+    result = module["time_step"](DATA)
+    assert result["max_clock_skew_ps"] == pytest.approx(0.04870829545)
+    assert result["max_distance_nm"] == pytest.approx(0.000367579586)
+    assert abs(result["end_dx_difference_nm"]) < 1e-9
+    assert result["max_energy_change_zJ"] == pytest.approx(0.00048780659)
+    record = json.loads((DATA / "time-step.json").read_bytes())
+    assert record["initial_sha256"] == "da8e40552b70fc1922c8a2b6b1867fb28b3f154c078510c182e2fbea4940111b"
+    assert record["dt_max_ps"] == [0.16, 0.08]
+    assert record["relax_dt_ps"] == 0.08
+    run = record["run"]
+    assert run["resolved"] == dict(backend="fdm", device="gpu", precision="double", mode="strict")
+    assert [s["status"] for s in run["stages"]] == ["completed"] * 3
+
+    base = "open_fdm_200x100x150_h2"
+    source = (PAIR / base / (base + ".py")).read_text()
+    expected = (source.replace(base, base + "_halfdt").replace("DT_MAX = 0.16e-12", "DT_MAX = 0.08e-12")
+                .replace("dt=0.5 * DT_MAX", "dt=0.08e-12"))
+    script = PAIR / run["name"] / (run["name"] + ".py")
+    assert script.read_text() == expected
+    assert hashlib.sha256(script.read_bytes()).hexdigest() == run["script_sha256"]
+    with ZipFile(STUDY / "fege-validation.zip") as archive:
+        assert archive.read(script.relative_to(EXAMPLES).as_posix()) == script.read_bytes()
+        for filename in ("step.csv", "time-step.json", "halfdt.skyrmion.json", "fields/halfdt.npz"):
+            assert archive.read("reports/two-nm/" + filename) == (DATA / filename).read_bytes()
+
+
+def test_step_control_rejects_mismatched_times_even_with_an_updated_digest(tmp_path):
+    import shutil
+
+    module = runpy.run_path(str(PAIR / "measure.py"))
+    shutil.copytree(DATA, tmp_path / "data")
+    study = tmp_path / "data"
+    path = study / "step.csv"
+    path.write_text(path.read_text().replace("2.50006940", "2.80006940", 1))
+    with pytest.raises(ValueError, match="SHA-256"):
+        module["time_step"](study)
+    meta = study / "time-step.json"
+    record = json.loads(meta.read_bytes())
+    record["csv_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    meta.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="time"):
+        module["time_step"](study)

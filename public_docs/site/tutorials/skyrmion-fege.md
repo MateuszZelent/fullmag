@@ -801,7 +801,8 @@ untested.
 
 We also repeated FDM with the same initial field and halved the
 maximum time step from 0.16 to 0.08 ps. The largest change in the core
-position was 0.00037 nm across the seven saved pairs. At 15 ns the
+position was 0.00037 nm across the {download}`seven saved pairs <../_static/tutorials/skyrmion-fege/two-nm/step.csv>`.
+Their clocks differ by up to 0.049 ps. At 15 ns the two clocks agree and the
 longitudinal difference between the two FDM runs was below $10^{-9}$ nm.
 The FDM time step does not explain the 1.113 nm gap between solvers.
 
@@ -811,18 +812,24 @@ Extract the {download}`validation ZIP <../_static/tutorials/skyrmion-fege/fege-v
 Run this command inside the extracted folder with NumPy installed.
 
 ```bash
-python3 fege_pair/measure.py reports/two-nm
+python3 fege_pair/measure.py reports/two-nm --time-step
 ```
 
-The two files in `reports/two-nm/fields/` contain the 14 original
-midplanes in double precision. The script integrates the signed triangle
-areas on the unit sphere. It checks both definitions of the centre
-against the CSV and prints the seven pairs. Only the colours in the web
-viewer use a lower precision.
+The script integrates signed triangle areas on the unit sphere. It checks
+both definitions of the centre against the CSV and prints the seven pairs.
+The files `fdm.npz` and `fem.npz` in `reports/two-nm/fields/` contain the 14
+original midplanes in double precision. Only the colours in the web viewer
+use a lower precision.
+
+The `--time-step` option also reads the seven fields in `halfdt.npz`.
+It compares the starting midplanes, checks both clocks and recalculates
+the displacements. Use the {download}`control report <../_static/tutorials/skyrmion-fege/two-nm/halfdt.skyrmion.json>`
+for the full-plane charge and energy. The {download}`execution record <../_static/tutorials/skyrmion-fege/two-nm/time-step.json>`
+includes the SHA-256 digest of the common 3D starting field.
 
 #### Run the open track on a GPU
 
-The two input scripts are in `examples/fege_pair/` in the checkout.
+The input scripts are in `examples/fege_pair/` in the checkout.
 Build the FEM mesh once with NumPy. Its SHA-256 must match the name of
 the original mesh file. The file takes about 78 MiB. Keep the two solver
 folders beside the generated `meshes/` directory.
@@ -836,8 +843,10 @@ just docker-dev-script "examples/fege_pair/$case_name/$case_name.py" "$PWD" 3497
 ```
 
 Use the development session and output directory from section 2. Wait
-for each study to finish before starting the next. The supplied middle
-layers let you review the original comparison independently of these runs.
+for each study to finish before starting the next. To repeat the
+{download}`0.08 ps control <../../../examples/fege_pair/open_fdm_200x100x150_h2_halfdt/open_fdm_200x100x150_h2_halfdt.py>`,
+use `case_name=open_fdm_200x100x150_h2_halfdt`.
+The relaxation step stays at 0.08 ps in both FDM runs.
 
 ### Compare speeds at the experimental field
 

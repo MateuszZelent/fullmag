@@ -10,6 +10,7 @@ VALIDATION = ("prepare_fege_validation.py", "prepare_fege_2nm.py", "verify_fege_
               "digitize_fege.py", "compare_skyrmion_fege.py", "plot_fege_validation.py",
               "fege_pulse_train.py", "fege_pair/build_mesh.py", "fege_pair/measure.py",
               "fege_pair/open_fdm_200x100x150_h2/open_fdm_200x100x150_h2.py",
+              "fege_pair/open_fdm_200x100x150_h2_halfdt/open_fdm_200x100x150_h2_halfdt.py",
               "fege_pair/open_fem_200x100x150_h2/open_fem_200x100x150_h2.py")
 
 
@@ -23,7 +24,7 @@ def build(folder):
                 files = sorted(REPORTS.glob("*.json"))
                 files += sorted((REPORTS / "two-nm").glob("*.json"))
                 files += sorted((REPORTS / "two-nm").glob("*.csv"))
-                files += [REPORTS / "two-nm" / "fields" / f"{solver}.npz" for solver in ("fdm", "fem")]
+                files += [REPORTS / "two-nm" / "fields" / f"{solver}.npz" for solver in ("fdm", "fem", "halfdt")]
                 files += [REPORTS / "pulse-train" / filename
                           for filename in ("model.json", "series.npz", "landscapes.npz")]
                 for report in files:

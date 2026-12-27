@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import hashlib
 import json
 from pathlib import Path
 
@@ -92,10 +93,61 @@ def compare(folder: Path) -> dict:
     return result
 
 
+def time_step(folder: Path) -> dict:
+    """Compare the two FDM time steps at the actual sample times on each clock."""
+    record = json.loads((folder / "time-step.json").read_bytes())
+    run = record["run"]
+    table = folder / "step.csv"
+    report = folder / "halfdt.skyrmion.json"
+    control = folder / "fields/halfdt.npz"
+    for path, digest in ((table, record["csv_sha256"]), (control, run["planes_sha256"]),
+                         (report, run["report_sha256"])):
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"{path.name} failed its SHA-256 check")
+    values = np.loadtxt(table, delimiter=",", skiprows=1)
+    if values.shape != (7, 19) or not np.isfinite(values).all():
+        raise ValueError("Expected seven paired time-step measurements")
+    # Columns in each block are time, dx, dy, Q32, Q and change in 3D energy.
+    for index, key in enumerate(("fdm", "halfdt")):
+        trace = "open_fdm" if index == 0 else key
+        samples = json.loads((folder / f"{trace}.skyrmion.json").read_bytes())["samples"]
+        with np.load(folder / f"fields/{key}.npz", allow_pickle=False) as data:
+            t, m = data["time_ns"], data["m"]
+            if data["h_nm"].item() != 2 or m.shape != (7, 50, 100, 3) or m.dtype != np.float64:
+                raise ValueError("Inconsistent time-step grid")
+        rows = values[:, index * 6:(index + 1) * 6]
+        if (len(samples) != 7 or t.shape != (7,)
+                or not np.allclose(t, 2.5 * np.arange(7), atol=0.001, rtol=0)
+                or not np.allclose(t, rows[:, 0], atol=1e-9, rtol=0)
+                or not np.allclose(t, [s["time_s"] * 1e9 for s in samples], atol=1e-9, rtol=0)):
+            raise ValueError(f"Inconsistent {key} time axis")
+        if index == 0:
+            initial = m[0]
+        elif not np.array_equal(initial, m[0]):
+            raise ValueError("Initial midplanes differ")
+        frames = [moments(field) for field in m]
+        x, y, q32 = np.array([f["local"] for f in frames]).T
+        q = np.array([f["plane"][2] for f in frames])
+        energy = np.array([s["energy_J"] for s in samples])
+        measured = np.column_stack((x[0] - x, y[0] - y, q32, q, (energy - energy[0]) * 1e21))
+        if (any(s["status"] != "ok" for s in samples)
+                or not np.allclose(q, [s["q"] for s in samples], atol=1e-10, rtol=0)
+                or not np.allclose(measured, rows[:, 1:], atol=1e-9, rtol=0)):
+            raise ValueError(f"Inconsistent {key} moments or energy")
+
+    delta = values[:, 6:12] - values[:, :6]
+    distance = np.hypot(delta[:, 1], delta[:, 2])
+    if not np.allclose(np.column_stack((delta, distance)), values[:, 12:], atol=1e-12, rtol=0):
+        raise ValueError("Time-step differences do not match the two trajectories")
+    return dict(max_clock_skew_ps=abs(delta[:, 0]).max() * 1e3, max_distance_nm=distance.max(),
+                end_dx_difference_nm=delta[-1, 1], max_energy_change_zJ=abs(delta[:, 5]).max())
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="Directory with open-track.csv and fields/")
     parser.add_argument("--viewer", type=Path, help="Write the optional web viewer data")
+    parser.add_argument("--time-step", action="store_true", help="Check the second FDM run at 0.08 ps")
     args = parser.parse_args()
     pair = compare(args.folder)
     print("time_ns  FDM_nm  FEM_nm  gap_nm  FDM_Q32  FEM_Q32")
@@ -103,6 +155,8 @@ if __name__ == "__main__":
         dx = [frames[0]["local"][0] - frames[i]["local"][0] for frames in pair.values()]
         print(f"{2.5*i:7.1f} {dx[0]:7.3f} {dx[1]:7.3f} {abs(dx[0]-dx[1]):7.3f}"
               f" {fdm['local'][2]:8.5f} {fem['local'][2]:8.5f}")
+    if args.time_step:
+        print(json.dumps(time_step(args.folder), indent=2, allow_nan=False))
     if args.viewer:
         with args.viewer.open("x", encoding="utf-8") as f:
             json.dump(pair, f, allow_nan=False, separators=(",", ":"))
