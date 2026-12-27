@@ -99,7 +99,7 @@
         return dx;
       });
       const gap = Math.abs(distances[0] - distances[1]);
-      panel.querySelector("output").textContent = "Distance difference " + gap.toFixed(3) + " nm";
+      panel.querySelector("output").textContent = "Difference " + gap.toFixed(3) + " nm";
     }
     slider.addEventListener("input", display);
     buttons.forEach(b => b.addEventListener("click", () => {
