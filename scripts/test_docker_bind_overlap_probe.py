@@ -824,6 +824,48 @@ class WorktreeForeignAliasProbeTests(unittest.TestCase):
         ]
         return stack
 
+    def _desktop_buildkit(self, parent):
+        values = self._worktree_inputs(parent)
+        alias = WSL_ALIAS + "Ubuntu2/" + hashlib.sha256(b"/usr/lib/wsl").hexdigest()
+        values["candidate_alias"] = alias
+        values["foreign"].update({
+            "Name": "/buildx_buildkit_default", "Path": "/usr/bin/buildkitd-entrypoint",
+            "Config": {"Image": "moby/buildkit:buildx-stable-1", "Labels": {"desktop.docker.io/wsl-distro": "Ubuntu2"}},
+            "HostConfig": {"Binds": None, "Mounts": [
+                {"Type": "volume", "Source": "buildx_buildkit_default_state", "Target": "/var/lib/buildkit"},
+                {"Type": "bind", "Source": alias, "Target": "/usr/lib/wsl", "ReadOnly": True}]},
+            "Mounts": [{"Type": "bind", "Source": alias, "Destination": "/usr/lib/wsl", "RW": False},
+                       {"Type": "volume", "Name": "buildx_buildkit_default_state", "Destination": "/var/lib/buildkit",
+                        "RW": True, "Driver": "local"}],
+        })
+        return values
+
+    def test_buildx_wsl_libraries_still_require_the_physical_overlap_probe(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            values = self._desktop_buildkit(Path(temporary))
+            for patcher in self._patched_probe(values):
+                stack.enter_context(patcher)
+            proof = overlap.prove_worktree_foreign_alias_disjoint(
+                values["control"], values["backend"], values["foreign"],
+                values["candidate_alias"], values["reference_root"], compose=values["compose"])
+            self.assertEqual(proof["kernel_proof"]["candidate_alias_sha256"],
+                             hashlib.sha256(values["candidate_alias"].encode()).hexdigest())
+            self.assertEqual(proof["decision"], "disjoint")
+
+    def test_partial_or_writable_foreign_alias_cannot_use_the_buildx_identity(self):
+        for mutate in (lambda row: row["Config"]["Labels"].update({"com.docker.compose.project": "other"}),
+                       lambda row: row["Config"]["Labels"].update({"org.fullmag.compose.project": "selected"}),
+                       lambda row: row["Config"]["Labels"].update({"desktop.docker.io/wsl-distro": "other"}),
+                       lambda row: row["Mounts"][0].update(RW=True),
+                       lambda row: row["HostConfig"]["Mounts"][1].update(ReadOnly=False),
+                       lambda row: row["Mounts"].append(dict(row["Mounts"][0])),
+                       lambda row: row.update(Path="/usr/bin/other")):
+            with self.subTest(mutate=mutate), tempfile.TemporaryDirectory() as temporary:
+                values = self._desktop_buildkit(Path(temporary))
+                mutate(values["foreign"])
+                with self.assertRaises(BuildControlError):
+                    overlap._worktree_foreign_container_pin(values["foreign"], values["candidate_alias"], "selected")
+
     def test_registered_worktree_context_proves_disjoint_master_consumer(self):
         with tempfile.TemporaryDirectory() as temporary:
             values = self._worktree_inputs(Path(temporary))

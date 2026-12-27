@@ -876,8 +876,39 @@ def _foreign_container_pin(container, alias):
     return _foreign_container_pin_snapshot(container, alias)
 
 
+def _desktop_buildkit_identity(container, alias, labels):
+    """Recognize the standalone Desktop builder, still subject to the kernel proof."""
+    distro = labels.get("desktop.docker.io/wsl-distro")
+    config = container["Config"]
+    host = container.get("HostConfig")
+    if (not isinstance(distro, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}", distro)
+            or set(labels) != {"desktop.docker.io/wsl-distro"}
+            or alias != WSL_ALIAS + distro + "/" + hashlib.sha256(b"/usr/lib/wsl").hexdigest()
+            or container.get("Name") != "/buildx_buildkit_default"
+            or container.get("Path") != "/usr/bin/buildkitd-entrypoint"
+            or config.get("Image") != "moby/buildkit:buildx-stable-1"
+            or not isinstance(host, Mapping) or host.get("Binds") is not None):
+        return None
+    expected = [
+        {"Type": "volume", "Source": "buildx_buildkit_default_state", "Target": "/var/lib/buildkit"},
+        {"Type": "bind", "Source": alias, "Target": "/usr/lib/wsl", "ReadOnly": True},
+    ]
+    if host.get("Mounts") not in (expected, expected[::-1]):
+        return None
+    mounts = container.get("Mounts")
+    if not isinstance(mounts, list) or len(mounts) != 2 or not all(isinstance(m, Mapping) for m in mounts):
+        return None
+    if not any(m.get("Type") == "bind" and m.get("Source") == alias and m.get("RW") is False
+               and m.get("Destination") == "/usr/lib/wsl" for m in mounts):
+        return None
+    if not any(m.get("Type") == "volume" and m.get("Name") == "buildx_buildkit_default_state"
+               and m.get("Destination") == "/var/lib/buildkit" and m.get("Driver") == "local" for m in mounts):
+        return None
+    return {"name": container["Name"], "entrypoint": container["Path"], "image": config["Image"], "distro": distro}
+
+
 def _worktree_foreign_container_pin(container, alias, selected_project):
-    """Pin a labelled consumer while allowing master to be foreign to a worktree."""
+    """Pin the exact external consumer before and after the kernel probe."""
     if not isinstance(container, Mapping):
         raise BuildControlError("foreign bind consumer inspect record is missing")
     config = container.get("Config")
@@ -886,8 +917,11 @@ def _worktree_foreign_container_pin(container, alias, selected_project):
         raise BuildControlError("worktree foreign consumer has no Compose project labels")
     project = labels.get("com.docker.compose.project")
     service = labels.get("com.docker.compose.service")
+    builder = None
     if not isinstance(project, str) or not project or not isinstance(service, str) or not service:
-        raise BuildControlError("worktree foreign consumer has an incomplete Compose identity")
+        builder = _desktop_buildkit_identity(container, alias, labels)
+        if builder is None:
+            raise BuildControlError("worktree foreign consumer has an incomplete Compose identity")
     org_project = labels.get("org.fullmag.compose.project")
     if project == selected_project or org_project == selected_project:
         raise BuildControlError("selected worktree project container cannot use foreign-alias fallback")
@@ -897,6 +931,8 @@ def _worktree_foreign_container_pin(container, alias, selected_project):
     if len(mount_matches) != 1:
         raise BuildControlError("worktree foreign bind alias is missing or ambiguous")
     snapshot = {key: value for key, value in pin.items() if key != "sha256"}
+    if builder is not None:
+        snapshot["desktop_buildkit"] = builder
     snapshot.update(compose_project=project, compose_service=service,
                     org_fullmag_project=org_project,
                     source_project_id=labels.get("org.fullmag.source.project-id"),
