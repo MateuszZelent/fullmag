@@ -63,6 +63,12 @@ def publish(state, old_raw, new_raw):
 
 def bind_host_path(value, state):
     """Resolve Desktop aliases using the actual WSL bind-mount filesystem root."""
+    if isinstance(value, str) and value.startswith("\\\\"):
+        from docker_linux_host_readmission import _local_wsl_unc
+        try:
+            return Path(_local_wsl_unc(value))
+        except (OSError, ValueError, RuntimeError) as error:
+            raise BuildControlError("Unverified WSL share during device reattestation") from error
     match = re.fullmatch(r"/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/([A-Za-z0-9][A-Za-z0-9._-]*)/([0-9a-f]{64})", value)
     if match is None:
         return Path(value)

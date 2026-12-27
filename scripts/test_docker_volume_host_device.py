@@ -118,6 +118,16 @@ class HostDeviceTests(unittest.TestCase):
                 recovery.bind_host_path(alias, state)
         self.assertEqual(recovery.bind_host_path("/foreign/state", state), Path("/foreign/state"))
 
+    def test_wsl_share_must_resolve_before_host_device_overlap_comparison(self):
+        state = Path("/owned/state")
+        alias = r"\\wsl.localhost\Ubuntu2\owned\state"
+        with patch("docker_linux_host_readmission._local_wsl_unc", return_value=str(state)) as qualify:
+            self.assertEqual(recovery.bind_host_path(alias, state), state)
+            qualify.assert_called_once_with(alias)
+            qualify.side_effect = ValueError("unverified distribution")
+            with self.assertRaisesRegex(BuildControlError, "WSL share"):
+                recovery.bind_host_path(alias, state)
+
     def test_command_rejects_running_foreign_and_changed_groups_before_write(self):
         from contextlib import nullcontext
         from types import SimpleNamespace
