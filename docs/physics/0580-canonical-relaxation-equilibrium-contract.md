@@ -508,6 +508,16 @@ precision.
 
 ### 3.2 FEM
 
+Wariant FEM CPU `lagrange_consistent` opisuje [nota 0700](0700-frequency-domain-linearized-llg.md).
+Rozwiązujemy równanie równowagi metodą Newtona w płaszczyznach stycznych.
+Mnożnik obliczany w punktach kwadratury pozostaje stały w macierzy jednej iteracji.
+Po aktualizacji i normalizacji kierunków w węzłach przeliczamy potencjał i mnożnik.
+Maksymalną wartość momentu w A/m wyznaczamy z rozwiązania układu
+z pełną masą styczną. Etap RF ponownie weryfikuje warunek 0,003 A/m.
+Stosowanie reguły Armijo lub zatrzymania na podstawie energii dotyczy innych metod.
+Wznowienie przez krok integratora czasowego i przekazanie do solvera modalnego
+pozostają niedostępne dla tego wariantu.
+
 FEM uses the realized magnetic-domain integration weights and material fields.
 CPU/MFEM and GPU/CUDA share the physical contract but own separate runtime
 realizations.

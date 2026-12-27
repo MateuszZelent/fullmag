@@ -470,7 +470,7 @@ Wybór `study.fem_geometry_order()` dla geometrii CAD i `mesh.quadratic_geometry
 |---|---|
 | FDM CPU | Nie dotyczy siatki kartezjańskiej. |
 | FDM GPU | Nie dotyczy siatki kartezjańskiej. |
-| FEM CPU | Projekt do weryfikacji. Pole magnetyczne P1 lub Bernsteina P2 w standardowym runtime, wspólne powietrze. Osobny operator modalny ma magnetyzację P1 i potencjał P1 lub P2. |
+| FEM CPU | Projekt do weryfikacji. Pole magnetyczne P1 lub domyślnie Bernsteina P2, wspólne powietrze. Opcja `lagrange_consistent` z [noty 0700](0700-frequency-domain-linearized-llg.md) używa tej samej numeracji V+E, lecz zapisuje kierunki w węzłach na rzeczywistym obrazie elementu. Dla tej opcji obowiązuje pełna macierz masy. Znak sumy wiersza nie określa aktywności magnetycznej. Osobny operator modalny ma magnetyzację P1 i potencjał P1 lub P2. |
 | FEM GPU | Brak kwalifikacji geometrii zakrzywionej. Bez automatycznej zmiany urządzenia. |
 
 Test analityczny wykorzystuje mapę $F(\xi,\eta',\zeta)=(\xi(1+a\eta'),\eta',\zeta)$ w metrach, gdzie $a=0{,}8$ i współrzędne odniesienia są bezwymiarowe. Objętość w jednostkach $\mathrm{m^3}$ wynosi $(4+a)/24=1/5$. Pierwszy moment w kierunku $x$ wynosi $(1/24+a/60+a^2/360)\,\mathrm{m^4}$. Dla potencjału $u=x\,\mathrm{A/m}$ i $\mathbf M=(1,0,0)\,\mathrm{A/m}$ w komórce magnetycznej oczekujemy $H_x=-1\,\mathrm{A/m}$ i $u^\top b=0{,}2\,\mathrm{A^2 m}$. Kontrolujemy oba rzędy pola, tę samą geometrię przy przeciwnych numeracjach lokalnych, zgodność transferu i kwadratury, zmianę macierzy po przesunięciu punktu, warunek $A\succeq D$ na próbach oraz nieobecność oszacowania dla zmiennego Robina. Osobnej próby wymaga zbieżność pola i odpowiedzi wymuszonej względem kwadratury i rozmiaru siatki.

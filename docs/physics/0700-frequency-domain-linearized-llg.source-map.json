@@ -496,6 +496,97 @@
         "rf-mixed-assembly",
         "q2t-project"
       ]
+    },
+    {
+      "id": "eq-rf-lagrange-equilibrium",
+      "symbols": [
+        "q2lc0",
+        "q2lc1",
+        "q2lc2",
+        "q2lc3",
+        "q2lc4",
+        "q2lc5",
+        "q2lc6",
+        "q2lc7",
+        "q2lc8",
+        "q2lc9",
+        "q2lc10",
+        "q2lc11",
+        "q2lc12",
+        "q2lc13",
+        "q2lc14"
+      ],
+      "sources": [
+        "rf-lagrange-native",
+        "rf-fp32"
+      ]
+    },
+    {
+      "id": "eq-rf-lagrange-multiplier",
+      "symbols": [
+        "q2lc0",
+        "q2lc1",
+        "q2lc2",
+        "q2lc3",
+        "q2lc4",
+        "q2lc5",
+        "q2lc6",
+        "q2lc7",
+        "q2lc8",
+        "q2lc9",
+        "q2lc10",
+        "q2lc11",
+        "q2lc12",
+        "q2lc13",
+        "q2lc14",
+        "q2lc15",
+        "q2lc16",
+        "q2lc17",
+        "q2lc18",
+        "q2lc19"
+      ],
+      "sources": [
+        "rf-lagrange-native",
+        "rf-fp32"
+      ]
+    },
+    {
+      "id": "eq-rf-lagrange-driven",
+      "symbols": [
+        "q2lc0",
+        "q2lc1",
+        "q2lc2",
+        "q2lc3",
+        "q2lc4",
+        "q2lc5",
+        "q2lc6",
+        "q2lc7",
+        "q2lc8",
+        "q2lc9",
+        "q2lc10",
+        "q2lc11",
+        "q2lc12",
+        "q2lc13",
+        "q2lc14",
+        "q2lc15",
+        "q2lc16",
+        "q2lc17",
+        "q2lc18",
+        "q2lc19",
+        "q2lc20",
+        "q2lc21",
+        "q2lc22",
+        "q2lc23",
+        "q2lc24",
+        "q2lc25",
+        "q2lc26",
+        "q2lc27",
+        "q2lc28"
+      ],
+      "sources": [
+        "rf-lagrange-native",
+        "rf-fp32"
+      ]
     }
   ],
   "symbols": [
@@ -1260,6 +1351,180 @@
       "latex": "r",
       "meaning": "Silna reszta operatora na płaszczyznach stycznych",
       "si_unit": "\\mathrm{s^{-1}}"
+    },
+    {
+      "id": "q2lc0",
+      "latex": "$m_h$",
+      "meaning": "Interpolant magnetyzacji zredukowanej",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc1",
+      "latex": "$N_i$",
+      "meaning": "Funkcja Lagrange'a na magnesie",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc2",
+      "latex": "$m_i$",
+      "meaning": "Wartość w węźle",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc3",
+      "latex": "$h$",
+      "meaning": "Pole zredukowane",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc4",
+      "latex": "$B_0$",
+      "meaning": "Indukcja zewnętrzna w próżni",
+      "si_unit": "$\\mathrm{T}$"
+    },
+    {
+      "id": "q2lc5",
+      "latex": "$\\mu_0$",
+      "meaning": "Przenikalność próżni",
+      "si_unit": "$\\mathrm{H/m}$"
+    },
+    {
+      "id": "q2lc6",
+      "latex": "$M_s$",
+      "meaning": "Magnetyzacja nasycenia",
+      "si_unit": "$\\mathrm{A/m}$"
+    },
+    {
+      "id": "q2lc7",
+      "latex": "$d$",
+      "meaning": "Długość wymiany",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "q2lc8",
+      "latex": "$A$",
+      "meaning": "Sztywność wymiany",
+      "si_unit": "$\\mathrm{J/m}$"
+    },
+    {
+      "id": "q2lc9",
+      "latex": "$K$",
+      "meaning": "Sztywność potencjału",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "q2lc10",
+      "latex": "$\\psi_k$",
+      "meaning": "Funkcja kształtu potencjału",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc11",
+      "latex": "$G$",
+      "meaning": "Sprzężenie potencjału i magnetyzacji",
+      "si_unit": "$\\mathrm{m^2}$"
+    },
+    {
+      "id": "q2lc12",
+      "latex": "$\\Omega_m$",
+      "meaning": "Obszar magnetyczny",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc13",
+      "latex": "$\\Omega$",
+      "meaning": "Cała domena",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc14",
+      "latex": "$p$",
+      "meaning": "Potencjał statyczny przez nasycenie",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "q2lc15",
+      "latex": "$\\lambda_q$",
+      "meaning": "Mnożnik w punkcie kwadratury",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc16",
+      "latex": "$S$",
+      "meaning": "Sztywność i całka z mnożnikiem",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc17",
+      "latex": "$b_i$",
+      "meaning": "Wymuszenie dla pola zredukowanego",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc18",
+      "latex": "$U$",
+      "meaning": "Osadzenie ramy stycznej",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc19",
+      "latex": "$r$",
+      "meaning": "Słaba reszta równowagi",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc20",
+      "latex": "$D$",
+      "meaning": "Macierz żyroskopii i tłumienia",
+      "si_unit": "$\\mathrm{m^3}$"
+    },
+    {
+      "id": "q2lc21",
+      "latex": "$\\alpha$",
+      "meaning": "Tłumienie Gilberta",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc22",
+      "latex": "$I$",
+      "meaning": "Macierz jednostkowa",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc23",
+      "latex": "$\\omega$",
+      "meaning": "Częstość kołowa",
+      "si_unit": "$\\mathrm{rad/s}$"
+    },
+    {
+      "id": "q2lc24",
+      "latex": "$\\gamma_B$",
+      "meaning": "Współczynnik żyromagnetyczny dla indukcji",
+      "si_unit": "$\\mathrm{rad/(T\\,s)}$"
+    },
+    {
+      "id": "q2lc25",
+      "latex": "$u$",
+      "meaning": "Współrzędne styczne amplitudy",
+      "si_unit": "$1$"
+    },
+    {
+      "id": "q2lc26",
+      "latex": "$\\delta p$",
+      "meaning": "Zredukowany potencjał RF",
+      "si_unit": "$\\mathrm m$"
+    },
+    {
+      "id": "q2lc27",
+      "latex": "$B_{\\rm rf}$",
+      "meaning": "Wymuszenie RF",
+      "si_unit": "$\\mathrm T$"
+    },
+    {
+      "id": "q2lc28",
+      "latex": "$\\delta m$",
+      "meaning": "Zespolona odpowiedź magnetyzacji",
+      "si_unit": "$1$"
     }
   ],
   "sources": [
@@ -1728,6 +1993,13 @@
       "symbol": "validate_preconditioner_workspace",
       "responsibility": "Zgodność limitu pamięci z wyborem korekcji",
       "backend": "FEM CPU"
+    },
+    {
+      "id": "rf-lagrange-native",
+      "path": "backends/fem/cpu/lagrange_p2/lagrange_p2.cpp",
+      "symbol": "solve",
+      "responsibility": "Nodalna równowaga i sprzężona odpowiedź harmoniczna",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {
@@ -1771,6 +2043,36 @@
         "meaning": "Maximum additional memory for the coupled correction. The default is 5 GiB.",
         "backend_support": "FEM CPU double with P2 on mapped tetrahedra.",
         "problem_ir": "`study.solver_policy.preconditioner_workspace_bytes`"
+      },
+      {
+        "python": "study.fem_p2_formulation",
+        "type": "str",
+        "default": "\"bernstein_lumped\"",
+        "si_unit": "$1$",
+        "validation": "bernstein_lumped or lagrange_consistent with order 2",
+        "meaning": "Normalization and mass formulation",
+        "backend_support": "FEM CPU double",
+        "problem_ir": "backend_policy.discretization_hints.fem.p2_formulation"
+      },
+      {
+        "python": "study.stages.add_relax.algorithm",
+        "type": "str",
+        "default": "llg_overdamped",
+        "si_unit": "$1$",
+        "validation": "tangent_newton for lagrange_consistent",
+        "meaning": "Static equilibrium iteration",
+        "backend_support": "FEM CPU double for tangent_newton",
+        "problem_ir": "study.algorithm"
+      },
+      {
+        "python": "study.stages.add_frequency_response.solver_method",
+        "type": "str | None",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "lagrange_direct_fp32 for lagrange_consistent",
+        "meaning": "Driven solution method",
+        "backend_support": "FEM CPU double for lagrange_direct_fp32",
+        "problem_ir": "study.solver_policy.method"
       }
     ]
   }
