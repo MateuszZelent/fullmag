@@ -1,5 +1,5 @@
 {
-  "source_commit": "3e016c3194a12e24af3a3843e309ba5eea443e7e",
+  "source_commit": "ffe11edbfbdff3271e1a201092e35a15c0f51bae",
   "base_commit": "98ed693ee3c8c8386840262574330ec46e007b19",
   "historical_map_commit": "63a6e201ceef94d136b14bcde331691c1bfe5803",
   "sources": [
@@ -8,630 +8,630 @@
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "class StudyCouplingsHandle",
       "line": 9374,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/world.py#L9374"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/world.py#L9374"
     },
     {
       "id": "A2",
       "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
       "symbol": "interlayer_exchange",
       "line": 186,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/model/couplings.py#L186"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/model/couplings.py#L186"
     },
     {
       "id": "A3",
       "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
       "symbol": "_normalize_surface_selector",
       "line": 480,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/model/couplings.py#L480"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/model/couplings.py#L480"
     },
     {
       "id": "A4",
       "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
       "symbol": "class InterlayerExchangeCoupling",
       "line": 367,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/model/couplings.py#L367"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/model/couplings.py#L367"
     },
     {
       "id": "A5",
       "path": "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/couplings_boundaries.py",
       "symbol": "_emit_coupling_statements",
       "line": 215,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/runtime/script_builder/domains/couplings_boundaries.py#L215"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/runtime/script_builder/domains/couplings_boundaries.py#L215"
     },
     {
       "id": "A6",
       "path": "packages/fullmag-py/src/fullmag/model/problem.py",
       "symbol": "class Problem",
       "line": 3241,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/model/problem.py#L3241"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/model/problem.py#L3241"
     },
     {
       "id": "A7",
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "add_hysteresis_sweep",
       "line": 8476,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/world.py#L8476"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/world.py#L8476"
     },
     {
       "id": "I1",
       "path": "crates/fullmag-ir/src/model.rs",
       "symbol": "CouplingIR",
       "line": 749,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-ir/src/model.rs#L749"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-ir/src/model.rs#L749"
     },
     {
       "id": "I2",
       "path": "crates/fullmag-ir/src/model.rs",
       "symbol": "CouplingParametersIR",
       "line": 868,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-ir/src/model.rs#L868"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-ir/src/model.rs#L868"
     },
     {
       "id": "I3",
       "path": "crates/fullmag-ir/src/mtj.rs",
       "symbol": "ResolvedFdmInterlayerCouplingIR",
       "line": 655,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-ir/src/mtj.rs#L655"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-ir/src/mtj.rs#L655"
     },
     {
       "id": "I4",
       "path": "crates/fullmag-ir/src/mtj.rs",
       "symbol": "ResolvedFemInterlayerCouplingIR",
       "line": 696,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-ir/src/mtj.rs#L696"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-ir/src/mtj.rs#L696"
     },
     {
       "id": "I5",
       "path": "crates/fullmag-ir/src/lib.rs",
       "symbol": "validate_region_owned_semantics",
       "line": 1966,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-ir/src/lib.rs#L1966"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-ir/src/lib.rs#L1966"
     },
     {
       "id": "I6",
       "path": "crates/fullmag-ir/src/lib.rs",
       "symbol": "validate_coupling_endpoint",
       "line": 3491,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-ir/src/lib.rs#L3491"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-ir/src/lib.rs#L3491"
     },
     {
       "id": "P1",
       "path": "crates/fullmag-plan/src/validate.rs",
       "symbol": "region_coupling_is_executable_for_backend",
       "line": 383,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/validate.rs#L383"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/validate.rs#L383"
     },
     {
       "id": "P2",
       "path": "crates/fullmag-plan/src/mtj.rs",
       "symbol": "validate_mtj_problem_legality",
       "line": 756,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/mtj.rs#L756"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/mtj.rs#L756"
     },
     {
       "id": "P3",
       "path": "crates/fullmag-plan/src/mtj.rs",
       "symbol": "resolve_z_facing_pair_cells",
       "line": 1855,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/mtj.rs#L1855"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/mtj.rs#L1855"
     },
     {
       "id": "P4",
       "path": "crates/fullmag-plan/src/mtj.rs",
       "symbol": "resolve_fdm_multilayer_mtj_interfaces",
       "line": 1984,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/mtj.rs#L1984"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/mtj.rs#L1984"
     },
     {
       "id": "P5",
       "path": "crates/fullmag-plan/src/mtj.rs",
       "symbol": "resolve_v3_pair_interface",
       "line": 568,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/mtj.rs#L568"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/mtj.rs#L568"
     },
     {
       "id": "P6",
       "path": "crates/fullmag-plan/src/mtj.rs",
       "symbol": "resolve_fem_mtj_interfaces",
       "line": 3220,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/mtj.rs#L3220"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/mtj.rs#L3220"
     },
     {
       "id": "P7",
       "path": "crates/fullmag-plan/src/bdmm.rs",
       "symbol": "flatten_stack",
       "line": 145,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/bdmm.rs#L145"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/bdmm.rs#L145"
     },
     {
       "id": "P8",
       "path": "crates/fullmag-plan/src/fdm.rs",
       "symbol": "plan_fdm_multilayer",
       "line": 5789,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/fdm.rs#L5789"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/fdm.rs#L5789"
     },
     {
       "id": "G1",
       "path": "packages/fullmag-py/src/fullmag/model/problem.py",
       "symbol": "compute_coaxial_spacer_metadata",
       "line": 962,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/model/problem.py#L962"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/model/problem.py#L962"
     },
     {
       "id": "G2",
       "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
       "symbol": "_resolve_coaxial_swept_frustum_stack",
       "line": 3115,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L3115"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L3115"
     },
     {
       "id": "G3",
       "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py",
       "symbol": "class SpacerRegionV3",
       "line": 2493,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L2493"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/meshing/_gmsh_types.py#L2493"
     },
     {
       "id": "G4",
       "path": "crates/fullmag-ir/src/mixed_certificate_v3.rs",
       "symbol": "interface_marker_by_name",
       "line": 776,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-ir/src/mixed_certificate_v3.rs#L776"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-ir/src/mixed_certificate_v3.rs#L776"
     },
     {
       "id": "G5",
       "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py",
       "symbol": "generate_swept_frustum_stack_mesh",
       "line": 8867,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py#L8867"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py#L8867"
     },
     {
       "id": "G6",
       "path": "packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py",
       "symbol": "_configure_coaxial_cone_study",
       "line": 38,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py#L38"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py#L38"
     },
     {
       "id": "F1",
       "path": "crates/fullmag-engine/src/multilayer_mtj.rs",
       "symbol": "visit_mtj_interfaces",
       "line": 132,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-engine/src/multilayer_mtj.rs#L132"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-engine/src/multilayer_mtj.rs#L132"
     },
     {
       "id": "F2",
       "path": "backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu",
       "symbol": "multilayer_mtj_iec_field_kernel",
       "line": 35,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu#L35"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu#L35"
     },
     {
       "id": "F3",
       "path": "backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu",
       "symbol": "multilayer_mtj_iec_energy_partials_kernel",
       "line": 107,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu#L107"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu#L107"
     },
     {
       "id": "F4",
       "path": "crates/fullmag-plan/src/spin_transport.rs",
       "symbol": "resolve_fdm_multilayer_tier2_spin_transport",
       "line": 2618,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/spin_transport.rs#L2618"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/spin_transport.rs#L2618"
     },
     {
       "id": "F5",
       "path": "crates/fullmag-runner/src/fdm/gpu/cuda/native.rs",
       "symbol": "create_multilayer_v2",
       "line": 1802,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/src/fdm/gpu/cuda/native.rs#L1802"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/src/fdm/gpu/cuda/native.rs#L1802"
     },
     {
       "id": "F6",
       "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",
       "symbol": "accumulate_multilayer_mtj_for_contexts_with_vcma",
       "line": 3730,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs#L3730"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs#L3730"
     },
     {
       "id": "M1",
       "path": "backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp",
       "symbol": "configure_interlayer_exchange",
       "line": 82,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp#L82"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp#L82"
     },
     {
       "id": "M2",
       "path": "backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp",
       "symbol": "compute_interlayer_exchange_field",
       "line": 244,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp#L244"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp#L244"
     },
     {
       "id": "M3",
       "path": "backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu",
       "symbol": "iec_field_csr_gather_kernel",
       "line": 193,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu#L193"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu#L193"
     },
     {
       "id": "M4",
       "path": "backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu",
       "symbol": "iec_energy_blocks_kernel",
       "line": 283,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu#L283"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu#L283"
     },
     {
       "id": "M5",
       "path": "crates/fullmag-runner/src/native_fem/mtj_interfaces.rs",
       "symbol": "session_key_signature",
       "line": 784,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/src/native_fem/mtj_interfaces.rs#L784"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/src/native_fem/mtj_interfaces.rs#L784"
     },
     {
       "id": "M6",
       "path": "crates/fullmag-plan/src/mtj.rs",
       "symbol": "build_fem_mtj_dg0_material_fields",
       "line": 3115,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/mtj.rs#L3115"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/mtj.rs#L3115"
     },
     {
       "id": "T1",
       "path": "crates/fullmag-plan/src/tests.rs",
       "symbol": "rkky_unsupported_blocks_runtime_plan",
       "line": 4464,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/tests.rs#L4464"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/tests.rs#L4464"
     },
     {
       "id": "T2",
       "path": "packages/fullmag-py/tests/test_api.py",
       "symbol": "test_two_object_couplings_example_uses_explicit_exchange_and_rkky",
       "line": 4011,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/tests/test_api.py#L4011"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/tests/test_api.py#L4011"
     },
     {
       "id": "T3",
       "path": "crates/fullmag-engine/src/multilayer_mtj.rs",
       "symbol": "mtj_multilayer_energy_gradient",
       "line": 378,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-engine/src/multilayer_mtj.rs#L378"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-engine/src/multilayer_mtj.rs#L378"
     },
     {
       "id": "T4",
       "path": "crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs",
       "symbol": "benchmark_b1_saf_spin_flop_hysteresis_cpu",
       "line": 375,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs#L375"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs#L375"
     },
     {
       "id": "T5",
       "path": "crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs",
       "symbol": "fem_b1_saf_v3_hysteresis_matches_fdm_multilayer_within_2_percent",
       "line": 933,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs#L933"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs#L933"
     },
     {
       "id": "T6",
       "path": "backends/fem/tests/fem_mtj_interfaces_variational_fd_test.cpp",
       "symbol": "main",
       "line": 1574,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/tests/fem_mtj_interfaces_variational_fd_test.cpp#L1574"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/tests/fem_mtj_interfaces_variational_fd_test.cpp#L1574"
     },
     {
       "id": "T7",
       "path": "backends/fem/tests/fem_eigen_mtj_analytical_test.cpp",
       "symbol": "add_rkky",
       "line": 763,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/tests/fem_eigen_mtj_analytical_test.cpp#L763"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/tests/fem_eigen_mtj_analytical_test.cpp#L763"
     },
     {
       "id": "T8",
       "path": "crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs",
       "symbol": "cuda_heun_heterogeneous_dz_no_demag_matches_cpu_reference_with_combined_mtj_terms",
       "line": 649,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs#L649"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs#L649"
     },
     {
       "id": "T9",
       "path": "crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs",
       "symbol": "cuda_fem_b1_saf_rk4_and_pgbb_match_cpu_within_1e_8_with_zero_warm_transfers",
       "line": 1304,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs#L1304"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs#L1304"
     },
     {
       "id": "T10",
       "path": "packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py",
       "symbol": "test_coaxial_cone_save_or_load_and_v3_certificate",
       "line": 341,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py#L341"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/tests/test_mtj_m21_public_script_e2e.py#L341"
     },
     {
       "id": "T11",
       "path": "packages/fullmag-py/tests/test_mtj_api.py",
       "symbol": "test_b1_study_lowering_emits_additive_mtj_ir_and_legacy_ir_stays_clean",
       "line": 198,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/tests/test_mtj_api.py#L198"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/tests/test_mtj_api.py#L198"
     },
     {
       "id": "T12",
       "path": "scripts/run_mtj_qualification.py",
       "symbol": "_write_receipt",
       "line": 450,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/scripts/run_mtj_qualification.py#L450"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/scripts/run_mtj_qualification.py#L450"
     },
     {
       "id": "T13",
       "path": "crates/fullmag-plan/src/mtj.rs",
       "symbol": "mtj_m21_fem_admits_v3_tapered_spacer_stack_and_resolves_interfaces",
       "line": 5541,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/mtj.rs#L5541"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/mtj.rs#L5541"
     },
     {
       "id": "A-CANT",
       "path": "crates/fullmag-engine/src/multilayer_mtj.rs",
       "symbol": "fn mtj_multilayer_energy_gradient_adjacent_to_iec_cancellation(",
       "line": 340,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-engine/src/multilayer_mtj.rs#L340"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-engine/src/multilayer_mtj.rs#L340"
     },
     {
       "id": "C04-BOX",
       "path": "docs/validation/rkky/check_cli_box.py",
       "symbol": "def run(example, lane):",
       "line": 16,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/docs/validation/rkky/check_cli_box.py#L16"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/docs/validation/rkky/check_cli_box.py#L16"
     },
     {
       "id": "C04-LIMIT",
       "path": "docs/validation/rkky/c04/assess.py",
       "symbol": "def continuum_optic(",
       "line": 453,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/docs/validation/rkky/c04/assess.py#L453"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/docs/validation/rkky/c04/assess.py#L453"
     },
     {
       "id": "SAMPLE-FEM",
       "path": "crates/fullmag-runner/src/fem/relax/snapshots.rs",
       "symbol": "pub(crate) fn energy_snapshot(",
       "line": 43,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/src/fem/relax/snapshots.rs#L43"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/src/fem/relax/snapshots.rs#L43"
     },
     {
       "id": "B01",
       "path": "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py",
       "symbol": "def _box_spacer_stack_auto_sweep(",
       "line": 2989,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L2989"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py#L2989"
     },
     {
       "id": "B02",
       "path": "crates/fullmag-plan/src/iec_spacer.rs",
       "symbol": "pub(super) fn resolve(",
       "line": 160,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/iec_spacer.rs#L160"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/iec_spacer.rs#L160"
     },
     {
       "id": "B03",
       "path": "crates/fullmag-runner/src/artifacts.rs",
       "symbol": "fn plan_iec_tables(",
       "line": 192,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/src/artifacts.rs#L192"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/src/artifacts.rs#L192"
     },
     {
       "id": "C01-PY",
       "path": "packages/fullmag-py/src/fullmag/model/iec_table.py",
       "symbol": "def snapshot_iec_table(",
       "line": 25,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/model/iec_table.py#L25"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/model/iec_table.py#L25"
     },
     {
       "id": "C01-IR",
       "path": "crates/fullmag-ir/src/iec_table.rs",
       "symbol": "pub fn uncertainty_bounds(",
       "line": 225,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-ir/src/iec_table.rs#L225"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-ir/src/iec_table.rs#L225"
     },
     {
       "id": "C02",
       "path": "crates/fullmag-plan/src/iec_spacer.rs",
       "symbol": "pub(super) fn coefficients(",
       "line": 107,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/iec_spacer.rs#L107"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/iec_spacer.rs#L107"
     },
     {
       "id": "C03-PY",
       "path": "packages/fullmag-py/src/fullmag/model/iec_table.py",
       "symbol": "def snapshot_thickness_map(",
       "line": 65,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/packages/fullmag-py/src/fullmag/model/iec_table.py#L65"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/packages/fullmag-py/src/fullmag/model/iec_table.py#L65"
     },
     {
       "id": "C03-IR",
       "path": "crates/fullmag-ir/src/iec_map.rs",
       "symbol": "pub struct IecThicknessMapIR",
       "line": 7,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-ir/src/iec_map.rs#L7"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-ir/src/iec_map.rs#L7"
     },
     {
       "id": "C03-PLAN",
       "path": "crates/fullmag-plan/src/iec_spatial.rs",
       "symbol": "pub(super) fn resolve_spatial(",
       "line": 127,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/iec_spatial.rs#L127"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/iec_spatial.rs#L127"
     },
     {
       "id": "C03-FDM",
       "path": "crates/fullmag-plan/src/iec_spatial.rs",
       "symbol": "fn constant_overlap(",
       "line": 68,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-plan/src/iec_spatial.rs#L68"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-plan/src/iec_spatial.rs#L68"
     },
     {
       "id": "C03-CLI",
       "path": "docs/validation/rkky/check_cli_c03.py",
       "symbol": "def check_provenance(",
       "line": 58,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/docs/validation/rkky/check_cli_c03.py#L58"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/docs/validation/rkky/check_cli_c03.py#L58"
     },
     {
       "id": "C04-STAT",
       "path": "crates/fullmag-runner/tests/rkky_ab/material.rs",
       "symbol": "fn relax(&self,",
       "line": 120,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/tests/rkky_ab/material.rs#L120"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/tests/rkky_ab/material.rs#L120"
     },
     {
       "id": "C04-HISTORY",
       "path": "crates/fullmag-runner/tests/rkky_ab/material_predictor.rs",
       "symbol": "fn predict(&self,",
       "line": 124,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/tests/rkky_ab/material_predictor.rs#L124"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/tests/rkky_ab/material_predictor.rs#L124"
     },
     {
       "id": "C04-LLG",
       "path": "crates/fullmag-runner/tests/rkky_ab/material.rs",
       "symbol": "fn mode(&self,",
       "line": 181,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/tests/rkky_ab/material.rs#L181"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/tests/rkky_ab/material.rs#L181"
     },
     {
       "id": "C04-REF",
       "path": "crates/fullmag-runner/tests/rkky_ab/material.rs",
       "symbol": "fn depth_mode(",
       "line": 363,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/tests/rkky_ab/material.rs#L363"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/tests/rkky_ab/material.rs#L363"
     },
     {
       "id": "C04-BLOCK",
       "path": "docs/validation/rkky/c04/calibration.py",
       "symbol": "def split(",
       "line": 82,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/docs/validation/rkky/c04/calibration.py#L82"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/docs/validation/rkky/c04/calibration.py#L82"
     },
     {
       "id": "C04-HESSIAN",
       "path": "docs/validation/rkky/c04/assess.py",
       "symbol": "def static_balance(",
       "line": 401,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/docs/validation/rkky/c04/assess.py#L401"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/docs/validation/rkky/c04/assess.py#L401"
     },
     {
       "id": "C04-GATES",
       "path": "docs/validation/rkky/c04/assess.py",
       "symbol": "def score(",
       "line": 517,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/docs/validation/rkky/c04/assess.py#L517"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/docs/validation/rkky/c04/assess.py#L517"
     },
     {
       "id": "C04-TEST",
       "path": "scripts/run_rkky_qualification.py",
       "symbol": "def single_target_summary(",
       "line": 48,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/scripts/run_rkky_qualification.py#L48"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/scripts/run_rkky_qualification.py#L48"
     },
     {
       "id": "IEC-API",
       "path": "crates/fullmag-api/src/router_v2/handlers/model/authoring.rs",
       "symbol": "fn apply_patch_coupling_transaction(",
       "line": 5663,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-api/src/router_v2/handlers/model/authoring.rs#L5663"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-api/src/router_v2/handlers/model/authoring.rs#L5663"
     },
     {
       "id": "IEC-UI",
       "path": "apps/control-room/src/modules/inspector/inspectors/objects/physics/couplingAuthoring.ts",
       "symbol": "function buildCouplingHamiltonian(",
       "line": 13,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/apps/control-room/src/modules/inspector/inspectors/objects/physics/couplingAuthoring.ts#L13"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/apps/control-room/src/modules/inspector/inspectors/objects/physics/couplingAuthoring.ts#L13"
     },
     {
       "id": "IEC-CPU",
       "path": "crates/fullmag-runner/src/fdm/cpu/native_hpc.rs",
       "symbol": "fn execute_native_hpc_fdm_multilayer",
       "line": 5053,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/src/fdm/cpu/native_hpc.rs#L5053"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/src/fdm/cpu/native_hpc.rs#L5053"
     },
     {
       "id": "IEC-FDM",
       "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",
       "symbol": "fn interlayer_energy_density(",
       "line": 3007,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs#L3007"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs#L3007"
     },
     {
       "id": "IEC-FEM",
       "path": "crates/fullmag-runner/src/fem/iec_density.rs",
       "symbol": "struct IecDensityProjection",
       "line": 26,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/src/fem/iec_density.rs#L26"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/src/fem/iec_density.rs#L26"
     },
     {
       "id": "IEC-BB",
       "path": "backends/fem/gpu/cuda/relaxation/bb_exchange_mass.cpp",
       "symbol": "bool gpu_bb_exchange_mass_solve_and_project(",
       "line": 296,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/gpu/cuda/relaxation/bb_exchange_mass.cpp#L296"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/gpu/cuda/relaxation/bb_exchange_mass.cpp#L296"
     },
     {
       "id": "IEC-NCG",
       "path": "backends/fem/gpu/cuda/relaxation/nonlinear_cg.cpp",
       "symbol": "gpu_mtj_interfaces_signature(ctx)",
       "line": 173,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/gpu/cuda/relaxation/nonlinear_cg.cpp#L173"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/gpu/cuda/relaxation/nonlinear_cg.cpp#L173"
     },
     {
       "id": "IEC-HISTORY",
       "path": "backends/fem/cpu/mfem/interactions/mtj_interfaces_c_api.cpp",
       "symbol": "void invalidate_mtj_objective_history(",
       "line": 35,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/cpu/mfem/interactions/mtj_interfaces_c_api.cpp#L35"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/cpu/mfem/interactions/mtj_interfaces_c_api.cpp#L35"
     },
     {
       "id": "IEC-ENERGY",
       "path": "backends/fem/gpu/cuda/relaxation/direct_energy_increment.cpp",
       "symbol": "bool gpu_direct_energy_snapshot(",
       "line": 861,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/gpu/cuda/relaxation/direct_energy_increment.cpp#L861"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/gpu/cuda/relaxation/direct_energy_increment.cpp#L861"
     },
     {
       "id": "IEC-MODAL-MATCH",
       "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
       "symbol": "bool match_tri3_pair_nodes(",
       "line": 3700,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp#L3700"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp#L3700"
     },
     {
       "id": "IEC-MODAL-PAIRS",
       "path": "backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp",
       "symbol": "if (interactions_extension != nullptr && interactions_extension->iec_pair_count > 0u)",
       "line": 5984,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp#L5984"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/cpu/frequency_domain/operators/poisson_airbox_shared_domain.cpp#L5984"
     },
     {
       "id": "IEC-MODAL-LEGACY",
       "path": "backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp",
       "symbol": "ext_iec.iec_pair_count = 1u;",
       "line": 5427,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp#L5427"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp#L5427"
     },
     {
       "id": "IEC-MODAL-SURFACE",
       "path": "crates/fullmag-runner/src/fem/eigen_shared_domain.rs",
       "symbol": "iec_pairs: Vec::new(),",
       "line": 1771,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/crates/fullmag-runner/src/fem/eigen_shared_domain.rs#L1771"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/crates/fullmag-runner/src/fem/eigen_shared_domain.rs#L1771"
     },
     {
       "id": "IEC-REVIEW-MUTATIONS",
       "path": "docs/validation/rkky/c04/test_review_mutations.py",
       "symbol": "class ReviewMutations(",
       "line": 15,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/docs/validation/rkky/c04/test_review_mutations.py#L15"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/docs/validation/rkky/c04/test_review_mutations.py#L15"
     },
     {
       "id": "IEC-RECONFIG",
       "path": "backends/fem/tests/fem_mtj_interfaces_variational_fd_test.cpp",
       "symbol": "auto ncg_energies",
       "line": 1105,
-      "link": "https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/tests/fem_mtj_interfaces_variational_fd_test.cpp#L1105"
+      "link": "https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/tests/fem_mtj_interfaces_variational_fd_test.cpp#L1105"
     }
   ],
   "blobs": {
@@ -1042,7 +1042,12 @@
     },
     "docs/validation/rkky/README.md": {
       "base": "c458240559c478cb2792036d5e2ca7583038e2d3",
-      "qualified": "ffdac541fb8da31e01480cefd1ad6a1d4e416180",
+      "qualified": "64ae478ccfa4a73af1a3c22c2f6ec9a295ac3473",
+      "changed": true
+    },
+    "docs/validation/rkky/SHA256SUMS.txt": {
+      "base": "03de5707d2c021d198faa3df52eb8deea16f3cb7",
+      "qualified": "ea89fa7ab8be7660f4d870e5e6727c5f609b757f",
       "changed": true
     },
     "docs/validation/rkky/c04/assess.py": {
@@ -1055,9 +1060,19 @@
       "qualified": "04180fa51fa24c33f20d66382858d8e9ec256fb3",
       "changed": true
     },
+    "docs/validation/rkky/c04/comparison.png": {
+      "base": "34bb0518bba26012d48ced3adb622a0fe03ea77d",
+      "qualified": "c57272e645e10600057793bb4de1e0281bdf8bc8",
+      "changed": true
+    },
     "docs/validation/rkky/c04/digitize.py": {
       "base": "31db85328b0094eb41a4967e279b7fb082993510",
       "qualified": "ad555eda046f540d0c1d352cae74c779eca53901",
+      "changed": true
+    },
+    "docs/validation/rkky/c04/matrix.csv": {
+      "base": "4f89982d64c279d4f8600438a6a63cf2f5a9d6c7",
+      "qualified": "04bfd7acc40fb609f0d37c43a4ff7427b0ceb269",
       "changed": true
     },
     "docs/validation/rkky/c04/pdf_paths.py": {
@@ -1073,6 +1088,16 @@
     "docs/validation/rkky/c04/protocol.json": {
       "base": "3f61eb482af49fb25ee047508023a7333732cdb0",
       "qualified": "f5e50cd1838471a8763c7447efa557f46a70adb6",
+      "changed": true
+    },
+    "docs/validation/rkky/c04/qualification.json": {
+      "base": "8b6256ab0a9cbd805d5b346e461ff1783535bd01",
+      "qualified": "cb268d3a24d68401044cbea2e69e522c1f5410d0",
+      "changed": true
+    },
+    "docs/validation/rkky/c04/results.json": {
+      "base": "59586ae11295851b8a8d06b35cc2b2655ba70801",
+      "qualified": "8d5d7b7d01960300196d46701a41cb3007371f7c",
       "changed": true
     },
     "docs/validation/rkky/c04/test_c04.py": {
@@ -1110,6 +1135,16 @@
       "qualified": "f9586d7ddab32439b2a03202caa472c45303c36e",
       "changed": true
     },
+    "docs/validation/rkky/review-baseline.json": {
+      "base": null,
+      "qualified": "6029f65f3f16cb4c02c150ec91e5007bf9ac1302",
+      "changed": true
+    },
+    "docs/validation/rkky/review-source-map.json": {
+      "base": null,
+      "qualified": "bd693f79d05d86eb1cbc5491ba37c4f5bb92c75c",
+      "changed": true
+    },
     "packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py": {
       "base": "2b8035b7272251bbbf43f5c0505b2b3ddf0b25f0",
       "qualified": "8a3544e5de04c29d341fdb5573ba2e650feced0f",
@@ -1122,7 +1157,7 @@
     },
     "packages/fullmag-py/src/fullmag/meshing/asset_pipeline.py": {
       "base": "4aaf328629e9b5dfbfa95467f67df4e7ba9c409b",
-      "qualified": "65b565477789cb3b6546e661c5c2da813700aec2",
+      "qualified": "661720410fd45f91f50f0edff579ecca38bd955c",
       "changed": true
     },
     "packages/fullmag-py/src/fullmag/model/couplings.py": {
@@ -1140,6 +1175,11 @@
       "qualified": "c1ea4eb1b034670634b7f0fab1e7708f65b808b8",
       "changed": true
     },
+    "packages/fullmag-py/src/fullmag/runtime/dsl_schema.v1.json": {
+      "base": "d2552574970fe11ee4b7026821b7988515c6cf14",
+      "qualified": "5abd292ae7ab71e2380cd319e92dfc031d51e6e2",
+      "changed": true
+    },
     "packages/fullmag-py/src/fullmag/runtime/script_builder/domains/couplings_boundaries.py": {
       "base": "2b930a2e2720265319b919c3924eaa178baaa760",
       "qualified": "2b930a2e2720265319b919c3924eaa178baaa760",
@@ -1152,7 +1192,7 @@
     },
     "packages/fullmag-py/tests/meshing/test_swept_box_v3_certificate.py": {
       "base": null,
-      "qualified": "698317a2f34a8fae28018a83364e3ef7a64613cb",
+      "qualified": "da4ea3c74ad2164f231811c2764c7c9d20c98afb",
       "changed": true
     },
     "packages/fullmag-py/tests/test_api.py": {

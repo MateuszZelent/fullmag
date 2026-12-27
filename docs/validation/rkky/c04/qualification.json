@@ -13,27 +13,27 @@
   "cpu": "AMD Ryzen Threadripper 3960X 24-Core Processor",
   "gpu": "NVIDIA GeForce RTX 4080 SUPER, 617.42",
   "libraries": {
-    "fdm": "a7f61adf2fd5505efeef2c09bf2ef9547c160fa24740380d02957df67e41ef37",
-    "fem": "45ef9796e3a2a13c8f1192806fd74ccde19b21237235ce5fa48c84b92f1b9823"
+    "fdm": "68272fdfe7f7de1c4ed0e15025be1b9ae2fcfc2e33d9924529b7ea48403a2626",
+    "fem": "30c1877f218ef38bb2d6f92f8d7d5783a54f5d8e5efb28c2adb607821e1c7ca5"
   },
-  "mtj_m1_1_saf_b1": "6724e05469197c3e37e4dcb1fc453ddc03d43e295233130202ff66936ed3b12a",
-  "mtj_m2_1_b1_fem_saf": "d364322405117507c85be09f645b12883d688742f527825139e07829c8c8d6a8",
-  "mtj_m2_2d2_fem_demag_sweeps": "f55f16e07cf06484d772cfcd8ad476a5de023f23283d2fa2026d3a335fb3bdfa",
-  "mtj_m2_2e_fem_gpu_parity": "dcf58bb4636666359ab4fcf72b2fefe5693bb95076726e4503f1acbc9e73f3d1",
-  "mtj_m3_1c_tier2_valet_fert_fem": "0e17cba9d3b9e9d6ab7aa31bad3186149f1d11d0f21835f361fa07df1808513f",
-  "mtj_m3_1d_tier2_multilayer_fdm": "75cf337174f3afd1c6db996a65e77bb3cd9b1331d7c324912b3be388d48c2ae2",
-  "package_sha256": "ec67ca049ddc18171647e8433ebd3be357bc98477eb2b7aa51839aec41a88e9f",
-  "package_source_commit": "3e016c3194a12e24af3a3843e309ba5eea443e7e",
-  "package_source_identity_sha256": "4a831a94e1b28ed766d53a9c136a1da0fcdce50ba00ca2a95691c21a90fc6fbf",
+  "mtj_m1_1_saf_b1": "d8fa79ec9be378090f5921a639e8b248b70e903c3b8c688f3936e0a8b0d8fc41",
+  "mtj_m2_1_b1_fem_saf": "2628cf93eae164e45559a34298972e7a8dad8785fe143aa7264535af5f64d259",
+  "mtj_m2_2d2_fem_demag_sweeps": "e696b852b6d3b93913fb7cf06ed3a43425a8f937f1188eb2c1614266e653497f",
+  "mtj_m2_2e_fem_gpu_parity": "d7c286bf9f1852cef92c827b87bca7ff974e837a865ee34b9d4c5ec79efd453c",
+  "mtj_m3_1c_tier2_valet_fert_fem": "a2703d1d21038a559409f486fda7720dba174a39fd43dc3fd1af3239949ada8d",
+  "mtj_m3_1d_tier2_multilayer_fdm": "41c40031a448c0ab21bcf9dd6dae5d526064abc9d93400127221daeb73abebfc",
+  "package_sha256": "5605d310d0c612e72a5cdc5b26f3b3691f427577f3201c585b8da84139767ebb",
+  "package_source_commit": "ffe11edbfbdff3271e1a201092e35a15c0f51bae",
+  "package_source_identity_sha256": "1f00f6259e3b832146e4731ad0feef8e760d4edb8d054e9347d1be2c9805b95e",
   "passed": true,
   "project": "fullmag-worktree-rkky-verify-20261226-8b67b030bc9496bf",
   "schema": "fullmag.rkky.development.v1",
   "source": {
-    "canonical_source_snapshot_sha256": "74f3649e6bf45fc59446ac200889f1e910de4a1342775900668ebbd5ca7d3481",
+    "canonical_source_snapshot_sha256": "31e8e98544bd65156da5736ff24b221c9efc638f7cab28097f38c05cb652592c",
     "schema": "fullmag.mtj.source-identity.v1",
     "source": {
       "git_dirty": false,
-      "git_sha": "3e016c3194a12e24af3a3843e309ba5eea443e7e",
+      "git_sha": "ffe11edbfbdff3271e1a201092e35a15c0f51bae",
       "staged_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "submodule_identities": {
         "external_solvers/3": {
@@ -74,69 +74,69 @@
         }
       },
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "tree_sha": "45c74e14e1d5e48bb7ab1b2a6e43cf8aaf6d33fd",
+      "tree_sha": "b7c1b7c7fceabe626d24affb96b3c1f3594212b9",
       "untracked_manifest_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
     },
-    "source_snapshot_id": "sha256:78fbdd366bdf27b346e24e8ff338f36137a1acbe37d8f56bb682b67c6f1ad111"
+    "source_snapshot_id": "sha256:f9cf3a44340e2d7ccbdcd692b8ea79adcf59bd61e1fe6271c443e7102c9433a8"
   },
   "suite": "all",
   "tests": [
     {
-      "elapsed_s": 146.906,
+      "elapsed_s": 124.489,
       "name": "mtj planner",
       "observations": [],
       "passed": 38
     },
     {
-      "elapsed_s": 850.891,
+      "elapsed_s": 0.347,
       "name": "legacy rkky",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 263.697,
+      "elapsed_s": 0.308,
       "name": "NM/FM transport marker",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 88.17,
+      "elapsed_s": 87.421,
       "name": "IEC scene",
       "observations": [],
       "passed": 2
     },
     {
-      "elapsed_s": 89.692,
+      "elapsed_s": 89.28,
       "name": "energy gradient",
       "observations": [],
       "passed": 2
     },
     {
-      "elapsed_s": 0.497,
+      "elapsed_s": 2.464,
       "name": "IEC field scale",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 0.566,
+      "elapsed_s": 308.92,
       "name": "IEC density",
       "observations": [],
       "passed": 6
     },
     {
-      "elapsed_s": 0.525,
+      "elapsed_s": 0.632,
       "name": "IEC native guard",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 14.901,
+      "elapsed_s": 15.172,
       "name": "mtj_m1_1_saf_b1/benchmark_b1_saf_spin_flop_hysteresis_cpu",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 1.641,
+      "elapsed_s": 1.612,
       "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cpu_minima_and_saturation",
       "observations": [
         "A08 cpu: start=0.6 rad final=59.999999999 deg",
@@ -149,7 +149,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 0.549,
+      "elapsed_s": 0.502,
       "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cpu_modes",
       "observations": [
         "A11 cpu: dt=1e-13 s mode=2.7999999999997756 GHz",
@@ -160,7 +160,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 1.024,
+      "elapsed_s": 1.022,
       "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cpu_shifted_demag",
       "observations": [
         "B05 cpu: gap=0.6 nm grid=7 Hz/Ms=0.0829478776 point=0.0827046367",
@@ -171,7 +171,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 1.659,
+      "elapsed_s": 1.652,
       "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cpu_thick_limit",
       "observations": [
         "A10 cpu: dz=4 nm h=[3.222216656456852, 3.2222208305236317, 3.222216656456852, 3.2222208305236317]",
@@ -185,13 +185,13 @@
       "passed": 1
     },
     {
-      "elapsed_s": 0.313,
+      "elapsed_s": 0.323,
       "name": "mtj_m1_1_saf_b1/mtj_planner_legality_fails_closed_for_deferred_m1_1_contracts",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 1.252,
+      "elapsed_s": 1.271,
       "name": "mtj_m1_1_saf_b1/rkky_ab_cpu_numerical_qualification",
       "observations": [
         "A04 cpu fem=false: n=54 max_normalized_error=8.131516293641283e-17",
@@ -205,7 +205,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 0.528,
+      "elapsed_s": 0.503,
       "name": "mtj_m1_1_saf_b1/rkky_c03_cpu_map_qualification",
       "observations": [
         "C03 density {\"abs_error_J\":0.0,\"field\":\"eden_ex\",\"integral_J\":0.0,\"limit_J\":1e-31,\"scalar_J\":0.0,\"step\":1}",
@@ -229,7 +229,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 16.274,
+      "elapsed_s": 16.009,
       "name": "mtj_m1_1_saf_b1/rkky_c04_cpu_material_qualification",
       "observations": [
         "C04 {\"angle_receipts\":[{\"engine\":\"cpu_reference_multilayer\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":false},{\"engine\":\"cpu_reference_multilayer\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":false},{\"engine\":\"cpu_reference_multilayer\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":false},{\"engine\":\"cpu_reference_multilayer\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":false}],\"d_nm\":0.5,\"device\":\"cpu\",\"energy_J_m2\":[0.002335999999999998,1.3960973510279812e-19,-0.0022239999999999972],\"engine\":\"cpu_reference_multilayer\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"normalized\":{\"constant\":1.4444474582904269e-15,\"energy\":2.6020852139652106e-15,\"field\":9.313225746154785e-16,\"recovery\":2.6020852139652106e-15,\"torque\":8.149072527885437e-16},\"precision\":\"double\",\"recovered\":[-0.0022799999999999973,-0.000056000000000000135],\"series\":\"co2\",\"series_id\":\"co2.c04.v1.train\",\"solver\":\"fdm\",\"used_gpu\":false}",
@@ -306,7 +306,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 2.436,
+      "elapsed_s": 2.307,
       "name": "mtj_m1_1_saf_b1/rkky_c_cpu_table_qualification",
       "observations": [
         "C01 cpu fem=false: n=7 max_norm_energy=2.490276864927643e-15 field=9.913492249324918e-16 torque=8.585629984736442e-16 recovered=1.4619788669609224e-15 constant=9.89530235528946e-16",
@@ -317,25 +317,25 @@
       "passed": 1
     },
     {
-      "elapsed_s": 2.313,
+      "elapsed_s": 1.885,
       "name": "mtj_m1_1_saf_b1/cuda_mtj_tests::cuda_heun_heterogeneous_dz_no_demag_matches_cpu_reference_with_combined_mtj_terms",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 0.275,
+      "elapsed_s": 0.312,
       "name": "mtj_m1_1_saf_b1/cuda_mtj_tests::cuda_mtj_strict_residency_fails_closed_on_ineligible_plan",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 1.108,
+      "elapsed_s": 0.866,
       "name": "mtj_m1_1_saf_b1/cuda_mtj_tests::cuda_pgbb_equal_dz_with_demag_matches_cpu_reference_with_combined_mtj_terms",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 23.485,
+      "elapsed_s": 22.557,
       "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cuda_minima_and_saturation",
       "observations": [
         "A08 cuda: start=0.6 rad final=59.999999999 deg",
@@ -348,7 +348,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 1.621,
+      "elapsed_s": 1.624,
       "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cuda_modes",
       "observations": [
         "A11 cuda: dt=1e-13 s mode=2.799999999999777 GHz",
@@ -359,7 +359,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 2.402,
+      "elapsed_s": 2.54,
       "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cuda_shifted_demag",
       "observations": [
         "B05 cuda: gap=0.6 nm grid=7 Hz/Ms=0.0829478776 point=0.0827046367",
@@ -370,7 +370,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 4.669,
+      "elapsed_s": 4.654,
       "name": "mtj_m1_1_saf_b1/fdm_physics::rkky_ab_cuda_thick_limit",
       "observations": [
         "A10 cuda: dz=4 nm h=[3.22221665640484, 3.2222208311477756, 3.22221665640484, 3.2222208311477756]",
@@ -384,7 +384,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 12.568,
+      "elapsed_s": 11.838,
       "name": "mtj_m1_1_saf_b1/rkky_ab_cuda_numerical_qualification",
       "observations": [
         "A04 cuda fem=false: n=54 max_normalized_error=8.131516293641283e-17",
@@ -398,7 +398,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 1.938,
+      "elapsed_s": 1.864,
       "name": "mtj_m1_1_saf_b1/rkky_c03_cuda_map_qualification",
       "observations": [
         "C03 density {\"abs_error_J\":0.0,\"field\":\"eden_ex\",\"integral_J\":0.0,\"limit_J\":1e-31,\"scalar_J\":0.0,\"step\":1}",
@@ -422,7 +422,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 97.653,
+      "elapsed_s": 98.176,
       "name": "mtj_m1_1_saf_b1/rkky_c04_cuda_material_qualification",
       "observations": [
         "C04 {\"angle_receipts\":[{\"engine\":\"cuda_native_multilayer_convolution\",\"fallback\":false,\"gpu_execution_receipt\":{\"d2h_bytes\":576,\"d2h_transfer_count\":24,\"data_residency\":\"device_resident_with_observed_host_snapshots\",\"execution_shape\":\"cuda_native_multilayer_convolution\",\"h2d_bytes\":48,\"h2d_transfer_count\":2,\"host_snapshot_count\":2,\"layer_count\":2,\"observed_snapshot_d2h_bytes\":576,\"observed_snapshot_d2h_transfer_count\":24,\"payload_precision\":\"double\",\"scalar_bytes\":8,\"setup_h2d_bytes\":48,\"setup_h2d_transfer_count\":2,\"warm_step_d2h_bytes\":0,\"warm_step_d2h_transfer_count\":0,\"warm_step_h2d_bytes\":0,\"warm_step_h2d_transfer_count\":0},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":true},{\"engine\":\"cuda_native_multilayer_convolution\",\"fallback\":false,\"gpu_execution_receipt\":{\"d2h_bytes\":576,\"d2h_transfer_count\":24,\"data_residency\":\"device_resident_with_observed_host_snapshots\",\"execution_shape\":\"cuda_native_multilayer_convolution\",\"h2d_bytes\":48,\"h2d_transfer_count\":2,\"host_snapshot_count\":2,\"layer_count\":2,\"observed_snapshot_d2h_bytes\":576,\"observed_snapshot_d2h_transfer_count\":24,\"payload_precision\":\"double\",\"scalar_bytes\":8,\"setup_h2d_bytes\":48,\"setup_h2d_transfer_count\":2,\"warm_step_d2h_bytes\":0,\"warm_step_d2h_transfer_count\":0,\"warm_step_h2d_bytes\":0,\"warm_step_h2d_transfer_count\":0},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":true},{\"engine\":\"cuda_native_multilayer_convolution\",\"fallback\":false,\"gpu_execution_receipt\":{\"d2h_bytes\":576,\"d2h_transfer_count\":24,\"data_residency\":\"device_resident_with_observed_host_snapshots\",\"execution_shape\":\"cuda_native_multilayer_convolution\",\"h2d_bytes\":48,\"h2d_transfer_count\":2,\"host_snapshot_count\":2,\"layer_count\":2,\"observed_snapshot_d2h_bytes\":576,\"observed_snapshot_d2h_transfer_count\":24,\"payload_precision\":\"double\",\"scalar_bytes\":8,\"setup_h2d_bytes\":48,\"setup_h2d_transfer_count\":2,\"warm_step_d2h_bytes\":0,\"warm_step_d2h_transfer_count\":0,\"warm_step_h2d_bytes\":0,\"warm_step_h2d_transfer_count\":0},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":true},{\"engine\":\"cuda_native_multilayer_convolution\",\"fallback\":false,\"gpu_execution_receipt\":{\"d2h_bytes\":576,\"d2h_transfer_count\":24,\"data_residency\":\"device_resident_with_observed_host_snapshots\",\"execution_shape\":\"cuda_native_multilayer_convolution\",\"h2d_bytes\":48,\"h2d_transfer_count\":2,\"host_snapshot_count\":2,\"layer_count\":2,\"observed_snapshot_d2h_bytes\":576,\"observed_snapshot_d2h_transfer_count\":24,\"payload_precision\":\"double\",\"scalar_bytes\":8,\"setup_h2d_bytes\":48,\"setup_h2d_transfer_count\":2,\"warm_step_d2h_bytes\":0,\"warm_step_d2h_transfer_count\":0,\"warm_step_h2d_bytes\":0,\"warm_step_h2d_transfer_count\":0},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":true}],\"d_nm\":0.5,\"device\":\"gpu\",\"energy_J_m2\":[0.002335999999999998,1.3960973510279812e-19,-0.0022239999999999972],\"engine\":\"cuda_native_multilayer_convolution\",\"fallback\":false,\"gpu_execution_receipt\":{\"d2h_bytes\":576,\"d2h_transfer_count\":24,\"data_residency\":\"device_resident_with_observed_host_snapshots\",\"execution_shape\":\"cuda_native_multilayer_convolution\",\"h2d_bytes\":48,\"h2d_transfer_count\":2,\"host_snapshot_count\":2,\"layer_count\":2,\"observed_snapshot_d2h_bytes\":576,\"observed_snapshot_d2h_transfer_count\":24,\"payload_precision\":\"double\",\"scalar_bytes\":8,\"setup_h2d_bytes\":48,\"setup_h2d_transfer_count\":2,\"warm_step_d2h_bytes\":0,\"warm_step_d2h_transfer_count\":0,\"warm_step_h2d_bytes\":0,\"warm_step_h2d_transfer_count\":0},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"normalized\":{\"constant\":1.4444474582904269e-15,\"energy\":2.6020852139652106e-15,\"field\":9.313225746154785e-16,\"recovery\":2.6020852139652106e-15,\"torque\":8.149072527885437e-16},\"precision\":\"double\",\"recovered\":[-0.0022799999999999973,-0.000056000000000000135],\"series\":\"co2\",\"series_id\":\"co2.c04.v1.train\",\"solver\":\"fdm\",\"used_gpu\":true}",
@@ -499,7 +499,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 30.17,
+      "elapsed_s": 30.157,
       "name": "mtj_m1_1_saf_b1/rkky_c_cuda_table_qualification",
       "observations": [
         "C01 cuda fem=false: n=7 max_norm_energy=2.490276864927643e-15 field=9.913492249324918e-16 torque=8.585629984736442e-16 recovered=1.4619788669609224e-15 constant=9.89530235528946e-16",
@@ -510,19 +510,19 @@
       "passed": 1
     },
     {
-      "elapsed_s": 0.768,
+      "elapsed_s": 0.788,
       "name": "mtj_m2_1_b1_fem_saf/fem_b1_saf_cpu_vcma_and_fail_closed_gates",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 99.256,
+      "elapsed_s": 98.729,
       "name": "mtj_m2_1_b1_fem_saf/fem_b1_saf_v3_hysteresis_matches_fdm_multilayer_within_2_percent",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 0.837,
+      "elapsed_s": 0.853,
       "name": "mtj_m2_1_b1_fem_saf/rkky_ab_cpu_canted_minima",
       "observations": [
         "A08 FEM cpu: start=0.6 rad expected=60 deg max_err=3.079046161502674e-5 deg",
@@ -533,7 +533,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 2.587,
+      "elapsed_s": 2.827,
       "name": "mtj_m2_1_b1_fem_saf/rkky_ab_cpu_numerical_qualification",
       "observations": [
         "A04 cpu fem=true: n=54 max_normalized_error=4.3368086899420177e-16",
@@ -551,7 +551,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 0.914,
+      "elapsed_s": 1.007,
       "name": "mtj_m2_1_b1_fem_saf/rkky_c03_cpu_map_qualification",
       "observations": [
         "C03 density {\"abs_error_J\":0.0,\"field\":\"eden_ex\",\"integral_J\":-2.5103971583628187e-35,\"limit_J\":1e-31,\"scalar_J\":-2.5103971583628187e-35,\"step\":1}",
@@ -575,7 +575,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 59.695,
+      "elapsed_s": 61.479,
       "name": "mtj_m2_1_b1_fem_saf/rkky_c04_cpu_material_qualification",
       "observations": [
         "C04 {\"angle_receipts\":[{\"engine\":\"fem_cpu_native\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":false},{\"engine\":\"fem_cpu_native\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":false},{\"engine\":\"fem_cpu_native\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":false},{\"engine\":\"fem_cpu_native\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":false}],\"d_nm\":0.5,\"device\":\"cpu\",\"energy_J_m2\":[0.0023359999999999965,1.3960973510279814e-19,-0.0022239999999999994],\"engine\":\"fem_cpu_native\",\"fallback\":false,\"gpu_execution_receipt\":null,\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"normalized\":{\"constant\":1.0477378964424134e-15,\"energy\":3.469446951953614e-15,\"field\":3.4924596548080445e-16,\"recovery\":1.734723475976807e-15,\"torque\":6.984919309616089e-16},\"precision\":\"double\",\"recovered\":[-0.002279999999999998,-0.0000559999999999984],\"series\":\"co2\",\"series_id\":\"co2.c04.v1.train\",\"solver\":\"fem\",\"used_gpu\":false}",
@@ -652,7 +652,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 5.515,
+      "elapsed_s": 5.62,
       "name": "mtj_m2_1_b1_fem_saf/rkky_c_cpu_table_qualification",
       "observations": [
         "C01 cpu fem=true: n=7 max_norm_energy=2.5004412602946946e-15 field=1.5679688658565283e-15 torque=8.603819878771901e-16 recovered=1.4653669987499396e-15 constant=9.913492249324918e-16",
@@ -663,13 +663,13 @@
       "passed": 1
     },
     {
-      "elapsed_s": 4.752,
+      "elapsed_s": 5.077,
       "name": "mtj_m2_1_b1_fem_saf/cuda_fem_b1_tests::cuda_fem_b1_saf_rk4_and_pgbb_match_cpu_within_1e_8_with_zero_warm_transfers",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 1.159,
+      "elapsed_s": 1.306,
       "name": "mtj_m2_1_b1_fem_saf/rkky_ab_cuda_canted_minima",
       "observations": [
         "A08 FEM gpu: start=0.6 rad expected=60 deg max_err=3.079046138765307e-5 deg",
@@ -680,7 +680,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 12.594,
+      "elapsed_s": 12.537,
       "name": "mtj_m2_1_b1_fem_saf/rkky_ab_cuda_numerical_qualification",
       "observations": [
         "A04 gpu fem=true: n=54 max_normalized_error=1.7618285302889447e-16",
@@ -698,7 +698,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 1.882,
+      "elapsed_s": 1.975,
       "name": "mtj_m2_1_b1_fem_saf/rkky_c03_cuda_map_qualification",
       "observations": [
         "C03 density {\"abs_error_J\":0.0,\"field\":\"eden_ex\",\"integral_J\":0.0,\"limit_J\":1e-31,\"scalar_J\":0.0,\"step\":1}",
@@ -722,7 +722,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 97.428,
+      "elapsed_s": 96.253,
       "name": "mtj_m2_1_b1_fem_saf/rkky_c04_cuda_material_qualification",
       "observations": [
         "C04 {\"angle_receipts\":[{\"engine\":\"fem_native_gpu\",\"fallback\":false,\"gpu_execution_receipt\":{\"accounting\":{\"accepted_step_count\":0,\"accounting_valid\":true,\"cuda_wait_mode\":{\"effective_mode\":\"auto\",\"requested_mode\":\"default\",\"resolution\":\"cuda_default\",\"schedule_flags\":0,\"schema_version\":\"fullmag.cuda_wait_mode_provenance.v1\"},\"device_ordinal\":0,\"executed\":\"cuda_fem_initial_equilibrium\",\"executed_device_operator_mask\":257,\"executed_host_operator_mask\":0,\"executed_unknown_operator_mask\":0,\"execution_class\":\"device_resident\",\"failed_attempt_count\":0,\"fallback_count\":0,\"hot_loop_compute_d2h_bytes\":0,\"hot_loop_compute_h2d_bytes\":0,\"hot_loop_compute_host_sync_count\":0,\"integrator\":\"not_used\",\"precision\":\"double\",\"rejected_attempt_count\":1,\"requested\":\"strict_device\",\"required_operator_mask\":1281,\"resolved\":\"device_resident\",\"resolved_device_operator_mask\":1281,\"resolved_host_operator_mask\":0,\"resolved_unknown_operator_mask\":0},\"algorithm\":\"projected_gradient_bb\",\"schema_version\":\"fullmag.fem.gpu.minimizer-execution-receipt.v1\"},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":true},{\"engine\":\"fem_native_gpu\",\"fallback\":false,\"gpu_execution_receipt\":{\"accounting\":{\"accepted_step_count\":0,\"accounting_valid\":true,\"cuda_wait_mode\":{\"effective_mode\":\"auto\",\"requested_mode\":\"default\",\"resolution\":\"cuda_default\",\"schedule_flags\":0,\"schema_version\":\"fullmag.cuda_wait_mode_provenance.v1\"},\"device_ordinal\":0,\"executed\":\"cuda_fem_initial_equilibrium\",\"executed_device_operator_mask\":257,\"executed_host_operator_mask\":0,\"executed_unknown_operator_mask\":0,\"execution_class\":\"device_resident\",\"failed_attempt_count\":0,\"fallback_count\":0,\"hot_loop_compute_d2h_bytes\":0,\"hot_loop_compute_h2d_bytes\":0,\"hot_loop_compute_host_sync_count\":0,\"integrator\":\"not_used\",\"precision\":\"double\",\"rejected_attempt_count\":1,\"requested\":\"strict_device\",\"required_operator_mask\":1281,\"resolved\":\"device_resident\",\"resolved_device_operator_mask\":1281,\"resolved_host_operator_mask\":0,\"resolved_unknown_operator_mask\":0},\"algorithm\":\"projected_gradient_bb\",\"schema_version\":\"fullmag.fem.gpu.minimizer-execution-receipt.v1\"},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":true},{\"engine\":\"fem_native_gpu\",\"fallback\":false,\"gpu_execution_receipt\":{\"accounting\":{\"accepted_step_count\":0,\"accounting_valid\":true,\"cuda_wait_mode\":{\"effective_mode\":\"auto\",\"requested_mode\":\"default\",\"resolution\":\"cuda_default\",\"schedule_flags\":0,\"schema_version\":\"fullmag.cuda_wait_mode_provenance.v1\"},\"device_ordinal\":0,\"executed\":\"cuda_fem_initial_equilibrium\",\"executed_device_operator_mask\":257,\"executed_host_operator_mask\":0,\"executed_unknown_operator_mask\":0,\"execution_class\":\"device_resident\",\"failed_attempt_count\":0,\"fallback_count\":0,\"hot_loop_compute_d2h_bytes\":0,\"hot_loop_compute_h2d_bytes\":0,\"hot_loop_compute_host_sync_count\":0,\"integrator\":\"not_used\",\"precision\":\"double\",\"rejected_attempt_count\":1,\"requested\":\"strict_device\",\"required_operator_mask\":1281,\"resolved\":\"device_resident\",\"resolved_device_operator_mask\":1281,\"resolved_host_operator_mask\":0,\"resolved_unknown_operator_mask\":0},\"algorithm\":\"projected_gradient_bb\",\"schema_version\":\"fullmag.fem.gpu.minimizer-execution-receipt.v1\"},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":true},{\"engine\":\"fem_native_gpu\",\"fallback\":false,\"gpu_execution_receipt\":{\"accounting\":{\"accepted_step_count\":0,\"accounting_valid\":true,\"cuda_wait_mode\":{\"effective_mode\":\"auto\",\"requested_mode\":\"default\",\"resolution\":\"cuda_default\",\"schedule_flags\":0,\"schema_version\":\"fullmag.cuda_wait_mode_provenance.v1\"},\"device_ordinal\":0,\"executed\":\"cuda_fem_initial_equilibrium\",\"executed_device_operator_mask\":257,\"executed_host_operator_mask\":0,\"executed_unknown_operator_mask\":0,\"execution_class\":\"device_resident\",\"failed_attempt_count\":0,\"fallback_count\":0,\"hot_loop_compute_d2h_bytes\":0,\"hot_loop_compute_h2d_bytes\":0,\"hot_loop_compute_host_sync_count\":0,\"integrator\":\"not_used\",\"precision\":\"double\",\"rejected_attempt_count\":1,\"requested\":\"strict_device\",\"required_operator_mask\":1281,\"resolved\":\"device_resident\",\"resolved_device_operator_mask\":1281,\"resolved_host_operator_mask\":0,\"resolved_unknown_operator_mask\":0},\"algorithm\":\"projected_gradient_bb\",\"schema_version\":\"fullmag.fem.gpu.minimizer-execution-receipt.v1\"},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"precision\":\"double\",\"series_id\":\"co2.c04.v1.train\",\"used_gpu\":true}],\"d_nm\":0.5,\"device\":\"gpu\",\"energy_J_m2\":[0.002335999999999998,1.396097351027981e-19,-0.0022239999999999972],\"engine\":\"fem_native_gpu\",\"fallback\":false,\"gpu_execution_receipt\":{\"accounting\":{\"accepted_step_count\":0,\"accounting_valid\":true,\"cuda_wait_mode\":{\"effective_mode\":\"auto\",\"requested_mode\":\"default\",\"resolution\":\"cuda_default\",\"schedule_flags\":0,\"schema_version\":\"fullmag.cuda_wait_mode_provenance.v1\"},\"device_ordinal\":0,\"executed\":\"cuda_fem_initial_equilibrium\",\"executed_device_operator_mask\":257,\"executed_host_operator_mask\":0,\"executed_unknown_operator_mask\":0,\"execution_class\":\"device_resident\",\"failed_attempt_count\":0,\"fallback_count\":0,\"hot_loop_compute_d2h_bytes\":0,\"hot_loop_compute_h2d_bytes\":0,\"hot_loop_compute_host_sync_count\":0,\"integrator\":\"not_used\",\"precision\":\"double\",\"rejected_attempt_count\":1,\"requested\":\"strict_device\",\"required_operator_mask\":1281,\"resolved\":\"device_resident\",\"resolved_device_operator_mask\":1281,\"resolved_host_operator_mask\":0,\"resolved_unknown_operator_mask\":0},\"algorithm\":\"projected_gradient_bb\",\"schema_version\":\"fullmag.fem.gpu.minimizer-execution-receipt.v1\"},\"j1\":-0.0022799999999999973,\"j2\":-0.00005599999999999998,\"law_sha256\":\"60260a06d2e39880b16e9a9357def59eefc9753f78a2ba324691cbf9c32e1bd4\",\"normalized\":{\"constant\":1.2037062152420224e-15,\"energy\":2.6020852139652106e-15,\"field\":9.313225746154785e-16,\"recovery\":2.6020852139652106e-15,\"torque\":8.149072527885437e-16},\"precision\":\"double\",\"recovered\":[-0.0022799999999999973,-0.000056000000000000135],\"series\":\"co2\",\"series_id\":\"co2.c04.v1.train\",\"solver\":\"fem\",\"used_gpu\":true}",
@@ -799,7 +799,7 @@
       "passed": 1
     },
     {
-      "elapsed_s": 29.665,
+      "elapsed_s": 29.165,
       "name": "mtj_m2_1_b1_fem_saf/rkky_c_cuda_table_qualification",
       "observations": [
         "C01 gpu fem=true: n=7 max_norm_energy=2.490276864927643e-15 field=9.913492249324918e-16 torque=8.585629984736442e-16 recovered=1.4619788669609224e-15 constant=9.883556501713794e-16",
@@ -810,50 +810,50 @@
       "passed": 1
     },
     {
-      "elapsed_s": 1.272,
+      "elapsed_s": 1.982,
       "name": "mtj_m2_2d2_fem_demag_sweeps/fem_m22d2_split_interface_airbox_demag_continuity_and_conformal_parity",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 1.249,
+      "elapsed_s": 1.282,
       "name": "mtj_m2_2d2_fem_demag_sweeps/fem_m22d2_physical_spacer_matched_facet_pair_oersted_gap_closure",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 3.727,
+      "elapsed_s": 3.996,
       "name": "mtj_m2_2e_fem_gpu_parity/fem_gpu_time_evolution_linear_and_nonlinear_bdr_vcma_stt_split_demag_parity",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 1.464,
+      "elapsed_s": 1.573,
       "name": "mtj_m3_1c_tier2_valet_fert_fem/tier2_nm_fm_mixing_sml_end_to_end_cpu_gpu_parity_and_rk45",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 0.941,
+      "elapsed_s": 1.112,
       "name": "mtj_m3_1c_tier2_valet_fert_fem/tier2_nm_fm_1d_z_fem_vs_fdm_reference_parity",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 0.884,
+      "elapsed_s": 0.947,
       "name": "mtj_m3_1d_tier2_multilayer_fdm/tier2_unequal_dz_nm_fm_mixing_sml_cpu_gpu_parity_and_zero_warm_transfers",
       "observations": [],
       "passed": 1
     },
     {
-      "elapsed_s": 1.581,
+      "elapsed_s": 1.721,
       "name": "mtj_m3_1d_tier2_multilayer_fdm/tier2_fdm_vs_fem_cross_backend_parity_within_one_percent",
       "observations": [],
       "passed": 1
     },
     {
       "binary_sha256": "1eb1ac57a6cf3be9481d86b69e0bf683d25ec589bfbd83a3582a8dd9de50a803",
-      "elapsed_s": 5.039,
+      "elapsed_s": 4.963,
       "name": "native/fem_mtj_interfaces_variational_fd_test",
       "observations": [
         "RKKY mapped IEC derivative [J]: field=9.4992657276635733e-21 h=1e-4:9.4992656253270543e-21 h=5e-5:9.499265701975467e-21 Richardson=9.4992657275249379e-21"
@@ -862,14 +862,14 @@
     },
     {
       "binary_sha256": "b38006a3221026fa6d0b89e49384dcc7c096924b45e0e3ab7624fe31ac973915",
-      "elapsed_s": 2.589,
+      "elapsed_s": 2.514,
       "name": "native/fem_mtj_gpu_zero_warm_transfer_test",
       "observations": [],
       "passed": 1
     },
     {
       "binary_sha256": "714c1c8b6d5614d0b2858a7e0aabc6b06da9917c0bf1d883c400633ef6f165b4",
-      "elapsed_s": 15.32,
+      "elapsed_s": 15.757,
       "name": "native/fem_eigen_mtj_analytical_test",
       "observations": [
         "[PASS] CPU AP SAF (J1,J2): FEM=(12.6488, 23.4964) GHz vs exact=(12.6773, 23.5557) GHz",
@@ -878,8 +878,8 @@
       "passed": 1
     },
     {
-      "binary_sha256": "a4a1b7016f9ab7a8cd938e871044a3b673c100be1d81e4f34d3b96ba0d49b49b",
-      "elapsed_s": 146.857,
+      "binary_sha256": "be9247fcb8f88e9d6a9e8fde74d19ae065a1c4ff09aa8ea6f7c8e6506e267701",
+      "elapsed_s": 146.794,
       "name": "cli/check_cli_c03",
       "observations": [
         {
@@ -1476,7 +1476,7 @@
           "cancellation": false,
           "engine": "fem_native_gpu",
           "fallback": false,
-          "final_sha256_le_f64": "6eb857bf1625e6f25e5be1ffab0498626ad9dca73cfdea7f4de203bfbf959984",
+          "final_sha256_le_f64": "4f5f7c986c92f78594a7b948dd15cdeea219cbdb5e82f160a11f5a2310b2dcf0",
           "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
           "lane": "fem-gpu",
           "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
@@ -1493,7 +1493,7 @@
           "cancellation": false,
           "engine": "fem_native_gpu",
           "fallback": false,
-          "final_sha256_le_f64": "45d1e8de51b7d8e6e113e04f38053211dc9c48f79e9a1c507579243f6c999ac0",
+          "final_sha256_le_f64": "b88bd31524f011ec220e83b54c677dff9905bf83fb4553908247bdf27192c3bc",
           "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
           "lane": "fem-gpu",
           "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
@@ -1508,12 +1508,12 @@
           "cancellation": false,
           "engine": "fem_native_gpu",
           "fallback": false,
-          "final_sha256_le_f64": "e94e668d4bb337fe38df3ad6aca50ce809f0a442b2a91d4ded97ae30522247b6",
+          "final_sha256_le_f64": "d665af1f634d1f81c1528702f6c8a530ce34f935a304ef18e7216264c89da79f",
           "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
           "lane": "fem-gpu",
-          "max_vector_delta_constant": 2.221147983031138e-16,
+          "max_vector_delta_constant": 1.9229626863835638e-16,
           "max_vector_delta_cpu_gpu": 3.43871433293275e-13,
-          "max_vector_delta_table": 2.5438405243138006e-16,
+          "max_vector_delta_table": 2.2209129270789013e-16,
           "model": "uniform_map",
           "precision": "double",
           "spatial": {
@@ -1564,12 +1564,12 @@
           "cancellation": false,
           "engine": "fem_native_gpu",
           "fallback": false,
-          "final_sha256_le_f64": "4ef313e49d92842ed8574e0f1fdd8e94ac0d8282e66bd00ff76b69ed0936286f",
+          "final_sha256_le_f64": "14c6b8e2ea2612e78b351b92c17c72b687f63cee63a9fe099d089df648f6b4d2",
           "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
           "lane": "fem-gpu",
-          "local_delta_rms_spread": 8.794908373222254e-05,
+          "local_delta_rms_spread": 8.794908373222259e-05,
           "max_vector_delta_cpu_gpu": 3.4498865257269584e-13,
-          "max_vector_delta_uniform": 0.00038698994009408495,
+          "max_vector_delta_uniform": 0.0003869899400940854,
           "model": "varying_map",
           "precision": "double",
           "spatial": {
@@ -1620,12 +1620,12 @@
           "cancellation": false,
           "engine": "fem_native_gpu",
           "fallback": false,
-          "final_sha256_le_f64": "e76ffc35167de1dffd14c637d8e4fea02d6d1864ebeb8021e1cba1937d7f2f14",
+          "final_sha256_le_f64": "f20d603c253861b36815ebd86d25eaac3fb9dae8da6df6d927c3c3f57cf5ddee",
           "initial_sha256_le_f64": "6a89845003af9b2181ca26167df0b470c780a748485ccd8d04b639a809317a05",
           "lane": "fem-gpu",
-          "local_delta_rms_spread": 0.00017069636967890087,
+          "local_delta_rms_spread": 0.00017069636967890098,
           "max_vector_delta_cpu_gpu": 3.4303775594426234e-13,
-          "max_vector_delta_uniform": 0.0006655990446268608,
+          "max_vector_delta_uniform": 0.0006655990446268619,
           "model": "stepped_map",
           "precision": "double",
           "spatial": {
@@ -1784,8 +1784,8 @@
       "passed": 1
     },
     {
-      "binary_sha256": "a4a1b7016f9ab7a8cd938e871044a3b673c100be1d81e4f34d3b96ba0d49b49b",
-      "elapsed_s": 37.003,
+      "binary_sha256": "be9247fcb8f88e9d6a9e8fde74d19ae065a1c4ff09aa8ea6f7c8e6506e267701",
+      "elapsed_s": 36.647,
       "name": "cli/check_cli_box",
       "observations": [
         {

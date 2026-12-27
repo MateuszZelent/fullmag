@@ -489,7 +489,7 @@ spełnione. Błąd numeryczny lub błędny raport przerywa ocenę w obu trybach.
 
 ### Wynik obliczeń
 
-[Rewizja źródeł i pakietu natywnego `3e016c3194a12e24af3a3843e309ba5eea443e7e`](https://github.com/MateuszZelent/fullmag/commit/3e016c3194a12e24af3a3843e309ba5eea443e7e)
+[Rewizja źródeł i pakietu natywnego `ffe11edbfbdff3271e1a201092e35a15c0f51bae`](https://github.com/MateuszZelent/fullmag/commit/ffe11edbfbdff3271e1a201092e35a15c0f51bae)
 przeszła **98 testów w 54 grupach**. Dwa testy CLI liczymy po jednym razie
 niezależnie od liczby uruchomień w macierzy. Każda z czterech prób C04
 zawiera 70 rekordów FP64. Grupa publicznego CLI C03 obejmuje 22 przypadki.
@@ -682,8 +682,24 @@ przygotowania planu. Służą do odtworzenia tamtego audytu.
 | P2-10 | Liczymy końcowe podsumowanie zewnętrznego testu Rust i sprawdzamy błędy podprocesu. Historyczne 81 obejmowało jeden powtórzony test, czyli 80 różnych testów, w tym 4 C04. W Pythonie pełny rekord tworzy `to_coupling()`. Zachowano dotychczasowe `to_ir()` ze względu na zgodność. |
 | P3-01 | Obowiązkowy runtime, zapis stałej przekładki B i odczyt lokalnego $M_s$ w jądrze IEC są jawne. Bufor materiału jest typu FP64 również przy spinach FP32. Nie rozszerza to kwalifikacji przestrzennych materiałów na FP32. |
 
+**Regresja pojedynczego filmu.** Na rewizji `3255d1eb48` odtworzyliśmy
+w przykładzie µMAG SP4 błąd kwalifikowania pojedynczego `Box` jako stosu
+warstw. Powodowało to odrzucenie lokalnych rozmiarów elementów. Jedna
+bryła ponownie korzysta z siatkowania cienkiego filmu. Sprawdziliśmy
+bryłę w położeniu wyjściowym i po przesunięciu, a także eksport
+`relax_projected_gradient_bb.py` w oddzielnym katalogu bez zapisanej siatki.
+Przeszło 65 testów Pythona dla RKKY, Box i Cone. Po poprawce powtórzono
+całą serię 98 testów z nowym pakietem. Macierz CSV jest identyczna bajt
+w bajt z wynikiem z rewizji `3e016c3194`. Zgodne są też cztery zestawy
+wskaźników w polu `lanes` i wyniki porównań w polu `parity`.
+W oddzielnym zestawie siatkowania
+przeszło 359 testów. Jeden test złożonej powierzchni STL jest w repozytorium
+oznaczony jako pomijany ze względu na problem triangulacji w Gmsh.
+
 **Zakres kontroli interfejsu P1-08.** Dwa testy API potwierdziły wymianę
-wariantu parametrów i usunięcie pominiętych pól opcjonalnych. W Chromium
+wariantu parametrów i usunięcie pominiętych pól opcjonalnych.
+Kod interfejsu i API sprawdzono na rewizji `3e016c3194`. Oba fragmenty
+pozostały bez zmian do końca kwalifikacji. W Chromium
 z symulowanym API sprawdziliśmy jedno żądanie utworzenia sprzężenia z parą
 magnetycznych powierzchni `auto_facing`, powiązaniem `constant_iec.v1`
 oraz $J_2=0$. Lista i edytor zmieściły się w panelach o szerokości 280
@@ -715,7 +731,7 @@ Powtórne przestawienie sześciu próbek zmieniałoby całkę. W sprawdzonej wer
 `referencje.py` ma końce wierszy LF. W solverze modalnym FEM pozostawiliśmy
 `interactions_extension->iec_pairs`. Standardowy planer Rust przekazuje
 pusty wektor dawnych par węzłowych, a IEC liczy po ścianach. Osobny test
-natywny [operatora A_qq](https://github.com/MateuszZelent/fullmag/blob/3e016c3194a12e24af3a3843e309ba5eea443e7e/backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp#L5427)
+natywny [operatora A_qq](https://github.com/MateuszZelent/fullmag/blob/ffe11edbfbdff3271e1a201092e35a15c0f51bae/backends/fem/tests/frequency_domain/poisson_airbox_shared_domain_test.cpp#L5427)
 ustawia parę przez starsze rozszerzenie i sprawdza zanikanie wkładu dla modu
 akustycznego oraz $4 A (J_1+2J_2)$ dla optycznego. Usunięcie tej ścieżki
 naruszyłoby istniejący kontrakt. Na rewizji kwalifikacji wykonaliśmy cały

@@ -3958,7 +3958,7 @@
     "missing_amplitude_bounds"
   ],
   "material_status": "not_qualified",
-  "native_package": "3e016c3194a12e24af3a3843e309ba5eea443e7e",
+  "native_package": "ffe11edbfbdff3271e1a201092e35a15c0f51bae",
   "nominal_crossing_and_signs": true,
   "numerical": "passed",
   "numerical_checks": {
@@ -3988,7 +3988,7 @@
       "mean_abs_M_delta": 0.001050725302533671
     }
   },
-  "receipt_sha256": "d5e9b163628003e9e6e29a47a3baafbd550a20f75a22df769b1aa5c88e9f7203",
+  "receipt_sha256": "81ab8a0259b0fa64c881452ec9d2ec4c50d45088e2788dea448173db333d28e3",
   "resolved_signs": 5,
   "robust_sign_matches": 3,
   "schema": "fullmag.rkky.c04.results.v2",
@@ -4243,7 +4243,7 @@
     }
   },
   "sign_matches": 5,
-  "source": "3e016c3194a12e24af3a3843e309ba5eea443e7e",
+  "source": "ffe11edbfbdff3271e1a201092e35a15c0f51bae",
   "source_files": {
     "co_bloemen.csv": "7564f73023538f3afc1e4b4fc3b6dfbd1fedaec08056f9953175f20462d82104",
     "co_ru_fig3.csv": "aa852ce4489e7991719e0bf814ac6cfd083f3c6bce44aeffb0a1e52f5eda7300",
