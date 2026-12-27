@@ -244,6 +244,34 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(result["branch_deleted"], "codex/task-close")
         self.assertFalse(wt.exists())
 
+    def test_close_reports_an_existing_lease_before_touching_containers(self):
+        from bootstrap_docker_toolchain import control_volume_name
+        from docker_build_control import BuildControlError
+
+        wt = self._add_worktree("stale-lease")
+        layout = storage.resolve_layout(wt)
+        storage.register(layout, "stale-lease", "codex", "active")
+        project = f"fullmag-worktree-{layout['worktree_id']}"
+        volumes = subprocess.CompletedProcess(["docker"], 0, control_volume_name(project) + "\n", "")
+        registry = Path(layout["storage_root"]) / "index" / f"{layout['worktree_id']}.json"
+        before = registry.read_bytes()
+        resume = "a" * 32 + "@" + "b" * 64
+        for keep in (False, True):
+            with self.subTest(keep_containers=keep), \
+                    patch.object(lifecycle, "_docker", return_value=volumes) as docker, \
+                    patch("docker_orphaned_lease.require_no_active_lease",
+                          side_effect=BuildControlError("attempt abc, phase toolchain")) as check, \
+                    patch.object(storage, "cleanup_worktree_ephemera") as ephemera, \
+                    patch("docker_worktree_finish.finish") as finish:
+                with self.assertRaisesRegex(lifecycle.LifecycleError, "changed nothing. attempt abc, phase toolchain"):
+                    lifecycle.close_worktree(wt, "stale-lease", "codex", "merged", remove_containers=not keep,
+                                             retirement_resume=resume)
+                docker.assert_called_once_with("volume", "ls", "--format", "{{.Name}}")
+                self.assertEqual(check.call_args.kwargs, {"helper_image": None, "retirement_resume": resume})
+                self.assertTrue(all(call.kwargs == {"dry_run": True} for call in ephemera.call_args_list))
+                finish.assert_not_called()
+        self.assertEqual(registry.read_bytes(), before)
+
     def test_close_checks_every_service_before_stopping_any_container(self):
         project = "fullmag-worktree-lease"
         for state in ("running", "paused", "restarting"):
