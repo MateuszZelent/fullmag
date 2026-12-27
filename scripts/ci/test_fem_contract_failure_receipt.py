@@ -80,6 +80,7 @@ class FemContractFailureReceiptTests(unittest.TestCase):
             "fem_bernstein_tangent_transfer_contract",
             "fem_bernstein_two_level_contract",
             "fem_bernstein_mixed_cycle_contract",
+            "fem_lagrange_p2_contract",
             "fem_bernstein_poisson_fp32_contract",
             "fem_bernstein_poisson_ras_contract",
             "fem_frequency_domain_contract",

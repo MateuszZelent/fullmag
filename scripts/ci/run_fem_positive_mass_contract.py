@@ -563,6 +563,8 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
              "PASS: fem_bernstein_tangent_transfer_contract"),
             ("fem_frequency_domain_contract", "frequency_domain/frequency_domain_contract",
              "PASS: fem_frequency_domain_contract"),
+            ("fem_lagrange_p2_contract", "lagrange_p2/lagrange_p2_contract",
+             "PASS: fem_lagrange_p2_contract"),
             ("fem_bernstein_poisson_fp32_contract", "frequency_domain/bernstein_poisson_fp32_contract",
              "PASS: fem_bernstein_poisson_fp32_contract"),
             ("fem_bernstein_poisson_ras_contract", "frequency_domain/bernstein_poisson_ras_contract",
