@@ -110,6 +110,20 @@ class GroupRetirementTests(unittest.TestCase):
                 retirement.retire(store, [key], 'packages', archive)
             self.assertTrue((group / 'payload').exists())
 
+    def test_busy_gc_lock_precedes_every_intent_and_allows_clean_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, archive, group, key = self.fixture(Path(tmp))
+            marker = (group / retirement.MARKER).read_bytes()
+            with shared.locked(store / '.gc.lock', exclusive=True, timeout=0):
+                with self.assertRaises(shared.StoreBusy):
+                    retirement.retire(store, [key], 'packages', archive)
+                self.assertEqual(list(archive.iterdir()), [])
+                self.assertEqual((group / retirement.MARKER).read_bytes(), marker)
+                self.assertEqual((group / 'payload').read_bytes(), b'disposable build')
+            result = retirement.retire(store, [key], 'packages', archive)
+            self.assertEqual(result['groups'][0]['state'], 'removed')
+            self.assertTrue((archive / (key + '.json')).is_file())
+
     def test_retirement_does_not_need_global_exclusive_gc_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, archive, group, key = self.fixture(Path(tmp))
