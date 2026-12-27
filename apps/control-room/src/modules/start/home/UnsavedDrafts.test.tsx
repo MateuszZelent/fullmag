@@ -12,11 +12,21 @@ const mocks = vi.hoisted(() => ({
   resource: { data: null as unknown, error: null as Error | null, status: "ready", refetch: vi.fn() },
   api: { workspace: { drafts: vi.fn(), restoreDraft: vi.fn(), discardDraft: vi.fn() } },
   invalidate: vi.fn(),
+  createProject: vi.fn(),
+  warn: vi.fn(),
 }));
 
 vi.mock("@/kernel/KernelContext", () => ({
-  useKernel: () => ({ api: mocks.api, resources: { invalidate: mocks.invalidate } }),
+  useKernel: () => ({
+    api: mocks.api,
+    projectDocument: "project-document",
+    resources: { invalidate: mocks.invalidate },
+  }),
 }));
+vi.mock("@/kernel/persistence/ProjectAuthoringSessionBinding", () => ({
+  createProjectForSession: mocks.createProject,
+}));
+vi.mock("@/shared/ui/toastStore", () => ({ toast: { warning: mocks.warn } }));
 vi.mock("@/kernel/resources/useResource", () => ({ useResource: () => mocks.resource }));
 vi.mock("@/shared/ui/Dialog", () => ({
   Dialog: ({ children, open }: { children: React.ReactNode; open: boolean }) =>
@@ -92,6 +102,23 @@ describe("UnsavedDrafts", () => {
       expect(text()).toContain("2 objects");
       await click("Restore Nanopillar");
       expect(mocks.api.workspace.restoreDraft).toHaveBeenCalledWith("d1", expect.anything());
+      expect(mocks.createProject).toHaveBeenCalledWith(
+        "project-document",
+        mocks.api,
+        "Nanopillar",
+        "s2",
+        { routeExplicitSessionId: true },
+      );
+      expect(onRestored).toHaveBeenCalledWith("s2");
+    });
+  });
+
+  it("opens the restored session even when its project cannot be prepared", async () => {
+    mocks.api.workspace.restoreDraft.mockResolvedValue({ session_id: "s2", name: "Nanopillar" });
+    mocks.createProject.mockRejectedValueOnce(new Error("Another operation is running."));
+    await withDrafts(async ({ click, onRestored }) => {
+      await click("Restore Nanopillar");
+      expect(mocks.warn).toHaveBeenCalledWith(expect.any(String), "Another operation is running.");
       expect(onRestored).toHaveBeenCalledWith("s2");
     });
   });

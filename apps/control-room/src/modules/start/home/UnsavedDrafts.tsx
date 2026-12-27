@@ -61,7 +61,7 @@ export function UnsavedDrafts({ sessionsKey, onRestored }: UnsavedDraftsProps) {
   if (!drafts.length && !message) return null;
 
   return (
-    <section aria-labelledby="fm-start-drafts-title" className="fm-start-section">
+    <section aria-labelledby="fm-start-drafts-title" className="fm-start-section fm-overview-drafts">
       <SectionHeader id="fm-start-drafts-title" title="Unsaved changes" />
       {drafts.length ? (
         <ul aria-labelledby="fm-start-drafts-title" className="fm-start-list fm-start-list--drafts">

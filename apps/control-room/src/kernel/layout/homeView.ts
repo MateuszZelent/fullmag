@@ -122,6 +122,8 @@ function updateSnapshot(
 }
 
 let restoredAnalysisSession: string | null = null;
+/** Sessions left open by a close made from Home; showing one keeps Home. */
+let remainingSessions: ReadonlySet<string> | null = null;
 
 export const homeView = {
   restoreAnalysis: (sessionId: string): void => {
@@ -162,8 +164,18 @@ export const homeView = {
   },
   close: (options?: HomeViewTransitionOptions): void => {
     const source = options?.source ?? "user";
-    if (source === "user") restoredAnalysisSession = null;
+    if (source === "user") {
+      restoredAnalysisSession = null;
+      remainingSessions = null;
+    }
     updateSnapshot({ open: false }, { bumpGeneration: source === "user" });
+  },
+  /**
+   * A session is being closed from Home, so the person stays there. The shell
+   * moves on to a remaining session or to none; only a new session ends Home.
+   */
+  keepOpenAfterSessionClose: (remainingSessionIds: readonly string[]): void => {
+    if (open) remainingSessions = new Set(remainingSessionIds);
   },
   /**
    * Automatic shell reconciliation when a live session activates or replaces
@@ -177,7 +189,11 @@ export const homeView = {
       updateSnapshot({ open: true });
       return;
     }
-    if (sessionId) restoredAnalysisSession = null;
+    if (open && remainingSessions && (!sessionId || remainingSessions.has(sessionId))) return;
+    if (sessionId) {
+      restoredAnalysisSession = null;
+      remainingSessions = null;
+    }
     updateSnapshot({ open: false }, { bumpGeneration: false });
   },
   toggle: (): void => {
@@ -201,6 +217,7 @@ export const homeView = {
   },
   resetForTests: (): void => {
     restoredAnalysisSession = null;
+    remainingSessions = null;
     open = false;
     section = "home";
     docPage = null;

@@ -21,6 +21,20 @@ describe("homeView", () => {
     expect(homeView.isOpen()).toBe(false);
   });
 
+  it("stays open when a session is closed from Home until a new one appears", () => {
+    homeView.open("home");
+    homeView.keepOpenAfterSessionClose(["other"]);
+    homeView.closeForActiveSession();
+    homeView.closeForActiveSession("other");
+    expect(homeView.isOpen()).toBe(true);
+    homeView.closeForActiveSession("new");
+    expect(homeView.isOpen()).toBe(false);
+
+    homeView.open("home");
+    homeView.closeForActiveSession("other");
+    expect(homeView.isOpen()).toBe(false);
+  });
+
   it("recognizes every canonical /home section", () => {
     for (const section of HOME_SECTIONS) {
       expect(isHomeSection(section)).toBe(true);

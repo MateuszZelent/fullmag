@@ -5,7 +5,9 @@ import { useCallback, useEffect, useRef } from "react";
 import { SESSIONS_PATH } from "@/kernel/api/apiPaths";
 import type { WorkspaceDraft, WorkspaceDraftList } from "@/kernel/api/apiTypes";
 import { useKernel } from "@/kernel/KernelContext";
+import { createProjectForSession } from "@/kernel/persistence/ProjectAuthoringSessionBinding";
 import { useResource } from "@/kernel/resources/useResource";
+import { toast } from "@/shared/ui/toastStore";
 
 import {
   WORKSPACE_RESOURCE_PREFIX,
@@ -29,7 +31,7 @@ export interface WorkspaceDraftsController {
 
 /** Closing a session can leave a draft, so the list follows `sessionsKey`. */
 export function useWorkspaceDrafts(sessionsKey: string): WorkspaceDraftsController {
-  const { api, resources } = useKernel();
+  const { api, projectDocument, resources } = useKernel();
   const load = useCallback(
     ({ signal }: { signal: AbortSignal }) => api.workspace.drafts({ signal }),
     [api],
@@ -55,13 +57,30 @@ export function useWorkspaceDrafts(sessionsKey: string): WorkspaceDraftsControll
       try {
         const restored = await api.workspace.restoreDraft(id, { priority: "high", timeoutMs: 0 });
         resources.invalidate(SESSIONS_PATH, `opened:${restored.session_id}`);
+        if (projectDocument) {
+          try {
+            await createProjectForSession(
+              projectDocument,
+              api,
+              restored.name,
+              restored.session_id,
+              { routeExplicitSessionId: true },
+            );
+          } catch (reason) {
+            // The session holds the draft already; only saving is affected.
+            toast.warning(
+              "The project document could not be prepared",
+              reason instanceof Error ? reason.message : String(reason),
+            );
+          }
+        }
         return restored.session_id;
       } finally {
         // A refusal means the draft was opened or discarded elsewhere.
         resources.invalidate(WORKSPACE_DRAFTS_RESOURCE_KEY, nextWorkspaceRevision());
       }
     },
-    [api, resources],
+    [api, projectDocument, resources],
   );
   const discard = useCallback(
     async (id: string) => {

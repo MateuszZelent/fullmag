@@ -175,6 +175,18 @@ pub(crate) async fn flush(state: &AppState) {
     }
 }
 
+/// A project file with this scene was written. The request names no session, so
+/// every open session that holds exactly this scene is saved.
+pub(crate) async fn mark_saved_in_sessions(state: &AppState, saved: &SceneDocument) {
+    let sessions = state.all_live_sessions();
+    if sessions.is_empty() {
+        mark_saved(state, saved).await;
+    }
+    for (_, session) in sessions {
+        mark_saved(&state.with_live_session(session), saved).await;
+    }
+}
+
 /// `saved` is stored outside the session: a project was written or loaded. It
 /// counts only while the live scene is still that scene; later edits stay a
 /// draft.
@@ -190,7 +202,8 @@ pub(crate) async fn mark_saved(state: &AppState, saved: &SceneDocument) {
         };
         (snapshot.session.session_id.clone(), scene)
     };
-    let (Ok(saved), Ok(live)) = (scene_digest(saved), scene_digest(&live)) else {
+    let saved = with_live_stl_sources(saved, &live);
+    let (Ok(saved), Ok(live)) = (scene_digest(&saved), scene_digest(&live)) else {
         return;
     };
     if saved != live {
@@ -384,7 +397,7 @@ async fn capture(state: &AppState, tracker: &mut DraftTracker) -> Option<Capture
                 .is_ok_and(|digest| digest == script.scene_sha256)
     });
     Some(Captured {
-        document: draft_document(tracker, snapshot, scene),
+        document: draft_document(tracker, snapshot, scene, &state.current_workspace_root),
         scene: scene.clone(),
         saved_as_script,
         observation,
@@ -395,7 +408,12 @@ fn draft_document(
     tracker: &DraftTracker,
     snapshot: &SessionStateResponse,
     scene: &SceneDocument,
+    workspace_root: &Path,
 ) -> serde_json::Value {
+    // A script in the session workspace is Fullmag's own copy, not a user file.
+    let script_path = Some(snapshot.session.script_path.as_str())
+        .filter(|path| !Path::new(path).starts_with(workspace_root))
+        .unwrap_or_default();
     // A script generated from the scene can be generated again.
     let applied_source = snapshot
         .applied_script
@@ -408,7 +426,7 @@ fn draft_document(
         "draft_id": tracker.draft_id,
         "session_id": snapshot.session.session_id,
         "name": scene.scene.name,
-        "script_path": snapshot.session.script_path,
+        "script_path": script_path,
         "scene_revision": scene.revision,
         "updated_at": fullmag_workspace::now_rfc3339(),
         "scene_document": scene,
@@ -416,10 +434,30 @@ fn draft_document(
     })
 }
 
-/// Content digest: the revision counter and mesh build markers are not edits.
+/// A project keeps its own copy of an imported STL and points the scene to it.
+fn with_live_stl_sources(saved: &SceneDocument, live: &SceneDocument) -> SceneDocument {
+    let mut saved = saved.clone();
+    for (object, live) in saved.objects.iter_mut().zip(&live.objects) {
+        if object.geometry.source_asset.is_none() {
+            continue;
+        }
+        object.geometry.source_asset = live.geometry.source_asset.clone();
+        if let (Some(source), Some(live)) = (
+            object.geometry.geometry_params.get_mut("source"),
+            live.geometry.geometry_params.get("source"),
+        ) {
+            *source = live.clone();
+        }
+    }
+    saved
+}
+
+/// Content digest: the revision counter, mesh build markers and the panel
+/// layout, which only a saved project carries, are not edits.
 fn scene_digest(scene: &SceneDocument) -> Result<String, serde_json::Error> {
     let mut scene = scene.clone();
     scene.revision = 0;
+    scene.editor.workspace_ui = None;
     for object in &mut scene.objects {
         object.tags.retain(|tag| tag != MESH_DIRTY_TAG);
     }
@@ -500,6 +538,29 @@ mod scene_draft_tests {
         edit(&state, &original).await;
         flush(&state).await;
         assert!(stored(&state, &database).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_user_script_is_named_in_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("workspace.db");
+        let mut state = session(&database).await;
+        Arc::get_mut(&mut state).unwrap().current_workspace_root = dir.path().join("current");
+        flush(&state).await;
+
+        for (script, expected) in [
+            (dir.path().join("current/scene_document.py"), None),
+            (dir.path().join("model.py"), Some(dir.path().join("model.py"))),
+        ] {
+            state.current_live_state.write().await.as_mut().unwrap().session.script_path =
+                script.display().to_string();
+            edit(&state, &script.display().to_string()).await;
+            flush(&state).await;
+            assert_eq!(
+                stored(&state, &database).await.unwrap()["script_path"],
+                expected.map_or(String::new(), |path| path.display().to_string()),
+            );
+        }
     }
 
     #[tokio::test]
@@ -611,7 +672,10 @@ mod scene_draft_tests {
         assert_eq!(rows[0].1["draft_id"], draft_id.as_str());
         assert_eq!(rows[0].1["session_id"], session_id.as_str());
 
-        mark_saved(&restored, &scene).await;
+        // The project request reaches the server without this session's scope.
+        let mut saved = scene;
+        saved.editor.workspace_ui = Some(Default::default());
+        mark_saved_in_sessions(&state, &saved).await;
         flush(&restored).await;
         assert!(stored(&restored, &database).await.is_none());
     }
@@ -640,6 +704,7 @@ mod scene_draft_tests {
         let scene = SceneDocument::default();
         let mut touched = scene.clone();
         touched.revision = 9;
+        touched.editor.workspace_ui = Some(Default::default());
         assert_eq!(scene_digest(&scene).unwrap(), scene_digest(&touched).unwrap());
         touched.scene.name = "other".into();
         assert_ne!(scene_digest(&scene).unwrap(), scene_digest(&touched).unwrap());
