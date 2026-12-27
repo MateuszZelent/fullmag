@@ -69,3 +69,60 @@ def test_short_controls_match_pinned_scripts(monkeypatch, tmp_path, seed, shell,
             model["prepare"](tmp_path, **kwargs, end_ns=invalid)
     with pytest.raises(ValueError, match="probe"):
         model["prepare"](tmp_path, **kwargs, end_ns=40, probe=True)
+
+
+def test_public_maps_reproduce_signed_moments_and_frame_colours():
+    import base64
+
+    module = runpy.run_path(str(PAIR / "measure.py"))
+    measured = module["compare"](DATA)
+    source = json.loads((DATA / "fields/open-planes.json").read_bytes())
+    for method in ("fdm", "fem"):
+        file = DATA / f"fields/{method}.npz"
+        with ZipFile(STUDY / "fege-validation.zip") as archive:
+            assert archive.read(f"reports/two-nm/fields/{file.name}") == file.read_bytes()
+            assert archive.read("fege_pair/measure.py") == (PAIR / "measure.py").read_bytes()
+        with np.load(file, allow_pickle=False) as data:
+            planes = data["m"]
+            assert planes.shape == (7, 50, 100, 3)
+            assert planes.dtype == np.float64
+            assert np.allclose(data["time_ns"], np.arange(7) * 2.5, atol=0.001, rtol=0)
+        assert len(source[method]) == len(measured[method]) == len(planes)
+        for actual, frame, plane in zip(source[method], measured[method], planes):
+            assert actual.keys() == frame.keys()
+            image = np.frombuffer(base64.b64decode(actual["mz"], validate=True), dtype=np.int8)
+            assert np.max(abs(image.reshape(50, 100) / 127 - plane[..., 2])) < 0.004
+            for key, value in frame.items():
+                if key != "mz":
+                    assert actual[key] == pytest.approx(value, rel=0, abs=1.e-9)
+    assert source["fdm"][2]["local"][0] == pytest.approx(62.55075, abs=1.e-5)
+    assert source["fem"][2]["local"][0] == pytest.approx(62.86309, abs=1.e-5)
+    assert source["fdm"][0]["plane"][2] == pytest.approx(-0.83635, abs=1.e-5)
+    assert source["fem"][0]["local"][2] == pytest.approx(-0.99911, abs=1.e-5)
+
+
+def test_midplane_analysis_rejects_missing_core_or_bad_vectors():
+    module = runpy.run_path(str(PAIR / "measure.py"))
+    with np.load(DATA / "fields/fdm.npz", allow_pickle=False) as data:
+        field = data["m"][0]
+    with pytest.raises(ValueError, match="core"):
+        module["moments"](np.full_like(field, [0., 0., 1.]))
+    for invalid in (np.nan, 0.0, 3.0):
+        damaged = field.copy()
+        damaged[0, 0] = invalid
+        with pytest.raises(ValueError, match="unit"):
+            module["moments"](damaged)
+
+
+def test_frame_analysis_refuses_a_mismatched_comparison(tmp_path):
+    import shutil
+
+    module = runpy.run_path(str(PAIR / "measure.py"))
+    shutil.copytree(DATA / "fields", tmp_path / "fields")
+    csv = (DATA / "open-track.csv").read_text()
+    (tmp_path / "open-track.csv").write_text(csv.replace("FDM,0.0,", "FDM,1.0,", 1))
+    with pytest.raises(ValueError, match="time"):
+        module["compare"](tmp_path)
+    (tmp_path / "open-track.csv").write_text(csv.replace("37.44925", "38.44925", 1))
+    with pytest.raises(ValueError, match="moment"):
+        module["compare"](tmp_path)
