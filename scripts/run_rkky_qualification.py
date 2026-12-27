@@ -42,7 +42,8 @@ TARGETS = ("mtj_m1_1_saf_b1", "mtj_m2_1_b1_fem_saf")
 NATIVE = ("rkky_ab_cpu_numerical_qualification", "rkky_ab_cuda_numerical_qualification",
           "rkky_c_cpu_table_qualification", "rkky_c_cuda_table_qualification",
           "rkky_c03_cpu_map_qualification", "rkky_c03_cuda_map_qualification",
-          "rkky_c04_cpu_material_qualification", "rkky_c04_cuda_material_qualification")
+          "rkky_c04_cpu_material_qualification", "rkky_c04_cuda_material_qualification",
+          "rkky_c04_3d_cpu_qualification", "rkky_c04_3d_cuda_qualification")
 
 
 def single_target_summary(output: str) -> tuple[int, int, int]:
@@ -120,7 +121,9 @@ def main() -> int:
         if package_sha != source["git_sha"]:
             raise RuntimeError("rebuild the native package at the clean qualification revision")
     c04 = root / "docs/validation/rkky/c04"
+    finite = c04.parent / "c04_3d"
     receipt = {
+        "c04_3d_protocol_sha256": hashlib.sha256((finite / "protocol.json").read_bytes()).hexdigest(),
         "c04_inputs_sha256": {name: hashlib.sha256((c04 / name).read_bytes()).hexdigest()
                               for name in ("protocol.json", "../ru-py-2007.json", "co_bloemen.csv",
                                            "co_ru_fig3.csv", "fig1a_easy_axis.csv", "fig2b_vna_fmr.csv")},
@@ -189,6 +192,28 @@ def main() -> int:
         })
         print(f"PASS {label}: {len(records)} measurements", flush=True)
 
+    def native_newell_test() -> None:
+        test = "newell_anisotropic_contract"
+        started = time.monotonic()
+        print(f"RUN native/{test}", flush=True)
+        binary = env["CARGO_TARGET_DIR"] + "/" + test
+        capability = checked("docker", "exec", service, "nvidia-smi", "--id=0",
+                             "--query-gpu=compute_cap", "--format=csv,noheader")
+        if not re.fullmatch(r"[1-9][0-9]*\.[0-9]", capability):
+            raise RuntimeError(f"unknown CUDA compute capability {capability}")
+        arch = "sm_" + capability.replace(".", "")
+        invoke(["nvcc", "-std=c++17", "-arch=" + arch, f"backends/fdm/tests/{test}.cu", "-o", binary])
+        line = invoke([binary], test=True).strip()
+        if line != "Newell CUDA FP64+FP32: 24 components passed":
+            raise RuntimeError(f"unverified {test}: {line[-800:]}")
+        receipt["tests"].append({
+            "name": "native/" + test, "passed": 1, "arch": arch,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "binary_sha256": _container_sha256(service, binary),
+            "observations": [line],
+        })
+        print("PASS native/" + test, flush=True)
+
     def native_fem_tests() -> None:
         # Compile just the upstream tests against the managed package under
         # test. No second FEM, CUDA, or MPI build is linked into the process.
@@ -225,6 +250,8 @@ def main() -> int:
     report = output_dir / f"{args.suite}-{time.time_ns()}.json"
     try:
         if args.suite in ("all", "plan"):
+            execute("Newell cubature", cargo + ["-p", "fullmag-fdm-demag",
+                                               "--test", "shifted_newell_oracle"])
             execute("mtj planner", cargo + ["-p", "fullmag-plan", "--lib", "mtj::"])
             execute("legacy rkky", cargo + ["-p", "fullmag-plan", "--lib", "rkky_unsupported"])
             execute("NM/FM transport marker", cargo + [
@@ -270,6 +297,7 @@ def main() -> int:
                         continue
                     execute(target + "/" + name, [binary, name, "--exact", "--nocapture"])
         if not args.case and args.suite in ("all", "regression"):
+            native_newell_test()
             native_fem_tests()
             cli_matrix("check_cli_c03", "PARITY_C03 ", 22)
             cli_matrix("check_cli_box", "PARITY_BOX ", 8)
@@ -285,6 +313,9 @@ def main() -> int:
         if receipt["passed"] and args.suite == "all" and args.source != "snapshot":
             subprocess.run([sys.executable, "-B", str(c04 / "assess.py"), str(report),
                             "--out", str(report.with_suffix(".c04"))], check=True)
+            subprocess.run([sys.executable, "-B", str(finite / "assess_3d.py"), str(report),
+                            "--out", str(report.with_suffix(".c04_3d")),
+                            "--require-quantitative"], check=True)
 
 
 if __name__ == "__main__":
