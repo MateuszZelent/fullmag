@@ -396,10 +396,12 @@ def assess_runs(receipt, model):
     ]
     signal = exact[1] - exact[0]
     matrix = []
-    for lane, rows in runs.items():
-        solver, device = lane
+    # Validate every history before pairwise comparisons access other lanes.
+    for rows in runs.values():
         for row in rows.values():
             check_history(row)
+    for lane, rows in runs.items():
+        solver, device = lane
         other = runs[solver, "gpu" if device == "cpu" else "cpu"]
         cross = runs["fdm" if solver == "fem" else "fem", device]
         require(
