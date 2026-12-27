@@ -3593,6 +3593,15 @@ def recover(args: argparse.Namespace) -> None:
     retained_operation = terminal.get("inputs")
     if not isinstance(retained_operation, Mapping):
         _fail("retained development attempt has no operation inputs")
+    # A same-store recovery renders a new Compose document. Preserve the
+    # authenticated private bridge so Compose cannot drop it for default IPAM.
+    # start() checks availability again at the actual creation boundary.
+    from docker_dev_network import check_requested_subnet_available, retained_requested_subnet
+    subnet = retained_requested_subnet(compose, getattr(args, "network_subnet", None))
+    if subnet is not None:
+        check_requested_subnet_available(subnet, identity["network_name"])
+        args = copy.copy(args)
+        args.network_subnet = subnet
     retained_native_contracts, retained_include_untracked = _retained_start_selections(
         args, terminal, compose
     )
