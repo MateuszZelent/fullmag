@@ -96,6 +96,7 @@ jobs:
           packages/fullmag-py/tests/test_fem_autonomous_2c_phase.py
           packages/fullmag-py/tests/test_fem_autonomous_2c_fold.py
           packages/fullmag-py/tests/test_fem_p1_p2_reference.py
+          packages/fullmag-py/tests/test_fem_magnetization_order.py
           scripts/test_fem_spectral_certificates.py
           packages/fullmag-py/tests/test_floquet_dispersive_stages.py
           packages/fullmag-py/tests/test_parametric_stability.py

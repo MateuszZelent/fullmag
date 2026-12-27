@@ -223,7 +223,7 @@ pub(crate) fn solve(
         struct_size: std::mem::size_of::<ffi::Diagnostics>() as u32, ..Default::default()
     };
     let mut m = vec![[0.;3]; n];
-    let mut dm = vec![[[0.;2];3]; if p.hz > 0. { n } else { 0 }];
+    let mut dm = vec![[[0.0_f64; 2]; 3]; if p.hz > 0. { n } else { 0 }];
     let mut error = [0; 128];
     // SAFETY: lengths validated above, all input arrays remain live until return.
     // The ABI writes only n xyz values and (RF only) n complex xyz values.

@@ -124,6 +124,7 @@ class FemContractFailureReceiptTests(unittest.TestCase):
                 "frequency_response::p2_tests::mapped_dg0_pg_bb_transfers_accepted_nonuniform_state_to_native_response",
                 "orchestrator::tests::mapped_p1_pg_bb_binds_nonuniform_state_to_driven_rf_without_sampled_initializer",
                 "orchestrator::tests::p2_continuation_binds_only_the_matching_plan_and_preserves_every_edge",
+                "frequency_response::p2_tests::lagrange_cpu_newton_publishes_one_verified_driven_point",
             ):
                 self.assertIn(case, names)
             setup = "\n".join(commands[:len(commands) - len(checks)])
