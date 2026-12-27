@@ -75,7 +75,7 @@ import { toast } from "@/shared/ui/toastStore";
 import type { RecentEntry } from "./model/types";
 import type { WorkspaceItem } from "./model/workspaceItems";
 import { ComputeDock } from "./rail/ComputeDock";
-import { openSettingsPage } from "./sections/SettingsSection.navigation";
+import { openSettingsPage, useSettingsPage } from "./sections/SettingsSection.navigation";
 import { BuildDetails, BuildStamp } from "./ui/BuildDetails";
 import { StartRail } from "./rail/StartRail";
 import { useStartPreferences } from "./model/useStartPreferences";
@@ -211,7 +211,14 @@ export function StartScreen({ kernel }: ModuleProps) {
       refetchSessions();
     }
   }, [homeViewOpen, refetchSessions, section]);
-  const computeProbe = useComputeProbe(canUseDesktopFs && selectedScriptId != null && section === "home");
+  const [computeDockOpen, setComputeDockOpen] = useState(false);
+  const settingsPage = useSettingsPage();
+  const activeSettings = section === "settings" ? settingsPage : null;
+  const showComputeDetails = computeDockOpen || activeSettings === "compute" || activeSettings === "resources";
+  const computeProbe = useComputeProbe(
+    canUseDesktopFs && selectedScriptId != null && section === "home",
+    activeSettings === "limits" ? "limits" : showComputeDetails ? "details" : "summary",
+  );
   const { compute } = computeProbe;
   const executionAvailability = useExecutionAvailability(computeProbe);
   const scriptAvailability = useExecutionAvailability(computeProbe, computeProbe.standaloneScriptGpu);
@@ -1096,6 +1103,8 @@ export function StartScreen({ kernel }: ModuleProps) {
       ) : null}
       {showComputeDock ? (
           <ComputeDock
+            open={computeDockOpen}
+            onOpenChange={setComputeDockOpen}
             compute={compute}
             error={computeProbe.error}
             nodeInventory={computeProbe.nodeInventory}
