@@ -23,6 +23,7 @@ use axum::{
     response::Response,
     Json,
 };
+use fullmag_session::result_access;
 use reqwest::redirect::Policy;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,6 @@ mod profile;
 pub mod pools;
 pub mod queue;
 mod remote_engine;
-mod result_access;
 mod runners;
 pub(crate) use runners::RunnerApi;
 pub mod study_dag_orchestrator;
