@@ -2806,6 +2806,7 @@ mod app_state_tests {
             nodes.push([idx as f64, 0.0, 0.0]);
         }
         FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "fem-test".to_string(),
             mesh_id: format!("fem-test:{node_count}"),
             nodes,

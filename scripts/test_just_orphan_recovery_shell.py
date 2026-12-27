@@ -138,7 +138,7 @@ class DockerDevelopmentShellBoundaryTests(unittest.TestCase):
                 self.assertFalse(result.stdout.strip())
 
     def test_native_contracts_up_dispatch_without_weakening_the_allowlist(self):
-        for contract in ("fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale",
+        for contract in ("fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale",
                          "fem-cuda-oersted-vector-potential", "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
                          "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"):
             with self.subTest(contract=contract):

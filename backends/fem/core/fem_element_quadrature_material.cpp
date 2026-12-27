@@ -111,17 +111,21 @@ void require_coefficient(
             " have length " + std::to_string(coefficient.values.size()) +
             " but expected " + std::to_string(expected));
     }
+    // A dense curved mesh may contain millions of DG0 elements. The runtime
+    // emits active ordinals in increasing order. Validate those in one pass.
+    const bool sorted = std::is_sorted(active_element_ordinals.begin(), active_element_ordinals.end());
+    auto active = active_element_ordinals.begin();
     for (std::size_t value = 0; value < coefficient.values.size(); ++value) {
         const double current = coefficient.values[value];
         bool require_positive_here = strictly_positive;
         if (strictly_positive &&
             coefficient.location == MaterialCoefficientLocation::element_dg0) {
-            require_positive_here = false;
-            for (const std::size_t active : active_element_ordinals) {
-                if (active == value) {
-                    require_positive_here = true;
-                    break;
-                }
+            if (sorted) {
+                require_positive_here = active != active_element_ordinals.end() && *active == value;
+                if (require_positive_here) ++active;
+            } else {
+                require_positive_here = std::find(active_element_ordinals.begin(),
+                    active_element_ordinals.end(), value) != active_element_ordinals.end();
             }
         }
         if (!std::isfinite(current) || (require_positive_here ? current <= 0.0 : current < 0.0)) {
@@ -387,9 +391,11 @@ P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
     std::vector<MixedP1ElementMaterialTopology> elements,
     std::vector<std::size_t> active_element_ordinals,
     MaterialCoefficientValues ms,
-    MaterialCoefficientValues a)
+    MaterialCoefficientValues a,
+    std::vector<std::array<double, 20>> active_determinants)
     : node_count_(node_count),
       mixed_elements_(std::move(elements)),
+      active_determinants_(std::move(active_determinants)),
       is_mixed_(true),
       active_element_ordinals_(std::move(active_element_ordinals)),
       ms_(std::move(ms)),
@@ -433,9 +439,32 @@ P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
             throw std::invalid_argument(
                 "active mixed element requires tet4 or prism6 geometry with positive volume");
         }
-        for (std::size_t p = 0; p < i; ++p) {
+        const auto first = active_element_ordinals_sorted_ && i > 0 ? i - 1 : 0u;
+        for (std::size_t p = first; p < i; ++p) {
             if (ordinal == active_element_ordinals_[p]) {
                 throw std::invalid_argument("active-element scope contains a duplicate ordinal");
+            }
+        }
+    }
+
+    if (!active_determinants_.empty()) {
+        if (active_determinants_.size() != active_element_ordinals_.size()) {
+            throw std::invalid_argument("Curved Jacobian count differs from the active element count");
+        }
+        for (std::size_t i = 0; i < active_determinants_.size(); ++i) {
+            const auto &cell = mixed_elements_[active_element_ordinals_[i]];
+            if (!cell.mapped_mass || cell.kind != MixedElementKind::tet4 || cell.arity != 4u) {
+                throw std::invalid_argument("Curved Jacobians require mapped Tet4 mass");
+            }
+            double sum = 0.;
+            for (double coefficient : active_determinants_[i]) {
+                if (!std::isfinite(coefficient) || coefficient <= 0.) {
+                    throw std::invalid_argument("Invalid curved Jacobian coefficient");
+                }
+                sum += coefficient;
+            }
+            if (!std::isfinite(sum) || std::abs(sum / 120. - cell.volume_m3) > 1.e-12 * cell.volume_m3) {
+                throw std::invalid_argument("Curved Jacobian and mass volumes differ");
             }
         }
     }
@@ -458,6 +487,19 @@ P1TetrahedralMaterialRealization::P1TetrahedralMaterialRealization(
             hash_u64(digest, topo.node_ids[a]);
         }
         hash_double(digest, topo.volume_m3);
+        if (topo.mapped_mass) {
+            // Equal volumes need not have equal moments on curved cells.
+            hash_u64(digest, 0x54455431304d4153ULL);
+            for (std::size_t i = 0; i < topo.arity * topo.arity; ++i) {
+                hash_double(digest, topo.mass_matrix_m3[i]);
+            }
+        }
+    }
+    if (!active_determinants_.empty()) {
+        hash_u64(digest, 0x5445543130444554ULL);
+        for (const auto &det : active_determinants_) {
+            for (double value : det) hash_double(digest, value);
+        }
     }
     hash_u64(digest, static_cast<std::uint64_t>(active_element_ordinals_.size()));
     for (const std::size_t ordinal : active_element_ordinals_) {

@@ -325,13 +325,19 @@ mod tests {
 /// Accepted v3 fields require immutable, explicit sample identity. Legacy
 /// artifacts keep their historical reader; a damaged new closure cannot fall
 /// through to count-only inference.
+pub(crate) struct ResponseTraceMap {
+    pub indices: Vec<u32>,
+    pub map_sha256: Option<String>,
+}
+
 pub(crate) fn resolve_source_map(
     source_mesh: Option<(&fullmag_runner::FemMeshPayload, &str)>,
     artifact_dir: &std::path::Path,
     point_path: &str,
     generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
     point_count: usize,
-) -> Result<Option<Vec<u32>>, ApiError> {
+    display_xyz: Option<&mut Vec<f64>>,
+) -> Result<Option<ResponseTraceMap>, ApiError> {
     use crate::router_v2::handlers::analysis::results::{
         read_frequency_domain_field_payload_in_generation,
         read_result_artifact_snapshot_in_generation,
@@ -462,7 +468,7 @@ pub(crate) fn resolve_source_map(
     let binding: ResponsePointBinding = serde_json::from_value(point).map_err(|e| {
         ApiError::conflict(format!("response_field_source_point_binding_invalid: {e}"))
     })?;
-    validate_source_map(
+    let indices = validate_source_map(
         &envelope,
         &manifest,
         topology,
@@ -471,6 +477,35 @@ pub(crate) fn resolve_source_map(
         &binding,
         raw_map.as_deref(),
         point_count,
-    )
-    .map(Some)
+    )?;
+    // Only the immutable P2 input attests to the edge order. Neither a
+    // quadratic geometry nor the number of samples implies a P2 field.
+    let (Some(values), Some(hash), Some(geometry)) = (
+        display_xyz.filter(|_| cfg!(feature = "fem-native")),
+        envelope.source_mesh_identity.p2_map_sha256.as_deref(),
+        mesh.quadratic_geometry.as_ref(),
+    ) else {
+        return Ok(Some(ResponseTraceMap { indices, map_sha256: None }));
+    };
+    if point_count.checked_mul(6) != Some(values.len()) {
+        return Err(ApiError::conflict("response_field_p2_requires_complex_xyz"));
+    }
+    let space = super::bernstein_trace::verified_space(
+        &crate::router_v2::handlers::meshing::mesh::periodic_mesh_ir(mesh),
+        hash,
+        envelope.descriptor.full_node_count,
+    )?;
+    // validate_source_map has verified every descriptor entry against
+    // the binary member, including entries outside the vertex prefix.
+    let trace = super::bernstein_trace::sample_trace::<6>(
+        &space,
+        &geometry.edges,
+        envelope.descriptor.magnetic_node_indices.iter().map(|&id| id as usize),
+        |row| std::array::from_fn(|k| values[6 * row + k]),
+    )?;
+    *values = trace.values;
+    Ok(Some(ResponseTraceMap {
+        indices: trace.indices,
+        map_sha256: Some(trace.map_sha256),
+    }))
 }

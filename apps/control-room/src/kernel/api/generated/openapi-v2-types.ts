@@ -12571,6 +12571,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v2/workspace/drafts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_get_workspace_drafts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/workspace/drafts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["workspace_delete_workspace_drafts_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v2/workspace/drafts/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["workspace_post_workspace_drafts_id_restore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v2/workspace/items": {
         parameters: {
             query?: never;
@@ -25117,10 +25165,10 @@ export interface components {
             support_binary_sha256?: string | null;
             support_fingerprint: string;
             tensor_artifact: components["schemas"]["SavedFieldGeometryArtifactResource"];
-            /** @description Complete FMMT v2 body length, when it fits the bounded transport. */
+            /** @description Complete FMMT v2 or FMMT v3 body length, when it fits the bounded transport. */
             topology_binary_byte_length?: string | null;
             topology_binary_schema: string;
-            /** @description SHA-256 of the complete FMMT v2 body, when it fits the bounded transport. */
+            /** @description SHA-256 of the complete FMMT v2 or FMMT v3 body, when it fits the bounded transport. */
             topology_binary_sha256?: string | null;
             topology_fingerprint: string;
         };
@@ -30749,6 +30797,25 @@ export interface components {
             entries: components["schemas"]["WorkspaceBrowseEntry"][];
             parent_path?: string | null;
         };
+        /** @description Unsaved edits of one closed session. */
+        WorkspaceDraft: {
+            id: string;
+            name: string;
+            /** Format: int32 */
+            object_count: number;
+            /** @description Script the session was opened from. */
+            script_path?: string | null;
+            /** @description RFC 3339 time of the last stored edit. */
+            updated_at: string;
+        };
+        WorkspaceDraftList: {
+            /** @description Newest first. Drafts of open sessions are not listed. */
+            drafts: components["schemas"]["WorkspaceDraft"][];
+        };
+        WorkspaceDraftRestored: {
+            name: string;
+            session_id: string;
+        };
         WorkspaceEvent: {
             /** @description `desktop`, `cli`, `python` or `web`. */
             actor: string;
@@ -30904,7 +30971,7 @@ export interface components {
         };
         /** @description Revision-pinned binary topology/support selection for saved FEM playback. */
         WorkspacePlaybackGeometryQuery: {
-            /** @description `topology` returns FMMT v2; `support` returns FMSP v1. */
+            /** @description `topology` returns FMMT v2 or FMMT v3. `support` returns FMSP v1. */
             part: string;
             /** @description Exact revision returned by `GET /v2/workspace/items/{id}/playback`. */
             revision: string;
@@ -31150,7 +31217,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node. */
+            /** @description One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 or FMMT v3 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -34909,7 +34976,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Pinned saved FEM topology in the existing FMMT v2 binary format */
+            /** @description Pinned saved FEM topology (FMMT v2 or FMMT v3) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -34918,7 +34985,7 @@ export interface operations {
                     "application/octet-stream": unknown;
                 };
             };
-            /** @description Partial FMMT v2 body for a single byte Range */
+            /** @description Partial FMMT v2 or FMMT v3 body for a single byte Range */
             206: {
                 headers: {
                     [name: string]: unknown;
@@ -34973,7 +35040,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description FMMT v2 body exceeds the bounded geometry transport budget */
+            /** @description FMMT body exceeds the bounded geometry transport budget */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -44734,7 +44801,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Binary FEM topology (FMMT v2) */
+            /** @description Binary FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -44750,7 +44817,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Partial binary FEM topology range (FMMT v2) */
+            /** @description Partial binary FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             206: {
                 headers: {
                     [name: string]: unknown;
@@ -50912,7 +50979,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Binary per-object FEM topology (FMMT v2) */
+            /** @description Binary per-object FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -50928,7 +50995,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Partial per-object FEM topology range (FMMT v2) */
+            /** @description Partial per-object FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             206: {
                 headers: {
                     [name: string]: unknown;
@@ -50997,7 +51064,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Binary per-part FEM topology (FMMT v2) */
+            /** @description Binary per-part FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -51013,7 +51080,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Partial per-part FEM topology range (FMMT v2) */
+            /** @description Partial per-part FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             206: {
                 headers: {
                     [name: string]: unknown;
@@ -51629,7 +51696,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Binary shared-domain FEM topology (FMMT v2) */
+            /** @description Binary shared-domain FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -51645,7 +51712,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Partial shared-domain FEM topology range (FMMT v2) */
+            /** @description Partial shared-domain FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             206: {
                 headers: {
                     [name: string]: unknown;
@@ -66747,7 +66814,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Binary FEM topology (FMMT v2) */
+            /** @description Binary FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -66763,7 +66830,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Partial binary FEM topology range (FMMT v2) */
+            /** @description Partial binary FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             206: {
                 headers: {
                     [name: string]: unknown;
@@ -73134,7 +73201,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Binary per-object FEM topology (FMMT v2) */
+            /** @description Binary per-object FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -73150,7 +73217,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Partial per-object FEM topology range (FMMT v2) */
+            /** @description Partial per-object FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             206: {
                 headers: {
                     [name: string]: unknown;
@@ -73221,7 +73288,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Binary per-part FEM topology (FMMT v2) */
+            /** @description Binary per-part FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -73237,7 +73304,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Partial per-part FEM topology range (FMMT v2) */
+            /** @description Partial per-part FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             206: {
                 headers: {
                     [name: string]: unknown;
@@ -73885,7 +73952,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Binary shared-domain FEM topology (FMMT v2) */
+            /** @description Binary shared-domain FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -73901,7 +73968,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Partial shared-domain FEM topology range (FMMT v2) */
+            /** @description Partial shared-domain FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) */
             206: {
                 headers: {
                     [name: string]: unknown;
@@ -83851,6 +83918,133 @@ export interface operations {
             };
         };
     };
+    workspace_get_workspace_drafts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unsaved edits of closed sessions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceDraftList"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    workspace_delete_workspace_drafts_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Draft id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Draft removed; the remaining drafts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceDraftList"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The draft no longer exists */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The draft belongs to an open session, or the database is read-only */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    workspace_post_workspace_drafts_id_restore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Draft id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Draft opened in a new session; it stays unsaved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceDraftRestored"];
+                };
+            };
+            /** @description Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured */
+            401: {
+                headers: {
+                    /** @description Authentication challenge scheme */
+                    "WWW-Authenticate"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The draft no longer exists */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The draft belongs to an open session or cannot be read */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     workspace_items_get_workspace_items: {
         parameters: {
             query?: {
@@ -84572,7 +84766,7 @@ export interface operations {
             query: {
                 /** @description Exact revision returned by `GET /v2/workspace/items/{id}/playback`. */
                 revision: string;
-                /** @description `topology` returns FMMT v2; `support` returns FMSP v1. */
+                /** @description `topology` returns FMMT v2 or FMMT v3. `support` returns FMSP v1. */
                 part: string;
             };
             header?: never;
@@ -84584,7 +84778,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Revision-pinned saved FEM topology (FMMT v2) or active-node support (FMSP v1) */
+            /** @description Revision-pinned saved FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) or active-node support (FMSP v1) */
             200: {
                 headers: {
                     [name: string]: unknown;

@@ -77,6 +77,7 @@ import {
 import {
   applyStudyExecutionDraftToGlobal,
   buildExecutionDeviceRows,
+  buildFemGeometryNotices,
   buildHydratedStudyExecutionBaseline,
   buildStudyDefaultSolverSection,
   buildStudyExecutionRunsBatchesSection,
@@ -248,12 +249,12 @@ function ConnectedStudyExecutionInspectorPanel({
       stageDrafts={stageDrafts}
       onApplyFdmGrid={handleApplyFdmGrid}
       onApplyProfile={commitExecutionProfile}
-      onCommitExecution={(draft) =>
+      onCommitExecution={(draft, appliedBaseline) =>
         applyStudyExecutionDraftToGlobal(
           draft,
           sessionDiscretization,
           commitGlobalDraft,
-          hydratedBaseline,
+          appliedBaseline,
         )
       }
       onReleaseSessionGpu={handleReleaseSessionGpu}
@@ -293,7 +294,7 @@ function StudyExecutionInspectorPanelView({
   lastAuthoringError?: string | null;
   onApplyFdmGrid?: () => Promise<void>;
   onApplyProfile?: (assignment: StudyExecutionProfileAssignment) => Promise<boolean>;
-  onCommitExecution?: (draft: StudyExecutionDraft) => Promise<boolean>;
+  onCommitExecution?: (draft: StudyExecutionDraft, baseline: StudyExecutionDraft) => Promise<boolean>;
   onReleaseSessionGpu?: () => Promise<void>;
   onReserveSessionGpu?: (draft: GpuSelectionDraft) => Promise<void>;
   sceneData?: SceneResource | null;
@@ -354,6 +355,9 @@ function StudyExecutionInspectorPanelView({
           if (draft.femMagnetizationOrder === "2") {
             return { tone: "info", label: "P2 requested" };
           }
+          if (draft.femGeometryOrder === "quadratic" && resolveLockedSessionDiscretization(draft) === "fem") {
+            return { tone: "info", label: "Quadratic geometry requested" };
+          }
           if (draft.requestedDevice === "auto") {
             return { tone: "info", label: "Auto-resolved" };
           }
@@ -393,15 +397,7 @@ function StudyExecutionInspectorPanelView({
         { id: "physics", label: "Global Physics & Solver" },
       ],
       notices: (draft): readonly InspectorNotice<StudyExecutionDraft>[] => {
-        const list: InspectorNotice<StudyExecutionDraft>[] = [];
-        if (incompatibleMeshOrder && resolveLockedSessionDiscretization(draft) === "fem") {
-          list.push({
-            id: "fem-legacy-mesh-order",
-            tone: "warn",
-            text: "This project has a higher mesh order. Set order=1 in mesh defaults and object policies before choosing the magnetization order.",
-            focusFieldKey: "femMagnetizationOrder",
-          });
-        }
+        const list = buildFemGeometryNotices(draft, baseline.femGeometryOrder, incompatibleMeshOrder);
         if (lastAuthoringError) {
           list.push({
             id: "exec-authoring-err",
@@ -897,9 +893,9 @@ function StudyExecutionInspectorPanelView({
         mode: "staged",
         lockReason: (draft) =>
           draft.parallelMode === "adaptive" ? adaptiveWorkflowError : null,
-        onApply: async (draft) => {
+        onApply: async (draft, appliedBaseline) => {
           if (onCommitExecution) {
-            return onCommitExecution(draft);
+            return onCommitExecution(draft, appliedBaseline);
           }
           return true;
         },
@@ -909,6 +905,7 @@ function StudyExecutionInspectorPanelView({
       activeGpuReservation,
       adaptiveWorkflowError,
       baseline.executionProfileBound,
+      baseline.femGeometryOrder,
       baseline.sessionDiscretization,
       canSubscribeResources,
       currentSessionId,

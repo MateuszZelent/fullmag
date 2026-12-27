@@ -94,7 +94,8 @@ def render_csv(pdf):
         j2 = -(yb - 536.188) / 16.3537
         # The paper uses positive J in E=+J1*c+J2*c^2.
         # Fullmag uses E=-J1*c-J2*c^2, so both coefficients change sign.
-        fmt = lambda value: f"{0.0 if abs(value) < 0.005 else value:.2f}"
+        def fmt(value):
+            return f"{0.0 if abs(value) < 0.005 else value:.2f}"
         writer.writerow([f"{d:.2f}", fmt(j1), fmt(j2), "", ""])
     return out.getvalue()
 

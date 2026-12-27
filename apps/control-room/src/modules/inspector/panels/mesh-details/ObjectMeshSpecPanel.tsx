@@ -1488,21 +1488,21 @@ export function ObjectMeshInspectorSpecPanel({
                 },
                 {
                   disabledReason: (d) =>
-                    automaticBodyActive ? "Automatic sizing uses linear tetrahedra." : d.policyMode !== "custom"
-                      ? "Switch to Custom object policy to edit geometry order."
+                    automaticBodyActive ? "Automatic sizing fixes Tet4 connectivity at order 1." : d.policyMode !== "custom"
+                      ? "Switch to Custom object policy to edit connectivity order."
                       : d.meshStrategy === "swept_prism"
-                        ? "Exact layered prism fixes polynomial order to P1."
+                        ? "Exact layered prisms require connectivity order 1."
                         : null,
                   key: "order",
-                  label: "Geometry order",
-                  hint: "Choose the magnetization order for all objects in Study → Execution.",
+                  label: "Connectivity order",
+                  hint: "Set geometry and magnetization orders separately for all objects in Study → Execution.",
                   options: [
                     { label: "Inherited", value: "" },
-                    { label: "Linear (1)", value: "1" },
+                    { label: "First order (1)", value: "1" },
                   ],
                   validate: (value) => value === "" || value === "1"
                     ? null
-                    : "Use linear geometry. Choose P2 magnetization in Study → Execution.",
+                    : "Use connectivity order 1. Select quadratic geometry or P2 magnetization in Study → Execution.",
                   type: "select",
                 },
               ],

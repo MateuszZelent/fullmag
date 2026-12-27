@@ -47666,7 +47666,7 @@
             "$ref": "#/components/schemas/SavedFieldGeometryArtifactResource"
           },
           "topology_binary_byte_length": {
-            "description": "Complete FMMT v2 body length, when it fits the bounded transport.",
+            "description": "Complete FMMT v2 or FMMT v3 body length, when it fits the bounded transport.",
             "type": [
               "string",
               "null"
@@ -47676,7 +47676,7 @@
             "type": "string"
           },
           "topology_binary_sha256": {
-            "description": "SHA-256 of the complete FMMT v2 body, when it fits the bounded transport.",
+            "description": "SHA-256 of the complete FMMT v2 or FMMT v3 body, when it fits the bounded transport.",
             "type": [
               "string",
               "null"
@@ -69599,6 +69599,70 @@
         ],
         "type": "object"
       },
+      "WorkspaceDraft": {
+        "description": "Unsaved edits of one closed session.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "object_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "script_path": {
+            "description": "Script the session was opened from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "description": "RFC 3339 time of the last stored edit.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "updated_at",
+          "object_count"
+        ],
+        "type": "object"
+      },
+      "WorkspaceDraftList": {
+        "properties": {
+          "drafts": {
+            "description": "Newest first. Drafts of open sessions are not listed.",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceDraft"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "drafts"
+        ],
+        "type": "object"
+      },
+      "WorkspaceDraftRestored": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "name"
+        ],
+        "type": "object"
+      },
       "WorkspaceEvent": {
         "properties": {
           "actor": {
@@ -70195,7 +70259,7 @@
         "description": "Revision-pinned binary topology/support selection for saved FEM playback.",
         "properties": {
           "part": {
-            "description": "`topology` returns FMMT v2; `support` returns FMSP v1.",
+            "description": "`topology` returns FMMT v2 or FMMT v3. `support` returns FMSP v1.",
             "type": "string"
           },
           "revision": {
@@ -70715,7 +70779,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node."
+            "description": "One focused FEM mode. Little-endian u32 FMMT length, FMMT v2 or FMMT v3 topology, then FMVP v5 with six interleaved Re/Im components per magnetic node."
           },
           "400": {
             "description": "A FEM magnetization trajectory and one focus frequency are required"
@@ -75878,13 +75942,13 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Pinned saved FEM topology in the existing FMMT v2 binary format"
+            "description": "Pinned saved FEM topology (FMMT v2 or FMMT v3)"
           },
           "206": {
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Partial FMMT v2 body for a single byte Range"
+            "description": "Partial FMMT v2 or FMMT v3 body for a single byte Range"
           },
           "304": {
             "description": "Pinned topology is unchanged"
@@ -75921,7 +75985,7 @@
             "description": "Requested byte Range is not satisfiable"
           },
           "422": {
-            "description": "FMMT v2 body exceeds the bounded geometry transport budget"
+            "description": "FMMT body exceeds the bounded geometry transport budget"
           }
         },
         "tags": [
@@ -92806,7 +92870,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Binary FEM topology (FMMT v2)"
+            "description": "Binary FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "204": {
             "description": "Not applicable (FDM)"
@@ -92815,7 +92879,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Partial binary FEM topology range (FMMT v2)"
+            "description": "Partial binary FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "304": {
             "description": "Domain topology not modified for the supplied ETag"
@@ -104341,7 +104405,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Binary per-object FEM topology (FMMT v2)"
+            "description": "Binary per-object FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "204": {
             "description": "No FEM mesh available"
@@ -104350,7 +104414,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Partial per-object FEM topology range (FMMT v2)"
+            "description": "Partial per-object FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "304": {
             "description": "Per-object topology not modified for the supplied ETag"
@@ -104435,7 +104499,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Binary per-part FEM topology (FMMT v2)"
+            "description": "Binary per-part FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "204": {
             "description": "No FEM mesh available"
@@ -104444,7 +104508,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Partial per-part FEM topology range (FMMT v2)"
+            "description": "Partial per-part FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "304": {
             "description": "Per-part topology not modified for the supplied ETag"
@@ -105229,7 +105293,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Binary shared-domain FEM topology (FMMT v2)"
+            "description": "Binary shared-domain FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "204": {
             "description": "No FEM mesh available"
@@ -105238,7 +105302,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Partial shared-domain FEM topology range (FMMT v2)"
+            "description": "Partial shared-domain FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "304": {
             "description": "Shared-domain topology not modified for the supplied ETag"
@@ -126139,7 +126203,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Binary FEM topology (FMMT v2)"
+            "description": "Binary FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "204": {
             "description": "Not applicable (FDM)"
@@ -126148,7 +126212,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Partial binary FEM topology range (FMMT v2)"
+            "description": "Partial binary FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "304": {
             "description": "Domain topology not modified for the supplied ETag"
@@ -138443,7 +138507,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Binary per-object FEM topology (FMMT v2)"
+            "description": "Binary per-object FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "204": {
             "description": "No FEM mesh available"
@@ -138452,7 +138516,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Partial per-object FEM topology range (FMMT v2)"
+            "description": "Partial per-object FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "304": {
             "description": "Per-object topology not modified for the supplied ETag"
@@ -138546,7 +138610,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Binary per-part FEM topology (FMMT v2)"
+            "description": "Binary per-part FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "204": {
             "description": "No FEM mesh available"
@@ -138555,7 +138619,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Partial per-part FEM topology range (FMMT v2)"
+            "description": "Partial per-part FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "304": {
             "description": "Per-part topology not modified for the supplied ETag"
@@ -139439,7 +139503,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Binary shared-domain FEM topology (FMMT v2)"
+            "description": "Binary shared-domain FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "204": {
             "description": "No FEM mesh available"
@@ -139448,7 +139512,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Partial shared-domain FEM topology range (FMMT v2)"
+            "description": "Partial shared-domain FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)"
           },
           "304": {
             "description": "Shared-domain topology not modified for the supplied ETag"
@@ -152835,6 +152899,157 @@
         ]
       }
     },
+    "/v2/workspace/drafts": {
+      "get": {
+        "operationId": "workspace_get_workspace_drafts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceDraftList"
+                }
+              }
+            },
+            "description": "Unsaved edits of closed sessions"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/v2/workspace/drafts/{id}": {
+      "delete": {
+        "operationId": "workspace_delete_workspace_drafts_id",
+        "parameters": [
+          {
+            "description": "Draft id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceDraftList"
+                }
+              }
+            },
+            "description": "Draft removed; the remaining drafts"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The draft no longer exists"
+          },
+          "409": {
+            "description": "The draft belongs to an open session, or the database is read-only"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/v2/workspace/drafts/{id}/restore": {
+      "post": {
+        "operationId": "workspace_post_workspace_drafts_id_restore",
+        "parameters": [
+          {
+            "description": "Draft id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceDraftRestored"
+                }
+              }
+            },
+            "description": "Draft opened in a new session; it stays unsaved"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized — missing or invalid Bearer token when FULLMAG_API_AUTH_TOKEN is configured",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Authentication challenge scheme",
+                "schema": {
+                  "example": "Bearer",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The draft no longer exists"
+          },
+          "409": {
+            "description": "The draft belongs to an open session or cannot be read"
+          }
+        },
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
     "/v2/workspace/items": {
       "get": {
         "operationId": "workspace_items_get_workspace_items",
@@ -153693,7 +153908,7 @@
             }
           },
           {
-            "description": "`topology` returns FMMT v2; `support` returns FMSP v1.",
+            "description": "`topology` returns FMMT v2 or FMMT v3. `support` returns FMSP v1.",
             "in": "query",
             "name": "part",
             "required": true,
@@ -153707,7 +153922,7 @@
             "content": {
               "application/octet-stream": {}
             },
-            "description": "Revision-pinned saved FEM topology (FMMT v2) or active-node support (FMSP v1)"
+            "description": "Revision-pinned saved FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry) or active-node support (FMSP v1)"
           },
           "400": {
             "description": "Invalid item id or geometry part"

@@ -2728,6 +2728,7 @@ fn coupling_resolution_mesh(
     mesh: &fullmag_runner::FemMeshPayload,
 ) -> (fullmag_ir::MeshIR, Vec<fullmag_ir::FemMeshPartIR>) {
     let mesh_ir = fullmag_ir::MeshIR {
+        quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name: mesh.mesh_name.clone(),
         nodes: mesh.nodes.clone(),
         cells: mesh.cells.clone(),
@@ -5683,6 +5684,11 @@ fn apply_patch_coupling_transaction(
         ApiError::internal(format!("failed to serialize coupling patch: {error}"))
     })?;
     merge_patch_value(&mut coupling_val, &patch);
+    // Parameters are a complete tagged union. Replace them atomically so fields
+    // from the previous variant cannot survive a change of Hamiltonian.
+    if let Some(parameters) = patch.get("parameters") {
+        coupling_val["parameters"] = parameters.clone();
+    }
     let patched: fullmag_authoring::SceneCoupling =
         serde_json::from_value(coupling_val).map_err(|error| {
             ApiError::bad_request(format!("invalid patch payload for coupling: {error}"))
@@ -9647,5 +9653,59 @@ mod boolean_operand_identity_tests {
         let operands = extract_boolean_operands(&geometry, "Target").expect("legacy array");
         let ids: Vec<_> = operands.iter().map(|entry| entry.operand_id.as_str()).collect();
         assert_eq!(ids, vec!["op:1", "op:2"]);
+    }
+}
+
+#[cfg(test)]
+mod coupling_patch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn changing_coupling_kind_replaces_the_complete_parameter_variant() {
+        let mut scene = SceneDocument::default();
+        scene.couplings = serde_json::from_value(json!([{
+            "coupling_id": "c", "kind": "exchange", "enabled": true,
+            "source": {"kind": "surface", "object": "a", "selector": "auto_facing"},
+            "target": {"kind": "surface", "object": "b", "selector": "auto_facing"},
+            "parameters": {"kind": "exchange", "mode": "explicit", "inter_exchange": 8e-12, "scale": 0.75}
+        }])).unwrap();
+        let patch = serde_json::from_value(json!({
+            "kind": "interlayer_exchange",
+            "parameters": {"kind": "interlayer_exchange", "j1": -0.0005, "j2": 0.0,
+                "binding": {"version": "constant_iec.v1", "requested_kind": "rkky"}}
+        })).unwrap();
+        apply_patch_coupling_transaction(&mut scene, None, "c", patch).unwrap();
+        let coupling = serde_json::to_value(&scene.couplings[0]).unwrap();
+        assert_eq!(coupling["kind"], "interlayer_exchange");
+        assert_eq!(coupling["parameters"]["binding"]["requested_kind"], "rkky");
+        assert!(coupling["parameters"].get("mode").is_none());
+        assert!(coupling["parameters"].get("scale").is_none());
+        assert!(coupling["parameters"].get("inter_exchange").is_none());
+
+        let patch = serde_json::from_value(json!({
+            "kind": "exchange", "parameters": {"kind": "exchange", "mode": "harmonic_mean"}
+        })).unwrap();
+        apply_patch_coupling_transaction(&mut scene, None, "c", patch).unwrap();
+        let coupling = serde_json::to_value(&scene.couplings[0]).unwrap();
+        assert_eq!(coupling["parameters"], json!({"kind": "exchange", "mode": "harmonic_mean"}));
+        assert_eq!(coupling["source"]["selector"], "auto_facing");
+    }
+
+    #[test]
+    fn replacing_same_variant_removes_unset_optional_parameters() {
+        let mut scene = SceneDocument::default();
+        scene.couplings = serde_json::from_value(json!([{
+            "coupling_id": "c", "kind": "exchange",
+            "source": {"kind": "object", "object": "a"},
+            "target": {"kind": "object", "object": "b"},
+            "parameters": {"kind": "exchange", "mode": "explicit", "inter_exchange": 8e-12, "scale": 0.75}
+        }])).unwrap();
+        let patch = serde_json::from_value(json!({
+            "parameters": {"kind": "exchange", "mode": "harmonic_mean"}
+        })).unwrap();
+        apply_patch_coupling_transaction(&mut scene, None, "c", patch).unwrap();
+        assert_eq!(serde_json::to_value(&scene.couplings[0].parameters).unwrap(),
+            json!({"kind": "exchange", "mode": "harmonic_mean"}));
     }
 }

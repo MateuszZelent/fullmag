@@ -31,6 +31,8 @@ pub mod mechanics;
 pub mod mesh_assets;
 pub mod mesh_hints;
 pub mod mesh_policy;
+mod quadratic_geometry;
+pub use quadratic_geometry::QuadraticGeometryIR;
 pub mod mixed_certificate;
 pub mod mixed_certificate_v2;
 pub mod mixed_certificate_v3;
@@ -968,6 +970,7 @@ impl ProblemIR {
                         projection_policy: None,
                     }),
                     fem: Some(FemHintsIR {
+                        geometry_order: None,
                         gpu_bb_preconditioner: None,
                         order: 1,
                         hmax: 2e-9,
@@ -5230,6 +5233,9 @@ match &study {
             );
         }
         if let Some(policy) = solver_policy {
+            if let Err(message) = policy.validate_preconditioner_workspace() {
+                errors.push(message.to_owned());
+            }
             if let Some(rtol) = policy.rtol {
                 if !rtol.is_finite() || rtol <= 0.0 {
                     errors.push(

@@ -934,6 +934,7 @@ fn scheduled_fields_include_initial_and_final_snapshots() {
 #[test]
 fn mesh_preview_active_mask_marks_only_non_air_nodes_for_m() {
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "shared".to_string(),
         nodes: vec![
             [0.0, 0.0, 0.0],

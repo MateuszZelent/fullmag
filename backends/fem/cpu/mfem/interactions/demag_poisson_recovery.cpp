@@ -6,6 +6,7 @@
  */
 
 #include "cpu/mfem/interactions/demag_poisson_recovery.hpp"
+#include "cpu/mfem/interactions/curved_poisson.hpp"
 
 #include "cpu/mfem/interactions/demag_poisson_field.hpp"
 #include "context.hpp"
@@ -85,8 +86,7 @@ struct DemagRecoveryWorkspace {
             const auto *state_fe = state_fes.GetFE(element);
             potential_fes_by_element[element] = potential_fe;
             state_fes_by_element[element] = state_fe;
-            rules_by_element[element] = &mfem::IntRules.Get(
-                potential_fe->GetGeomType(), 2 * potential_fe->GetOrder());
+            rules_by_element[element] = &poisson_transfer_rule(*fes->GetMesh(), *potential_fe);
             maximum_potential_dofs = std::max(maximum_potential_dofs, potential_fe->GetDof());
             maximum_state_dofs = std::max(maximum_state_dofs, state_fe->GetDof());
         }
@@ -168,11 +168,10 @@ static void build_recovery_transfer(Context &ctx, DemagRecoveryWorkspace &worksp
                 auto *transformation = mesh->GetElementTransformation(element);
                 shape.SetSize(state_dofs.Size());
                 dshape.SetSize(potential_dofs.Size(), 3);
-                const bool center_tetra = potential_fe->GetOrder() == 1 &&
+                const bool center_tetra = mesh->GetNodes() == nullptr && potential_fe->GetOrder() == 1 &&
                     potential_fe->GetGeomType() == mfem::Geometry::TETRAHEDRON &&
                     !nodal_ms;
-                const auto &rule = mfem::IntRules.Get(potential_fe->GetGeomType(),
-                                                     2 * potential_fe->GetOrder());
+                const auto &rule = poisson_transfer_rule(*mesh, *potential_fe);
                 const int point_count = center_tetra ? 1 : rule.GetNPoints();
                 for (int q = 0; q < point_count; ++q) {
                     const auto &point = center_tetra
@@ -401,7 +400,7 @@ static bool recover_demag_poisson_field_impl(
         // P1 fast path: grad(u) is constant per element for linear tetrahedra.
         // One CalcPhysDShape call suffices; distribute equally to all 4 nodes
         // weighted by element volume / 4.
-        if (potential_fe->GetOrder() == 1 &&
+        if (mesh->GetNodes() == nullptr && potential_fe->GetOrder() == 1 &&
             potential_fe->GetGeomType() == mfem::Geometry::TETRAHEDRON &&
             !nodal_ms) {
             const mfem::IntegrationPoint &ip0 =

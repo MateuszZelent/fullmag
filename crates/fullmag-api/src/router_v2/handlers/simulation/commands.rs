@@ -2691,6 +2691,9 @@ pub(crate) fn canonical_mesh_policy_snapshot(scene: &SceneDocument) -> serde_jso
     ) {
         obj.insert("automatic_mesh".to_string(), serde_json::json!(automatic));
     }
+    if let Some(order) = scene.study.fem_geometry_order {
+        snapshot["fem_geometry_order"] = serde_json::json!(order);
+    }
     snapshot
 }
 
@@ -2851,7 +2854,7 @@ fn scene_problem_patch_for_mesh(scene: &SceneDocument) -> Result<serde_json::Val
         });
     }
 
-    Ok(serde_json::json!({
+    let mut patch = serde_json::json!({
         "geometry_entries": geometry_entries,
         "magnets": magnets,
         "materials": materials,
@@ -2872,7 +2875,14 @@ fn scene_problem_patch_for_mesh(scene: &SceneDocument) -> Result<serde_json::Val
                 || scene.study.requested_mode != "strict"
                 || scene.study.requested_cpu_threads.is_some(),
         },
-    }))
+    });
+    if let Some(order) = scene.study.fem_geometry_order {
+        patch["runtime_selection"]["fem_geometry_order"] = serde_json::json!(order);
+    }
+    if let Some(order) = scene.study.fem_magnetization_order {
+        patch["runtime_selection"]["fem_magnetization_order"] = serde_json::json!(order);
+    }
+    Ok(patch)
 }
 
 pub(crate) fn study_universe_for_problem_patch(

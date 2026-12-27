@@ -344,9 +344,9 @@ pub fn bind_scene_study_physical_state_flow(
         }
         assignments
     };
-    // A two-stage magnetic P2 study obtains full Bernstein coefficients
-    // from Relax through the response's Provided port. A P1 Provided input
-    // keeps its authored source, and explicit graph edges take precedence.
+    // A requested PG-BB equilibrium needs the predecessor in either order.
+    // Preserve the established P2 Provided flow and standalone P1 Provided
+    // input. Explicit graph edges always take precedence.
     let enabled: Vec<_> = study.steps.iter().enumerate()
         .filter(|(_, s)| s.enabled && !matches!(&s.kind, StudyStepKind::Group { .. }))
         .map(|(i, _)| i).collect();
@@ -367,13 +367,22 @@ pub fn bind_scene_study_physical_state_flow(
                 .context("relaxation has no materialized input")?;
             let target = by_id.get(end.step_id.as_str()).copied()
                 .context("driven response has no materialized input")?;
-            if target.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
-                && source.requests_p2_magnetization()
+            let provided_p2 = source.requests_p2_magnetization()
                 && target.requests_p2_magnetization()
                 && matches!(&source.study, fullmag_ir::StudyIR::Relaxation { .. })
                 && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
                     equilibrium: fullmag_ir::EquilibriumSourceIR::Provided, ..
+                });
+            let relaxed = source.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && source.requests_p2_magnetization() == target.requests_p2_magnetization()
+                && matches!(&source.study, fullmag_ir::StudyIR::Relaxation {
+                    algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb, mechanics: None, ..
                 })
+                && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::RelaxedInitialState, include_mechanics: false, ..
+                });
+            if target.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && (provided_p2 || relaxed)
             {
                 validate_physical_state_predecessor(Some(source), target)?;
                 let prior = start.step_id.clone();

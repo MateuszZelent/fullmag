@@ -239,7 +239,8 @@ export function resolveSavedFieldViewportEligibility(
     BigInt(topology.nodeCount) !== geometryNodeCount ||
     BigInt(topology.cellCount ?? topology.elementCount) !== geometryCellCount ||
     BigInt(topology.facetCount ?? topology.boundaryFaceCount) !== geometryFacetCount ||
-    topology.formatVersion !== 2 ||
+    (topology.formatVersion !== 2 && topology.formatVersion !== 3) ||
+    (topology.formatVersion === 3 && !topology.quadraticGeometry) ||
     topology.positions.length !== topology.nodeCount * 3 ||
     support.nodeCount !== topology.nodeCount ||
     descriptor.layout_digest !== geometry.layout_digest ||

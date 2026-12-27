@@ -7,14 +7,14 @@ IDENT = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 def multiply(c, m):
     a, b, d, e, f, g = c
-    h, i, j, k, l, n = m
+    h, i, j, k, tx, n = m
     return (
         a * h + d * i,
         b * h + e * i,
         a * j + d * k,
         b * j + e * k,
-        a * l + d * n + f,
-        b * l + e * n + g,
+        a * tx + d * n + f,
+        b * tx + e * n + g,
     )
 
 

@@ -110,10 +110,20 @@
         "type": "`Literal[1, 2] | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "`1` or `2` on linear geometry. Omit for legacy settings.",
+        "validation": "`1` or `2` with Tet4 connectivity. Omit for legacy settings.",
         "meaning": "Polynomial order of reduced magnetization.",
         "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
         "problem_ir": "`backend_policy.discretization_hints.fem.order`"
+      },
+      {
+        "python": "FEM.geometry_order",
+        "type": "`Literal[\"auto\", \"linear\", \"quadratic\"] | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1.",
+        "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
+        "backend_support": "FEM Build. Curved Solve requires explicit operator and device support.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`"
       },
       {
         "python": "FEM.maximum_element_size",

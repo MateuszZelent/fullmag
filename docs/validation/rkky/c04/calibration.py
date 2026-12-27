@@ -103,6 +103,10 @@ def split(law, held):
         held and len(held) == len(set(held)) and set(held) <= set(ds[1:-1]),
         "internal holdouts only",
     )
+    require(
+        all(b - a >= PROTOCOL["material"]["minimum_separation_nm"] for a, b in zip(ds, ds[1:])),
+        "unresolved neighbouring thicknesses",
+    )
     for p in law["points"]:
         for key in ("j1", "j2"):
             require(math.isfinite(p[key]), "non-finite coefficient")
@@ -130,8 +134,8 @@ def envelope(a, b, d, key, dd):
     if not (nm(a) + dd < d - dd and d + dd < nm(b) - dd):
         return None
     values = []
-    for l, r, x, s in itertools.product((-1, 1), repeat=4):
-        u = (d + x * dd - nm(a) - l * dd) / (nm(b) + r * dd - nm(a) - l * dd)
+    for lhs, r, x, s in itertools.product((-1, 1), repeat=4):
+        u = (d + x * dd - nm(a) - lhs * dd) / (nm(b) + r * dd - nm(a) - lhs * dd)
         values.append((1 - u) * (a[key] + s * a[err]) + u * (b[key] + s * b[err]))
     return [min(values), max(values)]
 
@@ -147,14 +151,19 @@ def crossing(a, b, dd):
     zero = nm(a) - a["j1"] * (nm(b) - nm(a)) / (b["j1"] - a["j1"])
     bounds = []
     if dd is not None and all(p.get("j1_error", math.inf) < abs(p["j1"]) for p in (a, b)):
-        for l, r, s, t in itertools.product((-1, 1), repeat=4):
-            x, y = nm(a) + l * dd, nm(b) + r * dd
+        for lhs, r, s, t in itertools.product((-1, 1), repeat=4):
+            x, y = nm(a) + lhs * dd, nm(b) + r * dd
             j, k = a["j1"] + s * a["j1_error"], b["j1"] + t * b["j1_error"]
             bounds.append(x - j * (y - x) / (k - j))
     return zero, [min(bounds), max(bounds)] if bounds else None
 
 
 def design():
+    for name, expected in PROTOCOL["measurement_sha256"].items():
+        require(
+            hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == expected,
+            f"source measurements differ from protocol: {name}",
+        )
     cases = {}
     scoring = {}
     for name, law in laws():
@@ -191,7 +200,15 @@ def design():
                         prediction_sign=interval_sign(pred),
                         observation_sign=interval_sign(obs),
                         sign_match=estimate * p[key] > 0 if resolved else None,
+                        robust_sign_match=(
+                            interval_sign(pred) == interval_sign(obs)
+                            if resolved and interval_sign(pred) in ("negative", "positive")
+                            else None
+                        ),
                         amplitude_overlap=overlap,
+                        observed_point_inside_prediction=(
+                            None if pred is None else pred[0] <= p[key] <= pred[1]
+                        ),
                         absolute_error=abs(estimate - p[key]),
                     )
                 )
@@ -225,7 +242,18 @@ def design():
         ),
         "spectrum source",
     )
+    sweep = {}
+    loop = read_csv("fig1a_easy_axis.csv")
+    for branch, reverse in [("decreasing_H", True), ("increasing_H", False)]:
+        fields = [float(r["H_Oe"]) for r in loop if r["branch"] == branch]
+        require(
+            len(fields) == len(set(fields)) == 21 and fields == sorted(fields, reverse=reverse),
+            "incomplete field history",
+        )
+        top = PROTOCOL["py"]["preparation_Oe"]
+        sweep[branch] = sorted([*fields, 0.0, top, -top], reverse=reverse)
     return {
+        "sweep_Oe": sweep,
         "cases": cases,
         "modes": modes,
         "py": PROTOCOL["py"],

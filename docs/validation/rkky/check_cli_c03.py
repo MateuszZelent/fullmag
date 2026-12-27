@@ -35,7 +35,8 @@ def thickness_map(model):
         raise ValueError(f"Unknown map model {model}")
     return {"version": "ru_thickness_map.v1",
             "interpolation": "piecewise_constant" if model == "stepped_map" else "bilinear",
-            "x_m": [-16e-9, 0., 16e-9], "y_m": [-16e-9, 0., 16e-9], "values_m": values}
+            # Force an interior cut of the 2 nm FDM cells for the step test.
+            "x_m": [-16e-9, 0.5e-9 if model == "stepped_map" else 0., 16e-9], "y_m": [-16e-9, 0., 16e-9], "values_m": values}
 
 
 def script(engine, device, model, steps, mesh):
@@ -59,12 +60,12 @@ def check_provenance(prov, lane, model, *, expected_engine=None):
     assert prov["execution_engine"] == (expected_engine or ENGINES[lane]) and prov["precision"] == "double"
     assert not prov.get("resolved_fallback") and not prov.get("lossy_fallback_used")
     key = "iec12" if engine == "fdm" else "saf_ru_rkky"
-    if model in ("constant", "zero"):
-        assert not prov.get("iec_tables")
-        return None
     assert list(prov["iec_tables"]) == [key]
     volume = prov["iec_tables"][key]
     assert volume["material"] == "Ru"
+    if model in ("constant", "zero"):
+        assert not volume.get("table") and not volume.get("spatial")
+        return None
     if model == "table":
         table = volume["table"]
         assert table["series_id"] == json.loads(c01.TABLE.read_text(encoding="utf-8"))["series_id"]
@@ -83,7 +84,8 @@ def check_provenance(prov, lane, model, *, expected_engine=None):
         assert spatial[field] == law[field], (field, spatial[field], law[field])
     for field in ("law_sha256", "map_sha256", "samples_sha256"):
         assert len(bytes.fromhex(spatial[field])) == 32
-    assert spatial["sampling"] == ("fdm_overlap_center" if engine == "fdm" else "fem_dunavant6")
+    expected_sampling = "fdm_overlap_area_weighted" if model == "stepped_map" else "fdm_overlap_center"
+    assert spatial["sampling"] == ("fem_dunavant6" if engine == "fem" else expected_sampling)
     assert spatial["sample_count"] > 0
     for field in ("thickness_range_m", "j1_range_j_per_m2", "j2_range_j_per_m2"):
         lo, hi = spatial[field]

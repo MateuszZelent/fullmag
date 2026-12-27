@@ -34,11 +34,6 @@ extern double reduce_external_energy_fp64(Context &ctx);
 
 extern void set_cuda_error(Context &ctx, const char *operation, cudaError_t err);
 extern void set_cufft_error(Context &ctx, const char *operation, cufftResult err);
-extern "C" __global__ void demag_boundary_correction_fp64_kernel(
-    double *, double *, double *,
-    const double *, const double *, const double *,
-    const double *, const int32_t *, const int32_t *,
-    const double *, double, uint32_t, uint32_t);
 
 namespace {
 
@@ -103,20 +98,20 @@ __global__ void pack_magnetization_fft_fp64_kernel(
     if (x < nx && y < ny && z < nz) {
         int src = z * ny * nx + y * nx + x;
         const double ms = ms_field ? ms_field[src] : ms_scalar;
-        if (has_volume_fraction) {
-            // T0/T1: φ-weighted packing — M_i = φ_i × Ms × m_i
-            double phi = volume_fraction[src];
-            fx[idx] = phi * ms * mx[src];
-            fy[idx] = phi * ms * my[src];
-            fz[idx] = phi * ms * mz[src];
-        } else if (!has_active_mask || active_mask[src] != 0) {
-            fx[idx] = ms * mx[src];
-            fy[idx] = ms * my[src];
-            fz[idx] = ms * mz[src];
-        } else {
+        // T0 changes the moment of active cells, not the magnetic domain.
+        if (has_active_mask && active_mask[src] == 0) {
             fx[idx] = 0.0;
             fy[idx] = 0.0;
             fz[idx] = 0.0;
+        } else if (has_volume_fraction) {
+            const double phi = volume_fraction[src];
+            fx[idx] = phi * ms * mx[src];
+            fy[idx] = phi * ms * my[src];
+            fz[idx] = phi * ms * mz[src];
+        } else {
+            fx[idx] = ms * mx[src];
+            fy[idx] = ms * my[src];
+            fz[idx] = ms * mz[src];
         }
     } else {
         fx[idx] = 0.0;
@@ -1056,39 +1051,6 @@ void launch_demag_field_fp64_with_plan(Context &ctx, DistributedFFT2D *distribut
             1.0 / static_cast<double>(ctx.fft_cell_count));
     }
 
-    // Sparse boundary correction: H_demag += H_corr
-    if (ctx.has_demag_boundary_corr && ctx.demag_corr_target_count > 0) {
-        int corr_grid = (ctx.demag_corr_target_count + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        demag_boundary_correction_fp64_kernel<<<corr_grid, BLOCK_SIZE, 0, stream>>>(
-            static_cast<double*>(ctx.h_demag.x),
-            static_cast<double*>(ctx.h_demag.y),
-            static_cast<double*>(ctx.h_demag.z),
-            static_cast<const double*>(ctx.m.x),
-            static_cast<const double*>(ctx.m.y),
-            static_cast<const double*>(ctx.m.z),
-            ctx.volume_fraction,
-            ctx.demag_corr_target_idx,
-            ctx.demag_corr_source_idx,
-            ctx.demag_corr_tensor,
-            ctx.Ms,
-            ctx.demag_corr_target_count,
-            ctx.demag_corr_stencil_size);
-        demag_boundary_correction_fp64_kernel<<<corr_grid, BLOCK_SIZE, 0, stream>>>(
-            static_cast<double*>(ctx.h_demag_visual.x),
-            static_cast<double*>(ctx.h_demag_visual.y),
-            static_cast<double*>(ctx.h_demag_visual.z),
-            static_cast<const double*>(ctx.m.x),
-            static_cast<const double*>(ctx.m.y),
-            static_cast<const double*>(ctx.m.z),
-            ctx.volume_fraction,
-            ctx.demag_corr_target_idx,
-            ctx.demag_corr_source_idx,
-            ctx.demag_corr_tensor,
-            ctx.Ms,
-            ctx.demag_corr_target_count,
-            ctx.demag_corr_stencil_size);
-    }
-
     const cudaError_t launch_error = cudaGetLastError();
     if (launch_error != cudaSuccess) {
         set_cuda_error(ctx, "launch_demag_field_fp64", launch_error);
@@ -1099,7 +1061,8 @@ void launch_demag_field_fp64_with_plan(Context &ctx, DistributedFFT2D *distribut
         ++ctx.endpoint_field_cache.demag_evaluation_count;
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_DEMAG);
-        if (ctx.has_demag_boundary_corr) {
+        // Record the T0 source weighting actually performed above.
+        if (!ctx.demag_z_slab_active && ctx.boundary_tier > 0 && ctx.volume_fraction) {
             fullmag_fdm_note_operator_device_execution(
                 ctx, FULLMAG_FDM_OPERATOR_BOUNDARY_CORRECTION);
         }

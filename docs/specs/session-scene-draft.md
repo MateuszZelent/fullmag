@@ -22,6 +22,20 @@ jeden wpis, nie katalog plików.
   Skrypt w katalogu roboczym Fullmaga nie liczy się jako zapis.
 - Szkicu poprzedniej sesji API nie usuwa samo. Może go odrzucić tylko użytkownik.
 
+## Lista, przywracanie i odrzucanie
+
+| Trasa | Działanie |
+|---|---|
+| `GET /v2/workspace/drafts` | szkice zamkniętych sesji, od najnowszego; szkiców otwartych sesji nie ma na liście |
+| `POST /v2/workspace/drafts/{id}/restore` | zakłada nową sesję obok otwartych, wczytuje scenę i zwraca `session_id` |
+| `DELETE /v2/workspace/drafts/{id}` | usuwa szkic i zwraca pozostałe |
+
+- Przywrócona sesja przejmuje ten sam wiersz. Szkic znika dopiero po zapisie, więc przywrócenie
+  i ponowne zamknięcie niczego nie gubi ani nie tworzy drugiego szkicu.
+- Nieudane przywrócenie zostawia szkic i zamyka pustą sesję.
+- Kody błędów: `draft_not_found` (404), `draft_in_use` i `draft_unreadable` (409).
+- Home pokazuje sekcję „Unsaved changes” tylko wtedy, gdy są szkice. Odrzucenie wymaga potwierdzenia.
+
 | Pole | Znaczenie |
 |---|---|
 | `schema` | `fullmag.scene_draft.v1` |
@@ -41,8 +55,11 @@ i ponawia próbę co 2 s, aż do skutku.
 
 ## Znane ograniczenia
 
-- Nie ma jeszcze publicznego odczytu, przywracania ani odrzucania szkicu. Do tego czasu wiersze
-  po zamkniętych sesjach pozostają w bazie.
+- Przywrócona sesja nie jest powiązana z plikiem projektu ani skryptu, z którego pochodzi.
+  Użytkownik zapisuje ją jako nowy plik; oryginał się nie zmienia.
+- `applied_source` pozostaje w wierszu, ale przywracanie wczytuje samą scenę. Skrypt przywróconej
+  sesji powstaje ze sceny, bez ręcznych komentarzy i formatowania.
+- Po awaryjnym restarcie API, które samo odtworzy sesję, jej wcześniejszy szkic też jest na liście.
 - Zapis projektu przez przeglądarkę do pliku na komputerze użytkownika nie jest widoczny dla API,
   więc zostawia szkic mimo zapisu.
 - Tekst w edytorze skryptu, którego użytkownik nie zastosował, nie należy do sceny i nie jest

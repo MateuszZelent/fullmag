@@ -143,7 +143,8 @@ int solve_tunnel_robin_cpu_impl(
     }
 
     fullmag::fem::FemMeshRuntimeState mesh_state;
-    if (!fullmag::fem::import_mesh_descriptor(*problem->mesh, mesh_state, msg)) {
+    if (!fullmag::fem::require_linear_solver_geometry(*problem->mesh, msg) ||
+        !fullmag::fem::import_mesh_descriptor(*problem->mesh, mesh_state, msg)) {
         return fail_with(error, error_len, FULLMAG_FEM_ERR_INVALID, msg);
     }
 
@@ -230,6 +231,10 @@ int fullmag_fem_mtj_configure_tunnel_transport_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_mtj_tunnel_transport_config_v1 *config)
 {
+    if ((config) &&
+        fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     fullmag_fem_clear_global_error();
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
@@ -267,6 +272,10 @@ int fullmag_fem_mtj_configure_tunnel_transport_v2(
     const fullmag_fem_mtj_tunnel_transport_config_v1 *config,
     const fullmag_fem_mtj_volumetric_barrier_desc_v1 *volumetric)
 {
+    if ((config || volumetric) &&
+        fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     fullmag_fem_clear_global_error();
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
@@ -479,6 +488,10 @@ int fullmag_fem_mtj_configure_circuit_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_mtj_circuit_config_v1 *config)
 {
+    if ((config) &&
+        fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     fullmag_fem_clear_global_error();
     if (handle == nullptr) {
         fullmag_fem_set_global_error(

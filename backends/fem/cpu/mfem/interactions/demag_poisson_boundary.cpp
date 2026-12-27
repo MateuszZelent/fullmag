@@ -7,6 +7,7 @@
  */
 
 #include "cpu/mfem/interactions/demag_poisson_boundary.hpp"
+#include "cpu/mfem/interactions/curved_poisson.hpp"
 
 #include "context.hpp"
 
@@ -151,7 +152,9 @@ public:
         mfem::Vector shape(nd);
         mfem::Vector x_pt(3);
         mfem::Vector normal(3);
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(
+        const bool curved = poisson_curved(mesh_);
+        const bool flip = curved && poisson_flip_normal(mesh_, be, adj_elem);
+        const auto &ir = curved ? curved_tri_rule<5>() : mfem::IntRules.Get(
             el.GetGeomType(), std::max(4, 2 * el.GetOrder() + 2));
         for (int p = 0; p < ir.GetNPoints(); ++p) {
             const mfem::IntegrationPoint &ip = ir.IntPoint(p);
@@ -161,6 +164,7 @@ public:
             mfem::CalcOrtho(Trans.Jacobian(), normal);
             const double n_norm = normal.Norml2();
             if (!(n_norm > 0.0) || !std::isfinite(n_norm)) {
+                if (curved) throw std::runtime_error("Degenerate curved Robin face");
                 continue;
             }
             double n_unit[3] = {normal[0] / n_norm, normal[1] / n_norm, normal[2] / n_norm};
@@ -168,7 +172,7 @@ public:
                 (x_pt[0] - elem_center[0]) * n_unit[0] +
                 (x_pt[1] - elem_center[1]) * n_unit[1] +
                 (x_pt[2] - elem_center[2]) * n_unit[2];
-            if (out_dot < 0.0) {
+            if (curved ? flip : out_dot < 0.0) {
                 n_unit[0] = -n_unit[0];
                 n_unit[1] = -n_unit[1];
                 n_unit[2] = -n_unit[2];
@@ -200,8 +204,12 @@ private:
     double scale_;
 };
 
-std::array<double, 3> magnetic_volume_centroid_for_mesh(const Context &ctx)
+std::array<double, 3> magnetic_volume_centroid_for_mesh(const Context &ctx, mfem::Mesh &mesh)
 {
+    if (poisson_curved(mesh)) {
+        const auto &mask = ctx.mesh.magnetic_element_mask;
+        return poisson_curved_centroid(mesh, mask.empty() ? nullptr : mask.data(), mask.size());
+    }
     std::array<double, 3> origin = {0.0, 0.0, 0.0};
     double total_vol = 0.0;
     const size_t n_nodes = static_cast<size_t>(ctx.mesh.n_nodes);
@@ -290,12 +298,12 @@ bool initialize_demag_poisson_boundary_operator(
             }
         }
         if (is_local_dipole && !film_pure_neumann) {
-            const std::array<double, 3> origin = magnetic_volume_centroid_for_mesh(ctx);
+            const std::array<double, 3> origin = magnetic_volume_centroid_for_mesh(ctx, mesh);
             bdr_mass->AddBoundaryIntegrator(
                 new LocalDipoleRobinBoundaryIntegrator(mesh, origin, c), bdr_marker);
         } else {
             bdr_mass->AddBoundaryIntegrator(
-                new mfem::MassIntegrator(), bdr_marker);
+                poisson_boundary_mass(mesh, new mfem::MassIntegrator()), bdr_marker);
         }
         bdr_mass->Assemble();
         bdr_mass->Finalize();

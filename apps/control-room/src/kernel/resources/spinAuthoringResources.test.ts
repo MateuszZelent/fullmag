@@ -1,9 +1,26 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  expectedSpinTopologyEtag,
   invalidateSpinAuthoringResources,
   transportMutationResourceKeys,
 } from "./spinAuthoringResources";
+
+describe("expectedSpinTopologyEtag", () => {
+  it("pins the shared-domain generation, revision and FMMT representation", () => {
+    const pin = { generation_id: "mesh", revision: 3, topology_fingerprint: "sha256:token" };
+    const linear = { formatVersion: 2 as const };
+    const curved = {
+      formatVersion: 3 as const,
+      quadraticGeometry: { edges: new Uint32Array(2), pointsM: new Float64Array(3) },
+    };
+    expect(expectedSpinTopologyEtag(pin, linear)).toBe('"mesh-shared-domain-topology:mesh:sha256:token:3"');
+    expect(expectedSpinTopologyEtag({ ...pin, topology_schema_version: 3 }, curved))
+      .toBe('"fmmt3:mesh-shared-domain-topology:mesh:sha256:token:3"');
+    expect(() => expectedSpinTopologyEtag({ ...pin, topology_schema_version: 3 }, linear)).toThrow(/representation/);
+    expect(() => expectedSpinTopologyEtag(pin, { formatVersion: 3 })).toThrow(/representation/);
+  });
+});
 
 describe("invalidateSpinAuthoringResources", () => {
   it("uses the committed scene revision for every related resource", () => {

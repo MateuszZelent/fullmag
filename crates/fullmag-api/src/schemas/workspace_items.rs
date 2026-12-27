@@ -269,7 +269,7 @@ pub struct WorkspacePlaybackFrameQuery {
 pub struct WorkspacePlaybackGeometryQuery {
     /// Exact revision returned by `GET /v2/workspace/items/{id}/playback`.
     pub revision: String,
-    /// `topology` returns FMMT v2; `support` returns FMSP v1.
+    /// `topology` returns FMMT v2 or FMMT v3. `support` returns FMSP v1.
     pub part: String,
 }
 

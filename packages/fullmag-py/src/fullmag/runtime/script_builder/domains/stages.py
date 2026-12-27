@@ -12,6 +12,7 @@ from fullmag.runtime.static_field_probe import stage_probe_quantity
 from fullmag.runtime.script_builder.bloch_basis import render_bloch_basis
 from fullmag.runtime.script_builder.authoring_doc import (
     AuthoringDoc,
+    frequency_workspace_bytes,
     normalize_adaptive_timestep_fields,
     normalize_region_vars_mapping,
 )
@@ -1768,6 +1769,10 @@ def _render_stages(
                 if study.solver_policy.preconditioner is not None:
                     call_parts.append(
                         f"solver_preconditioner={_py_repr(study.solver_policy.preconditioner)}"
+                    )
+                if study.solver_policy.preconditioner_workspace_bytes is not None:
+                    call_parts.append(
+                        f"solver_preconditioner_workspace_bytes={study.solver_policy.preconditioner_workspace_bytes}"
                     )
                 if study.solver_policy.max_iterations is not None:
                     call_parts.append(
@@ -5066,6 +5071,9 @@ def emit_stages(
                 val = stage.get(key) if stage.get(key) not in (None, "") else stage.get(alias)
                 if val not in (None, ""):
                     fr_kwargs.append((key, str(val)))
+            workspace = frequency_workspace_bytes(stage)
+            if workspace is not None:
+                fr_kwargs.append(("solver_preconditioner_workspace_bytes", workspace))
             fr_rtol_raw = (
                 stage.get("solver_rtol")
                 if stage.get("solver_rtol") not in (None, "")
@@ -6006,6 +6014,7 @@ def _render_scene_stage_bootstrap(
                 "frequency_magnetostatic_bc", "magnetostatic_bc",
                 "frequency_solver_method", "solver_method",
                 "frequency_solver_preconditioner", "solver_preconditioner",
+                "frequency_solver_preconditioner_workspace_bytes", "solver_preconditioner_workspace_bytes",
                 "frequency_solver_max_iterations", "solver_max_iterations",
                 "frequency_solver_restart_iterations", "solver_restart_iterations",
                 "frequency_k_vector", "k_vector",
@@ -6087,6 +6096,9 @@ def _render_scene_stage_bootstrap(
             kwargs["equilibrium_mechanics"] = _RawExpression(
                 _render_equilibrium_mechanics_expr(freq_eq_mech)
             )
+        workspace = frequency_workspace_bytes(stage)
+        if workspace is not None:
+            kwargs["solver_preconditioner_workspace_bytes"] = workspace
         max_iterations = _positive_int(
             stage.get("frequency_solver_max_iterations")
             if stage.get("frequency_solver_max_iterations") not in (None, "")

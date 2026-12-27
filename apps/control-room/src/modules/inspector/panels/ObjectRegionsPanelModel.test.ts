@@ -638,7 +638,7 @@ describe("ObjectRegionsPanelModel", () => {
           order: 1.5,
         },
       }),
-    ).toContain("Mesh order must be an integer at least 1.");
+    ).toContain("Connectivity order must be a positive integer.");
     expect(
       validateObjectRegionDraft({
         ...validDraft,

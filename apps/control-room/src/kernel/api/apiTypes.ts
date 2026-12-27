@@ -1714,6 +1714,8 @@ export interface RequestOptions {
 }
 
 export interface BinaryRequestOptions extends RequestOptions {
+  /** Opt into verified edge samples only for consumers of FMMT v3. */
+  preferFemMidpoints?: boolean;
   /** Optional hard body cap enforced while reading, before binary decoding. */
   maxResponseBytes?: number;
   etag?: string | null;
@@ -1759,6 +1761,9 @@ export interface WorkspaceItemsQuery {
   readonly includeMissing?: boolean;
 }
 
+export type WorkspaceDraft = components["schemas"]["WorkspaceDraft"];
+export type WorkspaceDraftList = components["schemas"]["WorkspaceDraftList"];
+export type WorkspaceDraftRestored = components["schemas"]["WorkspaceDraftRestored"];
 export type WorkspaceArchivedResult = components["schemas"]["WorkspaceArchivedResult"];
 export type WorkspaceArchivedResultList = components["schemas"]["WorkspaceArchivedResultList"];
 export type WorkspaceItem = components["schemas"]["WorkspaceItem"];

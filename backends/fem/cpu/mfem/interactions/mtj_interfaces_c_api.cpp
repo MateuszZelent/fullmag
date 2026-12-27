@@ -29,6 +29,27 @@ namespace fullmag::fem {
 
 namespace {
 
+// Only call after a successful change. The retained spin state and exchange
+// matrix are still valid, but descent directions, secant information and
+// cached observables were computed for a different objective.
+void invalidate_mtj_objective_history(Context &ctx) noexcept
+{
+    auto &cpu = ctx.relaxation;
+    cpu.nonlinear_cg_direction.clear();
+    cpu.tangent_plane_prev_direction_xyz.clear();
+    cpu.cached_current_stats_valid = false;
+    cpu.pgbb_accepted_guard.valid = false;
+    cpu.accepted_energy_proof = {};
+    cpu.use_bb1 = true;
+    cpu.reset_consecutive = 0;
+    auto &gpu = ctx.gpu_state.device;
+    gpu_relax_note_external_state_change(gpu.relaxation);
+    gpu.relaxation.nonlinear_cg_direction_valid = false;
+    gpu.fields.accepted_observables_valid = false;
+    ctx.stepper.workspace.fsal_valid = false;
+    gpu.rk.fsal_valid = false;
+}
+
 bool gpu_lane_requested(const Context &ctx) noexcept
 {
     return ctx.mfem_device.device_info_cache.is_gpu_enabled != 0 ||
@@ -95,6 +116,10 @@ fullmag_fem_mesh_desc mesh_desc_from_context(const Context &ctx)
         m.periodic_boundary_pair_markers.empty() ? nullptr : m.periodic_boundary_pair_markers.data();
     desc.periodic_boundary_pair_markers_len =
         static_cast<uint64_t>(m.periodic_boundary_pair_markers.size());
+    desc.geometry_edges = m.geometry_edges.empty() ? nullptr : m.geometry_edges.data();
+    desc.geometry_edges_len = m.geometry_edges.size();
+    desc.geometry_points_m = m.geometry_points_m.empty() ? nullptr : m.geometry_points_m.data();
+    desc.geometry_points_m_len = m.geometry_points_m.size();
     return desc;
 }
 
@@ -418,6 +443,9 @@ static int configure_mtj_interfaces_impl(
     const double *iec_j1_j_per_m2,
     const double *iec_j2_j_per_m2)
 {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_mtj_configure_interfaces_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
@@ -581,16 +609,13 @@ static int configure_mtj_interfaces_impl(
         }
     }
 
-    fullmag::fem::gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
-    ctx.stepper.workspace.fsal_valid = false;
-    ctx.gpu_state.device.rk.fsal_valid = false;
-
     if (config->refresh_effective_fields != 0) {
         if (!fullmag::fem::evaluate_mtj_fields_and_energies_internal(ctx, error)) {
             fullmag_fem_set_handle_error(handle, error);
             return FULLMAG_FEM_ERR_UNAVAILABLE;
         }
     }
+    fullmag::fem::invalidate_mtj_objective_history(ctx);
     committed = true;
     return FULLMAG_FEM_OK;
 }
@@ -652,9 +677,7 @@ int fullmag_fem_mtj_set_barrier_voltage_view_v1(
         fullmag_fem_set_handle_error(handle, err);
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
-    fullmag::fem::gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
-    ctx.stepper.workspace.fsal_valid = false;
-    ctx.gpu_state.device.rk.fsal_valid = false;
+    fullmag::fem::invalidate_mtj_objective_history(ctx);
     return FULLMAG_FEM_OK;
 }
 

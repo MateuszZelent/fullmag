@@ -14722,6 +14722,7 @@ mod tests {
             mesh_name: "two_tets".to_string(),
             mesh_source: None,
             mesh: fullmag_ir::MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "two_tets".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -18532,6 +18533,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 5.0e-9,
@@ -18810,6 +18812,7 @@ mod tests {
         problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
             fdm: None,
             fem: Some(fullmag_ir::FemHintsIR {
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 5.0e-9,
@@ -18866,6 +18869,7 @@ mod tests {
             [0.0, 1.0, 1.0],
         ];
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "ms-precedence-probe".to_string(),
             nodes,
             cells: FemConnectivityIR {

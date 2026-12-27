@@ -37,6 +37,7 @@ mod development_owner;
 pub mod development_restart_transport;
 mod durability;
 pub mod execution_profiles;
+mod fem_snapshot;
 pub mod fms;
 pub mod frequency_domain_artifact_generation;
 pub mod host_resource_ledger;

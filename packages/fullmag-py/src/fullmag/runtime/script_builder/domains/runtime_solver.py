@@ -8,7 +8,10 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
-from fullmag.model.discretization import validate_fem_magnetization_order
+from fullmag.model.discretization import (
+    validate_fem_geometry_order,
+    validate_fem_magnetization_order,
+)
 
 from fullmag.runtime.script_builder.authoring_doc import AuthoringDoc, scene_pbc_from_ir
 from fullmag.runtime.script_builder.render import register_domain_emitter
@@ -672,6 +675,14 @@ def _render_runtime(
         lines.append(_render_fem_demag_solver_call(demag_policy, surface=surface))
 
     fem = problem.discretization.fem if problem.discretization is not None else None
+    geometry_order = runtime_override.get(
+        "fem_geometry_order",
+        overrides.get("fem_geometry_order", fem.geometry_order if fem is not None else None),
+    )
+    if geometry_order is not None:
+        coordinate_map = validate_fem_geometry_order(geometry_order)
+        lines.append(f"{_surface_call(surface, 'fem_geometry_order')}({coordinate_map!r})")
+
     magnetic_order = runtime_override.get(
         "fem_magnetization_order",
         overrides.get("fem_magnetization_order", fem.magnetization_order if fem is not None else None),
@@ -1682,6 +1693,16 @@ def emit_runtime_solver(
                     meta=StatementMeta(domain="runtime_solver", field_path="study.fem_demag_solver_policy", surface=surface),
                 )
             )
+
+    geometry_order = runtime.get("fem_geometry_order")
+    if geometry_order is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.fem_geometry_order",
+                args=(validate_fem_geometry_order(geometry_order),),
+                meta=StatementMeta(domain="runtime_solver", field_path="study.fem_geometry_order", surface=surface),
+            )
+        )
 
     magnetic_order = runtime.get("fem_magnetization_order")
     if magnetic_order is not None:
