@@ -12953,6 +12953,7 @@ mod tests {
                 max_iterations: 77,
                 print_level: 2,
                 gpu_strategy: "auto".to_string(),
+                newton_workspace_bytes: None,
             });
         }
         let mut provenance = ExecutionProvenance::default();

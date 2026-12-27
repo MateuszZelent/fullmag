@@ -1712,6 +1712,15 @@ kryterium relaksacji, rzeczywistą resztę i rozkład mieszanej precyzji.
 Sama zmiana macierzy dynamicznej przy zachowaniu stanu uzyskanego
 przez normowanie współczynników Bernsteina nie realizuje tego wariantu.
 
+W etapie równowagi parametr `study.fem_demag_solver(newton_workspace_bytes=...)`
+ogranicza pamięć roboczą sprzężonego rozwiązania Newtona i Poissona w bajtach.
+Rezerwacja obejmuje także rozkład potencjału utrzymywany między poprawkami.
+Etap RF stosuje osobny limit `solver_preconditioner_workspace_bytes`.
+Pominięcie danego parametru pozostawia dla tego etapu 5 GiB. Limity nie sumują
+się przy wykonaniu sekwencyjnym. Nie określają całej pamięci procesu.
+Wartość użyta w każdym etapie trafia do `workspace_budget_bytes` w diagnostyce.
+Przekroczenie budżetu zatrzymuje obliczenia bez zmiany metody lub tolerancji.
+
 Przy warunku Robina dodajemy do $K_{kl}$ całkę brzegową
 $\int_{\partial\Omega}\beta\psi_k\psi_l\,dS$ z $\beta$ w odwrotnych
 metrach. Ta sama poprawka obowiązuje w statyce i RF.
@@ -1979,7 +1988,8 @@ be treated as an open-space or zero-wave-vector substitute.
 | `study.stages.add_frequency_response.solver_method` | `str \| None` | `None` | $1$ | lagrange_direct_fp32 for lagrange_consistent | Driven solution method | FEM CPU double for lagrange_direct_fp32 | `study.solver_policy.method` |
 | `study.fem_magnetization_order` | `Literal[1, 2]` | `1` | $1$ | P2 requires explicit FEM CPU double on Tet4 connectivity with a linear or supported quadratic geometry map | polynomial order of magnetization | P1 as before, P2 for PG-BB and forced LLG | `backend_policy.discretization_hints.fem.order` |
 | `study.stages.add_frequency_response.solver_preconditioner` | `str \| None` | `None` | $1$ | Supported keys are `auto`, `none`, `block_jacobi`, `demag_coarse`, `graph_demag_coarse`, `bernstein_two_level`, `bernstein_poisson`, `bernstein_poisson_ras` and `bernstein_poisson_fp32`. All Bernstein options require one open, uniform drive at Γ with solver method auto. | Explicit preconditioner choice for the driven linear system. | Bernstein two-level is experimental on FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner` |
-| `study.stages.add_frequency_response.solver_preconditioner_workspace_bytes` | `int \| None` | `None` | B | Integer 1 to 68719476736, only for a coupled Bernstein Poisson preconditioner. | Maximum additional memory for the coupled correction. The default is 5 GiB. | FEM CPU double with P2 on mapped tetrahedra. | `study.solver_policy.preconditioner_workspace_bytes` |
+| `study.fem_demag_solver.newton_workspace_bytes` | `int \| None` | `None` | B | Integer from 1 to 68719476736 for `lagrange_consistent` only. | Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit. | FEM CPU double, tangent Newton. | `backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes` |
+| `study.stages.add_frequency_response.solver_preconditioner_workspace_bytes` | `int \| None` | `None` | B | Integer from 1 to 68719476736 for a coupled Bernstein Poisson preconditioner or `lagrange_direct_fp32`. | Maximum additional memory for the coupled correction. The default is 5 GiB. | FEM CPU double with P2 on supported tetrahedra. | `study.solver_policy.preconditioner_workspace_bytes` |
 | `study.stages.add_frequency_response.frequencies_hz` | `Sequence[float]` | `required` | $\mathrm{Hz}$ | finite non-empty positive sequence | driven-frequency samples | FEM CPU/GPU authoring; runtime gated | `studies[].frequency_response.frequencies_hz` |
 
 ```python

@@ -7649,6 +7649,7 @@ mod tests {
             max_iterations: 700,
             print_level: 0,
             gpu_strategy: "auto".to_string(),
+            newton_workspace_bytes: None,
         };
 
         let input_preflight = serde_json::json!({
@@ -7950,6 +7951,7 @@ mod tests {
             max_iterations: 1000,
             print_level: 0,
             gpu_strategy: "auto".to_string(),
+            newton_workspace_bytes: None,
         });
 
         let backend_plan = super::frequency_response_demag_backend_plan_with_overrides(

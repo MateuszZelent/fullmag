@@ -1228,6 +1228,9 @@ pub struct FemLinearSolverPolicy {
     pub print_level: u32,
     #[serde(default = "default_fem_gpu_strategy")]
     pub gpu_strategy: String,
+    /// Combined potential and tangent Newton workspace for consistent P2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newton_workspace_bytes: Option<u64>,
 }
 
 fn default_linear_solver() -> String {
@@ -1246,6 +1249,17 @@ fn default_fem_gpu_strategy() -> String {
     "auto".to_string()
 }
 
+impl FemLinearSolverPolicy {
+    pub fn resolve_newton_workspace_bytes(policy: Option<&Self>) -> Result<u64, &'static str> {
+        let bytes = policy.and_then(|p| p.newton_workspace_bytes)
+            .unwrap_or(FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES);
+        if !(1..=(64_u64 << 30)).contains(&bytes) {
+            return Err("fem.demag_solver_policy.newton_workspace_bytes must be in 1..=68719476736");
+        }
+        Ok(bytes)
+    }
+}
+
 impl Default for FemLinearSolverPolicy {
     fn default() -> Self {
         Self {
@@ -1256,6 +1270,7 @@ impl Default for FemLinearSolverPolicy {
             max_iterations: default_max_iterations(),
             print_level: 0,
             gpu_strategy: default_fem_gpu_strategy(),
+            newton_workspace_bytes: None,
         }
     }
 }
@@ -3856,6 +3871,27 @@ mod fem_linear_solver_policy_tests {
         .expect("legacy policy JSON without gpu_strategy must deserialize");
         assert_eq!(legacy.gpu_strategy, "auto");
         assert_eq!(legacy, FemLinearSolverPolicy::default());
+        assert!(legacy.newton_workspace_bytes.is_none());
+        assert!(serde_json::to_value(&legacy).unwrap().get("newton_workspace_bytes").is_none());
+    }
+
+    #[test]
+    fn newton_workspace_is_bounded_and_preserves_the_legacy_default() {
+        let resolve = FemLinearSolverPolicy::resolve_newton_workspace_bytes;
+        assert_eq!(resolve(None).unwrap(), 5_u64 << 30);
+        let mut policy = FemLinearSolverPolicy::default();
+        assert_eq!(resolve(Some(&policy)).unwrap(), 5_u64 << 30);
+        for bytes in [1, 32_u64 << 30, 64_u64 << 30] {
+            policy.newton_workspace_bytes = Some(bytes);
+            let wire = serde_json::to_value(&policy).unwrap();
+            assert_eq!(wire["newton_workspace_bytes"], bytes);
+            let decoded = serde_json::from_value(wire).unwrap();
+            assert_eq!(resolve(Some(&decoded)).unwrap(), bytes);
+        }
+        for bytes in [0, (64_u64 << 30) + 1] {
+            policy.newton_workspace_bytes = Some(bytes);
+            assert!(resolve(Some(&policy)).is_err());
+        }
     }
 
     #[test]

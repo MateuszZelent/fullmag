@@ -1051,9 +1051,16 @@ impl ProblemIR {
     }
 
     fn validate_fem_p2_formulation(&self, errors: &mut Vec<String>) {
-        let explicit = self.backend_policy.discretization_hints.as_ref()
-            .and_then(|hints| hints.fem.as_ref())
-            .is_some_and(|fem| fem.p2_formulation.is_some());
+        let hints = self.backend_policy.discretization_hints.as_ref()
+            .and_then(|hints| hints.fem.as_ref());
+        let explicit = hints.is_some_and(|fem| fem.p2_formulation.is_some());
+        let policy = hints.and_then(|fem| fem.demag_solver_policy.as_ref());
+        if policy.is_some_and(|p| p.newton_workspace_bytes.is_some()) && !self.requests_lagrange_consistent() {
+            errors.push("fem.demag_solver_policy.newton_workspace_bytes requires lagrange_consistent".into());
+        }
+        if let Err(message) = FemLinearSolverPolicy::resolve_newton_workspace_bytes(policy) {
+            errors.push(message.into());
+        }
         if explicit && (self.backend_policy.requested_backend != BackendTarget::Fem
             || !self.requests_p2_magnetization())
         {

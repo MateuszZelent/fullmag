@@ -981,7 +981,9 @@ def _render_fem_demag_solver_call(policy: FemLinearSolverPolicy, *, surface: str
         f"atol={_py_literal(policy.atol)}, "
         f"max_iterations={policy.max_iterations}, "
         f"print_level={policy.print_level}, "
-        f"gpu_strategy={_py_repr(policy.gpu_strategy)})"
+        f"gpu_strategy={_py_repr(policy.gpu_strategy)}"
+        + (f", newton_workspace_bytes={policy.newton_workspace_bytes}" if policy.newton_workspace_bytes is not None else "")
+        + ")"
     )
 
 
@@ -1690,7 +1692,7 @@ def emit_runtime_solver(
     fem_demag_policy = runtime.get("fem_demag_solver_policy")
     if isinstance(fem_demag_policy, Mapping) and fem_demag_policy:
         demag_policy_kwargs: list[tuple[str, object]] = []
-        for key in ("solver", "preconditioner", "rtol", "atol", "max_iterations", "print_level", "gpu_strategy"):
+        for key in ("solver", "preconditioner", "rtol", "atol", "max_iterations", "print_level", "gpu_strategy", "newton_workspace_bytes"):
             val = fem_demag_policy.get(key)
             if val is not None:
                 demag_policy_kwargs.append((key, val))

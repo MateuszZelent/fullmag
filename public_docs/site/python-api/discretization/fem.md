@@ -274,6 +274,11 @@ the complex magnetization. The selector chooses `tangent_newton` and
 `lagrange_direct_fp32` together. The latter uses a single-precision
 factorization for corrections and checks the full residual in double precision.
 
+For large problems, set `study.fem_demag_solver(rtol=1e-12, newton_workspace_bytes=budget)`
+before adding stages and pass `solver_preconditioner_workspace_bytes=budget` to
+`add_frequency_response`. Each stage defaults to 5 GiB. Leave room for the mesh,
+the saved fields and the rest of the process when choosing the two limits.
+
 Use a single positive frequency with a constant bias and damping, a real
 uniform RF field at zero phase and either Dirichlet or Robin conditions on the
 outer air boundary. The driven solver recomputes the projected equilibrium
@@ -312,6 +317,7 @@ Configure algebraic FEM Poisson demagnetization and GPU BB preconditioning throu
 | `FemLinearSolverPolicy.atol` | `float \| None` | `None` | $1$ | finite and > 0 when supplied | optional absolute residual floor | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.atol` |
 | `FemLinearSolverPolicy.max_iterations` | `int` | `500` | $1$ | integer >= 1 | Maximum Krylov iterations or FP32 corrections. | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.max_iterations` |
 | `FemLinearSolverPolicy.print_level` | `int` | `0` | $1$ | integer >= 0 | native linear-solver diagnostic verbosity level | FEM CPU/GPU demag lanes | `backend_policy.discretization_hints.fem.demag_solver_policy.print_level` |
+| `FemLinearSolverPolicy.newton_workspace_bytes` | `int \| None` | `None` | B | Integer from 1 to 68719476736 for `lagrange_consistent` only. | Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit. | FEM CPU double, tangent Newton. | `backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes` |
 | `FemLinearSolverPolicy.gpu_strategy` | `Literal["auto", "cg_amg", "cudss", "cudss_fp32"]` | `"auto"` | $1$ | One of `"auto"`, `"cg_amg"`, `"cudss"`, or `"cudss_fp32"`. | GPU Poisson solver. `"auto"` selects FP64 cuDSS within budget or hypre. `"cudss_fp32"` requires an FP32 factor and FP64 refinement. | FEM GPU demag. `"cudss_fp32"` is experimental for strict Poisson runs and relaxation with `precision="double"`. | `backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy` |
 
 Both `fm.fem_demag_solver(*, solver="CG", preconditioner="AMG", rtol=1e-8, atol=None, max_iterations=500, print_level=0, gpu_strategy="auto")` and `study.fem_demag_solver(...)` accept the exact same keyword arguments and construct a validated `FemLinearSolverPolicy`. Likewise, `fm.fem_bb_preconditioner(policy)` and `study.fem_bb_preconditioner(policy)` validate `policy in ("auto", "none", "exchange_mass")` and lower it to `backend_policy.discretization_hints.fem.gpu_bb_preconditioner`.

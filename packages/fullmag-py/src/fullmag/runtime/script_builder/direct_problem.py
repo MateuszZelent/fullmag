@@ -4841,6 +4841,7 @@ def materialize_loaded_problem(
                     max_iterations=demag_policy.max_iterations,
                     print_level=demag_policy.print_level,
                     gpu_strategy=demag_policy.gpu_strategy,
+                    newton_workspace_bytes=demag_policy.newton_workspace_bytes,
                 )
 
         initial_intent = validate_execution_intent_fields(builder, context="builder")

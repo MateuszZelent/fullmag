@@ -10336,6 +10336,7 @@ class StudyBuilder:
         max_iterations: int = 500,
         print_level: int = 0,
         gpu_strategy: str = "auto",
+        newton_workspace_bytes: int | None = None,
     ) -> "StudyBuilder":
         fem_demag_solver(
             solver=solver,
@@ -10345,6 +10346,7 @@ class StudyBuilder:
             max_iterations=max_iterations,
             print_level=print_level,
             gpu_strategy=gpu_strategy,
+            newton_workspace_bytes=newton_workspace_bytes,
         )
         return self
 
@@ -11732,6 +11734,7 @@ def fem_demag_solver(
     max_iterations: int = 500,
     print_level: int = 0,
     gpu_strategy: str = "auto",
+    newton_workspace_bytes: int | None = None,
 ) -> FemLinearSolverPolicy:
     """Set the native FEM demag/Poisson linear-solver policy."""
     policy = FemLinearSolverPolicy(
@@ -11742,6 +11745,7 @@ def fem_demag_solver(
         max_iterations=max_iterations,
         print_level=print_level,
         gpu_strategy=gpu_strategy,
+        newton_workspace_bytes=newton_workspace_bytes,
     )
     _state._fem_demag_solver_policy = policy
     return policy
@@ -12492,6 +12496,10 @@ def _resolve_flat_fem_hint() -> FEM | None:
         if any(owner._mesh_spec.order not in (None, 1)
                for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]):
             raise ValueError("fem_geometry_order requires Tet4 connectivity (order=1)")
+    if (s._fem_demag_solver_policy is not None
+            and s._fem_demag_solver_policy.newton_workspace_bytes is not None
+            and s._fem_p2_formulation != "lagrange_consistent"):
+        raise ValueError("newton_workspace_bytes requires lagrange_consistent")
     if s._fem_p2_formulation is not None and s._fem_magnetization_order != 2:
         raise ValueError("fem_p2_formulation requires fem_magnetization_order(2)")
     if s._fem_magnetization_order is not None:

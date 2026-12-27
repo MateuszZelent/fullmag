@@ -5,7 +5,7 @@ use crate::types::{
     AuxiliaryArtifact, ExecutedRun, ExecutionProvenance, FemStageExecutionContext, LiveStepConsumer,
     RunError, RunResult, RunStatus, StepAction, StepStats, StepUpdate,
 };
-use fullmag_ir::{ExecutionPrecision, ExchangeBoundaryCondition, FemPlanIR, FrequencyResponseSolverPolicyIR};
+use fullmag_ir::{ExecutionPrecision, ExchangeBoundaryCondition, FemLinearSolverPolicy, FemPlanIR};
 
 fn error(message: impl Into<String>) -> RunError {
     RunError { message: message.into() }
@@ -39,6 +39,9 @@ pub(crate) fn execute(
     {
         return Err(error("Lagrange tangent Newton requires CPU FP64, uniform Ms/A/damping, static bias, free exchange, open Poisson and torque stop <= 0.003 A/m. fallback=none"));
     }
+    let budget = FemLinearSolverPolicy::resolve_newton_workspace_bytes(
+        plan.demag_solver_policy.as_ref(),
+    ).map_err(error)?;
     let provenance = ExecutionProvenance {
         execution_engine: "fem_cpu_native".into(), precision: "double".into(),
         requested_energy_minimizer: Some("tangent_newton".into()),
@@ -96,7 +99,7 @@ pub(crate) fn execute(
         poisson_rtol: plan.demag_solver_policy.as_ref().map(|p| p.rtol),
         drive: [0.;3], hz: 0., tol, max_steps: control.stop.max_steps.unwrap_or(40),
         rf_rtol: 1e-9, refinements: 10,
-        budget: FrequencyResponseSolverPolicyIR::DEFAULT_PRECONDITIONER_WORKSPACE_BYTES,
+        budget,
     }, interrupt, &mut observe);
     if let Some(err) = record_error { return Err(err); }
     let mut solution = solution?;

@@ -13107,6 +13107,18 @@
           "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.gpu_strategy`",
           "required": false,
           "validation": "One of `\"auto\"`, `\"cg_amg\"`, `\"cudss\"`, or `\"cudss_fp32\"`."
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "positional_or_keyword",
+          "meaning": "Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit.",
+          "name": "newton_workspace_bytes",
+          "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes`",
+          "required": false,
+          "unit": "B",
+          "validation": "Integer from 1 to 68719476736 for `lagrange_consistent` only."
         }
       ],
       "summary": "Native FEM demag/Poisson linear-solver policy.",
@@ -36081,6 +36093,16 @@
           "meaning": "Gpu strategy parameter for fm.fem_demag_solver (str).",
           "name": "gpu_strategy",
           "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton workspace bytes parameter for fm.fem_demag_solver (B).",
+          "name": "newton_workspace_bytes",
+          "required": false,
+          "unit": "B"
         }
       ],
       "summary": "Set the native FEM demag/Poisson linear-solver policy.",
@@ -48639,6 +48661,16 @@
           "meaning": "Gpu strategy parameter for study.fem_demag_solver (str).",
           "name": "gpu_strategy",
           "required": false
+        },
+        {
+          "annotation": "int | None",
+          "control": "quantity",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Newton workspace bytes parameter for study.fem_demag_solver (B).",
+          "name": "newton_workspace_bytes",
+          "required": false,
+          "unit": "B"
         }
       ],
       "summary": "Set the native FEM demag/Poisson linear-solver policy.",
@@ -57493,6 +57525,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "d582e026c1eec0a27d61630d87189b49c2c1705f248f133b80cc90e2d26261bb",
+  "schema_sha256": "02878ba1f9e8f3c795f92decbe9667a7267a2aa075a3e6b87d03431fc0ca8531",
   "schema_version": "dsl_schema.v1"
 }

@@ -793,8 +793,10 @@ fn lagrange_handoff_rejects_bernstein_and_different_static_problem() {
 fn lagrange_cpu_newton_publishes_one_verified_driven_point() {
     use crate::types::{FemStageExecutionContext, RunStatus, StageFemMeshAsset};
     use fullmag_ir::BackendPlanIR;
-    let (source, target, _) = lagrange_handoff();
-    let BackendPlanIR::Fem(producer) = &source.backend_plan else { unreachable!() };
+    let (mut source, target, _) = lagrange_handoff();
+    let BackendPlanIR::Fem(producer) = &mut source.backend_plan else { unreachable!() };
+    let budget = 32_u64 << 30;
+    producer.demag_solver_policy.get_or_insert_with(Default::default).newton_workspace_bytes = Some(budget);
     let BackendPlanIR::FemFrequencyResponse(response) = &target.backend_plan else { unreachable!() };
     let identity = super::FrequencyDomainArtifactIdentity::try_new(
         "session:lagrange", "run:lagrange", "stage:lagrange", "runtime:lagrange",
@@ -806,6 +808,10 @@ fn lagrange_cpu_newton_publishes_one_verified_driven_point() {
     assert!(relaxed.result.steps.len() >= 2);
     let endpoint = relaxed.result.steps.last().unwrap();
     assert!(endpoint.max_torque_Apm <= 0.001);
+    let diagnostics = relaxed.auxiliary_artifacts.iter().find(|artifact|
+        artifact.relative_path == "diagnostics/lagrange_p2.v1.json").unwrap();
+    let newton: serde_json::Value = serde_json::from_slice(&diagnostics.bytes).unwrap();
+    assert_eq!(newton["workspace_budget_bytes"], budget);
     // The scripted producer must pass the same nonmodal check as a saved study.
     let mut markers = relaxed.auxiliary_artifacts.iter().filter(|artifact| {
         artifact.relative_path == "equilibrium/certification_unavailable.v1.json"

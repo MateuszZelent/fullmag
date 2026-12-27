@@ -172,6 +172,7 @@ class FemLinearSolverPolicy:
     max_iterations: int = 500
     print_level: int = 0
     gpu_strategy: Literal["auto", "cg_amg", "cudss", "cudss_fp32"] = "auto"
+    newton_workspace_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.solver not in _FEM_LINEAR_SOLVERS:
@@ -183,6 +184,11 @@ class FemLinearSolverPolicy:
                 "preconditioner must be one of "
                 f"{_FEM_PRECONDITIONERS!r}, got {self.preconditioner!r}"
             )
+        if self.newton_workspace_bytes is not None:
+            value = self.newton_workspace_bytes
+            if isinstance(value, bool) or not isinstance(value, Integral) or not 1 <= value <= 64 << 30:
+                raise ValueError("newton_workspace_bytes must be an integer in 1..68719476736")
+            object.__setattr__(self, "newton_workspace_bytes", int(value))
         if self.gpu_strategy not in _FEM_GPU_STRATEGIES:
             raise ValueError(
                 "gpu_strategy must be one of "
@@ -205,6 +211,8 @@ class FemLinearSolverPolicy:
             "print_level": self.print_level,
             "gpu_strategy": self.gpu_strategy,
         }
+        if self.newton_workspace_bytes is not None:
+            payload["newton_workspace_bytes"] = self.newton_workspace_bytes
         if self.atol is not None:
             payload["atol"] = self.atol
         return payload
@@ -581,6 +589,10 @@ class FEM:
             object.__setattr__(
                 self, "magnetization_order", validate_fem_magnetization_order(self.magnetization_order)
             )
+        if (self.demag_solver_policy is not None
+                and self.demag_solver_policy.newton_workspace_bytes is not None
+                and self.p2_formulation != "lagrange_consistent"):
+            raise ValueError("newton_workspace_bytes requires lagrange_consistent")
         if self.p2_formulation is not None:
             validate_fem_p2_formulation(self.p2_formulation)
             if self.magnetization_order != 2:
@@ -598,6 +610,8 @@ class FEM:
             ir["order"] = self.magnetization_order
         if self.p2_formulation is not None:
             ir["p2_formulation"] = self.p2_formulation
+        if self.demag_solver_policy is not None and self.demag_solver_policy.newton_workspace_bytes is not None:
+            ir["demag_solver_policy"] = self.demag_solver_policy.to_ir()
         return ir
 
     def to_mesh_ir(self) -> dict[str, object]:
@@ -612,7 +626,9 @@ class FEM:
         if self.gpu_bb_preconditioner is not None:
             ir["gpu_bb_preconditioner"] = self.gpu_bb_preconditioner
         if self.demag_solver_policy is not None:
-            ir["demag_solver_policy"] = self.demag_solver_policy.to_ir()
+            policy = self.demag_solver_policy.to_ir()
+            policy.pop("newton_workspace_bytes", None)
+            ir["demag_solver_policy"] = policy
         return ir
 
 

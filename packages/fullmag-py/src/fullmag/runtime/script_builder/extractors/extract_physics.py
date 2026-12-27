@@ -481,18 +481,7 @@ def _export_fem_demag_solver_policy(problem: Problem) -> dict[str, object] | Non
     fem = problem.discretization.fem if problem.discretization is not None else None
     if not isinstance(fem, FEM) or fem.demag_solver_policy is None:
         return None
-    policy: FemLinearSolverPolicy = fem.demag_solver_policy
-    payload: dict[str, object] = {
-        "solver": policy.solver,
-        "preconditioner": policy.preconditioner,
-        "rtol": policy.rtol,
-        "max_iterations": policy.max_iterations,
-        "print_level": policy.print_level,
-        "gpu_strategy": policy.gpu_strategy,
-    }
-    if policy.atol is not None:
-        payload["atol"] = policy.atol
-    return payload
+    return fem.demag_solver_policy.to_ir()
 
 
 def _fem_demag_solver_policy_from_value(
@@ -512,6 +501,7 @@ def _fem_demag_solver_policy_from_value(
         "max_iterations",
         "print_level",
         "gpu_strategy",
+        "newton_workspace_bytes",
     }
     unknown = sorted(str(key) for key in value if key not in allowed)
     if unknown:
@@ -523,6 +513,8 @@ def _fem_demag_solver_policy_from_value(
     for key in ("rtol", "atol"):
         if value.get(key) is not None:
             kwargs[key] = float(cast(float, value[key]))
+    if value.get("newton_workspace_bytes") is not None:
+        kwargs["newton_workspace_bytes"] = value["newton_workspace_bytes"]
     for key in ("max_iterations", "print_level"):
         if value.get(key) is not None:
             raw = value[key]

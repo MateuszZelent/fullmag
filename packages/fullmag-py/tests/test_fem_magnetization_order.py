@@ -236,6 +236,33 @@ class FemMagnetizationOrderTest(unittest.TestCase):
             self.assertEqual(rf["study"]["solver_policy"]["method"], "lagrange_direct_fp32")
             self.assertEqual(rf["study"]["solver_policy"]["preconditioner_workspace_bytes"], 28 << 30)
 
+    def test_newton_budget_survives_both_script_exports_independently_of_rf(self):
+        source = self.consistent_model().replace(
+            "study.exchange()", "study.exchange()\nstudy.fem_demag_solver(rtol=1e-12, newton_workspace_bytes=34359738368)"
+        )
+        loaded = self.load(source)
+        scene = build_scene_document_from_builder(export_builder_draft(loaded))
+        for index, script in enumerate((
+            render_scene_document_as_script(scene), render_loaded_problem_as_script(loaded)
+        )):
+            restored = self.load(script, f"budget{index}.py")
+            relax, rf = (s.problem.to_ir(include_geometry_assets=False) for s in restored.stages)
+            for ir in (relax, rf):
+                fem = ir["backend_policy"]["discretization_hints"]["fem"]
+                self.assertEqual(fem["demag_solver_policy"]["newton_workspace_bytes"], 32 << 30)
+                workflow = self.assert_order(ir, 2)
+                self.assertNotIn("newton_workspace_bytes", workflow["fem"]["demag_solver_policy"])
+            self.assertEqual(rf["study"]["solver_policy"]["preconditioner_workspace_bytes"], 28 << 30)
+
+    def test_newton_budget_rejects_bad_values_and_incompatible_spaces(self):
+        for value in ("0", "True", "0.5", "68719476737"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "newton_workspace_bytes"):
+                self.load(self.consistent_model().replace(
+                    "study.exchange()", f"study.exchange()\nstudy.fem_demag_solver(newton_workspace_bytes={value})"
+                ))
+        with self.assertRaisesRegex(ValueError, "newton_workspace_bytes"):
+            self.load(SCRIPT.format(selection="study.fem_demag_solver(newton_workspace_bytes=42)"))
+
     def test_p2_formulation_alone_selects_consistent_methods_for_linear_or_mapped_mesh(self):
         for geometry, demag in (("linear", "poisson_robin"), ("quadratic", "poisson_dirichlet")):
             source = self.consistent_model().replace("quadratic", geometry).replace(
