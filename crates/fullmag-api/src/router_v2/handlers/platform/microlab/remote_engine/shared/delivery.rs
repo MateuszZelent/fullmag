@@ -1096,7 +1096,9 @@ mod implementation {
         let backend = request.snapshot["execution"]["method"]
             .as_str()
             .ok_or("Requested solver method is missing.")?;
-        load_magnetization(root, "results.zarr/artifacts/m_final.json", backend)?;
+        if request.snapshot["require_final"] == true {
+            load_magnetization(root, "results.zarr/artifacts/m_final.json", backend)?;
+        }
         if request.snapshot["predecessor"].is_null() {
             return Ok(());
         }
@@ -1805,6 +1807,32 @@ mod implementation {
             };
             let error = check_manifest(&manifest, &request).unwrap_err();
             assert!(error.contains("final magnetization"));
+
+            // A spectrum can start from an earlier result without returning a
+            // new state. The original and loaded vectors must still agree.
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let artifacts = root.join("results.zarr/artifacts");
+            std::fs::create_dir_all(&artifacts).unwrap();
+            let mut state = json!({
+                "state_identity": { "schema_version": "magnetization_state.v1", "backend": "fdm",
+                    "layout_sha256": "a".repeat(64), "sample_count": 1 },
+                "values": [[1.0, 0.0, 0.0]]
+            });
+            let bytes = serde_json::to_vec(&state).unwrap();
+            std::fs::write(root.join("previous.json"), &bytes).unwrap();
+            std::fs::write(artifacts.join("m_initial.json"), &bytes).unwrap();
+            let mut continued = snapshot.clone();
+            continued["require_final"] = json!(false);
+            continued["predecessor"] = json!({"sha256": sha256(&bytes)});
+            let spectrum = Delivery {
+                snapshot: &continued,
+                ..request
+            };
+            verify_magnetization(root, &spectrum).unwrap();
+            state["values"] = json!([[0.0, 1.0, 0.0]]);
+            std::fs::write(artifacts.join("m_initial.json"), state.to_string()).unwrap();
+            assert!(verify_magnetization(root, &spectrum).is_err());
         }
     }
 }
