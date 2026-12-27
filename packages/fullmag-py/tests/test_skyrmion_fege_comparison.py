@@ -176,3 +176,18 @@ def test_periodic_table_and_download_use_the_same_two_nm_data():
             *_, times, target, delta = MODEL["two_nm_trace"](DATA, key, reference)
             expected = np.column_stack((times, target, target + delta, delta))
             np.testing.assert_allclose(table[table[:, 0] == current, 1:5], expected, atol=1e-8)
+
+
+def test_public_comparison_rejects_plausible_but_changed_open_displacements(tmp_path):
+    import shutil
+
+    folder = tmp_path / "two-nm"
+    shutil.copytree(DATA / "two-nm", folder)
+    shutil.copyfile(DATA / "song-figures.json", tmp_path / "song-figures.json")
+    path = folder / "open-track.csv"
+    contents = path.read_bytes()
+    for before, after in ((b"37.44925", b"38.44925"), (b"44.79889", b"42.79889")):
+        assert contents.count(before) == 1
+        path.write_bytes(contents.replace(before, after))
+        with pytest.raises(ValueError, match="open-track.csv"):
+            MODEL["two_nm_comparison"](tmp_path)

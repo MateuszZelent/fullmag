@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -110,6 +111,11 @@ def open_track_comparison(study):
                     or not np.isclose(float(row["q"]), sample["q"], rtol=0, atol=1e-10)):
                 raise ValueError(f"Mismatched {solver} open-track report")
         x[solver] = np.array([float(row["x_nm"]) for row in pairs])
+    # The JSON reports contain the full-plane moment only. Validate the
+    # local moments against the published table before applying tolerances.
+    expected = read(study, "runs.json")["csv_sha256"]["open-track.csv"]
+    if hashlib.sha256((study / "open-track.csv").read_bytes()).hexdigest() != expected:
+        raise ValueError("The open-track.csv digest differs from the published comparison")
     gap = abs(x["FDM"] - x["FEM"])
     failed = gap > np.maximum(1., 0.05 * abs(x["FDM"]))
     return dict(dx_gap_nm=gap.tolist(), failed_times_ns=clock[failed].tolist(),

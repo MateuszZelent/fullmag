@@ -95,7 +95,7 @@ track.set_material_field("Ku1", fm.fields.sampled(
     source = source.replace("# Positive bulk", pinning + "\n# Positive bulk")
     script = root / name / (name + ".py")
     script.parent.mkdir(parents=True, exist_ok=False)
-    script.write_text(source, encoding="utf-8")
+    script.write_bytes(source.encode("utf-8"))
     return script
 
 
