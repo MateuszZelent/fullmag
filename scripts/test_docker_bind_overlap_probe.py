@@ -824,10 +824,51 @@ class WorktreeForeignAliasProbeTests(unittest.TestCase):
         ]
         return stack
 
+    def test_wsl_library_overlay_may_be_writable_on_the_host_only_with_known_backing_paths(self):
+        manifest = (b"82 85 0:36 / /usr/lib/wsl/drivers ro,nosuid,nodev - 9p drivers ro,aname=drivers\n"
+                    b"113 85 0:57 / /usr/lib/wsl/lib rw,nosuid,nodev - overlay none "
+                    b"rw,lowerdir=/gpu_lib_packaged:/gpu_lib_inbox,upperdir=/gpu_lib/rw/upper,"
+                    b"workdir=/gpu_lib/rw/work,uuid=on\n")
+        host = {"/candidate": ["8:48", 12], "/candidate/drivers": ["0:36", 34], "/candidate/lib": ["0:57", 2]}
+        with patch.object(overlap, "_wsl_library_identity", return_value=host), patch.object(Path, "read_bytes") as read:
+            read.return_value = manifest
+            self.assertEqual(overlap._host_wsl_libraries(), host)
+            for unsafe in (manifest.replace(b"upperdir=/gpu_lib", b"upperdir=/home/state"),
+                           manifest.replace(b"drivers ro,", b"drivers rw,"),
+                           manifest.replace(b"0:57", b"0:56"), manifest.replace(b"9p drivers", b"9p other")):
+                read.return_value = unsafe
+                with self.assertRaises(BuildControlError):
+                    overlap._host_wsl_libraries()
+
+    def test_only_the_two_pinned_wsl_driver_mounts_may_cross_devices(self):
+        ref = _line(10, 1, "8:48", "/home/user/storage/run", "/reference")
+        root = _line(20, 1, "8:48", "/usr/lib/wsl", "/candidate")
+        drivers = _line(21, 20, "0:36", "/", "/candidate/drivers")
+        libs = _line(22, 20, "0:57", "/", "/candidate/lib")
+        dev = os.makedev(8, 48)
+        expected = {"/candidate/drivers": "0:36", "/candidate/lib": "0:57"}
+        good = _mountinfo(ref, root, drivers, libs)
+        with self.assertRaises(ValueError):
+            overlap._classify_mountinfo(good, dev)
+        result = overlap._classify_mountinfo(good, dev, expected)
+        self.assertEqual(len(result["candidate_mounts"]), 3)
+        for rows in ((ref, root, drivers), (ref, root, libs, drivers.replace("0:36", "0:35")),
+                     (ref, root.replace("/usr/lib/wsl", "/home/user/storage"), drivers, libs),
+                     (ref, root, drivers, libs.replace("0:57 / ", "0:57 /other ")),
+                     (ref, root, drivers, libs, _line(23, 22, "8:48", "/data", "/candidate/lib/extra"))):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                overlap._classify_mountinfo(_mountinfo(*rows), dev, expected)
+
     def _desktop_buildkit(self, parent):
         values = self._worktree_inputs(parent)
         alias = WSL_ALIAS + "Ubuntu2/" + hashlib.sha256(b"/usr/lib/wsl").hexdigest()
         values["candidate_alias"] = alias
+        candidate = values["kernel_result"]["candidate_mounts"][0]
+        candidate["root"] = "/usr/lib/wsl"
+        for index, (suffix, device) in enumerate((("drivers", "0:36"), ("lib", "0:57")), 1):
+            values["kernel_result"]["candidate_mounts"].append(
+                {"mount_id": 20 + index, "parent_id": 20, "root": "/", "device": device,
+                 "mountpoint": "/candidate/" + suffix})
         values["foreign"].update({
             "Name": "/buildx_buildkit_default", "Path": "/usr/bin/buildkitd-entrypoint",
             "Config": {"Image": "moby/buildkit:buildx-stable-1", "Labels": {"desktop.docker.io/wsl-distro": "Ubuntu2"}},
@@ -843,6 +884,8 @@ class WorktreeForeignAliasProbeTests(unittest.TestCase):
     def test_buildx_wsl_libraries_still_require_the_physical_overlap_probe(self):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             values = self._desktop_buildkit(Path(temporary))
+            stack.enter_context(patch.object(overlap, "_host_wsl_libraries", return_value={
+                "/candidate": ["8:48", 300], "/candidate/drivers": ["0:36", 1], "/candidate/lib": ["0:57", 2]}))
             for patcher in self._patched_probe(values):
                 stack.enter_context(patcher)
             proof = overlap.prove_worktree_foreign_alias_disjoint(

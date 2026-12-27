@@ -173,8 +173,8 @@ def _path_roots_overlap(left, right):
     return left.startswith(right_prefix) or right.startswith(left_prefix)
 
 
-def _classify_mount_rows(reference_mount, candidate_mounts, reference_device):
-    """Prove all candidate mount roots disjoint on the reference device."""
+def _classify_mount_rows(reference_mount, candidate_mounts, reference_device, wsl_devices=None):
+    """Require same-filesystem roots, except for separately pinned WSL driver mounts."""
     if (type(reference_device) is not int or reference_device < 0
             or reference_device > 2**64 - 1):
         raise ValueError("reference stat device is not a strict nonnegative integer")
@@ -189,8 +189,19 @@ def _classify_mount_rows(reference_mount, candidate_mounts, reference_device):
     mountpoints = [row["mountpoint"] for row in candidate_mounts]
     if len(set(mountpoints)) != len(mountpoints):
         raise ValueError("candidate has duplicate kernel mountpoints")
+    if wsl_devices is not None:
+        top = next(row for row in candidate_mounts if row["mountpoint"] == "/candidate")
+        if (top["root"] != "/usr/lib/wsl" or set(wsl_devices) != {"/candidate/drivers", "/candidate/lib"}
+                or set(mountpoints) != {"/candidate", *wsl_devices}
+                or len(set(wsl_devices.values())) != 2 or expected_device in wsl_devices.values()):
+            raise ValueError("unexpected WSL library mount inventory")
     for row in candidate_mounts:
         point = row["mountpoint"]
+        if wsl_devices is not None and point in wsl_devices:
+            if (row["root"] != "/" or row["parent_id"] != top["mount_id"]
+                    or row["device"] != wsl_devices[point]):
+                raise ValueError("WSL library mount does not match the host device")
+            continue
         if point != "/candidate" and not point.startswith("/candidate/"):
             raise ValueError("candidate mount record escapes the candidate tree")
         if row["device"] != reference_mount["device"]:
@@ -201,7 +212,7 @@ def _classify_mount_rows(reference_mount, candidate_mounts, reference_device):
             "candidate_mounts": candidate_mounts}
 
 
-def _classify_mountinfo(raw, reference_device):
+def _classify_mountinfo(raw, reference_device, wsl_devices=None):
     """Pure parser/classifier exposed for deterministic kernel-record tests."""
     records = _parse_mountinfo(raw)
     reference_rows = [row for row in records if row["mountpoint"] == "/reference"]
@@ -218,7 +229,7 @@ def _classify_mountinfo(raw, reference_device):
         raise ValueError("reference subtree has a nested mount; disjointness is unknown")
     if not candidate_mounts:
         raise ValueError("mountinfo has no candidate mount records")
-    return _classify_mount_rows(reference_rows[0], candidate_mounts, reference_device)
+    return _classify_mount_rows(reference_rows[0], candidate_mounts, reference_device, wsl_devices)
 
 
 def _candidate_stat_identity(metadata, expected_mount_device):
@@ -267,6 +278,47 @@ def _candidate_identity(mount):
         os.close(fd)
 
 
+def _wsl_library_identity(root):
+    """Bind the driver share and GPU overlay to the same kernel objects on both sides."""
+    result = {}
+    for suffix in ("", "/drivers", "/lib"):
+        info = os.stat(root + suffix, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("WSL library path is not a directory")
+        result["/candidate" + suffix] = [f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}", info.st_ino]
+    return result
+
+
+def _wsl_library_devices(identity):
+    return {path: identity[path][0] for path in ("/candidate/drivers", "/candidate/lib")}
+
+
+def _host_wsl_libraries():
+    identity = _wsl_library_identity("/usr/lib/wsl")
+    expected = {b"/usr/lib/wsl/drivers": (b"9p", b"drivers"), b"/usr/lib/wsl/lib": (b"overlay", b"none")}
+    observed = set()
+    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        fields = line.split()
+        if fields[4] in expected:
+            kind = fields.index(b"-") + 1
+            options = fields[kind + 2].split(b",")
+            if fields[4] == b"/usr/lib/wsl/lib":
+                backing = [option for option in options if option.startswith((b"lowerdir=", b"upperdir=", b"workdir="))]
+                if backing != [b"lowerdir=/gpu_lib_packaged:/gpu_lib_inbox", b"upperdir=/gpu_lib/rw/upper",
+                               b"workdir=/gpu_lib/rw/work"]:
+                    raise BuildControlError("unexpected WSL GPU overlay backing paths")
+            elif b"ro" not in fields[5].split(b",") or b"ro" not in options:
+                raise BuildControlError("WSL driver share is writable")
+            if (fields[3] != b"/"
+                    or tuple(fields[kind:kind + 2]) != expected[fields[4]]
+                    or identity["/candidate/" + fields[4].decode().split("/")[-1]][0] != fields[2].decode()):
+                raise BuildControlError("unexpected WSL driver share or GPU overlay")
+            observed.add(fields[4])
+    if observed != set(expected):
+        raise BuildControlError("WSL library mount identity is incomplete")
+    return identity
+
+
 def _probe_source():
     pieces = [
         "import hashlib, json, os, re, signal, stat, sys, unicodedata\n",
@@ -281,6 +333,7 @@ def _probe_source():
     pieces.extend(inspect.getsource(function) + "\n" for function in (
         _decode_mountinfo_path, _safe_mount_path, _parse_mountinfo,
         _path_roots_overlap, _classify_mount_rows, _classify_mountinfo,
+        _wsl_library_identity, _wsl_library_devices,
         _candidate_stat_identity, _candidate_identity,
     ))
     pieces.append(r'''
@@ -361,7 +414,8 @@ def same_reference(left, right):
         'reference_device', 'reference_inode', 'root_stat_tuple', 'marker_stat_tuple'))
 def main():
     request = json.load(sys.stdin.buffer)
-    if (not isinstance(request, dict) or set(request) != {'reference_marker_sha256'}
+    if (not isinstance(request, dict) or set(request) not in (
+            {'reference_marker_sha256'}, {'reference_marker_sha256', 'wsl_libraries'})
             or not isinstance(request['reference_marker_sha256'], str)
             or re.fullmatch(r'[0-9a-f]{64}', request['reference_marker_sha256']) is None):
         raise ValueError('probe request is malformed')
@@ -370,7 +424,11 @@ def main():
     if reference_before['marker_sha256'] != expected:
         raise ValueError('reference owner marker SHA-256 differs')
     mountinfo_before = read_mountinfo()
-    proof = _classify_mountinfo(mountinfo_before, reference_before['reference_device'])
+    libraries = request.get('wsl_libraries')
+    if libraries is not None and _wsl_library_identity('/candidate') != libraries:
+        raise ValueError('WSL library mount identity differs from host')
+    proof = _classify_mountinfo(mountinfo_before, reference_before['reference_device'],
+                                _wsl_library_devices(libraries) if libraries is not None else None)
     exact_candidates = [row for row in proof['candidate_mounts']
                         if row['mountpoint'] == '/candidate']
     if len(exact_candidates) != 1:
@@ -384,7 +442,8 @@ def main():
     reference_after = read_reference()
     if (not same_reference(reference_before, reference_after)
             or mountinfo_before != mountinfo_after
-            or candidate_stat_before != candidate_stat_after):
+            or candidate_stat_before != candidate_stat_after
+            or libraries is not None and _wsl_library_identity('/candidate') != libraries):
         raise ValueError('reference, candidate stat or mountinfo drifted during proof')
     result = {
         'schema': PROBE_SCHEMA,
@@ -590,7 +649,7 @@ def _validate_candidate_stat(value, candidates, label):
             "size": size, "mode": mode, "mtime_ns": mtime_ns, "ctime_ns": ctime_ns}
 
 
-def _validate_probe_result(raw, expected_marker_sha256, expected_marker_size):
+def _validate_probe_result(raw, expected_marker_sha256, expected_marker_size, wsl_devices=None):
     if not isinstance(raw, bytes) or len(raw) > MAX_PROBE_OUTPUT_BYTES:
         raise ValueError("probe output exceeds its byte budget")
     try:
@@ -650,7 +709,7 @@ def _validate_probe_result(raw, expected_marker_sha256, expected_marker_size):
             raise ValueError("probe mountinfo raw digest is malformed")
     if before_digest != after_digest:
         raise ValueError("probe mountinfo changed during its proof")
-    classification = _classify_mount_rows(reference_mount, candidates, reference_device)
+    classification = _classify_mount_rows(reference_mount, candidates, reference_device, wsl_devices)
     return {
         "schema": PROBE_SCHEMA,
         "decision": classification["decision"],
@@ -734,7 +793,7 @@ def prove_disjoint_bind(control, backend, *, alias, reference_root,
 
 
 def _prove_disjoint_bind_with_image(control, image, selected_alias, reference_root,
-                                    expected_marker):
+                                    expected_marker, *, desktop_buildkit=False):
     """Run the shared kernel probe after the caller qualifies its backend image."""
     root = _canonical_reference_root(reference_root)
     host_before = _host_reference_identity(root)
@@ -744,7 +803,9 @@ def _prove_disjoint_bind_with_image(control, image, selected_alias, reference_ro
         command = _probe_command(control, image, selected_alias, root)
     except (OSError, ValueError) as error:
         raise BuildControlError("read-only bind overlap probe command is invalid") from error
-    request = json.dumps({"reference_marker_sha256": expected_marker},
+    libraries = _host_wsl_libraries() if desktop_buildkit else None
+    request = json.dumps({"reference_marker_sha256": expected_marker,
+                          **({"wsl_libraries": libraries} if desktop_buildkit else {})},
                          sort_keys=True, separators=(",", ":")).encode("utf-8")
     try:
         result = bounded_capture(command, data=request, timeout=50,
@@ -763,7 +824,10 @@ def _prove_disjoint_bind_with_image(control, image, selected_alias, reference_ro
     if not isinstance(getattr(result, "stdout", None), bytes):
         raise BuildControlError("read-only bind overlap probe stdout is not raw bytes")
     try:
-        parsed = _validate_probe_result(result.stdout, expected_marker, host_before["marker_size"])
+        if desktop_buildkit and _host_wsl_libraries() != libraries:
+            raise BuildControlError("WSL library identity changed during the overlap probe")
+        parsed = _validate_probe_result(result.stdout, expected_marker, host_before["marker_size"],
+                                        _wsl_library_devices(libraries) if desktop_buildkit else None)
     except (ValueError, TypeError, KeyError) as error:
         raise BuildControlError("read-only bind overlap probe returned invalid evidence") from error
     return {
@@ -1542,7 +1606,7 @@ def prove_worktree_foreign_alias_disjoint(control, backend, container, alias,
         try:
             kernel = _prove_disjoint_bind_with_image(
                 control, context["backend_image_id"], selected_alias, reference_root,
-                context["owner_marker_sha256"],
+                context["owner_marker_sha256"], desktop_buildkit="desktop_buildkit" in before,
             )
         except BuildControlError:
             raise
