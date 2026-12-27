@@ -998,6 +998,11 @@ export function StartScreen({ kernel }: ModuleProps) {
                     .find((entry) => entry.session_id === sessionId)
                     ?.session_scope?.trim() ||
                   undefined;
+                homeView.keepOpenAfterSessionClose(
+                  activeSessions
+                    .map((entry) => entry.sessionId)
+                    .filter((id) => id !== sessionId),
+                );
                 return kernel.api.sessions
                   .delete(
                     sessionId,

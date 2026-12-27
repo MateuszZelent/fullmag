@@ -765,7 +765,7 @@ fn read_only_error(found: u32, supported: u32) -> ApiError {
     )
 }
 
-fn map_error(error: WorkspaceError) -> ApiError {
+pub(crate) fn map_error(error: WorkspaceError) -> ApiError {
     match error {
         WorkspaceError::NotFound(what) => ApiError::not_found(format!("workspace item not found: {what}")),
         WorkspaceError::ReadOnly { found, supported } => read_only_error(found, supported),

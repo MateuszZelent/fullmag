@@ -47,7 +47,7 @@ import {
 import { requestDomainSetupNavigation } from "./domainSetupNavigation";
 import { useOutputStorageDefaults } from "../resources/useOutputStorageDefaults";
 import { tauriInvoke } from "../persistence/ProjectDocumentController";
-import { createProjectAuthoringSessionBinding } from "../persistence/ProjectAuthoringSessionBinding";
+import { createProjectForSession } from "../persistence/ProjectAuthoringSessionBinding";
 import { useProjectDocumentSnapshot } from "../persistence/ProjectDocumentStatus";
 import {
   useOptionalCanUseLocalDesktopFs,
@@ -642,17 +642,11 @@ export function NewProblemDialog({
         warnings.push("Review your preserved Inspector changes before continuing.");
       } else if (kernel.projectDocument) {
         try {
-          const project = await kernel.projectDocument.create(name.trim());
-          const binding = createProjectAuthoringSessionBinding(
+          await createProjectForSession(
+            kernel.projectDocument,
             kernel.api,
-            project.project_id,
+            name.trim(),
             response.session_id,
-          );
-          kernel.projectDocument.bindAuthoringSession(binding);
-          const sceneDocument = await binding.readSceneDocument();
-          await kernel.projectDocument.synchronizeAuthoring(
-            sceneDocument,
-            binding.verifyCurrent,
           );
         } catch (cause) {
           warnings.push(`The project document could not be prepared: ${message(cause)}`);

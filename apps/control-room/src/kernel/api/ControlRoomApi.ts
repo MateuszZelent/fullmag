@@ -386,6 +386,9 @@ import {
   PLATFORM_RUNTIME_SERVICE_PATH,
   WORKSPACE_ARCHIVED_RESULTS_PATH,
   WORKSPACE_ARCHIVED_RESULT_RESTORE_PATH,
+  WORKSPACE_DRAFTS_PATH,
+  WORKSPACE_DRAFT_PATH,
+  WORKSPACE_DRAFT_RESTORE_PATH,
   WORKSPACE_ITEMS_PATH,
   WORKSPACE_ITEM_FORGET_PATH,
   WORKSPACE_ITEM_FRAMES_PATH,
@@ -2801,6 +2804,24 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       this.requestJson<unknown>(WORKSPACE_ITEMS_PATH, options, {
         query: workspaceQueryParams(query),
       }),
+    /** Unsaved scene edits of closed sessions. */
+    drafts: (options?: RequestOptions) =>
+      this.requestJson<components["schemas"]["WorkspaceDraftList"]>(
+        WORKSPACE_DRAFTS_PATH,
+        options,
+      ),
+    discardDraft: (id: string, options?: RequestOptions) =>
+      this.deleteJson<components["schemas"]["WorkspaceDraftList"]>(
+        WORKSPACE_DRAFT_PATH,
+        options,
+        { path: { id } },
+      ),
+    /** Opens the draft in a new session; it stays a draft until it is saved. */
+    restoreDraft: (id: string, options?: RequestOptions) =>
+      this.postJson<
+        components["schemas"]["WorkspaceDraftRestored"],
+        Record<string, never>
+      >(WORKSPACE_DRAFT_RESTORE_PATH, {}, options, { path: { id } }),
     archivedResults: (options?: RequestOptions) =>
       this.requestJson<components["schemas"]["WorkspaceArchivedResultList"]>(
         WORKSPACE_ARCHIVED_RESULTS_PATH,
