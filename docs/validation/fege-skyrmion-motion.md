@@ -117,4 +117,39 @@ python3 examples/verify_fege_fields.py examples/fege_validation/long2/long2.zarr
 python3 examples/compare_skyrmion_fege.py public_docs/site/_static/tutorials/skyrmion-fege
 ```
 
-Skrypt analizy wymaga pakietu Fullmag, NumPy i Zarr. Dla `rhs2` użyć tylko weryfikatora pól, gdyż próba nie ma impulsu 5 ns. W [manifeście](../../public_docs/site/_static/tutorials/skyrmion-fege/validation.json) znajdują się identyfikatory, żądana i uzyskana realizacja, skróty SHA-256, miary z pól i parametry wejściowe. [Raporty](../../public_docs/site/_static/tutorials/skyrmion-fege/) można otworzyć w module Analysis. Wyniki odnoszą się wyłącznie do FDM GPU FP64. Nie wykonano testu parytetu z FDM CPU, FEM CPU ani FEM GPU.
+Skrypt analizy wymaga pakietu Fullmag, NumPy i Zarr. Dla `rhs2` użyć tylko weryfikatora pól, gdyż próba nie ma impulsu 5 ns. W [manifeście](../../public_docs/site/_static/tutorials/skyrmion-fege/validation.json) znajdują się identyfikatory, żądana i uzyskana realizacja, skróty SHA-256, miary z pól i parametry wejściowe. [Raporty](../../public_docs/site/_static/tutorials/skyrmion-fege/) można otworzyć w module Analysis. Tych 15 prób dotyczy wyłącznie FDM GPU FP64. Osobną kontrolę z FEM GPU opisano poniżej. Nie porównywano wyników z CPU.
+
+## Trzy impulsy na siatce 2 nm
+
+Dalsze porównanie dotyczy **symulacji** Song i in. w MicroMagnetic.jl. Dla rys. 3c przyjęto Bz = 150 mT. Taką samą wartość założono dla S8a i S8b. Warunki pomiaru z rys. 2 są inne. W obliczeniach pominięto demagnetyzację i fluktuacje termiczne. Kierunek prądu konwencjonalnego to +x. Dla obu składowych przesunięcia w plikach CSV odejmujemy położenie bieżące od początkowego.
+
+Dla Ms = 384 kA/m, P = 0,7 i β = 0,1336 w równaniu 2 suplementu prędkość spinowa wynosi $u=P\mu_B J/(e M_s)$, czyli 6,01449 m/s przy 57 GA/m². W [operatorze FDM](../../backends/fdm/api/c_api.cpp) `zl_mumax3_central_v1` współczynnik zawiera dzielnik $1+\beta^2$. W [generatorze wejścia](../../examples/prepare_fege_validation.py) parametr `degree` wynosi zatem $0{,}7(1+\beta^2)=0{,}712494272$. W [FEM](../../backends/fem/gpu/cuda/interactions/stt/stt_kernels.cu) użyto `zhang_li.fullmag.v2`, `zl_central_reference_v1`, $g=2$ i `degree=0.7`. W obu przypadkach `current_density` pozostaje w A/m². Zmiana konwencji przeliczenia zwiększa $u$ jedynie o 1,785%. Krótki test na tej samej teksturze Blocha po odjęciu precesji i tłumienia potwierdza znak i skalę momentu. Nie wykazał błędu współczynnika w solverach.
+
+[Generator](../../examples/prepare_fege_2nm.py) wyznacza 1000 środków defektów oddalonych o co najmniej 15 nm, wliczając najbliższy obraz periodyczny w x. Siatka ma 500 × 50 × 75 komórek o boku 2 nm. Każdy defekt zajmuje komórkę centralną i 18 sąsiadów połączonych ścianą lub krawędzią. Do [modelu](../../examples/skyrmion_fege.py) w generatorze dodajemy składnik gęstości energii $+K m_z^2$ przez próbkowane pole materiałowe `Ku1 = -20000.0` w J/m³ z osią z, zerowe poza defektami. Wybrano K z podpisu rys. 3. W Methods wartość jest dziesięciokrotnie większa. Nie znamy rzeczywistych współrzędnych ani objętości defektów.
+
+**Kalibracja.** Przybliżony model ruchu sztywnego rdzenia wykorzystał wszystkie trzy krzywe do wyboru jednej mapy (seed 2954, przesunięcie 435 komórek). We wszystkich trzech przebiegach FDM GPU FP64 zweryfikowano ten sam rozkład anizotropii i identyczny stan po relaksacji. Amplituda impulsu zmienia się, czas trwania pozostaje równy 5 ns. [Metadane i skróty](../../public_docs/site/_static/tutorials/skyrmion-fege/two-nm/runs.json) umożliwiają identyfikację wejść. [Tabela porównania](../../public_docs/site/_static/tutorials/skyrmion-fege/two-nm/periodic.csv) zawiera próbki w chwilach odczytanych z publikacji.
+
+| J [GA/m²] | Liczba próbek | MAE [nm] | RMSE [nm] | Czas końcowy [ns] | d Fullmag [nm] | d Song [nm] |
+|---:|---:|---:|---:|---:|---:|---:|
+| 9,5 | 29 | 2,09 | 2,49 | 150 | 1,68 | 0,30 |
+| 38 | 29 | 6,21 | 7,64 | 150 | 44,01 | 36,40 |
+| 57 | 25 | 6,42 | 8,03 | 125 | 131,26 | 129,30 |
+
+Wszystkie trzy przebiegi spełniają progi MAE i błędu końcowego po 10 nm. Ważona liczbą próbek MAE zmalała z 30,36 do 4,83 nm. Zmieniono jednocześnie siatkę, model defektów i przelicznik prądu. W 14 z 83 punktów odchylenie przekracza 10 nm. Przy 38 GA/m² okres dopasowany w przedziale 35–150 ns wynosi około 24 ns wobec 33 ns w S8b. Przy 57 GA/m² maksimum w zapisanych klatkach występuje o 10 ns za wcześnie, a poprzeczne przesunięcie po 5 ns wynosi 3,45 nm wobec około 5 nm. Zgodność ta opisuje dokładność kalibracji, bez niezależnej walidacji na innym prądzie.
+
+## Porównanie FDM i FEM przy otwartych końcach
+
+[Walidator FEM](../../backends/fem/core/fem_mesh.cpp) wyklucza pary periodyczne w połączeniu z STT. Dlatego obie metody dostają czysty odcinek 200 × 100 × 150 nm bez periodyczności. Pozostałe warunki to Bz = 150 mT, prąd 57 GA/m² przez 5 ns i 10 ns bez prądu. FDM ma 375 000 komórek, FEM 391 476 węzłów i 2 250 000 tetraedrów P1. Rozstaw osiowy wynosi 2 nm. Najdłuższa krawędź ma $2\sqrt{3}$ nm. Każda metoda relaksuje teksturę osobno do maksimum $|\mathbf m\times \mathbf B_\mathrm{eff}|$ poniżej 10 µT. Otrzymano 9,990 µT w FDM (tłumione LLG) i 9,619 µT w FEM (gradient rzutowany BB). Dynamika w obu przypadkach używa RK45, tolerancji $10^{-5}$ i limitu kroku 0,16 ps. Wszystkie etapy ukończono w trybie GPU FP64 strict.
+
+[Obserwabla topologiczna](../physics/0940-topological-charge-observable.md) korzysta z dwóch zorientowanych trójkątów w każdym kwadracie między sąsiednimi próbkami. Na płaszczyźnie z = 75 nm od dolnej powierzchni (warstwa 37, numeracja od zera) próbki FDM leżą w środkach sześcianów. W FEM środek sześcianu leży na przekątnej wspólnej dla sześciu tetraedrów. Uśredniamy wektory z jej dwóch końców i normalizujemy. Współrzędne mierzymy od dolnego lewego rogu. Dla zbioru trójkątów $S$, kątów bryłowych $\Omega_i$ i środków ciężkości $\mathbf r_i$ wyznaczamy
+
+$$
+Q_S = \frac{1}{4\pi}\sum_{i\in S}\Omega_i,\qquad
+\mathbf R_S = \frac{\sum_{i\in S}\mathbf r_i\Omega_i}{4\pi Q_S}.
+$$
+
+W całym przekroju próg $|Q+1|<0{,}05$ zawodzi już przed impulsem. W FDM cztery narożniki w promieniu 35 nm dają +0,15591, a całe pole −0,83635. W FEM odpowiednio +0,15263 i −0,83995. Dlatego wprowadziliśmy drugi pomiar diagnostyczny. Z wagami $\max(-m_z,0)$ wyznaczamy środek odwróconego rdzenia. Wybieramy trójkąty o środkach odległych od niego o mniej niż 32 nm. Taki dysk daje na starcie −0,99918 i −0,99911. W raporcie Analyze Studio pozostają wartości dla całego przekroju. Lokalny moment w osobnej [tabeli](../../public_docs/site/_static/tutorials/skyrmion-fege/two-nm/open-track.csv) służy wyłącznie do śledzenia odizolowanego rdzenia.
+
+Po 5 ns cały przekrój daje 44,799 i 44,272 nm, natomiast dysk 37,449 i 37,154 nm. Lokalna różnica wynosi 0,295 nm (0,79%). W chwili 12,5 ns osiąga 1,061 nm, a po 15 ns 1,113 nm. W tych dwóch klatkach przekracza większą z wartości 1 nm i 5% modułu przesunięcia FDM. Maksymalna różnica poprzeczna wynosi 0,166 nm. Po przesunięciu pól tak, by środki rdzeni się pokrywały, odchylenie kątowe RMS wewnątrz dysku 26 nm po 15 ns maleje z 5,287° do 0,908° (interpolacja kubiczna). Różnica położenia odpowiada około 0,21 ns ruchu powrotnego. Zegary ostatnich klatek są zgodne.
+
+Kontrola FDM z limitem kroku dynamiki 0,08 ps zachowała identyczne pole na początku impulsu (SHA-256). Największa różnica odczytów położenia w siedmiu parach wynosi 0,000368 nm przy maksymalnej rozbieżności zegarów 0,04871 ps. W 15 ns różnica podłużna jest poniżej $10^{-9}$ nm. Krok czasowy FDM nie wyjaśnia różnicy 1,113 nm. Niezależne przeliczenie energii z sześciu stanów obu solverów daje błąd do $1{,}24\times10^{-31}$ J. Zmiana kierunku przekątnej podziału względem tekstury wpływa na pole FEM w teście statycznym. Jej wpływu na całą dynamikę nie oszacowano. Kontrola kroku jednej metody nie potwierdza zbieżności przestrzennej ani czasowej FEM.
