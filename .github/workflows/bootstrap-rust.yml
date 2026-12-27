@@ -521,6 +521,7 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api session_status_reports_current_energy --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api accepted_live_energy_clock_tests --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::development_restart::tests --no-fail-fast
+          cargo test --locked -p fullmag-session --lib result_access::tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api microlab --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api development_accepted_restore::terminal_observation::tests --no-fail-fast
           cargo test -p fullmag-api --bin fullmag-api session_output_target_tests --no-fail-fast

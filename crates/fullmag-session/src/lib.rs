@@ -48,6 +48,7 @@ pub mod mesh_operation;
 pub(crate) mod modal_eigen_manifest_refs;
 pub mod reachability;
 pub mod repository_path;
+pub mod result_access;
 pub mod runtime_service;
 pub mod runtime_service_host;
 pub mod runtime_service_startup;
