@@ -347,7 +347,16 @@ including air. Check `operation_statuses` in the shared mesh report for
 the applied count, rejected candidates and lower bound on the relative
 Jacobian determinant. A request exceeding the available splits fails.
 Keep this script profile separate from **Mesh → Edge**, other size rules
-and imported meshes. It has no separate Inspector controls.
+and external mesh imports. It has no separate Inspector controls.
+
+To keep the generated domain, call `study.mesh.save("ni28.fullmag-mesh")`
+after Build. For a later run with the same geometry and rules, replace
+`study.build_mesh()` with
+`study.mesh.load("ni28.fullmag-mesh", build_requested=True)`. Keep the
+archive next to the script for project export. Fullmag verifies the saved
+inputs and applied operations, then pins the file by its SHA-256 digest.
+Changing the geometry or a rule requires a fresh Build. You can also use
+`study.mesh.save_or_load(...)` to rebuild a mismatched native archive.
 
 Install the `meshing` extra when using the Python package. During P2
 correction Fullmag limits BLAS to one thread and restores the previous

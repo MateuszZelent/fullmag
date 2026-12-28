@@ -2420,7 +2420,7 @@ wzrostu powyżej jedności w powietrzu. Każdy podział wymaga dokładnie
 jednego z parametrów `outside_xy` lub `bounds`. Wybór odnosi się do
 punktu mapy P2 w połowie parametru krawędzi, a priorytet do długości
 odcinka między wierzchołkami. Nie łączymy profilu z innymi regułami
-rozmiarów ani z importem. Operacje obejmują całą geometrię, w tym
+rozmiarów ani z importem obcej siatki. Obejmujemy całą geometrię, w tym
 powietrze wewnątrz. Zaznaczenie krzywych CAD ma odrębną semantykę.
 
 Reguły na obiekcie wprowadzamy przez `body.mesh.woodpile_shell(...)`
@@ -2438,6 +2438,15 @@ Nie zmieniamy postaci słabej, etapów ani wyboru urządzenia.
 Zakres próby to FEM CPU, jeden obiekt i ręcznie zdefiniowana domena
 prostopadłościenna. Próba nie kwalifikuje solvera FEM GPU. Oba warianty
 FDM mają siatkę regularną i nie stosują tego podziału.
+
+Można zachować wynik przez `study.mesh.save(...)` po Build. Skrypt
+z takimi samymi danymi wejściowymi może zastąpić `study.build_mesh()`
+przez `study.mesh.load(..., build_requested=True)`. Używamy wówczas
+własnego archiwum `.fullmag-mesh`. Weryfikujemy geometrię, reguły,
+wyniki operacji i skrót pliku w `mesh_workflow.domain_mesh_sha256`.
+Budowanie pełnego ProblemIR sprawdza zgodność archiwum z modelem
+również po ponownym wczytaniu skryptu. Zewnętrzną topologię COMSOL
+badamy osobno, bez reguł budowy profilu.
 
 Korektę węzłów P2 wykonujemy z jednym wątkiem BLAS na czas całej
 optymalizacji. Kolejność redukcji wpływa na kierunek i zakończenie
@@ -2574,6 +2583,7 @@ stany bezczynności, również bez opcjonalnych preconditions.
 | shell-edge | `packages/fullmag-py/src/fullmag/meshing/_quadratic_refinement.py` | `_bisect_stars` | Dopuszczenie podziału całej gwiazdy krawędzi | FEM CPU | `test_quadratic_refinement.py` |
 | shell-restrict | `packages/fullmag-py/src/fullmag/meshing/_quadratic_refinement.py` | `_restrict_geometry` | Ograniczenie mapy P2 do dzieci | FEM CPU | `test_quadratic_refinement.py` |
 | shell-operations | `packages/fullmag-py/src/fullmag/meshing/_curved_workflow.py` | `build_shell` | Kolejność operacji i raport budowy | FEM CPU | `test_woodpile_shell_build.py` |
+| shell-archive | `packages/fullmag-py/src/fullmag/meshing/_shell_archive.py` | `validate_shell_inputs` | Kontrola danych wejściowych i wyniku zapisanej budowy | FEM CPU | `test_woodpile_shell_build.py` |
 | shell-dsl | `packages/fullmag-py/src/fullmag/meshing/_curved_operations.py` | `normalize_operation` | Sprawdzenie parametrów profilu i stref w SI | FEM CPU | `test_curved_mesh_operations.py` |
 | tet10-quality | `packages/fullmag-py/src/fullmag/meshing/_quadratic_geometry.py` | `tet10_quality` | Ograniczenia wyznacznika i całka objętości | FEM CPU/GPU, przygotowanie | `test_quadratic_geometry.py` |
 | tet10-geometry | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `class QuadraticGeometry` | Wspólne punkty, odcisk i walidacja całej siatki | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh.py` |

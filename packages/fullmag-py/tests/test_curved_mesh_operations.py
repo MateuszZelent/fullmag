@@ -144,8 +144,9 @@ class CurvedMeshAuthoring(unittest.TestCase):
         legacy = authoring_doc_from_scene_document({"study": {"shared_domain_mesh": source}})
         self.assertEqual(legacy.mesh["shared_domain_mesh"], source)
 
-    def test_operations_round_trip_through_loaded_script_project_scene_and_direct_ir(self):
-        source = f"""import fullmag as fm
+    @staticmethod
+    def _base_script():
+        return f"""import fullmag as fm
 study = fm.study("shell")
 study.engine("fem")
 study.device("cpu", precision="double")
@@ -163,7 +164,64 @@ body.Aex = 8e-12
 body.alpha = 0.008
 body.m = fm.texture.uniform(1, 0, 0)
 body.mesh(maximum_element_size=140.00000000000023e-9, minimum_element_size=15.000000000000123e-9)
-body.mesh.woodpile_shell(**{SHELL!r}).refine_region(**{ENDS!r})
+body.mesh.woodpile_shell(**{SHELL!r})
+"""
+
+    def test_unknown_only_operation_is_not_dropped_from_the_scene(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "shell.py"
+            path.write_text(self._base_script() + "study.build_mesh()\n", encoding="utf-8")
+            loaded = fm.load_problem_from_script(path, lightweight_assets=True)
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            obj, = scene["objects"]
+            for key in ("object_mesh", "mesh_override"):
+                if obj.get(key):
+                    obj[key]["operations"][0]["kind"] = "woodpile_shel"
+            with self.subTest(path="script"), self.assertRaisesRegex(ValueError, "woodpile_shel"):
+                render_scene_document_as_script(scene)
+            with self.subTest(path="ir"), self.assertRaisesRegex(ValueError, "woodpile_shel"):
+                scene_document_to_problem_ir(
+                    scene, requested_backend="fem", requested_device="cpu", requested_precision="double",
+                    requested_mode="strict", source_root=Path(root),
+                )
+            with self.subTest(path="fragment"), self.assertRaisesRegex(ValueError, "woodpile_shel"):
+                render_domain_fragment("mesh_workflow", {"per_object": {"body": obj["object_mesh"]}})
+
+    def test_active_operations_preserve_legacy_kinds_and_ignore_disabled_entries(self):
+        ops = [{"kind": "future", "enabled": False}] + [
+            {"kind": kind, "params": {}}
+            for kind in ("Refine", " smooth ", "optimize", "swept")
+        ]
+        text = render_domain_fragment("mesh_workflow", {"per_object": {
+            "body": {"mode": "custom", "operations": ops},
+        }})
+        for operation in ops[1:]:
+            self.assertIn(f"body.mesh.{operation['kind'].strip().lower()}()", text)
+        self.assertNotIn("future", text)
+
+    def test_local_shell_build_does_not_hide_an_explicit_shared_build(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "shell.py"
+            for shared in (True, False, None):
+                with self.subTest(shared=shared):
+                    source = self._base_script() + "body.mesh.build()\n"
+                    if shared:
+                        source += "study.build_mesh()\n"
+                    path.write_text(source, encoding="utf-8")
+                    loaded = fm.load_problem_from_script(path, lightweight_assets=True)
+                    scene = build_scene_document_from_builder(export_builder_draft(loaded))
+                    if shared is None:
+                        for key in ("mesh_defaults", "shared_domain_mesh"):
+                            scene["study"][key].pop("build_requested", None)
+                    restored = materialize_loaded_problem(scene, source_root=root, lightweight_assets=True)
+                    self.assertEqual(restored.problem.runtime_metadata["mesh_workflow"],
+                                     loaded.problem.runtime_metadata["mesh_workflow"])
+                    text = render_scene_document_as_script(scene)
+                    self.assertEqual(text.count(".mesh.build()"), 1)
+                    self.assertEqual(text.count("study.build_mesh()"), int(bool(shared)))
+
+    def test_operations_round_trip_through_loaded_script_project_scene_and_direct_ir(self):
+        source = self._base_script() + f"""body.mesh.refine_region(**{ENDS!r})
 study.objects.mesh.by_id("woodpile-ni").refine_region(**{TIP!r})
 study.build_mesh()
 """

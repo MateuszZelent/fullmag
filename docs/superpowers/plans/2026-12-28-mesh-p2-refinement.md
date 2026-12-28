@@ -20,5 +20,5 @@
 
 ## 3. Dowód użytkowy
 
-- [ ] Dodać jeden skrypt do `examples` z poziomem 0–3, punkt r3 jak w projekcie. Zweryfikować pełne przechwytywanie i eksport, zwykły Build, ponowną budowę i wynik na 56 końcach. Przekroczenie budżetu lub niepoprawne elementy kończą test bez podmiany ustawień.
+- [x] Dodać jeden skrypt do `examples` z poziomem 0–3, punkt r3 jak w projekcie. Zweryfikować pełne przechwytywanie i eksport, zwykły Build, ponowną budowę i wynik na 56 końcach. Przekroczenie budżetu lub niepoprawne elementy kończą test bez podmiany ustawień.
 - [ ] Porównać wierzchołki i komórki z referencjami. Pod kontrolą RAM sprawdzić Solve poprzez zarządzany backend i ocenić 28 faz, 20 przyrostów oraz obie całki. C z MPH raportować osobno. Zweryfikować przykłady, dokumentację, testy regresji oraz zmiany PR i integrację zgodnie z AGENTS.md.

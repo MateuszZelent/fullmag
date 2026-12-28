@@ -7,7 +7,9 @@ import math
 import os
 import unittest
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import fullmag as fm
@@ -55,6 +57,153 @@ class TestShellBuild(unittest.TestCase):
             mesh_workflow=self.workflow, study_universe=self.universe,
             geometry_object_ids={"Ni": "woodpile-ni"}, **kwargs,
         )
+
+    def _study(self):
+        fm.reset()
+        self.addCleanup(fm.reset)
+        study = fm.study("shell archive")
+        study.engine("fem")
+        study.device("cpu", precision="double")
+        study.fem_geometry_order("quadratic")
+        study.universe(mode="manual", size=self.universe["size"])
+        study.universe.mesh(maximum_element_size=1e-6, maximum_element_growth_rate=1.95)
+        body = study.geometry(self.body, name="sample", geometry_name="Ni", object_id="woodpile-ni")
+        body.Ms = 400e3
+        body.Aex = 8e-12
+        body.alpha = 0.008
+        body.m = fm.texture.uniform(1, 0, 0)
+        body.mesh(maximum_element_size=115e-9, minimum_element_size=20e-9)
+        body.mesh.woodpile_shell(**self.ops[0]["params"]).refine_region(**self.ops[1]["params"])
+        return study, body
+
+    def _round_trip_archive(self, path):
+        from fullmag.meshing.persistence import load_mesh_artifact
+
+        archive = load_mesh_artifact(path)
+        digest = sha256(path.read_bytes()).hexdigest()
+        with patch("fullmag.meshing._curved_workflow.build_shell", side_effect=AssertionError("regenerated")):
+            for method in ("load", "save_or_load"):
+                with self.subTest(method=method):
+                    study, body = self._study()
+                    result = getattr(study.mesh, method)(path)
+                    self.assertEqual(result.action, "loaded")
+                    study.build_mesh()
+                    ir = study.to_ir()
+                    metadata = ir["problem_meta"]["runtime_metadata"]
+                    self.assertEqual(metadata["mesh_workflow"]["domain_mesh_sha256"], digest)
+                    domain = ir["geometry_assets"]["fem_domain_mesh_asset"]
+                    self.assertEqual(domain["mesh_source"], str(path))
+                    self.assertEqual(domain["mesh"]["quadratic_geometry"], archive.mesh.quadratic_geometry.to_ir())
+                    self.assertEqual(domain["build_report"], archive.build_report)
+                    body.mesh(maximum_element_size=130e-9)
+                    with self.assertRaisesRegex(ValueError, "authoring|configuration"):
+                        study.to_ir()
+
+    @unittest.skipUnless(importlib.util.find_spec("gmsh"), "Gmsh runtime required")
+    @patch.dict(os.environ, FULLMAG_FEM_MESH_CACHE_DIR="")
+    def test_live_shell_archive_reaches_full_problem_ir(self):
+        with TemporaryDirectory() as root:
+            study, _ = self._study()
+            path = study.mesh.save(Path(root) / "shell.fullmag-mesh")
+            self._round_trip_archive(path)
+
+    @staticmethod
+    def _save_small_shell(study, root):
+        """Substitute only the initial CAD mesh. Perform the actual refinement."""
+        from test_quadratic_refinement import interface
+
+        def initial_mesh(geometry, *, work_geometry, **kwargs):
+            mesh = interface(scale=(12.,) * 3, offset=(750., 0., 0.), work_geometry=work_geometry)
+            return mesh, {"cells_after": mesh.n_elements}
+
+        with patch("fullmag.meshing._gmsh_woodpile_shell.generate_woodpile_shell", side_effect=initial_mesh):
+            return study.mesh.save(Path(root) / "shell.fullmag-mesh")
+
+    @patch.dict(os.environ, FULLMAG_FEM_MESH_CACHE_DIR="")
+    def test_shell_archive_checks_inputs_and_pins_the_file_even_on_cache_hits(self):
+        from fullmag.meshing.persistence import MeshArtifactCorruptionError
+
+        with TemporaryDirectory() as root:
+            study, _ = self._study()
+            path = self._save_small_shell(study, root)
+            self._round_trip_archive(path)
+            study, _ = self._study()
+            study.mesh.load(path)
+            problem = study.to_problem()
+            problem.to_ir()
+            workflow = problem.runtime_metadata["mesh_workflow"]
+            for view in (workflow, workflow["per_geometry"][0]):
+                view["operations"][-1]["params"]["splits"] = 5
+            with self.assertRaisesRegex(ValueError, "authoring|configuration"):
+                problem.to_ir()
+            for view in (workflow, workflow["per_geometry"][0]):
+                view["operations"][-1]["params"]["splits"] = 4
+            path.write_bytes(path.read_bytes() + b"changed")
+            with self.assertRaisesRegex(MeshArtifactCorruptionError, "SHA256"):
+                problem.to_ir()
+
+    @patch.dict(os.environ, FULLMAG_FEM_MESH_CACHE_DIR="")
+    def test_pinned_shell_round_trips_as_one_native_load(self):
+        from fullmag.runtime.loader import LoadedProblem
+        from fullmag.runtime.scene_document import build_scene_document_from_builder
+        from fullmag.runtime.script_builder import (
+            export_builder_draft, materialize_loaded_problem, render_loaded_problem_as_script,
+            render_scene_document_as_script,
+        )
+
+        with TemporaryDirectory() as root:
+            study, _ = self._study()
+            path = self._save_small_shell(study, root)
+            digest = sha256(path.read_bytes()).hexdigest()
+            script = Path(root) / "shell.py"
+            for build_after_load in (False, True):
+                study, _ = self._study()
+                study.mesh.load(path, expected_sha256=digest)
+                if build_after_load:
+                    study.build_mesh()
+                loaded = LoadedProblem(problem=study.to_problem(), source_path=script,
+                                       script_source="", entrypoint_kind="flat_workspace")
+                scene = build_scene_document_from_builder(export_builder_draft(loaded))
+                self.assertNotIn("shared_domain_mesh_source", scene["study"])
+                restored = materialize_loaded_problem(scene, source_root=root, lightweight_assets=True)
+                self.assertEqual(restored.problem.runtime_metadata["mesh_persistence"]["sha256"], digest)
+                self.assertEqual(restored.problem.runtime_metadata["mesh_workflow"],
+                                 loaded.problem.runtime_metadata["mesh_workflow"])
+                for text in (render_loaded_problem_as_script(loaded),
+                             render_scene_document_as_script(scene, _source_root=root)):
+                    self.assertEqual(text.count("study.mesh.load("), 1)
+                    self.assertNotIn("study.domain_mesh(", text)
+                    self.assertEqual(text.count("study.build_mesh()"), int(build_after_load))
+                    if build_after_load:
+                        self.assertLess(text.index("study.mesh.load("), text.index("study.build_mesh()"))
+                    script.write_text(text, encoding="utf-8")
+                    replay = fm.load_problem_from_script(script, lightweight_assets=True)
+                    self.assertEqual(replay.problem.runtime_metadata["mesh_persistence"]["sha256"], digest)
+
+    @patch.dict(os.environ, FULLMAG_FEM_MESH_CACHE_DIR="")
+    def test_shell_archive_requires_applied_operations_and_native_origin(self):
+        from fullmag.meshing.persistence import load_mesh_artifact, save_mesh_artifact
+
+        with TemporaryDirectory() as root:
+            study, _ = self._study()
+            path = self._save_small_shell(study, root)
+            original = load_mesh_artifact(path)
+            for mismatch in ("origin", "splits", "status"):
+                with self.subTest(mismatch=mismatch):
+                    report = deepcopy(original.build_report)
+                    provenance = {"origin": "gmsh_import" if mismatch == "origin" else "generated"}
+                    if mismatch == "splits":
+                        report["operation_statuses"][-1]["details"]["splits"] = 9
+                    if mismatch == "status":
+                        report["operation_statuses"][-1]["status"] = "skipped"
+                    save_mesh_artifact(
+                        path, mesh=original.mesh, mesh_name=original.mesh_name, provenance=provenance,
+                        authoring_document=original.authoring_document, region_markers=original.region_markers,
+                        boundary_map=original.boundary_map, build_report=report,
+                    )
+                    study, _ = self._study()
+                    with self.assertRaisesRegex(ValueError, "woodpile_shell"):
+                        study.mesh.load(path, expected_sha256=sha256(path.read_bytes()).hexdigest())
 
     def test_control_room_build_reconstructs_ordered_operations_on_stable_owner(self):
         from fullmag.meshing.geometry_mesh_build import build_geometry_only_mesh

@@ -3165,6 +3165,13 @@
       "backend": "FEM CPU"
     },
     {
+      "id": "shell-archive",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_shell_archive.py",
+      "symbol": "validate_shell_inputs",
+      "responsibility": "Kontrola danych wejściowych i wyniku zapisanej budowy",
+      "backend": "FEM CPU"
+    },
+    {
       "id": "shell-dsl",
       "path": "packages/fullmag-py/src/fullmag/meshing/_curved_operations.py",
       "symbol": "normalize_operation",

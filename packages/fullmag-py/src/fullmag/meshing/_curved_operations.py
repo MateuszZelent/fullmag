@@ -6,16 +6,50 @@ import math
 
 
 CURVED_OPERATIONS = ("woodpile_shell", "refine_region")
+_LEGACY_OBJECT_OPERATIONS = ("refine", "smooth", "optimize", "swept")
 
 
 def has_shell_profile(mesh: Mapping[str, object]) -> bool:
     operations = mesh.get("operations")
     return isinstance(operations, list) and any(
-        isinstance(op, Mapping) and op.get("kind") == "woodpile_shell" for op in operations
+        isinstance(op, Mapping) and op.get("kind") == "woodpile_shell" and op.get("enabled") is not False
+        for op in operations
     )
 
 
-def validate_curved_sequence(ops: list[object]) -> None:
+def requests_shell_build(mesh: Mapping[str, object], defaults: Mapping[str, object]) -> bool:
+    """Only infer the shared Build for old projects without a global flag."""
+    return has_shell_profile(mesh) and bool(defaults.get("build_requested", not mesh.get("build_requested")))
+
+
+def active_object_operations(raw: object) -> list[Mapping[str, object]]:
+    """Check editor operations before script export or direct materialization."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("object mesh operations must be a list")
+    operations: list[Mapping[str, object]] = []
+    for i, op in enumerate(raw):
+        if not isinstance(op, Mapping):
+            raise ValueError(f"object mesh operation {i} must be a mapping")
+        if "enabled" in op:
+            if op["enabled"] is False:
+                continue
+            if op["enabled"] is not True:
+                raise ValueError(f"object mesh operation {i} requires a boolean enabled flag")
+            op = {key: value for key, value in op.items() if key != "enabled"}
+        kind = op.get("kind")
+        legacy = kind.strip().lower() if isinstance(kind, str) else None
+        if legacy in _LEGACY_OBJECT_OPERATIONS:
+            op = dict(op, kind=legacy)
+        elif kind not in CURVED_OPERATIONS:
+            raise ValueError(f"unknown object mesh operation {kind!r} at index {i}")
+        operations.append(op)
+    validate_curved_sequence(operations)
+    return operations
+
+
+def validate_curved_sequence(ops: list[Mapping[str, object]]) -> None:
     """Check all operations before a renderer filters unknown entries."""
     if not any(isinstance(op, Mapping) and op.get("kind") in CURVED_OPERATIONS for op in ops):
         return

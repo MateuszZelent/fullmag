@@ -9235,17 +9235,14 @@ class StudyMeshHandle:
             MeshArtifact,
             mesh_authoring_fingerprint,
             mesh_data_from_ir,
+            mesh_inputs_match,
         )
 
         active = _state._active_mesh_artifact
         current_authoring = _current_mesh_authoring_document()
-        if (
-            isinstance(active, MeshArtifact)
-            and active.authoring_fingerprint
-            == mesh_authoring_fingerprint(current_authoring)
-        ):
-            return active
         if isinstance(active, MeshArtifact):
+            if mesh_inputs_match(active.authoring_document, current_authoring):
+                return active
             _clear_bound_mesh_artifact()
         assets = _build_explicit_mesh_assets()
         domain = (assets or {}).get("fem_domain_mesh_asset")
@@ -9308,6 +9305,23 @@ class StudyMeshHandle:
         )
         return saved
 
+    @staticmethod
+    def _load_archive(path: str | Path, authoring: Mapping[str, object], expected_sha256: str | None = None):
+        from fullmag.meshing.persistence import load_mesh_artifact
+
+        # A shell may reuse only a generated native archive. Pin the exact
+        # audited bytes for subsequent lowering even on the first local load.
+        shell = bool(_curved_mesh_owners())
+        artifact = load_mesh_artifact(
+            path, expected_authoring_document=authoring, expected_sha256=expected_sha256,
+            _include_source_sha256=shell or expected_sha256 is not None,
+        )
+        if shell:
+            from fullmag.meshing._shell_archive import validate_shell_result
+
+            validate_shell_result(artifact)
+        return artifact
+
     def load(
         self,
         path: str | Path,
@@ -9315,8 +9329,6 @@ class StudyMeshHandle:
         expected_sha256: str | None = None,
         build_requested: bool | None = None,
     ) -> MeshPersistenceResult:
-        from fullmag.meshing.persistence import load_mesh_artifact
-
         if build_requested is not None:
             if not isinstance(build_requested, bool):
                 raise TypeError("build_requested must be a bool when provided")
@@ -9327,19 +9339,10 @@ class StudyMeshHandle:
             expected_authoring_document = _current_mesh_authoring_document()
         finally:
             _state._default_mesh_spec.build_requested = previous_build_requested
-        artifact = load_mesh_artifact(
-            path,
-            expected_authoring_document=expected_authoring_document,
-            expected_sha256=expected_sha256,
-            _include_source_sha256=expected_sha256 is not None,
-        )
+        artifact = self._load_archive(path, expected_authoring_document, expected_sha256)
         if build_requested is not None:
             _state._default_mesh_spec.build_requested = build_requested
-        _bind_mesh_artifact(
-            artifact,
-            Path(path),
-            canonical_scene_reference=expected_sha256 is not None,
-        )
+        _bind_mesh_artifact(artifact, Path(path))
         return MeshPersistenceResult(
             action="loaded",
             path=Path(path),
@@ -9351,19 +9354,13 @@ class StudyMeshHandle:
         self,
         path: str | Path,
     ) -> MeshPersistenceResult:
-        from fullmag.meshing.persistence import (
-            MeshConfigurationMismatch,
-            load_mesh_artifact,
-        )
+        from fullmag.meshing.persistence import MeshConfigurationMismatch
 
         target = Path(path)
         differences: tuple[str, ...] = ()
         if target.exists():
             try:
-                artifact = load_mesh_artifact(
-                    target,
-                    expected_authoring_document=_current_mesh_authoring_document(),
-                )
+                artifact = self._load_archive(target, _current_mesh_authoring_document())
             except MeshConfigurationMismatch as exc:
                 differences = exc.differences
                 _clear_bound_mesh_artifact()
@@ -9376,7 +9373,7 @@ class StudyMeshHandle:
                     authoring_fingerprint=artifact.authoring_fingerprint,
                 )
         self.save(target)
-        artifact = load_mesh_artifact(target)
+        artifact = self._load_archive(target, _current_mesh_authoring_document())
         _bind_mesh_artifact(artifact, target)
         return MeshPersistenceResult(
             action="saved",
@@ -12680,10 +12677,12 @@ def _resolve_flat_fem_hint() -> FEM | None:
                     "Use one shared order/source for all geometries in this script."
                 )
 
-    generated_shared_domain = (
+    # Binding a verified artifact changes the source of the realized mesh,
+    # but must preserve the authored airbox and object sizing rules.
+    shared_domain_sizing = (
         study_surface
         and s._study_universe is not None
-        and not explicit_domain_mesh
+        and (not explicit_domain_mesh or s._active_mesh_artifact is not None)
         and shared_source is None
     )
 
@@ -12701,8 +12700,8 @@ def _resolve_flat_fem_hint() -> FEM | None:
 
     resolved_hmax = shared_hmax
     resolved_fem_hint_hmax: float | str | None = None
-    if generated_shared_domain:
-        strict_domain_requirements = build_requested
+    if shared_domain_sizing:
+        strict_domain_requirements = build_requested and not explicit_domain_mesh
         airbox_hmax = s._study_universe.airbox_hmax
         resolved_hmax = _resolve_object_base_hmax()
         if default_spec.hmax is not None and airbox_hmax is not None:
@@ -13268,8 +13267,6 @@ def _boundary_semantic_map(mesh: object) -> dict[str, int]:
 def _bind_mesh_artifact(
     artifact: object,
     source: Path,
-    *,
-    canonical_scene_reference: bool = False,
 ) -> None:
     source_path = source.expanduser()
     _state._active_mesh_artifact = artifact
@@ -13287,8 +13284,7 @@ def _bind_mesh_artifact(
     }
     source_sha256 = getattr(artifact, "source_sha256", None)
     if (
-        canonical_scene_reference
-        and source_path.suffix == ".fullmag-mesh"
+        source_path.suffix == ".fullmag-mesh"
         and isinstance(source_sha256, str)
         and _is_sha256_hex(source_sha256)
     ):
@@ -13321,28 +13317,14 @@ def _is_sha256_hex(value: object) -> bool:
     )
 
 
-def _mesh_inputs_match(saved: Mapping[str, object], current: Mapping[str, object]) -> bool:
-    """Compare already verified bindings independently of the Build command."""
-    from fullmag.meshing.persistence import _match_relocated_geometry_sources, mesh_authoring_fingerprint
-
-    def inputs(document: Mapping[str, object]) -> dict[str, object]:
-        result = dict(document)
-        if isinstance(defaults := result.get("default_mesh"), Mapping):
-            result["default_mesh"] = {k: v for k, v in defaults.items() if k != "build_requested"}
-        return result
-
-    normalized = _match_relocated_geometry_sources(saved, current)
-    return mesh_authoring_fingerprint(inputs(saved)) == mesh_authoring_fingerprint(inputs(normalized))
-
-
 def _build_explicit_mesh_assets(
     *,
     _include_mesh_ir: bool = True,
 ) -> dict[str, Any] | None:
-    from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint
+    from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint, mesh_inputs_match
 
     active = _state._active_mesh_artifact
-    if isinstance(active, MeshArtifact) and not _mesh_inputs_match(
+    if isinstance(active, MeshArtifact) and not mesh_inputs_match(
         active.authoring_document, _current_mesh_authoring_document()
     ):
         # A second Build after an edit must not reuse a stale in-memory result.

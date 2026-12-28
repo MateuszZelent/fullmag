@@ -1213,6 +1213,7 @@ def build_geometry_assets_for_request(
     _coincident_closures: Mapping[str, object] | None = None,
     _frozen_source_meshes: Mapping[str, dict] | None = None,
     _automatic_mesh_inputs: dict[str, object] | None = None,
+    _periodic_boundary_conditions: Mapping[str, object] | None = None,
     _airbox_estimate_only: bool = False,
     _airbox_mesh_proposal: bool = False,
     _iec_body_only: bool = False,
@@ -1263,12 +1264,20 @@ def build_geometry_assets_for_request(
     # Do not silently drop authored region splits on any of those routes.
     from fullmag.meshing._curved_workflow import has_curved_operations
 
-    if has_curved_operations(mesh_workflow) and (
-        fdm_only or discretization.fem is None or study_universe is None
-        or explicit_object_sources or _frozen_source_meshes or discretization.fem.mesh is not None
-        or (mesh_workflow or {}).get("domain_mesh_source")
-    ):
-        raise ValueError("woodpile_shell requires a generated shared FEM domain with air and no mesh source")
+    curved = has_curved_operations(mesh_workflow)
+    if curved:
+        if (fdm_only or discretization.fem is None or study_universe is None
+                or explicit_object_sources or _frozen_source_meshes or discretization.fem.mesh is not None):
+            raise ValueError("woodpile_shell requires a generated shared FEM domain with air and no mesh source")
+        source = mesh_workflow.get("domain_mesh_source")
+        if source is not None:
+            if (not isinstance(source, str) or Path(source).suffix != ".fullmag-mesh"
+                    or not mesh_workflow.get("domain_mesh_sha256") or per_object_recipes or object_regions
+                    or auxiliary_geometry_roles or spacer_kinds_by_pair or vcma_interface_hints):
+                raise ValueError("woodpile_shell can only reuse its own pinned native mesh archive")
+            # A mutable file can change after a successful materialization.
+            # Reopen the pinned archive for a full audit before each use.
+            asset_cache = None
 
     # A physical IEC spacer needs one shared, certified FEM domain. Preserve
     # an explicitly authored universe and explicit mesh sources.
@@ -1716,6 +1725,14 @@ def build_geometry_assets_for_request(
                         explicit_domain_mesh_source,
                         expected_sha256=(mesh_workflow or {}).get("domain_mesh_sha256"),
                     )
+                    if curved:
+                        from fullmag.meshing._shell_archive import validate_shell_inputs
+
+                        validate_shell_inputs(
+                            artifact, mesh_workflow, geometries, geometry_object_ids=geometry_object_ids,
+                            fem=discretization.fem, universe=study_universe,
+                            periodic_boundary_conditions=_periodic_boundary_conditions,
+                        )
                 elif source_suffix == ".mphtxt":
                     artifact = import_comsol_mesh(explicit_domain_mesh_source)
                 else:
@@ -4747,6 +4764,7 @@ class Problem:
                 _realized_domain_mesh_sink=realized_domain_sink,
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
                 _automatic_mesh_inputs=automatic_inputs,
+                _periodic_boundary_conditions=pbc_ir,
                 _airbox_estimate_only=_airbox_estimate_only,
                 _airbox_mesh_proposal=_airbox_mesh_proposal,
                 _iec_body_only=not any(isinstance(term, Demag) for term in self.energy),
@@ -5525,6 +5543,7 @@ class Problem:
                 if isinstance(self.runtime_metadata.get("mesh_workflow"), dict)
                 else None
             ),
+            _periodic_boundary_conditions=_pbc_to_ir(self.pbc),
             asset_cache=asset_cache,
         )
 
