@@ -53032,6 +53032,15 @@
       "owner": "StudyStagesBuilder",
       "params": [
         {
+          "annotation": "str | None",
+          "control": "text",
+          "default_repr": "None",
+          "kind": "keyword_only",
+          "meaning": "Unique identifier for this study stage in the execution pipeline.",
+          "name": "stage_id",
+          "required": false
+        },
+        {
           "annotation": "float | Literal['auto'] | None",
           "control": "quantity_or_auto",
           "default_repr": "None",
@@ -57525,6 +57534,6 @@
     ]
   },
   "quantities": [],
-  "schema_sha256": "02878ba1f9e8f3c795f92decbe9667a7267a2aa075a3e6b87d03431fc0ca8531",
+  "schema_sha256": "afbc4426150271caca25de76da7e8bb0b87113cf723c67684d250aab53bb8bae",
   "schema_version": "dsl_schema.v1"
 }

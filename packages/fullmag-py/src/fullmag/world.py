@@ -8503,6 +8503,7 @@ class StudyStagesBuilder:
     def add_hysteresis_sweep(
         self,
         *,
+        stage_id: str | None = None,
         field_min_mT: float | Literal["auto"] | None = None,
         field_max_mT: float | Literal["auto"] | None = None,
         field_step_mT: float | Literal["auto"] | None = None,
@@ -8581,7 +8582,7 @@ class StudyStagesBuilder:
             supervisor=supervisor,
             _table_autosave=s._table_autosave,
         )
-        return self.add_stage(stage)
+        return self.add_stage(stage, stage_id=stage_id)
 
     def add_iv_sweep(
         self,
