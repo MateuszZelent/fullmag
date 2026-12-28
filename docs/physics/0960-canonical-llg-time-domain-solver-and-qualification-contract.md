@@ -457,8 +457,9 @@ hybrid mode the run goes on, and the planner note is also printed as a warning
 before the stage starts. The message names the limits of all four solvers. A
 step inside the limit leaves the same numbers in the provenance notes. When the
 limit is not known, the step is accepted with a warning that it was not checked.
-This is the case for `abm3`, without exchange, for the LLB equation, and for
-magnetic cells other than first-order tetrahedra and prisms.
+This is the case for `abm3`, without exchange, for the LLB equation, for a
+consistent mass matrix, and for magnetic cells other than first-order
+tetrahedra and prisms.
 
 **Not included.** The estimate leaves out regional and time-dependent drives,
 the field of a hysteresis loop, DMI, spin torques, thermal noise and the thermal

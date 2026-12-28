@@ -248,6 +248,8 @@ fn fastest_wave(plan: &FemPlanIR) -> Result<FastestWave, String> {
         "the LLB equation is not covered"
     } else if plan.is_p2_magnetization() || plan.mesh.quadratic_geometry.is_some() {
         "only first-order cells are covered"
+    } else if plan.use_consistent_mass == Some(true) {
+        "only the lumped mass matrix is covered"
     } else if nodal
         .into_iter()
         .flatten()
@@ -854,10 +856,11 @@ mod tests {
 
     #[test]
     fn plans_without_a_known_limit_say_so() {
-        let changes: [fn(&mut FemPlanIR); 4] = [
+        let changes: [fn(&mut FemPlanIR); 5] = [
             |plan| plan.integrator = Some(IntegratorChoice::Abm3),
             |plan| plan.enable_exchange = false,
             |plan| plan.fe_order = 2,
+            |plan| plan.use_consistent_mass = Some(true),
             |plan| plan.mesh.cells.types[0] = FemCellTypeIR::Hex8,
         ];
         for change in changes {
