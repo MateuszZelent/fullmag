@@ -13528,7 +13528,20 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let mut live_cadence = LiveProgressCadence::default();
         let display_selection = || display_selection_handle.display_selection_snapshot();
         let interrupt_signal = display_selection_handle.running_interrupt_signal();
+        let checkpoint_stop = if is_final_stage && storage_lease.recovery.is_some() {
+            crate::script_launch::arm_checkpoint_stop()
+        } else {
+            None
+        };
         let mut on_step = |update: fullmag_runner::StepUpdate| {
+            if !update.finished
+                && update.stats.time < stage.until_seconds
+                && checkpoint_stop
+                    .as_ref()
+                    .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return fullmag_runner::StepAction::Stop;
+            }
             let callback_start = solver_profile_callback_start(&live_workspace);
             let _callback_nvtx = nvtx_range::Range::new(b"fem.host.callback\0");
             let finished = update.finished && is_session_final_stage;
@@ -13766,6 +13779,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 Some(&current_stage_id),
             )
         };
+        drop(checkpoint_stop);
         if let Some(trace) = stage_cuda_trace {
             if let Err(error) = trace.finish(&run_id, &current_stage_id) {
                 if stage_execution_result.is_ok() {
@@ -14231,6 +14245,11 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         if stage_result.status == fullmag_runner::RunStatus::Cancelled
             || stage_result.status == fullmag_runner::RunStatus::Paused
         {
+            // A headless continuation has no interactive command loop. Keep
+            // the attempt open for a retry instead of marking it complete.
+            if storage_lease.recovery.is_some() {
+                scripted_cancelled = true;
+            }
             let interrupted_at_unix_ms = unix_time_millis()?;
             let interrupted_status = if stage_result.status == fullmag_runner::RunStatus::Cancelled
             {
@@ -16706,9 +16725,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         println!("{}", script_ui_summary(launch_control_room, &summary.session_id));
     }
     storage_lease.finish(true)?;
-    if matches!(final_status, fullmag_runner::RunStatus::Completed) {
-        if let Some(recovery) = storage_lease.recovery.as_mut() {
-            recovery.complete()?;
+    if let Some(recovery) = storage_lease.recovery.as_mut() {
+        match final_status {
+            fullmag_runner::RunStatus::Completed => recovery.complete()?,
+            fullmag_runner::RunStatus::Cancelled => {
+                crate::script_launch::mark_failure(crate::script_launch::ExitKind::Stopped);
+            }
+            _ => {}
         }
     }
 
