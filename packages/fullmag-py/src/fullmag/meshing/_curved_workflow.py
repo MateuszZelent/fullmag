@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from fullmag.model.geometry import Geometry
 
-from ._curved_operations import CURVED_OPERATIONS, normalize_operation
+from ._curved_operations import CURVED_OPERATIONS, normalize_operation, validate_curved_sequence
 from ._gmsh_types import AirboxOptions, MeshData
 from ._mesh_targets import MeshOperationStatus
 
@@ -24,6 +24,47 @@ def has_curved_operations(workflow: Mapping[str, object] | None) -> bool:
         ):
             return True
     return False
+
+
+def geometry_build_workflow(options: dict[str, object]) -> dict[str, object]:
+    """Recover the same recipe from Control Room's object-ID keyed mesh form."""
+    entries = options.get("per_geometry")
+    workflow = {"mesh_options": options, "per_geometry": entries if isinstance(entries, list) else []}
+    if not has_curved_operations(workflow):
+        return workflow
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], Mapping):
+        raise ValueError("woodpile_shell requires one magnetic object")
+
+    # The scene includes the inactive adaptive settings and the defaults of
+    # ScriptBuilderMeshState even when the script sets no global controls.
+    from ._gmsh_types import _NEUTRAL_OBJECT_MESH_CONTROLS
+
+    for key, value in options.items():
+        if key in {"per_geometry", "domain_mesh_mode", "build_requested"}:
+            continue
+        if key.startswith("adaptive_") and not options.get("adaptive_enabled"):
+            continue
+        if key in _NEUTRAL_OBJECT_MESH_CONTROLS and value == _NEUTRAL_OBJECT_MESH_CONTROLS[key]:
+            continue
+        if value is not None and value != "" and value != []:
+            raise ValueError(f"woodpile_shell does not support global option {key}")
+
+    entry = {key: value for key, value in entries[0].items() if value is not None and value != "" and value != []}
+    owner = entry.get("object_id")
+    if not owner or entry.get("geometry") != owner or entry.pop("geometry_name", owner) != owner:
+        raise ValueError("inconsistent Control Room geometry and object_id")
+    for key in ("hmax", "hmin", "minimum_element_size", "maximum_element_size"):
+        if isinstance(entry.get(key), str):
+            entry[key] = float(entry[key])
+    ops = entry.get("operations")
+    if not isinstance(ops, list) or not all(isinstance(op, Mapping) for op in ops):
+        raise ValueError("woodpile_shell requires an ordered list of object operations")
+    return {
+        "build_target": "domain",
+        "domain_mesh_mode": options.get("domain_mesh_mode", "generated_shared_domain_mesh"),
+        "per_geometry": [entry],
+        "operations": [dict(op, geometry=owner, object_id=owner) for op in ops],
+    }
 
 
 def _size(entry: Mapping[str, object], key: str, alias: str | None = None) -> float:
@@ -92,12 +133,8 @@ def shell_recipe(
     expected = [dict(op, geometry=name, object_id=owner) for op in ops]
     if declared != expected:
         raise ValueError("inconsistent operation parameters, order, geometry or object_id")
-    params = []
-    for i, op in enumerate(ops):
-        kind = "refine_region" if i else "woodpile_shell"
-        if set(op) != {"kind", "params"} or op.get("kind") != kind:
-            raise ValueError(f"expected {kind} at operation {i}, got {op.get('kind')!r}")
-        params.append(normalize_operation(kind, op["params"]))
+    validate_curved_sequence(ops)
+    params = [normalize_operation(op["kind"], op["params"]) for op in ops]
     return ShellRecipe(
         _size(entry, "maximum_element_size", "hmax"), _size(entry, "minimum_element_size", "hmin"),
         params[0], params[1:],

@@ -1085,9 +1085,13 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
         if source is not None and source != shared:
             raise ValueError("conflicting shared domain mesh sources")
         source, shared = shared, None
-    settings = shared or study.get("mesh_defaults")
+    defaults = study.get("mesh_defaults")
+    settings = shared or defaults
+    global_mesh = copy.deepcopy(dict(settings)) if isinstance(settings, Mapping) else {}
+    if not global_mesh.get("periodic_pair_ids") and isinstance(defaults, Mapping) and defaults.get("periodic_pair_ids"):
+        global_mesh["periodic_pair_ids"] = copy.deepcopy(defaults["periodic_pair_ids"])
     mesh: dict[str, object] = {
-        "global_mesh": copy.deepcopy(dict(settings)) if isinstance(settings, Mapping) else {},
+        "global_mesh": global_mesh,
         "per_object": _extract_per_object_mesh(objects),
     }
     if source is not None:

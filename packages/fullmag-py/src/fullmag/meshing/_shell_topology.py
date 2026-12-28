@@ -74,4 +74,13 @@ def shell_facets(
                 "Expected one connected shell and two air volumes (inside and outside), "
                 f"found {len(material)} material and {len(air)} air components"
             )
+        # Face connectivity alone misses a pinhole through an edge or
+        # vertex, which would give the air components shared potential DOFs.
+        if np.intersect1d(cells[labels == air[0]], cells[labels == air[1]]).size:
+            raise ValueError("Inner and outer air must not share any FEM node")
+        skin_edges = interface[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+        keys = np.sort(skin_edges.astype(np.uint64), axis=1)
+        _, counts = np.unique((keys[:, 0] << 32) | keys[:, 1], return_counts=True)
+        if np.any(counts != 2):
+            raise ValueError("The closed material interface requires two incident triangles per edge")
     return interface, exterior

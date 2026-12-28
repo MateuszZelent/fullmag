@@ -15,6 +15,17 @@ def has_shell_profile(mesh: Mapping[str, object]) -> bool:
     )
 
 
+def validate_curved_sequence(ops: list[object]) -> None:
+    """Check all operations before a renderer filters unknown entries."""
+    if not any(isinstance(op, Mapping) and op.get("kind") in CURVED_OPERATIONS for op in ops):
+        return
+    for i, op in enumerate(ops):
+        expected = "refine_region" if i else "woodpile_shell"
+        kind = op.get("kind") if isinstance(op, Mapping) else None
+        if not isinstance(op, Mapping) or kind != expected or set(op) != {"kind", "params"}:
+            raise ValueError(f"expected {expected} at operation {i}, got {kind!r}")
+
+
 def _number(value: object, key: str) -> float:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         try:

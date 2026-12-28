@@ -3686,6 +3686,8 @@ class GeometryMeshHandle:
         self._owner._assert_active_context()
         if not isinstance(self._owner, MagnetHandle):
             raise ValueError(f"body.mesh.{kind} requires a magnetic FEM object")
+        if _state._domain_mesh_source is not None:
+            raise ValueError(f"body.mesh.{kind} cannot be added to an imported domain mesh")
         if _state._backend == "fdm" or self._owner._fdm_cell_size is not None:
             raise ValueError(f"body.mesh.{kind} requires FEM and cannot use cell_size")
         self._owner._mesh_spec.operations.append(
@@ -9415,6 +9417,8 @@ class StudyMeshHandle:
             mesh_authoring_fingerprint,
         )
 
+        if _curved_mesh_owners():
+            raise ValueError("woodpile_shell cannot be combined with a mesh import")
         source = Path(path)
         importer = (
             import_comsol_mesh
@@ -12205,6 +12209,8 @@ def domain_mesh(
         splits. These markers must already exist in the mesh element marker
         array; Fullmag does not synthesize conformal region markers from shapes.
     """
+    if _curved_mesh_owners():
+        raise ValueError("woodpile_shell cannot be combined with a domain mesh source")
     rendered_source = _canonical_mesh_source_path(source, label="domain_mesh")
     # Physical eligibility is checked on the complete Problem, after all
     # objects/stages are declared. A pure observation mesh has no magnetic map.
@@ -13315,6 +13321,20 @@ def _is_sha256_hex(value: object) -> bool:
     )
 
 
+def _mesh_inputs_match(saved: Mapping[str, object], current: Mapping[str, object]) -> bool:
+    """Compare already verified bindings independently of the Build command."""
+    from fullmag.meshing.persistence import _match_relocated_geometry_sources, mesh_authoring_fingerprint
+
+    def inputs(document: Mapping[str, object]) -> dict[str, object]:
+        result = dict(document)
+        if isinstance(defaults := result.get("default_mesh"), Mapping):
+            result["default_mesh"] = {k: v for k, v in defaults.items() if k != "build_requested"}
+        return result
+
+    normalized = _match_relocated_geometry_sources(saved, current)
+    return mesh_authoring_fingerprint(inputs(saved)) == mesh_authoring_fingerprint(inputs(normalized))
+
+
 def _build_explicit_mesh_assets(
     *,
     _include_mesh_ir: bool = True,
@@ -13322,8 +13342,8 @@ def _build_explicit_mesh_assets(
     from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint
 
     active = _state._active_mesh_artifact
-    if isinstance(active, MeshArtifact) and (
-        active.authoring_fingerprint != mesh_authoring_fingerprint(_current_mesh_authoring_document())
+    if isinstance(active, MeshArtifact) and not _mesh_inputs_match(
+        active.authoring_document, _current_mesh_authoring_document()
     ):
         # A second Build after an edit must not reuse a stale in-memory result.
         # Keep imported sources pinned so a mismatch cannot regenerate them.

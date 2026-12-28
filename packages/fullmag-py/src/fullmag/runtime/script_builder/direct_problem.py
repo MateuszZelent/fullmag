@@ -2431,7 +2431,7 @@ def _apply_mesh_workflow(
     is_pure_fdm: bool = False,
 ) -> bool:
     """Apply filtered per-object ``GeometryMeshHandle`` configuration, size fields, and operations."""
-    from fullmag.meshing._curved_operations import CURVED_OPERATIONS, normalize_operation
+    from fullmag.meshing._curved_operations import CURVED_OPERATIONS, normalize_operation, validate_curved_sequence
     from .domains.mesh_workflow import _omit_scene_mesh_editor_defaults
 
     sanitized_wrapper: dict[str, object] = {
@@ -2497,6 +2497,7 @@ def _apply_mesh_workflow(
 
     operations = sanitized_mesh.get("operations")
     if isinstance(operations, list):
+        validate_curved_sequence(operations)
         for op in operations:
             if not isinstance(op, Mapping):
                 continue

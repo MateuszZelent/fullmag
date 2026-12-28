@@ -136,6 +136,11 @@ class CurvedMeshAuthoring(unittest.TestCase):
         doc = authoring_doc_from_scene_document({"study": study})
         self.assertEqual(doc.mesh["global_mesh"], policy)
         self.assertEqual(doc.mesh["shared_domain_mesh"], source)
+        study["mesh_defaults"] = {"periodic_pair_ids": ["x_faces"]}
+        self.assertEqual(
+            authoring_doc_from_scene_document({"study": study}).mesh["global_mesh"]["periodic_pair_ids"],
+            ["x_faces"],
+        )
         legacy = authoring_doc_from_scene_document({"study": {"shared_domain_mesh": source}})
         self.assertEqual(legacy.mesh["shared_domain_mesh"], source)
 
@@ -185,8 +190,13 @@ study.build_mesh()
             scene = json.loads(json.dumps(build_scene_document_from_builder(export_builder_draft(loaded))))
             obj, = scene["objects"]
             self.assertEqual(obj["object_mesh"]["operations"], operations)
-            # Rust's project schema keeps per-object operations but omits the
-            # global build flag in both views of the shared mesh.
+            self.assertTrue(scene["study"]["shared_domain_mesh"]["build_requested"])
+            self.assertTrue(scene["study"]["mesh_defaults"]["build_requested"])
+            self.assertEqual(
+                materialize_loaded_problem(scene, source_root=root, lightweight_assets=True)
+                .problem.runtime_metadata["mesh_workflow"], expected,
+            )
+            # Reopen an older project that predates the shared build flag.
             for key in ("mesh_defaults", "shared_domain_mesh"):
                 scene["study"][key].pop("build_requested", None)
             for path, text in (
@@ -210,6 +220,14 @@ study.build_mesh()
                 requested_mode="strict", source_root=Path(root),
             )
             self.assertEqual(ir["problem_meta"]["runtime_metadata"]["mesh_workflow"], expected)
+            broken = json.loads(json.dumps(scene))
+            for key in ("object_mesh", "mesh_override"):
+                if broken["objects"][0].get(key):
+                    broken["objects"][0][key]["operations"][-1]["kind"] = "refine_regoin"
+            with self.assertRaisesRegex(ValueError, "refine_regoin"):
+                materialize_loaded_problem(broken, source_root=root, lightweight_assets=True)
+            with self.assertRaisesRegex(ValueError, "refine_regoin"):
+                render_scene_document_as_script(broken)
             obj["object_mesh"]["operations"][1]["params"]["splits"] = False
             with self.assertRaisesRegex(ValueError, "splits"):
                 materialize_loaded_problem(scene, source_root=root, lightweight_assets=True)

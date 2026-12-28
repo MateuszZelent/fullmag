@@ -52,6 +52,26 @@ class TestFacets(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exterior"):
                 shell_facets(elements, np.array([0, 1]), require_closed_shell=True)
 
+    def test_air_components_must_have_disjoint_fem_nodes(self):
+        from itertools import permutations, product
+
+        cells, markers, owners = [], [], []
+        for ijk in product(range(5), repeat=3):
+            material = all(1 <= i < 4 for i in ijk) and ijk != (2, 2, 2)
+            for axes in permutations(range(3)):
+                steps = np.eye(3, dtype=int)[list(axes)]
+                vertices = ijk + np.vstack((np.zeros(3, int), steps.cumsum(axis=0)))
+                if np.linalg.det(steps) < 0:
+                    vertices[[1, 2]] = vertices[[2, 1]]
+                cells.append(np.ravel_multi_index(vertices.T, (6, 6, 6)))
+                markers.append(int(material))
+                owners.append(ijk)
+        shell_facets(cells, markers, require_closed_shell=True)
+        for corner in [(1, 1, 2), (1, 1, 1)]:
+            pinched = [0 if cell == corner else mat for cell, mat in zip(owners, markers)]
+            with self.subTest(corner=corner), self.assertRaisesRegex(ValueError, "air.*node"):
+                shell_facets(cells, pinched, require_closed_shell=True)
+
     def test_nonmanifold_and_inconsistently_oriented_faces_are_rejected(self):
         cells = np.array([[0, 1, 2, 3], [0, 1, 2, 4], [0, 2, 1, 5]])
         with self.assertRaisesRegex(ValueError, "nonmanifold"):
@@ -131,6 +151,29 @@ class TestCorrection(unittest.TestCase):
             self.vertices, self.cells, np.arange(6).reshape(1, 6), self.straight,
             candidate, ~fixed_mask, fixed_mask, tolerance_nm=tolerance_nm,
         )
+
+    def test_zero_displacement_budget_preserves_exact_input_points(self):
+        self.vertices[:, 0] -= 49.
+        self.straight = self.vertices[self.edges].mean(axis=1)
+        candidate = self.straight.copy()
+        candidate[0, 0] = 0.1
+        points, report = self.correct(candidate, 0., fixed=range(1, 6))
+        self.assertEqual(report["correction_max_m"], 0.)
+        np.testing.assert_array_equal(points, candidate)
+
+    def test_zero_budget_permits_repair_using_interior_nodes_only(self):
+        from fullmag.meshing._shell_correction import correct_edges_nm
+
+        candidate = self.straight.copy()
+        candidate[0] = [50., 0., 24.]
+        skin = np.array([True, True, False, True, False, False])
+        points, report = correct_edges_nm(
+            self.vertices, self.cells, np.arange(6).reshape(1, 6), self.straight,
+            candidate, skin, np.zeros(6, bool), tolerance_nm=0.,
+        )
+        self.assertLess(report["raw_min_relative_det_j"], 0.1)
+        self.assertEqual(report["correction_max_m"], 0.)
+        np.testing.assert_array_equal(points[skin], candidate[skin])
 
     def test_inverted_corner_is_repaired_within_budget_or_rejected(self):
         candidate = self.straight.copy()

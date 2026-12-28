@@ -3469,7 +3469,7 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
             })
             raise
         region_markers = [{"geometry_name": geometries[0].geometry_name, "marker": 1}]
-        mesh_options = MeshOptions(hmin=shell.hmin, optimize_iters=0, smoothing_steps=0)
+        mesh_options = MeshOptions(hmin=shell.hmin)
         build_mode = "conformal_occ"
         signatures = _magnetic_submesh_signatures(merged_mesh, region_markers)
         summary_message = "Curved shell and air mesh build finished"

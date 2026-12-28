@@ -3665,6 +3665,7 @@ mod tests {
                 adaptive_error_tolerance: "1e-3".to_string(),
                 order: None,
                 periodic_pair_ids: Vec::new(),
+                build_requested: None,
                 domain_mesh_mode: None,
                 domain_mesh_source: None,
                 domain_region_markers: None,

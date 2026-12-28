@@ -56,6 +56,42 @@ class TestShellBuild(unittest.TestCase):
             geometry_object_ids={"Ni": "woodpile-ni"}, **kwargs,
         )
 
+    def test_control_room_build_reconstructs_ordered_operations_on_stable_owner(self):
+        from fullmag.meshing.geometry_mesh_build import build_geometry_only_mesh
+
+        owner = "woodpile-ni"
+        geometry = self.body.to_ir()
+        geometry["name"] = owner
+        self.ops.append(dict(kind="refine_region", params=dict(
+            bounds=[[-1e-6, -1e-6, -1e-6], [1e-6, 1e-6, 1e-6]], splits=1,
+        )))
+        policy = dict(
+            self.item, geometry=owner, geometry_name=owner, hmax="1.15e-7", hmin="",
+            maximum_element_size="1.15e-7", minimum_element_size="2e-8", growth_rate="",
+            curvature_factor="", mode="custom", build_requested=False,
+        )
+        options = dict(
+            per_geometry=[policy], domain_mesh_mode="generated_shared_domain_mesh",
+            size_factor=1., size_from_curvature=0, narrow_regions=0,
+            smoothing_steps=1, optimize_iterations=1, adaptive_enabled=False,
+            adaptive_theta=0.3, adaptive_policy="auto", adaptive_max_passes=2,
+        )
+        payload = dict(
+            geometries=[geometry], geometry_object_ids={owner: owner}, declared_universe=self.universe,
+            order=1, geometry_order="quadratic", hmax=115e-9, mesh_options=options,
+        )
+        with patch("fullmag.meshing._curved_workflow.build_shell", side_effect=RuntimeError("at CAD")) as build:
+            with self.assertRaisesRegex(RuntimeError, "at CAD"):
+                build_geometry_only_mesh(payload)
+            body, recipe, _ = build.call_args.args
+            self.assertEqual(body.geometry_name, owner)
+            self.assertEqual((recipe.hmax, recipe.hmin), (115e-9, 20e-9))
+            self.assertEqual([r["splits"] for r in recipe.refinements], [4, 1])
+            options["size_from_curvature"] = 20
+            with self.assertRaisesRegex(ValueError, "size_from_curvature"):
+                build_geometry_only_mesh(payload)
+            self.assertEqual(build.call_count, 1)
+
     def test_refuses_linear_geometry_before_entering_gmsh(self):
         with self.assertRaisesRegex(ValueError, "quadratic"):
             self.build(order="linear")
@@ -111,6 +147,36 @@ class TestShellBuild(unittest.TestCase):
 class TestRefinementExample(unittest.TestCase):
     def tearDown(self):
         fm.reset()
+
+    def test_build_after_load_does_not_change_the_imported_mesh(self):
+        from fullmag import world
+        from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint
+
+        fm.reset()
+        study = fm.study("imported")
+        study.engine("fem")
+        study.geometry(fm.Box(1., 1., 1.), name="film").mesh(maximum_element_size=0.1)
+        doc = world._current_mesh_authoring_document()
+        active = MeshArtifact(
+            mesh=None, mesh_name="test", authoring_document=doc,
+            authoring_fingerprint=mesh_authoring_fingerprint(doc), topology_fingerprint="",
+            region_markers=[], object_region_markers=[], boundary_map={},
+        )
+        with patch("fullmag.meshing.persistence.load_mesh_artifact", return_value=active):
+            study.mesh.load("film.fullmag-mesh")
+        study.build_mesh()
+        self.assertIs(world._state._active_mesh_artifact, active)
+
+    def test_shell_and_interchange_import_cannot_be_combined(self):
+        study = fm.study("conflict")
+        study.engine("fem")
+        body = study.geometry(Difference(_stack(30), _stack(0), name="Ni"), name="Ni")
+        body.mesh.woodpile_shell(
+            cap_start=720e-9, cap_maximum_element_size=85e-9, transition_distance=150e-9,
+            grading_half_size=(955e-9, 955e-9, 555e-9), interface_tolerance=10e-9,
+        )
+        with self.assertRaisesRegex(ValueError, "woodpile_shell"):
+            study.mesh.import_("not-read.mphtxt")
 
     def test_changed_budget_invalidates_a_generated_mesh_before_another_build(self):
         from fullmag import world

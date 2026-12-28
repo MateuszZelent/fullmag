@@ -757,14 +757,15 @@ def _render_mesh_operations(target_var: str, mesh_config: dict[str, object]) -> 
     operations = mesh_config.get("operations")
     if not isinstance(operations, list):
         return []
+    from fullmag.meshing._curved_operations import CURVED_OPERATIONS, normalize_operation, validate_curved_sequence
+
+    validate_curved_sequence(operations)
     lines: list[str] = []
     for raw_operation in operations:
         operation = _normalize_mapping(raw_operation)
         kind = operation.get("kind")
         params = _normalize_mapping(operation.get("params"))
-        if kind in ("woodpile_shell", "refine_region"):
-            from fullmag.meshing._curved_operations import normalize_operation
-
+        if kind in CURVED_OPERATIONS:
             canonical = normalize_operation(kind, params)
             arguments = ", ".join(f"{key}={format_literal(value)}" for key, value in canonical.items())
             lines.append(f"{target_var}.mesh.{kind}({arguments})")

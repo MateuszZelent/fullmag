@@ -8,15 +8,15 @@
 
 ## 1. Definicje i wejście
 
-- [ ] Opisać wzór, granice i progi w nocie 0100 przed zmianą numeryki.
-- [ ] W `packages/fullmag-py/tests` dodać testy odmowy, serializacji dwóch operacji i eksportu dla odrębnych nazw. Uruchomić przez unittest, potwierdzić brak metod.
-- [ ] W `world.py` i `meshing/_curved_operations.py` zdefiniować `body.mesh.woodpile_shell(...)` i `body.mesh.refine_region(...)`. W `runtime/script_builder` obsłużyć oba kierunki i odświeżyć schemat DSL. Sprawdzić testy kontraktu.
+- [x] Opisać wzór, granice i progi w nocie 0100 przed zmianą numeryki.
+- [x] W `packages/fullmag-py/tests` dodać testy odmowy, serializacji dwóch operacji i eksportu dla odrębnych nazw. Uruchomić przez unittest, potwierdzić brak metod.
+- [x] W `world.py` i `meshing/_curved_operations.py` zdefiniować `body.mesh.woodpile_shell(...)` i `body.mesh.refine_region(...)`. W `runtime/script_builder` obsłużyć oba kierunki i odświeżyć schemat DSL. Sprawdzić testy kontraktu.
 
 ## 2. Siatka domeny
 
-- [ ] Zbudować testy małej powłoki i odwróconego P2. W `meshing/_gmsh_woodpile_shell.py` korzystać z ustawień obiektu oraz powietrza i z wymaganej geometrii. Użyć kontrolowanej korekty z ochroną granicy zewnętrznej i certyfikacji P2 Fullmaga.
-- [ ] Dodać test wspólnej krawędzi Ni–powietrze. W `meshing/_quadratic_refinement.py` podzielić wszystkie przylegające czworościany, przeliczyć mapę i znaczniki. Zmierzyć stałość objętości i mapy przy podziale, odrzucić puste selekcje oraz budżet bez pokrycia.
-- [ ] W `meshing/asset_pipeline.py` zrealizować dozwolone operacje raz, sprawdzić raport i klucze cache. Utrzymać odmowy dla pozostałych operacji. Po testach zapisać zweryfikowane etapy na gałęzi zadania.
+- [x] Zbudować testy małej powłoki i odwróconego P2. W `meshing/_gmsh_woodpile_shell.py` korzystać z ustawień obiektu oraz powietrza i z wymaganej geometrii. Użyć kontrolowanej korekty z ochroną granicy zewnętrznej i certyfikacji P2 Fullmaga.
+- [x] Dodać test wspólnej krawędzi Ni–powietrze. W `meshing/_quadratic_refinement.py` podzielić wszystkie przylegające czworościany, przeliczyć mapę i znaczniki. Zmierzyć stałość objętości i mapy przy podziale, odrzucić puste selekcje oraz budżet bez pokrycia.
+- [x] W `meshing/asset_pipeline.py` zrealizować dozwolone operacje raz, sprawdzić raport i klucze cache. Utrzymać odmowy dla pozostałych operacji. Po testach zapisać zweryfikowane etapy na gałęzi zadania.
 
 ## 3. Dowód użytkowy
 

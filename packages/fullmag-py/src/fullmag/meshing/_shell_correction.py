@@ -205,21 +205,28 @@ def correct_edges_nm(
     if np.max(np.abs(displacement[~skin]), initial=0.) > 1e-6:
         raise ValueError("Unexpected curvature outside the shell interface")
     displacement[~skin] = 0.
-    raw = _lower_bounds(vertices, cells, edge_ids, midpoints + displacement)
+    # A zero displacement budget pins the CAD skin exactly. Permit
+    # interior repairs even when a surface correction is forbidden.
+    locked = fixed | skin if tolerance_nm == 0. else fixed
+    raw = _lower_bounds(vertices, cells, edge_ids, np.where(skin[:, None], candidate, midpoints))
     corner_passes = bernstein_passes = 0
     if raw.min() <= .1:
-        mobility = np.where(fixed, 0., np.where(skin, _INTERFACE_SCALE, 1.))
+        mobility = np.where(locked, 0., np.where(skin, _INTERFACE_SCALE, 1.))
         try:
             with np.errstate(over="raise", divide="raise", invalid="raise"):
                 corner_passes = _protect_corners(vertices, cells, edge_ids, displacement, mobility)
                 bernstein_passes = _repair_mixed(
-                    vertices, cells, edge_ids, midpoints, displacement, skin, fixed,
+                    vertices, cells, edge_ids, midpoints, displacement, skin, locked,
                 )
         except FloatingPointError as exc:
             raise ValueError("Shell P2 correction outside finite FP64 range") from exc
     if np.any(displacement[fixed] != 0.):
         raise ValueError("Shell correction displaced the exterior")
     points = midpoints + displacement
+    # Subtracting and adding the midpoint may otherwise move an untouched
+    # control by one ulp, including in the exact zero-tolerance case.
+    unchanged = skin & np.all(displacement == candidate - midpoints, axis=1)
+    points[unchanged] = candidate[unchanged]
     shifts = np.linalg.norm(points[skin] - candidate[skin], axis=1)
     maximum = float(shifts.max(initial=0.))
     if maximum > tolerance_nm:

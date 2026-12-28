@@ -91,6 +91,8 @@ class TestQuadraticRefinement(unittest.TestCase):
         for marker, expected in enumerate((1.125, 0.875)):
             report = mesh.per_domain_quality[marker]
             self.assertEqual(report.n_elements, 2)
+            self.assertEqual(set(report.quality_by_family), {"tet4"})
+            self.assertEqual(report.quality_by_family["tet4"]["gamma"]["status"], "available")
             self.assertAlmostEqual(report.volume_mean / _NM**3, expected / 12)
 
     def test_multiple_splits_use_original_edges_and_stable_order(self):
