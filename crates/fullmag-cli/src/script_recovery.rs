@@ -45,6 +45,8 @@ fn problem_hash(problem: &ProblemIR) -> Result<String> {
         {
             runtime.remove("output_storage");
             runtime.remove("resolved_output_storage");
+            runtime.remove("output_storage_source_dir");
+            runtime.remove("output_storage_source_stem");
         }
     }
     Ok(fullmag_session::canonical_json_sha256(&value))

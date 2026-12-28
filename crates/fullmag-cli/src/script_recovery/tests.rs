@@ -128,6 +128,9 @@ fn input_key_ignores_script_text_but_preserves_the_physical_problem() {
     let before = problem_hash(&ir).unwrap();
     ir.problem_meta.script_source = Some("# a plot".into());
     ir.problem_meta.source_hash = Some("new source".into());
+    let runtime = &mut ir.problem_meta.runtime_metadata;
+    runtime.insert("output_storage_source_dir".into(), "plots".into());
+    runtime.insert("output_storage_source_stem".into(), "updated_plot".into());
     assert_eq!(problem_hash(&ir).unwrap(), before);
     ir.problem_meta.seeds.push(77);
     assert_ne!(problem_hash(&ir).unwrap(), before);
