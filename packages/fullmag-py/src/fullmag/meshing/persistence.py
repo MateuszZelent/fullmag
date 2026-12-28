@@ -1021,6 +1021,31 @@ def _load_mesh_artifact_forced_audit(path: str | Path) -> MeshArtifact:
     )
 
 
+def _match_relocated_geometry_sources(
+    archived: object, current: Mapping[str, object]
+) -> Mapping[str, object]:
+    """Compare exact pinned inputs across workspaces without changing their provenance."""
+    saved = archived.get("geometries") if isinstance(archived, Mapping) else None
+    local = current.get("geometries")
+    if not isinstance(saved, list) or not isinstance(local, list) or len(saved) != len(local):
+        return current
+    normalized = list(local)
+    for index, (old, new) in enumerate(zip(saved, local, strict=True)):
+        if not isinstance(old, Mapping) or not isinstance(new, Mapping):
+            continue
+        digest = old.get("source_sha256")
+        if (
+            old.get("kind") == new.get("kind") == "imported_geometry"
+            and isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest)
+            and new.get("source_sha256") == digest
+            and isinstance(old.get("source"), str) and old["source"]
+            and isinstance(new.get("source"), str) and new["source"]
+        ):
+            normalized[index] = {**new, "source": old["source"]}
+    return {**current, "geometries": normalized}
+
+
 def _load_mesh_artifact_full_audit(
     path: str | Path,
     *,
@@ -1038,6 +1063,12 @@ def _load_mesh_artifact_full_audit(
         expected_sha256=expected_sha256,
         include_source_sha256=include_source_sha256,
     )
+    if expected_sha256 is not None and expected_authoring_document is not None:
+        # The archive digest was verified above. The study also independently
+        # hashes each imported source before calling load_mesh_artifact.
+        expected_authoring_document = _match_relocated_geometry_sources(
+            manifest.get("authoring_document"), expected_authoring_document
+        )
     artifact = _audit_mesh_artifact_members(
         source,
         manifest,

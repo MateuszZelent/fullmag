@@ -135,6 +135,13 @@ sąsiedniego pliku z przyrostkiem .fullmag.json. Geometria importowana może
 też zawierać powierzchnię .stl. Jeżeli projekt zapisał skrót powierzchni,
 Fullmag sprawdza go przed wysłaniem. Łączny limit wynosi 32 pliki
 i 128 MiB. Poprzedni stan magnetyzacji ma oddzielny limit 128 MiB.
+
+Dla archiwum .fullmag-mesh o potwierdzonej sumie SHA-256 zmiana lokalizacji
+źródła geometrii jest dozwolona, jeśli zgadza się też SHA-256 tego źródła.
+Pozostałe parametry modelu nadal muszą odpowiadać danym zapisanym w siatce.
+Archiwum trafia do wyników bez zmian i może zawierać pierwotne ścieżki
+w metadanych pochodzenia.
+
 Runner nie przyjmuje kodu użytkownika, dowolnych ścieżek, zmiany urządzenia
 w trakcie badania ani dyrektyw zapisu, odczytu stanu i eksportu.
 Makra wymagają rozwinięcia do etapów, a pętle parametryczne obsługuje
