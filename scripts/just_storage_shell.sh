@@ -552,6 +552,17 @@ case "${recipe}" in
     fi
     exec "${python_cmd}" -B "${script_dir}/docker_volume_frontend_refresh_reconcile.py" "${frontend_completion_args[@]}"
     ;;
+  *"scripts/docker_orphaned_lease.py"*)
+    orphaned_lease_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_orphaned_lease.py\" --source-root '([^']+)' --attempt '([0-9a-f]{32})'( --helper-image '(sha256:[0-9a-f]{64})')?( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
+    if [[ ! "${recipe}" =~ ${orphaned_lease_pattern} ]]; then
+      echo "[fullmag just] invalid orphaned lease recipe" >&2
+      exit 2
+    fi
+    orphaned_lease_args=(--source-root "${BASH_REMATCH[1]}" --attempt "${BASH_REMATCH[2]}")
+    if [[ -n "${BASH_REMATCH[3]:-}" ]]; then orphaned_lease_args+=(--helper-image "${BASH_REMATCH[4]}"); fi
+    if [[ -n "${BASH_REMATCH[5]:-}" ]]; then orphaned_lease_args+=(--apply --expected-plan-sha256 "${BASH_REMATCH[6]}"); fi
+    exec "${python_cmd}" -B "${script_dir}/docker_orphaned_lease.py" "${orphaned_lease_args[@]}"
+    ;;
   *"scripts/docker_volume_idle_restart_interrupted.py"*)
     idle_interrupted_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_volume_idle_restart_interrupted.py\" --source-root '(/[^']+)' --attempt '([0-9a-f]{32})' --receipt-sha256 '([0-9a-f]{64})'( --stopped-drain-sha256 '([0-9a-f]{64})')?( --apply --expected-plan-sha256 '([0-9a-f]{64})')?[[:space:]]*$"
     if [[ ! "$recipe" =~ $idle_interrupted_pattern || "${BASH_REMATCH[1]}" != "$repo_root" ]]; then

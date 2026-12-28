@@ -262,6 +262,22 @@ def _remove_retired_control_volume(compose_project: str, record: dict[str, Any])
     return control_vol
 
 
+def _check_no_active_lease(layout, compose_project: str, *, helper_image: str | None,
+                           retirement_resume: str | None) -> None:
+    """Read the group's control lease before the first container is touched."""
+    from bootstrap_docker_toolchain import control_volume_name
+
+    volumes = _docker("volume", "ls", "--format", "{{.Name}}").stdout.splitlines()
+    if control_volume_name(compose_project) not in {line.strip() for line in volumes}:
+        return
+    from docker_orphaned_lease import require_no_active_lease
+
+    try:
+        require_no_active_lease(layout, helper_image=helper_image, retirement_resume=retirement_resume)
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        raise LifecycleError(f"Worktree close changed nothing. {error}") from error
+
+
 def close_worktree(
     repo_root: str | Path,
     task_id: str,
@@ -296,6 +312,8 @@ def close_worktree(
         _check_close_owner(layout, task_id, owner, purpose)
         if cleanup_ephemera:
             storage.cleanup_worktree_ephemera(layout, dry_run=True)
+        _check_no_active_lease(layout, compose_project, helper_image=retirement_helper_image,
+                               retirement_resume=retirement_resume)
         container_cleanup = None
         if remove_containers:
             container_cleanup = _stop_and_remove_group_containers(compose_project)

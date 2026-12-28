@@ -300,6 +300,69 @@ Nie używamy globalnego `docker system prune`, usuwania volumes ani kasowania
 `fullmag-build-stage-cleanup` nie był dostępny podczas tego audytu; zastosowano
 reguły retencji z build-storage governance, bez usuwania danych użytkownika.
 
+### Osierocony marker `active` przy zamykaniu worktree
+
+Każda operacja na wolumenie `fullmag-build-control-*` zapisuje plik
+`/control/active` z identyfikatorem próby. Usuwa go helper
+`fullmag-control-<próba>` po zapisaniu wyniku. Restart Dockera albo usunięcie
+helpera w trakcie pracy pozostawia marker bez właściciela. Taki marker blokuje
+każdą następną operację grupy, także wycofanie cache.
+
+`just worktree-close` odczytuje marker przed usunięciem pierwszego kontenera.
+Jeżeli marker istnieje, polecenie kończy się błędem i niczego nie zmienia.
+Komunikat podaje próbę, fazę, stan receiptu i następny krok. Ponawianie
+`worktree-close` nie pomoże. Ten sam opis zwraca helper blokady, gdy marker
+zatrzyma inną operację, na przykład `worktree-finish`.
+
+| Stan grupy | Następny krok |
+| --- | --- |
+| Helper próby istnieje | Operacja może nadal trwać. Poczekaj na wynik; bez klienta użyj naprawy dla tej fazy. Nie zatrzymuj helpera przez Dockera |
+| Brak helpera, kontenery `backend`/`frontend` istnieją, faza `iteration` lub `activation` | Zachowaj kontenery i użyj `docker-dev-reconcile-offline` |
+| Jak wyżej, faza `development`, `resume` lub `verification` | Zachowaj kontenery i użyj odpowiednio `docker-dev-reconcile-development`, `docker-dev-reconcile-resume` lub `docker-dev-reconcile-interrupted-verification` |
+| Jak wyżej, faza `toolchain` lub `image-*` | Żadna naprawa nie korzysta z tych kontenerów. Przy zamykaniu worktree zatrzymaj i usuń dokładnie wymienione kontenery bez `--force`, potem użyj naprawy poniżej |
+| Brak helpera i wszystkich kontenerów grupy | `docker-dev-reconcile-orphaned-lease` |
+
+Naprawę uruchom z checkoutu, który zawiera tę receptę. Pierwszy argument
+wskazuje zamykany worktree. Pierwsze polecenie jest podglądem tylko do odczytu:
+
+```bash
+just docker-dev-reconcile-orphaned-lease <worktree> <próba>
+```
+
+```bash
+just docker-dev-reconcile-orphaned-lease <worktree> <próba> true <plan_sha256-z-podglądu>
+```
+
+Podgląd i wykonanie wymagają, aby:
+
+- żaden kontener, także zatrzymany, nie używał wolumenu ani nie należał do grupy;
+- kontener `fullmag-control-<próba>` nie istniał;
+- próba miała dokładnie jedną fazę z listy `toolchain`, `image-dev`,
+  `image-backend`, `development`, `resume`, `iteration`, `verification`;
+- receipt, jeśli istnieje, należał do tej próby, grupy i wolumenu;
+- dla `toolchain` i `image-*` nie trwał żaden build BuildKit, również innej
+  grupy. BuildKit działa w demonie, więc brak kontenera nie dowodzi końca buildu.
+
+Plan przypina SHA-256 markera, `receipt.json`, `terminal.json` i `build.log`.
+Wykonanie zajmuje istniejący `operation.lock`, ponownie sprawdza kontenery
+i piny, a następnie usuwa wyłącznie ten marker. Każda zmiana od podglądu
+oznacza odmowę i wymaga nowego podglądu. Log i receipty próby pozostają bez
+zmian, a jej wynik nadal jest nieznany. Plan i potwierdzenie trafiają do
+`orphaned-lease/<próba>/<plan_sha256>/` w tym samym wolumenie. Po przerwaniu
+powtórz to samo polecenie z tym samym planem.
+
+Naprawa nie uruchamia usług, nie ponawia próby i nie potwierdza stanu sesji
+ani solvera. Fazy `activation` i `cache-retirement` są wyłączone: pierwsza może
+mieć przyjęty run, druga częściowo usunięte cache. Dla worktree bez plików
+Compose podaj jako piąty argument lokalny obraz `sha256:<id>`.
+
+To osobna recepta, a nie tryb `docker-dev-reconcile-offline`. Tamta naprawa
+potwierdza zatrzymaną parę usług i dopuszcza jej odtworzenie, więc nie może
+działać bez tych kontenerów. Kontrakt sprawdza
+[`test_docker_orphaned_lease.py`](../../scripts/test_docker_orphaned_lease.py)
+na katalogu tymczasowym i atrapie Dockera. Działanie na rzeczywistym wolumenie:
+**NOT VERIFIED**.
+
 ## 6. Wynik weryfikacji 18.10.2026
 
 Źródła audytu: baza `f57b9e59346edf18eda4a38d671cb8361e3a1512`; równoległe
