@@ -366,3 +366,31 @@ API i procesu kolejki MicroLaba, bramy oraz szablonu Slurma. Wykonaj
 próbę na oddzielnym przydziale CPU. Sprawdź scenariusz przerwy w
 pobieraniu, zgodność wyników lokalnych oraz zawartość katalogu próby
 po potwierdzeniu odbioru. Osobno sprawdź rzeczywiste wykonanie na GPU.
+
+### Przygotowanie samodzielnych operacji w kliencie Python
+
+Przed obliczeniem skrótu wejścia i wywołaniem `POST /steps` klient Python
+rozwija scenę przez `fullmag.live.prepare_shared_study(scene)`. Każdy zwrócony
+`SharedPoint` ma oddzielną scenę. Klient zapisuje operację, indeks i wartość
+parametru obok identyfikatora wykonania. Ponowienie tego samego punktu
+korzysta z zapisanego UUID żądania.
+
+- `mesh` inicjalizuje siatkę modelu magnetycznego wraz z pomiarem w chwili
+  początkowej. Przy eksporcie FEM sprawdź obecność topologii w wynikach.
+- `compute_fields` wykonuje pomiar bez kroku LLG. Dostępne są średnie
+  objętościowe `H_eff`, `H_ex`, `H_demag` i `H_ext` w A/m. Wyboru dokonuje
+  pole `quantity`. Pomiar nie zapewnia pełnej mapy przestrzennej.
+- `compute_energies` używa statystyk początkowych i dodaje energię całkowitą
+  do tabeli. Składowe energii znajdują się w wierszu zerowym `scalars.csv`.
+- `parameter_sweep` przyjmuje od 1 do 128 wartości `values` parametru
+  `alpha`, `Ms`, `Aex`, `Dind` albo `Dbulk`. Przy wielu materiałach podaj
+  `material_id`. Pole `stage` określa niezależną operację statyczną, Run lub
+  Relax. Domyślną operacją jest pomiar energii. Każdy punkt zaczyna od
+  oryginalnego stanu i dostaje osobny katalog wynikowy. Nie łącz punktów
+  przez `predecessor`.
+
+Po sprawdzeniu identyfikatorów klienta i dostawy pobierz pliki do prywatnego
+katalogu. Przed ACK wywołaj `fullmag.live.verify_shared_delivery(directory,
+snapshot=snapshot, step=step, manifest=manifest)`. Użyj własnej zapisanej
+kopii wejścia. Wyjątek wstrzymuje potwierdzenie. Funkcja weryfikuje transport
+i pochodzenie danych. Ocenę wyników fizycznych wykonuje odbiorca.
