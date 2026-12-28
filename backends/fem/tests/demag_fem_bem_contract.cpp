@@ -187,6 +187,64 @@ void fem_bem_solvers_certify_the_euclidean_residual() {
     }
 }
 
+// A refresh at an unchanged state keeps the stored solution bit for bit. A guess
+// that misses the solver tolerance, or a zero RHS, still goes to the solver.
+void fem_bem_refresh_keeps_a_converged_initial_guess() {
+    constexpr int size = 64;
+    mfem::SparseMatrix op(size, size);
+    mfem::Vector rhs(size);
+    for (int i = 0; i < size; ++i) {
+        op.Add(i, i, 2.01);
+        if (i + 1 < size) {
+            op.Add(i, i + 1, -1.0);
+            op.Add(i + 1, i, -1.0);
+        }
+        rhs(i) = std::cos(0.3 * i);
+    }
+    op.Finalize();
+    for (const char *solver : {"hypre", "serial"}) {
+        fullmag::fem::Context ctx;
+        ctx.demag.solver.solver = FULLMAG_FEM_LINEAR_SOLVER_CG;
+        ctx.demag.solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_JACOBI;
+        ctx.demag.solver.relative_tolerance = 1.0e-8;
+        ctx.demag.solver.has_absolute_tolerance = 0;
+        ctx.demag.solver.max_iterations = 5000;
+        ctx.demag.solver.print_level = 0;
+        fullmag::fem::FemBemHypreCache *cache = nullptr;
+        mfem::Vector solution(size);
+        solution = 0.0;
+        int iterations = -1;
+        double residual = -1.0;
+        std::string error;
+        const auto solve = [&](const mfem::Vector &b) {
+            setenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER", solver, 1);
+            const bool ok = fullmag::fem::solve_demag_fem_bem_sparse_system(
+                ctx, op, b, solution, iterations, residual, cache, error,
+                /*accept_converged_initial_guess=*/true);
+            unsetenv("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER");
+            check(ok, error.c_str());
+        };
+        solve(rhs);
+        check(iterations > 0, "a zero FEM/BEM guess must run the solver");
+        // The true residual can end slightly above the recursive one that stopped
+        // the solver, so the refresh runs with a looser tolerance.
+        ctx.demag.solver.relative_tolerance = 1.0e-6;
+        const mfem::Vector accepted(solution);
+        solve(rhs);
+        check(iterations == 0 && residual > 0.0 && residual <= 1.0e-7,
+              "a converged FEM/BEM guess must be certified without an iteration");
+        for (int i = 0; i < size; ++i) {
+            check(solution(i) == accepted(i),
+                  "a FEM/BEM refresh must keep the accepted solution unchanged");
+        }
+        mfem::Vector changed(rhs);
+        changed(0) += 1.0;
+        solve(changed);
+        check(iterations > 0, "a changed FEM/BEM RHS must run the solver");
+        fullmag::fem::destroy_fem_bem_hypre_cache(cache);
+    }
+}
+
 void fem_bem_dirichlet_rhs_excludes_boundary_potentials() {
     // A nanometre-scale mesh reproduces the unit-diagonal versus stiffness mismatch.
     mfem::Mesh mesh = mfem::Mesh::MakeCartesian3D(
@@ -1375,6 +1433,7 @@ int main() {
 #endif
     fem_bem_rejects_one_iteration_candidate_without_publishing_it();
     fem_bem_solvers_certify_the_euclidean_residual();
+    fem_bem_refresh_keeps_a_converged_initial_guess();
     fem_bem_dirichlet_rhs_excludes_boundary_potentials();
     fem_bem_neumann_rhs_zeros_every_gauge_dof();
     fem_bem_neumann_rhs_rejects_invalid_gauge_lists();

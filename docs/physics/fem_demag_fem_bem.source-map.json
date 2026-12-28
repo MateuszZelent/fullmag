@@ -56,7 +56,7 @@
     {
       "id": "eq-fem-bem-refresh-accept",
       "symbols": ["K_fk", "eps_tol"],
-      "sources": ["gpu-fem-bem-refresh-accept", "gpu-snapshot-refresh"]
+      "sources": ["cpu-refresh-accept", "cpu-snapshot-refresh", "gpu-fem-bem-refresh-accept", "gpu-snapshot-refresh"]
     },
     {
       "id": "eq-fem-bem-cudss-pair-budget",
@@ -237,6 +237,18 @@
       "path": "backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp",
       "symbol": "solve_demag_fem_bem_sparse_system",
       "responsibility": "HYPRE PCG/GMRES CPU, norma euklidesowa stopu, restarty i niezależna certyfikacja rezyduum."
+    },
+    {
+      "id": "cpu-refresh-accept",
+      "path": "backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp",
+      "symbol": "initial_guess_is_converged",
+      "responsibility": "Kryterium przyjęcia zapisanego rozwiązania CPU przy odświeżaniu niezmienionego stanu."
+    },
+    {
+      "id": "cpu-snapshot-refresh",
+      "path": "backends/fem/cpu/mfem/runtime/snapshot.cpp",
+      "symbol": "context_snapshot_stats_mfem",
+      "responsibility": "Migawka pól CPU w bieżącym stanie, z jawną zgodą na zachowanie zbieżnego rozwiązania."
     },
     {
       "id": "boundary-values",
