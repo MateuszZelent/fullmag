@@ -314,6 +314,48 @@ many of the same tetrahedra. In the measured cap core, 126,704 of
 that varies through the thickness, inspect a section and repeat the
 calculation with more resolution across the shell.
 
+### Rebuild the Ni-28 end caps from a script
+
+Open `examples/fem_woodpile_ni28_refinement.py` from the Fullmag checkout.
+Set `LEVEL` near the top and run **Build Mesh** to inspect the domain.
+**Solve** also runs equilibrium and driven response at 14.263 GHz, with
+a 0.7734693876390623 T bias at 45°. This is a large CPU study. Each
+solver stage requests a 32 GiB workspace budget. Allow additional memory
+for the model, mesh and operating system.
+
+| LEVEL | Starting point | Requested edge splits |
+|---|---|---|
+| 0 | Coated rods minus their cores | None |
+| 1 | Level 0 | 6,500 across all 56 ends |
+| 2 | Level 0 | 14,500 across all 56 ends |
+| 3 | Level 2 | 1,000 more near one negative Y end |
+
+Every run starts from CAD. No earlier result file is required.
+The script uses `body.mesh.woodpile_shell(...)` on a single magnetic
+object with a manual airbox. Set the size limits on the body and
+set the air maximum and growth factor on the universe. Lengths are
+in metres. The example uses a 136 nm body size, a 100 nm end size
+and a 160 nm transition. The profile uses world coordinates.
+`interface_tolerance` limits the displacement of curved interface nodes
+during mesh correction. Reduce the initial size if a correction fails.
+
+Each `body.mesh.refine_region(...)` call selects the midpoints of
+quadratic tetrahedral edges. Choose `outside_xy` to include points beyond
+a centred square or `bounds` to select a closed box in world coordinates.
+The split follows each selected edge into all adjoining tetrahedra,
+including air. Check `operation_statuses` in the shared mesh report for
+the applied count, rejected candidates and lower bound on the relative
+Jacobian determinant. A request exceeding the available splits fails.
+Keep this script profile separate from **Mesh → Edge**, other size rules
+and imported meshes. It has no separate Inspector controls.
+
+Use the same excitation, frequency, phase reference and spatial samples
+at every level. The study uses quadratic geometry and the CPU Lagrange
+P2 formulation with consistent mass. These splits preserve the curved
+parent geometry. An imported COMSOL mesh provides an independent
+comparison. For a strict comparison also verify the positions of all
+quadratic nodes, beyond the four corner vertices of each tetrahedron.
+
 ### Separate the shape of the cap from the magnetic field
 
 1. Open **Study → Execution** and select **FEM**. Keep the study and object
@@ -350,7 +392,7 @@ response in Control Room use a provided equilibrium, free spin-wave
 boundaries and k = 0 (Γ). The response needs the full preceding
 vertex and edge data. See the [staged Python example](../../python-api/discretization/fem.md).
 
-P1 uses vertex coefficients. P2 also stores one Bernstein control
+P1 uses vertex coefficients. The default Bernstein P2 stores one control
 vector per edge. An edge coefficient controls the curvature along an edge.
 Evaluate the basis functions to obtain the midpoint value.
 Compare the two fields at the same physical points or integrate their

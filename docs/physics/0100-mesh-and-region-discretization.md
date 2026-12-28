@@ -1814,6 +1814,22 @@ Operacja odczytuje gotową siatkę. Nie zmienia fizyki, sceny ani ProblemIR.
 
 | Symbol | Meaning | SI unit |
 |---|---|---|
+| $\mathbf x$ | Punkt świata dla wyceny rozmiaru | $m$ |
+| $\mathbf b$ | Półwymiary początku gradacji powietrza | $m$ |
+| $r$ | Większa z bezwzględnych współrzędnych x i y | $m$ |
+| $h_b$ | Rozmiar wnętrza pręta | $m$ |
+| $h_e$ | Rozmiar końca pręta | $m$ |
+| $h_{\min}$ | Minimum pola rozmiaru | $m$ |
+| $h_a$ | Maksimum rozmiaru w powietrzu | $m$ |
+| $s$ | Początek strefy końców | $m$ |
+| $d$ | Długość przejścia do strefy końców | $m$ |
+| $g$ | Współczynnik wzrostu w powietrzu | $1$ |
+| $h(\mathbf x)$ | Lokalny rozmiar zadany generatorowi | $m$ |
+| $F_T$ | Mapa P2 rodzica | $m$ |
+| $F_{T'}$ | Mapa P2 dziecka | $m$ |
+| $\boldsymbol\lambda$ | Współrzędne barycentryczne w dziecku | $1$ |
+| $A$ | Macierz zanurzenia dziecka w rodzicu | $1$ |
+| $V_T$ | Objętość komórki wyznaczona z mapy P2 | $m^3$ |
 | $\mathbf{x}_i$ | Coordinate of mesh node i | $\mathrm{m}$ |
 | $\lambda_i$ | Współrzędna barycentryczna narożnika i | $1$ |
 | $\mathbf{x}_{ij}$ | Pozycja geometryczna na krawędzi ij przy parametrze odniesienia 1/2 | $\mathrm{m}$ |
@@ -1924,6 +1940,15 @@ Operacja odczytuje gotową siatkę. Nie zmienia fizyki, sceny ani ProblemIR.
 | `study.fem_geometry_order.order` | `str` | required | $1$ | auto, linear or quadratic. Requires FEM and Tet4 connectivity. | Coordinate interpolation on the shared mesh, including air. | FEM CPU/GPU preparation | `backend_policy.discretization_hints.fem.geometry_order` | `packages/fullmag-py/src/fullmag/world.py::StudyBuilder.fem_geometry_order` |
 | `fm.fem_geometry_order.order` | `str` | required | $1$ | auto, linear or quadratic. Requires FEM and Tet4 connectivity. | Coordinate interpolation on the shared mesh, including air. | FEM CPU/GPU preparation | `backend_policy.discretization_hints.fem.geometry_order` | `packages/fullmag-py/src/fullmag/world.py::fem_geometry_order` |
 | `FEM.geometry_order` | `str \| None` | None | $1$ | auto, linear or quadratic. Requires FEM and Tet4 connectivity. | Coordinate interpolation on the shared mesh, including air. | FEM CPU/GPU preparation | `backend_policy.discretization_hints.fem.geometry_order` | `packages/fullmag-py/src/fullmag/model/discretization.py::FEM` |
+| `body.mesh.woodpile_shell.cap_start` | `float` | required | $m$ | s > 0 | Początek pełnego zagęszczenia końców | FEM CPU | `problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.cap_start` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell` |
+| `body.mesh.woodpile_shell.cap_maximum_element_size` | `float` | required | $m$ | minimum obiektu ≤ wartość ≤ maksimum obiektu | Docelowy rozmiar końca pręta | FEM CPU | `problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.cap_maximum_element_size` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell` |
+| `body.mesh.woodpile_shell.transition_distance` | `float` | required | $m$ | d > 0 | Długość przejścia w stronę środka | FEM CPU | `problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.transition_distance` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell` |
+| `body.mesh.woodpile_shell.grading_half_size` | `Sequence[float]` | required | $m$ | trzy dodatnie wartości | Półwymiary otoczki wokół początku układu | FEM CPU | `problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.grading_half_size` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell` |
+| `body.mesh.woodpile_shell.interface_tolerance` | `float` | required | $m$ | wartość ≥ 0 | Dopuszczalne przesunięcie węzła interfejsu P2 | FEM CPU | `problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.interface_tolerance` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell` |
+| `body.mesh.refine_region.splits` | `int` | required | $1$ | liczba całkowita > 0 | Dokładna liczba krawędzi do podziału | FEM CPU | `problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.splits` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.refine_region` |
+| `body.mesh.refine_region.outside_xy` | `float \| None` | None | $m$ | wartość > 0, wyklucza bounds | Wybór punktów o większym r | FEM CPU | `problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.outside_xy` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.refine_region` |
+| `body.mesh.refine_region.bounds` | `Sequence[Sequence[float]] \| None` | None | $m$ | dwa wektory XYZ, dolny ≤ górny, wyklucza outside_xy | Domknięty obszar w układzie świata | FEM CPU | `problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.bounds` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.refine_region` |
+| `body.mesh.refine_region.priority_ramp` | `Sequence[float] \| None` | None | $m$ | para 0 ≤ a < b | Wzrost wagi długości cięciwy od 1 do 1,25 | FEM CPU | `problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.priority_ramp` | `packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.refine_region` |
 | `study.mesh.save.path` | `str \| Path` | required | $1$ | otherwise `ValueError`; must end in `.fullmag-mesh` and resolve to a strictly valid shared-domain FEM mesh. | Native artifact destination. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::save_mesh_artifact` |
 | `study.mesh.load.path` | `str \| Path` | required | $1$ | Schema, digests, authoring fingerprint, topology fingerprint, markers, and certificates must validate. | Native artifact source. | FEM CPU/GPU | `geometry_assets.fem_domain_mesh_asset` | `packages/fullmag-py/src/fullmag/meshing/persistence.py::load_mesh_artifact` |
 | `study.mesh.load.expected_sha256` | `str \| None` | `None` | $1$ | When provided, 64 lowercase hexadecimal characters must match the full archive. A canonical reference must resolve beneath the script directory. | Opt into canonical transport of the exact native archive. | FEM CPU/GPU | `study.fem_domain_mesh.sha256` | `packages/fullmag-py/src/fullmag/world.py::StudyMeshHandle.load` |
@@ -2323,6 +2348,105 @@ komponentów, niezależności od globalnego odwrócenia orientacji oraz jawnej
 odmowy błędów topologii. BuckyBall jest osobnym rzeczywistym wejściem, nie
 zamiennikiem tej regresji ani dowodem zbieżności mikromagnetycznej.
 
+### Podział stref na zakrzywionej powłoce
+
+W badaniu wpływu lokalnej rozdzielczości na fazę wymuszonej odpowiedzi
+magnetycznej utrzymujemy ten sam obszar fizyczny. Odróżniamy budowę
+powierzchni bazowej od kolejnych podziałów. Obiekt to różnica dwóch
+sum warstw prętów. Powietrze obejmuje również wnętrze powłoki.
+Wewnętrzny generator OCC stosuje jednostki modelu przeliczone z SI.
+Dla punktu $\mathbf x=(x,y,z)$ w metrach, połówek rozmiaru otoczki
+$\mathbf b$ w metrach i $r=\max(|x|,|y|)$ w metrach zadajemy pole
+docelowego rozmiaru w metrach
+
+```{math}
+:label: eq-shell-mesh-size
+
+h(\mathbf x)=\operatorname{clip}_{[h_{\min},h_a]}
+\left[h_e+(h_b-h_e)\operatorname{clip}_{[0,1]}((s-r)/d)
+ +(g-1)\max(0,\max_{i=1,2,3}(|x_i|-b_i))\right].
+```
+
+$\operatorname{clip}$ oznacza obcięcie do podanego przedziału. $h_b$
+i $h_{\min}$ to maksimum i minimum obiektu, $h_a$ to maksimum powietrza,
+$g$ to bezwymiarowy współczynnik wzrostu. $h_e$ określa rozmiar na
+końcach, $s$ początek strefy, $d$ długość przejścia. Te długości
+podajemy w metrach. Nie jest to gwarancja granicy każdej krawędzi.
+W tym profilu strefy mierzymy od początku układu świata. Nie nakładamy
+niejawnie dodatkowych reguł. Traktujemy korektę położeń węzłów P2
+jako część przygotowania bazy. Wierzchołki i zewnętrzny brzeg pozostają
+nieruchome. Zmiana położenia węzła interfejsu względem kandydata OCC
+musi mieścić się w jawnym limicie. Nie jest to miara błędu całej powierzchni
+względem CAD. Zachowujemy istniejące zasady innych generatorów.
+
+Niech $F_T$ będzie kwadratową mapą czworościanu rodzica $T$ do przestrzeni
+fizycznej w metrach. Współrzędne barycentryczne i stała macierz $A$
+opisująca afiniczne zanurzenie dziecka $T'$ w rodzicu są bezwymiarowe.
+Przy przecięciu krawędzi w połowie parametru jedno z jej końcowych
+położeń odniesienia zastępujemy średnią obu. Daje to
+
+```{math}
+:label: eq-shell-subdivide
+
+F_{T'}(\boldsymbol\lambda)=F_T(A\boldsymbol\lambda),\qquad
+V_{T'_1}+V_{T'_2}=V_T.
+```
+
+$\boldsymbol\lambda$ jest wektorem współrzędnych barycentrycznych dziecka.
+$V_T$ to objętość w $\mathrm{m}^3$. Wyznaczamy wszystkie dziesięć
+wartości węzłowych przez powyższe złożenie. Dzielimy całą gwiazdę
+krawędzi, w tym przylegające powietrze. Sprawdzamy dodatniość
+orientacji liniowej oraz dolne ograniczenie wyznacznika ze wszystkich
+20 współczynników Bernsteina względem liniowego elementu potomnego.
+Dla tej procedury wymagamy wartości większej od 0,10. Przy wyborze
+gwiazdy stosujemy dodatkowy margines. Dla potomka na głębokości
+$k$ w bieżącym przebiegu wyznaczamy bezwymiarowe
+$R=2^k\det J_{T',\mathrm{lin}}/\det J_{T,\mathrm{lin}}$,
+gdzie $T$ oznacza element na wejściu do przebiegu. Odrzucamy całą
+gwiazdę, jeśli $R<0{,}23$ lub dolne ograniczenie rodzica jest mniejsze
+od $0{,}102R$. Po zakończeniu bezpośrednio przeliczamy certyfikat
+każdego elementu. Brak wystarczającej
+liczby dopuszczalnych krawędzi kończy budowę błędem.
+
+Wykonywalny przykład [Ni-28](../../examples/fem_woodpile_ni28_refinement.py)
+tworzy model od geometrii aż do pomiaru odpowiedzi. Ustawienie
+`LEVEL = 0` wybiera bazę. Wartości 1 i 2 dzielą odpowiednio 6500 i
+14 500 krawędzi bazy na wszystkich końcach. Wartość 3 dodaje do
+poziomu 2 kolejny tysiąc podziałów w otoczeniu jednego końca.
+Parametry wyznaczają własną serię zbieżności Fullmaga. Wczytanie
+siatki autorów jest oddzielną próbą. Poza geometrią P2 wymagane są
+jawne rozmiary minimalny i maksymalny obiektu, maksimum i współczynnik
+wzrostu powyżej jedności w powietrzu. Każdy podział wymaga dokładnie
+jednego z parametrów `outside_xy` lub `bounds`. Wybór odnosi się do
+punktu mapy P2 w połowie parametru krawędzi, a priorytet do długości
+odcinka między wierzchołkami. Nie łączymy profilu z innymi regułami
+rozmiarów ani z importem. Operacje obejmują całą geometrię, w tym
+powietrze wewnątrz. Zaznaczenie krzywych CAD ma odrębną semantykę.
+
+Reguły na obiekcie wprowadzamy przez `body.mesh.woodpile_shell(...)`
+oraz `body.mesh.refine_region(...)`. Pierwsza określa bazowy profil,
+druga wybiera środki parametryczne w przedziałach współrzędnych
+świata lub poza centralnym kwadratem. Priorytet daje długość cięciwy,
+opcjonalnie z liniowym wzrostem wagi od 1 do 1,25 we wskazanym
+przedziale $r$. Wielokrotne operacje działają kolejno. Wspólne
+`study.build_mesh()` i Solve odczytują zlecenie z
+`problem_meta.runtime_metadata.mesh_workflow`. Wynikiem jest jedna
+siatka `geometry_assets.fem_domain_mesh_asset` z geometrią kwadratową
+oraz raportem `build_report.operation_statuses`. Eksport odtwarza
+reguły z parametrami w SI. Zmiana reguł unieważnia poprzednią budowę.
+Nie zmieniamy postaci słabej, etapów ani wyboru urządzenia.
+Zakres próby to FEM CPU, jeden obiekt i ręcznie zdefiniowana domena
+prostopadłościenna. Próba nie kwalifikuje solvera FEM GPU. Oba warianty
+FDM mają siatkę regularną i nie stosują tego podziału.
+
+Testy muszą objąć interfejs z powietrzem, odtworzenie mapy rodzica,
+objętość, jakość, wyczerpanie budżetu, eksport i ponowne wykonanie.
+Dla przykładu Ni-28 oceniamy też spójność niklu, 56 końców, odchylenie
+objętości od analitycznej poniżej 1% oraz niezmienność pozostałych
+końców przy wyborze jednego. Zgodność faz względem filmu i stabilizacja
+przy podziale są osobnymi pomiarami. Samo przygotowanie siatki nie
+potwierdza zbieżności odpowiedzi.
+
 (implementation-mapping)=
 ## 9. Implementation mapping
 
@@ -2435,6 +2559,13 @@ stany bezczynności, również bez opcjonalnych preconditions.
 
 | Claim | Path | Stable symbol | Responsibility | Lane | Evidence |
 |---|---|---|---|---|---|
+| shell-profile | `packages/fullmag-py/src/fullmag/meshing/_gmsh_woodpile_shell.py` | `_size_expression` | Profil rozmiaru od końców do powietrza | FEM CPU | `test_gmsh_woodpile_shell.py` |
+| shell-occ | `packages/fullmag-py/src/fullmag/meshing/_gmsh_woodpile_shell.py` | `generate_woodpile_shell` | Budowa wspólnej domeny z geometrii obiektu | FEM CPU | `test_gmsh_woodpile_shell.py` |
+| shell-check | `packages/fullmag-py/src/fullmag/meshing/_shell_correction.py` | `correct_edges_nm` | Korekta punktów P2 z ograniczeniem ruchu powierzchni | FEM CPU | `test_gmsh_woodpile_shell.py` |
+| shell-edge | `packages/fullmag-py/src/fullmag/meshing/_quadratic_refinement.py` | `_bisect_stars` | Dopuszczenie podziału całej gwiazdy krawędzi | FEM CPU | `test_quadratic_refinement.py` |
+| shell-restrict | `packages/fullmag-py/src/fullmag/meshing/_quadratic_refinement.py` | `_restrict_geometry` | Ograniczenie mapy P2 do dzieci | FEM CPU | `test_quadratic_refinement.py` |
+| shell-operations | `packages/fullmag-py/src/fullmag/meshing/_curved_workflow.py` | `build_shell` | Kolejność operacji i raport budowy | FEM CPU | `test_woodpile_shell_build.py` |
+| shell-dsl | `packages/fullmag-py/src/fullmag/meshing/_curved_operations.py` | `normalize_operation` | Sprawdzenie parametrów profilu i stref w SI | FEM CPU | `test_curved_mesh_operations.py` |
 | tet10-quality | `packages/fullmag-py/src/fullmag/meshing/_quadratic_geometry.py` | `tet10_quality` | Ograniczenia wyznacznika i całka objętości | FEM CPU/GPU, przygotowanie | `test_quadratic_geometry.py` |
 | tet10-geometry | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `class QuadraticGeometry` | Wspólne punkty, odcisk i walidacja całej siatki | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh.py` |
 | tet10-assembly | `packages/fullmag-py/src/fullmag/meshing/_quadratic_mesh.py` | `quadratic_geometry_from_tet10` | Kontrola tożsamości węzłów Tet10 i Tri6 | FEM CPU/GPU, przygotowanie | `test_quadratic_mesh.py` |

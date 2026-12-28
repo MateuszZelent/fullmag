@@ -801,6 +801,40 @@
         "tet10-report-volume",
         "tet10-report-lookup"
       ]
+    },
+    {
+      "id": "eq-shell-mesh-size",
+      "symbols": [
+        "eq-shell-mesh-size-0",
+        "eq-shell-mesh-size-1",
+        "eq-shell-mesh-size-2",
+        "eq-shell-mesh-size-3",
+        "eq-shell-mesh-size-4",
+        "eq-shell-mesh-size-5",
+        "eq-shell-mesh-size-6",
+        "eq-shell-mesh-size-7",
+        "eq-shell-mesh-size-8",
+        "eq-shell-mesh-size-9",
+        "eq-shell-mesh-size-10"
+      ],
+      "sources": [
+        "shell-profile",
+        "shell-occ"
+      ]
+    },
+    {
+      "id": "eq-shell-subdivide",
+      "symbols": [
+        "eq-shell-subdivide-0",
+        "eq-shell-subdivide-1",
+        "eq-shell-subdivide-2",
+        "eq-shell-subdivide-3",
+        "eq-shell-subdivide-4"
+      ],
+      "sources": [
+        "shell-edge",
+        "shell-restrict"
+      ]
     }
   ],
   "symbols": [
@@ -2123,6 +2157,102 @@
       "latex": "\\widehat K",
       "meaning": "Czworościan odniesienia",
       "si_unit": "1"
+    },
+    {
+      "id": "eq-shell-mesh-size-0",
+      "latex": "\\mathbf x",
+      "meaning": "Punkt świata dla wyceny rozmiaru",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-mesh-size-1",
+      "latex": "\\mathbf b",
+      "meaning": "Półwymiary początku gradacji powietrza",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-mesh-size-2",
+      "latex": "r",
+      "meaning": "Większa z bezwzględnych współrzędnych x i y",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-mesh-size-3",
+      "latex": "h_b",
+      "meaning": "Rozmiar wnętrza pręta",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-mesh-size-4",
+      "latex": "h_e",
+      "meaning": "Rozmiar końca pręta",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-mesh-size-5",
+      "latex": "h_{\\min}",
+      "meaning": "Minimum pola rozmiaru",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-mesh-size-6",
+      "latex": "h_a",
+      "meaning": "Maksimum rozmiaru w powietrzu",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-mesh-size-7",
+      "latex": "s",
+      "meaning": "Początek strefy końców",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-mesh-size-8",
+      "latex": "d",
+      "meaning": "Długość przejścia do strefy końców",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-mesh-size-9",
+      "latex": "g",
+      "meaning": "Współczynnik wzrostu w powietrzu",
+      "si_unit": "1"
+    },
+    {
+      "id": "eq-shell-mesh-size-10",
+      "latex": "h(\\mathbf x)",
+      "meaning": "Lokalny rozmiar zadany generatorowi",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-subdivide-0",
+      "latex": "F_T",
+      "meaning": "Mapa P2 rodzica",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-subdivide-1",
+      "latex": "F_{T'}",
+      "meaning": "Mapa P2 dziecka",
+      "si_unit": "m"
+    },
+    {
+      "id": "eq-shell-subdivide-2",
+      "latex": "\\boldsymbol\\lambda",
+      "meaning": "Współrzędne barycentryczne w dziecku",
+      "si_unit": "1"
+    },
+    {
+      "id": "eq-shell-subdivide-3",
+      "latex": "A",
+      "meaning": "Macierz zanurzenia dziecka w rodzicu",
+      "si_unit": "1"
+    },
+    {
+      "id": "eq-shell-subdivide-4",
+      "latex": "V_T",
+      "meaning": "Objętość komórki wyznaczona z mapy P2",
+      "si_unit": "m^3"
     }
   ],
   "sources": [
@@ -2991,6 +3121,55 @@
       "symbol": "_asset_geometry_request",
       "responsibility": "Zgodność żądania geometrii obiektu i domeny z ustawieniami FEM",
       "backend": "FEM CPU/GPU geometry input"
+    },
+    {
+      "id": "shell-profile",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_woodpile_shell.py",
+      "symbol": "_size_expression",
+      "responsibility": "Profil rozmiaru od końców do powietrza",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "shell-occ",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_woodpile_shell.py",
+      "symbol": "generate_woodpile_shell",
+      "responsibility": "Budowa wspólnej domeny z geometrii obiektu",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "shell-check",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_shell_correction.py",
+      "symbol": "correct_edges_nm",
+      "responsibility": "Korekta punktów P2 z ograniczeniem ruchu powierzchni",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "shell-edge",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_refinement.py",
+      "symbol": "_bisect_stars",
+      "responsibility": "Dopuszczenie podziału całej gwiazdy krawędzi",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "shell-restrict",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_quadratic_refinement.py",
+      "symbol": "_restrict_geometry",
+      "responsibility": "Ograniczenie mapy P2 do dzieci",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "shell-operations",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_curved_workflow.py",
+      "symbol": "build_shell",
+      "responsibility": "Kolejność operacji i raport budowy",
+      "backend": "FEM CPU"
+    },
+    {
+      "id": "shell-dsl",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_curved_operations.py",
+      "symbol": "normalize_operation",
+      "responsibility": "Sprawdzenie parametrów profilu i stref w SI",
+      "backend": "FEM CPU"
     }
   ],
   "public_api": {
@@ -3500,6 +3679,105 @@
         "backend_support": "FEM CPU/GPU preparation",
         "problem_ir": "backend_policy.discretization_hints.fem.geometry_order",
         "source": "packages/fullmag-py/src/fullmag/model/discretization.py::FEM"
+      },
+      {
+        "python": "body.mesh.woodpile_shell.cap_start",
+        "type": "float",
+        "default": "required",
+        "si_unit": "m",
+        "validation": "s > 0",
+        "meaning": "Początek pełnego zagęszczenia końców",
+        "backend_support": "FEM CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.cap_start",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell"
+      },
+      {
+        "python": "body.mesh.woodpile_shell.cap_maximum_element_size",
+        "type": "float",
+        "default": "required",
+        "si_unit": "m",
+        "validation": "minimum obiektu ≤ wartość ≤ maksimum obiektu",
+        "meaning": "Docelowy rozmiar końca pręta",
+        "backend_support": "FEM CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.cap_maximum_element_size",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell"
+      },
+      {
+        "python": "body.mesh.woodpile_shell.transition_distance",
+        "type": "float",
+        "default": "required",
+        "si_unit": "m",
+        "validation": "d > 0",
+        "meaning": "Długość przejścia w stronę środka",
+        "backend_support": "FEM CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.transition_distance",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell"
+      },
+      {
+        "python": "body.mesh.woodpile_shell.grading_half_size",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "m",
+        "validation": "trzy dodatnie wartości",
+        "meaning": "Półwymiary otoczki wokół początku układu",
+        "backend_support": "FEM CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.grading_half_size",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell"
+      },
+      {
+        "python": "body.mesh.woodpile_shell.interface_tolerance",
+        "type": "float",
+        "default": "required",
+        "si_unit": "m",
+        "validation": "wartość ≥ 0",
+        "meaning": "Dopuszczalne przesunięcie węzła interfejsu P2",
+        "backend_support": "FEM CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.interface_tolerance",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.woodpile_shell"
+      },
+      {
+        "python": "body.mesh.refine_region.splits",
+        "type": "int",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "liczba całkowita > 0",
+        "meaning": "Dokładna liczba krawędzi do podziału",
+        "backend_support": "FEM CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.splits",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.refine_region"
+      },
+      {
+        "python": "body.mesh.refine_region.outside_xy",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "m",
+        "validation": "wartość > 0, wyklucza bounds",
+        "meaning": "Wybór punktów o większym r",
+        "backend_support": "FEM CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.outside_xy",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.refine_region"
+      },
+      {
+        "python": "body.mesh.refine_region.bounds",
+        "type": "Sequence[Sequence[float]] | None",
+        "default": "None",
+        "si_unit": "m",
+        "validation": "dwa wektory XYZ, dolny ≤ górny, wyklucza outside_xy",
+        "meaning": "Domknięty obszar w układzie świata",
+        "backend_support": "FEM CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.bounds",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.refine_region"
+      },
+      {
+        "python": "body.mesh.refine_region.priority_ramp",
+        "type": "Sequence[float] | None",
+        "default": "None",
+        "si_unit": "m",
+        "validation": "para 0 ≤ a < b",
+        "meaning": "Wzrost wagi długości cięciwy od 1 do 1,25",
+        "backend_support": "FEM CPU",
+        "problem_ir": "problem_meta.runtime_metadata.mesh_workflow.per_geometry[].operations[].params.priority_ramp",
+        "source": "packages/fullmag-py/src/fullmag/world.py::GeometryMeshHandle.refine_region"
       }
     ]
   }

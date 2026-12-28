@@ -34,6 +34,7 @@ from fullmag.runtime.script_builder.statement_ir import (
     StatementMeta,
     StatementNode,
     SurfaceKind,
+    format_compact_roundtrip,
     format_literal,
     format_number,
     format_string,
@@ -272,7 +273,7 @@ def _render_mesh_kwargs(mesh_config: dict[str, object], *, source_root: Path) ->
         else mesh_config.get("hmin")
     )
     if hmin_value is not None:
-        kwargs.append(f"minimum_element_size={_py_number(hmin_value)}")
+        kwargs.append(f"minimum_element_size={format_compact_roundtrip(hmin_value)}")
 
     order_value = mesh_config.get("order")
     if isinstance(order_value, (int, float)):
@@ -761,7 +762,13 @@ def _render_mesh_operations(target_var: str, mesh_config: dict[str, object]) -> 
         operation = _normalize_mapping(raw_operation)
         kind = operation.get("kind")
         params = _normalize_mapping(operation.get("params"))
-        if kind == "optimize":
+        if kind in ("woodpile_shell", "refine_region"):
+            from fullmag.meshing._curved_operations import normalize_operation
+
+            canonical = normalize_operation(kind, params)
+            arguments = ", ".join(f"{key}={format_literal(value)}" for key, value in canonical.items())
+            lines.append(f"{target_var}.mesh.{kind}({arguments})")
+        elif kind == "optimize":
             method = params.get("method")
             iterations = int(params.get("iterations", 1)) if isinstance(params.get("iterations"), (int, float)) else 1  # type: ignore[arg-type]
             kwargs: list[str] = []
@@ -828,7 +835,7 @@ def _study_geometry_mesh_configs(
             items.append((name, mesh))
         return items
     return [
-        (magnet.name, _normalize_mapping(_export_geometry_mesh_entry(magnet.name, problem)))
+        (magnet.name, _normalize_mapping(_export_geometry_mesh_entry(magnet, problem)))
         for magnet in problem.magnets
     ] + [
         (geometry.geometry_name, _normalize_mapping(_export_geometry_mesh_entry(geometry.geometry_name, problem)))
@@ -971,7 +978,9 @@ def _render_study_mesh_workflow(
     if explicit_domain_mesh_call:
         lines.append(explicit_domain_mesh_call)
     elif global_build_requested:
-        lines.append(_mesh_build_call("study", global_mesh))
+        from fullmag.meshing._curved_operations import has_shell_profile
+
+        lines.append("study.build_mesh()" if has_shell_profile(workflow) else _mesh_build_call("study", global_mesh))
 
     persisted_mesh = overrides.get("fem_domain_mesh")
     if isinstance(persisted_mesh, Mapping):
@@ -1341,6 +1350,7 @@ def emit_mesh_workflow(
             )
         )
 
+    shell_build = False
     per_object = mesh.get("per_object")
     if isinstance(per_object, Mapping):
         for key, raw_cfg in per_object.items():
@@ -1351,6 +1361,10 @@ def emit_mesh_workflow(
             role = str(cfg.get("role") or object_roles_by_id.get(obj_id) or "magnet").strip().lower()
             target_var = str(cfg.get("var_name") or object_vars_by_id.get(obj_id) or _safe_identifier(obj_id))
             cfg = _explicit_object_settings(cfg)
+            if cfg.get("operations") and not _mesh_entry_requests_build(cfg):
+                from fullmag.meshing._curved_operations import has_shell_profile
+
+                shell_build = shell_build or has_shell_profile(cfg)
             item_meta = StatementMeta(
                 domain="mesh_workflow",
                 entity_id=obj_id,
@@ -1381,6 +1395,8 @@ def emit_mesh_workflow(
     domain_call = _render_domain_mesh_call(surface, global_mesh, source_root=source_root) if global_mesh else None
     if domain_call:
         body_stmts.append(_mesh_line_to_statement(domain_call, meta=meta))
+    elif shell_build and surface == "study" and not mesh.get("fem_domain_mesh") and global_mesh.get("build_requested", True):
+        body_stmts.append(CallStmt(callee="study.build_mesh", meta=meta))
     elif bool(global_mesh.get("build_requested", False)):
         body_stmts.append(_mesh_line_to_statement(_mesh_build_call(surface, global_mesh), meta=meta))
 

@@ -1259,6 +1259,17 @@ def build_geometry_assets_for_request(
     if explicit_object_sources and (fdm_only or discretization.fem is None):
         raise ValueError("explicit owner-bound MeshData source requires FEM configuration, not FDM-only")
 
+    # Imported assets and preview-only builds bypass the shared-domain executor.
+    # Do not silently drop authored region splits on any of those routes.
+    from fullmag.meshing._curved_workflow import has_curved_operations
+
+    if has_curved_operations(mesh_workflow) and (
+        fdm_only or discretization.fem is None or study_universe is None
+        or explicit_object_sources or _frozen_source_meshes or discretization.fem.mesh is not None
+        or (mesh_workflow or {}).get("domain_mesh_source")
+    ):
+        raise ValueError("woodpile_shell requires a generated shared FEM domain with air and no mesh source")
+
     # A physical IEC spacer needs one shared, certified FEM domain. Preserve
     # an explicitly authored universe and explicit mesh sources.
     implicit_iec_universe = False

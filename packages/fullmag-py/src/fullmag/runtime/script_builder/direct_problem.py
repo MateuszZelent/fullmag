@@ -2431,6 +2431,7 @@ def _apply_mesh_workflow(
     is_pure_fdm: bool = False,
 ) -> bool:
     """Apply filtered per-object ``GeometryMeshHandle`` configuration, size fields, and operations."""
+    from fullmag.meshing._curved_operations import CURVED_OPERATIONS, normalize_operation
     from .domains.mesh_workflow import _omit_scene_mesh_editor_defaults
 
     sanitized_wrapper: dict[str, object] = {
@@ -2447,6 +2448,12 @@ def _apply_mesh_workflow(
     has_local = any(isinstance(f, Mapping) and f.get("kind") == "LocalRule" for f in fields)
     if has_local and (is_pure_fdm or sanitized_mesh.get("cell_size") is not None):
         raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
+    if is_pure_fdm or sanitized_mesh.get("cell_size") is not None:
+        operations = sanitized_mesh.get("operations")
+        if isinstance(operations, list) and any(
+            isinstance(op, Mapping) and op.get("kind") in CURVED_OPERATIONS for op in operations
+        ):
+            raise ValueError("curved mesh operations require FEM and cannot use cell_size")
     # Handle FDM cell_size exclusively; world.py forbids combining cell_size with FEM controls.
     cell = _vec3(sanitized_mesh.get("cell_size"))
     if cell is not None:
@@ -2495,7 +2502,10 @@ def _apply_mesh_workflow(
                 continue
             kind = str(op.get("kind") or "").strip().lower()
             params = dict(op.get("params") or {}) if isinstance(op.get("params"), Mapping) else {}
-            if kind == "refine":
+            if kind in CURVED_OPERATIONS:
+                getattr(mesh_handle, kind)(**normalize_operation(kind, params))
+                applied = True
+            elif kind == "refine":
                 mesh_handle.refine(steps=int(params.get("steps", 1)))
                 applied = True
             elif kind == "smooth":
@@ -4721,6 +4731,7 @@ def materialize_loaded_problem(
     and every ``world._build_problem`` invariant.
     """
     import fullmag.world as world
+    from fullmag.meshing._curved_operations import has_shell_profile
     from fullmag.model.compute_resources import ComputeResources
     from fullmag.model.constraints import FrozenSpins
     from fullmag.model.energy import RotatedInterfacialDMI
@@ -4998,6 +5009,7 @@ def materialize_loaded_problem(
 
         handles_by_name: dict[str, Any] = {}
         handles_by_id: dict[str, Any] = {}
+        shell_build = False
         mechanics_handles_by_id: dict[str, Any] = {}
         base_alpha_by_id: dict[str, float] = {}
         initial_state_override = (
@@ -5167,6 +5179,8 @@ def materialize_loaded_problem(
                     has_pinned_domain_mesh=has_pinned_domain_mesh,
                     is_pure_fdm=is_pure_fdm,
                 )
+                if obj_mesh.get("mode") != "inherit" and has_shell_profile(obj_mesh):
+                    shell_build = not obj_mesh.get("build_requested")
             if not applied_mesh and isinstance(fdm_per_magnet, Mapping):
                 raw_grid = fdm_per_magnet.get(name) or fdm_per_magnet.get(object_id)
                 if isinstance(raw_grid, Mapping):
@@ -5338,6 +5352,12 @@ def materialize_loaded_problem(
             um_kwargs = _render_universe_mesh_kwargs(dict(universe), backend=backend)
             if um_kwargs:
                 study.universe.mesh(**um_kwargs)
+        # Older project schemas retain the shell profile on the object but
+        # omit the global build flag. Recreate the shared build after air sizing.
+        if shell_build and not has_pinned_domain_mesh and (
+            not isinstance(raw_mesh, Mapping) or raw_mesh.get("build_requested", True)
+        ):
+            study.build_mesh()
         automatic = builder.get("automatic_mesh")
         if isinstance(automatic, Mapping):
             selected, forced = _automatic_mesh_body_ids(automatic)
