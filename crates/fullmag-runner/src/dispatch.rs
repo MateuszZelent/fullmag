@@ -1640,6 +1640,91 @@ fn planned_fem_eigen_dispatch_resolution(
     })
 }
 
+/// CPU fallback of a FEM frequency response with `auto` in its plan, or `None`
+/// when the plan can stay on the GPU.
+///
+/// The planner writes `auto` when neither the script nor the launcher names a
+/// device. The environment can still ask for the GPU after that. The effective
+/// request decides (ADR 0021): a GPU request stops with the reason before the
+/// calculation, and only `auto` takes the CPU.
+fn auto_frequency_response_cpu_fallback(
+    problem: &ProblemIR,
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<Option<ResolvedFallback>, RunError> {
+    if response.requested_device != fullmag_ir::ExecutionDevice::Auto {
+        return Ok(None);
+    }
+    let Some(reason) =
+        crate::frequency_response::production_gpu_frequency_response_rejection_reason(response)
+    else {
+        return Ok(None);
+    };
+    let (policy, env_override) =
+        effective_fem_execution_policy(problem, &effective_fem_device_request(problem))?;
+    if !fem_policy_requires_gpu(&policy) {
+        return Ok(Some(runtime_fallback(
+            "fem_frequency_response_production_gpu",
+            "fem_frequency_response_production_cpu",
+            reason,
+            format!("Auto FEM frequency response fell back from GPU to CPU: {reason}"),
+        )));
+    }
+    // These are limits of the magnetic production solver. A plan with
+    // mechanics runs on the coupled solver, which checks its own limits.
+    if response.include_mechanics || response.mechanical_plan.is_some() {
+        return Ok(None);
+    }
+    Err(RunError {
+        message: format!(
+            "{}: FEM GPU execution was requested, but the production GPU frequency response cannot run this plan: {reason}; fallback=none",
+            explicit_fem_gpu_request_source(problem, env_override)
+        ),
+    })
+}
+
+/// Last step of the registry route and of the direct route of a FEM frequency
+/// response: the limits of the production GPU solver.
+pub(crate) fn apply_frequency_response_gpu_limits(
+    problem: &ProblemIR,
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+    mut resolved: DispatchEngineResolution,
+) -> Result<DispatchEngineResolution, RunError> {
+    if resolved.engine != DispatchEngine::Fem(FemEngine::NativeGpu) {
+        return Ok(resolved);
+    }
+    if let Some(fallback) = auto_frequency_response_cpu_fallback(problem, response)? {
+        resolved.engine = DispatchEngine::Fem(FemEngine::CpuNative);
+        resolved.resolved_device = "cpu".to_string();
+        resolved.runtime_family = None;
+        resolved.worker = None;
+        if resolved.fallback.is_none() {
+            resolved.fallback = Some(fallback);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Whether a FEM frequency response with `auto` in its plan runs on the GPU.
+///
+/// An effective GPU request returns the error of the resolver. An effective
+/// `auto` takes the CPU after any such error, and the CPU solver then reports
+/// a missing CPU backend itself.
+pub(crate) fn resolve_auto_frequency_response_use_gpu(
+    problem: &ProblemIR,
+    response: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<bool, RunError> {
+    if auto_frequency_response_cpu_fallback(problem, response)?.is_some() {
+        return Ok(false);
+    }
+    let (policy, _) =
+        effective_fem_execution_policy(problem, &effective_fem_device_request(problem))?;
+    match resolve_fem_engine_with_trail(problem) {
+        Ok(resolution) => Ok(resolution.engine == FemEngine::NativeGpu),
+        Err(error) if fem_policy_requires_gpu(&policy) => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Resolve the runtime against an already materialized execution plan.
 ///
 /// Script-mode orchestration has already paid for planning and must not
@@ -1723,35 +1808,14 @@ pub(crate) fn resolve_with_registry_for_plan(
                 }
             }
             BackendPlanIR::FemFrequencyResponse(response) => {
-                let mut resolved = resolve_fem_engine_with_registry(
+                let resolved = resolve_fem_engine_with_registry(
                     problem,
                     registry,
                     explicit_selection,
                     None,
                     false,
                 )?;
-                if response.requested_device == fullmag_ir::ExecutionDevice::Auto
-                    && matches!(resolved.engine, DispatchEngine::Fem(FemEngine::NativeGpu))
-                {
-                    if let Some(reason) = crate::frequency_response::production_gpu_frequency_response_rejection_reason(response) {
-                        resolved.engine = DispatchEngine::Fem(FemEngine::CpuNative);
-                        resolved.resolved_device = "cpu".to_string();
-                        resolved.runtime_family = None;
-                        resolved.worker = None;
-                        if resolved.fallback.is_none() {
-                            resolved.fallback = Some(crate::types::ResolvedFallback {
-                                occurred: true,
-                                original_engine: "fem_frequency_response_production_gpu".to_string(),
-                                fallback_engine: "fem_frequency_response_production_cpu".to_string(),
-                                reason: reason.to_string(),
-                                message: format!(
-                                    "Auto FEM frequency response fell back from GPU to CPU: {reason}"
-                                ),
-                            });
-                        }
-                    }
-                }
-                Ok(resolved)
+                apply_frequency_response_gpu_limits(problem, response, resolved)
             }
             BackendPlanIR::FemWaveguideOrbit(_) => {
                 resolve_fem_nonlinear_orbit_runtime(problem, Some(registry))
@@ -1864,26 +1928,8 @@ pub(crate) fn resolve_with_registry_for_plan(
                 resolve_fem_nonlinear_orbit_runtime(problem, None)
             }
             BackendPlanIR::FemFrequencyResponse(response) => {
-                let mut resolution = resolve_fem_engine_with_trail(problem)?;
-                if response.requested_device == fullmag_ir::ExecutionDevice::Auto
-                    && resolution.engine == FemEngine::NativeGpu
-                {
-                    if let Some(reason) = crate::frequency_response::production_gpu_frequency_response_rejection_reason(response) {
-                        resolution.engine = FemEngine::CpuNative;
-                        if resolution.fallback.is_none() {
-                            resolution.fallback = Some(crate::types::ResolvedFallback {
-                                occurred: true,
-                                original_engine: "fem_frequency_response_production_gpu".to_string(),
-                                fallback_engine: "fem_frequency_response_production_cpu".to_string(),
-                                reason: reason.to_string(),
-                                message: format!(
-                                    "Auto FEM frequency response fell back from GPU to CPU: {reason}"
-                                ),
-                            });
-                        }
-                    }
-                }
-                Ok(DispatchEngineResolution {
+                let resolution = resolve_fem_engine_with_trail(problem)?;
+                let resolved = DispatchEngineResolution {
                     engine: DispatchEngine::Fem(resolution.engine),
                     fallback: resolution.fallback,
                     runtime_family: None,
@@ -1895,7 +1941,8 @@ pub(crate) fn resolve_with_registry_for_plan(
                     },
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
-                })
+                };
+                apply_frequency_response_gpu_limits(problem, response, resolved)
             }
             BackendPlanIR::FdmEigen(fdm_eigen) => {
                 crate::fdm::spectral::validate_fdm_eigen_execution_support(fdm_eigen)?;
@@ -5048,6 +5095,7 @@ fn partition_cuda_field_schedules(
 #[cfg(test)]
 mod tests {
     use crate::fem::test_support::*;
+    use crate::solver_runtime::selection::FemSelectionEnvGuard;
     use crate::solvers::fdm::interactions::capabilities::unsupported_cpu_fdm_terms;
 
     use super::*;
@@ -7930,53 +7978,6 @@ mod tests {
         ExecutionMode::Extended,
         ExecutionMode::Hybrid,
     ];
-
-    /// Pins the FEM selection environment for one test and restores the
-    /// previous values when the test ends, also after a failed assertion.
-    struct FemSelectionEnvGuard {
-        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl FemSelectionEnvGuard {
-        /// Sets the listed variables and removes every other one.
-        fn pin(values: &[(&str, &str)]) -> Self {
-            let lock = env_lock().lock().expect("env mutex");
-            let previous: Vec<_> = [
-                "FULLMAG_FEM_EXECUTION",
-                "FULLMAG_FEM_ALL_IN_GPU",
-                "FULLMAG_FEM_GPU_MIN_NODES",
-            ]
-            .into_iter()
-            .map(|key| (key, std::env::var_os(key)))
-            .collect();
-            for (key, _) in &previous {
-                unsafe {
-                    match values.iter().find(|(name, _)| name == key) {
-                        Some((_, value)) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-            Self {
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for FemSelectionEnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in &self.previous {
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-    }
 
     /// A FEM problem with the device and the execution mode of a script.
     fn scripted_fem_problem(device: Option<&str>, mode: ExecutionMode) -> ProblemIR {

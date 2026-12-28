@@ -1051,6 +1051,56 @@ pub(crate) fn resolve_and_bind_problem_gpu(
 #[cfg(test)]
 pub(crate) static FEM_SELECTION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Pins the FEM selection environment for one test and restores the previous
+/// values when the test ends, also after a failed assertion.
+#[cfg(test)]
+pub(crate) struct FemSelectionEnvGuard {
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl FemSelectionEnvGuard {
+    /// Sets the listed variables and removes every other one.
+    pub(crate) fn pin(values: &[(&str, &str)]) -> Self {
+        let lock = FEM_SELECTION_ENV_LOCK.lock().expect("env mutex");
+        let previous: Vec<_> = [
+            "FULLMAG_FEM_EXECUTION",
+            "FULLMAG_FEM_ALL_IN_GPU",
+            "FULLMAG_FEM_GPU_MIN_NODES",
+        ]
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+        .collect();
+        for (key, _) in &previous {
+            unsafe {
+                match values.iter().find(|(name, _)| name == key) {
+                    Some((_, value)) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for FemSelectionEnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in &self.previous {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
