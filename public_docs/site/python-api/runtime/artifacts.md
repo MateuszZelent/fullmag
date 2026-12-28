@@ -46,8 +46,13 @@ the mesh in the store attributes `Nx Ny Nz`, `dx dy dz` and `Tx Ty Tz`, or a ful
 `fields/<quantity>.zarr` stored as $[\text{sample}, \text{component}, \text{cell}]$. The path may be
 the store or the array itself; `dataset=` names the array when the store holds several. Grids are
 flattened with x fastest, then y, then z, which is the OVF order and the FDM cell order, and
-`sample=` selects the frame (the last one by default). The stage-autosave arrays under `stages/` in
-a run's Zarr output are rejected, because they record neither their component order nor their grid.
+`sample=` selects the frame (the last one by default).
+
+For a Zarr run with several autosave targets, `m.loadfile("run.zarr")` uses the final
+stage's `artifacts/frames.json` to find the saved `m` array. Within a single target, it
+uses the largest numeric stage index that saved `m`. Use `dataset=` to choose another
+array or resolve an ambiguous stage order. Then `sample=` selects a frame in that array.
+Older stage arrays without `storage_layout` or `component_count` cannot be decoded.
 
 (python-api-runtime-artifacts-python-api)=
 ## Python API
@@ -162,13 +167,15 @@ Anchors: `packages/fullmag-py/src/fullmag/runtime/simulation.py` (`class Result`
 `packages/fullmag-py/src/fullmag/init/state_io.py` (`class FieldState`, `load_magnetization`,
 `save_magnetization`, `save_magnetization_from_f64le_stream`, `load_field_state`, `save_field_state`,
 `infer_magnetization_state_format`), `packages/fullmag-py/src/fullmag/init/zarr_layouts.py`
-(`read_structured_zarr_state`), and `packages/fullmag-py/src/fullmag/model/output_storage.py`
+(`read_structured_zarr_state`, `newest_stage_array`), and `packages/fullmag-py/src/fullmag/model/output_storage.py`
 (`class OutputStorage`).
 
 (python-api-runtime-artifacts-validation)=
 ## Validation
 State round-trip across `json`, `zarr`, `h5`, `ovf`, `npz`, and `npy`, `sample` indexing, and
 `OutputStorage` policy validation are covered by read/write and API contract tests.
+`test_zarr_state_layouts.py` checks separate autosave targets, a shared target, missing
+or invalid frame indices, ZIP archives and explicit array and frame selection.
 
 (python-api-runtime-artifacts-limitations)=
 ## Limitations
@@ -197,6 +204,7 @@ Frontend source owner: `apps/control-room/src/modules/inspector/panels/RuntimeEx
 ## Source-code index
 | Claim | Path | Stable symbol | Responsibility | Evidence |
 |---|---|---|---|---|
+| Last saved magnetization | [`packages/fullmag-py/src/fullmag/init/zarr_layouts.py`](https://github.com/MateuszZelent/fullmag/blob/25f87f214b022286f0e86e50ca6124b55725e744/packages/fullmag-py/src/fullmag/init/zarr_layouts.py#L366) | [`newest_stage_array`](https://github.com/MateuszZelent/fullmag/blob/25f87f214b022286f0e86e50ca6124b55725e744/packages/fullmag-py/src/fullmag/init/zarr_layouts.py#L366) | Select the stage before selecting its frame | `test_whole_run_uses_the_final_stage_frame_index` |
 | Artifact access and state persistence entrypoint | [`packages/fullmag-py/src/fullmag/runtime/simulation.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/runtime/simulation.py#L77) | [`class Result`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/runtime/simulation.py#L77) | Runtime artifact access and `Result.save_state` | Ownership and API contract tests |
 | Magnetization state I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/init/state_io.py#L106) | [`save_magnetization`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/init/state_io.py#L106), `load_magnetization`, `infer_magnetization_state_format` | JSON/Zarr/HDF5/OVF/NPZ/NPY magnetization round-trip | Read/write tests |
 | General field state container and I/O | [`packages/fullmag-py/src/fullmag/init/state_io.py`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/init/state_io.py#L22) | [`class FieldState`](https://github.com/MateuszZelent/fullmag/blob/752450f8d259ab97c76c36fe666d5474b02abe9a/packages/fullmag-py/src/fullmag/init/state_io.py#L22), `load_field_state`, `save_field_state` | Multi-format field-state container and metadata | Read/write tests |
