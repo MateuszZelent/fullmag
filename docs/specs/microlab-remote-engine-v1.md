@@ -131,7 +131,9 @@ metody zależy od renderera sceny, solvera oraz kwalifikacji obrazu.
 Pliki siatki FEM zapisz obok modelu lub w jego podkatalogu. Fullmag kopiuje
 je przed wysłaniem i sprawdza SHA-256 przy wznowieniu. Obsługiwane formaty
 to .fullmag-mesh, .mesh.json, .npz, .msh i .mphtxt. Dwa ostatnie wymagają
-sąsiedniego pliku z przyrostkiem .fullmag.json. Łączny limit wynosi 32 pliki
+sąsiedniego pliku z przyrostkiem .fullmag.json. Geometria importowana może
+też zawierać powierzchnię .stl. Jeżeli projekt zapisał skrót powierzchni,
+Fullmag sprawdza go przed wysłaniem. Łączny limit wynosi 32 pliki
 i 128 MiB. Poprzedni stan magnetyzacji ma oddzielny limit 128 MiB.
 Runner nie przyjmuje kodu użytkownika, dowolnych ścieżek, zmiany urządzenia
 w trakcie badania ani dyrektyw zapisu, odczytu stanu i eksportu.

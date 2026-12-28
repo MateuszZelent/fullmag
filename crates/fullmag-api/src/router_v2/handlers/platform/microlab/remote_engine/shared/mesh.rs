@@ -77,6 +77,12 @@ pub(in super::super) struct MeshCapture {
     size: u64,
 }
 
+enum Source<'a> {
+    Volume,
+    PinnedDomain(&'a str),
+    ImportedGeometry(Option<&'a str>),
+}
+
 impl MeshCapture {
     fn add(&mut self, root: &Path, relative: &str, name: String) -> Result<(), ApiError> {
         if self.descriptors.len() >= MAX_FILES {
@@ -97,7 +103,12 @@ impl MeshCapture {
         Ok(())
     }
 
-    fn bind(&mut self, root: &Path, slot: &mut Value, pin: Option<&str>) -> Result<(), ApiError> {
+    fn bind(
+        &mut self,
+        root: &Path,
+        slot: &mut Value,
+        source_kind: Source<'_>,
+    ) -> Result<(), ApiError> {
         let source = slot
             .as_str()
             .ok_or_else(|| invalid("Expected a mesh source."))?;
@@ -114,18 +125,25 @@ impl MeshCapture {
         {
             return Err(invalid("Invalid FEM mesh asset path."));
         }
+        let lower = relative.to_ascii_lowercase();
+        if lower.ends_with(".stl") && !matches!(source_kind, Source::ImportedGeometry(_)) {
+            return Err(invalid("An STL surface can only supply imported geometry."));
+        }
         let index = if let Some(&i) = self.known.get(Path::new(relative)) {
             i
         } else {
-            let suffix = ["fullmag-mesh", "mesh.json", "msh", "mphtxt", "npz"]
+            let suffix = ["fullmag-mesh", "mesh.json", "msh", "mphtxt", "npz", "stl"]
                 .into_iter()
-                .find(|s| relative.ends_with(&format!(".{s}")))
+                .find(|s| lower.ends_with(&format!(".{s}")))
                 .ok_or_else(|| {
                     invalid("Use a .fullmag-mesh, .mesh.json, .npz, .msh or .mphtxt mesh.")
                 })?;
             let i = self.descriptors.len();
             let name = format!("mesh-{i}.{suffix}");
             self.add(root, relative, name.clone())?;
+            if suffix == "stl" {
+                fullmag_authoring::parse_stl_surface(&self.data[i]).map_err(invalid)?;
+            }
             if matches!(suffix, "msh" | "mphtxt") {
                 // Both importers require the hash-bound unit and marker map.
                 self.add(
@@ -138,9 +156,16 @@ impl MeshCapture {
             i
         };
         let mesh = &self.descriptors[index];
-        if pin.is_some_and(|sha| sha != mesh.sha256 || !mesh.name.ends_with(".fullmag-mesh")) {
+        let valid = match source_kind {
+            Source::PinnedDomain(sha) => sha == mesh.sha256 && mesh.name.ends_with(".fullmag-mesh"),
+            Source::ImportedGeometry(Some(sha)) => {
+                sha == mesh.sha256 && mesh.name.ends_with(".stl")
+            }
+            _ => true,
+        };
+        if !valid {
             return Err(invalid(
-                "The FEM domain mesh does not match the saved SHA-256 reference.",
+                "The FEM input does not match the saved SHA-256 reference.",
             ));
         }
         *slot = json!(mesh.name);
@@ -160,14 +185,14 @@ impl MeshCapture {
                 .filter(|s| frozen::digest(s))
                 .ok_or_else(|| invalid("Missing FEM mesh digest."))?
                 .to_owned();
-            self.bind(root, &mut pinned["source"], Some(&pin))?;
+            self.bind(root, &mut pinned["source"], Source::PinnedDomain(&pin))?;
         }
         if let Some(shared) = study
             .get_mut("shared_domain_mesh_source")
             .filter(|p| !p.is_null())
         {
             if shared["kind"] == "explicit" {
-                self.bind(root, &mut shared["source"], None)?;
+                self.bind(root, &mut shared["source"], Source::Volume)?;
             } else if *shared != json!({"kind":"generated"}) {
                 return Err(invalid("Invalid shared-domain mesh source."));
             }
@@ -178,19 +203,37 @@ impl MeshCapture {
                 .and_then(|v| v.get_mut("domain_mesh_source"))
                 .filter(|p| !p.is_null())
             {
-                self.bind(root, source, None)?;
+                self.bind(root, source, Source::Volume)?;
             }
         }
         if let Some(objects) = scene.get_mut("objects").and_then(Value::as_array_mut) {
             for object in objects {
                 if object["geometry"]["geometry_kind"] == "ImportedGeometry" {
                     let geometry = &mut object["geometry"];
-                    if !geometry["source_asset"].is_null() {
-                        return Err(invalid(
-                            "Use a supported FEM mesh file for imported geometry.",
-                        ));
+                    // The project's archive path has no meaning in /work. Replace
+                    // the validated reference with an equally pinned runner input.
+                    let asset = geometry
+                        .as_object_mut()
+                        .and_then(|v| v.remove("source_asset"))
+                        .filter(|value| !value.is_null())
+                        .map(
+                            serde_json::from_value::<
+                                fullmag_authoring::SceneImportedGeometryAssetRef,
+                            >,
+                        )
+                        .transpose()
+                        .map_err(|_| invalid("Invalid STL asset identity."))?;
+                    if let Some(reference) = &asset {
+                        reference.validate().map_err(invalid)?;
                     }
-                    self.bind(root, &mut geometry["geometry_params"]["source"], None)?;
+                    let pin = asset
+                        .as_ref()
+                        .map(|reference| reference.content_sha256.as_str());
+                    self.bind(
+                        root,
+                        &mut geometry["geometry_params"]["source"],
+                        Source::ImportedGeometry(pin),
+                    )?;
                 }
                 for key in ["object_mesh", "mesh_override"] {
                     if let Some(source) = object
@@ -198,7 +241,7 @@ impl MeshCapture {
                         .and_then(|v| v.get_mut("source"))
                         .filter(|p| !p.is_null())
                     {
-                        self.bind(root, source, None)?;
+                        self.bind(root, source, Source::Volume)?;
                     }
                 }
             }
@@ -279,6 +322,32 @@ mod tests {
         let mut altered = segment;
         altered.meshes[0].sha256 = "f".repeat(64);
         assert_ne!(altered.digest(), hash);
+    }
+
+    #[test]
+    fn imported_stl_is_bound_to_the_project_digest_and_has_no_archive_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = b"solid body\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid body\n";
+        fs::write(temp.path().join("body.stl"), data).unwrap();
+        let mut input = scene("body.stl");
+        assert!(MeshCapture::default()
+            .freeze(temp.path(), input.clone(), "modes")
+            .is_err());
+        input["objects"][0] = json!({"geometry":{
+            "geometry_kind":"ImportedGeometry", "geometry_params":{"source":"body.stl"},
+            "source_asset":{"asset_id":"body", "content_sha256":sha256_hex(data), "archive_path":"project/assets/body.stl"}
+        }});
+        let (segment, _) = MeshCapture::default()
+            .freeze(temp.path(), input.clone(), "modes")
+            .unwrap();
+        let geometry = &segment.scene["objects"][0]["geometry"];
+        assert!(geometry.get("source_asset").is_none());
+        assert_eq!(geometry["geometry_params"]["source"], "mesh-0.stl");
+        assert_eq!(segment.meshes[0].sha256, sha256_hex(data));
+        input["objects"][0]["geometry"]["source_asset"]["content_sha256"] = json!("f".repeat(64));
+        assert!(MeshCapture::default()
+            .freeze(temp.path(), input, "modes")
+            .is_err());
     }
 
     #[test]
