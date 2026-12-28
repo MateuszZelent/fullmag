@@ -175,6 +175,39 @@ class TestCorrection(unittest.TestCase):
         self.assertEqual(report["correction_max_m"], 0.)
         np.testing.assert_array_equal(points[skin], candidate[skin])
 
+    def test_correction_scopes_blas_threads_for_numpy_and_scipy_even_on_error(self):
+        from unittest.mock import patch
+        import scipy.optimize
+        from threadpoolctl import threadpool_info, threadpool_limits
+        from fullmag.meshing import _shell_correction as correction
+
+        def blas_threads():
+            return {lib["filepath"]: lib["num_threads"] for lib in threadpool_info()
+                    if lib["user_api"] == "blas"}
+
+        candidate = self.straight.copy()
+        candidate[0, 0] = 80.
+        corner = correction._corner_step
+        observations = []
+
+        def observe(*args):
+            observations.append(blas_threads())
+            return corner(*args)
+
+        with threadpool_limits(limits=2, user_api="blas"):
+            outer = blas_threads()
+            with patch.object(correction, "_corner_step", side_effect=observe):
+                _, report = self.correct(candidate, 5., fixed=range(1, 6))
+                self.assertEqual(blas_threads(), outer)
+                with self.assertRaisesRegex(ValueError, "interface_tolerance"):
+                    self.correct(candidate, 4., fixed=range(1, 6))
+                self.assertEqual(blas_threads(), outer)
+        self.assertTrue(observations)
+        self.assertTrue(all(n == 1 for libs in observations for n in libs.values()))
+        self.assertEqual(report["correction_blas_threads"], 1)
+        self.assertEqual(report["numpy_version"], np.__version__)
+        self.assertEqual(report["scipy_version"], scipy.__version__)
+
     def test_inverted_corner_is_repaired_within_budget_or_rejected(self):
         candidate = self.straight.copy()
         candidate[0, 0] = 80.

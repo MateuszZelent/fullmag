@@ -2439,6 +2439,15 @@ Zakres próby to FEM CPU, jeden obiekt i ręcznie zdefiniowana domena
 prostopadłościenna. Próba nie kwalifikuje solvera FEM GPU. Oba warianty
 FDM mają siatkę regularną i nie stosują tego podziału.
 
+Korektę węzłów P2 wykonujemy z jednym wątkiem BLAS na czas całej
+optymalizacji. Kolejność redukcji wpływa na kierunek i zakończenie
+iteracji L-BFGS-B, a przez to na położenie punktów kontrolnych.
+Limit obowiązuje w procesie budującym siatkę i jest przywracany także
+po błędzie. Nie zmienia liczby wątków solvera. Porównanie Build i Solve
+obejmuje wszystkie współrzędne punktów kwadratowych. Raport zapisuje
+wersje Gmsh, NumPy i SciPy. Dla innych wersji bibliotek należy sprawdzić
+ponownie geometrię, nawet jeśli zgadza się topologia.
+
 Testy muszą objąć interfejs z powietrzem, odtworzenie mapy rodzica,
 objętość, jakość, wyczerpanie budżetu, eksport i ponowne wykonanie.
 Dla przykładu Ni-28 oceniamy też spójność niklu, 56 końców, odchylenie

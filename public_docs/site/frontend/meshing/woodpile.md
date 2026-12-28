@@ -349,6 +349,12 @@ Jacobian determinant. A request exceeding the available splits fails.
 Keep this script profile separate from **Mesh → Edge**, other size rules
 and imported meshes. It has no separate Inspector controls.
 
+Install the `meshing` extra when using the Python package. During P2
+correction Fullmag limits BLAS to one thread and restores the previous
+settings on exit. This keeps changes in solver parallelism from changing
+the geometry. Use the same library versions for repeat builds. Compare
+the curved coordinates as well as the vertices after a library upgrade.
+
 Use the same excitation, frequency, phase reference and spatial samples
 at every level. The study uses quadratic geometry and the CPU Lagrange
 P2 formulation with consistent mass. These splits preserve the curved

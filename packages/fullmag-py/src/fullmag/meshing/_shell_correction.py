@@ -193,6 +193,26 @@ def correct_edges_nm(
     candidate: NDArray, skin: NDArray, fixed: NDArray, *, tolerance_nm: float,
 ) -> tuple[NDArray, dict[str, object]]:
     """Accept only a globally regular candidate within the total CAD displacement budget."""
+    # Load both BLAS providers before asking threadpoolctl to enumerate them.
+    # A different dot-product reduction order changes the L-BFGS-B trajectory
+    # and thus the P2 coordinates even with the same OCC vertices and cells.
+    import scipy.optimize
+    from threadpoolctl import threadpool_limits
+
+    with threadpool_limits(limits=1, user_api="blas"):
+        points, report = _correct_serial(
+            vertices, cells, edge_ids, midpoints, candidate, skin, fixed, tolerance_nm,
+        )
+    report.update(
+        correction_blas_threads=1, numpy_version=np.__version__, scipy_version=scipy.__version__,
+    )
+    return points, report
+
+
+def _correct_serial(
+    vertices: NDArray, cells: NDArray, edge_ids: NDArray, midpoints: NDArray,
+    candidate: NDArray, skin: NDArray, fixed: NDArray, tolerance_nm: float,
+) -> tuple[NDArray, dict[str, object]]:
     if not np.isfinite(tolerance_nm) or tolerance_nm < 0:
         raise ValueError("Expected a finite nonnegative interface_tolerance")
     if np.any(skin & fixed):

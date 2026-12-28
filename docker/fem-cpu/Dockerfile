@@ -354,4 +354,7 @@ RUN set -eu; \
 WORKDIR /workspace
 RUN git config --global --add safe.directory /workspace
 
+# Scope BLAS reductions to a single thread during curved P2 mesh correction.
+RUN pip3 install --no-cache-dir threadpoolctl==3.6.0
+
 CMD ["sleep", "infinity"]
