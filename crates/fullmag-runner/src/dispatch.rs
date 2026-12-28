@@ -4887,6 +4887,9 @@ fn execute_native_fem(
     )?;
     if let Some(observation) = observation {
         executed.auxiliary_artifacts.push(observation);
+        executed.auxiliary_artifacts.push(crate::static_field_probe::mesh_artifact(
+            plan, fem_mesh_generation_id.unwrap_or_else(|| crate::types::fem_plan_mesh_generation_id(plan)),
+        )?);
     }
     if let Some(capture) = thermal_spectrum.filter(|_| executed.result.status == crate::types::RunStatus::Completed) {
         executed.auxiliary_artifacts.push(capture.artifact()?);
@@ -5903,6 +5906,20 @@ mod tests {
             ),
         );
         problem
+    }
+
+    #[test]
+    fn static_probe_mesh_artifact_preserves_resolved_topology_and_generation() {
+        let plan = tiny_fem_plan();
+        let generation = crate::types::fem_plan_mesh_generation_id(&plan);
+        let artifact = crate::static_field_probe::mesh_artifact(&plan, generation.clone()).unwrap();
+        assert_eq!(artifact.relative_path, "mesh/fem_mesh.json");
+        let mesh: crate::types::FemMeshPayload = serde_json::from_slice(&artifact.bytes).unwrap();
+        assert_eq!(mesh.generation_id.as_deref(), Some(generation.as_str()));
+        assert_eq!(mesh.nodes, plan.mesh.nodes);
+        assert_eq!(serde_json::to_value(&mesh.cells).unwrap(), serde_json::to_value(&plan.mesh.cells).unwrap());
+        assert_eq!(serde_json::to_value(&mesh.facets).unwrap(), serde_json::to_value(&plan.mesh.facets).unwrap());
+        assert_eq!(mesh.element_markers, crate::types::FemMeshPayload::from(&plan).element_markers);
     }
 
     pub(crate) fn tiny_fem_plan() -> FemPlanIR {
