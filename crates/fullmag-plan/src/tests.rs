@@ -10768,7 +10768,7 @@ fn fem_demag_interval_is_refused_on_a_requested_gpu_and_kept_elsewhere() {
         if let Some(device) = launcher {
             metadata.insert(
                 "runtime_device_override".into(),
-                serde_json::json!({"device": device}),
+                serde_json::json!({"device": device, "source": "managed_launcher"}),
             );
         }
         let StudyIR::TimeEvolution {
