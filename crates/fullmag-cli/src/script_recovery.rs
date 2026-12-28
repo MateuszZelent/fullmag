@@ -403,6 +403,10 @@ impl ScriptRecovery {
         let execution = fullmag_session::canonical_json_sha256(&serde_json::to_value((
             plan,
             problem.study.sampling(),
+            // The IR intentionally skips the runtime thermal stream in JSON.
+            fem.thermal_seed_config
+                .as_ref()
+                .map(|seed| (seed.resolved_seed(), seed.interval_offset())),
             until.to_bits(),
             stage,
             self.relaxation_digest()?,

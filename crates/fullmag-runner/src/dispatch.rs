@@ -4381,7 +4381,12 @@ fn execute_native_fem(
                 || writer.requests_vortex_core()
                 || writer.thermal_spectrum_request.is_some()
         });
-        if !crate::fem::relax::supports_step_recovery(plan, outputs)
+        let eligible = if recovery.script_outputs() {
+            crate::fem::relax::supports_script_recovery(plan, outputs)
+        } else {
+            crate::fem::relax::supports_step_recovery(plan, outputs)
+        };
+        if !eligible
             || unsupported_recovery_artifacts
             || vortex_terminal_override.is_some()
             || crate::fdm::multilayer::outputs_request_vortex_core(outputs)

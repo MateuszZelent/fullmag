@@ -563,8 +563,94 @@ void qualify_relax_checkpoint(
     fullmag_fem_backend_destroy(baseline);
 }
 
+void qualify_time_checkpoint(bool adaptive)
+{
+    const double dt = adaptive ? 1.0e-12 : 1.0e-14;
+    const auto initial = uniform_magnetization(0.6, 0.0, 0.8);
+    auto plan = base_plan(initial, 0.1,
+        adaptive ? FULLMAG_FEM_INTEGRATOR_RK23_BS : FULLMAG_FEM_INTEGRATOR_HEUN, dt);
+    fullmag_fem_adaptive_config_v2 policy{};
+    policy.abi_version = FULLMAG_FEM_ADAPTIVE_CONFIG_V2_ABI_VERSION;
+    policy.struct_size = sizeof(policy);
+    policy.base.atol = 1.0e-7;
+    policy.base.dt_initial = dt;
+    policy.base.dt_min = 1.0e-16;
+    policy.base.dt_max = 2.0e-12;
+    policy.base.safety = 0.9;
+    policy.base.growth_limit = 2.0;
+    policy.base.shrink_limit = 0.2;
+    policy.base.max_reject = 50;
+    if (!adaptive) {
+        plan.temperature = 300.0;
+        plan.thermal_seed = 1234567;
+    }
+    const auto create = [&](bool changed) {
+        auto p = plan;
+        auto settings = policy;
+        if (changed) {
+            settings.base.safety = 0.8;
+            p.thermal_seed += 1;
+        }
+        auto *backend = adaptive ? fullmag_fem_backend_create_v2(&p, &settings)
+                                 : fullmag_fem_backend_create(&p);
+        require(backend != nullptr, "create time checkpoint backend");
+        require_requested_execution_lane(backend);
+        if (!adaptive) {
+            require(fullmag_fem_backend_set_thermal_interval_offset_v1(backend, 13) == FULLMAG_FEM_OK,
+                "initialize the Brown interval offset");
+        }
+        return backend;
+    };
+    auto *baseline = create(false);
+    fullmag_fem_step_stats checkpoint{};
+    double next = dt;
+    for (unsigned i = 0; i < 4; ++i) {
+        require(fullmag_fem_backend_step(baseline, next, &checkpoint) == FULLMAG_FEM_OK,
+            std::string("advance the reference: ") + last_error(baseline));
+        next = adaptive ? checkpoint.dt_suggested : dt;
+    }
+    const auto m = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "accepted time state");
+    const auto control = export_control(baseline, checkpoint);
+    const auto restore = [&](fullmag_fem_backend *backend, const std::vector<uint8_t> &bytes) {
+        return fullmag_fem_backend_restore_accepted_state_v2(backend, m.data(), m.size(),
+            checkpoint.step, checkpoint.time_seconds, 0.0, bytes.data(), bytes.size());
+    };
+    auto *mismatch = create(true);
+    require(restore(mismatch, control) == FULLMAG_FEM_ERR_INVALID,
+        "a different thermal seed or PI controller must refuse the checkpoint");
+    fullmag_fem_backend_destroy(mismatch);
+
+    auto *resumed = create(false);
+    auto damaged = control;
+    damaged.back() ^= 1;
+    require(fullmag_fem_backend_restore_accepted_state_v1(resumed, m.data(), m.size(),
+        checkpoint.step, checkpoint.time_seconds, 0.0) == FULLMAG_FEM_ERR_INVALID,
+        "the field alone cannot restore this time stage");
+    require(restore(resumed, damaged) == FULLMAG_FEM_ERR_INVALID, "reject a damaged controller");
+    require(restore(resumed, control) == FULLMAG_FEM_OK, "restore a valid time checkpoint");
+    require(export_control(resumed, checkpoint) == control, "restore the complete controller");
+    for (unsigned i = 0; i < 4; ++i) {
+        fullmag_fem_step_stats expected{}, actual{};
+        require(fullmag_fem_backend_step(baseline, next, &expected) == FULLMAG_FEM_OK &&
+            fullmag_fem_backend_step(resumed, next, &actual) == FULLMAG_FEM_OK, "advance both trajectories");
+        require(expected.step == actual.step && expected.time_seconds == actual.time_seconds &&
+            expected.dt_seconds == actual.dt_seconds && expected.dt_suggested == actual.dt_suggested,
+            "preserve accepted intervals and the next proposal");
+        next = adaptive ? expected.dt_suggested : dt;
+        const auto a = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "reference M");
+        const auto b = copy_field(resumed, FULLMAG_FEM_OBSERVABLE_M, "resumed M");
+        for (size_t j = 0; j < a.size(); ++j) {
+            require(std::abs(a[j] - b[j]) <= 2.0e-12, "resumed time state differs");
+        }
+    }
+    fullmag_fem_backend_destroy(resumed);
+    fullmag_fem_backend_destroy(baseline);
+}
+
 void qualify_accepted_control()
 {
+    qualify_time_checkpoint(false);
+    qualify_time_checkpoint(true);
     fullmag_fem_relax_stop stop{};
     stop.has_max_steps = 1;
     stop.max_steps = 10;

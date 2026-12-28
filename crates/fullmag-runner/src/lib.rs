@@ -6958,7 +6958,11 @@ fn run_planned_problem_with_live_preview_artifact_context(
                 None
             };
             #[cfg(feature = "fem-native")]
-            let eligible = fem::relax::supports_step_recovery(fem, &runtime_outputs);
+            let eligible = if recovery.as_ref().is_some_and(|r| r.script_outputs()) {
+                fem::relax::supports_script_recovery(fem, &runtime_outputs)
+            } else {
+                fem::relax::supports_step_recovery(fem, &runtime_outputs)
+            };
             #[cfg(not(feature = "fem-native"))]
             let eligible = false;
             let artifact_writer = writer_for_lane(
@@ -7383,7 +7387,7 @@ pub fn validate_script_recovery_plan(
     if let BackendPlanIR::Fem(fem) = &plan.backend_plan {
         let outputs = runtime_outputs_with_table_autosave(problem, plan);
         script_recovery::check_outputs(problem, &outputs)?;
-        if fem::relax::supports_step_recovery(fem, &outputs) {
+        if fem::relax::supports_script_recovery(fem, &outputs) {
             return Ok(());
         }
     }

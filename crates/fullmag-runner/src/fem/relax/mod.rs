@@ -46,7 +46,52 @@ use super::engine::FemEngineKind;
 /// relaxation also restores its native energy history and stop controller.
 /// Stateful interactions and other integrator histories require their own restore contract.
 pub(crate) fn supports_step_recovery(plan: &FemPlanIR, outputs: &[OutputIR]) -> bool {
-    let supported_integrator = matches!(plan.integrator, Some(IntegratorChoice::Heun | IntegratorChoice::Rk4));
+    supports_recovery(plan, outputs, false)
+}
+
+pub(crate) fn supports_script_recovery(plan: &FemPlanIR, outputs: &[OutputIR]) -> bool {
+    plan.relaxation.is_none() && supports_recovery(plan, outputs, true)
+}
+
+fn supports_recovery(plan: &FemPlanIR, outputs: &[OutputIR], script: bool) -> bool {
+    let fixed = matches!(
+        plan.integrator,
+        Some(IntegratorChoice::Heun | IntegratorChoice::Rk4)
+    ) && plan
+        .fixed_timestep
+        .is_some_and(|dt| dt.is_finite() && dt > 0.0)
+        && plan.adaptive_timestep.is_none();
+    let adaptive = script
+        && plan.integrator == Some(IntegratorChoice::Rk23)
+        && plan.fixed_timestep.is_none()
+        && plan.adaptive_timestep.as_ref().is_some_and(|policy| {
+            policy.dt_min.is_finite()
+                && policy.dt_min > 0.0
+                && policy
+                    .dt_max
+                    .is_some_and(|max| max.is_finite() && max >= policy.dt_min)
+        });
+    let demag = if plan.enable_demag {
+        script
+            && matches!(
+                plan.demag_realization,
+                Some(
+                    fullmag_ir::ResolvedFemDemagIR::PoissonRobin
+                        | fullmag_ir::ResolvedFemDemagIR::PoissonDirichlet
+                )
+            )
+    } else {
+        plan.demag_realization.is_none()
+    };
+    let temperature = plan.temperature.unwrap_or(0.0);
+    let thermal = (temperature == 0.0 && plan.thermal_seed_config.is_none())
+        || (script
+            && fixed
+            && temperature.is_finite()
+            && temperature > 0.0
+            && plan.thermal_seed_config.as_ref().is_some_and(|config| {
+                config.policy == fullmag_ir::SeedPolicy::Fixed && !config.has_invalid_fixed_seed()
+            }));
     let supported_relaxation = plan.relaxation.as_ref().is_none_or(|control| {
         control.algorithm == RelaxationAlgorithmIR::LlgOverdamped
             && control.stop.torque_tolerance_apm.is_none()
@@ -77,25 +122,20 @@ pub(crate) fn supports_step_recovery(plan: &FemPlanIR, outputs: &[OutputIR]) -> 
     });
 
     plan.precision == fullmag_ir::ExecutionPrecision::Double
-        && supported_integrator
-        && plan
-            .fixed_timestep
-            .is_some_and(|dt| dt.is_finite() && dt > 0.0)
-        && plan.adaptive_timestep.is_none()
+        && (fixed || adaptive)
         && supported_relaxation
-        && !plan.enable_demag
-        && plan.demag_realization.is_none()
+        && demag
         && plan.field_refresh.is_none()
-        && plan.temperature.unwrap_or(0.0) == 0.0
-        && plan.thermal_seed_config.is_none()
+        && thermal
         && plan.frozen_spins.is_none()
         && plan.mesh.periodic_node_pairs.is_empty()
         && plan.mesh.periodic_boundary_pairs.is_empty()
         && plan.antenna_zeeman_masks.is_empty()
-        && plan.field_drives.is_empty()
         && plan.solved_antenna_drive_bases.is_empty()
-        && plan.mask_field_term_bases.is_empty()
-        && plan.field_drive_geometry_masks.is_empty()
+        && (script
+            || (plan.field_drives.is_empty()
+                && plan.mask_field_term_bases.is_empty()
+                && plan.field_drive_geometry_masks.is_empty()))
         && plan.current_modules.is_empty()
         && plan.charge_transport_plans.is_empty()
         && plan.spin_transport_plans.is_empty()
@@ -131,7 +171,7 @@ pub(crate) fn supports_step_recovery(plan: &FemPlanIR, outputs: &[OutputIR]) -> 
 
 #[cfg(test)]
 mod step_recovery_tests {
-    use super::supports_step_recovery;
+    use super::{supports_script_recovery, supports_step_recovery};
     use fullmag_ir::{
         ExecutionPrecision, FemPlanIR, IntegratorChoice, OutputIR, RelaxStopIR,
         RelaxationAlgorithmIR, RelaxationControlIR,
@@ -199,6 +239,50 @@ mod step_recovery_tests {
         let mut dynamic_field = fixed_llg_plan();
         dynamic_field.oersted_time_dep_freq = 1.0e9;
         assert!(!supports_step_recovery(&dynamic_field, &[]));
+    }
+
+    #[test]
+    fn script_recovers_only_supported_time_policies_and_preserves_the_worker_gate() {
+        let mut plan = fixed_llg_plan();
+        assert!(!supports_script_recovery(&plan, &[]));
+        plan.relaxation = None;
+        plan.enable_demag = true;
+        plan.demag_realization = Some(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+        assert!(supports_script_recovery(&plan, &[]));
+        assert!(!supports_step_recovery(&plan, &[]));
+        plan.field_refresh = Some(fullmag_ir::FieldRefreshPolicyIR {
+            demag_interval_s: Some(1e-12),
+        });
+        assert!(!supports_script_recovery(&plan, &[]));
+        plan.field_refresh = None;
+        plan.temperature = Some(300.0);
+        assert!(!supports_script_recovery(&plan, &[]));
+        plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed,
+            seed: Some(17),
+            runtime_stream: None,
+        });
+        assert!(supports_script_recovery(&plan, &[]));
+        plan.thermal_seed_config.as_mut().unwrap().seed = Some(0);
+        assert!(!supports_script_recovery(&plan, &[]));
+        plan.thermal_seed_config.as_mut().unwrap().seed = Some(17);
+        plan.integrator = Some(IntegratorChoice::Rk23);
+        plan.fixed_timestep = None;
+        plan.adaptive_timestep = Some(
+            serde_json::from_value(serde_json::json!({
+                "tolerance_mode": "max_error", "atol": 1e-6, "rtol": 0.0,
+                "dt_min": 1e-16, "dt_max": 5e-12, "dt_initial": 1e-13,
+                "safety": 0.9, "growth_limit": 2.0, "shrink_limit": 0.2
+            }))
+            .unwrap(),
+        );
+        assert!(!supports_script_recovery(&plan, &[]));
+        plan.temperature = None;
+        plan.thermal_seed_config = None;
+        assert!(supports_script_recovery(&plan, &[]));
+        assert!(!supports_step_recovery(&plan, &[]));
+        plan.adaptive_timestep.as_mut().unwrap().dt_max = None;
+        assert!(!supports_script_recovery(&plan, &[]));
     }
 
     #[test]

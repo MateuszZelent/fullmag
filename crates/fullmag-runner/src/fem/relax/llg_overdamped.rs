@@ -84,6 +84,7 @@ struct FemLlgRecoveryPlan {
     engine: String,
     node_count: usize,
     integrator: IntegratorChoice,
+    // Keep the worker wire key. For adaptive scripts this is the clock bound.
     fixed_timestep_bits: u64,
     stage_start_time_bits: u64,
     waveform_origin_time_bits: u64,
@@ -114,9 +115,13 @@ fn fem_llg_recovery_metadata(
     let integrator = plan.integrator.ok_or_else(|| RunError {
         message: "FEM LLG recovery requires an explicitly resolved integrator".into(),
     })?;
-    let fixed_timestep = plan.fixed_timestep.filter(|dt| dt.is_finite() && *dt > 0.0).ok_or_else(|| RunError {
-        message: "FEM LLG recovery requires a finite positive fixed timestep".into(),
-    })?;
+    let timestep_limit = plan
+        .fixed_timestep
+        .or_else(|| plan.adaptive_timestep.as_ref()?.dt_max)
+        .filter(|dt| dt.is_finite() && *dt > 0.0)
+        .ok_or_else(|| RunError {
+            message: "FEM LLG recovery requires a finite positive timestep limit".into(),
+        })?;
     let relaxation = plan.relaxation.as_ref();
     let step_limited_horizon = until_time_s == f64::INFINITY
         && relaxation.is_some_and(|control| {
@@ -151,7 +156,7 @@ fn fem_llg_recovery_metadata(
         engine: fem_llg_engine_tag(engine).to_string(),
         node_count,
         integrator,
-        fixed_timestep_bits: fixed_timestep.to_bits(),
+        fixed_timestep_bits: timestep_limit.to_bits(),
         stage_start_time_bits: plan.time_stage.start_time_s.to_bits(),
         waveform_origin_time_bits: plan.time_stage.waveform_origin_time_s().to_bits(),
         until_time_bits: until_time_s.to_bits(),
@@ -648,7 +653,11 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         }
         if let Some(script) = metadata.script.as_ref() {
             let proposal = f64::from_bits(script.next_dt_bits);
-            if !proposal.is_finite() || proposal <= 0.0 || (dt_is_fixed && proposal != dt) {
+            if !proposal.is_finite()
+                || proposal <= 0.0
+                || (dt_is_fixed && proposal != dt)
+                || proposal > f64::from_bits(metadata.plan.fixed_timestep_bits)
+            {
                 return Err(RunError {
                     message: "the checkpoint has an invalid next timestep".into(),
                 });

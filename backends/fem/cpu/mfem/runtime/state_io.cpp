@@ -821,23 +821,35 @@ int context_copy_linearization_field_f64(
 
 namespace {
 
-bool supports_accepted_state(const Context &ctx, std::string &error)
+bool supports_accepted_state(const Context &ctx, bool has_control, std::string &error)
 {
     if (ctx.base_plan.fe_order == 2u) {
-        error = "P2 magnetization does not support fixed-step LLG controller recovery";
+        error = "P2 magnetization does not support LLG controller recovery";
         return false;
     }
+    const auto integrator = ctx.base_plan.integrator;
+    const bool adaptive = ctx.adaptive_dt.enabled;
+    const bool thermal = ctx.thermal_brown.temperature > 0.0;
     if (ctx.base_plan.precision != FULLMAG_FEM_PRECISION_DOUBLE ||
-        (ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_HEUN &&
-         ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK4) ||
+        (adaptive ? integrator != FULLMAG_FEM_INTEGRATOR_RK23_BS
+                  : integrator != FULLMAG_FEM_INTEGRATOR_HEUN && integrator != FULLMAG_FEM_INTEGRATOR_RK4) ||
         !(ctx.base_plan.dt_seconds > 0.0) || !std::isfinite(ctx.base_plan.dt_seconds) ||
-        ctx.adaptive_dt.enabled || ctx.demag.enabled || ctx.thermal_brown.temperature > 0.0 ||
-        (ctx.llb.enabled && ctx.llb.enable_thermal_noise)) {
-        error = "accepted-state recovery supports only FP64 fixed-step Heun/RK4 without adaptive stepping, demag, or thermal noise";
+        (thermal && (adaptive || !ctx.thermal_brown.seed)) || ctx.llb.enabled) {
+        error = "accepted-state recovery requires FP64 fixed Heun/RK4 with an explicit seed for noise or deterministic adaptive RK23";
+        return false;
+    }
+    if (accepted_control::extended(ctx) && (!has_control || has_relax_stop_criteria(ctx))) {
+        error = "this time-domain stage requires the complete accepted control record and no Relax stop policy";
+        return false;
+    }
+    if (ctx.demag.enabled && (ctx.demag.field_refresh.has_demag_interval_s ||
+        (ctx.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_ROBIN &&
+         ctx.demag.realization != FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET))) {
+        error = "accepted-state recovery requires a fresh Robin or Dirichlet demag field at each evaluation";
         return false;
     }
     if (ctx.frozen_spins.enabled() || ctx.mesh.periodic_reduced_node_count != 0 ||
-        !ctx.zeeman.regional_drives.empty() || ctx.oersted.has_cylinder ||
+        ctx.oersted.has_cylinder ||
         ctx.oersted.has_explicit_field || ctx.oersted.has_scaled_basis_field ||
         ctx.oersted.has_stage_callback || ctx.stage_transport.has_stage_callback ||
         ctx.tunnel_transport.enabled || ctx.tier2_spin_transport.enabled ||
@@ -858,10 +870,10 @@ int restore_accepted_state(
     uint64_t accepted_step,
     double accepted_time_s,
     double waveform_origin_time_s,
-    const accepted_control::Record *control,
+    const accepted_control::TimeRecord *control,
     std::string &error)
 {
-    if (!supports_accepted_state(ctx, error)) {
+    if (!supports_accepted_state(ctx, control != nullptr, error)) {
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (m_xyz == nullptr) {
@@ -944,7 +956,17 @@ int restore_accepted_state(
     ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
     ctx.gpu_state.device.fields.accepted_observables_valid = false;
     if (control != nullptr) {
-        accepted_control::install(ctx, *control);
+        accepted_control::install(ctx, control->state);
+        if (ctx.adaptive_dt.enabled) {
+            ctx.adaptive_dt.prev_error_norm = control->prev_error_norm.real();
+            ctx.adaptive_dt.has_prev_error_norm = control->has_prev_error_norm.integer() != 0;
+        }
+        // The next Brown draw belongs to interval_offset + accepted_step.
+        ctx.thermal_brown.raw_draw_valid = false;
+        ctx.thermal_brown.accepted_interval_index = UINT64_MAX;
+        ctx.thermal_brown.last_refresh_time = -1.0;
+        ctx.thermal_brown.last_refresh_dt = -1.0;
+        ctx.gpu_state.device.fields.h_therm_cache_valid = false;
     }
     return FULLMAG_FEM_OK;
 }
@@ -980,11 +1002,12 @@ int context_export_accepted_control_v1(
     if (written != nullptr) {
         *written = 0;
     }
-    if (written == nullptr || out == nullptr || capacity < sizeof(accepted_control::Record)) {
+    const size_t size = accepted_control::record_size(ctx);
+    if (written == nullptr || out == nullptr || capacity < size) {
         error = "accepted control export requires a sufficiently large output buffer and a written length";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (!supports_accepted_state(ctx, error)) {
+    if (!supports_accepted_state(ctx, true, error)) {
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (accepted_step == 0 || accepted_step != ctx.state.step_count ||
@@ -992,13 +1015,13 @@ int context_export_accepted_control_v1(
         error = "accepted control export requires the current accepted step and absolute time";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    const auto record = accepted_control::capture(ctx);
-    if (!accepted_control::valid(record, record.binding)) {
+    const auto record = accepted_control::capture_time(ctx);
+    if (!accepted_control::valid_time(record, ctx, record.state.binding)) {
         error = "accepted control history is incomplete or invalid";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    std::memcpy(out, &record, sizeof(record));
-    *written = sizeof(record);
+    std::memcpy(out, &record, size);
+    *written = size;
     return FULLMAG_FEM_OK;
 }
 
@@ -1013,18 +1036,19 @@ int context_restore_accepted_state_v2(
     uint64_t control_len,
     std::string &error)
 {
-    if (control == nullptr || control_len != sizeof(accepted_control::Record)) {
+    if (control == nullptr || control_len != accepted_control::record_size(ctx)) {
         error = "accepted-state V2 requires the complete native control record";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    accepted_control::Record record{};
-    std::memcpy(&record, control, sizeof(record));
+    accepted_control::TimeRecord record{};
+    std::memcpy(&record, control, static_cast<size_t>(control_len));
     const auto expected = accepted_control::binding(ctx, accepted_step, accepted_time_s, waveform_origin_time_s);
-    if (!accepted_control::valid(record, expected)) {
+    if (!accepted_control::valid_time(record, ctx, expected)) {
         error = "accepted-state V2 control record is invalid or does not match the step, time, or stage policy";
         return FULLMAG_FEM_ERR_INVALID;
     }
-    if (record.tightenings.integer() == 0 && record.dt_s.real() != ctx.base_plan.dt_seconds) {
+    if (!ctx.adaptive_dt.enabled && record.state.tightenings.integer() == 0 &&
+        record.state.dt_s.real() != ctx.base_plan.dt_seconds) {
         error = "accepted-state V2 fixed timestep does not match the initialized plan";
         return FULLMAG_FEM_ERR_INVALID;
     }
