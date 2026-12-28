@@ -196,7 +196,8 @@ use fullmag_ir::StageCompletionIR;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 use plan::{
     has_slonczewski_stt, has_zhang_li_stt, native_fem_gpu_demag_mode,
-    native_fem_precession_enabled, preserve_mixed_body_markers_for_runtime, single_precision_rejection,
+    native_fem_precession_enabled, preserve_mixed_body_markers_for_runtime, refuse_gpu_demag_interval,
+    single_precision_rejection,
 };
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -5590,6 +5591,8 @@ impl NativeFemBackend {
                     .to_string(),
             });
         }
+        // The planner refuses an explicit GPU. This covers `auto` that resolves to the GPU.
+        refuse_gpu_demag_interval(native_fem_plan_requests_gpu_mfem_device(plan), plan)?;
         let gpu_demag_mode = native_fem_gpu_demag_mode(plan);
         if plan.demag_solver_policy.as_ref().is_some_and(|policy| {
             policy.gpu_strategy.trim().eq_ignore_ascii_case("cudss_fp32")
@@ -12508,6 +12511,7 @@ struct NativeFemSessionKey {
     enable_demag: bool,
     demag_realization: Option<fullmag_ir::ResolvedFemDemagIR>,
     demag_solver_policy: Option<fullmag_ir::FemLinearSolverPolicy>,
+    demag_interval_bits: Option<u64>,
     use_consistent_mass: Option<bool>,
     ms_bits: u64,
     a_bits: u64,
@@ -12577,6 +12581,11 @@ impl NativeFemSessionKey {
             enable_demag: plan.enable_demag,
             demag_realization: plan.demag_realization,
             demag_solver_policy: plan.demag_solver_policy.clone(),
+            demag_interval_bits: plan
+                .field_refresh
+                .as_ref()
+                .and_then(|policy| policy.demag_interval_s)
+                .map(f64::to_bits),
             use_consistent_mass: plan.use_consistent_mass,
             ms_bits: plan.material.saturation_magnetisation.to_bits(),
             a_bits: plan.material.exchange_stiffness.to_bits(),
@@ -13076,6 +13085,8 @@ impl PersistentNativeFemSession {
         }
 
         let runtime_plan = persistent_fem_plan_for_engine(engine, plan)?;
+        // Refuse before a changed key drops the live backend and its state.
+        refuse_gpu_demag_interval(engine == crate::dispatch::FemEngine::NativeGpu, &runtime_plan)?;
         if runtime_plan.gpu_bb_preconditioner.is_some()
             && (!native_fem_plan_requests_gpu_mfem_device(&runtime_plan)
                 || !(runtime_plan.relaxation.as_ref().is_some_and(|control| {
@@ -16066,6 +16077,74 @@ mod tests {
         assert_ne!(mixed, double);
         plan.demag_solver_policy.as_mut().unwrap().rtol = 1e-12;
         assert_ne!(key(&plan), mixed);
+    }
+
+    #[test]
+    fn gpu_backend_refuses_demag_interval_and_sessions_never_reuse_another_one() {
+        let mut plan = with_poisson_demag(make_exchange_only_plan());
+        plan.mfem_device_string = Some("cuda".to_string());
+        let key = |p: &FemPlanIR| NativeFemSessionKey::from_plan(
+            crate::dispatch::FemEngine::NativeGpu, fullmag_ir::ExecutionMode::Strict, p, false,
+        ).unwrap();
+        let without_interval = key(&plan);
+        plan.field_refresh = Some(fullmag_ir::FieldRefreshPolicyIR {
+            demag_interval_s: Some(5.0e-12),
+        });
+        assert_ne!(key(&plan), without_interval);
+        let error = NativeFemBackend::create(&plan).err().expect("the GPU must refuse the interval");
+        assert_eq!(error.message, fullmag_ir::FieldRefreshPolicyIR::FEM_GPU_INTERVAL_ERROR);
+    }
+
+    #[test]
+    fn second_stage_with_demag_interval_stops_on_gpu_and_applies_on_cpu() {
+        use crate::fem::engine::FemEngineKind;
+
+        for (engine, device, available) in [
+            (FemEngineKind::CpuNative, "cpu", is_cpu_available()),
+            (FemEngineKind::NativeGpu, "cuda", is_gpu_available()),
+        ] {
+            if !available {
+                continue;
+            }
+            let mut plan = make_llg_test_plan();
+            for node in &mut plan.mesh.nodes {
+                for coordinate in node {
+                    *coordinate *= 1.0e-8;
+                }
+            }
+            plan.hmax *= 1.0e-8;
+            plan.mfem_device_string = Some(device.into());
+            plan.external_field = Some([0.0, 0.0, 1.0e5]);
+            plan.fixed_timestep = Some(1.0e-15);
+            plan.integrator = Some(IntegratorChoice::Heun);
+            plan.adaptive_timestep = None;
+            let mut session = PersistentNativeFemSession::new();
+            let run_stage = |session: &mut PersistentNativeFemSession, plan: &FemPlanIR| {
+                let context = crate::types::FemStageExecutionContext::from_fem_plan(plan);
+                session.execute_relax_with_context(
+                    engine, plan, &context, 1.0e-15, None, fullmag_ir::ExecutionMode::Strict,
+                ).map(|_| ()).map_err(|error| error.message)
+            };
+            assert_eq!(run_stage(&mut session, &plan), Ok(()), "{device}: stage without an interval");
+            plan.field_refresh = Some(fullmag_ir::FieldRefreshPolicyIR {
+                demag_interval_s: Some(5.0e-12),
+            });
+            let second_stage = run_stage(&mut session, &plan);
+            if device == "cuda" {
+                assert_eq!(
+                    second_stage,
+                    Err(fullmag_ir::FieldRefreshPolicyIR::FEM_GPU_INTERVAL_ERROR.to_string())
+                );
+                // The refusal keeps the first backend, so the next valid stage reuses it.
+                assert!(session.backend.is_some());
+                plan.field_refresh = None;
+                assert_eq!(run_stage(&mut session, &plan), Ok(()));
+                assert_eq!((session.stats().create_count, session.stats().reuse_count), (1, 1));
+            } else {
+                assert_eq!(second_stage, Ok(()));
+                assert_eq!(session.stats().create_count, 2, "the CPU must apply the new interval");
+            }
+        }
     }
 
     #[test]

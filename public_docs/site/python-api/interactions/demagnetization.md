@@ -34,7 +34,7 @@ The solver-policy selectors (`model`, `variant`, `realization`, and `demag_quali
 - `model` (`"airbox"`, `"bem"`, `"fredkin_koehler"`, `"fmm"`) and legacy `realization` are mutually exclusive.
 - `variant` (`"auto"`, `"dirichlet"`, `"robin"`) is valid **only** when `model="airbox"`; passing `variant` with `model=None` or with another model raises `ValueError`.
 - Legacy `realization` accepts canonical IR tags (`"auto"`, `"bem"`, `"fmm"`, `"fredkin_koehler"`, `"poisson_dirichlet"`, `"poisson_robin"`) plus deprecated aliases normalized by `_DEMAG_LEGACY_ALIASES`: `"poisson_airbox"` $\to$ `"poisson_robin"`, `"airbox_robin"` $\to$ `"poisson_robin"`, and `"airbox_dirichlet"` $\to$ `"poisson_dirichlet"`.
-- `fm.demag_quality(profile)` accepts `"exact"` (refresh every RHS evaluation, `demag_interval_s=None`), `"balanced"` (`5.0e-13` s), or `"fast"` (`2.0e-12` s).
+- `fm.demag_quality(profile)` accepts `"exact"` (refresh every RHS evaluation, `demag_interval_s=None`), `"balanced"` (`5.0e-13` s), or `"fast"` (`2.0e-12` s). The FEM GPU accepts only `"exact"`. On the FEM CPU the other two profiles can add energy to a weakly damped magnet, see {doc}`/python-api/dynamics/field-refresh`.
 - Conflicting arguments, unknown selector strings, or FEM-only periodic airbox combinations on FDM fail closed at authoring or lowering.
 
 (python-api-interactions-demagnetization-python-api)=
@@ -55,7 +55,7 @@ The solver-policy selectors (`model`, `variant`, `realization`, and `demag_quali
 | `fm.Demag.variant` | `str \| None` | `None` | $1$ | `"auto"`, `"dirichlet"`, or `"robin"`; valid only with `model="airbox"` | airbox boundary variant flattened into `realization` | FEM CPU/GPU: airbox Robin/Dirichlet; FDM fails closed on FEM airbox options | `realization` |
 | `fm.Demag.realization` | `str \| None` | `None` | $1$ | canonical tags or aliases (`poisson_airbox`, `airbox_robin`, `airbox_dirichlet`); mutually exclusive with `model` | legacy pre-resolved realization label | FEM/FDM CPU/GPU: IR; normalized to flat realization string | `realization` |
 | `study.demag.enabled` | `bool` | `True` | $1$ | boolean; `enabled=False` or `study.disable_demag()` omits demag | enables or disables demagnetization on the study | FEM/FDM CPU/GPU: controls inclusion in `energy_terms` | `energy_terms` |
-| `fm.demag_quality.profile` | `str` | `required` | $1$ | `"exact"`, `"balanced"`, or `"fast"` | sets demag refresh cadence (`None`, `5e-13` s, `2e-12` s) | FEM/FDM CPU/GPU: lowers to `field_refresh.demag_interval_s` | `field_refresh.demag_interval_s` |
+| `fm.demag_quality.profile` | `str` | `required` | $1$ | `"exact"`, `"balanced"`, or `"fast"` | sets demag refresh cadence (`None`, `5e-13` s, `2e-12` s) | FEM/FDM CPU/GPU: lowers to `field_refresh.demag_interval_s`; the FEM GPU accepts only `None` | `field_refresh.demag_interval_s` |
 
 ### Stage-first example
 

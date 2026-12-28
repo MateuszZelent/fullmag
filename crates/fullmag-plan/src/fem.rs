@@ -5918,6 +5918,14 @@ pub(crate) fn plan_fem(
         }
     }
 
+    if runtime_requests_cuda(problem)
+        && field_refresh
+            .as_ref()
+            .is_some_and(|policy| policy.demag_interval_s.is_some())
+    {
+        errors.push(fullmag_ir::FieldRefreshPolicyIR::FEM_GPU_INTERVAL_ERROR.to_string());
+    }
+
     let requested_static_pbc = problem
         .pbc
         .as_ref()

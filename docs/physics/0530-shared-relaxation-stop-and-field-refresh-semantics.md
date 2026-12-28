@@ -104,6 +104,9 @@ holds; a criterion that is not set counts as false:
 6. The plateau metric is the unsigned range `max(E)-min(E)`, not a signed
    descent difference. This keeps the criterion valid when Zeeman or other
    terms make the physical total energy negative.
+7. A demag field that is held between two refreshes is not energy-consistent.
+   At weak damping it can add energy to the magnet. The measured case is in
+   `public_docs/site/python-api/dynamics/field-refresh.md`, section 4.
 
 (relax-stop-refresh-discrete-realization)=
 ## 3. Numerical interpretation
@@ -120,8 +123,11 @@ holds; a criterion that is not set counts as false:
 ### 3.2 FEM
 
 - FEM uses the same public `RelaxStop` and `FieldRefreshPolicy` contract.
-- Native MFEM CPU/GPU implementations may evaluate exchange every RHS call while
+- The native MFEM CPU implementation may evaluate exchange every RHS call while
   refreshing demag only when the refresh policy requires it.
+- The FEM GPU computes demag in every RHS call. An interval would have no
+  effect there, so the planner refuses `demag_interval_s` for a requested GPU,
+  and the native backend refuses it when `auto` selects the GPU.
 - Native FEM must emit an explicit completion summary containing:
   - stage status,
   - stop reason,
@@ -207,7 +213,7 @@ study.stages.add_relax(
 | fm.RelaxStop(energy_tolerance_j=...) | float or None | None | $\mathrm{J}$ | finite and positive; None disables the criterion | threshold for the energy range over 50 accepted states | FDM and FEM, CPU and GPU | study.stop.energy_tolerance_j |
 | fm.RelaxStop(max_steps=...) | int or None | 50000 | $1$ | positive integer; None removes the budget | accepted-step budget | FDM and FEM, CPU and GPU | study.stop.max_steps |
 | fm.RelaxStop(max_relaxation_time_s=...) | float or None | None | $\mathrm{s}$ | finite and positive; llg_overdamped only | stage-local relaxation clock budget | FDM and FEM, CPU and GPU | study.stop.max_relaxation_time_s |
-| fm.FieldRefreshPolicy(demag_interval_s=...) | float or None | None | $\mathrm{s}$ | finite and positive; llg_overdamped only | largest demag field age | FDM and FEM, CPU and GPU | study.dynamics.field_refresh.demag_interval_s |
+| fm.FieldRefreshPolicy(demag_interval_s=...) | float or None | None | $\mathrm{s}$ | finite and positive; llg_overdamped only | largest demag field age | FDM CPU and GPU, FEM CPU; refused on the FEM GPU | study.dynamics.field_refresh.demag_interval_s |
 
 (relax-stop-refresh-problem-ir)=
 ### 4.2 ProblemIR representation
@@ -254,7 +260,8 @@ scalar fields spread across layers.
   `RelaxStop` without any criterion, raises `ValueError` before `ProblemIR` is
   built.
 - Unsupported combinations: direct minimizers reject `max_relaxation_time_s`,
-  `field_refresh` and every other `dynamics` control.
+  `field_refresh` and every other `dynamics` control. The FEM GPU refuses
+  `demag_interval_s`.
 - Control-room logs must expose both requested execution intent and resolved
   refresh policy.
 

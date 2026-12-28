@@ -232,7 +232,7 @@
         "si_unit": "$\\mathrm{s}$",
         "validation": "finite and positive; llg_overdamped only",
         "meaning": "largest demag field age",
-        "backend_support": "FDM and FEM, CPU and GPU",
+        "backend_support": "FDM CPU and GPU, FEM CPU; refused on the FEM GPU",
         "problem_ir": "study.dynamics.field_refresh.demag_interval_s"
       }
     ]

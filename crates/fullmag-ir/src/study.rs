@@ -949,6 +949,11 @@ pub struct FieldRefreshPolicyIR {
     pub demag_interval_s: Option<f64>,
 }
 
+impl FieldRefreshPolicyIR {
+    /// Refusal shared by the planner and the native backend.
+    pub const FEM_GPU_INTERVAL_ERROR: &'static str = "FEM GPU does not support demag_interval_s: the device computes the demagnetizing field in every stage, so the interval would have no effect. Remove demag_interval_s, or use demag_quality('exact') if the profile 'balanced' or 'fast' set it";
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct RelaxStopIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
