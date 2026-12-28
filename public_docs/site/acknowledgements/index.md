@@ -78,6 +78,16 @@ The participating research groups are based at the following institutions.
 | **Uladzislau Makartsou** | Co-Author & Computational Physics | Faculty of Physics and Astronomy, Adam Mickiewicz University, Poznań, Poland |
 | **Prof. Philipp Pirro** | Co-Author & Scientific Advisory | Fachbereich Physik and Landesforschungszentrum OPTIMAS, RPTU Kaiserslautern-Landau, Germany |
 
+## Support for FullMag development
+
+Mateusz Zelent thanks OpenAI for
+[ChatGPT for Academic Researchers](https://openai.com/index/expanding-chatgpt-for-academic-researchers/),
+Anthropic for the
+[Claude team plan for scientists](https://www.anthropic.com/news/expanding-support-for-scientists),
+and Google for access to Google Antigravity through
+[Gemini for Science](https://ai.google/gemini-for-science/).
+These tools helped him develop FullMag.
+
 ## Scientific heritage & related micromagnetic software
 
 These projects influenced FullMag's numerical conventions, scripting tools
