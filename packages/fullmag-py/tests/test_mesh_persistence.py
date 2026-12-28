@@ -282,6 +282,40 @@ body.mesh(maximum_element_size={hmax}, order=1)
                     fm.load_problem_from_script(path, lightweight_assets=True)
                 self.assertEqual(frozen.read_bytes(), original)
 
+    def test_pinned_mesh_can_move_only_with_the_same_imported_geometry(self) -> None:
+        geometry = {
+            "kind": "imported_geometry",
+            "source": "assets/film.stl",
+            "source_sha256": sha256(b"surface").hexdigest(),
+            "format": "stl",
+            "scale": 1.0,
+        }
+        original = {"geometries": [geometry]}
+        relocated = {**geometry, "source": "mesh-1.stl"}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mesh-0.fullmag-mesh"
+            save_mesh_artifact(
+                path, mesh=_tetra_mesh(), mesh_name="study_domain",
+                authoring_document=original,
+                region_markers=[{"geometry_name": "film", "marker": 1}],
+                boundary_map={"outer": 10, "film_air": 20},
+            )
+            pin = sha256(path.read_bytes()).hexdigest()
+            loaded = load_mesh_artifact(
+                path, expected_sha256=pin, expected_authoring_document={"geometries": [relocated]}
+            )
+            self.assertEqual(loaded.authoring_document, original)
+            self.assertEqual(loaded.authoring_fingerprint, mesh_authoring_fingerprint(original))
+            self.assertEqual(relocated["source"], "mesh-1.stl")
+            with self.assertRaises(MeshConfigurationMismatch):
+                load_mesh_artifact(path, expected_authoring_document={"geometries": [relocated]})
+            for change in ({"source_sha256": "0" * 64}, {"scale": 2.0}, {"source_sha256": None}):
+                with self.subTest(change=change), self.assertRaises(MeshConfigurationMismatch):
+                    load_mesh_artifact(
+                        path, expected_sha256=pin,
+                        expected_authoring_document={"geometries": [{**relocated, **change}]},
+                    )
+
     def test_native_load_reports_authoring_mismatch(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "film.fullmag-mesh"

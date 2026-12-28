@@ -14,6 +14,9 @@ pub(in super::super) struct SavedRunRef {
     directory: PathBuf,
     #[serde(default)]
     local_sources: BTreeMap<usize, LocalSource>,
+    // Only private coordinator state can attest file-bearing segments.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    mesh_segments: BTreeMap<usize, String>,
 }
 
 impl SavedRunRef {
@@ -22,6 +25,16 @@ impl SavedRunRef {
             id: entry.shared.as_ref()?.run_id,
             owner: entry.owner_id,
             directory: entry.output_directory.clone(),
+            mesh_segments: entry
+                .resolved_stages
+                .iter()
+                .filter(|s| {
+                    s.scene
+                        .as_ref()
+                        .is_some_and(|scene| !scene.meshes.is_empty())
+                })
+                .map(|s| (s.stage_index, s.script_sha256.clone()))
+                .collect(),
             local_sources: entry
                 .resolved_stages
                 .iter()
@@ -52,10 +65,14 @@ fn local_name(index: usize) -> String {
     format!(".fullmag-local-{index}.py")
 }
 
-pub(in super::super) fn initialize(entry: &HybridRunEntry) -> Result<(), String> {
+pub(in super::super) fn initialize(
+    entry: &HybridRunEntry,
+    captured: &[HybridStageRunInput],
+) -> Result<(), String> {
     if entry.shared.is_none() {
         return Ok(());
     }
+    mesh::persist(&entry.output_directory, captured)?;
     for stage in &entry.resolved_stages {
         if stage.resolved_target == EngineTarget::Local {
             let bytes = stage.script_source.as_bytes();
@@ -236,11 +253,21 @@ fn restore(reference: &SavedRunRef, fs_policy: &PoolFsPolicy) -> Option<HybridRu
         }
         let scene = match stage.resolved_target {
             EngineTarget::PcssRunner => {
-                let scene = Segment::new(segment?.scene, &stage.stage_id).ok()?;
+                let saved = segment?;
+                let mut scene = Segment::new(saved.scene, &stage.stage_id).ok()?;
+                scene.meshes = saved.meshes;
+                let identity = (!scene.meshes.is_empty()).then(|| scene.digest());
+                if identity.as_ref() != reference.mesh_segments.get(&index) {
+                    return None;
+                }
                 scene.validate(binding, j.revision).ok()?;
                 Some(scene)
             }
-            EngineTarget::Local if segment.is_none() => None,
+            EngineTarget::Local
+                if segment.is_none() && !reference.mesh_segments.contains_key(&index) =>
+            {
+                None
+            }
             _ => return None,
         };
         let (script_source, script_sha256) = if let Some(scene) = &scene {
@@ -329,6 +356,7 @@ mod tests {
             owner: 42,
             id,
             local_sources: BTreeMap::new(),
+            mesh_segments: BTreeMap::new(),
             directory: base.join(format!("hybrid-{id}")),
         };
         std::fs::create_dir(&reference.directory).unwrap();
@@ -371,6 +399,30 @@ mod tests {
         let path = reference.directory.join(FILE);
         let document = json!({"schema":SCHEMA,"owner":reference.owner,"policy":policy,"run":run,
             "revision":4,"inner":inner,"segments":[segment]});
+        std::fs::write(&path, document.to_string()).unwrap();
+        // The user-visible journal cannot authorize a different FEM asset.
+        let mut with_mesh = document.clone();
+        let data = b"mesh-fixture";
+        std::fs::write(base.join("fixture.npz"), data).unwrap();
+        let (fem, _) = MeshCapture::default().freeze(&base, json!({
+            "version":"scene.v2", "revision":4,
+            "objects":[{"object_mesh":{"source":"fixture.npz"}}],
+            "study":{"requested_backend":"fem","requested_device":"auto","requested_precision":"double",
+                "stages":[{"kind":"relax","stage_id":"a"}]}
+        }), "a").unwrap();
+        with_mesh["segments"][0] = json!(fem);
+        with_mesh["run"]["binding"]["lanes"] = json!(["fem:double"]);
+        std::fs::write(&path, with_mesh.to_string()).unwrap();
+        assert!(restore(&reference, &fs).is_none());
+        let mut trusted_mesh = reference.clone();
+        trusted_mesh.mesh_segments.insert(0, fem.digest());
+        let recovered = restore(&trusted_mesh, &fs).unwrap();
+        let reloaded = SavedRunRef::new(&recovered).unwrap();
+        assert_eq!(reloaded.mesh_segments, trusted_mesh.mesh_segments);
+        with_mesh["segments"][0]["meshes"][0]["sha256"] = json!("c".repeat(64));
+        std::fs::write(&path, with_mesh.to_string()).unwrap();
+        assert!(restore(&trusted_mesh, &fs).is_none());
+
         std::fs::write(&path, document.to_string()).unwrap();
         let entry = restore(&reference, &fs).unwrap();
         *entry.credentials.lock().unwrap() =
@@ -442,7 +494,7 @@ mod tests {
         let recovered = restore(&trusted, &fs).unwrap();
         assert_eq!(recovered.resolved_stages[1].script_source, source);
         std::fs::remove_file(&local).unwrap();
-        initialize(&recovered).unwrap();
+        initialize(&recovered, &[]).unwrap();
         let refreshed = SavedRunRef::new(&recovered).unwrap();
         assert!(restore(&refreshed, &fs).is_some());
         assert!(!std::fs::read_to_string(&path).unwrap().contains(source));

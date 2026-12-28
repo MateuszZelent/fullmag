@@ -218,8 +218,8 @@ describe("Compute Engine command dispatch", () => {
     const { context, createRun, state, policy } = fixture();
     const shared = {
       ...setStudyRouting(policy, "hybrid", "pcss_runner", [
-        { stage_id: "r1", label: "Relax", stage_kind: "relax", enabled: true, grouped: false },
-        { stage_id: "t1", label: "Run", stage_kind: "run", enabled: true, grouped: false },
+        { stage_id: "r1", label: "Relax", stage_kind: "relax", enabled: true, grouped: false, macro: false },
+        { stage_id: "t1", label: "Run", stage_kind: "run", enabled: true, grouped: false, macro: false },
       ], sessionId, new Set(["r1"])),
       runner_id: "runner-a",
       continue_run_id: "previous-a",

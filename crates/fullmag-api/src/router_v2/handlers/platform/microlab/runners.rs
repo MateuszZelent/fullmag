@@ -69,7 +69,7 @@ fn rejected(status: StatusCode, body: &[u8]) -> ApiError {
         (_, Some("RUNNER_INCOMPATIBLE_LANE")) => "This runner does not support the requested method, precision or device.",
         (_, Some("RUNNER_NOT_ACCEPTING")) => "This runner is no longer accepting new work.",
         (_, Some("RUNNER_STORAGE_UNAVAILABLE")) => "Project storage is unavailable. Check MicroLab before retrying.",
-        (StatusCode::UNPROCESSABLE_ENTITY, _) => "MicroLab rejected the request. Check resource limits or use a self-contained, linear Run or Relax study.",
+        (StatusCode::UNPROCESSABLE_ENTITY, _) => "MicroLab rejected the request. Check resource limits and the study input.",
         (StatusCode::CONFLICT, _) => "The runner changed. Refresh its queue and check the current status.",
         _ => "MicroLab could not confirm the operation. Check the existing runner before retrying.",
     };
@@ -210,6 +210,10 @@ mod tests {
             StatusCode::UNPROCESSABLE_ENTITY,
             br#"{"detail":[{"input":"private-model"}]}"#,
         );
+        assert!(err
+            .message
+            .contains("Check resource limits and the study input."));
+        assert!(!err.message.contains("Run or Relax"));
         assert!(!err.message.contains("private-model"));
         assert!(!rejected(
             StatusCode::CONFLICT,

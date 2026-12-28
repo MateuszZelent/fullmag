@@ -121,9 +121,31 @@ Fullmag pokazuje przyczynę i nie zamawia zastępczego zadania.
 
 W trybie **Hybrid** pierwszy odcinek kontynuacji musi trafić na wybrany
 runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi
-utrwalony, samodzielny opis sceny w trybie `strict`, z liniowym przebiegiem
-etapów, do 2 MiB. Runner nie przyjmuje dowolnych skryptów użytkownika
-ani odwołań do plików lokalnych. Limit przesyłanej magnetyzacji to 128 MiB.
+utrwalony opis sceny w trybie `strict` do 2 MiB. Całe badanie może obejmować
+różne rodzaje obliczeń, w tym mody własne, odpowiedź częstotliwościową,
+histerezę i analizę nieliniową. Grupy rozwijają się w kolejności wykonania.
+Wyłączone węzły są pomijane. Do identyfikatorów obliczeń nie wlicza się
+operacji konfigurujących pole, prąd ani próbkowanie. Dostępność konkretnej
+metody zależy od renderera sceny, solvera oraz kwalifikacji obrazu.
+
+Pliki siatki FEM zapisz obok modelu lub w jego podkatalogu. Fullmag kopiuje
+je przed wysłaniem i sprawdza SHA-256 przy wznowieniu. Obsługiwane formaty
+to .fullmag-mesh, .mesh.json, .npz, .msh i .mphtxt. Dwa ostatnie wymagają
+sąsiedniego pliku z przyrostkiem .fullmag.json. Geometria importowana może
+też zawierać powierzchnię .stl. Jeżeli projekt zapisał skrót powierzchni,
+Fullmag sprawdza go przed wysłaniem. Łączny limit wynosi 32 pliki
+i 128 MiB. Poprzedni stan magnetyzacji ma oddzielny limit 128 MiB.
+
+Dla archiwum .fullmag-mesh o potwierdzonej sumie SHA-256 zmiana lokalizacji
+źródła geometrii jest dozwolona, jeśli zgadza się też SHA-256 tego źródła.
+Pozostałe parametry modelu nadal muszą odpowiadać danym zapisanym w siatce.
+Archiwum trafia do wyników bez zmian i może zawierać pierwotne ścieżki
+w metadanych pochodzenia.
+
+Runner nie przyjmuje kodu użytkownika, dowolnych ścieżek, zmiany urządzenia
+w trakcie badania ani dyrektyw zapisu, odczytu stanu i eksportu.
+Makra wymagają rozwinięcia do etapów, a pętle parametryczne obsługuje
+osobny mechanizm Study Sweep DAG.
 
 Odpowiedź `GET /v2/platform/microlab/runners/readiness` z
 `can_reserve=true` zawiera `release` i `sif_sha256`. Dla nowego żądania

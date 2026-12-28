@@ -8,6 +8,8 @@ mod binding;
 mod delivery;
 mod frozen;
 mod journal;
+mod mesh;
+pub(super) use mesh::MeshCapture;
 mod submit;
 
 pub(super) use binding::{validate_policy, State};
