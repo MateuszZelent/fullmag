@@ -614,6 +614,8 @@ def _render_stages(
             lines.append(reset_solver_call)
         lines.append(target_call)
         active_solver_call = target_call
+
+    active_response: dict[str, object] | None = None
     for index, stage in enumerate(stages):
         stage_override = normalize_stage_mechanics_fields(
             _stage_override_for(stage_overrides, index=index, stage=stage)
@@ -918,6 +920,7 @@ def _render_stages(
                     call_parts.append("enabled=False")
                 if stage.stage_id is not None:
                     call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                active_response = _run_spin_wave_response(stage.action.get("request"))
                 lines.append(f"study.stages.fft_response({', '.join(call_parts)})")
                 continue
             continue
@@ -2060,6 +2063,11 @@ def _render_stages(
             method = "stages.add_static_probe" if stage.stage_id is not None else "static_probe"
             lines.append(f"study.{method}({', '.join(probe_parts)})")
             continue
+        response = _run_spin_wave_response(stage.problem.runtime_metadata.get("spin_wave_response"))
+        if response is not None and response != active_response:
+            call = _surface_call(surface, "runtime_metadata")
+            lines.append(f"{call}('spin_wave_response', {_python_literal(response)})")
+            active_response = response
         # Reproduce non-action sampling changes between Runs without inserting
         # configuration stages into the authored pipeline.
         stage_table = _study_table_autosave(study)
@@ -5366,6 +5374,13 @@ def emit_stages(
             continue
 
         # Default: run (time evolution)
+        response = _run_spin_wave_response(stage.get("spin_wave_response"))
+        if response is not None:
+            statements.append(CallStmt(
+                callee="study.runtime_metadata" if is_study else "fm.runtime_metadata",
+                args=("spin_wave_response", response),
+                meta=meta,
+            ))
         until = _number_or_none(stage.get("until_seconds", stage.get("until")))
         if until is None:
             raise ValueError("run stage requires finite until_seconds")
@@ -5479,6 +5494,29 @@ class _RawExpression:
 
     def __repr__(self) -> str:
         return self._source
+
+
+def _run_spin_wave_response(raw: object) -> dict[str, object] | None:
+    """A Run may carry FFT settings even without an explicit FFT action."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("Run spin_wave_response must be an object")
+    from fullmag.model.study import FiniteKResponseAnalysis, GammaResponseAnalysis
+
+    args = dict(raw)
+    schema = "spin_wave_response.request.v1"
+    if args.pop("schema_version", schema) != schema:
+        raise ValueError("Unsupported Run spin_wave_response schema_version")
+    analysis = args.pop("analysis", "gamma")
+    try:
+        if analysis == "gamma":
+            return GammaResponseAnalysis(**args).to_runtime_metadata()
+        if analysis == "finite_k":
+            return FiniteKResponseAnalysis(**args).to_runtime_metadata()
+    except TypeError as exc:
+        raise ValueError("Invalid Run spin_wave_response fields") from exc
+    raise ValueError(f"Unsupported Run spin_wave_response analysis '{analysis}'")
 
 
 def _reject_unrendered_scene_stage_fields(
@@ -5830,6 +5868,7 @@ def _render_scene_stage_bootstrap(
             rendered_fields={
                 "until_seconds", "integrator", "fixed_timestep", "adaptive_timestep",
                 "dt_initial", "dt_min", "dt_max", "max_err", "demag_interval_s",
+                "spin_wave_response",
                 "gamma", "g", "autosave", "sampling", "mechanics",
                 "mechanical_scheme", "mechanical_solver", "mechanical_layout", "rho_inf", "elastic_rtol", "mechanical_dt",
                 "kinematics", "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
@@ -5879,6 +5918,9 @@ def _render_scene_stage_bootstrap(
         run_lsteps = _positive_int(stage.get("load_steps"))
         if run_lsteps is not None:
             kwargs["load_steps"] = run_lsteps
+        response = _run_spin_wave_response(stage.get("spin_wave_response"))
+        if response is not None:
+            solver_lines.append(f"study.runtime_metadata('spin_wave_response', {_python_literal(response)})")
         run_call = f"study.stages.add_run({_python_keyword_args(kwargs)})"
         run_call += _render_scene_stage_autosave_suffix(stage.get("autosave"))
         return [

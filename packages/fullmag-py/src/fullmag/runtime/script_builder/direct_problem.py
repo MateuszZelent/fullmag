@@ -3382,6 +3382,7 @@ def _apply_stage(
     )
     from .domains.stages import (
         _reject_unrendered_scene_stage_fields,
+        _run_spin_wave_response,
         _validate_orbit_regime_fields,
         _without_default_hysteresis_sampling,
     )
@@ -3486,6 +3487,7 @@ def _apply_stage(
             rendered_fields={
                 "until_seconds", "integrator", "fixed_timestep", "adaptive_timestep",
                 "dt_initial", "dt_min", "dt_max", "max_err", "demag_interval_s",
+                "spin_wave_response",
                 "gamma", "g", "autosave", "sampling", "mechanics",
                 "mechanical_scheme", "mechanical_solver", "elastic_rtol", "mechanical_dt",
                 "mechanical_layout", "rho_inf", "kinematics", "newton_max_iterations",
@@ -3544,6 +3546,9 @@ def _apply_stage(
             run_kwargs["load_steps"] = run_lsteps
         if stage_constraints:
             run_kwargs["constraints"] = list(stage_constraints)
+        response = _run_spin_wave_response(stage.get("spin_wave_response"))
+        if response is not None:
+            study.runtime_metadata("spin_wave_response", response)
         run_handle = study.stages.add_run(**run_kwargs)
         stage_au = _build_stage_autosave(stage.get("autosave"))
         if stage_au is not None:
