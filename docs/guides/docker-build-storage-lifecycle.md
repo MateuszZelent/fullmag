@@ -363,6 +363,39 @@ działać bez tych kontenerów. Kontrakt sprawdza
 na katalogu tymczasowym i atrapie Dockera. Działanie na rzeczywistym wolumenie:
 **NOT VERIFIED**.
 
+### Marker `active` w `just worktree-gc`
+
+`just worktree-gc` odczytuje `/control/active` przed usunięciem czegokolwiek
+z grupy, która ma wolumen `fullmag-build-control-*`. Odczyt działa tak samo
+w podglądzie i przy `apply=true`. Korzysta z krótkiego kontenera pomocniczego
+z montowaniem tylko do odczytu. Grupy działające, zablokowane, z niezapisanymi
+zmianami lub niezmergowane są chronione wcześniej, więc ich marker nie jest czytany.
+
+Jeżeli grupa musi pozostać, `worktree-gc` nie zmienia jej kontenerów, wolumenów,
+obrazów, katalogów efemerycznych, worktree ani brancha. Pozostałe grupy są
+sprzątane dalej. Pole `retained` raportu podaje zasoby grupy, przyczynę
+(`reason`), opis (`detail`) i następny krok (`next_step`):
+
+| `reason` | Znaczenie | Następny krok |
+| --- | --- | --- |
+| `active-control-lease` | Marker istnieje. `detail` podaje próbę, fazę, stan receiptu i naprawę | Wykonaj wskazaną naprawę, potem powtórz podgląd |
+| `control-lease-unreadable` | Markera nie dało się odczytać, na przykład checkout nie ma plików Compose | Usuń przyczynę z `detail` albo zamknij ten worktree z jawnym obrazem helpera |
+| `control-volume-without-checkout` | Katalog worktree nie istnieje. Tożsamości Compose nie można ustalić, więc marker nie jest czytany, a próba i faza są nieznane | Odtwórz worktree pod pierwotną ścieżką i uruchom tam `just worktree-close` |
+
+Nazwa grupy zależy od ścieżki worktree, dlatego odtworzenie wymaga tej samej
+ścieżki. `next_step` podaje ją, jeżeli zachował się wpis w rejestrze `index`.
+Gdy rejestr potwierdza zakończone wycofanie cache, żaden krok nie jest potrzebny.
+
+`worktree-gc` nie usuwa więc już żadnego wolumenu control bez checkoutu, także po
+poprawnym `worktree-close`. Taki wolumen może zawierać jedyne rekordy control
+i ledger. Jego usunięcie wymaga osobnej decyzji. Osierocone grupy bez wolumenu
+control są sprzątane jak dotychczas. Gdy Docker nie zwróci listy wolumenów,
+polecenie kończy się błędem i niczego nie zmienia.
+
+Kontrakt sprawdza
+[`test_worktree_lifecycle.py`](../../scripts/test_worktree_lifecycle.py)
+na atrapie Dockera. Działanie na rzeczywistych wolumenach: **NOT VERIFIED**.
+
 ## 6. Wynik weryfikacji 18.10.2026
 
 Źródła audytu: baza `f57b9e59346edf18eda4a38d671cb8361e3a1512`; równoległe
