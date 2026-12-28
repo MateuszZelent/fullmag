@@ -7,6 +7,7 @@ from dataclasses import replace as _dc_replace
 from enum import Enum
 import math
 import tempfile
+import warnings
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -1972,6 +1973,28 @@ def _study_universe_airbox_options(
         curvature_factor=resolved_airbox_curvature_factor,
         narrow_region_resolution=resolved_airbox_narrow_region_resolution,
     )
+
+
+def _warn_if_air_cannot_grow(airbox: AirboxOptions, hmax: float, options: MeshOptions) -> None:
+    """Warn when the growth rate changes nothing: the air is at its outer size at every interface."""
+    from ._gmsh_occ import _component_interface_size_targets
+
+    outer = airbox.maximum_element_size or hmax * airbox.grading_ratio**4
+    inner = min(
+        airbox.minimum_element_size or hmax,
+        *_component_interface_size_targets(options).values(),
+        outer,
+    )
+    if inner < outer or airbox.has_feature_refinement:
+        return
+    message = (
+        f"the airbox growth rate {airbox.grading_ratio:g} has no effect, because the air mesh "
+        "starts at the magnet with its maximum element size. Set minimum_element_size in "
+        "study.universe.mesh(...), for example to the element size of the magnet"
+    )
+    # The CLI and the Control Room show progress lines, plain Python shows the warning.
+    emit_progress(f"Gmsh: warning - {message}")
+    warnings.warn(message, stacklevel=2)
 
 
 def _rectangular_airbox_bounds_from_options(
@@ -4255,6 +4278,13 @@ def _realize_fem_domain_mesh_asset_from_components_impl(
                     vin = field.get("params", {}).get("VIn") if isinstance(field.get("params"), dict) else None
                     if isinstance(vin, (int, float)) and float(vin) > effective_hmax:
                         effective_hmax = float(vin)
+                if (
+                    airbox is not None
+                    and (study_universe or {}).get("airbox_growth_rate") is not None
+                    # Automatic sizing uses the rate in its own size fields.
+                    and not (mesh_workflow or {}).get("automatic")
+                ):
+                    _warn_if_air_cannot_grow(airbox, effective_hmax, mesh_options)
 
             latest_mesh_phase = "meshing"
             if mixed_v2_direct:

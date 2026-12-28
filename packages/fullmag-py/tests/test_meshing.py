@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import Mock, patch
 import struct
@@ -12829,6 +12830,47 @@ class FieldStackAcceptanceTests(unittest.TestCase):
         self.assertGreater(np.count_nonzero(far), 0)
         far_median = float(np.median(sizes[far]))
         self.assertLess(abs(far_median - 80e-9), abs(far_median - 8e-9))
+
+    def test_growth_rate_warns_only_when_no_air_cell_can_grow(self) -> None:
+        try:
+            import gmsh
+        except ImportError:
+            self.skipTest("gmsh not available")
+
+        def build(*, interface: dict[str, object] | None = None, **air: float):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                mesh, _ = realize_fem_domain_mesh_asset(
+                    [fm.Box((64e-9, 32e-9, 16e-9), name="body")],
+                    fm.FEM(order=1, hmax=16e-9),
+                    study_universe={
+                        "mode": "manual", "size": [256e-9, 192e-9, 128e-9],
+                        "center": [0.0, 0.0, 0.0], "airbox_hmax": 64e-9, **air,
+                    },
+                    mesh_workflow={"per_geometry": [interface]} if interface else None,
+                )
+            return mesh, sum("has no effect" in str(w.message) for w in caught)
+
+        # The warning is true: without an inner size the rate changes no node and no cell.
+        flat, warned = build(airbox_growth_rate=1.2)
+        self.assertEqual(warned, 1)
+        other, warned = build(airbox_growth_rate=1.7)
+        self.assertEqual(warned, 1)
+        np.testing.assert_array_equal(other.nodes, flat.nodes)
+        np.testing.assert_array_equal(other.cell_nodes, flat.cell_nodes)
+        # A script that sets no rate has no setting to warn about.
+        self.assertEqual(build()[1], 0)
+
+        slow, warned = build(airbox_growth_rate=1.2, airbox_hmin=16e-9)
+        self.assertEqual(warned, 0)
+        fast, warned = build(airbox_growth_rate=1.7, airbox_hmin=16e-9)
+        self.assertEqual(warned, 0)
+        self.assertGreater(slow.n_nodes, fast.n_nodes)
+        self.assertGreater(fast.n_nodes, flat.n_nodes)
+        # The interface size of the magnet and curvature refinement also let the air grow.
+        shell = {"geometry": "body", "mode": "custom", "hmax": 16e-9, "interface_hmax": 8e-9}
+        self.assertEqual(build(airbox_growth_rate=1.2, interface=shell)[1], 0)
+        self.assertEqual(build(airbox_growth_rate=1.2, airbox_curvature_factor=0.3)[1], 0)
 
     def test_airbox_edge_corner_plumes_refine_near_film_perimeter(self) -> None:
         try:

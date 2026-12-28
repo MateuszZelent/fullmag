@@ -58,6 +58,12 @@ refinement relaxes cleanly toward the far-field cap. `asset_pipeline` lowers aut
 narrow-region fields restrict body-surface/body-volume refinement so outer airbox faces are not
 treated as magnetic narrow-region walls.
 
+Set `minimum_element_size` together with the growth rate. Without an inner size the air mesh starts
+at the magnet with $h_{\max}$, and the growth rate has no effect. `asset_pipeline` then gives a
+warning when it generates the mesh, and keeps the mesh. A mesh from the cache gives no warning. An
+`interface_hmax` of the magnet, `curvature_factor` and `narrow_region_resolution` also give the air
+an inner size.
+
 | Solver lane | Status | Limit |
 | --- | --- | --- |
 | FEM CPU | source-backed | No completed numerical convergence claimed. |
