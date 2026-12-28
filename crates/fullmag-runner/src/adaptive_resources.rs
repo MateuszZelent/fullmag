@@ -331,7 +331,7 @@ impl AdaptiveAdmission {
 #[cfg(target_os = "linux")]
 #[path = "adaptive_resources_linux.rs"]
 mod linux;
-#[cfg(all(feature = "fem-gpu", target_os = "linux"))]
+#[cfg(all(feature = "fem-native", target_os = "linux"))]
 pub(crate) use linux::available_memory_bytes;
 #[cfg(target_os = "linux")]
 pub use linux::ResourceSampler;

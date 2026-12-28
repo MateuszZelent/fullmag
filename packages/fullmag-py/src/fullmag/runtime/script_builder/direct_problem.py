@@ -4311,10 +4311,6 @@ def _apply_stage(
                 "torque_tolerance", "hysteresis_torque_tolerance",
             },
         )
-        if stage_id is not None and not stage_id.startswith("hysteresis-"):
-            raise ValueError(
-                "SceneDocument hysteresis stage IDs must use the public generated form"
-            )
         stage_for_build: dict[str, object] = dict(stage)
         stage_torque_tol = _finite_number(
             stage_for_build.get("torque_tolerance", stage_for_build.get("hysteresis_torque_tolerance"))
@@ -4379,7 +4375,7 @@ def _apply_stage(
             handles_by_name=handles_by_name,
             stage_kind=kind,
         )
-        study.stages.add_hysteresis_sweep(**_build_hysteresis_kwargs(stage_for_build))
+        study.stages.add_hysteresis_sweep(**stage_id_kw, **_build_hysteresis_kwargs(stage_for_build))
         return
 
     if kind == "iv_sweep":

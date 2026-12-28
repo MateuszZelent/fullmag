@@ -39,6 +39,15 @@ study.stages.add_run(stage_id="s", until=1e-12)
         study["study_pipeline"]["nodes"][0].update(stage_kind=kind, payload=deepcopy(stage))
         return scene
 
+    def test_hysteresis_preserves_pipeline_identity(self):
+        scene = self.scene("hysteresis", field_min_mT=-1, field_max_mT=1,
+                           field_step_mT=1, direction=[1, 0, 0])
+        point, = prepare_shared_study(scene)
+        self.path.write_text(render_scene_document_as_script(point.scene))
+        loaded = fm.load_problem_from_script(self.path, lightweight_assets=True)
+        stage, = loaded.stages
+        self.assertEqual(stage.stage_id, "s")
+
     def test_static_operations_roundtrip_without_llg_step(self):
         for kind in ("mesh", "compute_fields", "compute_energies"):
             with self.subTest(kind=kind):
