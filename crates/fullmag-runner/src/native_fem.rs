@@ -5514,7 +5514,7 @@ impl NativeFemBackend {
         Self::create_backend_with_options(plan, eager_initial_effective_field, true, false, None)
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub(crate) fn create_for_dg0_response(
         plan: &fullmag_ir::FemPlanIR,
         active: &[usize],
@@ -6793,7 +6793,7 @@ impl NativeFemBackend {
         Ok((volumes, moments))
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub(crate) fn verify_mapped_stationarity(
         &mut self,
         active: &[usize],
@@ -6831,7 +6831,7 @@ impl NativeFemBackend {
         Ok((measured, upper))
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub(crate) fn require_mapped_stationarity(measured: f64, upper: f64) -> Result<(), RunError> {
         // Independent of the PG-BB stopping tolerance, iteration budget or
         // convergence reason. Never consume a field with unknown residual.

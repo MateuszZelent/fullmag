@@ -51,7 +51,7 @@ pub(super) fn execute(
     let drive = plan.excitation.field_au_per_m;
     let norm = super::dot3(drive, drive).sqrt();
     let _reservation = super::preflight_frequency_response_artifact_resources(plan, Default::default())?;
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     {
         let input = super::frequency_response_input_preflight_diagnostics(plan)
             .ok_or_else(|| RunError { message: "Invalid Lagrange P2 magnetic support".into() })?;
@@ -72,7 +72,7 @@ pub(super) fn execute(
         return Err(RunError { message: "RF changed the bound Lagrange equilibrium".into() });
     }
     super::lagrange_artifacts::write(plan, identity, dir, &solution)?;
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     if let Some(notify) = on_step {
         let d = &solution.stats;
         notify(super::native_frequency_response_progress_update(context.generation_id(),
@@ -83,7 +83,7 @@ pub(super) fn execute(
                 converged: true,
             }, Some((hz,hz)), norm, true, false, false));
     }
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     let _ = (context, on_step);
     Ok(ExecutedRun {
         result: RunResult {

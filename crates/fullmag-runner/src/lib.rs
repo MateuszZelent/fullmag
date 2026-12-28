@@ -8472,13 +8472,17 @@ fn fem_frequency_response_session_runtime_defaults(
     engine: dispatch::FemEngine,
 ) -> (&'static str, &'static str, &'static str) {
     match engine {
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(feature = "fem-native")]
         dispatch::FemEngine::CpuNative => (
             "fem-frequency-response-production-cpu",
             "fem_frequency_response_production_cpu",
-            "bin/fullmag-fem-gpu-bin",
+            if cfg!(feature = "fem-gpu") {
+                "bin/fullmag-fem-gpu-bin"
+            } else {
+                "../../bin/fullmag-bin"
+            },
         ),
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(feature = "fem-native"))]
         dispatch::FemEngine::CpuNative => (
             "fem-frequency-response-validation",
             "fem_frequency_response_dense_validation",
@@ -8502,9 +8506,9 @@ fn fem_frequency_response_session_runtime_defaults(
 fn fem_frequency_response_runtime_engine_info(
     use_gpu: bool,
 ) -> (&'static str, &'static str, &'static str) {
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     {
-        if use_gpu {
+        if use_gpu && cfg!(feature = "fem-gpu") {
             (
                 "fem_frequency_response_production_gpu",
                 "FEM Frequency Response Production GPU",
@@ -8518,7 +8522,7 @@ fn fem_frequency_response_runtime_engine_info(
             )
         }
     }
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     {
         let _ = use_gpu;
         (
@@ -12112,7 +12116,7 @@ mod tests {
             .expect("legacy tetrahedral plan without explicit facets must remain compatible");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     fn assert_frequency_response_rejects_without_dense_artifacts(
         problem: &fullmag_ir::ProblemIR,
         plan: &fullmag_ir::ExecutionPlanIR,
@@ -15019,7 +15023,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_plan_runs_dense_validation_and_writes_response_bundle() {
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
@@ -15203,7 +15207,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_planned_callback_reports_dense_validation_progress() {
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
@@ -15242,7 +15246,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_dmi_rejects_dense_validation_fallback() {
         let mut problem = fem_frequency_response_validation_problem(vec![1.0e9]);
@@ -15357,7 +15361,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain support"]
     fn fem_frequency_response_exchange_zeeman_runs_native_production_cpu() {
@@ -15432,7 +15436,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain DMI support"]
     fn fem_frequency_response_bulk_dmi_runs_native_production_cpu() {
@@ -15500,7 +15504,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain DMI support"]
     fn fem_frequency_response_interfacial_dmi_runs_native_production_cpu() {
@@ -15578,7 +15582,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_interrupt_before_first_point_writes_cancelled_manifest() {
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
@@ -15823,16 +15827,20 @@ mod tests {
                 "../../bin/fullmag-bin",
             )
         );
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(feature = "fem-native")]
         assert_eq!(
             fem_frequency_response_session_runtime_defaults(dispatch::FemEngine::CpuNative),
             (
                 "fem-frequency-response-production-cpu",
                 "fem_frequency_response_production_cpu",
-                "bin/fullmag-fem-gpu-bin",
+                if cfg!(feature = "fem-gpu") {
+                    "bin/fullmag-fem-gpu-bin"
+                } else {
+                    "../../bin/fullmag-bin"
+                },
             )
         );
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(feature = "fem-native"))]
         assert_eq!(
             fem_frequency_response_session_runtime_defaults(dispatch::FemEngine::CpuNative),
             (

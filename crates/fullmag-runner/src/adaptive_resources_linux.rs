@@ -298,7 +298,7 @@ fn slurm_job_memory_usage(directory: &Path, mib: u64) -> Result<(u64, u64), Stri
     Ok((limit, used))
 }
 
-#[cfg(all(feature = "fem-gpu", target_os = "linux"))]
+#[cfg(all(feature = "fem-native", target_os = "linux"))]
 fn available_memory_for_scopes(
     mut available: u64,
     group_dirs: &[PathBuf],
@@ -333,7 +333,7 @@ fn available_memory_for_scopes(
 
 /// Instantaneous RAM headroom for a single solve, without sampling CPU load.
 /// Outside Slurm, an unbounded cgroup can use measured host headroom.
-#[cfg(all(feature = "fem-gpu", target_os = "linux"))]
+#[cfg(all(feature = "fem-native", target_os = "linux"))]
 pub(crate) fn available_memory_bytes() -> Result<u64, String> {
     let group_dirs = cgroup_dirs()?;
     let (total, available) = memory()?;
@@ -701,7 +701,7 @@ fn process_measurement(pid: u32) -> Result<(u64, u64, u64), WorkerSampleError> {
 mod tests {
     use std::path::PathBuf;
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     fn available_memory_bytes_respects_host_and_cgroup_ancestors() {
         let root = tempfile::tempdir().unwrap();
@@ -722,7 +722,7 @@ mod tests {
         assert_eq!(available(8192), Ok(0));
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     fn available_memory_bytes_checks_slurm_job_and_rejects_missing_usage() {
         let root = tempfile::tempdir().unwrap();

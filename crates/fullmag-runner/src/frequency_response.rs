@@ -1,4 +1,4 @@
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 mod open_p1;
 mod open_p2;
 mod lagrange;
@@ -24,11 +24,11 @@ pub use accepted_artifacts::{
 pub(crate) mod lifecycle_test_oscillator;
 
 use crate::eigen::FrequencyDomainArtifactIdentity;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 use crate::native_fem::NativeFrequencyDomainProgress;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 use crate::native_fem::NativeFrequencyDomainStatus;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 use crate::native_fem::{
     solve_native_driven_frequency_response, NativeDrivenFrequencyResponseDmiElement,
     NativeDrivenFrequencyResponseDmiKind, NativeDrivenFrequencyResponseExchangeEdge,
@@ -38,33 +38,33 @@ use crate::native_fem::{
     NativeDrivenFrequencyResponsePeriodicNodePair, NativeDrivenFrequencyResponseRequest,
     NativeFemBackend, NativeFrequencyDomainExecutionLane,
 };
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 use crate::native_fem::{
     NativeFrequencyDomainCancelCallback, NativeFrequencyDomainProgressCallback,
 };
 use crate::types::{ExecutedRun, RunError, StepAction, StepUpdate};
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 use crate::types::{ExecutionProvenance, RunResult};
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 use crate::types::{RunStatus, StepStats};
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 use fullmag_fem_sys as ffi;
 use num_complex::Complex64;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 use std::sync::atomic::Ordering;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 use std::time::Instant;
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn frequency_response_trace_enabled() -> bool {
     std::env::var("FULLMAG_FEM_FREQUENCY_RESPONSE_TRACE")
         .map(|value| {
@@ -76,31 +76,31 @@ fn frequency_response_trace_enabled() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_PRECONDITIONER_AUTO: u32 = 1;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_PRECONDITIONER_GRAPH_DEMAG_COARSE: u32 = 2;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_PRECONDITIONER_DEMAG_COARSE: u32 = 3;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_PRECONDITIONER_BLOCK_JACOBI: u32 = 4;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_PRECONDITIONER_NONE: u32 = 5;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_PRECONDITIONER_BERNSTEIN_TWO_LEVEL: u32 = 6;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_PRECONDITIONER_BERNSTEIN_POISSON: u32 = 7;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_PRECONDITIONER_BERNSTEIN_POISSON_RAS: u32 = 8;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_PRECONDITIONER_BERNSTEIN_POISSON_FP32: u32 = 9;
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_GPU_DEMAG_MODE_DEVICE: u32 = 1;
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 const ABI_GPU_DEMAG_MODE_HYBRID_CPU_POISSON: u32 = 2;
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 const _: () = {
     assert!(ABI_PRECONDITIONER_AUTO == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_AUTO);
     assert!(
@@ -131,7 +131,7 @@ const _: () = {
     );
 };
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct NativeDrivenResponseSolverAbiOptions {
     solver_relative_tolerance: Option<f64>,
@@ -142,7 +142,7 @@ struct NativeDrivenResponseSolverAbiOptions {
     gpu_demag_mode: Option<u32>,
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_preconditioner_abi_code(
     preconditioner: fullmag_ir::FrequencyResponsePreconditionerIR,
 ) -> u32 {
@@ -173,7 +173,7 @@ fn frequency_response_preconditioner_abi_code(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_gpu_demag_mode_abi_code(effective_mode: Option<&str>) -> Option<u32> {
     let mode = effective_mode?.trim();
     if mode.is_empty() {
@@ -189,7 +189,7 @@ fn frequency_response_gpu_demag_mode_abi_code(effective_mode: Option<&str>) -> O
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn native_driven_response_solver_abi_options(
     policy: Option<&fullmag_ir::FrequencyResponseSolverPolicyIR>,
     effective_gpu_demag_mode: Option<&str>,
@@ -206,18 +206,18 @@ fn native_driven_response_solver_abi_options(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 thread_local! {
     static THREAD_FREQUENCY_RESPONSE_MAX_ITERATIONS: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 struct ThreadMaxIterationsGuard {
     previous: Option<u64>,
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 impl ThreadMaxIterationsGuard {
     fn apply(max_iterations: Option<u64>) -> Self {
         let previous = THREAD_FREQUENCY_RESPONSE_MAX_ITERATIONS
@@ -226,7 +226,7 @@ impl ThreadMaxIterationsGuard {
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 impl Drop for ThreadMaxIterationsGuard {
     fn drop(&mut self) {
         let previous = self.previous;
@@ -271,7 +271,7 @@ fn frequency_response_preconditioner_name(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn requested_frequency_response_solver_method_name(
     policy: Option<&fullmag_ir::FrequencyResponseSolverPolicyIR>,
 ) -> &'static str {
@@ -281,7 +281,7 @@ fn requested_frequency_response_solver_method_name(
         .unwrap_or("auto")
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn requested_frequency_response_preconditioner_name(
     policy: Option<&fullmag_ir::FrequencyResponseSolverPolicyIR>,
 ) -> &'static str {
@@ -292,13 +292,13 @@ fn requested_frequency_response_preconditioner_name(
 }
 
 #[derive(Clone, Copy, Default)]
-#[cfg_attr(not(feature = "fem-gpu"), allow(dead_code))]
+#[cfg_attr(not(feature = "fem-native"), allow(dead_code))]
 struct FrequencyResponseProgressMetadata<'a> {
     solver_method: Option<&'a str>,
     solver_preconditioner: Option<&'a str>,
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn resolved_frequency_response_solver_method_name(
     requested_gpu: bool,
     uses_periodic_airbox_schur: bool,
@@ -351,7 +351,7 @@ fn bernstein_two_level_rejection(
         "requires Bernstein P2 magnetization and Q2 Tet4 geometry"
     } else if plan.requested_device != fullmag_ir::ExecutionDevice::Cpu
         || resolved_use_gpu == Some(true) || plan.precision != fullmag_ir::ExecutionPrecision::Double
-        || !cfg!(feature = "fem-gpu")
+        || !cfg!(feature = "fem-native")
     {
         "requires explicit double-precision native FEM CPU"
     } else if !matches!(plan.frequencies_hz.values_hz.as_slice(), [f] if f.is_finite() && *f > 0.) {
@@ -514,11 +514,11 @@ pub(crate) fn validate_frequency_response_artifact_identity(
     if lifecycle_test_oscillator::selected(plan) {
         return Ok(());
     }
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     return Err(RunError {
         message: "exact FMR artifact identity for production requires native FEM; dense fallback is disabled".into(),
     });
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     Ok(())
 }
 
@@ -918,7 +918,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     // Plans supplied directly by callers may not have passed the planner.
     plan.uniaxial_response_ms().map_err(|message| RunError { message: message.into() })?;
     let fem_mesh_generation_id = stage_context.generation_id();
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     let mut on_step = on_step;
 
     if plan.frequencies_hz.values_hz.is_empty() {
@@ -954,7 +954,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
             message: format!("FEM frequency response solver method is unavailable: {reason}"),
         });
     }
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     return try_execute_fem_frequency_response_native_production_cpu(
         plan,
         artifact_identity,
@@ -964,14 +964,14 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
         &mut on_step,
         &fem_mesh_generation_id,
     );
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     {
         let _ = (output_dir, interrupt_requested, on_step, fem_mesh_generation_id);
         Err(native_frequency_response_required_error(plan))
     }
 }
 
-#[cfg(not(feature = "fem-gpu"))]
+#[cfg(not(feature = "fem-native"))]
 fn native_frequency_response_required_error(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> RunError {
@@ -990,7 +990,7 @@ fn native_frequency_response_required_error(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn native_frequency_response_progress_update(
     fem_mesh_generation_id: Option<String>,
     progress: NativeFrequencyDomainProgress,
@@ -1088,7 +1088,7 @@ fn native_frequency_response_progress_update(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn insert_frequency_response_demag_progress_scalars(
     progress_scalars: &mut std::collections::HashMap<String, f64>,
     demag_enabled: bool,
@@ -1106,7 +1106,7 @@ fn insert_frequency_response_demag_progress_scalars(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_range_hz(frequencies_hz: &[f64]) -> Option<(f64, f64)> {
     let mut iter = frequencies_hz
         .iter()
@@ -1119,7 +1119,7 @@ fn frequency_response_range_hz(frequencies_hz: &[f64]) -> Option<(f64, f64)> {
     Some((min_hz, max_hz))
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn first_frequency_response_hz(frequencies_hz: &[f64]) -> Option<f64> {
     frequencies_hz
         .iter()
@@ -1127,7 +1127,7 @@ fn first_frequency_response_hz(frequencies_hz: &[f64]) -> Option<f64> {
         .find(|value| value.is_finite() && *value > 0.0)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn frequency_response_demag_mode(
     demag_enabled: bool,
     periodic_airbox_demag: bool,
@@ -1144,7 +1144,7 @@ fn frequency_response_demag_mode(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_progress_percent(
     completed_frequency_count: u64,
     total_frequency_count: u64,
@@ -1157,7 +1157,7 @@ fn frequency_response_progress_percent(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn native_frequency_response_progress_percent(
     frequency_index: u64,
     completed_frequency_count: u64,
@@ -1173,7 +1173,7 @@ fn native_frequency_response_progress_percent(
     ((effective_completed / total_frequency_count as f64) * 100.0).clamp(0.0, 100.0)
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_current_solve_fraction(
     iteration_count: u64,
     max_iterations_for_frequency: u64,
@@ -1188,7 +1188,7 @@ fn frequency_response_current_solve_fraction(
     (iteration_count as f64 / max_iterations_for_frequency as f64).clamp(0.0, 1.0)
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn native_frequency_response_max_iterations_for_progress() -> u64 {
     if let Some(max_iterations) = THREAD_FREQUENCY_RESPONSE_MAX_ITERATIONS.with(|slot| slot.get()) {
         return max_iterations;
@@ -1200,7 +1200,7 @@ fn native_frequency_response_max_iterations_for_progress() -> u64 {
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn env_positive_u64_alias(primary: &str, alias: &str, fallback: u64) -> u64 {
     std::env::var(primary)
         .ok()
@@ -1215,7 +1215,7 @@ fn env_positive_u64_alias(primary: &str, alias: &str, fallback: u64) -> u64 {
         .unwrap_or(fallback)
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 #[allow(dead_code)]
 fn env_positive_f64_alias(primary: &str, alias: &str, fallback: f64) -> f64 {
     std::env::var(primary)
@@ -1231,7 +1231,7 @@ fn env_positive_f64_alias(primary: &str, alias: &str, fallback: f64) -> f64 {
         .unwrap_or(fallback)
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_demag_solver_policy_with_overrides(
     policy: Option<fullmag_ir::FemLinearSolverPolicy>,
     rtol_override: Option<f64>,
@@ -1247,7 +1247,7 @@ fn frequency_response_demag_solver_policy_with_overrides(
     Some(policy)
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 #[allow(dead_code)]
 fn frequency_response_demag_solver_policy(
     policy: Option<fullmag_ir::FemLinearSolverPolicy>,
@@ -1270,7 +1270,7 @@ fn frequency_response_demag_solver_policy(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn write_frequency_response_progress_artifact(
     output_dir: &Path,
     status: &str,
@@ -1330,7 +1330,7 @@ fn write_frequency_response_progress_artifact(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn write_native_frequency_response_progress_artifact(
     output_dir: &Path,
     progress: NativeFrequencyDomainProgress,
@@ -1406,7 +1406,7 @@ fn write_native_frequency_response_progress_artifact(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_artifact_manifest_progress_path(
     output_dir: &Path,
     manifest_path: &str,
@@ -1419,7 +1419,7 @@ fn frequency_response_artifact_manifest_progress_path(
         .replace('\\', "/")
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn preserve_native_frequency_response_progress_artifact(
     output_dir: &Path,
     progress: NativeFrequencyDomainProgress,
@@ -1696,7 +1696,7 @@ fn preserve_native_frequency_response_progress_artifact(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn write_initial_frequency_response_progress_artifact(
     output_dir: &Path,
     frequencies_hz: &[f64],
@@ -1718,7 +1718,7 @@ fn write_initial_frequency_response_progress_artifact(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn interrupted_frequency_response_point_artifact_count(output_dir: &Path) -> u64 {
     let frequency_points_dir = output_dir.join("response/frequency_points");
     let Ok(entries) = std::fs::read_dir(frequency_points_dir) else {
@@ -1736,7 +1736,7 @@ fn interrupted_frequency_response_point_artifact_count(output_dir: &Path) -> u64
         .count() as u64
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn write_interrupted_frequency_response_progress_artifact(
     output_dir: &Path,
     frequencies_hz: &[f64],
@@ -1760,7 +1760,7 @@ fn write_interrupted_frequency_response_progress_artifact(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn preserve_interrupted_frequency_response_progress_artifact_if_needed(
     output_dir: &Path,
     frequencies_hz: &[f64],
@@ -1786,7 +1786,7 @@ fn preserve_interrupted_frequency_response_progress_artifact_if_needed(
     Ok(())
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn patch_frequency_response_manifest_equilibrium_provenance(
     output_dir: &Path,
     provenance: Option<&fullmag_ir::FemFrequencyDomainEquilibriumProvenanceIR>,
@@ -1818,7 +1818,7 @@ fn patch_frequency_response_manifest_equilibrium_provenance(
 
 // The preflight budget accounts for compact native point and sweep arrays.
 // Patching metadata must not expand them by indenting each scalar.
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn write_patched_frequency_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
     let dense = path.parent().is_some_and(|parent| parent.ends_with("response/frequency_points"))
         || path.ends_with("response/magnetic_response_sweep.v1.json")
@@ -1832,7 +1832,7 @@ fn write_patched_frequency_json(path: &Path, value: &serde_json::Value) -> std::
     std::fs::write(path, bytes)
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn patch_frequency_response_manifest_excitation_and_fmr_paths(
     output_dir: &Path,
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
@@ -1884,7 +1884,7 @@ fn patch_frequency_response_manifest_excitation_and_fmr_paths(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn patch_frequency_response_periodic_airbox_flux_diagnostics(
     output_dir: &Path,
     diagnostics: PeriodicAirboxDynamicFluxDiagnostics,
@@ -1925,14 +1925,14 @@ fn patch_frequency_response_periodic_airbox_flux_diagnostics(
     Ok(())
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 #[derive(Debug, Clone, PartialEq)]
 struct NativeFrequencyResponseSolverRuntimeProvenance {
     resolved_solver_method: String,
     extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn verify_bernstein_two_level_provenance(
     runtime: &mut NativeFrequencyResponseSolverRuntimeProvenance,
     native_diagnostics: &str,
@@ -2067,7 +2067,7 @@ fn verify_bernstein_two_level_provenance(
     Ok(())
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn resolve_native_frequency_response_solver_provenance(
     native_diagnostics_json: &str,
     default_resolved_solver_method: &str,
@@ -2112,7 +2112,7 @@ fn resolve_native_frequency_response_solver_provenance(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn patch_frequency_response_solver_diagnostics(
     output_dir: &Path,
     demag_solver_policy: Option<&fullmag_ir::FemLinearSolverPolicy>,
@@ -2132,7 +2132,7 @@ fn patch_frequency_response_solver_diagnostics(
 
 // The C++ callback is generic. Give its real-vector count Poisson
 // semantics only after the mapped backend has verified the realization.
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn qualify_poisson_apply_count(
     document: &mut serde_json::Value,
     preflight: Option<&serde_json::Value>,
@@ -2158,7 +2158,7 @@ fn qualify_poisson_apply_count(
     true
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn patch_frequency_response_solver_diagnostics_with_native_provenance(
     output_dir: &Path,
     demag_solver_policy: Option<&fullmag_ir::FemLinearSolverPolicy>,
@@ -2312,7 +2312,7 @@ fn patch_frequency_response_solver_diagnostics_with_native_provenance(
     Ok(())
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn write_frequency_response_input_preflight_artifact(
     output_dir: &Path,
     input_preflight: &serde_json::Value,
@@ -2326,7 +2326,7 @@ fn write_frequency_response_input_preflight_artifact(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn patch_frequency_response_sweep_point_consistency(output_dir: &Path) -> std::io::Result<()> {
     for sweep_path in [
         output_dir.join("response/magnetic_response_sweep.v1.json"),
@@ -2399,7 +2399,7 @@ fn patch_frequency_response_sweep_point_consistency(output_dir: &Path) -> std::i
     Ok(())
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn patch_residual_consistency_fields(value: &mut serde_json::Value) -> bool {
     const GAP_THRESHOLD: f64 = 0.10;
     match value {
@@ -2457,7 +2457,7 @@ fn patch_residual_consistency_fields(value: &mut serde_json::Value) -> bool {
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn insert_frequency_response_solver_method_fields(
     object: &mut serde_json::Map<String, serde_json::Value>,
     requested_solver_method: Option<&str>,
@@ -2481,7 +2481,7 @@ fn insert_frequency_response_solver_method_fields(
     changed
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn insert_demag_solver_policy_fields(
     object: &mut serde_json::Map<String, serde_json::Value>,
     policy: &fullmag_ir::FemLinearSolverPolicy,
@@ -2504,7 +2504,7 @@ fn insert_demag_solver_policy_fields(
     true
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn patch_demag_solver_policy_fields(
     value: &mut serde_json::Value,
     policy: &fullmag_ir::FemLinearSolverPolicy,
@@ -2531,7 +2531,7 @@ fn patch_demag_solver_policy_fields(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn patch_delta_phi_flux_fields(
     value: &mut serde_json::Value,
     diagnostics: PeriodicAirboxDynamicFluxDiagnostics,
@@ -2568,7 +2568,7 @@ fn patch_delta_phi_flux_fields(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn try_execute_fem_frequency_response_native_production_cpu(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     artifact_identity: Option<&FrequencyDomainArtifactIdentity>,
@@ -2595,6 +2595,12 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 && production_gpu_frequency_response_rejection_reason(plan).is_none()
         }
     };
+    #[cfg(not(feature = "fem-gpu"))]
+    if requested_gpu {
+        return Err(RunError {
+            message: "FEM frequency response requested GPU execution but this build only provides the native CPU solver. fallback=none".into(),
+        });
+    }
     let effective_gpu_demag_mode_preflight = frequency_response_effective_gpu_demag_mode_from_sources(
         std::env::var("FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE")
             .ok()
@@ -3037,7 +3043,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 floquet_k_vector_rad_per_m: payload.floquet_k_vector_rad_per_m,
                 phase_convention: crate::native_fem::FrequencyDomainPhaseConvention::ExpIOmegaT,
                 floquet_periodic_pairs: &floquet_periodic_pairs,
-                #[cfg(feature = "fem-gpu")]
+                #[cfg(feature = "fem-native")]
                 apply_demag_tangent: demag_tangent_provider_callback,
                 apply_demag_tangent_with_potential: demag_tangent_provider_with_potential_callback,
                 demag_tangent_user_data: demag_tangent_provider_user_data,
@@ -3249,7 +3255,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn native_frequency_response_failure_message(
     prefix: &str,
     status: NativeFrequencyDomainStatus,
@@ -3294,7 +3300,7 @@ fn native_frequency_response_failure_message(
     details
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn native_frequency_domain_status_label(status: NativeFrequencyDomainStatus) -> &'static str {
     match status {
         NativeFrequencyDomainStatus::Ok => "ok",
@@ -3307,7 +3313,7 @@ fn native_frequency_domain_status_label(status: NativeFrequencyDomainStatus) -> 
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn native_frequency_domain_progress_status(status: NativeFrequencyDomainStatus) -> &'static str {
     match status {
         NativeFrequencyDomainStatus::Ok => "ready",
@@ -3315,7 +3321,7 @@ fn native_frequency_domain_progress_status(status: NativeFrequencyDomainStatus) 
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn native_frequency_domain_progress_state(status: NativeFrequencyDomainStatus) -> &'static str {
     match status {
         NativeFrequencyDomainStatus::Ok => "completed",
@@ -3323,7 +3329,7 @@ fn native_frequency_domain_progress_state(status: NativeFrequencyDomainStatus) -
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn frequency_domain_json_status(json: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
@@ -3335,14 +3341,14 @@ fn frequency_domain_json_status(json: &str) -> Option<String> {
         })
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn frequency_domain_json_u64(json: &str, key: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
         .and_then(|value| value.get(key).and_then(|number| number.as_u64()))
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn frequency_domain_json_f64(json: &str, key: &str) -> Option<f64> {
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
@@ -3352,7 +3358,7 @@ fn frequency_domain_json_f64(json: &str, key: &str) -> Option<f64> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OpenCpuResponseRows<'a> {
     pub bernstein_edges: Option<&'a [[u32; 2]]>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub poisson_backend: Option<(*mut ffi::fullmag_fem_backend, &'a [u64])>,
     pub moments_am2: Option<&'a [f64]>,
     pub scales: &'a [f64],
@@ -3361,13 +3367,13 @@ pub(crate) struct OpenCpuResponseRows<'a> {
     pub excitation_phase_rad: f64,
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct BernsteinTwoLevelMap {
     edges: Vec<[u32; 2]>,
     map_sha256: String,
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct NativeProductionCpuPayload {
     bernstein_transfer: Option<BernsteinTwoLevelMap>,
     magnetic_moments_am2: Option<Vec<f64>>,
@@ -3410,14 +3416,14 @@ struct NativeProductionCpuPayload {
     periodic_airbox_delta_phi_dof_count: u64,
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn periodic_airbox_coupled_block_problem(
     _payload: &NativeProductionCpuPayload,
 ) -> Option<NativeDrivenFrequencyResponsePeriodicAirboxCoupledBlockProblem<'_>> {
     None
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 #[derive(Debug, Clone, PartialEq)]
 struct FloquetPeriodicPairMetadata {
     pair_id: String,
@@ -3427,10 +3433,10 @@ struct FloquetPeriodicPairMetadata {
     phase_rad: f64,
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct DemagPoissonSparseBlocksGuard(ffi::fullmag_fem_demag_poisson_sparse_blocks);
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl Drop for DemagPoissonSparseBlocksGuard {
     fn drop(&mut self) {
         unsafe {
@@ -3441,7 +3447,7 @@ impl Drop for DemagPoissonSparseBlocksGuard {
 
 /// Always use the equilibrium loaded into the RF operator. A previous stopping
 /// reason cannot establish stationarity for a different field or material.
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn verify_mapped_equilibrium(
     backend: &mut NativeFemBackend,
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
@@ -3485,7 +3491,7 @@ fn verify_mapped_equilibrium(
     }))
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn write_mapped_magnetic_volumes(
     output_dir: &Path,
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
@@ -3511,7 +3517,7 @@ fn write_mapped_magnetic_volumes(
         })
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct NativeBackendDemagTangentProvider {
     backend: NativeFemBackend,
     tangent_basis: Vec<([f64; 3], [f64; 3])>,
@@ -3524,7 +3530,7 @@ struct NativeBackendDemagTangentProvider {
 
 /// Qualify one immutable DG0 equilibrium handoff without starting a frequency
 /// sweep. The native RF bindings are feature-gated. Execution is CPU only.
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub fn verify_mapped_dg0_equilibrium_handoff(
     target: &fullmag_ir::ExecutionPlanIR,
     source_layout: &serde_json::Value,
@@ -3542,7 +3548,7 @@ pub fn verify_mapped_dg0_equilibrium_handoff(
     Ok(())
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl NativeBackendDemagTangentProvider {
     fn create(
         plan: &fullmag_ir::FemFrequencyResponsePlanIR,
@@ -3632,13 +3638,13 @@ impl NativeBackendDemagTangentProvider {
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 #[derive(Debug, Clone, Copy)]
 struct PeriodicAirboxDynamicFluxDiagnostics {
     max_residual_t: f64,
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 #[derive(Debug, Clone)]
 struct PeriodicAirboxDynamicFluxPair {
     node_a: usize,
@@ -3646,7 +3652,7 @@ struct PeriodicAirboxDynamicFluxPair {
     normal: [f64; 3],
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 #[derive(Debug, Clone)]
 struct PeriodicAirboxDynamicFluxMonitor {
     pairs: Vec<PeriodicAirboxDynamicFluxPair>,
@@ -3656,7 +3662,7 @@ struct PeriodicAirboxDynamicFluxMonitor {
     sample_count: usize,
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 impl PeriodicAirboxDynamicFluxMonitor {
     fn from_plan(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> Option<Self> {
         if plan.magnetostatic_bc != fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0 {
@@ -3781,7 +3787,7 @@ impl PeriodicAirboxDynamicFluxMonitor {
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn periodic_boundary_pair_unit_normal(
     boundary_pair: &fullmag_ir::MeshPeriodicBoundaryPairIR,
 ) -> Option<[f64; 3]> {
@@ -3803,7 +3809,7 @@ fn periodic_boundary_pair_unit_normal(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn build_frequency_response_region_materials(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Vec<fullmag_ir::FemRegionMaterialIR> {
@@ -3860,7 +3866,7 @@ fn frequency_response_demag_backend_plan(
     ).expect("valid demag fixture")
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_demag_backend_plan_for_lane(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     resolved_gpu: bool,
@@ -4008,7 +4014,7 @@ fn frequency_response_demag_backend_plan_with_overrides(
     backend_plan
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_effective_gpu_demag_mode_from_sources(
     response_mode: Option<&str>,
     global_mode: Option<&str>,
@@ -4024,7 +4030,7 @@ fn frequency_response_effective_gpu_demag_mode_from_sources(
         .map(|value| value.to_ascii_lowercase())
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_demag_provider_mfem_device_with_mode_for_lane(
     resolved_gpu: bool,
     effective_mode: Option<&str>,
@@ -4041,7 +4047,7 @@ fn frequency_response_demag_provider_mfem_device_with_mode_for_lane(
     }
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_demag_provider_mfem_device_with_mode(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     effective_mode: Option<&str>,
@@ -4052,7 +4058,7 @@ fn frequency_response_demag_provider_mfem_device_with_mode(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_demag_provider_mfem_device_for_lane(
     _plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     resolved_gpu: bool,
@@ -4069,7 +4075,7 @@ fn frequency_response_demag_provider_mfem_device_for_lane(
     )
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn frequency_response_demag_provider_mfem_device(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> &'static str {
@@ -4079,7 +4085,7 @@ fn frequency_response_demag_provider_mfem_device(
     )
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 unsafe fn write_native_callback_error(error_message: *mut c_char, message: &str) {
     if error_message.is_null() {
         return;
@@ -4096,7 +4102,7 @@ unsafe fn write_native_callback_error(error_message: *mut c_char, message: &str)
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 unsafe extern "C" fn apply_native_backend_demag_tangent(
     user_data: *mut c_void,
     in_: *const f64,
@@ -4200,7 +4206,7 @@ unsafe extern "C" fn apply_native_backend_demag_tangent(
     ffi::fullmag_fem_frequency_domain_status::FULLMAG_FEM_FREQUENCY_DOMAIN_STATUS_OK
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 unsafe extern "C" fn apply_native_backend_demag_tangent_with_potential(
     user_data: *mut c_void,
     in_: *const f64,
@@ -4312,7 +4318,7 @@ unsafe extern "C" fn apply_native_backend_demag_tangent_with_potential(
     ffi::fullmag_fem_frequency_domain_status::FULLMAG_FEM_FREQUENCY_DOMAIN_STATUS_OK
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_native_production_cpu_payload(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<NativeProductionCpuPayload> {
@@ -4322,7 +4328,7 @@ fn build_native_production_cpu_payload(
     build_native_production_payload_for_rows(plan, open_p1::applies(plan))
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_native_production_gpu_payload(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<NativeProductionCpuPayload> {
@@ -4332,14 +4338,14 @@ fn build_native_production_gpu_payload(
     build_native_production_payload(plan)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_native_production_payload(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<NativeProductionCpuPayload> {
     build_native_production_payload_for_rows(plan, false)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_native_production_payload_for_rows(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     open_cpu: bool,
@@ -4779,7 +4785,7 @@ fn build_native_production_payload_for_rows(
     })
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_frequency_response_observable_ms_field(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     magnetic_node_indices: &[usize],
@@ -4807,7 +4813,7 @@ fn build_frequency_response_observable_ms_field(
     Some(Some(sliced))
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn periodic_pair_map_sha256(
     tag: &str,
     pairs: &[(u64, u64)],
@@ -4841,7 +4847,7 @@ fn periodic_pair_map_sha256(
     format!("sha256:{hex}")
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn periodic_tangent_frame_transfer_blocks_sha256(
     pairs: &[(u64, u64)],
     equilibrium_magnetization: &[[f64; 3]],
@@ -4886,7 +4892,7 @@ fn periodic_tangent_frame_transfer_blocks_sha256(
     Some((blocks.len(), format!("sha256:{hex}")))
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn frequency_response_input_preflight_diagnostics(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<serde_json::Value> {
@@ -5240,7 +5246,7 @@ fn frequency_response_input_preflight_diagnostics(
     Some(report)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn selected_frequency_response_periodic_pair_ids(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Vec<&str> {
@@ -5256,7 +5262,7 @@ fn selected_frequency_response_periodic_pair_ids(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn expected_frequency_response_magnetic_node_indices(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<BTreeSet<usize>> {
@@ -5285,7 +5291,7 @@ fn expected_frequency_response_magnetic_node_indices(
     (!nodes.is_empty()).then_some(nodes)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn collect_mesh_part_node_indices(
     part: &fullmag_ir::FemMeshPartIR,
     full_node_count: usize,
@@ -5378,7 +5384,7 @@ fn production_cpu_frequency_response_rejection_reason(
             );
         }
     }
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     if plan.interfacial_dmi.is_some() || plan.bulk_dmi.is_some() {
         return Some(
             "DMI frequency response requires the native FEM production CPU solver to be enabled",
@@ -5849,7 +5855,7 @@ fn compact_node_index_map(
     Some(map)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_static_periodic_node_pairs(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     node_index_map: &[Option<u64>],
@@ -5881,7 +5887,7 @@ fn build_static_periodic_node_pairs(
     Some(pairs)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_periodic_airbox_magnetostatic_periodic_node_pairs(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<Vec<NativeDrivenFrequencyResponsePeriodicNodePair>> {
@@ -5921,7 +5927,7 @@ fn build_periodic_airbox_magnetostatic_periodic_node_pairs(
     Some(pairs)
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn build_floquet_periodic_pairs(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     node_index_map: &[Option<u64>],
@@ -5983,7 +5989,7 @@ fn build_floquet_periodic_pairs(
     Some(pairs)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_floquet_node_phases(
     node_count: usize,
     pairs: &[FloquetPeriodicPairMetadata],
@@ -6026,7 +6032,7 @@ fn build_floquet_node_phases(
     phases.into_iter().collect()
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn wrapped_phase_residual(phase_rad: f64) -> f64 {
     let two_pi = 2.0 * std::f64::consts::PI;
     let mut value = (phase_rad + std::f64::consts::PI).rem_euclid(two_pi) - std::f64::consts::PI;
@@ -6036,7 +6042,7 @@ fn wrapped_phase_residual(phase_rad: f64) -> f64 {
     value
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_damping_payload(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     magnetic_node_indices: &[usize],
@@ -6070,7 +6076,7 @@ fn build_damping_payload(
     Some((0.0, Some(sliced)))
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_uniaxial_anisotropy_payload(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Option<(Option<[f64; 3]>, f64)> {
@@ -6108,7 +6114,7 @@ fn build_uniaxial_anisotropy_payload(
     Some((Some(axis), field_a_per_m))
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct DmiPayload {
     elements: Vec<NativeDrivenFrequencyResponseDmiElement>,
     lumped_mass: Option<Vec<f64>>,
@@ -6116,13 +6122,13 @@ struct DmiPayload {
     uniform_ms: f64,
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct PeriodicEquivalenceClasses {
     representative: Vec<usize>,
     class_members: BTreeMap<usize, Vec<usize>>,
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_periodic_equivalence_classes(
     node_count: usize,
     static_pairs: &[NativeDrivenFrequencyResponsePeriodicNodePair],
@@ -6170,7 +6176,7 @@ fn build_periodic_equivalence_classes(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_magnetic_nodal_volumes(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     node_index_map: &[Option<u64>],
@@ -6236,7 +6242,7 @@ fn build_magnetic_nodal_volumes(
     Some(Some(volumes))
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_exchange_inv_mu0_ms_volume(
     nodal_volumes: &[f64],
     periodic_classes: &PeriodicEquivalenceClasses,
@@ -6274,7 +6280,7 @@ fn build_exchange_inv_mu0_ms_volume(
     Some(inv_w)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn compute_static_exchange_and_dmi_h_eff_parallel(
     equilibrium_m: &[[f64; 3]],
     exchange_edges: &[NativeDrivenFrequencyResponseExchangeEdge],
@@ -6427,7 +6433,7 @@ fn compute_static_exchange_and_dmi_h_eff_parallel(
     Some(Some(h_par))
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn compute_total_static_h_eff_parallel_a_per_m(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     payload: &NativeProductionCpuPayload,
@@ -6474,7 +6480,7 @@ fn compute_total_static_h_eff_parallel_a_per_m(
     Ok(h_par)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_dmi_payload(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     node_index_map: &[Option<u64>],
@@ -6624,7 +6630,7 @@ fn build_dmi_payload(
     })
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn has_active_dmi(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> bool {
     finite_nonzero(plan.interfacial_dmi).is_some() || finite_nonzero(plan.bulk_dmi).is_some()
 }
@@ -6633,18 +6639,18 @@ fn has_requested_dmi(plan: &fullmag_ir::FemFrequencyResponsePlanIR) -> bool {
     plan.interfacial_dmi.is_some() || plan.bulk_dmi.is_some()
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn finite_nonzero(value: Option<f64>) -> Option<f64> {
     value.filter(|value| value.is_finite() && value.abs() > 1.0e-30)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct TetraP1Geometry {
     volume: f64,
     grad_shape: [f64; 12],
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn tetra_p1_geometry(nodes: &[[f64; 3]], element: [u32; 4]) -> Option<TetraP1Geometry> {
     let p0 = *nodes.get(element[0] as usize)?;
     let p1 = *nodes.get(element[1] as usize)?;
@@ -6677,14 +6683,14 @@ fn tetra_p1_geometry(nodes: &[[f64; 3]], element: [u32; 4]) -> Option<TetraP1Geo
     })
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn det3(m: [[f64; 3]; 3]) -> f64 {
     m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
         - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn invert3(m: [[f64; 3]; 3], det: f64) -> Option<[[f64; 3]; 3]> {
     if !det.is_finite() || det.abs() <= 1.0e-30 {
         return None;
@@ -6709,7 +6715,7 @@ fn invert3(m: [[f64; 3]; 3], det: f64) -> Option<[[f64; 3]; 3]> {
     ])
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn build_exchange_edges(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
     node_index_map: &[Option<u64>],
@@ -8398,7 +8404,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn exact_identity_fmr_rejects_alias_and_unavailable_native_lane_before_output() {
         let mut plan = minimal_frequency_response_plan();
@@ -8721,9 +8727,9 @@ mod tests {
         );
         high_order.equilibrium_magnetization = vec![[1.0, 0.0, 0.0]; 10];
         let complete = super::production_cpu_frequency_response_rejection_reason(&high_order);
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(feature = "fem-native")]
         assert!(complete.is_none(), "{complete:?}");
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(feature = "fem-native"))]
         assert!(complete.expect("missing native feature").contains("native CPU driven operator"));
 
         let mut shared_domain = minimal_frequency_response_plan();
@@ -9000,9 +9006,9 @@ mod tests {
 
         let mut dmi = minimal_frequency_response_plan();
         dmi.bulk_dmi = Some(2.5e-3);
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(feature = "fem-native")]
         assert!(super::production_cpu_frequency_response_rejection_reason(&dmi).is_none());
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(feature = "fem-native"))]
         assert!(
             super::production_cpu_frequency_response_rejection_reason(&dmi)
                 .expect("DMI should require native FEM production CPU")
@@ -9680,7 +9686,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn periodic_airbox_response_without_native_solver_does_not_use_dense_validation() {
         let plan = qualified_periodic_airbox_frequency_response_plan();
@@ -10633,7 +10639,7 @@ mod localized_rf_audit_tests {
         );
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     fn single_cube_tet4_frequency_response_plan(
         edge_length_m: f64,
         h_ext_z_a_per_m: f64,
@@ -10683,9 +10689,9 @@ mod localized_rf_audit_tests {
         plan
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
-    fn native_production_cpu_and_gpu_kittel_susceptibility_power_and_anisotropy_match_analytical_llg() {
+    fn native_production_kittel_susceptibility_power_and_anisotropy_match_analytical_llg() {
         let gamma0 = 2.212761569e5_f64;
         let ms = 8.0e5_f64;
         let alpha = 0.05_f64;
@@ -10694,10 +10700,12 @@ mod localized_rf_audit_tests {
         let f_res = gamma0 * h0 / std::f64::consts::TAU;
         let f_dc = 1.0e-3 * f_res;
 
-        for device in [
+        let devices = [
             fullmag_ir::ExecutionDevice::Cpu,
+            #[cfg(feature = "fem-gpu")]
             fullmag_ir::ExecutionDevice::Gpu,
-        ] {
+        ];
+        for device in devices {
             let plan = single_cube_tet4_frequency_response_plan(
                 10.0e-9,
                 h0,

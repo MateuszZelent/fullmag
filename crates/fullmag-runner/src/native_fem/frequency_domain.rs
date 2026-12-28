@@ -54,7 +54,7 @@ pub(crate) type NativeFrequencyDomainProgressCallback<'a> =
     dyn Fn(NativeFrequencyDomainProgress) + 'a;
 pub(crate) type NativeFrequencyDomainCancelCallback<'a> = dyn Fn() -> bool + 'a;
 pub(crate) type NativeModalEigenProgressCallback<'a> = dyn Fn(&str) + 'a;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub(crate) type NativeFrequencyDomainApplyCallback =
     unsafe extern "C" fn(
         user_data: *mut c_void,
@@ -62,7 +62,7 @@ pub(crate) type NativeFrequencyDomainApplyCallback =
         out: *mut f64,
         error_message: *mut c_char,
     ) -> ffi::fullmag_fem_frequency_domain_status;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub(crate) type NativeFrequencyDomainComplexApplyCallback =
     unsafe extern "C" fn(
         user_data: *mut c_void,
@@ -72,7 +72,7 @@ pub(crate) type NativeFrequencyDomainComplexApplyCallback =
         out_imag: *mut f64,
         error_message: *mut c_char,
     ) -> ffi::fullmag_fem_frequency_domain_status;
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub(crate) type NativeFrequencyDomainApplyWithPotentialCallback =
     unsafe extern "C" fn(
         user_data: *mut c_void,
@@ -113,7 +113,7 @@ pub(crate) struct NativeDrivenFrequencyResponseRequest<'a> {
     pub tiny_validation_problem: Option<NativeDrivenFrequencyResponseTinyValidationProblem<'a>>,
     pub mfem_operator_problem: Option<NativeDrivenFrequencyResponseMfemOperatorProblem<'a>>,
     pub gpu_direct_policy: u32,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub demag_sparse_blocks: Option<&'a ffi::fullmag_fem_demag_poisson_sparse_blocks>,
     pub solver_relative_tolerance: Option<f64>,
     pub solver_absolute_tolerance: Option<f64>,
@@ -132,15 +132,15 @@ pub(crate) struct NativeDrivenFrequencyResponsePeriodicAirboxCoupledBlockProblem
     pub delta_phi_dof_count: u64,
     pub stiffness_matrix_row_major: &'a [f64],
     pub mass_matrix_row_major: &'a [f64],
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_stiffness: Option<NativeFrequencyDomainApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_mass: Option<NativeFrequencyDomainApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_complex_stiffness: Option<NativeFrequencyDomainComplexApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_complex_mass: Option<NativeFrequencyDomainComplexApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub operator_user_data: *mut c_void,
     pub drive_real: &'a [f64],
     pub drive_imag: Option<&'a [f64]>,
@@ -181,9 +181,9 @@ pub(crate) struct NativeDrivenFrequencyResponseMfemOperatorProblem<'a> {
     pub floquet_k_vector_rad_per_m: Option<[f64; 3]>,
     pub phase_convention: FrequencyDomainPhaseConvention,
     pub floquet_periodic_pairs: &'a [NativeDrivenFrequencyResponseFloquetPeriodicPair<'a>],
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_demag_tangent: Option<NativeFrequencyDomainApplyCallback>,
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     pub apply_demag_tangent_with_potential: Option<NativeFrequencyDomainApplyWithPotentialCallback>,
     pub demag_tangent_user_data: *mut c_void,
     pub demag_tangent_matrix_row_major: Option<&'a [f64]>,
@@ -1142,7 +1142,7 @@ pub(crate) struct NativeFrequencyDomainContractResult {
 pub(crate) fn solve_native_driven_frequency_response(
     request: NativeDrivenFrequencyResponseRequest<'_>,
 ) -> Result<NativeDrivenFrequencyResponseResult, String> {
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     super::configure_managed_openmpi_environment();
     solve_native_driven_frequency_response_impl(request)
 }
@@ -1352,12 +1352,12 @@ pub(crate) fn validate_planned_modal_execution_attestation(
 pub(crate) fn solve_native_driven_response_contract(
     request: NativeDrivenResponseContractRequest<'_>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     super::configure_managed_openmpi_environment();
     solve_native_driven_response_contract_impl(request)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn positive_env_f64(primary: &str, alias: &str) -> f64 {
     std::env::var(primary)
         .ok()
@@ -1412,7 +1412,7 @@ pub(crate) fn bernstein_gmres_floor(
 
 const MAX_POISSON_WORKSPACE_BYTES: u64 = 64_u64 << 30;
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn poisson_workspace_v6(variant: Option<u32>, requested: Option<u64>) -> Result<Option<u64>, String> {
     use fullmag_fem_sys::{
         FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BERNSTEIN_POISSON as CYCLE,
@@ -1448,7 +1448,7 @@ pub(crate) fn bernstein_reservation(iteration_bytes: u64, workspace_bytes: u64) 
         .ok_or_else(|| "Bernstein CPU GMRES and correction reservation overflow".to_string())
 }
 
-#[cfg(any(feature = "fem-gpu", test))]
+#[cfg(any(feature = "fem-native", test))]
 fn admit_bernstein_iterations(
     active: u64,
     maximum: u64,
@@ -1509,7 +1509,7 @@ fn check_bernstein_gmres_workspace(
     Ok(required)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn solve_native_driven_frequency_response_impl(
     request: NativeDrivenFrequencyResponseRequest<'_>,
 ) -> Result<NativeDrivenFrequencyResponseResult, String> {
@@ -2196,7 +2196,7 @@ fn solve_native_driven_frequency_response_impl(
     Ok(ffi_result.to_owned_result())
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl super::NativeFemBackend {
     /// Borrowed for the current synchronous driven response call only.
     pub(crate) fn borrowed_rf_poisson_handle(&mut self) -> *mut ffi::fullmag_fem_backend {
@@ -2316,12 +2316,12 @@ fn csr_matrix_view_or_zero(
     )
 }
 
-#[cfg(not(feature = "fem-gpu"))]
+#[cfg(not(feature = "fem-native"))]
 fn solve_native_driven_frequency_response_impl(
     request: NativeDrivenFrequencyResponseRequest<'_>,
 ) -> Result<NativeDrivenFrequencyResponseResult, String> {
     let _ = request;
-    Err("native FEM frequency response requires the fem-gpu feature".to_string())
+    Err("native FEM frequency response requires the fem-native feature".to_string())
 }
 
 /// Mint a scope for one admitted execution, bound to the actual manifest and
@@ -3427,7 +3427,7 @@ fn solve_native_modal_eigen_impl(
     Ok(owned)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn solve_native_driven_response_contract_impl(
     request: NativeDrivenResponseContractRequest<'_>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
@@ -3521,15 +3521,15 @@ fn solve_native_modal_eigen_impl(
     Err("native FEM modal eigen solve requires the fem-native feature".to_string())
 }
 
-#[cfg(not(feature = "fem-gpu"))]
+#[cfg(not(feature = "fem-native"))]
 fn solve_native_driven_response_contract_impl(
     request: NativeDrivenResponseContractRequest<'_>,
 ) -> Result<NativeFrequencyDomainContractResult, String> {
     let _ = request;
-    Err("native FEM driven response solve requires the fem-gpu feature".to_string())
+    Err("native FEM driven response solve requires the fem-native feature".to_string())
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn map_dmi_kind(
     kind: NativeDrivenFrequencyResponseDmiKind,
 ) -> ffi::fullmag_fem_frequency_domain_dmi_kind {
@@ -3548,7 +3548,7 @@ fn optional_str_ptr(value: Option<&CString>) -> *const std::os::raw::c_char {
     value.map_or(std::ptr::null(), |value| value.as_ptr())
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn map_execution_lane(
     execution_lane: NativeFrequencyDomainExecutionLane,
 ) -> ffi::fullmag_fem_frequency_domain_execution_lane {
@@ -3579,7 +3579,7 @@ fn map_phase_convention(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 unsafe extern "C" fn poll_atomic_interrupt_flag(user_data: *mut c_void) -> i32 {
     let flag = user_data.cast::<AtomicBool>();
     if flag.is_null() {
@@ -3606,7 +3606,7 @@ unsafe extern "C" fn dispatch_native_frequency_domain_cancel(user_data: *mut c_v
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 unsafe extern "C" fn dispatch_native_frequency_domain_progress(
     user_data: *mut c_void,
     progress: *const ffi::fullmag_fem_frequency_domain_progress,
@@ -3646,12 +3646,12 @@ unsafe extern "C" fn dispatch_native_modal_eigen_progress_json(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct NativeDrivenFrequencyResponseFfiResult {
     inner: ffi::fullmag_fem_frequency_domain_solve_result,
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl Default for NativeDrivenFrequencyResponseFfiResult {
     fn default() -> Self {
         Self {
@@ -3670,7 +3670,7 @@ impl Default for NativeDrivenFrequencyResponseFfiResult {
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl NativeDrivenFrequencyResponseFfiResult {
     fn to_owned_result(&self) -> NativeDrivenFrequencyResponseResult {
         NativeDrivenFrequencyResponseResult {
@@ -3686,7 +3686,7 @@ impl NativeDrivenFrequencyResponseFfiResult {
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 impl Drop for NativeDrivenFrequencyResponseFfiResult {
     fn drop(&mut self) {
         unsafe {
@@ -4689,7 +4689,7 @@ fn ffi_string(value: *const std::os::raw::c_char) -> String {
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn map_status(status: ffi::fullmag_fem_frequency_domain_status) -> NativeFrequencyDomainStatus {
     match status {
         ffi::fullmag_fem_frequency_domain_status::FULLMAG_FEM_FREQUENCY_DOMAIN_STATUS_OK => {
@@ -6195,8 +6195,8 @@ mod tests {
     }
 
     #[test]
-    fn native_frequency_response_reports_unavailable_without_fem_gpu_feature() {
-        #[cfg(not(feature = "fem-gpu"))]
+    fn native_frequency_response_reports_unavailable_without_fem_native_feature() {
+        #[cfg(not(feature = "fem-native"))]
         {
             let frequencies_hz = [1.0e9];
             let err =
@@ -6235,8 +6235,8 @@ mod tests {
                     preconditioner_variant: None,
                     gpu_demag_mode: None,
                 })
-                .expect_err("native solve should require fem-gpu feature");
-            assert!(err.contains("fem-gpu"));
+                .expect_err("native solve should require fem-native feature");
+            assert!(err.contains("fem-native"));
         }
     }
 

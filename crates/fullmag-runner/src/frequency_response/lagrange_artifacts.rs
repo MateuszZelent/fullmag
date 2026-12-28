@@ -227,7 +227,7 @@ pub(super) fn write(
         "frequency_point_paths": [POINT]
     });
     let preflight = "response/diagnostics/input_preflight.v1.json";
-    if cfg!(feature = "fem-gpu") && dir.join(preflight).is_file() {
+    if dir.join(preflight).is_file() {
         artifacts["input_preflight_v1_path"] = json!(preflight);
     }
     let resolved = json!({
