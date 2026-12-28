@@ -563,3 +563,23 @@ describe("FullMagValid Hub SQLite persistence (migration 007: auth, tokens, dedu
     });
   });
 });
+
+it("keeps explicitly targeted MicroLab work separate from local claims and cached runs", () => {
+  withStore(store => {
+    seedSimpleSolverScenario(store);
+    const input = {
+      scenario_id: "scn-dedup-fdm", environment_id: "env-fullmag-solver",
+      target_commit: "a".repeat(40), requested_by: "operator",
+    };
+    const local = store.enqueueRun(input);
+    const node = "microlab-pcss";
+    const worker = { worker_id: "pcss", worker_type: "runner-solver" as const,
+      node_id: node, capabilities: ["cpu", "microlab"] };
+    assert.equal(store.claimNextAttempt(worker), null);
+    const remote = store.enqueueRun({ ...input, requested_node_id: node });
+    assert.notEqual(remote.run.lab_run_id, local.run.lab_run_id);
+    assert.equal(store.claimNextAttempt({ ...worker, worker_id: "other", node_id: "microlab-other" }), null);
+    assert.equal(store.claimNextAttempt(worker)?.lab_run_id, remote.run.lab_run_id);
+    assert.throws(() => store.enqueueRun({ ...input, requested_node_id: node, target_dirty: true }), /MicroLab/);
+  });
+});

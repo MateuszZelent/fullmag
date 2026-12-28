@@ -1,6 +1,8 @@
 # FullMagValid (dawniej TestLab)
 
 Samodzielna, centralna platforma walidacji zespołu Fullmag do zarządzania testami solverów bez UI (`solver_headless`) oraz testami UI / UI z solverem (`ui`), z logowaniem GitHub OAuth, odwoływalnymi tokenami stacji roboczych (`fmv_...`), międzyzespołową deduplikacją commitów oraz automatycznym zgłaszaniem regresji do GitHub Issues.
+[Zlecanie prób solvera w MicroLabie na PCSS](deploy/remote-runner/microlab.md)
+
 
 Każda wersja badania ma własny limit `timeout_s` od 1 do 259 200 sekund (72 godziny)
 na uruchomienie pojedynczego wariantu. Dla testu trwającego do 12 godzin
