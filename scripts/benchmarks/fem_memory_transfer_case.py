@@ -14,7 +14,8 @@ FEM_CASE_SIZE        magnet box edge lengths in metres x,y,z (default 200e-9,200
 FEM_CASE_HMAX        magnet maximum element size in metres   (default 5e-9)
 FEM_CASE_AIR_HMAX    airbox maximum element size in metres   (default 40e-9)
 FEM_CASE_STEPS       fixed-dt step count                     (default 50)
-FEM_CASE_DT          fixed time step in seconds              (default 2e-14)
+FEM_CASE_DT          fixed time step in seconds              (default 2e-15, stable for Heun
+                     with FEM_CASE_HMAX down to 2.5e-9)
 FEM_CASE_INTEGRATOR  heun | rk4 | rk23 | rk45                (default heun)
 FEM_CASE_PRECONDITIONER  AMG | JACOBI | default              (default AMG)
 FEM_CASE_GPU_STRATEGY    auto | cg_amg | cudss               (default auto; GPU demag solver)
@@ -57,7 +58,7 @@ HMAX = float(_env("FEM_CASE_HMAX", "5e-9"))
 AIR_HMAX = float(_env("FEM_CASE_AIR_HMAX", "40e-9"))
 STEPS = int(_env("FEM_CASE_STEPS", "50"))
 INTEGRATOR = _env("FEM_CASE_INTEGRATOR", "heun").lower()
-DT = float(_env("FEM_CASE_DT", "2e-14"))
+DT = float(_env("FEM_CASE_DT", "2e-15"))
 PRECONDITIONER = _env("FEM_CASE_PRECONDITIONER", "AMG").upper()
 GPU_STRATEGY = _env("FEM_CASE_GPU_STRATEGY", "auto").lower()
 

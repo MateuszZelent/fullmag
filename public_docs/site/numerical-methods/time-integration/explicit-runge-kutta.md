@@ -84,6 +84,7 @@ For fixed-step `abm3` (Adams–Bashforth–Moulton 3rd-order predictor–correct
 | $\mathbf H_{\mathrm{eff}}$ | effective magnetic field | $\mathrm{A\,m^{-1}}$ |
 | $\gamma$ | gyromagnetic ratio | $\mathrm{m\,A^{-1}\,s^{-1}}$ |
 | $\alpha$ | Gilbert damping parameter | $1$ |
+| $\omega$ | angular rate of the fastest linear spin wave | $\mathrm{s^{-1}}$ |
 | $t_n$ | beginning of the accepted step | $\mathrm{s}$ |
 | $\Delta t$ | proposed time step | $\mathrm{s}$ |
 | $Y_j$ | state at RK stage $j$ | $1$ |
@@ -101,7 +102,7 @@ For fixed-step `abm3` (Adams–Bashforth–Moulton 3rd-order predictor–correct
 - **FEM GPU short-range RK kernel optimizations**: Intermediate RK stages omit energy reductions (`energy_out = nullptr`) in unified CSR DMI (`2.54×` faster than legacy `atomicAdd`), use non-compensated FMA Exchange CSR (`8.02×` faster than compensated double-double while relaxation preserves `Compensated=true`), fuse up to 28 short-range $H_{\mathrm{eff}}$ launches into a single kernel (`17.5×` faster), and use packed AoS$\leftrightarrow$SoA transfers (`13.93×` faster `state_io`), yielding `1.80×` end-to-end RK4 speedup at $\max_{\mathrm{rel}}(\mathbf{m}) = 4.53 \times 10^{-16}$. See {ref}`numerical-methods-performance-fem-gpu-kernels`.
 - **FDM GPU fused FP64 RK45 spin torques**: On FDM CUDA FP64 (`launch_dp45_step_fp64`, `add_prescribed_spin_torques_fp64`), prescribed local spin-transfer and spin-orbit torques are fused directly into the CUDA field/RHS evaluation with zero separate torque kernel launches and bit-identical final magnetization. See {ref}`numerical-methods-performance-fdm-core` and {ref}`numerical-methods-performance-fdm-transport`.
 - **Three-step Adams–Bashforth–Moulton (`abm3`)**: Supported on FDM CPU (`abm3_step_soa_state_buf`), FDM CUDA FP64/FP32 (`launch_abm3_step_fp64`), and FEM CPU reference, with exact multistep checkpointing in `FdmCpuSolverCheckpointV1` and resume via `resume_reference_fdm_from_abm3_checkpoint`. The native FEM GPU ABI rejects `abm3` fail-closed.
-- **Stability limits (`LLG-TD-STIFF-V1`)**: Explicit Runge–Kutta schemes have bounded absolute stability regions along the imaginary and negative real axes; exchange stiffness scales as $\mathcal{O}(A_{\mathrm{ex}} / (M_s h_{\min}^2))$.
+- **Stability limits (`LLG-TD-STIFF-V1`)**: Explicit Runge–Kutta schemes have bounded absolute stability regions along the imaginary and negative real axes; exchange stiffness scales as $\mathcal{O}(A_{\mathrm{ex}} / (M_s h_{\min}^2))$. A linear spin wave with the angular rate $\omega$ is stable up to $\omega\,\Delta t = \sqrt{3}$ with `rk23` and $\sqrt{8}$ with `rk4`. The limit of `heun` is about $2\alpha^{1/3}$ at weak damping and zero without damping. The limit of `rk45` is $1.0$ without damping and $1.9$ at $\alpha = 0.01$.
 
 (numerical-methods-time-integration-explicit-runge-kutta-discrete-realization)=
 (numerical-methods-time-integration-explicit-runge-kutta-implementation-mapping)=
@@ -230,6 +231,7 @@ study.stages.add_run(until=0.1e-9, stage_id="fixed_pulse")
 - **Requested intent and resolved execution**: `ProblemIR` preserves the user's `requested intent` (`integrator="auto"` or explicit scheme; canonicalized from `dp54`/`bs23`/`rk32`), while the planner and execution receipt record the concrete `resolved execution` method and device lane.
 - **Validation errors**: Combining `fixed_timestep` and `adaptive_timestep` simultaneously, or attaching `adaptive_timestep` to fixed-only integrators (`heun`, `rk4`, `abm3`), raises immediate `ValueError` validation errors in Python and planner rejection in Rust. Fixed-step execution with `rk23`/`rk45` is valid when `adaptive_timestep` is unset.
 - **Unsupported combinations**: Requesting `abm3` on native FEM GPU or `coupled_imex_ark2` without a transient spin-transport module is rejected fail-closed before solver startup.
+- **Fixed step on a FEM mesh**: The planner estimates $\omega$ from exchange, the uniform applied field, the demagnetizing field and anisotropy, and compares a fixed step with the stability limit of the selected solver. Strict mode refuses a larger step. Extended and hybrid mode print a warning and go on. The message lists the limits of `heun`, `rk23`, `rk4` and `rk45`. The estimate leaves out DMI, spin torques, regional and time-dependent drives and thermal noise. It says nothing about accuracy.
 - **Atomic stage failure (`LLG-TD-ATOMIC-V1`)**: Non-finite stage fields or RHS evaluations immediately abort the attempted step and restore the pre-attempt magnetization and effective-field snapshot (`rk_step_transaction.hpp`).
 
 (numerical-methods-time-integration-explicit-runge-kutta-validation)=

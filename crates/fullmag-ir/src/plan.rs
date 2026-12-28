@@ -3525,6 +3525,11 @@ pub struct ProvenancePlanIR {
     pub hysteresis_supervisor: Option<crate::PlannedHysteresisSupervisorIR>,
 }
 
+impl ProvenancePlanIR {
+    /// A note with this prefix is shown to the user before the stage starts.
+    pub const WARNING: &'static str = "warning: ";
+}
+
 #[cfg(test)]
 mod tests {
     use sha2::{Digest, Sha256};
