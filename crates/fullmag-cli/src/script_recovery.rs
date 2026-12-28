@@ -1,0 +1,429 @@
+//! Headless FEM scripts own an independent sequence of attempts. An accepted
+//! worker keeps its own lease, admission proof and checkpoint selection.
+use anyhow::{bail, ensure, Context, Result};
+use fullmag_application::script_stage_contract::ScriptExecutionConfig;
+use fullmag_ir::{ExistingOutputIR, OutputStorageIR, ProblemIR, StudyIR};
+use fullmag_runner::project_storage::{
+    ensure_no_reparse_ancestors, preflight_project_storage, ProjectStorageLease,
+};
+use fullmag_runner::solver_recovery::{
+    latest_with_budget, CheckpointOwner, CheckpointSource, StepRecovery,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+
+mod relaxation;
+#[cfg(test)]
+mod tests;
+
+const DIRECTORY: &str = ".fullmag-solver-recovery";
+const INDEX: &str = "attempts.v1.json";
+const LOCK: &str = "writer.lock";
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Request {
+    input_sha256: String,
+    build_sha256: String,
+    horizons: Vec<Option<u64>>,
+}
+
+fn problem_hash(problem: &ProblemIR) -> Result<String> {
+    let mut value = serde_json::to_value(problem)?;
+    if let Some(meta) = value
+        .get_mut("problem_meta")
+        .and_then(|v| v.as_object_mut())
+    {
+        // A plot or a comment can change the script digest without changing a run.
+        meta.remove("script_source");
+        meta.remove("source_hash");
+        if let Some(runtime) = meta
+            .get_mut("runtime_metadata")
+            .and_then(|v| v.as_object_mut())
+        {
+            runtime.remove("output_storage");
+            runtime.remove("resolved_output_storage");
+        }
+    }
+    Ok(fullmag_session::canonical_json_sha256(&value))
+}
+
+impl Request {
+    pub(super) fn from_script(config: &ScriptExecutionConfig) -> Result<Self> {
+        let inputs = if config.stages.is_empty() {
+            vec![(&config.ir, config.default_until_seconds)]
+        } else {
+            ensure!(
+                config.stages.iter().all(|s| s.action.is_none()),
+                "script continuation does not support stage actions"
+            );
+            config
+                .stages
+                .iter()
+                .map(|s| (&s.ir, s.default_until_seconds))
+                .collect()
+        };
+        ensure!(
+            matches!(inputs.len(), 1 | 2)
+                && (inputs.len() == 1 || matches!(inputs[0].0.study, StudyIR::Relaxation { .. }))
+                && matches!(
+                    inputs[inputs.len() - 1].0.study,
+                    StudyIR::TimeEvolution { .. }
+                ),
+            "script continuation requires one FEM time run, optionally after a relaxation"
+        );
+        if inputs.len() == 2 {
+            if let (Some(a), Some(b)) = (
+                inputs[0].0.study.sampling().stage_autosave.as_ref(),
+                inputs[1].0.study.sampling().stage_autosave.as_ref(),
+            ) {
+                ensure!(
+                    a.target != b.target,
+                    "use separate output targets for the relaxation and the time run"
+                );
+            }
+        }
+        let mut hash = Sha256::new();
+        let mut horizons = Vec::new();
+        for (ir, until) in inputs {
+            hash.update(problem_hash(ir)?.as_bytes());
+            horizons.push(until.map(f64::to_bits));
+        }
+        Ok(Self {
+            input_sha256: format!("{:x}", hash.finalize()),
+            build_sha256: fullmag_session::hex_sha256(fullmag_build_info::stamp().as_bytes()),
+            horizons,
+        })
+    }
+
+    fn verify(&self, requested: &Self) -> Result<()> {
+        ensure!(self.horizons == requested.horizons,
+            "the stage end time changed. Continue a stopped run with the original until value. Use a new result to extend it.");
+        ensure!(
+            self.build_sha256 == requested.build_sha256,
+            "the Fullmag build changed"
+        );
+        ensure!(self.input_sha256 == requested.input_sha256,
+            "the script inputs changed. Check the mesh, material, field drive, seed, solver and sampling.");
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attempt {
+    owner: CheckpointOwner,
+    leaf: String,
+    source_sha256: Option<String>,
+}
+
+impl Attempt {
+    fn output(&self, root: &Path) -> Result<PathBuf> {
+        let original = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid result name")?;
+        fullmag_session::repository_path::validate_store_id(&self.owner.attempt_id)?;
+        fullmag_session::repository_path::validate_store_id(&self.owner.run_id)?;
+        let valid = if self.owner.ownership_epoch == 1 {
+            self.leaf == original && self.owner.run_id == self.owner.attempt_id
+        } else {
+            let (stem, suffix) = original
+                .strip_suffix(".zarr")
+                .map_or((original, ""), |stem| (stem, ".zarr"));
+            (0..100).any(|n| self.leaf == format!("{stem}-{}-{n}{suffix}", self.owner.attempt_id))
+        };
+        ensure!(valid, "invalid script checkpoint result name");
+        let path = root.with_file_name(&self.leaf);
+        ensure_no_reparse_ancestors(&path).map_err(anyhow::Error::msg)?;
+        ensure!(
+            path.is_dir(),
+            "prior result is unavailable at {}",
+            path.display()
+        );
+        Ok(path)
+    }
+
+    fn source(&self, root: &Path, request: &Request) -> Result<Option<CheckpointSource>> {
+        ensure!(
+            self.owner.plan_sha256 == request.input_sha256 && self.owner.task_id == "time",
+            "the checkpoint owner does not match the requested time stage"
+        );
+        let directory = self.output(root)?.join(DIRECTORY);
+        ensure_no_reparse_ancestors(&directory).map_err(anyhow::Error::msg)?;
+        let saved = latest_with_budget(&directory, &self.owner, u64::MAX)?;
+        Ok(saved.map(|record| CheckpointSource {
+            directory,
+            owner: self.owner.clone(),
+            sha256: record.sha256,
+        }))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lineage {
+    request: Request,
+    latest: Attempt,
+    // A retry can itself crash before publishing its first verified step.
+    fallback: Option<Attempt>,
+    completed: bool,
+}
+
+impl Lineage {
+    fn read(path: &Path) -> Result<Self> {
+        ensure_no_reparse_ancestors(path).map_err(anyhow::Error::msg)?;
+        let file = File::open(path)?;
+        ensure!(
+            file.metadata()?.is_file() && file.metadata()?.len() <= 65536,
+            "invalid script recovery index"
+        );
+        Ok(serde_json::from_reader(file)?)
+    }
+
+    fn write(&self, control: &Path) -> Result<()> {
+        let path = control.join(INDEX);
+        ensure_no_reparse_ancestors(&path).map_err(anyhow::Error::msg)?;
+        let tmp = control.join(format!(".attempts-{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, path)?;
+        #[cfg(unix)]
+        File::open(control)?.sync_all()?;
+        Ok(())
+    }
+}
+
+pub(super) struct ScriptRecovery {
+    _lock: File,
+    control: PathBuf,
+    directory: PathBuf,
+    state: Lineage,
+    source: Option<CheckpointSource>,
+}
+
+fn lock_writer(control: &Path, fresh: bool) -> Result<File> {
+    let lock_path = control.join(LOCK);
+    ensure_no_reparse_ancestors(&lock_path).map_err(anyhow::Error::msg)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(fresh)
+        .open(lock_path)
+        .context("this result was not started with existing_output='continue'")?;
+    ensure!(file.metadata()?.is_file(), "invalid script writer lock");
+    file.try_lock()
+        .context("the script result has an active writer")?;
+    Ok(file)
+}
+
+impl ScriptRecovery {
+    pub(super) fn prepare(
+        settings: &OutputStorageIR,
+        default: &Path,
+        script_dir: &Path,
+        run_id: &str,
+        request: Request,
+        source_sha256: Option<String>,
+    ) -> Result<Option<(ProjectStorageLease, Self)>> {
+        let (root, _) =
+            preflight_project_storage(settings, default, script_dir).map_err(anyhow::Error::msg)?;
+        let control = root.join(DIRECTORY);
+        let fresh = !root.try_exists()?;
+        let mut reservation = settings.clone();
+        let mut previous = None;
+        let mut source = None;
+        let mut lock = None;
+        if fresh {
+            // If another launcher creates this result now, lose the reservation
+            // instead of silently starting an unrelated continuation.
+            reservation.existing_output = ExistingOutputIR::Error;
+        } else {
+            lock = Some(lock_writer(&control, false)?);
+            let index = Lineage::read(&control.join(INDEX))?;
+            index.request.verify(&request)?;
+            if index.completed {
+                let output = index.latest.output(&root)?;
+                #[derive(Deserialize)]
+                struct Status {
+                    status: String,
+                }
+                let metadata = output.join("artifacts/metadata.json");
+                let final_state = output.join("artifacts/m_final.json");
+                ensure_no_reparse_ancestors(&metadata).map_err(anyhow::Error::msg)?;
+                ensure_no_reparse_ancestors(&final_state).map_err(anyhow::Error::msg)?;
+                let saved: Status =
+                    serde_json::from_reader(std::io::BufReader::new(File::open(metadata)?))?;
+                ensure!(
+                    saved.status == "completed" && final_state.is_file(),
+                    "the completed result is incomplete at {}",
+                    output.display()
+                );
+                println!("- already completed: {}", output.display());
+                return Ok(None);
+            }
+            if let Some(fallback) = &index.fallback {
+                ensure!(
+                    fallback.owner.run_id == index.latest.owner.run_id
+                        && fallback.owner.ownership_epoch.checked_add(1)
+                            == Some(index.latest.owner.ownership_epoch),
+                    "invalid script checkpoint lineage"
+                );
+            }
+            for attempt in std::iter::once(index.latest).chain(index.fallback) {
+                if let Some(found) = attempt.source(&root, &request)? {
+                    source = Some(found);
+                    previous = Some(attempt);
+                    break;
+                }
+            }
+            ensure!(
+                source.is_some(),
+                "no verified checkpoint in {}. Keep the prior result and start a new one.",
+                root.display()
+            );
+            let prior = previous
+                .as_ref()
+                .context("missing checkpoint owner")?
+                .output(&root)?;
+            let replay = tree_bytes(&prior)?;
+            let available = fullmag_session::available_storage_bytes(&root)?;
+            ensure!(
+                available >= replay,
+                "output replay needs {replay} bytes, only {available} are available"
+            );
+            reservation.existing_output = ExistingOutputIR::Timestamp;
+        }
+        let lease = ProjectStorageLease::prepare(&reservation, default, script_dir, run_id)
+            .map_err(anyhow::Error::msg)?;
+        let output = &lease.resolved().output_dir;
+        let directory = output.join(DIRECTORY);
+        fs::create_dir(&directory)?;
+        let lock = match lock {
+            Some(lock) => lock,
+            None => lock_writer(&control, true)?,
+        };
+        let (first_id, epoch) = if let Some(prior) = &previous {
+            eprintln!("- resume source: {}", prior.output(&root)?.display());
+            (
+                prior.owner.run_id.clone(),
+                prior
+                    .owner
+                    .ownership_epoch
+                    .checked_add(1)
+                    .context("script attempt counter exhausted")?,
+            )
+        } else {
+            (run_id.to_owned(), 1)
+        };
+        eprintln!("- script result: {}", output.display());
+        let latest = Attempt {
+            owner: CheckpointOwner {
+                run_id: first_id,
+                task_id: "time".into(),
+                attempt_id: run_id.to_owned(),
+                ownership_epoch: epoch,
+                plan_sha256: request.input_sha256.clone(),
+            },
+            leaf: output
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("invalid result name")?
+                .into(),
+            source_sha256,
+        };
+        let state = Lineage {
+            request,
+            latest,
+            fallback: previous,
+            completed: false,
+        };
+        state.write(&control)?;
+        Ok(Some((
+            lease,
+            Self {
+                _lock: lock,
+                control,
+                directory,
+                state,
+                source,
+            },
+        )))
+    }
+
+    pub(super) fn bind(
+        &self,
+        plan: &fullmag_ir::ExecutionPlanIR,
+        problem: &ProblemIR,
+        until: f64,
+        stage: usize,
+    ) -> Result<StepRecovery> {
+        let fullmag_ir::BackendPlanIR::Fem(fem) = &plan.backend_plan else {
+            bail!("script continuation requires a native FEM time run");
+        };
+        ensure!(
+            until.is_finite() && until > fem.time_stage.start_time_s,
+            "script continuation needs a finite end time"
+        );
+        let execution = fullmag_session::canonical_json_sha256(&serde_json::to_value((
+            plan,
+            problem.study.sampling(),
+            until.to_bits(),
+            stage,
+            self.relaxation_digest()?,
+        ))?);
+        // Reserve both generations and an in-flight replacement. The payload
+        // has one FP64 vector per mesh node and a bounded control record.
+        let payload = (fem.mesh.nodes.len() as u64)
+            .checked_mul(24)
+            .and_then(|n| n.checked_add(8 * 1024 * 1024))
+            .context("checkpoint size overflow")?;
+        let budget = payload
+            .checked_mul(3)
+            .context("checkpoint budget overflow")?;
+        let available = fullmag_session::available_storage_bytes(&self.directory)?;
+        ensure!(
+            available >= budget,
+            "the checkpoints need {budget} bytes, only {available} are available"
+        );
+        let recovery = StepRecovery::new(
+            self.directory.clone(),
+            self.state.latest.owner.clone(),
+            execution,
+            budget,
+            self.source.clone(),
+        )?;
+        Ok(recovery.with_script_outputs())
+    }
+
+    pub(super) fn complete(&mut self) -> Result<()> {
+        self.state.completed = true;
+        self.state.write(&self.control)
+    }
+}
+
+fn tree_bytes(root: &Path) -> Result<u64> {
+    ensure_no_reparse_ancestors(root).map_err(anyhow::Error::msg)?;
+    let mut total = 0u64;
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir)? {
+            let item = entry?;
+            let ty = item.file_type()?;
+            ensure_no_reparse_ancestors(&item.path()).map_err(anyhow::Error::msg)?;
+            if ty.is_dir() {
+                stack.push(item.path());
+            } else {
+                ensure!(ty.is_file(), "invalid entry in the prior result");
+                total = total
+                    .checked_add(item.metadata()?.len())
+                    .context("result size overflow")?;
+            }
+        }
+    }
+    Ok(total)
+}

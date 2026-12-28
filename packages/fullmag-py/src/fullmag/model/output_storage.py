@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 _DATA_FORMATS = frozenset({"zarr", "hdf5"})
 _CLEANUP_POLICIES = frozenset({"on_success", "always", "never"})
-_EXISTING_OUTPUT_POLICIES = frozenset({"timestamp", "error"})
+_EXISTING_OUTPUT_POLICIES = frozenset({"timestamp", "error", "continue"})
 _WIRE_FIELDS = frozenset(
     {"output_dir", "temp_dir", "data_format", "cleanup", "existing_output"}
 )
@@ -62,7 +62,9 @@ class OutputStorage:
             not isinstance(self.existing_output, str)
             or self.existing_output not in _EXISTING_OUTPUT_POLICIES
         ):
-            raise ValueError("existing_output must be 'timestamp' or 'error'")
+            raise ValueError("existing_output must be 'timestamp', 'error' or 'continue'")
+        if self.existing_output == "continue" and data_format != "zarr":
+            raise ValueError("existing_output='continue' requires data_format='zarr'")
         object.__setattr__(self, "output_dir", output_dir)
         object.__setattr__(self, "temp_dir", temp_dir)
         object.__setattr__(self, "data_format", data_format)

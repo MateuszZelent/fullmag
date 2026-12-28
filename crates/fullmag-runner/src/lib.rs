@@ -282,6 +282,8 @@ pub mod runtime_registry;
 mod scalar_metrics;
 mod static_field_probe;
 mod schedules;
+#[cfg(feature = "fem-native")]
+mod script_recovery;
 mod solver_diagnostics;
 mod solver_profile;
 pub mod solver_recovery;
@@ -6816,15 +6818,21 @@ fn run_planned_problem_with_live_preview_artifact_context(
         }
         if let Some(recovery) = &recovery {
             let sampling = problem.study.sampling();
-            if eligible && sampling.table_autosave.is_none() && sampling.stage_autosave.is_none()
+            let worker_outputs=sampling.table_autosave.is_none() && sampling.stage_autosave.is_none()
+                && !sender.has_physical_time_stage_autosave_table();
+            if eligible && (recovery.script_outputs() || worker_outputs)
                 && frozen_stage.is_none() && !sender.requests_vortex_core()
                 && !sender.has_accepted_step_autosave_schedules()
-                && !sender.has_physical_time_stage_autosave_table()
             {
+                #[cfg(feature="fem-native")]
+                if recovery.script_outputs() {
+                    script_recovery::check_outputs(problem,&runtime_outputs)?;
+                    writer.begin_script(recovery.script_directory())?;
+                }
                 writer.solver_recovery = Some(recovery.for_lane(
                     lane, gpu_uuid, fem_mesh_identity.map(StageFemMeshIdentity::generation_id),
                 )?);
-            } else if recovery.is_resuming() {
+            } else if recovery.is_resuming() || recovery.script_outputs() {
                 return Err(RunError {
                     message: "The selected solver cannot restore this checkpoint with the current outputs.".into(),
                 });
@@ -7378,6 +7386,7 @@ pub fn run_scripted_stage_with_live_preview(
         &constraints::FrozenStageContextV1,
         Option<&fullmag_ir::ResolvedFrozenSpinsPlanIR>,
     )>,
+    recovery: Option<solver_recovery::StepRecovery>,
     omitted: &mut OmittedStepCounts,
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
@@ -7400,9 +7409,16 @@ pub fn run_scripted_stage_with_live_preview(
             on_step,
             None,
             None,
-            None,
+            recovery,
             Some(omitted),
         );
+    }
+    if recovery.is_some() {
+        return Err(RunError {
+            message:
+                "script continuation requires a native FEM time stage with standard Zarr outputs"
+                    .into(),
+        });
     }
     run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root_and_frozen_stage_context(
         problem, plan, fem_mesh_identity, until_seconds, output_dir, autosave_root,

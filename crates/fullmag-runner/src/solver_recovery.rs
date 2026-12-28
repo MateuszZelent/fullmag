@@ -86,6 +86,7 @@ pub struct StepRecovery {
     source: Option<CheckpointSource>,
     restored: Arc<OnceLock<ResumeProvenance>>,
     cadence: Arc<CheckpointCadence>,
+    script_outputs: bool,
 }
 
 #[derive(Debug)]
@@ -340,6 +341,7 @@ impl StepRecovery {
             max_bytes: storage_bytes / 3,
             source,
             restored: Arc::default(),
+            script_outputs: false,
             cadence: CheckpointCadence::new(MIN_CHECKPOINT_INTERVAL),
         })
     }
@@ -348,6 +350,30 @@ impl StepRecovery {
     pub fn with_checkpoint_interval(mut self, interval: Duration) -> Self {
         self.cadence = CheckpointCadence::new(interval);
         self
+    }
+
+    /// Only a standalone script owns a replayable output prefix. Worker
+    /// attempts keep their own output and recovery policies.
+    pub fn with_script_outputs(mut self) -> Self {
+        self.script_outputs = true;
+        self
+    }
+
+    pub(crate) fn script_outputs(&self) -> bool {
+        self.script_outputs
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn script_directory(&self) -> &Path {
+        &self.directory
+    }
+
+    #[cfg(feature = "fem-native")]
+    pub(crate) fn script_source_directory(&self) -> Result<&Path, RunError> {
+        self.source
+            .as_ref()
+            .map(|source| source.directory.as_path())
+            .ok_or_else(|| error("no prior script attempt"))
     }
 
     pub(crate) fn for_lane(
@@ -502,7 +528,7 @@ impl StepRecovery {
             checkpoint_sha256: record.sha256.clone(),
             step: record.header.step,
             time_s: record.header.time_s,
-            earlier_samples_included: false,
+            earlier_samples_included: self.script_outputs,
         });
         Ok(Some((
             record.header.step,
@@ -527,6 +553,7 @@ impl StepRecovery {
             max_bytes: 256 * 1024 * 1024,
             source: None,
             restored: Arc::default(),
+            script_outputs: false,
             cadence: CheckpointCadence::new(Duration::ZERO),
         }
     }

@@ -25,7 +25,7 @@ pub(crate) fn require_capacity(root: &Path, required: u64) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn available_bytes(root: &Path) -> Result<u64> {
+pub fn available_bytes(root: &Path) -> Result<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -40,7 +40,7 @@ fn available_bytes(root: &Path) -> Result<u64> {
 }
 
 #[cfg(unix)]
-fn available_bytes(root: &Path) -> Result<u64> {
+pub fn available_bytes(root: &Path) -> Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(root.as_os_str().as_bytes())?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -53,6 +53,6 @@ fn available_bytes(root: &Path) -> Result<u64> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn available_bytes(_root: &Path) -> Result<u64> {
+pub fn available_bytes(_root: &Path) -> Result<u64> {
     bail!("archive capacity admission is unsupported on this host")
 }

@@ -37,6 +37,11 @@ impl OutputStorageIR {
         let mut errors = Vec::new();
         validate_path("output_dir", self.output_dir.as_deref(), &mut errors);
         validate_path("temp_dir", self.temp_dir.as_deref(), &mut errors);
+        if self.existing_output == ExistingOutputIR::Continue
+            && self.data_format != OutputDataFormatIR::Zarr
+        {
+            errors.push("existing_output='continue' requires data_format='zarr'".into());
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -90,4 +95,5 @@ pub enum ExistingOutputIR {
     #[default]
     Timestamp,
     Error,
+    Continue,
 }

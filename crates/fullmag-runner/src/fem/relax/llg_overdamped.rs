@@ -58,13 +58,23 @@ struct FemLlgScheduleRecoveryV1 {
 }
 
 #[cfg(feature = "fem-native")]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptBoundary {
+    next_dt_bits: u64,
+    outputs: crate::script_recovery::OutputPrefix,
+}
+
+#[cfg(feature = "fem-native")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FemLlgRecoveryMetadataV2 {
     schema_version: u32,
     plan: FemLlgRecoveryPlan,
     accepted_dt_bits: u64,
     native_control: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script: Option<ScriptBoundary>,
 }
 
 #[cfg(feature = "fem-native")]
@@ -330,7 +340,22 @@ fn save_fem_llg_checkpoint(
     until_time_s: f64,
     field_schedules: &[OutputSchedule],
     stats: &StepStats,
+    output: Option<(&ArtifactRecorder, f64)>,
 ) -> Result<(), RunError> {
+    let script = if let Some((artifacts, next_dt)) = output {
+        let outputs = artifacts.checkpoint_outputs()?;
+        if outputs.last.step != stats.step || outputs.last.time != stats.time {
+            return Err(RunError {
+                message: "the FEM output and solver checkpoint clocks differ".into(),
+            });
+        }
+        Some(ScriptBoundary {
+            next_dt_bits: next_dt.to_bits(),
+            outputs,
+        })
+    } else {
+        None
+    };
     let magnetization = super::snapshots::copy_native_fem_field_snapshot(backend, "m", node_count)?;
     let payload = encode_fem_llg_magnetization(&magnetization)?;
     let descriptor = fem_llg_recovery_metadata(
@@ -345,6 +370,7 @@ fn save_fem_llg_checkpoint(
         plan: descriptor,
         accepted_dt_bits: stats.dt.to_bits(),
         native_control: backend.export_accepted_control(stats.step, stats.time)?,
+        script,
     };
     recovery.save_binary(stats.step, stats.time, &metadata, &payload)
 }
@@ -615,6 +641,29 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
                 message: "terminal FEM GPU checkpoint cannot supply this attempt's native step receipt".into(),
             });
         }
+        if recovery.script_outputs() != metadata.script.is_some() {
+            return Err(RunError {
+                message: "the checkpoint has a different output policy".into(),
+            });
+        }
+        if let Some(script) = metadata.script.as_ref() {
+            let proposal = f64::from_bits(script.next_dt_bits);
+            if !proposal.is_finite() || proposal <= 0.0 || (dt_is_fixed && proposal != dt) {
+                return Err(RunError {
+                    message: "the checkpoint has an invalid next timestep".into(),
+                });
+            }
+            script.outputs.replay(
+                recovery.script_source_directory()?,
+                node_count,
+                plan.time_stage.start_time_s,
+                accepted_step,
+                accepted_time_s,
+                artifacts,
+                steps,
+            )?;
+            dt = proposal;
+        }
         restored_stats.dt = f64::from_bits(metadata.accepted_dt_bits);
         ensure_fem_object_scalars(&mut restored_stats, plan);
         for (schedule, saved) in field_schedules.iter_mut().zip(&metadata.plan.field_schedules) {
@@ -624,30 +673,35 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         current_time = accepted_time_s;
         current_stats = restored_stats;
 
-        let due_fields = field_schedules
-            .iter()
-            .filter(|schedule| output_clock.output_due(schedule, current_time))
-            .map(|schedule| schedule.name.clone())
-            .collect::<Vec<_>>();
-        let due = super::snapshots::field_sample_targets(
-            due_fields.iter().map(String::as_str),
-            Vec::new(),
-            separate_field_schedules,
-        );
-        for (name, targets) in due {
-            let metrics = super::snapshots::record_field_sample(
-                backend,
-                engine,
-                plan,
-                artifacts,
-                node_count,
-                name,
-                &current_stats,
-                targets,
-            )?;
-            apply_artifact_enqueue_metrics(&mut current_stats, metrics);
+        if let Some(script) = metadata.script {
+            // Script cursors were saved after the sample at this boundary.
+            current_stats = *script.outputs.last;
+        } else {
+            let due_fields = field_schedules
+                .iter()
+                .filter(|schedule| output_clock.output_due(schedule, current_time))
+                .map(|schedule| schedule.name.clone())
+                .collect::<Vec<_>>();
+            let due = super::snapshots::field_sample_targets(
+                due_fields.iter().map(String::as_str),
+                Vec::new(),
+                separate_field_schedules,
+            );
+            for (name, targets) in due {
+                let metrics = super::snapshots::record_field_sample(
+                    backend,
+                    engine,
+                    plan,
+                    artifacts,
+                    node_count,
+                    name,
+                    &current_stats,
+                    targets,
+                )?;
+                apply_artifact_enqueue_metrics(&mut current_stats, metrics);
+            }
+            output_clock.advance_outputs(field_schedules, current_time);
         }
-        output_clock.advance_outputs(field_schedules, current_time);
         // Publish the verified source state into the new attempt before any new
         // native step, so another worker failure still has a local recovery point.
         save_fem_llg_checkpoint(
@@ -659,6 +713,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             until_seconds,
             field_schedules,
             &current_stats,
+            recovery.script_outputs().then_some((&*artifacts, dt)),
         )?;
         resumed_at_checkpoint = true;
     }
@@ -998,12 +1053,21 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         // Leave the previous generation selected when no further step can run.
         // Admitted relaxation plans have no Rust torque/energy stop criteria.
         if let Some(recovery) = recovery.as_ref().filter(|recovery| {
-            recovery.due()
+            !recovery.script_outputs()
+                && recovery.due()
                 && (!require_gpu_step_receipt
                     || has_gpu_continuation(stats.step, stats.time, checkpoint_completion.is_some()))
         }) {
             save_fem_llg_checkpoint(
-                recovery, backend, plan, engine, node_count, until_seconds, field_schedules, &stats,
+                recovery,
+                backend,
+                plan,
+                engine,
+                node_count,
+                until_seconds,
+                field_schedules,
+                &stats,
+                None,
             )?;
         }
         if let Some(live) = live.as_mut() {
@@ -1184,7 +1248,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
                 }
             }
         }
-        if cancelled || paused {
+        if (cancelled || paused) && !recovery.as_ref().is_some_and(StepRecovery::script_outputs) {
             break;
         }
 
@@ -1216,6 +1280,27 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         artifacts.record_fem_step(stats, steps)?;
 
         let latest = steps.last().expect("just pushed stats");
+        // Commit script state only after the output for this accepted step.
+        // Leave one real native step for the receipt in the next attempt.
+        if let Some(recovery) = recovery.as_ref().filter(|r| {
+            r.script_outputs()
+                && (latest.step == 1 || r.due())
+                && !cancelled
+                && !paused
+                && has_gpu_continuation(latest.step, latest.time, false)
+        }) {
+            save_fem_llg_checkpoint(
+                recovery,
+                backend,
+                plan,
+                engine,
+                node_count,
+                until_seconds,
+                field_schedules,
+                latest,
+                Some((artifacts, dt)),
+            )?;
+        }
         let energy_plateau_range = energy_plateau.record(latest.e_total);
         let stop_for_relaxation = if let Some(control) = plan.relaxation.as_ref() {
             let native_completion = if recovery.is_some() {
@@ -1274,6 +1359,26 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         };
         if stop_for_relaxation {
             break;
+        }
+    }
+    if cancelled || paused {
+        if let Some(recovery) = recovery.as_ref().filter(|r| r.script_outputs()) {
+            if let Some(last) = steps
+                .last()
+                .filter(|s| has_gpu_continuation(s.step, s.time, false))
+            {
+                save_fem_llg_checkpoint(
+                    recovery,
+                    backend,
+                    plan,
+                    engine,
+                    node_count,
+                    until_seconds,
+                    field_schedules,
+                    last,
+                    Some((artifacts, dt)),
+                )?;
+            }
         }
     }
     if !cancelled {

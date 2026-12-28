@@ -65,6 +65,16 @@ pub enum ExistingOutputSchema {
     #[default]
     Timestamp,
     Error,
+    Continue,
+}
+
+impl ExistingOutputSchema {
+    fn check_session_policy(self) -> Result<(), String> {
+        if self == Self::Continue {
+            return Err("existing_output='continue' requires a headless FEM script".into());
+        }
+        Ok(())
+    }
 }
 
 impl From<ExistingOutputSchema> for ExistingOutputIR {
@@ -72,6 +82,7 @@ impl From<ExistingOutputSchema> for ExistingOutputIR {
         match value {
             ExistingOutputSchema::Timestamp => Self::Timestamp,
             ExistingOutputSchema::Error => Self::Error,
+            ExistingOutputSchema::Continue => Self::Continue,
         }
     }
 }
@@ -81,6 +92,7 @@ impl From<ExistingOutputIR> for ExistingOutputSchema {
         match value {
             ExistingOutputIR::Timestamp => Self::Timestamp,
             ExistingOutputIR::Error => Self::Error,
+            ExistingOutputIR::Continue => Self::Continue,
         }
     }
 }
@@ -110,6 +122,7 @@ impl OutputStorageSettingsSchema {
     }
 
     pub fn validated_ir(&self) -> Result<OutputStorageIR, String> {
+        self.existing_output.check_session_policy()?;
         let ir = self.to_ir();
         ir.validate().map_err(|errors| errors.join("; "))?;
         validate_absolute_path("output_dir", ir.output_dir.as_deref())?;
@@ -162,6 +175,7 @@ impl OutputStorageDefaultsRequest {
     }
 
     pub fn validate_paths(&self) -> Result<(), String> {
+        self.existing_output.check_session_policy()?;
         let ir = OutputStorageIR {
             output_dir: Some(self.output_parent.clone()),
             temp_dir: self.temp_parent.clone(),

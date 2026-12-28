@@ -1,0 +1,119 @@
+use super::*;
+
+fn key() -> Request {
+    Request {
+        input_sha256: "a".repeat(64),
+        build_sha256: "b".repeat(64),
+        horizons: vec![Some(1e-9f64.to_bits())],
+    }
+}
+
+fn settings() -> OutputStorageIR {
+    OutputStorageIR {
+        existing_output: ExistingOutputIR::Continue,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn fresh_run_owns_the_lock_and_a_stale_lease_is_not_a_live_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive.zarr");
+    let start = |id| ScriptRecovery::prepare(&settings(), &path, dir.path(), id, key(), None);
+    let (mut lease, first) = start("first").unwrap().unwrap();
+    assert_eq!(lease.resolved().output_dir, path.canonicalize().unwrap());
+    assert!(start("second")
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("active"));
+    lease.finish(false).unwrap();
+    drop(first);
+    fs::write(path.join(".fullmag-active.lock"), "old marker").unwrap();
+    let error = start("second").err().unwrap().to_string();
+    assert!(error.contains("no verified checkpoint"), "{error}");
+    assert_eq!(
+        fs::read_to_string(path.join(".fullmag-active.lock")).unwrap(),
+        "old marker"
+    );
+    assert!(!dir.path().join("drive-second-0.zarr").exists());
+}
+
+#[test]
+fn a_completed_output_is_read_only_and_an_extension_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive.zarr");
+    let (mut lease, mut first) = ScriptRecovery::prepare(
+        &settings(),
+        &path,
+        dir.path(),
+        "first",
+        key(),
+        Some("old source".into()),
+    )
+    .unwrap()
+    .unwrap();
+    fs::create_dir(path.join("artifacts")).unwrap();
+    fs::write(path.join("artifacts/m_final.json"), b"{}").unwrap();
+    fs::write(
+        path.join("artifacts/metadata.json"),
+        br#"{"status":"completed"}"#,
+    )
+    .unwrap();
+    lease.finish(true).unwrap();
+    first.complete().unwrap();
+    drop(first);
+    let mut changed = key();
+    changed.horizons = vec![Some(2e-9f64.to_bits())];
+    let start = |request| {
+        ScriptRecovery::prepare(
+            &settings(),
+            &path,
+            dir.path(),
+            "second",
+            request,
+            Some("new source".into()),
+        )
+    };
+    assert!(start(changed).err().unwrap().to_string().contains("until"));
+    assert!(start(key()).unwrap().is_none());
+    fs::remove_file(path.join("artifacts/m_final.json")).unwrap();
+    assert!(start(key()).is_err());
+    assert!(!dir.path().join("drive-second-0.zarr").exists());
+}
+
+#[test]
+fn refuse_a_foreign_result_without_modifying_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive.zarr");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("user.txt"), "keep").unwrap();
+    assert!(ScriptRecovery::prepare(&settings(), &path, dir.path(), "first", key(), None).is_err());
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+    assert_eq!(fs::read_to_string(path.join("user.txt")).unwrap(), "keep");
+}
+
+#[test]
+fn input_key_ignores_script_text_but_preserves_the_physical_problem() {
+    let mut ir = fullmag_ir::ProblemIR::bootstrap_example();
+    let before = problem_hash(&ir).unwrap();
+    ir.problem_meta.script_source = Some("# a plot".into());
+    ir.problem_meta.source_hash = Some("new source".into());
+    assert_eq!(problem_hash(&ir).unwrap(), before);
+    ir.problem_meta.seeds.push(77);
+    assert_ne!(problem_hash(&ir).unwrap(), before);
+}
+
+#[test]
+fn only_a_direct_sibling_from_the_same_run_can_supply_a_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive.zarr");
+    let (_, mut first) =
+        ScriptRecovery::prepare(&settings(), &path, dir.path(), "first", key(), None)
+            .unwrap()
+            .unwrap();
+    for invalid in ["../other.zarr", "/tmp/file", "drive-second-0.zarr", "other"] {
+        first.state.latest.leaf = invalid.into();
+        assert!(first.state.latest.output(&path).is_err());
+    }
+}

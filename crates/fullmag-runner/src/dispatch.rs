@@ -4374,10 +4374,10 @@ fn execute_native_fem(
     #[cfg(not(feature = "fem-native"))]
     let is_resuming_solver_state = false;
     #[cfg(feature = "fem-native")]
-    if solver_recovery.is_some() {
+    if let Some(recovery) = solver_recovery.as_ref() {
         let unsupported_recovery_artifacts = artifact_writer.as_ref().is_some_and(|writer| {
             writer.has_accepted_step_autosave_schedules()
-                || writer.has_physical_time_stage_autosave_table()
+                || (!recovery.script_outputs() && writer.has_physical_time_stage_autosave_table())
                 || writer.requests_vortex_core()
                 || writer.thermal_spectrum_request.is_some()
         });
@@ -4753,6 +4753,7 @@ fn execute_native_fem(
         }
     }
     if stage_autosave_initial_table_requested
+        && !is_resuming_solver_state
         && current_stats.step == 0
         && current_stats.time == 0.0
     {
