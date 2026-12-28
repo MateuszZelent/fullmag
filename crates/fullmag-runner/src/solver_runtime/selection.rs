@@ -236,6 +236,18 @@ pub(crate) fn effective_fem_device_request_from_metadata(problem: &ProblemIR) ->
     )
 }
 
+/// Device that a certified mixed topology binds to its plan, if any.
+pub(crate) fn fem_plan_bound_device(plan: &FemPlanIR) -> Option<&'static str> {
+    plan.mesh_build_report
+        .as_ref()
+        .and_then(|report| report.mixed_topology_provenance.as_ref())
+        .map(|provenance| match provenance.requested_device {
+            ExecutionDevice::Cpu => "cpu",
+            ExecutionDevice::Gpu => "gpu",
+            ExecutionDevice::Auto => "auto",
+        })
+}
+
 pub(crate) fn effective_fem_device_request_for_plan(
     problem: &ProblemIR,
     plan: &FemPlanIR,
@@ -244,14 +256,8 @@ pub(crate) fn effective_fem_device_request_for_plan(
         let requested = effective_fem_device_request(problem);
         return if requested == "auto" { "cpu".into() } else { requested };
     }
-    plan.mesh_build_report
-        .as_ref()
-        .and_then(|report| report.mixed_topology_provenance.as_ref())
-        .map(|provenance| match provenance.requested_device {
-            ExecutionDevice::Cpu => "cpu".to_string(),
-            ExecutionDevice::Gpu => "gpu".to_string(),
-            ExecutionDevice::Auto => "auto".to_string(),
-        })
+    fem_plan_bound_device(plan)
+        .map(str::to_string)
         .unwrap_or_else(|| effective_fem_device_request(problem))
 }
 
@@ -601,8 +607,14 @@ pub(crate) fn fem_gpu_execution_forced() -> bool {
     let snapshot = FemSelectionEnvSnapshot::capture();
     matches!(
         snapshot.execution.as_deref(),
-        Some("gpu") | Some("all_in_gpu")
+        Some("gpu") | Some("cuda") | Some("all_in_gpu")
     )
+}
+
+/// Whether the environment carries a FEM device request.
+pub(crate) fn fem_device_requested_by_environment() -> bool {
+    let snapshot = FemSelectionEnvSnapshot::capture();
+    snapshot.execution.is_some() || snapshot.all_in_gpu_requested()
 }
 
 fn env_flag_enabled(value: Option<&str>) -> bool {
@@ -1033,6 +1045,11 @@ pub(crate) fn resolve_and_bind_problem_gpu(
         message: "gpu_reservation_conflict: unable to acquire a free compatible GPU after contention retries".to_string(),
     })
 }
+
+/// One lock for every test that changes a FEM selection variable. All tests of
+/// this crate share one process environment, so a lock per module is not enough.
+#[cfg(test)]
+pub(crate) static FEM_SELECTION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {

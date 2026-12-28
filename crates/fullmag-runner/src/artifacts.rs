@@ -8,6 +8,7 @@ use crate::dispatch::{
     effective_fem_device_request, normalized_runtime_element_markers,
     requested_registry_device_for_fdm, runtime_device, runtime_precision,
 };
+use crate::solver_runtime::selection::fem_plan_bound_device;
 use fullmag_ir::BackendPlanIR;
 use fullmag_quantities::fem_state_field::FemP1MagnetizationFieldSemantics;
 use sha2::{Digest, Sha256};
@@ -659,10 +660,20 @@ fn effective_execution_request(
         | BackendPlanIR::FemWaveguideOrbit(_) => {
             let authored_device =
                 normalize_execution_device(runtime_device(problem).unwrap_or("auto"));
+            // A certified mixed topology binds its plan to one device. The
+            // environment that is live after the run does not change it.
+            let bound_device = match &plan.backend_plan {
+                BackendPlanIR::Fem(fem) => {
+                    fem_plan_bound_device(fem).filter(|device| *device != "auto")
+                }
+                _ => None,
+            };
             if problem.validation_profile.execution_mode == fullmag_ir::ExecutionMode::Strict
                 && authored_device != "auto"
             {
                 authored_device
+            } else if let Some(device) = bound_device {
+                device.to_string()
             } else {
                 effective_fem_device_request(problem)
             }
@@ -8811,10 +8822,9 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    static FINAL_EXECUTION_ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::solver_runtime::selection::FEM_SELECTION_ENV_LOCK;
 
     #[test]
     fn artifact_provenance_preserves_fem_gpu_execution_receipt_verbatim() {
@@ -11340,7 +11350,7 @@ mod tests {
     }
 
     fn with_fem_execution_policy<T>(policy: &str, action: impl FnOnce() -> T) -> T {
-        let _guard = FINAL_EXECUTION_ENV_LOCK
+        let _guard = FEM_SELECTION_ENV_LOCK
             .lock()
             .expect("lock final execution test environment");
         let previous = std::env::var_os("FULLMAG_FEM_EXECUTION");
@@ -11359,7 +11369,7 @@ mod tests {
     }
 
     fn without_fem_execution_policy<T>(action: impl FnOnce() -> T) -> T {
-        let _guard = FINAL_EXECUTION_ENV_LOCK
+        let _guard = FEM_SELECTION_ENV_LOCK
             .lock()
             .expect("lock final execution test environment");
         let previous_execution = std::env::var_os("FULLMAG_FEM_EXECUTION");
@@ -11533,6 +11543,57 @@ mod tests {
         assert_eq!(resolution["resolution_mode"], "override");
         assert_eq!(resolution["fallback_occurred"], false);
         assert!(resolution["fallback_reason"].is_null());
+    }
+
+    #[test]
+    fn final_resolution_reports_the_bound_device_after_environment_changes_to_cpu() {
+        let mut problem = fem_execution_problem("auto", ExecutionMode::Strict);
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_device_override".to_string(),
+            serde_json::json!({
+                "device": "gpu",
+                "source": "managed_launcher",
+            }),
+        );
+        let provenance = ExecutionProvenance {
+            execution_engine: "fem_native_gpu".to_string(),
+            precision: "double".to_string(),
+            ..ExecutionProvenance::default()
+        };
+        let resolve = |plan: &ExecutionPlanIR| {
+            with_fem_execution_policy("cpu", || {
+                final_execution_resolution_provenance(&problem, plan, &provenance)
+            })
+        };
+
+        let mut plan = test_fem_execution_plan();
+        let unbound = resolve(&plan).expect_err("an unbound plan follows the live environment");
+        assert!(unbound
+            .to_string()
+            .contains("forced device mismatch: effective=cpu resolved=gpu"));
+
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else {
+            panic!("test plan must be FEM");
+        };
+        fem.mesh_build_report = Some(
+            serde_json::from_value(serde_json::json!({
+                "build_mode": "shared_domain",
+                "mixed_topology_provenance": {
+                    "requested_topology": "mixed_p1",
+                    "resolved_topology": "mixed_p1",
+                    "accepted_certificate_fingerprint": "sha256:bound",
+                    "requested_device": "gpu",
+                    "precision": "double",
+                    "capability_status": "implemented"
+                }
+            }))
+            .expect("minimal mixed topology build report must deserialize"),
+        );
+        let bound = resolve(&plan).expect("a bound GPU run keeps its device in the provenance");
+        assert_eq!(bound.authored_request.device, "auto");
+        assert_eq!(bound.effective_request.device, "gpu");
+        assert_eq!(bound.resolved_execution.device, "gpu");
+        assert_eq!(bound.resolution_mode, "override");
     }
 
     #[test]

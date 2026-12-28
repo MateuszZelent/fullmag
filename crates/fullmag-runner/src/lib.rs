@@ -9773,10 +9773,9 @@ mod tests {
     use std::fs;
     #[cfg(not(feature = "fem-gpu"))]
     use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::solver_runtime::selection::FEM_SELECTION_ENV_LOCK as ENV_LOCK;
 
     fn relaxation_study(
         algorithm: fullmag_ir::RelaxationAlgorithmIR,

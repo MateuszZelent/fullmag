@@ -811,9 +811,13 @@ Stable capability reasons are:
   support are not prerequisites for this CPU lane.
 - `BackendPlanIR::Fem` on GPU resolves to `fem_native_gpu`.
 - `fem_native_gpu` availability is `native_fem_gpu_available` and remains separate from the
-  CPU probe. A non-forced GPU request may resolve to `fem_cpu_native` only for
-  a capability whose explicit planner policy permits that degradation and only
-  when `native_fem_cpu_available=true`; this is not a generic fallback rule.
+  CPU probe. The effective device request decides. An effective GPU request runs on
+  the GPU or stops with an error, in every execution mode (ADR 0021). Only `auto` may
+  fall back to `fem_cpu_native`, only when `native_fem_cpu_available=true`, and the run
+  records the reason.
+- In `strict` mode the GPU request of a FEM script wins over the environment. In
+  `extended` and `hybrid` mode a live `FULLMAG_FEM_EXECUTION=cpu` or `auto` replaces that
+  request, with a warning, unless the plan is bound to a device.
 - `llg_overdamped`, `projected_gradient_bb`, and `nonlinear_cg` have current
   executable implementations, but their FEM demag lanes remain
   development-executable until an exact source-bound managed receipt is present.

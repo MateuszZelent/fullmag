@@ -5205,6 +5205,9 @@ fn complete_real_k0_fixture_boundaries(mesh: &mut fullmag_ir::MeshIR) {
 
 #[test]
 fn planned_k0_cpu_resolution_resists_gpu_environment_and_dispatches_cpu_schur() {
+    let _env = crate::solver_runtime::selection::FEM_SELECTION_ENV_LOCK
+        .lock()
+        .expect("env mutex");
     let plan = bounded_k0_execution_plan();
     let resolution = exact_k0_resolution(fullmag_ir::ExecutionDevice::Cpu);
     unsafe {
@@ -5227,6 +5230,9 @@ fn planned_k0_cpu_resolution_resists_gpu_environment_and_dispatches_cpu_schur() 
 
 #[test]
 fn planned_k0_gpu_resolution_resists_cpu_environment_and_dispatches_device_krylov() {
+    let _env = crate::solver_runtime::selection::FEM_SELECTION_ENV_LOCK
+        .lock()
+        .expect("env mutex");
     let plan = bounded_k0_execution_plan();
     let resolution = exact_k0_resolution(fullmag_ir::ExecutionDevice::Gpu);
     unsafe {
