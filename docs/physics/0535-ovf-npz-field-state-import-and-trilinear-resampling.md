@@ -171,10 +171,17 @@ not record it, so $\mathbf o = \mathbf 0$ with `origin_explicit = False`, the sa
 header without `xmin/ymin/zmin` (MuMax3 OVF files always write `xmin: 0`, so the same state loaded
 from OVF has the same $\mathbf o$ with `origin_explicit = True`). `source_origin` overrides it.
 
-fullmag's stage-autosave arrays `stages/stage_*/fields/<q>` ($[\text{sample}, \text{value}]$)
-are rejected: host snapshots store the values interleaved per cell, native GPU/FEM snapshots store
-them component-major, and neither the order nor the grid is recorded. Stage tables are never
-taken for a state. The Control Room import (`POST /v2/sessions/current/persistence/field-states/imports`)
+Fullmag stage arrays `stages/stage_*/fields/<q>` ($[\text{sample}, \text{value}]$) require
+`storage_layout` and `component_count`. The reader decodes interleaved or component-major
+values. It rejects older arrays with no layout and skips stage tables.
+
+Within one autosave target, the largest numeric stage index selects the last saved `m`.
+Stage indices start again in each target. For several targets in one Zarr run, the reader
+uses the final stage's `artifacts/frames.json` to identify the saved `m` array. If the
+order is ambiguous, specify `dataset=`. An explicit array path also bypasses discovery.
+`sample=` selects a frame within the chosen array.
+
+The Control Room import (`POST /v2/sessions/current/persistence/field-states/imports`)
 reads Zarr through the same Python reader (`fullmag.init.field_state_cli`), so it receives the
 same values and grid metadata.
 
@@ -316,7 +323,7 @@ obwiedni oraz zachowanie `valuedim` i `normalize`.
 float32, zstd) loads to the same values as `save_ovf` binary output of the same field (text OVF
 within $10^{-15}$, its 16-digit rounding), `dataset`/`sample` selection, array paths, the
 `Nx`/`Tx` consistency errors, the exact-mode grid mismatch error, fullmag field series, the
-rejection of stage-autosave arrays, the CLI payload used by the API, and a study whose
+selection of saved stages, rejection of arrays with no layout, the CLI payload used by the API, and a study whose
 `m.loadfile(...)` of a MuMax3 store lowers to `sampled_field`. On the real MuMax3 relaxed film
 state (120 x 120 x 2 cells) the Zarr and OVF-text loads differ by at most $5\times10^{-10}$, the
 9-significant-digit text rounding, and are identical after rounding both to float32.
@@ -346,6 +353,7 @@ dla znormalizowanych pól kierunkowych.
 | Python shared Zarr state reader | packages/fullmag-py/src/fullmag/init/state_io.py | _read_zarr_state | test_mumax3_store_matches_ovf_of_the_same_field | all |
 | Python Zarr MuMax3 / field-series decoder | packages/fullmag-py/src/fullmag/init/zarr_layouts.py | read_structured_zarr_state | test_mumax3_dataset_and_sample_selection | all |
 | Python Zarr dataset discovery | packages/fullmag-py/src/fullmag/init/zarr_layouts.py | find_zarr_state_dataset | test_fullmag_stage_autosave_array_is_rejected_not_guessed | all |
+| Saved stage selection | packages/fullmag-py/src/fullmag/init/zarr_layouts.py | newest_stage_array | test_whole_run_uses_the_final_stage_frame_index | all |
 | Python shell-expanding nearest cell | packages/fullmag-py/src/fullmag/init/state_io.py | _nearest_nonzero_cell | test_nearest_nonzero_cell_expands_beyond_3x3x3_and_never_returns_zero | all |
 | Python masked trilinear resampler | packages/fullmag-py/src/fullmag/init/state_io.py | resample_imported_field | test_trilinear_antipodal_wall_midpoint_falls_back_to_unit_nearest | all |
 | Rust OVF 1.0/2.0 parser | crates/fullmag-api/src/session_persistence.rs | parse_ovf_bytes | session field-state import contract | FDM/FEM |

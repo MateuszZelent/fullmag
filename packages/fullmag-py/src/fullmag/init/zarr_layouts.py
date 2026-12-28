@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -313,8 +315,8 @@ def find_zarr_state_dataset(root: Any, path: Path, *, vector_only: bool) -> str 
     as before, unless the store holds grid arrays (then 1-D arrays are scalar
     series, not states).  Arrays under a ``table`` group (MuMax3 and fullmag
     tables) are never candidates.  fullmag stage-autosave arrays come last: the
-    ``m`` array of the newest stage is preferred.  Only shapes and attributes
-    are read here, never array data.
+    ``m`` array of the newest stage is preferred.  Discovery reads metadata
+    and the final frame index when needed, never array data.
     """
     if hasattr(root, "shape"):
         return ""
@@ -358,13 +360,64 @@ def find_zarr_state_dataset(root: Any, path: Path, *, vector_only: bool) -> str 
     for kind in ("grid", "flat"):
         if found[kind]:
             return found[kind][0]
-    return newest_stage_array(found["stage"])
+    return newest_stage_array(found["stage"], path=path)
 
 
-def newest_stage_array(names: list[str]) -> str | None:
+def newest_stage_array(names: list[str], *, path: Path | None = None) -> str | None:
     """Pick ``m`` of the last stage, or the first field when no stage saved ``m``."""
     magnetization = [name for name in names if name.split("/")[-1] == "m"]
-    return max(magnetization) if magnetization else (min(names) if names else None)
+    if not magnetization:
+        return min(names) if names else None
+    if len(magnetization) == 1:
+        return magnetization[0]
+
+    # Each autosave target has its own stage counter, even in the same run.
+    stages: dict[int, str] = {}
+    targets: set[str | None] = set()
+    for name in magnetization:
+        match = re.fullmatch(r"(?:(.+)/)?stages/stage_([0-9]+)_[^/]+/fields/m", name)
+        if match is None:
+            break
+        targets.add(match[1])
+        stages[int(match[2])] = name
+    if len(targets) == 1 and len(stages) == len(magnetization):
+        return stages[max(stages)]
+
+    if path is not None:
+        indexed = _final_frame_m(path, magnetization)
+        if indexed is not None:
+            return indexed
+    raise ValueError("Cannot determine the last saved magnetization stage. Pass dataset= to choose one.")
+
+
+def _final_frame_m(path: Path, names: list[str]) -> str | None:
+    """Match the final stage's frame index to an existing array in the store."""
+    prefix = "artifacts/" if any(name.startswith("artifacts/") for name in names) else ""
+    index = f"{prefix}frames.json"
+    try:
+        if path.name.lower().endswith(".zip"):
+            with zipfile.ZipFile(path) as archive:
+                document = json.loads(archive.read(index))
+        else:
+            document = json.loads((path / index).read_bytes())
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return None
+    if not isinstance(document, dict) or document.get("schema") != "fullmag.frames_index.v1":
+        return None
+    frames = document.get("frames")
+    if not isinstance(frames, list):
+        return None
+    for frame in reversed(frames):
+        if not isinstance(frame, dict) or not isinstance(frame.get("quantity_ids"), list):
+            return None
+        if "m" not in frame["quantity_ids"]:
+            continue
+        # The writer records a shared fields folder for a multi-quantity frame.
+        name = f"{prefix}{frame.get('path')}"
+        if name.endswith("/fields"):
+            name += "/m"
+        return name if name in names else None
+    return None
 
 
 def _zarr_state_candidate(array: Any, *, vector_only: bool) -> str | None:
