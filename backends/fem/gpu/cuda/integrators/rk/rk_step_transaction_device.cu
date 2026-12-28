@@ -229,6 +229,9 @@ bool copy_authoritative_device_state(
     };
 
     auto &rk = gpu.rk;
+    if (restore) {
+        gpu_rk_forget_demag_field(rk);
+    }
     if (!copy_component(gpu.magnetization.m, rk.transaction_m, "GPU RK transaction magnetization copy") ||
         !copy_component(rk.k[0], rk.transaction_k0, "GPU RK transaction FSAL copy") ||
         !gpu_mtj_copy_transaction_scalars(ctx, restore, stream, error) ||

@@ -12,6 +12,9 @@
  *     equal-stage guard (stage_time_s > last_solved_stage_time_s), dt_ratio
  *     <= 2.0 guard, non-RK purpose auto-invalidation, zero-overhead no-op
  *     under cuDSS, and Krylov CG/AMG iteration reduction on 10 RK steps.
+ *  6. Without FSAL reuse, a direct solver keeps the demag field of the current
+ *     magnetization: solve counts, rejections, rollback, upload, and parity
+ *     with FULLMAG_FEM_DEMAG_ALWAYS_SOLVE=1.
  */
 
 #include "backend_handle.hpp"
@@ -609,6 +612,16 @@ void test_fsal_policy_and_signature_matrix()
           "operator signature must hash stt.active_element_mask");
     ctx.stt.active_element_mask.clear();
     ctx.stt.zhang_li_enabled = false;
+}
+
+void set_demag_always_solve_env(const char *value)
+{
+#if defined(_WIN32)
+    _putenv_s("FULLMAG_FEM_DEMAG_ALWAYS_SOLVE", value);
+#else
+    check(setenv("FULLMAG_FEM_DEMAG_ALWAYS_SOLVE", value, 1) == 0,
+          "set FULLMAG_FEM_DEMAG_ALWAYS_SOLVE");
+#endif
 }
 
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK
@@ -1407,6 +1420,172 @@ void test_cudss_zero_overhead_predictor()
     fullmag_fem_backend_destroy(backend);
 }
 
+// docs/physics/0998: an RHS evaluation at the current magnetization keeps its
+// demag field when FSAL reuse is not possible. The reference solves every time.
+void test_current_demag_field_reuse_without_fsal()
+{
+    const OwnedTetMesh cube = make_kuhn_cube_mesh(2u, 2u, 2u, 20.0e-9, 20.0e-9, 20.0e-9, 99u);
+    const std::vector<double> m0 = make_smooth_magnetization(cube, 20.0e-9);
+    constexpr double kDt = 1.0e-13;
+
+    // A pulse disables FSAL reuse. Its off edge is far outside the simulated time.
+    fullmag_fem_regional_field_drive_desc pulse_drive{};
+    pulse_drive.abi_version = FULLMAG_FEM_REGIONAL_FIELD_DRIVE_ABI_VERSION;
+    pulse_drive.struct_size = sizeof(pulse_drive);
+    pulse_drive.stable_id_hash = 0x1111u;
+    pulse_drive.target.abi_version = FULLMAG_FEM_REGIONAL_FIELD_DRIVE_ABI_VERSION;
+    pulse_drive.target.struct_size = sizeof(pulse_drive.target);
+    pulse_drive.target.kind = FULLMAG_FEM_FIELD_TARGET_GLOBAL;
+    pulse_drive.spatial_profile.abi_version = FULLMAG_FEM_REGIONAL_FIELD_DRIVE_ABI_VERSION;
+    pulse_drive.spatial_profile.struct_size = sizeof(pulse_drive.spatial_profile);
+    pulse_drive.spatial_profile.kind = FULLMAG_FEM_SPATIAL_PROFILE_UNIFORM;
+    pulse_drive.amplitude_b_t = 0.05;
+    pulse_drive.direction[1] = 1.0;
+    pulse_drive.waveform.abi_version = FULLMAG_FEM_REGIONAL_FIELD_DRIVE_ABI_VERSION;
+    pulse_drive.waveform.struct_size = sizeof(pulse_drive.waveform);
+    pulse_drive.waveform.kind = FULLMAG_FEM_TIME_PULSE;
+    pulse_drive.waveform.parameters.pulse.t_on_s = 0.0;
+    pulse_drive.waveform.parameters.pulse.t_off_s = 1.0e-9;
+    pulse_drive.time_origin = FULLMAG_FEM_TIME_STAGE_LOCAL;
+
+    fullmag_fem_adaptive_config_v2 adaptive{};
+    adaptive.abi_version = FULLMAG_FEM_ADAPTIVE_CONFIG_V2_ABI_VERSION;
+    adaptive.struct_size = sizeof(adaptive);
+    adaptive.base.atol = 1.0e-6;
+    adaptive.base.rtol = 1.0e-6;
+    adaptive.base.dt_initial = kDt;
+    adaptive.base.dt_min = 1.0e-16;
+    adaptive.base.dt_max = 1.0e-10;
+    adaptive.base.safety = 0.9;
+    adaptive.base.growth_limit = 2.0;
+    adaptive.base.shrink_limit = 0.2;
+    adaptive.base.max_reject = 16u;
+
+    // kept_solves: solves that one accepted step saves in a running stage.
+    struct ReuseCase {
+        fullmag_fem_integrator integrator;
+        bool adaptive;
+        uint32_t kept_solves;
+    };
+    const std::array<ReuseCase, 5> cases{{
+        {FULLMAG_FEM_INTEGRATOR_HEUN, false, 1u},
+        {FULLMAG_FEM_INTEGRATOR_RK4, false, 1u},
+        {FULLMAG_FEM_INTEGRATOR_RK23_BS, false, 1u},
+        {FULLMAG_FEM_INTEGRATOR_RK23_BS, true, 2u},
+        {FULLMAG_FEM_INTEGRATOR_RK45_DP54, true, 1u},
+    }};
+    for (const ReuseCase &reuse_case : cases) {
+        auto plan = make_base_gpu_plan(cube, m0, reuse_case.integrator, kDt, true, 99u);
+        plan.regional_field_drives = &pulse_drive;
+        plan.regional_field_drive_count = 1u;
+        const fullmag_fem_adaptive_config_v2 *config =
+            reuse_case.adaptive ? &adaptive : nullptr;
+        auto *keep = create_strict_gpu_backend(
+            plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO, config);
+        if (gpu_demag_poisson_linear_solver(keep->context) !=
+            GpuDemagPoissonLinearSolver::CudssDirect) {
+            std::fprintf(stderr, "SKIP: demag field reuse needs the cuDSS direct solver\n");
+            fullmag_fem_backend_destroy(keep);
+            break;
+        }
+        set_demag_always_solve_env("1");
+        auto *solve = create_strict_gpu_backend(
+            plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO, config);
+        set_demag_always_solve_env("");
+        const auto &keep_gpu = keep->context.gpu_state.device;
+        const auto &solve_gpu = solve->context.gpu_state.device;
+        check(!keep_gpu.rk.demag_always_solve && solve_gpu.rk.demag_always_solve,
+              "FULLMAG_FEM_DEMAG_ALWAYS_SOLVE must be read when the backend is created");
+
+        const std::string label =
+            "integrator " + std::to_string(static_cast<int>(reuse_case.integrator)) +
+            (reuse_case.adaptive ? " adaptive" : " fixed");
+        for (int step = 0; step < 7; ++step) {
+            // These steps start without a current demag field: the first one, and
+            // those after an invalidation, a failed step and a new magnetization.
+            const bool must_solve_stage0 = step == 0 || step == 2 || step == 4 || step == 5;
+            if (step == 2) {
+                check(fullmag_fem_backend_invalidate_fsal(keep) == FULLMAG_FEM_OK &&
+                          fullmag_fem_backend_invalidate_fsal(solve) == FULLMAG_FEM_OK,
+                      "invalidate_fsal must succeed");
+            } else if (step == 4) {
+                keep->context.stepper.failure_injection.next =
+                    RkStepFailurePoint::DuringFinalStatistics;
+                fullmag_fem_step_stats failed{};
+                check(fullmag_fem_backend_step(keep, kDt, &failed) != FULLMAG_FEM_OK,
+                      "DuringFinalStatistics failpoint must fail the step");
+                check(!keep_gpu.rk.demag_field_valid,
+                      "a rolled back step must not leave a current demag field");
+            } else if (step == 5) {
+                for (fullmag_fem_backend *backend : {keep, solve}) {
+                    check(fullmag_fem_backend_upload_magnetization_f64(
+                              backend, m0.data(), static_cast<uint64_t>(m0.size())) ==
+                              FULLMAG_FEM_OK,
+                          "magnetization upload must succeed");
+                }
+            }
+            // The long trial step forces at least one rejection.
+            const bool force_rejection = reuse_case.adaptive && step == 3;
+            const double dt = force_rejection ? 5.0e-11 : kDt;
+            const uint64_t reused_before = keep_gpu.demag_poisson.reused_field_count;
+            fullmag_fem_step_stats kept{};
+            fullmag_fem_step_stats solved{};
+            check(fullmag_fem_backend_step(keep, dt, &kept) == FULLMAG_FEM_OK,
+                  "step that keeps the current demag field must succeed");
+            check(fullmag_fem_backend_step(solve, dt, &solved) == FULLMAG_FEM_OK,
+                  "step that always solves must succeed");
+
+            const uint32_t saved = reuse_case.kept_solves - (must_solve_stage0 ? 1u : 0u);
+            const std::string where = label + " step " + std::to_string(step) + ": ";
+            check_msg(kept.fsal_reused == 0 && solved.fsal_reused == 0,
+                      where + "a pulse drive must disable FSAL reuse");
+            check_msg(kept.rhs_evaluations == solved.rhs_evaluations &&
+                          kept.rejected_attempts == solved.rejected_attempts,
+                      where + "the RHS evaluations and rejections must not change");
+            check_msg(!force_rejection || kept.rejected_attempts > 0u,
+                      where + "the long trial step must be rejected");
+            check_msg(solved.demag_solve_count == solved.rhs_evaluations,
+                      where + "the reference must solve once per RHS evaluation");
+            check_msg(kept.demag_solve_count + saved == kept.rhs_evaluations,
+                      where + "expected " + std::to_string(kept.rhs_evaluations - saved) +
+                          " demag solves, got " + std::to_string(kept.demag_solve_count));
+            check_msg(keep_gpu.demag_poisson.reused_field_count - reused_before == saved,
+                      where + "each kept field must be counted once");
+            check_msg(max_abs_diff(copy_m(keep, cube.node_count()),
+                                   copy_m(solve, cube.node_count())) <= 1.0e-13,
+                      where + "a kept field must not change the magnetization");
+        }
+        check(solve_gpu.demag_poisson.reused_field_count == 0u,
+              "FULLMAG_FEM_DEMAG_ALWAYS_SOLVE=1 must never keep a field");
+        fullmag_fem_backend_destroy(keep);
+        fullmag_fem_backend_destroy(solve);
+    }
+
+    // Controls: a Krylov solver always solves, and an FSAL lane has nothing to keep.
+    for (const bool krylov : {true, false}) {
+        auto plan = make_base_gpu_plan(cube, m0, FULLMAG_FEM_INTEGRATOR_RK4, kDt, true, 99u);
+        if (krylov) {
+            plan.regional_field_drives = &pulse_drive;
+            plan.regional_field_drive_count = 1u;
+        }
+        auto *backend = create_strict_gpu_backend(
+            plan, 99u,
+            krylov ? FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG
+                   : FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO);
+        for (int step = 0; step < 3; ++step) {
+            fullmag_fem_step_stats stats{};
+            check(fullmag_fem_backend_step(backend, kDt, &stats) == FULLMAG_FEM_OK,
+                  "reuse control step must succeed");
+            const uint32_t expected = (krylov || step == 0) ? 5u : 4u;
+            check(stats.demag_solve_count == expected && stats.rhs_evaluations == expected,
+                  "reuse control must keep its solve count");
+        }
+        check(backend->context.gpu_state.device.demag_poisson.reused_field_count == 0u,
+              "reuse control must not keep a field");
+        fullmag_fem_backend_destroy(backend);
+    }
+}
+
 void test_predictor_reduces_krylov_iterations_heun_and_rk4()
 {
     const OwnedTetMesh cube = make_kuhn_cube_mesh(4u, 4u, 4u, 40.0e-9, 40.0e-9, 40.0e-9, 99u);
@@ -1776,6 +1955,7 @@ void test_gpu_poisson_demag_certification_gating_and_warm_start()
 
 void clear_ambient_cudss_env()
 {
+    set_demag_always_solve_env("");
 #if defined(_WIN32)
     _putenv_s("FULLMAG_FEM_DEMAG_GPU_DIRECT_SOLVER", "");
     _putenv_s("FULLMAG_FEM_DEMAG_GPU_DIRECT_SOLVER_DEVICE_BUDGET_BYTES", "");
@@ -1811,6 +1991,7 @@ int main()
     test_transaction_rollback_during_final_field_refresh();
     test_non_rk_purpose_and_invalidate_fsal_clear_predictor();
     test_cudss_zero_overhead_predictor();
+    test_current_demag_field_reuse_without_fsal();
     test_predictor_reduces_krylov_iterations_heun_and_rk4();
     test_gpu_ncg_recovery_restart_with_demag_and_post_restart_step();
     test_gpu_poisson_demag_certification_gating_and_warm_start();

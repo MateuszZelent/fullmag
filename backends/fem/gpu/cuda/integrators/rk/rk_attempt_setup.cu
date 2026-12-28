@@ -95,7 +95,8 @@ bool gpu_rk_prepare_stage_attempt(
                 n,
                 ctx.state.current_time,
                 "launch GPU RK stage-0 h_eff accumulation",
-                reason)) {
+                reason,
+                false, false, false, /*reuse_current_demag=*/true)) {
             gpu.rk.fsal_valid = false;
             return false;
         }

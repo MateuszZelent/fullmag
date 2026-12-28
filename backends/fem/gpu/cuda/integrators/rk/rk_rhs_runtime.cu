@@ -17,6 +17,7 @@
 #include "gpu/cuda/integrators/rk/rk_dmi_fields.hpp"
 #include "gpu/cuda/integrators/rk/rk_effective_field.hpp"
 #include "gpu/cuda/integrators/rk/rk_exchange_dispatch.hpp"
+#include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 #include "gpu/cuda/integrators/rk/rk.hpp"
 #include "gpu/cuda/integrators/llg/llg_rhs_kernels.hpp"
 #include "gpu/cuda/integrators/rk/rk_llb_fp64.hpp"
@@ -118,7 +119,8 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
     bool pass_rk_stage_time = false,
     bool compensated_exchange = true,
     bool incoming = false,
-    bool accept_converged_demag_guess = false)
+    bool accept_converged_demag_guess = false,
+    bool reuse_current_demag = false)
 {
     gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
     auto &timings = ctx.gpu_state.rk_phase_timings;
@@ -196,7 +198,15 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
             return false;
         }
     }
-    const bool demag_ok = fresh_demag_initial_guess
+    // Only the solve is skipped. All other contributions can differ from the last
+    // evaluation at this m: noise, time, and the side of a drive jump.
+    const bool reuse_demag = reuse_current_demag &&
+        m.x == ctx.gpu_state.device.magnetization.m.x &&
+        gpu_rk_demag_field_is_current(ctx);
+    if (reuse_demag) {
+        ctx.gpu_state.device.demag_poisson.reused_field_count += 1u;
+    }
+    const bool demag_ok = reuse_demag || (fresh_demag_initial_guess
         ? gpu_rk_compute_demag_for_device_stage_fresh(ctx, m, stream, reason)
         : (pass_rk_stage_time
                ? gpu_rk_compute_demag_for_device_stage(
@@ -207,7 +217,7 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
                      ctx.gpu_state.device.rk.active_step_dt_s,
                      reason,
                      accept_converged_demag_guess)
-               : gpu_rk_compute_demag_for_device_stage(ctx, m, stream, reason));
+               : gpu_rk_compute_demag_for_device_stage(ctx, m, stream, reason)));
     if (!demag_ok) {
         return false;
     }
@@ -286,11 +296,12 @@ bool gpu_rk_compute_rhs_for_magnetization(
     std::string &reason,
     bool compute_metric,
     bool incoming,
-    bool accept_converged_demag_guess)
+    bool accept_converged_demag_guess,
+    bool reuse_current_demag)
 {
     if (!gpu_rk_accumulate_effective_field_for_magnetization(
             ctx, m, stream, n, evaluation_time_s, label, reason, false, true, false, incoming,
-            accept_converged_demag_guess)) {
+            accept_converged_demag_guess, reuse_current_demag)) {
         return false;
     }
 

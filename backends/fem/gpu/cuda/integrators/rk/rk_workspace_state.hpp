@@ -35,6 +35,13 @@ struct FemGpuRkWorkspaceDeviceState {
     double endpoint_time_seconds = 0.0;
     uint64_t endpoint_operator_signature = 0;
     bool endpoint_consumed = false;
+    // True while fields.h_demag is the field that the last demag solve computed
+    // for exactly the current content of magnetization.m (docs/physics/0998).
+    // Every writer of one of the two buffers calls gpu_rk_forget_demag_field.
+    bool demag_field_valid = false;
+    uint64_t demag_field_state_generation = 0;
+    // FULLMAG_FEM_DEMAG_ALWAYS_SOLVE, read once when the GPU state is created.
+    bool demag_always_solve = false;
     GpuRkAttemptControlDeviceState attempt_control{};
 
     // Only authoritative magnetization and FSAL endpoint state are journaled.
@@ -42,5 +49,10 @@ struct FemGpuRkWorkspaceDeviceState {
     FemGpuComponentField transaction_m;
     FemGpuComponentField transaction_k0;
 };
+
+inline void gpu_rk_forget_demag_field(FemGpuRkWorkspaceDeviceState &rk) noexcept
+{
+    rk.demag_field_valid = false;
+}
 
 } // namespace fullmag::fem

@@ -11,6 +11,7 @@
 
 #include "context.hpp"
 #include "core/fem_rk_stage_time.hpp"
+#include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 #include "gpu/cuda/integrators/rk/rk_rhs_runtime.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 
@@ -43,6 +44,7 @@ bool gpu_rk_compute_rk23_adaptive_k3(
         gpu.rk.fsal_valid = false;
         return false;
     }
+    gpu_rk_mark_demag_field_current(ctx);
     stage_rhs_evaluations += 1;
     return true;
 }

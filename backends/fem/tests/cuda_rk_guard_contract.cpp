@@ -330,6 +330,7 @@ void minimal_rk_transaction_restores_only_authoritative_gpu_state()
     gpu.rk.fsal_time_seconds = -9.0;
     gpu.rk.fsal_operator_signature = 0xdeadbeefULL;
     gpu.rk.active_step_dt_s = -1.0;
+    gpu.rk.demag_field_valid = true;
     gpu.demag_poisson.predictor.history_count = 0u;
     gpu.demag_poisson.predictor.t_curr = -3.0;
     gpu.demag_poisson.predictor.t_prev = -4.0;
@@ -359,6 +360,8 @@ void minimal_rk_transaction_restores_only_authoritative_gpu_state()
     check(ctx.adaptive_dt.prev_error_norm == 6.0 && ctx.adaptive_dt.has_prev_error_norm,
           "GPU transaction controller-history rollback");
     check(gpu.rk.fsal_valid, "GPU transaction FSAL validity rollback");
+    check(!gpu.rk.demag_field_valid,
+          "GPU RK rollback must not keep the demag field of the failed step");
     check(gpu.rk.fsal_time_seconds == 2.0 &&
               gpu.rk.fsal_operator_signature == 0x123456789abcdef0ULL &&
               gpu.rk.active_step_dt_s == 4.0,

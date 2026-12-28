@@ -417,6 +417,7 @@ int supervisor_restore_slot(Context &ctx, uint32_t slot, std::string &error)
             return FULLMAG_FEM_ERR_INTERNAL;
         }
         cudaStream_t stream = reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
+        gpu_rk_forget_demag_field(gpu.rk);
         cudaError_t rc = cudaMemcpyAsync(dst.x, src.x, bytes, cudaMemcpyDeviceToDevice, stream);
         if (rc == cudaSuccess) {
             rc = cudaMemcpyAsync(dst.y, src.y, bytes, cudaMemcpyDeviceToDevice, stream);
@@ -507,6 +508,7 @@ int supervisor_perturb(
                 gpu.supervisor.bbox_valid);
         }
         cudaStream_t stream = reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
+        gpu_rk_forget_demag_field(gpu.rk);
         fullmag_cuda_fem_supervisor_perturb(
             gpu.magnetization.m.x,
             gpu.magnetization.m.y,

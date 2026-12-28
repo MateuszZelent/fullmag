@@ -31,6 +31,8 @@ struct FemGpuDemagPoissonDeviceState {
     std::uint8_t last_evaluation_purpose = 0;
     std::uint64_t field_only_evaluation_count = 0;
     std::uint64_t field_and_energy_evaluation_count = 0;
+    // RK evaluations that kept the current field instead of solving again.
+    std::uint64_t reused_field_count = 0;
     GpuDemagLinearPredictorState predictor{};
 };
 

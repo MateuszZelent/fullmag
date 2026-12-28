@@ -130,11 +130,12 @@ bool gpu_rk_finalize_accepted_step(
                    endpoint_time,
                    "launch GPU RK final h_eff accumulation",
                    reason,
-                   true)) {
+                   true, false, false, /*reuse_current_demag=*/true)) {
         gpu.rk.fsal_valid = false;
         return false;
     }
     if (!endpoint_rhs_ready) {
+        gpu_rk_mark_demag_field_current(ctx);
         GpuPerformanceCounterDelta final_rhs_delta{};
         final_rhs_delta.rhs_evaluations = 1;
         if (ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON &&

@@ -17,6 +17,8 @@
 #include "gpu/cuda/transfer/snapshot_pool.hpp"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -323,6 +325,19 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
     }
     if (!gpu_demag_poisson_initialize(ctx, error)) {
         return gpu_bootstrap_failed(ctx, error);
+    }
+    if (ctx.gpu_state.device.lifecycle.allocated) {
+        bool &always_solve = ctx.gpu_state.device.rk.demag_always_solve;
+        if (!resolve_demag_diagnostic_flag(
+                kDemagAlwaysSolveEnv, std::getenv(kDemagAlwaysSolveEnv), always_solve, error)) {
+            return gpu_bootstrap_failed(ctx, error);
+        }
+        if (always_solve) {
+            std::fprintf(
+                stderr,
+                "fullmag: %s is on: FEM GPU RK steps never keep the current demagnetizing field\n",
+                kDemagAlwaysSolveEnv);
+        }
     }
 #endif
     if (!gpu_state_upload_effective_fields_aos(

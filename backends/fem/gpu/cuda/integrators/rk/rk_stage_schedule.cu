@@ -78,6 +78,8 @@ bool gpu_rk_run_stage_attempt(
         return false;
     }
     result.fsal_reused = fsal_reused;
+    // The stages overwrite h_demag and the accept kernels write magnetization.m.
+    gpu_rk_forget_demag_field(gpu.rk);
 
     if (is_rk45) {
         if (!gpu_rk_run_rk45_stage_sequence(ctx, stream, n, active_dt, stage_rhs_evaluations, reason)) {

@@ -12,11 +12,15 @@
  * FSAL k[0] reuse and the RK23/RK45 endpoint RHS shortcut because both stage-3
  * (BS23) and stage-6 (DP54) evaluate on the exact normalized, frozen-projected,
  * and periodic-projected endpoint state m_{n+1}.
+ *
+ * It also decides whether fields.h_demag still belongs to magnetization.m, so
+ * that an RHS evaluation without FSAL reuse can skip a repeated demag solve.
  */
 
 #include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/demag_poisson/poisson.hpp"
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cstdint>
@@ -255,6 +259,30 @@ uint64_t gpu_rk_fsal_operator_signature(const Context &ctx) noexcept
         signature = mix_signature(signature, static_cast<uint64_t>(ctx.llb.tc_field.size()));
     }
     return signature;
+}
+
+void gpu_rk_mark_demag_field_current(Context &ctx)
+{
+    auto &gpu = ctx.gpu_state.device;
+    gpu.rk.demag_field_valid = ctx.demag.enabled;
+    gpu.rk.demag_field_state_generation = gpu.relaxation.state_generation;
+}
+
+bool gpu_rk_demag_field_is_current(const Context &ctx)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    const auto &gpu = ctx.gpu_state.device;
+    // A repeated Krylov solve changes the potential within its tolerance, so only
+    // a direct solver returns the field that is already there.
+    return gpu.rk.demag_field_valid &&
+        !gpu.rk.demag_always_solve &&
+        gpu.rk.demag_field_state_generation == gpu.relaxation.state_generation &&
+        !ctx.poisson_demag.fresh_initial_guess_required &&
+        gpu_demag_is_direct(gpu_demag_poisson_linear_solver(ctx));
+#else
+    (void)ctx;
+    return false;
+#endif
 }
 
 void gpu_rk_retain_restored_fsal_on_retry(Context &ctx)

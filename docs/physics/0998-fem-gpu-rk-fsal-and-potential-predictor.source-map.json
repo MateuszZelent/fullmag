@@ -8,7 +8,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "unsupported",
-      "reason": "This realization optimizes the strict device-resident FEM GPU explicit RK and HYPRE Poisson pipeline; FEM CPU retains its existing RK23/RK45 FSAL and MFEM/HYPRE warm-start path."
+      "reason": "This realization optimizes the strict device-resident FEM GPU explicit RK and HYPRE Poisson pipeline; FEM CPU retains its existing RK23/RK45 FSAL and MFEM/HYPRE warm-start path and solves the demagnetizing field in every RHS evaluation."
     },
     {
       "solver": "FEM",
@@ -98,6 +98,25 @@
         "stage-compute",
         "rk-attempt-setup",
         "predictor-invalidate"
+      ]
+    },
+    {
+      "id": "eq-demag-current-field-reuse",
+      "symbols": [
+        "m_current",
+        "m_demag",
+        "h_demag_last",
+        "state_generation",
+        "state_generation_demag",
+        "direct_solver_flag",
+        "fresh_guess_flag",
+        "allow_demag_reuse"
+      ],
+      "sources": [
+        "demag-field-current",
+        "demag-field-mark",
+        "demag-field-forget",
+        "rk-rhs-runtime"
       ]
     }
   ],
@@ -245,6 +264,54 @@
       "latex": "r_{\\max}",
       "meaning": "Maximum permitted step-size and extrapolation ratio ($2.0$)",
       "si_unit": "1"
+    },
+    {
+      "id": "m_current",
+      "latex": "m",
+      "meaning": "Current content of the device magnetization buffer (`magnetization.m`)",
+      "si_unit": "1"
+    },
+    {
+      "id": "m_demag",
+      "latex": "m_{\\mathrm{d}}",
+      "meaning": "Magnetization for which $\\mathbf{H}_{\\mathrm{d}}$ was solved",
+      "si_unit": "1"
+    },
+    {
+      "id": "h_demag_last",
+      "latex": "\\mathbf{H}_{\\mathrm{d}}",
+      "meaning": "Demagnetizing field of the last solve (`fields.h_demag`)",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "state_generation",
+      "latex": "g",
+      "meaning": "Counter of external state changes (`relaxation.state_generation`)",
+      "si_unit": "1"
+    },
+    {
+      "id": "state_generation_demag",
+      "latex": "g_{\\mathrm{d}}",
+      "meaning": "Value of $g$ stored together with $\\mathbf{H}_{\\mathrm{d}}$ (`demag_field_state_generation`)",
+      "si_unit": "1"
+    },
+    {
+      "id": "direct_solver_flag",
+      "latex": "\\mathcal{D}_{\\mathrm{dir}}",
+      "meaning": "Boolean flag for a direct demag linear solver (`gpu_demag_is_direct`)",
+      "si_unit": "1"
+    },
+    {
+      "id": "fresh_guess_flag",
+      "latex": "\\mathcal{Z}_{\\mathrm{new}}",
+      "meaning": "Boolean flag for a requested solve without an initial guess (`fresh_initial_guess_required`)",
+      "si_unit": "1"
+    },
+    {
+      "id": "allow_demag_reuse",
+      "latex": "\\mathcal{A}_{\\mathrm{d}}",
+      "meaning": "Boolean flag for keeping $\\mathbf{H}_{\\mathrm{d}}$ (`gpu_rk_demag_field_is_current`)",
+      "si_unit": "1"
     }
   ],
   "sources": [
@@ -366,6 +433,41 @@
       "symbol": "class FemLinearSolverPolicy",
       "responsibility": "Public FEM linear-solver policy governing Krylov convergence and residual certification.",
       "evidence_status": "unchanged"
+    },
+    {
+      "id": "demag-field-current",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_fsal_policy.cpp",
+      "symbol": "gpu_rk_demag_field_is_current",
+      "responsibility": "Validity predicate of the current demagnetizing field for direct demag solvers.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "demag-field-mark",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_fsal_policy.cpp",
+      "symbol": "gpu_rk_mark_demag_field_current",
+      "responsibility": "Stores the validity flag and state generation after an RHS evaluation at magnetization.m.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "demag-field-forget",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_workspace_state.hpp",
+      "symbol": "gpu_rk_forget_demag_field",
+      "responsibility": "Clears the validity flag in every writer of the magnetization or the demagnetizing field.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "rk-rhs-runtime",
+      "path": "backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu",
+      "symbol": "gpu_rk_accumulate_effective_field_for_magnetization",
+      "responsibility": "Skips only the demag dispatch when the current demagnetizing field is kept.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "demag-diagnostic-flag",
+      "path": "backends/fem/gpu/cuda/demag_poisson/cudss_direct_solver.cpp",
+      "symbol": "resolve_demag_diagnostic_flag",
+      "responsibility": "Fail-closed parser of the diagnostic demag environment variables.",
+      "evidence_status": "contract_test"
     }
   ],
   "public_api": {
@@ -413,7 +515,7 @@
     ]
   },
   "validation": {
-    "plan": "Execute cuda_rk_heun_rk4_fsal_predictor_contract, cuda_rk_guard_contract, source_facade_gpu_rk_contract, fullmag-runner parity.rs, and Phase 2 RTX 4080 SUPER A/B benchmarks verifying Heun 3->2 and RK4 5->4 solve reduction, endpoint_valid separation for RK23/RK45 + frozen spins, rollback atomicity at DuringFinalFieldRefresh, cuDSS zero-overhead no-op, and Krylov CG/AMG iteration reduction.",
+    "plan": "Execute cuda_rk_heun_rk4_fsal_predictor_contract, cuda_rk_guard_contract, source_facade_gpu_rk_contract, fullmag-runner parity.rs, and Phase 2 RTX 4080 SUPER A/B benchmarks verifying Heun 3->2 and RK4 5->4 solve reduction, endpoint_valid separation for RK23/RK45 + frozen spins, rollback atomicity at DuringFinalFieldRefresh, cuDSS zero-overhead no-op, Krylov CG/AMG iteration reduction, and reuse of the current demagnetizing field against runs with FULLMAG_FEM_DEMAG_ALWAYS_SOLVE=1.",
     "results": "Contract tests authored in Track C; Docker DEV CUDA/MFEM execution and RTX 4080 SUPER A/B measurements scheduled in Phase 2 integration."
   }
 }
