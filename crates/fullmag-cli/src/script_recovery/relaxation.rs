@@ -152,9 +152,12 @@ impl ScriptRecovery {
             last: result.steps.last().cloned(),
             completion: result.completion.clone(),
         };
-        let mut file = File::create_new(self.directory.join(RECEIPT))?;
+        let pending = self.directory.join("relaxation.part");
+        let mut file = File::create_new(&pending)?;
         serde_json::to_writer(&mut file, &receipt)?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(pending, self.directory.join(RECEIPT))?;
         Ok(())
     }
 
@@ -166,29 +169,27 @@ impl ScriptRecovery {
     ) -> Result<Option<RunResult>> {
         let plan_hash = check_plan(plan)?;
         let target = target(problem)?;
-        let Some(source) = self.source.as_ref() else {
+        let Some(previous) = self.state.fallback.as_ref() else {
             return Ok(None);
         };
-        let prior = source
-            .directory
-            .parent()
-            .context("missing prior script result")?;
+        let original = self.control.parent().context("missing script result")?;
+        let prior = previous.output(original)?;
+        let directory = prior.join(DIRECTORY);
+        if self.source.is_none() && !directory.join(RECEIPT).try_exists()? {
+            return Ok(None);
+        }
         let root = self.directory.parent().context("missing script result")?;
         let stage = stage_dir.strip_prefix(root)?;
-        let path = self.directory.join(RECEIPT);
-        fullmag_runner::project_storage::copy_owned_artifact(
-            &source.directory,
-            Path::new(RECEIPT),
-            &path,
-        )
-        .map_err(anyhow::Error::msg)?;
-        let saved: Relaxation = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+        let path = self.directory.join("relaxation.part");
+        fullmag_runner::project_storage::copy_owned_artifact(&directory, Path::new(RECEIPT), &path)
+            .map_err(anyhow::Error::msg)?;
+        let saved: Relaxation = serde_json::from_reader(BufReader::new(File::open(&path)?))?;
         ensure!(
             saved.plan_sha256 == plan_hash,
             "the relaxation plan changed"
         );
         ensure!(
-            saved.archive_sha256 == archive(prior, stage, target, Some(root))?,
+            saved.archive_sha256 == archive(&prior, stage, target, Some(root))?,
             "the completed relaxation in {} changed",
             prior.display()
         );
@@ -200,7 +201,7 @@ impl ScriptRecovery {
         }
         if steps.len() < saved.rows {
             let path = stage_dir.join("solver/accepted_steps.v1.json");
-            let mut trace: Trace = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+            let mut trace: Trace = serde_json::from_reader(BufReader::new(File::open(&path)?))?;
             steps.append(&mut trace.steps);
         }
         ensure!(
@@ -211,6 +212,7 @@ impl ScriptRecovery {
         if let (Some(row), Some(last)) = (steps.last_mut(), saved.last) {
             *row = last;
         }
+        fs::rename(path, self.directory.join(RECEIPT))?;
         eprintln!(
             "- completed relaxation from {}",
             prior.join(stage).display()

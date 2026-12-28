@@ -7367,6 +7367,33 @@ fn can_stream_scripted_steps(problem: &ProblemIR, plan: &fullmag_ir::ExecutionPl
             .contains_key("spin_wave_response")
 }
 
+/// Check the final time stage before a preceding relaxation starts. The
+/// resolved native lane checks the actual configuration again at dispatch.
+pub fn validate_script_recovery_plan(
+    problem: &ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Result<(), RunError> {
+    if !can_stream_scripted_steps(problem, plan) {
+        return Err(RunError {
+            message: "script continuation requires a native FEM time stage with Zarr outputs"
+                .into(),
+        });
+    }
+    #[cfg(feature = "fem-native")]
+    if let BackendPlanIR::Fem(fem) = &plan.backend_plan {
+        let outputs = runtime_outputs_with_table_autosave(problem, plan);
+        script_recovery::check_outputs(problem, &outputs)?;
+        if fem::relax::supports_step_recovery(fem, &outputs) {
+            return Ok(());
+        }
+    }
+    Err(RunError {
+        message:
+            "the selected FEM plan cannot resume a script. Check the solver and active physics."
+                .into(),
+    })
+}
+
 /// Execute a CLI stage. Native FEM time runs can return only the boundary
 /// and timing samples. The callback and the on-disk diagnostics stay complete.
 /// Use the full-history entry points if later work needs every step in memory.

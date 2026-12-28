@@ -11264,6 +11264,17 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         script_requested_interactive,
         args.headless,
     );
+    if storage_lease.recovery.is_some() {
+        if interactive_requested {
+            bail!("script continuation requires a standalone headless run");
+        }
+        let stage = stages.last().context("missing script time stage")?;
+        let plan = stage_execution_plans
+            .last()
+            .context("missing script time plan")?;
+        fullmag_runner::validate_script_recovery_plan(&stage.ir, plan)
+            .map_err(|error| anyhow!(error.message))?;
+    }
     if interactive_requested
         && stage_execution_plans.iter().any(|plan| {
             matches!(&plan.backend_plan, BackendPlanIR::FemWaveguideOrbit(_))

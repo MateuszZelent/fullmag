@@ -30,12 +30,41 @@ fn fresh_run_owns_the_lock_and_a_stale_lease_is_not_a_live_writer() {
     lease.finish(false).unwrap();
     drop(first);
     fs::write(path.join(".fullmag-active.lock"), "old marker").unwrap();
-    let error = start("second").err().unwrap().to_string();
-    assert!(error.contains("no verified checkpoint"), "{error}");
+    let (mut lease2, second) = start("second").unwrap().unwrap();
+    assert_eq!(
+        lease2.resolved().output_dir,
+        dir.path().join("drive-second-0.zarr")
+    );
+    assert!(second.source.is_none());
+    assert_eq!(second.state.latest.owner.ownership_epoch, 2);
+    lease2.finish(false).unwrap();
+    drop(second);
     assert_eq!(
         fs::read_to_string(path.join(".fullmag-active.lock")).unwrap(),
         "old marker"
     );
+    let checkpoint = dir
+        .path()
+        .join("drive-second-0.zarr")
+        .join(DIRECTORY)
+        .join("solver-step-a.v1.bin");
+    fs::write(&checkpoint, b"torn").unwrap();
+    let error = start("third").err().unwrap().to_string();
+    assert!(error.contains("damaged"), "{error}");
+    assert!(!dir.path().join("drive-third-0.zarr").exists());
+}
+
+#[test]
+fn a_missing_index_preserves_the_prior_result_and_reports_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive.zarr");
+    let start = |id| ScriptRecovery::prepare(&settings(), &path, dir.path(), id, key(), None);
+    let (mut lease, state) = start("first").unwrap().unwrap();
+    lease.finish(false).unwrap();
+    drop(state);
+    fs::remove_file(path.join(DIRECTORY).join(INDEX)).unwrap();
+    let e = start("second").err().unwrap().to_string();
+    assert!(e.contains(INDEX) && e.contains("new output"), "{e}");
     assert!(!dir.path().join("drive-second-0.zarr").exists());
 }
 

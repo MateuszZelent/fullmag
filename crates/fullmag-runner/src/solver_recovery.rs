@@ -307,6 +307,33 @@ pub fn latest_with_budget(
     Ok(current)
 }
 
+/// Only a script stopped before its first published checkpoint may start over.
+pub fn latest_script_step(
+    dir: &Path,
+    owner: &CheckpointOwner,
+) -> Result<Option<SavedStep>, RunError> {
+    let latest = latest_with_budget(dir, owner, u64::MAX)?;
+    if latest.is_none() {
+        if !dir.is_dir() {
+            return Err(error(format!(
+                "missing checkpoint directory {}",
+                dir.display()
+            )));
+        }
+        for name in SLOTS {
+            match fs::symlink_metadata(dir.join(name)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(error(e)),
+                Ok(_) => return Err(error(format!(
+                    "damaged checkpoint in {}. Keep the prior result and select a new output directory.",
+                    dir.display()
+                ))),
+            }
+        }
+    }
+    Ok(latest)
+}
+
 #[cfg(test)]
 fn latest(dir: &Path, owner: &CheckpointOwner) -> Result<Option<SavedStep>, RunError> {
     latest_with_budget(dir, owner, u64::MAX)
@@ -477,10 +504,13 @@ impl StepRecovery {
             else {
                 continue;
             };
-            if record.sha256 == from.sha256
-                && record.header.execution_sha256 == self.execution_sha256
-            {
-                return Ok(Some(record));
+            if record.sha256 == from.sha256 {
+                if record.header.execution_sha256 == self.execution_sha256 {
+                    return Ok(Some(record));
+                }
+                if self.script_outputs() {
+                    return Err(error("the plan, mesh, solver lane or device changed. Use the same execution settings and GPU UUID."));
+                }
             }
         }
         Err(error(

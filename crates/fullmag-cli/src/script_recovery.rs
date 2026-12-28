@@ -7,7 +7,7 @@ use fullmag_runner::project_storage::{
     ensure_no_reparse_ancestors, preflight_project_storage, ProjectStorageLease,
 };
 use fullmag_runner::solver_recovery::{
-    latest_with_budget, CheckpointOwner, CheckpointSource, StepRecovery,
+    latest_script_step, CheckpointOwner, CheckpointSource, StepRecovery,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -153,7 +153,7 @@ impl Attempt {
         );
         let directory = self.output(root)?.join(DIRECTORY);
         ensure_no_reparse_ancestors(&directory).map_err(anyhow::Error::msg)?;
-        let saved = latest_with_budget(&directory, &self.owner, u64::MAX)?;
+        let saved = latest_script_step(&directory, &self.owner)?;
         Ok(saved.map(|record| CheckpointSource {
             directory,
             owner: self.owner.clone(),
@@ -216,8 +216,21 @@ fn lock_writer(control: &Path, fresh: bool) -> Result<File> {
         .open(lock_path)
         .context("this result was not started with existing_output='continue'")?;
     ensure!(file.metadata()?.is_file(), "invalid script writer lock");
-    file.try_lock()
-        .context("the script result has an active writer")?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => bail!(
+            "the script result has an active writer at {}",
+            control.display()
+        ),
+        Err(fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "cannot lock {}. Use a file system with exclusive file locks.",
+                    control.display()
+                )
+            })
+        }
+    }
     Ok(file)
 }
 
@@ -244,7 +257,13 @@ impl ScriptRecovery {
             reservation.existing_output = ExistingOutputIR::Error;
         } else {
             lock = Some(lock_writer(&control, false)?);
-            let index = Lineage::read(&control.join(INDEX))?;
+            let index_path = control.join(INDEX);
+            let index = Lineage::read(&index_path).with_context(|| {
+                format!(
+                    "cannot read {}. Keep the prior result and select a new output directory.",
+                    index_path.display()
+                )
+            })?;
             index.request.verify(&request)?;
             if index.completed {
                 let output = index.latest.output(&root)?;
@@ -274,28 +293,40 @@ impl ScriptRecovery {
                     "invalid script checkpoint lineage"
                 );
             }
-            for attempt in std::iter::once(index.latest).chain(index.fallback) {
+            for attempt in std::iter::once(&index.latest).chain(index.fallback.as_ref()) {
                 if let Some(found) = attempt.source(&root, &request)? {
                     source = Some(found);
-                    previous = Some(attempt);
+                    previous = Some(attempt.clone());
                     break;
                 }
+                if previous.is_none()
+                    && attempt
+                        .output(&root)?
+                        .join(DIRECTORY)
+                        .join(relaxation::RECEIPT)
+                        .try_exists()?
+                {
+                    previous = Some(attempt.clone());
+                }
             }
-            ensure!(
-                source.is_some(),
-                "no verified checkpoint in {}. Keep the prior result and start a new one.",
-                root.display()
-            );
-            let prior = previous
-                .as_ref()
-                .context("missing checkpoint owner")?
-                .output(&root)?;
-            let replay = tree_bytes(&prior)?;
-            let available = fullmag_session::available_storage_bytes(&root)?;
-            ensure!(
-                available >= replay,
-                "output replay needs {replay} bytes, only {available} are available"
-            );
+            if previous.is_none() {
+                eprintln!(
+                    "- stopped before the first checkpoint in {}. Start in a new result.",
+                    root.display()
+                );
+                previous = Some(index.latest);
+            } else {
+                let prior = previous
+                    .as_ref()
+                    .context("missing checkpoint owner")?
+                    .output(&root)?;
+                let replay = tree_bytes(&prior)?;
+                let available = fullmag_session::available_storage_bytes(&root)?;
+                ensure!(
+                    available >= replay,
+                    "output replay needs {replay} bytes, only {available} are available"
+                );
+            }
             reservation.existing_output = ExistingOutputIR::Timestamp;
         }
         let lease = ProjectStorageLease::prepare(&reservation, default, script_dir, run_id)
