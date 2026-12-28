@@ -1213,8 +1213,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
 
         let artifact_metrics = artifacts.record_scalar(&stats)?;
         apply_artifact_enqueue_metrics(&mut stats, artifact_metrics);
-        artifacts.record_solver_step(&stats);
-        steps.push(stats);
+        artifacts.record_fem_step(stats, steps)?;
 
         let latest = steps.last().expect("just pushed stats");
         let energy_plateau_range = energy_plateau.record(latest.e_total);

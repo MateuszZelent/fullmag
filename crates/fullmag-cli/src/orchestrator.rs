@@ -11380,6 +11380,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let mut headless_has_physical_predecessor = false;
     let stage_count = stages.len();
     let mut aggregated_steps = Vec::<fullmag_runner::StepStats>::new();
+    let mut omitted_rhs_evals = 0u64;
     let mut step_offset = 0u64;
     let mut time_offset = initial_script_time(&stages)?;
     let mut published_antenna_outputs = std::collections::BTreeMap::new();
@@ -13560,6 +13561,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         {
             bail!("spectral analysis stages are not checkpoint-only execution stages");
         }
+        let mut omitted = fullmag_runner::OmittedStepCounts::default();
         let stage_execution_result = if let Some(source_directory) =
             floquet_source_directory.as_deref()
         {
@@ -13601,7 +13603,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             })
         } else if use_live_callback {
             if supports_dynamic_live_preview(&execution_plan.backend_plan) {
-                fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root_and_frozen_stage_context(
+                fullmag_runner::run_scripted_stage_with_live_preview(
                     &stage.ir,
                     &execution_plan,
                     stage_fem_mesh_asset.as_ref().map(|asset| &asset.identity),
@@ -13617,6 +13619,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         context,
                         headless_frozen_continuation.as_ref().and_then(|source| source.source_plan.as_ref()),
                     )),
+                    &mut omitted,
                     &mut on_step,
                 )
             } else {
@@ -13954,6 +13957,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 headless_frozen_continuation = None;
             }
         }
+        omitted_rhs_evals += omitted.rhs_evals;
         let offset_steps = offset_step_stats(&stage_result.steps, step_offset, runner_time_offset);
         let completed_step = offset_steps.last().map(|last| last.step);
         if let Some(last) = offset_steps.last() {
@@ -14318,7 +14322,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 stage_count,
                 stage.entrypoint_kind,
                 stage_status,
-                stage_result.steps.len(),
+                stage_result.steps.len() + omitted.steps,
                 final_step.map(|s| s.step).unwrap_or(0),
                 final_step.map(|s| s.time).unwrap_or(0.0),
                 final_step.map(|s| s.max_torque_T).unwrap_or(0.0),
@@ -16504,7 +16508,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             .last()
             .map(|step| step.relaxation_preconditioner_cache_misses),
         rhs_evals: aggregated_steps.last().map(|step| step.rhs_evals),
-        total_rhs_evals: cumulative_rhs_evals(&aggregated_steps),
+        total_rhs_evals: cumulative_rhs_evals(&aggregated_steps) + omitted_rhs_evals,
         demag_solves: aggregated_steps.last().map(|step| step.demag_solves),
         eigen_mode_count,
         eigen_lowest_frequency_hz,
