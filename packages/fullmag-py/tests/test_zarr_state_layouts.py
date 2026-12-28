@@ -452,8 +452,10 @@ def test_separate_targets_without_a_matching_frame_need_a_dataset(
     _write_stage_m(root, "artifacts/drive.zarr/stages/stage_0000_drive/fields/m", [0.0, 1.0, 0.0])
     if index is not None:
         (path / "artifacts/frames.json").write_text(index)
-    with pytest.raises(ValueError, match="dataset="):
+    with pytest.raises(ValueError, match="dataset=") as error:
         load_magnetization(path)
+    assert first in str(error.value)
+    assert "artifacts/drive.zarr/stages/stage_0000_drive/fields/m" in str(error.value)
     assert load_magnetization(path, dataset=first).values == [(1.0, 0.0, 0.0)]
 
 

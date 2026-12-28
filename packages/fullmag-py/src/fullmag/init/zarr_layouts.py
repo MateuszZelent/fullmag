@@ -387,7 +387,10 @@ def newest_stage_array(names: list[str], *, path: Path | None = None) -> str | N
         indexed = _final_frame_m(path, magnetization)
         if indexed is not None:
             return indexed
-    raise ValueError("Cannot determine the last saved magnetization stage. Pass dataset= to choose one.")
+    raise ValueError(
+        f"Cannot determine the last saved magnetization stage among {sorted(magnetization)}. "
+        "Pass dataset= to choose one."
+    )
 
 
 def _final_frame_m(path: Path, names: list[str]) -> str | None:
