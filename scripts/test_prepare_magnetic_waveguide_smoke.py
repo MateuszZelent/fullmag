@@ -30,10 +30,23 @@ class WaveguideSmokePreparationTests(unittest.TestCase):
                 self.assertEqual(values["CASE"], case)
                 self.assertEqual(values["HAS_PINNING_TRAP"], trap)
                 self.assertIn(str(root / (label + ".zarr")), source)
+                self.assertIn("SOURCE_SIGN = " + ("1.0" if label == "w5" else "-1.0"), source)
                 self.assertNotIn("FULLMAG_WAVEGUIDE_CASE", source)
+                self.assertIn('study.device("cpu", precision="double")', source)
+                gpu = MODULE.render(template, label, root, "gpu")
+                self.assertIn('study.device("gpu", precision="double")', gpu)
+                self.assertNotIn('FULLMAG_DEVICE', gpu)
             requests = MODULE.requests(root, False)["requests"]
             json.dumps(requests, allow_nan=False)
             self.assertEqual(requests["w3_vs_w1_trap"]["parameters"]["protocol"]["reference_case"], "W1_trap")
+            self.assertEqual(requests["w1_vs_w0"]["parameters"]["protocol"]["reference_case"], "W0")
+            self.assertEqual(requests["w5_vs_w2"]["parameters"]["protocol"]["source_case"], "W5")
+            for name in MODULE.CASES:
+                (root / (name + ".zarr/main.zarr/stages")).mkdir(parents=True)
+            server = Path("/opt/fullmag/script-output/magnetic_textures")
+            resolved = MODULE.requests(server, True, local_root=root)["requests"]
+            self.assertEqual(resolved["w5_vs_w2"]["source"]["path"], str(server / "w5.zarr/main.zarr"))
+            self.assertEqual(resolved["w5_vs_w2"]["source"]["stage_id"], "propagate")
             self.assertEqual(requests["w4_vs_w2"]["parameters"]["protocol"]["reference_case"], "W2")
 
     def test_resolves_only_unambiguous_existing_stores(self):

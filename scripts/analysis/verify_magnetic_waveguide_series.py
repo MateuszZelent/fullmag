@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Submit W0–W5 controls to a selected Fullmag API and measure their saved fields.
+
+The local result root must be the host view of the same files visible to the
+API. File fingerprints verify that mapping. The report separates observed
+signals and motion from unverified force, flux, and equilibrium claims.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import ProxyHandler, Request, build_opener
+
+import numpy as np
+
+JOBS = "/analysis/textures/jobs"
+RESULTS = "/analysis/textures/results/"
+PAIRS = {
+    "w1_vs_w0": ("w1", "w0", "W1", "W0", False),
+    "w3_vs_w1_trap": ("w3", "w1_trap", "W3", "W1_trap", True),
+    "w4_vs_w2": ("w4", "w2", "W4", "W2", False),
+    "w5_vs_w2": ("w5", "w2", "W5", "W2", False),
+}
+
+
+class API:
+    def __init__(self, port: int):
+        if not 1 <= port <= 65535:
+            raise ValueError("Invalid API port")
+        self.base = f"http://127.0.0.1:{port}/v2"
+        self.opener = build_opener(ProxyHandler({}))
+        self.scope = None
+
+    def request(self, path: str, body=None):
+        headers = {"Accept": "application/json", "Cache-Control": "no-store"}
+        if self.scope:
+            headers["x-fullmag-session-scope"] = self.scope
+        data = None
+        if body is not None:
+            data = json.dumps(body, allow_nan=False).encode()
+            headers["Content-Type"] = "application/json"
+        try:
+            with self.opener.open(Request(self.base + path, data=data, headers=headers), timeout=30) as response:
+                return json.load(response)
+        except (HTTPError, URLError) as exc:
+            detail = exc.read(2048).decode(errors="replace") if isinstance(exc, HTTPError) else str(exc)
+            raise RuntimeError(f"{path}: {detail}") from exc
+
+    def identity(self):
+        session = self.request("/sessions/current/status")["session"]
+        return {key: session[key] for key in ("session_id", "session_epoch", "request_scope_epoch")}
+
+    def bind(self, session):
+        self.scope = urlencode(dict(session=session["session_id"], epoch=session["session_epoch"],
+                                    request_scope_epoch=session["request_scope_epoch"]), quote_via=quote)
+
+
+def fingerprint(path: Path) -> str:
+    """Match the API's texture_archive_v2 fingerprint for a directory."""
+    if path.is_symlink():
+        raise ValueError(f"Symlinks are not supported in a source: {path}")
+    if path.is_file():
+        h = hashlib.sha256()
+        with path.open("rb") as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    if not path.is_dir():
+        raise FileNotFoundError(path)
+    digest = hashlib.sha256(b"texture_archive_v2:")
+
+    def visit(entry):
+        if entry.is_symlink():
+            raise ValueError(f"Symlink in source: {entry}")
+        if entry.is_file():
+            digest.update(b"file:")
+            digest.update(struct.pack("<Q", entry.stat().st_size))
+            digest.update(fingerprint(entry).encode("ascii"))
+        elif entry.is_dir():
+            children = sorted(entry.iterdir(), key=lambda p: os.fsencode(p.name))
+            digest.update(b"dir:")
+            digest.update(struct.pack("<Q", len(children)))
+            for child in children:
+                name = os.fsencode(child.name)
+                digest.update(struct.pack("<Q", len(name)))
+                digest.update(name)
+                visit(child)
+        else:
+            raise ValueError(f"Unsupported source member: {entry}")
+
+    visit(path)
+    return digest.hexdigest()
+
+
+def validate_requests(document: dict, server_root: Path, local_root: Path) -> tuple[dict, dict]:
+    if not server_root.is_absolute() or ".." in server_root.parts:
+        raise ValueError("Server result root must be an absolute path without '..'")
+    local_root = local_root.resolve(strict=True)
+    requests = document.get("requests")
+    if not isinstance(requests, dict) or set(requests) != set(PAIRS):
+        raise ValueError("Requests must contain exactly the four W0–W5 control pairs")
+    sources = {}
+    common_geometry = None
+    for key, (src, ref, sc, rc, trap) in PAIRS.items():
+        req = requests[key]
+        protocol = (req.get("parameters") or {}).get("protocol") or {}
+        if (req.get("operation") != "waveguide" or req.get("object_id") != "waveguide" or
+                req.get("analysis_device") != "cpu" or
+                (protocol.get("source_case"), protocol.get("reference_case"),
+                 protocol.get("reference_has_matching_pinning_trap")) != (sc, rc, trap)):
+            raise ValueError(f"{key}: unexpected operation, object, device or protocol")
+        params = req["parameters"]
+        geometry = (req.get("support"), params.get("waveguide"), params.get("waveguide_probes"))
+        if common_geometry is None:
+            common_geometry = geometry
+        if geometry != common_geometry or not all(geometry):
+            raise ValueError(f"{key}: controls must use the same guide and probe definitions")
+        probes = params["waveguide_probes"]
+        if (probes.get("equilibrium_frame_index") != probes.get("reference_equilibrium_frame_index")
+                or probes.get("component") != "x" or probes.get("full_grid_is_waveguide") is not True
+                or probes.get("mode_profiles") is not None):
+            raise ValueError(f"{key}: unsupported probe or baseline configuration")
+        for field, label in (("source", src), ("reference_source", ref)):
+            spec = req.get(field) or {}
+            path = Path(spec.get("path", ""))
+            if spec.get("kind") != "artifact_path" or not path.is_absolute() or ".." in path.parts:
+                raise ValueError(f"{key}: an absolute artifact path is required")
+            relative = path.relative_to(server_root)
+            if not relative.parts or relative.parts[0] != label + ".zarr":
+                raise ValueError(f"{key}: {field} does not select {label}")
+            local = (local_root / relative).resolve(strict=True)
+            if not local.is_relative_to(local_root):
+                raise ValueError(f"{key}: source escapes local result root")
+            if spec.get("stage_id") != "propagate":
+                raise ValueError(f"{key}: resolve actual propagation stores before submitting")
+            entry = {"api": spec, "local": local}
+            if label in sources and sources[label] != entry:
+                raise ValueError(f"{label}: inconsistent source selection")
+            sources[label] = entry
+    if len({s["local"] for s in sources.values()}) != len(sources):
+        raise ValueError("Each control must use a distinct saved field series")
+    return requests, sources
+
+
+def model_evidence(sources, models_dir: Path, server_root: Path, local_root: Path,
+                   activation_dir: Path, device: str = "cpu") -> dict:
+    """Bind the model to the completed run through its terminal DEV receipt."""
+    from prepare_magnetic_waveguide_smoke import TEMPLATE, read_activation, render, resolve_run
+    if device not in ("cpu", "gpu"):
+        raise ValueError("Device must be cpu or gpu")
+    template = TEMPLATE.read_text(encoding="utf-8")
+    evidence, runs, requests = {}, set(), set()
+    for name, source in sources.items():
+        script = models_dir / (name + ".py")
+        content = script.read_bytes()
+        if content != render(template, name, server_root, device).encode("utf-8"):
+            raise ValueError(f"{name}: model differs from the current authored generator")
+        digest = hashlib.sha256(content).hexdigest()
+        activation = read_activation(activation_dir, name)
+        if activation["source_sha256"] != digest:
+            raise ValueError(f"{name}: terminal activation identifies a different script")
+        if activation["run_id"] in runs or activation["request_id"] in requests:
+            raise ValueError(f"{name}: terminal activation identity was reused")
+        runs.add(activation["run_id"])
+        requests.add(activation["request_id"])
+        selected = resolve_run(local_root / (name + ".zarr"), activation).resolve(strict=True)
+        if selected != source["local"]:
+            raise ValueError(f"{name}: request does not select the attested run")
+        storage = json.loads((selected.parent / "output-storage.json").read_text(encoding="utf-8"))
+        expected_output = server_root / (name + ".zarr") / selected.parent.parent.name / selected.parent.name
+        if Path(storage["resolved"]["output_dir"]) != expected_output:
+            raise ValueError(f"{name}: output storage path differs from the API path")
+        manifests = list((selected / "stages").glob("stage_*_propagate/manifest.json"))
+        if len(manifests) != 1:
+            raise ValueError(f"{name}: expected one propagation stage manifest")
+        stage = json.loads(manifests[0].read_text(encoding="utf-8"))
+        provenance = stage.get("provenance") or {}
+        if provenance.get("problem_name") != f"magnetic_textures_waveguide_smoke_{name}":
+            raise ValueError(f"{name}: stage problem name differs from the authored model")
+        engine = provenance.get("execution_engine")
+        allowed = {"gpu": {"cuda_fdm", "fdm_cuda"},
+                   "cpu": {"fdm_cpu", "fdm_cpu_reference", "fdm_cpu_native_hpc"}}[device]
+        if engine not in allowed or provenance.get("lossy_fallback_used") is True:
+            raise ValueError(f"{name}: execution engine does not confirm the requested {device} device")
+        recorded = provenance.get("script_sha256") or provenance.get("source_script_sha256") or provenance.get("source_hash")
+        if recorded is not None and recorded != digest:
+            raise ValueError(f"{name}: stage script digest differs from the authored model")
+        run = json.loads((selected.parent / "fullmag-run.json").read_text(encoding="utf-8"))
+        evidence[name] = {"script_sha256": digest, "stage_manifest_sha256": fingerprint(manifests[0]),
+                          "field_sample_count": stage["field_sample_count"], "activation": activation,
+                          "output_run_id": run["run_id"], "stage_provenance": provenance,
+                          "model_result_link_verified": True}
+    return evidence
+
+
+def run_job(api, session, request, timeout):
+    if api.identity() != session:
+        raise ValueError("Session changed before submitting a job")
+    key = hashlib.sha256(json.dumps([session, request], sort_keys=True, allow_nan=False).encode()).hexdigest()
+    job = api.request(JOBS, {**request, "idempotency_key": "waveguide-" + key})
+    deadline = time.monotonic() + timeout
+    while job.get("status") in ("queued", "running"):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Job {job.get('job_id')} remains {job.get('status')}")
+        time.sleep(0.5)
+        job = api.request(JOBS + "/" + quote(job["job_id"], safe=""))
+    if job.get("status") != "completed" or not job.get("result_id"):
+        raise RuntimeError(f"Job failed {job}")
+    manifest = api.request(RESULTS + quote(job["result_id"], safe=""))
+    if api.identity() != session:
+        raise ValueError("Session changed while reading a job")
+    return {"job": job, "manifest": manifest}
+
+
+def finite_array(value, name):
+    array = np.asarray(value, dtype=float)
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} contains non-finite values")
+    return array
+
+
+def rms(values):
+    return float(np.sqrt(np.mean(np.asarray(values, dtype=float) ** 2)))
+
+
+def direction_measurement(times, positions, signals, reverse=False, floor=1e-10):
+    """Measure propagation between successive probes with a bounded lag search."""
+    t = finite_array(times, "times")
+    x = finite_array(positions, "positions")
+    a = finite_array(signals, "signals")
+    if t.ndim != 1 or len(t) < 4 or a.shape != (len(t), len(x)) or np.any(np.diff(t) <= 0):
+        raise ValueError("Invalid probe signal shape or clock")
+    dt = float(np.median(np.diff(t)))
+    if not np.allclose(np.diff(t), dt, rtol=1e-5, atol=1e-20):
+        raise ValueError("Directional lag requires a uniform measured clock")
+    if reverse:
+        x, a = x[::-1], a[:, ::-1]
+    records = []
+    # Restrict to less than half the authored 18 GHz period to limit cycle aliases.
+    max_lag = min(len(t) // 4, int(0.49 / (18e9 * dt)))
+    for i in range(len(x) - 1):
+        p, q = a[:, i] - np.mean(a[:, i]), a[:, i + 1] - np.mean(a[:, i + 1])
+        candidates = []
+        if min(rms(p), rms(q)) > floor and max_lag >= 1:
+            for lag in range(-max_lag, max_lag + 1):
+                left = p[max(0, -lag):len(p) - max(0, lag)]
+                right = q[max(0, lag):len(q) - max(0, -lag)]
+                scale = float(np.linalg.norm(left) * np.linalg.norm(right))
+                if scale > 0:
+                    candidates.append((float(left @ right / scale), lag))
+        best = max(candidates, default=None)
+        lag_s = None if best is None else best[1] * dt
+        records.append({"from_s_m": float(x[i]), "to_s_m": float(x[i+1]),
+                        "rms_from": rms(p), "rms_to": rms(q),
+                        "lag_s": lag_s, "correlation": None if best is None else best[0],
+                        "positive_delay": bool(best and best[0] >= 0.5 and best[1] > 0)})
+    spectrum = np.abs(np.fft.rfft(a - np.mean(a, axis=0), axis=0))
+    power = np.sum(spectrum**2, axis=1)
+    peak = float(np.fft.rfftfreq(len(t), dt)[int(np.argmax(power[1:]) + 1)]) if np.max(power[1:]) > 0 else None
+    return {"probe_rms": [rms(a[:, i]) for i in range(a.shape[1])],
+            "dominant_frequency_hz": peak, "frequency_resolution_hz": 1 / (len(t) * dt),
+            "pairs": records, "consistent_positive_delays": bool(records and all(r["positive_delay"] for r in records))}
+
+
+def sections_for(source, request):
+    from fullmag.analysis.textures import open_texture_source
+    from fullmag.analysis.textures.transport import StraightWaveguide
+    from fullmag.analysis.textures.waveguide_sources import read_waveguide_sections
+    params = request["parameters"]
+    g = params["waveguide"]
+    guide = StraightWaveguide(tuple(g["origin_m"]), tuple(g["direction"]), g["length_m"], g["width_m"])
+    stream = open_texture_source(source["local"], stage_id="propagate",
+                                 dataset=source["api"].get("dataset_id"), object_id="waveguide", plane="xy")
+    return read_waveguide_sections(stream.source, stream.support, guide, params["waveguide_probes"])
+
+
+def measured_protocol(sections: dict, summaries: dict, floor: float) -> dict:
+    """Calculate differences on identical recorded clocks and geometries."""
+    base = sections["w0"]
+    for name, section in sections.items():
+        for key in ("times_s", "left_planes_m", "right_planes_m"):
+            a, b = finite_array(base[key], key), finite_array(section[key], key)
+            if a.shape != b.shape or not np.allclose(a, b, rtol=1e-9, atol=1e-18):
+                raise ValueError(f"{name}: {key} differs from W0")
+        if section["geometry"] != base["geometry"] or section["component"] != base["component"]:
+            raise ValueError(f"{name}: probe geometry or component differs")
+    t = base["times_s"]
+    left, right = base["left_planes_m"], base["right_planes_m"]
+
+    def signal(name, side):
+        a = finite_array(sections[name][side + "_branch_signals"], name)
+        if a.ndim != 3 or a.shape[2] < 1:
+            raise ValueError(f"{name}: invalid projected branch signals")
+        return a[:, :, 0]
+
+    def difference(weights, side):
+        return sum(weight * signal(name, side) for name, weight in weights.items())
+
+    incident = {side: difference({"w1": 1, "w0": -1}, side) for side in ("left", "right")}
+    reverse = {side: difference({"w5": 1, "w2": -1}, side) for side in ("left", "right")}
+    back = {side: difference({"w4": 1, "w2": -1, "w1": -1, "w0": 1}, side)
+            for side in ("left", "right")}
+    pinned = {side: difference({"w3": 1, "w1_trap": -1}, side) for side in ("left", "right")}
+    motion = {}
+    for label, key in (("w4", "w4_vs_w2"), ("w5", "w5_vs_w2")):
+        summary = summaries.get(key) or {}
+        alignment = summary.get("control_alignment") or {}
+        ds = alignment.get("net_wave_displacement_s_m")
+        du = alignment.get("net_wave_displacement_u_m")
+        times = alignment.get("times_s")
+        motion[label] = {"times_s": times,
+                         "net_longitudinal_final_m": float(ds[-1]) if ds else None,
+                         "net_transverse_final_m": float(du[-1]) if du else None,
+                         "max_abs_longitudinal_m": float(np.max(np.abs(finite_array(ds, key)))) if ds else None,
+                         "warnings": alignment.get("warnings", []),
+                         "selected_track_id": summary.get("selected_track_id"),
+                         "charges_q": summary.get("charges_q")}
+    return {
+        "time_begin_s": float(t[0]), "time_end_s": float(t[-1]), "frame_count": len(t),
+        "branch_signal_units": "sqrt(m)", "signal_floor_sqrt_m": floor,
+        "incident_w1_minus_w0": direction_measurement(t, left, incident["left"], floor=floor),
+        "reverse_w5_minus_w2": direction_measurement(t, right, reverse["right"], reverse=True, floor=floor),
+        "pinned_w3_minus_w1_trap_rms": {s: [rms(v[:, i]) for i in range(v.shape[1])]
+                                         for s, v in pinned.items()},
+        "wave_response_factorial_w4_w2_w1_w0_rms": {
+            s: [rms(v[:, i]) for i in range(v.shape[1])] for s, v in back.items()},
+        "texture_motion_vs_w2": motion,
+        "nonzero_net_motion_in_both_directions": all(motion[k]["max_abs_longitudinal_m"] is not None
+                                                   and motion[k]["max_abs_longitudinal_m"] > 0 for k in ("w4", "w5")),
+        "factorial_wavefield_residual_above_floor": any(rms(v) > floor for v in back.values()),
+        "bidirectional_causal_coupling_verified": False,
+        "force_attributed": False, "flux_normalized_scattering": False, "steady_state_verified": False,
+        "limitations": [
+            "The factorial field difference can contain intrinsic texture dynamics and nonlinear drive response.",
+            "W3 versus W1_trap includes the static texture and relaxation after each frame-zero subtraction.",
+            "W5 lacks a reversed empty-guide control, so reverse reciprocity is unverified.",
+            "Probe correlations can alias by a cycle. The lag search is restricted to half a drive period.",
+            "Nonzero displacement or field residual alone does not establish a causal force or convergence.",
+        ],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--requests", type=Path, required=True, help="Resolved W0–W5 request JSON")
+    parser.add_argument("--port", type=int, required=True, help="Isolated DEV API loopback port")
+    parser.add_argument("--server-results-dir", type=Path, required=True)
+    parser.add_argument("--local-results-dir", type=Path, required=True)
+    parser.add_argument("--models-dir", type=Path, required=True,
+                        help="Directory containing the generated W0–W5 Python scripts")
+    parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu",
+                        help="Device used when generating and running the models")
+    parser.add_argument("--activation-dir", type=Path, required=True,
+                        help="Terminal DEV activation JSON files named <label>.json")
+    parser.add_argument("--output", type=Path, required=True, help="New evidence JSON")
+    parser.add_argument("--timeout", type=float, default=600, help="Maximum seconds per analysis job")
+    parser.add_argument("--signal-floor", type=float, default=1e-10,
+                        help="Minimum projected branch amplitude in sqrt(m)")
+    args = parser.parse_args()
+    if args.output.exists() or not all(math.isfinite(x) and x > 0 for x in (args.timeout, args.signal_floor)):
+        parser.error("Use a new output file and finite positive timeout and signal floor")
+    document = json.loads(args.requests.read_text(encoding="utf-8"))
+    requests, sources = validate_requests(document, args.server_results_dir, args.local_results_dir)
+    models = model_evidence(sources, args.models_dir, args.server_results_dir,
+                            args.local_results_dir, args.activation_dir, args.device)
+    hashes = {name: fingerprint(source["local"]) for name, source in sources.items()}
+    api = API(args.port)
+    session = api.identity()
+    api.bind(session)
+    evidence = {"schema": "fullmag.waveguide_series_qualification.v1", "session": session,
+                "requests_sha256": hashlib.sha256(args.requests.read_bytes()).hexdigest(),
+                "sources": {name: {"path": s["api"]["path"], "local_sha256": hashes[name]}
+                            for name, s in sources.items()},
+                "models": models, "jobs": {}, "reference_identity_jobs": {}, "measurements": None, "errors": []}
+    summaries = {}
+    # Three references never appear as primary sources. A single-frame detect
+    # job exposes their API-side content hashes without tracking entire series.
+    for name in ("w0", "w1_trap", "w2"):
+        request = {"operation": "detect", "source": sources[name]["api"], "object_id": "waveguide",
+                   "analysis_device": "cpu", "support": {"plane": "xy", "slice_mode": "midplane"}}
+        try:
+            result = run_job(api, session, request, args.timeout)
+            evidence["reference_identity_jobs"][name] = result
+            if result["manifest"]["source"]["content_sha256"] != hashes[name]:
+                raise ValueError(f"{name}: API and host content fingerprints differ")
+        except (ValueError, KeyError, RuntimeError, TimeoutError) as exc:
+            evidence["errors"].append(f"{name}: {exc}")
+    for key, request in requests.items():
+        src = PAIRS[key][0]
+        try:
+            result = run_job(api, session, request, args.timeout)
+            evidence["jobs"][key] = result
+            manifest = result["manifest"]
+            if manifest["source"]["content_sha256"] != hashes[src]:
+                raise ValueError(f"{src}: API and host content fingerprints differ")
+            if not manifest["completeness"]["is_complete"]:
+                raise ValueError(f"{key}: incomplete analysis")
+            summary = manifest["summary"]
+            provenance = summary.get("protocol_provenance") or {}
+            if (provenance.get("source_case"), provenance.get("reference_case")) != PAIRS[key][2:4]:
+                raise ValueError(f"{key}: protocol provenance differs")
+            summaries[key] = summary
+        except (ValueError, KeyError, RuntimeError, TimeoutError) as exc:
+            evidence["errors"].append(f"{key}: {exc}")
+    if not evidence["errors"]:
+        try:
+            sections = {}
+            for key, request in requests.items():
+                src, ref = PAIRS[key][:2]
+                for name in (src, ref):
+                    if name not in sections:
+                        sections[name] = sections_for(sources[name], request)
+            evidence["measurements"] = measured_protocol(sections, summaries, args.signal_floor)
+            if any(fingerprint(s["local"]) != hashes[name] for name, s in sources.items()):
+                raise ValueError("A local source changed during qualification")
+        except (ValueError, KeyError, RuntimeError, OSError) as exc:
+            evidence["errors"].append(f"measurement: {exc}")
+            evidence["measurements"] = None
+    m = evidence["measurements"]
+    gates = {
+        "api_and_host_sources_match": not evidence["errors"],
+        "incident_delays_consistent": bool(m and m["incident_w1_minus_w0"]["consistent_positive_delays"]),
+        "reverse_delays_consistent": bool(m and m["reverse_w5_minus_w2"]["consistent_positive_delays"]),
+        "nonzero_net_motion_both_directions": bool(m and m["nonzero_net_motion_in_both_directions"]),
+        "factorial_residual_above_floor": bool(m and m["factorial_wavefield_residual_above_floor"]),
+        "model_result_links_verified": all(v["model_result_link_verified"] for v in models.values()),
+    }
+    evidence["measurement_gates"] = gates
+    evidence["status"] = ("not_verified" if evidence["errors"] else
+                          "measurement_gates_passed" if all(gates.values()) else "measured_unqualified")
+    with args.output.open("x", encoding="utf-8") as file:
+        json.dump(evidence, file, indent=2, allow_nan=False)
+        file.write("\n")
+    print(json.dumps({"status": evidence["status"], "measurements": evidence["measurements"],
+                      "errors": evidence["errors"], "output": str(args.output)}, indent=2, allow_nan=False))
+    return 2 if evidence["errors"] else (0 if all(gates.values()) else 3)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
