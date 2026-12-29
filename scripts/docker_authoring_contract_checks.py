@@ -813,6 +813,14 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker',
                  'texture', '--', '--test-threads=2'),
                 ('-p', 'fullmag-runner', '--test', 'texture_monitor_stream', '--test', 'texture_support'),
+                ('-p', 'fullmag-runner', '--lib', '--', 'live_field_cadence::tests',
+                 'fdm_texture_layout_preserves_magnetic_owner_mask_and_periodicity',
+                 'llg_texture_capture_uses_physical_time_and_synchronous_magnetization'),
+                ('-p', 'fullmag-authoring', '--lib', 'texture_monitors_survive_scene_and_builder_overrides'),
+                ('-p', 'fullmag-ir', '--lib', 'texture_monitor'),
+                ('-p', 'fullmag-plan', '--test', 'texture_monitor'),
+                ('-p', 'fullmag-api', '--bin', 'fullmag-api', '--',
+                 '--test-threads=2', 'topological_charge', 'skyrmion_trajectory', 'core_tracking'),
             )
         ),
         "live-observation-contracts": (

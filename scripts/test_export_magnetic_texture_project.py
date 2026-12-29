@@ -27,7 +27,7 @@ MONITOR = {
     "support": {"plane": "xy", "slice_mode": "midplane"}, "every_s": 4e-12,
     "storage_policy": "tracks", "texture_family": "skyrmion",
 }
-SESSION = {"session_id": "session-1", "session_epoch": 3, "request_scope_epoch": "scope-1"}
+SESSION = {"session_id": "session-1", "session_epoch": "session-1:125:active", "request_scope_epoch": "scope-1"}
 
 
 def archive(members):
@@ -68,7 +68,7 @@ class FakeAPI:
             self.status_count += 1
             session = dict(SESSION)
             if self.changed and self.status_count > 1:
-                session["session_epoch"] = 4
+                session["session_epoch"] = "session-1:125:terminal"
             return {"session": session}
         if path == "/sessions/current/analysis/textures":
             return {"session_id": "session-1", "session_epoch": 3, "scene_revision": 5, "monitors": [MONITOR]}

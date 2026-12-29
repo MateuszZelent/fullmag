@@ -218,11 +218,13 @@ def scope_header(session: dict) -> str:
                       "request_scope_epoch": session["request_scope_epoch"]}, quote_via=quote)
 
 
-def monitor_snapshot(api: LoopbackAPI, session: dict, scope: str) -> tuple[int, list[dict]]:
+def monitor_snapshot(api: LoopbackAPI, session: dict, scope: str) -> tuple[int, int, list[dict]]:
     value = api.request("/sessions/current/analysis/textures", scope=scope)
-    if (value["session_id"], value["session_epoch"]) != (session["session_id"], session["session_epoch"]):
+    # The request fence is numeric. LiveStatus has a separate scientific
+    # epoch, carried in the scope header. Compare each to its own baseline.
+    if value["session_id"] != session["session_id"] or type(value.get("session_epoch")) is not int:
         raise ValueError("Live monitor session changed")
-    return value["scene_revision"], value["monitors"]
+    return value["session_epoch"], value["scene_revision"], value["monitors"]
 
 
 def stable_monitors(monitors: list[dict]) -> list[dict]:
@@ -253,7 +255,7 @@ def export_project(api: LoopbackAPI, output: Path, required: set[str]) -> dict:
         raise FileExistsError(output)
     session = identity(api)
     scope = scope_header(session)
-    revision, live = monitor_snapshot(api, session, scope)
+    fence, revision, live = monitor_snapshot(api, session, scope)
     script = api.request("/sessions/current/model/script", scope=scope)
     source = script["source"].encode("utf-8")
     if script.get("source_sha256") != hashlib.sha256(source).hexdigest():
@@ -279,9 +281,9 @@ def export_project(api: LoopbackAPI, output: Path, required: set[str]) -> dict:
     if reopened_source != archived_source:
         raise ValueError("Opening the project changed its Python source")
     after_session = identity(api)
-    after_revision, after_live = monitor_snapshot(api, after_session, scope_header(after_session))
+    after_fence, after_revision, after_live = monitor_snapshot(api, after_session, scope_header(after_session))
     after_script = api.request("/sessions/current/model/script", scope=scope_header(after_session))
-    if (after_session != session or after_revision != revision or
+    if (after_session != session or after_fence != fence or after_revision != revision or
         stable_monitors(after_live) != stable_monitors(live) or
         after_script.get("source_sha256") != script["source_sha256"] or
         after_script.get("script_revision") != script.get("script_revision")):
