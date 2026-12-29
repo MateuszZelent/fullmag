@@ -7944,6 +7944,9 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       body,
       params,
     });
+    if (options.keepalive && path === VISUALIZATION_STATE_PATH && !params) {
+      return this.patchJsonKeepalive<TResponse, TBody>(path, body, options);
+    }
     const result = await this.transport.PATCH(this.rewritePath(path, options.sessionId) as never, {
       body,
       cache: "no-store",
@@ -7953,6 +7956,42 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
     } as never);
     this.requireApiInstanceCurrent();
     return readOpenApiResult<TResponse>(result);
+  }
+
+  /**
+   * The generated transport reads the request body back asynchronously, which
+   * an unloading page never finishes. This path hands the serialized body to
+   * `fetch` without leaving the microtask queue.
+   */
+  private async patchJsonKeepalive<TResponse, TBody>(
+    path: OpenApiV2Path,
+    body: TBody,
+    options: RequestOptions,
+  ): Promise<TResponse> {
+    const response = await this.executeFetchRequest(
+      `${this.baseUrl}${this.rewritePath(path, options.sessionId)}`,
+      "PATCH",
+      {
+        body: JSON.stringify(body),
+        cache: "no-store",
+        headers: { "Content-Type": "application/json", ...sessionScopeHeaders(options) },
+        keepalive: true,
+        signal: options.signal,
+      },
+      new Set(),
+      false,
+    );
+    this.requireApiInstanceCurrent();
+    const text = await response.text();
+    let payload: unknown = text;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      // An error body may be plain text; readOpenApiResult reports it as is.
+    }
+    return readOpenApiResult<TResponse>(
+      response.ok ? { data: payload, response } : { error: payload, response },
+    );
   }
 
   private async patchJsonWithResponseIdentity<TResponse, TBody>(

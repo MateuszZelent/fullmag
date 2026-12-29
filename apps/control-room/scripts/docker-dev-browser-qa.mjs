@@ -2349,7 +2349,12 @@ const main = async () => {
 
     const response = await page.goto(loopbackProxy.origin, { waitUntil: "domcontentloaded", timeout });
     if (!response || response.status() >= 400) throw new Error(`Fullmag DEV returned ${response?.status() ?? "no response"}`);
-    if (!new URL(page.url()).pathname.startsWith("/workspace")) throw new Error(`Expected /workspace, got ${page.url()}`);
+    // Test the HTTP redirect independently of the client's first history update.
+    const entry = new URL(response.url());
+    if (entry.origin !== loopbackProxy.origin || !["/workspace", "/workspace/"].includes(entry.pathname)
+        || new URL(page.url()).origin !== loopbackProxy.origin) {
+      throw new Error("Expected the selected frontend's /workspace document");
+    }
     const home = page.locator('.fm-home-overlay[data-state="home-overlay"]');
     if (await home.isVisible()) {
       await selectSessionTab(page, await sessionIdentity(page));

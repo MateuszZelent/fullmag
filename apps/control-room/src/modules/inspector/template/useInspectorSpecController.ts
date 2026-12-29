@@ -9,9 +9,11 @@ import {
   useRegisterInspectorEditSessionV2,
   type InspectorEditSessionV2,
 } from "../InspectorEditSession";
+import { useInspectorHostContext } from "./InspectorHostContext";
 import { evaluateInspectorRowError } from "./PropertyRow";
 import type { CommitBarSpec, InspectorNotice, InspectorSpec } from "./types";
 import { inspectorValuesEqual } from "./unitConversion";
+import { publishModeTab, useInspectorTabLocation } from "./useInspectorNavigation";
 
 export type InspectorConflictResolutionStrategy = "keep-local" | "use-server";
 
@@ -220,6 +222,8 @@ export function useInspectorSpecController<TDraft extends object>(
   } | null>(null);
   const appliedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const navigation = useInspectorHostContext()?.navigation;
+  const requestedTab = useInspectorTabLocation(navigation);
   const validModeTabIds = useMemo(
     () => new Set((spec.modeTabs ?? []).map((tab) => tab.id)),
     [spec.modeTabs],
@@ -230,22 +234,22 @@ export function useInspectorSpecController<TDraft extends object>(
     if (!tabs || tabs.length === 0) return undefined;
     const initial = options?.initialModeTabId;
     if (initial && validModeTabIds.has(initial)) return initial;
-    const persisted = persistedModeTabsBySpecId.get(spec.id);
+    const persisted = navigation ? undefined : persistedModeTabsBySpecId.get(spec.id);
     if (persisted && validModeTabIds.has(persisted)) return persisted;
     return tabs[0]?.id;
-  }, [options?.initialModeTabId, spec.id, spec.modeTabs, validModeTabIds]);
+  }, [navigation, options?.initialModeTabId, spec.id, spec.modeTabs, validModeTabIds]);
 
   const [modeTabState, setModeTabState] = useState<{
     specId: string;
     tabId: string | undefined;
   }>(() => ({ specId: spec.id, tabId: resolveDefaultTabId() }));
 
-  const activeModeTabId =
-    modeTabState.specId === spec.id &&
-    modeTabState.tabId &&
-    validModeTabIds.has(modeTabState.tabId)
-      ? modeTabState.tabId
-      : resolveDefaultTabId();
+  const candidateTab = navigation
+    ? requestedTab
+    : modeTabState.specId === spec.id ? modeTabState.tabId : undefined;
+  const activeModeTabId = candidateTab && validModeTabIds.has(candidateTab)
+    ? candidateTab
+    : resolveDefaultTabId();
 
   const [displayUnitsBySpec, setDisplayUnitsBySpec] = useState<{
     specId: string;
@@ -406,10 +410,14 @@ export function useInspectorSpecController<TDraft extends object>(
   const setActiveModeTabId = useCallback(
     (tabId: string) => {
       if (!validModeTabIds.has(tabId)) return;
+      if (navigation) {
+        publishModeTab(navigation, tabId);
+        return;
+      }
       persistedModeTabsBySpecId.set(spec.id, tabId);
       setModeTabState({ specId: spec.id, tabId });
     },
-    [spec.id, validModeTabIds],
+    [navigation, spec.id, validModeTabIds],
   );
 
   const setDisplayUnit = useCallback(

@@ -1,4 +1,8 @@
 import type { DiscoveredInstance } from "../api/apiTypes";
+import { normalizeHomePage } from "./homePages";
+import {
+  clearWorkspaceParams, readWorkspaceLocation, workspaceHistoryKey, workspaceHref, type WorkspaceLocation,
+} from "./workspaceLocation";
 import {
   HOME_SECTION_LABELS,
   isHomeSection,
@@ -15,7 +19,7 @@ import {
  *   `analyze`, `microlab`, `learn`, `docs` with optional `?page=<docPage>`,
  *   `settings`, `about`);
  * - `/analyze/<id>` — an independent Analyze Studio session tab;
- * - `/session/<slug>` — this instance's session;
+ * - `/session/<id>~<slug>/<surface>/...` — local workspace. Bare slugs remain readable;
  * - `/session/<slug>?port=<port>` — the session of another instance's tab;
  * - `/instance/<port>` — another instance's tab while it has no session.
  * - `/model-preview/<id>` — an independent read-only model preview.
@@ -28,11 +32,12 @@ export type TabRoute =
       readonly kind: "home";
       readonly section?: HomeSection;
       readonly docPage?: string | null;
+      readonly page?: string | null;
       readonly nonCanonical?: boolean;
     }
   | { readonly kind: "analyze"; readonly id: string }
   | { readonly kind: "preview"; readonly id: string }
-  | { readonly kind: "session"; readonly slug: string; readonly port: number | null; readonly sessionId?: string | null }
+  | { readonly kind: "session"; readonly slug: string; readonly port: number | null; readonly sessionId?: string | null; readonly workspace?: WorkspaceLocation }
   | { readonly kind: "instance"; readonly port: number }
   | { readonly kind: "default" };
 
@@ -81,7 +86,7 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
     if (segments.length === 1) {
       return { kind: "home" };
     }
-    if (segments.length === 2) {
+    if (segments.length >= 2) {
       let rawSection = "";
       try {
         rawSection = decodeURIComponent(segments[1]).trim().toLowerCase();
@@ -92,6 +97,13 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
         return { kind: "home", section: "home", nonCanonical: true };
       }
       if (rawSection !== "home" && isHomeSection(rawSection)) {
+        if (segments.length > 2) {
+          if (rawSection !== "settings" && rawSection !== "about") {
+            return { kind: "home", section: "home", nonCanonical: true };
+          }
+          const page = segments.length === 3 ? normalizeHomePage(rawSection, segments[2]) : null;
+          return { kind: "home", section: rawSection, ...(page ? { page } : { nonCanonical: true }) };
+        }
         if (rawSection === "docs") {
           const rawPage = new URLSearchParams(search).get("page")?.trim() ?? "";
           const docPage = normalizeDocPage(rawPage);
@@ -118,7 +130,7 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
     const port = parsePort(segments[1]);
     return port === null ? { kind: "default" } : { kind: "instance", port };
   }
-  if (segments.length === 2 && segments[0] === "session") {
+  if (segments.length >= 2 && segments[0] === "session") {
     let name: string;
     try {
       name = decodeURIComponent(segments[1]);
@@ -126,7 +138,13 @@ export function parseTabRoute(pathname: string, search: string): TabRoute {
       return { kind: "default" };
     }
     const port = parsePort(new URLSearchParams(search).get("port"));
-    return { kind: "session", slug: sessionSlug(name), port };
+    const separator = name.lastIndexOf("~");
+    if (separator >= 0 && (separator === 0 || port !== null)) return { kind: "home" };
+    return {
+      kind: "session", slug: sessionSlug(name.slice(separator + 1)), port,
+      ...(separator >= 0 ? { sessionId: name.slice(0, separator) } : {}),
+      ...(port === null && segments.length > 2 ? { workspace: readWorkspaceLocation(pathname, search) } : {}),
+    };
   }
   const sessionQuery = new URLSearchParams(search).get("session")?.trim();
   if (
@@ -151,7 +169,8 @@ export function formatTabRoute(route: Exclude<TabRoute, { kind: "default" }>): s
         }
         return "/home/docs";
       }
-      return `/home/${section}`;
+      const page = normalizeHomePage(section, route.page);
+      return `/home/${section}` + (page ? "/" + page : "");
     }
     case "analyze":
       return `/analyze/${encodeURIComponent(route.id)}`;
@@ -159,22 +178,27 @@ export function formatTabRoute(route: Exclude<TabRoute, { kind: "default" }>): s
       return `/model-preview/${encodeURIComponent(route.id)}`;
     case "instance":
       return `/instance/${route.port}`;
-    case "session":
-      return `/session/${encodeURIComponent(route.slug)}${route.port === null ? "" : `?port=${route.port}`}`;
+    case "session": {
+      const prefix = route.sessionId && route.workspace ? encodeURIComponent(route.sessionId) + "~" : "";
+      const base = `/session/${prefix}${encodeURIComponent(route.slug)}`;
+      if (route.workspace && route.port === null) return workspaceHref(base, route.workspace);
+      return base + (route.port === null ? "" : `?port=${route.port}`);
+    }
   }
 }
 
 /**
  * The address of `route` that keeps the query parameters a tab address does
- * not own, such as diagnostic flags read on load. Only `port` and `page` are
- * owned by tab addresses and replaced when formatting `route`.
+ * not own, such as instance pins and diagnostic flags read on load.
  */
 export function tabRouteHref(route: Exclude<TabRoute, { kind: "default" }>, search: string): string {
   const [pathname, ownQuery = ""] = formatTabRoute(route).split("?");
   const params = new URLSearchParams(search);
+  clearWorkspaceParams(params);
+  params.delete("session");
   params.delete("port");
   params.delete("page");
-  for (const [key, value] of new URLSearchParams(ownQuery)) params.set(key, value);
+  for (const [key, value] of new URLSearchParams(ownQuery)) params.append(key, value);
   const query = params.toString();
   return query ? `${pathname}?${query}` : pathname;
 }
@@ -190,7 +214,7 @@ export function tabRouteHref(route: Exclude<TabRoute, { kind: "default" }>, sear
 export function tabRouteKey(route: TabRoute): string | null {
   switch (route.kind) {
     case "home":
-      return `home:${route.section ?? "home"}`;
+      return `home:${route.section ?? "home"}` + (route.page ? "/" + route.page : "");
     case "analyze":
       return `analyze:${route.id}`;
     case "preview":
@@ -214,6 +238,7 @@ function instanceSession(instance: DiscoveredInstance | undefined) {
 export interface ActiveTabState {
   readonly homeOpen: boolean;
   readonly homeSection?: HomeSection;
+  readonly homePage?: string | null;
   readonly homeDocPage?: string | null;
   readonly activePort: number | null;
   readonly activeAnalyzeTabId?: string | null;
@@ -277,16 +302,18 @@ export function activeTabRoute(state: ActiveTabState): Exclude<TabRoute, { kind:
     return { kind: "home" };
   }
   const docPage = section === "docs" ? normalizeDocPage(state.homeDocPage) : null;
+  const page = normalizeHomePage(section, state.homePage);
   return {
     kind: "home",
     section,
+    ...(page ? { page } : {}),
     ...(docPage ? { docPage } : {}),
   };
 }
 
 /** What opening an address does to the tabs. */
 export type TabRouteAction =
-  | { readonly kind: "home"; readonly section?: HomeSection; readonly docPage?: string | null }
+  | { readonly kind: "home"; readonly section?: HomeSection; readonly docPage?: string | null; readonly page?: string | null }
   | { readonly kind: "analyze"; readonly id: string }
   | { readonly kind: "preview"; readonly id: string }
   | { readonly kind: "session"; readonly sessionId?: string }
@@ -326,9 +353,11 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
         return { kind: "home" };
       }
       const docPage = section === "docs" ? normalizeDocPage(route.docPage) : null;
+      const page = normalizeHomePage(section, route.page);
       return {
         kind: "home",
         section,
+        ...(page ? { page } : {}),
         ...(docPage ? { docPage } : {}),
       };
     }
@@ -340,6 +369,12 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
       return { kind: "instance", port: route.port };
     case "session": {
       if (route.port !== null) return { kind: "instance", port: route.port };
+      if (route.sessionId) {
+        if (!context.localSessions) return "wait";
+        const exists = context.localSessions.some((entry) =>
+          entry.status !== "preview" && entry.session_id === route.sessionId);
+        return exists ? { kind: "session", sessionId: route.sessionId } : { kind: "home" };
+      }
       if (context.localSessions) {
         const liveSessions = context.localSessions.filter((entry) => entry.status !== "preview");
         const byId = liveSessions.find(
@@ -350,9 +385,10 @@ export function resolveTabRoute(route: TabRoute, context: TabRouteContext): TabR
         if (byId) {
           return { kind: "session", sessionId: byId.session_id };
         }
-        const byName = liveSessions.find((entry) => sessionSlug(entry.name) === route.slug);
-        if (byName) {
-          return { kind: "session", sessionId: byName.session_id };
+        const byName = liveSessions.filter((entry) => sessionSlug(entry.name) === route.slug);
+        if (byName.length > 1) return { kind: "home" };
+        if (byName.length === 1) {
+          return { kind: "session", sessionId: byName[0].session_id };
         }
       }
       if (
@@ -482,6 +518,10 @@ export function tabRouteChangePushes(
   if (current.kind === "preview" && current.id === closedPreview) return false;
   if (current.kind === "analyze" && current.id === closedAnalyzeTab) return false;
   const currentKey = tabRouteKey(current);
+  if (current.kind === "session" && next.kind === "session" && currentKey === tabRouteKey(next) &&
+      current.workspace && next.workspace) {
+    return workspaceHistoryKey(current.workspace) !== workspaceHistoryKey(next.workspace);
+  }
   if (currentKey === null || currentKey === tabRouteKey(next)) return false;
   const currentPort =
     current.kind === "instance" ? current.port : current.kind === "session" ? current.port : null;

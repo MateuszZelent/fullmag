@@ -1711,6 +1711,11 @@ export interface RequestOptions {
    * `"high"` for user-initiated actions).
    */
   priority?: "high" | "low" | "auto";
+  /**
+   * Lets the request outlive the page (`fetch` keepalive). Only small JSON
+   * PATCH writes support it: browsers cap keepalive bodies at 64 KiB.
+   */
+  keepalive?: boolean;
 }
 
 export interface BinaryRequestOptions extends RequestOptions {

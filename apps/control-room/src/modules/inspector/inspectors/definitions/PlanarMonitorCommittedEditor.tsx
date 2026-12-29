@@ -49,6 +49,7 @@ import {
   type InspectorNotice,
   type InspectorSpec,
 } from "../../template";
+import { useInspectorModeTab } from "../../template/useInspectorNavigation";
 import { defaultPlanarDisplayPatch } from "../../visualization/planarDisplayDefaults";
 import { PlanarMonitorDefinitionEditor } from "../../panels/PlanarMonitorDefinitionEditor";
 import {
@@ -107,7 +108,7 @@ export function CommittedPlanarMonitorTemplateEditor({
   const [applying, setApplying] = useState(false);
   const [commandPending, setCommandPending] = useState(false);
   const [appliedFlash, setAppliedFlash] = useState(false);
-  const [activeTabId, setActiveTabId] = useState<string>("definition");
+  const [activeTabId, setActiveTabId] = useInspectorModeTab("definition");
   const [codePreview, setCodePreview] = useState<{
     title: string;
     code: string;
@@ -457,6 +458,7 @@ export function CommittedPlanarMonitorTemplateEditor({
       resetDraft,
       sessionKey,
       sessionScopeKey,
+      setActiveTabId,
     ],
   );
   useRegisterInspectorEditSessionV2(registeredSession);

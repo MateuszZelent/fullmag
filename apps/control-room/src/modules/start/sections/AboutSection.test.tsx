@@ -5,6 +5,9 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { HOME_PAGES } from "@/kernel/layout/homePages";
+import { homeView } from "@/kernel/layout/homeView";
+
 import { AboutInspector } from "../inspector/AboutInspector";
 import { FULLMAG_BIBTEX, FULLMAG_CITATION } from "../model/aboutFullmag";
 import { startScreenStore } from "../model/startScreenState";
@@ -79,6 +82,36 @@ describe("FullMag attribution and structure in About", () => {
       await act(async () => {
         root.unmount();
       });
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("uses the restored About page and reflects tab and mobile choices in the same store", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      homeView.setSection("about", "citation");
+      await act(async () => root.render(<AboutSection compute={null} index={{ kind: "unavailable" }} />));
+      const picker = host.querySelector<HTMLSelectElement>('select[aria-label="About section"]')!;
+      const selectedTab = () => host.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')!;
+      expect(Array.from(picker.options, (option) => option.value)).toEqual(HOME_PAGES.about);
+      expect(selectedTab().textContent).toBe("Citation");
+      expect(picker.value).toBe("citation");
+      await act(async () => homeView.setPage(null));
+      expect(selectedTab().textContent).toBe("Overview");
+      await act(async () => selectedTab().click());
+      expect(homeView.getSnapshot().page).toBe("overview");
+      await act(async () => {
+        picker.value = "toolchain";
+        picker.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(selectedTab().textContent).toBe("Toolchain");
+      expect(homeView.getSnapshot().page).toBe("toolchain");
+    } finally {
+      await act(async () => root.unmount());
       host.remove();
       vi.unstubAllGlobals();
     }

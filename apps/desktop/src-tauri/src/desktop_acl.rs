@@ -17,9 +17,36 @@ pub(crate) fn workspace_capability(ui: &Url) -> CapabilityBuilder {
         .permission("allow-owned-workspace")
 }
 
+// Mirror the shell routes in apps/control-room/src/kernel/layout/tabRoutes.ts.
+fn is_workspace_path(ui: &Url, target: &Url) -> bool {
+    if target.path() == ui.path() {
+        return true;
+    }
+    let path = target.path().trim_end_matches('/');
+    let parts: Vec<_> = path.split('/').skip(1).collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return false;
+    }
+    match parts.as_slice() {
+        ["home"] | ["home", _] | ["home", "settings" | "about", _] => true,
+        ["session", _] => true,
+        ["session", _, "3dview" | "2dview" | "script" | "live-charts" | "analyze", rest @ ..] => {
+            matches!(rest, [] | ["nodes", _] | ["objects", _, ..] | ["airbox", ..])
+        }
+        ["instance", port] => port.parse::<u16>().is_ok_and(|value| value > 0),
+        ["analyze", id] => id.strip_prefix("analyze-").is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }),
+        ["model-preview", id] => id.strip_prefix("preview-").is_some_and(|suffix| {
+            suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        }),
+        _ => false,
+    }
+}
+
 pub(crate) fn is_workspace_navigation(ui: &Url, target: &Url) -> bool {
     if target.origin() != ui.origin()
-        || target.path() != ui.path()
+        || !is_workspace_path(ui, target)
         || !target.username().is_empty()
         || target.password().is_some()
     {
@@ -132,12 +159,42 @@ mod tests {
             .join("?tab=settings&fullmag_api_instance=abc#settings")
             .unwrap();
         assert!(is_workspace_navigation(&ui, &tab));
+        for address in [
+            "/home?fullmag_api_instance=abc",
+            "/home/docs?page=guide.html&fullmag_api_instance=abc",
+            "/session/rings?fullmag_api_instance=abc",
+            "/session/rings?port=8090&fullmag_api_instance=abc",
+            "/analyze/analyze-1?fullmag_api_instance=abc",
+            "/model-preview/preview-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?fullmag_api_instance=abc",
+            "/session/123~rings/3dview/objects/disk/material?tab=x&fullmag_api_instance=abc",
+            "/home/settings/resources?fullmag_api_instance=abc",
+            "/instance/8090?fullmag_api_instance=abc",
+        ] {
+            assert!(
+                is_workspace_navigation(&ui, &ui.join(address).unwrap()),
+                "{address}"
+            );
+        }
         for other in [
             "http://127.0.0.1:8084/workspace/?fullmag_api_instance=abc",
             "http://localhost:8083/workspace/?fullmag_api_instance=abc",
             "http://user@127.0.0.1:8083/workspace/?fullmag_api_instance=abc",
             "/file.html?fullmag_api_instance=abc",
             "/workspace/",
+            "http://127.0.0.1:8084/session/rings?fullmag_api_instance=abc",
+            "http://localhost:8083/session/rings?fullmag_api_instance=abc",
+            "http://user@127.0.0.1:8083/session/rings?fullmag_api_instance=abc",
+            "/session/rings",
+            "/session/rings?fullmag_api_instance=other",
+            "/session/rings?fullmag_api_instance=abc&fullmag_api_instance=abc",
+            "/sessions/rings?fullmag_api_instance=abc",
+            "/session/rings/missing?fullmag_api_instance=abc",
+            "/instance/0?fullmag_api_instance=abc",
+            "/model-preview/../api?fullmag_api_instance=abc",
+            "/model-preview/preview-1?fullmag_api_instance=abc",
+            "/home/settings/resources/extra?fullmag_api_instance=abc",
+            "/session/../v2/sessions?fullmag_api_instance=abc",
+            "/v2/session/rings?fullmag_api_instance=abc",
             "?fullmag_api_instance=other",
             "?fullmag_api_instance=abc&fullmag_api_instance=abc",
         ] {

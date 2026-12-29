@@ -14,6 +14,18 @@ import {
 } from "../viewport3dStore";
 
 describe("CameraControls", () => {
+  it("commits an unsettled pose before the camera registry's own pagehide flush", () => {
+    const source = readFileSync(
+      new URL("./CameraControls.tsx", import.meta.url),
+      "utf8",
+    );
+
+    // Without capture the registry would flush first and miss this pose.
+    expect(source).toContain(
+      'window.addEventListener("pagehide", commitBeforeLeaving, { capture: true })',
+    );
+  });
+
   it("uses Drei OrbitControls for stable fixed-up orbit rotation", () => {
     const source = readFileSync(
       new URL("./CameraControls.tsx", import.meta.url),

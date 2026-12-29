@@ -45,6 +45,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { workspaceNavigation } from "@/kernel/layout/workspaceNavigation";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import {
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
@@ -584,6 +585,10 @@ const ExplorerTreeRow = memo(function ExplorerTreeRow({
     metaKey?: boolean;
     shiftKey?: boolean;
   }): void {
+    // Re-selecting the same row emits no selection event, but supersedes a pending link.
+    const navigation = workspaceNavigation(kernel);
+    const pending = navigation.getSnapshot().restore;
+    if (pending) navigation.cancelRestore(pending.id);
     if (node.kind === "model.results.shortcut" && node.stageResultLink) {
       handleOpenAnalyzeLink(node.stageResultLink);
       setExplorerKeyboardRow(node.id);

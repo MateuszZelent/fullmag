@@ -52,6 +52,7 @@ import {
   type InspectorNotice,
   type InspectorSpec,
 } from "../../template";
+import { useInspectorModeTab } from "../../template/useInspectorNavigation";
 import { defaultPlanarDisplayPatch, planarDisplayDiffersFromDefault } from "../../visualization/planarDisplayDefaults";
 import { PlanarMonitorDefinitionEditor } from "../../panels/PlanarMonitorDefinitionEditor";
 import { planarMonitorDefinitionAvailabilityErrors } from "../../panels/PlanarMonitorDefinitionEditor.model";
@@ -109,7 +110,7 @@ function ConnectedPlanarMonitorDraftPanel({ selection }: InspectorPanelProps) {
   const [conflict, setConflict] = useState(false);
   const [applying, setApplying] = useState(false);
   const [appliedFlash, setAppliedFlash] = useState(false);
-  const [activeTabId, setActiveTabId] = useState<string>("definition");
+  const [activeTabId, setActiveTabId] = useInspectorModeTab("definition");
   const [codePreview, setCodePreview] = useState<{
     title: string;
     code: string;

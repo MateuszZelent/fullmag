@@ -26,6 +26,7 @@ import {
   useAnalyzeSessionTabs,
 } from "./analyzeSessionTabs";
 import { useSessionTabAddress } from "./useSessionTabAddress";
+import { pendingNavigationBlocked, sessionSwitchBlocked } from "./workspaceHistory";
 import { homeView, useHomeViewOpen } from "./homeView";
 import { workspaceViewGeneration } from "./localViewGeneration";
 import { instanceTabLabel, sessionTone } from "./instanceTabModel";
@@ -210,6 +211,14 @@ export function InstanceTabStrip() {
   }, [value]);
 
   const selectTab = (next: string) => {
+    if (next !== value) {
+      if (next.startsWith(SESSION_TAB_PREFIX)) {
+        const mountedSessionId = analyzeTabs.activeTabId ? null : activeSessionId ?? activeLocalSession?.session_id;
+        if (sessionSwitchBlocked(kernel, mountedSessionId, next.slice(SESSION_TAB_PREFIX.length))) return;
+      }
+      if ((next.startsWith(REMOTE_TAB_PREFIX) || next.startsWith(ANALYZE_TAB_PREFIX)) &&
+          pendingNavigationBlocked(kernel)) return;
+    }
     const remoteId = next.startsWith(REMOTE_TAB_PREFIX) ? next.slice(REMOTE_TAB_PREFIX.length) : null;
     if (
       remoteId !== null &&
@@ -465,7 +474,9 @@ export function InstanceTabStrip() {
               aria-label="New Analyze Studio tab"
               className="fm-instance-tabs__new-analyze"
               data-new-analyze-tab="true"
-              onClick={() => analyzeSessionTabs.openNew({ mode: "empty-session" })}
+              onClick={() => {
+                if (!pendingNavigationBlocked(kernel)) analyzeSessionTabs.openNew({ mode: "empty-session" });
+              }}
               size="icon"
               title="New Analyze Studio tab"
               type="button"
