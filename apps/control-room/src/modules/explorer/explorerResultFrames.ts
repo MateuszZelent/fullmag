@@ -1,6 +1,18 @@
 import type { ObservationFrameListResource, ObservationFrameResource } from "@/kernel/api/apiTypes";
 import { mergeObservationFramePages } from "@/kernel/resources/observationFramePagination";
 
+// On reload the status identifies the run before /runs/current returns its
+// payload. Missing status and a confirmed session without a run are distinct.
+export function explorerRunSource(
+  selected: string | null,
+  loaded: string | null,
+  advertised: string | null | undefined,
+): "pending" | "current" | "historical" {
+  if (!selected) return "current";
+  if (advertised === undefined && !loaded) return "pending";
+  return selected === (advertised === undefined ? loaded : advertised) ? "current" : "historical";
+}
+
 /** Only look up a frame below its own run and through the scoped frame resource. */
 export function explorerFrameId(nodeId: string | null, runId: string | null): string | null {
   if (!nodeId || !runId) return null;

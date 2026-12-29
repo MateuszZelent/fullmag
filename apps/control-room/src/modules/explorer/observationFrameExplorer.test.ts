@@ -5,7 +5,7 @@ import type { ObservationFrameListResource } from "@/kernel/api/apiTypes";
 import { buildPhysicsFirstResultsTree } from "./builders/resultsExplorerNodes";
 import { flattenExplorerNodes } from "./builders/buildModelTree";
 import { selectionRefFromNode } from "./explorerSelection";
-import { explorerFrameId, withSelectedExplorerFrame } from "./explorerResultFrames";
+import { explorerFrameId, explorerRunSource, withSelectedExplorerFrame } from "./explorerResultFrames";
 
 const FRAMES = {
   frames: [
@@ -42,6 +42,14 @@ const FRAMES = {
 } satisfies ObservationFrameListResource;
 
 describe("observation frame Explorer contract", () => {
+  it("does not fetch an advertised current run as history during a reload", () => {
+    expect(explorerRunSource("run-1", null, undefined)).toBe("pending");
+    expect(explorerRunSource("run-1", null, "run-1")).toBe("current");
+    expect(explorerRunSource("run-1", "run-1", "run-1")).toBe("current");
+    expect(explorerRunSource("run-1", "run-1", "run-2")).toBe("historical");
+    expect(explorerRunSource("run-1", null, null)).toBe("historical");
+  });
+
   it("hydrates a linked frame beyond the first page only for its original run", () => {
     const nodeId = "results:run:run-1:dynamics:observation-frames:frame-1";
     const page = { frames: [], run_id: "run-1", next_cursor: "cursor" };

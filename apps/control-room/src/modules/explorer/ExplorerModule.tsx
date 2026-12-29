@@ -145,7 +145,7 @@ import { ExplorerTabBar } from "./ExplorerTabBar";
 import { ExplorerErrorsPanel } from "./ExplorerErrorsPanel";
 import { ExplorerHelperPanel } from "./ExplorerHelperPanel";
 import { ScriptOutlinePanel } from "./ScriptOutlinePanel";
-import { explorerFrameId, withSelectedExplorerFrame } from "./explorerResultFrames";
+import { explorerFrameId, explorerRunSource, withSelectedExplorerFrame } from "./explorerResultFrames";
 import { publishExplorerNodePath } from "./explorerNodePath";
 import { resolveCurrentFemAirboxEvidence } from "./femAirboxEvidence";
 import {
@@ -556,9 +556,12 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   const resolvedResultContextRunId = request
     ? request.run ?? currentRunId
     : reconciledResultContextRunId;
-  const viewingHistoricalRun = Boolean(
-    resolvedResultContextRunId && resolvedResultContextRunId !== currentRunId,
+  const advertisedRunId = useSessionStatusSelector(
+    (status) => status.data?.session ? status.data.run?.run_id ?? null : undefined,
+    { enabled: resultsResourceActive },
   );
+  const runSource = explorerRunSource(resolvedResultContextRunId, currentRunId, advertisedRunId);
+  const viewingHistoricalRun = runSource === "historical";
   const effectiveResultsRunId = resolvedResultContextRunId ?? currentRunId;
   const focusFrameId = request
     ? explorerFrameId(request.nodeId, effectiveResultsRunId)
@@ -1014,7 +1017,8 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
           fdmRegionMembership, manifest, meshSummary, regionMemberships,
         ].some(explorerResourceLoading)
       : treeTab === "results"
-        ? [
+        ? runSource === "pending" ||
+          (Boolean(request?.run) && resultsRun.status === "idle") || [
             currentRun, resultsRun, artifacts, tableCatalog, analysisDatasetCatalog, analysisDefinitions,
             frequencyDomainManifest, frequencyDomainBranches, frequencyDomainSpectrum,
             frequencyDomainDispersion, frequencyDomainResponseSweep, observationFrames, linkedFrame,
