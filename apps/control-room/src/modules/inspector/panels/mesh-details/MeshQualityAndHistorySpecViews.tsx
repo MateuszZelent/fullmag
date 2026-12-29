@@ -55,15 +55,15 @@ export function sanitizeMeshDisplayText(value: unknown, fallback = "Not publishe
     .replace(/\bunavailable\b/gi, "not published");
 }
 
-function formatPercentClean(value: number | null): string {
-  return value === null || !Number.isFinite(value)
-    ? "—"
-    : `${(value * 100).toPrecision(3)}%`;
-}
-
 function formatCountPercentClean(count: number | null, total: number | null): string {
-  if (count === null || total === null || total <= 0) return "—";
-  return formatPercentClean(count / total);
+  if (count === null || total === null || total <= 0 || count < 0 || count > total) return "—";
+  if (count === total) return "100%";
+  const percent = count / total * 100;
+  const rounded = percent.toPrecision(3);
+  if (Number(rounded) < 100) return rounded + "%";
+  // A single missed element must remain distinguishable from a complete pass.
+  const detailed = percent.toFixed(4);
+  return Number(detailed) < 100 ? detailed + "%" : ">99.9999%";
 }
 
 function histogramTotal(histogram: readonly MeshQualityHistogramBin[]): number | null {
@@ -409,6 +409,9 @@ export function MeshQualityStatisticsSpecView({
 
                 {split.belowCount !== null || split.meetsCount !== null ? (
                   <div className="fm-mesh-quality-band-grid">
+                    {metric.belowThresholdCount === null && (
+                      <small className="col-span-full">Estimated from histogram</small>
+                    )}
                     <div className="fm-mesh-quality-band" data-status="warning">
                       <span>Below target</span>
                       <strong>{formatCountClean(split.belowCount)}</strong>

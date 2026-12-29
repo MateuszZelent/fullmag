@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { diffMeshPolicies } from "@/shared/domain/mesh/meshPolicyDiff";
 
 import {
   UNKNOWN_MESH_COMMAND_LANE_REASON,
@@ -9,6 +10,7 @@ import {
   fdmPhysicsBlockReason,
   femMeshAirboxBlockReason,
   hasExplicitDomainMesh,
+  sceneObjectMeshPolicies,
   meshBuildDialogUnavailableMessage,
   resolveFdmCellSpacingFromShape,
   resolveMeshBuildDialogLane,
@@ -23,6 +25,25 @@ import {
 import { openMeshBuildDiagnostics } from "./meshBuildDiagnosticsNavigation";
 
 describe("MeshBuildDialog", () => {
+  it("includes each object policy once and identifies the exact operation edited before Build All", () => {
+    const policy = (splits: number) => ({ operations: [
+      { kind: "woodpile_shell", params: { cap_start: 720e-9 } },
+      { kind: "refine_region", params: { splits } },
+    ] });
+    const previous = { objects: { ni: policy(5), passive: null, second: policy(8) } };
+    const pending = sceneObjectMeshPolicies([
+      { id: "ni", object_mesh: policy(25), mesh_override: policy(5) },
+      { id: "second", mesh_override: policy(8) },
+      { id: "passive" },
+    ]);
+    const changes = diffMeshPolicies({
+      current: previous, draft: { objects: pending }, scope: "shared-domain",
+    }).filter(row => row.state !== "unchanged");
+    expect(changes).toEqual([expect.objectContaining({
+      path: "objects.ni.operations[2].params.splits", currentValue: "5", draftValue: "25",
+    })]);
+  });
+
   it("only requests CAD sizing for generated domains, including when demag is enabled", () => {
     const supplied = { study: { demag_enabled: true, shared_domain_mesh_source: { kind: "explicit" } } };
     expect(hasExplicitDomainMesh(supplied)).toBe(true);
