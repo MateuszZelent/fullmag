@@ -173,6 +173,30 @@ Zawartość formularzy, poświadczenia, ścieżki plików, rozmiary kolumn i zak
 wykresów pozostają poza adresem. Kamera i warstwy używają bieżącego stanu sesji.
 Zasady innych instancji i starszych linków określa [ADR 0069](../../adr/0069-control-room-instance-tabs.md).
 
+### Karta Analyze i przewijanie Explorera
+
+Adres `/analyze/analyze-<id>` wskazuje niezależną kartę Analyze Studio.
+Nowe identyfikatory mają 128 losowych bitów. F5 przywraca kartę z
+`sessionStorage`, także dla starszych numerowanych kart. Wklejenie nowego
+adresu w osobnej karcie tej samej przeglądarki pozwala skopiować widok od
+otwartego właściciela przez `BroadcastChannel`. Obie strony muszą mieć to
+samo źródło strony, partycję pamięci przeglądarki, bazę API i przypięcie
+instancji. Dla źródeł danych wymagane jest też potwierdzenie tożsamości
+procesu API. Pusty widok działa podczas przerwy w dostępie do sesji.
+
+Kopia otrzymuje własny adres przez `replaceState`. Zachowuje moduł i panele.
+Uchwyty do lokalnej pamięci wyników pochodnych pozostają u właściciela.
+Brak odpowiedzi w ciągu 1,5 s, sprzeczne odpowiedzi, wyłączony kanał,
+przekroczenie limitu 256 Ki znaków albo zapełnienie listy kart prowadzą do
+Home. Późniejszy wybór użytkownika ma pierwszeństwo. Adres nie służy do
+przenoszenia połączeń zdalnych ani udostępniania danych innym osobom.
+
+Explorer zapisuje pionową pozycję osobno dla sesji, drzewa i karty
+przeglądarki. Po odtworzeniu adresu odsłania wybrany wiersz, jeśli byłby
+poza widoczną częścią drzewa. Przy pustej scenie bez siatki domyślny widok
+2D wyświetla wskazówkę o dodaniu obiektu i pomija pobieranie przekroju.
+Monitory, zapisane wyniki i błędy zasobów zachowują własną obsługę.
+
 ## 5. Context Switching
 
 Switching context may:
