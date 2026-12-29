@@ -16,6 +16,7 @@ from .models import (
     TextureDetectionV1,
     TextureFrameResultV1,
     TextureFrameV1,
+    TextureSupportV1,
     deterministic_id,
     merge_reason_codes,
     primary_quality,
@@ -47,7 +48,29 @@ from .topology import (
 )
 
 
-def _triangulation_from_frame(frame: TextureFrameV1) -> tuple[SupportTriangulation, NDArray[np.float64], NDArray[np.bool_] | None]:
+class _FdmGeometryCache:
+    """One qualified mesh per tracker. Never retain a frame or magnetic field."""
+
+    def __init__(self) -> None:
+        self._entry: tuple[str, dict[str, Any], SupportTriangulation] | None = None
+
+    def resolve(self, support: TextureSupportV1) -> SupportTriangulation:
+        # Hash the actual mask even if the caller reused a support instance or
+        # supplied a stale frame fingerprint. Metadata also includes all axes.
+        fingerprint = support.space_fingerprint()
+        metadata = support.to_dict()
+        previous = self._entry
+        if previous is not None and previous[0] == fingerprint and previous[1] == metadata:
+            return replace(previous[2], support=support)
+        self._entry = None
+        mesh = build_fdm_support_triangulation(support)
+        self._entry = (fingerprint, metadata, mesh)
+        return mesh
+
+
+def _triangulation_from_frame(
+    frame: TextureFrameV1, geometry: _FdmGeometryCache | None = None,
+) -> tuple[SupportTriangulation, NDArray[np.float64], NDArray[np.bool_] | None]:
     """Extract ``(triangulation, vertex_samples_world, active_vertex_mask)`` from an FDM or FEM frame."""
     sup = frame.support
     if sup.quality == "unsupported_geometry" or frame.magnetization is None:
@@ -68,7 +91,7 @@ def _triangulation_from_frame(frame: TextureFrameV1) -> tuple[SupportTriangulati
             raise UnsupportedGeometryError(
                 f"FDM magnetization shape {mag.shape} does not match (nv, nu, 3)={(nv, nu, 3)}"
             )
-        triang = build_fdm_support_triangulation(sup)
+        triang = geometry.resolve(sup) if geometry is not None else build_fdm_support_triangulation(sup)
         act_mask = sup.active_mask.ravel() if sup.active_mask is not None else None
         return triang, samples, act_mask
 
@@ -173,6 +196,12 @@ def detect_textures(
     config: TextureConfigV1 | None = None,
 ) -> TextureFrameResultV1:
     """Detect, segment, and classify magnetic textures in a single planar/section ``TextureFrameV1``."""
+    return _detect_textures(frame, config=config, geometry=None)
+
+
+def _detect_textures(
+    frame: TextureFrameV1, *, config: TextureConfigV1 | None, geometry: _FdmGeometryCache | None,
+) -> TextureFrameResultV1:
     cfg = config if config is not None else TextureConfigV1()
 
     if "missing_frame" in frame.reason_codes or frame.quality == "missing_frame":
@@ -196,7 +225,7 @@ def detect_textures(
         )
 
     try:
-        triang, raw_samples, act_v_mask = _triangulation_from_frame(frame)
+        triang, raw_samples, act_v_mask = _triangulation_from_frame(frame, geometry)
     except UnsupportedGeometryError:
         codes = merge_reason_codes(frame.reason_codes, "unsupported_geometry")
         return TextureFrameResultV1(

@@ -9,7 +9,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .detectors import detect_textures
+from .detectors import _detect_textures, _FdmGeometryCache
 from .events import (
     classify_unmatched_appearances,
     distance_to_material_edge_m,
@@ -213,6 +213,7 @@ class TextureTracker:
     ) -> None:
         self.config = config if config is not None else TextureConfigV1()
         self.analysis_id = analysis_id
+        self._geometry = _FdmGeometryCache()
 
     def initial_state(self, *, analysis_id: str | None = None) -> TextureTrackerState:
         return TextureTrackerState(
@@ -231,7 +232,7 @@ class TextureTracker:
             raise ValueError(
                 "Cannot compute physical trajectory velocities from synthetic 'assumed_1ps' timestamps"
             )
-        frame_result = detect_textures(frame, config=curr_state.config)
+        frame_result = _detect_textures(frame, config=curr_state.config, geometry=self._geometry)
         return self.step_detections(
             frame_result,
             curr_state,
