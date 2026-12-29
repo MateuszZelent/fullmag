@@ -9,6 +9,10 @@ warunki wykonania oraz granice wniosków.
 
 - [Dwa rdzenie podczas Solve i po odczycie Zarr](two-cores.md) obejmują
   pełne pola z FDM CPU, osobną sesję z projektu i zapis do przenośnego ZIP.
+- [Ruch skyrmionu przez granicę okresową, sieci i wiry](arrays-and-replay.md)
+  pokazują zgodność 373 wspólnych pomiarów i koszt opóźnienia przy zapisie torów.
+- [Zbieżność dla pary rdzeni](convergence.md) porównuje cztery przebiegi
+  z różnymi rozmiarami komórek i krokami czasu.
 - [Cztery realizacje solvera](solver-lanes.md) zawierają pomiary monitorów
   na FDM i FEM, porównanie pól z CPU i GPU oraz próbę przekrojów przez grubość.
 - [Odtworzenie w osobnym profilu](portable-profile.md) obejmuje zmianę lokalizacji,
