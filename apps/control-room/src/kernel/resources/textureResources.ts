@@ -28,6 +28,8 @@ import {
   type TextureTrackSampleInput,
 } from "@/shared/domain/analysis/textureOverlay";
 
+import { sessionRequestScopeKey, type SessionResourceIdentity } from "./sessionResourceIdentity";
+import { useSessionResourceIdentity } from "./useSessionStatus";
 import { useSessionScopedResourceKey } from "./useSessionScopedResourceKey";
 import { useResource } from "./useResource";
 
@@ -206,6 +208,7 @@ export class TextureLiveStreamCoordinator {
   private readonly listeners = new Set<() => void>();
   private readonly maxHistoryPerTrack: number;
   private activeEpochToken = 0;
+  private transportDisconnected = false;
 
   constructor(options: { readonly maxHistoryPerTrack?: number } = {}) {
     this.maxHistoryPerTrack = Math.max(8, options.maxHistoryPerTrack ?? 256);
@@ -224,6 +227,7 @@ export class TextureLiveStreamCoordinator {
     const normalized = nextSessionScopeKey?.trim() || null;
     if (this.state.sessionScopeKey === normalized) return;
     this.activeEpochToken += 1;
+    this.transportDisconnected = false;
     this.state = {
       ...EMPTY_STREAM_SNAPSHOT,
       sessionScopeKey: normalized,
@@ -232,11 +236,25 @@ export class TextureLiveStreamCoordinator {
   }
 
   onDisconnected(): void {
+    this.transportDisconnected = true;
     if (this.state.connectionState === "disconnected") return;
     this.state = {
       ...this.state,
       connectionState: "disconnected",
     };
+    this.notify();
+  }
+
+  onTransportConnected(): void {
+    this.transportDisconnected = false;
+    if (this.state.connectionState === "connected") return;
+    this.state = { ...this.state, connectionState: "recovering" };
+    this.notify();
+  }
+
+  onRequestFailed(): void {
+    if (this.state.connectionState === "disconnected") return;
+    this.state = { ...this.state, connectionState: "disconnected" };
     this.notify();
   }
 
@@ -255,19 +273,14 @@ export class TextureLiveStreamCoordinator {
     }
 
     if (
-      this.state.status?.ownership_epoch != null &&
-      incoming.ownership_epoch != null &&
-      String(this.state.status.ownership_epoch) !== String(incoming.ownership_epoch)
+      this.state.status &&
+      ((this.state.status.session_id != null && incoming.session_id !== this.state.status.session_id) ||
+        (this.state.status.ownership_epoch != null &&
+          String(this.state.status.ownership_epoch) !== String(incoming.ownership_epoch)))
     ) {
-      // Ownership epoch changed under same scope: reset history before adopting
-      this.state = {
-        ...EMPTY_STREAM_SNAPSHOT,
-        sessionScopeKey: normalizedScope,
-        highestStatusRevision: incoming.revision,
-        status: incoming,
-      };
+      this.state = { ...this.state, rejectedStaleCount: this.state.rejectedStaleCount + 1 };
       this.notify();
-      return "accepted";
+      return "rejected_owner";
     }
 
     if (incoming.revision < this.state.highestStatusRevision) {
@@ -287,11 +300,30 @@ export class TextureLiveStreamCoordinator {
       return "duplicate";
     }
 
+    // A monitor can be subscribed again under the same ID with sequence zero.
+    // Its previous frames and trails belong to the old subscription.
+    const previousMonitors = new Map((this.state.status?.monitors ?? []).map((m) => [m.monitor_id, m]));
+    const retained = new Set(incoming.monitors.filter((m) => {
+      const previous = previousMonitors.get(m.monitor_id);
+      return previous && previous.subscription_id === m.subscription_id;
+    }).map((m) => m.monitor_id));
+    const framesByMonitor = Object.fromEntries(
+      Object.entries(this.state.framesByMonitor).filter(([id]) => retained.has(id)),
+    );
+    const historyByMonitor = Object.fromEntries(
+      Object.entries(this.state.historyByMonitor).filter(([id]) => retained.has(id)),
+    );
+    const highestFrameRevisionByMonitor = Object.fromEntries(
+      Object.entries(this.state.highestFrameRevisionByMonitor).filter(([id]) => retained.has(id)),
+    );
     this.state = {
       ...this.state,
-      connectionState: "connected",
+      connectionState: this.transportDisconnected ? "disconnected" : this.state.connectionState,
       highestStatusRevision: incoming.revision,
       status: incoming,
+      framesByMonitor,
+      historyByMonitor,
+      highestFrameRevisionByMonitor,
     };
     this.notify();
     return "accepted";
@@ -300,6 +332,7 @@ export class TextureLiveStreamCoordinator {
   acceptFrame(
     incoming: TextureLiveFrameResourceV2,
     responseScopeKey: string | null,
+    subscriptionId?: string | null,
   ): "accepted" | "duplicate" | "rejected_stale" | "rejected_owner" {
     const normalizedScope = responseScopeKey?.trim() || null;
     if (normalizedScope !== this.state.sessionScopeKey) {
@@ -309,6 +342,16 @@ export class TextureLiveStreamCoordinator {
       };
       this.notify();
       return "rejected_owner";
+    }
+
+    if (subscriptionId !== undefined) {
+      const monitor = this.state.status?.monitors.find((m) => m.monitor_id === incoming.monitor_id);
+      if (!monitor || (monitor.subscription_id ?? null) !== subscriptionId ||
+          monitor.latest_frame_id !== incoming.frame_id || monitor.plane !== incoming.support.plane) {
+        this.state = { ...this.state, rejectedStaleCount: this.state.rejectedStaleCount + 1 };
+        this.notify();
+        return "rejected_stale";
+      }
     }
 
     const prevRev = this.state.highestFrameRevisionByMonitor[incoming.monitor_id] ?? -1;
@@ -321,10 +364,14 @@ export class TextureLiveStreamCoordinator {
       return "rejected_stale";
     }
     if (incoming.revision === prevRev && this.state.framesByMonitor[incoming.monitor_id]) {
+      const connectionState = this.transportDisconnected ? "disconnected" : "connected";
+      const changed = this.state.connectionState !== connectionState;
       this.state = {
         ...this.state,
+        connectionState,
         duplicateIgnoredCount: this.state.duplicateIgnoredCount + 1,
       };
+      if (changed) this.notify();
       return "duplicate";
     }
 
@@ -352,7 +399,7 @@ export class TextureLiveStreamCoordinator {
 
     this.state = {
       ...this.state,
-      connectionState: "connected",
+      connectionState: this.transportDisconnected ? "disconnected" : "connected",
       highestFrameRevisionByMonitor: {
         ...this.state.highestFrameRevisionByMonitor,
         [incoming.monitor_id]: incoming.revision,
@@ -381,52 +428,47 @@ export class TextureLiveStreamCoordinator {
   ): Promise<boolean> {
     const scopeKey = this.state.sessionScopeKey;
     const epochAtStart = this.activeEpochToken;
-    this.state = { ...this.state, connectionState: "recovering" };
-    this.notify();
-
-    const status = await deps.fetchStatus({
-      sessionScopeKey: scopeKey ?? undefined,
-      signal,
-    });
-    if (
-      signal?.aborted ||
-      this.activeEpochToken !== epochAtStart ||
-      this.state.sessionScopeKey !== scopeKey
-    ) {
-      return false;
-    }
-    if (!status) {
-      this.state = { ...this.state, connectionState: "connected" };
-      this.notify();
-      return true;
-    }
-
-    const statusOutcome = this.acceptStatus(status, scopeKey);
-    if (statusOutcome === "rejected_owner") return false;
-
-    for (const monitor of status.monitors) {
-      if (!monitor.latest_frame_id) continue;
-      const frame = await deps.fetchFrame(monitor.monitor_id, monitor.latest_frame_id, {
+    this.onTransportConnected();
+    try {
+      const status = await deps.fetchStatus({
         sessionScopeKey: scopeKey ?? undefined,
         signal,
       });
-      if (
-        signal?.aborted ||
-        this.activeEpochToken !== epochAtStart ||
-        this.state.sessionScopeKey !== scopeKey
-      ) {
+      if (signal?.aborted || this.activeEpochToken !== epochAtStart ||
+          this.state.sessionScopeKey !== scopeKey) return false;
+      if (!status) {
+        this.onRequestFailed();
         return false;
       }
-      if (frame) {
-        this.acceptFrame(frame, scopeKey);
+      const outcome = this.acceptStatus(status, scopeKey);
+      if (outcome === "rejected_owner" || outcome === "rejected_stale") return false;
+      const frames = await Promise.all(status.monitors.filter((m) => m.latest_frame_id).map(async (m) => ({
+        monitor: m,
+        frame: await deps.fetchFrame(m.monitor_id, m.latest_frame_id!, {
+          sessionScopeKey: scopeKey ?? undefined,
+          signal,
+        }),
+      })));
+      if (signal?.aborted || this.activeEpochToken !== epochAtStart ||
+          this.state.sessionScopeKey !== scopeKey) return false;
+      for (const { monitor, frame } of frames) {
+        if (frame) this.acceptFrame(frame, scopeKey, monitor.subscription_id ?? null);
       }
+      if (!this.transportDisconnected) {
+        this.state = { ...this.state, connectionState: "connected" };
+        this.notify();
+      }
+      return true;
+    } catch {
+      if (!signal?.aborted && this.activeEpochToken === epochAtStart &&
+          this.state.sessionScopeKey === scopeKey) this.onRequestFailed();
+      return false;
     }
-
-    return true;
   }
 
   reset(): void {
     this.activeEpochToken += 1;
+    this.transportDisconnected = false;
     this.state = EMPTY_STREAM_SNAPSHOT;
     this.notify();
   }
@@ -439,6 +481,23 @@ export class TextureLiveStreamCoordinator {
 }
 
 export const sharedTextureLiveStreamCoordinator = new TextureLiveStreamCoordinator();
+
+export function textureStatusMatchesSession(
+  status: TextureLiveStatusResourceV2,
+  identity: SessionResourceIdentity | null,
+): boolean {
+  if (!identity || status.session_id !== identity.sessionId || status.ownership_epoch == null) return false;
+  // The HTTP scope token ends in the server's numeric session epoch.
+  const tail = identity.requestScopeEpoch.split(":").at(-1)?.trim() ?? "";
+  return !/^\d+$/.test(tail) || String(status.ownership_epoch) === tail;
+}
+
+export function selectLiveTextureMonitor(
+  monitors: readonly TextureLiveStatusResourceV2["monitors"][number][],
+  plane?: "xy" | "xz" | "yz" | null,
+): TextureLiveStatusResourceV2["monitors"][number] | null {
+  return monitors.find((m) => Boolean(m.latest_frame_id?.trim()) && (!plane || m.plane === plane)) ?? null;
+}
 
 function ignoreNotFound<T>(error: unknown): T | null {
   if (error instanceof ControlRoomApiError && error.status === 404) return null;
@@ -501,12 +560,12 @@ export function useTextureLiveStatusResource(options: { readonly enabled?: boole
 export function useTextureLiveFrameResource(
   monitorId: string | null | undefined,
   frameId: string | null | undefined,
-  options: { readonly enabled?: boolean } = {},
+  options: { readonly enabled?: boolean; readonly subscriptionId?: string | null; readonly revision?: number } = {},
 ) {
   const { api } = useKernel();
   const baseKey =
     monitorId && frameId
-      ? textureLiveFrameResourceKey(monitorId, frameId)
+      ? `${textureLiveFrameResourceKey(monitorId, frameId)}?texture_stream=${encodeURIComponent(options.subscriptionId ?? `revision-${options.revision ?? 0}`)}`
       : `${SESSION_TEXTURES_FRAME_PATH}:none`;
   const { resourceKey: scopedKey, sessionIdentity } = useSessionScopedResourceKey(baseKey);
   const load = useCallback(
@@ -722,10 +781,8 @@ export function useActiveLiveTextureOverlay(options: {
   readonly streamSnapshot: TextureLiveStreamSnapshot;
 } {
   const kernel = useKernel();
-  const api = kernel?.api;
   const bus = kernel?.bus;
   const commands = kernel?.commands;
-  const resources = kernel?.resources;
 
   const coordinator = options.coordinator ?? sharedTextureLiveStreamCoordinator;
   const presentationStore = options.presentationStore ?? liveTextureTracksStore;
@@ -755,120 +812,84 @@ export function useActiveLiveTextureOverlay(options: {
     };
   }, [commands, presentationStore]);
 
-  const rawCacheScope =
-    (api as { readonly resourceCacheScope?: string | null } | undefined)?.resourceCacheScope ??
-    null;
-  const scopedStatusKey = rawCacheScope
-    ? `${rawCacheScope}:${SESSION_TEXTURES_STATUS_PATH}`
-    : SESSION_TEXTURES_STATUS_PATH;
-  const enabled = options.active !== false && presentation.visible;
-
-  useEffect(() => {
-    coordinator.onSessionSwitch(scopedStatusKey);
-  }, [coordinator, scopedStatusKey]);
-
-  // Subscribe to realtime `/events/ws` invalidations on `SESSION_TEXTURES_STATUS_PATH`
-  const subscribeInvalidation = useCallback(
-    (onStoreChange: () => void) => {
-      if (!enabled || !resources || typeof resources.subscribe !== "function") {
-        return () => {};
-      }
-      return resources.subscribe(SESSION_TEXTURES_STATUS_PATH, onStoreChange);
-    },
-    [enabled, resources],
+  const sessionIdentity = useSessionResourceIdentity();
+  const sessionScopeKey = sessionRequestScopeKey(sessionIdentity);
+  const enabled = options.active !== false && presentation.visible && sessionScopeKey !== null;
+  const statusResource = useTextureLiveStatusResource({ enabled });
+  const status = statusResource.data &&
+    textureStatusMatchesSession(statusResource.data, sessionIdentity)
+    ? statusResource.data : null;
+  const primaryMonitor = useMemo(
+    () => selectLiveTextureMonitor(status?.monitors ?? [], options.planeFilter),
+    [status, options.planeFilter],
   );
-  const getInvalidationRevision = useCallback(() => {
-    if (!resources || typeof resources.getRevision !== "function") return 0;
-    return resources.getRevision(SESSION_TEXTURES_STATUS_PATH);
-  }, [resources]);
-  const invalidationRevision = useSyncExternalStore(
-    subscribeInvalidation,
-    getInvalidationRevision,
-    () => 0,
+  const frameResource = useTextureLiveFrameResource(
+    primaryMonitor?.monitor_id,
+    primaryMonitor?.latest_frame_id,
+    { enabled, subscriptionId: primaryMonitor?.subscription_id, revision: status?.revision },
   );
 
-  // Driven solely by initial enable + `/events/ws` resource invalidation revisions (zero timer loops)
   useEffect(() => {
-    const texturesApi = api?.analysis?.textures;
-    if (!enabled || !texturesApi || typeof texturesApi.liveStatus !== "function") return;
+    if (options.active !== false) coordinator.onSessionSwitch(sessionScopeKey);
+  }, [coordinator, options.active, sessionScopeKey]);
 
-    const controller = new AbortController();
-    void (async () => {
-      const status = await texturesApi
-        .liveStatus({
-          sessionScopeKey: scopedStatusKey,
-          signal: controller.signal,
-        })
-        .catch(ignoreNotFound<TextureLiveStatusResourceV2>);
-      if (!status || controller.signal.aborted) return;
-      const decision = coordinator.acceptStatus(status, scopedStatusKey);
-      if (decision === "rejected_stale" || decision === "rejected_owner") return;
-
-      const monitors = status.monitors;
-      const targetMonitor = options.planeFilter
-        ? (monitors.find((m) => m.plane === options.planeFilter) ?? monitors[0] ?? null)
-        : (monitors[0] ?? null);
-      if (!targetMonitor?.latest_frame_id || controller.signal.aborted) return;
-
-      const frame = await texturesApi
-        .liveFrame(targetMonitor.monitor_id, targetMonitor.latest_frame_id, {
-          sessionScopeKey: scopedStatusKey,
-          signal: controller.signal,
-        })
-        .catch(ignoreNotFound<TextureLiveFrameResourceV2>);
-      if (!frame || controller.signal.aborted) return;
-      coordinator.acceptFrame(frame, scopedStatusKey);
-    })();
-
-    return () => {
-      controller.abort();
-    };
-  }, [api, coordinator, enabled, invalidationRevision, options.planeFilter, scopedStatusKey]);
-
-  const primaryMonitor = useMemo(() => {
-    const monitors = streamSnapshot.status?.monitors ?? [];
-    if (options.planeFilter) {
-      return monitors.find((m) => m.plane === options.planeFilter) ?? monitors[0] ?? null;
+  // Both viewports use the same session-scoped resource runtime and invalidation
+  // revision. No polling is needed when the server publishes live_textures.
+  useEffect(() => {
+    if (!enabled) return;
+    if (statusResource.error || statusResource.refreshError ||
+        (statusResource.status === "ready" && !status)) {
+      coordinator.onRequestFailed();
+      return;
     }
-    return monitors[0] ?? null;
-  }, [options.planeFilter, streamSnapshot.status?.monitors]);
+    if (status) coordinator.acceptStatus(status, sessionScopeKey);
+  }, [coordinator, enabled, sessionScopeKey, status, statusResource.error,
+    statusResource.refreshError, statusResource.status]);
 
-  // WebSocket disconnect & reconnect HTTP snapshot recovery (zero timer loops)
   useEffect(() => {
-    const texturesApi = api?.analysis?.textures;
-    if (!enabled || !bus || typeof bus.subscribe !== "function" || !texturesApi) return;
-    let wasDisconnected = false;
-    const controller = new AbortController();
+    if (!enabled || !primaryMonitor) return;
+    if (frameResource.error || frameResource.refreshError) {
+      coordinator.onRequestFailed();
+      return;
+    }
+    const frame = frameResource.data;
+    if (!frame) {
+      if (frameResource.status === "ready") coordinator.onRequestFailed();
+      return;
+    }
+    if (frame.monitor_id !== primaryMonitor.monitor_id ||
+        frame.frame_id !== primaryMonitor.latest_frame_id ||
+        frame.support.plane !== primaryMonitor.plane) {
+      coordinator.onRequestFailed();
+      return;
+    }
+    coordinator.acceptFrame(frame, sessionScopeKey, primaryMonitor.subscription_id ?? null);
+  }, [coordinator, enabled, frameResource.data, frameResource.error, frameResource.refreshError,
+    frameResource.status, primaryMonitor, sessionScopeKey]);
 
-    const unsub = bus.subscribe("session:status-changed", ({ status }) => {
-      if (status === "disconnected" || status === "error") {
-        wasDisconnected = true;
+  const refetchStatus = statusResource.refetch;
+  const refetchFrame = frameResource.refetch;
+  useEffect(() => {
+    if (!enabled || !bus || typeof bus.subscribe !== "function") return;
+    const unsub = bus.subscribe("session:status-changed", ({ status: connection }) => {
+      if (connection === "disconnected" || connection === "error") {
         coordinator.onDisconnected();
-      } else if (status === "connected" && wasDisconnected) {
-        wasDisconnected = false;
-        void coordinator.recoverSnapshotViaHttp(
-          {
-            fetchStatus: ({ sessionScopeKey, signal }) =>
-              texturesApi
-                .liveStatus({ sessionScopeKey, signal })
-                .catch(ignoreNotFound<TextureLiveStatusResourceV2>),
-            fetchFrame: (monitorId, frameId, { sessionScopeKey, signal }) =>
-              texturesApi
-                .liveFrame(monitorId, frameId, { sessionScopeKey, signal })
-                .catch(ignoreNotFound<TextureLiveFrameResourceV2>),
-          },
-          controller.signal,
-        );
+      } else if (connection === "connected" &&
+                 coordinator.getSnapshot().connectionState === "disconnected") {
+        coordinator.onTransportConnected();
+        refetchStatus();
+        refetchFrame();
       }
     });
+    return unsub;
+  }, [bus, coordinator, enabled, refetchFrame, refetchStatus]);
 
-    return () => {
-      controller.abort();
-      unsub();
-    };
-  }, [api, bus, coordinator, enabled]);
-
-  const activeFrame = primaryMonitor
+  const snapshotMonitor = primaryMonitor
+    ? streamSnapshot.status?.monitors.find((m) => m.monitor_id === primaryMonitor.monitor_id)
+    : null;
+  const activeFrame = enabled && streamSnapshot.sessionScopeKey === sessionScopeKey &&
+    streamSnapshot.connectionState === "connected" && primaryMonitor && snapshotMonitor &&
+    (snapshotMonitor.subscription_id ?? null) === (primaryMonitor.subscription_id ?? null)
     ? (streamSnapshot.framesByMonitor[primaryMonitor.monitor_id] ?? null)
     : null;
 

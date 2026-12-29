@@ -93,11 +93,15 @@ export interface LatticeSiteRecord {
   readonly psi6Abs: number;
   readonly psi6ArgRad: number;
   readonly psi4Abs: number;
-  readonly defectRole: "bulk_6" | "defect_5" | "defect_7" | "boundary_excluded" | "vacancy_neighbor" | "unclassified";
+  readonly defectRole: "bulk_4" | "bulk_6" | "defect_5" | "defect_7" | "defect_other" | "boundary_excluded" | "vacancy_neighbor" | "unclassified";
   readonly voronoiPolygonM: readonly (readonly [number, number])[];
 }
 
 export interface MagneticLatticeSnapshot {
+  readonly resolvedSymmetry?: string;
+  readonly latticeConstantMedianM?: number;
+  readonly unavailableReasons?: readonly string[];
+  readonly pairNormalization?: string | null;
   readonly sites: readonly LatticeSiteRecord[];
   readonly delaunayEdges: readonly (readonly [number, number])[];
   /** Magnitude of complex population mean |<psi_6>| (global orientational order). */
@@ -124,7 +128,8 @@ export interface MagneticLatticeSnapshot {
 }
 
 export interface WaveguideScatteringSnapshot {
-  readonly activeProtocol: WaveguideControlProtocolId;
+  readonly activeProtocol: WaveguideControlProtocolId | null;
+  readonly measuredProtocol: WaveguideControlProtocolId | null;
   readonly probeTimeS: readonly number[];
   readonly netWaveDisplacementSM: readonly number[];
   readonly netWaveDisplacementUM: readonly number[];

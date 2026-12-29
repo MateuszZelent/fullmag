@@ -1,6 +1,6 @@
 import type { ComplexModeSlice2D } from "@/shared/domain/analysis/modeDiagnostics";
 import type { EquilibriumSlice2D } from "@/shared/domain/analysis/topologicalModes";
-import type { TextureTrackSampleWireV2, TopologicalModeRecordWireV2 } from "@/kernel/api/apiTypes";
+import type { TextureTrackSampleWireV2, TopologicalModeRecordWireV2, ThreeMagnonBicoherenceResourceV2 } from "@/kernel/api/apiTypes";
 import type { ClassifiedTopologicalMode, CylindricalRadialProfile } from "@/shared/domain/analysis/topologicalModes";
 import type { PhasorConvention } from "@/shared/domain/analysis/phasorConventionAdapter";
 import type { MagneticTextureTrackSeries } from "./magneticTexturesTypes";
@@ -40,7 +40,7 @@ export function modeWireToView(m: TopologicalModeRecordWireV2, phasorConvention:
   };
   const top = m.top_harmonics.map(h => ({...h, energy: NaN}));
   const rf = m.rf_coupling;
-  return { modeId: m.mode_id, frequencyHz: m.frequency_hz, nR: m.n_r, m: m.m, mRaw: m.m,
+  return { sourceKind: m.source_kind ?? null, modeId: m.mode_id, frequencyHz: m.frequency_hz, nR: m.n_r, m: m.m, mRaw: m.m,
     mLabPlus: m.m_lab_plus ?? null, mLabMinus: m.m_lab_minus ?? null, nZ: m.n_z,
     rotarySense: m.rotary_sense, purity: m.purity, rotaryAsymmetry: m.rotary_asymmetry,
     classificationConfidence: m.classification_confidence, classificationStatus: m.classification_status,
@@ -96,4 +96,15 @@ export function measuredModeSlices(parameters: Readonly<Record<string, unknown>>
       vector:{reX:rx,imX:ix,reY:ry,imY:iy,reZ:rz,imZ:iz}};
   }
   return {equilibrium,slices};
+}
+
+/** Bicoherence and selection rules identify candidates, not a proven interaction. */
+export function threeMagnonChannelLabel(
+  channel: ThreeMagnonBicoherenceResourceV2["detected_channels"][number],
+): string {
+  if (channel.channel_kind === "driven_harmonic_artifact") return "Drive harmonic rejected";
+  if (channel.channel_kind === "spontaneous_3ms_candidate" && channel.confirmed_3ms &&
+      channel.angular_momentum_conserved === true) return "Selection-rule candidate";
+  if (channel.channel_kind === "phase_coupled_candidate") return "Phase-coupled candidate";
+  return "Unverified candidate";
 }

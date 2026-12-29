@@ -10,6 +10,7 @@ import { exportTexturesDatasetToJson, exportTracksToCsv, magneticTexturesPlugin,
 import { sha256HexSync } from "./components/ReportDomainView";
 import fege from "./fig3_5.skyrmion.json";
 import { recoverLiveTextureFrames } from "./liveTextureFrameRecovery";
+import { threeMagnonChannelLabel } from "./magneticTexturesData";
 import { gyrotropicCandidateFrequencyHz, isGyrotropicCandidate, textureBatchMembers } from "./textureBatchAnalysis";
 import * as trajectoryClient from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
@@ -136,6 +137,90 @@ describe("Magnetic Textures", () => {
     expect(Number.isNaN(spec.chiPlusImag[1])).toBe(true);
     expect(Number.isNaN(spec.circularDichroism[1])).toBe(true);
   });
+  it("does not apply an older analysis after a newer request", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    let release!: () => void;
+    let started!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,
+      submitJob:async (request: {operation:string}) => ({job_id:request.operation,status:"completed",result_id:request.operation}),
+      result:async (id:string) => {
+        if (id === "track") { started(); await pending; }
+        return normalizeTextureResultManifestWire({result_id:id,blocks:[],warnings:[],summary:{operation:id},
+          completeness:{is_complete:true},provenance:{}});
+      },
+      tracks:async (id:string)=>({result_id:id,items:[],tracks:[],next_cursor:null}),
+      events:async (id:string)=>({result_id:id,items:[],next_cursor:null}),
+    }}} as unknown as ControlRoomApi;
+    store.syncSourceOwner({kind:"saved-run",id:"saved:a",runId:"a",label:"A"});
+    const old = store.runAnalysis(api,"track");
+    await waiting;
+    await store.runAnalysis(api,"lattice");
+    release();
+    await old;
+    expect(store.getResultId()).toBe("lattice");
+    expect(store.getSnapshot().reportConfig.resultId).toBe("lattice");
+  });
+  it("rejects a capture made after the selected result or view changed", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    store.syncSourceOwner({kind:"saved-run",id:"saved:a",runId:"a",label:"A"});
+    await store.runAnalysis(m.api,"lattice");
+    store.setDomain("lattice");
+    const identity = store.getUiCaptureIdentity();
+    expect(identity).not.toBeNull();
+    store.setDomain("report");
+    store.setUiCaptures([{slot_id:"view",label:"view",png_base64:"fixture",sha256:"a".repeat(64)}], identity!);
+    expect(store.getUiCaptures()).toHaveLength(0);
+  });
+  it("labels measured three-magnon channels as candidates or rejected drive harmonics", () => {
+    const channel = {f_pump_hz:3e9,f_1_hz:1e9,f_2_hz:2e9,b2_peak:0.9,
+      m_pump:2,m_1:1,m_2:1,selection_rule_residual_hz:0,angular_momentum_conserved:true,
+      confirmed_3ms:true,channel_kind:"spontaneous_3ms_candidate"};
+    expect(threeMagnonChannelLabel(channel)).toBe("Selection-rule candidate");
+    expect(threeMagnonChannelLabel({...channel,channel_kind:"driven_harmonic_artifact",
+      confirmed_3ms:false})).toBe("Drive harmonic rejected");
+    expect(threeMagnonChannelLabel({...channel,channel_kind:"phase_coupled_candidate",
+      angular_momentum_conserved:null,confirmed_3ms:false})).toBe("Phase-coupled candidate");
+    expect(threeMagnonChannelLabel({...channel,channel_kind:"unknown"})).toBe("Unverified candidate");
+  });
+  it("binds a waveguide result to its measured protocol", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    const manifest = normalizeTextureResultManifestWire({result_id:"res-1",blocks:[],warnings:[],
+      summary:{protocol_provenance:{source_case:"W3"},times_s:[0,1e-9],s_m:[1e-9,2e-9],
+        u_m:[0,0],edge_clearance_m:[3e-9,3e-9]},provenance:{}});
+    const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,
+      result:async()=>manifest}}} as unknown as ControlRoomApi;
+    store.syncSourceOwner({kind:"saved-run",id:"saved:a",runId:"a",label:"A"});
+    await store.runAnalysis(api,"waveguide");
+    expect(store.getSnapshot().waveguide.measuredProtocol).toBe("W3");
+    expect(store.getSnapshot().waveguide.activeProtocol).toBe("W3");
+    store.setWaveguideProtocol("W2");
+    expect(store.getSnapshot().waveguide.measuredProtocol).toBe("W3");
+    expect(store.getSnapshot().waveguide.activeProtocol).toBe("W2");
+  });
+  it("keeps lattice edges aligned when a site lacks a position", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    const manifest = normalizeTextureResultManifestWire({result_id:"res-1",blocks:[],warnings:[],
+      summary:{site_ids:["a","missing","c"],positions_m:[[0,0],null,[1e-9,0]],
+        coordination_numbers:[6,6,6],is_boundary:[false,false,false],
+        psi6_local:[{real:1,imag:0},null,{real:0,imag:1}],global_psi4_abs:0.7,
+        edges:[{source_id:"a",target_id:"c",distance_m:1e-9}]},provenance:{}});
+    const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,
+      result:async()=>manifest}}} as unknown as ControlRoomApi;
+    store.syncSourceOwner({kind:"saved-run",id:"saved:a",runId:"a",label:"A"});
+    await store.runAnalysis(api,"lattice");
+    const lattice = store.getSnapshot().lattice;
+    expect(lattice.sites.map(s=>s.trackId)).toEqual(["a","c"]);
+    expect(lattice.sites.map(s=>s.siteIndex)).toEqual([0,1]);
+    expect(lattice.delaunayEdges).toEqual([[0,1]]);
+    expect(lattice.sites[1]?.psi6Abs).toBe(1);
+    expect(lattice.globalPsi4Abs).toBe(0.7);
+  });
   it("does not claim a saved vector frame from live field availability alone", async () => {
     const store = new MagneticTexturesModuleStore();
     const m = mockApi();
@@ -143,15 +228,73 @@ describe("Magnetic Textures", () => {
       createSubscription:async()=>({subscription_id:"sub",monitor_id:"mon"}),
       deleteSubscription:async()=>({deleted:true})}}} as unknown as ControlRoomApi;
     store.syncSourceOwner({kind:"active-study",id:"live:a",sessionId:"a",runId:"current",label:"A",status:"partial"});
-    await store.startLive(api,"obj","mon");
+    await store.startLive(api,"obj","mon",undefined,"session=a&epoch=e&request_scope_epoch=api%3A1");
     const frame = normalizeLiveTextureFrameWire({monitor_id:"mon",frame_id:"mon-f000000",sequence:0,
       source_time_s:1,field_available:true,track_samples:[sample("A",1,3e-9,0)],detections:[],events:[]});
     expect(frame.field_available).toBe(true);
-    store.acceptLiveFrame(frame);
+    store.acceptLiveFrame(frame,"sub","session=a&epoch=e&request_scope_epoch=api%3A1");
     expect(store.getSnapshot().tracks).toHaveLength(1);
     expect(store.getSnapshot().hasSavedFieldFrames).toBe(false);
     await store.stopLive(api);
   });
+  it("resets tracks and events on resubscription and rejects old frames and scopes", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    const createSubscription = vi.fn()
+      .mockResolvedValueOnce({subscription_id:"sub-1",monitor_id:"mon"})
+      .mockResolvedValueOnce({subscription_id:"sub-2",monitor_id:"mon"});
+    const deleteSubscription = vi.fn(async () => ({deleted:true}));
+    const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,
+      createSubscription,deleteSubscription}}} as unknown as ControlRoomApi;
+    const scope = "session=a&epoch=e&request_scope_epoch=api%3A1";
+    store.syncSourceOwner({kind:"active-study",id:"live:a",sessionId:"a",runId:"current",label:"A",status:"partial"});
+    const listener = vi.fn();
+    const unsubscribe = store.subscribe(listener);
+    await store.startLive(api,"obj","mon",undefined,scope);
+    const frame = normalizeLiveTextureFrameWire({monitor_id:"mon",frame_id:"mon-f000000",sequence:0,
+      source_time_s:1,track_samples:[sample("A",1,3e-9,0)],detections:[],
+      events:[{event_id:"event-1",kind:"birth"}]});
+    store.acceptLiveFrame(frame,"sub-1",scope);
+    expect(store.getSnapshot().tracks).toHaveLength(1);
+    expect(store.getSnapshot().events).toHaveLength(1);
+    await store.startLive(api,"obj","mon",undefined,scope);
+    expect(store.getSnapshot().tracks).toHaveLength(0);
+    expect(store.getSnapshot().events).toHaveLength(0);
+    expect(store.getLastLiveSequence()).toBe(-1);
+    expect(store.getLiveSubscriptionId()).toBe("sub-2");
+    expect(deleteSubscription).toHaveBeenCalledWith("sub-1",{sessionScopeKey:scope});
+    store.acceptLiveFrame(frame,"sub-1",scope);
+    store.acceptLiveFrame(frame,"sub-2","other-scope");
+    expect(store.getSnapshot().tracks).toHaveLength(0);
+    store.acceptLiveFrame(frame,"sub-2",scope);
+    expect(store.getSnapshot().tracks).toHaveLength(1);
+    expect(listener).toHaveBeenCalled();
+    unsubscribe();
+    await store.stopLive(api);
+  });
+
+  it("clears a faulted monitor and rejects in-flight frames until it resumes", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,
+      createSubscription:async()=>({subscription_id:"sub",monitor_id:"mon"}),
+      deleteSubscription:async()=>({deleted:true})}}} as unknown as ControlRoomApi;
+    store.syncSourceOwner({kind:"active-study",id:"live:a",sessionId:"a",runId:"current",label:"A",status:"partial"});
+    await store.startLive(api,"obj","mon",undefined,"scope");
+    const frame = normalizeLiveTextureFrameWire({monitor_id:"mon",frame_id:"mon-f000000",sequence:0,
+      source_time_s:1,track_samples:[sample("A",1,3e-9,0)],detections:[],events:[]});
+    store.acceptLiveFrame(frame,"sub","scope");
+    store.failLiveMonitor("sub","Detector failed");
+    expect(store.getSnapshot().tracks).toHaveLength(0);
+    expect(store.getSnapshot().statusMessage).toBe("Detector failed");
+    store.acceptLiveFrame(frame,"sub","scope");
+    expect(store.getSnapshot().tracks).toHaveLength(0);
+    store.resumeLiveMonitor("sub");
+    store.acceptLiveFrame(frame,"sub","scope");
+    expect(store.getSnapshot().tracks).toHaveLength(1);
+    await store.stopLive(api);
+  });
+
   it("recovers live frames in order with bounded concurrent requests", async () => {
     const applied: number[] = [];
     let active = 0, peak = 0;

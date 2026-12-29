@@ -2562,6 +2562,9 @@ export interface TextureExecutionProvenanceV2 {
 }
 
 export interface TextureMonitorSummaryV2 {
+  readonly subscription_id?: string | null;
+  readonly status?: string;
+  readonly warnings?: readonly string[];
   readonly support?: Readonly<Record<string, unknown>> | null;
   readonly texture_family?: "auto" | "vortex" | "skyrmion" | "lattice";
   readonly requested_analysis_device?: "cpu" | "gpu" | "auto";
@@ -2775,6 +2778,7 @@ export interface TextureAnalysisJobStatusResourceV2 {
 }
 
 export interface TopologicalModeRecordWireV2 {
+  readonly source_kind?: "modal_eigen" | "driven_response" | "spatial_fft" | "phase_reconstruction" | null;
   readonly mode_id: string;
   readonly frequency_hz: number;
   readonly n_r: number;
@@ -2925,10 +2929,9 @@ export interface ThreeMagnonBicoherenceResourceV2 {
     readonly m_1: number | null;
     readonly m_2: number | null;
     readonly selection_rule_residual_hz: number;
-    readonly common_drive_rejected?: boolean;
-    readonly confirmed_3ms?: boolean;
-    readonly channel_kind?: string;
-    readonly angular_momentum_conserved?: boolean | null;
+    readonly confirmed_3ms: boolean;
+    readonly channel_kind: string;
+    readonly angular_momentum_conserved: boolean | null;
   }[];
   readonly provenance: TextureExecutionProvenanceV2;
 }

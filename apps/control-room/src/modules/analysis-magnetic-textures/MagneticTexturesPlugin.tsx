@@ -1,10 +1,12 @@
 "use client";
 
-import { useContext, useEffect, useState, type JSX } from "react";
+import { useContext, useEffect, useRef, useState, type JSX } from "react";
 import { KernelContext } from "@/kernel/KernelContext";
-import { useTextureLiveStatusResource } from "@/kernel/resources/textureResources";
+import { textureStatusMatchesSession, useTextureLiveStatusResource } from "@/kernel/resources/textureResources";
 import type { TextureAnalysisJobOperationV2, TextureMonitorSummaryV2 } from "@/kernel/api/apiTypes";
 import { useSessionResourceIdentity } from "@/kernel/resources/useSessionStatus";
+import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
+import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import type { TrajectoryFormat } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import {
@@ -16,6 +18,7 @@ import {
 } from "lucide-react";
 
 import {
+  ANALYZE_VIEWPORT_MODULE_ID,
   buildActiveStudySourceId,
   useAnalysisContextSelector,
   useAnalysisContextStore,
@@ -57,17 +60,52 @@ const DOMAIN_TABS: readonly {
   { id: "report", label: "Report (.pptx)", Icon: Presentation },
 ];
 
-function LiveTextureFrameSync(): null {
+export function LiveTextureFrameSync(): null {
   const kernel = useContext(KernelContext);
   const analysisContext = useAnalysisContextStore();
+  const identity = useSessionResourceIdentity();
+  const scope = sessionRequestScopeKey(identity);
   const monitorId = useMagneticTexturesSelector(() => magneticTexturesStore.getLiveMonitorId());
-  const status = useTextureLiveStatusResource({ enabled: Boolean(monitorId) });
+  const subscriptionId = useMagneticTexturesSelector(() => magneticTexturesStore.getLiveSubscriptionId());
+  const owned = Boolean(scope && scope === magneticTexturesStore.getLiveScopeKey());
+  const status = useTextureLiveStatusResource({ enabled: Boolean(monitorId && subscriptionId && owned) });
   const { refetch } = status;
-  const monitor = status.data?.monitors.find(m => m.monitor_id === monitorId);
+  const requestedSubscription = useRef<string | null>(null);
+  const [reconnected, setReconnected] = useState(0);
+  const monitor = owned && status.data && textureStatusMatchesSession(status.data, identity)
+    ? status.data.monitors.find(m => m.monitor_id === monitorId && m.subscription_id === subscriptionId)
+    : undefined;
+  const hasMonitor = Boolean(monitor);
   const lastSequence = monitor?.latest_sequence;
   const latestFrameId = monitor?.latest_frame_id;
+  const monitorStatus = monitor?.status;
+  const monitorWarnings = monitor?.warnings?.join(" · ") ?? "";
+  const statusError = status.error ?? status.refreshError;
+
+  // A new subscription may reuse the monitor ID. Refresh once even when the
+  // cached status still describes its previous subscription.
   useEffect(() => {
-    if (!kernel?.api || !monitorId || !latestFrameId || lastSequence == null) return;
+    if (!subscriptionId || !owned) {
+      requestedSubscription.current = null;
+      return;
+    }
+    if (requestedSubscription.current === subscriptionId) return;
+    requestedSubscription.current = subscriptionId;
+    refetch();
+  }, [owned, refetch, subscriptionId]);
+
+  useEffect(() => {
+    if (!kernel?.api || !monitorId || !subscriptionId || !scope || !owned) return;
+    if (statusError) {
+      magneticTexturesStore.failLiveMonitor(subscriptionId, statusError.message);
+      return;
+    }
+    if (monitorStatus === "faulted") {
+      magneticTexturesStore.failLiveMonitor(subscriptionId, monitorWarnings || "Texture monitor failed.");
+      return;
+    }
+    if (!hasMonitor || !latestFrameId || lastSequence == null) return;
+    magneticTexturesStore.resumeLiveMonitor(subscriptionId);
     const controller = new AbortController();
     const api = kernel.api;
     void (async () => {
@@ -78,27 +116,36 @@ function LiveTextureFrameSync(): null {
       }
       await recoverLiveTextureFrames({
         first, last:lastSequence, signal:controller.signal,
-        fetchFrame: sequence => {
+        fetchFrame: async sequence => {
           const frameId = sequence === lastSequence ? latestFrameId : monitorId + "-f" + String(sequence).padStart(6, "0");
-          return api.analysis.textures.liveFrame(monitorId, frameId, {signal:controller.signal});
+          const frame = await api.analysis.textures.liveFrame(monitorId, frameId, {
+            sessionScopeKey:scope, signal:controller.signal,
+          });
+          if (frame.monitor_id !== monitorId || frame.frame_id !== frameId || frame.sequence !== sequence) {
+            throw new Error("The returned texture frame does not match the requested monitor and sequence.");
+          }
+          return frame;
         },
-        applyFrame: frame => magneticTexturesStore.acceptLiveFrame(frame),
+        applyFrame: frame => magneticTexturesStore.acceptLiveFrame(frame, subscriptionId, scope),
       });
-      if (controller.signal.aborted) return;
-      magneticTexturesStore.publishSpatialContext(analysisContext);
+      if (!controller.signal.aborted) magneticTexturesStore.publishSpatialContext(analysisContext);
     })().catch(error => {
-      if (!controller.signal.aborted) magneticTexturesStore.patchState({
-        statusMessage: error instanceof Error ? error.message : "Could not recover live frames.",
-      });
+      if (!controller.signal.aborted) magneticTexturesStore.failLiveMonitor(subscriptionId,
+        error instanceof Error ? error.message : "Could not recover live frames.");
     });
     return () => controller.abort();
-  }, [kernel?.api, monitorId, latestFrameId, lastSequence, analysisContext]);
+  }, [kernel?.api, monitorId, subscriptionId, scope, owned, hasMonitor,
+    latestFrameId, lastSequence, monitorStatus, monitorWarnings, statusError, analysisContext, reconnected]);
   useEffect(() => {
-    if (!monitorId || !kernel?.bus) return;
+    if (!monitorId || !subscriptionId || !kernel?.bus || !owned) return;
     return kernel.bus.subscribe("session:status-changed", ({status: connectionStatus}) => {
-      if (connectionStatus === "connected") refetch();
+      if (connectionStatus === "connected") {
+        // A terminal frame can fail in transit without ever advancing the sequence.
+        setReconnected(value => value + 1);
+        refetch();
+      }
     });
-  }, [kernel?.bus, monitorId, refetch]);
+  }, [kernel?.bus, monitorId, subscriptionId, owned, refetch]);
   return null;
 }
 
@@ -126,7 +173,7 @@ function TextureSourceControls(): JSX.Element {
   const kernel = useContext(KernelContext);
   const analysisContext = useAnalysisContextStore();
   const source = useAnalysisContextSelector(s => s.activeSource);
-  const sessionIdentity = useSessionResourceIdentity();
+  const sessionIdentity = useSessionResourceIdentity({ allowNonLive: true });
   const liveStatus = useTextureLiveStatusResource({enabled:source?.kind === "active-study"});
   const [trajectoryPath, setTrajectoryPath] = useState("");
   const [trajectoryFormat, setTrajectoryFormat] = useState<TrajectoryFormat>("zarr_v2");
@@ -158,7 +205,9 @@ function TextureSourceControls(): JSX.Element {
   const live = async (start: boolean) => {
     if (!kernel?.api) return;
     try {
-      if (start) await magneticTexturesStore.startLive(kernel.api, objectId, monitorId, authored);
+      if (start) await magneticTexturesStore.startLive(
+        kernel.api, objectId, monitorId, authored, sessionRequestScopeKey(sessionIdentity),
+      );
       else await magneticTexturesStore.stopLive(kernel.api);
     } catch (error) {
       magneticTexturesStore.patchState({statusMessage: error instanceof Error ? error.message : "Live subscription failed."});
@@ -176,9 +225,16 @@ function TextureSourceControls(): JSX.Element {
           if (!sessionIdentity || !kernel?.api) return;
           const sessionId = sessionIdentity.sessionId;
           const scope = sessionRequestScopeKey(sessionIdentity);
+          // Keep the independent Analyze tab intact and return to the live workspace
+          // before publishing a source that requires live session resources.
+          analyzeSessionTabs.deactivate();
           analysisContext.setActiveSource({kind:"active-study", id:buildActiveStudySourceId({
             apiBaseUrl:kernel.api.getBaseUrl(),sessionId,sessionScopeKey:scope,runId:"current"}),
             sessionId,runId:"current",status:"partial",label:"Live session " + sessionId});
+          analysisContext.setActiveModuleId("analysis.magnetic-textures");
+          analyzeShellState.setLeftDrawerView("analyze-module");
+          kernel.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
+          kernel.layout.setFocusedSlot("viewport-main");
         }}>Use current session</button>
     </div>
     <details>
@@ -211,7 +267,7 @@ function TextureSourceControls(): JSX.Element {
           <option key={m.monitor_id} value={m.monitor_id}>{m.name} · {m.object_id}</option>)}
       </select></label>
       <label>Monitor ID <input value={monitorId} onChange={e => { setMonitorId(e.target.value); setAuthored(undefined); }} /></label>
-      <button type="button" className="fm-magtex-btn" disabled={!objectId.trim() || !kernel?.api}
+      <button type="button" className="fm-magtex-btn" disabled={!objectId.trim() || !kernel?.api || !sessionIdentity}
         onClick={() => void live(true)}>Start live</button>
       <button type="button" className="fm-magtex-btn" disabled={!kernel?.api}
         onClick={() => void live(false)}>Stop live</button>
@@ -279,8 +335,13 @@ export function MagneticTexturesCenterWorkspace(
 
       <TextureSourceControls />
       {(activeDomain === "lattice" || activeDomain === "modes") && <button type="button" className="fm-magtex-btn"
-        onClick={() => void captureWorkspaceCanvasBase64().then(c => magneticTexturesStore.setUiCaptures(c))
-          .catch(() => magneticTexturesStore.patchState({statusMessage:"Could not capture the workspace view."}))}>
+        disabled={!magneticTexturesStore.getUiCaptureIdentity()}
+        onClick={() => {
+          const identity = magneticTexturesStore.getUiCaptureIdentity();
+          if (!identity) return;
+          void captureWorkspaceCanvasBase64().then(c => magneticTexturesStore.setUiCaptures(c, identity))
+            .catch(() => magneticTexturesStore.patchState({statusMessage:"Could not capture the workspace view."}));
+        }}>
         Capture current view for report
       </button>}
 

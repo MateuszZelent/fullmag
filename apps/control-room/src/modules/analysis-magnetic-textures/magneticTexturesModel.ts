@@ -663,10 +663,7 @@ export function buildDrivenSusceptibilityChartOption(
   palette: ResolvedChartThemePalette,
 ): EChartsOption {
   const fGHz = spec.frequenciesHz.map((f) => f * 1e-9);
-  const weightPlus =
-    antennaFilter === "h_minus" ? 0.05 : antennaFilter === "h_z" ? 0.25 : 1;
-  const weightMinus =
-    antennaFilter === "h_plus" ? 0.05 : antennaFilter === "h_z" ? 0.25 : 1;
+  const value = (v: number | undefined) => v != null && Number.isFinite(v) ? v : "-";
 
   return {
     animation: false,
@@ -698,22 +695,16 @@ export function buildDrivenSusceptibilityChartOption(
       axisLabel: { color: palette.textSecondary, fontFamily: palette.monoFontFamily, fontSize: 10 },
     },
     series: [
-      {
-        name: "χ″₋(f) [CCW]",
-        type: "line",
-        showSymbol: false,
-        lineStyle: { color: palette.accent, width: 2 },
-        itemStyle: { color: palette.accent },
-        data: fGHz.map((f, i) => [f, (spec.chiMinusImag[i] ?? 0) * weightMinus]),
-      },
-      {
-        name: "χ″₊(f) [CW]",
-        type: "line",
-        showSymbol: false,
-        lineStyle: { color: palette.danger, width: 2 },
-        itemStyle: { color: palette.danger },
-        data: fGHz.map((f, i) => [f, (spec.chiPlusImag[i] ?? 0) * weightPlus]),
-      },
+      ...(antennaFilter === "all" || antennaFilter === "h_minus" ? [{
+        name: "χ″₋(f)", type: "line" as const, showSymbol: false, connectNulls: false,
+        lineStyle: { color: palette.accent, width: 2 }, itemStyle: { color: palette.accent },
+        data: fGHz.map((f, i) => [f, value(spec.chiMinusImag[i])]),
+      }] : []),
+      ...(antennaFilter === "all" || antennaFilter === "h_plus" ? [{
+        name: "χ″₊(f)", type: "line" as const, showSymbol: false, connectNulls: false,
+        lineStyle: { color: palette.danger, width: 2 }, itemStyle: { color: palette.danger },
+        data: fGHz.map((f, i) => [f, value(spec.chiPlusImag[i])]),
+      }] : []),
     ],
   };
 }
@@ -761,7 +752,8 @@ export function buildCircularDichroismAndFrcChartOption(
           showSymbol: false,
           lineStyle: { color: palette.series[4] ?? palette.accent, width: 2 },
           itemStyle: { color: palette.series[4] ?? palette.accent },
-          data: spec.frequenciesHz.map((f, i) => [f * 1e-9, spec.circularDichroism[i] ?? 0]),
+          data: spec.frequenciesHz.map((f, i) => [f * 1e-9,
+            Number.isFinite(spec.circularDichroism[i]) ? spec.circularDichroism[i]! : "-"]),
         },
       ],
     };
@@ -835,7 +827,7 @@ export function buildCircularDichroismAndFrcChartOption(
         type: "line",
         showSymbol: false,
         lineStyle: { color: palette.info, width: 1.5, type: "dotted" },
-        data: spec.backboneFrequenciesHz.map((f, i) => [f * 1e-9, spec.backboneAmplitude[i] ?? 0]),
+        data: spec.backboneFrequenciesHz.map((f, i) => [f * 1e-9, spec.backboneAmplitude[i] ?? "-"]),
       },
     ],
   };

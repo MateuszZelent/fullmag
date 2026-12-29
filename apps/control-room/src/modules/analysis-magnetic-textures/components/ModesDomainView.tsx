@@ -40,6 +40,7 @@ import {
 } from "../magneticTexturesModel";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
 import { isGyrotropicCandidate } from "../textureBatchAnalysis";
+import { threeMagnonChannelLabel } from "../magneticTexturesData";
 import type { DrivenAntennaFilterId, ModesRegimeTabId } from "../magneticTexturesTypes";
 
 const POLAR_REPS: readonly { readonly id: ModeScalarRepresentation; readonly label: string }[] = [
@@ -50,7 +51,7 @@ const POLAR_REPS: readonly { readonly id: ModeScalarRepresentation; readonly lab
 ];
 
 const REGIME_TABS: readonly { readonly id: ModesRegimeTabId; readonly label: string }[] = [
-  { id: "eigensolve", label: "Eigensolve & RF Selection Rules" },
+  { id: "eigensolve", label: "Mode Profiles & RF Selection Rules" },
   { id: "driven", label: "Frequency-Driven & Circular Dichroism" },
   { id: "nonlinear", label: "Nonlinear, Thiele, 3MS Bicoherence & Floquet" },
 ];
@@ -82,6 +83,16 @@ const BICOHERENCE_TABLE_LABELS = {
   "--fm-magtex-label-5": '"Δf residual"',
   "--fm-magtex-label-6": '"Common-drive guard"',
 } as CSSProperties;
+
+function modeSourceLabel(mode: ClassifiedTopologicalMode): string {
+  switch (mode.sourceKind) {
+    case "modal_eigen": return "Eigenmode";
+    case "driven_response": return "Driven response";
+    case "spatial_fft": return "Spatial FFT";
+    case "phase_reconstruction": return "Phase reconstruction";
+    default: return "Source unspecified";
+  }
+}
 
 function formatModeFamilyLabel(mode: ClassifiedTopologicalMode): string {
   if (mode.classificationStatus !== "classified") return "Hybrid / Multi-harmonic";
@@ -485,7 +496,7 @@ export function ModesDomainView(): JSX.Element {
           lineStyle: { color: palette.live, width: 2 },
           data: spectroscopy.hilbertTimeS.map((t, i) => [
             t * 1e9,
-            (spectroscopy.hilbertInstFreqHz[i] ?? 0) * 1e-9,
+            Number.isFinite(spectroscopy.hilbertInstFreqHz[i]) ? spectroscopy.hilbertInstFreqHz[i]! * 1e-9 : "-",
           ]),
         },
       ],
@@ -516,7 +527,7 @@ export function ModesDomainView(): JSX.Element {
             <div>
               <h3 className="fm-magtex-card__title">
                 Polar (r, φ) Unwrapped Map ·{" "}
-                {selectedMode ? formatModeFamilyLabel(selectedMode) : "No mode"}
+                {selectedMode ? `${formatModeFamilyLabel(selectedMode)} · ${modeSourceLabel(selectedMode)}` : "No mode"}
               </h3>
               <p className="fm-magtex-card__subtitle">
                 Azimuthal order m appears as |m| vertical phase stripes; radial order n_r counts interior nodal lines.
@@ -775,6 +786,8 @@ export function ModesDomainView(): JSX.Element {
                 </button>
               ))}
             </div>
+            {(antennaFilter === "h_x" || antennaFilter === "h_y" || antennaFilter === "h_z") &&
+              <p>Linear and longitudinal response channels are unavailable in this circular-response result.</p>}
             <div className="fm-magtex-grid-2">
               <ScientificEChart
                 ariaLabel="Helical imaginary susceptibility chi_plus and chi_minus"
@@ -827,7 +840,8 @@ export function ModesDomainView(): JSX.Element {
                     <span className="fm-magtex-num">
                       {spectroscopy.hasThieleFit && spectroscopy.thieleFit.mass_kg !== null
                         ? `${spectroscopy.thieleFit.mass_kg.toExponential(2)} kg`
-                        : spectroscopy.hasThieleFit ? "Massless" : "—"}
+                        : spectroscopy.hasThieleFit && spectroscopy.thieleFit.fit_regime === "massless_steady_or_driven"
+                          ? "Massless model" : "—"}
                     </span>
                   </span>
                   <span className="fm-magtex-invariant-item">
@@ -908,7 +922,7 @@ export function ModesDomainView(): JSX.Element {
                 >
                   <table className="fm-magtex-table" style={BICOHERENCE_TABLE_LABELS}>
                     <caption id="magtex-3ms-caption">
-                      Verified three-magnon confluence and splitting channels above 95% significance
+                      Phase-coupled candidates above the significance threshold. Further evidence is needed to establish three-magnon scattering.
                     </caption>
                     <thead>
                       <tr>
@@ -917,7 +931,7 @@ export function ModesDomainView(): JSX.Element {
                         <th scope="col">m_p → m₁ + m₂</th>
                         <th scope="col">b² peak</th>
                         <th scope="col">Δf residual</th>
-                        <th scope="col">Common-drive guard</th>
+                        <th scope="col">Interpretation</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -937,14 +951,8 @@ export function ModesDomainView(): JSX.Element {
                             {(ch.selection_rule_residual_hz * 1e-6).toFixed(1)} MHz
                           </td>
                           <td>
-                            <span
-                              className={
-                                ch.common_drive_rejected
-                                  ? "fm-magtex-pill fm-magtex-pill--diagnostic"
-                                  : "fm-magtex-pill fm-magtex-pill--qualified"
-                              }
-                            >
-                              {ch.common_drive_rejected ? "Drive harmonic rejected" : "Genuine 3MS"}
+                            <span className="fm-magtex-pill fm-magtex-pill--diagnostic">
+                              {threeMagnonChannelLabel(ch)}
                             </span>
                           </td>
                         </tr>
@@ -1015,7 +1023,7 @@ export function ModesDomainView(): JSX.Element {
                     <td className="fm-magtex-mono">
                       ({mode.nR}, {mode.m}, {mode.nZ ?? "2D"})
                     </td>
-                    <td>{formatModeFamilyLabel(mode)}</td>
+                    <td>{formatModeFamilyLabel(mode)} · {modeSourceLabel(mode)}</td>
                     <td className="fm-magtex-mono">{mode.purity.toFixed(3)}</td>
                     <td className="fm-magtex-mono">{mode.rotaryAsymmetry.toFixed(3)}</td>
                     <td className="fm-magtex-mono">{mode.rotarySense.toUpperCase()}</td>

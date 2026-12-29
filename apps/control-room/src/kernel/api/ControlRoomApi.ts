@@ -1561,6 +1561,7 @@ function normalizeTextureSupportWire(raw: unknown): import("./apiTypes").Texture
 export function normalizeLiveTextureStatusWire(raw: unknown): TextureLiveStatusResourceV2 {
   const rec = asWireRecord(raw);
   const monitorsRaw = Array.isArray(rec.monitors) ? rec.monitors : [];
+  const subscriptions = (Array.isArray(rec.subscriptions) ? rec.subscriptions : []).map(asWireRecord);
   const capRec = asWireRecord(rec.capabilities);
   const rawDevices = Array.isArray(capRec.analysis_devices)
     ? capRec.analysis_devices
@@ -1587,6 +1588,12 @@ export function normalizeLiveTextureStatusWire(raw: unknown): TextureLiveStatusR
         rawPlane === "xz" || rawPlane === "yz" ? rawPlane : "xy";
       return {
         monitor_id: String(m.monitor_id ?? ""),
+        subscription_id: (() => {
+          const id = subscriptions.find(sub => sub.monitor_id === m.monitor_id)?.subscription_id;
+          return typeof id === "string" ? id : null;
+        })(),
+        status: typeof m.status === "string" ? m.status : undefined,
+        warnings: Array.isArray(m.warnings) ? m.warnings.filter((w): w is string => typeof w === "string") : [],
         support: Object.keys(sup).length ? sup : null,
         texture_family: ["auto","vortex","skyrmion","lattice"].includes(String(m.texture_family))
           ? m.texture_family as "auto" | "vortex" | "skyrmion" | "lattice" : undefined,
@@ -1686,6 +1693,11 @@ export function normalizeTextureResultManifestWire(
     const invRec = asWireRecord(mcRec.texture_invariants);
     modeClass = {
       ...modeClass,
+      modes: (modeClass.modes ?? []).map(mode => ({
+        ...mode,
+        source_kind: mode.source_kind === "modal_eigen" || mode.source_kind === "driven_response" ||
+          mode.source_kind === "spatial_fft" || mode.source_kind === "phase_reconstruction" ? mode.source_kind : null,
+      })),
       provenance: normalizeTextureProvenanceWire(mcRec.provenance),
       texture_invariants: {
         ...(modeClass.texture_invariants ?? {}),
@@ -4446,6 +4458,11 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           undefined,
           { "x-idempotency-key": safeRandomUuid() },
         ),
+      fetchPptx: (reportId: string, options?: RequestOptions) =>
+        this.fetchAuthenticatedBlob(ANALYSIS_REPORT_PPTX_DOWNLOAD_PATH, {
+          ...options,
+          pathParams: { report_id: reportId },
+        }),
       downloadPptx: (
         reportId: string,
         fallbackFileName = "fullmag-magnetic-textures-report.pptx",
