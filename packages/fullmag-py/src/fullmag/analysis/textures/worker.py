@@ -1510,10 +1510,24 @@ def execute_texture_analysis_job(spec: Mapping[str, Any], *, binary_output_path:
             axis = params.get("coordinate", "x")
             if axis not in ("x", "y"):
                 raise ValueError("coordinate must be x or y")
-            signal = np.asarray(params.get("signal", xy[:, 0 if axis == "x" else 1]), dtype=np.float64)
+            recorded_3ms = None
+            if params.get("recorded_3ms") is not None:
+                if params.get("compute_bicoherence") is False:
+                    raise ValueError("recorded_3ms requires bicoherence analysis")
+                forbidden = ("signal", "drive_signal", "drive_evidence", "drive_frequencies_hz",
+                             "mode_evidence", "mode_m_by_frequency_hz", "axisymmetric_symmetry_verified")
+                if any(params.get(k) is not None for k in forbidden):
+                    raise ValueError("recorded_3ms cannot be combined with caller-supplied evidence")
+                if not isinstance(src_input, Path):
+                    raise ValueError("ERR_CODE:recorded_3ms_unavailable: a native Zarr history is required")
+                from .recorded_3ms import recorded_3ms_evidence
+                stream = open_texture_source(src_input, stage_id=stage_id, dataset=dataset_id, **source_kwargs)
+                recorded_3ms = recorded_3ms_evidence(params["recorded_3ms"], tex_res, stream, track)
+            signal = (recorded_3ms.signal if recorded_3ms is not None else
+                      np.asarray(params.get("signal", xy[:, 0 if axis == "x" else 1]), dtype=np.float64))
             if signal.shape != ts.shape:
                 raise ValueError("signal must match selected track times")
-            drive = params.get("drive_signal")
+            drive = recorded_3ms.drive if recorded_3ms is not None else params.get("drive_signal")
             if drive is not None:
                 drive = np.asarray(drive, dtype=np.float64)
                 if drive.shape != ts.shape:
@@ -1533,7 +1547,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any], *, binary_output_path:
             try:
                 validate_uniform_time_axis(ts)
             except ValueError:
-                if params.get("mode_evidence") is not None:
+                if params.get("mode_evidence") is not None or recorded_3ms is not None:
                     raise ValueError("Spatial mode evidence requires the original uniform time axis")
                 if not params.get("allow_resample", True):
                     raise
@@ -1566,22 +1580,30 @@ def execute_texture_analysis_job(spec: Mapping[str, Any], *, binary_output_path:
             bic = compute_three_magnon_bicoherence(ts, signal, config=BicoherenceConfig(**cfg_b),
                 drive_signal=drive, drive_frequencies_hz=params.get("drive_frequencies_hz"),
                 mode_m_by_frequency_hz=mode_map,
-                axisymmetric_symmetry_verified=params.get("axisymmetric_symmetry_verified", False),
-                mode_evidence=params.get("mode_evidence"), drive_evidence=params.get("drive_evidence"))
-            # The worker accepts caller-supplied spatial and drive arrays.
-            # Their identifiers do not bind them to the selected source.
-            # Preserve the numerical screen without certifying source provenance.
+                axisymmetric_symmetry_verified=(True if recorded_3ms is not None else
+                                                params.get("axisymmetric_symmetry_verified", False)),
+                mode_evidence=(recorded_3ms.modes if recorded_3ms is not None else params.get("mode_evidence")),
+                drive_evidence=(recorded_3ms.drive_evidence if recorded_3ms is not None else params.get("drive_evidence")))
+            # A sampled mask and reference field cannot establish Hamiltonian
+            # symmetry. Keep even source-bound screens conditional.
             evidence = dict(bic.provenance)
-            evidence["source_binding_verified"] = False
+            evidence["source_binding_verified"] = recorded_3ms is not None
             evidence["operator_drive_screen_passed"] = evidence["drive_qualified"]
-            evidence["drive_qualified"] = False
+            if recorded_3ms is not None:
+                evidence["recorded_source"] = recorded_3ms.provenance
+                evidence["sampled_axisymmetry_screen_passed"] = True
+            evidence["axisymmetric_symmetry_verified"] = False
+            if recorded_3ms is None:
+                evidence["drive_qualified"] = False
             evidence["candidate_qualifications"] = [
                 {**q, "conditional_criteria_satisfied": q["confirmed_3ms"],
-                 "confirmed_3ms": False, "drive_qualified": False}
+                 "confirmed_3ms": False,
+                 "spatial_rule_satisfied": None if recorded_3ms is not None else q["spatial_rule_satisfied"],
+                 "drive_qualified": q["drive_qualified"] if recorded_3ms is not None else False}
                 for q in evidence["candidate_qualifications"]
             ]
             if any(c.confirmed_3ms for c in bic.detected_channels):
-                bic_warnings.append("Spatial and drive evidence is caller supplied and is not bound to the selected source.")
+                bic_warnings.append("Physical symmetry is not independently verified; 3MS remains a conditional candidate.")
             base["summary"]["bicoherence_evidence"] = evidence
             nf = len(bic.f_axis_hz)
             base["raw_blocks"].extend([

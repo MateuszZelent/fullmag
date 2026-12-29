@@ -197,6 +197,41 @@ z wybranym archiwum. Worker zachowuje wynik warunkowej kontroli w
 powiązania pól oraz napędu ze źródłem nie ustawia `confirmed_3ms`.
 Bezpośrednie wywołanie estymatora przyjmuje dane i deklaracje od wywołującego.
 
+Dla natywnego Zarr FDM opcja `parameters.recorded_3ms` wiąże sygnał
+przestrzenny i napęd z tym samym wybranym źródłem i torem. Worker odczytuje
+magnetyzację i `H_drive` z archiwum, sprawdza właściciela, maskę, geometrię,
+fizyczną oś czasu, identyfikatory klatek i zgodność polaryzacji rdzenia.
+Nie przyjmuje równocześnie ręcznych tablic sygnału, napędu ani identyfikatorów
+dowodów. Skrót napędu jest obliczany z odczytanych wartości.
+
+Wymagane pola `recorded_3ms` to `cell_indices_yx` (4–256 par indeksów
+aktywnej siatki), `readout_weights` (bezwymiarowe wagi wektorowe [N,3]),
+`modes` (1–16 hipotez z `frequency_hz` w Hz, całkowitym `m` i
+bezwymiarowymi tablicami `real`, `imag` o wymiarach [N,3]), `helicity`
+(−1 lub +1) oraz `equilibrium_frame_index` (indeks źródłowy od zera).
+Odczyt jest iloczynem skalarnym pola i wag. Kształty modów są hipotezami
+operatora, które porównuje się ze zmierzonym polem. Lokalna polaryzacja
+kołowa powstaje w bazie stycznej do magnetyzacji referencyjnej. Znak fazy
+odpowiada dodatniej konwencji wykładniczej transformaty odwrotnej FFT.
+Klatka referencyjna nie musi być stanem równowagi.
+
+Obsługiwany jest pełny, nieperiodyczny przekrój xy na kwadratowej siatce
+jednowarstwowej, z maską i właścicielem potwierdzonymi przez źródło.
+Tor musi pokrywać wszystkie klatki z jednolitą fizyczną osią czasu.
+Liczba wartości przestrzennego sygnału nie przekracza miliona, a siatka
+natywna ma najwyżej 100 000 komórek. Napęd musi mieć jeden wzorzec
+przestrzenny w aktywnej warstwie. Brak `H_drive`, różne zegary, geometria,
+wiele wzorców napędu lub stały niezerowy napęd uniemożliwiają ten test.
+
+Kontrola obejmuje obrót maski o 90° i rozrzut składowych cylindrycznych
+pola referencyjnego na próbkowanych pierścieniach. Symetria maski i pola
+nie dowodzi ciągłej symetrii Hamiltonianu. Dlatego nawet dla powiązanego
+źródła worker zachowuje wynik jako warunkowy, a `confirmed_3ms` pozostaje
+fałszywe. `source_binding_verified` dotyczy odczytu danych, a
+`conditional_criteria_satisfied` zakłada symetrię osiową. Pole napędu jest
+tylko jednym kanałem wymuszenia. Inne mechanizmy i przyczynowość wymagają
+niezależnej kontroli.
+
 Flaga `confirmed_3ms` oznacza kandydata z potwierdzoną zgodnością
 widmową, przestrzenną i kontrolą napędu. Nie dowodzi przyczynowego
 sprzężenia nieliniowego. Wymaga zgodnych kształtów modów i zmierzonego
@@ -611,6 +646,9 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `solve_conservative_orbit` | Referencyjny korektor okresowych orbit nieliniowych | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Detekcja zmian znaku wykładników Floqueta | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `validate_floquet_stability_data` | Wspólna kontrola certyfikatów widma i przejść | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `recorded_3ms_evidence` | Powiązanie sygnału i napędu z natywnym archiwum FDM | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `_read_drive` | Kontrola zapisanego napędu i jego zegara | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `_sampled_symmetry` | Kontrola symetrii próbki i maski | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `execute_texture_analysis_job` | Odróżnia warunkową kontrolę 3MS od potwierdzenia pochodzenia danych | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `_driven_frc_analysis` | Powiązanie punktów Driven-FRC z widmem Floqueta | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Próg parametryczny par 3- i 4-magnonowych | Istnieje |
