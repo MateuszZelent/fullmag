@@ -4,6 +4,7 @@ import { useMemo, type JSX } from "react";
 
 import {
   sectionUvToScreenPx,
+  compactTextureLabel,
   selectNonOverlappingLabelIndices,
   type TextureOverlayModel,
 } from "@/shared/domain/analysis/textureOverlay";
@@ -195,7 +196,7 @@ export function PlanarTextureOverlay({
         if (p.clipped) return null;
         const stroke = polarityStrokeVar(marker.polarity, marker.selected);
         const glyph = marker.polarity === 1 ? "+" : marker.polarity === -1 ? "×" : "•";
-        const showLabel = labelSet.has(idx);
+        const showLabel = model.showLabels !== false && labelSet.has(idx);
 
         return (
           <div
@@ -217,6 +218,7 @@ export function PlanarTextureOverlay({
             } : undefined}
             data-polarity={String(marker.polarity ?? 0)}
             data-selected={String(marker.selected)}
+            title={marker.label}
             data-texture-marker={marker.trackId}
             key={marker.trackId}
             style={{
@@ -266,7 +268,7 @@ export function PlanarTextureOverlay({
                   whiteSpace: "nowrap",
                 }}
               >
-                {marker.label}
+                {compactTextureLabel(marker.label)}
               </span>
             ) : null}
           </div>

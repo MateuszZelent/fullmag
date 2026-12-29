@@ -41,6 +41,7 @@ import { ReportDomainView, captureWorkspaceCanvasBase64 } from "./components/Rep
 import { WaveguideDomainView } from "./components/WaveguideDomainView";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "./magneticTexturesStore";
 import { recoverLiveTextureFrames } from "./liveTextureFrameRecovery";
+import { TextureJobResourceMonitors } from "./TextureJobResourceMonitors";
 import type { MagneticTexturesDomainId } from "./magneticTexturesTypes";
 
 export const CLASSIFY_TOPOLOGICAL_MODES_COMMAND = "magnetic-textures.classify-modes";
@@ -175,7 +176,10 @@ export function MagneticTexturesSyncController(): JSX.Element | null {
     magneticTexturesStore.publishSpatialContext(analysisContext);
   }, [activeSource, analysisContext, kernel?.api]);
 
-  return activeSource?.kind === "active-study" && kernel?.api ? <LiveTextureFrameSync /> : null;
+  return <>
+    <TextureJobResourceMonitors observer={magneticTexturesStore.jobObserver} />
+    {activeSource?.kind === "active-study" && kernel?.api ? <LiveTextureFrameSync /> : null}
+  </>;
 }
 
 function TextureSourceControls(): JSX.Element {
@@ -268,7 +272,7 @@ function TextureSourceControls(): JSX.Element {
     </p>
     <label>Object ID <input value={objectId} onChange={e => { setObjectId(e.target.value); setAuthored(undefined); }} /></label>
     {source?.kind === "active-study" && <>
-      <label>Authored monitor <select value={authored?.monitor_id ?? ""} onChange={e => {
+      <label>Authored monitor <select aria-label="Authored monitor" value={authored?.monitor_id ?? ""} onChange={e => {
         const monitor = liveStatus.data?.monitors.find(m=>m.monitor_id === e.target.value);
         setAuthored(monitor);
         if (monitor) { setMonitorId(monitor.monitor_id); setObjectId(monitor.object_id ?? ""); }

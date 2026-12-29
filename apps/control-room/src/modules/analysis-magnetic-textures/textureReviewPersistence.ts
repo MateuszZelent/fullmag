@@ -4,7 +4,8 @@ import {
 } from "@/kernel/analysis/analysisPersistenceAdapter";
 import type { AnalysisPersistenceAdapter, AnalysisSource, SavedAnalysisRecord } from "@/kernel/analysis";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
-import type { TextureJobSourceSpecV2 } from "@/kernel/api/apiTypes";
+import type { TextureJobSourceSpecV2, TextureResultManifestResourceV2, TextureTrackSampleWireV2, TextureEventWireV2 } from "@/kernel/api/apiTypes";
+import { sha256HexSync } from "./magneticTexturesReportDownload";
 
 const MODULE_ID = "analysis.magnetic-textures";
 const SCHEMA = "analysis.magnetic-textures.track-corrections.v1";
@@ -19,6 +20,7 @@ export interface TextureTrackCorrection {
 
 export interface TextureReview {
   readonly baseRevision: string;
+  readonly liveSource?: { readonly sourceId: string; readonly fieldRevision: string; readonly meshRevision: string };
   readonly phasorConvention: "exp_plus_i_omega_t" | "exp_minus_i_omega_t";
   readonly baseParameters: Readonly<Record<string, unknown>>;
   readonly corrections: readonly TextureTrackCorrection[];
@@ -102,9 +104,44 @@ export function readTextureReview(records: readonly SavedAnalysisRecord[], sourc
     corrections.push({from_track_id:c.from_track_id, to_track_id:c.to_track_id,
       from_sequence:c.from_sequence, reason:c.reason, operator:c.operator});
   }
-  return {baseRevision:p.baseRevision, phasorConvention:p.phasorConvention, baseParameters:p.baseParameters, corrections, eventIds:p.eventIds,
+  if (p.liveSource != null && (!isObject(p.liveSource) || typeof p.liveSource.sourceId !== "string" ||
+      !p.liveSource.sourceId || typeof p.liveSource.fieldRevision !== "string" || !p.liveSource.fieldRevision ||
+      typeof p.liveSource.meshRevision !== "string" || !p.liveSource.meshRevision)) return null;
+  const liveSource = isObject(p.liveSource) ? {sourceId:String(p.liveSource.sourceId),
+    fieldRevision:String(p.liveSource.fieldRevision), meshRevision:String(p.liveSource.meshRevision)} : undefined;
+  return {baseRevision:p.baseRevision, ...(liveSource ? {liveSource} : {}), phasorConvention:p.phasorConvention, baseParameters:p.baseParameters, corrections, eventIds:p.eventIds,
     selectedTrackIds:p.selectedTrackIds, focusedTrackId:p.focusedTrackId, frameIndex:p.frameIndex,
     followMode:p.followMode};
+}
+
+/**
+ * A live-scene definition write changes the scene revision and therefore the
+ * server cache key. Bind the review to the measured field and track evidence
+ * instead, while retaining the source and physical mesh identities.
+ */
+export function liveTextureReviewRevision(sourceId: string, manifest: TextureResultManifestResourceV2,
+    samples: readonly TextureTrackSampleWireV2[], events: readonly TextureEventWireV2[],
+    parameters: Readonly<Record<string, unknown>>, phasor: TextureReview["phasorConvention"]): string | null {
+  const p = manifest.provenance;
+  if (p.field_revision == null || p.mesh_revision == null || !manifest.source_id) return null;
+  const ordered = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(ordered);
+    if (value && typeof value === "object") return Object.fromEntries(
+      Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, ordered(item)]));
+    return value;
+  };
+  const tracks = samples.map(s => {
+    // The analysis ID can depend on the cache key and is not field evidence.
+    const {analysis_id: _analysisId, ...sample} = s;
+    void _analysisId;
+    return sample;
+  }).sort((a, b) => a.track_id.localeCompare(b.track_id) ||
+    (a.sequence ?? 0) - (b.sequence ?? 0) || a.frame_id.localeCompare(b.frame_id));
+  const journal = [...events].sort((a, b) => a.event_id.localeCompare(b.event_id));
+  const evidence = {sourceId, source:manifest.source_id, field:p.field_revision, mesh:p.mesh_revision,
+    execution:p.resolved_execution, discretization:p.discretization, support:manifest.support,
+    parameters, phasor, tracks, journal};
+  return "live-track-v1:sha256:" + sha256HexSync(new TextEncoder().encode(JSON.stringify(ordered(evidence))));
 }
 
 export function textureReviewRecord(source: AnalysisSource, review: TextureReview): SavedAnalysisRecord {
@@ -120,7 +157,7 @@ export function isMissingTextureReview(error: unknown): boolean {
 /** Replays the measured correction or its undo against the explicitly supplied original source. */
 export function buildTextureReviewPythonScript(review: TextureReview, source: TextureJobSourceSpecV2): string {
   const path = source.kind === "artifact_path" ? source.path : null;
-  const stageId = source.stage_id ?? null;
+  const stageId = "stage_id" in source ? source.stage_id ?? null : null;
   const datasetId = "dataset_id" in source ? source.dataset_id ?? null : null;
   const literal = (value: unknown) => "json.loads(" + JSON.stringify(JSON.stringify(value)) + ")";
   const parameters = review.baseParameters;
@@ -141,12 +178,33 @@ export function buildTextureReviewPythonScript(review: TextureReview, source: Te
     "if not args.undo:",
     "    parameters['overrides'] = review['corrections']",
     "request = {",
-    "    'operation': 'track', 'source_path': args.source,",
+    "    'operation': 'track',",
     "    'phasor_convention': " + literal(review.phasorConvention) + ",",
     "    'stage_id': " + literal(stageId) + ", 'dataset_id': " + literal(datasetId) + ",",
     "    'object_id': parameters.get('object_id'), 'support': parameters.get('support'),",
     "    'parameters': parameters,",
     "}",
+    ...(source.kind === "active_session" ? [
+      "# Supply the original active-session snapshot JSON with mesh_revision provenance.",
+      "snapshot = json.loads(Path(args.source).read_text(encoding='utf-8'))",
+      "live = review.get('liveSource')",
+      "if not live or snapshot.get('kind') not in ('active_session_snapshot', 'active_fem_snapshot'):",
+      "    raise ValueError('A source-bound active-session snapshot is required')",
+      "source_id = 'session:{}:e{}'.format(snapshot.get('session_id'), snapshot.get('session_epoch'))",
+      "if source_id != live['sourceId'] or str(snapshot.get('field_revision')) != live['fieldRevision'] or str(snapshot.get('mesh_revision')) != live['meshRevision']:",
+      "    raise ValueError('Active snapshot source, field or mesh revision differs from the review')",
+      ...(source.stage_id ? ["if snapshot.get('stage_id') != " + literal(source.stage_id) + ":",
+        "    raise ValueError('Active snapshot stage differs from the review')"] : []),
+      ...(source.monitor_id ? ["if snapshot.get('monitor_id') != " + literal(source.monitor_id) + ":",
+        "    raise ValueError('Active snapshot monitor differs from the review')"] : []),
+      "request['inline_payload'] = snapshot",
+    ] : source.kind === "study_result" ? [
+      "snapshot = json.loads(Path(args.source).read_text(encoding='utf-8'))",
+      "if snapshot.get('study_result_identity') != " + literal(source.identity) + ":",
+      "    raise ValueError('Study result identity differs from the selected artifact')",
+      "request['inline_payload'] = snapshot",
+      "request['stage_id'] = snapshot['study_result_identity']['step_id']",
+    ] : ["request['source_path'] = args.source"]),
     "result = execute_texture_analysis_job(request)",
     "if args.output_json:",
     "    with Path(args.output_json).open('x', encoding='utf-8') as output:",

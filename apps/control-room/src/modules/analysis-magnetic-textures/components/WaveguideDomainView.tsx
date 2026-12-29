@@ -2,6 +2,8 @@
 
 import { useCallback, type JSX } from "react";
 import type { EChartsOption } from "echarts";
+import { useAnalysisContextStore } from "@/kernel/analysis";
+import { nearestTextureTimeIndex } from "../textureTimeCursor";
 
 import {
   ScientificEChart,
@@ -12,6 +14,7 @@ import {
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
 
 export function WaveguideDomainView(): JSX.Element {
+  const analysisContext = useAnalysisContextStore();
   const waveguide = useMagneticTexturesSelector((s) => s.waveguide);
   const cursorIdx = useMagneticTexturesSelector((s) => s.waveguideCursorIndex);
 
@@ -215,8 +218,13 @@ export function WaveguideDomainView(): JSX.Element {
   );
 
   const handleTimeCursorSelect = useCallback((params: ScientificEChartPointSelectParams) => {
-    magneticTexturesStore.setWaveguideCursorIndex(params.dataIndex);
-  }, []);
+    magneticTexturesStore.setWaveguideCursorIndex(params.dataIndex, analysisContext);
+  }, [analysisContext]);
+  const handleProbeCursorSelect = useCallback((params: ScientificEChartPointSelectParams) => {
+    const time = waveguide.probeTimeS[params.dataIndex];
+    const index = time == null ? null : nearestTextureTimeIndex(waveguide.timeS, time);
+    if (index !== null) magneticTexturesStore.setWaveguideCursorIndex(index, analysisContext);
+  }, [analysisContext, waveguide.probeTimeS, waveguide.timeS]);
 
   const activeProtocolMeta =
     waveguide.protocols.find((p) => p.id === waveguide.activeProtocol) ?? waveguide.protocols[0];
@@ -277,7 +285,7 @@ export function WaveguideDomainView(): JSX.Element {
             max={Math.max(0, waveguide.timeS.length - 1)}
             value={clampedIdx}
             aria-label="Synchronized waveguide time cursor"
-            onChange={(e) => magneticTexturesStore.setWaveguideCursorIndex(Number(e.target.value))}
+            onChange={(e) => magneticTexturesStore.setWaveguideCursorIndex(Number(e.target.value), analysisContext)}
           />
         </div>}
       </section>
@@ -313,7 +321,7 @@ export function WaveguideDomainView(): JSX.Element {
             ariaLabel="Waveguide upstream and downstream probe wavepackets"
             height={240}
             optionBuilder={probeTimeOptionBuilder}
-            onPointSelect={handleTimeCursorSelect}
+            onPointSelect={handleProbeCursorSelect}
           />
         </section>
       </div>

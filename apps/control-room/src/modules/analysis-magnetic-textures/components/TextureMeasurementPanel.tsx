@@ -7,6 +7,7 @@ import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
 import {
   bicoherenceEvidenceParameters, branchMeasurementParameters, collectiveMeasurementParameters, coreEnergyMeasurementParameters,
+  deltaMMeasurementParameters,
   measurementNumber, measurementRecord, type TextureMeasurementDescriptor,
   type TextureMeasurementKind, type TextureMeasurementResult,
 } from "../textureDomainMeasurements";
@@ -199,6 +200,90 @@ function MeasuredPlot({ x, ys, labels, xLabel, unit }: { readonly x:readonly num
   </>;
 }
 
+function CollectiveSpectrum({ result }: { readonly result: TextureMeasurementResult }): JSX.Element | null {
+  const kernel = useContext(KernelContext);
+  const spectrum = measurementRecord(result.summary.collective_spectrum);
+  const frequencies = Array.isArray(spectrum.frequencies_hz) ? spectrum.frequencies_hz : [];
+  const vectors = Array.isArray(spectrum.k_vectors_rad_m) ? spectrum.k_vectors_rad_m : [];
+  const channels = ["density_power", "longitudinal_power", "transverse_power", "radius_power", "delta_m_power"]
+    .filter(id => result.blocks.some(b => b.id === id));
+  const [channel, setChannel] = useState(channels[0] ?? "");
+  const [kIndex, setKIndex] = useState(0);
+  const [series, setSeries] = useState<{x:number[]; y:number[]; unit:string} | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  if (!frequencies.length || !vectors.length || !channels.length) return null;
+  const load = async () => {
+    setError(null); setSeries(null); setLoading(true);
+    try {
+      const descriptor = result.blocks.find(b => b.id === channel);
+      if (!kernel?.api || !descriptor || descriptor.shape.length !== 2 ||
+          descriptor.shape[0] !== vectors.length || descriptor.shape[1] !== frequencies.length ||
+          kIndex < 0 || kIndex >= vectors.length ||
+          frequencies.some(f => typeof f !== "number" || !Number.isFinite(f)))
+        throw new Error("Spectrum coordinates or dimensions are unavailable.");
+      const values = await readMeasuredBlock(kernel.api, result, descriptor);
+      const points = (frequencies as number[]).map((f,i) => [f, values[kIndex * frequencies.length + i]] as const)
+        .sort((a,b) => a[0] - b[0]);
+      setSeries({x:points.map(p=>p[0]), y:points.map(p=>p[1]), unit:descriptor.unit});
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not read the spectrum."); }
+    finally { setLoading(false); }
+  };
+  return <div className="fm-magtex-card">
+    <h4 className="fm-magtex-card__title">Collective spectrum S(k, f)</h4>
+    <p>{String(spectrum.kind ?? "Response")}. Magnetization source {String(spectrum.delta_m_provenance ?? "unavailable")}.</p>
+    <p className="fm-magtex-card__subtitle">Crystal qualification {String(measurementRecord(spectrum.crystal_qualification).reason ?? "unavailable")}</p>
+    <label>Wave vector (rad/m)
+      <select value={kIndex} onChange={e => { setKIndex(Number(e.target.value)); setSeries(null); }}>
+        {vectors.map((v,i) => <option key={i} value={i}>{Array.isArray(v) ? v.join(", ") : "Unknown"}</option>)}
+      </select>
+    </label>
+    <label>Channel
+      <select value={channel} onChange={e => { setChannel(e.target.value); setSeries(null); }}>
+        {channels.map(id => <option key={id} value={id}>{id}</option>)}
+      </select>
+    </label>
+    <button type="button" className="fm-magtex-btn" disabled={loading} onClick={() => void load()}>Plot spectrum</button>
+    {error && <p role="alert">{error}</p>}
+    {series && <MeasuredPlot x={series.x} ys={[series.y]} labels={[channel]} xLabel="Frequency (Hz)" unit={series.unit} />}
+  </div>;
+}
+
+function MeasuredMagnetizationSeries({ result }: {readonly result:TextureMeasurementResult}): JSX.Element | null {
+  const kernel = useContext(KernelContext);
+  const meta = measurementRecord(result.summary.delta_m_measurement);
+  const frequencies = Array.isArray(meta.frequencies_hz) ? meta.frequencies_hz : [];
+  const [index, setIndex] = useState(0);
+  const [series, setSeries] = useState<{x:number[]; y:number[]} | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const descriptor = result.blocks.find(b => b.id === "delta_m_local_power");
+  if (!descriptor || !frequencies.length) return null;
+  const load = async () => {
+    setError(null); setSeries(null);
+    try {
+      if (!kernel?.api || descriptor.shape.length !== 2 || descriptor.shape[1] !== frequencies.length ||
+          index >= descriptor.shape[0] || frequencies.some(f => typeof f !== "number" || !Number.isFinite(f)))
+        throw new Error("Measured magnetization coordinates are unavailable.");
+      const values = await readMeasuredBlock(kernel.api, result, descriptor);
+      const points = (frequencies as number[]).map((f,i)=>[f,values[index * frequencies.length + i]] as const)
+        .sort((a,b)=>a[0]-b[0]);
+      setSeries({x:points.map(p=>p[0]), y:points.map(p=>p[1])});
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not read measured magnetization."); }
+  };
+  const region = measurementRecord(meta.region);
+  const ids = Array.isArray(region.track_ids) ? region.track_ids.map(String) : ["ROI"];
+  return <div className="fm-magtex-card">
+    <h4 className="fm-magtex-card__title">Measured magnetization change</h4>
+    <p>Source {String(meta.source_id)} · baseline {String(meta.baseline_source_id)} · {String(meta.quadrature)}</p>
+    <label>Region <select value={index} onChange={e=>{setIndex(Number(e.target.value)); setSeries(null);}}>
+      {ids.map((id,i)=><option key={i} value={i}>{id}</option>)}
+    </select></label>
+    <button type="button" className="fm-magtex-btn" onClick={()=>void load()}>Plot local power</button>
+    {error && <p role="alert">{error}</p>}
+    {series && <MeasuredPlot x={series.x} ys={[series.y]} labels={["Local δm power"]} xLabel="Frequency (Hz)" unit="1" />}
+  </div>;
+}
+
 function CollectiveSeries({ result }: { readonly result: TextureMeasurementResult }): JSX.Element | null {
   const kernel = useContext(KernelContext);
   type SeriesKind = "msd" | "coherence" | "phase";
@@ -309,10 +394,15 @@ export function TextureMeasurementPanel({ kind }: { readonly kind: TextureMeasur
   const kernel = useContext(KernelContext);
   const result = useMagneticTexturesSelector(s => s.measurementResults[kind]);
   const focusedTrackId = useMagneticTexturesSelector(s => s.focusedTrackId);
+  const objectId = useMagneticTexturesSelector(s => s.spatialSupport?.object_id ?? null);
   const [evidence, setEvidence] = useState("");
   const [gate, setGate] = useState("");
   const [method, setMethod] = useState("drift");
   const [lag, setLag] = useState("0.25");
+  const [wavevectors, setWavevectors] = useState("");
+  const [primitive, setPrimitive] = useState("");
+  const [deltaEnabled, setDeltaEnabled] = useState(false);
+  const [deltaText, setDeltaText] = useState("");
   const [group, setGroup] = useState("");
   const [exchange, setExchange] = useState("0.45");
   const [energyGroup, setEnergyGroup] = useState("core_energy");
@@ -332,7 +422,11 @@ export function TextureMeasurementPanel({ kind }: { readonly kind: TextureMeasur
         await magneticTexturesStore.computeBicoherence(kernel.api, bicoherenceEvidenceParameters(evidence));
       } else if (kind === "collective") {
         await magneticTexturesStore.runAnalysis(kernel.api, "collective",
-          collectiveMeasurementParameters(method, Number(lag), evidence, gate));
+          {...collectiveMeasurementParameters(method, Number(lag), evidence, gate, wavevectors, primitive),
+            ...(deltaEnabled ? deltaMMeasurementParameters(deltaText,
+              referenceKind === "current" ? undefined :
+                {kind:referenceKind, id:referenceId, stage:referenceStage, dataset:referenceDataset}) : {}),
+            ...(objectId ? {object_id:objectId} : {})});
       } else if (kind === "branches") {
         await magneticTexturesStore.runAnalysis(kernel.api, "classify_modes",
           branchMeasurementParameters(group, Number(exchange), referenceKind === "current" ? undefined :
@@ -359,7 +453,24 @@ export function TextureMeasurementPanel({ kind }: { readonly kind: TextureMeasur
           {["none", "drift", "rigid", "affine"].map(v => <option key={v} value={v}>{v}</option>)}
         </select>
       </label>
-      <label>Maximum lag fraction <input type="number" min="0" max="1" step="any" value={lag} onChange={e => setLag(e.target.value)} /></label>
+      <label>Maximum lag fraction <input type="number" min="0" max="0.5" step="any" value={lag} onChange={e => setLag(e.target.value)} /></label>
+      <label>Wave vectors for S(k, f) (optional JSON, rad/m)
+        <textarea value={wavevectors} onChange={e => setWavevectors(e.target.value)}
+          placeholder="[[1e7, 0], [0, 1e7]]" />
+      </label>
+      <label>Primitive crystal vectors (optional JSON, m)
+        <textarea value={primitive} onChange={e => setPrimitive(e.target.value)}
+          placeholder="[[a_x, a_y], [b_x, b_y]]" />
+      </label>
+      <p className="fm-magtex-card__subtitle">Periodic classification requires verified PBC, lattice occupancy and a commensurate wave vector.</p>
+      <label><input type="checkbox" checked={deltaEnabled} onChange={e => setDeltaEnabled(e.target.checked)} />
+        Measure magnetization change from the selected field
+      </label>
+      {deltaEnabled && <label>Baseline and region (JSON)
+        <textarea value={deltaText} onChange={e => setDeltaText(e.target.value)}
+          placeholder='{"baseline":"first_frame","region":{"kind":"cores","track_ids":["track_id"],"radius_m":1e-8}}' />
+        <span className="fm-magtex-card__subtitle">ROI uses bounds_uv_m [u0,u1,v0,v1]. A reference baseline requires a separate single-frame source.</span>
+      </label>}
       <label>Diffusion fit gate (optional JSON)
         <textarea value={gate} onChange={e => setGate(e.target.value)} />
       </label>
@@ -381,7 +492,8 @@ export function TextureMeasurementPanel({ kind }: { readonly kind: TextureMeasur
         Selected track {focusedTrackId ?? "Unavailable"} · requires source-labelled local core energy and polarity measurements.
       </p>
     </>}
-    {(kind === "branches" || kind === "energy_polarity") && <>
+    {(kind === "branches" || kind === "energy_polarity" ||
+      (kind === "collective" && deltaEnabled)) && <>
       <label>Measurement source
         <select value={referenceKind} onChange={e => setReferenceKind(e.target.value as typeof referenceKind)}>
           <option value="current">Current source</option>
@@ -404,7 +516,11 @@ export function TextureMeasurementPanel({ kind }: { readonly kind: TextureMeasur
     {result ? <div key={result.resultId}>
       <p className="fm-magtex-card__subtitle">Result {result.resultId}</p>
       {kind === "bicoherence" ? <TextureQualificationTable result={result} /> : <TextureSummaryTable result={result} />}
-      {kind === "collective" && <CollectiveSeries result={result} />}
+      {kind === "collective" && <>
+        <CollectiveSeries result={result} />
+        <CollectiveSpectrum key={result.resultId} result={result} />
+        <MeasuredMagnetizationSeries key={"dm-" + result.resultId} result={result} />
+      </>}
       {(kind === "branches" || kind === "energy_polarity") && <BranchOrEnergySeries result={result} kind={kind} />}
       <BlockInspector result={result} />
     </div> : <p className="fm-magtex-card__subtitle">No source-bound measurement loaded.</p>}

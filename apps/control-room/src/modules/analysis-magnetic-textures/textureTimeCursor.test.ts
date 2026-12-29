@@ -1,0 +1,49 @@
+import { describe, expect, it, vi } from "vitest";
+import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
+import type { AnalysisContextStore } from "@/kernel/analysis";
+import { MagneticTexturesModuleStore } from "./magneticTexturesStore";
+import { nearestTextureTimeIndex } from "./textureTimeCursor";
+
+describe("texture time cursor", () => {
+  it("maps probe times to trajectory times rather than reusing probe indices", () => {
+    const trajectory = [0, 1e-9, 2e-9, 3e-9];
+    const probes = [0.2e-9, 2.8e-9];
+    expect(nearestTextureTimeIndex(trajectory, probes[1]!)).toBe(3);
+  });
+  it("does not turn missing times into a valid cursor", () => {
+    expect(nearestTextureTimeIndex([NaN, Infinity], 1)).toBeNull();
+    expect(nearestTextureTimeIndex([0, 1], NaN)).toBeNull();
+    expect(nearestTextureTimeIndex([NaN, 2, 4], 3)).toBe(1);
+  });
+  it("preserves the measured track and synchronizes the waveguide cursor in both directions", async () => {
+    const items = ["A", "B"].flatMap(id => [0, 1e-9, 2e-9, 3e-9].map((time, i) => ({
+      track_id:id, segment_id:id + "-seg", frame_id:"f" + i, detection_id:id + i,
+      sequence:i, time_s:time, wrapped_m:[i * 1e-9,0], unwrapped_m:[i * 1e-9,0],
+    })));
+    const api = {analysis:{textures:{
+      async submitJob(request: {operation:string}) {
+        return {job_id:"job",operation:request.operation,status:"completed",result_id:request.operation};
+      },
+      async result(id: string) {
+        return {result_id:id,revision:id,source_id:"source",blocks:[],warnings:[],provenance:{},
+          summary:id === "waveguide" ? {selected_track_id:"B",times_s:[0,1e-9,2e-9,3e-9],
+            s_m:[0,1e-9,2e-9,3e-9],protocol_provenance:{source_case:"W4"}} : {}};
+      },
+      async tracks(id: string) { return {result_id:id,items,tracks:[],next_cursor:null}; },
+      async events(id: string) { return {result_id:id,items:[],next_cursor:null}; },
+    }}} as unknown as ControlRoomApi;
+    const store = new MagneticTexturesModuleStore();
+    store.syncSourceOwner({kind:"saved-run",id:"saved:r",runId:"r",folderPath:"/data/r",label:"R"});
+    await store.runAnalysis(api,"track");
+    store.selectTrackAndFrame({trackId:"B",frameIndex:2});
+    await store.runAnalysis(api,"waveguide",{track_id:"B"});
+    expect(store.getSnapshot()).toMatchObject({focusedTrackId:"B",inspectedFrameIndex:2,waveguideCursorIndex:2});
+    const publish = vi.spyOn(store,"publishSpatialContext").mockImplementation(() => undefined);
+    const context = {} as AnalysisContextStore;
+    store.setWaveguideCursorIndex(3,context);
+    expect(store.getSnapshot()).toMatchObject({focusedTrackId:"B",inspectedFrameIndex:3,waveguideCursorIndex:3});
+    expect(publish).toHaveBeenCalledWith(context);
+    store.selectTrackAndFrame({trackId:"B",frameIndex:1},context);
+    expect(store.getSnapshot().waveguideCursorIndex).toBe(1);
+  });
+});

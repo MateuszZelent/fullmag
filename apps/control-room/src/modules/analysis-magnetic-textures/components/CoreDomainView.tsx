@@ -20,6 +20,7 @@ import {
   triggerBrowserBlobDownload,
 } from "../magneticTexturesModel";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
+import { selectTextureExportData } from "../report/textureDataExport";
 import type { CoreDynamicsSeriesId, CoreSubViewId } from "../magneticTexturesTypes";
 
 const CORE_SUB_TABS: readonly { readonly id: CoreSubViewId; readonly label: string }[] = [
@@ -73,6 +74,8 @@ export function CoreDomainView(): JSX.Element {
   const hasSavedTrackReview = useMagneticTexturesSelector((s) => s.hasSavedTrackReview);
   const canSaveSelection = useMagneticTexturesSelector(() => magneticTexturesStore.canSaveTrackSelection());
   const selectedTrackIds = useMagneticTexturesSelector((s) => s.selectedTrackIds);
+  const spatialSupport = useMagneticTexturesSelector((s) => s.spatialSupport);
+  const ownerSourceId = useMagneticTexturesSelector((s) => s.ownerSourceId);
   const focusedTrackId = useMagneticTexturesSelector((s) => s.focusedTrackId);
   const inspectedFrameIndex = useMagneticTexturesSelector((s) => s.inspectedFrameIndex);
   const hasSavedFieldFrames = useMagneticTexturesSelector((s) => s.hasSavedFieldFrames);
@@ -105,18 +108,18 @@ export function CoreDomainView(): JSX.Element {
   );
 
   const handleExportCsv = () => {
-    const csv = exportTracksToCsv(tracks);
+    const selected = selectTextureExportData(tracks, events, selectedTrackIds);
+    const csv = exportTracksToCsv(selected.tracks, spatialSupport);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     triggerBrowserBlobDownload(blob, "magnetic_texture_tracks_si.csv");
   };
 
   const handleExportJson = () => {
+    const selected = selectTextureExportData(tracks, events, selectedTrackIds);
     const json = exportTexturesDatasetToJson({
-      sourceLabel: sourceDatasetLabel,
-      invariants,
-      tracks,
-      events,
-      provenance,
+      sourceLabel: sourceDatasetLabel, ownerSourceId, spatialSupport,
+      resultId:magneticTexturesStore.getResultId(), selectedTrackIds:selected.tracks.map(t=>t.trackId),
+      invariants, tracks:selected.tracks, events:selected.events, provenance,
     });
     const blob = new Blob([json], { type: "application/json;charset=utf-8" });
     triggerBrowserBlobDownload(blob, "magnetic_texture_analysis.json");
@@ -150,6 +153,7 @@ export function CoreDomainView(): JSX.Element {
             type="button"
             className="fm-magtex-btn"
             data-testid="magtex-export-csv"
+            disabled={!selectedTrackIds.length}
             onClick={handleExportCsv}
           >
             <Download size={12} />
@@ -159,6 +163,7 @@ export function CoreDomainView(): JSX.Element {
             type="button"
             className="fm-magtex-btn"
             data-testid="magtex-export-json"
+            disabled={!selectedTrackIds.length}
             onClick={handleExportJson}
           >
             <Download size={12} />

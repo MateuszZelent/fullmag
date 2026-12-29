@@ -45,7 +45,7 @@ function mockApi() {
     items:query.cursor ? [sample("A", 2, 4e-9, 1)] : [sample("A", 1, 3e-9, 0)],
     next_cursor:query.cursor ? null : "1",
   }));
-  const submitJob = vi.fn(async () => ({job_id:"job-1",operation:"track",status:"completed",result_id:"res-1"}));
+  const submitJob = vi.fn(async (request: {operation:string}) => ({job_id:"job-1",operation:request.operation,status:"completed",result_id:"res-1"}));
   const result = vi.fn(async () => ({result_id:"res-1", provenance:{requested_execution:"auto",resolved_execution:"cpu",
     discretization:"fdm",analysis_device:"cpu"}, warnings:[], completeness:{is_complete:true},
     summary:{operation:"track"}}));
@@ -145,7 +145,7 @@ describe("Magnetic Textures", () => {
     const pending = new Promise<void>(resolve => { release = resolve; });
     const waiting = new Promise<void>(resolve => { started = resolve; });
     const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,
-      submitJob:async (request: {operation:string}) => ({job_id:request.operation,status:"completed",result_id:request.operation}),
+      submitJob:async (request: {operation:string}) => ({job_id:request.operation,operation:request.operation,status:"completed",result_id:request.operation}),
       result:async (id:string) => {
         if (id === "track") { started(); await pending; }
         return normalizeTextureResultManifestWire({result_id:id,blocks:[],warnings:[],summary:{operation:id},
@@ -320,7 +320,8 @@ describe("Magnetic Textures", () => {
     expect(fetchFrame).not.toHaveBeenCalled();
     expect(applyFrame).not.toHaveBeenCalled();
   });
-  it("compares only explicit manifest parameters and retains successful batch results after a failure", async () => {
+  it.each(["matching", "missing", "different clock"] as const)(
+    "retains successful members and checks %s population evidence before comparing a sweep", async (evidence) => {
     const source = {kind:"folder-batch" as const,id:"batch",rootPath:"/sweep",label:"Sweep",
       memberPaths:["/sweep/a.zarr","/sweep/b.zarr","/sweep/c.zarr"],discoveryRevision:1};
     const scan = {root_path:"/sweep",members:source.memberPaths.map((path,i)=>({
@@ -334,14 +335,23 @@ describe("Magnetic Textures", () => {
     try {
       const m = mockApi();
       const exportPptx = vi.fn(async()=>({output_path:"/r.pptx",sha256:"a".repeat(64),slide_count:2}));
-      const submitJob = vi.fn(async (request:{source:{path:string}})=>{
+      const submitJob = vi.fn(async (request:{source:{path:string};operation:string})=>{
         if (request.source.path.includes("b.zarr")) throw new Error("unreadable member");
-        return {job_id:request.source.path,status:"completed",result_id:request.source.path};
+        return {job_id:request.source.path,operation:request.operation,status:"completed",result_id:request.source.path};
       });
       const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,submitJob,
         result:async(id:string)=>normalizeTextureResultManifestWire({result_id:id,blocks:[],warnings:[],
-          completeness:{is_complete:true},summary:{},provenance:{}}),
-        tracks:async(id:string)=>({result_id:id,items:[sample("A",1,3e-9,0)],tracks:[],next_cursor:null}),
+          completeness:{is_complete:true},support:{object_id:"film",plane:"xy",slice_coordinate_m:0},
+          summary:{population_window_drift:evidence === "missing" ? undefined : {
+            available:true, method:"population_centroid_linear_fit", steady_state_verified:false,
+            start_s:0, end_s:2e-12, sample_count:3,
+            time_grid_sha256:(evidence === "different clock" && id.endsWith("c.zarr") ? "c" : "a").repeat(64),
+            object_counts:[{object_id:"film", texture_class:"skyrmion", count:1}],
+            velocity_m_s:[2,0], speed_m_s:2,
+          }},provenance:{}}),
+        tracks:async(id:string)=>({result_id:id,items:[
+          sample("A",0,3e-9,0),sample("A",1e-12,3.002e-9,1),sample("A",2e-12,3.004e-9,2),
+        ],tracks:[],next_cursor:null}),
         events:async(id:string)=>({result_id:id,items:[],next_cursor:null})},reports:{exportPptx}}} as unknown as ControlRoomApi;
       const store = new MagneticTexturesModuleStore();
       store.syncSourceOwner(source);
@@ -350,7 +360,11 @@ describe("Magnetic Textures", () => {
       expect(store.getSnapshot().sweepRows[1]?.error).toBe("unreadable member");
       await store.exportPptxReport(api);
       expect(exportPptx).toHaveBeenCalledWith(expect.objectContaining({
-        result_id:"/sweep/a.zarr",comparison_result_ids:["/sweep/c.zarr"]}));
+        result_id:"/sweep/a.zarr",comparison_result_ids:evidence === "matching" ? ["/sweep/c.zarr"] : []}));
+      if (evidence !== "matching") {
+        await expect(store.exportPptxReport(api, undefined, ["/sweep/c.zarr"])).rejects.toThrow("comparable");
+        expect(exportPptx).toHaveBeenCalledTimes(1);
+      }
     } finally { spy.mockRestore(); }
   });
   it("keeps arbitrary, ambiguous and unqualified modes out of the gyrotropic candidate frequency", () => {

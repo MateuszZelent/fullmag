@@ -2,7 +2,9 @@
 
 import { TextureMeasurementPanel } from "./TextureMeasurementPanel";
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type JSX, type MouseEvent } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type JSX, type MouseEvent } from "react";
+import { KernelContext } from "@/kernel/KernelContext";
+import { parseTextureWavevectors } from "../textureDomainMeasurements";
 
 import type { EChartsOption } from "echarts";
 
@@ -51,6 +53,34 @@ function computeLatticeBounds(lattice: MagneticLatticeSnapshot) {
     yMin: by.min - pad,
     yMax: by.max + pad,
   };
+}
+
+function StructureFactorControl(): JSX.Element {
+  const kernel = useContext(KernelContext);
+  const objectId = useMagneticTexturesSelector(s => s.spatialSupport?.object_id ?? null);
+  const [vectors, setVectors] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setError(null);
+    try {
+      const k = parseTextureWavevectors(vectors);
+      if (!k.length) throw new Error("Enter explicit wave vectors in rad/m.");
+      if (!kernel?.api) throw new Error("Analysis API is unavailable.");
+      setBusy(true);
+      await magneticTexturesStore.runAnalysis(kernel.api, "lattice",
+        {k_vectors_rad_m:k, ...(objectId ? {object_id:objectId} : {})});
+    } catch (e) { setError(e instanceof Error ? e.message : "Structure factor analysis failed."); }
+    finally { setBusy(false); }
+  };
+  return <div>
+    <label>Wave vectors for S_R(k) (JSON, rad/m)
+      <textarea value={vectors} onChange={e => setVectors(e.target.value)} placeholder="[[1e7, 0], [0, 1e7]]" />
+    </label>
+    <button type="button" className="fm-magtex-btn" disabled={busy} onClick={() => void run()}>Compute structure factor</button>
+    <p>Uses the first recorded frame.</p>
+    {error && <p role="alert">{error}</p>}
+  </div>;
 }
 
 export function LatticeDomainView(): JSX.Element {
@@ -442,6 +472,7 @@ export function LatticeDomainView(): JSX.Element {
           aria-label="Static structure factor"
         >
           <h3 className="fm-magtex-card__title">Point-Pattern Structure Factor S_R(k)</h3>
+          <StructureFactorControl />
           {!lattice.structureFactorS.length && <p>{lattice.unavailableReasons?.find(r => r.includes("k_vectors_rad_m")) ?? "No measured structure factor is available."}</p>}
           <div
             className="fm-magtex-table-wrap"

@@ -18,8 +18,8 @@ function persistence() {
 }
 
 function analysisApi(baseId = "base") {
-  const submitJob = vi.fn(async (request: {parameters: Record<string, unknown>}) => ({
-    job_id:"job", status:"completed", result_id:request.parameters.overrides ? "corrected" : baseId,
+  const submitJob = vi.fn(async (request: {operation: string; parameters: Record<string, unknown>}) => ({
+    job_id:"job", operation:request.operation, status:"completed", result_id:request.parameters.overrides ? "corrected" : baseId,
   }));
   const items = ["A","B"].map((id, i)=>({track_id:id,segment_id:id + "-seg",frame_id:"f0",
     detection_id:"d" + i,sequence:0,time_s:1,wrapped_m:[i * 1e-9,0],unwrapped_m:[i * 1e-9,0],
@@ -59,6 +59,59 @@ describe("magnetic texture track review persistence", () => {
     expect(reopened.getSnapshot().focusedTrackId).toBe("B");
     expect(submitJob).toHaveBeenCalledTimes(2);
     expect(submitJob.mock.calls.at(-1)?.[0].parameters).not.toHaveProperty("overrides");
+  });
+
+  it("saves a live-scene review and reopens it after the scene cache key changes", async () => {
+    const {api} = analysisApi();
+    const records = new Map<string, Record<string, unknown>>();
+    let sceneRevision = 1;
+    let fieldRevision = "7";
+    const definitions = {
+      async list() { return {scene_revision:sceneRevision, definitions:[...records.values()]}; },
+      async create(req: {definition: Record<string, unknown>}) {
+        records.set(String(req.definition.definition_id), req.definition);
+        sceneRevision++;
+        return {definition:req.definition};
+      },
+      async patch(id: string, req: {definition: Record<string, unknown>}) {
+        records.set(id, req.definition);
+        sceneRevision++;
+        return {definition:req.definition};
+      },
+    };
+    const textures = api.analysis.textures;
+    const mockApi = {...api, analysis:{...api.analysis, postprocessing:{definitions},
+      textures:{...textures, async result(id: string) {
+        return {...await textures.result(id), revision:"cache-" + sceneRevision,
+          source_id:"session:s:e1", support:{plane:"xy",object_id:"obj",origin_m:[0,0,0]},
+          provenance:{field_revision:fieldRevision,mesh_revision:"3",resolved_execution:"fdm:cpu",discretization:"fdm"}};
+      }}}} as unknown as ControlRoomApi;
+    const live: AnalysisSource = {kind:"active-study", id:"active-study:s:current", sessionId:"s",
+      runId:"current",status:"partial",label:"Live"};
+    const first = new MagneticTexturesModuleStore();
+    first.syncSourceOwner(live);
+    await first.loadSavedTrackReview(mockApi);
+    await first.runAnalysis(mockApi, "track", {object_id:"obj"});
+    first.selectTrackAndFrame({trackId:"B",frameIndex:0});
+    expect(first.canSaveTrackSelection()).toBe(true);
+    await first.saveTrackSelection(mockApi);
+    expect(sceneRevision).toBe(2);
+    const script = first.getTrackReviewPythonScript();
+    expect(script).toContain("request['inline_payload'] = snapshot");
+    expect(script).toContain("Active snapshot source, field or mesh revision differs");
+    expect(script).toContain("--undo");
+
+    const reopened = new MagneticTexturesModuleStore();
+    reopened.syncSourceOwner(live);
+    await reopened.loadSavedTrackReview(mockApi);
+    await reopened.restoreSavedTrackReview(mockApi);
+    expect(reopened.getSnapshot().focusedTrackId).toBe("B");
+
+    fieldRevision = "8";
+    const changed = new MagneticTexturesModuleStore();
+    changed.syncSourceOwner(live);
+    await changed.loadSavedTrackReview(mockApi);
+    await expect(changed.restoreSavedTrackReview(mockApi)).rejects.toThrow("source result has changed");
   });
 
   it("restores justified corrections and selection after reopening and persists undo", async () => {

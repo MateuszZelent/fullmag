@@ -54,11 +54,24 @@ export function bicoherenceEvidenceParameters(text: string): Record<string, unkn
   return values;
 }
 
+/** Read explicit wave vectors in SI units. Empty input leaves spectra disabled. */
+export function parseTextureWavevectors(text: string): readonly (readonly [number, number])[] {
+  if (!text.trim()) return [];
+  if (text.length > 32768) throw new Error("Wave vectors exceed the input limit.");
+  let data: unknown;
+  try { data = JSON.parse(text); } catch { throw new Error("Wave vectors must be a JSON array."); }
+  if (!Array.isArray(data) || data.length < 1 || data.length > 64 ||
+      data.some(v => !Array.isArray(v) || v.length !== 2 ||
+        v.some(x => typeof x !== "number" || !Number.isFinite(x))))
+    throw new Error("Supply 1 to 64 finite [kx, ky] pairs in rad/m.");
+  return data as [number, number][];
+}
+
 export function collectiveMeasurementParameters(method: string, maxLagFraction: number, orbitText: string,
-    gateText: string): Record<string, unknown> {
+    gateText: string, wavevectorsText = "", primitiveText = ""): Record<string, unknown> {
   if (!["none", "drift", "rigid", "affine"].includes(method)) throw new Error("Select a removal method.");
-  if (!Number.isFinite(maxLagFraction) || maxLagFraction <= 0 || maxLagFraction > 1)
-    throw new Error("Maximum lag fraction must be in (0, 1].");
+  if (!Number.isFinite(maxLagFraction) || maxLagFraction <= 0 || maxLagFraction > 0.5)
+    throw new Error("Maximum lag fraction must be in (0, 0.5].");
   const gate = parseTextureMeasurementObject(gateText, "Diffusion fit gate");
   const orbit = parseTextureMeasurementObject(orbitText, "Orbit evidence");
   if (Object.keys(orbit).length && (!isRecord(orbit.disk_centers_m) ||
@@ -66,8 +79,14 @@ export function collectiveMeasurementParameters(method: string, maxLagFraction: 
     throw new Error("Orbit evidence requires disk_centers_m and optional polarities by track ID.");
   if (isRecord(orbit.polarities) && Object.values(orbit.polarities).some(p => p !== -1 && p !== 1))
     throw new Error("Declared polarities must be -1 or +1.");
+  const k = parseTextureWavevectors(wavevectorsText);
+  const primitive = parseTextureWavevectors(primitiveText);
+  if (primitive.length && (!k.length || primitive.length > 2))
+    throw new Error("Crystal qualification requires wave vectors and one or two primitive vectors.");
   return {msd_analysis:{dimension:2, max_lag_fraction:maxLagFraction, removal_method:method,
-    ...(Object.keys(gate).length ? {gate} : {})}, ...(Object.keys(orbit).length ? {orbit_phases:orbit} : {})};
+    ...(Object.keys(gate).length ? {gate} : {})}, ...(Object.keys(orbit).length ? {orbit_phases:orbit} : {}),
+    ...(k.length ? {k_vectors_rad_m:k} : {}),
+    ...(primitive.length ? {crystal_primitive_vectors_m:primitive} : {})};
 }
 
 export interface MeasurementReference {
@@ -86,6 +105,30 @@ function referenceParameters(reference?: MeasurementReference): Record<string, u
     : {kind:reference.kind, run_id:reference.id.trim(), stage_id:reference.stage?.trim() || null,
         dataset_id:reference.dataset?.trim() || null};
   return {reference_source:ref};
+}
+
+export function deltaMMeasurementParameters(text: string, reference?: MeasurementReference): Record<string, unknown> {
+  const options = parseTextureMeasurementObject(text, "Magnetization measurement");
+  if (Object.keys(options).some(k => k !== "baseline" && k !== "region") ||
+      (options.baseline !== "first_frame" && options.baseline !== "reference") || !isRecord(options.region))
+    throw new Error("Magnetization measurement requires baseline and region.");
+  if (options.baseline === "reference" && !reference) throw new Error("Select a reference source.");
+  if (options.baseline === "first_frame" && reference) throw new Error("A reference requires the reference baseline.");
+  const region = options.region;
+  if (region.kind === "roi") {
+    const b = region.bounds_uv_m;
+    if (Object.keys(region).some(k => k !== "kind" && k !== "bounds_uv_m") ||
+        !Array.isArray(b) || b.length !== 4 || b.some(x => typeof x !== "number" || !Number.isFinite(x)) ||
+        b[1] <= b[0] || b[3] <= b[2]) throw new Error("ROI requires finite [u0,u1,v0,v1] bounds in metres.");
+  } else if (region.kind === "cores") {
+    const ids = region.track_ids;
+    if (Object.keys(region).some(k => k !== "kind" && k !== "track_ids" && k !== "radius_m") ||
+        !Array.isArray(ids) || !ids.length || ids.length > 64 ||
+        ids.some(id => typeof id !== "string" || !id.trim()) || new Set(ids).size !== ids.length ||
+        typeof region.radius_m !== "number" || !Number.isFinite(region.radius_m) || region.radius_m <= 0)
+      throw new Error("Core measurement requires unique track_ids and a positive radius_m.");
+  } else throw new Error("Select an ROI or cores for magnetization measurement.");
+  return {delta_m_measurement:options, ...referenceParameters(reference)};
 }
 
 export function branchMeasurementParameters(group: string, exchange: number,

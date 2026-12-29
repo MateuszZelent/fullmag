@@ -192,6 +192,15 @@ export interface DrivenAndNonlinearSpectroscopySnapshot {
   readonly bicoherence: ThreeMagnonBicoherenceResourceV2;
 }
 
+export interface TexturePopulationWindow {
+  readonly startS: number;
+  readonly endS: number;
+  readonly sampleCount: number;
+  readonly timeGridHash: string;
+  readonly objectCounts: readonly {readonly objectId:string; readonly textureClass:string; readonly count:number}[];
+  readonly speedMS: number;
+}
+
 export interface MultiRunSweepComparisonRow {
   readonly runId: string;
   readonly label: string;
@@ -201,7 +210,7 @@ export interface MultiRunSweepComparisonRow {
   readonly resultId?: string | null;
   readonly comparisonEligible?: boolean;
   readonly error?: string | null;
-  readonly coreCount: number;
+  readonly coreCount: number | null;
   readonly meanSpeedMS: number | null;
   readonly hallAngleDeg: number | null;
   readonly gyrotropicFreqGHz: number | null;
@@ -265,7 +274,7 @@ export interface MagneticTexturesModuleState {
   readonly spatialResultId: string | null;
   readonly spatialResultRevision: string | null;
   readonly reportResults: readonly {readonly id:string; readonly operation:string; readonly complete:boolean;
-    readonly modeIds:readonly string[]}[];
+    readonly modeIds:readonly string[]; readonly populationWindow?:TexturePopulationWindow | null}[];
   readonly activeDomain: MagneticTexturesDomainId;
   readonly coreSubView: CoreSubViewId;
   readonly coreSeriesView: CoreDynamicsSeriesId;

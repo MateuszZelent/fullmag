@@ -1,6 +1,7 @@
 "use client";
 
 import { TextureMeasurementPanel } from "./TextureMeasurementPanel";
+import { RecordedTextureModesPanel } from "./RecordedTextureModesPanel";
 
 import {
   useCallback,
@@ -520,6 +521,7 @@ export function ModesDomainView(): JSX.Element {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-3)" }}>
+      {(modesRegimeTab === "eigensolve" || modesRegimeTab === "driven") && <RecordedTextureModesPanel />}
       {modesRegimeTab === "eigensolve" && <TextureMeasurementPanel kind="branches" />}
       {modesRegimeTab === "nonlinear" && <TextureMeasurementPanel kind="bicoherence" />}
       <div className="fm-magtex-grid-2">

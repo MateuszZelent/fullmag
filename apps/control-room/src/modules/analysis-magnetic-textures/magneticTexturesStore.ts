@@ -1,15 +1,19 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
+import { resolveStudyTextureSource } from "./textureStudySource";
+import { nearestTextureTimeIndex } from "./textureTimeCursor";
 import { hydrateLatticeSummary } from "./magneticLatticeBlocks";
+import { TextureJobObserver } from "./textureJobObserver";
+import { populationComparisonKey, readPopulationWindow } from "./textureSweepDiagnostics";
 import { measurementRecord, type TextureMeasurementKind, type TextureMeasurementResult } from "./textureDomainMeasurements";
 import fegeReport from "./fig3_5.skyrmion.json";
 
 import type { AnalysisContextStore, AnalysisSource, AnalysisPersistenceAdapter, ActiveResultFieldRef, FolderBatchAnalysisSource } from "@/kernel/analysis";
-import { buildTextureReviewPythonScript, createTextureReviewPersistence, isMissingTextureReview, readTextureReview, resolveTextureReviewSource, textureReviewRecord,
+import { buildTextureReviewPythonScript, createTextureReviewPersistence, isMissingTextureReview, liveTextureReviewRevision, readTextureReview, resolveTextureReviewSource, textureReviewRecord,
   type TextureReview, type TextureTrackCorrection } from "./textureReviewPersistence";
 import { createTrajectoryPostprocessingClient } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
-import { gyrotropicCandidateFrequencyHz, isGyrotropicCandidate, runTextureBatch, textureBatchMembers } from "./textureBatchAnalysis";
+import { isGyrotropicCandidate, runTextureBatch, textureBatchMembers } from "./textureBatchAnalysis";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { liveTextureTracksStore } from "@/kernel/resources/textureResources";
 import { analysisTextureInteractionKey, liveTextureInteractionKey, type TextureInteraction } from "@/kernel/resources/textureInteraction";
@@ -236,11 +240,13 @@ export class MagneticTexturesModuleStore {
   private previousLiveVisibility: boolean | null = null;
   private jobInFlight: string | null = null;
   private analysisRequest = 0;
+  private analysisController: AbortController | null = null;
   private reportAnalyses = new Map<string, NonNullable<MagneticTexturesModuleStore["lastAnalysis"]>>();
   private classificationParameters: Readonly<Record<string, unknown>> | null = null;
   private overrides: readonly TextureTrackCorrection[] = [];
   private overrideEventIds: readonly string[] = [];
   private baseTrackRevision: string | null = null;
+  private baseLiveReviewSource: TextureReview["liveSource"] = undefined;
   private baseTrackPhasor: TextureReview["phasorConvention"] = "exp_plus_i_omega_t";
   private baseTrackParameters: Readonly<Record<string, unknown>> = {};
   private reviewAdapter: AnalysisPersistenceAdapter | null = null;
@@ -254,11 +260,12 @@ export class MagneticTexturesModuleStore {
   private uiCaptures: readonly PptxUiCaptureAttachmentV2[] = [];
   private uiCaptureBinding: {resultId: string; modeId: string | null} | null = null;
   private lastAnalysis: { operation: TextureAnalysisJobOperationV2; parameters: Readonly<Record<string, unknown>>;
+    phasorConvention: TextureReview["phasorConvention"];
     source: TextureJobSourceSpecV2; referenceSource:TextureJobSourceSpecV2 | null;
     objectId: string | null; support: Readonly<Record<string, unknown>> | null } | null = null;
   private readonly listeners = new Set<StoreListener>();
 
-  constructor() {
+  constructor(readonly jobObserver = new TextureJobObserver()) {
     const initial = createInitialBundle();
     this.generation += 1;
     this.resultId = null;
@@ -300,6 +307,8 @@ export class MagneticTexturesModuleStore {
     // Release the owned server subscription before dropping its identity.
     if (this.liveApi) void this.stopLive(this.liveApi).catch(() => undefined);
     const initial = createInitialBundle();
+    this.analysisController?.abort();
+    this.analysisController = null;
     this.generation += 1;
     this.resultId = null;
     this.lastAnalysis = null;
@@ -329,6 +338,7 @@ export class MagneticTexturesModuleStore {
     this.overrides = [];
     this.overrideEventIds = [];
     this.baseTrackRevision = null;
+    this.baseLiveReviewSource = undefined;
     this.baseTrackPhasor = "exp_plus_i_omega_t";
     this.baseTrackParameters = {};
     this.reviewAdapter = null;
@@ -363,7 +373,8 @@ export class MagneticTexturesModuleStore {
 
   private captureReview(): TextureReview | null {
     if (!this.baseTrackRevision) return null;
-    return {baseRevision:this.baseTrackRevision, phasorConvention:this.baseTrackPhasor, baseParameters:this.baseTrackParameters,
+    return {baseRevision:this.baseTrackRevision, ...(this.baseLiveReviewSource ? {liveSource:this.baseLiveReviewSource} : {}),
+      phasorConvention:this.baseTrackPhasor, baseParameters:this.baseTrackParameters,
       corrections:[...this.overrides], eventIds:[...this.overrideEventIds],
       selectedTrackIds:[...this.snapshot.selectedTrackIds], focusedTrackId:this.snapshot.focusedTrackId,
       frameIndex:this.snapshot.inspectedFrameIndex, followMode:this.snapshot.followMode};
@@ -386,10 +397,16 @@ export class MagneticTexturesModuleStore {
     flush?.();
   }
 
+  getBaseTrackParameters(): Readonly<Record<string, unknown>> | null {
+    if (!this.baseTrackRevision) return null;
+    return this.overrides.length ? {...this.baseTrackParameters, overrides:this.overrides} : this.baseTrackParameters;
+  }
+
   canSaveTrackSelection(): boolean {
     return Boolean(this.baseTrackRevision && this.snapshot.tracks.length &&
       this.lastAnalysis?.operation === "track" && this.liveSubscriptionId === null &&
-      (this.source?.kind === "standalone-file" || this.source?.kind === "saved-run"));
+      (this.source?.kind === "standalone-file" || this.source?.kind === "saved-run" ||
+        this.source?.kind === "active-study"));
   }
 
   async saveTrackSelection(api: ControlRoomApi): Promise<void> {
@@ -530,6 +547,8 @@ export class MagneticTexturesModuleStore {
     this.liveFaulted = false;
     this.liveStartRequest += 1;
     this.resultId = null;
+    this.analysisController?.abort();
+    this.analysisController = null;
     this.generation += 1;
     this.snapshot = {
       ...initial.state,
@@ -594,9 +613,16 @@ export class MagneticTexturesModuleStore {
     });
   }
 
-  setWaveguideCursorIndex(index: number): void {
-    const maxIdx = Math.max(0, this.snapshot.waveguide.timeS.length - 1);
-    this.patchState({ waveguideCursorIndex: Math.max(0, Math.min(maxIdx, Math.trunc(index))) });
+  setWaveguideCursorIndex(index: number, analysisContext?: AnalysisContextStore): void {
+    const times = this.snapshot.waveguide.timeS;
+    if (!times.length || !Number.isFinite(index)) return;
+    const next = Math.max(0, Math.min(times.length - 1, Math.trunc(index)));
+    const time = times[next];
+    this.patchState({waveguideCursorIndex:next});
+    const track = this.snapshot.tracks.find(t => t.trackId === this.snapshot.focusedTrackId);
+    if (time == null || !track) return;
+    const i = nearestTextureTimeIndex(track.points.map(p => p.timeS), time);
+    if (i !== null) this.selectTrackAndFrame({trackId:track.trackId, frameIndex:track.points[i]!.sampleIndex}, analysisContext);
   }
 
   setTrackFilterQuery(trackFilterQuery: string): void {
@@ -655,6 +681,8 @@ export class MagneticTexturesModuleStore {
       focusedTrackId: nextTrack,
       selectedTrackIds: nextSelected,
       inspectedFrameIndex: nextFrame,
+      ...(this.snapshot.waveguide.measuredProtocol && this.snapshot.waveguide.activeProtocol === this.snapshot.waveguide.measuredProtocol
+        ? {waveguideCursorIndex: this.waveguideIndexForFrame(nextTrack, nextFrame) ?? this.snapshot.waveguideCursorIndex} : {}),
       followMode:
         typeof input.frameIndex === "number" && nextFrame < maxIdx
           ? "inspect_frame"
@@ -664,6 +692,11 @@ export class MagneticTexturesModuleStore {
     if (analysisContext) {
       this.publishSpatialContext(analysisContext);
     }
+  }
+
+  private waveguideIndexForFrame(trackId: string | null, frameIndex: number): number | null {
+    const point = this.snapshot.tracks.find(t => t.trackId === trackId)?.points.find(p => p.sampleIndex === frameIndex);
+    return point ? nearestTextureTimeIndex(this.snapshot.waveguide.timeS, point.timeS) : null;
   }
 
   async overrideEventLink(api: ControlRoomApi, eventId: string, linkedTrackId: string, reason: string): Promise<void> {
@@ -824,8 +857,10 @@ export class MagneticTexturesModuleStore {
     if (!source) throw new Error("Select an analysis source first.");
     if (source.kind === "active-study") return { kind: "active_session", stage_id: this.liveStageId ?? source.stageId ?? null, monitor_id: this.liveMonitorId };
     if (source.kind === "saved-run") {
-      if (source.folderPath) return { kind: "artifact_path", path: source.folderPath, dataset_id: source.stageResultId ?? null };
-      return { kind: "saved_run", run_id: source.runId, dataset_id: source.stageResultId ?? null };
+      const study = resolveStudyTextureSource(source);
+      if (study) return study;
+      if (source.folderPath) return {kind:"artifact_path", path:source.folderPath};
+      return {kind:"saved_run", run_id:source.runId};
     }
     if (source.kind === "standalone-file") return { kind: "artifact_path", path: source.path, dataset_id: source.arrayName ?? null };
     throw new Error("Select a single run or file from the batch.");
@@ -941,12 +976,27 @@ export class MagneticTexturesModuleStore {
       statusMessage: `Live frame ${frame.frame_id} at ${frame.source_time_s} s.` });
   }
 
+  private beginAnalysis(parentSignal?: AbortSignal) {
+    this.analysisController?.abort();
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (parentSignal?.aborted) abort();
+    else parentSignal?.addEventListener("abort", abort, {once:true});
+    this.analysisController = controller;
+    const request = ++this.analysisRequest;
+    return {request, signal:controller.signal, finish:() => {
+      parentSignal?.removeEventListener("abort", abort);
+      if (this.analysisController === controller) this.analysisController = null;
+    }};
+  }
+
   private async runBatchAnalysis(api: ControlRoomApi, source: FolderBatchAnalysisSource,
-    operation: TextureAnalysisJobOperationV2, parameters: Readonly<Record<string, unknown>>): Promise<void> {
+    operation: TextureAnalysisJobOperationV2, parameters: Readonly<Record<string, unknown>>, parentSignal?: AbortSignal): Promise<void> {
     const generation = this.generation;
     const key = JSON.stringify([generation,operation,source.id,parameters]);
     if (this.jobInFlight === key) return;
-    const request = ++this.analysisRequest;
+    const analysis = this.beginAnalysis(parentSignal);
+    const {request} = analysis;
     this.jobInFlight = key;
     this.patchState({statusMessage:"Reading batch manifest."});
     try {
@@ -961,36 +1011,38 @@ export class MagneticTexturesModuleStore {
       }
       const members = textureBatchMembers(source, scan);
       const outcomes = await runTextureBatch(members, async member => {
-        const child = new MagneticTexturesModuleStore();
+        const child = new MagneticTexturesModuleStore(this.jobObserver);
         child.syncSourceOwner({kind:"standalone-file",id:"batch-member:" + member.path,path:member.path,
           format:member.path.endsWith(".h5") || member.path.endsWith(".hdf5") ? "hdf5" : "zarr_v2",label:member.name});
         child.patchClassifierConfig(this.snapshot.classifierConfig);
         child.patchDynamicsConfig(this.snapshot.dynamicsConfig);
-        await child.runAnalysis(api, operation, parameters);
+        await child.runAnalysis(api, operation, parameters, undefined, analysis.signal);
         const id = child.getResultId();
         if (!id) throw new Error("The member returned no result.");
         return {id, child};
       }, () => generation === this.generation && request === this.analysisRequest);
       if (generation !== this.generation || request !== this.analysisRequest) return;
       const successful = outcomes.flatMap(o=>o.result ? [{member:o.member,...o.result}] : []);
-      const eligible = successful.filter(o=>o.member.parameterValue != null &&
-        o.child.getSnapshot().reportResults.find(r=>r.id === o.id)?.complete === true);
-      const comparable = new Set(eligible.map(o=>o.member.parameterValue)).size > 1
+      const eligible = successful.flatMap(o => {
+        const state = o.child.getSnapshot();
+        const report = state.reportResults.find(r=>r.id === o.id);
+        const scope = populationComparisonKey(report?.populationWindow, state.spatialSupport);
+        return operation === "track" && !parameters.overrides && o.member.parameterValue != null &&
+          report?.complete === true && scope ? [{id:o.id, value:o.member.parameterValue, scope}] : [];
+      });
+      const comparable = new Set(eligible.map(o=>o.scope)).size === 1 &&
+        new Set(eligible.map(o=>o.value)).size > 1
         ? new Set(eligible.map(o=>o.id)) : new Set<string>();
       const sweepRows = outcomes.map(({member,result,error}) => {
         const state = result?.child.getSnapshot();
-        const velocities = state?.tracks.flatMap(t=>t.points.flatMap(p=>
-          p.vxMS != null && p.vyMS != null ? [Math.hypot(p.vxMS,p.vyMS)] : [])) ?? [];
-        const doublet = state?.doublets[0];
-        const gyroFrequency = state ? gyrotropicCandidateFrequencyHz(state.classifiedModes, state.invariants.trust) : null;
-        const complete = result?.child.getSnapshot().reportResults.find(r=>r.id === result.id)?.complete === true;
+        const report = state?.reportResults.find(r=>r.id === result?.id);
+        const window = operation === "track" ? report?.populationWindow : null;
+        const complete = report?.complete === true;
         return {runId:member.path,label:member.name,parameterName:member.parameterName,
           parameterValue:member.parameterValue,parameterUnit:member.parameterUnit,
-          coreCount:state?.tracks.length ?? 0,
-          meanSpeedMS:velocities.length ? velocities.reduce((a,b)=>a+b,0)/velocities.length : null,
-          hallAngleDeg:state?.waveguide.glsQualified ? state.waveguide.glsHallAngleDeg : null,
-          gyrotropicFreqGHz:gyroFrequency != null ? gyroFrequency * 1e-9 : null,
-          doubletSplittingMHz:doublet ? doublet.splittingHz * 1e-6 : null,
+          coreCount:window ? window.objectCounts.reduce((n,g)=>n + g.count,0) : null,
+          meanSpeedMS:window?.speedMS ?? null,
+          hallAngleDeg:null, gyrotropicFreqGHz:null, doubletSplittingMHz:null,
           status:(!result ? "failed" : complete ? "ok" : "partial") as "failed" | "ok" | "partial",
           resultId:result?.id ?? null,comparisonEligible:result ? comparable.has(result.id) : false,error:error ?? null};
       });
@@ -1017,14 +1069,15 @@ export class MagneticTexturesModuleStore {
           statusMessage:`All ${members.length} batch members failed.${scanWarning}`});
       }
     } finally {
+      analysis.finish();
       if (request === this.analysisRequest && this.jobInFlight === key) this.jobInFlight = null;
     }
   }
 
   async runAnalysis(api: ControlRoomApi, operation: TextureAnalysisJobOperationV2,
       parameters: Readonly<Record<string, unknown>> = {},
-      phasorOverride?: TextureReview["phasorConvention"]): Promise<void> {
-    if (this.source?.kind === "folder-batch") return this.runBatchAnalysis(api, this.source, operation, parameters);
+      phasorOverride?: TextureReview["phasorConvention"], parentSignal?: AbortSignal): Promise<void> {
+    if (this.source?.kind === "folder-batch") return this.runBatchAnalysis(api, this.source, operation, parameters, parentSignal);
     const source = this.resolveJobSourceSpec();
     const generation = this.generation;
     const cfg = this.snapshot.classifierConfig;
@@ -1055,7 +1108,8 @@ export class MagneticTexturesModuleStore {
     }
     const key = JSON.stringify([generation,operation,source,effective]);
     if (this.jobInFlight === key) return;
-    const request = ++this.analysisRequest;
+    const analysis = this.beginAnalysis(parentSignal);
+    const {request} = analysis;
     this.jobInFlight = key;
     this.patchState({ statusMessage: `Running ${operation} analysis.` });
     try {
@@ -1064,15 +1118,12 @@ export class MagneticTexturesModuleStore {
         analysis_device:effective.analysis_device === "gpu" ? "gpu" : effective.analysis_device === "auto" ? "auto" : "cpu",
         phasor_convention: phasor,
       });
+      if (analysis.signal.aborted) return;
+      if (job.operation !== operation) throw new Error("Texture job identity changed.");
       let resultId = job.result_id ?? null;
-      let status: string = job.status;
-      while (!resultId && (status === "queued" || status === "running")) {
-        await new Promise(resolve => setTimeout(resolve, 750));
-        if (generation !== this.generation || request !== this.analysisRequest) return;
-        const current = await api.analysis.textures.getJob(job.job_id);
-        status = current.status;
-        resultId = current.result_id ?? null;
-        if (status === "failed" || status === "cancelled") throw new Error(current.error_message ?? `Analysis ${status}.`);
+      if (!resultId && (job.status === "queued" || job.status === "running")) {
+        const completed = await this.jobObserver.wait(job, analysis.signal);
+        resultId = completed.result_id ?? null;
       }
       if (!resultId) throw new Error("Analysis returned no result.");
       let manifest = await api.analysis.textures.result(resultId);
@@ -1119,15 +1170,22 @@ export class MagneticTexturesModuleStore {
       if (generation !== this.generation || request !== this.analysisRequest) return;
       this.resultId = resultId;
       if (operation === "track" && !Array.isArray(effective.overrides)) {
-        this.baseTrackRevision = manifest.revision;
+        this.baseTrackRevision = this.source?.kind === "active-study"
+          ? liveTextureReviewRevision(this.source.id, manifest, samples, events, effective, phasor)
+          : manifest.revision;
+        this.baseLiveReviewSource = this.source?.kind === "active-study" && this.baseTrackRevision &&
+          manifest.provenance.field_revision != null && manifest.provenance.mesh_revision != null
+          ? {sourceId:manifest.source_id, fieldRevision:String(manifest.provenance.field_revision),
+             meshRevision:String(manifest.provenance.mesh_revision)} : undefined;
         this.baseTrackPhasor = phasor;
         this.baseTrackParameters = Object.fromEntries(Object.entries(effective).filter(([key])=>key !== "overrides"));
       }
-      this.lastAnalysis = {operation, parameters:effective, source, referenceSource, objectId, support};
+      this.lastAnalysis = {operation, parameters:effective, source, referenceSource, objectId, support, phasorConvention:phasor};
       this.reportAnalyses.set(resultId, this.lastAnalysis);
       this.applyManifest(manifest, samples, events, operation, metadata);
       this.patchState({reportResults:[...this.snapshot.reportResults.filter(r=>r.id !== resultId),
         {id:resultId,operation,complete:manifest.completeness?.is_complete !== false,
+         populationWindow:readPopulationWindow(manifest.summary.population_window_drift),
          modeIds:manifest.mode_classification?.modes.map(m=>m.mode_id) ?? []}],
         reportConfig:{...this.snapshot.reportConfig,resultId}});
       if (operation === "classify_modes" && !effective.branch_tracking) {
@@ -1154,6 +1212,7 @@ export class MagneticTexturesModuleStore {
       this.patchState({statusMessage: error instanceof Error ? error.message : "Texture analysis failed."});
       throw error;
     } finally {
+      analysis.finish();
       if (request === this.analysisRequest && this.jobInFlight === key) this.jobInFlight = null;
     }
   }
@@ -1165,6 +1224,15 @@ export class MagneticTexturesModuleStore {
     const modes = manifest.mode_classification;
     const inv = modes?.texture_invariants;
     const classifiedModes = modes?.modes.map(m => modeWireToView(m, modes.phasor_convention)) ?? [];
+    const requestedTrack = typeof manifest.summary.selected_track_id === "string" ? manifest.summary.selected_track_id : null;
+    const availableIds = new Set(tracks.map(t => t.trackId));
+    const priorSelection = this.snapshot.selectedTrackIds.filter(id => availableIds.has(id));
+    const focused = requestedTrack && availableIds.has(requestedTrack) ? requestedTrack
+      : this.snapshot.focusedTrackId && availableIds.has(this.snapshot.focusedTrackId) ? this.snapshot.focusedTrackId
+      : tracks[0]?.trackId ?? null;
+    const priorFrame = this.snapshot.inspectedFrameIndex;
+    const frame = tracks.find(t => t.trackId === focused)?.points.some(p => p.sampleIndex === priorFrame)
+      ? priorFrame : tracks.find(t => t.trackId === focused)?.points[0]?.sampleIndex ?? 0;
     const cd = manifest.summary.circular_dichroism;
     const cdData = cd && typeof cd === "object" ? cd as Record<string, unknown> : {};
     const measuredNumbers = (v: unknown): number[] => Array.isArray(v)
@@ -1172,8 +1240,10 @@ export class MagneticTexturesModuleStore {
     this.patchState({
       ...(operation === "lattice" || !tracks.length ? {} : {tracks, events,
         spatialSupport:manifest.support, spatialResultId:manifest.result_id, spatialResultRevision:manifest.revision,
-        selectedTrackIds: tracks.map(t=>t.trackId),
-        focusedTrackId: tracks[0]?.trackId ?? null, inspectedFrameIndex: 0, followMode: "inspect_frame" as const}),
+        selectedTrackIds: priorSelection.length
+          ? focused && !priorSelection.includes(focused) ? [...priorSelection, focused] : priorSelection
+          : tracks.map(t=>t.trackId),
+        focusedTrackId: focused, inspectedFrameIndex: frame, followMode: "inspect_frame" as const}),
       hasSavedFieldFrames: false, provenance: manifest.provenance,
       ...(modes || (operation === "classify_modes" && !manifest.summary.branch_tracking) ? {classifiedModes, selectedModeId: classifiedModes[0]?.modeId ?? null,
       doublets: modes?.doublets.map(d=>({nR:d.n_r, absM:d.abs_m, modePlusId:d.mode_plus_id,
@@ -1212,7 +1282,8 @@ export class MagneticTexturesModuleStore {
     // result for the same operation when the new result has no such measurement.
     const measurementKeys: readonly [TextureMeasurementKind, string][] = [
       ["bicoherence", "bicoherence_evidence"], ["collective", "msd_analysis"],
-      ["collective", "orbit_phases"], ["branches", "branch_tracking"],
+      ["collective", "orbit_phases"], ["collective", "collective_spectrum"],
+      ["collective", "delta_m_measurement"], ["branches", "branch_tracking"],
       ["energy_polarity", "core_energy_polarity"],
     ];
     const nextMeasurements = {...this.snapshot.measurementResults};
@@ -1225,7 +1296,7 @@ export class MagneticTexturesModuleStore {
       const previous = nextMeasurements[kind];
       const summary = {...previous?.summary, [key]: measurementRecord(s[key])};
       const blocks = manifest.blocks.filter(b => {
-        if (kind === "collective") return /^(msd_|orbit_)/.test(b.block_id);
+        if (kind === "collective") return /^(msd_|orbit_|density_power$|longitudinal_power$|transverse_power$|radius_power$|delta_m_power$|delta_m_measured_components$|delta_m_local_power$)/.test(b.block_id);
         if (kind === "branches") return /^branch_/.test(b.block_id);
         if (kind === "energy_polarity") return /^core_(energy|polarity|q|counts)(_|$)/.test(b.block_id);
         return false;
@@ -1286,7 +1357,10 @@ export class MagneticTexturesModuleStore {
       const t = rows(scattering.t_amplitudes);
       const incident = n(scattering.incident_branch) ?? 0;
       const flux = scattering.power_normalized === true;
-      this.patchState({waveguideCursorIndex:0, waveguide:{ ...this.snapshot.waveguide, activeProtocol:measuredProtocol, measuredProtocol,
+      const currentTime = this.snapshot.tracks.find(t => t.trackId === this.snapshot.focusedTrackId)
+        ?.points.find(p => p.sampleIndex === this.snapshot.inspectedFrameIndex)?.timeS;
+      const cursor = currentTime == null ? 0 : nearestTextureTimeIndex(nums(s.times_s), currentTime) ?? 0;
+      this.patchState({waveguideCursorIndex:cursor, waveguide:{ ...this.snapshot.waveguide, activeProtocol:measuredProtocol, measuredProtocol,
         timeS:nums(s.times_s),
         sCurvilinearM:nums(s.s_m), uTransverseM:nums(s.u_m), edgeClearanceM:nums(s.edge_clearance_m),
         tangentialSpeedMS:nums(s.velocity_s_m_s), glsHallAngleDeg:n(s.hall_angle_deg),
@@ -1379,7 +1453,7 @@ export class MagneticTexturesModuleStore {
       });
       this.patchState({lattice:{...this.snapshot.lattice, collectiveTimeS:nums(s.times_s),
         labDriftRmsM:drift.map(row=>Math.hypot(...nums(row))), comovingResidualRmsM:residual,
-        collectiveFrequenciesHz:nums(s.frequencies_hz), collectivePower:rows(s.density_power).flatMap(nums),
+        collectiveFrequenciesHz:nums(s.frequencies_hz), collectivePower:[],
       }});
     }
   }
@@ -1467,11 +1541,21 @@ export class MagneticTexturesModuleStore {
   async exportPptxReport(
     api?: ControlRoomApi,
     uiCaptures?: readonly PptxUiCaptureAttachmentV2[],
+    comparisonResultIds?: readonly string[],
   ): Promise<TopologicalPptxExportReceiptV2> {
     const cfg = this.snapshot.reportConfig;
     this.patchReportConfig({ exporting: true, exportError: null });
+    const eligible = this.snapshot.sweepRows.some(row => row.resultId === cfg.resultId && row.comparisonEligible)
+      ? new Set(this.snapshot.sweepRows
+          .filter(row => row.comparisonEligible && row.resultId !== cfg.resultId)
+          .flatMap(row => row.resultId ? [row.resultId] : []))
+      : new Set<string>();
+    const compared = comparisonResultIds === undefined ? [...eligible] : [...comparisonResultIds];
 
     try {
+      if (new Set(compared).size !== compared.length || compared.some(id => !eligible.has(id))) {
+        throw new Error("Select distinct, comparable results from the current series.");
+      }
       if (!cfg.resultId) throw new Error("Run a source-bound analysis before exporting a report.");
       if (this.snapshot.reportResults.find(r=>r.id === cfg.resultId)?.complete === false)
         throw new Error("An incomplete result cannot be exported as a completed measurement.");
@@ -1487,9 +1571,7 @@ export class MagneticTexturesModuleStore {
       theme: cfg.theme,
       overwrite: cfg.overwrite,
       include_sections: cfg.includeSections,
-      comparison_result_ids: this.snapshot.sweepRows.some(r=>r.resultId === cfg.resultId && r.comparisonEligible)
-        ? [...new Set(this.snapshot.sweepRows.filter(r=>r.comparisonEligible && r.resultId !== cfg.resultId)
-            .flatMap(r=>r.resultId ? [r.resultId] : []))] : [],
+      comparison_result_ids: compared,
       selected_mode_ids: this.snapshot.selectedModeId &&
         this.snapshot.reportResults.find(r=>r.id === cfg.resultId)?.modeIds.includes(this.snapshot.selectedModeId)
         ? [this.snapshot.selectedModeId] : [],
@@ -1568,7 +1650,9 @@ export class MagneticTexturesModuleStore {
       ? current.filter(id => id !== track!.trackId) : [...current, track!.trackId]) : [track!.trackId];
     const focused = selected.includes(track!.trackId) ? track!.trackId : selected[0] ?? null;
     this.patchState({selectedTrackIds:selected, focusedTrackId:focused,
-      inspectedFrameIndex:point.sampleIndex, followMode:"inspect_frame"});
+      inspectedFrameIndex:point.sampleIndex, followMode:"inspect_frame",
+      ...(this.snapshot.waveguide.measuredProtocol && this.snapshot.waveguide.activeProtocol === this.snapshot.waveguide.measuredProtocol
+        ? {waveguideCursorIndex:this.waveguideIndexForFrame(focused, point.sampleIndex) ?? this.snapshot.waveguideCursorIndex} : {})});
     this.queueTrackReviewSave();
     this.publishSpatialContext(analysisContext);
   }

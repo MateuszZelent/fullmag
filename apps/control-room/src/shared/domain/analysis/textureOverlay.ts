@@ -166,6 +166,7 @@ export interface TextureOverlayModel {
   readonly interactionKey?: string | null;
   readonly support: ResolvedSupportBasis;
   readonly markers: readonly TextureMarkerModel[];
+  readonly showLabels?: boolean;
   readonly trackSegments: readonly TexturePolylineSegmentModel[];
   readonly contourSegmentsUvM: readonly IsoContourSegment[];
   readonly contourSegmentsWorld: readonly (readonly [
@@ -820,6 +821,7 @@ export function buildTextureOverlayModel(
     sourceId: spec.sourceId,
     ...(spec.interactionKey ? {interactionKey:spec.interactionKey} : {}),
     support: basis,
+    showLabels: spec.showLabels !== false,
     markers,
     trackSegments,
     contourSegmentsUvM,
@@ -831,6 +833,12 @@ export function buildTextureOverlayModel(
     hasPbcBreaks,
     hasGapBreaks,
   };
+}
+
+/** Keep the complete identity for selection and assistive technology. */
+export function compactTextureLabel(label: string): string {
+  const match = /^trk_([0-9a-f]{16,})$/i.exec(label);
+  return match ? match[1]!.slice(0, 6) : label;
 }
 
 /**
@@ -1016,7 +1024,7 @@ export function renderTextureOverlay2DToCanvas(
 
   // 5. Core markers, uncertainty circles, velocity arrows, and non-color polarity glyphs (+ / x / diamond)
   const labelIndices =
-    options.showLabels !== false
+    options.showLabels !== false && model.showLabels !== false
       ? selectNonOverlappingLabelIndices(model.markers, viewportBoundsUvM, { width, height })
       : new Set<number>();
 
@@ -1111,7 +1119,7 @@ export function renderTextureOverlay2DToCanvas(
     }
 
     if (labelIndices.has(index)) {
-      const text = marker.label;
+      const text = compactTextureLabel(marker.label);
       const textW = ctx.measureText(text).width;
       const padX = 4;
       const boxH = 14;

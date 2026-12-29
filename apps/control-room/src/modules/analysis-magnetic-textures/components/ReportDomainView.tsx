@@ -1,7 +1,7 @@
 "use client";
 
 import { useContext, useState, type CSSProperties, type JSX } from "react";
-import { CheckCircle2, Copy, Download, FileSpreadsheet, Presentation } from "lucide-react";
+import { CheckCircle2, Download, FileSpreadsheet, Presentation } from "lucide-react";
 
 import { KernelContext } from "@/kernel/KernelContext";
 import type { PptxReportSectionIdV2, PptxUiCaptureAttachmentV2 } from "@/kernel/api/apiTypes";
@@ -14,11 +14,9 @@ import {
   DialogTitle,
 } from "@/shared/ui/Dialog";
 
-import {
-  ALL_PPTX_SECTIONS,
-  buildMagneticTexturesPythonScript,
-  triggerBrowserBlobDownload,
-} from "../magneticTexturesModel";
+import { ALL_PPTX_SECTIONS } from "../magneticTexturesModel";
+import { TextureDataExportPanel } from "../report/TextureDataExportPanel";
+import { eligibleTextureReportReferences, TextureReportReferencePicker } from "../report/TextureReportReferencePicker";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
 import { computeBytesSha256Hex, downloadVerifiedTextureReport } from "../magneticTexturesReportDownload";
 export { sha256HexSync } from "../magneticTexturesReportDownload";
@@ -26,7 +24,7 @@ export { sha256HexSync } from "../magneticTexturesReportDownload";
 const SWEEP_TABLE_LABELS = {
   "--fm-magtex-label-2": '"Parameter"',
   "--fm-magtex-label-3": '"Cores"',
-  "--fm-magtex-label-4": '"Mean |v| (m/s)"',
+  "--fm-magtex-label-4": '"Window drift (m/s)"',
   "--fm-magtex-label-5": '"θ_SkH (deg)"',
   "--fm-magtex-label-6": '"f_gyro (GHz)"',
   "--fm-magtex-label-7": '"Δf doublet (MHz)"',
@@ -71,7 +69,6 @@ export function ReportDomainView(): JSX.Element {
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const sweepRows = useMagneticTexturesSelector((s) => s.sweepRows);
-  const sourceDatasetLabel = useMagneticTexturesSelector((s) => s.sourceDatasetLabel);
   const classifierConfig = useMagneticTexturesSelector((s) => s.classifierConfig);
   const reportConfig = useMagneticTexturesSelector((s) => s.reportConfig);
 
@@ -92,31 +89,10 @@ export function ReportDomainView(): JSX.Element {
   };
   const reportResults = useMagneticTexturesSelector((s) => s.reportResults);
   const provenance = useMagneticTexturesSelector((s) => s.provenance);
-  const [copiedScript, setCopiedScript] = useState(false);
-
-  const pythonScript = buildMagneticTexturesPythonScript({
-    sourceLabel: sourceDatasetLabel,
-    classifier: classifierConfig,
-    reportTheme: reportConfig.theme,
-    outputPptxFilename: reportConfig.outputFilename,
-    analysis: magneticTexturesStore.getLastAnalysis(),
-    selectedModeIds: magneticTexturesStore.getSnapshot().selectedModeId ? [magneticTexturesStore.getSnapshot().selectedModeId!] : [],
-    sections: reportConfig.includeSections,
-  });
-
-  const handleCopyPython = async () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      await navigator.clipboard.writeText(pythonScript);
-    }
-    setCopiedScript(true);
-    setTimeout(() => setCopiedScript(false), 1800);
-  };
-
-  const handleDownloadPython = () => {
-    const blob = new Blob([pythonScript], { type: "text/x-python;charset=utf-8" });
-    triggerBrowserBlobDownload(blob, "magnetic_textures_workflow.py");
-  };
-
+  const [reference, setReference] = useState<{resultId:string; referenceId:string} | null>(null);
+  const references = eligibleTextureReportReferences(sweepRows, reportConfig.resultId);
+  const referenceId = reference && reference.resultId === reportConfig.resultId &&
+    references.some(row => row.resultId === reference.referenceId) ? reference.referenceId : null;
   const toggleSection = (sectionId: PptxReportSectionIdV2) => {
     const current = reportConfig.includeSections;
     const next = current.includes(sectionId)
@@ -130,7 +106,7 @@ export function ReportDomainView(): JSX.Element {
   const handleExecuteExport = async () => {
     try {
       const captures = reportConfig.attachUiCapture ? magneticTexturesStore.getUiCaptures() : [];
-      await magneticTexturesStore.exportPptxReport(kernel?.api, captures);
+      await magneticTexturesStore.exportPptxReport(kernel?.api, captures, referenceId ? [referenceId] : []);
     } catch {
       // The store exposes the error in the export dialog.
     }
@@ -139,10 +115,13 @@ export function ReportDomainView(): JSX.Element {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-3)" }}>
       <section className="fm-magtex-card" aria-label="Presentation export and provenance summary">
-        <label>Measured result <select value={reportConfig.resultId ?? ""} onChange={e=>magneticTexturesStore.selectReportResult(e.target.value)}>
+        <label>Measured result <select value={reportConfig.resultId ?? ""} onChange={e=>{ setReference(null); magneticTexturesStore.selectReportResult(e.target.value); }}>
           <option value="" disabled>Select a result</option>
           {reportResults.map(r=><option key={r.id} value={r.id}>{r.operation} · {r.id}{r.complete ? "" : " · incomplete"}</option>)}
         </select></label>
+        <TextureReportReferencePicker rows={references} selectedId={referenceId} onChange={id => {
+          setReference(id && reportConfig.resultId ? {resultId:reportConfig.resultId,referenceId:id} : null);
+        }} />
         <div className="fm-magtex-card__header">
           <div>
             <h3 className="fm-magtex-card__title">
@@ -218,14 +197,14 @@ export function ReportDomainView(): JSX.Element {
         >
           <table className="fm-magtex-table" style={SWEEP_TABLE_LABELS}>
             <caption id="magtex-sweep-caption">
-              Cross-run topological charge survival, steady drift speed, Skyrmion Hall angle, and gyroscopic doublet splitting
+              Population centroid drift fitted over the recorded window. Steady state and mode correspondence require separate evidence.
             </caption>
             <thead>
               <tr>
                 <th scope="col">Run</th>
                 <th scope="col">Parameter</th>
                 <th scope="col">Cores</th>
-                <th scope="col">Mean |v| (m/s)</th>
+                <th scope="col">Window drift (m/s)</th>
                 <th scope="col">θ_SkH (deg)</th>
                 <th scope="col">f_G candidate (GHz)</th>
                 <th scope="col">Δf doublet (MHz)</th>
@@ -239,7 +218,7 @@ export function ReportDomainView(): JSX.Element {
                   <td className="fm-magtex-mono">
                     {row.parameterName} {row.parameterValue != null ? row.parameterValue.toExponential(2) : "—"} {row.parameterUnit}
                   </td>
-                  <td className="fm-magtex-mono">{row.coreCount}</td>
+                  <td className="fm-magtex-mono">{row.coreCount ?? "—"}</td>
                   <td className="fm-magtex-mono">
                     {row.meanSpeedMS !== null ? row.meanSpeedMS.toFixed(2) : "—"}
                   </td>
@@ -271,41 +250,7 @@ export function ReportDomainView(): JSX.Element {
         </div>
       </section>
 
-      <section
-        className="fm-magtex-card fm-magtex-region"
-        aria-label="Reproducible canonical Python script"
-      >
-        <div className="fm-magtex-card__header">
-          <div>
-            <h3 className="fm-magtex-card__title">Reproducible Python DSL &amp; Headless PPTX Script</h3>
-            <p className="fm-magtex-card__subtitle">
-              Canonical stage-first <span className="fm-magtex-mono">fm.study(world)</span> +{" "}
-              <span className="fm-magtex-mono">fm.analysis.export_topological_excitation_pptx</span>{" "}
-              workflow (runs identically in CLI/Jupyter without browser capture).
-            </p>
-          </div>
-          <div style={{ display: "flex", gap: "var(--fm-space-1-5)" }}>
-            <button
-              type="button"
-              className="fm-magtex-btn"
-              data-testid="magtex-copy-python-btn"
-              onClick={() => {
-                void handleCopyPython();
-              }}
-            >
-              <Copy size={12} />
-              {copiedScript ? "Copied!" : "Copy Python"}
-            </button>
-            <button type="button" className="fm-magtex-btn" onClick={handleDownloadPython}>
-              <Download size={12} />
-              Download .py
-            </button>
-          </div>
-        </div>
-        <pre className="fm-magtex-code" data-testid="magtex-python-script-preview">
-          <code>{pythonScript}</code>
-        </pre>
-      </section>
+      <TextureDataExportPanel />
 
       <Dialog
         open={reportConfig.dialogOpen}

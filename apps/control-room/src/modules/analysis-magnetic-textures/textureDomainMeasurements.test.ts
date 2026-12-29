@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   bicoherenceEvidenceParameters, branchMeasurementParameters, collectiveMeasurementParameters,
-  coreEnergyMeasurementParameters, measurementNumber,
+  coreEnergyMeasurementParameters, deltaMMeasurementParameters, measurementNumber, parseTextureWavevectors,
 } from "./textureDomainMeasurements";
 
 describe("source-bound texture measurement controls", () => {
@@ -48,5 +48,39 @@ describe("source-bound texture measurement controls", () => {
     expect(() => branchMeasurementParameters("sweep", NaN)).toThrow("exchange");
     expect(measurementNumber(null)).toBe("Unavailable");
     expect(measurementNumber(0)).toBe("0");
+  });
+});
+
+
+describe("explicit texture wave vectors", () => {
+  it("passes SI wave vectors to the collective analysis", () => {
+    expect(parseTextureWavevectors("")).toEqual([]);
+    expect(parseTextureWavevectors("[[1e7,0],[0,-2e7]]")).toEqual([[1e7,0],[0,-2e7]]);
+    expect(collectiveMeasurementParameters("drift", 0.25, "", "", "[[1e7,0]]"))
+      .toEqual({msd_analysis:{dimension:2, max_lag_fraction:0.25, removal_method:"drift"}, k_vectors_rad_m:[[1e7,0]]});
+    expect(() => parseTextureWavevectors("[[1,2,3]]")).toThrow("pairs");
+    expect(() => parseTextureWavevectors('[[1,"2"]]')).toThrow("pairs");
+    expect(() => collectiveMeasurementParameters("drift", 0.75, "", "")).toThrow("lag");
+  });
+});
+
+
+describe("measured magnetization and crystal evidence", () => {
+  it("requires a declared baseline and a bounded region", () => {
+    const roi = {baseline:"first_frame", region:{kind:"roi", bounds_uv_m:[0,1e-8,0,1e-8]}};
+    expect(deltaMMeasurementParameters(JSON.stringify(roi))).toEqual({delta_m_measurement:roi});
+    const ref = {...roi, baseline:"reference"};
+    expect(() => deltaMMeasurementParameters(JSON.stringify(ref))).toThrow("reference");
+    expect(deltaMMeasurementParameters(JSON.stringify(ref), {kind:"saved_run", id:"r1"}))
+      .toEqual({delta_m_measurement:ref, reference_source:{kind:"saved_run", run_id:"r1", stage_id:null, dataset_id:null}});
+    expect(() => deltaMMeasurementParameters('{"baseline":"first_frame","region":{"kind":"cores","track_ids":["a"],"radius_m":0}}'))
+      .toThrow("radius");
+    expect(() => deltaMMeasurementParameters('{"baseline":"first_frame","region":{"kind":"roi","bounds_uv_m":[1,0,0,1]}}'))
+      .toThrow("ROI");
+  });
+  it("requires k vectors for a primitive lattice declaration", () => {
+    expect(collectiveMeasurementParameters("drift", .25, "", "", "[[1e7,0]]", "[[4e-8,0]]"))
+      .toMatchObject({crystal_primitive_vectors_m:[[4e-8,0]]});
+    expect(() => collectiveMeasurementParameters("drift", .25, "", "", "", "[[4e-8,0]]")).toThrow("requires");
   });
 });

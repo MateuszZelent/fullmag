@@ -4,10 +4,11 @@ import type {
   PptxReportSectionIdV2,
   TextureEventWireV2,
   TextureExecutionProvenanceV2,
+  TextureSupportWireV2,
 } from "@/kernel/api/apiTypes";
 import { minMaxFinite, type ResolvedChartThemePalette } from "@/shared/charts/ScientificEChart";
 import type { SkyrmionReport } from "@/shared/domain/analysis/skyrmionReport";
-import type { TextureOverlaySpec, TextureSupportTransform } from "@/shared/domain/analysis/textureOverlay";
+import { compactTextureLabel, type TextureOverlaySpec, type TextureSupportTransform } from "@/shared/domain/analysis/textureOverlay";
 import {
   adaptSkyrmionReportToTextureTracks,
   type ClassifiedTopologicalMode,
@@ -400,8 +401,11 @@ export function buildCoreTracksChartOption(
     animation: false,
     backgroundColor: "transparent",
     legend: {
+      type: "scroll",
       top: 0,
+      formatter: (name: string) => name.replace(/^trk_[0-9a-f]{16,}(?= · |$)/i, compactTextureLabel),
       textStyle: { color: palette.textSecondary, fontSize: 11 },
+      pageTextStyle: { color: palette.textSecondary },
     },
     tooltip: {
       trigger: "item",
@@ -835,7 +839,7 @@ export function buildCircularDichroismAndFrcChartOption(
 }
 
 /** Exports multi-track trajectories as canonical SI-unit CSV with explicit header units. */
-export function exportTracksToCsv(tracks: readonly MagneticTextureTrackSeries[]): string {
+export function exportTracksToCsv(tracks: readonly MagneticTextureTrackSeries[], support?: TextureSupportWireV2 | null): string {
   const header = [
     "track_id",
     "segment_id",
@@ -852,19 +856,23 @@ export function exportTracksToCsv(tracks: readonly MagneticTextureTrackSeries[])
     "radius_m",
     "energy_J",
     "quality_code",
+    ...(support !== undefined ? ["support_json"] : []),
   ].join(",");
 
   const rows: string[] = [header];
-  const cell = (v: number | string | null | undefined) =>
-    v === null || v === undefined ? "" : String(v);
+  const cell = (v: number | string | null | undefined) => {
+    if (v === null || v === undefined) return "";
+    const text = String(v);
+    return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  };
 
   for (const track of tracks) {
     for (const pt of track.points) {
       rows.push(
         [
-          track.trackId,
-          pt.segmentId,
-          pt.frameId,
+          cell(track.trackId),
+          cell(pt.segmentId),
+          cell(pt.frameId),
           cell(pt.timeS),
           cell(pt.xM),
           cell(pt.yM),
@@ -876,7 +884,8 @@ export function exportTracksToCsv(tracks: readonly MagneticTextureTrackSeries[])
           cell(pt.polarity),
           cell(pt.radiusM),
           cell(pt.energyJ),
-          pt.qualityCode,
+          cell(pt.qualityCode),
+          ...(support !== undefined ? [cell(support ? JSON.stringify(support) : null)] : []),
         ].join(","),
       );
     }
@@ -891,11 +900,19 @@ export function exportTexturesDatasetToJson(input: {
   readonly tracks: readonly MagneticTextureTrackSeries[];
   readonly events: readonly TextureEventWireV2[];
   readonly provenance: TextureExecutionProvenanceV2;
+  readonly resultId?: string | null;
+  readonly selectedTrackIds?: readonly string[];
+  readonly spatialSupport?: TextureSupportWireV2 | null;
+  readonly ownerSourceId?: string | null;
 }): string {
   return JSON.stringify(
     {
       schema: "fullmag.magnetic_textures.v1",
       source: input.sourceLabel,
+      ...(input.resultId !== undefined ? {result_id: input.resultId} : {}),
+      ...(input.spatialSupport !== undefined ? {spatial_support: input.spatialSupport} : {}),
+      ...(input.ownerSourceId !== undefined ? {owner_source_id: input.ownerSourceId} : {}),
+      ...(input.selectedTrackIds !== undefined ? {selected_track_ids: input.selectedTrackIds, invariants_scope:"source_result"} : {}),
       provenance: input.provenance,
       invariants: input.invariants,
       tracks: input.tracks,
@@ -914,13 +931,16 @@ export function buildMagneticTexturesPythonScript(input: {
   readonly outputPptxFilename: string;
   readonly analysis?: {
     readonly operation: string;
+    readonly phasorConvention?: "exp_plus_i_omega_t" | "exp_minus_i_omega_t";
     readonly parameters: Readonly<Record<string, unknown>>;
-    readonly source: { readonly kind: string; readonly path?: string | null; readonly stage_id?: string | null; readonly dataset_id?: string | null };
+    readonly source: { readonly kind: string; readonly path?: string | null; readonly stage_id?: string | null; readonly dataset_id?: string | null; readonly identity?: unknown };
     readonly referenceSource?: { readonly kind:string; readonly path?:string | null; readonly stage_id?:string | null; readonly dataset_id?:string | null } | null;
     readonly objectId: string | null;
     readonly support: Readonly<Record<string, unknown>> | null;
   } | null;
   readonly selectedModeIds?: readonly string[];
+  readonly selectedTrackIds?: readonly string[];
+  readonly plotKind?: "trajectory" | "charge" | "radius" | "speed";
   readonly sections?: readonly PptxReportSectionIdV2[];
 }): string {
   const analysis = input.analysis;
@@ -933,31 +953,153 @@ export function buildMagneticTexturesPythonScript(input: {
     stage_id: source?.stage_id ?? null, dataset_id: source?.dataset_id ?? null,
     object_id: analysis?.objectId ?? null, support: analysis?.support ?? null,
     reference_stage_id:reference?.stage_id ?? null, reference_dataset_id:reference?.dataset_id ?? null,
-    phasor_convention: input.classifier.phasorConvention === "exp_minus_i_omega_t" ? "exp_minus_i_omega_t" : "exp_plus_i_omega_t",
+    phasor_convention: analysis?.phasorConvention ?? (input.classifier.phasorConvention === "exp_minus_i_omega_t" ? "exp_minus_i_omega_t" : "exp_plus_i_omega_t"),
   };
   const literal = (value: unknown) => "json.loads(" + JSON.stringify(JSON.stringify(value)) + ")";
   return [
     "# Reproduce the selected Fullmag magnetic-texture analysis from its original data.",
     "import argparse",
+    "import csv",
     "import json",
+    "import math",
     "from pathlib import Path",
     "from fullmag.analysis.textures.worker import execute_texture_analysis_job",
     "from fullmag.analysis.textures.report_job import export_texture_report",
     "",
     "parser = argparse.ArgumentParser(description='Reproduce a measured magnetic-texture result')",
     "parser.add_argument('--source', " + (path ? "default=" + literal(path) : "required=True") + ", help='Original trajectory or simulation folder')",
-    "parser.add_argument('--reference-source', default=" + literal(referencePath) + ", help='Original reference trajectory')",
+    "parser.add_argument('--reference-source', " + (reference && !referencePath ? "required=True" : "default=" + literal(referencePath)) + ", help='Original reference trajectory')",
     "parser.add_argument('--output-json', help='Optional path for the measured result')",
+    "parser.add_argument('--output-csv', help='Optional path for SI trajectory samples')",
+    "parser.add_argument('--maps-zarr', help='Optional output Zarr directory for numerical blocks')",
+    "parser.add_argument('--block', action='append', default=[], help='Block ID to export; repeat to select multiple blocks')",
+    "parser.add_argument('--plot', help='Optional .png or .svg plot path (requires matplotlib)')",
+    "parser.add_argument('--plot-kind', choices=['trajectory', 'charge', 'radius', 'speed'], default=" + literal(input.plotKind ?? "trajectory") + ")",
     "parser.add_argument('--pptx', nargs='?', const=" + literal(input.outputPptxFilename) + ", help='Export a verified report')",
     "parser.add_argument('--overwrite', action='store_true')",
     "args = parser.parse_args()",
+    "source_label = " + literal(input.sourceLabel),
     "request = " + literal(payload),
-    "request['source_path'] = args.source",
+    ...(source?.kind === "study_result" ? [
+      "# Supply the original exported Study snapshot, not an arbitrary trajectory.",
+      "snapshot = json.loads(Path(args.source).read_text(encoding='utf-8'))",
+      "if snapshot.get('study_result_identity') != " + literal(source.identity) + ":",
+      "    raise ValueError('Study result identity differs from the selected artifact')",
+      "request['inline_payload'] = snapshot",
+      "request['stage_id'] = snapshot['study_result_identity']['step_id']",
+    ] : ["request['source_path'] = args.source"]),
     "request['reference_path'] = args.reference_source",
     "result = execute_texture_analysis_job(request)",
+    ...(input.selectedTrackIds !== undefined ? [
+      "selected_track_ids = set(" + literal(input.selectedTrackIds) + ")",
+      "available_track_ids = {row['track_id'] for row in result.get('tracks', [])}",
+      "if not selected_track_ids <= available_track_ids:",
+      "    raise ValueError('Selected track IDs are absent from this reproduced result')",
+      "result = dict(result)",
+      "result['tracks'] = [row for row in result.get('tracks', []) if row['track_id'] in selected_track_ids]",
+      "result['samples'] = [row for row in result.get('samples', []) if row['track_id'] in selected_track_ids]",
+      "result['events'] = [row for row in result.get('events', []) if selected_track_ids.intersection(",
+      "    (row.get('before_ids') or []) + (row.get('after_ids') or []))]",
+      "result['export_selection'] = {'track_ids': sorted(selected_track_ids), 'summary_scope': 'full_result'}",
+    ] : []),
     "if args.output_json:",
     "    with Path(args.output_json).open('w' if args.overwrite else 'x', encoding='utf-8') as output:",
     "        json.dump(result, output, indent=2, allow_nan=False)",
+    "if args.output_csv:",
+    "    columns = ['track_id', 'segment_id', 'frame_id', 'time_s', 'x_m', 'y_m', 'unwrapped_x_m', 'unwrapped_y_m', 'vx_m_s', 'vy_m_s', 'q_local', 'polarity', 'radius_m', 'energy_J', 'quality_code']",
+    "    with Path(args.output_csv).open('w' if args.overwrite else 'x', newline='', encoding='utf-8') as output:",
+    "        writer = csv.writer(output)",
+    "        writer.writerow(columns)",
+    "        for row in result.get('samples', []):",
+    "            wrapped, unwrapped, velocity = row.get('wrapped_m') or [], row.get('unwrapped_m') or [], row.get('velocity_m_s') or []",
+    "            at = lambda values, index: values[index] if len(values) > index else None",
+    "            writer.writerow([row.get('track_id'), row.get('segment_id'), row.get('frame_id'), row.get('source_time_s'),",
+    "                             at(wrapped, 0), at(wrapped, 1), at(unwrapped, 0), at(unwrapped, 1),",
+    "                             at(velocity, 0), at(velocity, 1), row.get('q_local'), row.get('polarity'),",
+    "                             row.get('radius_m'), None, row.get('quality_code')])",
+    "if args.block and not args.maps_zarr:",
+    "    raise ValueError('--block requires --maps-zarr')",
+    "if args.maps_zarr:",
+    "    import numpy as np",
+    "    import zarr",
+    "    blocks = result.get('raw_blocks', [])",
+    "    wanted = set(args.block)",
+    "    available = {block['block_id'] for block in blocks}",
+    "    if not blocks or not wanted <= available:",
+    "        raise ValueError('Requested numerical blocks are unavailable')",
+    "    blocks = [block for block in blocks if not wanted or block['block_id'] in wanted]",
+    "    arrays = []",
+    "    for block in blocks:",
+    "        values = np.asarray(block['values'], dtype='<f8')",
+    "        shape = tuple(block['shape'])",
+    "        if not shape or math.prod(shape) != values.size:",
+    "            raise ValueError('Invalid block dimensions: ' + block['block_id'])",
+    "        arrays.append((block, values.reshape(shape)))",
+    "    target = Path(args.maps_zarr)",
+    "    if target.is_symlink():",
+    "        raise ValueError('Zarr output must not be a symbolic link')",
+    "    if target.exists():",
+    "        if not args.overwrite or not target.is_dir():",
+    "            raise FileExistsError(target)",
+    "        previous = zarr.open_group(str(target), mode='r')",
+    "        if previous.attrs.get('schema') != 'fullmag.magnetic_textures.zarr.v1':",
+    "            raise ValueError('Refusing to overwrite an unrelated Zarr store')",
+    "    group = zarr.open_group(str(target), mode='w' if args.overwrite else 'w-')",
+    "    group.attrs.update({'schema':'fullmag.magnetic_textures.zarr.v1', 'analysis_id':result.get('analysis_id'),",
+    "                        'scope':'full_result_blocks', 'missing_values':'NaN', 'source_label':source_label,",
+    "                        'request':request})",
+    "    for index, (block, values) in enumerate(arrays):",
+    "        array = group.create_dataset('block_%04d' % index, shape=values.shape, dtype=values.dtype, data=values)",
+    "        array.attrs.update({'block_id':block['block_id'], 'kind':block['kind'], 'units':block['units']})",
+    "if args.plot:",
+    "    plot_path = Path(args.plot)",
+    "    if plot_path.suffix.lower() not in ('.png', '.svg'):",
+    "        raise ValueError('Plot must have a .png or .svg extension')",
+    "    import matplotlib",
+    "    matplotlib.use('Agg')",
+    "    import matplotlib.pyplot as plt",
+    "    plt.style.use('dark_background' if " + literal(input.reportTheme) + " == 'presentation_dark' else 'default')",
+    "    fig, ax = plt.subplots(figsize=(9, 5.6), constrained_layout=True)",
+    "    samples = result.get('samples', [])",
+    "    colors = plt.rcParams['axes.prop_cycle'].by_key()['color']",
+    "    for index, track_id in enumerate(dict.fromkeys(row['track_id'] for row in samples)):",
+    "        rows = [row for row in samples if row['track_id'] == track_id]",
+    "        x, y, segment = [], [], None",
+    "        def flush():",
+    "            if x:",
+    "                ax.plot(x, y, color=colors[index % len(colors)], marker='.' if len(x) == 1 else None,",
+    "                        label=track_id if track_id not in ax.get_legend_handles_labels()[1] else '_nolegend_')",
+    "                x.clear(); y.clear()",
+    "        for row in rows:",
+    "            position, velocity = row.get('unwrapped_m') or [], row.get('velocity_m_s') or []",
+    "            if args.plot_kind == 'trajectory':",
+    "                pair = [position[0] * 1e9, position[1] * 1e9] if len(position) >= 2 else None",
+    "            else:",
+    "                time = row.get('source_time_s')",
+    "                value = row.get('q_local') if args.plot_kind == 'charge' else (",
+    "                    row.get('radius_m') * 1e9 if args.plot_kind == 'radius' and row.get('radius_m') is not None else (",
+    "                    math.hypot(velocity[0], velocity[1]) if args.plot_kind == 'speed' and len(velocity) >= 2 else None))",
+    "                pair = [time * 1e12, value] if time is not None and value is not None else None",
+    "            if not pair or not all(math.isfinite(v) for v in pair):",
+    "                flush(); segment = None; continue",
+    "            if segment != row.get('segment_id'):",
+    "                flush(); segment = row.get('segment_id')",
+    "            x.append(pair[0]); y.append(pair[1])",
+    "        flush()",
+    "    if not ax.lines:",
+    "        raise ValueError('No finite measurements are available for this plot')",
+    "    ax.set_xlabel('u (nm)' if args.plot_kind == 'trajectory' else 'Time (ps)')",
+    "    ax.set_ylabel({'trajectory':'v (nm)', 'charge':'Q (1)', 'radius':'Radius (nm)', 'speed':'Speed (m/s)'}[args.plot_kind])",
+    "    if args.plot_kind == 'trajectory':",
+    "        ax.set_aspect('equal', adjustable='datalim')",
+    "    ax.grid(True, alpha=0.25)",
+    "    if len(ax.lines) <= 5:",
+    "        ax.legend()",
+    "    try:",
+    "        with plot_path.open('wb' if args.overwrite else 'xb') as output:",
+    "            fig.savefig(output, format=plot_path.suffix.lower()[1:])",
+    "    finally:",
+    "        plt.close(fig)",
     "if args.pptx:",
     "    if not result.get('is_complete', False):",
     "        raise ValueError('An incomplete result cannot be exported as a completed report')",
