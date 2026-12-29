@@ -384,7 +384,7 @@ pub(crate) enum FieldScheduleClock {
     Solver,
     Mechanics(f64),
     // Keep the absolute stage origin across pauses. Interactive times are relative to the segment.
-    Fem { origin: f64, offset: f64 },
+    Fem { origin: f64, offset: f64, end: f64 },
 }
 
 impl FieldScheduleClock {
@@ -410,14 +410,14 @@ impl FieldScheduleClock {
         Self::for_mechanics(plan.elastodynamics.is_some() || plan.mel_uniform_strain.is_some())
     }
 
-    pub(crate) fn for_fem(plan: &fullmag_ir::FemPlanIR) -> Self {
+    pub(crate) fn for_fem(plan: &fullmag_ir::FemPlanIR, end: f64) -> Self {
         let origin = plan.time_stage.start_time_s;
         if plan.relaxation.is_some() {
             Self::Solver
         } else if plan.mechanics.is_some() || plan.magnetoelastic.is_some() {
             Self::Mechanics(origin)
         } else if plan.time_stage.study_kind == fullmag_ir::StudyKindIR::TimeEvolution {
-            Self::Fem { origin, offset: 0.0 }
+            Self::Fem { origin, offset: 0.0, end }
         } else {
             Self::Solver
         }
@@ -454,7 +454,7 @@ impl FieldScheduleClock {
         let origin = match self {
             Self::Solver => return deadline_after(cursor, period, through),
             Self::Mechanics(origin) => origin,
-            Self::Fem { origin, offset } => origin - offset,
+            Self::Fem { origin, offset, .. } => origin - offset,
         };
         if period <= 0.0 {
             return f64::INFINITY;
@@ -463,9 +463,18 @@ impl FieldScheduleClock {
         // Division can round across an integral quotient in either direction.
         // Each candidate is relative to the original grid, even after coalescing.
         for n in [intervals, intervals + 1.0, intervals + 2.0] {
-            let at = if let Self::Fem { origin, offset } = self {
+            let at = if let Self::Fem { origin, offset, end } = self {
                 // Match the separate multiply and add in the FEM event schedule.
-                (origin + n * period) - offset
+                let tick = origin + n * period;
+                // Group the terminal tick first to avoid applying the tolerance twice.
+                let target = if tick > origin && tick < end
+                    && crate::time_events::same_physical_time(tick, end)
+                {
+                    end
+                } else {
+                    tick
+                };
+                target - offset
             } else {
                 n.mul_add(period, origin)
             };
@@ -572,7 +581,7 @@ mod tests {
         let start = 40e-12;
         for offset in [0.0, start] {
             let origin = start - offset;
-            let clock = FieldScheduleClock::Fem { origin: start, offset };
+            let clock = FieldScheduleClock::Fem { origin: start, offset, end: start + 1000.0 * period };
             let mut field = OutputSchedule {
                 name: "m".into(),
                 every_seconds: period,
@@ -589,7 +598,7 @@ mod tests {
                 clock.advance_outputs(std::slice::from_mut(&mut field), tick - offset);
             }
         }
-        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0 };
+        let clock = FieldScheduleClock::Fem { origin: 0.0, offset: 0.0, end: 2e-9 };
         let mut next = 0.0;
         for i in 0..100 {
             assert!(clock.advance_autosave_if_due(&mut next, 20e-12, i as f64 * 20e-12));

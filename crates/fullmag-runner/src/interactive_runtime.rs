@@ -100,9 +100,9 @@ fn native_interactive_fem_dt(
 }
 
 #[cfg(feature = "fem-gpu")]
-fn interactive_fem_event_bounds(plan: &FemPlanIR) -> Option<(f64, f64)> {
+fn interactive_fem_event_bounds(plan: &FemPlanIR, clock: FieldScheduleClock) -> Option<(f64, f64)> {
     let policy = plan.adaptive_timestep.as_ref()?;
-    if !matches!(FieldScheduleClock::for_fem(plan), FieldScheduleClock::Fem { .. }) {
+    if !matches!(clock, FieldScheduleClock::Fem { .. }) {
         return None;
     }
     Some((policy.dt_min, policy.dt_max?))
@@ -647,7 +647,11 @@ mod tests {
         pause.arm().unwrap();
         fields[0].next_time = 0.0;
         pause.restore_output_schedules(&mut Vec::new(), &mut fields).unwrap();
-        let clock = FieldScheduleClock::Fem { origin: pause.stage_origin(segment), offset: 0.0 };
+        let clock = FieldScheduleClock::Fem {
+            origin: pause.stage_origin(segment),
+            offset: 0.0,
+            end: start + 3000.0 * period,
+        };
         assert_eq!(fields[0].next_time, tick);
         assert!(!clock.output_due(&fields[0], early));
         assert!(clock.output_due(&fields[0], due));
@@ -6870,13 +6874,14 @@ impl GpuInteractiveFemPreviewRuntime {
             stage_end_s,
         );
         let time_events = physical_events.as_slice();
-        let stage_end_s = if matches!(FieldScheduleClock::for_fem(plan), FieldScheduleClock::Fem { .. }) {
+        let output_clock = FieldScheduleClock::for_fem(plan, stage_end_s);
+        let stage_end_s = if matches!(output_clock, FieldScheduleClock::Fem { .. }) {
             crate::time_events::native_fem_event_end(base_time, stage_end_s, &physical_events)
         } else {
             stage_end_s
         };
         let resume_bounds = crate::time_events::native_fem_output_resume_bounds(plan);
-        let event_bounds = interactive_fem_event_bounds(plan);
+        let event_bounds = interactive_fem_event_bounds(plan, output_clock);
         let terminal_rk45_s = (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45))
             .then_some(stage_end_s);
         reject_non_llg_interactive_relaxation(
@@ -7180,14 +7185,14 @@ impl GpuInteractiveFemPreviewRuntime {
             self.backend.snapshot_step_stats(self.node_count)?;
         }
         let output_origin = self.paused_timestep.stage_origin(base_time);
-        let output_clock = match FieldScheduleClock::for_fem(plan) {
+        let output_clock = match FieldScheduleClock::for_fem(plan, stage_end_s) {
             FieldScheduleClock::Fem { .. } => {
                 // Subtracting and adding the segment start can move an accepted time by one ULP.
                 artifacts.start_field_schedule(
                     0.0,
-                    FieldScheduleClock::Fem { origin: output_origin, offset: base_time },
+                    FieldScheduleClock::Fem { origin: output_origin, offset: base_time, end: stage_end_s },
                 )?;
-                FieldScheduleClock::Fem { origin: output_origin, offset: 0.0 }
+                FieldScheduleClock::Fem { origin: output_origin, offset: 0.0, end: stage_end_s }
             }
             _ => FieldScheduleClock::Solver,
         };
@@ -7244,7 +7249,7 @@ impl GpuInteractiveFemPreviewRuntime {
             stage_end_s
         };
         let resume_bounds = crate::time_events::native_fem_output_resume_bounds(plan);
-        let event_bounds = interactive_fem_event_bounds(plan);
+        let event_bounds = interactive_fem_event_bounds(plan, output_clock);
         let terminal_rk45_s = (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45))
             .then_some(stage_end_s);
         reject_non_llg_interactive_relaxation(

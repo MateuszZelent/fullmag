@@ -5168,7 +5168,7 @@ mod tests {
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Solver)),
             (FieldArtifactStorage::Json, Some(FieldScheduleClock::Mechanics(origin))),
             (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Mechanics(origin))),
-            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Fem { origin, offset: 0.0 })),
+            (FieldArtifactStorage::Zarr, Some(FieldScheduleClock::Fem { origin, offset: 0.0, end: origin + 2.0 * period })),
         ] {
             let due = if matches!(absolute_clock, Some(FieldScheduleClock::Mechanics(_) | FieldScheduleClock::Fem { .. })) {
                 period

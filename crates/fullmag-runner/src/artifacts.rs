@@ -3440,7 +3440,8 @@ fn write_artifacts_with_modal_identity_and_thermal_state(
     let table_clock = streamed.and_then(|summary| summary.fem_output_clock).unwrap_or_else(|| {
         match &plan.backend_plan {
             BackendPlanIR::Fem(fem) if fem.mechanics.is_none() && fem.magnetoelastic.is_none() => {
-                crate::schedules::FieldScheduleClock::for_fem(fem)
+                let end = executed.result.steps.last().map_or(fem.time_stage.start_time_s, |s| s.time);
+                crate::schedules::FieldScheduleClock::for_fem(fem, end)
             }
             _ => crate::schedules::FieldScheduleClock::Solver,
         }

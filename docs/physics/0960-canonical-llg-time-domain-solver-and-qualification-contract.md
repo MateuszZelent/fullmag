@@ -328,6 +328,14 @@ ends two ULPs before this target is due for both outputs. Group earlier
 ticks against this target so that successive comparisons do not extend
 the tolerance. Stage boundaries and drive edges still take priority.
 
+When a sample tick rounds to one or two ULPs before the end, use the
+end as the deadline for both the table and the field. Apply the two-ULP
+test once to this deadline. For example, seven periods of 10 ps round
+to one ULP before 70 ps. A step three ULPs before 70 ps is too early.
+Save the initial state and seven samples. Keep every solver step,
+including the short final step. A separate tick three ULPs before the
+end must still produce its own sample.
+
 For fixed FEM steps, use the most recent physical event as the time origin.
 Count the full nominal steps from that origin to the current accepted time.
 If the reconstructed time agrees within two units in the last place (ULPs),
@@ -1106,6 +1114,7 @@ increment, while each relaxation must independently hold a strict certificate.
 | Repository path | Symbol | Responsibility |
 |---|---|---|
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_fixed_event_dt` | Recover the fixed FEM grid and clip each interval to the next event. |
+| `crates/fullmag-runner/src/schedules.rs` | `next_deadline` | Align a rounded FEM output deadline with the end of the stage. |
 | `crates/fullmag-runner/src/time_events.rs` | `coalesce_native_fem_events` | Prefer the drive edge when an output tick rounds to a nearby time. |
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_event_end` | Stop at the in-stage edge when only rounding separates it from the end. |
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_physical_event_dt_with_terminal` | Keep adaptive intervals within bounds at a sample, drive edge or stage end. |

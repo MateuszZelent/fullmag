@@ -282,6 +282,12 @@
       "responsibility": "Reconstruct the physical time grid for fixed FEM steps."
     },
     {
+      "id": "fem-terminal-sample",
+      "path": "crates/fullmag-runner/src/schedules.rs",
+      "symbol": "next_deadline",
+      "responsibility": "Use the same rounded stage end for table and field deadlines."
+    },
+    {
       "id": "fem-drive-time",
       "path": "crates/fullmag-runner/src/time_events.rs",
       "symbol": "coalesce_native_fem_events",
@@ -407,6 +413,11 @@
       "path": "crates/fullmag-runner/src/time_events.rs",
       "symbol": "fixed_fem_clock_hits_output_ticks_without_roundoff_steps",
       "scope": "Fixed FEM steps at zero and nonzero stage origins."
+    },
+    {
+      "path": "crates/fullmag-runner/src/table_autosave.rs",
+      "symbol": "fem_terminal_tick_uses_the_stage_end_once",
+      "scope": "Keep one table row and field at 70 ps. Preserve a distinct tick three ULPs earlier."
     },
     {
       "path": "crates/fullmag-runner/src/time_events.rs",

@@ -550,7 +550,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
     mut thermal_spectrum: Option<&mut crate::spin_wave_sampling::ThermalSpectrumCapture>,
     require_gpu_step_receipt: bool,
 ) -> Result<LlgOverdampedExecution, RunError> {
-    let output_clock = FieldScheduleClock::for_fem(plan);
+    let output_clock = FieldScheduleClock::for_fem(plan, until_seconds);
     let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
     let mut current_time = plan.time_stage.start_time_s;
     let recovery = artifacts.solver_recovery();
