@@ -23,6 +23,7 @@ import numpy as np
 
 JOBS = "/analysis/textures/jobs"
 RESULTS = "/analysis/textures/results/"
+DRIVE_FREQUENCY_HZ = 18e9
 PAIRS = {
     "w1_vs_w0": ("w1", "w0", "W1", "W0", False),
     "w3_vs_w1_trap": ("w3", "w1_trap", "W3", "W1_trap", True),
@@ -273,7 +274,7 @@ def direction_measurement(times, positions, signals, reverse=False, floor=1e-10)
         x, a = x[::-1], a[:, ::-1]
     records = []
     # Restrict to less than half the authored 18 GHz period to limit cycle aliases.
-    max_lag = min(len(t) // 4, int(0.49 / (18e9 * dt)))
+    max_lag = min(len(t) // 4, int(0.49 / (DRIVE_FREQUENCY_HZ * dt)))
     for i in range(len(x) - 1):
         p, q = a[:, i] - np.mean(a[:, i]), a[:, i + 1] - np.mean(a[:, i + 1])
         candidates = []
@@ -293,8 +294,28 @@ def direction_measurement(times, positions, signals, reverse=False, floor=1e-10)
     spectrum = np.abs(np.fft.rfft(a - np.mean(a, axis=0), axis=0))
     power = np.sum(spectrum**2, axis=1)
     peak = float(np.fft.rfftfreq(len(t), dt)[int(np.argmax(power[1:]) + 1)]) if np.max(power[1:]) > 0 else None
+    # Parseval-normalized power at the drive band, evaluated independently at
+    # every probe. Slow relaxation and broadband noise can also have positive
+    # correlation lags, so lag alone cannot qualify the authored excitation.
+    frequencies = np.fft.rfftfreq(len(t), dt)
+    resolution = 1 / (len(t) * dt)
+    weights = np.full(len(frequencies), 2.0)
+    weights[0] = 1.0
+    if len(t) % 2 == 0:
+        weights[-1] = 1.0
+    probe_power = spectrum**2 * weights[:, None] / len(t)**2
+    band = (frequencies > 0) & (np.abs(frequencies - DRIVE_FREQUENCY_HZ) <= resolution)
+    band_rms = np.sqrt(np.sum(probe_power[band], axis=0))
+    total_power = np.sum(probe_power[1:], axis=0)
+    fraction = np.divide(band_rms**2, total_power, out=np.zeros_like(total_power), where=total_power > 0)
+    cycles = float((t[-1] - t[0]) * DRIVE_FREQUENCY_HZ)
+    band_verified = bool(DRIVE_FREQUENCY_HZ < 0.5 / dt and cycles >= 4
+                         and np.all(band_rms > floor) and np.all(fraction >= 0.5))
     return {"probe_rms": [rms(a[:, i]) for i in range(a.shape[1])],
-            "dominant_frequency_hz": peak, "frequency_resolution_hz": 1 / (len(t) * dt),
+            "dominant_frequency_hz": peak, "frequency_resolution_hz": resolution,
+            "drive_frequency_hz": DRIVE_FREQUENCY_HZ, "recorded_drive_cycles": cycles,
+            "drive_band_rms": band_rms.tolist(), "drive_band_power_fraction": fraction.tolist(),
+            "drive_band_verified": band_verified,
             "pairs": records, "consistent_positive_delays": bool(records and all(r["positive_delay"] for r in records))}
 
 
@@ -462,8 +483,10 @@ def main():
     m = evidence["measurements"]
     gates = {
         "api_and_host_sources_match": not evidence["errors"],
-        "incident_delays_consistent": bool(m and m["incident_w1_minus_w0"]["consistent_positive_delays"]),
-        "reverse_delays_consistent": bool(m and m["reverse_w5_minus_w2"]["consistent_positive_delays"]),
+        "incident_delays_consistent": bool(m and m["incident_w1_minus_w0"]["consistent_positive_delays"]
+                                           and m["incident_w1_minus_w0"]["drive_band_verified"]),
+        "reverse_delays_consistent": bool(m and m["reverse_w5_minus_w2"]["consistent_positive_delays"]
+                                          and m["reverse_w5_minus_w2"]["drive_band_verified"]),
         "nonzero_net_motion_both_directions": bool(m and m["nonzero_net_motion_in_both_directions"]),
         "factorial_residual_above_floor": bool(m and m["factorial_wavefield_residual_above_floor"]),
         "model_result_links_verified": all(v["model_result_link_verified"] for v in models.values()),

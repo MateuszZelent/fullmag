@@ -162,6 +162,25 @@ class WaveguideQualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "times_s differs"):
             verify.measured_protocol(sections, summaries, 1e-10)
 
+    def test_delay_without_authored_drive_band_does_not_qualify(self):
+        t = np.arange(201) * 2e-12
+        x = np.array([250, 280, 310]) * 1e-9
+        def delayed(f):
+            return np.column_stack([1e-8 * np.sin(2*np.pi*f*(t-i*8e-12)) for i in range(3)])
+        wrong = verify.direction_measurement(t, x, delayed(1e9))
+        self.assertTrue(wrong["consistent_positive_delays"])
+        self.assertFalse(wrong["drive_band_verified"])
+        right = verify.direction_measurement(t, x, delayed(18e9))
+        self.assertTrue(right["drive_band_verified"])
+        backwards = verify.direction_measurement(t, x, delayed(18e9)[:, ::-1])
+        self.assertFalse(backwards["consistent_positive_delays"])
+        short = verify.direction_measurement(t[:50], x, delayed(18e9)[:50])
+        self.assertFalse(short["drive_band_verified"])
+        weak = verify.direction_measurement(t, x, delayed(18e9) * 1e-4)
+        self.assertFalse(weak["drive_band_verified"])
+        noise = np.random.default_rng(42).normal(size=(len(t), len(x))) * 1e-8
+        self.assertFalse(verify.direction_measurement(t, x, noise)["drive_band_verified"])
+
     def test_read_real_zarr_field_sections(self):
         import zarr
         with tempfile.TemporaryDirectory() as tmp:
