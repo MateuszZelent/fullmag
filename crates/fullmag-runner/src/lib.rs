@@ -503,6 +503,17 @@ fn resolve_timestep_execution_identity(
         }
     };
 
+    // A caller can constrain the compiled binding, but cannot create one.
+    // Unspecified values select the verified build binding for RK45 only.
+    let (artifact_binding, inputs_binding) = match (
+        qualification_artifact_sha256,
+        runtime_source_inputs_sha256,
+    ) {
+        (None, None) => timestep_qualification::compiled_binding()
+            .map(|(inputs, artifact)| (Some(artifact), Some(inputs)))
+            .unwrap_or((None, None)),
+        (artifact, inputs) => (artifact, inputs),
+    };
     let lookup = TimestepExecutionIdentityKey {
         capability_id: LlgTimestepCapabilityId::LlgTdPolicyV1,
         qualification_id,
@@ -515,11 +526,11 @@ fn resolve_timestep_execution_identity(
         } else {
             TimestepPolicyKind::Fixed
         },
-        qualification_artifact_sha256: qualification_artifact_sha256.map(str::to_string),
+        qualification_artifact_sha256: artifact_binding.map(str::to_string),
     };
     let resolution = timestep_qualification::qualification_resolution_for(
         &lookup,
-        runtime_source_inputs_sha256.unwrap_or_default(),
+        inputs_binding.unwrap_or_default(),
     );
     Ok(TimestepExecutionIdentity {
         capability_id: lookup.capability_id,
@@ -551,10 +562,9 @@ pub fn timestep_qualification_for_plan(
     timestep_qualification_for_plan_with_binding(plan, resolved_device, None, None)
 }
 
-/// Resolve the fail-closed LLG qualification identity with an exact managed
-/// qualification artifact and runtime source binding. The binding is kept out
-/// of the hot timestep loop; callers provide it once when constructing the
-/// execution provenance.
+/// Resolve the LLG qualification identity against the verified build binding.
+/// Optional caller-supplied hashes can constrain that binding. Missing or
+/// inconsistent build evidence always leaves the lane unvalidated.
 pub fn timestep_qualification_for_plan_with_binding(
     plan: &fullmag_ir::ExecutionPlanIR,
     resolved_device: &str,
@@ -1928,19 +1938,21 @@ mod initial_timestep_tests {
                 roundtrip.execution_identity.qualification_registry_version,
                 "fullmag.llg_timestep_qualification_registry.v1"
             );
-            assert_eq!(
-                roundtrip.execution_identity.validation_state,
-                TimestepValidationState::Unvalidated
-            );
-            assert!(roundtrip
-                .execution_identity
-                .qualification_artifact_sha256
-                .is_none());
+            let binding = super::timestep_qualification::compiled_binding();
+            let expected = super::resolve_timestep_execution_identity(
+                lane, fullmag_ir::IntegratorChoice::Rk45, false,
+                binding.map(|(_, artifact)| artifact), binding.map(|(inputs, _)| inputs),
+            ).expect("explicit binding must resolve");
+            assert_eq!(roundtrip.execution_identity, expected);
+            if binding.is_none() {
+                assert_eq!(expected.validation_state, TimestepValidationState::Unvalidated);
+                assert!(expected.qualification_artifact_sha256.is_none());
+            }
         }
     }
 
     #[test]
-    fn adaptive_fdm_cuda_identity_is_explicit_but_unvalidated_until_controller_artifact() {
+    fn adaptive_fdm_cuda_identity_requires_a_verified_build_binding() {
         for (precision, qualification) in [
             (fullmag_ir::ExecutionPrecision::Double,
              LlgTimestepQualificationId::ExplicitAdaptiveFdmCudaDouble),
@@ -1959,12 +1971,20 @@ mod initial_timestep_tests {
             let roundtrip: super::TimestepPolicyProvenance =
                 serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
             assert_eq!(roundtrip, policy);
-            assert_eq!(identity.validation_state, TimestepValidationState::Unvalidated);
-            assert!(identity.qualification_artifact_sha256.is_none());
-            assert!(identity.runtime_source_inputs_sha256.is_none());
-            assert!(identity.validated_scope.is_none());
-            assert!(identity.qualification_validated_at.is_none());
-            assert!(identity.qualification_validator_schema.is_none());
+            let binding = super::timestep_qualification::compiled_binding();
+            let expected = super::resolve_timestep_execution_identity(
+                TimestepExecutionLane::fdm_cuda(precision), fullmag_ir::IntegratorChoice::Rk45, true,
+                binding.map(|(_, artifact)| artifact), binding.map(|(inputs, _)| inputs),
+            ).expect("explicit binding must resolve");
+            assert_eq!(*identity, expected);
+            if binding.is_none() {
+                assert_eq!(identity.validation_state, TimestepValidationState::Unvalidated);
+                assert!(identity.qualification_artifact_sha256.is_none());
+                assert!(identity.runtime_source_inputs_sha256.is_none());
+                assert!(identity.validated_scope.is_none());
+                assert!(identity.qualification_validated_at.is_none());
+                assert!(identity.qualification_validator_schema.is_none());
+            }
         }
     }
 

@@ -6308,6 +6308,9 @@ fn project_component(
 }
 
 #[cfg(test)]
+mod llg_rk45_qualification;
+
+#[cfg(test)]
 pub(crate) mod coupled_clock_tests;
 
 #[cfg(test)]

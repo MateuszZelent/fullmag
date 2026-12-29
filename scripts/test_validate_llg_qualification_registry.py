@@ -37,7 +37,7 @@ llg_compare = load_module(
 SOURCE_HASH = "a" * 64
 
 
-def test_embedded_adaptive_cuda_single_has_distinct_unvalidated_identity() -> None:
+def test_embedded_adaptive_cuda_single_has_distinct_identity() -> None:
     document = json.loads((ROOT / "benchmarks/fem-llg/qualification-registry-v1.json").read_text())
     entries = [entry for entry in document["entries"]
                if entry["key"]["qualification_id"] == "explicit_adaptive_fdm_cuda_single"]
@@ -46,10 +46,16 @@ def test_embedded_adaptive_cuda_single_has_distinct_unvalidated_identity() -> No
     assert entry["key"] == qualification_identity(
         qualification_id="explicit_adaptive_fdm_cuda_single", backend="fdm", device="cuda",
         precision="single", integrator="rk45", timestep_policy="adaptive")
-    assert entry["validation_state"] == "unvalidated"
-    assert entry["artifact_sha256"] is None
-    assert entry["runtime_source_inputs_sha256"] is None
     registry_validator.validate_registry(document, ROOT)
+    if entry["validation_state"] == "unvalidated":
+        assert entry["artifact_sha256"] is None
+        assert entry["runtime_source_inputs_sha256"] is None
+    else:
+        source_hash = entry["runtime_source_inputs_sha256"]
+        assert registry_validator.resolve_validation_state(document, entry["key"], source_hash, ROOT) == entry["validation_state"]
+        wrong_precision = dict(entry["key"], precision="double")
+        assert registry_validator.resolve_validation_state(document, wrong_precision, source_hash, ROOT) == "unvalidated"
+        assert registry_validator.resolve_validation_state(document, entry["key"], "0" * 64, ROOT) == "unvalidated"
 
 
 def qualification_identity(**overrides: str) -> dict[str, str]:

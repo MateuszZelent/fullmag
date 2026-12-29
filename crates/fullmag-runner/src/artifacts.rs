@@ -12327,13 +12327,21 @@ mod tests {
         let qualification: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("qualification.json")).unwrap()).unwrap();
         let identity = &qualification["timestep_qualification"];
-        assert_eq!(identity["validation_state"], "unvalidated");
         assert_eq!(
             identity["qualification_registry_version"],
             "fullmag.llg_timestep_qualification_registry.v1"
         );
-        assert!(identity.get("qualification_artifact_sha256").is_none());
-        assert!(identity.get("validated_scope").is_none());
+        if let Some((inputs, artifact)) = crate::timestep_qualification::compiled_binding() {
+            assert_eq!(identity["validation_state"], "algebra_validated");
+            assert_eq!(identity["qualification_artifact_sha256"], artifact);
+            assert_eq!(identity["runtime_source_inputs_sha256"], inputs);
+            assert_eq!(identity["validated_scope"]["algebra_scope"],
+                "rk45_macrospin_tableau_and_observed_order.v1");
+        } else {
+            assert_eq!(identity["validation_state"], "unvalidated");
+            assert!(identity.get("qualification_artifact_sha256").is_none());
+            assert!(identity.get("validated_scope").is_none());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

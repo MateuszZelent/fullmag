@@ -643,7 +643,7 @@
     {
       "id": "adaptive-cuda-identity",
       "path": "crates/fullmag-runner/src/lib.rs",
-      "symbol": "adaptive_fdm_cuda_identity_is_explicit_but_unvalidated_until_controller_artifact",
+      "symbol": "adaptive_fdm_cuda_identity_requires_a_verified_build_binding",
       "responsibility": "Distinct adaptive FP32 and FP64 execution identity and fail-closed validation state",
       "solver_backend": "FDM GPU",
       "evidence_status": "source_visible",
