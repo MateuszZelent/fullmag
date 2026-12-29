@@ -1130,6 +1130,10 @@ def authoring_doc_from_scene_document(scene: Mapping[str, object]) -> AuthoringD
         "table_autosave": copy.deepcopy(study.get("table_autosave")),
         "output_storage": copy.deepcopy(study.get("output_storage")),
         "monitors": planar_monitors,
+        "texture_monitors": (
+            _copy_dict_list(raw_monitors.get("textures"))
+            if isinstance(raw_monitors, Mapping) else []
+        ),
         "selections": _copy_dict_list(scene_map.get("selections")),
         "magnetization_constraints": _copy_dict_list(
             scene_map.get("magnetization_constraints")
@@ -1338,6 +1342,7 @@ def authoring_doc_from_builder_draft(
         "table_autosave": copy.deepcopy(merged.get("table_autosave")),
         "output_storage": copy.deepcopy(merged.get("output_storage")),
         "monitors": draft_monitors,
+        "texture_monitors": _copy_dict_list(merged.get("texture_monitors")),
         "selections": _copy_dict_list(merged.get("selections")),
         "magnetization_constraints": _copy_dict_list(
             merged.get("magnetization_constraints")

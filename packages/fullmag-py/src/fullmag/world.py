@@ -6809,8 +6809,33 @@ def _sync_stage_with_texture_monitors(
     return replace(stage, problem=updated_problem)
 
 
-def _register_study_texture_monitor(monitor: TextureMonitor) -> None:
+def _register_study_texture_monitor(monitor: TextureMonitor) -> TextureMonitor:
     _validate_texture_monitor_target(monitor)
+    if monitor.object_id is not None:
+        # The DSL accepts names as aliases. Persist immutable object and region
+        # identities so the scene and native runner resolve the same target.
+        handles = list(_state._magnets)
+        target = next((h for h in handles if h.object_id == monitor.object_id), None)
+        if target is None:
+            target = next((h for h in handles if h._name == monitor.object_id), None)
+        if target is not None:
+            region_id = monitor.support.region_id
+            if region_id is not None:
+                region = next(
+                    (r for r in target._object_regions if r.region_id == region_id), None
+                )
+                if region is None:
+                    region = next(
+                        (r for r in target._object_regions if r.name == region_id), None
+                    )
+                if region is not None:
+                    region_id = region.region_id or region.name
+            canonical_id = target.object_id or target._name
+            monitor = replace(
+                monitor,
+                object_id=canonical_id,
+                support=replace(monitor.support, object_id=canonical_id, region_id=region_id),
+            )
     for stage in _visible_authored_stages():
         if monitor.stage_id is not None and stage.stage_id == monitor.stage_id:
             if stage.action is not None or not isinstance(
@@ -6835,6 +6860,7 @@ def _register_study_texture_monitor(monitor: TextureMonitor) -> None:
                     _sync_stage_with_texture_monitors(entry[1], next_monitors),
                     entry[2],
                 )
+    return monitor
 
 
 def _validate_all_texture_monitors_bound() -> None:
