@@ -40,7 +40,8 @@ class FakeAPI:
             return dict(is_busy=self.started and self.polls < 2, run_id="run", can_accept_commands=True)
         if path == probe.LIVE:
             return dict(session_id="test", session_epoch=3, subscriptions=[], monitors=[
-                dict(monitor_id=m["monitor_id"], latest_sequence=self.polls - 1,
+                dict(monitor_id=m["monitor_id"], stage_id=m["stage_id"], object_id=m["object_id"],
+                     latest_sequence=self.polls - 1,
                      gap_count=0, dropped_frame_count=0)
                 for m in self.monitors
             ] if self.started else [])
@@ -107,6 +108,17 @@ class ArrayProbeTests(unittest.TestCase):
         object_id = self.monitors[0]["object_id"].encode()
         with self.assertRaisesRegex(ValueError, "safe evidence filename"):
             probe.declared_monitors(self.source.replace(object_id, b"../foreign"))
+
+    def test_execution_placeholder_does_not_hide_the_authored_stage_cursor(self):
+        selected = self.monitors[0]
+        active = dict(selected, latest_sequence=16)
+        alias = dict(active, stage_id="script-execution-123", latest_sequence=None)
+        other = dict(active, object_id="unrelated")
+        for rows in ([alias, other, active], [active, other, alias]):
+            self.assertEqual(probe.matching_monitor(rows, selected), active)
+        self.assertIsNone(probe.matching_monitor([alias, other], selected))
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            probe.matching_monitor([active, dict(active)], selected)
 
     def test_all_subscriptions_precede_one_solve(self):
         api = FakeAPI(self.source, self.monitors)

@@ -113,6 +113,15 @@ def validate_frame(frame: dict, monitor: dict, session: dict, previous: dict | N
         raise ValueError(f"Unexpected solver execution {execution}")
 
 
+def matching_monitor(rows: list[dict], monitor: dict) -> dict | None:
+    """Bind the frame cursor to this authored stage, even on older dual-row APIs."""
+    matches = [row for row in rows
+               if all(row.get(k) == monitor[k] for k in ("monitor_id", "stage_id", "object_id"))]
+    if len(matches) > 1:
+        raise ValueError("Ambiguous live monitor for this stage and object")
+    return matches[0] if matches else None
+
+
 def capture(api, source: bytes, monitors: list[dict], timeout: float, min_frames: int,
             *, script_path: Path) -> dict:
     if b".wait_for_solve(True)" not in source:
@@ -165,10 +174,9 @@ def capture(api, source: bytes, monitors: list[dict], timeout: float, min_frames
             if (live.get("session_id") != session["session_id"]
                     or live.get("session_epoch") != owner["session_epoch"]):
                 raise ValueError("Live session changed")
-            by_id = {m["monitor_id"]: m for m in live.get("monitors", [])}
             total_new = 0
             for monitor in monitors:
-                current = by_id.get(monitor["monitor_id"])
+                current = matching_monitor(live.get("monitors", []), monitor)
                 if not current:
                     continue
                 if current.get("warnings") or current.get("gap_count") or current.get("dropped_frame_count"):
