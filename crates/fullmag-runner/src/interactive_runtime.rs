@@ -70,8 +70,15 @@ fn native_interactive_fem_dt(
     fixed_dt_s: Option<f64>,
     events: &[f64],
     physical_events: &[f64],
+    adaptive_bounds: Option<(f64, f64)>,
+    terminal_rk45_s: Option<f64>,
 ) -> Result<f64, RunError> {
     let Some(fixed_dt_s) = fixed_dt_s else {
+        if adaptive_bounds.is_some() {
+            return crate::time_events::native_fem_physical_event_dt_with_terminal(
+                current_s, proposed_s, events, physical_events, adaptive_bounds, terminal_rk45_s,
+            ).map_err(|message| RunError { message });
+        }
         return Ok(cap_native_interactive_step(
             current_s, proposed_s, events, physical_events, crate::schedules::OUTPUT_TIME_TOLERANCE,
         ));
@@ -90,6 +97,18 @@ fn native_interactive_fem_dt(
         }
     }
     Ok(dt)
+}
+
+#[cfg(feature = "fem-gpu")]
+fn interactive_fem_event_bounds(plan: &FemPlanIR, events: &[f64]) -> Option<(f64, f64)> {
+    let policy = plan.adaptive_timestep.as_ref()?;
+    // RK45 can take the exact final remainder when no event splits the stage.
+    if !matches!(FieldScheduleClock::for_fem(plan), FieldScheduleClock::Fem { .. })
+        || (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45) && events.len() <= 2)
+    {
+        return None;
+    }
+    Some((policy.dt_min, policy.dt_max?))
 }
 
 fn native_interactive_physical_events(
@@ -232,7 +251,38 @@ fn interactive_time_event_schedule_from_origin(
         schedule.times_s.sort_by(f64::total_cmp);
         schedule.times_s.dedup_by(|right, left| *right == *left);
     }
-    let mut times = schedule.times_s;
+    let mut times = interactive_output_events(
+        schedule.times_s, stage_start_s, duration_s, output_periods_s, output_origin_s,
+    );
+    times.dedup_by(|right, left| (*right - *left).abs() <= tolerance_s);
+    times
+}
+
+#[cfg(any(feature = "fem-gpu", test))]
+fn interactive_fem_time_events(
+    physical_events: &[f64],
+    stage_start_s: f64,
+    duration_s: f64,
+    output_periods_s: impl IntoIterator<Item = f64>,
+    output_origin_s: f64,
+) -> Vec<f64> {
+    let mut times = interactive_output_events(
+        physical_events.to_vec(), stage_start_s, duration_s, output_periods_s, output_origin_s,
+    );
+    crate::time_events::coalesce_native_fem_events(
+        &mut times, stage_start_s, stage_start_s + duration_s, physical_events,
+    );
+    times
+}
+
+fn interactive_output_events(
+    mut times: Vec<f64>,
+    stage_start_s: f64,
+    duration_s: f64,
+    output_periods_s: impl IntoIterator<Item = f64>,
+    output_origin_s: f64,
+) -> Vec<f64> {
+    let stage_end_s = stage_start_s + duration_s;
     for period_s in output_periods_s {
         if period_s.is_finite() && period_s > 0.0 {
             let first = ((stage_start_s - output_origin_s) / period_s).floor().max(0.0) as u64;
@@ -247,13 +297,6 @@ fn interactive_time_event_schedule_from_origin(
         }
     }
     times.sort_by(f64::total_cmp);
-    if time_expression.is_some() {
-        times.dedup_by(|right, left| *right == *left);
-    } else {
-        times.dedup_by(|right, left| {
-            (*right - *left).abs() <= crate::schedules::OUTPUT_TIME_TOLERANCE
-        });
-    }
     times
 }
 
@@ -452,7 +495,7 @@ mod tests {
         assert_eq!(second, off - on);
         for (now, next) in [(0.0, on), (on, off), (off, end)] {
             let dt = super::native_interactive_fem_dt(
-                now, end - now, Some(end), &coalesced, &physical,
+                now, end - now, Some(end), &coalesced, &physical, None, None,
             ).unwrap();
             assert_eq!(dt, next - now);
         }
@@ -460,6 +503,54 @@ mod tests {
             Some(IntegratorChoice::Rk45), Some(&llg_short_endpoint_policy()),
             true, end, first,
         ));
+    }
+
+    #[test]
+    fn adaptive_interactive_fem_respects_interior_ticks_and_stage_bounds() {
+        let max = 1e-12;
+        let min = 1e-16;
+        let bounds = Some((min, max));
+        let end = 2.7e-12;
+        let physical = [0.0, end];
+        for tick in [2e-12 - 5e-19, 2e-12 + 5e-19, 2e-12 + 1e-17] {
+            let events = super::interactive_fem_time_events(&physical, 0.0, end, [tick], 0.0);
+            assert_eq!(events, [0.0, tick, end]);
+            let mut now = max;
+            for _ in 0..2 {
+                let dt = super::native_interactive_fem_dt(
+                    now, max, None, &events, &physical, bounds, Some(end),
+                ).unwrap();
+                assert!((min..=max).contains(&dt));
+                now += dt;
+                if now >= tick {
+                    break;
+                }
+            }
+            assert_eq!(now, tick);
+        }
+
+        let end = 2e-12 + 1e-17;
+        let events = [0.0, end];
+        let step = |now: f64, terminal| super::native_interactive_fem_dt(
+            now, max.min(end - now), None, &events, &events, bounds, terminal,
+        ).unwrap();
+        let middle = max + step(max, None);
+        assert!(middle < 2e-12 && end - middle >= min);
+        assert_eq!(middle + step(middle, None), end);
+        assert_eq!(step(max, Some(end)), max);
+        assert_eq!(step(2e-12, Some(end)), end - 2e-12);
+    }
+
+    #[test]
+    fn interactive_fem_keeps_distinct_ticks_after_a_pause() {
+        let origin = 20e-12;
+        let start = origin + 1.2e-12;
+        let end = start + 1.5e-12;
+        let periods = [2e-12, 2e-12 + 5e-19];
+        let events = super::interactive_fem_time_events(
+            &[start, end], start, end - start, periods, origin,
+        );
+        assert_eq!(events, [start, origin + periods[0], origin + periods[1], end]);
     }
 
     #[test]
@@ -471,7 +562,7 @@ mod tests {
         let now = start + (edge - start);
         assert!(now < edge);
         let dt = super::native_interactive_fem_dt(
-            now, end - now, Some(edge), &events, &events,
+            now, end - now, Some(edge), &events, &events, None, None,
         ).unwrap();
         assert_eq!(dt, end - now);
         assert!(crate::time_events::at_fem_stage_end(start, now, edge));
@@ -487,7 +578,7 @@ mod tests {
         let mut now = start;
         for _ in 0..40 {
             now += super::native_interactive_fem_dt(
-                now, dt.min(end - now), Some(dt), &events, &events,
+                now, dt.min(end - now), Some(dt), &events, &events, None, None,
             ).unwrap();
         }
         assert_eq!(now, end);
@@ -6781,17 +6872,11 @@ impl GpuInteractiveFemPreviewRuntime {
             plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
             stage_end_s,
         );
-        let time_events = interactive_time_event_schedule(
-            &plan.field_drives,
-            &plan.solved_antenna_drive_bases,
-            base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
-            until_seconds,
-            None,
-            None,
-            std::iter::empty(),
-        );
+        let time_events = physical_events.as_slice();
         let resume_bounds = crate::time_events::native_fem_output_resume_bounds(plan);
+        let event_bounds = interactive_fem_event_bounds(plan, time_events);
+        let terminal_rk45_s = (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45))
+            .then_some(stage_end_s);
         reject_non_llg_interactive_relaxation(
             plan.relaxation.as_ref(),
             "interactive FEM GPU runtime",
@@ -6821,7 +6906,7 @@ impl GpuInteractiveFemPreviewRuntime {
         current_local_stats.time -= base_time;
 
         while self.total_time < stage_end_s
-            && !(plan.fixed_timestep.is_some()
+            && !((plan.fixed_timestep.is_some() || event_bounds.is_some())
                 && crate::time_events::at_fem_stage_end(base_time, self.total_time, stage_end_s))
         {
             let display_state = (checkpoint.display_selection)();
@@ -6894,8 +6979,10 @@ impl GpuInteractiveFemPreviewRuntime {
                 self.total_time,
                 dt.min(remaining_s),
                 plan.fixed_timestep,
-                &time_events,
+                time_events,
                 &physical_events,
+                event_bounds,
+                terminal_rk45_s,
             )?;
             let bounded_endpoint = is_short_physical_rk45_endpoint(
                 plan.integrator,
@@ -6913,7 +7000,7 @@ impl GpuInteractiveFemPreviewRuntime {
             self.total_steps = total_stats.step;
             if let Some(next) = crate::time_events::native_fem_next_dt(
                 self.total_time, dt.min(remaining_s), dt_step, &total_stats,
-                &time_events, &physical_events, resume_bounds,
+                time_events, &physical_events, resume_bounds,
             ) {
                 dt = next;
             }
@@ -7132,18 +7219,27 @@ impl GpuInteractiveFemPreviewRuntime {
             plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
             stage_end_s,
         );
-        let time_events = interactive_time_event_schedule_from_origin(
-            &plan.field_drives,
-            &plan.solved_antenna_drive_bases,
-            base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
-            until_seconds,
-            None,
-            None,
-            output_periods,
-            output_origin,
-        );
+        let time_events = if absolute_outputs {
+            interactive_fem_time_events(
+                &physical_events, base_time, until_seconds, output_periods, output_origin,
+            )
+        } else {
+            interactive_time_event_schedule_from_origin(
+                &plan.field_drives,
+                &plan.solved_antenna_drive_bases,
+                base_time,
+                plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+                until_seconds,
+                None,
+                None,
+                output_periods,
+                output_origin,
+            )
+        };
         let resume_bounds = crate::time_events::native_fem_output_resume_bounds(plan);
+        let event_bounds = interactive_fem_event_bounds(plan, &time_events);
+        let terminal_rk45_s = (plan.integrator == Some(fullmag_ir::IntegratorChoice::Rk45))
+            .then_some(stage_end_s);
         reject_non_llg_interactive_relaxation(
             plan.relaxation.as_ref(),
             "interactive FEM GPU runtime",
@@ -7172,7 +7268,7 @@ impl GpuInteractiveFemPreviewRuntime {
         current_local_stats.time -= base_time;
 
         while self.total_time < stage_end_s
-            && !(plan.fixed_timestep.is_some()
+            && !((plan.fixed_timestep.is_some() || event_bounds.is_some())
                 && crate::time_events::at_fem_stage_end(base_time, self.total_time, stage_end_s))
         {
             let display_state = (checkpoint.display_selection)();
@@ -7227,6 +7323,8 @@ impl GpuInteractiveFemPreviewRuntime {
                 plan.fixed_timestep,
                 &time_events,
                 &physical_events,
+                event_bounds,
+                terminal_rk45_s,
             )?;
             let bounded_endpoint = is_short_physical_rk45_endpoint(
                 plan.integrator,

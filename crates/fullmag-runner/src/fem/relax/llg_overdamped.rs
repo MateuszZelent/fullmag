@@ -554,9 +554,12 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
     let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
     let mut current_time = plan.time_stage.start_time_s;
     let recovery = artifacts.solver_recovery();
-    // A fixed run also needs the grid for a stage with only its final output.
+    // RK23 cannot take a subminimum final step, even without interior outputs.
     let fixed_grid = dt_is_fixed && until_seconds.is_finite();
     let has_physical_events = fixed_grid
+        || (plan.integrator == Some(IntegratorChoice::Rk23)
+            && matches!(output_clock, FieldScheduleClock::Fem { .. })
+            && until_seconds.is_finite())
         || time_event_schedule_s
             .iter()
             .any(|&time| time > plan.time_stage.start_time_s && time < until_seconds);
@@ -935,6 +938,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
                 current_time,
                 proposed_dt,
                 time_event_schedule_s,
+                &drive_discontinuities,
                 adaptive_bounds,
                 (plan.integrator == Some(IntegratorChoice::Rk45)).then_some(until_seconds),
             )

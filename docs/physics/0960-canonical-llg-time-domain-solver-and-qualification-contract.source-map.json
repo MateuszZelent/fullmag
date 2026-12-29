@@ -282,6 +282,24 @@
       "responsibility": "Reconstruct the physical time grid for fixed FEM steps."
     },
     {
+      "id": "fem-drive-time",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "coalesce_native_fem_events",
+      "responsibility": "Keep the exact time of a drive event when a sample rounds to a nearby time."
+    },
+    {
+      "id": "fem-adaptive-events",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_physical_event_dt_with_terminal",
+      "responsibility": "Keep adaptive steps within bounds at output times, drive edges and the stage end."
+    },
+    {
+      "id": "fem-interactive-events",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "native_interactive_fem_dt",
+      "responsibility": "Use the same physical time grid and step limits in interactive FEM runs."
+    },
+    {
       "id": "fem-output-step",
       "path": "crates/fullmag-runner/src/time_events.rs",
       "symbol": "native_fem_next_dt",
@@ -383,6 +401,21 @@
       "path": "crates/fullmag-runner/src/time_events.rs",
       "symbol": "fixed_fem_clock_hits_output_ticks_without_roundoff_steps",
       "scope": "Fixed FEM steps at zero and nonzero stage origins."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_keeps_exact_pulse_edges_at_rounded_output_ticks",
+      "scope": "Check the time of each pulse edge and keep the last output at the stage end."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "adaptive_fem_reaches_drive_edge_beyond_rounded_maximum",
+      "scope": "Use two bounded steps when the upper limit would miss the drive edge by one ULP."
+    },
+    {
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "adaptive_interactive_fem_respects_interior_ticks_and_stage_bounds",
+      "scope": "Check nearby sample times and the last RK23 and RK45 intervals without interior samples."
     },
     {
       "path": "crates/fullmag-runner/src/time_events.rs",

@@ -305,6 +305,12 @@ very short interval. If the driver requested exactly the difference
 between a scheduled event and the current time, the event itself remains
 the timestamp even when re-addition rounds to an adjacent float.
 
+When a sample and an interior drive edge differ by at most two ULPs,
+use the drive time for both. The field changes at the prescribed time.
+If the adaptive upper bound would stop the solver just before this edge,
+take two legal steps to reach it. A nearby output time must not move the
+field transition. Preserve the start and end of the stage.
+
 For fixed FEM steps, use the most recent physical event as the time origin.
 Count the full nominal steps from that origin to the current accepted time.
 If the reconstructed time agrees within two units in the last place (ULPs),
@@ -318,6 +324,14 @@ The solver still integrates the requested interval. Checkpoint recovery
 reconstructs the grid from the same event list and accepted time. Removing
 a spurious short step also removes its thermal noise sample. The subsequent
 random sequence can therefore differ from that of an older run.
+
+For adaptive FEM time evolution, use the same event times for step selection
+and output in both headless and interactive runs. Include the end of the
+stage even when no sample falls inside it. If the proposed step would leave
+less than `dt_min` before an event, split the remaining interval in half when
+both halves fit the bounds. Otherwise try to reach the event in one legal
+step. If neither choice fits, report the incompatible bounds. Apply the
+short RK45 exception only at the physical end of the stage.
 
 For deterministic adaptive FEM time evolution, an interior output time can
 shorten a proposal. If the first attempt reaches that output with the exact
@@ -1075,6 +1089,9 @@ increment, while each relaxation must independently hold a strict certificate.
 | Repository path | Symbol | Responsibility |
 |---|---|---|
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_fixed_event_dt` | Recover the fixed FEM grid and clip each interval to the next event. |
+| `crates/fullmag-runner/src/time_events.rs` | `coalesce_native_fem_events` | Prefer the drive edge when an output tick rounds to a nearby time. |
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_physical_event_dt_with_terminal` | Keep adaptive intervals within bounds at a sample, drive edge or stage end. |
+| `crates/fullmag-runner/src/interactive_runtime.rs` | `native_interactive_fem_dt` | Use the same event grid and step limits during interactive FEM runs. |
 | `crates/fullmag-runner/src/time_events.rs` | `native_fem_next_dt` | Select the next proposal after an adaptive FEM output step. |
 | `backends/fem/cpu/mfem/integrators/rk_stage_rhs.cpp` | `evaluate_rk_stage_rhs` | Compose FEM CPU effective fields, LLG contribution, and enabled direct-torque terms for an RK stage. |
 | `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu` | `gpu_rk_compute_rhs_for_magnetization` | Compose the FEM GPU effective-field, LLG, and direct-torque RHS for an RK stage. |
