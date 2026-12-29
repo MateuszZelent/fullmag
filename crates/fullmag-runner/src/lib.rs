@@ -13717,11 +13717,31 @@ mod tests {
             !interactive_runtime.contains("FemEngine::NativeGpu => plan.clone()"),
             "interactive FEM GPU runtime must not create native backends from unresolved GPU plans"
         );
-        assert!(
-            interactive_runtime
-                .contains("normalize_fem_plan_signature(&fem_plan_for_native_gpu(plan))"),
-            "interactive FEM GPU runtime plan matching must use the same normalized GPU plan"
-        );
+        // Both native engines share the preview runtime, including a CPU
+        // plan with no explicit device. Reuse must respect the chosen engine.
+        let resolver = interactive_runtime
+            .split_once("fn effective_plan(&self, plan: &FemPlanIR)")
+            .expect("shared native FEM plan resolver")
+            .1
+            .split_once("\n    }")
+            .expect("end of native FEM plan resolver")
+            .0;
+        assert!(resolver.contains("match self.engine"));
+        for branch in [
+            "FemEngine::CpuNative => fem_plan_for_cpu_native(plan)",
+            "FemEngine::NativeGpu => fem_plan_for_native_gpu(plan)",
+        ] {
+            assert!(resolver.contains(branch), "missing native FEM resolver branch {branch}");
+        }
+        for signature in [
+            "normalize_fem_plan_signature(&runtime.effective_plan(plan))",
+            "normalize_fem_runtime_context_signature(&runtime.effective_plan(plan))",
+        ] {
+            assert!(
+                interactive_runtime.contains(signature),
+                "interactive FEM plan matching and continuation must use the resolved plan: {signature}"
+            );
+        }
     }
 
     #[test]

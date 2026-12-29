@@ -37,6 +37,15 @@ llg_compare = load_module(
 SOURCE_HASH = "a" * 64
 
 
+def test_archived_rk45_measurements_survive_registry_rotation() -> None:
+    directory = ROOT / "benchmarks/fem-llg/qualification-evidence"
+    bundles = sorted(directory.glob("llg-rk45-*.json"))
+    assert bundles, "expected the managed RK45 measurements"
+    for path in bundles:
+        document = registry_validator.strict_json(path.read_bytes())
+        registry_validator.validate_bundle(document, ROOT, for_promotion=False)
+
+
 def test_embedded_adaptive_cuda_single_has_distinct_identity() -> None:
     document = json.loads((ROOT / "benchmarks/fem-llg/qualification-registry-v1.json").read_text())
     entries = [entry for entry in document["entries"]
