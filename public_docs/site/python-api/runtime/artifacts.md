@@ -199,8 +199,10 @@ Anchors: `packages/fullmag-py/src/fullmag/runtime/simulation.py` (`class Result`
 `save_magnetization`, `save_magnetization_from_f64le_stream`, `load_field_state`, `save_field_state`,
 `infer_magnetization_state_format`), `packages/fullmag-py/src/fullmag/init/zarr_layouts.py`
 (`read_structured_zarr_state`), and `packages/fullmag-py/src/fullmag/model/output_storage.py`
-(`class OutputStorage`). The runner checks recovery support in
-`crates/fullmag-runner/src/fem/relax/mod.rs` (`supports_recovery`).
+(`class OutputStorage`).
+
+The runner checks recovery support in `crates/fullmag-runner/src/fem/relax/mod.rs`
+(`supports_recovery`).
 
 (python-api-runtime-artifacts-validation)=
 ## Validation
