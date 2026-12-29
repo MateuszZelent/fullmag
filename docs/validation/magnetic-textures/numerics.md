@@ -1,8 +1,36 @@
 # Kwalifikacja numeryczna i wydajność analizy tekstur
 
-Pomiar z 29 grudnia 2026 obejmuje sam postprocesor Pythona i ścieżkę analizy pojedynczej klatki live. Użyto deterministycznych pól syntetycznych. Nie uruchomiono solvera ani przeglądarki. Wyniki nie potwierdzają narzutu monitora względem symulacji ani opóźnienia do widocznego znacznika.
+Pomiary z 29 grudnia 2026 obejmują postprocesor Pythona i analizę pojedynczej klatki live. Porównanie W1/W0 korzysta z rzeczywistych pól FDM GPU. Dalsze testy na siatkach i test podglądu wykorzystują deterministyczne pola syntetyczne. Czasy te nie obejmują drogi do znacznika w przeglądarce.
 
-## Odtworzenie
+## Ponowne użycie siatki w analizie falowodu
+
+Dla zapisanych przebiegów W1 i W0 FDM GPU przy 62,5 GHz zmierzyłem
+czas funkcji `execute_texture_analysis_job` na CPU. Każdy przebieg miał
+801 klatek w odstępie 1 ps. Odczyt i analiza używały jednego wątku BLAS
+i jednego wątku OpenMP. W tym samym procesie wykonałem tę samą operację
+z zachowaniem ostatniej triangulacji, a następnie z jej budową w każdej
+klatce. Porównanie całego wyniku używało
+`sha256(json.dumps(result, sort_keys=True, allow_nan=False).encode())`.
+
+| Wariant | Czas [s] | Zgodność całego wyniku |
+|---|---:|---|
+| Triangulacja zachowana w bieżącym trackerze | 27,27 | identyczny SHA-256 |
+| Nowa triangulacja dla każdej klatki | 146,37 | identyczny SHA-256 |
+
+Oba wyniki miały skrót
+`833893f72c95205cbe5f1756db9bfc774f2a26c798752d7c687d39c0f82c0163`.
+Skrót obejmuje również identyfikatory źródeł. Przy innym położeniu
+archiwum należy porównywać obie metody między sobą w tym samym środowisku.
+Pojedyncza para pomiarów obejmuje odczyt plików i obliczenia bez HTTP.
+Na jej podstawie nie można przewidzieć opóźnienia znacznika na ekranie.
+
+Tracker zachowuje jedną triangulację FDM. Dla każdej klatki sprawdza
+bieżącą maskę i metadane przekroju, w tym kierunki osi, początek siatki
+i warunki periodyczne. Test `test_tracker_reuses_only_equivalent_fdm_geometry`
+porównuje podsumowania i detekcje z niezależnym wywołaniem detektora
+i sprawdza zmianę maski w miejscu przy niezmienionym identyfikatorze klatki.
+
+## Odtworzenie testów syntetycznych
 
 Z katalogu głównego repozytorium należy uruchomić
 
