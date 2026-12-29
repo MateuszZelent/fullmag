@@ -41,15 +41,20 @@ from docker_backend_volume_cache import _safe_project_id as cache_project_id_for
 from bootstrap_docker_toolchain import CONTROL_ROOT, CONTROL_VOLUME_SCHEMA
 
 
-PLAYWRIGHT_VERSION = "1.65.2"
+PLAYWRIGHT_VERSION = "1.66.1"
 DEFAULT_BROWSER_IMAGE = (
     f"mcr.microsoft.com/playwright:v{PLAYWRIGHT_VERSION}-noble@"
-    "sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5"
+    "sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199"
 )
 # The index pin is the default. Child manifest pins are accepted only for the
 # same official immutable image when the selected Docker platform requires one.
 BROWSER_IMAGE_DIGESTS_BY_VERSION = {
     PLAYWRIGHT_VERSION: frozenset({
+        "6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199",
+        "6e4815b5ff11cda4a541946976a4d75be8ad3aa034198628327e1e251067d79e",
+        "741f0fb6d90c109928b4b38fa577acc2e2205993c6c4ed2a297ce0d14b2d1fc7",
+    }),
+    "1.65.2": frozenset({
         "d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5",
         "3f936b2fe433744e8e63bb238a2659b9eb1fdd201d7aa65e4c43f2a84726f97c",
         "84e34788d938177a099ac64088e9419d3c470800a50c0c2ff1244e67136fb17a",
