@@ -8,6 +8,7 @@ import {
   fdmGridPreflightState,
   fdmPhysicsBlockReason,
   femMeshAirboxBlockReason,
+  hasExplicitDomainMesh,
   meshBuildDialogUnavailableMessage,
   resolveFdmCellSpacingFromShape,
   resolveMeshBuildDialogLane,
@@ -22,6 +23,14 @@ import {
 import { openMeshBuildDiagnostics } from "./meshBuildDiagnosticsNavigation";
 
 describe("MeshBuildDialog", () => {
+  it("only requests CAD sizing for generated domains, including when demag is enabled", () => {
+    const supplied = { study: { demag_enabled: true, shared_domain_mesh_source: { kind: "explicit" } } };
+    expect(hasExplicitDomainMesh(supplied)).toBe(true);
+    expect(femMeshAirboxBlockReason(supplied, null)).toBeNull();
+    expect(hasExplicitDomainMesh({ study: { shared_domain_mesh_source: { kind: "generated" } } })).toBe(false);
+    expect(hasExplicitDomainMesh(null)).toBe(false);
+  });
+
   it("waits for the saved FDM scene and its matching status before capturing the preflight", () => {
     expect(fdmGridPreflightState(3, 2, 2)).toBe("pending");
     expect(fdmGridPreflightState(3, 3, 2)).toBe("pending");

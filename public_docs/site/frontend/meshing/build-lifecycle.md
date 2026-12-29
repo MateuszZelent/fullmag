@@ -32,6 +32,31 @@ domain. Refining one crossing can change the mesh in neighbouring
 volumes. Review the scope before confirming a rebuild. Cancelling a
 build request leaves settings that were already saved in effect.
 
+## Check a mesh supplied by the script
+
+When the viewport says **CAD preview**, **Points** samples the display
+surface. A rounded end can have many more display points than a straight
+side. **Shaded + Wireframe** can also hide edges between coplanar faces.
+Use **Mesh → Statistics** to check whether the solver mesh is available.
+A revision number alone does not establish that it has been published.
+
+For a script that attaches a native archive with `study.domain_mesh(...)`,
+keep the `.fullmag-mesh` file beside the script or in a subdirectory.
+
+1. Choose **Mesh → Build All**. The build reads the saved cells, material
+   markers and any quadratic edge points. It does not need a body
+   `h_max` or start a solve.
+2. Open **Mesh → Statistics** and check the counts. Inspect the material
+   and air in **Mesh → 3D View**. For a thin coating, check a section
+   through the side as well as a section through a rounded end.
+3. If the file changes, repeat Build and open **Mesh file SHA-256** in
+   **Build History** to compare the two file digests. An invalid archive, a marker mismatch or a
+   conflicting geometry order stops the import.
+
+To test local refinement, use a separate copy of the model with a
+generated domain. Sizing rules do not change the cells in a supplied
+archive. Keep the original file as a reference for comparison.
+
 ## Recover from a conflict or failure
 
 If **Object mesh policy changed** appears, compare the draft revision
@@ -66,6 +91,8 @@ published domain before starting the study.
 
 | Repository path | Stable symbol | Responsibility |
 |---|---|---|
+| `packages/fullmag-py/src/fullmag/meshing/geometry_mesh_build.py` | `build_geometry_only_mesh` | Archive validation, mesh generation and publication data |
+| `crates/fullmag-api/src/live_geometry_mesh_build.rs` | `geometry_only_mesh_payload` | Domain source and object ownership for Build |
 | `apps/control-room/src/kernel/authoring/geometryLifecycleCommandContributions.ts` | `GEOMETRY_LIFECYCLE_COMMANDS` | Registered build actions and lane gates |
 | `apps/control-room/src/modules/inspector/inspectors/mesh/MeshRootSpec.tsx` | `MeshRootInspectorSpecPanel` | FDM grid build and FEM shared-domain rebuild triggers |
 | `apps/control-room/src/modules/inspector/inspectors/mesh/MeshBuildHistorySpec.tsx` | `MeshBuildsInspectorSpecPanel` | Current vs. latest-successful mesh build history |

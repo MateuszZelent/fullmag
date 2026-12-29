@@ -720,6 +720,12 @@ export function MeshBuildHistorySpecView({
                 {formatBuildQualitySummary(entry)}
                 {entry.qualityDataAvailable ? " · FMMQ" : ""}
               </small>
+              {entry.sourceSha256 && (
+                <details>
+                  <summary>Mesh file SHA-256</summary>
+                  <code className="select-all break-all text-xs">{entry.sourceSha256}</code>
+                </details>
+              )}
               {entry.geometry && (
                 <details>
                   <summary>Geometry order {entry.geometry.order}</summary>

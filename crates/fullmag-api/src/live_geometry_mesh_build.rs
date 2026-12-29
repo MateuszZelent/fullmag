@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use fullmag_authoring::{SceneDocument, ScriptBuilderMeshState};
+use fullmag_authoring::{SceneDocument, ScriptBuilderMeshState, ScriptBuilderSharedDomainMeshSource};
 use fullmag_ir::{
     FemDomainMeshAssetIR, FemDomainRegionMarkerIR, FemSharedDomainBuildReportIR, MeshIR, ProblemIR,
 };
@@ -52,6 +52,31 @@ pub(crate) const CANONICAL_MESH_BUILD_PHASES: &[(&str, &str)] = &[
     ("resource_publish", "Resource Publish"),
     ("viewport_delivery", "Viewport Delivery"),
 ];
+
+pub(crate) fn explicit_domain_source(scene: &SceneDocument) -> Option<&ScriptBuilderSharedDomainMeshSource> {
+    scene.study.shared_domain_mesh_source.as_ref().filter(|source| {
+        matches!(source, ScriptBuilderSharedDomainMeshSource::Explicit { .. })
+    })
+}
+
+// Keep the stable phase IDs used by the progress client. An archive has no CAD or Gmsh step.
+fn mesh_pipeline_for_source(mut pipeline: Value, explicit: bool) -> Value {
+    if explicit {
+        for phase in pipeline.as_array_mut().into_iter().flatten() {
+            match phase["id"].as_str() {
+                Some("geometry_realization") => phase["label"] = json!("Object ownership"),
+                Some("policy_resolution") => phase["label"] = json!("Source resolution"),
+                Some("size_field_planning") => phase["label"] = json!("Marker validation"),
+                Some("gmsh_meshing") => phase["label"] = json!("Archive import"),
+                Some("resource_publish") if phase["status"] == "completed" => {
+                    phase["detail"] = json!("Supplied domain mesh published");
+                }
+                _ => {}
+            }
+        }
+    }
+    pipeline
+}
 
 pub(crate) fn canonical_phase_index(phase_id: &str) -> Option<usize> {
     CANONICAL_MESH_BUILD_PHASES
@@ -553,6 +578,31 @@ pub(crate) fn geometry_only_mesh_payload(scene: &SceneDocument) -> Result<Value,
         .map_err(|error| ApiError::bad_request(error.message))?;
     let SceneGeometryInputs { geometries, geometry_object_ids, object_regions } =
         scene_geometry_inputs(scene, has_cad_selection(scene))?;
+    if let Some(source) = explicit_domain_source(scene) {
+        fullmag_authoring::validate_shared_domain_mesh_source(source, &scene.objects)
+            .map_err(|error| ApiError::bad_request(error.message))?;
+        if scene_has_automatic_mesh(scene) {
+            return Err(ApiError::bad_request(
+                "Disable automatic meshing before inspecting an explicit solver mesh.",
+            ));
+        }
+        let regions: Vec<_> = fullmag_authoring::scene_solve_objects(scene)
+            .flat_map(|object| object.regions.iter().map(move |region| json!({
+                "region_id": region.region_id,
+                "name": region.name,
+                "owner_object": object.id,
+                "enabled": region.enabled,
+            }))).collect();
+        // Never feed an explicit solve input to the generated-mesh path.
+        // In particular, a native archive does not require a body h_max.
+        return Ok(json!({
+            "shared_domain_mesh_source": source,
+            "fem_domain_mesh": scene.study.fem_domain_mesh,
+            "object_regions": regions,
+            "geometry_object_ids": geometry_object_ids,
+            "geometry_order": scene.study.fem_geometry_order,
+        }));
+    }
     let policy = scene.study.authored_shared_domain_mesh();
     let mut options = shared_domain_mesh_options(&policy)?;
     if policy.periodic_pair_ids.is_empty() {
@@ -785,6 +835,7 @@ pub(crate) fn is_supported_geometry_only_p1_domain(
                 )
             })
         && scene.study.fem_domain_mesh.is_none()
+        && explicit_domain_source(scene).is_none()
         && scene.study.mesh_interfaces.is_empty()
         && scene.current_transports.is_empty()
         && scene.spin_transports.is_empty()
@@ -1008,7 +1059,7 @@ fn run_geometry_mesh_build_with_progress(
 ) -> Result<GeometryMeshBuildOutput, ApiError> {
     let mut execution_payload = payload.clone();
     if let (Some(root), Some(obj)) = (source_root, execution_payload.as_object_mut()) {
-        if obj.contains_key("automatic_scene") {
+        if obj.contains_key("automatic_scene") || obj.contains_key("shared_domain_mesh_source") {
             obj.insert("source_root".to_string(), json!(root.to_string_lossy()));
         }
     }
@@ -1076,7 +1127,9 @@ fn quality_summary(quality: Option<&Value>) -> Value {
 fn mesh_bounds(mesh: &MeshIR) -> (Value, Value) {
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
-    for node in &mesh.nodes {
+    // P2 edge points can extend past the corner-node envelope.
+    let edge_points = mesh.quadratic_geometry.iter().flat_map(|geometry| &geometry.points_m);
+    for node in mesh.nodes.iter().chain(edge_points) {
         for axis in 0..3 {
             min[axis] = min[axis].min(node[axis]);
             max[axis] = max[axis].max(node[axis]);
@@ -1156,6 +1209,8 @@ fn geometry_mesh_publication(
     let quality_summary = quality_summary(output.quality.as_ref());
     let (bounds_min, bounds_max) = mesh_bounds(&mesh);
     let build_id = format!("mesh:{command_id}");
+    let explicit = provenance["shared_domain_build_mode"] == "explicit";
+    let mesh_reason = if explicit { "explicit_mesh_import" } else { "geometry_only_build" };
     let hmax = provenance.get("hmax").cloned().unwrap_or(Value::Null);
     let effective_airbox_target = provenance
         .get("effective_airbox_target")
@@ -1174,7 +1229,7 @@ fn geometry_mesh_publication(
         "size_field_count": provenance.pointer("/shared_domain_build_report/size_fields_realized")
             .and_then(Value::as_array).map(Vec::len),
         "mesh_target": "study_domain",
-        "mesh_reason": "geometry_only_build",
+        "mesh_reason": mesh_reason,
         "source_scene_revision": source_scene_revision,
         "canonical_policy_snapshot": canonical_policy_snapshot,
         "shared_domain_build_mode": provenance.get("shared_domain_build_mode"),
@@ -1192,13 +1247,13 @@ fn geometry_mesh_publication(
         "status": "completed",
         "mesh_generation_id": fem_mesh.generation_id,
         "mesh_name": mesh.mesh_name,
-        "generation_mode": "geometry_only_shared_domain",
+        "generation_mode": if explicit { "explicit_shared_domain_mesh" } else { "geometry_only_shared_domain" },
         "node_count": mesh.nodes.len(),
         "element_count": mesh.cell_count(),
         "boundary_face_count": mesh.facet_count(),
         "quality": quality_summary,
         "mesh_target": "study_domain",
-        "mesh_reason": "geometry_only_build",
+        "mesh_reason": mesh_reason,
         "source_scene_revision": source_scene_revision,
         "canonical_policy_snapshot": summary["canonical_policy_snapshot"],
         "mesh_provenance": provenance,
@@ -1239,7 +1294,7 @@ fn geometry_mesh_publication(
         },
         "effective_airbox_target": summary["effective_airbox_target"],
         "effective_per_object_targets": summary["effective_per_object_targets"],
-        "mesh_pipeline_status": canonical_mesh_pipeline_completed(),
+        "mesh_pipeline_status": mesh_pipeline_for_source(canonical_mesh_pipeline_completed(), explicit),
         "mesh_history": history,
         "last_build_summary": summary,
     });
@@ -1338,6 +1393,7 @@ pub(crate) async fn begin_geometry_mesh_build_under_transition(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let explicit = snapshot.scene_document.as_ref().and_then(explicit_domain_source).is_some();
         workspace_map.insert("status".into(), json!("running"));
         workspace_map.insert(
             "active_build".into(),
@@ -1353,11 +1409,12 @@ pub(crate) async fn begin_geometry_mesh_build_under_transition(
         workspace_map.insert("last_build_error".into(), Value::Null);
         workspace_map.insert(
             "mesh_pipeline_status".into(),
-            canonical_mesh_pipeline_running(
+            mesh_pipeline_for_source(canonical_mesh_pipeline_running(
                 "geometry_realization",
-                Some("Realizing authored geometry for shared-domain meshing"),
-                Some("Geometry Realization"),
-            ),
+                Some(if explicit { "Checking the owners of the supplied mesh." }
+                     else { "Realizing authored geometry for shared-domain meshing" }),
+                Some(if explicit { "Object ownership" } else { "Geometry Realization" }),
+            ), explicit),
         );
         snapshot.mesh_workspace = Some(Value::Object(workspace_map).into());
         snapshot.mesh_build_revision = snapshot.mesh_build_revision.wrapping_add(1).max(1);
@@ -1438,9 +1495,12 @@ pub(crate) async fn record_geometry_mesh_progress(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let explicit = snapshot.scene_document.as_ref().and_then(explicit_domain_source).is_some();
         workspace_map.insert(
             "mesh_pipeline_status".into(),
-            canonical_mesh_pipeline_running(phase_id, Some(message), Some(progress_label)),
+            mesh_pipeline_for_source(
+                canonical_mesh_pipeline_running(phase_id, Some(message), Some(progress_label)), explicit,
+            ),
         );
         snapshot.mesh_workspace = Some(Value::Object(workspace_map).into());
         snapshot.mesh_build_revision = snapshot.mesh_build_revision.wrapping_add(1).max(1);
@@ -1448,7 +1508,7 @@ pub(crate) async fn record_geometry_mesh_progress(
             timestamp_unix_ms: now_ms,
             level: "info".to_string(),
             message: message.to_string(),
-            source: Some("gmsh".to_string()),
+            source: Some(if explicit { "mesh_build" } else { "gmsh" }.to_string()),
             phase_id: Some(phase_id.to_string()),
             command_id: Some(command_id.to_string()),
         });
@@ -1532,6 +1592,7 @@ pub(crate) async fn finalize_geometry_mesh_build_terminal_under_transition(
             .as_mut()
             .ok_or_else(|| ApiError::not_found("no current workspace"))?;
         let active_phase = active_phase_id_from_mesh_workspace(snapshot.mesh_workspace.as_deref());
+        let explicit = snapshot.scene_document.as_ref().and_then(explicit_domain_source).is_some();
         let mut workspace_map = snapshot
             .mesh_workspace
             .as_deref()
@@ -1544,11 +1605,11 @@ pub(crate) async fn finalize_geometry_mesh_build_terminal_under_transition(
             workspace_map.insert("last_build_error".into(), Value::Null);
             workspace_map.insert(
                 "mesh_pipeline_status".into(),
-                canonical_mesh_pipeline_terminal(
+                mesh_pipeline_for_source(canonical_mesh_pipeline_terminal(
                     active_phase,
                     "cancelled",
                     Some("Mesh build cancelled."),
-                ),
+                ), explicit),
             );
             workspace_map.insert(
                 "last_build_attempt".into(),
@@ -1573,7 +1634,9 @@ pub(crate) async fn finalize_geometry_mesh_build_terminal_under_transition(
             workspace_map.insert("last_build_error".into(), json!(err));
             workspace_map.insert(
                 "mesh_pipeline_status".into(),
-                canonical_mesh_pipeline_terminal(active_phase, "failed", Some(err)),
+                mesh_pipeline_for_source(
+                    canonical_mesh_pipeline_terminal(active_phase, "failed", Some(err)), explicit,
+                ),
             );
             workspace_map.insert(
                 "last_build_attempt".into(),
@@ -1631,6 +1694,13 @@ pub(crate) async fn build_and_publish_geometry_mesh(
     build_and_publish_geometry_mesh_with_handle(state, context, command_id, scene, handle).await
 }
 
+fn explicit_asset_root(script_path: &str, session_dir: Option<&Path>, workspace_root: &Path) -> std::path::PathBuf {
+    // Match Script Apply for scratch buffers and internal .fullmag/scene_document.py scripts.
+    let path = Path::new(script_path.trim());
+    let root = crate::script::resolve_python_session_context(path, None, session_dir);
+    root.current_dir.unwrap_or(workspace_root).to_path_buf()
+}
+
 pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
     state: &Arc<AppState>,
     context: &CurrentLiveRequestContext,
@@ -1664,9 +1734,16 @@ pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let source_asset_root = crate::imported_geometry_sources::script_asset_root(
-            &snapshot.session.script_path, &state.current_workspace_root,
-        );
+        let source_asset_root = if explicit_domain_source(&scene).is_some() {
+            let session_dir = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
+            explicit_asset_root(
+                &snapshot.session.script_path, session_dir.as_deref(), &state.current_workspace_root,
+            )
+        } else {
+            crate::imported_geometry_sources::script_asset_root(
+                &snapshot.session.script_path, &state.current_workspace_root,
+            )
+        };
         (previous_history, source_asset_root)
     };
     let payload = geometry_only_mesh_payload(&scene)?;
@@ -1717,13 +1794,22 @@ pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
                 "Mesh build cancelled.",
             ));
         }
-        let frozen_scene = crate::imported_geometry_sources::snapshot_pinned_stl_sources(
-            &repo_root, &workspace_root, Some(&source_asset_root), &scene,
-        )?;
+        let explicit = payload.get("shared_domain_mesh_source").is_some();
+        let frozen_scene = if explicit {
+            scene
+        } else {
+            crate::imported_geometry_sources::snapshot_pinned_stl_sources(
+                &repo_root, &workspace_root, Some(&source_asset_root), &scene,
+            )?
+        };
         let frozen_payload = geometry_only_mesh_payload(&frozen_scene)?;
         let _ = progress_tx.try_send(crate::script::PythonHelperProgress {
-            label: "Policy Resolution".to_string(),
-            message: "Resolved shared-domain mesh policy; launching Gmsh mesher.".to_string(),
+            label: if explicit { "Archive import" } else { "Policy Resolution" }.to_string(),
+            message: if explicit {
+                "Validating the explicit shared-domain solver mesh.".to_string()
+            } else {
+                "Resolved shared-domain mesh policy; launching Gmsh mesher.".to_string()
+            },
         });
         let output = run_geometry_mesh_build_with_progress(
             &repo_root,
@@ -1759,7 +1845,8 @@ pub(crate) async fn build_and_publish_geometry_mesh_with_handle(
             previous_history,
             canonical_policy_snapshot,
         )?;
-        if let Some(root) = store_root {
+        // The script's original source and marker tables remain authoritative for Compute.
+        if let Some(root) = store_root.filter(|_| !explicit) {
             match persist_geometry_reuse_asset(
                 &root, &owner, source_scene_revision, captured_input, &publication.mesh_asset,
             ) {
@@ -2004,6 +2091,103 @@ mod tests {
         assert!(!options.contains_key("hmin"));
         assert!(!options.contains_key("order"));
         assert_eq!(options.get("optimize"), Some(&json!("Netgen")));
+    }
+
+    #[test]
+    fn geometry_mesh_publication_resolves_explicit_script_and_scratch_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        let session = workspace.join("session");
+        let meta = session.join(crate::session_files::INTERNAL_SESSION_META_DIR);
+        std::fs::create_dir_all(&meta).unwrap();
+        let scratch = meta.join("scene_document.py");
+        let script = workspace.join("named.py");
+        assert_eq!(explicit_asset_root("", Some(&session), workspace), session);
+        assert_eq!(explicit_asset_root(scratch.to_str().unwrap(), Some(&session), workspace), session);
+        assert_eq!(explicit_asset_root(script.to_str().unwrap(), Some(&session), workspace), workspace);
+    }
+
+    #[test]
+    fn geometry_mesh_publication_import_preserves_quadratic_edge_points() {
+        let mut mesh = MeshIR::default();
+        mesh.mesh_name = MESH_NAME.into();
+        mesh.nodes = vec![[0.; 3], [1e-8, 0., 0.], [0., 1e-8, 0.], [0., 0., 1e-8]];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        mesh.element_markers = vec![1];
+        let curved = [5e-9, 0., -1e-10];
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![curved, [0., 5e-9, 0.], [0., 0., 5e-9],
+                           [5e-9, 5e-9, 0.], [5e-9, 0., 5e-9], [0., 5e-9, 5e-9]],
+        });
+        let digest = "a".repeat(64);
+        let output = GeometryMeshBuildOutput {
+            schema: GEOMETRY_MESH_BUILD_SCHEMA.into(),
+            mesh,
+            region_markers: vec![FemDomainRegionMarkerIR { geometry_name: "body".into(), marker: 1 }],
+            object_region_markers: vec![],
+            quality: None,
+            quality_data_artifact: None,
+            mesh_statistics: None,
+            mesh_provenance: Some(json!({
+                "shared_domain_build_mode": "explicit", "source_sha256": digest,
+            })),
+        };
+        let published = geometry_mesh_publication(
+            output, &BTreeMap::new(), "file", 4, "sha-input", Vec::new(), json!({}),
+        ).unwrap();
+        let ws = &published.mesh_workspace;
+        assert_eq!(ws["mesh_history"][0]["mesh_provenance"]["source_sha256"], digest);
+        assert_eq!(ws["mesh_summary"]["resolved_geometry_order"], 2);
+        assert_eq!(ws["mesh_summary"]["bounds_min"][2], curved[2]);
+        assert_eq!(ws["mesh_pipeline_status"][5]["label"], "Archive import");
+        assert!(published.fem_mesh.quadratic_geometry.unwrap().points_m.contains(&curved));
+    }
+
+    #[test]
+    fn geometry_mesh_publication_keeps_explicit_sources_and_checks_ownership() {
+        let mut scene: SceneDocument = serde_json::from_value(json!({
+            "version": "scene.v2",
+            "study": {
+                "requested_backend": "fem", "fem_geometry_order": "quadratic",
+                "shared_domain_mesh_source": {
+                    "kind": "explicit", "source": "pair.fullmag-mesh",
+                    "region_markers": [{"geometry_name": "Ni", "marker": 1}],
+                    "marker_owners": [{
+                        "table": "region_markers", "geometry_name": "Ni", "marker": 1,
+                        "target": {"object_id": "sample"}
+                    }]
+                }
+            },
+            "objects": [{
+                "id": "sample", "name": "Ni 30 nm", "role": "magnet", "material_ref": "Ni",
+                "geometry": {"geometry_name": "Ni", "geometry_kind": "Box",
+                             "geometry_params": {"size": [8e-8,6e-8,4e-8]}}
+            }]
+        })).unwrap();
+        let initial = geometry_only_mesh_payload(&scene).unwrap();
+        assert_eq!(initial["shared_domain_mesh_source"]["source"], "pair.fullmag-mesh");
+        assert_eq!(initial["geometry_object_ids"]["sample"], "sample");
+        assert_eq!(initial["geometry_order"], "quadratic");
+        assert!(initial["hmax"].is_null());
+        let hash = mesh_input_sha256(&scene, &initial);
+        let signature = crate::scene_mesh_signature(&scene);
+        let request = serde_json::from_value(json!({"session_id":"explicit-quality"})).unwrap();
+        let snapshot = crate::session::default_current_live_state(&request);
+        let error = crate::live_mesh_refinement::prepare_quality_rule(
+            &mut scene, &snapshot, &json!({}),
+        ).unwrap_err();
+        assert!(error.message.contains("generated domain"));
+        assert_eq!(signature, crate::scene_mesh_signature(&scene));
+        let Some(fullmag_authoring::ScriptBuilderSharedDomainMeshSource::Explicit {
+            source, ..
+        }) = &mut scene.study.shared_domain_mesh_source else { panic!("missing source") };
+        *source = "other.fullmag-mesh".into();
+        let changed = geometry_only_mesh_payload(&scene).unwrap();
+        assert_ne!(signature, crate::scene_mesh_signature(&scene));
+        assert_ne!(hash, mesh_input_sha256(&scene, &changed));
+        scene.objects[0].id = "elsewhere".into();
+        assert!(geometry_only_mesh_payload(&scene).is_err());
     }
 
     #[test]
