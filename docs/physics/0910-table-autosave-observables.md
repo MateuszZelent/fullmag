@@ -99,10 +99,11 @@ the tick is not due, even when RK45 can reach the endpoint with a final
 step below the minimum. Keep that step and its measured time. For a stage
 that starts after time zero, the initial field can be present at the stage
 boundary. The first scalar row still uses the first accepted step.
-Select interactive samples on the absolute solver clock. Keep the original
-grid across a pause. Save the times relative to the segment start. Two
-adjacent solver times can round to the same local time. The stage writer
-and the study table use the same segment offset for their stored times.
+Select interactive samples on the absolute solver clock. When a pause
+retains the live FEM solver, keep the original sampling grid on resume.
+Save the times relative to the segment start. Two adjacent solver times
+can round to the same local time. The stage writer and the study table
+use the same segment offset for their stored times.
 
 (table-time-origin-contract)=
 

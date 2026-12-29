@@ -305,10 +305,11 @@ very short interval. If the driver requested exactly the difference
 between a scheduled event and the current time, the event itself remains
 the timestamp even when re-addition rounds to an adjacent float.
 
-After a pause in an interactive FEM run, keep the same waveform origin
-for the field and the event schedule. For a stage-local drive, use the
-explicit waveform origin if present. Otherwise use the original stage
-start. The resume time starts a new output segment only. For example,
+When an interactive session resumes the live FEM solver after a pause,
+keep the same waveform origin for the field and the event schedule.
+For a stage-local drive, use the explicit waveform origin if present.
+Otherwise use the original stage start. The resume time starts a new
+output segment only. For example,
 a stage that starts at 10 ps and has a pulse from 100 ps to 1700 ps
 must switch the field off at 1710 ps even after a pause at 818 ps.
 Absolute drive times do not move.
