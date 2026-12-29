@@ -12,10 +12,33 @@ import measure_magnetic_waveguide_dispersion as measure
 import prepare_magnetic_waveguide_dispersion as prepare
 
 ROOT = Path(os.environ.get("FULLMAG_TEST_REPO_ROOT", Path(__file__).resolve().parents[1]))
-TEMPLATES = ROOT / "examples/magnetic_textures/qualification/waves"
 
 
 class DispersionTests(unittest.TestCase):
+    def setUp(self):
+        from prepare_magnetic_waveguide_smoke import render as render_wave
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.templates = Path(directory.name)
+        template = (ROOT / "examples/magnetic_textures/waveguide_controls.py").read_text()
+        for label in ("w0", "w1"):
+            model = render_wave(template, label, Path("/opt/fullmag/script-output/waves"), "gpu")
+            (self.templates / (label + ".py")).write_text(model, encoding="utf-8")
+
+    def test_both_calibration_models_must_define_the_same_dmi(self):
+        self.assertEqual(prepare.template_dind(self.templates), 2.8e-3)
+        for label in ("w0", "w1"):
+            path = self.templates / (label + ".py")
+            path.write_text(path.read_text().replace("guide.Dind = 2.8e-3", "guide.Dind = 3.65e-3"))
+            if label == "w0":
+                with self.assertRaisesRegex(ValueError, "differs"):
+                    prepare.template_dind(self.templates)
+        self.assertEqual(prepare.template_dind(self.templates), 3.65e-3)
+        path.write_text(path.read_text() + "\nguide.Dind = 0.0038\n")
+        with self.assertRaisesRegex(ValueError, "unconditional"):
+            prepare.template_dind(self.templates)
+
     def test_signed_phase_and_reflection(self):
         t = np.arange(400) * 1e-12
         x = measure.POSITIONS_S_M
@@ -48,8 +71,8 @@ class DispersionTests(unittest.TestCase):
 
     def test_models_are_independent_and_pulse_is_not_sinusoid(self):
         out = Path("/opt/fullmag/script-output/magnetic_textures/qualification/dispersion")
-        pulse = prepare.render(TEMPLATES, "dispersion_pulse", out, "gpu")
-        baseline = prepare.render(TEMPLATES, "dispersion_baseline", out, "gpu")
+        pulse = prepare.render(self.templates, "dispersion_pulse", out, "gpu")
+        baseline = prepare.render(self.templates, "dispersion_baseline", out, "gpu")
         compile(pulse, "pulse", "exec")
         compile(baseline, "baseline", "exec")
         self.assertIn("fm.SincPulse(cutoff_hz=120.0e9, t0=50.0e-12)", pulse)

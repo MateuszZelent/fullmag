@@ -17,12 +17,23 @@ RESULTS = PurePosixPath("/opt/fullmag/script-output/magnetic_textures/qualificat
 
 
 class StageTests(unittest.TestCase):
+    def setUp(self):
+        from prepare_magnetic_waveguide_smoke import render as render_wave
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.templates = Path(directory.name)
+        template = (ROOT / "examples/magnetic_textures/waveguide_controls.py").read_text()
+        for label in ("w0", "w1"):
+            model = render_wave(template, label, Path("/opt/fullmag/script-output/waves"), "gpu")
+            (self.templates / (label + ".py")).write_text(model, encoding="utf-8")
+
     def make_source(self, directory, label, kind="waves"):
         if kind == "waves":
             template = (ROOT / "examples/magnetic_textures/waveguide_controls.py").read_text()
             content = render_wave(template, label, Path(str(RESULTS)), "gpu")
         else:
-            template = ROOT / "examples/magnetic_textures/qualification/waves"
+            template = self.templates
             content = render_dispersion(template, label, Path(str(RESULTS)), "gpu")
         path = directory / (label + ".py")
         path.write_text(content, encoding="utf-8")
@@ -91,7 +102,8 @@ class StageTests(unittest.TestCase):
             models.mkdir()
             self.make_source(models, "dispersion_pulse", "dispersion")
             kwargs = dict(repo_root=ROOT, models_dir=models, launch_dir=root / "launch",
-                          results_dir=RESULTS, device="gpu", kind="dispersion", labels=["dispersion_pulse"])
+                          results_dir=RESULTS, device="gpu", kind="dispersion", labels=["dispersion_pulse"],
+                          templates_dir=self.templates)
             rows = stage.stage_models(**kwargs, dry_run=True)
             self.assertEqual(rows[0]["label"], "dispersion_pulse")
             self.assertFalse((root / "launch").exists())

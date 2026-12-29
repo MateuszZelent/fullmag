@@ -6,6 +6,26 @@ from pathlib import Path
 import re
 
 
+def template_dind(templates: Path) -> float:
+    """Read the explicit SI value from each control without executing the model."""
+    import math
+    values = []
+    for label in ("w0", "w1"):
+        tree = ast.parse((templates / (label + ".py")).read_text(encoding="utf-8"))
+        assignments = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                       and any(isinstance(t, ast.Attribute) and t.attr == "Dind" and
+                               isinstance(t.value, ast.Name) and t.value.id == "guide" for t in node.targets)]
+        if len(assignments) != 1 or assignments[0] not in tree.body:
+            raise ValueError("Expected one unconditional guide.Dind assignment")
+        value = ast.literal_eval(assignments[0].value)
+        if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0:
+            raise ValueError("Invalid interfacial DMI in dispersion template")
+        values.append(float(value))
+    if values[0] != values[1]:
+        raise ValueError("Interfacial DMI differs between pulse and reference")
+    return values[0]
+
+
 def render(templates_dir: Path, label: str, results: Path, device: str) -> str:
     if label not in ("dispersion_pulse", "dispersion_baseline") or device not in ("cpu", "gpu"):
         raise ValueError("Invalid dispersion model or device")

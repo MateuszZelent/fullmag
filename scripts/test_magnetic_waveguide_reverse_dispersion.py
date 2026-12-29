@@ -14,10 +14,20 @@ import prepare_magnetic_waveguide_reverse_dispersion as prepare
 from prepare_magnetic_waveguide_smoke import RECIPE_SCHEMA
 
 ROOT = Path(os.environ.get("FULLMAG_TEST_REPO_ROOT", HERE.parent))
-TEMPLATES = ROOT / "examples/magnetic_textures/qualification/waves"
 
 
 class ReverseDispersionTests(unittest.TestCase):
+    def setUp(self):
+        from prepare_magnetic_waveguide_smoke import render as render_wave
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.templates = Path(directory.name)
+        template = (ROOT / "examples/magnetic_textures/waveguide_controls.py").read_text()
+        for label in ("w0", "w1"):
+            model = render_wave(template, label, Path("/opt/fullmag/script-output/waves"), "gpu")
+            (self.templates / (label + ".py")).write_text(model, encoding="utf-8")
+
     def recipe(self):
         return {"schema": RECIPE_SCHEMA, "drive_frequency_hz": 62.5e9, "probe_spacing_m": 8e-9,
                 "sample_period_s": 1e-12, "duration_s": .8e-9, "max_abs_k_rad_m": .08e9,
@@ -25,24 +35,24 @@ class ReverseDispersionTests(unittest.TestCase):
 
     def test_reverse_model_is_standalone_and_output_is_not_forward(self):
         root = Path("/opt/fullmag/script-output/magnetic_textures/qualification/dispersion_reverse")
-        source = prepare.render_reverse(TEMPLATES, "dispersion_reverse_pulse", root, "gpu")
+        source = prepare.render_reverse(self.templates, "dispersion_reverse_pulse", root, "gpu")
         compile(source, "reverse", "exec")
         self.assertIn("SOURCE_SIGN = 1.0", source)
         self.assertIn("fm.SincPulse(cutoff_hz=120.0e9, t0=50.0e-12)", source)
         self.assertIn('"drive_direction": int(-SOURCE_SIGN)', source)
         self.assertIn(str(root / "dispersion_reverse_pulse.zarr"), source)
-        baseline = prepare.render_reverse(TEMPLATES, "dispersion_reverse_baseline", root, "gpu")
+        baseline = prepare.render_reverse(self.templates, "dispersion_reverse_baseline", root, "gpu")
         self.assertIn("CASE = 'W0'", baseline)
         self.assertNotIn("fm.SincPulse(", baseline)
         with tempfile.TemporaryDirectory() as tmp:
             out, launch = Path(tmp) / "models", Path(tmp) / "launch"
-            rows = prepare.prepare(TEMPLATES, out, launch, root, "gpu")
+            rows = prepare.prepare(self.templates, out, launch, root, "gpu")
             for row in rows:
                 label = row["label"]
                 self.assertEqual(list((launch / label).iterdir()), [launch / label / (label + ".py")])
                 self.assertEqual((out / (label + ".py")).read_bytes(), (launch / label / (label + ".py")).read_bytes())
             with self.assertRaises(FileExistsError):
-                prepare.prepare(TEMPLATES, out, launch, root, "gpu")
+                prepare.prepare(self.templates, out, launch, root, "gpu")
 
     def test_signed_phase_direction_and_bound(self):
         t = np.arange(400) * 1e-12
@@ -64,6 +74,8 @@ class ReverseDispersionTests(unittest.TestCase):
                "frequencies": [{"frequency_hz": 62.34e9, "k_rad_m": -.061e9, "candidate": True,
                                 "relative_fit_residual": .04, "backward_forward_ratio": .03}]}
         self.assertTrue(measure.compare_directional_reports(fwd, rev, self.recipe())["bound_supported_for_both_directions"])
+        with self.assertRaisesRegex(ValueError, "DMI differs"):
+            measure.compare_directional_reports(fwd, dict(rev, guide_dind_j_m2=3.65e-3), self.recipe())
         rev["frequencies"][0]["k_rad_m"] = -.09e9
         self.assertFalse(measure.compare_directional_reports(fwd, rev, self.recipe())["bound_supported_for_both_directions"])
         rev["frequencies"][0]["k_rad_m"] = .061e9

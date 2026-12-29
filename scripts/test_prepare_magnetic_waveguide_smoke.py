@@ -135,6 +135,21 @@ class QualificationRecipeTests(unittest.TestCase):
                 self.assertAlmostEqual(actual / 1e-9, expected)
         self.assertIn("DRIVE_FREQ_HZ = 18.0e9", MODULE.render(template, "w1", root))
 
+    def test_material_choice_is_bound_to_all_controls_and_recipe(self):
+        recipe = self.recipe()
+        changed = dict(recipe, guide_dind_j_m2=3.65e-3)
+        self.assertNotEqual(MODULE.recipe_sha256(recipe), MODULE.recipe_sha256(changed))
+        template = MODULE.TEMPLATE.read_text()
+        for label in MODULE.CASES | MODULE.EXTRA_CASES:
+            source = MODULE.render(template, label, Path("/results"), "gpu", changed)
+            self.assertIn("guide.Dind = 0.00365", source)
+            self.assertIn(MODULE.recipe_sha256(changed), source)
+        for invalid in (False, float("nan"), -1, 0, "0.00365"):
+            with self.assertRaisesRegex(ValueError, "guide_dind"):
+                MODULE.validate_recipe(dict(recipe, guide_dind_j_m2=invalid))
+        with self.assertRaisesRegex(ValueError, "frozen recipe"):
+            MODULE.render(template, "w1", Path("/results"), "gpu", changed, guide_dind_j_m2=2.8e-3)
+
     def test_evidence_digest_and_resolution_and_alias_rejected(self):
         import hashlib
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,6 +159,8 @@ class QualificationRecipeTests(unittest.TestCase):
                 {"frequency_hz": 62.34e9, "k_rad_m": .057e9, "candidate": True}]}))
             recipe = self.recipe(hashlib.sha256(report.read_bytes()).hexdigest())
             MODULE.verify_dispersion_evidence(recipe, report)
+            with self.assertRaisesRegex(ValueError, "different interfacial DMI"):
+                MODULE.verify_dispersion_evidence(dict(recipe, guide_dind_j_m2=3.65e-3), report)
             with self.assertRaisesRegex(ValueError, "alias"):
                 MODULE.validate_recipe({**recipe, "max_abs_k_rad_m": 1e9})
             with self.assertRaisesRegex(ValueError, "samples"):

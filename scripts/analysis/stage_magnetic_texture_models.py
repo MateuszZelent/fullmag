@@ -43,7 +43,8 @@ def validate_standalone(content: str, expected_output: PurePosixPath) -> None:
 
 
 def stage_models(*, repo_root: Path, models_dir: Path, launch_dir: Path, results_dir: PurePosixPath,
-                 device: str, kind: str, labels: list[str], dry_run: bool = False, recipe=None) -> list[dict]:
+                 device: str, kind: str, labels: list[str], dry_run: bool = False, recipe=None,
+                 templates_dir: Path | None = None) -> list[dict]:
     """Copy only exact generated scripts, leaving all source and result trees untouched."""
     if recipe is not None:
         if kind != "waves":
@@ -62,7 +63,9 @@ def stage_models(*, repo_root: Path, models_dir: Path, launch_dir: Path, results
     if any(part.endswith(".zarr") for part in launch_dir.parts):
         raise ValueError("Launch directories must be outside Zarr stores")
     wave_template = (repo_root / "examples/magnetic_textures/waveguide_controls.py").read_text(encoding="utf-8")
-    templates = repo_root / "examples/magnetic_textures/qualification/waves"
+    if templates_dir is not None and kind != "dispersion":
+        raise ValueError("Calibration templates are used only for dispersion models")
+    templates = templates_dir or repo_root / "examples/magnetic_textures/qualification/waves"
     pending, records = [], []
     for label in labels:
         source = models_dir / (label + ".py")
@@ -102,6 +105,7 @@ def main():
     parser.add_argument("--recipe", type=Path, help="Frozen qualification recipe for a non-default wave series")
     parser.add_argument("--dispersion-evidence", type=Path, help="Exact report bound to the recipe")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--templates-dir", type=Path, help="W0/W1 models used to generate this calibration")
     args = parser.parse_args()
     if bool(args.recipe) != bool(args.dispersion_evidence):
         parser.error("--recipe and --dispersion-evidence must be supplied together")
@@ -110,7 +114,7 @@ def main():
         verify_dispersion_evidence(recipe, args.dispersion_evidence)
     records = stage_models(repo_root=args.repo_root, models_dir=args.models_dir, launch_dir=args.launch_dir,
                            results_dir=args.results_dir, device=args.device, kind=args.kind, labels=args.labels,
-                           dry_run=args.dry_run, recipe=recipe)
+                           dry_run=args.dry_run, recipe=recipe, templates_dir=args.templates_dir)
     print(json.dumps({"dry_run": args.dry_run, "models": records}, indent=2))
 
 

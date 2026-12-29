@@ -26,10 +26,19 @@ RECIPE_FIELDS = {"schema", "drive_frequency_hz", "probe_spacing_m", "sample_peri
                  "duration_s", "max_abs_k_rad_m", "dispersion_evidence_sha256"}
 
 
+def positive_interfacial_dmi(value) -> float:
+    """This control family uses positive interfacial DMI with fixed chirality."""
+    import math
+    if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0:
+        raise ValueError("guide_dind_j_m2 must be finite and positive for this control family")
+    return float(value)
+
+
 def validate_recipe(value: dict) -> dict:
     """Normalize an explicit, independently calibrated qualification recipe."""
     if (not isinstance(value, dict) or value.get("schema") != RECIPE_SCHEMA
-            or set(value) not in (RECIPE_FIELDS, RECIPE_FIELDS | {"drive_amplitude_t"})):
+            or not RECIPE_FIELDS.issubset(value)
+            or set(value) - RECIPE_FIELDS - {"drive_amplitude_t", "guide_dind_j_m2"}):
         raise ValueError("Invalid waveguide qualification recipe fields or schema")
     import math
     normalized = {"schema": RECIPE_SCHEMA}
@@ -45,6 +54,8 @@ def validate_recipe(value: dict) -> dict:
                 or not math.isfinite(amplitude) or amplitude <= 0):
             raise ValueError("drive_amplitude_t must be finite and positive")
         normalized["drive_amplitude_t"] = float(amplitude)
+    if "guide_dind_j_m2" in value:
+        normalized["guide_dind_j_m2"] = positive_interfacial_dmi(value["guide_dind_j_m2"])
     digest = value["dispersion_evidence_sha256"]
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("A SHA-256 of the independent dispersion evidence is required")
@@ -78,6 +89,8 @@ def verify_dispersion_evidence(recipe: dict, path: Path) -> None:
     report = json.loads(raw)
     if report.get("schema") != "fullmag.empty_guide_dispersion_probe.v1":
         raise ValueError("Unsupported dispersion evidence schema")
+    if report.get("guide_dind_j_m2", 2.8e-3) != recipe.get("guide_dind_j_m2", 2.8e-3):
+        raise ValueError("Dispersion evidence was measured with different interfacial DMI")
     resolution = report.get("frequency_resolution_hz")
     if not isinstance(resolution, (int, float)) or not 0 < resolution <= recipe["drive_frequency_hz"] / 4:
         raise ValueError("Dispersion evidence has insufficient frequency resolution")
@@ -109,7 +122,8 @@ def replace_once(text: str, old: str, new: str) -> str:
     return text.replace(old, new, 1)
 
 
-def render(template: str, label: str, output_root: Path, device: str = "cpu", recipe: dict | None = None) -> str:
+def render(template: str, label: str, output_root: Path, device: str = "cpu", recipe: dict | None = None,
+           *, guide_dind_j_m2: float | None = None) -> str:
     if device not in ("cpu", "gpu"):
         raise ValueError("Device must be cpu or gpu")
     case, trap = (CASES | EXTRA_CASES)[label]
@@ -133,6 +147,13 @@ CELL_M = (4.0e-9, 4.0e-9, 2.0e-9)
 
 """
     text = template[:start] + settings + template[end:]
+    if recipe is not None:
+        if guide_dind_j_m2 is not None:
+            raise ValueError("Set interfacial DMI only in the frozen recipe")
+        guide_dind_j_m2 = validate_recipe(recipe).get("guide_dind_j_m2")
+    if guide_dind_j_m2 is not None:
+        dmi = positive_interfacial_dmi(guide_dind_j_m2)
+        text = replace_once(text, "guide.Dind = 2.8e-3", f"guide.Dind = {dmi!r}")
     text = replace_once(text, 'study = fm.study(f"magnetic_textures_waveguide_{CASE.lower()}")',
                         'study = fm.study(f"magnetic_textures_waveguide_smoke_{LABEL}")\n'
                         + f'study.storage(output_dir={str(output_root / (label + ".zarr"))!r}, '
@@ -328,7 +349,10 @@ def main() -> None:
                         help="Host directory corresponding to --results-dir when resolving actual results")
     parser.add_argument("--activation-dir", type=Path,
                         help="Terminal DEV activation JSON files named <label>.json")
+    parser.add_argument("--guide-dind-j-m2", type=float, help="Positive DMI for calibration templates, before freezing a recipe")
     args = parser.parse_args()
+    if args.guide_dind_j_m2 is not None and (args.recipe or args.resolve_results):
+        parser.error("--guide-dind-j-m2 is for initial calibration templates only. Freeze DMI in the recipe.")
     if bool(args.recipe) != bool(args.dispersion_evidence):
         parser.error("--recipe and --dispersion-evidence must be supplied together")
     recipe = validate_recipe(json.loads(args.recipe.read_text())) if args.recipe else None
@@ -348,7 +372,8 @@ def main() -> None:
     files = {}
     if not args.resolve_results:
         template = TEMPLATE.read_text(encoding="utf-8")
-        files.update({output_dir / f"{label}.py": render(template, label, results_dir, args.device, recipe)
+        files.update({output_dir / f"{label}.py": render(template, label, results_dir, args.device, recipe,
+                                                       guide_dind_j_m2=args.guide_dind_j_m2)
                       for label in ((args.only,) if args.only else CASES)})
     if not args.only:
         request_file = output_dir / ("analysis-requests.resolved.json" if args.resolve_results else "analysis-requests.json")

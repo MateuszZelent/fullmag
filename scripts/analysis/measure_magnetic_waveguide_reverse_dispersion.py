@@ -11,7 +11,7 @@ import numpy as np
 
 from measure_magnetic_waveguide_dispersion import POSITIONS_S_M, fit_dispersion
 from prepare_magnetic_waveguide_reverse_dispersion import LABELS, render_reverse
-from prepare_magnetic_waveguide_dispersion import render as render_forward
+from prepare_magnetic_waveguide_dispersion import render as render_forward, template_dind
 from prepare_magnetic_waveguide_smoke import recipe_sha256, verify_dispersion_evidence
 
 # Laboratory arc coordinates, in increasing order. Reverse them for propagation.
@@ -41,6 +41,9 @@ def compare_directional_reports(forward, reverse, recipe):
     if (forward.get("schema") != "fullmag.empty_guide_dispersion_probe.v1"
             or reverse.get("schema") != SCHEMA or reverse.get("direction") != "negative_x"):
         raise ValueError("Unexpected directional dispersion schemas")
+    if any(report.get("guide_dind_j_m2", 2.8e-3) != recipe.get("guide_dind_j_m2", 2.8e-3)
+           for report in (forward, reverse)):
+        raise ValueError("Interfacial DMI differs between calibration directions and recipe")
     f = float(recipe["drive_frequency_hz"])
     bound = float(recipe["max_abs_k_rad_m"])
     spacing = float(recipe["probe_spacing_m"])
@@ -94,7 +97,7 @@ def load_reverse(args, label):
     from fullmag.analysis.textures.transport import StraightWaveguide
     from fullmag.analysis.textures.waveguide_sources import read_waveguide_sections
 
-    templates = args.repo_root / "examples/magnetic_textures/qualification/waves"
+    templates = args.templates_dir or args.repo_root / "examples/magnetic_textures/qualification/waves"
     model = (args.models_dir / (label + ".py")).read_bytes()
     if model != render_reverse(templates, label, args.server_results_dir, args.device).encode():
         raise ValueError(f"{label}: model differs from authored reverse model")
@@ -139,6 +142,7 @@ def main():
                  "forward-results-dir", "forward-report", "recipe", "output", "comparison-output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "gpu"), required=True)
+    parser.add_argument("--templates-dir", type=Path, help="W0/W1 models used to generate this calibration")
     args = parser.parse_args()
     if (args.output.exists() or args.comparison_output.exists() or args.output == args.comparison_output
             or not args.server_results_dir.is_absolute() or not args.forward_results_dir.is_absolute()):
@@ -147,7 +151,7 @@ def main():
     recipe = json.loads(args.recipe.read_text())
     verify_dispersion_evidence(recipe, args.forward_report)
     forward = json.loads(args.forward_report.read_text())
-    templates = args.repo_root / "examples/magnetic_textures/qualification/waves"
+    templates = args.templates_dir or args.repo_root / "examples/magnetic_textures/qualification/waves"
     for label in ("dispersion_pulse", "dispersion_baseline"):
         expected = hashlib.sha256(render_forward(templates, label, args.forward_results_dir, args.device).encode()).hexdigest()
         ev = (forward.get("evidence") or {}).get(label) or {}
@@ -168,6 +172,7 @@ def main():
                                section["right_branch_signals"][:, :, 0]), axis=1)
     reverse = reverse_fit(p["times_s"], REVERSE_POSITIONS_S_M, signal(p), signal(b))
     reverse["evidence"] = evidence
+    reverse["guide_dind_j_m2"] = template_dind(templates)
     comparison = compare_directional_reports(forward, reverse, recipe)
     comparison["forward_report_sha256"] = hashlib.sha256(args.forward_report.read_bytes()).hexdigest()
     raw = (json.dumps(reverse, indent=2, allow_nan=False) + "\n").encode()

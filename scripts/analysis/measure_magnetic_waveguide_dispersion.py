@@ -109,12 +109,13 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "gpu"), required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--templates-dir", type=Path, help="W0/W1 models used to generate this calibration")
     args = parser.parse_args()
     if args.output.exists() or not args.server_results_dir.is_absolute():
         parser.error("Use a new output file and an absolute solver-visible results root")
     sys.path.insert(0, str(args.repo_root / "scripts/analysis"))
     from prepare_magnetic_waveguide_smoke import read_activation, resolve_run
-    from prepare_magnetic_waveguide_dispersion import render
+    from prepare_magnetic_waveguide_dispersion import render, template_dind
     from fullmag.analysis.textures import open_texture_source
     from fullmag.analysis.textures.transport import StraightWaveguide
     from fullmag.analysis.textures.waveguide_sources import read_waveguide_sections
@@ -127,7 +128,7 @@ def main():
         model = args.models_dir / (label + ".py")
         activation = read_activation(args.activation_dir, label)
         content = model.read_bytes()
-        templates_dir = args.repo_root / "examples/magnetic_textures/qualification/waves"
+        templates_dir = args.templates_dir or args.repo_root / "examples/magnetic_textures/qualification/waves"
         if content != render(templates_dir, label, args.server_results_dir, args.device).encode("utf-8"):
             raise ValueError(f"{label}: script differs from the authored dispersion model")
         digest = hashlib.sha256(content).hexdigest()
@@ -168,6 +169,7 @@ def main():
                                section["right_branch_signals"][:, :, 0]), axis=1)
     result = fit_dispersion(p["times_s"], POSITIONS_S_M, signal(p), signal(b))
     result["evidence"] = evidence
+    result["guide_dind_j_m2"] = template_dind(templates_dir)
     with args.output.open("x", encoding="utf-8") as handle:
         json.dump(result, handle, indent=2, allow_nan=False)
         handle.write("\n")
