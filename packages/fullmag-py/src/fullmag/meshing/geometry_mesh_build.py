@@ -497,6 +497,8 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
         object_region_markers = list(report_payload.get("object_region_markers") or [])
         provenance_mesh_options = _realized_automatic_mesh_options(report_payload)
     else:
+        from ._curved_workflow import geometry_build_workflow
+
         geometries, universe, hmax, order = _validated_payload(payload)
         per_geometry = mesh_options.get("per_geometry")
         raw_object_ids = payload.get("geometry_object_ids")
@@ -513,8 +515,7 @@ def build_geometry_only_mesh(payload: Mapping[str, Any]) -> dict[str, Any]:
             **({"geometry_order": geometry_order} if geometry_order is not None else {}),
             study_universe=universe,
             mesh_workflow={
-                "mesh_options": mesh_options,
-                "per_geometry": per_geometry if isinstance(per_geometry, list) else [],
+                **geometry_build_workflow(mesh_options),
                 **({"geometry_material_ids": payload["geometry_material_ids"]}
                    if payload.get("geometry_material_ids") else {}),
             },

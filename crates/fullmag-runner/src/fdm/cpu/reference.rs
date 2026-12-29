@@ -1474,7 +1474,7 @@ fn build_reference_problem(plan: &FdmPlanIR) -> Result<ExchangeLlgProblem, RunEr
     materialize_reference_problem(problem, plan)
 }
 
-fn apply_cpu_adaptive_attempt_telemetry(
+pub(crate) fn apply_cpu_adaptive_attempt_telemetry(
     stats: &mut StepStats,
     buffers: &IntegratorBuffers,
     plan: &FdmPlanIR,
@@ -6306,6 +6306,9 @@ fn project_component(
     };
     Ok(values.iter().map(|value| [value[idx], 0.0, 0.0]).collect())
 }
+
+#[cfg(test)]
+mod llg_rk45_qualification;
 
 #[cfg(test)]
 pub(crate) mod coupled_clock_tests;

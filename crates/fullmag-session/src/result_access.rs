@@ -167,6 +167,16 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o660);
         assert_eq!(fs::read(&path).unwrap(), b"finished");
         assert_eq!(private.as_file().metadata().unwrap().mode() & 0o777, 0o600);
+
+        use std::os::unix::fs::DirBuilderExt;
+        let staging = temp.path().join(".stage");
+        let published = temp.path().join("generation");
+        fs::DirBuilder::new().mode(0o700).create(&staging).unwrap();
+        fs::rename(staging, &published).unwrap();
+        let generation = fs::File::open(published).unwrap();
+        assert_eq!(generation.metadata().unwrap().mode() & 0o777, 0o700);
+        admit(&generation, operator, owner).unwrap();
+        assert_eq!(generation.metadata().unwrap().mode() & 0o777, 0o770);
     }
 
     #[test]

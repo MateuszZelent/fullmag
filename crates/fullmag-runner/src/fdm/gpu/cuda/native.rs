@@ -2947,9 +2947,15 @@ impl NativeFdmBackend {
                 flags: 0,
                 reserved0: 0,
             };
-            let status = unsafe {
+            let mut status = unsafe {
                 ffi::fullmag_fdm_backend_set_multilayer_thermal_v1(handle, &descriptor)
             };
+            let offset = plan.thermal_seed_config.as_ref().map_or(0, |cfg| cfg.interval_offset());
+            if status == ffi::FULLMAG_FDM_OK && offset != 0 {
+                status = unsafe {
+                    ffi::fullmag_fdm_backend_set_thermal_interval_offset_v1(handle, offset)
+                };
+            }
             if status != ffi::FULLMAG_FDM_OK {
                 let message = unsafe {
                     let err = ffi::fullmag_fdm_backend_last_error(handle);

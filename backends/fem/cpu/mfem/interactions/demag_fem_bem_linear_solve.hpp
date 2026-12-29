@@ -22,6 +22,10 @@ struct FemBemHypreCache;
  * Jacobi/identity preconditioner, and PCG/GMRES solver, then reuses them
  * on subsequent calls. The operators are constant across time steps so
  * the cached setup is always valid.
+ *
+ * accept_converged_initial_guess keeps `solution` unchanged, with zero
+ * iterations, when its true residual already meets the solver tolerance. It
+ * costs one matvec, so only state refreshes request it.
  */
 bool solve_demag_fem_bem_sparse_system(
     const Context &ctx,
@@ -31,7 +35,8 @@ bool solve_demag_fem_bem_sparse_system(
     int &iterations,
     double &residual,
     FemBemHypreCache *&cache,
-    std::string &error);
+    std::string &error,
+    bool accept_converged_initial_guess = false);
 
 /// Destroy a cached Hypre solver/preconditioner/operator set.
 void destroy_fem_bem_hypre_cache(FemBemHypreCache *&cache);

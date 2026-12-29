@@ -131,6 +131,7 @@ bool plan_demag_field_update(
  * frozen-field reuse, fresh airbox Poisson solves, fresh Fredkin-Koehler
  * FEM/BEM solves, demag energy output, and refreshed cache storage. The caller
  * still owns surrounding H_eff composition and step-level timing scopes.
+ * accept_converged_initial_guess applies to the Fredkin-Koehler solves only.
  */
 bool compute_demag_field_for_magnetization(
     Context &ctx,
@@ -139,7 +140,8 @@ bool compute_demag_field_for_magnetization(
     double &demag_energy,
     bool allow_interrupt,
     PhaseTimings *timings,
-    std::string &error);
+    std::string &error,
+    bool accept_converged_initial_guess = false);
 
 /*
  * Execute a fresh demag solve for linear-response operator actions.

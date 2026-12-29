@@ -503,6 +503,17 @@ fn resolve_timestep_execution_identity(
         }
     };
 
+    // A caller can constrain the compiled binding, but cannot create one.
+    // Unspecified values select the verified build binding for RK45 only.
+    let (artifact_binding, inputs_binding) = match (
+        qualification_artifact_sha256,
+        runtime_source_inputs_sha256,
+    ) {
+        (None, None) => timestep_qualification::compiled_binding()
+            .map(|(inputs, artifact)| (Some(artifact), Some(inputs)))
+            .unwrap_or((None, None)),
+        (artifact, inputs) => (artifact, inputs),
+    };
     let lookup = TimestepExecutionIdentityKey {
         capability_id: LlgTimestepCapabilityId::LlgTdPolicyV1,
         qualification_id,
@@ -515,11 +526,11 @@ fn resolve_timestep_execution_identity(
         } else {
             TimestepPolicyKind::Fixed
         },
-        qualification_artifact_sha256: qualification_artifact_sha256.map(str::to_string),
+        qualification_artifact_sha256: artifact_binding.map(str::to_string),
     };
     let resolution = timestep_qualification::qualification_resolution_for(
         &lookup,
-        runtime_source_inputs_sha256.unwrap_or_default(),
+        inputs_binding.unwrap_or_default(),
     );
     Ok(TimestepExecutionIdentity {
         capability_id: lookup.capability_id,
@@ -551,10 +562,9 @@ pub fn timestep_qualification_for_plan(
     timestep_qualification_for_plan_with_binding(plan, resolved_device, None, None)
 }
 
-/// Resolve the fail-closed LLG qualification identity with an exact managed
-/// qualification artifact and runtime source binding. The binding is kept out
-/// of the hot timestep loop; callers provide it once when constructing the
-/// execution provenance.
+/// Resolve the LLG qualification identity against the verified build binding.
+/// Optional caller-supplied hashes can constrain that binding. Missing or
+/// inconsistent build evidence always leaves the lane unvalidated.
 pub fn timestep_qualification_for_plan_with_binding(
     plan: &fullmag_ir::ExecutionPlanIR,
     resolved_device: &str,
@@ -1928,19 +1938,21 @@ mod initial_timestep_tests {
                 roundtrip.execution_identity.qualification_registry_version,
                 "fullmag.llg_timestep_qualification_registry.v1"
             );
-            assert_eq!(
-                roundtrip.execution_identity.validation_state,
-                TimestepValidationState::Unvalidated
-            );
-            assert!(roundtrip
-                .execution_identity
-                .qualification_artifact_sha256
-                .is_none());
+            let binding = super::timestep_qualification::compiled_binding();
+            let expected = super::resolve_timestep_execution_identity(
+                lane, fullmag_ir::IntegratorChoice::Rk45, false,
+                binding.map(|(_, artifact)| artifact), binding.map(|(inputs, _)| inputs),
+            ).expect("explicit binding must resolve");
+            assert_eq!(roundtrip.execution_identity, expected);
+            if binding.is_none() {
+                assert_eq!(expected.validation_state, TimestepValidationState::Unvalidated);
+                assert!(expected.qualification_artifact_sha256.is_none());
+            }
         }
     }
 
     #[test]
-    fn adaptive_fdm_cuda_identity_is_explicit_but_unvalidated_until_controller_artifact() {
+    fn adaptive_fdm_cuda_identity_requires_a_verified_build_binding() {
         for (precision, qualification) in [
             (fullmag_ir::ExecutionPrecision::Double,
              LlgTimestepQualificationId::ExplicitAdaptiveFdmCudaDouble),
@@ -1959,12 +1971,20 @@ mod initial_timestep_tests {
             let roundtrip: super::TimestepPolicyProvenance =
                 serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
             assert_eq!(roundtrip, policy);
-            assert_eq!(identity.validation_state, TimestepValidationState::Unvalidated);
-            assert!(identity.qualification_artifact_sha256.is_none());
-            assert!(identity.runtime_source_inputs_sha256.is_none());
-            assert!(identity.validated_scope.is_none());
-            assert!(identity.qualification_validated_at.is_none());
-            assert!(identity.qualification_validator_schema.is_none());
+            let binding = super::timestep_qualification::compiled_binding();
+            let expected = super::resolve_timestep_execution_identity(
+                TimestepExecutionLane::fdm_cuda(precision), fullmag_ir::IntegratorChoice::Rk45, true,
+                binding.map(|(_, artifact)| artifact), binding.map(|(inputs, _)| inputs),
+            ).expect("explicit binding must resolve");
+            assert_eq!(*identity, expected);
+            if binding.is_none() {
+                assert_eq!(identity.validation_state, TimestepValidationState::Unvalidated);
+                assert!(identity.qualification_artifact_sha256.is_none());
+                assert!(identity.runtime_source_inputs_sha256.is_none());
+                assert!(identity.validated_scope.is_none());
+                assert!(identity.qualification_validated_at.is_none());
+                assert!(identity.qualification_validator_schema.is_none());
+            }
         }
     }
 
@@ -8472,13 +8492,17 @@ fn fem_frequency_response_session_runtime_defaults(
     engine: dispatch::FemEngine,
 ) -> (&'static str, &'static str, &'static str) {
     match engine {
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(feature = "fem-native")]
         dispatch::FemEngine::CpuNative => (
             "fem-frequency-response-production-cpu",
             "fem_frequency_response_production_cpu",
-            "bin/fullmag-fem-gpu-bin",
+            if cfg!(feature = "fem-gpu") {
+                "bin/fullmag-fem-gpu-bin"
+            } else {
+                "../../bin/fullmag-bin"
+            },
         ),
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(feature = "fem-native"))]
         dispatch::FemEngine::CpuNative => (
             "fem-frequency-response-validation",
             "fem_frequency_response_dense_validation",
@@ -8502,9 +8526,9 @@ fn fem_frequency_response_session_runtime_defaults(
 fn fem_frequency_response_runtime_engine_info(
     use_gpu: bool,
 ) -> (&'static str, &'static str, &'static str) {
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     {
-        if use_gpu {
+        if use_gpu && cfg!(feature = "fem-gpu") {
             (
                 "fem_frequency_response_production_gpu",
                 "FEM Frequency Response Production GPU",
@@ -8518,7 +8542,7 @@ fn fem_frequency_response_runtime_engine_info(
             )
         }
     }
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     {
         let _ = use_gpu;
         (
@@ -12112,7 +12136,7 @@ mod tests {
             .expect("legacy tetrahedral plan without explicit facets must remain compatible");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     fn assert_frequency_response_rejects_without_dense_artifacts(
         problem: &fullmag_ir::ProblemIR,
         plan: &fullmag_ir::ExecutionPlanIR,
@@ -13693,11 +13717,31 @@ mod tests {
             !interactive_runtime.contains("FemEngine::NativeGpu => plan.clone()"),
             "interactive FEM GPU runtime must not create native backends from unresolved GPU plans"
         );
-        assert!(
-            interactive_runtime
-                .contains("normalize_fem_plan_signature(&fem_plan_for_native_gpu(plan))"),
-            "interactive FEM GPU runtime plan matching must use the same normalized GPU plan"
-        );
+        // Both native engines share the preview runtime, including a CPU
+        // plan with no explicit device. Reuse must respect the chosen engine.
+        let resolver = interactive_runtime
+            .split_once("fn effective_plan(&self, plan: &FemPlanIR)")
+            .expect("shared native FEM plan resolver")
+            .1
+            .split_once("\n    }")
+            .expect("end of native FEM plan resolver")
+            .0;
+        assert!(resolver.contains("match self.engine"));
+        for branch in [
+            "FemEngine::CpuNative => fem_plan_for_cpu_native(plan)",
+            "FemEngine::NativeGpu => fem_plan_for_native_gpu(plan)",
+        ] {
+            assert!(resolver.contains(branch), "missing native FEM resolver branch {branch}");
+        }
+        for signature in [
+            "normalize_fem_plan_signature(&runtime.effective_plan(plan))",
+            "normalize_fem_runtime_context_signature(&runtime.effective_plan(plan))",
+        ] {
+            assert!(
+                interactive_runtime.contains(signature),
+                "interactive FEM plan matching and continuation must use the resolved plan: {signature}"
+            );
+        }
     }
 
     #[test]
@@ -15019,7 +15063,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_plan_runs_dense_validation_and_writes_response_bundle() {
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
@@ -15203,7 +15247,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_planned_callback_reports_dense_validation_progress() {
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
@@ -15242,7 +15286,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_dmi_rejects_dense_validation_fallback() {
         let mut problem = fem_frequency_response_validation_problem(vec![1.0e9]);
@@ -15357,7 +15401,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain support"]
     fn fem_frequency_response_exchange_zeeman_runs_native_production_cpu() {
@@ -15432,7 +15476,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain DMI support"]
     fn fem_frequency_response_bulk_dmi_runs_native_production_cpu() {
@@ -15500,7 +15544,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     #[ignore = "requires native FEM library with production CPU frequency-domain DMI support"]
     fn fem_frequency_response_interfacial_dmi_runs_native_production_cpu() {
@@ -15578,7 +15622,7 @@ mod tests {
         fs::remove_dir_all(&output_dir).expect("temporary artifact directory should be removable");
     }
 
-    #[cfg(not(feature = "fem-gpu"))]
+    #[cfg(not(feature = "fem-native"))]
     #[test]
     fn fem_frequency_response_interrupt_before_first_point_writes_cancelled_manifest() {
         let _oscillator = crate::frequency_response::lifecycle_test_oscillator::LifecycleTestOscillatorGuard::enable();
@@ -15823,16 +15867,20 @@ mod tests {
                 "../../bin/fullmag-bin",
             )
         );
-        #[cfg(feature = "fem-gpu")]
+        #[cfg(feature = "fem-native")]
         assert_eq!(
             fem_frequency_response_session_runtime_defaults(dispatch::FemEngine::CpuNative),
             (
                 "fem-frequency-response-production-cpu",
                 "fem_frequency_response_production_cpu",
-                "bin/fullmag-fem-gpu-bin",
+                if cfg!(feature = "fem-gpu") {
+                    "bin/fullmag-fem-gpu-bin"
+                } else {
+                    "../../bin/fullmag-bin"
+                },
             )
         );
-        #[cfg(not(feature = "fem-gpu"))]
+        #[cfg(not(feature = "fem-native"))]
         assert_eq!(
             fem_frequency_response_session_runtime_defaults(dispatch::FemEngine::CpuNative),
             (

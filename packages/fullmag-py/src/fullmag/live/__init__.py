@@ -19,6 +19,7 @@ from fullmag.client.fmvp import FieldVector
 
 from . import _hooks
 from ._session import LiveCommandResult, LiveSession
+from .microlab_cpu_mpi import plan_microlab_cpu_mpi
 from .microlab_pool import (
     ExecutionLaneViolationError,
     MicroLabAuthenticationError,
@@ -35,6 +36,8 @@ from .remote_engine import (
     StageRoutingPolicy,
     remote_engine,
 )
+from .shared_delivery import verify_shared_delivery
+from .shared_study import SharedPoint, prepare_shared_study
 from .sweep import ArtifactIntegrityError, SweepError, SweepResult, SweepTarget
 
 __all__ = [
@@ -52,6 +55,9 @@ __all__ = [
     "MicroLabWorkerTerminatedError",
     "PIPELINE_INPUT_NODE_KINDS",
     "StageRoutingPolicy",
+    "SharedPoint",
+    "prepare_shared_study",
+    "verify_shared_delivery",
     "SweepError",
     "SweepResult",
     "SweepTarget",
@@ -61,6 +67,7 @@ __all__ = [
     "export_script",
     "field",
     "microlab_pool",
+    "plan_microlab_cpu_mpi",
     "on",
     "pause",
     "paused",

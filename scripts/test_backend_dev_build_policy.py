@@ -217,7 +217,8 @@ def test_native_contract_prebuild_is_opt_in_validated_and_precedes_library_copy(
             "FAKE_CMAKE_FAIL": "1" if fail else "0",
         })
         return subprocess.run(
-            ["bash", "-c", script],
+            # Avoid sourcing a user .bashrc ahead of the fixture's fake tools.
+            ["bash", "--norc", "-c", script],
             cwd=case_root,
             env=environment,
             capture_output=True,

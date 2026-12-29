@@ -463,6 +463,9 @@ Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
    się przed wyłączeniem pierwszej usługi. Sprawdź operację w wolumenie
    grupy. Aktywną blokadę zwalnia jej właściciel po potwierdzeniu wyniku.
    Nie zatrzymuj tego kontenera przez Dockera.
+   Polecenie zatrzymuje się także wtedy, gdy w wolumenie pozostał marker
+   `/control/active` bez helpera. Komunikat podaje próbę, fazę i naprawę;
+   procedurę opisuje [cykl życia storage](docker-build-storage-lifecycle.md#osierocony-marker-active-przy-zamykaniu-worktree).
    Dla worktree czysto źródłowych (bez żadnych kontenerów, wolumenów ani obrazów
    w Dockerze) `docker_worktree_finish.py` korzysta z szybkiej ścieżki
    `no-docker-state` bez zakładania nowego wolumenu `fullmag-build-control-*`.
@@ -480,6 +483,10 @@ Aby zapobiegać zapychaniu dysku WSL2 i Docker Desktop:
    `fullmag/development-*:inputs-*` i nadmiaru cache BuildKit — wyłącznie w granicach
    zasobów Fullmaga, bez globalnego `docker system prune` i bez dotykania obcych
    kontenerów lub dirty/niezmergowanych worktree.
+   `worktree-gc` zachowuje całą grupę, jeżeli jej marker `/control/active` istnieje,
+   jest nieczytelny albo checkout grupy zniknął. Pole `retained` podaje przyczynę
+   i następny krok; szczegóły opisuje
+   [cykl życia storage](docker-build-storage-lifecycle.md#marker-active-w-just-worktree-gc).
 3. `scripts/docker_cache_retirement.py` klasyfikuje jawne montowania WSL2 UNC
    (`\\wsl.localhost\<distro>\<path>` oraz `\\wsl$\<distro>\<path>`) z obcych
    dystrybucji użytkownika (np. `Ubuntu2`) poprzez normalizację do ścieżki POSIX

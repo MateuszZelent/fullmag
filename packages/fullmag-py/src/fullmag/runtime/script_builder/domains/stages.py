@@ -1116,6 +1116,8 @@ def _render_stages(
                 )
             else:
                 h_args = _render_hysteresis_stage_args(study)
+            if stage.stage_id is not None:
+                h_args.insert(0, f"stage_id={_py_repr(stage.stage_id)}")
             lines.extend(_render_scene_sampling_outputs(sampling, magnet_vars))
             lines.append(f"study.stages.add_hysteresis_sweep({', '.join(h_args)})")
             continue
@@ -6331,10 +6333,8 @@ def _render_scene_stage_bootstrap(
         hysteresis_args = _python_keyword_args(kwargs)
         if any(stage_for_render.get(key) not in (None, "", [], {}) for key in unsupported):
             hysteresis_args = ", ".join(_render_hysteresis_payload_args(stage_for_render))
-        if stage_id is not None and not stage_id.startswith("hysteresis-"):
-            raise ValueError(
-                "SceneDocument hysteresis stage IDs must use the public generated form"
-            )
+        if stage_id is not None:
+            hysteresis_args = f"stage_id={_python_literal(stage_id)}, {hysteresis_args}"
         solver_call = _render_scene_solver_call(stage_for_render)
         return [
             *([solver_call] if solver_call is not None else []),

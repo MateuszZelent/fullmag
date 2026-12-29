@@ -341,6 +341,33 @@ wnętrza mogłoby przejść certyfikację w normie euklidesowej. W postaci z lif
 rezyduum odnosi się wyłącznie do obciążenia wnętrza. Oba zapisy mają to samo
 rozwiązanie dokładne.
 
+#### Odświeżenie pola w niezmienionym stanie (CPU)
+
+Końcowe odświeżenie pól w przyjętym stanie startuje z zapisanych $u_1$ i $u_2$,
+które są już rozwiązaniem dla tego samego $\mathbf m$. Solver i tak wykonywał co
+najmniej jedną iterację. HYPRE PCG nie sprawdza rezyduum przybliżenia
+początkowego, a szeregowy CG z MFEM (`FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER=serial`)
+odnosi próg do rezyduum początkowego, więc zbieżny start też nie kończy pracy.
+Odświeżone pole różniło się od przyjętego i runner odrzucał przebieg.
+
+Migawka stanu (`context_snapshot_stats_mfem`) może dlatego zezwolić solverowi na
+zachowanie zapisanego rozwiązania $x_0$ według reguły
+{eq}`eq-fem-bem-refresh-accept`, tej samej co na GPU:
+
+- $\lVert Kx_0-b\rVert_2$ jest liczone niezależnie, dla prawej strony złożonej od
+  nowa z bieżącego $\mathbf m$. Dla $u_2$ prawa strona $b_w$ wynika z nowego
+  zastosowania operatora BEM, a $x_0$ ma wyzerowane wiersze brzegowe (postać z
+  liftem).
+- Spełniony warunek daje zero iteracji, a wynikiem jest zapisane rozwiązanie bez
+  zmiany bitów. W przeciwnym razie solve przebiega jak dotąd.
+- Zgody nie ma przy starcie od zera (`fresh_initial_guess_required`).
+- Etapy RK i minimalizatory nie dają zgody, więc nie płacą za dodatkowe mnożenie.
+  Minimalizatory CPU wołają tę samą funkcję migawki dla stanów próbnych, dlatego
+  zgoda jest jej jawnym argumentem. Przekazują ją tylko migawka publicznego ABI
+  (`fullmag_fem_backend_snapshot_stats`) oraz migawki po wycofaniu kroku.
+
+Granica porównania w runnerze i progi rezyduum się nie zmieniają.
+
 ### 8.5. Operator device-resident GPU
 
 `GpuDemagFemBemWorkspace` spłaszcza te same deterministyczne bloki near/far
@@ -434,7 +461,8 @@ $\mathbf m$ i pomija iteracje, jeżeli
 
 Jest to kryterium stopu samego PCG, ostrzejsze niż certyfikacja
 {eq}`eq-fem-bem-residual-cert`. Progi rezyduum i granica porównania w runnerze
-się nie zmieniają. Obowiązują też następujące reguły:
+się nie zmieniają. Tor CPU stosuje to samo kryterium (sekcja 8.4). Na GPU
+obowiązują też następujące reguły:
 
 - Jeżeli warunek nie jest spełniony, na przykład po zmianie $\mathbf m$, solve
   przebiega jak dotąd i jest certyfikowany po zakończeniu.
@@ -628,6 +656,8 @@ na managed CPU i GPU.
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_workspace.cpp | initialize_demag_fem_bem_workspace | przestrzeń P1 i wielokrotny gauge |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_rhs.cpp | prepare_demag_fem_bem_neumann_rhs | zerowanie gauge w RHS |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp | solve_demag_fem_bem_sparse_system | solve CPU, norma stopu, restarty i certyfikacja rezyduum |
+| backends/fem/cpu/mfem/interactions/demag_fem_bem_linear_solve.cpp | initial_guess_is_converged | kryterium przyjęcia zapisanego rozwiązania CPU przy odświeżaniu niezmienionego stanu |
+| backends/fem/cpu/mfem/runtime/snapshot.cpp | context_snapshot_stats_mfem | migawka pól w bieżącym stanie, z jawną zgodą na zachowanie zbieżnego rozwiązania |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_boundary_values.cpp | prepare_demag_fem_bem_dirichlet_rhs | lift wartości brzegowych i RHS $u_2$ |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_potential.cpp | combine_demag_fem_bem_total_potential | suma potencjałów u1 i u2 |
 | backends/fem/cpu/mfem/interactions/demag_fem_bem_energy.cpp | demag_fem_bem_energy_from_field | energia demagnetyzacji |

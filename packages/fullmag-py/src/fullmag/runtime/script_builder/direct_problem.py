@@ -2431,6 +2431,7 @@ def _apply_mesh_workflow(
     is_pure_fdm: bool = False,
 ) -> bool:
     """Apply filtered per-object ``GeometryMeshHandle`` configuration, size fields, and operations."""
+    from fullmag.meshing._curved_operations import CURVED_OPERATIONS, active_object_operations, normalize_operation
     from .domains.mesh_workflow import _omit_scene_mesh_editor_defaults
 
     sanitized_wrapper: dict[str, object] = {
@@ -2447,6 +2448,11 @@ def _apply_mesh_workflow(
     has_local = any(isinstance(f, Mapping) and f.get("kind") == "LocalRule" for f in fields)
     if has_local and (is_pure_fdm or sanitized_mesh.get("cell_size") is not None):
         raise ValueError("local mesh rules require FEM, local FDM refinement is unavailable")
+    inherit = str(sanitized_mesh.get("mode")).strip().lower() == "inherit"
+    operations = [] if inherit else active_object_operations(sanitized_mesh.get("operations"))
+    if is_pure_fdm or sanitized_mesh.get("cell_size") is not None:
+        if any(op.get("kind") in CURVED_OPERATIONS for op in operations):
+            raise ValueError("curved mesh operations require FEM and cannot use cell_size")
     # Handle FDM cell_size exclusively; world.py forbids combining cell_size with FEM controls.
     cell = _vec3(sanitized_mesh.get("cell_size"))
     if cell is not None:
@@ -2456,9 +2462,8 @@ def _apply_mesh_workflow(
     if is_pure_fdm:
         return False
 
-    raw_mode = sanitized_mesh.get("mode")
     build_requested = bool(sanitized_mesh.get("build_requested", False))
-    if isinstance(raw_mode, str) and raw_mode.strip().lower() == "inherit":
+    if inherit:
         # Inheritance applies to the background, independently of local fields.
         if not fields:
             if build_requested:
@@ -2488,14 +2493,14 @@ def _apply_mesh_workflow(
                 mesh_handle.size_field(kind.strip(), **dict(params))
                 applied = True
 
-    operations = sanitized_mesh.get("operations")
-    if isinstance(operations, list):
+    if operations:
         for op in operations:
-            if not isinstance(op, Mapping):
-                continue
             kind = str(op.get("kind") or "").strip().lower()
             params = dict(op.get("params") or {}) if isinstance(op.get("params"), Mapping) else {}
-            if kind == "refine":
+            if kind in CURVED_OPERATIONS:
+                getattr(mesh_handle, kind)(**normalize_operation(kind, params))
+                applied = True
+            elif kind == "refine":
                 mesh_handle.refine(steps=int(params.get("steps", 1)))
                 applied = True
             elif kind == "smooth":
@@ -4311,10 +4316,6 @@ def _apply_stage(
                 "torque_tolerance", "hysteresis_torque_tolerance",
             },
         )
-        if stage_id is not None and not stage_id.startswith("hysteresis-"):
-            raise ValueError(
-                "SceneDocument hysteresis stage IDs must use the public generated form"
-            )
         stage_for_build: dict[str, object] = dict(stage)
         stage_torque_tol = _finite_number(
             stage_for_build.get("torque_tolerance", stage_for_build.get("hysteresis_torque_tolerance"))
@@ -4379,7 +4380,7 @@ def _apply_stage(
             handles_by_name=handles_by_name,
             stage_kind=kind,
         )
-        study.stages.add_hysteresis_sweep(**_build_hysteresis_kwargs(stage_for_build))
+        study.stages.add_hysteresis_sweep(**stage_id_kw, **_build_hysteresis_kwargs(stage_for_build))
         return
 
     if kind == "iv_sweep":
@@ -4725,6 +4726,7 @@ def materialize_loaded_problem(
     and every ``world._build_problem`` invariant.
     """
     import fullmag.world as world
+    from fullmag.meshing._curved_operations import requests_shell_build
     from fullmag.model.compute_resources import ComputeResources
     from fullmag.model.constraints import FrozenSpins
     from fullmag.model.energy import RotatedInterfacialDMI
@@ -5002,6 +5004,7 @@ def materialize_loaded_problem(
 
         handles_by_name: dict[str, Any] = {}
         handles_by_id: dict[str, Any] = {}
+        shell_build = False
         mechanics_handles_by_id: dict[str, Any] = {}
         base_alpha_by_id: dict[str, float] = {}
         initial_state_override = (
@@ -5171,6 +5174,10 @@ def materialize_loaded_problem(
                     has_pinned_domain_mesh=has_pinned_domain_mesh,
                     is_pure_fdm=is_pure_fdm,
                 )
+                if obj_mesh.get("mode") != "inherit":
+                    shell_build = shell_build or requests_shell_build(
+                        obj_mesh, raw_mesh if isinstance(raw_mesh, Mapping) else {}
+                    )
             if not applied_mesh and isinstance(fdm_per_magnet, Mapping):
                 raw_grid = fdm_per_magnet.get(name) or fdm_per_magnet.get(object_id)
                 if isinstance(raw_grid, Mapping):
@@ -5360,6 +5367,13 @@ def materialize_loaded_problem(
                 expected_sha256=str(validated_persisted_mesh["sha256"]),
                 build_requested=bool(validated_persisted_mesh["build_requested"]),
             )
+        # A pinned load restores the flag recorded at save time. A later
+        # explicit Build is a separate command on that same verified mesh.
+        if shell_build and (validated_persisted_mesh is None or (
+            isinstance(raw_mesh, Mapping) and raw_mesh.get("build_requested")
+            and not validated_persisted_mesh["build_requested"]
+        )):
+            study.build_mesh()
 
         # 6. Mechanics (elasticity, magnetoelasticity, acoustic drives, mechanical BCs)
         for mod in builder.get("elasticity_modules") or []:

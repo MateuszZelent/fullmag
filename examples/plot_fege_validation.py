@@ -6,7 +6,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
-from compare_skyrmion_fege import DEFAULT_REPORTS, comparison, digitized_experiment, read, trace
+from compare_skyrmion_fege import DEFAULT_REPORTS, comparison, digitized_experiment, read, trace, two_nm_trace
 
 
 def plot(folder, output):
@@ -97,6 +97,35 @@ def plot_supplement(folder, output):
     plt.close(fig)
 
 
+def plot_two_nm(folder, output):
+    """Plot all observations on one fixed, calibrated three-dimensional defect map."""
+    reference = read(folder, "song-figures.json")
+    fig, axes = plt.subplots(3, 1, figsize=(7.6, 8.6), layout="constrained")
+    ink, sea, rust = "#18364a", "#00796e", "#b74721"
+    for ax, key, label in zip(axes, ("s8a", "s8b", "fig3c"),
+                              ("S8a    9.5 GA/m²", "S8b    38 GA/m²", "3c    57 GA/m²")):
+        t, d, time, target, delta = two_nm_trace(folder, key, reference)
+        mae = np.mean(abs(delta))
+        ax.spines[["top", "right", "left"]].set_visible(False)
+        ax.spines["bottom"].set_color("#86949c")
+        ax.tick_params(colors=ink, length=0, pad=5)
+        ax.grid(axis="y", color="#dde6ea")
+        ax.set_axisbelow(True)
+        ax.axvspan(0, 5, color="#eae4f2")
+        ax.axhline(0, lw=0.75, color="#9cabba")
+        ax.plot(t, d, color=sea, lw=2.2, label="Fullmag, 2 nm")
+        ax.scatter(time, target, marker="o", facecolor="white", edgecolor=rust,
+                   s=23, label="Song et al., simulation", zorder=5)
+        ax.set(xlim=(0, time[-1] + 1), ylabel="Displacement (nm)")
+        ax.set_xticks(np.arange(0, time[-1] + 1, 25))
+        ax.set_title(label, color=ink, loc="left", weight="bold", fontsize=12)
+        ax.set_title(f"MAE {mae:.2f} nm", color=ink, loc="right", fontsize=11)
+    axes[0].legend(frameon=False, loc="upper right", fontsize=9, ncols=2)
+    axes[-1].set_xlabel("Time since switch-on (ns)")
+    fig.savefig(output, dpi=180)
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, nargs="?", default=DEFAULT_REPORTS)
@@ -105,3 +134,5 @@ if __name__ == "__main__":
     plot(args.folder, args.output / "validation.png")
     plot_pinning(args.folder, args.output / "pinning.png")
     plot_supplement(args.folder, args.output / "supplement.png")
+    if (args.folder / "two-nm").is_dir():
+        plot_two_nm(args.folder, args.output / "trajectories.png")

@@ -174,7 +174,8 @@ bool compute_demag_field_for_magnetization(
     double &demag_energy,
     bool allow_interrupt,
     PhaseTimings *timings,
-    std::string &error)
+    std::string &error,
+    bool accept_converged_initial_guess)
 {
     demag_energy = 0.0;
 
@@ -188,7 +189,8 @@ bool compute_demag_field_for_magnetization(
     switch (decision.action) {
         case DemagFieldUpdateAction::FreshFemBemSolve:
             if (!context_compute_demag_fem_bem(
-                    ctx, m_xyz, h_demag_xyz, demag_energy, allow_interrupt, timings, error)) {
+                    ctx, m_xyz, h_demag_xyz, demag_energy, allow_interrupt, timings, error,
+                    accept_converged_initial_guess)) {
                 return false;
             }
             break;
