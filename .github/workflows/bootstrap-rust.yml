@@ -534,6 +534,7 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api accepted_live_energy_clock_tests --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::development_restart::tests --no-fail-fast
           cargo test --locked -p fullmag-session --lib result_access::tests:: --no-fail-fast
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib artifact_generation::tests::generation_access_failure_preserves_the_pointer_and_retry_admits_the_same_directory -- --exact
           cargo test --locked -p fullmag-api --bin fullmag-api microlab --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api development_accepted_restore::terminal_observation::tests --no-fail-fast
           cargo test -p fullmag-api --bin fullmag-api session_output_target_tests --no-fail-fast
