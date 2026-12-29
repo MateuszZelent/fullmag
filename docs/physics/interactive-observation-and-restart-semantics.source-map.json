@@ -46,6 +46,8 @@
     {"id": "script-prefix", "path": "crates/fullmag-runner/src/script_recovery.rs", "symbol": "OutputPrefix", "responsibility": "Replay the recorded solver sequence and Zarr samples."},
     {"id": "script-llg", "path": "crates/fullmag-runner/src/fem/relax/llg_overdamped.rs", "symbol": "save_fem_llg_checkpoint", "responsibility": "Bind the accepted clock, next proposal and field cursors."},
     {"id": "script-native", "path": "backends/fem/cpu/mfem/runtime/state_io.cpp", "symbol": "int context_restore_accepted_state_v2", "responsibility": "Validate the accepted state and invalidate field caches."},
+    {"id": "script-poisson", "path": "backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp", "symbol": "accepted_poisson_solution", "responsibility": "Access the full CPU Poisson iterate."},
+    {"id": "script-poisson-record", "path": "backends/fem/cpu/mfem/runtime/state_io.cpp", "symbol": "context_restore_cpu_poisson_v1", "responsibility": "Restore the Poisson iterate and a valid first RK23 derivative."},
     {"id": "script-controller", "path": "backends/fem/cpu/mfem/runtime/accepted_control.hpp", "symbol": "capture", "responsibility": "Bind the native integration policy and controller history."},
     {"id": "script-thermal", "path": "backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp", "symbol": "deterministic_thermal_seed", "responsibility": "Address each Brown interval by accepted step on the CPU."},
     {"id": "script-thermal-gpu", "path": "backends/fem/gpu/cuda/integrators/rk/rk_thermal_field.cu", "symbol": "gpu_rk_compute_thermal_field_contribution", "responsibility": "Use the same interval clock on the GPU."},

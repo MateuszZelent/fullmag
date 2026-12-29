@@ -62,6 +62,7 @@ struct FemLlgScheduleRecoveryV1 {
 #[serde(deny_unknown_fields)]
 struct ScriptBoundary {
     next_dt_bits: u64,
+    cpu_poisson_bytes: usize,
     outputs: crate::script_recovery::OutputPrefix,
 }
 
@@ -110,9 +111,12 @@ pub(crate) fn verify_script_outputs(
         message: "the checkpoint does not contain script outputs".into(),
     })?;
     let nodes = saved.plan.node_count;
-    if nodes == 0 || (nodes as u64).checked_mul(24) != Some(binary_bytes) {
+    let expected = (nodes as u64)
+        .checked_mul(24)
+        .and_then(|n| n.checked_add(script.cpu_poisson_bytes as u64));
+    if nodes == 0 || expected != Some(binary_bytes) {
         return Err(RunError {
-            message: "the checkpoint magnetization length changed".into(),
+            message: "the checkpoint field or CPU Poisson record length changed".into(),
         });
     }
     script
@@ -372,7 +376,7 @@ fn save_fem_llg_checkpoint(
     stats: &StepStats,
     output: Option<(&ArtifactRecorder, f64)>,
 ) -> Result<(), RunError> {
-    let script = if let Some((artifacts, next_dt)) = output {
+    let mut script = if let Some((artifacts, next_dt)) = output {
         let outputs = artifacts.checkpoint_outputs()?;
         if outputs.last.step != stats.step || outputs.last.time != stats.time {
             return Err(RunError {
@@ -381,13 +385,19 @@ fn save_fem_llg_checkpoint(
         }
         Some(ScriptBoundary {
             next_dt_bits: next_dt.to_bits(),
+            cpu_poisson_bytes: 0,
             outputs,
         })
     } else {
         None
     };
     let magnetization = super::snapshots::copy_native_fem_field_snapshot(backend, "m", node_count)?;
-    let payload = encode_fem_llg_magnetization(&magnetization)?;
+    let mut payload = encode_fem_llg_magnetization(&magnetization)?;
+    if let Some(boundary) = &mut script {
+        if plan.enable_demag && matches!(engine, FemEngine::CpuNative) {
+            boundary.cpu_poisson_bytes = backend.append_cpu_poisson_checkpoint(&mut payload)?;
+        }
+    }
     let descriptor = fem_llg_recovery_metadata(
         plan,
         engine,
@@ -639,7 +649,20 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             field_schedules,
             accepted_time_s,
         )?;
-        let magnetization = decode_fem_llg_magnetization(&payload, node_count)?;
+        let poisson_bytes = metadata
+            .script
+            .as_ref()
+            .map_or(0, |script| script.cpu_poisson_bytes);
+        let expects_poisson = recovery.script_outputs()
+            && plan.enable_demag
+            && matches!(engine, FemEngine::CpuNative);
+        if (poisson_bytes != 0) != expects_poisson || poisson_bytes > payload.len() {
+            return Err(RunError {
+                message: "the checkpoint has an invalid CPU Poisson record size".into(),
+            });
+        }
+        let (field, poisson) = payload.split_at(payload.len() - poisson_bytes);
+        let magnetization = decode_fem_llg_magnetization(field, node_count)?;
         backend.restore_accepted_state(
             &magnetization,
             accepted_step,
@@ -650,7 +673,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         let restored_payload = encode_fem_llg_magnetization(
             &super::snapshots::copy_native_fem_field_snapshot(backend, "m", node_count)?,
         )?;
-        if restored_payload != payload {
+        if restored_payload.as_slice() != field {
             return Err(RunError {
                 message: "native FEM accepted-state restore changed magnetization checkpoint bits".into(),
             });
@@ -660,6 +683,10 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             return Err(RunError {
                 message: "native FEM snapshot did not confirm the restored accepted step and absolute time".into(),
             });
+        }
+        // The startup snapshot can solve Poisson and replace its initial guess.
+        if !poisson.is_empty() {
+            backend.restore_cpu_poisson_checkpoint(poisson)?;
         }
         if plan.relaxation.is_some() {
             backend_completion = backend.stage_completion()?;

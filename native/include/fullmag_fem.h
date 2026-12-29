@@ -5071,6 +5071,24 @@ FULLMAG_FEM_API int fullmag_fem_backend_restore_accepted_state_v2(
 );
 
 /*
+ * Retain the CPU Poisson initial guess and any reusable RK23 derivative
+ * in the same checkpoint as the accepted state. Query the byte count with
+ * a null output and zero capacity. Restore after the initial snapshot and
+ * before the next step on the same mesh, plan and build.
+ */
+FULLMAG_FEM_API int fullmag_fem_backend_export_cpu_poisson_v1(
+    fullmag_fem_backend *handle,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written
+);
+FULLMAG_FEM_API int fullmag_fem_backend_restore_cpu_poisson_v1(
+    fullmag_fem_backend *handle,
+    const uint8_t *data,
+    uint64_t len
+);
+
+/*
  * Apply the native demag tangent operator to the supplied tangent
  * magnetization field.
  *

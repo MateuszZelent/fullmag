@@ -10,6 +10,8 @@
 #include "context.hpp"
 #include "core/fem_field_buffers.hpp"
 #include "cpu/mfem/relaxation/direct_energy_increment.hpp"
+#include "cpu/mfem/integrators/rk_explicit.hpp"
+#include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "cpu/mfem/interactions/effective_field.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/stt.hpp"
@@ -34,6 +36,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <string>
 #include <utility>
@@ -988,6 +991,143 @@ int context_restore_accepted_state_v1(
     }
     return restore_accepted_state(
         ctx, m_xyz, len, accepted_step, accepted_time_s, waveform_origin_time_s, nullptr, error);
+}
+
+#if FULLMAG_HAS_MFEM_STACK
+namespace {
+
+using accepted_control::Word;
+
+struct CpuPoissonHeader {
+    Word step;
+    Word potential_dofs;
+    Word derivative_size;
+};
+
+mfem::Vector *checkpoint_iterate(Context &ctx)
+{
+    if (!ctx.demag.enabled || ctx.gpu_state.device.lifecycle.allocated ||
+        ctx.state.step_count == 0 || has_relax_stop_criteria(ctx)) {
+        return nullptr;
+    }
+    return accepted_poisson_solution(ctx);
+}
+
+} // namespace
+#endif
+
+int context_export_cpu_poisson_v1(
+    Context &ctx,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written,
+    std::string &error)
+{
+    if (written != nullptr) {
+        *written = 0;
+    }
+#if FULLMAG_HAS_MFEM_STACK
+    const auto *solution = checkpoint_iterate(ctx);
+    const auto &ws = ctx.stepper.workspace;
+    if (written == nullptr || solution == nullptr || solution->Size() <= 0 ||
+        (ws.fsal_valid && ws.k[0].size() != ctx.state.m_xyz.size())) {
+        error = "CPU Poisson checkpoint requires the accepted iterate and a valid derivative size";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const size_t count = static_cast<size_t>(solution->Size());
+    const size_t derivative = ws.fsal_valid ? ws.k[0].size() : 0;
+    const uint64_t size = sizeof(CpuPoissonHeader) + (count + derivative) * sizeof(Word);
+    if (out == nullptr && capacity == 0) {
+        *written = size;
+        return FULLMAG_FEM_OK;
+    }
+    if (out == nullptr || capacity < size) {
+        error = "CPU Poisson checkpoint buffer is too small";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const CpuPoissonHeader header{
+        Word::integer(ctx.state.step_count), Word::integer(count), Word::integer(derivative)};
+    std::memcpy(out, &header, sizeof(header));
+    const auto *potential = audited_host_read(*solution);
+    for (size_t i = 0; i < count + derivative; ++i) {
+        const double entry = i < count ? potential[i] : ws.k[0][i - count];
+        if (!std::isfinite(entry)) {
+            error = "cannot save a non-finite CPU Poisson record";
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        const Word value = Word::real(entry);
+        std::memcpy(out + sizeof(header) + i * sizeof(Word), &value, sizeof(value));
+    }
+    *written = size;
+    return FULLMAG_FEM_OK;
+#else
+    (void)ctx;
+    (void)out;
+    (void)capacity;
+    error = "CPU Poisson checkpoints require MFEM";
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+int context_restore_cpu_poisson_v1(
+    Context &ctx,
+    const uint8_t *data,
+    uint64_t len,
+    std::string &error)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    auto *solution = checkpoint_iterate(ctx);
+    CpuPoissonHeader header{};
+    if (solution == nullptr || solution->Size() <= 0 || data == nullptr || len < sizeof(header)) {
+        error = "CPU Poisson restore requires an initialized solve and a complete checkpoint";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::memcpy(&header, data, sizeof(header));
+    const size_t count = static_cast<size_t>(solution->Size());
+    const uint64_t derivative = header.derivative_size.integer();
+    const auto &tableau = tableau_for_integrator(ctx.base_plan.integrator);
+    if (header.step.integer() != ctx.state.step_count || header.potential_dofs.integer() != count ||
+        (derivative != 0 && (!tableau.fsal || derivative != ctx.state.m_xyz.size())) ||
+        len != sizeof(header) + (count + derivative) * sizeof(Word)) {
+        error = "CPU Poisson checkpoint has the wrong step or vector size";
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const auto read = [&](size_t i) {
+        Word value{};
+        std::memcpy(&value, data + sizeof(header) + i * sizeof(Word), sizeof(value));
+        return value.real();
+    };
+    for (size_t i = 0; i < count + derivative; ++i) {
+        if (!std::isfinite(read(i))) {
+            error = "CPU Poisson checkpoint contains a non-finite value";
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+    auto &ws = ctx.stepper.workspace;
+    if (derivative != 0) {
+        try {
+            stepper_workspace_allocate(ws, ctx.state.m_xyz.size(), tableau.stages);
+        } catch (const std::exception &e) {
+            error = std::string("cannot restore the RK workspace: ") + e.what();
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        for (size_t i = 0; i < derivative; ++i) {
+            ws.k[0][i] = read(count + i);
+        }
+    }
+    ws.fsal_valid = derivative != 0;
+    auto *potential = audited_host_write(*solution);
+    for (size_t i = 0; i < count; ++i) {
+        potential[i] = read(i);
+    }
+    return FULLMAG_FEM_OK;
+#else
+    (void)ctx;
+    (void)data;
+    (void)len;
+    error = "CPU Poisson checkpoints require MFEM";
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
 }
 
 int context_export_accepted_control_v1(

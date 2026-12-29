@@ -135,7 +135,10 @@ accepted step from the previous attempt. On repeated restarts,
 `earlier_restart_steps` lists the older boundaries. The native transfer
 and representation counters start again after each boundary. An empty
 device cache can require another field evaluation on the first new step.
-The trace includes that cost.
+The trace includes that cost. For CPU Robin and Dirichlet solves, each
+checkpoint also stores the full scalar potential and a reusable RK23
+derivative when available. Budget one FP64 value per potential degree
+of freedom and up to three more per magnetization node.
 
 ### Zapis tylko magnetyzacji z wybranego etapu
 

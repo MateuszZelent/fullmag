@@ -281,9 +281,16 @@ can supply the initial state through its own verified Zarr target. Reject
 held fields, coupled stages and incomplete output schedules. The FDM and
 accepted worker contracts are unchanged.
 
-Invalidate the derivative and field caches, including the GPU endpoint,
-before the first new step. A fresh field evaluation can cost another solve.
-An iterative potential solve can also change the result within tolerance.
+A truncated iterative Poisson solve depends on its initial guess. For CPU
+Robin and Dirichlet demagnetization, save the last scalar potential in A
+on all true degrees of freedom, including any edge values. The P1 vertex
+observable cannot represent a higher-order potential. For RK23, also keep
+the first derivative in $\mathrm{s}^{-1}$ if the accepted endpoint supplies
+it. Restore both after the startup snapshot. This keeps the next linear
+solve on the same path and avoids a second evaluation of a valid derivative.
+
+Invalidate other caches, including the GPU endpoint. A fresh field evaluation
+can cost another solve.
 Treat the script path as `LogicalResume` until each deterministic case has
 independent trajectory evidence. The general `ExactResume` status is unchanged.
 
@@ -374,7 +381,9 @@ For a standalone script, compare a continuous reference and a run with
 checkpointing enabled. Then stop a disposable run on and between sample
 times. Resume it twice. Compare the mesh, accepted clocks, retries, drive
 phase, table coordinates and all magnetization frames. Check the first
-post-restart thermal interval and RK23 proposal separately. Require one copy
+post-restart thermal interval and RK23 proposal separately. On CPU compare
+the Poisson residual and iteration count from the first new step. Test both
+Robin and Dirichlet boundaries with the same linear tolerance. Require one copy
 of every boundary sample. The verified prefix must survive an incomplete
 tail. Reject changed inputs, a modified prefix and a second writer. A
 checkpoint can cover only records flushed through its accepted state.
@@ -447,6 +456,8 @@ checkpoint can cover only records flushed through its accepted state.
 | script-prefix | `crates/fullmag-runner/src/script_recovery.rs` | `OutputPrefix` | Replay the recorded solver sequence and Zarr samples. | FEM | source, runtime qualification pending |
 | script-llg | `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `save_fem_llg_checkpoint` | Bind the accepted clock, next proposal and field cursors. | FEM | source, runtime qualification pending |
 | script-native | `backends/fem/cpu/mfem/runtime/state_io.cpp` | `int context_restore_accepted_state_v2` | Validate the accepted state and invalidate field caches. | FEM | source, runtime qualification pending |
+| script-poisson | `backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp` | `accepted_poisson_solution` | Access the full CPU Poisson iterate. | FEM CPU | source, runtime qualification pending |
+| script-poisson-record | `backends/fem/cpu/mfem/runtime/state_io.cpp` | `context_restore_cpu_poisson_v1` | Restore the Poisson iterate and a valid first RK23 derivative. | FEM CPU | source, runtime qualification pending |
 | script-controller | `backends/fem/cpu/mfem/runtime/accepted_control.hpp` | `capture` | Bind the native integration policy and controller history. | FEM | source, runtime qualification pending |
 | script-thermal | `backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp` | `deterministic_thermal_seed` | Address each Brown interval by accepted step on the CPU. | FEM | source, runtime qualification pending |
 | script-thermal-gpu | `backends/fem/gpu/cuda/integrators/rk/rk_thermal_field.cu` | `gpu_rk_compute_thermal_field_contribution` | Use the same interval clock on the GPU. | FEM | source, runtime qualification pending |

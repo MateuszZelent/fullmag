@@ -563,7 +563,7 @@ void qualify_relax_checkpoint(
     fullmag_fem_backend_destroy(baseline);
 }
 
-void qualify_time_checkpoint(bool adaptive)
+void qualify_time_checkpoint(bool adaptive, bool poisson = false)
 {
     const double dt = adaptive ? 1.0e-12 : 1.0e-14;
     const auto initial = uniform_magnetization(0.6, 0.0, 0.8);
@@ -580,6 +580,17 @@ void qualify_time_checkpoint(bool adaptive)
     policy.base.growth_limit = 2.0;
     policy.base.shrink_limit = 0.2;
     policy.base.max_reject = 50;
+    if (poisson) {
+        plan.enable_demag = 1;
+        plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+        plan.air_box_factor = 1.0;
+        plan.poisson_boundary_marker = 1;
+        plan.robin_beta_mode = 2;
+        plan.demag_solver.solver = FULLMAG_FEM_LINEAR_SOLVER_GMRES;
+        plan.demag_solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_JACOBI;
+        plan.demag_solver.relative_tolerance = 1.0e-9;
+        plan.demag_solver.max_iterations = 500;
+    }
     if (!adaptive) {
         plan.temperature = 300.0;
         plan.thermal_seed = 1234567;
@@ -629,6 +640,21 @@ void qualify_time_checkpoint(bool adaptive)
     require(restore(resumed, damaged) == FULLMAG_FEM_ERR_INVALID, "reject a damaged controller");
     require(restore(resumed, control) == FULLMAG_FEM_OK, "restore a valid time checkpoint");
     require(export_control(resumed, checkpoint) == control, "restore the complete controller");
+    if (poisson) {
+        fullmag_fem_step_stats snapshot{};
+        require(fullmag_fem_backend_snapshot_stats(resumed, &snapshot) == FULLMAG_FEM_OK,
+            "refresh the restored state before installing the Poisson iterate");
+        uint64_t count = 0;
+        require(fullmag_fem_backend_export_cpu_poisson_v1(baseline, nullptr, 0, &count) == FULLMAG_FEM_OK &&
+            count > 0, "query the CPU Poisson record length");
+        std::vector<uint8_t> data(count);
+        require(fullmag_fem_backend_export_cpu_poisson_v1(baseline, data.data(), data.size(), &count) ==
+            FULLMAG_FEM_OK && count == data.size(), "export the CPU Poisson record");
+        require(fullmag_fem_backend_restore_cpu_poisson_v1(resumed, data.data(), count - 1) ==
+            FULLMAG_FEM_ERR_INVALID, "reject a truncated CPU Poisson record");
+        require(fullmag_fem_backend_restore_cpu_poisson_v1(resumed, data.data(), count) ==
+            FULLMAG_FEM_OK, "restore the CPU Poisson record");
+    }
     for (unsigned i = 0; i < 4; ++i) {
         fullmag_fem_step_stats expected{}, actual{};
         require(fullmag_fem_backend_step(baseline, next, &expected) == FULLMAG_FEM_OK &&
@@ -636,6 +662,12 @@ void qualify_time_checkpoint(bool adaptive)
         require(expected.step == actual.step && expected.time_seconds == actual.time_seconds &&
             expected.dt_seconds == actual.dt_seconds && expected.dt_suggested == actual.dt_suggested,
             "preserve accepted intervals and the next proposal");
+        if (poisson) {
+            require(expected.demag_linear_iterations == actual.demag_linear_iterations &&
+                expected.demag_linear_residual == actual.demag_linear_residual &&
+                expected.demag_solve_count == actual.demag_solve_count,
+                "the next Poisson solves must use the same starting vector and RK stages");
+        }
         next = adaptive ? expected.dt_suggested : dt;
         const auto a = copy_field(baseline, FULLMAG_FEM_OBSERVABLE_M, "reference M");
         const auto b = copy_field(resumed, FULLMAG_FEM_OBSERVABLE_M, "resumed M");
@@ -651,6 +683,10 @@ void qualify_accepted_control()
 {
     qualify_time_checkpoint(false);
     qualify_time_checkpoint(true);
+    if (!g_use_gpu) {
+        qualify_time_checkpoint(false, true);
+        qualify_time_checkpoint(true, true);
+    }
     fullmag_fem_relax_stop stop{};
     stop.has_max_steps = 1;
     stop.max_steps = 10;

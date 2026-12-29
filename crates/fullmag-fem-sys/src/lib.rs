@@ -4682,6 +4682,19 @@ extern "C" {
         control_len: u64,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_export_cpu_poisson_v1(
+        handle: *mut fullmag_fem_backend,
+        out: *mut u8,
+        capacity: u64,
+        written: *mut u64,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_restore_cpu_poisson_v1(
+        handle: *mut fullmag_fem_backend,
+        data: *const u8,
+        len: u64,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_apply_demag_tangent_f64(
         handle: *mut fullmag_fem_backend,
         delta_m_xyz: *const f64,

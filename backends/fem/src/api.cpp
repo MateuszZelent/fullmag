@@ -8855,6 +8855,35 @@ int fullmag_fem_backend_restore_accepted_state_v2(
         control, control_len, handle->last_error);
 }
 
+int fullmag_fem_backend_export_cpu_poisson_v1(
+    fullmag_fem_backend *handle,
+    uint8_t *out,
+    uint64_t capacity,
+    uint64_t *written
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_backend_export_cpu_poisson_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    return fullmag::fem::context_export_cpu_poisson_v1(
+        handle->context, out, capacity, written, handle->last_error);
+}
+
+int fullmag_fem_backend_restore_cpu_poisson_v1(
+    fullmag_fem_backend *handle,
+    const uint8_t *data,
+    uint64_t len
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_backend_restore_cpu_poisson_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    return fullmag::fem::context_restore_cpu_poisson_v1(
+        handle->context, data, len, handle->last_error);
+}
+
 int fullmag_fem_backend_upload_magnetization_f64(
     fullmag_fem_backend *handle,
     const double *m_xyz,

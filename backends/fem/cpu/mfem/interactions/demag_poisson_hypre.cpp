@@ -186,6 +186,20 @@ bool demag_poisson_hypre_has_warm_start(const Context &ctx)
 #endif
 }
 
+mfem::Vector *accepted_poisson_solution(Context &ctx)
+{
+#ifdef MFEM_USE_MPI
+    auto *workspace =
+        static_cast<PoissonHypreWorkspace *>(ctx.poisson_demag.hypre_workspace);
+    if (workspace != nullptr && workspace->x_par_contains_solution) {
+        return &workspace->x_par;
+    }
+#else
+    (void)ctx;
+#endif
+    return nullptr;
+}
+
 void reset_demag_poisson_hypre_initial_guess(Context &ctx)
 {
 #ifdef MFEM_USE_MPI
