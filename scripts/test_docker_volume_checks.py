@@ -26,18 +26,80 @@ class FdmCudaRelaxStopChecks(unittest.TestCase):
         lanes = ('single layer projected_gradient_bb double', 'single layer projected_gradient_bb single',
                  'single layer nonlinear_cg double', 'single layer nonlinear_cg single',
                  'multilayer projected_gradient_bb double')
-        lines = [f'PASS {lane}, satisfied torque, energy={energy}: converged=True reason=torque'
-                 for lane in lanes for energy in ('None', '1e-20', '1e-28')]
-        lines += [f'PASS {lane}, torque above tolerance: converged=False reason=max_steps'
-                  for lane in lanes if not lane.endswith(' single')]
-        report = ('\n'.join(lines + ['failures: 0']) + '\n').encode()
-        self.assertEqual(authoring._relax_stop_report(report), {'satisfied_cases': 15, 'control_cases': 3})
-        for invalid in (report.replace(b'failures: 0', b'failures: 1'),
-                        report.replace(b'reason=max_steps', b'reason=line_search_error'),
-                        report.replace(b'reason=torque', b'reason=energy', 1),
-                        report.replace(lines[0].encode(), b'')):
+        cases = [dict(lane=lane, kind='satisfied', energy_j=energy, converged=True, reason='torque',
+                      execution_engine='fdm_cuda') for lane in lanes for energy in (None, 1e-20, 1e-28)]
+        for lane in lanes:
+            if lane.endswith(' single'):
+                continue
+            for kind in ('resolvable', 'near_roundoff'):
+                case = dict(lane=lane, kind=kind, converged=False, reason='max_steps',
+                            initial_probe=dict(initial_step=0, initial_torque_apm=1e-6, execution_engine='fdm_cuda'),
+                            execution=dict(execution_engine='fdm_cuda'))
+                if kind == 'near_roundoff':
+                    case.update(reason='line_search_error', diagnostic=dict(kind='max_torque', value_apm=1e-6))
+                cases.append(case)
+
+        def report(rows, failures=0):
+            value = {'schema': 'fdm.relax-stop.cuda.v1', 'cases': rows}
+            return (f'FDM_RELAX_STOP_REPORT {json.dumps(value)}\nfailures: {failures}\n').encode()
+
+        self.assertEqual(authoring._relax_stop_report(report(cases)),
+                         dict(satisfied_cases=15, resolvable_controls=3, near_roundoff_controls=3, line_search_errors=3))
+        for index, field, value in ((0, 'execution_engine', 'cpu'), (0, 'reason', 'energy'),
+                                    (15, 'reason', 'line_search_error'),
+                                    (16, 'diagnostic', dict(kind='max_torque', value_apm=0)),
+                                    (16, 'initial_probe', dict(initial_step=0, initial_torque_apm=0,
+                                                               execution_engine='fdm_cuda'))):
+            altered = [dict(case) for case in cases]
+            altered[index][field] = value
+            with self.assertRaises(authoring.BuildControlError):
+                authoring._relax_stop_report(report(altered))
+        for invalid in (report(cases[:-1]), report(cases + cases[:1]), report(cases, 1)):
             with self.assertRaises(authoring.BuildControlError):
                 authoring._relax_stop_report(invalid)
+
+    def test_source_diagnostic_rejects_non_cuda_and_zero_residual(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
+        spec = importlib.util.spec_from_file_location('relax_stop_validation', source)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {'fullmag': mock.Mock()}):
+            spec.loader.exec_module(module)
+        single = 'FDM CUDA projected-gradient failed Armijo line search; active_gradient_max=2.0e-6 A/m;'
+        multi = 'multilayer PG-BB Armijo line search exhausted; max_torque=3.0e-6 A/m;'
+        self.assertEqual(module.cuda_line_search_diagnostic(single, 1e-9)['kind'], 'active_tangent_gradient')
+        self.assertEqual(module.cuda_line_search_diagnostic(multi, 1e-9)['kind'], 'max_torque')
+        for invalid in ('CPU line search failed', single.replace('2.0e-6', '0'), multi.replace('3.0e-6', 'nan')):
+            with self.assertRaises(RuntimeError):
+                module.cuda_line_search_diagnostic(invalid, 1e-9)
+
+
+    def test_source_probe_requires_cuda_and_initial_step(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / 'examples/validation/fdm_gpu_relax_stop_independence.py'
+        spec = importlib.util.spec_from_file_location('relax_stop_probe', source)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {'fullmag': mock.Mock()}):
+            spec.loader.exec_module(module)
+        for engine, step, torque, valid in (('fdm_cuda', 0, 2e-6, True), ('fdm_cpu', 0, 2e-6, False),
+                                            ('fdm_cuda', 1, 2e-6, False), ('fdm_cuda', 0, 0, False)):
+            def execute(command, **kwargs):
+                output = Path(command[-1])
+                output.mkdir()
+                (output / 'metadata.json').write_text(json.dumps({
+                    'execution_provenance': {'execution_engine': engine},
+                    'completion': {'converged': True, 'reason': 'torque'}}))
+                (output / 'scalars.csv').write_text(f'step,max_torque_Apm\n{step},{torque}\n')
+                return subprocess.CompletedProcess(command, 0, '', '')
+            with self.subTest(engine=engine, step=step, torque=torque), \
+                    mock.patch.object(module, 'find_cli_binary', return_value='/package/bin/fullmag-bin'), \
+                    mock.patch.object(module.subprocess, 'run', side_effect=execute):
+                if valid:
+                    result = module.run({}, minimum_initial_torque_apm=1e-9)
+                    self.assertEqual(result['evidence']['initial_torque_apm'], torque)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        module.run({}, minimum_initial_torque_apm=1e-9)
 
     def test_cli_must_match_published_artifact_and_provenance(self):
         import docker_authoring_contract_checks as authoring

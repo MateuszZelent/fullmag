@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from uuid import uuid4
@@ -144,17 +145,55 @@ def _relax_stop_gpu(stdout, target):
 
 def _relax_stop_report(stdout):
     lines = stdout.decode('utf-8', 'strict').splitlines()
-    lanes = ('single layer projected_gradient_bb double', 'single layer projected_gradient_bb single',
-             'single layer nonlinear_cg double', 'single layer nonlinear_cg single',
-             'multilayer projected_gradient_bb double')
-    expected = {f'PASS {lane}, satisfied torque, energy={energy}: converged=True reason=torque'
-                for lane in lanes for energy in ('None', '1e-20', '1e-28')}
-    controls = {f'PASS {lane}, torque above tolerance: converged=False reason=max_steps'
-                for lane in lanes if not lane.endswith(' single')}
-    if (len(lines) != len(expected) + len(controls) + 1 or lines[-1] != 'failures: 0'
-            or set(lines[:-1]) != expected | controls):
-        raise BuildControlError('Relaxation verification did not pass every CUDA lane and control')
-    return {'satisfied_cases': len(expected), 'control_cases': len(controls)}
+    prefix = 'FDM_RELAX_STOP_REPORT '
+    reports = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+    if len(reports) != 1 or not lines or lines[-1] != 'failures: 0':
+        raise BuildControlError('Relaxation verification has no complete report')
+    try:
+        report = json.loads(reports[0])
+        cases = report['cases']
+        if report['schema'] != 'fdm.relax-stop.cuda.v1' or not isinstance(cases, list):
+            raise ValueError('invalid report schema')
+        lanes = ('single layer projected_gradient_bb double', 'single layer projected_gradient_bb single',
+                 'single layer nonlinear_cg double', 'single layer nonlinear_cg single',
+                 'multilayer projected_gradient_bb double')
+        expected = {(lane, 'satisfied', energy) for lane in lanes for energy in (None, 1e-20, 1e-28)}
+        expected.update((lane, kind, None) for lane in lanes if not lane.endswith(' single')
+                        for kind in ('resolvable', 'near_roundoff'))
+        seen = set()
+        for case in cases:
+            key = (case['lane'], case['kind'], case.get('energy_j'))
+            if key not in expected or key in seen:
+                raise ValueError('unexpected or duplicate case')
+            seen.add(key)
+            if case['kind'] == 'satisfied':
+                if (case['converged'] is not True or case['reason'] != 'torque'
+                        or 'cuda' not in str(case.get('execution_engine')).lower()):
+                    raise ValueError('satisfied torque lacks CUDA completion')
+                continue
+            probe = case['initial_probe']
+            torque = probe['initial_torque_apm']
+            if (case['converged'] is not False or probe['initial_step'] != 0
+                    or type(torque) not in (int, float) or not math.isfinite(torque) or torque <= 1e-9
+                    or 'cuda' not in str(probe.get('execution_engine')).lower()):
+                raise ValueError('control lacks a nonconverged initial CUDA torque')
+            if case['reason'] == 'max_steps':
+                if 'cuda' not in str(case['execution'].get('execution_engine')).lower():
+                    raise ValueError('control completion lacks CUDA provenance')
+            elif case['kind'] == 'near_roundoff' and case['reason'] == 'line_search_error':
+                diagnostic = case['diagnostic']
+                value = diagnostic['value_apm']
+                if (diagnostic['kind'] not in ('active_tangent_gradient', 'max_torque')
+                        or type(value) not in (int, float) or not math.isfinite(value) or value <= 1e-9):
+                    raise ValueError('control line search lacks a nonzero CUDA residual')
+            else:
+                raise ValueError('control did not reach its expected stop')
+        if seen != expected:
+            raise ValueError('missing cases')
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise BuildControlError(f'Relaxation verification did not pass every CUDA lane and control: {error}') from error
+    return {'satisfied_cases': 15, 'resolvable_controls': 3, 'near_roundoff_controls': 3,
+            'line_search_errors': sum(case['reason'] == 'line_search_error' for case in cases)}
 
 
 def _static_probe_tests():
@@ -1016,7 +1055,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         root = operation['root']
         qualification = {
             'fdm-cuda-single-layer': 'single-layer FDM CUDA device regressions',
-            'fdm-cuda-relax-stop': 'FDM CUDA relaxation stopping criteria, five lanes and three controls',
+            'fdm-cuda-relax-stop': 'FDM CUDA relaxation stopping criteria, five lanes and six controls',
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
             'woodpile-relaxation-contracts': 'Isolated checks of FEM relaxation, energy, operators, magnetic spaces and stage completion',
