@@ -2870,10 +2870,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
       }),
     roots: (options?: RequestOptions) =>
       this.requestJson<unknown>(WORKSPACE_ROOTS_PATH, options),
-    saveRoots: (roots: readonly WorkspaceRootWire[], options?: RequestOptions) =>
-      this.putJson<unknown, { roots: readonly WorkspaceRootWire[] }>(
+    saveRoots: (roots: readonly WorkspaceRootWire[], expectedRevision: string, options?: RequestOptions) =>
+      this.putJson<unknown, { roots: readonly WorkspaceRootWire[]; expected_revision: string }>(
         WORKSPACE_ROOTS_PATH,
-        { roots },
+        { roots, expected_revision: expectedRevision },
         options,
       ),
     scan: (roots?: readonly string[], options?: RequestOptions) =>

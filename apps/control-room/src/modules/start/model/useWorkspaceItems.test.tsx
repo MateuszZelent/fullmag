@@ -410,9 +410,9 @@ describe("workspace hooks", () => {
     const hook = await mount<WorkspaceRootsController>(() => useWorkspaceRoots());
     expect(hook.current().state).toEqual({ kind: "loading" });
 
-    mocks.api.workspace.roots.mockResolvedValue({ roots: [{ path: "D:\\sim" }] });
-    const loaded = (await lastOptions?.load({ signal: new AbortController().signal })) as { path: string }[];
-    expect(loaded[0]?.path).toBe("D:\\sim");
+    mocks.api.workspace.roots.mockResolvedValue({ revision: "v1", roots: [{ path: "D:\\sim" }] });
+    const loaded = (await lastOptions?.load({ signal: new AbortController().signal })) as { roots: { path: string }[] };
+    expect(loaded.roots[0]?.path).toBe("D:\\sim");
 
     fake.data = loaded;
     fake.status = "ready";
@@ -421,17 +421,17 @@ describe("workspace hooks", () => {
 
     let failure: string | null = "unset";
     await act(async () => {
-      failure = await hook.current().save([{ path: "D:\\sim", kinds: ["project"], recursive: true, enabled: true }]);
+      failure = await hook.current().save([{ path: "D:\\sim", kinds: ["project"], recursive: true, enabled: true }], "v1");
     });
     expect(failure).toBeNull();
     expect(mocks.api.workspace.saveRoots).toHaveBeenCalledWith([
       { path: "D:\\sim", kinds: ["project"], recursive: true, enabled: true },
-    ]);
+    ], "v1");
     expect(mocks.invalidatePrefix).toHaveBeenCalledWith("workspace:", expect.any(Number));
 
     mocks.api.workspace.saveRoots.mockRejectedValueOnce(new ControlRoomApiError("path is not a directory", 400));
     await act(async () => {
-      failure = await hook.current().save([]);
+      failure = await hook.current().save([], "v1");
     });
     expect(failure).toBe("Could not save the locations: path is not a directory");
     expect(mocks.invalidatePrefix).toHaveBeenCalledTimes(1);
