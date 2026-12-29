@@ -131,6 +131,9 @@
     {"id": "C_i1", "latex": "$C_{i,(1)}$", "meaning": "Koszt najlepszej hipotezy przypisania dla śladu $i$", "si_unit": "$1$"}
   ],
   "sources": [
+    {"id": "src-live-fdm-layer", "path": "crates/fullmag-api/src/analysis/live_texture_input.rs", "symbol": "resolve_fdm_layer", "responsibility": "Wybór warstwy FDM w ścieżce live, w tym dla parzystej liczby warstw.", "evidence_status": "implemented"},
+    {"id": "src-archive-fdm-layer", "path": "packages/fullmag-py/src/fullmag/analysis/textures/sources.py", "symbol": "_build_fdm_support_metadata", "responsibility": "Wybór warstwy FDM w czytniku archiwalnym i wyznaczenie jej środka.", "evidence_status": "implemented"},
+    {"id": "src-live-fdm-layer-test", "path": "crates/fullmag-api/src/analysis/live_texture_input.rs", "symbol": "fdm_midplane_matches_archived_reader_for_even_and_odd_grids", "responsibility": "Regresja wyboru warstwy dla parzystej i nieparzystej liczby warstw.", "evidence_status": "implemented"},
     {"id": "src-py-texture-config", "path": "packages/fullmag-py/src/fullmag/analysis/textures/models.py", "symbol": "class TextureConfigV1", "responsibility": "Mapowanie i walidacja parametrów monitora oraz postprocessingu.", "evidence_status": "implemented"},
     {"id": "src-py-core-selection", "path": "packages/fullmag-py/src/fullmag/analysis/textures/detectors.py", "symbol": "_qualify_core_candidates", "responsibility": "Progi i deterministyczny limit liczby basenów.", "evidence_status": "implemented"},
     {"id": "src-py-core-fit", "path": "packages/fullmag-py/src/fullmag/analysis/textures/morphology.py", "symbol": "fit_vortex_core_subpixel", "responsibility": "Ważone dopasowanie i centroid zastępczy rdzenia wiru.", "evidence_status": "implemented"},

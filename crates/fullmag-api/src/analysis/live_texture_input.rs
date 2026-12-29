@@ -58,6 +58,34 @@ fn fdm_object_mask(
     Ok(selected)
 }
 
+/// Match the archived FDM reader: a midplane on a cell boundary selects
+/// the layer on the positive-coordinate side. Explicit coordinates and layers
+/// retain their existing precedence.
+fn resolve_fdm_layer(
+    layer_count: u32,
+    origin_m: f64,
+    cell_m: f64,
+    coordinate_m: Option<f64>,
+    layer_index: Option<u32>,
+) -> Result<u32, ApiError> {
+    if layer_count == 0 || !origin_m.is_finite() || !cell_m.is_finite() || cell_m <= 0.0 {
+        return Err(invalid("Invalid FDM layer geometry"));
+    }
+    let layer = if let Some(coordinate) = coordinate_m {
+        let value = (coordinate - origin_m) / cell_m;
+        if !value.is_finite() || value < 0.0 || value >= layer_count as f64 {
+            return Err(invalid("Texture slice coordinate lies outside the FDM grid"));
+        }
+        value.floor() as u32
+    } else {
+        layer_index.unwrap_or(layer_count / 2)
+    };
+    if layer >= layer_count {
+        return Err(invalid("Texture layer lies outside the FDM grid"));
+    }
+    Ok(layer)
+}
+
 /// Produce the same physical input consumed by the offline texture worker.
 /// The execution plan owns FDM membership and the mesh owns FEM membership.
 pub(crate) fn resolve_live_texture_input(
@@ -182,20 +210,10 @@ pub(crate) fn resolve_texture_input_from_parts(
             "xz" => (0, 2, 1),
             _ => (1, 2, 0),
         };
-        let layer = if let Some(coordinate) = support.slice_coordinate_m {
-            let value = (coordinate - certificate.origin_m[normal]) / certificate.cell_m[normal];
-            if !value.is_finite() || value < 0.0 || value >= grid[normal] as f64 {
-                return Err(invalid(
-                    "Texture slice coordinate lies outside the FDM grid",
-                ));
-            }
-            value.floor() as u32
-        } else {
-            support.layer_index.unwrap_or((grid[normal] - 1) / 2)
-        };
-        if layer >= grid[normal] {
-            return Err(invalid("Texture layer lies outside the FDM grid"));
-        }
+        let layer = resolve_fdm_layer(
+            grid[normal], certificate.origin_m[normal], certificate.cell_m[normal],
+            support.slice_coordinate_m, support.layer_index,
+        )?;
         result.insert("layer".into(), json!(layer));
         result.insert(
             "period_vectors_uv_m".into(),
@@ -348,6 +366,18 @@ pub(crate) fn resolve_texture_input_from_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fdm_midplane_matches_archived_reader_for_even_and_odd_grids() {
+        for (count, expected) in [(1, 0), (2, 1), (3, 1), (4, 2)] {
+            assert_eq!(resolve_fdm_layer(count, -4e-9, 2e-9, None, None).unwrap(), expected);
+        }
+        assert_eq!(resolve_fdm_layer(2, -4e-9, 2e-9, None, Some(0)).unwrap(), 0);
+        assert_eq!(resolve_fdm_layer(2, -4e-9, 2e-9, Some(-2e-9), None).unwrap(), 1);
+        assert!(resolve_fdm_layer(2, -4e-9, 2e-9, Some(0.0), None).is_err());
+        assert!(resolve_fdm_layer(2, -4e-9, 2e-9, None, Some(2)).is_err());
+        assert!(resolve_fdm_layer(0, 0.0, 2e-9, None, None).is_err());
+    }
 
     #[test]
     fn active_cells_outside_authored_regions_belong_to_the_certified_object() {

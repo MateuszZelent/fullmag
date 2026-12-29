@@ -82,6 +82,8 @@ Kontur przecięty granicą próbki lub otworu otrzymuje flagę `edge_clipped` i 
 
 ### 2.4. Dokładne przecięcie czworościanów FEM `Tet4` P1 i geometria tub grubościowych 3D
 
+Dla przekroju FDM `midplane` bez jawnej współrzędnej ani indeksu wybierana jest istniejąca warstwa o indeksie `N // 2`, gdzie `N` jest liczbą warstw wzdłuż osi prostopadłej do przekroju. Przy parzystym `N` płaszczyzna środkowa leży na granicy dwóch komórek i wybierana jest warstwa po stronie większej współrzędnej kartezjańskiej. Środek warstwy o indeksie `k` leży w `origin + (k + 0.5) * cell_size`, w metrach. Jawna współrzędna wybiera komórkę przez `floor((coordinate - origin) / cell_size)` i musi leżeć w zakresie siatki w ścieżce live. Jawny indeks wybiera wskazaną warstwę. Do porównania live z archiwum należy przekazać ten sam indeks i te same parametry detekcji.
+
 Na regularnej siatce FDM płytka komórkowa $(I, J)$ należy do przekroju obiektu wyłącznie wtedy, gdy wszystkie jej cztery narożniki należą do maski danego `object_id`. Na niestrukturalnej siatce FEM `Tet4` P1 płaszczyzna przekroju $d(\mathbf{r}) = (\mathbf{r} - \mathbf{r}_0)\cdot\mathbf{n} = 0$ przecina czworościany właściciela `object_id` wzdłuż krawędzi $(\alpha, \beta)$ o przeciwnych znakach odległości podpisanej ($d_\alpha d_\beta \le 0$, $d_\alpha \neq d_\beta$). Punkt przecięcia i znormalizowana magnetyzacja na krawędzi są wyznaczane dokładną interpolacją barycentryczną P1 z deduplikacją współdzielonych krawędzi i zorientowaniem wielokąta (trójkąta lub podzielonego czworokąta) zgodnie z $\mathbf{n}$. Dla stosu przekrojów po współrzędnej grubościowej $z \in [z_{\min}, z_{\max}]$ ($L_z = z_{\max} - z_{\min} > 0$) powiązane rdzenie tworzą trójwymiarową tubę skyrmionową lub linię vorteksu charakteryzowaną wektorem pochylenia $\mathbf{t}_{\mathrm{tilt},i}$, maksymalnym ugięciem łukowym $B_{\mathrm{bow},i}$ względem cięciwy liniowej $\mathbf{R}_{\mathrm{lin},i}(z)$ oraz całkowitym skrętem śrubowości $\Delta\gamma_{\mathrm{twist},i}$:
 
 ```{math}
@@ -430,6 +432,9 @@ Włączenie analizy na istniejącym pliku `.zarr`/`.h5` lub włączenie nakładk
 
 | Plik | Symbol / Kotwica | Odpowiedzialność | Status |
 |---|---|---|---|
+| `crates/fullmag-api/src/analysis/live_texture_input.rs` | `resolve_fdm_layer` | Wybór istniejącej warstwy FDM w trybie środkowym i przy jawnej współrzędnej | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/sources.py` | `_build_fdm_support_metadata` | Archiwalny wybór warstwy i fizycznego środka komórki | Zaimplementowane |
+| `crates/fullmag-api/src/analysis/live_texture_input.rs` | `fdm_midplane_matches_archived_reader_for_even_and_odd_grids` | Regresja parzystych i nieparzystych siatek oraz jawnego wyboru | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/models.py` | `class TextureConfigV1` | Mapowanie i walidacja parametrów monitora oraz postprocessingu. | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/detectors.py` | `_qualify_core_candidates` | Progi i deterministyczny limit liczby basenów. | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/morphology.py` | `fit_vortex_core_subpixel` | Ważone dopasowanie i centroid zastępczy rdzenia wiru. | Zaimplementowane |
