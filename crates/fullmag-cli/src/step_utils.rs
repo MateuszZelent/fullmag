@@ -2210,6 +2210,14 @@ pub(crate) fn problem_with_frozen_spins_runtime_plan_binding(
     }
 
     let mut candidate = base_problem.clone();
+    apply_frozen_spins_binding(&mut candidate, binding);
+    Ok(Some((candidate, binding.source_scene_revision)))
+}
+
+pub(crate) fn apply_frozen_spins_binding(
+    candidate: &mut ProblemIR,
+    binding: &fullmag_ir::FrozenSpinsRuntimePlanBindingIR,
+) {
     candidate.selections = binding.selection_definitions.clone();
     candidate.magnetization_constraints = binding.magnetization_constraints.clone();
     if let Some(source_state_revision) = binding.source_state_revision {
@@ -2223,7 +2231,6 @@ pub(crate) fn problem_with_frozen_spins_runtime_plan_binding(
             .runtime_metadata
             .remove(fullmag_ir::FROZEN_SPINS_SOURCE_STATE_REVISION_METADATA_KEY);
     }
-    Ok(Some((candidate, binding.source_scene_revision)))
 }
 
 pub(crate) fn bind_frozen_spins_replan_to_paused_command(
@@ -2770,6 +2777,37 @@ mod tests {
         .expect_err("capture-current binding without source revision must fail")
         .to_string()
         .contains("missing source state revision"));
+    }
+
+    #[test]
+    fn frozen_spins_replan_keeps_the_paused_fem_field_and_duration() {
+        let mut original = fem_target_problem_ir(small_fem_cube_mesh());
+        original.magnets[0].object_id = Some("track".to_string());
+        original
+            .energy_terms
+            .push(fullmag_ir::EnergyTermIR::Zeeman {
+                b: [0.0, 0.0, 0.075],
+            });
+        let mut paused = solver_command("run");
+        paused.until_seconds = Some(180e-12);
+        let mut application = frozen_spins_binding_command(23);
+        application.kind = "apply_frozen_spins".into();
+        let resumed = bind_frozen_spins_replan_to_paused_command(paused, &application).unwrap();
+        let mut saved = original.clone();
+        let binding = resumed.frozen_spins_runtime_plan_binding.as_ref().unwrap();
+        apply_frozen_spins_binding(&mut saved, binding);
+        assert_eq!(resumed.until_seconds, Some(180e-12));
+        assert_eq!(saved.energy_terms, original.energy_terms);
+        assert_eq!(saved.selections, binding.selection_definitions);
+        assert_eq!(
+            saved.magnetization_constraints,
+            binding.magnetization_constraints
+        );
+        assert_eq!(
+            saved.problem_meta.runtime_metadata
+                [fullmag_ir::FROZEN_SPINS_SOURCE_STATE_REVISION_METADATA_KEY],
+            json!(23)
+        );
     }
 
     #[test]

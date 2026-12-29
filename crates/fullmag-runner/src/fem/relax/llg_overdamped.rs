@@ -1407,7 +1407,11 @@ mod tests {
         fn pausing_after_acceptance_keeps_the_last_step() {
             use crate::types::{LiveStepConsumer, RunStatus, StepAction, StepUpdate};
             let mut pause = |update: StepUpdate| {
-                if update.stats.step == 2 { StepAction::Pause } else { StepAction::Continue }
+                if update.stats.step == 2 {
+                    StepAction::Pause
+                } else {
+                    StepAction::Continue
+                }
             };
             let live = LiveStepConsumer {
                 grid: [0; 3],
@@ -1423,7 +1427,10 @@ mod tests {
             let run = execute_fem(engine, &active, 4.0 * DT, &[], Some(live), None)
                 .expect("native fixed-step pause");
             assert_eq!(run.result.status, RunStatus::Paused);
-            let steps: Vec<_> = run.result.steps.iter()
+            let steps: Vec<_> = run
+                .result
+                .steps
+                .iter()
                 .filter(|s| s.step > 0)
                 .map(|s| s.step)
                 .collect();

@@ -12999,7 +12999,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         });
 
         if let Some(action) = synthetic_action {
-            let synthetic_interrupt_signal = display_selection_handle.running_interrupt_signal();
+            let synthetic_interrupt_signal =
+                display_selection_handle.running_interrupt_signal(false);
             let synthetic_stage_output_dir = if matches!(
                 &action, ResolvedScriptStageAction::AntennaExternalLeadInspection { .. }
             ) {
@@ -13472,7 +13473,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         )?;
         let mut live_cadence = LiveProgressCadence::default();
         let display_selection = || display_selection_handle.display_selection_snapshot();
-        let interrupt_signal = display_selection_handle.running_interrupt_signal();
+        let interrupt_signal = display_selection_handle.running_interrupt_signal(
+            interactive_requested
+                && PausedFixedFem::supported_plan(&stage, &execution_plan).is_some(),
+        );
         let mut on_step = |update: fullmag_runner::StepUpdate| {
             let callback_start = solver_profile_callback_start(&live_workspace);
             let _callback_nvtx = nvtx_range::Range::new(b"fem.host.callback\0");
@@ -14217,24 +14221,26 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     &stage_result,
                     elapsed_seconds,
                 )
-                    .map(|command| PausedInteractiveStage {
-                        fixed_fem: PausedFixedFem::capture(
-                            &stage, &execution_plan, command.until_seconds,
-                        ),
-                        command,
-                        llg,
-                        source_kind: stage.entrypoint_kind.clone(),
-                        checkpoint_ref: None,
-                        checkpoint_resume_error,
-                        waveform_origin_time_s: stage
-                            .ir
-                            .problem_meta
-                            .runtime_metadata
-                            .get("stage_waveform_origin_time_s")
-                            .and_then(serde_json::Value::as_f64)
-                            .unwrap_or(stage_start_time_s),
-                        requires_exact_waveform_clock: has_time_dependent_stage_drive(&stage.ir),
-                    });
+                .map(|command| PausedInteractiveStage {
+                    fixed_fem: PausedFixedFem::capture(
+                        &stage,
+                        &execution_plan,
+                        command.until_seconds,
+                    ),
+                    command,
+                    llg,
+                    source_kind: stage.entrypoint_kind.clone(),
+                    checkpoint_ref: None,
+                    checkpoint_resume_error,
+                    waveform_origin_time_s: stage
+                        .ir
+                        .problem_meta
+                        .runtime_metadata
+                        .get("stage_waveform_origin_time_s")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(stage_start_time_s),
+                    requires_exact_waveform_clock: has_time_dependent_stage_drive(&stage.ir),
+                });
             }
             live_workspace.update(|state| {
                 let previous_stage_execution = state.stage_execution.clone();
@@ -14628,9 +14634,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     );
                     continue;
                 }
-                if let Some(paused) = paused_stage.take() {
+                if let Some(paused) = paused_stage.as_ref() {
                     let resumed = match bind_frozen_spins_replan_to_paused_command(
-                        paused.command,
+                        paused.command.clone(),
                         &command,
                     ) {
                         Ok(resumed) => resumed,
@@ -14838,6 +14844,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
 
             let mut resumed_llg = None;
             let mut resumed_fixed_fem = None;
+            let frozen_spins_explicit_reactivation = frozen_replan_resume_label.is_some();
             let (command, resume_label_hint, resumed_waveform_origin_time_s) =
                 if matches!(typed_cmd, Some(fullmag_runner::LiveControlCommand::Resume)) {
                     if let Some(saved) = paused_stage.as_ref().and_then(|paused| paused.llg.as_ref()) {
@@ -14878,9 +14885,6 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 } else {
                     (command, frozen_replan_resume_label, None)
                 };
-            let frozen_spins_explicit_reactivation = resume_label_hint
-                .as_deref()
-                .is_some_and(|label| label.starts_with("Frozen Spins hot-apply"));
 
             if command.kind == "load_state" {
                 if paused_stage.is_some() {
@@ -14946,6 +14950,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             }
 
             if paused_stage.is_some()
+                && !frozen_spins_explicit_reactivation
                 && matches!(
                     typed_cmd,
                     Some(fullmag_runner::LiveControlCommand::Run { .. })
@@ -15147,6 +15152,16 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 }
             }
 
+            // A rejected revision must leave the paused stage available for Resume.
+            if frozen_spins_explicit_reactivation {
+                resumed_fixed_fem = paused_stage.take().and_then(|paused| paused.fixed_fem);
+                if let (Some(saved), Some(binding)) = (
+                    resumed_fixed_fem.as_mut(),
+                    command.frozen_spins_runtime_plan_binding.as_ref(),
+                ) {
+                    apply_frozen_spins_binding(&mut saved.stage.ir, binding);
+                }
+            }
             let mut resumed_plan = None;
             let mut resumed_output_origin = None;
             let materialized_stage = if let Some((stage, plan)) = resumed_llg {
@@ -15435,6 +15450,10 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 format!("Executing interactive command: {}", command_kind_label),
             );
             interactive_runtime_host.mark_running();
+            if resumed_output_origin.is_some() {
+                // The resumed segment uses a one-shot solver. Free the idle solver first.
+                interactive_runtime_host.release_preview_runtime();
+            }
             if let Some(sequence) = active_sequence.as_mut() {
                 sequence.mark_current_materialized_kind(&stage.entrypoint_kind);
             }
@@ -15483,7 +15502,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 if supports_dynamic_live_preview(&execution_plan.backend_plan) {
                     let mut live_cadence = LiveProgressCadence::default();
                     let display_selection = || running_control.display_selection_snapshot();
-                    let interrupt_signal = running_control.running_interrupt_signal();
+                    let interrupt_signal = running_control.running_interrupt_signal(
+                        PausedFixedFem::supported_plan(&stage, &execution_plan).is_some(),
+                    );
                     let mut on_step = |update| {
                         let callback_start = solver_profile_callback_start(&live_workspace);
                         let _callback_nvtx = nvtx_range::Range::new(b"fem.host.callback\0");
@@ -15854,7 +15875,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 // "solve" can denote a dynamic stage. Use its resolved duration,
                 // never the relaxation command's remaining step budget.
                 let mut paused_command = command.clone();
-                if keep_live_llg {
+                if keep_live_llg
+                    || PausedFixedFem::supported_plan(&stage, &execution_plan).is_some()
+                {
                     paused_command.kind = "run".to_string();
                     paused_command.until_seconds = Some(stage.until_seconds);
                 }
@@ -15902,7 +15925,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     }
                     paused_stage = Some(PausedInteractiveStage {
                         fixed_fem: PausedFixedFem::capture(
-                            &stage, &execution_plan, resumable_command.until_seconds,
+                            &stage,
+                            &execution_plan,
+                            resumable_command.until_seconds,
                         ),
                         command: resumable_command,
                         llg,

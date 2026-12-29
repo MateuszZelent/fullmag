@@ -470,6 +470,8 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "tests::frequency_domain_driven_response_solver_option_abi_fields_and_flags_layout",
         )),
         (("fullmag-runner", "--features", "fem-gpu", "--lib"), (
+            "fem::relax::llg_overdamped::tests::recovery::pausing_after_acceptance_keeps_the_last_step",
+            "time_events::tests::resumed_fixed_fem_events_keep_the_original_grid",
             "native_fem::mesh_preparation::tests::runner_preparation_exercises_native_mesh_space_abi",
             "native_fem::mesh_preparation::tests::runner_preparation_tracks_geometry_independently_of_field_order",
             "native_fem::tests::runner_mesh_pack_borrows_complete_lagrange_geometry_in_si",
@@ -508,6 +510,10 @@ CONTRACT_PROFILES["accepted-control-cpu"] = {
             "frequency_response::p2_tests::mapped_dg0_response_matches_dense_gilbert_fields_and_absorption",
         )),
         (("fullmag-cli", "--features", "fem-gpu", "--bin", "fullmag"), (
+            "interactive_runtime_host::tests::unrelated_command_cannot_clear_pending_stage_interrupt",
+            "interactive_runtime_host::tests::fixed_fem_defers_only_pause_to_the_step_callback",
+            "orchestrator::llg_pause::tests::fixed_fem_pause_keeps_the_authored_stage",
+            "step_utils::tests::frozen_spins_replan_keeps_the_paused_fem_field_and_duration",
             "dev_smoke::tests::parse_fmmt_header_accepts_complete_v3_geometry",
             "dev_smoke::tests::parse_fmmt_header_rejects_malformed_v3_headers_and_lengths",
             "dev_smoke::tests::parse_fmmt_header_rejects_wrong_v3_edge_support_and_coordinates",

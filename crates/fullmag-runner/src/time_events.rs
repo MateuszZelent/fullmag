@@ -165,7 +165,14 @@ pub(crate) fn build_resolved_stage_event_schedule_with_origin(
         waveform_origin_time_s: Some(waveform_origin_s),
         ..Default::default()
     };
-    build_resolved_stage_events(drives, solved_bases, &stage, stage_end_s, outputs, tolerance_s)
+    build_resolved_stage_events(
+        drives,
+        solved_bases,
+        &stage,
+        stage_end_s,
+        outputs,
+        tolerance_s,
+    )
 }
 
 pub(crate) fn build_resolved_stage_events(
@@ -288,14 +295,8 @@ pub(crate) fn build_native_fem_stage_event_schedule(
     physical_time_events_required.then(|| {
         let start = stage.start_time_s;
         let end = start + duration_s;
-        let mut schedule = build_resolved_stage_events(
-            drives,
-            solved_bases,
-            stage,
-            end,
-            outputs,
-            0.0,
-        );
+        let mut schedule =
+            build_resolved_stage_events(drives, solved_bases, stage, end, outputs, 0.0);
         let drive_edges = resolved_stage_drive_discontinuities_with_origin(
             drives, solved_bases, start, stage.waveform_origin_time_s(), end, 0.0,
         );
@@ -1119,7 +1120,10 @@ mod tests {
             waveform_origin_time_s: Some(100.0),
             ..Default::default()
         };
-        let outputs = [OutputIR::Scalar { name: "mx".into(), every_seconds: 8.0 }];
+        let outputs = [OutputIR::Scalar {
+            name: "mx".into(),
+            every_seconds: 8.0,
+        }];
         let events = build_native_fem_stage_event_schedule(&[], &[], &stage, 13.5, &outputs, true)
             .expect("resumed FEM run");
         assert_eq!(events.times_s, [166.5, 168.0, 176.0, 180.0]);

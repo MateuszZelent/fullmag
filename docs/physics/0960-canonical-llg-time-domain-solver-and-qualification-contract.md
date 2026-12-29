@@ -323,6 +323,16 @@ and the next stage requests 25 mT, a pause at 166.5 ps must leave 75 mT
 active for the remaining 233.5 ps. The interactive command resumes that
 stage only. Later scripted stages remain skipped.
 
+In this fixed-step path, a pause request waits for the accepted-step
+callback. It must not abort a native step as a cancellation. Stop, close,
+skip and loss of the owner can still interrupt a step. An interactive
+`solve` with a time limit uses the same remaining duration as `run`.
+When the user changes Frozen Spins at the pause, update only the selection,
+constraints and source state revision in the interrupted problem. Keep
+the other stage inputs. If the CPU holds the demagnetizing field between
+updates, it computes a fresh field on resume. This can change the next
+update time within the requested interval.
+
 The CLI keeps the original sampling origin in the execution plan when
 it rebuilds the stage from the accepted magnetization. The segment start
 and the waveform origin have separate meanings. This adds no Python
@@ -1154,6 +1164,9 @@ increment, while each relaxation must independently hold a strict certificate.
 | `crates/fullmag-ir/src/validation.rs` | `validate_adaptive_timestep` | Reject invalid adaptive settings and incompatible integrators. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedLlg` | Zachowanie etapu i planu wraz z tożsamością właściwego solvera podczas pauzy. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `PausedFixedFem` | Preserve the active fixed-step FEM stage and its sampling origin. |
+| `crates/fullmag-cli/src/interactive_runtime_host.rs` | `RunningInterruptSignals` | Separate pause at an accepted step from cancellation inside a step. |
+| `crates/fullmag-cli/src/interactive_runtime_host.rs` | `fixed_fem_defers_only_pause_to_the_step_callback` | Check pause, stop, close and skip requests. |
+| `crates/fullmag-cli/src/step_utils.rs` | `frozen_spins_replan_keeps_the_paused_fem_field_and_duration` | Check a constraint edit during a pause. |
 | `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `execute_llg_overdamped_with_vortex` | Record the accepted step before a pause ends a segment. |
 | `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `pausing_after_acceptance_keeps_the_last_step` | Check the terminal step and time after a pause. |
 | `crates/fullmag-cli/src/orchestrator/llg_pause.rs` | `fixed_fem_pause_keeps_the_authored_stage` | Check the original stage and the remaining duration on resume. |

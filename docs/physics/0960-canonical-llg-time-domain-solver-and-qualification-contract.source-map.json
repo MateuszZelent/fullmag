@@ -252,6 +252,12 @@
       "responsibility": "Keep the original fixed-step FEM stage and its sampling origin when the CLI resumes."
     },
     {
+      "id": "paused-fixed-fem-control",
+      "path": "crates/fullmag-cli/src/interactive_runtime_host.rs",
+      "symbol": "RunningInterruptSignals",
+      "responsibility": "Keep pause out of the native cancellation signal for fixed-step FEM."
+    },
+    {
       "id": "paused-fem-accepted-step",
       "path": "crates/fullmag-runner/src/fem/relax/llg_overdamped.rs",
       "symbol": "execute_llg_overdamped_with_vortex",
@@ -421,6 +427,16 @@
       "path": "crates/fullmag-cli/src/orchestrator/llg_pause.rs",
       "symbol": "fixed_fem_pause_keeps_the_authored_stage",
       "scope": "Check the fixed-step FEM stage and the remaining duration."
+    },
+    {
+      "path": "crates/fullmag-cli/src/interactive_runtime_host.rs",
+      "symbol": "fixed_fem_defers_only_pause_to_the_step_callback",
+      "scope": "Check which commands can interrupt a fixed-step FEM step."
+    },
+    {
+      "path": "crates/fullmag-cli/src/step_utils.rs",
+      "symbol": "frozen_spins_replan_keeps_the_paused_fem_field_and_duration",
+      "scope": "Check that a constraint edit preserves the original field and time budget."
     },
     {
       "path": "crates/fullmag-runner/src/fem/relax/llg_overdamped.rs",
