@@ -64,6 +64,70 @@ etapu, hash i częstotliwości muszą odpowiadać źródłu. Dane przekazane w
 żądaniu zachowują oznaczenie pochodzenia i nie stanowią samodzielnego
 certyfikatu wykonania obliczeń Floqueta.
 
+## Pomiary w falowodzie z zapisanych pól
+
+Źródło i referencję wybiera się w żądaniu API przez `source` i
+`reference_source`. Serwer rozwiązuje je do zweryfikowanych ścieżek
+`source_path` i `reference_path` przekazywanych workerowi. Nie podawaj
+ścieżek do plików w `parameters`. Poniższe wartości opisują przykładową
+geometrię. Zastąp ścieżki, współrzędne i indeksy danymi swojego biegu.
+
+```json
+{
+  "operation": "waveguide",
+  "source": {"kind": "artifact_path", "path": "/results/W4.zarr", "stage_id": "propagate"},
+  "reference_source": {"kind": "artifact_path", "path": "/results/W2.zarr", "stage_id": "propagate"},
+  "support": {"plane": "xy", "slice_mode": "layer_index", "layer_index": 0},
+  "parameters": {
+    "waveguide": {
+      "kind": "straight",
+      "origin_m": [0, 4e-8],
+      "direction": [1, 0],
+      "length_m": 2.4e-7,
+      "width_m": 6.8e-8
+    },
+    "protocol": {"source_case": "W4", "reference_case": "W2"},
+    "waveguide_probes": {
+      "left_s_m": [2e-8, 3.5e-8, 5e-8],
+      "right_s_m": [1.9e-7, 2.05e-7, 2.2e-7],
+      "transverse_samples": 30,
+      "equilibrium_frame_index": 0,
+      "reference_equilibrium_frame_index": 0,
+      "component": "x",
+      "full_grid_is_waveguide": true
+    }
+  }
+}
+```
+
+`track_id` i `reference_track_id` wybierają odpowiednie ślady, jeśli jest ich
+więcej. `segment_id` i `reference_segment_id` wybierają ciągłe odcinki.
+`full_grid_is_waveguide` potwierdza, że cała siatka jest falowodem. Gdy
+przekroje leżą w wybranym obiekcie, można zamiast tego ustawić
+`sections_in_selected_object`. Próbkowanie wymaga płaszczyzny FDM `xy`
+bez odwróconej normalnej, jawnego początku i rozmiaru komórek oraz fizycznych
+czasów. Klatki równowagi trzeba wskazać osobno dla obu źródeł. Profil
+poprzeczny jest domyślnie analityczny. Można przekazać `mode_profiles`
+i `branch_ids` z własnej kalibracji.
+
+Dla rozpraszania wybierz `W3` jako źródło i `W1` jako referencję, a następnie
+dodaj `reference_has_matching_pinning_trap: true` w `protocol` tylko wtedy,
+gdy oba biegi rzeczywiście mają takie samo pułapkowanie. Siatki i czasy
+muszą się zgadzać. `scattering_from_probes` zawiera `branches` z
+identyfikatorami i skalibrowanymi `k_plus_flux_rad_m` oraz
+`k_minus_flux_rad_m`, a także `target_frequencies_hz`. Podaj
+`flux_normalized`, `is_steady_state` i `all_propagating_channels_collected`
+wyłącznie po sprawdzeniu odpowiednich warunków. Bez kalibracji strumienia
+bilans absorpcji pozostaje nieokreślony.
+
+Dla zakrzywionego toru można wskazać `kind: "polyline"`, `width_m` i
+`centerline_points_m`, na przykład `[[0,4e-8],[1.2e-7,4e-8],[2.4e-7,4.2e-8]]`.
+Położenia sond mierzy się wzdłuż polilinii od pierwszego punktu. Sonda
+w wierzchołku nie ma jednoznacznej normalnej. Rozpraszanie wymaga dyspersji
+dla tej geometrii oraz jawnego `dispersion_geometry: "this_waveguide"`
+w `scattering_from_probes`. Nie używaj kalibracji prostej dla toru
+zakrzywionego. Różnica ruchu `W4/W2` sama nie wyznacza siły magnonowej.
+
 ## Interpretacja wyniku
 
 Brakujące pomiary pozostają nieokreślone. Rekordy bez czasu lub położenia

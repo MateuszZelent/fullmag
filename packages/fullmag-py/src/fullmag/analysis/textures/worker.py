@@ -386,6 +386,159 @@ def _control_analysis(params: Mapping[str, Any]) -> dict[str, Any] | None:
             "magnonic_force_attributed": aligned.magnonic_force_attributed, "warnings": aligned.warnings}
 
 
+def _protocol_from_sources(spec: Mapping[str, Any], params: Mapping[str, Any], result: TextureResultV1,
+                           guide: Any, source_track: list[Any], source_options: Mapping[str, Any],
+                           config: TextureConfigV1) -> dict[str, Any] | None:
+    """Compare two authorized source selections using their measured field sections."""
+    protocol = params.get("protocol")
+    if protocol is None:
+        return None
+    if not isinstance(protocol, Mapping):
+        raise ValueError("protocol must identify source_case and reference_case")
+    source_case, reference_case = protocol.get("source_case"), protocol.get("reference_case")
+    if (source_case, reference_case) not in {
+        ("W1", "W0"), ("W3", "W1"), ("W3", "W1_trap"),
+        ("W4", "W2"), ("W5", "W2"),
+    }:
+        raise ValueError("Supported control pairs are W1/W0, W3/W1, W3/W1_trap, W4/W2 and W5/W2")
+    ref_raw = spec.get("reference_path")
+    if not isinstance(ref_raw, str) or ".." in Path(ref_raw).parts:
+        raise ValueError("Protocol analysis requires an authorized reference_path")
+    if (not spec.get("source_path") or not result.source.path or
+        Path(spec["source_path"]).resolve() != Path(result.source.path).resolve() or
+        result.source.source_kind not in ("zarr", "zarr_zip")):
+        raise ValueError("Protocol analysis requires the selected source Zarr field series")
+    ref_stream = open_texture_source(Path(ref_raw).resolve(), stage_id=spec.get("reference_stage_id"),
+                                     dataset=spec.get("reference_dataset_id"), **dict(source_options))
+    if ref_stream.source.source_kind not in ("zarr", "zarr_zip"):
+        raise ValueError("Protocol reference must be a Zarr field series")
+    if result.source.source_id == ref_stream.source.source_id:
+        raise ValueError("Protocol source and reference must be distinct field series")
+    ref_support = ref_stream.support
+    support = result.support
+    if (ref_support.plane != support.plane or ref_support.orientation_sign != support.orientation_sign or
+        ref_support.layer_index != support.layer_index or ref_support.object_id != support.object_id or
+        ref_support.grid_shape_uv != support.grid_shape_uv or
+        ref_support.cell_size_uv_m != support.cell_size_uv_m or ref_support.origin_m != support.origin_m):
+        raise ValueError("Protocol sources must share the same object and physical plane geometry")
+    from .backaction import WaveguideControlRun, align_waveguide_control_protocol
+    from .transport import project_trajectory_to_waveguide
+    runs = {}
+    if source_case in ("W3", "W4", "W5"):
+        if not source_track:
+            raise ValueError("The texture-bearing source requires a selected track")
+        src_proj = project_trajectory_to_waveguide(source_track, guide)
+        runs[source_case] = WaveguideControlRun(
+            case_id=source_case, times_s=src_proj.times_s, trajectory_s_m=src_proj.s_m,
+            trajectory_u_m=src_proj.u_m,
+            radii_m=np.asarray([s.radius_m for s in source_track], dtype=float)
+                    if all(s.radius_m is not None for s in source_track) else None,
+            has_pinning_trap=bool(protocol.get("has_pinning_trap", source_case == "W3")),
+            drive_direction=-1 if source_case == "W5" else 1,
+        )
+    if reference_case == "W2":
+        ref_result = track_textures(ref_stream, config=config)
+        ref_params = {"track_id": params.get("reference_track_id"),
+                      "segment_id": params.get("reference_segment_id")}
+        _, ref_track = _selected_track(ref_result, ref_params)
+        if any(s.time_s is None or s.unwrapped_m is None for s in ref_track):
+            raise ValueError("Reference trajectory requires physical times and positions")
+        ref_proj = project_trajectory_to_waveguide(ref_track, guide)
+        runs["W2"] = WaveguideControlRun(case_id="W2", times_s=ref_proj.times_s,
+                                         trajectory_s_m=ref_proj.s_m, trajectory_u_m=ref_proj.u_m)
+    settings = params.get("waveguide_probes")
+    source_sections = reference_sections = None
+    warnings = []
+    if settings is not None:
+        if not isinstance(settings, Mapping):
+            raise ValueError("waveguide_probes must be an object")
+        from .waveguide_sources import read_waveguide_sections
+        source_sections = read_waveguide_sections(result.source, support, guide, settings)
+        reference_sections = read_waveguide_sections(ref_stream.source, ref_support, guide, settings, reference=True)
+        for case, sections in ((source_case, source_sections), (reference_case, reference_sections)):
+            upstream = sections["left_branch_signals"][:, -1, 0]
+            if case in runs:
+                run = runs[case]
+                if (run.times_s[0] < sections["times_s"][0] or run.times_s[-1] > sections["times_s"][-1]):
+                    raise ValueError("Track times fall outside the probe measurement clock")
+                from dataclasses import replace
+                runs[case] = replace(run, upstream_probe_signal=np.interp(run.times_s, sections["times_s"], upstream))
+            else:
+                runs[case] = WaveguideControlRun(case_id=case, times_s=sections["times_s"],
+                                                upstream_probe_signal=upstream)
+        if reference_case == "W1_trap" or (reference_case == "W1" and
+            protocol.get("reference_has_matching_pinning_trap") is True):
+            from dataclasses import replace
+            runs["W1_trap"] = replace(runs[reference_case], case_id="W1_trap")
+            if reference_case == "W1_trap":
+                runs["W1"] = replace(runs[reference_case], case_id="W1")
+    elif source_case == "W1" or reference_case in ("W1", "W1_trap", "W0"):
+        warnings.append("waveguide_probes_required_for_incident_wave_calibration")
+    if not runs:
+        raise ValueError("Protocol contains no measured trajectories or probe sections")
+    # Momentum-flux attribution requires a separate calibrated measurement.
+    # A user flag alone cannot establish that force.
+    aligned = align_waveguide_control_protocol(
+        runs, core_initial_s_m=float(protocol.get("core_initial_s_m", 0.0)),
+        upstream_probe_s_m=protocol.get("upstream_probe_s_m"), group_velocity_m_s=protocol.get("group_velocity_m_s"),
+        momentum_flux_balance_verified=False,
+    )
+    from dataclasses import asdict
+    alignment = asdict(aligned)
+    alignment["warnings"] = [*alignment["warnings"], *warnings]
+    scattering = None
+    scattering_options = params.get("scattering_from_probes")
+    if scattering_options is not None:
+        if not isinstance(scattering_options, Mapping):
+            raise ValueError("scattering_from_probes must contain dispersion and calibration")
+        allowed_options = {"branches", "target_frequencies_hz", "incident_branch", "left_reference_m",
+                           "right_reference_m", "min_incident_amplitude", "max_condition_number",
+                           "flux_normalized", "is_steady_state", "all_propagating_channels_collected",
+                           "window", "dispersion_geometry"}
+        if set(scattering_options) - allowed_options:
+            raise ValueError("scattering_from_probes accepts only dispersion and calibration options")
+        if source_case != "W3" or reference_case not in ("W1", "W1_trap"):
+            raise ValueError("Stationary scattering requires W3 with a matched W1 reference")
+        if source_sections is None or reference_sections is None:
+            raise ValueError("Stationary scattering requires measured waveguide_probes")
+        if (source_sections["geometry"] != reference_sections["geometry"] or
+            not np.array_equal(source_sections["times_s"], reference_sections["times_s"])):
+            raise ValueError("Scattering reference must share the measured grid and exact physical clock")
+        if (reference_case == "W1" and protocol.get("has_pinning_trap", True) and
+            protocol.get("reference_has_matching_pinning_trap") is not True):
+            warnings.append("unmatched_w3_pinning_trap")
+        def measurement(sections: Mapping[str, Any]) -> dict[str, Any]:
+            return {k: sections[k] for k in ("times_s", "left_planes_m", "right_planes_m",
+                                             "left_branch_signals", "right_branch_signals")}
+        ref_measurement = {**measurement(reference_sections), **dict(scattering_options)}
+        measurement_data = {**measurement(source_sections), **dict(scattering_options),
+                            "empty_reference": ref_measurement}
+        # A bent guide needs dispersion measured for that specific geometry.
+        if not hasattr(guide, "direction") and scattering_options.get("dispersion_geometry") != "this_waveguide":
+            warnings.append("curved_guide_dispersion_not_qualified")
+        elif (reference_case == "W1" and protocol.get("has_pinning_trap", True) and
+              protocol.get("reference_has_matching_pinning_trap") is not True):
+            warnings.append("matched_w1_trap_reference_required")
+        else:
+            if "branches" not in scattering_options or not scattering_options.get("target_frequencies_hz"):
+                raise ValueError("Measured scattering requires branches and target_frequencies_hz")
+            scattering = _scattering_analysis({"scattering": measurement_data})
+    return {"control_alignment": alignment, "scattering": scattering, "warnings": warnings,
+            "protocol_provenance": {
+                "source_case": source_case, "reference_case": reference_case,
+                "case_labels": "operator_declared", "source_id": result.source.source_id,
+                "source_stage_id": result.source.stage_id, "source_dataset_id": result.source.dataset_id,
+                "source_content_hash": result.source.content_hash,
+                "reference_id": ref_stream.source.source_id, "reference_stage_id": ref_stream.source.stage_id,
+                "reference_dataset_id": ref_stream.source.dataset_id,
+                "reference_content_hash": ref_stream.source.content_hash,
+                "source_probes": None if source_sections is None else {
+                    k: source_sections[k] for k in ("geometry", "equilibrium_frame_index", "component", "basis")},
+                "reference_probes": None if reference_sections is None else {
+                    k: reference_sections[k] for k in ("geometry", "equilibrium_frame_index", "component", "basis")},
+            }}
+
+
 def _scattering_analysis(params: Mapping[str, Any]) -> dict[str, Any] | None:
     from .scattering import WaveguideBranchSpec, analyze_waveguide_scattering
     data = params.get("scattering")
@@ -409,6 +562,7 @@ def _scattering_analysis(params: Mapping[str, Any]) -> dict[str, Any] | None:
         # Flux normalization requires explicit modal flux values in the branch data.
         kwargs.setdefault("flux_normalized", False)
         kwargs.setdefault("all_propagating_channels_collected", False)
+        kwargs.setdefault("is_steady_state", False)
         return analyze_waveguide_scattering(
             left_planes_m=measurement["left_planes_m"], left_branch_signals=measurement["left_branch_signals"],
             right_planes_m=measurement["right_planes_m"], right_branch_signals=measurement["right_branch_signals"],
@@ -549,6 +703,7 @@ def _driven_frc_analysis(params: Mapping[str, Any], result: TextureResultV1) -> 
         "source_orbit_stage_id": overlay.source_orbit_stage_id,
         "source_physics_sha256": overlay.source_physics_sha256,
         "qualification": "user_supplied_matching_provenance",
+        "points": [asdict(point) for point in overlay.points],
         "crossings": [asdict(c) for c in overlay.crossings],
     }
     return out
@@ -610,7 +765,9 @@ def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: 
     ]
     cls = classify_topological_modes(modes, equilibrium=np.asarray(params["equilibrium"], dtype=np.float64),
                                      x_coords_m=np.asarray(params["x_coords_m"], dtype=np.float64),
-                                     y_coords_m=np.asarray(params["y_coords_m"], dtype=np.float64), config=cfg)
+                                     y_coords_m=np.asarray(params["y_coords_m"], dtype=np.float64),
+                                     active_mask=np.asarray(params["active_mask"], dtype=bool)
+                                     if params.get("active_mask") is not None else None, config=cfg)
     inv = cls.texture_invariants
     return {
         "schema_version": "topological_modes.v1", "cache_key": cache_key, "phasor_convention": phasor,
@@ -792,20 +949,37 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
 
     if op == "waveguide":
         from .transport import analyze_skyrmion_hall_angle_v1, project_trajectory_to_waveguide
-        tid, track = _selected_track(tex_res, params)
         guide = _waveguide_from_parameters(params)
-        proj = project_trajectory_to_waveguide(track, guide)
-        hall = analyze_skyrmion_hall_angle_v1(tex_res, track_id=tid)
-        base["summary"] = {"operation": op, "selected_track_id": tid, "times_s": proj.times_s,
-                           "s_m": proj.s_m, "u_m": proj.u_m, "velocity_s_m_s": proj.v_tangent_m_s,
-                           "velocity_u_m_s": proj.v_normal_m_s, "radii_m": [s.radius_m for s in track],
-                           "charges_q": [s.q_local for s in track], "curvature_per_m": proj.curvature_per_m,
-                           "edge_clearance_m": proj.center_edge_clearance_m,
-                           "projection_ambiguous": proj.projection_ambiguous, "hall_qualified": hall.reason_code == "ok",
-                           "hall_reason_code": hall.reason_code, "hall_angle_rad": hall.angle_rad,
-                           "hall_angle_deg": hall.angle_deg, "control_alignment": _control_analysis(params),
-                           "scattering": _scattering_analysis(params),
-                           "moving_scattering": _moving_scattering_analysis(params)}
+        protocol = params.get("protocol") or {}
+        if not isinstance(protocol, Mapping):
+            raise ValueError("protocol must identify source_case and reference_case")
+        no_core = protocol.get("source_case") in ("W0", "W1")
+        tid, track, proj, hall = None, [], None, None
+        if not no_core:
+            tid, track = _selected_track(tex_res, params)
+            proj = project_trajectory_to_waveguide(track, guide)
+            hall = analyze_skyrmion_hall_angle_v1(tex_res, track_id=tid)
+        summary = {"operation": op, "selected_track_id": tid,
+                   "times_s": None if proj is None else proj.times_s,
+                   "s_m": None if proj is None else proj.s_m, "u_m": None if proj is None else proj.u_m,
+                   "velocity_s_m_s": None if proj is None else proj.v_tangent_m_s,
+                   "velocity_u_m_s": None if proj is None else proj.v_normal_m_s,
+                   "radii_m": [s.radius_m for s in track], "charges_q": [s.q_local for s in track],
+                   "curvature_per_m": None if proj is None else proj.curvature_per_m,
+                   "edge_clearance_m": None if proj is None else proj.center_edge_clearance_m,
+                   "projection_ambiguous": None if proj is None else proj.projection_ambiguous,
+                   "hall_qualified": False if hall is None else hall.reason_code == "ok",
+                   "hall_reason_code": "no_texture" if hall is None else hall.reason_code,
+                   "hall_angle_rad": None if hall is None else hall.angle_rad,
+                   "hall_angle_deg": None if hall is None else hall.angle_deg,
+                   "control_alignment": _control_analysis(params), "scattering": _scattering_analysis(params),
+                   "moving_scattering": _moving_scattering_analysis(params)}
+        measured = _protocol_from_sources(spec, params, tex_res, guide, track, source_kwargs, cfg)
+        if measured is not None:
+            if any(params.get(k) is not None for k in ("controls", "scattering", "moving_scattering")):
+                raise ValueError("Select measured protocol sources or explicit measurements, not both")
+            summary.update(measured)
+        base["summary"] = summary
         return _json_safe(base)
 
     if op == "classify_modes":
@@ -826,7 +1000,9 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
 
     if op in ("thiele_fit", "bicoherence_3ms"):
         if op == "bicoherence_3ms" and params.get("driven_frc") is not None:
-            base["summary"]["driven_frc"] = _driven_frc_analysis(params, tex_res)
+            frc_result = _driven_frc_analysis(params, tex_res)
+            base["summary"]["floquet_overlay"] = frc_result.pop("floquet_provenance")
+            base["summary"]["driven_frc"] = frc_result
         if op == "bicoherence_3ms" and params.get("compute_bicoherence") is False and params.get("hilbert") is None:
             if params.get("driven_frc") is None:
                 raise ValueError("Select at least one of bicoherence, hilbert or driven_frc")
@@ -849,12 +1025,48 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                 ts, xy = resampled.timestamps_s, resampled.values
                 fit_warnings.append("Trajectory resampled to uniform time grid for Thiele differentiation.")
             fit_cfg = ThieleFitConfig(**dict(params.get("fit_config") or {}))
-            fit = fit_thiele_trajectory(ts, xy, config=fit_cfg)
+            fit_inputs = dict(params.get("fit_inputs") or {})
+            allowed = {"external_force_n", "spin_drift_velocity_m_s", "known_gyrocoupling_z",
+                       "ms_a_per_m", "thickness_m", "q_top", "gamma_0"}
+            if set(fit_inputs) - allowed:
+                raise ValueError(f"Unknown Thiele fit inputs: {sorted(set(fit_inputs) - allowed)}")
+            for key in ("external_force_n", "spin_drift_velocity_m_s"):
+                if key in fit_inputs:
+                    value = np.asarray(fit_inputs[key], dtype=float)
+                    if value.shape not in ((2,), (len(track), 2)) or not np.all(np.isfinite(value)):
+                        raise ValueError(f"{key} must be a finite vector or match the selected track")
+                    if key == "external_force_n" and value.shape == (2,):
+                        value = np.broadcast_to(value, (len(track), 2)).copy()
+                    if value.ndim == 2 and fit_warnings:
+                        raw_times = np.asarray([s.time_s for s in track], dtype=float)
+                        value = np.column_stack([np.interp(ts, raw_times, value[:, j]) for j in range(2)])
+                    fit_inputs[key] = value
+            q_values = [s.q_local for s in track]
+            if all(q is not None and math.isfinite(q) for q in q_values):
+                q_trace = np.asarray(q_values, dtype=float)
+                if fit_warnings:
+                    q_trace = np.interp(ts, np.asarray([s.time_s for s in track], dtype=float), q_trace)
+                fit_inputs["q_trace"] = q_trace
+            else:
+                fit_warnings.append("Topological charge is unavailable for part of the track.")
+            if any(s.quality != "ok" for s in track):
+                raise ValueError("Thiele fit requires an unambiguous, valid track segment")
+            fit = fit_thiele_trajectory(ts, xy, config=fit_cfg, **fit_inputs)
+            from .transport import analyze_skyrmion_hall_angle_v1
+            hall = analyze_skyrmion_hall_angle_v1(tex_res, track_id=tid)
+            hall_qualified = bool(hall.reason_code == "ok" and fit.skyrmion_hall_angle_rad is not None)
+            ratio_values = {k: v for k, v in fit.identifiable_ratios.items() if math.isfinite(v)}
+            error_values = {k: v for k, v in fit.std_errors.items() if math.isfinite(v)}
+            if len(error_values) != len(fit.std_errors):
+                fit_warnings.append("Some parameter standard errors are unavailable.")
             base["thiele_fit"] = {"schema_version": "thiele_fit.v1", "gyromagnetic_z": fit.gyromagnetic_z,
                 "mass_kg": fit.mass_kg, "dissipation_tensor_2x2": fit.dissipation_tensor_2x2,
                 "spring_tensor_2x2": fit.spring_tensor_2x2, "skyrmion_hall_angle_rad": fit.skyrmion_hall_angle_rad,
-                "identifiable_ratios": dict(fit.identifiable_ratios), "std_errors": dict(fit.std_errors),
+                "identifiable_ratios": ratio_values, "std_errors": error_values,
                 "r_squared": fit.r_squared, "residual_rms_n": fit.residual_rms_n, "fit_regime": fit.fit_regime,
+                "hall_angle_qualified": hall_qualified, "identifiable": fit.identifiable,
+                "absolute_scale_identifiable": fit.absolute_scale_identifiable,
+                "condition_number": fit.condition_number, "confidence_intervals_95": fit.confidence_intervals_95,
                 "warnings": [*fit_warnings, *fit.warnings]}
         else:
             from fullmag.analysis.nonlinear_spectroscopy import BicoherenceConfig, compute_three_magnon_bicoherence
@@ -869,6 +1081,16 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
                 drive = np.asarray(drive, dtype=np.float64)
                 if drive.shape != ts.shape:
                     raise ValueError("drive_signal must match selected track times")
+            if params.get("compute_bicoherence") is not False:
+                overlap = float(params.get("overlap_fraction", 0.5))
+                if not math.isfinite(overlap) or not 0 <= overlap <= 0.75:
+                    raise ValueError("overlap_fraction must lie in [0, 0.75]")
+                segment = params.get("segment_samples", 32)
+                if isinstance(segment, bool) or not isinstance(segment, int) or segment < 32:
+                    raise ValueError("segment_samples must be an integer >= 32")
+                minimum = segment + 3 * max(1, round(segment * (1 - overlap)))
+                if len(ts) < minimum:
+                    raise ValueError(f"ERR_CODE:insufficient_sampling: 3MS requires at least {minimum} samples")
             bic_warnings = []
             from fullmag.analysis.nonlinear_spectroscopy import resample_to_uniform_grid, validate_uniform_time_axis
             try:

@@ -160,6 +160,10 @@ def test_w0_w5_control_protocol_alignment_and_transient_velocity_reversal() -> N
     # W3 used a pinning trap without W1_trap -> warning recorded, and quantitative magnonic force withheld!
     assert "unmatched_w3_pinning_trap" in aligned.warnings
     assert not aligned.magnonic_force_attributed
+    missing_control = align_waveguide_control_protocol({"W4": runs["W4"]})
+    assert missing_control.net_wave_displacement_s_m is None
+    assert missing_control.net_wave_velocity_s_m_s is None
+    assert "missing_w2_no_wave_drift_control" in missing_control.warnings
 
 
 def test_moving_scattering_sidebands_and_probe_collision_window_rejection() -> None:

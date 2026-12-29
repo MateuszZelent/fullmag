@@ -175,3 +175,28 @@ def test_scattering_qualification_is_per_frequency() -> None:
                                         empty_reference=reference)
     assert not np.any(zero.absorption_identifiable_by_frequency)
     assert zero.quality_codes == ("no_excitation", "no_excitation")
+
+def test_worker_classifies_measured_mode_with_explicit_center_and_config() -> None:
+    from test_topological_modes import _disk_grid, _vortex_equilibrium, _synthesize_tangent_bessel_mode
+    radius = 70e-9
+    axis, xx, yy, _, _, mask = _disk_grid(radius_m=radius, n_xy=65)
+    m0 = _vortex_equilibrium(xx, yy, mask)
+    mode = _synthesize_tangent_bessel_mode(m0, xx, yy, mask, radius_m=radius, m_order=1, n_r_nodes=0)
+    job = {"operation": "classify_modes", "inline_payload": _trajectory(32), "parameters": {
+        "equilibrium": m0.tolist(), "active_mask": mask.tolist(),
+        "x_coords_m": axis.tolist(), "y_coords_m": axis.tolist(),
+        "modes": [{"mode_id": "mode-1", "frequency_hz": 4e9, "real": mode.real.tolist(),
+                   "imag": mode.imag.tolist()}],
+        "classifier_config": {"center_mode": "manual", "center_xy_m": [0., 0.],
+                              "m_max": 4, "n_r": 32, "n_phi": 64},
+    }}
+    result = execute_texture_analysis_job(job)
+    json.dumps(result, allow_nan=False)
+    classification = result["mode_classification"]
+    assert classification["modes"][0]["mode_id"] == "mode-1"
+    assert classification["texture_invariants"]["center_xy_m"] == [0., 0.]
+    assert isinstance(classification["modes"][0]["n_r"], int)
+    assert np.isfinite(classification["modes"][0]["purity"])
+    job["parameters"]["classifier_config"]["n_phi"] = 4
+    with pytest.raises(ValueError, match="n_phi"):
+        execute_texture_analysis_job(job)

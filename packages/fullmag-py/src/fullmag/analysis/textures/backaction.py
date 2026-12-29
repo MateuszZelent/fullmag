@@ -73,7 +73,7 @@ class WaveguideControlRun:
     drive_frequency_hz: float | None = None
     drive_direction: int = 1
     has_pinning_trap: bool = False
-    direct_drive_field_at_core_t: float = 0.0
+    direct_drive_field_at_core_t: float | None = None
 
 
 @dataclass(frozen=True)
@@ -81,8 +81,8 @@ class ControlProtocolAlignmentResult:
     """Synchronized W0-W5 wave-arrival timeline and causal motion difference W4 - W2."""
 
     times_s: NDArray[np.float64]
-    wave_arrival_time_s: float
-    aligned_times_s: NDArray[np.float64]
+    wave_arrival_time_s: float | None
+    aligned_times_s: NDArray[np.float64] | None
     present_cases: tuple[str, ...]
     background_subtracted_incident: NDArray[np.float64] | None
     net_wave_displacement_s_m: NDArray[np.float64] | None
@@ -106,18 +106,29 @@ def align_waveguide_control_protocol(
     if not runs:
         raise ValueError("runs mapping must be non-empty")
 
-    ref_run = runs.get("W4") or runs.get("W1") or next(iter(runs.values()))
+    ref_run = runs.get("W4") or runs.get("W5") or runs.get("W1") or next(iter(runs.values()))
     t = np.asarray(ref_run.times_s, dtype=np.float64)
     if t.ndim != 1 or t.size < 3 or np.any(np.diff(t) <= 0.0):
         raise ValueError("Reference times_s must be strictly increasing with >= 3 samples")
 
+    # Interpolate only inside the common measured interval. np.interp would
+    # otherwise extend endpoint values beyond a control run's recorded time.
+    for key, run in runs.items():
+        rt = np.asarray(run.times_s, dtype=np.float64)
+        if rt.ndim != 1 or len(rt) < 3 or not np.all(np.isfinite(rt)) or np.any(np.diff(rt) <= 0):
+            raise ValueError(f"{key}: control times must be finite and strictly increasing")
+    start = max(float(run.times_s[0]) for run in runs.values())
+    stop = min(float(run.times_s[-1]) for run in runs.values())
+    t = t[(t >= start) & (t <= stop)]
+    if len(t) < 3:
+        raise ValueError("Control runs require at least three samples in their common time interval")
     warnings: list[str] = []
 
     w0 = runs.get("W0")
     w1 = runs.get("W1")
     w2 = runs.get("W2")
     w3 = runs.get("W3")
-    w4 = runs.get("W4")
+    w4 = runs.get("W4") or runs.get("W5")
 
     bg_inc: NDArray[np.float64] | None = None
     if w1 is not None and w1.upstream_probe_signal is not None:
@@ -133,23 +144,22 @@ def align_waveguide_control_protocol(
     if bg_inc is not None and float(np.max(np.abs(bg_inc))) > 0.0:
         env = np.abs(hilbert(bg_inc - np.mean(bg_inc)))
         t_probe_peak = float(t[int(np.argmax(env))])
-        if (
-            upstream_probe_s_m is not None
-            and group_velocity_m_s is not None
-            and abs(group_velocity_m_s) > 0.0
-        ):
+        if (upstream_probe_s_m is not None and group_velocity_m_s is not None
+            and math.isfinite(group_velocity_m_s) and abs(group_velocity_m_s) > 0):
             transit = abs(core_initial_s_m - upstream_probe_s_m) / abs(group_velocity_m_s)
+            arrival_s = t_probe_peak + transit
         else:
-            transit = 0.0
-        arrival_s = t_probe_peak + transit
+            arrival_s = None
+            warnings.append("wave_arrival_uncalibrated_no_group_velocity")
     else:
-        arrival_s = float(t[0])
+        arrival_s = None
         warnings.append("wave_arrival_uncalibrated_no_w1_probe")
 
     if w3 is not None and w3.has_pinning_trap and "W1_trap" not in runs:
         warnings.append("unmatched_w3_pinning_trap")
 
-    if w4 is not None and abs(w4.direct_drive_field_at_core_t) > direct_drive_field_warning_threshold_t:
+    if (w4 is not None and w4.direct_drive_field_at_core_t is not None and
+        abs(w4.direct_drive_field_at_core_t) > direct_drive_field_warning_threshold_t):
         warnings.append("direct_drive_source_field_at_core")
 
     net_ds: NDArray[np.float64] | None = None
@@ -160,24 +170,20 @@ def align_waveguide_control_protocol(
         s4 = np.interp(t, w4.times_s, w4.trajectory_s_m)
         if w2 is not None and w2.trajectory_s_m is not None:
             s2 = np.interp(t, w2.times_s, w2.trajectory_s_m)
-            net_ds = s4 - s2
-        else:
-            net_ds = s4 - s4[0]
-            warnings.append("missing_w2_no_wave_drift_control")
-        net_vs = np.gradient(net_ds, t)
-
-        if w4.trajectory_u_m is not None:
-            u4 = np.interp(t, w4.times_s, w4.trajectory_u_m)
-            if w2 is not None and w2.trajectory_u_m is not None:
+            net_ds = (s4 - s4[0]) - (s2 - s2[0])
+            net_vs = np.gradient(net_ds, t)
+            if w4.trajectory_u_m is not None and w2.trajectory_u_m is not None:
+                u4 = np.interp(t, w4.times_s, w4.trajectory_u_m)
                 u2 = np.interp(t, w2.times_s, w2.trajectory_u_m)
-                net_du = u4 - u2
-            else:
-                net_du = u4 - u4[0]
+                net_du = (u4 - u4[0]) - (u2 - u2[0])
+        else:
+            warnings.append("missing_w2_no_wave_drift_control")
 
     force_ok = bool(
         momentum_flux_balance_verified
         and w4 is not None
         and w4.trajectory_s_m is not None
+        and w4.direct_drive_field_at_core_t is not None
         and w2 is not None
         and w2.trajectory_s_m is not None
         and w1 is not None
@@ -189,7 +195,7 @@ def align_waveguide_control_protocol(
     return ControlProtocolAlignmentResult(
         times_s=t,
         wave_arrival_time_s=arrival_s,
-        aligned_times_s=t - arrival_s,
+        aligned_times_s=t - arrival_s if arrival_s is not None else None,
         present_cases=tuple(sorted(runs.keys())),
         background_subtracted_incident=bg_inc,
         net_wave_displacement_s_m=net_ds,
