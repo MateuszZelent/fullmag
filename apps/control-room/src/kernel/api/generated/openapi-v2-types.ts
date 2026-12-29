@@ -16019,7 +16019,7 @@ export interface components {
             tolerance?: string | null;
         };
         /** @enum {string} */
-        ExistingOutputSchema: "timestamp" | "error";
+        ExistingOutputSchema: "timestamp" | "error" | "continue";
         ExternalCircuitCommitResource: {
             committed_scene: components["schemas"]["SceneResource"];
             resource: components["schemas"]["SceneExternalCircuit"];

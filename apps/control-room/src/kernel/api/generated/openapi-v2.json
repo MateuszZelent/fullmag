@@ -12453,7 +12453,8 @@
       "ExistingOutputSchema": {
         "enum": [
           "timestamp",
-          "error"
+          "error",
+          "continue"
         ],
         "type": "string"
       },
