@@ -30997,10 +30997,12 @@ export interface components {
             recursive?: boolean;
         };
         WorkspaceRoots: {
+            revision: string;
             roots: components["schemas"]["WorkspaceRoot"][];
             source: components["schemas"]["WorkspaceRootsSource"];
         };
         WorkspaceRootsRequest: {
+            expected_revision: string;
             roots: components["schemas"]["WorkspaceRoot"][];
         };
         /** @enum {string} */
@@ -85502,7 +85504,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The database is read-only (newer schema) */
+            /** @description Indexed locations changed or the database is read-only */
             409: {
                 headers: {
                     [name: string]: unknown;

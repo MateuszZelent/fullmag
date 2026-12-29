@@ -70349,6 +70349,9 @@
       },
       "WorkspaceRoots": {
         "properties": {
+          "revision": {
+            "type": "string"
+          },
           "roots": {
             "items": {
               "$ref": "#/components/schemas/WorkspaceRoot"
@@ -70360,6 +70363,7 @@
           }
         },
         "required": [
+          "revision",
           "roots",
           "source"
         ],
@@ -70367,6 +70371,9 @@
       },
       "WorkspaceRootsRequest": {
         "properties": {
+          "expected_revision": {
+            "type": "string"
+          },
           "roots": {
             "items": {
               "$ref": "#/components/schemas/WorkspaceRoot"
@@ -70375,6 +70382,7 @@
           }
         },
         "required": [
+          "expected_revision",
           "roots"
         ],
         "type": "object"
@@ -155000,7 +155008,7 @@
             "description": "A root lies outside server DataRootPolicy"
           },
           "409": {
-            "description": "The database is read-only (newer schema)"
+            "description": "Indexed locations changed or the database is read-only"
           }
         },
         "tags": [

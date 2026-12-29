@@ -80,6 +80,7 @@ import { RealtimeClient } from "./realtime/RealtimeClient";
 import { RealtimeConnectionController } from "./realtime/RealtimeConnectionController";
 import { RealtimeInvalidationBridge } from "./realtime/RealtimeInvalidationBridge";
 import { useSimulationStartupOverlayVisibility } from "./layout/SimulationStartupOverlay";
+import { connectWorkspaceSync } from "./resources/workspaceSync";
 import { ResourceInvalidationController } from "./resources/ResourceInvalidationController";
 import { sessionScopeKeyFromResourceKey, sharedResourceRuntimeStore } from "./resources/ResourceRuntimeStore";
 import { resourceRuntimeKeyForClientScope } from "./resources/resourceClientScope";
@@ -1537,6 +1538,7 @@ export function KernelProvider({
   sessionRuntimeEnabled = true,
 }: KernelProviderProps) {
   const [kernel] = useState(() => createKernel(connection));
+  useEffect(() => connectWorkspaceSync(kernel.api, kernel.resources), [kernel]);
   const [localActivitySuspended, setLocalActivitySuspended] = useState(false);
   const runtimeContextController = kernel.runtimeContext;
   const runtimeContextSnapshot = useSyncExternalStore(

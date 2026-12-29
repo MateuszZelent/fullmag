@@ -160,9 +160,10 @@ describe("ControlRoomApi.workspace", () => {
     await api.workspace.roots();
     await api.workspace.saveRoots([
       { path: "D:\\sim", kinds: ["project"], recursive: true, enabled: false },
-    ]);
+    ], "baseline");
     expect(calls.map((c) => c.method)).toEqual(["GET", "PUT"]);
     expect(JSON.parse(calls[1]?.body ?? "")).toEqual({
+      expected_revision: "baseline",
       roots: [{ path: "D:\\sim", kinds: ["project"], recursive: true, enabled: false }],
     });
   });
