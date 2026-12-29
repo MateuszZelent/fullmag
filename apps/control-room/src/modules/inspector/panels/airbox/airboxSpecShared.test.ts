@@ -11,6 +11,10 @@ describe("submitCanonicalUniversePolicy", () => {
   it("invalidates geometry validation and model readiness resources and rebases stale mesh_revision", async () => {
     const replaceUniversePolicy = vi.fn().mockResolvedValue({
       config: { mode: "manual", size: [240e-9, 240e-9, 240e-9] },
+      revision: 13,
+    });
+    const universePolicy = vi.fn().mockResolvedValue({
+      config: { mode: "auto", padding: [8e-8, 8e-8, 8e-8] },
       revision: 12,
     });
     const invalidate = vi.fn();
@@ -21,7 +25,7 @@ describe("submitCanonicalUniversePolicy", () => {
       config: { mode: "manual", size: [240e-9, 240e-9, 240e-9] },
       kernel: {
         api: {
-          meshing: { replaceUniversePolicy },
+          meshing: { replaceUniversePolicy, universePolicy },
           resourceCacheScope: "scope",
         },
         resources: { invalidate },
@@ -41,8 +45,9 @@ describe("submitCanonicalUniversePolicy", () => {
       sessionScopeKey: undefined,
     });
 
+    expect(universePolicy).toHaveBeenCalledOnce();
     expect(replaceUniversePolicy).toHaveBeenCalledWith(
-      expect.objectContaining({ expected_revision: 11 }),
+      expect.objectContaining({ expected_revision: 12 }),
       undefined,
     );
     expect(invalidate).toHaveBeenCalledWith(
@@ -57,5 +62,26 @@ describe("submitCanonicalUniversePolicy", () => {
       MODEL_READINESS_PATH,
       expect.anything(),
     );
+  });
+
+  it("does not overwrite a concurrent policy change when status arrives before the policy", async () => {
+    const replaceUniversePolicy = vi.fn();
+    const universePolicy = vi.fn().mockResolvedValue({
+      revision: 11, config: { mode: "manual", size: [1, 2, 3] },
+    });
+    await expect(submitCanonicalUniversePolicy({
+      baseConfigText: "{}",
+      baseRevision: 8,
+      config: { mode: "auto" },
+      kernel: { api: { meshing: { replaceUniversePolicy, universePolicy } } } as never,
+      label: "Update Airbox mesh parameters",
+      lane: "fem",
+      latestPolicy: { revision: 8, config: null, effective_config: null },
+      runtimeLane: "fem",
+      runtimeStatus: { resources: { mesh_revision: 11 } } as never,
+      sceneData: null,
+      sessionScopeKey: undefined,
+    })).rejects.toMatchObject({ status: 409, code: "universe_mesh_policy_stale_revision" });
+    expect(replaceUniversePolicy).not.toHaveBeenCalled();
   });
 });

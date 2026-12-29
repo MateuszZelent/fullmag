@@ -1,7 +1,7 @@
 "use client";
 
 import { Grid3x3, Layers } from "lucide-react";
-import { createElement, useCallback, useMemo, useSyncExternalStore } from "react";
+import { createElement, useCallback, useMemo, useState, useSyncExternalStore } from "react";
 
 import {
   MODEL_GEOMETRY_DIAGNOSTICS_PATH,
@@ -468,6 +468,34 @@ export function computeSceneObjectsEnvelope(
 // Canonical Authoring Mutation & Rebase Helpers
 // ============================================================================
 
+// A universe PUT replaces the full policy. A background refresh must not
+// silently move the base of an edit already in progress.
+export function useUniversePolicyDraftBase(
+  policy: MeshUniverseConfigResource | null | undefined,
+  sessionScopeKey: string | undefined,
+) {
+  const [pinned, setPinned] = useState<{
+    scope: string | undefined;
+    configText: string;
+    revision: number | undefined;
+  } | null>(null);
+  const configText = useMemo(() => formatUniverseMeshPolicyConfig(policy?.config), [policy?.config]);
+  const revision = policy?.revision;
+  const onDraftDirtyChange = useCallback((dirty: boolean) => {
+    setPinned((previous) => {
+      if (!dirty) return null;
+      if (previous && previous.scope === sessionScopeKey) return previous;
+      return { scope: sessionScopeKey, configText, revision };
+    });
+  }, [configText, revision, sessionScopeKey]);
+  const active = pinned && pinned.scope === sessionScopeKey ? pinned : null;
+  return {
+    baseConfigText: active ? active.configText : configText,
+    baseRevision: active ? active.revision : revision,
+    onDraftDirtyChange,
+  };
+}
+
 export async function submitCanonicalUniversePolicy({
   baseConfigText,
   baseRevision,
@@ -493,36 +521,10 @@ export async function submitCanonicalUniversePolicy({
   sessionScopeKey: string | undefined;
   label: string;
 }): Promise<MeshUniverseConfigResource> {
-  // Rebase expected_revision if the authored config is unchanged since our draft opened
-  let expectedRevision = baseRevision;
-  const configUnchanged =
-    !latestPolicy || formatUniverseMeshPolicyConfig(latestPolicy.config) === baseConfigText;
-  if (
-    latestPolicy &&
-    expectedRevision !== latestPolicy.revision &&
-    configUnchanged
-  ) {
-    expectedRevision = latestPolicy.revision;
-  }
+  const requestOptions = sessionScopeKey ? { sessionScopeKey } : undefined;
   const statusMeshRev = asNumber(
     asRecord(asRecord(runtimeStatus)?.resources)?.mesh_revision,
   );
-  if (
-    configUnchanged &&
-    statusMeshRev !== null &&
-    expectedRevision !== undefined &&
-    statusMeshRev > expectedRevision
-  ) {
-    expectedRevision = statusMeshRev;
-  }
-
-  const request: MeshUniverseConfigReplaceRequest = {
-    config,
-    ...(expectedRevision !== undefined
-      ? { expected_revision: expectedRevision }
-      : {}),
-  };
-  const requestOptions = sessionScopeKey ? { sessionScopeKey } : undefined;
 
   const hasSessionScopeGetter =
     typeof kernel.commands?.getSessionScopeKey === "function";
@@ -544,8 +546,30 @@ export async function submitCanonicalUniversePolicy({
     ? captureAuthoringMutationFence(rawContext)
     : rawContext;
 
-  const executeReplace = async () =>
-    kernel.api.meshing.replaceUniversePolicy(request, requestOptions);
+  const executeReplace = async () => {
+    // Statistics and policy writes share the mesh revision. Only a policy
+    // snapshot can prove that a newer revision still has our authored values.
+    const current =
+      !latestPolicy || (statusMeshRev !== null && statusMeshRev > latestPolicy.revision)
+        ? await kernel.api.meshing.universePolicy(requestOptions)
+        : latestPolicy;
+    if (
+      (baseRevision !== undefined && current.revision < baseRevision) ||
+      formatUniverseMeshPolicyConfig(current.config) !== baseConfigText
+    ) {
+      throw new ControlRoomApiError(
+        "Universe mesh policy changed while editing. Review the current policy before applying.",
+        409,
+        null,
+        "universe_mesh_policy_stale_revision",
+      );
+    }
+    const request: MeshUniverseConfigReplaceRequest = {
+      config,
+      expected_revision: current.revision,
+    };
+    return kernel.api.meshing.replaceUniversePolicy(request, requestOptions);
+  };
 
   const committed = sessionScopeKey
     ? await runAuthoringMutationWithHistory(
@@ -561,7 +585,7 @@ export async function submitCanonicalUniversePolicy({
       )
     : await executeReplace();
 
-  const rev = committed?.revision ?? (expectedRevision ?? 0) + 1;
+  const rev = committed.revision;
   if (committed && typeof committed === "object") {
     publishCommittedMeshPolicyResource?.(
       kernel.resources,

@@ -11,6 +11,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -47,6 +48,7 @@ import {
   formatLengthSmart,
   isConflictApiError,
   submitCanonicalUniversePolicy,
+  useUniversePolicyDraftBase,
   useSafeGeometryDiagnosticsResource,
 } from "../../panels/airbox/airboxSpecShared";
 import {
@@ -111,11 +113,8 @@ export function AirboxMeshParametersInspectorSpecPanel({
     };
   }, [automaticSizingActive, baseline, preparedAutomaticMesh]);
 
-  const baseConfigText = useMemo(
-    () => formatUniverseMeshPolicyConfig(policyRes.data?.config),
-    [policyRes.data?.config],
-  );
-  const baseRevision = policyRes.data?.revision;
+  const { baseConfigText, baseRevision, onDraftDirtyChange } =
+    useUniversePolicyDraftBase(policyRes.data, sessionScopeKey);
   const authoredPresent =
     policyRes.data?.config !== null && policyRes.data?.config !== undefined;
 
@@ -256,6 +255,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
     [domainMeta.data?.bounds, scene.data?.objects],
   );
 
+  const applyRef = useRef<(() => Promise<boolean>) | null>(null);
   const applyDraftPolicy = useCallback(
     async (draft: AirboxMeshParamsDraft): Promise<boolean> => {
       setConflictNotice(null);
@@ -303,7 +303,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
             `conflict:${Date.now()}`,
           );
           setConflictNotice(
-            "Universe policy changed in another view (HTTP 409). Latest revision fetched — review and click Apply again.",
+            "Universe policy changed in another view (HTTP 409). Revert to load the latest settings before reapplying your edits.",
           );
         }
         throw err;
@@ -415,9 +415,7 @@ export function AirboxMeshParametersInspectorSpecPanel({
           onRun: async (ctx) => {
             const draftChanged =
               JSON.stringify(ctx.draft) !== JSON.stringify(ctx.baseline);
-            if (draftChanged) {
-              await applyDraftPolicy(ctx.draft);
-            }
+            if (draftChanged && !(await applyRef.current?.())) return;
             const cmd =
               effectiveLane === "fdm"
                 ? "grid.build-fdm"
@@ -619,6 +617,8 @@ export function AirboxMeshParametersInspectorSpecPanel({
 
   return (
     <SpecInspectorHost
+      onDraftDirtyChange={onDraftDirtyChange}
+      applyRef={applyRef}
       baseline={displayBaseline}
       seedStagedOverrides={seedOverrides}
       selection={selection}
