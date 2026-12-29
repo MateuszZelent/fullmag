@@ -181,6 +181,22 @@ uwzględniamy fazę przestrzenną w obrębie komórki. Poza materiałem zapisuje
 zera. Plik binarny zawiera pary części rzeczywistej i urojonej każdej z trzech
 składowych w porządku XYZ, jako FP64 little-endian, z osią $x$ zmienną najszybciej.
 
+### Podgląd fali na kilku okresach
+
+Plik zawiera już czynnik $e^{-\mathrm i k\cdot x_i}$. Dla każdej kopii
+przesuniętej o wektor sieci $R$ mnożymy cały zapisany wektor przez
+$e^{-\mathrm i k\cdot R}$. Na przekroju xy przemieszczenie o jeden okres w
+kierunku dodatnim daje zmianę fazy $-k_xL_x$ lub $-k_yL_y$. Animacja
+wyświetla część rzeczywistą wybranej składowej po obrocie czasowym
+$e^{+\mathrm i\omega t}$ ze wspólną skalą. Moduł zespolonego wektora jest
+niezależny od czasu. Znak i przesunięcie sprawdzamy na fali płaskiej,
+w tym po upływie jednej trzeciej okresu dla $k_yL_y=2\pi/3$.
+
+Wartość $2\pi/|k|$ określa okres fazy Blocha wzdłuż wektora falowego.
+Lokalna magnetyzacja może też zawierać wyższe harmoniczne sieci. Przy
+przesunięciu fazy o zero lub pół obrotu dopuszczalne są profile stojące.
+Ruch fazy nie wyznacza kierunku przepływu energii.
+
 (implementation-mapping)=
 ## Odpowiedzialność
 
@@ -235,3 +251,4 @@ granicy wybranego przedziału widma. Kwalifikacja urządzeń pozostaje odrębna.
 | `packages/fullmag-py/src/fullmag/analysis/fdm_bloch/__init__.py` | `track_branches` | Śledzenie modów |
 | `packages/fullmag-py/src/fullmag/analysis/fdm_bloch/__init__.py` | `solve` | Pętla po wektorach falowych i zapis wyników |
 | `packages/fullmag-py/src/fullmag/analysis/fdm_bloch/equilibrium.py` | `_project_equilibrium` | Wybór zgodnej próby relaksacji z projektu |
+| `apps/control-room/src/modules/analysis-plots/components/blochWaveSlice.ts` | `repeatBlochSlice` | Faza fizyczna w sąsiednich kopiach komórki |

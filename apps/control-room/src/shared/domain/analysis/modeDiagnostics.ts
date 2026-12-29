@@ -316,13 +316,6 @@ export function complexModeVectorFromInterleaved(
 }
 
 /**
- * Computes spatial scalar representations for a complex spin-wave mode vector:
- *   - `"amplitude"`: total complex magnitude |m~(r)| (recommended colormap: `inferno`)
- *   - `"phase"`: cyclic phase phi(r) in [-pi, pi] paired with `amplitudeMask` for `twilight` domain coloring
- *   - `"phasor"`: harmonic snapshot Re[m~(r) e^(+/- i phi)] (recommended colormap: `rdbu`)
- *   - `"chirality"`: local normalized Stokes s_3(r) in [-1, 1] + ellipticity b/a in [0, 1] (`rdbu`)
- */
-/**
  * Single shared phasor rotation `(cos(s * phi), sin(s * phi))` for `Re[m~ * exp(i * s * phi)]`
  * so scalar colormaps, vector arrows, direction maps, and 1D chord cuts always obey the exact
  * same time-harmonic phasor convention (`exp_minus_i_omega_t` -> `s = -1`, `exp_plus_i_omega_t` -> `s = +1`).
@@ -360,6 +353,80 @@ export function rotateComplexVectorsByPhasor(
   return out;
 }
 
+/** A chord must use the dominant axis of its entire parent plane. */
+function resolveModeComponent(
+  vec: ComplexModeVector,
+  component: ModeComponentSelector = "transverse_1",
+): Exclude<ModeComponentSelector, "dominant"> {
+  if (component !== "dominant") return component;
+  const n = vectorPointCount(vec);
+  let sx = 0;
+  let sy = 0;
+  let sz = 0;
+  for (let i = 0; i < n; i++) {
+    sx += vec.reX[i]! * vec.reX[i]! + vec.imX[i]! * vec.imX[i]!;
+    sy += vec.reY[i]! * vec.reY[i]! + vec.imY[i]! * vec.imY[i]!;
+    sz += vec.reZ[i]! * vec.reZ[i]! + vec.imZ[i]! * vec.imZ[i]!;
+  }
+  return sx >= sy && sx >= sz ? "x" : sy >= sz ? "y" : "z";
+}
+
+/** Borrow Cartesian channels for a full plane or gather only the requested chord. */
+function projectComplexComponent(
+  vec: ComplexModeVector,
+  m0Dir: readonly [number, number, number],
+  selector?: ModeComponentSelector,
+  indices?: readonly number[],
+) {
+  const component = resolveModeComponent(vec, selector);
+  const channel = (values: ArrayLike<number>) => indices ? indices.map(i => values[i]!) : values;
+  if (component === "x") return { re: channel(vec.reX), im: channel(vec.imX) };
+  if (component === "y") return { re: channel(vec.reY), im: channel(vec.imY) };
+  if (component === "z") return { re: channel(vec.reZ), im: channel(vec.imZ) };
+
+  const basis = buildTransverseBasis(m0Dir)[component === "transverse_1" ? 0 : 1];
+  const n = indices?.length ?? vectorPointCount(vec);
+  const re = new Float64Array(n);
+  const im = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const j = indices ? indices[i]! : i;
+    re[i] = basis[0] * vec.reX[j]! + basis[1] * vec.reY[j]! + basis[2] * vec.reZ[j]!;
+    im[i] = basis[0] * vec.imX[j]! + basis[1] * vec.imY[j]! + basis[2] * vec.imZ[j]!;
+  }
+  return { re, im };
+}
+
+/** Prepare an immutable slice once. Only the signed projection changes each frame. */
+export function prepareModePhasor(
+  vec: ComplexModeVector,
+  m0Dir: readonly [number, number, number] = [0, 0, 1],
+  options: ModeScalarFieldOptions = {},
+) {
+  const { re, im } = projectComplexComponent(vec, m0Dir, options.component);
+  const n = vectorPointCount(vec);
+  let componentMaxAmplitude = 0;
+  for (let i = 0; i < n; i++) {
+    const amplitude = Math.hypot(re[i]!, im[i]!);
+    if (amplitude > componentMaxAmplitude) componentMaxAmplitude = amplitude;
+  }
+  return {
+    componentMaxAmplitude,
+    sample(phaseRad: number): Float32Array {
+      const { cosP, sinP } = resolvePhasorTrig(phaseRad, options.phasorConvention);
+      const values = new Float32Array(n);
+      for (let i = 0; i < n; i++) values[i] = re[i]! * cosP - im[i]! * sinP;
+      return values;
+    },
+  };
+}
+
+/**
+ * Computes spatial scalar representations for a complex spin-wave mode vector:
+ *   - `"amplitude"`: total complex magnitude |m~(r)| (recommended colormap: `inferno`)
+ *   - `"phase"`: cyclic phase phi(r) in [-pi, pi] paired with `amplitudeMask` for `twilight` domain coloring
+ *   - `"phasor"`: harmonic snapshot Re[m~(r) e^(+/- i phi)] (recommended colormap: `rdbu`)
+ *   - `"chirality"`: local normalized Stokes s_3(r) in [-1, 1] + ellipticity b/a in [0, 1] (`rdbu`)
+ */
 export function computeModeScalarField(
   vec: ComplexModeVector,
   repr: ModeScalarRepresentation,
@@ -390,7 +457,7 @@ export function computeModeScalarField(
   }
 
   const [e1, e2] = buildTransverseBasis(m0Dir);
-  const component = options.component ?? "transverse_1";
+  const component = resolveModeComponent(vec, options.component);
   const { phaseSign, cosP, sinP } = resolvePhasorTrig(
     phaseRad,
     options.phasorConvention ?? "exp_minus_i_omega_t",
@@ -399,20 +466,6 @@ export function computeModeScalarField(
 
   const ampArr = new Float64Array(n);
   let maxAmplitude = 0;
-
-  // Determine dominant Cartesian axis if requested
-  let domAxis: "x" | "y" | "z" = "x";
-  if (component === "dominant") {
-    let sx = 0;
-    let sy = 0;
-    let sz = 0;
-    for (let i = 0; i < n; i++) {
-      sx += vec.reX[i]! * vec.reX[i]! + vec.imX[i]! * vec.imX[i]!;
-      sy += vec.reY[i]! * vec.reY[i]! + vec.imY[i]! * vec.imY[i]!;
-      sz += vec.reZ[i]! * vec.reZ[i]! + vec.imZ[i]! * vec.imZ[i]!;
-    }
-    domAxis = sx >= sy && sx >= sz ? "x" : sy >= sz ? "y" : "z";
-  }
 
   let minVal = Number.POSITIVE_INFINITY;
   let maxVal = Number.NEGATIVE_INFINITY;
@@ -457,10 +510,10 @@ export function computeModeScalarField(
     } else if (component === "transverse_2") {
       compRe = m2Re;
       compIm = m2Im;
-    } else if (component === "x" || (component === "dominant" && domAxis === "x")) {
+    } else if (component === "x") {
       compRe = rx;
       compIm = ix;
-    } else if (component === "y" || (component === "dominant" && domAxis === "y")) {
+    } else if (component === "y") {
       compRe = ry;
       compIm = iy;
     } else {
@@ -1385,62 +1438,60 @@ export function extractModeChordCut(
   m0Dir: readonly [number, number, number] = [0, 0, 1],
   options: ModeScalarFieldOptions = {},
 ): ModeChordCutResult {
+  return prepareModeChordCut(slice, axis, positionFraction, m0Dir, options)(phaseRad);
+}
+
+/** Keep coordinates, vector magnitude and complex coefficients fixed during playback. */
+export function prepareModeChordCut(
+  slice: ComplexModeSlice2D,
+  axis: "u" | "v" = "u",
+  positionFraction = 0.5,
+  m0Dir: readonly [number, number, number] = [0, 0, 1],
+  options: ModeScalarFieldOptions = {},
+): (phaseRad: number) => ModeChordCutResult {
   const frac = Math.max(0, Math.min(1, positionFraction));
-  const phasor = computeModeScalarField(slice.vector, "phasor", phaseRad, m0Dir, options);
-  const amp = computeModeScalarField(slice.vector, "amplitude", phaseRad, m0Dir, options);
-  const imField = computeModeScalarField(
-    slice.vector,
-    "phasor",
-    phaseRad + Math.PI / 2,
-    m0Dir,
-    options,
-  );
-
   const count = axis === "u" ? slice.nu : slice.nv;
-  const fixedIdx =
-    axis === "u"
-      ? Math.round(frac * Math.max(0, slice.nv - 1))
-      : Math.round(frac * Math.max(0, slice.nu - 1));
-
+  const fixedIdx = Math.round(frac * Math.max(0, (axis === "u" ? slice.nv : slice.nu) - 1));
+  const min = axis === "u" ? slice.uMin : slice.vMin;
+  const max = axis === "u" ? slice.uMax : slice.vMax;
   const indices: number[] = [];
+  const sourceIndices: number[] = [];
   const coords: number[] = [];
-  const re: number[] = [];
-  const im: number[] = [];
   const amplitude: number[] = [];
-  let zeroCrossings = 0;
-  let prevRe: number | null = null;
-
+  const vec = slice.vector;
   for (let k = 0; k < count; k++) {
     const idx = axis === "u" ? fixedIdx * slice.nu + k : k * slice.nu + fixedIdx;
-    if (slice.occupancyMask[idx] === 0) {
-      prevRe = null;
-      continue;
-    }
-    const coord =
-      axis === "u"
-        ? slice.uMin + (count > 1 ? (k / (count - 1)) * (slice.uMax - slice.uMin) : 0)
-        : slice.vMin + (count > 1 ? (k / (count - 1)) * (slice.vMax - slice.vMin) : 0);
-    const rv = phasor.values[idx]!;
-    const iv = imField.values[idx]!;
-    const av = amp.values[idx]!;
-
-    if (prevRe !== null && prevRe * rv < 0) {
-      zeroCrossings += 1;
-    }
-    if (Math.abs(rv) > 1e-12) {
-      prevRe = rv;
-    }
-
+    if (slice.occupancyMask[idx] === 0) continue;
     indices.push(k);
-    coords.push(coord);
-    re.push(rv);
-    im.push(iv);
-    amplitude.push(av);
+    sourceIndices.push(idx);
+    coords.push(min + (count > 1 ? (k / (count - 1)) * (max - min) : 0));
+    const rx = vec.reX[idx]!, ix = vec.imX[idx]!;
+    const ry = vec.reY[idx]!, iy = vec.imY[idx]!;
+    const rz = vec.reZ[idx]!, iz = vec.imZ[idx]!;
+    amplitude.push(Math.sqrt(rx * rx + ix * ix + ry * ry + iy * iy + rz * rz + iz * iz));
   }
 
-  return {
-    coords, re, im, amplitude, zeroCrossings,
-    ...(indices.length < count ? { support: { count, indices } } : {}),
+  const projected = projectComplexComponent(vec, m0Dir, options.component, sourceIndices);
+  const support = indices.length < count ? { count, indices } : undefined;
+  return (phaseRad) => {
+    const phase = resolvePhasorTrig(phaseRad, options.phasorConvention);
+    // Keep the existing quarter-period trace for either time convention.
+    const quadrature = resolvePhasorTrig(phaseRad + Math.PI / 2, options.phasorConvention);
+    const re: number[] = [];
+    const im: number[] = [];
+    let zeroCrossings = 0;
+    let prevRe: number | null = null;
+    for (let i = 0; i < indices.length; i++) {
+      if (i > 0 && indices[i]! !== indices[i - 1]! + 1) prevRe = null;
+      const a = projected.re[i]!;
+      const b = projected.im[i]!;
+      const rv = a * phase.cosP - b * phase.sinP;
+      re.push(rv);
+      im.push(a * quadrature.cosP - b * quadrature.sinP);
+      if (prevRe !== null && prevRe * rv < 0) zeroCrossings++;
+      if (Math.abs(rv) > 1e-12) prevRe = rv;
+    }
+    return { coords, re, im, amplitude, zeroCrossings, ...(support ? { support } : {}) };
   };
 }
 

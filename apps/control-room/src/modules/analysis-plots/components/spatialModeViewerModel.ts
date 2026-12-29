@@ -116,6 +116,8 @@ export function resolveSpatialModeViewerRangeProps(input: {
 
 export interface SpatialRegularGridFieldData {
   readonly kind: "fdm-grid";
+  /** Physical exp(-i k·r) field on one periodic xy cell, k in rad/m. */
+  readonly blochKRadPerM?: readonly [number, number, number];
   /** Per-mode vector support, independent of the sample geometry. */
   readonly supportMask?: Uint8Array;
   readonly nx: number;

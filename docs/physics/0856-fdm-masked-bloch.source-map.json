@@ -355,6 +355,12 @@
       "path": "packages/fullmag-py/src/fullmag/analysis/fdm_bloch/equilibrium.py",
       "symbol": "_project_equilibrium",
       "responsibility": "Wybór zgodnej próby relaksacji z projektu"
+    },
+    {
+      "id": "wave_view",
+      "path": "apps/control-room/src/modules/analysis-plots/components/blochWaveSlice.ts",
+      "symbol": "repeatBlochSlice",
+      "responsibility": "Faza fizyczna w sąsiednich kopiach komórki"
     }
   ],
   "public_api": {

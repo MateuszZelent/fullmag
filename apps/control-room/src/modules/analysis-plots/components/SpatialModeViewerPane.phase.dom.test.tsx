@@ -16,14 +16,14 @@ const probes = vi.hoisted(() => ({
   compareDraws: 0,
   exportedPhases: [] as number[],
   paneRenders: 0,
-  planar: [] as { sampleIdentity: string; scalar: Float32Array }[],
+  planar: [] as { sampleIdentity: string; scalar: Float32Array; onFrameRendered?: () => void }[],
   volume: [] as { scalarValues: Float32Array }[],
 }));
 
 vi.mock("@/modules/field-map/public", async (importActual) => ({
   ...(await importActual<object>()),
-  StandalonePlanarFieldViewer: (props: { sampleIdentity: string; scalar: Float32Array }) => {
-    probes.planar.push({ sampleIdentity: props.sampleIdentity, scalar: props.scalar });
+  StandalonePlanarFieldViewer: (props: (typeof probes.planar)[number]) => {
+    probes.planar.push(props);
     return <div data-testid="planar" />;
   },
 }));
@@ -302,6 +302,40 @@ describe("SpatialModeViewerPane phase playback", () => {
     playFrames(20);
     expect(probes.volume.at(-1)!.scalarValues[0]).toBeLessThan(0.5);
     expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it("plays the signed Bloch wave over three periods and keeps one period available", () => {
+    const clock = new AnalysisFieldOverlayPhaseClock();
+    const k = (2 * Math.PI) / (3 * 4e-8);
+    const container = mount("2d", clock, {
+      ...FIELD_REF, representation: "phase", phasorConvention: "exp_plus_i_omega_t",
+    }, { ...uniformMode(), blochKRadPerM: [0, k, 0] });
+    expect(container.textContent).toContain("Play wave");
+    play(container);
+    act(() => clock.setLivePhaseRad((2 * Math.PI) / 3));
+    const { scalar } = probes.planar.at(-1)!;
+    expect(scalar).toHaveLength(9 * NX * NX);
+    expect(scalar[3 * NX * NX + NX]).toBeCloseTo(-0.5);
+    expect(scalar[6 * NX * NX + NX]).toBeCloseTo(1);
+    const button = container.querySelector<HTMLButtonElement>('[aria-label="Show 1 × 1 Bloch cells"]')!;
+    act(() => button.click());
+    expect(probes.planar.at(-1)!.scalar).toHaveLength(NX * NX);
+  });
+
+  it("waits for the worker raster before advancing another Bloch animation frame", () => {
+    const clock = new AnalysisFieldOverlayPhaseClock();
+    const container = mount("2d", clock, FIELD_REF, {
+      ...uniformMode(), blochKRadPerM: [0, Math.PI / (3 * 4e-8), 0],
+    });
+    play(container);
+    playFrames(1);
+    const first = probes.planar.at(-1)!;
+    expect(first.scalar).toHaveLength(36 * NX * NX);
+    playFrames(5);
+    expect(probes.planar.at(-1)).toBe(first);
+    first.onFrameRendered!();
+    playFrames(1);
+    expect(probes.planar.at(-1)!.sampleIdentity).not.toBe(first.sampleIdentity);
   });
 
   it("animates the 3D field without rendering the pane", () => {

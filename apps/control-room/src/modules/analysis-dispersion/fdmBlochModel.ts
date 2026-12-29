@@ -138,6 +138,7 @@ export function blochSpatialData(
   const [dx, dy, dz] = triple(result.cell_m);
   return {
     kind: "fdm-grid" as const, nx, ny, nz, supportMask,
+    blochKRadPerM: mode.kVectorRadPerM,
     vector: { reX, imX, reY, imY, reZ, imZ },
     // The solver references the physical Bloch phase to the centre of one cell period.
     bounds: [-nx * dx / 2, nx * dx / 2, -ny * dy / 2, ny * dy / 2, -nz * dz / 2, nz * dz / 2] as const,
