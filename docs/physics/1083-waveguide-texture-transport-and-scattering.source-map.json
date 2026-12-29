@@ -43,7 +43,7 @@
     {
       "id": "eq-1083-multiplane-directional-wave-decomposition",
       "symbols": ["dm_vec", "r_vec", "t_time", "m_vec", "m_0", "y_tilde_a", "s_p", "omega_ang", "a_plus", "k_a", "s_ref", "a_minus", "P_sw_pm", "v_ga", "Z_a"],
-      "sources": ["src-p1-probe", "src-py-decomp-waves", "src-empty-dispersion", "src-probe-phase", "src-reverse-dispersion", "src-reverse-model", "src-paired-response", "src-track-coverage", "src-w4-fields"]
+      "sources": ["src-p1-probe", "src-py-decomp-waves", "src-empty-dispersion", "src-probe-phase", "src-reverse-dispersion", "src-reverse-model", "src-paired-response", "src-track-coverage", "src-w4-fields", "src-port-analysis"]
     },
     {
       "id": "eq-1083-scattering-matrix-and-power-balance",
@@ -152,6 +152,8 @@
     {"id": "src-probe-phase", "path": "scripts/analysis/verify_magnetic_waveguide_series.py", "symbol": "phase_direction_measurement", "responsibility": "Pomiar opóźnienia fazowego w paśmie wymuszenia i kontrola niejednoznaczności przestrzennej.", "evidence_status": "implemented"},
     {"id": "src-reverse-dispersion", "path": "scripts/analysis/measure_magnetic_waveguide_reverse_dispersion.py", "symbol": "compare_directional_reports", "responsibility": "Porównanie limitu liczby falowej z dwóch niezależnych kierunków w pobliżu zadanej częstotliwości.", "evidence_status": "implemented"},
     {"id": "src-reverse-model", "path": "scripts/analysis/prepare_magnetic_waveguide_reverse_dispersion.py", "symbol": "render_reverse", "responsibility": "Niezależny model impulsu i tła od strony -x.", "evidence_status": "implemented"},
+    {"id": "src-port-analysis", "path": "scripts/analysis/measure_magnetic_waveguide_ports.py", "symbol": "analyze", "responsibility": "Warunkowa separacja amplitud portowych z kontrolą prześwitu, reszt i czułości na dyspersję.", "evidence_status": "implemented"},
+    {"id": "src-port-tests", "path": "scripts/test_magnetic_waveguide_ports.py", "symbol": "class PortTests", "responsibility": "Regresje separacji i odrzucania niewiarygodnych pomiarów portowych.", "evidence_status": "implemented"},
     {"id": "src-paired-response", "path": "scripts/analysis/verify_magnetic_waveguide_series.py", "symbol": "paired_harmonic_response", "responsibility": "Iloraz odpowiedzi lokalnych po odjęciu kontroli na wspólnych przekrojach i w rozłącznych oknach.", "evidence_status": "implemented"},
     {"id": "src-track-coverage", "path": "scripts/analysis/verify_magnetic_waveguide_series.py", "symbol": "texture_track_coverage", "responsibility": "Niezależna kontrola czasu toru W2 oraz obecności i położenia rdzenia w seriach W3, W4 i W5."},
     {"id": "src-w4-fields", "path": "scripts/analysis/verify_magnetic_waveguide_modes.py", "symbol": "independent_fields", "responsibility": "Porównanie bloków mapy i fazorów z niezależnym odczytem pól W4."},

@@ -131,6 +131,36 @@ R_{ba}(\omega) = \frac{P_{\mathrm{refl},b}^-(\omega)}{P_{\mathrm{in},a}^+(\omega
 
 Jeżeli kalibracja impedancji energetycznej $\mathcal{Z}_a(\omega)\lvert v_{g,a}(\omega)\rvert$ jest niedostępna (np. brak dyspersji odniesienia dla konwersji $b \neq a$), moduł blokuje publikację pozornych współczynników mocy $T_{ba}, R_{ba}$ i udostępnia wyłącznie stosunki zespolonych amplitud oraz przesunięcie fazowe $\Delta\phi_{ba}(\omega)$. Wielkość $\mathcal{E}_{\mathrm{bal},a}(\omega)$ może zostać zinterpretowana jako fizyczna absorpcja na teksturze wyłącznie w stanie ustalonym przy potwierdzonym braku ucieczki energii do niezebranych modów wyższych i braku odbić od absorberów końcowych.
 
+#### Warunkowy pomiar amplitud na portach
+
+Skrypt `measure_magnetic_waveguide_ports.py` stosuje rozkład wielopłaszczyznowy
+z §2.3 do projekcji jednej gałęzi pola. Fazory pochodzą ze wspólnego
+dopasowania sinusoid, cosinusów i stałej w rozłącznych oknach. Znak fazy
+odpowiada konwencji `Re[C exp(+iωt)]`. Kierunki wyznaczają znaki oszacowanej
+prędkości grupowej z niezależnych pomiarów pustego toru. Liczby falowe
+pochodzą z najbliższych zaakceptowanych prążków obu kierunków. Różnica
+częstotliwości i rozdzielczość są zapisywane w wyniku. Dopasowanie zakłada
+lokalnie jednorodny tor i dwie przeciwbieżne składowe tej samej projekcji.
+Wyższe mody i pola zanikające mogą naruszać to założenie.
+
+Co najmniej trzy płaszczyzny pozwalają sprawdzić resztę przestrzenną.
+Prześwit od oszacowanego kołowego konturu musi przekraczać promień rdzenia
+i osiągać zadany margines. Zapisane pole `H_drive` musi być zerowe na wszystkich
+komórkach użytych do interpolacji przekrojów. Brak zapisu pola napędu
+uniemożliwia tę kontrolę. Kontrolujemy też resztę czasową, uwarunkowanie, aliasing,
+przeciwną składową w pustych kontrolach oraz czułość rozdziału na liczby
+falowe z sąsiednich zaakceptowanych prążków. Ta ostatnia miara opisuje
+wrażliwość modelu i nie jest niepewnością fizyczną. Progi są kryteriami
+diagnostycznymi. Wynik zawiera powody odrzucenia okna i zachowuje pomiary
+diagnostyczne. Dodatkowe częstotliwości wymagają niezależnej kalibracji
+obu kierunków i rozdzielczości czasowej okna.
+
+Stosunki zespolonych amplitud porównują pola na tej samej płaszczyźnie
+z pustą kontrolą. Zestawienie W4 z W3 obejmuje zmianę pułapki, a W5
+odwraca stronę wymuszenia. Różnice tych pól nie ustalają samodzielnie
+przyczynowości. Bez kalibracji strumienia nie wyznaczamy z nich mocy,
+siły ani bilansu energii.
+
 ### 2.5. Sprzężenie zwrotne w układzie współporuszającym się (`W0`–`W5`) i pasma boczne
 
 Oś podłużna pozostaje skierowana od lewego końca falowodu do prawego,
@@ -532,6 +562,8 @@ Wymuszenia falowe (`RegionalFieldDrive` / `MaskFieldDrive`), regiony tłumiące 
 | `packages/fullmag-py/src/fullmag/analysis/textures/transport.py` | `project_trajectory_to_waveguide` | Rzut krzywoliniowy Freneta $(s, u)$, kinematyka łukowa $(1 - \kappa_{\mathrm{wg}} u)\dot{s}$ i prześwit brzegowy | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/scattering.py` | `decompose_directional_waves` | Wielopłaszczyznowy rozkład kierunkowy $\pm k_a$ ze znakiem strumienia energii $v_{g,a}$ i kontrolą uwarunkowania | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/scattering.py` | `analyze_waveguide_scattering` | Macierz rozpraszania $T_{ba}(\omega), R_{ba}(\omega)$, przesunięcie fazy, opóźnienie grupowe i bilans mocy | Zaimplementowane |
+| `scripts/analysis/measure_magnetic_waveguide_ports.py` | `analyze` | Warunkowe porównanie amplitud portowych W0–W5 z kontrolą prześwitu i reszt | Testy źródłowe |
+| `scripts/test_magnetic_waveguide_ports.py` | `class PortTests` | Regresje rozdziału fal i odrzucania niewiarygodnych okien | Testy źródłowe |
 | `scripts/analysis/measure_magnetic_waveguide_dispersion.py` | `fit_dispersion` | Pomiar dyspersji w pustym torze po odjęciu tła | Zaimplementowane |
 | `scripts/analysis/prepare_magnetic_waveguide_reverse_dispersion.py` | `render_reverse` | Niezależny model impulsu i tła dla propagacji ku $-x$ | Zaimplementowane |
 | `scripts/analysis/measure_magnetic_waveguide_reverse_dispersion.py` | `compare_directional_reports` | Kontrola limitu $\lvert k_a\rvert$ dla obu kierunków w pobliżu zadanej częstotliwości | Zaimplementowane |
