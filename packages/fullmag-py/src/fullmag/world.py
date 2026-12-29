@@ -55,6 +55,7 @@ from fullmag.runtime.static_field_probe import (
 from fullmag._material_versions import PublishedMaterialVersion
 from fullmag._progress import emit_progress
 from fullmag._schema_meta import ParamMeta, inherit_doc
+from fullmag.meshing._curved_operations import CURVED_OPERATIONS, normalize_operation as _normalize_curved_operation
 from fullmag.meshing._gmsh_types import _NEUTRAL_OBJECT_MESH_CONTROLS, _is_default_mesh_control
 from fullmag._validation import (
     SamplingPeriod,
@@ -274,6 +275,9 @@ from fullmag.model.parameters import (
 )
 from fullmag.model.discretization import (
     validate_fem_magnetization_order,
+    FemP2Formulation,
+    validate_fem_p2_formulation,
+    validate_fem_geometry_order,
     FDM,
     FDMGrid,
     FEM,
@@ -333,6 +337,7 @@ RelaxationAlgorithmLiteral = Literal[
     "projected_gradient_bb",
     "nonlinear_cg",
     "tangent_plane_implicit",
+    "tangent_newton",
 ]
 
 _MESH_SIZE_CALIBRATIONS = (
@@ -3255,7 +3260,7 @@ class GeometryMeshHandle:
             Minimum element size (SI metres). ``hmin`` remains accepted as a
             compatibility alias.
         order : int, optional
-            Mesh geometry order. Use 1 for linear geometry and set the
+            Mesh connectivity order. Use 1 for Tet4 and set the
             magnetic space separately with ``study.fem_magnetization_order()``.
         source : str, optional
             Path to external mesh file.
@@ -3676,6 +3681,59 @@ class GeometryMeshHandle:
             _MeshOperationSpec(kind="refine", params={"steps": steps})
         )
         return self
+
+    def _curved_operation(self, kind: str, **params: object) -> "GeometryMeshHandle":
+        self._owner._assert_active_context()
+        if not isinstance(self._owner, MagnetHandle):
+            raise ValueError(f"body.mesh.{kind} requires a magnetic FEM object")
+        if _state._domain_mesh_source is not None:
+            raise ValueError(f"body.mesh.{kind} cannot be added to an imported domain mesh")
+        if _state._backend == "fdm" or self._owner._fdm_cell_size is not None:
+            raise ValueError(f"body.mesh.{kind} requires FEM and cannot use cell_size")
+        self._owner._mesh_spec.operations.append(
+            _MeshOperationSpec(kind=kind, params=_normalize_curved_operation(kind, params))
+        )
+        return self
+
+    def woodpile_shell(
+        self, *,
+        cap_start: Annotated[float, ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        cap_maximum_element_size: Annotated[float, ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        transition_distance: Annotated[float, ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        grading_half_size: Annotated[Sequence[float], ParamMeta(unit="m", min=0.0, exclusive_min=True)],
+        interface_tolerance: Annotated[float, ParamMeta(unit="m", min=0.0)],
+    ) -> "GeometryMeshHandle":
+        """Set the quadratic shared-mesh profile for a magnetic woodpile shell.
+
+        All lengths are in metres. The cap size applies from max(abs(x), abs(y))
+        equal to cap_start outwards, with a transition towards the body interior.
+        Grading into air starts outside the three world-centred half sizes.
+        Interface tolerance limits displacement of quadratic interface nodes.
+        """
+        return self._curved_operation(
+            "woodpile_shell", cap_start=cap_start, cap_maximum_element_size=cap_maximum_element_size,
+            transition_distance=transition_distance, grading_half_size=grading_half_size,
+            interface_tolerance=interface_tolerance,
+        )
+
+    def refine_region(
+        self, *,
+        splits: Annotated[int, ParamMeta(unit="1", min=1.0, control="integer")],
+        outside_xy: Annotated[float | None, ParamMeta(unit="m", min=0.0, exclusive_min=True)] = None,
+        bounds: Annotated[Sequence[Sequence[float]] | None, ParamMeta(unit="m")] = None,
+        priority_ramp: Annotated[Sequence[float] | None, ParamMeta(unit="m", min=0.0)] = None,
+    ) -> "GeometryMeshHandle":
+        """Bisect shared tetrahedral edges in a world-space region at mesh build.
+
+        Select edge midpoints outside a centred XY square of half-width outside_xy
+        or inside inclusive (lower_xyz, upper_xyz) bounds. All lengths are in
+        metres. A priority_ramp=(lo, hi) scales chord length by 1 to 1.25 as
+        max(abs(x), abs(y)) increases from lo to hi. Calls run in authored order.
+        """
+        return self._curved_operation(
+            "refine_region", splits=splits, outside_xy=outside_xy, bounds=bounds,
+            priority_ramp=priority_ramp,
+        )
 
     def smooth(self, iterations: int = 1) -> "GeometryMeshHandle":
         self._owner._assert_active_context()
@@ -4171,6 +4229,8 @@ class _WorldState:
     _hmax: float | str | None = None
     _fem_order: int = 1
     _fem_magnetization_order: Literal[1, 2] | None = None
+    _fem_p2_formulation: FemP2Formulation | None = None
+    _fem_geometry_order: Literal["auto", "linear", "quadratic"] | None = None
     _mesh_source: str | None = None
     _fem_demag_solver_policy: FemLinearSolverPolicy | None = None
     _fem_bb_preconditioner: str | None = None
@@ -4301,6 +4361,21 @@ class _WorldState:
 _RELAXATION_DEFAULT_TORQUE_TOLERANCE_APM = DEFAULT_RELAXATION_TORQUE_TOLERANCE_APM
 _RELAXATION_DEFAULT_TORQUE_TOLERANCE_T = DEFAULT_RELAXATION_TORQUE_TOLERANCE_T
 _RELAX_UNSET = object()
+
+
+class _DefaultRelaxationAlgorithm(str):
+    """Keep the legacy DSL default while distinguishing an explicit LLG request."""
+
+
+_DEFAULT_RELAX_ALGORITHM = _DefaultRelaxationAlgorithm("llg_overdamped")
+
+
+def _resolve_relax_algorithm(algorithm: str) -> str:
+    if algorithm is _DEFAULT_RELAX_ALGORITHM:
+        return "tangent_newton" if _state._fem_p2_formulation == "lagrange_consistent" else "llg_overdamped"
+    if _state._fem_p2_formulation == "lagrange_consistent" and algorithm != "tangent_newton":
+        raise ValueError("lagrange_consistent requires algorithm='tangent_newton'")
+    return algorithm
 
 
 @dataclass
@@ -5333,6 +5408,9 @@ def _resolve_flat_relax_stop(
         raise ValueError("tol has been removed; use tolT or tolA")
     if tolA is not _RELAX_UNSET and tolT is not _RELAX_UNSET:
         raise ValueError("provide only one of tolT or tolA")
+    if (_state._fem_p2_formulation == "lagrange_consistent" and stop is None
+            and tolA is _RELAX_UNSET and tolT is _RELAX_UNSET):
+        tolA = 1e-3
     if tolA is _RELAX_UNSET:
         tol_tesla = (
             _RELAXATION_DEFAULT_TORQUE_TOLERANCE_T
@@ -5414,7 +5492,7 @@ def relax_stage(
     tolA: object = _RELAX_UNSET,
     tolT: object = _RELAX_UNSET,
     max_steps: object = _RELAX_UNSET,
-    algorithm: str = "llg_overdamped",
+    algorithm: str = _DEFAULT_RELAX_ALGORITHM,
     energy_tolerance: object = _RELAX_UNSET,
     max_relaxation_time_s: object = _RELAX_UNSET,
     max_pseudotime_s: object = _RELAX_UNSET,
@@ -5458,6 +5536,7 @@ def relax_stage(
         max_pseudotime_s=max_pseudotime_s,
         max_physical_time_s=max_physical_time_s,
     )
+    algorithm = _resolve_relax_algorithm(algorithm)
     resolved_relax_alpha = (
         1.0
         if relax_alpha is _RELAX_UNSET and algorithm == "llg_overdamped"
@@ -5648,6 +5727,7 @@ def frequency_response_stage(
     magnetostatic_bc: str = "open",
     solver_method: str | None = None,
     solver_preconditioner: str | None = None,
+    solver_preconditioner_workspace_bytes: int | None = None,
     solver_rtol: float | None = None,
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
@@ -5659,6 +5739,7 @@ def frequency_response_stage(
     solver_policy = _frequency_response_solver_policy(
         solver_method=solver_method,
         solver_preconditioner=solver_preconditioner,
+        solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         solver_rtol=solver_rtol,
         solver_max_iterations=solver_max_iterations,
         solver_restart_iterations=solver_restart_iterations,
@@ -5691,11 +5772,16 @@ def _frequency_response_solver_policy(
     *,
     solver_method: str | None,
     solver_preconditioner: str | None,
+    solver_preconditioner_workspace_bytes: int | None,
     solver_rtol: float | None,
     solver_max_iterations: int | None,
     solver_restart_iterations: int | None,
     MAX_ITERATIONS: int | None,
 ) -> FrequencyResponseSolverPolicy | None:
+    if _state._fem_p2_formulation == "lagrange_consistent":
+        if solver_method not in (None, "lagrange_direct_fp32"):
+            raise ValueError("lagrange_consistent requires solver_method='lagrange_direct_fp32'")
+        solver_method = "lagrange_direct_fp32"
     if MAX_ITERATIONS is not None:
         if solver_max_iterations is not None and solver_max_iterations != MAX_ITERATIONS:
             raise ValueError(
@@ -5705,6 +5791,7 @@ def _frequency_response_solver_policy(
     if (
         solver_method is None
         and solver_preconditioner is None
+        and solver_preconditioner_workspace_bytes is None
         and solver_rtol is None
         and solver_max_iterations is None
         and solver_restart_iterations is None
@@ -5713,6 +5800,7 @@ def _frequency_response_solver_policy(
     return FrequencyResponseSolverPolicy(
         method=solver_method,
         preconditioner=solver_preconditioner,
+        preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         rtol=solver_rtol,
         max_iterations=solver_max_iterations,
         restart_iterations=solver_restart_iterations,
@@ -7015,7 +7103,7 @@ class StudyStagesBuilder:
         algorithm: Annotated[
             RelaxationAlgorithmLiteral | str,
             ParamMeta(choices_ref="SUPPORTED_RELAXATION_ALGORITHMS"),
-        ] = "llg_overdamped",
+        ] = _DEFAULT_RELAX_ALGORITHM,
         energy_tolerance: Annotated[object, ParamMeta(unit="J", min=0.0, group="tolerance_controls")] = _RELAX_UNSET,
         max_relaxation_time_s: Annotated[object, ParamMeta(unit="s", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
         max_pseudotime_s: Annotated[object, ParamMeta(unit="s", min=0.0, exclusive_min=True)] = _RELAX_UNSET,
@@ -8228,6 +8316,7 @@ class StudyStagesBuilder:
         magnetostatic_bc: str = "open",
         solver_method: str | None = None,
         solver_preconditioner: str | None = None,
+        solver_preconditioner_workspace_bytes: int | None = None,
         solver_rtol: float | None = None,
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
@@ -8255,6 +8344,7 @@ class StudyStagesBuilder:
                 magnetostatic_bc=magnetostatic_bc,
                 solver_method=solver_method,
                 solver_preconditioner=solver_preconditioner,
+                solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
                 solver_rtol=solver_rtol,
                 solver_max_iterations=solver_max_iterations,
                 solver_restart_iterations=solver_restart_iterations,
@@ -8467,6 +8557,7 @@ class StudyStagesBuilder:
     def add_hysteresis_sweep(
         self,
         *,
+        stage_id: str | None = None,
         field_min_mT: float | Literal["auto"] | None = None,
         field_max_mT: float | Literal["auto"] | None = None,
         field_step_mT: float | Literal["auto"] | None = None,
@@ -8545,7 +8636,7 @@ class StudyStagesBuilder:
             supervisor=supervisor,
             _table_autosave=s._table_autosave,
         )
-        return self.add_stage(stage)
+        return self.add_stage(stage, stage_id=stage_id)
 
     def add_iv_sweep(
         self,
@@ -9144,17 +9235,14 @@ class StudyMeshHandle:
             MeshArtifact,
             mesh_authoring_fingerprint,
             mesh_data_from_ir,
+            mesh_inputs_match,
         )
 
         active = _state._active_mesh_artifact
         current_authoring = _current_mesh_authoring_document()
-        if (
-            isinstance(active, MeshArtifact)
-            and active.authoring_fingerprint
-            == mesh_authoring_fingerprint(current_authoring)
-        ):
-            return active
         if isinstance(active, MeshArtifact):
+            if mesh_inputs_match(active.authoring_document, current_authoring):
+                return active
             _clear_bound_mesh_artifact()
         assets = _build_explicit_mesh_assets()
         domain = (assets or {}).get("fem_domain_mesh_asset")
@@ -9217,6 +9305,23 @@ class StudyMeshHandle:
         )
         return saved
 
+    @staticmethod
+    def _load_archive(path: str | Path, authoring: Mapping[str, object], expected_sha256: str | None = None):
+        from fullmag.meshing.persistence import load_mesh_artifact
+
+        # A shell may reuse only a generated native archive. Pin the exact
+        # audited bytes for subsequent lowering even on the first local load.
+        shell = bool(_curved_mesh_owners())
+        artifact = load_mesh_artifact(
+            path, expected_authoring_document=authoring, expected_sha256=expected_sha256,
+            _include_source_sha256=shell or expected_sha256 is not None,
+        )
+        if shell:
+            from fullmag.meshing._shell_archive import validate_shell_result
+
+            validate_shell_result(artifact)
+        return artifact
+
     def load(
         self,
         path: str | Path,
@@ -9224,8 +9329,6 @@ class StudyMeshHandle:
         expected_sha256: str | None = None,
         build_requested: bool | None = None,
     ) -> MeshPersistenceResult:
-        from fullmag.meshing.persistence import load_mesh_artifact
-
         if build_requested is not None:
             if not isinstance(build_requested, bool):
                 raise TypeError("build_requested must be a bool when provided")
@@ -9236,19 +9339,10 @@ class StudyMeshHandle:
             expected_authoring_document = _current_mesh_authoring_document()
         finally:
             _state._default_mesh_spec.build_requested = previous_build_requested
-        artifact = load_mesh_artifact(
-            path,
-            expected_authoring_document=expected_authoring_document,
-            expected_sha256=expected_sha256,
-            _include_source_sha256=expected_sha256 is not None,
-        )
+        artifact = self._load_archive(path, expected_authoring_document, expected_sha256)
         if build_requested is not None:
             _state._default_mesh_spec.build_requested = build_requested
-        _bind_mesh_artifact(
-            artifact,
-            Path(path),
-            canonical_scene_reference=expected_sha256 is not None,
-        )
+        _bind_mesh_artifact(artifact, Path(path))
         return MeshPersistenceResult(
             action="loaded",
             path=Path(path),
@@ -9260,19 +9354,13 @@ class StudyMeshHandle:
         self,
         path: str | Path,
     ) -> MeshPersistenceResult:
-        from fullmag.meshing.persistence import (
-            MeshConfigurationMismatch,
-            load_mesh_artifact,
-        )
+        from fullmag.meshing.persistence import MeshConfigurationMismatch
 
         target = Path(path)
         differences: tuple[str, ...] = ()
         if target.exists():
             try:
-                artifact = load_mesh_artifact(
-                    target,
-                    expected_authoring_document=_current_mesh_authoring_document(),
-                )
+                artifact = self._load_archive(target, _current_mesh_authoring_document())
             except MeshConfigurationMismatch as exc:
                 differences = exc.differences
                 _clear_bound_mesh_artifact()
@@ -9285,7 +9373,7 @@ class StudyMeshHandle:
                     authoring_fingerprint=artifact.authoring_fingerprint,
                 )
         self.save(target)
-        artifact = load_mesh_artifact(target)
+        artifact = self._load_archive(target, _current_mesh_authoring_document())
         _bind_mesh_artifact(artifact, target)
         return MeshPersistenceResult(
             action="saved",
@@ -9326,6 +9414,8 @@ class StudyMeshHandle:
             mesh_authoring_fingerprint,
         )
 
+        if _curved_mesh_owners():
+            raise ValueError("woodpile_shell cannot be combined with a mesh import")
         source = Path(path)
         importer = (
             import_comsol_mesh
@@ -10249,6 +10339,20 @@ class StudyBuilder:
         _state._extra_runtime_metadata["output_storage"] = output_storage.to_ir()
         return self
 
+    def fem_geometry_order(
+        self,
+        order: Annotated[
+            Literal["auto", "linear", "quadratic"], ParamMeta(scene_field="fem_geometry_order")
+        ],
+    ) -> "StudyBuilder":
+        """Choose the coordinate map for every FEM domain, including air.
+
+        Args:
+            order: Use auto to inspect CAD, linear for chords or quadratic for a required curved map.
+        """
+        fem_geometry_order(order)
+        return self
+
     def fem_magnetization_order(
         self, order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")]
     ) -> "StudyBuilder":
@@ -10258,6 +10362,17 @@ class StudyBuilder:
             order: Magnetization order, 1 for linear or 2 for quadratic. Geometry and potential stay unchanged.
         """
         fem_magnetization_order(order)
+        return self
+
+    def fem_p2_formulation(
+        self, formulation: Annotated[FemP2Formulation, ParamMeta(scene_field="fem_p2_formulation")]
+    ) -> "StudyBuilder":
+        """Choose the formulation for all quadratic FEM magnetization stages.
+
+        Args:
+            formulation: Standard lumped Bernstein or consistent Lagrange with unit nodal values.
+        """
+        fem_p2_formulation(formulation)
         return self
 
     def fem_bb_preconditioner(self, policy: str) -> "StudyBuilder":
@@ -10275,6 +10390,7 @@ class StudyBuilder:
         max_iterations: int = 500,
         print_level: int = 0,
         gpu_strategy: str = "auto",
+        newton_workspace_bytes: int | None = None,
     ) -> "StudyBuilder":
         fem_demag_solver(
             solver=solver,
@@ -10284,6 +10400,7 @@ class StudyBuilder:
             max_iterations=max_iterations,
             print_level=print_level,
             gpu_strategy=gpu_strategy,
+            newton_workspace_bytes=newton_workspace_bytes,
         )
         return self
 
@@ -11064,7 +11181,7 @@ class StudyBuilder:
         tolA: object = _RELAX_UNSET,
         tolT: object = _RELAX_UNSET,
         max_steps: object = _RELAX_UNSET,
-        algorithm: str = "llg_overdamped",
+        algorithm: str = _DEFAULT_RELAX_ALGORITHM,
         energy_tolerance: object = _RELAX_UNSET,
         max_relaxation_time_s: object = _RELAX_UNSET,
         max_pseudotime_s: object = _RELAX_UNSET,
@@ -11182,6 +11299,7 @@ class StudyBuilder:
         magnetostatic_bc: str = "open",
         solver_method: str | None = None,
         solver_preconditioner: str | None = None,
+        solver_preconditioner_workspace_bytes: int | None = None,
         solver_rtol: float | None = None,
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
@@ -11204,6 +11322,7 @@ class StudyBuilder:
             magnetostatic_bc=magnetostatic_bc,
             solver_method=solver_method,
             solver_preconditioner=solver_preconditioner,
+            solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
             solver_rtol=solver_rtol,
             solver_max_iterations=solver_max_iterations,
             solver_restart_iterations=solver_restart_iterations,
@@ -11232,6 +11351,7 @@ def frequency_response(
     magnetostatic_bc: str = "open",
     solver_method: str | None = None,
     solver_preconditioner: str | None = None,
+    solver_preconditioner_workspace_bytes: int | None = None,
     solver_rtol: float | None = None,
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
@@ -11243,6 +11363,7 @@ def frequency_response(
     solver_policy = _frequency_response_solver_policy(
         solver_method=solver_method,
         solver_preconditioner=solver_preconditioner,
+        solver_preconditioner_workspace_bytes=solver_preconditioner_workspace_bytes,
         solver_rtol=solver_rtol,
         solver_max_iterations=solver_max_iterations,
         solver_restart_iterations=solver_restart_iterations,
@@ -11589,14 +11710,33 @@ def parallel_execution(
     return resolved
 
 
+def fem_geometry_order(
+    order: Annotated[
+        Literal["auto", "linear", "quadratic"], ParamMeta(scene_field="fem_geometry_order")
+    ],
+) -> None:
+    """Choose one geometry order for all FEM materials independently of field order.
+
+    Args:
+        order: Use auto to inspect CAD, linear for chords or quadratic for a required curved map.
+    """
+    selected = validate_fem_geometry_order(order)
+    if selected != _state._fem_geometry_order and (
+        _state._declared_stages or _capture_binding.current().stages
+    ):
+        raise ValueError("Set fem_geometry_order before adding stages to the study")
+    _state._fem_geometry_order = selected
+
+
 def fem_magnetization_order(
     order: Annotated[Literal[1, 2], ParamMeta(scene_field="fem_magnetization_order")],
 ) -> None:
     """Choose the global FEM magnetization basis, independently of mesh and potential.
 
     The default is linear P1. Quadratic P2 requires FEM CPU double precision,
-    linear Tet4 geometry, one uniform magnet, exchange, Zeeman and Poisson
+    Tet4 connectivity, one uniform magnet, exchange, Zeeman and Poisson
     demagnetization for PG-BB relaxation and driven frequency response.
+    Curved geometry requires separate operator support.
 
     Args:
         order: Magnetization order, 1 for linear or 2 for quadratic. Geometry and potential stay unchanged.
@@ -11607,6 +11747,28 @@ def fem_magnetization_order(
     ):
         raise ValueError("Set fem_magnetization_order before adding stages to the study")
     _state._fem_magnetization_order = selected
+
+
+def fem_p2_formulation(
+    formulation: Annotated[FemP2Formulation, ParamMeta(scene_field="fem_p2_formulation")],
+) -> None:
+    """Choose the P2 mass formulation before adding any stages.
+
+    Set fem_magnetization_order(2) independently. The default is bernstein_lumped.
+    lagrange_consistent selects tangent Newton equilibrium and a refined
+    FP32 direct RF solve on FEM CPU with double precision. The default torque
+    tolerance is 0.001 A/m. Use one uniform RF drive with zero phase and a
+    preceding relaxation (equilibrium_source="relax").
+
+    Args:
+        formulation: bernstein_lumped or lagrange_consistent.
+    """
+    selected = validate_fem_p2_formulation(formulation)
+    if selected != _state._fem_p2_formulation and (
+        _state._declared_stages or _capture_binding.current().stages
+    ):
+        raise ValueError("Set fem_p2_formulation before adding stages to the study")
+    _state._fem_p2_formulation = selected
 
 
 def fem_bb_preconditioner(policy: str) -> str:
@@ -11626,6 +11788,7 @@ def fem_demag_solver(
     max_iterations: int = 500,
     print_level: int = 0,
     gpu_strategy: str = "auto",
+    newton_workspace_bytes: int | None = None,
 ) -> FemLinearSolverPolicy:
     """Set the native FEM demag/Poisson linear-solver policy."""
     policy = FemLinearSolverPolicy(
@@ -11636,6 +11799,7 @@ def fem_demag_solver(
         max_iterations=max_iterations,
         print_level=print_level,
         gpu_strategy=gpu_strategy,
+        newton_workspace_bytes=newton_workspace_bytes,
     )
     _state._fem_demag_solver_policy = policy
     return policy
@@ -12042,6 +12206,8 @@ def domain_mesh(
         splits. These markers must already exist in the mesh element marker
         array; Fullmag does not synthesize conformal region markers from shapes.
     """
+    if _curved_mesh_owners():
+        raise ValueError("woodpile_shell cannot be combined with a domain mesh source")
     rendered_source = _canonical_mesh_source_path(source, label="domain_mesh")
     # Physical eligibility is checked on the complete Problem, after all
     # objects/stages are declared. A pure observation mesh has no magnetic map.
@@ -12379,6 +12545,19 @@ def _collect_flat_geometries() -> list[object]:
 
 def _resolve_flat_fem_hint() -> FEM | None:
     s = _state
+    if s._fem_geometry_order is not None:
+        backend, _ = _parallel_execution_lane(s._extra_runtime_metadata, s._backend, s._device)
+        if backend != "fem":
+            raise ValueError("fem_geometry_order requires an explicit FEM backend")
+        if any(owner._mesh_spec.order not in (None, 1)
+               for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]):
+            raise ValueError("fem_geometry_order requires Tet4 connectivity (order=1)")
+    if (s._fem_demag_solver_policy is not None
+            and s._fem_demag_solver_policy.newton_workspace_bytes is not None
+            and s._fem_p2_formulation != "lagrange_consistent"):
+        raise ValueError("newton_workspace_bytes requires lagrange_consistent")
+    if s._fem_p2_formulation is not None and s._fem_magnetization_order != 2:
+        raise ValueError("fem_p2_formulation requires fem_magnetization_order(2)")
     if s._fem_magnetization_order is not None:
         backend, _ = _parallel_execution_lane(s._extra_runtime_metadata, s._backend, s._device)
         if backend != "fem":
@@ -12387,7 +12566,7 @@ def _resolve_flat_fem_hint() -> FEM | None:
             owner._mesh_spec.order not in (None, 1)
             for owner in [*s._magnets, *s._auxiliary_mesh_owners.values()]
         ):
-            raise ValueError("fem_magnetization_order requires linear geometry (order=1) on every object")
+            raise ValueError("fem_magnetization_order requires Tet4 connectivity (order=1) on every object")
 
     def _mesh_api_explicitly_declared() -> bool:
         if s._domain_mesh_source is not None:
@@ -12408,7 +12587,10 @@ def _resolve_flat_fem_hint() -> FEM | None:
                 return True
         return False
 
-    fem_backend_requested = s._backend in {"fem", "hybrid"} or s._fem_magnetization_order is not None
+    fem_backend_requested = (
+        s._backend in {"fem", "hybrid"}
+        or s._fem_magnetization_order is not None or s._fem_geometry_order is not None
+    )
     explicit_mesh_api = _mesh_api_explicitly_declared()
     if s._backend == "fdm" and (
         s._domain_mesh_source is None
@@ -12495,10 +12677,12 @@ def _resolve_flat_fem_hint() -> FEM | None:
                     "Use one shared order/source for all geometries in this script."
                 )
 
-    generated_shared_domain = (
+    # Binding a verified artifact changes the source of the realized mesh,
+    # but must preserve the authored airbox and object sizing rules.
+    shared_domain_sizing = (
         study_surface
         and s._study_universe is not None
-        and not explicit_domain_mesh
+        and (not explicit_domain_mesh or s._active_mesh_artifact is not None)
         and shared_source is None
     )
 
@@ -12516,8 +12700,8 @@ def _resolve_flat_fem_hint() -> FEM | None:
 
     resolved_hmax = shared_hmax
     resolved_fem_hint_hmax: float | str | None = None
-    if generated_shared_domain:
-        strict_domain_requirements = build_requested
+    if shared_domain_sizing:
+        strict_domain_requirements = build_requested and not explicit_domain_mesh
         airbox_hmax = s._study_universe.airbox_hmax
         resolved_hmax = _resolve_object_base_hmax()
         if default_spec.hmax is not None and airbox_hmax is not None:
@@ -12604,6 +12788,8 @@ def _resolve_flat_fem_hint() -> FEM | None:
     return FEM(
         order=shared_order if shared_order is not None else 1,
         magnetization_order=s._fem_magnetization_order,
+        p2_formulation=s._fem_p2_formulation,
+        geometry_order=s._fem_geometry_order,
         hmax=resolved_fem_hint_hmax if resolved_fem_hint_hmax is not None else resolved_hmax,
         mesh=shared_source,
         demag_solver_policy=s._fem_demag_solver_policy,
@@ -12739,7 +12925,7 @@ def _mesh_spec_to_metadata(
         payload["periodic_pair_ids"] = list(spec.periodic_pair_ids)
     if spec.operations:
         payload["operations"] = [
-            {"kind": operation.kind, "params": dict(operation.params)}
+            {"kind": operation.kind, "params": copy.deepcopy(operation.params)}
             for operation in spec.operations
         ]
     if preserve_neutral:
@@ -12752,20 +12938,35 @@ def _mesh_spec_to_metadata(
     return payload
 
 
+def _curved_mesh_owners() -> dict[MagnetHandle, dict[str, str]]:
+    """Keep the same ownership in the workflow and the mesh archive fingerprint."""
+    return {
+        handle: {
+            "geometry": handle._resolved_geometry().geometry_name,
+            "object_id": handle.object_id or handle._name,
+        }
+        for handle in _state._magnets
+        if any(op.kind in CURVED_OPERATIONS for op in handle._mesh_spec.operations)
+    }
+
+
 def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
     owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
     configured_handles = [handle for handle in owners if _mesh_spec_declares_override(handle._mesh_spec)]
     study_surface = _state._api_surface == "study"
     explicit_domain_mesh = _state._domain_mesh_source is not None
     frozen_magnetic_submesh = _state._frozen_magnetic_submesh_source is not None
+    curved_owners = _curved_mesh_owners()
+    if curved_owners and _state._backend == "fdm":
+        raise ValueError("curved mesh operations require FEM")
     operations = []
-    for handle in [*_state._magnets, *_state._auxiliary_mesh_owners.values()]:
+    for handle in owners:
         for operation in handle._mesh_spec.operations:
             operations.append(
                 {
-                    "geometry": handle._name,
+                    **curved_owners.get(handle, {"geometry": handle._name}),
                     "kind": operation.kind,
-                    "params": dict(operation.params),
+                    "params": copy.deepcopy(operation.params),
                 }
             )
     if _state._default_mesh_spec.operations:
@@ -12909,6 +13110,8 @@ def _collect_mesh_workflow_metadata() -> dict[str, object] | None:
             "mode": "custom" if _mesh_spec_declares_override(handle._mesh_spec) else "inherit",
         }
         entry.update(_mesh_spec_to_metadata(handle._mesh_spec, preserve_neutral=study_surface))
+        if handle in curved_owners:
+            entry.update(curved_owners[handle])
         if has_local_rules:
             entry["object_id"] = (getattr(handle, "_object_id", None)
                                   or _state._auxiliary_geometry_object_ids.get(handle._name)
@@ -13015,6 +13218,7 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         fem_payload.pop("gpu_bb_preconditioner", None)
     owners = [*_state._magnets, *_state._auxiliary_mesh_owners.values()]
     mesh_specs = [_state._default_mesh_spec, *(owner._mesh_spec for owner in owners)]
+    curved_owners = _curved_mesh_owners()
     competing_controls = {
         name for name, neutral in _NEUTRAL_OBJECT_MESH_CONTROLS.items()
         if any(
@@ -13031,7 +13235,7 @@ def _current_mesh_authoring_document() -> dict[str, object]:
         "default_mesh": _mesh_spec_to_metadata(_state._default_mesh_spec),
         "per_geometry_mesh": [
             {
-                "geometry": handle._name,
+                **curved_owners.get(handle, {"geometry": handle._name}),
                 "mesh": _archive_object_mesh_metadata(handle._mesh_spec, competing_controls),
             }
             for handle in owners
@@ -13063,8 +13267,6 @@ def _boundary_semantic_map(mesh: object) -> dict[str, int]:
 def _bind_mesh_artifact(
     artifact: object,
     source: Path,
-    *,
-    canonical_scene_reference: bool = False,
 ) -> None:
     source_path = source.expanduser()
     _state._active_mesh_artifact = artifact
@@ -13082,8 +13284,7 @@ def _bind_mesh_artifact(
     }
     source_sha256 = getattr(artifact, "source_sha256", None)
     if (
-        canonical_scene_reference
-        and source_path.suffix == ".fullmag-mesh"
+        source_path.suffix == ".fullmag-mesh"
         and isinstance(source_sha256, str)
         and _is_sha256_hex(source_sha256)
     ):
@@ -13120,9 +13321,17 @@ def _build_explicit_mesh_assets(
     *,
     _include_mesh_ir: bool = True,
 ) -> dict[str, Any] | None:
-    from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint
+    from fullmag.meshing.persistence import MeshArtifact, mesh_authoring_fingerprint, mesh_inputs_match
 
     active = _state._active_mesh_artifact
+    if isinstance(active, MeshArtifact) and not mesh_inputs_match(
+        active.authoring_document, _current_mesh_authoring_document()
+    ):
+        # A second Build after an edit must not reuse a stale in-memory result.
+        # Keep imported sources pinned so a mismatch cannot regenerate them.
+        if _state._domain_mesh_source is not None:
+            raise ValueError("Mesh authoring changed after import. Load a matching mesh before Build.")
+        _state._active_mesh_artifact = active = None
     if isinstance(active, MeshArtifact):
         domain_asset: dict[str, object] = {
             "mesh_source": str(_state._domain_mesh_source) if _state._domain_mesh_source else None,
@@ -15912,7 +16121,7 @@ def relax(
     tolA: object = _RELAX_UNSET,
     tolT: object = _RELAX_UNSET,
     max_steps: object = _RELAX_UNSET,
-    algorithm: str = "llg_overdamped",
+    algorithm: str = _DEFAULT_RELAX_ALGORITHM,
     energy_tolerance: object = _RELAX_UNSET,
     max_relaxation_time_s: object = _RELAX_UNSET,
     max_pseudotime_s: object = _RELAX_UNSET,
@@ -15938,7 +16147,7 @@ def relax(
         Maximum number of relaxation steps.
     algorithm : str
         Relaxation algorithm: ``"llg_overdamped"``, ``"projected_gradient_bb"``,
-        ``"nonlinear_cg"``, or ``"tangent_plane_implicit"``.
+        ``"nonlinear_cg"``, ``"tangent_plane_implicit"`` or ``"tangent_newton"``.
     energy_tolerance : float, optional
         Energy convergence tolerance (|ΔE| between steps).
     relax_alpha : float or None
@@ -15979,6 +16188,7 @@ def relax(
         max_pseudotime_s=max_pseudotime_s,
         max_physical_time_s=max_physical_time_s,
     )
+    algorithm = _resolve_relax_algorithm(algorithm)
     resolved_relax_alpha = (
         1.0
         if relax_alpha is _RELAX_UNSET and algorithm == "llg_overdamped"
@@ -16242,6 +16452,8 @@ _STUDY_BUILDER_DOC_DELEGATES: tuple[tuple[str, Callable[..., Any]], ...] = (
     ("threads", threads),
     ("parallel_execution", parallel_execution),
     ("fem_magnetization_order", fem_magnetization_order),
+    ("fem_p2_formulation", fem_p2_formulation),
+    ("fem_geometry_order", fem_geometry_order),
     ("fem_demag_solver", fem_demag_solver),
     ("cell", cell),
     ("fdm", fdm),

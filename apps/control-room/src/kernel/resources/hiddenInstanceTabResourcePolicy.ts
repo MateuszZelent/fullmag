@@ -1,4 +1,4 @@
-import { DATA_FIELDS_PATH } from "@/kernel/api/apiPaths";
+import { DATA_FIELDS_PATH, DIAGNOSTICS_GPU_PATH, PLATFORM_GPUS_PATH } from "@/kernel/api/apiPaths";
 import { instanceTabVisibility } from "@/kernel/layout/instanceTabVisibility";
 import { sharedResourceRuntimeStore } from "@/kernel/resources/ResourceRuntimeStore";
 import type { ResourceKey } from "@/kernel/resources/resourceTypes";
@@ -53,6 +53,14 @@ export function isSessionDataPlaneResourceKey(resourceKey: ResourceKey): boolean
   return resourceKey.includes(SESSION_DATA_PLANE_SEGMENT);
 }
 
+/** GPU readings can launch nvidia-smi. Keep status, commands and reservations live. */
+export function isHiddenDocumentResourceKey(resourceKey: ResourceKey): boolean {
+  if (isSessionDataPlaneResourceKey(resourceKey)) return true;
+  // API clients can scope the runtime key with a query parameter or a legacy prefix.
+  const path = resourceKey.slice(resourceKey.lastIndexOf("|") + 1).split("?", 1)[0];
+  return path === DIAGNOSTICS_GPU_PATH || path === PLATFORM_GPUS_PATH;
+}
+
 interface DocumentVisibilitySource {
   readonly hidden: boolean;
   addEventListener(type: "visibilitychange", listener: () => void): void;
@@ -60,7 +68,7 @@ interface DocumentVisibilitySource {
 }
 
 /**
- * While the browser tab itself is hidden, defers live data-plane loads. A
+ * While the browser tab itself is hidden, defers GPU readings and live data-plane loads. A
  * running solve keeps invalidating field vectors and table rows every tick;
  * nobody sees them, so only the latest request per resource is kept and it
  * loads when the tab is shown again. Control-plane resources (status, health,
@@ -76,7 +84,7 @@ export function createHiddenDocumentResourcePauseController({
   let releasePause: (() => void) | null = null;
   const sync = (): void => {
     if (visibility.hidden) {
-      releasePause ??= runtimeStore.beginPauseMatching(isSessionDataPlaneResourceKey);
+      releasePause ??= runtimeStore.beginPauseMatching(isHiddenDocumentResourceKey);
     } else if (releasePause) {
       releasePause();
       releasePause = null;

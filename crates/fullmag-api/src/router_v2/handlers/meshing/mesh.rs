@@ -1883,6 +1883,15 @@ pub async fn get_mesh_quality_gates(
             ],
         )
         .or_else(|| Some(derive_mesh_quality_gates(&snapshot, mesh_workspace)));
+        let gates = if snapshot
+            .fem_mesh
+            .as_ref()
+            .is_some_and(|mesh| mesh.quadratic_geometry.is_some())
+        {
+            Some(quadratic_quality_gates(gates))
+        } else {
+            gates
+        };
         Ok(Json(MeshQualityGatesResource {
             revision: snapshot.mesh_revision,
             gates,
@@ -1891,6 +1900,21 @@ pub async fn get_mesh_quality_gates(
     })
     .await
     .map_err(|error| ApiError::internal(format!("mesh quality gate task failed: {error}")))?
+}
+
+// SICN and gamma still refer to the corner mesh. Even exact Tet10 volumes
+// alone cannot certify the minimum Jacobian.
+fn quadratic_quality_gates(corner_gates: Option<Value>) -> Value {
+    let mut result = json!({
+        "source": "current_quadratic_geometry",
+        "status": "unavailable",
+        "geometry_order": 2,
+        "tet10_jacobian_status": "unavailable",
+        "reason": "No signed Tet10 Jacobian bounds were published for this mesh.",
+        "checks": [],
+    });
+    result["corner_gates"] = corner_gates.unwrap_or(Value::Null);
+    result
 }
 
 // Both wire versions must supply the same complete numerical quality evidence.
@@ -2477,8 +2501,9 @@ pub async fn get_mesh_shared_domain_manifest(
             let validated_for_scene_revision = snapshot.scene_document.as_ref().and_then(|scene| {
                 (bound_mesh_is_current(&snapshot, scene) == Some(true)).then_some(scene.revision)
             });
+            let representation = if mesh.quadratic_geometry.is_some() { "fmmt3:" } else { "" };
             let etag = crate::router_v2::handlers::shared::stable_strong_etag(&format!(
-                "mesh-shared-domain-manifest:{generation_id}:{topology_hash}:{}:{}:{}:{validated_for_scene_revision:?}",
+                "{representation}mesh-shared-domain-manifest:{generation_id}:{topology_hash}:{}:{}:{}:{validated_for_scene_revision:?}",
                 snapshot.mesh_revision,
                 provenance
                     .source_scene_revision
@@ -2511,7 +2536,7 @@ pub async fn get_mesh_shared_domain_manifest(
                             mesh_name: mesh.mesh_name.clone(),
                             mesh_id: mesh.mesh_id.clone(),
                             topology_fingerprint: topology_hash.clone(),
-                            topology_schema_version: Some(2),
+                            topology_schema_version: Some(if mesh.quadratic_geometry.is_some() { 3 } else { 2 }),
                             topology_counts: Some(mesh_topology_counts(mesh)),
                             element_counts_by_type: topology_truth
                                 .as_ref()
@@ -2657,8 +2682,8 @@ fn mesh_part_family_counts(
         ("Range" = Option<String>, Header, description = "Optional single byte range for chunked FMMT topology reads")
     ),
     responses(
-        (status = 200, description = "Binary shared-domain FEM topology (FMMT v2)", content_type = "application/octet-stream"),
-        (status = 206, description = "Partial shared-domain FEM topology range (FMMT v2)", content_type = "application/octet-stream"),
+        (status = 200, description = "Binary shared-domain FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
+        (status = 206, description = "Partial shared-domain FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
         (status = 304, description = "Shared-domain topology not modified for the supplied ETag"),
         (status = 409, description = "Active FEM topology is malformed"),
         (status = 416, description = "Requested topology byte range is not satisfiable"),
@@ -3089,8 +3114,8 @@ pub async fn get_mesh_object_size_field(
         ("object_id" = String, Path, description = "Canonical scene object id")
     ),
     responses(
-        (status = 200, description = "Binary per-object FEM topology (FMMT v2)", content_type = "application/octet-stream"),
-        (status = 206, description = "Partial per-object FEM topology range (FMMT v2)", content_type = "application/octet-stream"),
+        (status = 200, description = "Binary per-object FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
+        (status = 206, description = "Partial per-object FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
         (status = 304, description = "Per-object topology not modified for the supplied ETag"),
         (status = 409, description = "Selected FEM topology is malformed"),
         (status = 416, description = "Requested topology byte range is not satisfiable"),
@@ -3154,8 +3179,8 @@ pub async fn get_mesh_object_topology(
         ("part_id" = String, Path, description = "Stable FEM mesh part id, for example an airbox part")
     ),
     responses(
-        (status = 200, description = "Binary per-part FEM topology (FMMT v2)", content_type = "application/octet-stream"),
-        (status = 206, description = "Partial per-part FEM topology range (FMMT v2)", content_type = "application/octet-stream"),
+        (status = 200, description = "Binary per-part FEM topology (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
+        (status = 206, description = "Partial per-part FEM topology range (FMMT v2 for affine geometry, FMMT v3 for quadratic geometry)", content_type = "application/octet-stream"),
         (status = 304, description = "Per-part topology not modified for the supplied ETag"),
         (status = 409, description = "Selected FEM topology is malformed"),
         (status = 416, description = "Requested topology byte range is not satisfiable"),
@@ -3899,6 +3924,8 @@ fn legacy_domain_quality_statistics(marker: u32, label: &str, quality: &Value) -
     }))
 }
 
+const TET10_VOLUME_DEFINITION: &str = "quadratic_tet10_jacobian_integral";
+
 fn merge_mesh_scope_size_statistics(
     quality: &mut Value,
     mesh: Option<&FemMeshPayload>,
@@ -3922,7 +3949,10 @@ fn merge_mesh_scope_size_statistics(
             && global.get("volume").and_then(|value| value.get("total"))
                 .and_then(Value::as_f64).is_some_and(f64::is_finite)
     });
-    if complete {
+    let curved = mesh.is_some_and(|mesh| mesh.quadratic_geometry.is_some());
+    if complete && (!curved || quality.pointer("/global/volume/definition")
+        .and_then(Value::as_str) == Some(TET10_VOLUME_DEFINITION))
+    {
         return;
     }
     let Some(size_statistics) = mesh.and_then(|mesh| mesh_scope_size_statistics(mesh, marker))
@@ -3935,6 +3965,23 @@ fn merge_mesh_scope_size_statistics(
     let Some(root) = quality.as_object_mut() else {
         return;
     };
+    if curved {
+        // Replace entire legacy size summaries. Combining chord quantiles
+        // with the curved total would silently mix two different measures.
+        let refresh = |scope: &mut Value| {
+            for key in ["volume", "characteristic_size", "edge_length", "geometry_source"] {
+                scope[key] = size_statistics[key].clone();
+            }
+        };
+        if let Some(global) = root.get_mut("global").filter(|s| s.is_object()) {
+            refresh(global);
+        }
+        if let Some(scopes) = root.get_mut("scopes").and_then(Value::as_array_mut) {
+            for scope in scopes.iter_mut().filter(|s| scope_marker(s) == Some(marker)) {
+                refresh(scope);
+            }
+        }
+    }
     match root.get_mut("global") {
         Some(Value::Object(global)) => {
             let Some(size_statistics) = size_statistics.as_object() else {
@@ -4000,13 +4047,22 @@ fn mesh_size_statistics(mesh: &FemMeshPayload, marker: Option<u32>) -> Option<Va
     let element_count = volumes.len();
     let mut volume_statistics = distribution_statistics(&volumes);
     volume_statistics["total"] = json!(volumes.iter().sum::<f64>());
-    volume_statistics["definition"] = json!("absolute_canonical_tetrahedral_decomposition");
+    let curved = mesh.quadratic_geometry.is_some();
+    volume_statistics["definition"] = if curved {
+        json!(TET10_VOLUME_DEFINITION)
+    } else {
+        json!("absolute_canonical_tetrahedral_decomposition")
+    };
     volume_statistics["unit"] = json!("m^3");
     let mut size_statistics = distribution_statistics(&characteristic_sizes);
     size_statistics["definition"] = json!("volume_equivalent_regular_tetrahedron");
     size_statistics["unit"] = json!("m");
     let mut edge_statistics = distribution_statistics(&edge_lengths);
-    edge_statistics["definition"] = json!("canonical_edges_per_cell");
+    edge_statistics["definition"] = if curved {
+        json!("corner_chords_per_cell")
+    } else {
+        json!("canonical_edges_per_cell")
+    };
     edge_statistics["unit"] = json!("m");
 
     Some(json!({
@@ -4016,7 +4072,7 @@ fn mesh_size_statistics(mesh: &FemMeshPayload, marker: Option<u32>) -> Option<Va
         "role": if marker == Some(0) { "air" } else { "domain" },
         "marker": marker,
         "element_count": element_count,
-        "geometry_source": "canonical_cell_decomposition",
+        "geometry_source": if curved { TET10_VOLUME_DEFINITION } else { "canonical_cell_decomposition" },
         "characteristic_size": size_statistics,
         "edge_length": edge_statistics,
         "volume": volume_statistics,
@@ -4161,37 +4217,21 @@ fn mesh_histogram_samples(
     let mut samples = Vec::new();
     for element_index in element_indices {
         match metric {
-            MeshHistogramMetric::CharacteristicSize => {
-                let element = elements.get(*element_index).ok_or_else(|| {
-                    ApiError::internal(format!(
-                        "mesh element index {element_index} is out of range"
-                    ))
-                })?;
-                let Some(tet) = element_nodes(mesh, element) else {
-                    continue;
-                };
-                let volume = tet_volume(tet).abs();
+            MeshHistogramMetric::CharacteristicSize | MeshHistogramMetric::Volume => {
+                let geometry = super::mesh_cell_geometry::cell_geometry(mesh, *element_index)
+                    .ok_or_else(|| ApiError::conflict(format!(
+                        "Cannot determine mesh volume for element {element_index}"
+                    )))?;
+                let volume = geometry.volume;
                 if volume > 0.0 && volume.is_finite() {
+                    let value = if metric == MeshHistogramMetric::CharacteristicSize {
+                        (volume * 6.0 * 2.0_f64.sqrt()).cbrt()
+                    } else {
+                        volume
+                    };
                     samples.push(MeshHistogramSample {
                         element_index: *element_index as u32,
-                        value: (volume * 6.0 * 2.0_f64.sqrt()).cbrt(),
-                    });
-                }
-            }
-            MeshHistogramMetric::Volume => {
-                let element = elements.get(*element_index).ok_or_else(|| {
-                    ApiError::internal(format!(
-                        "mesh element index {element_index} is out of range"
-                    ))
-                })?;
-                let Some(tet) = element_nodes(mesh, element) else {
-                    continue;
-                };
-                let volume = tet_volume(tet).abs();
-                if volume > 0.0 && volume.is_finite() {
-                    samples.push(MeshHistogramSample {
-                        element_index: *element_index as u32,
-                        value: volume,
+                        value,
                     });
                 }
             }
@@ -4280,15 +4320,15 @@ pub(super) fn tet_volume(tet: [[f64; 3]; 4]) -> f64 {
     dot(a, cross(b, c)) / 6.0
 }
 
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -4669,7 +4709,7 @@ fn mesh_region_size_statistics(
             continue;
         };
         edge_lengths.extend(tet_edge_lengths(tet));
-        let volume = tet_volume(tet).abs();
+        let volume = super::mesh_cell_geometry::tet_measure(mesh, element, tet)?;
         if volume > 0.0 && volume.is_finite() {
             volumes.push(volume);
             characteristic_sizes.push((volume * 6.0 * 2.0_f64.sqrt()).cbrt());
@@ -4680,7 +4720,7 @@ fn mesh_region_size_statistics(
         return None;
     }
 
-    Some(json!({
+    let mut result = json!({
         "scope_id": format!("region:{}", membership.region_id),
         "kind": "region",
         "label": membership.region_id.clone(),
@@ -4692,7 +4732,15 @@ fn mesh_region_size_statistics(
         "characteristic_size": distribution_statistics(&characteristic_sizes),
         "edge_length": distribution_statistics(&edge_lengths),
         "volume": distribution_statistics(&volumes),
-    }))
+    });
+    if mesh.quadratic_geometry.is_some() {
+        result["volume"]["total"] = json!(volumes.iter().sum::<f64>());
+        result["volume"]["definition"] = json!(TET10_VOLUME_DEFINITION);
+        result["volume"]["unit"] = json!("m^3");
+        result["edge_length"]["definition"] = json!("corner_chords_per_cell");
+        result["characteristic_size"]["definition"] = json!("volume_equivalent_regular_tetrahedron");
+    }
+    Some(result)
 }
 
 fn merge_region_quality_metric(
@@ -5101,8 +5149,9 @@ fn build_periodic_pairs_resource(
     }
 }
 
-fn periodic_mesh_ir(mesh: &FemMeshPayload) -> fullmag_ir::MeshIR {
+pub(crate) fn periodic_mesh_ir(mesh: &FemMeshPayload) -> fullmag_ir::MeshIR {
     fullmag_ir::MeshIR {
+        quadratic_geometry: mesh.quadratic_geometry.clone(),
         mesh_name: mesh.mesh_name.clone(),
         nodes: mesh.nodes.clone(),
         cells: mesh.cells.clone(),
@@ -5996,6 +6045,9 @@ fn subset_part_payload_with_elements(
     };
 
     Ok(FemMeshPayload {
+        quadratic_geometry: mesh
+            .quadratic_geometry_for_subset(&node_map, &nodes, &cells, &facets)
+            .map_err(|detail| malformed_part_topology(part, detail))?,
         mesh_name: format!("{}:{mesh_suffix}", mesh.mesh_name),
         mesh_id: format!("{}:{mesh_suffix}", mesh.mesh_id),
         nodes,
@@ -6133,6 +6185,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn passing_corner_gates_are_not_a_tet10_jacobian_certificate() {
+        let gates = quadratic_quality_gates(Some(json!({"status": "pass"})));
+        assert_eq!(gates["status"], "unavailable");
+        assert_eq!(gates["geometry_order"], 2);
+        assert_eq!(gates["tet10_jacobian_status"], "unavailable");
+        assert_eq!(gates["corner_gates"]["status"], "pass");
+    }
+
+    #[test]
     fn automatic_mesh_settings_require_recorded_build_provenance() {
         let mut workspace = json!({
             "active_build": {"source_scene_revision": 12},
@@ -6148,6 +6209,44 @@ mod tests {
     }
 
     #[test]
+    fn curved_volume_and_histogram_use_the_same_geometry() {
+        let h = 1e-8_f64;
+        let mut mesh = mesh_for_size_field_tests();
+        mesh.nodes = vec![
+            [0., 0., 0.], [h, 0., 0.], [0., h, 0.], [0., 0., h],
+        ];
+        mesh.cells = fullmag_ir::FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]);
+        mesh.element_markers = vec![7];
+        mesh.facets = fullmag_ir::FemFacetConnectivityIR::from_tri3(vec![[0, 2, 1]]);
+        mesh.boundary_markers = vec![1];
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![
+                [h / 2., 0., 0.], [0., h / 2., 0.], [0., 0., h / 2.],
+                [0.7 * h, h / 2., 0.], [h / 2., 0., h / 2.], [0., h / 2., h / 2.],
+            ],
+        });
+        let expected = h.powi(3) / 5.;
+        let summary = mesh_scope_size_statistics(&mesh, 7).unwrap();
+        assert_eq!(summary["volume"]["definition"], "quadratic_tet10_jacobian_integral");
+        assert!((summary["volume"]["total"].as_f64().unwrap() / expected - 1.).abs() < 1e-12);
+        for (metric, value) in [
+            (MeshHistogramMetric::Volume, expected),
+            (MeshHistogramMetric::CharacteristicSize, (expected * 6. * 2_f64.sqrt()).cbrt()),
+        ] {
+            let samples = mesh_histogram_samples(&mesh, &[0], metric, &[]).unwrap();
+            assert_eq!(samples.len(), 1);
+            assert!((samples[0].value / value - 1.).abs() < 1e-12);
+        }
+        let mut legacy = json!({"global": {"volume": {"total": h.powi(3) / 6.}}});
+        merge_mesh_scope_size_statistics(&mut legacy, Some(&mesh), 7);
+        assert_eq!(legacy["global"]["volume"], summary["volume"]);
+        mesh.quadratic_geometry.as_mut().unwrap().edges.pop();
+        assert!(mesh_scope_size_statistics(&mesh, 7).is_none());
+        assert!(mesh_histogram_samples(&mesh, &[0], MeshHistogramMetric::Volume, &[]).is_err());
+    }
+
+    #[test]
     fn size_histograms_preserve_si_volume_variation() {
         let values = [1e-27, 2e-27, 9e-27];
         let bins = size_histogram_bins(&values, 3);
@@ -6159,6 +6258,7 @@ mod tests {
 
     fn mesh_for_size_field_tests() -> FemMeshPayload {
         FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "counts-test".to_string(),
             mesh_id: "counts-test:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0]; 5],
@@ -6725,6 +6825,7 @@ mod tests {
     #[test]
     fn subset_part_mesh_uses_explicit_node_indices_for_shared_airbox_nodes() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             mesh_id: "shared:1".to_string(),
             nodes: vec![
@@ -6806,6 +6907,7 @@ mod tests {
     #[test]
     fn subset_part_mesh_rejects_truncated_cell_mesh_parts() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             mesh_id: "shared:1".to_string(),
             nodes: vec![
@@ -6863,6 +6965,7 @@ mod tests {
     #[test]
     fn subset_part_mesh_resolves_canonical_facet_ids() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             mesh_id: "shared:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
@@ -6920,6 +7023,7 @@ mod tests {
     #[test]
     fn subset_object_mesh_fallback_remaps_segment_elements_with_shared_nodes() {
         let mesh = FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "shared".to_string(),
             mesh_id: "shared:1".to_string(),
             nodes: vec![

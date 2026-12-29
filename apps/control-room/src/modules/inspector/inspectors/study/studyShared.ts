@@ -1,7 +1,10 @@
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import type { GpuSelectionDraft } from "@/shared/compute/gpuSelectionModel";
 
-import { isExplicitFdmStudy } from "../../panels/StudyGlobalAuthoringModel";
+import {
+  isExplicitFdmStudy,
+  type StudyGlobalDraft,
+} from "../../panels/StudyGlobalAuthoringModel";
 import type { StudyStageDraft } from "../../panels/StudyStageAuthoringModel";
 import type { PipelineStripStep } from "../../panels/study/ConnectedInspectorSpec";
 export const STUDY_SESSION_DISCRETIZATION_LOCKED_HINT =
@@ -69,6 +72,7 @@ export interface StudyExecutionDraft {
     | "fmm"
     | "airbox_robin";
   femDemagPolicyJson: string;
+  femGeometryOrder?: StudyGlobalDraft["femGeometryOrder"];
   femMagnetizationOrder: string;
   externalFieldTesla: readonly [number, number, number];
   defaultIntegrator: string;

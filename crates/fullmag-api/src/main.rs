@@ -11844,6 +11844,9 @@ pub(crate) fn scene_mesh_signature(scene: &SceneDocument) -> Value {
     if let Some(reference) = scene.study.fem_domain_mesh.as_ref() {
         signature["fem_domain_mesh"] = json!(reference);
     }
+    if let Some(order) = scene.study.fem_geometry_order {
+        signature["fem_geometry_order"] = json!(order);
+    }
     if live_geometry_mesh_build::has_cad_selection(scene) {
         signature["geometry_material_ids"] = live_geometry_mesh_build::cad_material_ids(scene);
         // Only a CAD selection can depend on a material contrast at an internal CAD face.

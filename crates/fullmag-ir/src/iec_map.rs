@@ -39,6 +39,15 @@ pub struct ResolvedIecMapIR {
     pub thickness_range_m: [f64; 2],
     pub j1_range_j_per_m2: [f64; 2],
     pub j2_range_j_per_m2: [f64; 2],
+    /// Coefficient envelopes over the calibrated thickness interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_uncertainty_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub j1_bounds_j_per_m2: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub j2_bounds_j_per_m2: Option<[f64; 2]>,
+    #[serde(default)]
+    pub clipped_at_domain_boundary: bool,
 }
 
 impl IecThicknessMapIR {

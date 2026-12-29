@@ -42,6 +42,8 @@ struct FemGpuPgbbFieldToken {
     double cached_max_effective_field_amplitude = 0.0;
     double cached_max_demag_field_amplitude = 0.0;
     double cached_gradient_norm_sq = 0.0;
+    double cached_max_speed_sq = 0.0;
+    double cached_max_inward = 0.0;
     double cached_projected_gradient_norm_sq = 0.0;
 };
 

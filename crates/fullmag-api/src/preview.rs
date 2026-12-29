@@ -185,6 +185,7 @@ mod tests {
         mesh_parts: Vec<FemMeshPartPayload>,
     ) -> FemMeshPayload {
         FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "test_mesh".to_string(),
             mesh_id: "test_mesh:gen0".to_string(),
             nodes,

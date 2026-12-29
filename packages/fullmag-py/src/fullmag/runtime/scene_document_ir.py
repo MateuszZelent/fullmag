@@ -89,6 +89,8 @@ _STUDY_FIELDS = frozenset(
         "compute_resources",
         "fem_demag_solver_policy",
         "fem_magnetization_order",
+        "fem_p2_formulation",
+        "fem_geometry_order",
         "fem_bb_preconditioner",
         "fem_demag_accuracy_contract",
         "exchange_enabled",

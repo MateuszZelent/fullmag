@@ -2996,7 +2996,7 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                          "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
                                           "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
                                  help="require an allowlisted native contract before publishing the replacement backend package")
     recreate_volume.add_argument(
@@ -3032,6 +3032,10 @@ def _parser() -> argparse.ArgumentParser:
             "and is never resolved as a host path"
         ),
     )
+    recreate_volume.add_argument("--recovery-network-failure-attempt",
+                                 help="exact reconciled failure of this same-store recovery bridge")
+    recreate_volume.add_argument("--recovery-network-failure-sha256",
+                                 help="SHA-256 of that confirmed network failure terminal")
     recreate_volume.add_argument("--completed-recreation-attempt", help="Continue this exact succeeded removal without repeating rm")
     recreate_volume.add_argument("--completed-recreation-sha256", help="SHA-256 of the completed removal terminal receipt")
     recreate_volume.add_argument("--drained-successor-proof", help="Exact control-volume proof of a later successful managed drain")
@@ -3183,7 +3187,7 @@ def _parser() -> argparse.ArgumentParser:
                                           "fem-cuda-pgbb-reuse", "fem-cuda-rk-guard",
                                           "fem-cpu-pgbb-reuse", "fem-cuda-object-average", "fem-cpu-threads",
                                           "fem-cpu-nonlinear", "fem-gpu-nonlinear", "llg-cpu-cuda",
-                                          "fem-cuda-bb-exchange-mass", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
+                                          "fem-cuda-bb-exchange-mass", "fem-cuda-mapped-exchange", "fem-k0-modal-gpu-adapter-scale", "fem-cuda-oersted-vector-potential",
                                           "fem-cudss-poisson-budget", "fdm-distributed-demag-fft"),
                              help="qualify the package with this native contract before API startup")
         command.add_argument(
@@ -3434,6 +3438,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = stop_bootstrap_frontend(args)
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         elif args.action == "recreate-volume":
+            if args.recovery_network_failure_attempt is not None or args.recovery_network_failure_sha256 is not None:
+                if (not args.recovery_authorization or not args.recovery_network_failure_attempt
+                        or not args.recovery_network_failure_sha256 or args.resume_recreation
+                        or args.fresh_state or args.retire_only):
+                    raise _fail("Network retry requires an explicit same-store recovery and both failure pins")
             if args.lost_state_stop and (not args.fresh_state or any((
                     args.retire_only, args.resume_recreation, args.recovery_authorization,
                     args.migrate_host_capacity, args.completed_recreation_attempt,

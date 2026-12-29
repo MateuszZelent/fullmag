@@ -149,7 +149,7 @@ _FEM_M2_OPERATOR_VERSION = "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1"
 # Retain old artifacts, but never reuse their unbound zero-support state DOFs.
 # Shared-domain cache schema v2 also invalidates reports whose named Air
 # physical-group tag was not normalized to canonical marker 0.
-_FEM_MESH_CACHE_VERSION = "v11"
+_FEM_MESH_CACHE_VERSION = "v12"
 _FEM_SHARED_DOMAIN_CACHE_SCHEMA = "fullmag.fem.shared-domain-cache.v2"
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1213,8 +1213,10 @@ def build_geometry_assets_for_request(
     _coincident_closures: Mapping[str, object] | None = None,
     _frozen_source_meshes: Mapping[str, dict] | None = None,
     _automatic_mesh_inputs: dict[str, object] | None = None,
+    _periodic_boundary_conditions: Mapping[str, object] | None = None,
     _airbox_estimate_only: bool = False,
     _airbox_mesh_proposal: bool = False,
+    _iec_body_only: bool = False,
 ) -> dict[str, Any] | None:
     if discretization is None:
         if any(isinstance(entry, Mapping) and entry.get("source") is not None
@@ -1257,6 +1259,57 @@ def build_geometry_assets_for_request(
 
     if explicit_object_sources and (fdm_only or discretization.fem is None):
         raise ValueError("explicit owner-bound MeshData source requires FEM configuration, not FDM-only")
+
+    # Imported assets and preview-only builds bypass the shared-domain executor.
+    # Do not silently drop authored region splits on any of those routes.
+    from fullmag.meshing._curved_workflow import has_curved_operations
+
+    curved = has_curved_operations(mesh_workflow)
+    if curved:
+        if (fdm_only or discretization.fem is None or study_universe is None
+                or explicit_object_sources or _frozen_source_meshes or discretization.fem.mesh is not None):
+            raise ValueError("woodpile_shell requires a generated shared FEM domain with air and no mesh source")
+        source = mesh_workflow.get("domain_mesh_source")
+        if source is not None:
+            if (not isinstance(source, str) or Path(source).suffix != ".fullmag-mesh"
+                    or not mesh_workflow.get("domain_mesh_sha256") or per_object_recipes or object_regions
+                    or auxiliary_geometry_roles or spacer_kinds_by_pair or vcma_interface_hints):
+                raise ValueError("woodpile_shell can only reuse its own pinned native mesh archive")
+            # A mutable file can change after a successful materialization.
+            # Reopen the pinned archive for a full audit before each use.
+            asset_cache = None
+
+    # A physical IEC spacer needs one shared, certified FEM domain. Preserve
+    # an explicitly authored universe and explicit mesh sources.
+    implicit_iec_universe = False
+    if (
+        requested_backend == BackendTarget.FEM and discretization.fem is not None
+        and study_universe is None and not explicit_object_sources and not _frozen_source_meshes
+        and not (mesh_workflow or {}).get("domain_mesh_source")
+    ):
+        from fullmag.meshing.asset_pipeline import _box_spacer_stack_auto_sweep
+
+        if _box_spacer_stack_auto_sweep(
+            geometries,
+            body_material_fields=body_material_fields,
+            auxiliary_geometry_roles=auxiliary_geometry_roles,
+            spacer_kinds_by_pair=spacer_kinds_by_pair,
+            mesh_workflow=mesh_workflow,
+            per_object_recipes=per_object_recipes,
+        ):
+            bounds = [geometry_bounds(geometry, source_root=source_root) for geometry in geometries]
+            if any(bound is None for bound in bounds):
+                raise ValueError("certified box spacer stack requires known geometry bounds")
+            lower = [min(bound[0][axis] for bound in bounds if bound is not None) for axis in range(3)]
+            upper = [max(bound[1][axis] for bound in bounds if bound is not None) for axis in range(3)]
+            study_universe = (
+                {"mode": "auto", "_implicit_iec_body_only": True}
+                if _iec_body_only else {
+                    "mode": "auto",
+                    "padding": [0.5 * (upper[axis] - lower[axis]) for axis in range(3)],
+                }
+            )
+            implicit_iec_universe = True
 
     asset_cache_key = _geometry_asset_cache_key(
         requested_backend=requested_backend,
@@ -1386,7 +1439,10 @@ def build_geometry_assets_for_request(
     woodpile_fem = any(contains_woodpile(item) for item in geometries)
     if woodpile_fem and (fdm_only or requested_backend == BackendTarget.HYBRID):
         raise ValueError("Woodpile requires FEM and cannot be voxelized for FDM")
-    if discretization.fdm is not None and not _airbox_estimate_only and not woodpile_fem:
+    if (
+        discretization.fdm is not None and not _airbox_estimate_only
+        and not woodpile_fem and not implicit_iec_universe
+    ):
         from fullmag.model.geometry import (
             CPWAntennaLayout,
             Cylinder,
@@ -1433,6 +1489,16 @@ def build_geometry_assets_for_request(
         )
         from fullmag.meshing.gmsh_bridge import MeshData
 
+        geometry_order = discretization.fem.geometry_order
+        geometry_request = {"geometry_order": geometry_order} if geometry_order is not None else {}
+
+        def check_coordinate_map(source: object) -> None:
+            if source is None or geometry_order not in ("linear", "quadratic"):
+                return
+            geometry = (source.get("quadratic_geometry") if isinstance(source, Mapping)
+                        else getattr(source, "quadratic_geometry", None))
+            if (geometry is not None) != (geometry_order == "quadratic"):
+                raise ValueError(f"Mesh geometry conflicts with fem_geometry_order={geometry_order!r}")
         authored_regions = list(object_regions or [])
 
         if _automatic_mesh_inputs is not None and per_object_recipes:
@@ -1446,6 +1512,7 @@ def build_geometry_assets_for_request(
             return realize_fem_domain_mesh_asset_from_components_with_report(
                 list(geometries),
                 discretization.fem,
+                **geometry_request,
                 study_universe=universe,
                 mesh_workflow=workflow,
                 per_object_recipes=dict(per_object_recipes or {}),
@@ -1596,6 +1663,7 @@ def build_geometry_assets_for_request(
                         mesh = realize_fem_mesh_asset(
                             geometry,
                             discretization.fem,
+                            **geometry_request,
                             study_universe=study_universe,
                             mesh_workflow=mesh_workflow,
                             per_object_recipes=dict(per_object_recipes or {}),
@@ -1609,6 +1677,7 @@ def build_geometry_assets_for_request(
                                 context=f"Generated FEM mesh for '{geometry.geometry_name}'",
                                 fallbacks_triggered=[],
                             )
+                        check_coordinate_map(mesh)
                         if cache_path is not None and not imported_surface_only:
                             _save_fem_mesh_cache_atomically(mesh, cache_path)
                             emit_progress(
@@ -1656,6 +1725,14 @@ def build_geometry_assets_for_request(
                         explicit_domain_mesh_source,
                         expected_sha256=(mesh_workflow or {}).get("domain_mesh_sha256"),
                     )
+                    if curved:
+                        from fullmag.meshing._shell_archive import validate_shell_inputs
+
+                        validate_shell_inputs(
+                            artifact, mesh_workflow, geometries, geometry_object_ids=geometry_object_ids,
+                            fem=discretization.fem, universe=study_universe,
+                            periodic_boundary_conditions=_periodic_boundary_conditions,
+                        )
                 elif source_suffix == ".mphtxt":
                     artifact = import_comsol_mesh(explicit_domain_mesh_source)
                 else:
@@ -1881,6 +1958,7 @@ def build_geometry_assets_for_request(
                         materials=body_material_fields or {}, object_ids=geometry_object_ids or {},
                         build=build_shared_domain, per_object_recipes=per_object_recipes,
                     )
+                check_coordinate_map(domain_mesh)
                 if shared_cache_path is not None:
                     from fullmag.meshing.persistence import save_mesh_artifact
 
@@ -1990,6 +2068,8 @@ def build_geometry_assets_for_request(
 
             assert domain_mesh is not None
             assert region_markers is not None
+            if cached_shared_domain:
+                check_coordinate_map(domain_mesh)
             if _include_domain_mesh_ir:
                 with indeterminate_progress_phase(
                     phase="postprocessing",
@@ -2066,6 +2146,12 @@ def build_geometry_assets_for_request(
                     )
                 )
             assets["fem_domain_mesh_asset"] = domain_asset
+
+        # Check user-supplied meshes as well as generated and cached ones.
+        for asset in assets["fem_mesh_assets"]:
+            check_coordinate_map(asset.get("mesh"))
+        if explicit_domain_mesh_source is not None:
+            check_coordinate_map(assets["fem_domain_mesh_asset"].get("mesh"))
 
     if (
         not assets["fdm_grid_assets"]
@@ -4296,8 +4382,43 @@ class Problem:
             for geometry in self._collect_geometries()
         ]
         discretization = self._resolve_discretization(runtime.backend_target)
+        fem = discretization.fem if discretization is not None else None
+        lagrange = fem is not None and fem.p2_formulation == "lagrange_consistent"
+        newton = isinstance(self.study, Relaxation) and self.study.algorithm == "tangent_newton"
+        direct = (
+            isinstance(self.study, FrequencyResponse)
+            and self.study.solver_policy is not None
+            and self.study.solver_policy.method == "lagrange_direct_fp32"
+        )
+        if lagrange and isinstance(self.study, FrequencyResponse) and (
+            self.study.equilibrium_source != "relax"
+            or len(self.study.frequencies_hz) != 1
+            or self.study.excitation_spatial_profile is not None
+            or self.study.excitation_phase_rad != 0.0
+            or self.study.damping_policy != "include"
+            or not self.study.include_demag
+        ):
+            raise ValueError(
+                "lagrange_consistent requires equilibrium_source='relax', a single uniform RF "
+                "frequency at zero phase, damping and demagnetization"
+            )
+        # The workspace carries the staged Study until the Rust materializer
+        # binds each physical stage. It is not itself a time integration.
+        pipeline = study_pipeline if study_pipeline is not None else self.runtime_metadata.get("study_pipeline")
+        carrier = (
+            isinstance(self.study, TimeEvolution)
+            and entrypoint_kind in ("flat_workspace", "flat_sequence")
+            and "active_stage_id" not in self.runtime_metadata
+            and isinstance(pipeline, Mapping) and bool(pipeline.get("nodes"))
+        )
+        if lagrange != (newton or direct) and not carrier:
+            raise ValueError(
+                "fem_p2_formulation('lagrange_consistent') requires tangent_newton relaxation "
+                "or lagrange_direct_fp32 frequency response, and vice versa"
+            )
         if (discretization is not None and discretization.fem is not None
-                and discretization.fem.magnetization_order is not None):
+                and (discretization.fem.magnetization_order is not None
+                     or discretization.fem.geometry_order is not None)):
             magnetic_order = discretization.fem.magnetization_order
             profile = (
                 _profile_execution_selectors(self.runtime_metadata, include_precision=True)
@@ -4307,7 +4428,8 @@ class Problem:
             device = profile.get("device", runtime.device_target.value)
             precision = profile.get("precision", runtime.execution_precision.value)
             if backend != "fem" or requested_backend not in (None, BackendTarget.FEM, BackendTarget.AUTO):
-                raise ValueError("fem_magnetization_order requires an explicit FEM backend")
+                name = "fem_magnetization_order" if magnetic_order is not None else "fem_geometry_order"
+                raise ValueError(f"{name} requires an explicit FEM backend")
             if magnetic_order == 2 and (
                 device != "cpu" or precision != "double"
                 or runtime_device_override not in (None, "cpu")
@@ -4642,8 +4764,10 @@ class Problem:
                 _realized_domain_mesh_sink=realized_domain_sink,
                 _frozen_source_meshes={name: item["document"]["source_mesh"] for name, item in source_preparations.items()},
                 _automatic_mesh_inputs=automatic_inputs,
+                _periodic_boundary_conditions=pbc_ir,
                 _airbox_estimate_only=_airbox_estimate_only,
                 _airbox_mesh_proposal=_airbox_mesh_proposal,
+                _iec_body_only=not any(isinstance(term, Demag) for term in self.energy),
             )
             if _airbox_estimate_only:
                 if not isinstance(geometry_assets, dict) or not isinstance(
@@ -4666,6 +4790,7 @@ class Problem:
                     "build_report": report_payload,
                     "hmax": float(discretization.fem.hmax),
                     "order": int(discretization.fem.order),
+                    "geometry_order": discretization.fem.geometry_order,
                 }
             if automatic_inputs is not None and geometry_assets is not None:
                 operations = geometry_assets["fem_domain_mesh_asset"]["build_report"]["operation_statuses"]
@@ -5410,6 +5535,7 @@ class Problem:
                 for magnet in self.magnets
             },
             auxiliary_geometry_roles=dict(self.auxiliary_geometry_roles),
+            _iec_body_only=not any(isinstance(term, Demag) for term in self.energy),
             spacer_kinds_by_pair=spacer_kinds_by_pair,
             vcma_interface_hints=vcma_interface_hints,
             mesh_workflow=(
@@ -5417,6 +5543,7 @@ class Problem:
                 if isinstance(self.runtime_metadata.get("mesh_workflow"), dict)
                 else None
             ),
+            _periodic_boundary_conditions=_pbc_to_ir(self.pbc),
             asset_cache=asset_cache,
         )
 

@@ -7,7 +7,10 @@ import {
   sessionRequestScopeKey,
   type SessionResourceIdentity,
 } from "../resources/sessionResourceIdentity";
-import type { ProjectAuthoringSessionBinding } from "./ProjectDocumentController";
+import type {
+  ProjectAuthoringSessionBinding,
+  ProjectDocumentController,
+} from "./ProjectDocumentController";
 
 /** Bind only the session acknowledged by an explicit create/restore operation.
  * A status/collection failure can be retried read-only; a captured epoch can
@@ -63,4 +66,29 @@ export function createProjectAuthoringSessionBinding(
       return sceneDocumentPayload(scene);
     },
   };
+}
+
+/** Give a session that was just created its own project document, so it can be saved. */
+export async function createProjectForSession(
+  projectDocument: Pick<
+    ProjectDocumentController,
+    "create" | "bindAuthoringSession" | "synchronizeAuthoring"
+  >,
+  api: Parameters<typeof createProjectAuthoringSessionBinding>[0],
+  name: string,
+  acceptedSessionId: string,
+  options?: { readonly routeExplicitSessionId?: boolean },
+): Promise<void> {
+  const project = await projectDocument.create(name);
+  const binding = createProjectAuthoringSessionBinding(
+    api,
+    project.project_id,
+    acceptedSessionId,
+    options,
+  );
+  projectDocument.bindAuthoringSession(binding);
+  await projectDocument.synchronizeAuthoring(
+    await binding.readSceneDocument(),
+    binding.verifyCurrent,
+  );
 }

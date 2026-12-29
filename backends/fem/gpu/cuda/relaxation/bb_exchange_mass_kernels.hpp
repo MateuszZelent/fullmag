@@ -31,6 +31,10 @@ struct GpuBbPcgDevice {
     double *inv_sqrt_diagonal;
     double *block_sums;
     GpuBbPcgResult *result;
+    // Optional diagonal magnetic moment load for lumped controls.
+    // These are borrowed for a single launch and never owned by the solver.
+    const double *load_ms = nullptr;
+    const double *load_volume = nullptr;
 };
 
 // Returns the supported resident grid size; zero means no cooperative CUDA

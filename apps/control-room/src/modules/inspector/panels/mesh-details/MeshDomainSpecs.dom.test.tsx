@@ -288,6 +288,12 @@ vi.mock(
         mesh_build_diagnostics: {
           mesh_statistics: {
             generation_id: mocks.rankedGeneration,
+            geometry_diagnostics: {
+              schema_version: "mesh_geometry_diagnostics.v1", resolved_order: 2, attempt_count: 2,
+              min_det_j_m3: 1.2e-29, min_relative_det_j: 0.41, resolution_m: 1e-14,
+              surface: { samples: 40, maximum_m: 1.1e-10, upper_estimate_m: 1.1001e-10 },
+            },
+            scopes: [{ marker: 0, element_count: 19 }, { marker: 7, element_count: 81 }],
             global: {
               edge_length: { max: 8e-9, mean: 3.42e-9, min: 1.5e-9, std: 1.1e-9 },
               element_count: 100,
@@ -706,6 +712,8 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
       );
     });
 
+    expect(harness.container.textContent).toContain("Connectivity order");
+    expect(harness.container.textContent).toContain("Study → Execution");
     const inheritBtn = findElement(
       harness.container,
       (el) =>
@@ -1164,6 +1172,8 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     });
 
     expect(harness.container.textContent).toContain("shared-domain-v2");
+    expect(harness.container.textContent).toContain("Geometry order 2");
+    expect(harness.container.textContent).toContain("Domain 7");
     expect(harness.container.textContent).toContain("18,400");
     expect(harness.container.textContent).toContain("960");
   });
@@ -1352,6 +1362,14 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
       (el) => el.getAttribute("data-slot") === "scientific-echart",
     );
     expect(chart).not.toBeNull();
+    expect(harness.container.textContent).toContain("Geometry order 2");
+    expect(harness.container.textContent).toContain("2 OCC attempts");
+    expect(harness.container.textContent).toContain("1.200e-29 m³");
+    expect(harness.container.textContent).toContain("40 surface samples");
+    expect(harness.container.textContent).toContain("1.1001e-10 m");
+    expect(harness.container.textContent).toContain("Shell thickness remains unverified");
+    expect(harness.container.textContent).toContain("Air");
+    expect(harness.container.textContent).toContain("Domain 7");
 
     const failedGates = findElements(
       harness.container,
@@ -1388,6 +1406,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     });
     expect(harness.container.textContent).toContain("Element 42");
     expect(harness.container.textContent).not.toContain("Refine worst region");
+    expect(harness.container.textContent).not.toContain("Geometry order 2");
     expect(harness.container.textContent).toMatch(/generation/i);
   });
 

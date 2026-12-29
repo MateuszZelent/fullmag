@@ -1540,7 +1540,8 @@ export function useViewport3DDomainMeta(enabled = true) {
     ? sessionScopedResourceKey(sessionIdentity, VIEWPORT_3D_DOMAIN_META_RESOURCE_KEY)
     : VIEWPORT_3D_DOMAIN_META_RESOURCE_KEY;
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) => api.data.domain.meta({ signal }),
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
+      api.data.domain.meta({ sessionScopeKey, signal }),
     [api],
   );
 
@@ -1582,12 +1583,12 @@ export function useViewport3DDomainTopology(enabled = true) {
       )
     : VIEWPORT_3D_DOMAIN_TOPOLOGY_RESOURCE_KEY;
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) =>
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
       loadCachedBinaryResource(
         topologyCache,
         resourceKey,
         (etag, requestSignal) =>
-          api.data.domain.topologyChunked({ etag, signal: requestSignal }),
+          api.data.domain.topologyChunked({ etag, sessionScopeKey, signal: requestSignal }),
         { signal },
       ),
     [api, resourceKey],
@@ -2595,13 +2596,14 @@ export function useViewport3DMeshQualityData(enabled = true) {
       )
     : VIEWPORT_3D_SHARED_DOMAIN_QUALITY_DATA_RESOURCE_KEY;
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) =>
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
       loadCachedBinaryResource(
         qualityDataCache,
         resourceKey,
         (etag, requestSignal) =>
           api.meshing.sharedDomain.qualityData({
             etag,
+            sessionScopeKey,
             signal: requestSignal,
           }),
         { signal },
@@ -2628,7 +2630,8 @@ export function useViewport3DScene(enabled = true) {
     ? sessionScopedResourceKey(sessionIdentity, VIEWPORT_3D_SCENE_RESOURCE_KEY)
     : VIEWPORT_3D_SCENE_RESOURCE_KEY;
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) => api.model.scene({ signal }),
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
+      api.model.scene({ sessionScopeKey, signal }),
     [api],
   );
 
@@ -2646,7 +2649,8 @@ export function useViewport3DUniverse(enabled = true) {
     ? sessionScopedResourceKey(sessionIdentity, VIEWPORT_3D_UNIVERSE_RESOURCE_KEY)
     : VIEWPORT_3D_UNIVERSE_RESOURCE_KEY;
   const load = useCallback(
-    ({ signal }: { signal: AbortSignal }) => api.model.universe({ signal }),
+    ({ sessionScopeKey, signal }: { sessionScopeKey?: string; signal: AbortSignal }) =>
+      api.model.universe({ sessionScopeKey, signal }),
     [api],
   );
 

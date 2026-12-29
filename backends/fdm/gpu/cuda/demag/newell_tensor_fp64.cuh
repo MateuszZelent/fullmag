@@ -181,6 +181,30 @@ __device__ double asymptotic_nxy_d(double x, double y, double z, double vol) {
     return -3.0*x*y / (4.0*kPi*r5) * vol;
 }
 
+// A thin axis can extend beyond the f/g table while still in the near field.
+// Keep this path out of the cached stencil and permute the basis, not the steps.
+__device__ __noinline__ double newell_direct_component(
+    int component, int i, int j, int k, double dx, double dy, double dz)
+{
+    double terms[27];
+    for (int t = 0; t < 27; ++t) {
+        const int a = t % 3 - 1, b = t / 3 % 3 - 1, c = t / 9 - 1;
+        const double x = (i + a) * dx, y = (j + b) * dy, z = (k + c) * dz;
+        const int weight = (a ? -1 : 2) * (b ? -1 : 2) * (c ? -1 : 2);
+        double value;
+        switch (component) {
+            case 0: value = newell_f_d(x, y, z); break;
+            case 1: value = newell_f_d(y, x, z); break;
+            case 2: value = newell_f_d(z, y, x); break;
+            case 3: value = newell_g_d(x, y, z); break;
+            case 4: value = newell_g_d(x, z, y); break;
+            default: value = newell_g_d(y, z, x); break;
+        }
+        terms[t] = weight * value;
+    }
+    return kahan_sum_27(terms) / (4.0 * kPi * dx * dy * dz);
+}
+
 // ---------------------------------------------------------------------------
 // Pass 2: Apply stencil + octant placement
 //
@@ -214,16 +238,15 @@ __global__ void newell_stencil_and_place_kernel(
 
     double nxx, nyy, nzz, nxy, nxz, nyz;
 
-    int dist2 = i*i + j*j + k*k;
-    bool use_asymptotic = (i >= ASYMPTOTIC_DISTANCE) ||
-                          (j >= ASYMPTOTIC_DISTANCE) ||
-                          (k >= ASYMPTOTIC_DISTANCE) ||
-                          (dist2 >= ASYMPTOTIC_DISTANCE * ASYMPTOTIC_DISTANCE);
+    const double x = i * dx, y = j * dy, z = k * dz;
+    const double radius = ASYMPTOTIC_DISTANCE * fmax(dx, fmax(dy, dz));
+    // Preserve the single-plane CUDA convention. For open 3D cells use
+    // the same physical distance as the Rust self and shifted kernels.
+    const bool use_asymptotic = nz == 1
+        ? double(i) * i + double(j) * j >= ASYMPTOTIC_DISTANCE * ASYMPTOTIC_DISTANCE
+        : x * x + y * y + z * z >= radius * radius;
 
     if (use_asymptotic) {
-        double x = (double)i * dx;
-        double y = (double)j * dy;
-        double z = (double)k * dz;
         double vol = dx * dy * dz;
         nxx = asymptotic_nxx_d(x, y, z, vol);
         nyy = asymptotic_nxx_d(y, x, z, vol);
@@ -231,6 +254,14 @@ __global__ void newell_stencil_and_place_kernel(
         nxy = asymptotic_nxy_d(x, y, z, vol);
         nxz = asymptotic_nxy_d(x, z, y, vol);
         nyz = asymptotic_nxy_d(y, z, x, vol);
+    } else if (i >= ASYMPTOTIC_DISTANCE || j >= ASYMPTOTIC_DISTANCE ||
+               k >= ASYMPTOTIC_DISTANCE) {
+        nxx = newell_direct_component(0, i, j, k, dx, dy, dz);
+        nyy = newell_direct_component(1, i, j, k, dx, dy, dz);
+        nzz = newell_direct_component(2, i, j, k, dx, dy, dz);
+        nxy = newell_direct_component(3, i, j, k, dx, dy, dz);
+        nxz = newell_direct_component(4, i, j, k, dx, dy, dz);
+        nyz = newell_direct_component(5, i, j, k, dx, dy, dz);
     } else {
         // Apply the 27-point stencil to each interleaved f/g component.
         auto fg_val = [fg](int comp, int a, int b, int c, int fsx, int fsy) -> double {

@@ -110,12 +110,26 @@ pub(super) fn coefficients(
     areas: &[f64],
     fem: Option<Certificate<'_>>,
     interface: crate::iec_spatial::Interface<'_>,
-) -> Result<(f64, f64, Option<ResolvedIecSpacerIR>, Vec<fullmag_ir::IecSampleIR>), PlanError> {
+) -> Result<
+    (
+        f64,
+        f64,
+        Option<ResolvedIecSpacerIR>,
+        Vec<fullmag_ir::IecSampleIR>,
+    ),
+    PlanError,
+> {
     let mut spacer = resolve(problem, coupling, areas, fem)?;
     if let CouplingParametersIR::InterlayerExchangeTable { binding, law } = &coupling.parameters {
-        if let Some(map) = binding.spacer.as_ref().and_then(|s| s.thickness_map.as_ref()) {
+        if let Some(map) = binding
+            .spacer
+            .as_ref()
+            .and_then(|s| s.thickness_map.as_ref())
+        {
             let (summary, samples) = crate::iec_spatial::resolve_spatial(law, map, interface)
-                .map_err(|why| PlanError { reasons: vec![format!("IEC '{}': {why}", coupling.coupling_id)] })?;
+                .map_err(|why| PlanError {
+                    reasons: vec![format!("IEC '{}': {why}", coupling.coupling_id)],
+                })?;
             let physical = spacer.as_mut().ok_or_else(|| PlanError {
                 reasons: vec!["local IEC requires a physical Ru volume".into()],
             })?;
@@ -291,8 +305,26 @@ pub(super) fn resolve(
     } else {
         0
     };
-    let table = table.filter(|_| spacer.thickness_map.is_none())
-        .map(|law| law.resolve(d)).transpose().map_err(err)?;
+    let table = table
+        .filter(|_| spacer.thickness_map.is_none())
+        .map(|law| {
+            // Subtracting translated face coordinates loses precision at the
+            // coordinate scale. Only absorb a few ulps at calibration edges.
+            let scale = z[0].abs().max(z[1].abs()).max(d);
+            let tolerance = (4. * f64::EPSILON * scale).min(TOL);
+            let first = law.points.first().ok_or("empty IEC series")?.d_m;
+            let last = law.points.last().ok_or("empty IEC series")?.d_m;
+            let sample_d = if (d - first).abs() <= tolerance {
+                first
+            } else if (d - last).abs() <= tolerance {
+                last
+            } else {
+                d
+            };
+            law.resolve(sample_d)
+        })
+        .transpose()
+        .map_err(err)?;
     Ok(Some(ResolvedIecSpacerIR {
         spatial: None,
         table,

@@ -2,6 +2,7 @@
 
 #include "context.hpp"
 #include "cpu/mfem/interactions/demag_poisson_error_bound.hpp"
+#include "cpu/mfem/interactions/demag_poisson_runtime.hpp"
 #include "cpu/mfem/interactions/demag_poisson_hypre.hpp"
 #include "fem_common.hpp"
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
@@ -80,25 +81,6 @@ bool all_finite(const std::vector<double> &values)
         values.end(),
         [](double value) { return std::isfinite(value); });
 }
-
-// Request the Poisson residual norm only for line-search snapshots.
-class ScopedPoissonErrorNorm {
-public:
-    explicit ScopedPoissonErrorNorm(Context &ctx)
-        : requested_(ctx.poisson_demag.residual_dual_norm_requested), previous_(requested_)
-    {
-        requested_ = true;
-    }
-
-    ~ScopedPoissonErrorNorm() { requested_ = previous_; }
-
-    ScopedPoissonErrorNorm(const ScopedPoissonErrorNorm &) = delete;
-    ScopedPoissonErrorNorm &operator=(const ScopedPoissonErrorNorm &) = delete;
-
-private:
-    bool &requested_;
-    bool previous_;
-};
 
 // The operator admits a bound, but the current field was solved without it.
 bool poisson_error_norm_missing(const Context &ctx)
@@ -960,10 +942,7 @@ double pgbb_angle_limited_step(
         max_speed_sq = std::max(max_speed_sq, speed_sq);
         max_inward = std::max(max_inward, inward);
     }
-    constexpr double max_angle_rad = 0.25;
-    const double tangent = std::tan(max_angle_rad - 64.0 * std::numeric_limits<double>::epsilon());
-    const double rate = std::sqrt(max_speed_sq) + tangent * max_inward;
-    return rate * proposal <= tangent ? proposal : tangent / rate;
+    return relaxation::pgbb_step_from_maxima(proposal, max_speed_sq, max_inward);
 }
 
 std::vector<double> negative_field(const std::vector<double> &field_xyz)
@@ -1395,7 +1374,7 @@ int upload_and_snapshot(
     }
     stats.relaxation_state_upload_wall_time_ns += state_upload_wall_time_ns;
     reset_demag_poisson_hypre_initial_guess(ctx);
-    const ScopedPoissonErrorNorm error_norm(ctx);
+    const ScopedPoissonErrorNorm error_norm(ctx.poisson_demag);
     if (!context_snapshot_stats_mfem(ctx, stats, error)) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }
@@ -1430,7 +1409,7 @@ int fresh_line_search_snapshot(
 {
 #if FULLMAG_HAS_MFEM_STACK
     reset_demag_poisson_hypre_initial_guess(ctx);
-    const ScopedPoissonErrorNorm error_norm(ctx);
+    const ScopedPoissonErrorNorm error_norm(ctx.poisson_demag);
     if (!context_snapshot_stats_mfem(ctx, stats, error)) {
         return FULLMAG_FEM_ERR_UNAVAILABLE;
     }

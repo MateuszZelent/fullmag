@@ -1,7 +1,7 @@
 //! Resource and binary-envelope contracts for an immutable saved FEM field geometry.
 //!
 //! The JSON resource is a control-plane projection.  Mesh topology is served
-//! through the existing FMMT v2 data plane and the field support mask through
+//! through the FMMT v2/v3 data plane and the field support mask through
 //! the separate FMSP v1 data plane.  Neither resource is sourced from the
 //! active session.
 
@@ -152,9 +152,9 @@ pub struct SavedFieldGeometryResource {
     pub geometry_decode_budget_bytes: String,
     pub topology_binary_schema: String,
     pub support_binary_schema: String,
-    /// Complete FMMT v2 body length, when it fits the bounded transport.
+    /// Complete FMMT v2 or FMMT v3 body length, when it fits the bounded transport.
     pub topology_binary_byte_length: Option<String>,
-    /// SHA-256 of the complete FMMT v2 body, when it fits the bounded transport.
+    /// SHA-256 of the complete FMMT v2 or FMMT v3 body, when it fits the bounded transport.
     pub topology_binary_sha256: Option<String>,
     /// Complete FMSP body length, including its 24-byte header.
     pub support_binary_byte_length: String,

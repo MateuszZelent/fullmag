@@ -8,7 +8,11 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
-from fullmag.model.discretization import validate_fem_magnetization_order
+from fullmag.model.discretization import (
+    validate_fem_geometry_order,
+    validate_fem_magnetization_order,
+    validate_fem_p2_formulation,
+)
 
 from fullmag.runtime.script_builder.authoring_doc import AuthoringDoc, scene_pbc_from_ir
 from fullmag.runtime.script_builder.render import register_domain_emitter
@@ -672,6 +676,14 @@ def _render_runtime(
         lines.append(_render_fem_demag_solver_call(demag_policy, surface=surface))
 
     fem = problem.discretization.fem if problem.discretization is not None else None
+    geometry_order = runtime_override.get(
+        "fem_geometry_order",
+        overrides.get("fem_geometry_order", fem.geometry_order if fem is not None else None),
+    )
+    if geometry_order is not None:
+        coordinate_map = validate_fem_geometry_order(geometry_order)
+        lines.append(f"{_surface_call(surface, 'fem_geometry_order')}({coordinate_map!r})")
+
     magnetic_order = runtime_override.get(
         "fem_magnetization_order",
         overrides.get("fem_magnetization_order", fem.magnetization_order if fem is not None else None),
@@ -679,6 +691,14 @@ def _render_runtime(
     if magnetic_order is not None:
         order = validate_fem_magnetization_order(magnetic_order)
         lines.append(f"{_surface_call(surface, 'fem_magnetization_order')}({order})")
+
+    p2_formulation = runtime_override.get(
+        "fem_p2_formulation",
+        overrides.get("fem_p2_formulation", fem.p2_formulation if fem is not None else None),
+    )
+    if p2_formulation is not None:
+        formulation = validate_fem_p2_formulation(p2_formulation)
+        lines.append(f"{_surface_call(surface, 'fem_p2_formulation')}({formulation!r})")
 
     bb_policy = _validate_fem_bb_preconditioner(
         runtime_override.get("fem_bb_preconditioner", overrides.get("fem_bb_preconditioner", _export_fem_bb_preconditioner(problem))))
@@ -802,10 +822,10 @@ def _render_runtime(
                 universe_kwargs.append(f"size={_py_lattice_tuple(size)}")
             center = _optional_vec3(universe.get("center"))
             if center is not None:
-                universe_kwargs.append(f"center={_py_tuple3(center)}")
+                universe_kwargs.append(f"center={_py_lattice_tuple(center)}")
             padding = _optional_vec3(universe.get("padding"))
             if padding is not None:
-                universe_kwargs.append(f"padding={_py_tuple3(padding)}")
+                universe_kwargs.append(f"padding={_py_lattice_tuple(padding)}")
             airbox_hmax = universe.get("airbox_hmax")
             airbox_hmin = universe.get("airbox_hmin")
             airbox_growth_rate = universe.get("airbox_growth_rate")
@@ -814,15 +834,15 @@ def _render_runtime(
             universe_mesh_kwargs: list[str] = []
             if airbox_hmax is not None:
                 universe_mesh_kwargs.append(
-                    f"maximum_element_size={_py_number(float(airbox_hmax))}"
+                    f"maximum_element_size={format_compact_roundtrip(float(airbox_hmax))}"
                 )  # type: ignore[arg-type]
             if airbox_hmin is not None:
                 universe_mesh_kwargs.append(
-                    f"minimum_element_size={_py_number(float(airbox_hmin))}"
+                    f"minimum_element_size={format_compact_roundtrip(float(airbox_hmin))}"
                 )  # type: ignore[arg-type]
             if airbox_growth_rate is not None:
                 universe_mesh_kwargs.append(
-                    f"growth_rate={_py_number(float(airbox_growth_rate))}"
+                    f"growth_rate={format_compact_roundtrip(float(airbox_growth_rate))}"
                 )  # type: ignore[arg-type]
             if isinstance(airbox_grading, str) and airbox_grading:
                 universe_mesh_kwargs.append(f"grading={_py_repr(airbox_grading)}")
@@ -961,7 +981,9 @@ def _render_fem_demag_solver_call(policy: FemLinearSolverPolicy, *, surface: str
         f"atol={_py_literal(policy.atol)}, "
         f"max_iterations={policy.max_iterations}, "
         f"print_level={policy.print_level}, "
-        f"gpu_strategy={_py_repr(policy.gpu_strategy)})"
+        f"gpu_strategy={_py_repr(policy.gpu_strategy)}"
+        + (f", newton_workspace_bytes={policy.newton_workspace_bytes}" if policy.newton_workspace_bytes is not None else "")
+        + ")"
     )
 
 
@@ -1670,7 +1692,7 @@ def emit_runtime_solver(
     fem_demag_policy = runtime.get("fem_demag_solver_policy")
     if isinstance(fem_demag_policy, Mapping) and fem_demag_policy:
         demag_policy_kwargs: list[tuple[str, object]] = []
-        for key in ("solver", "preconditioner", "rtol", "atol", "max_iterations", "print_level", "gpu_strategy"):
+        for key in ("solver", "preconditioner", "rtol", "atol", "max_iterations", "print_level", "gpu_strategy", "newton_workspace_bytes"):
             val = fem_demag_policy.get(key)
             if val is not None:
                 demag_policy_kwargs.append((key, val))
@@ -1683,6 +1705,16 @@ def emit_runtime_solver(
                 )
             )
 
+    geometry_order = runtime.get("fem_geometry_order")
+    if geometry_order is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.fem_geometry_order",
+                args=(validate_fem_geometry_order(geometry_order),),
+                meta=StatementMeta(domain="runtime_solver", field_path="study.fem_geometry_order", surface=surface),
+            )
+        )
+
     magnetic_order = runtime.get("fem_magnetization_order")
     if magnetic_order is not None:
         statements.append(
@@ -1690,6 +1722,16 @@ def emit_runtime_solver(
                 callee=f"{root}.fem_magnetization_order",
                 args=(validate_fem_magnetization_order(magnetic_order),),
                 meta=StatementMeta(domain="runtime_solver", field_path="study.fem_magnetization_order", surface=surface),
+            )
+        )
+
+    p2_formulation = runtime.get("fem_p2_formulation")
+    if p2_formulation is not None:
+        statements.append(
+            CallStmt(
+                callee=f"{root}.fem_p2_formulation",
+                args=(validate_fem_p2_formulation(p2_formulation),),
+                meta=StatementMeta(domain="runtime_solver", field_path="study.fem_p2_formulation", surface=surface),
             )
         )
 

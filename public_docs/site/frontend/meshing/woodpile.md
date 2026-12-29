@@ -314,12 +314,92 @@ many of the same tetrahedra. In the measured cap core, 126,704 of
 that varies through the thickness, inspect a section and repeat the
 calculation with more resolution across the shell.
 
+### Rebuild the Ni-28 end caps from a script
+
+Open `examples/fem_woodpile_ni28_refinement.py` from the Fullmag checkout.
+Set `LEVEL` near the top and run **Build Mesh** to inspect the domain.
+**Solve** also runs equilibrium and driven response at 14.263 GHz, with
+a 0.7734693876390623 T bias at 45°. This is a large CPU study. Each
+solver stage requests a 32 GiB workspace budget. Allow additional memory
+for the model, mesh and operating system.
+
+| LEVEL | Starting point | Requested edge splits |
+|---|---|---|
+| 0 | Coated rods minus their cores | None |
+| 1 | Level 0 | 6,500 across all 56 ends |
+| 2 | Level 0 | 14,500 across all 56 ends |
+| 3 | Level 2 | 1,000 more near one negative Y end |
+
+Every run starts from CAD. No earlier result file is required.
+The script uses `body.mesh.woodpile_shell(...)` on a single magnetic
+object with a manual airbox. Set the size limits on the body and
+set the air maximum and growth factor on the universe. Lengths are
+in metres. The example uses a 136 nm body size, a 100 nm end size
+and a 160 nm transition. The profile uses world coordinates.
+`interface_tolerance` limits the displacement of curved interface nodes
+during mesh correction. Reduce the initial size if a correction fails.
+
+Each `body.mesh.refine_region(...)` call selects the midpoints of
+quadratic tetrahedral edges. Choose `outside_xy` to include points beyond
+a centred square or `bounds` to select a closed box in world coordinates.
+The split follows each selected edge into all adjoining tetrahedra,
+including air. Check `operation_statuses` in the shared mesh report for
+the applied count, rejected candidates and lower bound on the relative
+Jacobian determinant. A request exceeding the available splits fails.
+Keep this script profile separate from **Mesh → Edge**, other size rules
+and external mesh imports. It has no separate Inspector controls.
+
+To keep the generated domain, call `study.mesh.save("ni28.fullmag-mesh")`
+after Build. For a later run with the same geometry and rules, replace
+`study.build_mesh()` with
+`study.mesh.load("ni28.fullmag-mesh", build_requested=True)`. Keep the
+archive next to the script for project export. Fullmag verifies the saved
+inputs and applied operations, then pins the file by its SHA-256 digest.
+Changing the geometry or a rule requires a fresh Build. You can also use
+`study.mesh.save_or_load(...)` to rebuild a mismatched native archive.
+
+Install the `meshing` extra when using the Python package. During P2
+correction Fullmag limits BLAS to one thread and restores the previous
+settings on exit. This keeps changes in solver parallelism from changing
+the geometry. Use the same library versions for repeat builds. Compare
+the curved coordinates as well as the vertices after a library upgrade.
+
+Use the same excitation, frequency, phase reference and spatial samples
+at every level. The study uses quadratic geometry and the CPU Lagrange
+P2 formulation with consistent mass. These splits preserve the curved
+parent geometry. An imported COMSOL mesh provides an independent
+comparison. For a strict comparison also verify the positions of all
+quadratic nodes, beyond the four corner vertices of each tetrahedron.
+
+### Separate the shape of the cap from the magnetic field
+
+1. Open **Study → Execution** and select **FEM**. Keep the study and object
+   mesh orders at 1 for tetrahedral connectivity.
+2. Select **Geometry order → Auto**, press **Apply**, then run **Mesh → Build**.
+   For a curved CAD cap this requests quadratic geometry in nickel and air.
+   Keep the same edge refinement rules at the crossings.
+3. Inspect a section through a cap. Measure the distance between the inner
+   and outer skins along several surface normals, including oblique directions.
+   A single cut can miss variations of the shell thickness. Check the
+   Jacobian diagnostics on both sides of the interface. A positive
+   Jacobian establishes local orientation. Thickness needs a separate check.
+4. Save the mesh and compare P1 and P2 magnetization on that same geometry.
+   To isolate the effect of geometry, repeat the build with **Linear** and
+   the same magnetic order. Recompute the equilibrium on each new mesh.
+   Keep the applied field, drive frequency, damping and boundary conditions
+   fixed. A failed solver check leaves the comparison open.
+
+A surface imported as triangles has already lost the underlying CAD curvature.
+Start from the solids or an imported mesh that includes its quadratic map.
+The Python setting is `study.fem_geometry_order("auto")`. See
+[coordinate maps and solver limits](../../python-api/discretization/fem.md).
+
 ### Compare magnetization orders
 
 For this single, uniform Ni body, choose **Study → Execution** and
 select **FEM**, **CPU** and **double** precision. Under **Magnetization
 order**, choose **P1 linear** or **P2 quadratic**, then **Apply**.
-Keep the geometric mesh at order 1. In Python the corresponding setting
+Keep the same geometry order and Tet4 connectivity. In Python the corresponding setting
 is `study.fem_magnetization_order(2)`. For the P2 comparison use
 projected-gradient BB relaxation with exchange, a static applied field
 and Poisson demagnetization with a Robin boundary. For a P2 driven
@@ -327,7 +407,7 @@ response in Control Room use a provided equilibrium, free spin-wave
 boundaries and k = 0 (Γ). The response needs the full preceding
 vertex and edge data. See the [staged Python example](../../python-api/discretization/fem.md).
 
-P1 uses vertex coefficients. P2 also stores one Bernstein control
+P1 uses vertex coefficients. The default Bernstein P2 stores one control
 vector per edge. An edge coefficient controls the curvature along an edge.
 Evaluate the basis functions to obtain the midpoint value.
 Compare the two fields at the same physical points or integrate their
@@ -418,3 +498,6 @@ comparison with a different boundary condition. [Model and GIF archive](https://
 | `apps/control-room/src/kernel/events/cadPreview.ts` | `observeCadPreview` | Restore the current selection on return to 3D |
 | `tests/fem_woodpile_validation/verify_ni_caps.py` | `main` | Distances on all 56 caps and across the shell |
 | `tests/fem_woodpile_validation/native_comparison.py` | `compare_cases` | State, torque, energy and volume comparison |
+| `packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py` | `curved_occ_entities` | Identify curved CAD entities across the final volumes. |
+| `apps/control-room/src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx` | `buildExecutionDeviceRows` | Author the coordinate map separately from the magnetic order. |
+| `packages/fullmag-py/tests/test_fem_geometry_order.py` | `class FemGeometryOrderTest` | Check the scene, script, cache key and ProblemIR for both magnetic orders. |

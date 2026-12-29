@@ -421,6 +421,18 @@ jobs:
       - name: Verify dense FEM response metadata against its preflight budget
         run: python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --features fem-gpu --lib frequency_response::accepted_artifacts::output_publication_tests::patched_dense_points_and_sweeps_stay_within_the_native_preflight_bound -- --exact
 
+      - name: Verify consistent FEM P2 selection, planning and authoring
+        run: |
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-ir --lib mesh_hints::multilayer_contract_tests::formulation_is_opt_in_and_does_not_change_legacy_fem_hints -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-ir --lib study::frequency_preconditioner_tests::lagrange_refinement_rejects_krylov_options_and_excessive_tolerances -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::lagrange_cpu_p2_is_explicit_for_both_mapped_and_affine_airboxes -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-plan --lib tests::mapped_magnetic_cpu_scope_distinguishes_the_driven_proxy_from_an_eigensolve -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-authoring --lib adapters::tests::p2_formulation_is_optional_and_round_trips_as_explicit_intent_only -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-authoring --lib region_revisions::tests::changing_p2_basis_rebuilds_magnetic_fields_without_remeshing -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-application --lib script_stage_materialization::pipeline_preserves_lagrange_method_and_factorization_budget_without_preconditioner -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api script::tests::lagrange_preparation_preserves_the_base_model_and_requires_newton -- --exact
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-api --bin fullmag-api router_v2::handlers::model::script_authoring::tests::script_authoring_routes::p2_formulation_patch_cannot_overwrite_the_mesh_or_field_order -- --exact
+
       - name: Verify FD18 frequency-response physics gates and accepted worker contracts
         run: |
           cargo test --locked -p fullmag-runner --test physics_validation frequency_domain::
@@ -505,6 +517,7 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_study_worker::accepted_fdm_precision_tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api-accepted-worker accepted_project_storage::tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api scene_draft_tests:: --no-fail-fast
+          cargo test --locked -p fullmag-workspace --lib kv_round_trips_and_clear_history_keeps_items
           cargo test --locked -p fullmag-api --bin fullmag-api live_output_storage_tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api run_result_preview_tests:: --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::sessions::thumbnail::tests:: --no-fail-fast
@@ -520,6 +533,8 @@ jobs:
           cargo test --locked -p fullmag-api --bin fullmag-api session_status_reports_current_energy --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api accepted_live_energy_clock_tests --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api router_v2::handlers::platform::development_restart::tests --no-fail-fast
+          cargo test --locked -p fullmag-session --lib result_access::tests:: --no-fail-fast
+          python3 -B scripts/ci/run_exact_cargo_test.py --locked -p fullmag-runner --lib artifact_generation::tests::generation_access_failure_preserves_the_pointer_and_retry_admits_the_same_directory -- --exact
           cargo test --locked -p fullmag-api --bin fullmag-api microlab --no-fail-fast
           cargo test --locked -p fullmag-api --bin fullmag-api development_accepted_restore::terminal_observation::tests --no-fail-fast
           cargo test -p fullmag-api --bin fullmag-api session_output_target_tests --no-fail-fast

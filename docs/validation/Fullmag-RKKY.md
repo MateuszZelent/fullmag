@@ -3,6 +3,12 @@
 **Raport techniczny i plan wdrożenia • 25.12.2026 • wersja 1.0**
 Zakres obejmuje statykę i dynamikę deterministyczną dwóch ferromagnetyków (FM) rozdzielonych niemagnetyczną warstwą (NM). IEC oznacza wymianę międzywarstwową. RKKY jest jednym z mikroskopowych mechanizmów IEC w metalach. Dokument jest załącznikiem do noty `docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md`. Nie zmienia statusu kwalifikacji ani publicznego API.
 
+[Przegląd wdrożenia A–C04](rkky/README.md#weryfikacja-uwag-z-przeglądu-rkky)
+i [mapa aktualnych źródeł](rkky/review-source-map.json) uzupełniają pierwotny
+plan poniżej. C04 v2 rozdziela testy operatora, odtworzenie odpowiedzi filmu
+i kryteria dopuszczenia parametrów materiałowych. Stan implementacji oraz
+ograniczenia poszczególnych ścieżek podaje [raport weryfikacji](rkky/README.md).
+
 > **Stan wdrożenia po audycie.** [Wyniki A i B oraz etapu C dla jednorodnej i przestrzennie zmiennej grubości Ru](rkky/README.md) i [tabela Py/Ru/Py w SI](rkky/ru-py-2007.json) uzupełniają ten plan. Statusy w pierwotnych tabelach dotyczą rewizji audytowanej. Etap C03 rozszerza statyczną wymianę o mapę grubości. [Etap C04](rkky/README.md#etap-c04-walidacja-na-odłożonych-grubościach) sprawdza trzy serie po odłożeniu grubości oraz odczyty pętli i modów Py/Ru/Py. Brakuje danych z pełnymi niepewnościami do kwalifikacji materiałowej.
 
 (problem-statement)=
@@ -554,6 +560,7 @@ W kolumnie stanu „wzorzec” oznacza oczekiwanie analityczne lub obliczenie ni
 | C02 | Pochodzenie | Zmienić jedno J w tabeli, próbkę, temperaturę, jednostki i wersję interpolacji. Wznowić poprzedni projekt. | Zmiana tożsamości prawa odświeża plan. Niekompatybilna seria odrzucona. Powtórzenie bez zmian daje te same wartości. | do wykonania |
 | C03 | Mapa lokalna | Podzielić obszar na równe połowy z przeciwnymi J₁ przy J₂ = 0. Powtórzyć dla samych J₂. Ustawić kąt 60°. | Energia IEC i wypadkowy moment warstwy znoszą się. Lokalne zmiany magnetyzacji mają przeciwne znaki i nie zanikają. | [wdrożenie i weryfikacja](rkky/README.md#etap-c03-lokalna-grubość-ru) |
 | C04 | Walidacja serii | Odłożyć całą niezależną serię lub bloki grubości z obu stron zmiany znaku. Sprawdzić znak, zera, amplitudę, pętle i dostępne mody. | Przed dopasowaniem ustalić niepewności. Trafność znaku poza pasmem niepewności i położenie zera w przedziale pomiarowym. Bez danych brak statusu materiałowego. | wymaga danych |
+| C04 3D | [Próbka skończona i uskok](rkky/c04_3d/Metoda.md) | Porównać pole odmagnesowania z całką powierzchniową i obie trajektorie LLG przy stałym odstępie Ru. | [Wyniki czterech ścieżek](rkky/c04_3d/README.md) obejmują 124 symulacje. Błąd przyrostu sprzężenia magnetostatycznego na gęstej siatce do 10%, błąd początkowej pochodnej do 5%. | Sprawdzono numerycznie dla zadanej geometrii. |
 | D01 | Łańcuch | Dla n od 1 do 16 zdiagonalizować Hamiltonian z sekcji 9.2, sprawdzić trzy kąty i cztery dodatkowe. | Porównać z lancuch_TB.csv, różnice energii ≤ 10⁻¹⁰ eV. Nie zastępować reszty dopasowania zerem. | wzorzec |
 | D02 | Symetria | Wyzerować Δ lub odłączyć wiązanie. Obrócić oba spiny wspólnie. Nie włączać sprzężenia spin–orbita. | Różnice odpowiednich potencjałów poniżej 10⁻¹² eV dla modelu kontrolnego. | wykonano · model |
 | D03 | Redukcja | Porównać wartości z P, AP i 90° z dodatkowymi kątami i pochodną uzyskaną z niezależnych obliczeń elektronowych. | Dla redukcji do J₁,J₂ proponowane maks. 2% skali energii i momentu. Przy przekroczeniu wstrzymać redukcję. n = 1 z testu D01 to kontrola negatywna. | częściowo · model |
@@ -578,6 +585,7 @@ W kolumnie stanu „wzorzec” oznacza oczekiwanie analityczne lub obliczenie ni
 - [ ] Uruchomić izolowane testy natywne A oraz regresje B1 na bieżącym CPU i GPU. Zmierzyć rzeczywistą zbieżność przy zmianie kroku. Zweryfikować selektory i duplikaty.
 - [ ] Powiązać powierzchnie z regionem NM w obu dyskretyzacjach, zweryfikować wyzerowanie energii magnetycznej w NM, zmianę demag i zgodność wznowień.
 - [x] Wykonać [C04 na odłożonych grubościach](rkky/README.md#etap-c04-walidacja-na-odłożonych-grubościach) z badaną zmianą znaku, amplitudą, pętlą i modami. [Wyniki liczbowe](rkky/c04/matrix.csv) obejmują FDM i FEM na CPU i GPU.
+- [x] Sprawdzić [magnetostatykę 3D, uskok i krótką dynamikę niekolinearną](rkky/c04_3d/README.md) dla obu metod i urządzeń. [Mapa kodu i rewizja](rkky/c04_3d/source-map.json) obejmują także poprawkę pola własnego FDM.
 - [ ] Uzyskać niezależne pomiary tego samego stosu z pełnym budżetem niepewności. Sam odczyt wykresów nie wystarcza do kwalifikacji materiałowej.
 - [ ] Potwierdzić model elektronowy na układzie o znanej strukturze. Rozszerzenie na nielokalność, sprzężenia chiralne, zależność od czasu lub ruch granic wymaga oddzielnej kwalifikacji.
 

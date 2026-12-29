@@ -479,13 +479,17 @@
 }
 .fm-active-session-card__foot { display:flex; align-items:center; justify-content:space-between; gap:6px; min-width:0; }
 .fm-overview-body { display:grid; grid-template-columns:minmax(0,1fr) clamp(275px,25%,335px); gap:var(--fm-studio-gap); align-items:start; }
-.fm-overview-body > .fm-start-section {
+.fm-overview-body > .fm-start-section,
+.fm-overview-drafts {
   background:var(--fm-studio-panel); border:1px solid var(--fm-studio-edge);
   border-radius:var(--fm-studio-radius); padding:var(--fm-studio-pad); min-width:0; box-shadow:var(--fm-studio-shadow);
   margin-bottom:0;
 }
-.fm-overview-body .fm-start-section__head { flex-wrap:wrap; padding:0; margin-bottom:14px; }
-.fm-overview-body .fm-start-section__title { text-transform:none; letter-spacing:-.025em; font-size:18px; color:var(--fm-text-primary); }
+.fm-overview-drafts { margin-block-end:var(--fm-studio-gap); container:fm-drafts / inline-size; }
+.fm-overview-body .fm-start-section__head,
+.fm-overview-drafts .fm-start-section__head { flex-wrap:wrap; padding:0; margin-bottom:14px; }
+.fm-overview-body .fm-start-section__title,
+.fm-overview-drafts .fm-start-section__title { text-transform:none; letter-spacing:-.025em; font-size:18px; color:var(--fm-text-primary); }
 .fm-overview-body .fm-start-recent-panel { padding:0; background:none; box-shadow:none; border:none; backdrop-filter:none; }
 .fm-overview-recent { container:fm-recent / inline-size; }
 .fm-overview-recent .fm-start-search-group { min-width:min(200px,100%); flex:1 1 155px; }
@@ -660,6 +664,11 @@
   .fm-overview-head .fm-overview-actions .fm-button { flex:auto; }
   .fm-overview-hero .fm-overview-actions .fm-button { flex-grow:1; }
   .fm-overview-quick .fm-start-tile { padding:9px; }
+}
+@container fm-drafts (width < 510px) {
+  .fm-start-row--draft { grid-template-columns:var(--fm-start-thumb-w) minmax(0,1fr); }
+  .fm-start-row--draft > .fm-start-row__opened,
+  .fm-start-row--draft > .fm-start-row__actions { grid-column:2; justify-self:start; }
 }
 @container fm-recent (width < 510px) {
   .fm-overview-recent .fm-start-search-group { flex-basis:100%; }

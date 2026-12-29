@@ -2461,10 +2461,133 @@ void write_antenna_mixed_cpu(const std::filesystem::path &output, bool periodic)
     std::puts("FEM antenna mixed-mesh trajectories recorded; independent validation required");
 }
 
+
+// Emit one independently validated RK45 policy measurement. Every resolution
+// constructs a fresh production backend, and every GPU run checks its receipt.
+void write_rk45_policy_measurement(const std::filesystem::path &output, bool adaptive, bool gpu)
+{
+    g_use_gpu = gpu;
+    constexpr double alpha = 0.1;
+    constexpr double omega = kGammaMu0 * kField / (1.0 + alpha * alpha);
+    constexpr double endpoint = 1.6 / omega;
+    const auto initial = uniform_magnetization(1.0, 0.0, 0.0);
+    const std::vector<int> resolutions = adaptive ? std::vector<int>{2} : std::vector<int>{4, 8, 16};
+    std::ostringstream rows;
+    rows << std::setprecision(17);
+    fullmag_fem_gpu_execution_receipt_v1 receipt{};
+    for (size_t run = 0; run < resolutions.size(); ++run) {
+        const double dt = endpoint / resolutions[run];
+        auto plan = base_plan(initial, alpha, FULLMAG_FEM_INTEGRATOR_RK45_DP54, dt);
+        fullmag_fem_backend *backend = nullptr;
+        if (adaptive) {
+            fullmag_fem_adaptive_config_v2 config{};
+            config.abi_version = FULLMAG_FEM_ADAPTIVE_CONFIG_V2_ABI_VERSION;
+            config.struct_size = sizeof(config);
+            config.base.atol = 1e-10;
+            config.base.rtol = 0.0;
+            config.base.dt_initial = dt;
+            config.base.dt_min = 1e-26;
+            config.base.dt_max = dt;
+            config.base.safety = 0.9;
+            config.base.growth_limit = 2.0;
+            config.base.shrink_limit = 0.2;
+            config.base.max_reject = 50;
+            backend = fullmag_fem_backend_create_v2(&plan, &config);
+        } else {
+            backend = fullmag_fem_backend_create(&plan);
+        }
+        require(backend != nullptr, "create RK45 policy measurement backend");
+        require_requested_execution_lane(backend);
+        fullmag_fem_step_stats stats{};
+        uint64_t rejected = 0;
+        double proposal = dt;
+        while (endpoint - stats.time_seconds > endpoint * 1e-13) {
+            const double request = adaptive ? std::min(proposal, endpoint - stats.time_seconds) : dt;
+            require(fullmag_fem_backend_step(backend, request, &stats) == FULLMAG_FEM_OK,
+                std::string("RK45 policy measurement step: ") + last_error(backend));
+            require(stats.dt_seconds > 0.0 && stats.step < 100000, "RK45 measurement did not advance");
+            rejected += stats.rejected_attempts;
+            if (adaptive) proposal = stats.dt_suggested;
+        }
+        const auto m = first_node_m(backend);
+        require_strict_gpu_hot_loop(backend);
+        receipt = require_strict_gpu_execution_receipt(backend);
+        rows << (run ? "," : "") << "{\"dt_s\":" << dt
+             << ",\"time_s\":" << stats.time_seconds
+             << ",\"accepted_steps\":" << stats.step
+             << ",\"rejected_attempts\":" << rejected
+             << ",\"m\":[" << m[0] << "," << m[1] << "," << m[2] << "]"
+             << ",\"external_energy_j\":" << stats.external_energy_joules << "}";
+        fullmag_fem_backend_destroy(backend);
+    }
+    if (!output.parent_path().empty()) std::filesystem::create_directories(output.parent_path());
+    std::ofstream file(output);
+    require(static_cast<bool>(file), "open RK45 policy measurement output");
+    const auto snapshot = qualification_source_snapshot_sha256();
+    // The dependency diagnostic reports the snapshot embedded in the loaded
+    // library, regardless of optional PETSc/SLEPc availability.
+    fullmag_fem_frequency_domain_dependency_info info{};
+    require(fullmag_fem_get_frequency_domain_dependency_info(&info) == FULLMAG_FEM_OK,
+            "read native FEM library build identity");
+    const std::string expected = "\"native_source_snapshot_sha256\":\"" + snapshot + "\"";
+    require(std::string(info.diagnostics_json).find(expected) != std::string::npos,
+            "native FEM library differs from the selected snapshot");
+    const char *configuration = std::getenv("FULLMAG_LLG_RK45_CONFIGURATION_SHA256");
+    require(configuration && std::strlen(configuration) == 64 &&
+                std::all_of(configuration, configuration + 64, [](unsigned char ch) { return std::isxdigit(ch) != 0; }),
+            "missing RK45 build configuration");
+    const char *inputs = std::getenv("FULLMAG_LLG_RK45_INPUTS_SHA256");
+    const char *state = std::getenv("FULLMAG_SOURCE_WORKTREE_STATE");
+    require(inputs && std::strlen(inputs) == 64 &&
+                std::all_of(inputs, inputs + 64, [](unsigned char ch) { return std::isxdigit(ch) != 0; }),
+            "missing RK45 runtime input digest");
+    require(state && (std::strcmp(state, "clean") == 0 || std::strcmp(state, "dirty") == 0),
+            "missing worktree state");
+    file << std::setprecision(17)
+         << "{\"schema_version\":\"fullmag.llg_rk45_native_measurement.v1\","
+         << "\"source_identity\":{\"source_snapshot_sha256\":\"" << snapshot
+         << "\",\"runtime_source_inputs_sha256\":\"" << inputs
+         << "\",\"build_configuration_sha256\":\"" << configuration
+         << "\",\"worktree_state\":\"" << state << "\"},"
+         << "\"backend\":\"fem\",\"device\":\"" << (gpu ? "gpu" : "cpu")
+         << "\",\"precision\":\"fp64\",\"integrator\":\"rk45\","
+         << "\"timestep_policy\":\"" << (adaptive ? "adaptive" : "fixed")
+         << "\",\"fixture\":\"macrospin_constant_field\",\"runs\":[" << rows.str() << "],\"gpu_receipt\":";
+    if (!gpu) {
+        file << "null";
+    } else {
+        file << "{\"requested\":\"strict_device\",\"resolved\":\"device_resident\",\"executed\":\"cuda_fem\","
+             << "\"device_ordinal\":" << receipt.device_ordinal
+             << ",\"precision\":\"fp64\",\"integrator\":\"rk45\","
+             << "\"required_operator_mask\":" << receipt.required_operator_mask
+             << ",\"resolved_device_operator_mask\":" << receipt.resolved_device_operator_mask
+             << ",\"resolved_host_operator_mask\":" << receipt.resolved_host_operator_mask
+             << ",\"resolved_unknown_operator_mask\":" << receipt.resolved_unknown_operator_mask
+             << ",\"executed_device_operator_mask\":" << receipt.executed_device_operator_mask
+             << ",\"executed_host_operator_mask\":" << receipt.executed_host_operator_mask
+             << ",\"executed_unknown_operator_mask\":" << receipt.executed_unknown_operator_mask
+             << ",\"fallback_count\":" << receipt.fallback_count
+             << ",\"hot_loop_full_vector_h2d_bytes\":" << receipt.hot_loop_compute_h2d_bytes
+             << ",\"hot_loop_full_vector_d2h_bytes\":" << receipt.hot_loop_compute_d2h_bytes
+             << ",\"hot_loop_host_compute_count\":" << receipt.hot_loop_compute_host_sync_count
+             << ",\"accounting_valid\":true}";
+    }
+    file << "}\n";
+    require(static_cast<bool>(file), "write RK45 policy measurement output");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
+    if (argc == 3 && std::string(argv[1]).rfind("rk45-", 0) == 0) {
+        const std::string mode(argv[1]);
+        require(mode == "rk45-fixed-cpu" || mode == "rk45-fixed-gpu" ||
+            mode == "rk45-adaptive-cpu" || mode == "rk45-adaptive-gpu", "invalid RK45 policy lane");
+        write_rk45_policy_measurement(argv[2], mode.find("adaptive") != std::string::npos,
+            mode.find("gpu") != std::string::npos);
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "accepted-control-cpu") {
         qualify_accepted_state_restore();
         qualify_accepted_control();

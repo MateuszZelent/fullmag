@@ -33,6 +33,7 @@ import {
   type TextureInspectorDraftBinding,
 } from "@/shared/domain/magnetization-texture/textureDraftBridge";
 
+import { quadraticDisplayTopology, warpQuadraticEdges } from "../viewport3dQuadraticDisplay";
 import type { Viewport3DResourceTracker } from "../viewport3dDiagnostics";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
 import type {
@@ -2092,17 +2093,19 @@ export const TrimCutawayLayer = memo(function TrimCutawayLayer({
   );
 
   const effectiveTopologyPositions = useMemo(() => {
-    if (!topologyModel) return null;
+    if (!showCaps && !showSavedFemCap) return null;
+    const display = quadraticDisplayTopology(topologyModel);
+    if (!display) return null;
     if (!mechanicalDisplacementField || !(mechanicalWarpScale > 0)) {
-      return topologyModel.positions;
+      return display.positions;
     }
-    return applyMechanicalDisplacementWarp({
-      basePositions: topologyModel.positions,
+    return warpQuadraticEdges(display, applyMechanicalDisplacementWarp({
+      basePositions: display.positions,
       displacementField: mechanicalDisplacementField,
       isAirboxPart: false,
       warpScale: mechanicalWarpScale,
-    });
-  }, [mechanicalDisplacementField, mechanicalWarpScale, topologyModel]);
+    }));
+  }, [mechanicalDisplacementField, mechanicalWarpScale, showCaps, showSavedFemCap, topologyModel]);
 
   const primitiveCapTargets = useMemo(
     () =>

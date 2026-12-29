@@ -19,6 +19,7 @@
 #include "cpu/mfem/runtime/backend_lifecycle.hpp"
 #include "cpu/mfem/runtime/backend_step.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
+#include "gpu/cuda/relaxation/bb_exchange_mass.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 
 #include <cuda_runtime.h>
@@ -439,8 +440,8 @@ CpuReferenceData compute_cpu_reference(
     }
 
     {
-        // Match GPU PGBB's default unpreconditioned raw tangent-gradient direction
-        // policy inside this isolated CPU reference child process.
+        // Match the explicitly unpreconditioned GPU PG-BB parity lane in this
+        // isolated CPU reference child process.
         check(
             setenv("FULLMAG_FEM_DIRECT_MINIMIZER_DIRECTION_POLICY", "raw_tangent_gradient", 1) == 0,
             "setenv FULLMAG_FEM_DIRECT_MINIMIZER_DIRECTION_POLICY failed");
@@ -603,6 +604,14 @@ void run_gpu_parity_for_strategy(
     check(fullmag::fem::initialize_backend_runtime(
               gpu_pgbb.ctx, gpu_plan, error, nullptr, &boundary_marker),
           error.c_str());
+
+    // The CPU reference uses raw tangent gradients. GPU auto may resolve to
+    // exchange-mass PCG, which is a different search direction.
+    gpu_pgbb.ctx.gpu_state.device.relaxation.bb_preconditioner_policy = 1u;
+    fullmag::fem::GpuBbExchangeMassStatus bb_status{};
+    fullmag::fem::gpu_bb_exchange_mass_resolve(gpu_pgbb.ctx, bb_status);
+    check(bb_status.requested_policy == 1u && !bb_status.resolved_enabled,
+          "pure_prism_p2 GPU PG-BB must use the raw tangent gradient");
 
     for (int step = 0; step < kPgbbSteps; ++step) {
         fullmag_fem_step_stats g_rel{};

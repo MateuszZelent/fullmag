@@ -147,7 +147,13 @@ int main() {
     expect_create_error(plan, "P2 magnetization requires lumped mass");
     plan.use_consistent_mass = 0;
     plan.has_interfacial_dmi = 1;
-    expect_create_error(plan, "P2 magnetization supports only");
+    expect_create_error(plan, "P2 magnetization does not support DMI");
+    plan.has_interfacial_dmi = 0;
+    plan.has_bulk_dmi = 1;
+    expect_create_error(plan, "P2 magnetization does not support DMI");
+    plan.has_bulk_dmi = 0;
+    plan.has_uniaxial_anisotropy = 1;
+    expect_create_error(plan, "P2 magnetization requires scalar or mapped DG0 material");
 
     fullmag_fem_adaptive_config adaptive = {};
     adaptive.atol = 1e-6;

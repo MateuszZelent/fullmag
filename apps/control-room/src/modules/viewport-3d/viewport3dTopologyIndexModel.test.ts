@@ -5,9 +5,18 @@ import type { DecodedTopology } from "@/kernel/api/codecs";
 import {
   buildPartSurfaceIndices,
   buildViewport3DTopologyIndexBundle,
+  quadraticSurfaceIndices,
+  quadraticWireIndices,
   transferablesForTopologyIndexBundle,
   type Viewport3DTopologyIndexPartInput,
 } from "./viewport3dTopologyIndexModel";
+import {
+  cornerTriangle,
+  quadraticDisplayColors,
+  quadraticDisplayTopology,
+  quadraticFallbackFacet,
+  warpQuadraticEdges,
+} from "./viewport3dQuadraticDisplay";
 
 function topologyFixture(): DecodedTopology {
   return {
@@ -26,6 +35,99 @@ function topologyFixture(): DecodedTopology {
     ]),
   };
 }
+
+describe("quadratic geometry at the rendering boundary", () => {
+  const edges = Uint32Array.of(0, 1, 0, 2, 0, 3, 1, 2, 1, 3, 2, 3);
+  const geometry = {
+    edges,
+    pointsM: Float64Array.of(
+      0.5, 0, -0.125, 0, 0.5, 0, 0, 0, 0.5, 0.5, 0.5, 0, 0.5, 0, 0.5, 0, 0.5, 0.5,
+    ),
+  };
+
+  it("uses the same curved edge for opposite face orientations and hides the display diagonals", () => {
+    const source = Uint32Array.of(0, 1, 2, 1, 0, 3);
+    const triangles = quadraticSurfaceIndices(source, 4, edges);
+    expect([...triangles.slice(0, 12)]).toEqual([0, 4, 5, 4, 1, 7, 5, 7, 2, 4, 7, 5]);
+    expect([...triangles.slice(12, 15)]).toEqual([1, 4, 8]);
+    expect([...quadraticWireIndices(Uint32Array.of(1, 0), 4, edges)]).toEqual([1, 4, 4, 0]);
+    expect([...source]).toEqual([0, 1, 2, 1, 0, 3]);
+    expect(() => quadraticSurfaceIndices(Uint32Array.of(0, 1, 4), 4, edges)).toThrow(/missing geometry edge/i);
+  });
+
+  it("keeps solver node membership and maps each displayed hit to the original owner", () => {
+    const topology = topologyFixture();
+    const part = {
+      id: "ni", boundary_face_count: 2, boundary_face_start: 0,
+      node_start: 0, node_count: 4, element_start: 0, element_count: 1,
+    };
+    const source = {
+      quadraticGeometry: geometry, nodeCount: 4, positions: Float32Array.from(topology.positions),
+      meshGenerationId: "test", meshRevision: 1, meshTopologyHash: "quadratic",
+      airboxParts: [], fallbackSurfaceIndices: topology.boundaryFaces,
+      sectionCells: {
+        indices: topology.indices, elementMarkers: topology.elementMarkers,
+        facetNodes: Uint32Array.of(3, 1, 2, 1, 0, 2),
+      },
+      fallbackSurfaceEdgeIndices: null, fallbackVolumeEdgeIndices: Uint32Array.of(0, 1),
+      fallbackSurfaceNodeIndices: Uint32Array.of(0, 1, 2, 3),
+      magneticParts: [{
+        part, fullNodeSelection: {}, surfaceIndices: topology.boundaryFaces,
+        surfaceTriangleFacetIndices: Uint32Array.of(8, 17),
+        surfaceTriangleGlobalCellOrdinals: BigUint64Array.of(BigInt(1), BigInt("9007199254740995")),
+        edgeIndices: Uint32Array.of(1, 0), volumeEdgeIndices: null,
+        surfaceNodeIndices: Uint32Array.of(0, 1, 2, 3), surfaceNodeSelection: null,
+      }],
+    };
+    const view = quadraticDisplayTopology(source)!;
+    expect(quadraticDisplayTopology(source)).toBe(view);
+    expect(quadraticDisplayTopology({ ...source })).not.toBe(view);
+    expect(view.nodeCount).toBe(4);
+    expect(view.positions).toHaveLength(30);
+    expect(view.positions[14]).toBe(-0.125);
+    expect(view.fallbackSurfaceIndices).toHaveLength(24);
+    expect(quadraticFallbackFacet(source, 1)).toBe(1);
+    expect(quadraticFallbackFacet(source, 6)).toBe(0);
+    expect(quadraticFallbackFacet(source, 8)).toBeNull();
+    expect(view.magneticParts[0].surfaceIndices).toBe(view.fallbackSurfaceIndices);
+    expect(view.magneticParts[0].surfaceNodeIndices).toHaveLength(4);
+    expect(view.magneticParts[0].edgeIndices).toHaveLength(4);
+    for (let hit = 4; hit < 8; hit++) {
+      const row = cornerTriangle(view, hit)!;
+      expect(view.magneticParts[0].surfaceTriangleFacetIndices![row]).toBe(17);
+      expect(view.magneticParts[0].surfaceTriangleGlobalCellOrdinals![row]).toBe(BigInt("9007199254740995"));
+    }
+    const warped = view.positions.slice();
+    warped[2] += 1;
+    expect(warpQuadraticEdges(view, warped)[14]).toBe(0.375);
+    expect(view.positions[14]).toBe(-0.125);
+    const linear = { ...source, quadraticGeometry: undefined };
+    expect(quadraticDisplayTopology(linear)).toBe(linear);
+    expect(cornerTriangle(linear, 7)).toBe(7);
+  });
+
+  it("interpolates field components before phase and does not mix face-local values", () => {
+    const topology = { nodeCount: 4, quadraticGeometry: geometry };
+    const source = {
+      colors: new Float32Array(0), range: { min: -1, max: 1 },
+      complexRealValues: Float32Array.of(-1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0),
+      complexImagValues: Float32Array.of(0.1, 0, 0, -0.1, 0, 0, 0, 0, 0, 0, 0, 0),
+      scalarValues: Float32Array.of(2, 4, 8, 16),
+    };
+    const display = quadraticDisplayColors(topology, source)!;
+    expect(display.complexRealValues![12]).toBe(-1);
+    expect(display.complexImagValues![12]).toBe(0);
+    expect(display.scalarValues![4]).toBe(3);
+    expect(source.scalarValues).toHaveLength(4);
+    expect(quadraticDisplayColors(topology, source)!.scalarValues).toBe(display.scalarValues);
+    const faceLocal = quadraticDisplayColors(topology, {
+      colors: new Float32Array(0), range: source.range,
+      scalarValues: Float32Array.of(9, 9, 9, -1, -1, -1),
+    }, 6)!;
+    expect([...faceLocal.scalarValues!]).toEqual([...Array(12).fill(9), ...Array(12).fill(-1)]);
+    expect(() => quadraticDisplayColors(topology, source, 6)).toThrow(/face-local/);
+  });
+});
 
 describe("viewport3dTopologyIndexModel", () => {
   it("builds one derived topology index bundle for full topology and parts", () => {

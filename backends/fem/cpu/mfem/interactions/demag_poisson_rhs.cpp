@@ -6,6 +6,7 @@
  */
 
 #include "cpu/mfem/interactions/demag_poisson_rhs.hpp"
+#include "cpu/mfem/interactions/curved_poisson.hpp"
 
 #include "context.hpp"
 #include "core/fem_material_runtime.hpp"
@@ -138,11 +139,13 @@ struct PoissonRhsWorkspace {
         , rhs_form(potential_fes)
         , rhs_true(potential_fes->GetTrueVSize())
     {
-        if (ctx.base_plan.fe_order == 2u) {
+        if (ctx.base_plan.fe_order == 2u || poisson_curved(*potential_fes->GetMesh())) {
             // Match the fixed transfer and adjoint recovery quadrature even
             // when the sparse transfer cache exceeds its memory budget.
             auto *integrator = new mfem::DomainLFGradIntegrator(m_coeff);
-            integrator->SetIntRule(&mfem::IntRules.Get(mfem::Geometry::TETRAHEDRON, 4));
+            integrator->SetIntRule(poisson_curved(*potential_fes->GetMesh())
+                ? &curved_tet_rule<5>()
+                : &mfem::IntRules.Get(mfem::Geometry::TETRAHEDRON, 4));
             rhs_form.AddDomainIntegrator(integrator);
         } else {
             rhs_form.AddDomainIntegrator(new mfem::DomainLFGradIntegrator(m_coeff));
@@ -200,8 +203,7 @@ static void build_rhs_transfer(Context &ctx, PoissonRhsWorkspace &workspace,
             const auto *source_fe = source_fes.GetFE(element);
             const auto *potential_fe = potential_fes.GetFE(element);
             auto *transformation = mesh->GetElementTransformation(element);
-            const auto &rule = mfem::IntRules.Get(potential_fe->GetGeomType(),
-                                                 2 * potential_fe->GetOrder());
+            const auto &rule = poisson_transfer_rule(*mesh, *potential_fe);
             shape.SetSize(source_dofs.Size());
             dshape.SetSize(potential_dofs.Size(), 3);
             for (int q = 0; q < rule.GetNPoints(); ++q) {

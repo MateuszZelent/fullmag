@@ -155,6 +155,23 @@ fn interactive_time_event_schedule(
     time_expression_clock_origin_s: Option<f64>,
     output_periods_s: impl IntoIterator<Item = f64>,
 ) -> Vec<f64> {
+    interactive_time_event_schedule_from_origin(
+        drives, solved_bases, stage_start_s, waveform_origin_time_s, duration_s,
+        time_expression, time_expression_clock_origin_s, output_periods_s, stage_start_s,
+    )
+}
+
+fn interactive_time_event_schedule_from_origin(
+    drives: &[fullmag_ir::RegionalFieldDriveIR],
+    solved_bases: &[fullmag_ir::ResolvedSolvedAntennaDriveBasisIR],
+    stage_start_s: f64,
+    waveform_origin_time_s: f64,
+    duration_s: f64,
+    time_expression: Option<&fullmag_ir::TimeExpressionIR>,
+    time_expression_clock_origin_s: Option<f64>,
+    output_periods_s: impl IntoIterator<Item = f64>,
+    output_origin_s: f64,
+) -> Vec<f64> {
     let stage_end_s = stage_start_s + duration_s;
     let tolerance_s = if time_expression.is_some() {
         0.0
@@ -187,8 +204,15 @@ fn interactive_time_event_schedule(
     let mut times = schedule.times_s;
     for period_s in output_periods_s {
         if period_s.is_finite() && period_s > 0.0 {
-            let count = (duration_s / period_s).floor() as u64;
-            times.extend((0..=count).map(|index| stage_start_s + index as f64 * period_s));
+            let first = ((stage_start_s - output_origin_s) / period_s).floor().max(0.0) as u64;
+            let last = if output_origin_s == stage_start_s {
+                (duration_s / period_s).floor().max(0.0) as u64
+            } else {
+                ((stage_end_s - output_origin_s) / period_s).floor().max(0.0) as u64
+            };
+            times.extend((first..=last)
+                .map(|index| output_origin_s + index as f64 * period_s)
+                .filter(|time| *time >= stage_start_s && *time <= stage_end_s));
         }
     }
     times.sort_by(f64::total_cmp);
@@ -1129,6 +1153,8 @@ mod tests {
                 projection_policy: None,
             }),
             fem: Some(FemHintsIR {
+                p2_formulation: None,
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,
@@ -1568,6 +1594,525 @@ mod tests {
                             "streaming={streaming} apply={explicit_apply} dynamics={change_dynamics}: {a} vs {b}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn paused_fdm_periodic_output_preserves_cadence() {
+        use fullmag_ir::OutputIR;
+        let mut engines = vec![FdmEngine::CpuReference];
+        #[cfg(feature = "cuda")]
+        if crate::fdm::gpu::cuda::native::is_cuda_available() {
+            engines.push(FdmEngine::CudaFdm);
+        } else {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"), "CUDA required");
+        }
+        for engine in engines {
+            let mut plan = llg_short_endpoint_fdm_plan();
+            let dt = 2.0_f64.powi(-50);
+            plan.integrator = Some(IntegratorChoice::Heun);
+            plan.fixed_timestep = Some(dt);
+            plan.adaptive_timestep = None;
+            plan.temperature = Some(300.0);
+            plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::Fixed, seed: Some(123), runtime_stream: None,
+            });
+            let outputs = [OutputIR::Scalar { name: "E_total".into(), every_seconds: 2.5 * dt }];
+            let new_runtime = || InteractiveFdmPreviewRuntime::from_fdm_plan(
+                &plan, engine, None, if engine == FdmEngine::CudaFdm { "cuda" } else { "cpu" },
+                fullmag_ir::ExecutionMode::Strict,
+            ).unwrap();
+            let run = |runtime: &mut InteractiveFdmPreviewRuntime, duration, pause_step: u64| {
+                let mut on_step = |update: StepUpdate| {
+                    if pause_step > 0 && update.stats.step == pause_step { StepAction::Pause } else { StepAction::Continue }
+                };
+                runtime.execute_with_live_preview_streaming(
+                    &plan, duration, &outputs, plan.grid.cells, 1, &llg_endpoint_display, None, None, &mut on_step,
+                ).unwrap().result
+            };
+            let mut continuous = new_runtime();
+            let expected = run(&mut continuous, 6.0 * dt, 0);
+            let mut split = new_runtime();
+            assert_eq!(run(&mut split, 6.0 * dt, 1).status, crate::types::RunStatus::Paused);
+            split.resume_paused_stage().unwrap();
+            let actual = run(&mut split, 5.0 * dt, 0);
+            assert!(actual.steps.iter().any(|s| (s.time - 1.5 * dt).abs() < 1.0e-18));
+            assert_eq!(split.thermal_stream_state().unwrap(), continuous.thermal_stream_state().unwrap());
+
+            // Pause exactly at the first scheduled sample. Its record belongs
+            // to this segment only. The next one is one full period later.
+            let boundary = expected.steps.iter().find(|r| r.time == 2.5 * dt).unwrap().step;
+            let mut on_boundary = new_runtime();
+            let first = run(&mut on_boundary, 6.0 * dt, boundary);
+            assert_eq!(first.status, crate::types::RunStatus::Paused);
+            assert_eq!(first.steps.iter().filter(|s| s.time == 2.5 * dt).count(), 1);
+            on_boundary.resume_paused_stage().unwrap();
+            let next = run(&mut on_boundary, 3.5 * dt, 0);
+            assert!(!next.steps.iter().any(|s| s.time == 0.0));
+            assert_eq!(next.steps.iter().filter(|s| s.time == 2.5 * dt).count(), 1);
+            assert_eq!(on_boundary.thermal_stream_state().unwrap(), continuous.thermal_stream_state().unwrap());
+            for (a, b) in actual.final_magnetization.iter().flatten().zip(expected.final_magnetization.iter().flatten()) {
+                assert!((a - b).abs() < 1.0e-10, "{a} != {b}");
+            }
+        }
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn paused_fem_periodic_output_preserves_cadence() {
+        use super::InteractiveFemPreviewRuntime;
+        use crate::dispatch::FemEngine;
+        use fullmag_ir::OutputIR;
+        for (engine, device, available) in [
+            (FemEngine::CpuNative, "cpu", crate::native_fem::is_cpu_available()),
+            (FemEngine::NativeGpu, "cuda", crate::native_fem::is_gpu_available()),
+        ] {
+            if !available {
+                assert!(device != "cuda" || std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref() != Ok("1"),
+                    "CUDA FEM required");
+                continue;
+            }
+            let mut plan = crate::native_fem::make_llg_test_plan();
+            for node in &mut plan.mesh.nodes { for coordinate in node { *coordinate *= 1.0e-8; } }
+            plan.hmax *= 1.0e-8;
+            plan.mfem_device_string = Some(device.into());
+            plan.temperature = Some(300.0);
+            plan.external_field = Some([0.0, 0.0, 1.0e5]);
+            let dt = 2.0_f64.powi(-50);
+            plan.integrator = Some(IntegratorChoice::Heun);
+            plan.fixed_timestep = Some(dt);
+            plan.adaptive_timestep = None;
+            plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::Fixed, seed: Some(42), runtime_stream: None,
+            });
+            let outputs = [OutputIR::Scalar { name: "E_total".into(), every_seconds: 2.5 * dt }];
+            let new_runtime = || InteractiveFemPreviewRuntime::from_fem_plan(
+                &plan, engine, None, None, None, fullmag_ir::ExecutionMode::Strict,
+            ).unwrap();
+            let run = |runtime: &mut InteractiveFemPreviewRuntime, duration, pause_step: u64| {
+                let mut on_step = |update: StepUpdate| {
+                    if pause_step > 0 && update.stats.step == pause_step { StepAction::Pause } else { StepAction::Continue }
+                };
+                runtime.execute_with_live_preview_streaming(
+                    &plan, duration, &outputs, 1, None, &llg_endpoint_display, None, &mut on_step,
+                ).unwrap().result
+            };
+            let mut continuous = new_runtime();
+            let expected = run(&mut continuous, 6.0 * dt, 0);
+            let mut split = new_runtime();
+            assert_eq!(run(&mut split, 6.0 * dt, 1).status, crate::types::RunStatus::Paused);
+            split.resume_paused_stage().unwrap();
+            let actual = run(&mut split, 5.0 * dt, 0);
+            assert!(actual.steps.iter().any(|s| (s.time - 1.5 * dt).abs() < 1.0e-18), "{device}");
+            assert_eq!(split.thermal_stream_state().unwrap(), continuous.thermal_stream_state().unwrap());
+
+            // Pause exactly at the first scheduled sample. Its record belongs
+            // to this segment only. The next one is one full period later.
+            let boundary = expected.steps.iter().find(|r| r.time == 2.5 * dt).unwrap().step;
+            let mut on_boundary = new_runtime();
+            let first = run(&mut on_boundary, 6.0 * dt, boundary);
+            assert_eq!(first.status, crate::types::RunStatus::Paused);
+            assert_eq!(first.steps.iter().filter(|s| s.time == 2.5 * dt).count(), 1);
+            on_boundary.resume_paused_stage().unwrap();
+            let next = run(&mut on_boundary, 3.5 * dt, 0);
+            assert!(!next.steps.iter().any(|s| s.time == 0.0));
+            assert_eq!(next.steps.iter().filter(|s| s.time == 2.5 * dt).count(), 1);
+            assert_eq!(on_boundary.thermal_stream_state().unwrap(), continuous.thermal_stream_state().unwrap());
+            for (a, b) in actual.final_magnetization.iter().flatten().zip(expected.final_magnetization.iter().flatten()) {
+                assert!((a - b).abs() < 1.0e-10, "{device}: {a} != {b}");
+            }
+        }
+    }
+
+    fn pause_rejection_policy() -> AdaptiveTimeStepIR {
+        let mut policy = llg_short_endpoint_policy();
+        policy.dt_initial = Some(4.0e-12);
+        policy.dt_max = policy.dt_initial;
+        policy.dt_min = 1.0e-26;
+        policy.atol = 1.0e-9;
+        policy
+    }
+
+    fn assert_pause_after_rejection<R>(
+        make: impl Fn() -> R,
+        run: impl Fn(&mut R, f64, &mut dyn FnMut(StepUpdate) -> StepAction) -> RunResult,
+        resume: impl Fn(&mut R),
+    ) {
+        // The live callback also polls for control between two steps. The
+        // repeated observation must not count as another accepted step.
+        let record_accepted = |rows: &mut Vec<StepStats>, update: StepUpdate| {
+            if update.terminal_field_snapshot || update.stats.step == 0 {
+                return;
+            }
+            if let Some(last) = rows.last().filter(|last| last.step == update.stats.step) {
+                assert_eq!(last.time.to_bits(), update.stats.time.to_bits());
+                return;
+            }
+            assert_eq!(update.stats.step, rows.len() as u64 + 1);
+            rows.push(update.stats);
+        };
+        let duration = 8.0e-12;
+        let mut reference = Vec::new();
+        let whole = run(&mut make(), duration, &mut |update| {
+            record_accepted(&mut reference, update);
+            StepAction::Continue
+        });
+        assert!(reference.len() > 2);
+        let mut split = make();
+        let first = run(&mut split, duration, &mut |update| {
+            if update.stats.step == 1 { StepAction::Pause } else { StepAction::Continue }
+        });
+        assert_eq!(first.status, crate::types::RunStatus::Paused);
+        let committed = first.steps.last().unwrap();
+        assert!(committed.rejected_attempts > 0 && committed.dt < 4.0e-12);
+        assert!(committed.dt_suggested.is_some_and(|dt| dt > 0.0 && dt < 4.0e-12));
+        assert_eq!(committed.dt.to_bits(), reference[0].dt.to_bits());
+        assert_eq!(committed.rejected_attempts, reference[0].rejected_attempts);
+        resume(&mut split);
+        let mut tail = Vec::new();
+        let result = run(&mut split, duration - committed.time, &mut |update| {
+            record_accepted(&mut tail, update);
+            StepAction::Continue
+        });
+        assert_eq!(result.status, crate::types::RunStatus::Completed);
+        assert_eq!(tail.len() + 1, reference.len());
+        for (resumed, expected) in tail.iter().zip(&reference[1..]) {
+            assert_eq!(resumed.rejected_attempts, expected.rejected_attempts);
+            assert!((resumed.dt - expected.dt).abs() <= 1.0e-8 * expected.dt);
+        }
+        for (a, b) in result.final_magnetization.iter().flatten().zip(whole.final_magnetization.iter().flatten()) {
+            assert!((a - b).abs() < 1.0e-10, "paused trajectory changed: {a} versus {b}");
+        }
+    }
+
+    #[test]
+    fn paused_fdm_resume_after_rejected_proposal() {
+        let mut plan = llg_short_endpoint_fdm_plan();
+        plan.adaptive_timestep = Some(pause_rejection_policy());
+        plan.external_field = Some([0.0, 0.0, 8.0e5]);
+        let check = |engine, device: &str| {
+            assert_pause_after_rejection(
+                || InteractiveFdmPreviewRuntime::from_fdm_plan(
+                    &plan, engine, None, device, fullmag_ir::ExecutionMode::Strict,
+                ).unwrap(),
+                |runtime, duration, callback| runtime.execute_with_live_preview_streaming(
+                    &plan, duration, &[], plan.grid.cells, 1, &llg_endpoint_display, None, None, callback,
+                ).unwrap().result,
+                |runtime| runtime.resume_paused_stage().unwrap(),
+            );
+        };
+        check(FdmEngine::CpuReference, "cpu");
+        #[cfg(feature = "cuda")]
+        if crate::fdm::gpu::cuda::native::is_cuda_available() {
+            check(FdmEngine::CudaFdm, "cuda");
+        } else {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"), "CUDA required");
+        }
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn paused_fem_resume_after_rejected_proposal() {
+        use super::InteractiveFemPreviewRuntime;
+        use crate::dispatch::FemEngine;
+        for (engine, device, available) in [
+            (FemEngine::CpuNative, "cpu", crate::native_fem::is_cpu_available()),
+            (FemEngine::NativeGpu, "cuda", crate::native_fem::is_gpu_available()),
+        ] {
+            if !available {
+                assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"),
+                    "required FEM device unavailable: {device}");
+                continue;
+            }
+            let mut plan = crate::native_fem::make_llg_test_plan();
+            plan.mfem_device_string = Some(device.into());
+            plan.enable_exchange = false;
+            plan.enable_demag = false;
+            plan.external_field = Some([0.0, 0.0, 8.0e5]);
+            plan.material.damping = 0.1;
+            plan.integrator = Some(IntegratorChoice::Rk45);
+            plan.fixed_timestep = None;
+            plan.adaptive_timestep = Some(pause_rejection_policy());
+            assert_pause_after_rejection(
+                || InteractiveFemPreviewRuntime::from_fem_plan(
+                    &plan, engine, None, None, None, fullmag_ir::ExecutionMode::Strict,
+                ).unwrap(),
+                |runtime, duration, callback| runtime.execute_with_live_preview_streaming(
+                    &plan, duration, &[], 1, None, &llg_endpoint_display, None, callback,
+                ).unwrap().result,
+                |runtime| runtime.resume_paused_stage().unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn paused_fdm_adaptive_resume_preserves_next_dt_and_error() {
+        let mut plan = llg_short_endpoint_fdm_plan();
+        let dt = 2.0_f64.powi(-50);
+        let adaptive = plan.adaptive_timestep.as_mut().unwrap();
+        adaptive.dt_initial = Some(dt);
+        adaptive.dt_min = dt;
+        adaptive.dt_max = Some(2.0 * dt);
+        let new_runtime = || InteractiveFdmPreviewRuntime::from_fdm_plan(
+            &plan, FdmEngine::CpuReference, None, "cpu", fullmag_ir::ExecutionMode::Strict,
+        ).unwrap();
+        let first_step_dt = std::cell::Cell::new(None::<f64>);
+        let run = |runtime: &mut InteractiveFdmPreviewRuntime, duration, pause| {
+            first_step_dt.set(None);
+            let mut on_step = |update: StepUpdate| {
+                if update.stats.step > 0 && update.stats.dt > 0.0 && first_step_dt.get().is_none() {
+                    first_step_dt.set(Some(update.stats.dt));
+                }
+                if pause && update.stats.step == 1 { StepAction::Pause } else { StepAction::Continue }
+            };
+            runtime.execute_with_live_preview_streaming(
+                &plan, duration, &[], plan.grid.cells, 1, &llg_endpoint_display, None, None, &mut on_step,
+            ).unwrap().result
+        };
+        let mut whole = new_runtime();
+        let expected = run(&mut whole, 4.0 * dt, false);
+        let mut split = new_runtime();
+        assert_eq!(run(&mut split, 4.0 * dt, true).status, crate::types::RunStatus::Paused);
+        let InteractiveFdmPreviewRuntimeInner::Cpu(cpu) = &split.inner else { panic!("CPU required") };
+        let proposed = cpu.last_step_report.as_ref().and_then(|report| report.suggested_next_dt).unwrap();
+        assert!(proposed > plan.adaptive_timestep.as_ref().unwrap().dt_initial.unwrap());
+        split.resume_paused_stage().unwrap();
+        let actual = run(&mut split, 3.0 * dt, false);
+        assert_eq!(first_step_dt.get().unwrap().to_bits(), proposed.to_bits());
+        for (a, b) in actual.final_magnetization.iter().flatten().zip(expected.final_magnetization.iter().flatten()) {
+            assert!((a - b).abs() < 1.0e-14, "{a} != {b}");
+        }
+        let InteractiveFdmPreviewRuntimeInner::Cpu(a) = &split.inner else { panic!("CPU required") };
+        let InteractiveFdmPreviewRuntimeInner::Cpu(b) = &whole.inner else { panic!("CPU required") };
+        assert_eq!(a.state.transactional_state_digest(), b.state.transactional_state_digest());
+    }
+
+    #[test]
+    fn paused_fdm_thermal_resume_preserves_stream() {
+        let mut plan = llg_short_endpoint_fdm_plan();
+        let dt = 2.0_f64.powi(-50);
+        plan.integrator = Some(IntegratorChoice::Heun);
+        plan.fixed_timestep = Some(dt);
+        plan.adaptive_timestep = None;
+        plan.temperature = Some(300.0);
+        plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed, seed: Some(123), runtime_stream: None,
+        });
+        let new_runtime = || InteractiveFdmPreviewRuntime::from_fdm_plan(
+            &plan, FdmEngine::CpuReference, None, "cpu", fullmag_ir::ExecutionMode::Strict,
+        ).unwrap();
+        let run = |runtime: &mut InteractiveFdmPreviewRuntime, duration, pause| {
+            let mut on_step = |update: StepUpdate| {
+                if pause && update.stats.step == 1 { StepAction::Pause } else { StepAction::Continue }
+            };
+            runtime.execute_with_live_preview_streaming(
+                &plan, duration, &[], plan.grid.cells, 1, &llg_endpoint_display, None, None, &mut on_step,
+            ).unwrap().result
+        };
+        let expected = run(&mut new_runtime(), 4.0 * dt, false);
+        let mut split = new_runtime();
+        assert_eq!(run(&mut split, 4.0 * dt, true).status, crate::types::RunStatus::Paused);
+        split.resume_paused_stage().unwrap();
+        let actual = run(&mut split, 3.0 * dt, false);
+        for (a, b) in actual.final_magnetization.iter().flatten().zip(expected.final_magnetization.iter().flatten()) {
+            assert!((a - b).abs() < 1.0e-14, "{a} != {b}");
+        }
+        let InteractiveFdmPreviewRuntimeInner::Cpu(cpu) = &split.inner else { panic!("CPU required") };
+        assert_eq!(cpu.problem.thermal_step(), 4);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn paused_fdm_cuda_adaptive_resume_preserves_next_dt_and_error() {
+        if !crate::fdm::gpu::cuda::native::is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"), "CUDA required");
+            return;
+        }
+        let mut plan = llg_short_endpoint_fdm_plan();
+        let dt = 2.0_f64.powi(-50);
+        let adaptive = plan.adaptive_timestep.as_mut().unwrap();
+        adaptive.dt_initial = Some(dt);
+        adaptive.dt_min = dt;
+        adaptive.dt_max = Some(2.0 * dt);
+        let new_runtime = || InteractiveFdmPreviewRuntime::from_fdm_plan(
+            &plan, FdmEngine::CudaFdm, None, "cuda", fullmag_ir::ExecutionMode::Strict,
+        ).unwrap();
+        let first_step_dt = std::cell::Cell::new(None::<f64>);
+        let run = |runtime: &mut InteractiveFdmPreviewRuntime, duration, pause| {
+            first_step_dt.set(None);
+            let mut on_step = |update: StepUpdate| {
+                if update.stats.step > 0 && update.stats.dt > 0.0 && first_step_dt.get().is_none() {
+                    first_step_dt.set(Some(update.stats.dt));
+                }
+                if pause && update.stats.step == 1 { StepAction::Pause } else { StepAction::Continue }
+            };
+            runtime.execute_with_live_preview_streaming(
+                &plan, duration, &[], plan.grid.cells, 1, &llg_endpoint_display, None, None, &mut on_step,
+            ).unwrap().result
+        };
+        let expected = run(&mut new_runtime(), 4.0 * dt, false);
+        let mut split = new_runtime();
+        let paused = run(&mut split, 4.0 * dt, true);
+        assert_eq!(paused.status, crate::types::RunStatus::Paused);
+        let proposed = paused.steps.iter().rev().find_map(|step| step.dt_suggested).unwrap();
+        assert!(proposed > dt);
+        split.resume_paused_stage().unwrap();
+        let actual = run(&mut split, 3.0 * dt, false);
+        assert_eq!(first_step_dt.get().unwrap().to_bits(), proposed.to_bits());
+        for (a, b) in actual.final_magnetization.iter().flatten().zip(expected.final_magnetization.iter().flatten()) {
+            assert!((a - b).abs() < 1.0e-10, "{a} != {b}");
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn paused_fdm_cuda_thermal_resume_preserves_stream() {
+        if !crate::fdm::gpu::cuda::native::is_cuda_available() {
+            assert_ne!(std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref(), Ok("1"), "CUDA required");
+            return;
+        }
+        let mut plan = llg_short_endpoint_fdm_plan();
+        let dt = 2.0_f64.powi(-50);
+        plan.integrator = Some(IntegratorChoice::Heun);
+        plan.fixed_timestep = Some(dt);
+        plan.adaptive_timestep = None;
+        plan.temperature = Some(300.0);
+        plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+            policy: fullmag_ir::SeedPolicy::Fixed, seed: Some(123), runtime_stream: None,
+        });
+        let new_runtime = || InteractiveFdmPreviewRuntime::from_fdm_plan(
+            &plan, FdmEngine::CudaFdm, None, "cuda", fullmag_ir::ExecutionMode::Strict,
+        ).unwrap();
+        let run = |runtime: &mut InteractiveFdmPreviewRuntime, duration, pause| {
+            let mut on_step = |update: StepUpdate| {
+                if pause && update.stats.step == 1 { StepAction::Pause } else { StepAction::Continue }
+            };
+            runtime.execute_with_live_preview_streaming(
+                &plan, duration, &[], plan.grid.cells, 1, &llg_endpoint_display, None, None, &mut on_step,
+            ).unwrap().result
+        };
+        let expected = run(&mut new_runtime(), 4.0 * dt, false);
+        let mut split = new_runtime();
+        assert_eq!(run(&mut split, 4.0 * dt, true).status, crate::types::RunStatus::Paused);
+        assert_eq!(split.thermal_stream_state().unwrap().unwrap().next_interval, 1);
+        split.resume_paused_stage().unwrap();
+        let actual = run(&mut split, 3.0 * dt, false);
+        assert_eq!(split.thermal_stream_state().unwrap().unwrap().next_interval, 4);
+        for (a, b) in actual.final_magnetization.iter().flatten().zip(expected.final_magnetization.iter().flatten()) {
+            assert!((a - b).abs() < 1.0e-10, "{a} != {b}");
+        }
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn paused_fem_adaptive_resume_preserves_next_dt_and_error() {
+        use super::InteractiveFemPreviewRuntime;
+        use crate::dispatch::FemEngine;
+        for (engine, device, available) in [
+            (FemEngine::CpuNative, "cpu", crate::native_fem::is_cpu_available()),
+            (FemEngine::NativeGpu, "cuda", crate::native_fem::is_gpu_available()),
+        ] {
+            if !available {
+                assert!(device != "cuda" || std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref() != Ok("1"),
+                    "CUDA FEM required");
+                continue;
+            }
+            let mut plan = crate::native_fem::make_llg_test_plan();
+            // With auto selection the materialized CPU plan has no device
+            // string. Both native engines share the same preview runtime.
+            plan.mfem_device_string = (device != "cpu").then(|| device.into());
+            plan.enable_exchange = false;
+            plan.enable_demag = false;
+            plan.external_field = Some([0.0, 0.0, 2.0e5]);
+            plan.material.damping = 0.1;
+            let dt = 2.0_f64.powi(-50);
+            plan.integrator = Some(IntegratorChoice::Rk45);
+            plan.fixed_timestep = None;
+            let mut adaptive = llg_short_endpoint_policy();
+            adaptive.dt_initial = Some(dt);
+            adaptive.dt_min = dt;
+            adaptive.dt_max = Some(2.0 * dt);
+            plan.adaptive_timestep = Some(adaptive);
+            let new_runtime = || InteractiveFemPreviewRuntime::from_fem_plan(
+                &plan, engine, None, None, None, fullmag_ir::ExecutionMode::Strict,
+            ).unwrap();
+            let first_step_dt = std::cell::Cell::new(None::<f64>);
+            let run = |runtime: &mut InteractiveFemPreviewRuntime, duration, pause| {
+                first_step_dt.set(None);
+                let mut on_step = |update: StepUpdate| {
+                    if update.stats.step > 0 && update.stats.dt > 0.0 && first_step_dt.get().is_none() {
+                        first_step_dt.set(Some(update.stats.dt));
+                    }
+                    if pause && update.stats.step == 1 { StepAction::Pause } else { StepAction::Continue }
+                };
+                runtime.execute_with_live_preview_streaming(
+                    &plan, duration, &[], 1, None, &llg_endpoint_display, None, &mut on_step,
+                ).unwrap().result
+            };
+            let expected = run(&mut new_runtime(), 4.0 * dt, false);
+            let mut split = new_runtime();
+            let paused = run(&mut split, 4.0 * dt, true);
+            assert_eq!(paused.status, crate::types::RunStatus::Paused);
+            let proposed = paused.steps.iter().rev().find_map(|step| step.dt_suggested).unwrap();
+            assert!(proposed > dt, "{device}");
+            split.resume_paused_stage().unwrap();
+            let actual = run(&mut split, 3.0 * dt, false);
+            assert_eq!(first_step_dt.get().unwrap().to_bits(), proposed.to_bits());
+            for (a, b) in actual.final_magnetization.iter().flatten().zip(expected.final_magnetization.iter().flatten()) {
+                assert!((a - b).abs() < 1.0e-10, "{device}: {a} != {b}");
+            }
+        }
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn paused_fem_thermal_resume_preserves_stream() {
+        use super::InteractiveFemPreviewRuntime;
+        use crate::dispatch::FemEngine;
+        for (engine, device, available) in [
+            (FemEngine::CpuNative, "cpu", crate::native_fem::is_cpu_available()),
+            (FemEngine::NativeGpu, "cuda", crate::native_fem::is_gpu_available()),
+        ] {
+            if !available {
+                assert!(device != "cuda" || std::env::var("FULLMAG_LLG_REQUIRE_CUDA").as_deref() != Ok("1"),
+                    "CUDA FEM is required for thermal pause qualification");
+                continue;
+            }
+            let mut plan = crate::native_fem::make_llg_test_plan();
+            for node in &mut plan.mesh.nodes { for coordinate in node { *coordinate *= 1.0e-8; } }
+            plan.hmax *= 1.0e-8;
+            plan.mfem_device_string = Some(device.into());
+            plan.temperature = Some(300.0);
+            plan.external_field = Some([0.0, 0.0, 1.0e5]);
+            let dt = 2.0_f64.powi(-50);
+            plan.fixed_timestep = Some(dt);
+            plan.integrator = Some(IntegratorChoice::Heun);
+            plan.adaptive_timestep = None;
+            plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                policy: fullmag_ir::SeedPolicy::Fixed, seed: Some(42), runtime_stream: None,
+            });
+            let new_runtime = || InteractiveFemPreviewRuntime::from_fem_plan(
+                &plan, engine, None, None, None, fullmag_ir::ExecutionMode::Strict,
+            ).unwrap();
+            let run = |runtime: &mut InteractiveFemPreviewRuntime, duration, pause| {
+                let mut on_step = |update: StepUpdate| {
+                    if pause && update.stats.step == 1 { StepAction::Pause } else { StepAction::Continue }
+                };
+                runtime.execute_with_live_preview_streaming(
+                    &plan, duration, &[], 1, None, &llg_endpoint_display, None, &mut on_step,
+                ).unwrap().result
+            };
+            let expected = run(&mut new_runtime(), 4.0 * dt, false);
+            let mut split = new_runtime();
+            assert_eq!(run(&mut split, 4.0 * dt, true).status, crate::types::RunStatus::Paused);
+            assert_eq!(split.thermal_stream_state().unwrap().unwrap().next_interval, 1);
+            split.resume_paused_stage().unwrap();
+            let actual = run(&mut split, 3.0 * dt, false);
+            let stream = split.thermal_stream_state().unwrap().unwrap();
+            assert_eq!((stream.resolved_seed, stream.next_interval), (42, 4));
+            for (a, b) in actual.final_magnetization.iter().flatten().zip(expected.final_magnetization.iter().flatten()) {
+                assert!((a - b).abs() < 1.0e-10, "{device}: {a} != {b}");
             }
         }
     }
@@ -2387,7 +2932,96 @@ enum InteractiveFdmPreviewRuntimeInner {
     Cuda(CudaInteractiveFdmPreviewRuntime),
 }
 
+/// Native interactive contexts count accepted steps from their creation. The
+/// thermal stream starts at the offset bound to that context, independently
+/// of the output schedule or of how many calls were used to reach this step.
+fn thermal_stream_from_steps(
+    temperature: Option<f64>,
+    config: Option<&fullmag_ir::ThermalSeedConfig>,
+    resolved_seed: Option<u64>,
+    accepted_steps: u64,
+) -> Result<Option<fullmag_ir::ThermalStreamState>, RunError> {
+    if temperature.unwrap_or(0.0) <= 0.0 { return Ok(None); }
+    let seed = resolved_seed.filter(|seed| *seed != 0).ok_or_else(|| RunError {
+        message: "interactive thermal backend has no resolved seed".into(),
+    })?;
+    let next_interval = config.map_or(0, |config| config.interval_offset())
+        .checked_add(accepted_steps).ok_or_else(|| RunError {
+            message: "interactive thermal interval counter overflow".into(),
+        })?;
+    Ok(Some(fullmag_ir::ThermalStreamState { resolved_seed: seed, next_interval }))
+}
+
+#[derive(Default)]
+struct PausedTimestep {
+    next_dt: Option<f64>,
+    armed: bool,
+    stage_origin: Option<f64>,
+    output_schedules: Option<(Vec<OutputSchedule>, Vec<OutputSchedule>)>,
+}
+
+impl PausedTimestep {
+    fn arm(&mut self) -> Result<(), RunError> {
+        if self.next_dt.is_none() {
+            return Err(RunError { message: "interactive runtime has no paused timestep to resume".into() });
+        }
+        self.armed = true;
+        Ok(())
+    }
+
+    fn stage_origin(&self, current_time: f64) -> f64 {
+        if self.armed { self.stage_origin.unwrap_or(current_time) } else { current_time }
+    }
+
+    fn restore_output_schedules(&self, scalars: &mut Vec<OutputSchedule>, fields: &mut Vec<OutputSchedule>) -> Result<(), RunError> {
+        if self.armed {
+            if let Some((saved_scalars, saved_fields)) = self.output_schedules.as_ref() {
+                let same_outputs = |a: &[OutputSchedule], b: &[OutputSchedule]| {
+                    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| {
+                        x.name == y.name && x.every_seconds.to_bits() == y.every_seconds.to_bits()
+                    })
+                };
+                if !same_outputs(scalars, saved_scalars) || !same_outputs(fields, saved_fields) {
+                    return Err(RunError { message: "paused LLG output schedule changed".into() });
+                }
+                scalars.clone_from(saved_scalars);
+                fields.clone_from(saved_fields);
+            } else if !scalars.is_empty() || !fields.is_empty() {
+                return Err(RunError { message: "paused LLG has no saved output schedule".into() });
+            }
+        }
+        Ok(())
+    }
+
+    // Output cursors use segment local time. Rebase them to the next segment
+    // without advancing the cursor or changing the original output phase.
+    fn save_output_schedules(&mut self, elapsed: f64, scalars: &[OutputSchedule], fields: &[OutputSchedule]) {
+        let rebase = |schedules: &[OutputSchedule]| {
+            schedules.iter().cloned().map(|mut schedule| {
+                schedule.next_time -= elapsed;
+                schedule.last_sampled_time = schedule.last_sampled_time.map(|t| t - elapsed);
+                schedule
+            }).collect::<Vec<_>>()
+        };
+        self.output_schedules = Some((rebase(scalars), rebase(fields)));
+    }
+
+    fn begin(&mut self, initial_dt: f64, segment_start: f64) -> f64 {
+        let next = self.next_dt.take();
+        let armed = std::mem::take(&mut self.armed);
+        if !armed { self.stage_origin = Some(segment_start); }
+        self.output_schedules = None;
+        if armed { next.unwrap_or(initial_dt) } else { initial_dt }
+    }
+
+    fn pause(&mut self, next_dt: f64) {
+        self.next_dt = Some(next_dt);
+        self.armed = false;
+    }
+}
+
 struct CpuInteractiveFdmPreviewRuntime {
+    paused_timestep: PausedTimestep,
     problem: ExchangeLlgProblem,
     state: ExchangeLlgState,
     state_soa: Option<ExchangeLlgStateSoA>,
@@ -2403,6 +3037,7 @@ struct CpuInteractiveFdmPreviewRuntime {
 
 #[cfg(feature = "cuda")]
 struct CudaInteractiveFdmPreviewRuntime {
+    paused_timestep: PausedTimestep,
     backend: NativeFdmBackend,
     receipt_lifecycle: FdmGpuReceiptLifecycle,
     original_grid: [u32; 3],
@@ -2429,6 +3064,7 @@ enum InteractiveFemPreviewRuntimeInner {
 }
 
 struct CpuInteractiveFemPreviewRuntime {
+    paused_timestep: PausedTimestep,
     problem: FemLlgProblem,
     state: FemLlgState,
     integrator_ws: FemIntegratorWorkspace,
@@ -2441,6 +3077,9 @@ struct CpuInteractiveFemPreviewRuntime {
 
 #[cfg(feature = "fem-gpu")]
 struct GpuInteractiveFemPreviewRuntime {
+    // The MFEM-backed runtime supports both native CPU and CUDA.
+    engine: FemEngine,
+    paused_timestep: PausedTimestep,
     backend: NativeFemBackend,
     mesh: crate::types::FemMeshPayload,
     node_count: usize,
@@ -2451,6 +3090,37 @@ struct GpuInteractiveFemPreviewRuntime {
 }
 
 impl InteractiveFdmPreviewRuntime {
+    fn paused_timestep_mut(&mut self) -> &mut PausedTimestep {
+        match &mut self.inner {
+            InteractiveFdmPreviewRuntimeInner::Cpu(runtime) => &mut runtime.paused_timestep,
+            #[cfg(feature = "cuda")]
+            InteractiveFdmPreviewRuntimeInner::Cuda(runtime) => &mut runtime.paused_timestep,
+        }
+    }
+
+    pub(crate) fn resume_paused_stage(&mut self) -> Result<(), RunError> {
+        self.paused_timestep_mut().arm()
+    }
+
+    pub(crate) fn thermal_stream_state(&self) -> Result<Option<fullmag_ir::ThermalStreamState>, RunError> {
+        match &self.inner {
+            InteractiveFdmPreviewRuntimeInner::Cpu(runtime) => {
+                if runtime.problem.temperature <= 0.0 { return Ok(None); }
+                Ok(Some(fullmag_ir::ThermalStreamState {
+                    resolved_seed: runtime.problem.thermal_seed,
+                    next_interval: runtime.problem.thermal_step(),
+                }))
+            }
+            #[cfg(feature = "cuda")]
+            InteractiveFdmPreviewRuntimeInner::Cuda(runtime) => thermal_stream_from_steps(
+                runtime.plan_signature.temperature,
+                runtime.plan_signature.thermal_seed_config.as_ref(),
+                runtime.backend.resolved_thermal_seed(),
+                runtime.total_steps,
+            ),
+        }
+    }
+
     pub fn create(problem: &ProblemIR) -> Result<Self, RunError> {
         let plan = fullmag_plan::plan(problem)?;
         let BackendPlanIR::Fdm(fdm) = &plan.backend_plan else {
@@ -2515,6 +3185,7 @@ impl InteractiveFdmPreviewRuntime {
                 ));
                 attach_resolved_fallback_to_provenance(&mut provenance, fallback);
                 InteractiveFdmPreviewRuntimeInner::Cpu(CpuInteractiveFdmPreviewRuntime {
+                    paused_timestep: PausedTimestep::default(),
                     problem,
                     state,
                     state_soa,
@@ -2560,6 +3231,7 @@ impl InteractiveFdmPreviewRuntime {
                     provenance.fdm_gpu_execution_receipt = Some(initial_receipt);
                     attach_resolved_fallback_to_provenance(&mut provenance, fallback);
                     InteractiveFdmPreviewRuntimeInner::Cuda(CudaInteractiveFdmPreviewRuntime {
+                    paused_timestep: PausedTimestep::default(),
                         backend,
                         receipt_lifecycle,
                         original_grid: plan.grid.cells,
@@ -2684,7 +3356,7 @@ impl InteractiveFdmPreviewRuntime {
     }
 
     pub fn upload_magnetization(&mut self, magnetization: &[[f64; 3]]) -> Result<(), RunError> {
-        match &mut self.inner {
+        let result = match &mut self.inner {
             InteractiveFdmPreviewRuntimeInner::Cpu(runtime) => {
                 runtime.upload_magnetization(magnetization)
             }
@@ -2692,7 +3364,9 @@ impl InteractiveFdmPreviewRuntime {
             InteractiveFdmPreviewRuntimeInner::Cuda(runtime) => {
                 runtime.upload_magnetization(magnetization)
             }
-        }
+        };
+        if result.is_ok() { *self.paused_timestep_mut() = PausedTimestep::default(); }
+        result
     }
 
     pub fn snapshot_preview(
@@ -2818,6 +3492,36 @@ pub(crate) fn reuse_stage_fem_mesh_asset(
 }
 
 impl InteractiveFemPreviewRuntime {
+    fn paused_timestep_mut(&mut self) -> &mut PausedTimestep {
+        match &mut self.inner {
+            InteractiveFemPreviewRuntimeInner::Cpu(runtime) => &mut runtime.paused_timestep,
+            #[cfg(feature = "fem-gpu")]
+            InteractiveFemPreviewRuntimeInner::Gpu(runtime) => &mut runtime.paused_timestep,
+        }
+    }
+
+    pub(crate) fn resume_paused_stage(&mut self) -> Result<(), RunError> {
+        self.paused_timestep_mut().arm()
+    }
+
+    pub(crate) fn thermal_stream_state(&self) -> Result<Option<fullmag_ir::ThermalStreamState>, RunError> {
+        match &self.inner {
+            InteractiveFemPreviewRuntimeInner::Cpu(runtime) => {
+                if runtime.plan_signature.temperature.unwrap_or(0.0) > 0.0 {
+                    return Err(RunError { message: "interactive FEM CPU baseline cannot report a thermal stream".into() });
+                }
+                Ok(None)
+            }
+            #[cfg(feature = "fem-gpu")]
+            InteractiveFemPreviewRuntimeInner::Gpu(runtime) => thermal_stream_from_steps(
+                runtime.plan_signature.temperature,
+                runtime.plan_signature.thermal_seed_config.as_ref(),
+                runtime.backend.resolved_thermal_seed(),
+                runtime.total_steps,
+            ),
+        }
+    }
+
     pub fn create(problem: &ProblemIR) -> Result<Self, RunError> {
         let plan = fullmag_plan::plan(problem)?;
         let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
@@ -2960,6 +3664,8 @@ impl InteractiveFemPreviewRuntime {
             attach_resolved_fallback_to_provenance(&mut provenance, fallback);
             attach_fem_crossover_decision_to_provenance(&mut provenance, crossover_decision);
             let inner = InteractiveFemPreviewRuntimeInner::Gpu(GpuInteractiveFemPreviewRuntime {
+                engine,
+                    paused_timestep: PausedTimestep::default(),
                 backend,
                 mesh,
                 node_count: magnetic_node_mask.len(),
@@ -2990,7 +3696,7 @@ impl InteractiveFemPreviewRuntime {
             #[cfg(feature = "fem-gpu")]
             InteractiveFemPreviewRuntimeInner::Gpu(runtime) => {
                 runtime.plan_signature
-                    == normalize_fem_plan_signature(&fem_plan_for_native_gpu(plan))
+                    == normalize_fem_plan_signature(&runtime.effective_plan(plan))
             }
         }
     }
@@ -3004,7 +3710,7 @@ impl InteractiveFemPreviewRuntime {
             #[cfg(feature = "fem-gpu")]
             InteractiveFemPreviewRuntimeInner::Gpu(runtime) => {
                 normalize_fem_runtime_context_signature(&runtime.plan_signature)
-                    == normalize_fem_runtime_context_signature(&fem_plan_for_native_gpu(plan))
+                    == normalize_fem_runtime_context_signature(&runtime.effective_plan(plan))
             }
         }
     }
@@ -3029,7 +3735,7 @@ impl InteractiveFemPreviewRuntime {
     }
 
     pub fn upload_magnetization(&mut self, magnetization: &[[f64; 3]]) -> Result<(), RunError> {
-        match &mut self.inner {
+        let result = match &mut self.inner {
             InteractiveFemPreviewRuntimeInner::Cpu(runtime) => {
                 runtime.upload_magnetization(magnetization)
             }
@@ -3037,7 +3743,9 @@ impl InteractiveFemPreviewRuntime {
             InteractiveFemPreviewRuntimeInner::Gpu(runtime) => {
                 runtime.upload_magnetization(magnetization)
             }
-        }
+        };
+        if result.is_ok() { *self.paused_timestep_mut() = PausedTimestep::default(); }
+        result
     }
 
     pub fn snapshot_preview(
@@ -3442,7 +4150,7 @@ impl CpuInteractiveFdmPreviewRuntime {
             .as_ref()
             .filter(|report| same_time(report.time_seconds, self.state.time_seconds))
         {
-            return Ok(make_step_stats_from_report(
+            let mut stats = make_step_stats_from_report(
                 self.total_steps,
                 self.state.time_seconds,
                 report,
@@ -3450,7 +4158,11 @@ impl CpuInteractiveFdmPreviewRuntime {
                 self.state.magnetization(),
                 self.problem
                     .rotated_interfacial_dmi_energy_from_vectors(self.state.magnetization()),
-            ));
+            );
+            cpu_reference::apply_cpu_adaptive_attempt_telemetry(
+                &mut stats, &self.integrator_buffers, &self.plan_signature,
+            );
+            return Ok(stats);
         }
 
         let observables = cpu_reference::observe_state(&self.problem, &self.state)?;
@@ -3547,7 +4259,8 @@ impl CpuInteractiveFdmPreviewRuntime {
         let physical_events = cpu_reference::cpu_physical_event_schedule(
             plan, base_time, plan.time_stage.waveform_origin_time_s(), stage_end_s,
         );
-        let mut dt = self.initial_stage_dt()?;
+        let initial_dt = self.initial_stage_dt()?;
+        let mut dt = self.paused_timestep.begin(initial_dt, base_time);
         let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
         let mut torque_confirmation = RelaxationTorqueConfirmation::default();
         let mut checkpoint = crate::interactive::CheckpointContext {
@@ -3649,7 +4362,7 @@ impl CpuInteractiveFdmPreviewRuntime {
             // Build lightweight StepStats from the StepReport (no redundant
             // observe).  Full observe_state is deferred until we know that
             // preview or cached-preview data is actually needed.
-            let total_stats = make_step_stats_from_report(
+            let mut total_stats = make_step_stats_from_report(
                 self.total_steps,
                 self.state.time_seconds,
                 &report,
@@ -3657,6 +4370,9 @@ impl CpuInteractiveFdmPreviewRuntime {
                 self.state.magnetization(),
                 self.problem
                     .rotated_interfacial_dmi_energy_from_vectors(self.state.magnetization()),
+            );
+            cpu_reference::apply_cpu_adaptive_attempt_telemetry(
+                &mut total_stats, &self.integrator_buffers, plan,
             );
             let mut local_stats = total_stats.clone();
             local_stats.step -= base_step;
@@ -3753,6 +4469,7 @@ impl CpuInteractiveFdmPreviewRuntime {
             }
         }
 
+        if paused { self.paused_timestep.pause(dt); }
         let status = if paused {
             RunStatus::Paused
         } else if cancelled {
@@ -3829,6 +4546,7 @@ impl CpuInteractiveFdmPreviewRuntime {
         };
         let mut scalar_schedules = collect_scalar_schedules(outputs)?;
         let mut field_schedules = collect_field_schedules(outputs)?;
+        self.paused_timestep.restore_output_schedules(&mut scalar_schedules, &mut field_schedules)?;
         let default_scalar_trace = scalar_schedules.is_empty();
         let initial_observables = cpu_reference::observe_state(&self.problem, &self.state)?;
         let mut steps = Vec::new();
@@ -3839,6 +4557,7 @@ impl CpuInteractiveFdmPreviewRuntime {
         } else {
             record_due_cpu_outputs(
                 &initial_observables,
+                None,
                 0,
                 0.0,
                 0.0,
@@ -3849,6 +4568,7 @@ impl CpuInteractiveFdmPreviewRuntime {
                 &mut artifacts,
             )?;
         }
+        let segment_start = self.state.time_seconds;
         let result = self.execute_cpu_streaming_loop(
             plan,
             until_seconds,
@@ -3862,6 +4582,9 @@ impl CpuInteractiveFdmPreviewRuntime {
             &mut steps,
             &mut artifacts,
         )?;
+        if result.status == RunStatus::Paused {
+            self.paused_timestep.save_output_schedules(self.state.time_seconds - segment_start, &scalar_schedules, &field_schedules);
+        }
         let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
         Ok(ExecutedRun {
             result,
@@ -3902,10 +4625,12 @@ impl CpuInteractiveFdmPreviewRuntime {
         );
         let output_periods = scalar_schedules.iter().chain(field_schedules.iter())
             .map(|schedule| schedule.every_seconds);
-        let output_events = interactive_time_event_schedule(
+        let output_events = interactive_time_event_schedule_from_origin(
             &[], &[], base_time, base_time, until_seconds, None, None, output_periods,
+            self.paused_timestep.stage_origin(base_time),
         );
-        let mut dt = self.initial_stage_dt()?;
+        let initial_dt = self.initial_stage_dt()?;
+        let mut dt = self.paused_timestep.begin(initial_dt, base_time);
         let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
         let mut torque_confirmation = RelaxationTorqueConfirmation::default();
         let mut checkpoint = crate::interactive::CheckpointContext {
@@ -3995,7 +4720,7 @@ impl CpuInteractiveFdmPreviewRuntime {
             // Build lightweight StepStats from the StepReport (no redundant
             // observe).  Full observe_state is deferred until we know that
             // outputs, preview, or field data is actually needed.
-            let total_stats = make_step_stats_from_report(
+            let mut total_stats = make_step_stats_from_report(
                 self.total_steps,
                 self.state.time_seconds,
                 &report,
@@ -4003,6 +4728,9 @@ impl CpuInteractiveFdmPreviewRuntime {
                 self.state.magnetization(),
                 self.problem
                     .rotated_interfacial_dmi_energy_from_vectors(self.state.magnetization()),
+            );
+            cpu_reference::apply_cpu_adaptive_attempt_telemetry(
+                &mut total_stats, &self.integrator_buffers, plan,
             );
             let mut local_stats = total_stats.clone();
             local_stats.step -= base_step;
@@ -4040,6 +4768,7 @@ impl CpuInteractiveFdmPreviewRuntime {
             if scalar_output_due || !due_field_names.is_empty() {
                 record_due_cpu_outputs(
                     &current_observables,
+                    Some((&self.integrator_buffers, plan)),
                     local_stats.step,
                     local_stats.time,
                     report.dt_used,
@@ -4121,6 +4850,7 @@ impl CpuInteractiveFdmPreviewRuntime {
             let final_observables = cpu_reference::observe_state(&self.problem, &self.state)?;
             record_final_cpu_outputs(
                 &final_observables,
+                Some((&self.integrator_buffers, plan)),
                 final_stats.step,
                 final_stats.time,
                 final_stats.dt,
@@ -4131,6 +4861,7 @@ impl CpuInteractiveFdmPreviewRuntime {
             )?;
         }
 
+        if paused { self.paused_timestep.pause(dt); }
         let status = if paused {
             RunStatus::Paused
         } else if cancelled {
@@ -4281,13 +5012,14 @@ impl CudaInteractiveFdmPreviewRuntime {
             plan.relaxation.as_ref(),
             "interactive FDM CUDA runtime",
         )?;
-        let mut dt = crate::resolve_timestep_policy(
+        let initial_dt = crate::resolve_timestep_policy(
             plan.integrator,
             plan.fixed_timestep,
             plan.adaptive_timestep.as_ref(),
             crate::types::TimestepExecutionLane::fdm_cuda(plan.precision),
         )?
         .initial_dt();
+        let mut dt = self.paused_timestep.begin(initial_dt, base_time);
         let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
         let mut torque_confirmation = RelaxationTorqueConfirmation::default();
         let mut backend_completion: Option<fullmag_ir::StageCompletionIR> = None;
@@ -4507,6 +5239,7 @@ impl CudaInteractiveFdmPreviewRuntime {
             grid,
             on_step,
         );
+        if paused { self.paused_timestep.pause(dt); }
         let status = if paused {
             RunStatus::Paused
         } else if cancelled {
@@ -4647,15 +5380,23 @@ impl CudaInteractiveFdmPreviewRuntime {
         };
         let mut scalar_schedules = collect_scalar_schedules(outputs)?;
         let mut field_schedules = collect_field_schedules(outputs)?;
+        let mut steps: Vec<StepStats> = Vec::new();
+        self.paused_timestep.restore_output_schedules(&mut scalar_schedules, &mut field_schedules)?;
         let default_scalar_trace = scalar_schedules.is_empty();
-        capture_initial_cuda_runtime_fields(
-            &self.backend,
-            &self.plan_signature,
-            cell_count,
-            self.total_time,
-            &mut field_schedules,
-            &mut artifacts,
-        )?;
+        if self.paused_timestep.armed {
+            let mut stats = self.backend.snapshot_step_stats(grid)?;
+            stats.step = 0;
+            stats.time = 0.0;
+            record_due_cuda_runtime_outputs(
+                &self.backend, &self.plan_signature, cell_count, &stats, self.total_time,
+                &mut scalar_schedules, &mut field_schedules, &mut steps, &mut artifacts,
+            )?;
+        } else {
+            capture_initial_cuda_runtime_fields(
+                &self.backend, &self.plan_signature, cell_count, self.total_time,
+                &mut field_schedules, &mut artifacts,
+            )?;
+        }
 
         let base_step = self.total_steps;
         let base_time = self.total_time;
@@ -4676,7 +5417,7 @@ impl CudaInteractiveFdmPreviewRuntime {
             plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
             stage_end_s,
         );
-        let time_events = interactive_time_event_schedule(
+        let time_events = interactive_time_event_schedule_from_origin(
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
@@ -4685,18 +5426,20 @@ impl CudaInteractiveFdmPreviewRuntime {
             plan.slonczewski_time_expression.as_ref(),
             Some(plan.time_stage.start_time_s),
             output_periods,
+            self.paused_timestep.stage_origin(base_time),
         );
         reject_non_llg_interactive_relaxation(
             plan.relaxation.as_ref(),
             "interactive FDM CUDA runtime",
         )?;
-        let mut dt = crate::resolve_timestep_policy(
+        let initial_dt = crate::resolve_timestep_policy(
             plan.integrator,
             plan.fixed_timestep,
             plan.adaptive_timestep.as_ref(),
             crate::types::TimestepExecutionLane::fdm_cuda(plan.precision),
         )?
         .initial_dt();
+        let mut dt = self.paused_timestep.begin(initial_dt, base_time);
         let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
         let mut torque_confirmation = RelaxationTorqueConfirmation::default();
         let mut checkpoint = crate::interactive::CheckpointContext {
@@ -4707,7 +5450,6 @@ impl CudaInteractiveFdmPreviewRuntime {
         let mut last_cached_preview_revision: Option<u64> = None;
         let mut cancelled = false;
         let mut paused = false;
-        let mut steps: Vec<StepStats> = Vec::new();
         let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
         let mut latest_local_stats: Option<StepStats> = None;
         let mut current_local_stats = self.backend.snapshot_step_stats(grid)?;
@@ -4879,18 +5621,12 @@ impl CudaInteractiveFdmPreviewRuntime {
             if cached_display_due {
                 last_cached_preview_revision = Some(display_state.revision);
             }
-            match action {
-                StepAction::Stop => {
-                    cancelled = true;
-                    break;
-                }
-                StepAction::Pause => {
-                    paused = true;
-                    break;
-                }
-                _ => {}
+            // The accepted boundary belongs to this segment even when its
+            // callback requests a pause. Commit due outputs before saving cursors.
+            if matches!(action, StepAction::Stop) {
+                cancelled = true;
+                break;
             }
-
             record_due_cuda_runtime_outputs(
                 &self.backend,
                 &self.plan_signature,
@@ -4902,6 +5638,10 @@ impl CudaInteractiveFdmPreviewRuntime {
                 &mut steps,
                 &mut artifacts,
             )?;
+            if matches!(action, StepAction::Pause) {
+                paused = true;
+                break;
+            }
 
             let energy_plateau_range = energy_plateau.record(total_stats.e_total);
             let stop_for_relaxation = plan.relaxation.as_ref().is_some_and(|control| {
@@ -4944,6 +5684,10 @@ impl CudaInteractiveFdmPreviewRuntime {
         let final_magnetization = self.backend.copy_m(cell_count)?;
         artifacts.update_provenance(self.provenance.clone());
         let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+        if paused {
+            self.paused_timestep.save_output_schedules(self.total_time - base_time, &scalar_schedules, &field_schedules);
+            self.paused_timestep.pause(dt);
+        }
         let status = if paused {
             RunStatus::Paused
         } else if cancelled {
@@ -5132,13 +5876,14 @@ impl CpuInteractiveFemPreviewRuntime {
             plan.relaxation.as_ref(),
             "interactive FEM CPU runtime",
         )?;
-        let mut dt = crate::resolve_timestep_policy(
+        let initial_dt = crate::resolve_timestep_policy(
             plan.integrator,
             plan.fixed_timestep,
             plan.adaptive_timestep.as_ref(),
             crate::types::TimestepExecutionLane::fem_cpu(plan.precision),
         )?
         .initial_dt();
+        let mut dt = self.paused_timestep.begin(initial_dt, base_time);
         let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
         let mut torque_confirmation = RelaxationTorqueConfirmation::default();
         let mut checkpoint = crate::interactive::CheckpointContext {
@@ -5378,6 +6123,7 @@ impl CpuInteractiveFemPreviewRuntime {
             }
         }
 
+        if paused { self.paused_timestep.pause(dt); }
         let status = if paused {
             RunStatus::Paused
         } else if cancelled {
@@ -5440,6 +6186,7 @@ impl CpuInteractiveFemPreviewRuntime {
         };
         let mut scalar_schedules = collect_scalar_schedules(outputs)?;
         let mut field_schedules = collect_field_schedules(outputs)?;
+        self.paused_timestep.restore_output_schedules(&mut scalar_schedules, &mut field_schedules)?;
         let default_scalar_trace = scalar_schedules.is_empty();
         let initial_observables =
             fem_baseline::observe_state(&self.problem, &self.state, &self.antenna_field)?;
@@ -5451,6 +6198,7 @@ impl CpuInteractiveFemPreviewRuntime {
         } else {
             record_due_cpu_outputs(
                 &initial_observables,
+                None,
                 0,
                 0.0,
                 0.0,
@@ -5469,7 +6217,7 @@ impl CpuInteractiveFemPreviewRuntime {
             .iter()
             .chain(field_schedules.iter())
             .map(|schedule| schedule.every_seconds);
-        let time_events = interactive_time_event_schedule(
+        let time_events = interactive_time_event_schedule_from_origin(
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
@@ -5478,18 +6226,20 @@ impl CpuInteractiveFemPreviewRuntime {
             None,
             None,
             output_periods,
+            self.paused_timestep.stage_origin(base_time),
         );
         reject_non_llg_interactive_relaxation(
             plan.relaxation.as_ref(),
             "interactive FEM CPU runtime",
         )?;
-        let mut dt = crate::resolve_timestep_policy(
+        let initial_dt = crate::resolve_timestep_policy(
             plan.integrator,
             plan.fixed_timestep,
             plan.adaptive_timestep.as_ref(),
             crate::types::TimestepExecutionLane::fem_cpu(plan.precision),
         )?
         .initial_dt();
+        let mut dt = self.paused_timestep.begin(initial_dt, base_time);
         let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
         let mut torque_confirmation = RelaxationTorqueConfirmation::default();
         let mut checkpoint = crate::interactive::CheckpointContext {
@@ -5736,6 +6486,7 @@ impl CpuInteractiveFemPreviewRuntime {
                 fem_baseline::observe_state(&self.problem, &self.state, &self.antenna_field)?;
             record_final_cpu_outputs(
                 &final_observables,
+                None,
                 final_stats.step,
                 final_stats.time,
                 final_stats.dt,
@@ -5747,6 +6498,10 @@ impl CpuInteractiveFemPreviewRuntime {
         }
 
         let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+        if paused {
+            self.paused_timestep.save_output_schedules(self.state.time_seconds - base_time, &scalar_schedules, &field_schedules);
+            self.paused_timestep.pause(dt);
+        }
         let status = if paused {
             RunStatus::Paused
         } else if cancelled {
@@ -5784,6 +6539,21 @@ impl CpuInteractiveFemPreviewRuntime {
 
 #[cfg(feature = "fem-gpu")]
 impl GpuInteractiveFemPreviewRuntime {
+    fn effective_plan(&self, plan: &FemPlanIR) -> FemPlanIR {
+        match self.engine {
+            FemEngine::CpuNative => fem_plan_for_cpu_native(plan),
+            FemEngine::NativeGpu => fem_plan_for_native_gpu(plan),
+        }
+    }
+
+    fn timestep_lane(&self) -> crate::types::TimestepExecutionLane {
+        let precision = self.plan_signature.precision;
+        match self.engine {
+            FemEngine::CpuNative => crate::types::TimestepExecutionLane::fem_cpu(precision),
+            FemEngine::NativeGpu => crate::types::TimestepExecutionLane::fem_gpu(precision),
+        }
+    }
+
     fn upload_magnetization(&mut self, magnetization: &[[f64; 3]]) -> Result<(), RunError> {
         self.backend.upload_magnetization(magnetization)?;
         let _ = self.backend.snapshot_step_stats(self.node_count)?;
@@ -5795,7 +6565,7 @@ impl GpuInteractiveFemPreviewRuntime {
         request: &LivePreviewRequest,
     ) -> Result<LivePreviewField, RunError> {
         let requested = [request.quantity.as_str()];
-        if active_fem_preview_quantities(FemEngine::NativeGpu, &self.plan_signature, &requested)
+        if active_fem_preview_quantities(self.engine, &self.plan_signature, &requested)
             .is_empty()
         {
             return Err(RunError {
@@ -5825,7 +6595,7 @@ impl GpuInteractiveFemPreviewRuntime {
         request: &LivePreviewRequest,
     ) -> Result<Vec<LivePreviewField>, RunError> {
         let quantities =
-            active_fem_preview_quantities(FemEngine::NativeGpu, &self.plan_signature, quantities);
+            active_fem_preview_quantities(self.engine, &self.plan_signature, quantities);
         let mut cached = Vec::new();
         let mut seen = HashSet::new();
         let antenna_time = if quantities.iter().any(|quantity| *quantity == "H_ant") {
@@ -5878,7 +6648,7 @@ impl GpuInteractiveFemPreviewRuntime {
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<RunResult, RunError> {
         if !normalize_fem_runtime_context_signature(&self.plan_signature).eq(
-            &normalize_fem_runtime_context_signature(&fem_plan_for_native_gpu(plan)),
+            &normalize_fem_runtime_context_signature(&self.effective_plan(plan)),
         ) {
             return Err(RunError {
                 message:
@@ -5900,10 +6670,12 @@ impl GpuInteractiveFemPreviewRuntime {
                 message: "interactive stage end must be finite and after its start".to_string(),
             });
         }
-        self.backend.begin_stage_with_waveform_origin(
-            base_time,
-            plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
-        )?;
+        if !self.paused_timestep.armed {
+            self.backend.begin_stage_with_waveform_origin(
+                base_time,
+                plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
+            )?;
+        }
         let physical_events = native_interactive_physical_events(
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
@@ -5925,13 +6697,14 @@ impl GpuInteractiveFemPreviewRuntime {
             plan.relaxation.as_ref(),
             "interactive FEM GPU runtime",
         )?;
-        let mut dt = crate::resolve_timestep_policy(
+        let initial_dt = crate::resolve_timestep_policy(
             plan.integrator,
             plan.fixed_timestep,
             plan.adaptive_timestep.as_ref(),
-            crate::types::TimestepExecutionLane::fem_gpu(plan.precision),
+            self.timestep_lane(),
         )?
         .initial_dt();
+        let mut dt = self.paused_timestep.begin(initial_dt, base_time);
         let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
         let mut torque_confirmation = RelaxationTorqueConfirmation::default();
         let mut checkpoint = crate::interactive::CheckpointContext {
@@ -6132,6 +6905,7 @@ impl GpuInteractiveFemPreviewRuntime {
             }
         }
 
+        if paused { self.paused_timestep.pause(dt); }
         let status = if paused {
             RunStatus::Paused
         } else if cancelled {
@@ -6172,7 +6946,7 @@ impl GpuInteractiveFemPreviewRuntime {
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<ExecutedRun, RunError> {
         if !normalize_fem_runtime_context_signature(&self.plan_signature).eq(
-            &normalize_fem_runtime_context_signature(&fem_plan_for_native_gpu(plan)),
+            &normalize_fem_runtime_context_signature(&self.effective_plan(plan)),
         ) {
             return Err(RunError {
                 message:
@@ -6194,6 +6968,8 @@ impl GpuInteractiveFemPreviewRuntime {
         };
         let mut scalar_schedules = collect_scalar_schedules(outputs)?;
         let mut field_schedules = collect_field_schedules(outputs)?;
+        let mut steps: Vec<StepStats> = Vec::new();
+        self.paused_timestep.restore_output_schedules(&mut scalar_schedules, &mut field_schedules)?;
         let default_scalar_trace = scalar_schedules.is_empty();
         let base_step = self.total_steps;
         let base_time = self.total_time;
@@ -6205,19 +6981,26 @@ impl GpuInteractiveFemPreviewRuntime {
         }
         let waveform_origin_time_s = plan.time_stage.waveform_origin_time_s.unwrap_or(base_time);
         let split_waveform_clock = waveform_origin_time_s != base_time;
-        if split_waveform_clock {
+        if split_waveform_clock && !self.paused_timestep.armed {
             self.backend
                 .begin_stage_with_waveform_origin(base_time, waveform_origin_time_s)?;
             self.backend.snapshot_step_stats(self.node_count)?;
         }
-        capture_initial_native_fem_runtime_fields(
-            &self.backend,
-            self.node_count,
-            &mut field_schedules,
-            &mut artifacts,
-        )?;
+        if self.paused_timestep.armed {
+            let mut stats = self.backend.snapshot_step_stats(self.node_count)?;
+            stats.step = 0;
+            stats.time = 0.0;
+            record_due_native_fem_runtime_outputs(
+                &self.backend, self.node_count, &stats,
+                &mut scalar_schedules, &mut field_schedules, &mut steps, &mut artifacts,
+            )?;
+        } else {
+            capture_initial_native_fem_runtime_fields(
+                &self.backend, self.node_count, &mut field_schedules, &mut artifacts,
+            )?;
+        }
 
-        if !split_waveform_clock {
+        if !split_waveform_clock && !self.paused_timestep.armed {
             self.backend.begin_stage(base_time)?;
         }
         let output_periods = scalar_schedules
@@ -6231,7 +7014,7 @@ impl GpuInteractiveFemPreviewRuntime {
             plan.time_stage.waveform_origin_time_s.unwrap_or(base_time),
             stage_end_s,
         );
-        let time_events = interactive_time_event_schedule(
+        let time_events = interactive_time_event_schedule_from_origin(
             &plan.field_drives,
             &plan.solved_antenna_drive_bases,
             base_time,
@@ -6240,18 +7023,20 @@ impl GpuInteractiveFemPreviewRuntime {
             None,
             None,
             output_periods,
+            self.paused_timestep.stage_origin(base_time),
         );
         reject_non_llg_interactive_relaxation(
             plan.relaxation.as_ref(),
             "interactive FEM GPU runtime",
         )?;
-        let mut dt = crate::resolve_timestep_policy(
+        let initial_dt = crate::resolve_timestep_policy(
             plan.integrator,
             plan.fixed_timestep,
             plan.adaptive_timestep.as_ref(),
-            crate::types::TimestepExecutionLane::fem_gpu(plan.precision),
+            self.timestep_lane(),
         )?
         .initial_dt();
+        let mut dt = self.paused_timestep.begin(initial_dt, base_time);
         let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
         let mut torque_confirmation = RelaxationTorqueConfirmation::default();
         let mut checkpoint = crate::interactive::CheckpointContext {
@@ -6261,7 +7046,6 @@ impl GpuInteractiveFemPreviewRuntime {
         };
         let mut cancelled = false;
         let mut paused = false;
-        let mut steps: Vec<StepStats> = Vec::new();
         let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
         let mut latest_local_stats: Option<StepStats> = None;
         let mut current_local_stats = self.backend.snapshot_step_stats(self.node_count)?;
@@ -6384,18 +7168,12 @@ impl GpuInteractiveFemPreviewRuntime {
             if preview_due {
                 checkpoint.mark_display_refreshed(display_state.revision);
             }
-            match action {
-                StepAction::Stop => {
-                    cancelled = true;
-                    break;
-                }
-                StepAction::Pause => {
-                    paused = true;
-                    break;
-                }
-                _ => {}
+            // The accepted boundary belongs to this segment even when its
+            // callback requests a pause. Commit due outputs before saving cursors.
+            if matches!(action, StepAction::Stop) {
+                cancelled = true;
+                break;
             }
-
             record_due_native_fem_runtime_outputs(
                 &self.backend,
                 self.node_count,
@@ -6405,6 +7183,10 @@ impl GpuInteractiveFemPreviewRuntime {
                 &mut steps,
                 &mut artifacts,
             )?;
+            if matches!(action, StepAction::Pause) {
+                paused = true;
+                break;
+            }
 
             let energy_plateau_range = energy_plateau.record(total_stats.e_total);
             let stop_for_relaxation = plan.relaxation.as_ref().is_some_and(|control| {
@@ -6436,6 +7218,10 @@ impl GpuInteractiveFemPreviewRuntime {
 
         let final_magnetization = self.backend.copy_m(self.node_count)?;
         let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+        if paused {
+            self.paused_timestep.save_output_schedules(self.total_time - base_time, &scalar_schedules, &field_schedules);
+            self.paused_timestep.pause(dt);
+        }
         let status = if paused {
             RunStatus::Paused
         } else if cancelled {
@@ -6535,6 +7321,7 @@ fn fem_plan_for_native_gpu(plan: &FemPlanIR) -> FemPlanIR {
 
 fn record_due_cpu_outputs(
     observables: &StateObservables,
+    adaptive: Option<(&IntegratorBuffers, &FdmPlanIR)>,
     step: u64,
     time: f64,
     solver_dt: f64,
@@ -6558,7 +7345,10 @@ fn record_due_cpu_outputs(
     }
 
     if scalar_due {
-        let stats = make_step_stats(step, time, solver_dt, wall_time_ns, observables);
+        let mut stats = make_step_stats(step, time, solver_dt, wall_time_ns, observables);
+        if let Some((buffers, plan)) = adaptive {
+            cpu_reference::apply_cpu_adaptive_attempt_telemetry(&mut stats, buffers, plan);
+        }
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
         advance_due_schedules(scalar_schedules, time);
@@ -6590,6 +7380,7 @@ fn record_due_cpu_outputs(
 
 fn record_final_cpu_outputs(
     observables: &StateObservables,
+    adaptive: Option<(&IntegratorBuffers, &FdmPlanIR)>,
     step: u64,
     time: f64,
     solver_dt: f64,
@@ -6620,7 +7411,10 @@ fn record_final_cpu_outputs(
     }
 
     if need_scalar {
-        let stats = make_step_stats(step, time, solver_dt, 0, observables);
+        let mut stats = make_step_stats(step, time, solver_dt, 0, observables);
+        if let Some((buffers, plan)) = adaptive {
+            cpu_reference::apply_cpu_adaptive_attempt_telemetry(&mut stats, buffers, plan);
+        }
         artifacts.record_scalar(&stats)?;
         steps.push(stats);
     }
@@ -7638,6 +8432,14 @@ fn make_step_stats_from_report(
 use crate::interactive::backend::{BackendGeometry, InteractiveBackend};
 
 impl InteractiveBackend for InteractiveFdmPreviewRuntime {
+    fn resume_paused_stage(&mut self) -> Result<(), RunError> {
+        InteractiveFdmPreviewRuntime::resume_paused_stage(self)
+    }
+
+    fn thermal_stream_state(&self) -> Result<Option<fullmag_ir::ThermalStreamState>, RunError> {
+        InteractiveFdmPreviewRuntime::thermal_stream_state(self)
+    }
+
     fn upload_magnetization(&mut self, magnetization: &[[f64; 3]]) -> Result<(), RunError> {
         self.upload_magnetization(magnetization)
     }
@@ -7758,6 +8560,14 @@ impl InteractiveBackend for InteractiveFdmPreviewRuntime {
 }
 
 impl InteractiveBackend for InteractiveFemPreviewRuntime {
+    fn resume_paused_stage(&mut self) -> Result<(), RunError> {
+        InteractiveFemPreviewRuntime::resume_paused_stage(self)
+    }
+
+    fn thermal_stream_state(&self) -> Result<Option<fullmag_ir::ThermalStreamState>, RunError> {
+        InteractiveFemPreviewRuntime::thermal_stream_state(self)
+    }
+
     fn set_solver_profile_config(
         &mut self,
         config: &crate::SolverProfileConfig,

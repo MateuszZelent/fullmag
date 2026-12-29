@@ -59,6 +59,7 @@ void apply_phase_timings(
 
 bool rk_has_pulse_drive(const fullmag::fem::Context &ctx)
 {
+    if (ctx.sot.enabled && ctx.sot.envelope_kind == FULLMAG_FEM_TIME_PULSE) return true;
     return std::any_of(ctx.zeeman.regional_drives.begin(), ctx.zeeman.regional_drives.end(),
         [](const auto &drive) { return drive.waveform.kind == FULLMAG_FEM_TIME_PULSE; });
 }
@@ -738,7 +739,7 @@ bool context_step_explicit_rk_mfem(
                         nullptr,
                         nullptr,
                         &timings,
-                        error)) {
+                        error, /*incoming=*/true)) {
                     reset_mech_stage_override();
                     ws.fsal_valid = false;
                     if (ctx.interrupt.step_interrupted) {
@@ -1052,7 +1053,7 @@ bool context_step_explicit_rk_mfem(
                                 nullptr,
                                 nullptr,
                                 &timings,
-                                error)) {
+                                error, /*incoming=*/true)) {
                             reset_mech_stage_override();
                             ws.fsal_valid = false;
                             if (ctx.interrupt.step_interrupted) {

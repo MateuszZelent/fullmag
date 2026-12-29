@@ -593,9 +593,10 @@ pub(crate) fn planned_study_controls(
                     && control.algorithm != RelaxationAlgorithmIR::ProjectedGradientBb
                     && control.algorithm != RelaxationAlgorithmIR::NonlinearCg
                     && control.algorithm != RelaxationAlgorithmIR::TangentPlaneImplicit
+                    && control.algorithm != RelaxationAlgorithmIR::TangentNewton
                 {
                     errors.push(format!(
-                        "relaxation algorithm '{}' is defined but not yet executable in the current FEM runner; supported FEM relaxation algorithms are 'llg_overdamped', 'projected_gradient_bb', 'nonlinear_cg', and 'tangent_plane_implicit'",
+                        "relaxation algorithm '{}' is defined but not yet executable in the current FEM runner; supported FEM relaxation algorithms are 'llg_overdamped', 'projected_gradient_bb', 'nonlinear_cg', 'tangent_plane_implicit', and 'tangent_newton'",
                         control.algorithm.as_str()
                     ));
                 }

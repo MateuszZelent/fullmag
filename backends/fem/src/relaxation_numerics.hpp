@@ -9,6 +9,19 @@
 
 namespace fullmag::fem::relaxation {
 
+// Apply the same angular safeguard after choosing the descent direction on both devices.
+inline double pgbb_step_from_maxima(double proposal, double max_speed_sq, double max_inward)
+{
+    if (!std::isfinite(max_speed_sq) || max_speed_sq < 0.0 ||
+        !std::isfinite(max_inward) || max_inward < 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    constexpr double max_angle_rad = 0.25;
+    const double tangent = std::tan(max_angle_rad - 64.0 * std::numeric_limits<double>::epsilon());
+    const double rate = std::sqrt(max_speed_sq) + tangent * max_inward;
+    return rate * proposal <= tangent ? proposal : tangent / rate;
+}
+
 inline double reduction_roundoff_bound(std::size_t scalar_term_count)
 {
     const double n_epsilon =

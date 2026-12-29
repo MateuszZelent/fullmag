@@ -452,6 +452,16 @@ pub(crate) fn extract_multilayer_geometry(
     }
 }
 
+/// Support of the axial segment plus the perpendicular disk (note 0550).
+/// The axis is normalized by ir_to_shape. Use the other two components
+/// for the radial projection to avoid cancellation near a coordinate axis.
+fn cylinder_half_extents(radius: f64, height: f64, axis: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|i| {
+        let radial = axis[(i + 1) % 3].hypot(axis[(i + 2) % 3]);
+        0.5 * height * axis[i].abs() + radius * radial
+    })
+}
+
 pub(crate) fn shape_local_bounds(shape: &GeometryShape) -> Option<([f64; 3], [f64; 3])> {
     match shape {
         GeometryShape::Box { size } => Some((
@@ -463,13 +473,7 @@ pub(crate) fn shape_local_bounds(shape: &GeometryShape) -> Option<([f64; 3], [f6
             height,
             axis,
         } => {
-            let half_height = *height * 0.5;
-            let extents = [0, 1, 2].map(|index| {
-                let axial = axis[index];
-                ((*radius * *radius * (1.0 - axial * axial))
-                    + (half_height * half_height * axial * axial))
-                    .sqrt()
-            });
+            let extents = cylinder_half_extents(*radius, *height, *axis);
             Some(([-extents[0], -extents[1], -extents[2]], extents))
         }
         GeometryShape::Sphere { radius } => Some(([-*radius; 3], [*radius; 3])),
@@ -2124,13 +2128,7 @@ pub(crate) fn voxelize_shape(
             height,
             axis,
         } => {
-            let half_height = *height * 0.5;
-            let extents = [0, 1, 2].map(|index| {
-                let axial = axis[index];
-                ((*radius * *radius * (1.0 - axial * axial))
-                    + (half_height * half_height * axial * axial))
-                    .sqrt()
-            });
+            let extents = cylinder_half_extents(*radius, *height, *axis);
             let bbox = [2.0 * extents[0], 2.0 * extents[1], 2.0 * extents[2]];
             let nx = (bbox[0] / cell_size[0]).round().max(1.0) as u32;
             let ny = (bbox[1] / cell_size[1]).round().max(1.0) as u32;

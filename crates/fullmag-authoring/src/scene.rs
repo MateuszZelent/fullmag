@@ -1544,6 +1544,10 @@ pub struct SceneStudyState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_magnetization_order: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_geometry_order: Option<fullmag_ir::FemGeometryOrderIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_p2_formulation: Option<fullmag_ir::FemP2FormulationIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_demag_accuracy_contract: Option<fullmag_ir::FemDemagAccuracyContractIR>,
     #[serde(default = "default_true")]
     pub exchange_enabled: bool,
@@ -2170,6 +2174,7 @@ fn default_mesh() -> ScriptBuilderMeshState {
         adaptive_error_tolerance: String::new(),
         order: None,
         periodic_pair_ids: Vec::new(),
+        build_requested: None,
         domain_mesh_mode: None,
         domain_mesh_source: None,
         domain_region_markers: None,

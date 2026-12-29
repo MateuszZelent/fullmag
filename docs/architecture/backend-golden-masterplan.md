@@ -473,6 +473,15 @@ pozostają **NOT VERIFIED**.
 
 ## 7.1 Architektura FEM Frequency-Domain I Eigenmodes
 
+Wariant `lagrange_consistent` dla CPU wiąże relaksację i wymuszenie
+przez tożsamość problemu statycznego i stan Lagrange'a V+E.
+Oba etapy używają operatorów w `backends/fem/cpu/lagrange_p2`.
+Newton i RF korzystają z faktoryzacji sprzężonej macierzy w FP32,
+z korektami i kontrolą reszty w FP64. Runner przenosi mapę MFEM
+przez wersjonowane ABI i sprawdza dowód przekazania. Nie wywołuje
+dla tej opcji PG-BB, operatora Bernsteina ani ścieżki modalnej.
+Zakres i kryteria opisuje [nota 0700](../physics/0700-frequency-domain-linearized-llg.md).
+
 Docelowe (planned) FEM frequency-domain obejmuje dwa różne produkty:
 `modal_eigen` i `driven_response`. Współdzielą kontrakt operatora z
 `docs/physics/0831-fem-dynamic-pencil-modal-response-and-krylov.md`, ale nie

@@ -79,6 +79,50 @@ struct Measurement {
     m: Vec<[f64; 3]>,
 }
 
+// Integrate the actual final scalar artifact. FDM stores one file per layer.
+// P1 lumps a triangular face over its three vertices and a prism over both ends.
+fn integrated_field(dir: &std::path::Path, name: &str, step: u64, fem: bool) -> f64 {
+    let path = dir.join("fields").join(name);
+    let load = |p: &std::path::Path| {
+        let path = p.join(format!("step_{step:06}.json"));
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path:?}: {e}"));
+        let data: Value = serde_json::from_slice(&data).unwrap();
+        data["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    if fem {
+        let values = load(&path);
+        assert_eq!(values.len(), 36);
+        let incidence = [2., 3., 1., 3., 6., 3., 1., 3., 2.];
+        values
+            .iter()
+            .zip(incidence.into_iter().cycle())
+            .map(|(v, w)| v * w)
+            .sum::<f64>()
+            * AREA
+            * 1e-9
+            / 24.
+    } else {
+        let mut sum = 0.;
+        let mut count = 0;
+        for entry in std::fs::read_dir(path).unwrap() {
+            let layer = entry.unwrap().path();
+            if layer.is_dir() {
+                let values = load(&layer);
+                assert_eq!(values.len(), 2);
+                sum += values.iter().sum::<f64>();
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+        sum * AREA * 1e-9
+    }
+}
+
 fn measure(p: ProblemIR, fem: bool, device: &str) -> Measurement {
     // The existing fixture explicitly captures the unrelaxed FEM state.
     let energy = super::run_sample(p.clone(), fem, device, None).e_total;
@@ -95,13 +139,33 @@ fn measure(p: ProblemIR, fem: bool, device: &str) -> Measurement {
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,
-            outputs: vec![],
+            outputs: ["eden_ex", "eden_total"]
+                .into_iter()
+                .map(|name| OutputIR::Field {
+                    name: name.into(),
+                    every_seconds: DT,
+                })
+                .collect(),
         },
         mechanics: None,
     };
     let dir = super::Dir::new();
     let r = fullmag_runner::run_problem(&p, DT, &dir.0).expect("C03 spatial execution");
     assert_eq!(r.status, fullmag_runner::RunStatus::Completed);
+    let step = r.steps.last().unwrap();
+    for (name, value) in [("eden_ex", step.e_ex), ("eden_total", step.e_total)] {
+        let integral = integrated_field(&dir.0, name, step.step, fem);
+        let tolerance = 1e-12 * 1e-3 * AREA;
+        println!(
+            "C03 density {}",
+            json!({"field":name,"step":step.step,"integral_J":integral,
+                   "scalar_J":value,"abs_error_J":(integral-value).abs(),"limit_J":tolerance})
+        );
+        assert!(
+            (integral - value).abs() <= tolerance,
+            "{name} integral {integral:e} J vs scalar {value:e} J"
+        );
+    }
     let meta: Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("metadata.json")).unwrap()).unwrap();
     let prov = &meta["execution_provenance"];
@@ -196,14 +260,17 @@ pub fn suite(make: fn(f64, f64, f64, bool) -> ProblemIR, fem: bool, device: &str
             on.m[right_b][2] - off.m[right_b][2],
         ];
         let peak = local.iter().map(|x| x.abs()).fold(0., f64::max);
-        assert!(
-            local.iter().all(|x| x.abs() > 1e-9),
-            "C03 {name} local {local:?}"
-        );
-        assert!(
-            local[0] * local[1] < 0. && local[2] * local[3] < 0. && local[0] * local[2] < 0.,
-            "C03 {name} opposing local changes {local:?}"
-        );
+        // -gamma m x H at the left endpoint of the positive bin. The FEM
+        // contact plane has half the lumped mass of the full slab.
+        let h = (j1 + 2. * j2 * c) / (std::f64::consts::TAU * 2e-7 * 1e6 * 2e-9);
+        let dz = -DT * 2.211e5 * h * THETA.sin() * if fem { 2. } else { 1. };
+        let signed = [dz, -dz, -dz, dz];
+        for (observed, expected) in local.iter().zip(signed) {
+            assert!(
+                (observed - expected).abs() <= 1e-5 * dz.abs(),
+                "C03 {name}: local {local:?} vs signed precession {signed:?}"
+            );
+        }
         let da = subtract(
             average_change(&on.m[..n], a0, fem),
             average_change(&off.m[..n], a0, fem),
@@ -223,7 +290,7 @@ pub fn suite(make: fn(f64, f64, f64, bool) -> ProblemIR, fem: bool, device: &str
             json!({"backend": if fem { "fem" } else { "fdm" }, "device": device,
             "case": name, "angle_deg": 60, "dt_s": DT, "energy_density_j_m2": density,
             "positive_half_density_j_m2": pos_density, "negative_half_density_j_m2": neg_density,
-            "expected_positive_half_j_m2": half_density, "local_delta_z": local,
+            "expected_positive_half_j_m2": half_density, "local_delta_z": local, "expected_delta_z": signed,
             "weighted_change_layer_a": da, "weighted_change_layer_b": db, "net_max": net, "local_peak": peak})
         );
         peaks.push(peak);

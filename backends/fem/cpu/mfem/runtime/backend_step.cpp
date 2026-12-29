@@ -12,6 +12,7 @@
 
 #include "context.hpp"
 #include "core/fem_material_fields.hpp"
+#include "core/fem_material_runtime.hpp"
 #include "cpu/mfem/integrators/rk_explicit.hpp"
 #include "cpu/mfem/integrators/rk_explicit_step.hpp"
 #include "cpu/mfem/integrators/rk_step_failure_injection.hpp"
@@ -254,7 +255,8 @@ int run_backend_step_attempt(
     }
     if (ctx.interrupt.step_interrupted) {
         rollback();
-        if (!context_snapshot_stats_mfem(ctx, out_stats, error)) {
+        if (!context_snapshot_stats_mfem(
+                ctx, out_stats, error, /*accept_converged_demag_guess=*/true)) {
             set_stage_completion(
                 ctx,
                 FULLMAG_FEM_STAGE_STOP_REASON_BACKEND_ERROR,
@@ -383,6 +385,10 @@ int run_backend_step(
     std::string &error)
 {
 #if FULLMAG_HAS_MFEM_STACK
+    if (!ctx.mesh.geometry_edges.empty()) {
+        error = "Mapped magnetic FEM supports only PG-BB and driven response. fallback=none";
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (ctx.base_plan.fe_order == 2u) {
         error = "P2 magnetization supports PG-BB relaxation and driven frequency response only";
         return FULLMAG_FEM_ERR_UNAVAILABLE;
@@ -464,7 +470,8 @@ int run_backend_step(
                 "numerical_stagnation",
                 1.0,
                 0.0);
-            if (!context_snapshot_stats_mfem(ctx, out_stats, error)) {
+            if (!context_snapshot_stats_mfem(
+                    ctx, out_stats, error, /*accept_converged_demag_guess=*/true)) {
                 set_stage_completion(
                     ctx,
                     FULLMAG_FEM_STAGE_STOP_REASON_BACKEND_ERROR,
@@ -496,6 +503,18 @@ int run_backend_relaxation_step(
 {
 #if FULLMAG_HAS_MFEM_STACK
     error.clear();
+    if (!ctx.mesh.geometry_edges.empty() &&
+        (!ctx.material_fields.Ms_element_field.empty() || !ctx.material_fields.A_element_field.empty())) {
+        std::vector<double> moments;
+        if (!mapped_dg0_magnetic_measures(ctx, moments, error)) {
+            ctx.relaxation.accepted_energy_proof = {};
+            return FULLMAG_FEM_ERR_UNAVAILABLE;
+        }
+    }
+    if (!ctx.mesh.geometry_edges.empty() && algorithm != FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB) {
+        error = "Mapped magnetic FEM requires projected-gradient BB relaxation. fallback=none";
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (ctx.base_plan.fe_order == 2u && algorithm != FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB) {
         error = "P2 magnetization requires projected-gradient BB relaxation";
         return FULLMAG_FEM_ERR_UNAVAILABLE;

@@ -2961,10 +2961,7 @@ where
         return Err(invalid_artifact("Artifact SHA-256 mismatch"));
     }
     file.flush().await.map_err(failure)?;
-    let file = file.into_std().await;
-    super::result_access::publish(&file).map_err(failure)?;
-    let file = tokio::fs::File::from_std(file);
-    file.sync_all().await.map_err(failure)?;
+    file.sync_data().await.map_err(failure)?;
     drop(file);
     pending.persist(target).map_err(|e| failure(e.error))?;
     sync_output_directory(directory).map_err(failure)?;
@@ -3688,7 +3685,66 @@ pub(super) fn read_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec
     Ok(buf)
 }
 
-fn prepare_output_file(
+/// Keep an open handle to the private file until the verified stream commits.
+/// Both the shared runner and the project queue split the writer from the
+/// rename operation. Neither should have to remember a separate ACL step.
+pub(super) struct ResultTransfer(fs::File, PendingResult);
+
+impl ResultTransfer {
+    pub(super) fn into_parts(self) -> (fs::File, PendingResult) {
+        (self.0, self.1)
+    }
+}
+
+pub(super) struct PendingResult(tempfile::NamedTempFile);
+
+impl PendingResult {
+    pub(super) fn persist(self, target: PathBuf) -> Result<fs::File, tempfile::PersistError> {
+        self.persist_with(target, super::result_access::publish)
+    }
+
+    fn persist_with(
+        self,
+        target: PathBuf,
+        admit: impl FnOnce(&fs::File) -> std::io::Result<()>,
+    ) -> Result<fs::File, tempfile::PersistError> {
+        let pending = self.0;
+        // Never follow a replacement path or grant access to a different file.
+        // Leave an unrecognized entry alone, even when the error is dropped.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same_file = pending.as_file().metadata().and_then(|fd| {
+                let entry = fs::symlink_metadata(pending.path())?;
+                if !entry.is_file() || (entry.dev(), entry.ino()) != (fd.dev(), fd.ino()) {
+                    return Err(std::io::Error::other("Result transfer file was replaced"));
+                }
+                Ok(())
+            });
+            if let Err(error) = same_file {
+                let mut pending = pending;
+                pending.disable_cleanup(true);
+                return Err(tempfile::PersistError { error, file: pending });
+            }
+        }
+        let file = pending.as_file();
+        if let Err(error) = admit(file).and_then(|()| file.sync_all()) {
+            return Err(tempfile::PersistError { error, file: pending });
+        }
+        pending.persist(target)
+    }
+}
+
+pub(super) fn prepare_output_file(
+    dest_dir: &Path,
+    file_name: &str,
+) -> std::io::Result<(ResultTransfer, PathBuf)> {
+    let (pending, target) = prepare_transfer_file(dest_dir, file_name)?;
+    let writer = pending.as_file().try_clone()?;
+    Ok((ResultTransfer(writer, PendingResult(pending)), target))
+}
+
+fn prepare_transfer_file(
     dest_dir: &Path,
     file_name: &str,
 ) -> std::io::Result<(tempfile::NamedTempFile, PathBuf)> {
@@ -3749,7 +3805,7 @@ fn persist_atomic(
     contents: &[u8],
     user_result: bool,
 ) -> std::io::Result<()> {
-    let (mut file, target) = prepare_output_file(dest_dir, file_name)?;
+    let (mut file, target) = prepare_transfer_file(dest_dir, file_name)?;
     file.write_all(contents)?;
     if user_result {
         super::result_access::publish(file.as_file())?;
@@ -3876,6 +3932,44 @@ mod tests {
         assert!(!meets_pcss_resource_minimum(9, 24));
         assert!(!meets_pcss_resource_minimum(10, 23));
         assert!(!meets_pcss_resource_minimum(0, 0));
+    }
+
+    #[test]
+    fn result_transfer_keeps_the_old_target_until_access_is_granted() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let target = dir.join("field");
+        fs::write(&target, b"old").unwrap();
+        let (output, path) = prepare_output_file(dir, "field").unwrap();
+        let (mut writer, pending) = output.into_parts();
+        writer.write_all(b"new").unwrap();
+        drop(writer);
+        let err = pending.persist_with(path, |file| {
+            assert_eq!(file.metadata()?.len(), 3);
+            assert_eq!(fs::read(&target)?, b"old");
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }).unwrap_err();
+        assert_eq!(err.error.kind(), std::io::ErrorKind::PermissionDenied);
+        drop(err);
+        assert_eq!(fs::read(target).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_transfer_does_not_publish_a_replaced_temporary_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (output, path) = prepare_output_file(dir, "field").unwrap();
+        let (mut writer, pending) = output.into_parts();
+        writer.write_all(b"real").unwrap();
+        drop(writer);
+        let staging = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        fs::remove_file(&staging).unwrap();
+        fs::write(&staging, b"replacement").unwrap();
+        assert!(pending.persist(path.clone()).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(staging).unwrap(), b"replacement");
     }
 
     #[tokio::test]

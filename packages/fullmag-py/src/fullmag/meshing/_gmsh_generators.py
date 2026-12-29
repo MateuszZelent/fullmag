@@ -68,7 +68,9 @@ from ._gmsh_extraction import (
     _extract_gmsh_connectivity,
     _read_mesh_file,
 )
-from ._gmsh_fields import _apply_mesh_options, _apply_post_mesh_options
+from ._gmsh_fields import MeshOptionsApplicationReport, _apply_mesh_options, _apply_post_mesh_options
+from ._gmsh_adaptive import generate_certified_occ_mesh
+from ._gmsh_quadratic import CAD_SUFFIXES, GeometryOrder, geometry_order_options
 from ._gmsh_selectors import collect_orphan_entity_diagnostics
 from ._gmsh_airbox import _add_airbox_and_fragment, _add_airbox_geo
 from ._gmsh_swept import should_use_swept, generate_swept_mesh, classify_sweepability
@@ -333,6 +335,8 @@ def generate_mesh(
     options: MeshOptions | None = None,
     maximum_element_size: float | None = None,
     object_id: str | None = None,
+    *,
+    geometry_order: GeometryOrder = "linear",
 ) -> MeshData:
     """Generate a tetrahedral mesh for the given geometry.
 
@@ -340,7 +344,8 @@ def generate_mesh(
         geometry: Fullmag geometry descriptor.
         maximum_element_size: Maximum element size (SI metres). ``hmax`` is
                 accepted as a compatibility alias.
-        order: Finite-element order (1 = linear, 2 = quadratic).
+        order: Finite-element field order (1 = linear, 2 = quadratic).
+        geometry_order: Separate CAD interpolation, with opt-in curvature detection.
         air_padding: Scalar padding factor (legacy). Use *airbox* instead.
         airbox: Structured airbox configuration. When given, takes precedence
                 over *air_padding*.
@@ -348,6 +353,7 @@ def generate_mesh(
         object_id: Immutable owner for antenna terminal markers. Geometry-name
                 markers remain the compatibility default for unowned callers.
     """
+    geometry_options = geometry_order_options(geometry_order)
     resolved_hmax = maximum_element_size if maximum_element_size is not None else hmax
     if resolved_hmax is None:
         raise TypeError("generate_mesh() requires maximum_element_size")
@@ -362,6 +368,8 @@ def generate_mesh(
 
     # ── Swept mesh dispatch ──
     if should_use_swept(geometry, opts):
+        if geometry_options:
+            raise ValueError(f"geometry_order={geometry_order!r} requires free tetrahedral OCC meshing")
         n_layers = opts.through_thickness_elements or 6
         distribution = opts.through_thickness_distribution or "fixed"
         element_ratio = opts.through_thickness_element_ratio or 1.0
@@ -383,6 +391,7 @@ def generate_mesh(
     if opts.periodic_pair_ids and isinstance(geometry, (Box, Cylinder)):
         return _generate_csg_mesh(
             geometry, resolved_hmax, order, resolved_airbox, options=opts, object_id=object_id,
+            **geometry_options,
         )
     if isinstance(geometry, Box):
         return generate_box_mesh(
@@ -392,6 +401,7 @@ def generate_mesh(
             airbox=resolved_airbox,
             options=opts,
             geometry_name=geometry.geometry_name,
+            **geometry_options,
         )
     if isinstance(geometry, Cylinder) and geometry.axis == (0.0, 0.0, 1.0):
         return generate_cylinder_mesh(
@@ -402,6 +412,7 @@ def generate_mesh(
             airbox=resolved_airbox,
             options=opts,
             geometry_name=geometry.geometry_name,
+            **geometry_options,
         )
     if isinstance(
         geometry,
@@ -442,13 +453,35 @@ def generate_mesh(
                     scale=inner.scale,
                     options=opts,
                     geometry_name=geometry.geometry_name,
+                    **geometry_options,
                 )
                 ox, oy, oz = offset
                 if ox != 0.0 or oy != 0.0 or oz != 0.0:
                     shift = np.array([ox, oy, oz], dtype=np.float64)
-                    mesh = _dc_replace(mesh, nodes=mesh.nodes + shift)
+                    evidence = mesh.occ_build
+                    mesh = _dc_replace(
+                        mesh, nodes=mesh.nodes + shift,
+                        quadratic_geometry=(
+                            mesh.quadratic_geometry.transformed(shift=shift)
+                            if mesh.quadratic_geometry is not None else None
+                        ),
+                    )
+                    if evidence is not None:
+                        # Both CAD and mesh share this rigid translation. Keep
+                        # the original sampled distances and allow for SI shift.
+                        resolution = evidence.resolution_m
+                        if resolution is not None:
+                            bound = max(abs(float(mesh.nodes.min())), abs(float(mesh.nodes.max())))
+                            resolution = max(resolution, 64 * float(np.finfo(float).eps) * bound)
+                        mesh = mesh.with_occ_build(
+                            evidence.attempt_count, resolution_m=resolution,
+                            curve=evidence.curve, surface=evidence.surface,
+                        )
                 return mesh
-        return _generate_csg_mesh(geometry, hmax=resolved_hmax, order=order, airbox=resolved_airbox, options=opts, object_id=object_id)
+        return _generate_csg_mesh(
+            geometry, hmax=resolved_hmax, order=order, airbox=resolved_airbox,
+            options=opts, object_id=object_id, **geometry_options,
+        )
     if isinstance(geometry, ImportedGeometry):
         return generate_mesh_from_file(
             geometry.source,
@@ -459,8 +492,55 @@ def generate_mesh(
             scale=geometry.scale,
             options=opts,
             geometry_name=geometry.geometry_name,
+            **geometry_options,
         )
     raise TypeError(f"unsupported geometry type: {type(geometry)!r}")
+
+
+def _finish_occ_mesh(
+    gmsh: Any, opts: MeshOptions, sizing: MeshOptionsApplicationReport, *,
+    geometry_order: GeometryOrder, scale_to_m: float | NDArray[np.float64],
+    has_physical_groups: bool, periodic_pair_specs: list[dict[str, object]] | None = None,
+) -> MeshData:
+    """Repeat the entire linear extraction, including optimization and SI scaling."""
+    def generate_linear() -> MeshData:
+        with _GmshProgressLogger(gmsh):
+            gmsh.model.mesh.generate(3)
+        _apply_post_mesh_options(gmsh, opts)
+        quality, per_domain = (
+            _extract_quality_metrics(gmsh, opts) if opts.compute_quality else (None, None)
+        )
+        raw = _extract_mesh_data(
+            gmsh, quality=quality, has_physical_groups=has_physical_groups,
+            per_domain_quality=per_domain, periodic_pair_specs=periodic_pair_specs,
+        )
+        if np.ndim(scale_to_m) != 0:
+            return _scale_mesh_nodes(raw, np.asarray(scale_to_m, dtype=float))
+        scale = 1.0 / scale_to_m
+        return MeshData.from_legacy_tet4(
+            nodes=raw.nodes / scale,
+            vertex_identity=raw.vertex_identity,
+            elements=raw.elements,
+            element_markers=raw.element_markers,
+            boundary_faces=raw.boundary_faces,
+            boundary_markers=raw.boundary_markers,
+            periodic_boundary_pairs=_scale_periodic_boundary_pairs(
+                raw.periodic_boundary_pairs, scale=scale,
+            ),
+            periodic_node_pairs=raw.periodic_node_pairs,
+            quality=raw.quality,
+            per_domain_quality=raw.per_domain_quality,
+        )
+
+    mesh = generate_certified_occ_mesh(
+        gmsh, generate_linear, geometry_order=geometry_order,
+        scale_to_m=scale_to_m, sizing=sizing,
+    )
+    emit_progress(
+        f"Gmsh: mesh ready — {mesh.n_nodes} nodes, {mesh.n_elements} elements, "
+        f"{mesh.n_boundary_faces} boundary faces"
+    )
+    return mesh
 
 
 def generate_box_mesh(
@@ -471,6 +551,8 @@ def generate_box_mesh(
     airbox: AirboxOptions | None = None,
     options: MeshOptions | None = None,
     geometry_name: str | None = None,
+    *,
+    geometry_order: GeometryOrder = "linear",
 ) -> MeshData:
     resolved = airbox or (AirboxOptions(padding_factor=air_padding) if air_padding > 0 else None)
     resolved_scaled = _scale_airbox_options(resolved, 1e6)
@@ -506,7 +588,7 @@ def generate_box_mesh(
             owner_volumes,
         )
         emit_progress("Gmsh: generating 3D tetrahedral mesh")
-        _apply_mesh_options(
+        sizing = _apply_mesh_options(
             gmsh,
             hmax * SCALE,
             order,
@@ -516,23 +598,9 @@ def generate_box_mesh(
             component_volume_tags=component_volume_tags,
             airbox_maximum_element_size=resolved_scaled.maximum_element_size if resolved_scaled is not None and resolved_scaled.maximum_element_size is not None else None,
         )
-        with _GmshProgressLogger(gmsh):
-            gmsh.model.mesh.generate(3)
-        _apply_post_mesh_options(gmsh, opts)
-        quality, _pdq = _extract_quality_metrics(gmsh, opts) if opts.compute_quality else (None, None)
-        mesh = _extract_mesh_data(gmsh, quality=quality, has_physical_groups=has_airbox, per_domain_quality=_pdq)
-        emit_progress(
-            f"Gmsh: mesh ready — {mesh.n_nodes} nodes, {mesh.n_elements} elements, {mesh.n_boundary_faces} boundary faces"
-        )
-        return MeshData.from_legacy_tet4(
-            nodes=mesh.nodes / SCALE,
-            vertex_identity=mesh.vertex_identity,
-            elements=mesh.elements,
-            element_markers=mesh.element_markers,
-            boundary_faces=mesh.boundary_faces,
-            boundary_markers=mesh.boundary_markers,
-            quality=mesh.quality,
-            per_domain_quality=mesh.per_domain_quality,
+        return _finish_occ_mesh(
+            gmsh, opts, sizing, geometry_order=geometry_order, scale_to_m=1.0 / SCALE,
+            has_physical_groups=has_airbox,
         )
     finally:  # pragma: no branch
         gmsh.finalize()
@@ -547,6 +615,8 @@ def generate_cylinder_mesh(
     airbox: AirboxOptions | None = None,
     options: MeshOptions | None = None,
     geometry_name: str | None = None,
+    *,
+    geometry_order: GeometryOrder = "linear",
 ) -> MeshData:
     resolved = airbox or (AirboxOptions(padding_factor=air_padding) if air_padding > 0 else None)
     resolved_scaled = _scale_airbox_options(resolved, 1e6)
@@ -581,7 +651,7 @@ def generate_cylinder_mesh(
             owner_volumes,
         )
         emit_progress("Gmsh: generating 3D tetrahedral mesh")
-        _apply_mesh_options(
+        sizing = _apply_mesh_options(
             gmsh,
             hmax * SCALE,
             order,
@@ -591,23 +661,9 @@ def generate_cylinder_mesh(
             component_volume_tags=component_volume_tags,
             airbox_maximum_element_size=resolved_scaled.maximum_element_size if resolved_scaled is not None and resolved_scaled.maximum_element_size is not None else None,
         )
-        with _GmshProgressLogger(gmsh):
-            gmsh.model.mesh.generate(3)
-        _apply_post_mesh_options(gmsh, opts)
-        quality, _pdq = _extract_quality_metrics(gmsh, opts) if opts.compute_quality else (None, None)
-        mesh = _extract_mesh_data(gmsh, quality=quality, has_physical_groups=has_airbox, per_domain_quality=_pdq)
-        emit_progress(
-            f"Gmsh: mesh ready — {mesh.n_nodes} nodes, {mesh.n_elements} elements, {mesh.n_boundary_faces} boundary faces"
-        )
-        return MeshData.from_legacy_tet4(
-            nodes=mesh.nodes / SCALE,
-            vertex_identity=mesh.vertex_identity,
-            elements=mesh.elements,
-            element_markers=mesh.element_markers,
-            boundary_faces=mesh.boundary_faces,
-            boundary_markers=mesh.boundary_markers,
-            quality=mesh.quality,
-            per_domain_quality=mesh.per_domain_quality,
+        return _finish_occ_mesh(
+            gmsh, opts, sizing, geometry_order=geometry_order, scale_to_m=1.0 / SCALE,
+            has_physical_groups=has_airbox,
         )
     finally:  # pragma: no branch
         gmsh.finalize()
@@ -619,6 +675,8 @@ def generate_difference_mesh(
     order: int = 1,
     options: MeshOptions | None = None,
     geometry_name: str | None = None,
+    *,
+    geometry_order: GeometryOrder = "linear",
 ) -> MeshData:
     """Mesh a CSG Difference via Gmsh OCC boolean cut.
 
@@ -655,7 +713,7 @@ def generate_difference_mesh(
             pair_ids=list(opts.periodic_pair_ids),
         )
         emit_progress("Gmsh: generating 3D tetrahedral mesh")
-        _apply_mesh_options(
+        sizing = _apply_mesh_options(
             gmsh,
             hmax * SCALE,
             order,
@@ -663,34 +721,10 @@ def generate_difference_mesh(
             hscale=SCALE,
             component_volume_tags=component_volume_tags,
         )
-        with _GmshProgressLogger(gmsh):
-            gmsh.model.mesh.generate(3)
-        _apply_post_mesh_options(gmsh, opts)
-        quality, _pdq = _extract_quality_metrics(gmsh, opts) if opts.compute_quality else (None, None)
-        mesh = _extract_mesh_data(
-            gmsh,
-            quality=quality,
-            per_domain_quality=_pdq,
+        return _finish_occ_mesh(
+            gmsh, opts, sizing, geometry_order=geometry_order, scale_to_m=1.0 / SCALE,
+            has_physical_groups=False,
             periodic_pair_specs=periodic_pair_specs,
-        )
-        emit_progress(
-            f"Gmsh: mesh ready — {mesh.n_nodes} nodes, {mesh.n_elements} elements, {mesh.n_boundary_faces} boundary faces"
-        )
-        # Scale nodes back to SI metres
-        return MeshData.from_legacy_tet4(
-            nodes=mesh.nodes / SCALE,
-            vertex_identity=mesh.vertex_identity,
-            elements=mesh.elements,
-            element_markers=mesh.element_markers,
-            boundary_faces=mesh.boundary_faces,
-            boundary_markers=mesh.boundary_markers,
-            periodic_boundary_pairs=_scale_periodic_boundary_pairs(
-                mesh.periodic_boundary_pairs,
-                scale=SCALE,
-            ),
-            periodic_node_pairs=mesh.periodic_node_pairs,
-            quality=quality,
-            per_domain_quality=_pdq,
         )
     finally:  # pragma: no branch
         gmsh.finalize()
@@ -703,6 +737,8 @@ def _generate_csg_mesh(
     airbox: AirboxOptions | None = None,
     options: MeshOptions | None = None,
     object_id: str | None = None,
+    *,
+    geometry_order: GeometryOrder = "linear",
 ) -> MeshData:
     """Mesh any geometry type via the generic OCC pipeline.
 
@@ -783,7 +819,7 @@ def _generate_csg_mesh(
             pair_ids=list(opts.periodic_pair_ids),
         )
         emit_progress("Gmsh: generating 3D tetrahedral mesh")
-        _apply_mesh_options(
+        sizing = _apply_mesh_options(
             gmsh,
             hmax * SCALE,
             order,
@@ -794,34 +830,10 @@ def _generate_csg_mesh(
             component_volume_tags=component_volume_tags,
             component_surface_tags=component_surface_tags,
         )
-        with _GmshProgressLogger(gmsh):
-            gmsh.model.mesh.generate(3)
-        _apply_post_mesh_options(gmsh, opts)
-        quality, _pdq = _extract_quality_metrics(gmsh, opts) if opts.compute_quality else (None, None)
-        mesh = _extract_mesh_data(
-            gmsh,
-            quality=quality,
+        return _finish_occ_mesh(
+            gmsh, opts, sizing, geometry_order=geometry_order, scale_to_m=1.0 / SCALE,
             has_physical_groups=has_airbox or antenna_part_tags is not None,
-            per_domain_quality=_pdq,
             periodic_pair_specs=periodic_pair_specs,
-        )
-        emit_progress(
-            f"Gmsh: mesh ready — {mesh.n_nodes} nodes, {mesh.n_elements} elements, {mesh.n_boundary_faces} boundary faces"
-        )
-        return MeshData.from_legacy_tet4(
-            nodes=mesh.nodes / SCALE,
-            vertex_identity=mesh.vertex_identity,
-            elements=mesh.elements,
-            element_markers=mesh.element_markers,
-            boundary_faces=mesh.boundary_faces,
-            boundary_markers=mesh.boundary_markers,
-            periodic_boundary_pairs=_scale_periodic_boundary_pairs(
-                mesh.periodic_boundary_pairs,
-                scale=SCALE,
-            ),
-            periodic_node_pairs=mesh.periodic_node_pairs,
-            quality=quality,
-            per_domain_quality=_pdq,
         )
     finally:  # pragma: no branch
         gmsh.finalize()
@@ -1083,7 +1095,7 @@ def _add_geometry_to_occ(
         # (see generate_mesh for the Translate-over-ImportedGeometry path).
         source = Path(geometry.source)
         suffix = source.suffix.lower()
-        if suffix not in {".step", ".stp", ".iges", ".igs", ".brep"}:
+        if suffix not in CAD_SUFFIXES:
             raise TypeError(
                 f"ImportedGeometry source '{source.name}' cannot be used inside a CSG "
                 f"boolean operation — only STEP, IGES, and BREP files are supported in "
@@ -1116,7 +1128,9 @@ def generate_mesh_from_file(
     *,
     provisional_interface_markers: set[int] | None = None,
     geometry_name: str | None = None,
+    geometry_order: GeometryOrder = "linear",
 ) -> MeshData:
+    geometry_options = geometry_order_options(geometry_order)
     resolved = airbox or (AirboxOptions(padding_factor=air_padding) if air_padding > 0 else None)
     opts = options or MeshOptions()
     path = Path(source)
@@ -1125,11 +1139,20 @@ def generate_mesh_from_file(
     source_hmax = _source_hmax_from_scale(hmax, scale_xyz)
     if suffix in {".json", ".npz"}:
         emit_progress(f"Loading pre-generated FEM mesh from {path.name}")
-        return _scale_mesh_nodes(MeshData.load(path), scale_xyz)
+        mesh = MeshData.load(path)
+        if geometry_order == "quadratic" and mesh.quadratic_geometry is None:
+            raise ValueError(f"geometry_order='quadratic' requires geometry points in {path.name}")
+        return _scale_mesh_nodes(mesh, scale_xyz)
+    if geometry_order == "quadratic" and suffix not in CAD_SUFFIXES:
+        raise ValueError(
+            f"geometry_order='quadratic' requires OCC CAD or saved quadratic geometry, got {suffix}"
+        )
     if suffix in {".msh", ".vtk", ".vtu", ".xdmf"}:
         emit_progress(f"Loading external mesh file {path.name}")
         return _scale_mesh_nodes(_read_mesh_file(path), scale_xyz)
-    if suffix in {".step", ".stp", ".iges", ".igs"}:
+    if suffix in {".step", ".stp", ".iges", ".igs"} or (
+        geometry_options and suffix == ".brep"
+    ):
         emit_progress(f"Gmsh: meshing CAD file {path.name}")
         return _mesh_cad_file(
             path,
@@ -1139,8 +1162,11 @@ def generate_mesh_from_file(
             scale_xyz=scale_xyz,
             options=opts,
             geometry_name=geometry_name,
+            **geometry_options,
         )
     if suffix == ".stl":
+        if geometry_order == "auto":
+            emit_progress("Gmsh: supplied STL has no CAD curvature, retaining faceted geometry")
         emit_progress(f"Gmsh: meshing STL surface {path.name}")
         return _mesh_stl_surface(
             path,
@@ -1163,6 +1189,8 @@ def _mesh_cad_file(
     scale_xyz: NDArray[np.float64] = np.ones(3),
     options: MeshOptions | None = None,
     geometry_name: str | None = None,
+    *,
+    geometry_order: GeometryOrder = "linear",
 ) -> MeshData:
     opts = _sanitize_volume_mesh_options(
         options or MeshOptions(),
@@ -1196,7 +1224,7 @@ def _mesh_cad_file(
             owner_volumes,
         )
         emit_progress("Gmsh: generating 3D tetrahedral mesh")
-        _apply_mesh_options(
+        sizing = _apply_mesh_options(
             gmsh,
             hmax,
             order,
@@ -1207,18 +1235,10 @@ def _mesh_cad_file(
             ),
             component_volume_tags=component_volume_tags,
         )
-        with _GmshProgressLogger(gmsh):
-            gmsh.model.mesh.generate(3)
-        _apply_post_mesh_options(gmsh, opts)
-        quality, _pdq = _extract_quality_metrics(gmsh, opts) if opts.compute_quality else (None, None)
-        mesh = _scale_mesh_nodes(
-            _extract_mesh_data(gmsh, quality=quality, has_physical_groups=has_airbox, per_domain_quality=_pdq),
-            scale_xyz,
+        return _finish_occ_mesh(
+            gmsh, opts, sizing, geometry_order=geometry_order, scale_to_m=scale_xyz,
+            has_physical_groups=has_airbox,
         )
-        emit_progress(
-            f"Gmsh: mesh ready — {mesh.n_nodes} nodes, {mesh.n_elements} elements, {mesh.n_boundary_faces} boundary faces"
-        )
-        return mesh
     finally:  # pragma: no branch
         gmsh.finalize()
 
@@ -1521,6 +1541,7 @@ def generate_shared_domain_mesh_from_components(
     *,
     hmax: float,
     order: int = 1,
+    geometry_order: GeometryOrder = "linear",
     airbox: AirboxOptions | None = None,
     options: MeshOptions | None = None,
 ) -> SharedDomainMeshResult:
@@ -1531,6 +1552,10 @@ def generate_shared_domain_mesh_from_components(
     volume → geometry_name mapping is established *before* mesh generation,
     giving downstream code a stable identity without bbox/centroid heuristics.
     """
+    if geometry_order_options(geometry_order):
+        if geometry_order == "quadratic":
+            raise ValueError("geometry_order='quadratic' is unavailable for STL components")
+        emit_progress("Gmsh: supplied STL components have no CAD curvature, retaining facets")
     reparametrize_log: list[bool] = []
     try:
         return _generate_shared_domain_mesh_from_components_once(

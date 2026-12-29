@@ -8028,6 +8028,15 @@ pub(crate) fn plan_fdm_frequency_response(
         unreachable!("plan_fdm_frequency_response is only called for StudyIR::FrequencyResponse");
     };
 
+    if solver_policy.as_ref().is_some_and(|policy| {
+        policy.preconditioner_workspace_bytes.is_some()
+            || policy.preconditioner == Some(fullmag_ir::FrequencyResponsePreconditionerIR::BernsteinPoissonFp32)
+    }) {
+        return Err(PlanError {
+            reasons: vec!["The coupled FP32 factorization and its workspace limits require FEM CPU. fallback=none".into()],
+        });
+    }
+
     crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
     if crate::mechanics::problem_uses_green_lagrange(problem) {
         return Err(PlanError {

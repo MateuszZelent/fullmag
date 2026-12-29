@@ -31,6 +31,8 @@ pub mod mechanics;
 pub mod mesh_assets;
 pub mod mesh_hints;
 pub mod mesh_policy;
+mod quadratic_geometry;
+pub use quadratic_geometry::QuadraticGeometryIR;
 pub mod mixed_certificate;
 pub mod mixed_certificate_v2;
 pub mod mixed_certificate_v3;
@@ -968,6 +970,8 @@ impl ProblemIR {
                         projection_policy: None,
                     }),
                     fem: Some(FemHintsIR {
+                        p2_formulation: None,
+                        geometry_order: None,
                         gpu_bb_preconditioner: None,
                         order: 1,
                         hmax: 2e-9,
@@ -1039,6 +1043,55 @@ impl ProblemIR {
             && self.piezoelectric_modules.is_empty()
     }
 
+    pub fn requests_lagrange_consistent(&self) -> bool {
+        self.backend_policy.discretization_hints.as_ref()
+            .and_then(|hints| hints.fem.as_ref())
+            .and_then(|fem| fem.p2_formulation)
+            == Some(FemP2FormulationIR::LagrangeConsistent)
+    }
+
+    fn validate_fem_p2_formulation(&self, errors: &mut Vec<String>) {
+        let hints = self.backend_policy.discretization_hints.as_ref()
+            .and_then(|hints| hints.fem.as_ref());
+        let explicit = hints.is_some_and(|fem| fem.p2_formulation.is_some());
+        let policy = hints.and_then(|fem| fem.demag_solver_policy.as_ref());
+        if policy.is_some_and(|p| p.newton_workspace_bytes.is_some()) && !self.requests_lagrange_consistent() {
+            errors.push("fem.demag_solver_policy.newton_workspace_bytes requires lagrange_consistent".into());
+        }
+        if let Err(message) = FemLinearSolverPolicy::resolve_newton_workspace_bytes(policy) {
+            errors.push(message.into());
+        }
+        if explicit && (self.backend_policy.requested_backend != BackendTarget::Fem
+            || !self.requests_p2_magnetization())
+        {
+            errors.push("fem.p2_formulation requires explicit FEM magnetic order 2".into());
+        }
+        let consistent_method = match &self.study {
+            StudyIR::Relaxation { algorithm, .. } => *algorithm == RelaxationAlgorithmIR::TangentNewton,
+            StudyIR::FrequencyResponse { equilibrium, solver_policy, .. } => {
+                let lagrange = solver_policy.as_ref().and_then(|policy| policy.method)
+                    == Some(FrequencyResponseSolverMethodIR::LagrangeDirectFp32);
+                if lagrange && !matches!(equilibrium, EquilibriumSourceIR::RelaxedInitialState) {
+                    errors.push("lagrange_direct_fp32 requires a typed relaxed_initial_state predecessor".into());
+                }
+                lagrange
+            }
+            _ => false,
+        };
+        // A staged workspace has no active solver before the pipeline expands.
+        // Each resulting stage is validated again and P2 time integration
+        // is independently rejected by the FEM planner.
+        let metadata = &self.problem_meta.runtime_metadata;
+        let carrier = matches!(self.study, StudyIR::TimeEvolution { .. })
+            && matches!(self.problem_meta.entrypoint_kind.as_str(), "flat_workspace" | "flat_sequence")
+            && !metadata.contains_key("active_stage_id")
+            && metadata.get("study_pipeline").and_then(|pipeline| pipeline.get("nodes"))
+                .and_then(|nodes| nodes.as_array()).is_some_and(|nodes| !nodes.is_empty());
+        if self.requests_lagrange_consistent() != consistent_method && !carrier {
+            errors.push("fem.p2_formulation=lagrange_consistent and tangent_newton relaxation or lagrange_direct_fp32 RF must be selected together".into());
+        }
+    }
+
     /// Returns `true` for first-class pure-phonon / elastic-only studies with zero magnets
     /// and at least one `ObjectElasticityModuleIR` attached to non-magnetic solid geometry.
     pub fn is_elastic_only(&self) -> bool {
@@ -1077,6 +1130,7 @@ impl ProblemIR {
         require_qualified_execution: bool,
     ) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        self.validate_fem_p2_formulation(&mut errors);
         if let Some(workflow) = self.problem_meta.runtime_metadata.get("mesh_workflow") {
             cad_selection::validate_workflow(workflow, &mut errors);
         }
@@ -1573,7 +1627,12 @@ impl ProblemIR {
                         }
                     }
                     InitialMagnetizationIR::SampledField { values } => {
-                        if self.requests_p2_magnetization() {
+                        if self.requests_lagrange_consistent() {
+                            errors.push(format!(
+                                "magnet '{}': sampled_field lacks a verified P2 Lagrange basis and formulation",
+                                magnet.name
+                            ));
+                        } else if self.requests_p2_magnetization() {
                             errors.push(format!(
                                 "magnet '{}': sampled_field has no Bernstein coefficient map for P2 magnetization; use a uniform initializer and a mapped study handoff",
                                 magnet.name
@@ -5230,6 +5289,9 @@ match &study {
             );
         }
         if let Some(policy) = solver_policy {
+            if let Err(message) = policy.validate_preconditioner_workspace() {
+                errors.push(message.to_owned());
+            }
             if let Some(rtol) = policy.rtol {
                 if !rtol.is_finite() || rtol <= 0.0 {
                     errors.push(

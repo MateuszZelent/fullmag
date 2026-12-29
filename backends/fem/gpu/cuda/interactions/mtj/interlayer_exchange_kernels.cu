@@ -460,6 +460,7 @@ __global__ void finalize_mtj_variational_energy_kernel(
     bool iec_enabled,
     bool eb_enabled,
     bool ipma_variational_enabled,
+    double *__restrict__ scalar_result_iec_slot,
     double *__restrict__ scalar_result_mtj_slot)
 {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -468,6 +469,9 @@ __global__ void finalize_mtj_variational_energy_kernel(
         const double e_ipma_var = ipma_variational_enabled ? mtj_scalars[2] : 0.0;
         const double e_var = e_iec + e_eb + e_ipma_var;
         mtj_scalars[3] = e_var;
+        if (scalar_result_iec_slot != nullptr) {
+            *scalar_result_iec_slot = e_iec;
+        }
         if (scalar_result_mtj_slot != nullptr) {
             *scalar_result_mtj_slot = e_var;
         }
@@ -1259,6 +1263,7 @@ bool gpu_mtj_reduce_energies(
         ctx.interlayer_exchange.enabled,
         ctx.exchange_bias.enabled,
         ctx.interfacial_anisotropy.enabled && !ctx.interfacial_anisotropy.m_dependent_nonvariational,
+        gpu.reductions.scalar_result != nullptr ? gpu.reductions.scalar_result + kGpuMtjIecEnergySlot : nullptr,
         slot31);
     return cuda_ok(cudaPeekAtLastError(), "launch GPU MTJ finalize variational energy kernel", reason);
 }
@@ -1490,6 +1495,7 @@ bool gpu_mtj_copy_transaction_scalars(
             ctx.exchange_bias.enabled,
             ctx.interfacial_anisotropy.enabled &&
                 !ctx.interfacial_anisotropy.m_dependent_nonvariational,
+            ctx.gpu_state.device.reductions.scalar_result + kGpuMtjIecEnergySlot,
             slot31);
         if (!cuda_ok(
                 cudaPeekAtLastError(),

@@ -103,6 +103,7 @@ mod tests {
     #[test]
     fn clones_share_the_mesh_and_fingerprint_until_written() {
         let original = SharedFemMesh::from(FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "tet".to_string(),
             mesh_id: "tet:1".to_string(),
             nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],

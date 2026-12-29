@@ -883,6 +883,20 @@ fn rkky_fixture(gap: f64, t1: f64, t2: f64, explicit: bool) -> ProblemIR {
     p
 }
 
+#[path = "rkky_ab/terrace_fdm.rs"]
+mod terrace;
+
+#[test]
+fn rkky_c04_3d_cpu_qualification() {
+    rkky_qualify::finite_suite(false, "cpu");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn rkky_c04_3d_cuda_qualification() {
+    rkky_qualify::finite_suite(false, "cuda");
+}
+
 #[test]
 fn rkky_c04_cpu_material_qualification() {
     rkky_qualify::material_suite(rkky_fixture, false, "cpu");
@@ -929,5 +943,24 @@ fn rkky_ab_cuda_numerical_qualification() {
 
 fn rkky_refresh(_: &mut ProblemIR) {}
 
+fn rkky_refine(p: &mut ProblemIR, t: f64, _gap: f64, nz: u32) {
+    let hints = p.backend_policy.discretization_hints.as_mut().unwrap().fdm.as_mut().unwrap();
+    hints.cell[2] = t / f64::from(nz);
+    hints.default_cell = Some(hints.cell);
+    for grid in hints.per_magnet.as_mut().unwrap().values_mut() {
+        grid.cell = hints.cell;
+    }
+}
+
 #[path = "rkky_ab/fdm_physics.rs"]
 mod fdm_physics;
+
+#[cfg(feature = "cuda")]
+#[path = "rkky_ab/dynamics_parity.rs"]
+mod rkky_dynamics_parity;
+
+#[cfg(feature = "cuda")]
+#[test]
+fn rkky_ab_fdm_cpu_cuda_llg_parity() {
+    rkky_dynamics_parity::qualify(rkky_fixture, false);
+}

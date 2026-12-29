@@ -4779,6 +4779,63 @@ study.stages.add_relax(max_steps=10, dt=1e-13)
         let _ = fs::remove_dir_all(&temp);
     }
 
+    #[test]
+    fn fem_geometry_order_patch_has_a_distinct_binding() {
+        use fullmag_ir::FemGeometryOrderIR::{Auto, Quadratic};
+        let mut base = crate::router_v2::tests::sample_scene_document();
+        base.study.requested_backend = "fem".into();
+        let mut target = base.clone();
+        target.study.fem_geometry_order = Some(Auto);
+        let insert = diff::diff_scenes_to_patch_ops(
+            &base, &target, &[], ConstEditStrategy::Protect, false,
+        );
+        assert!(insert.unmapped_diffs.is_empty(), "{:?}", insert.unmapped_diffs);
+        assert!(matches!(insert.ops.as_slice(), [ScenePatchOp::InsertEntity { payload, .. }]
+            if payload["fem_geometry_order"] == "auto"));
+        let schema = &cached_enriched_dsl_schema().unwrap().schema;
+        let script = "import fullmag as fm\nstudy = fm.study('body')\nstudy.fem_geometry_order('auto')\n";
+        let trace = [serde_json::from_value::<fullmag_script_cst::RuntimeCallSite>(json!({
+            "scope": "base", "field_path": "fem_geometry_order",
+            "f_lineno": 3, "callee_name": "fem_geometry_order", "evaluated_value": "auto"
+        })).unwrap()];
+        let bindings = join_provenance_for_file(script, None, schema, &trace);
+        base = target.clone();
+        target.study.fem_geometry_order = Some(Quadratic);
+        let update = diff::diff_scenes_to_patch_ops(
+            &base, &target, &bindings, ConstEditStrategy::Protect, false,
+        );
+        assert!(update.unmapped_diffs.is_empty(), "{:?}", update.unmapped_diffs);
+        assert!(matches!(update.ops.as_slice(), [ScenePatchOp::UpdateValue { value, .. }]
+            if value == "quadratic"));
+    }
+
+    #[test]
+    fn p2_formulation_patch_cannot_overwrite_the_mesh_or_field_order() {
+        use fullmag_ir::FemP2FormulationIR::{BernsteinLumped, LagrangeConsistent};
+        let mut base = crate::router_v2::tests::sample_scene_document();
+        base.study.requested_backend = "fem".into();
+        base.study.fem_magnetization_order = Some(2);
+        let mut target = base.clone();
+        target.study.fem_p2_formulation = Some(LagrangeConsistent);
+        let insert = diff::diff_scenes_to_patch_ops(&base, &target, &[], ConstEditStrategy::Protect, false);
+        assert!(insert.unmapped_diffs.is_empty(), "{:?}", insert.unmapped_diffs);
+        assert!(matches!(insert.ops.as_slice(), [ScenePatchOp::InsertEntity { payload, .. }]
+            if payload["fem_p2_formulation"] == "lagrange_consistent"));
+        let schema = &cached_enriched_dsl_schema().unwrap().schema;
+        let script = "import fullmag as fm\nstudy = fm.study('body')\nstudy.fem_magnetization_order(2)\nstudy.fem_p2_formulation('lagrange_consistent')\n";
+        let trace = [serde_json::from_value::<fullmag_script_cst::RuntimeCallSite>(json!({
+            "scope": "base", "field_path": "fem_p2_formulation",
+            "f_lineno": 4, "callee_name": "fem_p2_formulation", "evaluated_value": "lagrange_consistent"
+        })).unwrap()];
+        let bindings = join_provenance_for_file(script, None, schema, &trace);
+        base = target.clone();
+        target.study.fem_p2_formulation = Some(BernsteinLumped);
+        let update = diff::diff_scenes_to_patch_ops(&base, &target, &bindings, ConstEditStrategy::Protect, false);
+        assert!(update.unmapped_diffs.is_empty(), "{:?}", update.unmapped_diffs);
+        assert!(matches!(update.ops.as_slice(), [ScenePatchOp::UpdateValue { field_path, value, .. }]
+            if field_path.ends_with("fem_p2_formulation") && value == "bernstein_lumped"));
+    }
+
     fn fem_order_plan(
         before: Option<u8>,
         after: Option<u8>,

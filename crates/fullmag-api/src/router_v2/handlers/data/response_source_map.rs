@@ -14,6 +14,15 @@ pub(crate) struct ResponseSourceMeshIdentity {
     pub p2_map_sha256: Option<String>,
 }
 
+const BERNSTEIN_P2: &str = "bernstein_p2_vertices_then_mfem_edges";
+const LAGRANGE_P2: &str = "lagrange_p2_vertices_then_mfem_edges";
+
+impl ResponseSourceMeshIdentity {
+    fn is_p2(&self) -> bool {
+        matches!(self.indexing.as_str(), BERNSTEIN_P2 | LAGRANGE_P2)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ResponseInputEnvelope {
     pub schema_version: String,
@@ -47,7 +56,7 @@ pub(crate) fn validate_source_map(
         |reason: &str| ApiError::conflict(format!("response_field_source_map_invalid: {reason}"));
     let descriptor = &envelope.descriptor;
     let source = &envelope.source_mesh_identity;
-    let p2 = source.indexing == "bernstein_p2_vertices_then_mfem_edges";
+    let p2 = source.is_p2();
     let valid_indexing = if p2 {
         source.node_count < descriptor.full_node_count
             && source.p2_map_sha256.as_deref().is_some_and(|sha|
@@ -59,15 +68,16 @@ pub(crate) fn validate_source_map(
             && source.node_count == descriptor.full_node_count
             && source.p2_map_sha256.is_none()
     };
-    // FD18 can publish a verified RelaxedInitialState for P1. Only a
-    // provided equilibrium is admitted for P2. Older unverified inputs
-    // may lack both redundant manifest fields.
+    // Lagrange requires the verified Newton state. Legacy Bernstein uses
+    // Provided. Older unverified inputs may lack both manifest fields.
     let verified = envelope.equilibrium_verified;
+    if p2 && verified != (source.indexing == LAGRANGE_P2) {
+        return Err(invalid("equilibrium proof differs from the P2 formulation"));
+    }
     if verified || manifest.get("equilibrium_verified").is_some()
         || manifest.get("input_provenance").is_some()
     {
-        if (p2 && verified)
-            || manifest.get("equilibrium_verified").and_then(serde_json::Value::as_bool) != Some(verified)
+        if manifest.get("equilibrium_verified").and_then(serde_json::Value::as_bool) != Some(verified)
             || manifest.pointer("/input_provenance/equilibrium_verified").and_then(serde_json::Value::as_bool)
                 != Some(verified)
             || manifest.pointer("/input_provenance/equilibrium_sha256").and_then(serde_json::Value::as_str)
@@ -285,7 +295,11 @@ mod tests {
             }
         });
         assert!(checked_with_manifest(&e, &p, Some(&bytes), &manifest).is_err());
+        e.source_mesh_identity.indexing = LAGRANGE_P2.into();
+        assert_eq!(checked_with_manifest(&e, &p, Some(&bytes), &manifest).unwrap(), vec![3]);
         e.equilibrium_verified = false;
+        assert!(checked(&e, &p, Some(&bytes)).is_err());
+        e.source_mesh_identity.indexing = BERNSTEIN_P2.into();
         bytes[8] ^= 1;
         assert!(checked(&e, &p, Some(&bytes)).is_err());
     }
@@ -325,13 +339,19 @@ mod tests {
 /// Accepted v3 fields require immutable, explicit sample identity. Legacy
 /// artifacts keep their historical reader; a damaged new closure cannot fall
 /// through to count-only inference.
+pub(crate) struct ResponseTraceMap {
+    pub indices: Vec<u32>,
+    pub map_sha256: Option<String>,
+}
+
 pub(crate) fn resolve_source_map(
     source_mesh: Option<(&fullmag_runner::FemMeshPayload, &str)>,
     artifact_dir: &std::path::Path,
     point_path: &str,
     generation: Option<&fullmag_runner::artifact_generation::GenerationCapture>,
     point_count: usize,
-) -> Result<Option<Vec<u32>>, ApiError> {
+    display_xyz: Option<&mut Vec<f64>>,
+) -> Result<Option<ResponseTraceMap>, ApiError> {
     use crate::router_v2::handlers::analysis::results::{
         read_frequency_domain_field_payload_in_generation,
         read_result_artifact_snapshot_in_generation,
@@ -401,7 +421,7 @@ pub(crate) fn resolve_source_map(
         .native_node_count
         .checked_mul(8)
         .ok_or_else(|| ApiError::conflict("response_field_source_map_size_overflow"))?;
-    let capacity = if envelope.source_mesh_identity.indexing == "bernstein_p2_vertices_then_mfem_edges" {
+    let capacity = if envelope.source_mesh_identity.is_p2() {
         mesh.nodes.len().saturating_add(mesh.cell_count().saturating_mul(6))
     } else {
         mesh.nodes.len()
@@ -462,7 +482,7 @@ pub(crate) fn resolve_source_map(
     let binding: ResponsePointBinding = serde_json::from_value(point).map_err(|e| {
         ApiError::conflict(format!("response_field_source_point_binding_invalid: {e}"))
     })?;
-    validate_source_map(
+    let indices = validate_source_map(
         &envelope,
         &manifest,
         topology,
@@ -471,6 +491,40 @@ pub(crate) fn resolve_source_map(
         &binding,
         raw_map.as_deref(),
         point_count,
-    )
-    .map(Some)
+    )?;
+    // The linear viewport uses the verified vertex prefix for Lagrange.
+    // Bernstein midpoint reconstruction would corrupt nodal edge values.
+    if envelope.source_mesh_identity.indexing == LAGRANGE_P2 {
+        return Ok(Some(ResponseTraceMap { indices, map_sha256: None }));
+    }
+    // Only the immutable P2 input attests to the edge order. Neither a
+    // quadratic geometry nor the number of samples implies a P2 field.
+    let (Some(values), Some(hash), Some(geometry)) = (
+        display_xyz.filter(|_| cfg!(feature = "fem-native")),
+        envelope.source_mesh_identity.p2_map_sha256.as_deref(),
+        mesh.quadratic_geometry.as_ref(),
+    ) else {
+        return Ok(Some(ResponseTraceMap { indices, map_sha256: None }));
+    };
+    if point_count.checked_mul(6) != Some(values.len()) {
+        return Err(ApiError::conflict("response_field_p2_requires_complex_xyz"));
+    }
+    let space = super::bernstein_trace::verified_space(
+        &crate::router_v2::handlers::meshing::mesh::periodic_mesh_ir(mesh),
+        hash,
+        envelope.descriptor.full_node_count,
+    )?;
+    // validate_source_map has verified every descriptor entry against
+    // the binary member, including entries outside the vertex prefix.
+    let trace = super::bernstein_trace::sample_trace::<6>(
+        &space,
+        &geometry.edges,
+        envelope.descriptor.magnetic_node_indices.iter().map(|&id| id as usize),
+        |row| std::array::from_fn(|k| values[6 * row + k]),
+    )?;
+    *values = trace.values;
+    Ok(Some(ResponseTraceMap {
+        indices: trace.indices,
+        map_sha256: Some(trace.map_sha256),
+    }))
 }

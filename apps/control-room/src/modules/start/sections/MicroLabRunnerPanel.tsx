@@ -93,6 +93,8 @@ function explainReadiness(reason: string): string {
       return "The PCSS image check is still in progress. Check availability again in a few minutes.";
     case "RUNNER_IMAGE_UNQUALIFIED_OR_UNAVAILABLE":
       return "No verified Fullmag runner image is available for this partition. Choose another partition or ask a MicroLab administrator to verify the image.";
+    case "RUNNER_SUBMISSION_UNKNOWN":
+      return "Slurm has not confirmed the previous submission. Check its status before reserving again.";
     case "RUNNER_PROFILE_IN_USE":
       return "A runner already exists for this account, project selection and hardware profile.";
     case "RUNNER_DISABLED":
@@ -167,6 +169,8 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
     runners.readiness?.project_id === preferences.project &&
     runners.readiness.partition === selectedPartition,
   );
+  const sameProfile = runners.items.some(item => isRunnerActive(item) &&
+    item.project_id === preferences.project && (item.configuration.partition === "proxima") === (selectedPartition === "proxima"));
   const existingRunner = runners.readiness?.existing_runner_id
     ? runners.items.find(item => item.runner_id === runners.readiness?.existing_runner_id)
     : undefined;
@@ -446,7 +450,7 @@ export function MicroLabRunnerPanel({ accountId, catalog, runners }: Props) {
                   </Button>
                   <Button disabled={runners.submitting || Boolean(runners.pendingReservation) || Boolean(validation) || !readinessFresh || !runners.readiness?.can_reserve || !readyImage || Boolean(runners.readiness.existing_runner_id)} type="submit" variant="primary">
                     {runners.submitting ? <LoaderCircle aria-hidden="true" className="fm-runner-spin" size={14} /> : <Server aria-hidden="true" size={14} />}
-                    Reserve runner
+                    {sameProfile && runners.readiness?.can_reserve ? "Reserve another runner" : "Reserve runner"}
                   </Button>
                 </div>
               </fieldset>

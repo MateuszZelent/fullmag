@@ -310,6 +310,9 @@ def _infer_pipeline_stage_kind(stage_draft: dict[str, object]) -> str:
         "table_autosave",
         "autosave",
         "fft_response",
+        "iv_sweep",
+        "bias_current_sweep",
+        "rf_frequency_sweep",
     }:
         return kind
     entrypoint = str(stage_draft.get("entrypoint_kind") or "").strip().lower()
@@ -905,6 +908,11 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
                 if study.solver_policy is not None
                 and study.solver_policy.preconditioner is not None
                 else ""
+            ),
+            **(
+                {"frequency_solver_preconditioner_workspace_bytes": study.solver_policy.preconditioner_workspace_bytes}
+                if study.solver_policy is not None and study.solver_policy.preconditioner_workspace_bytes is not None
+                else {}
             ),
             "frequency_solver_rtol": _text_number(
                 study.solver_policy.rtol if study.solver_policy is not None else None

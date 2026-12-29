@@ -18,7 +18,7 @@ import time
 
 from run_mtj_qualification import (
     CONTAINER_BUILD_RECEIPT, CONTAINER_NATIVE_LIB_DIR, CONTAINER_REPO_ROOT,
-    _docker_exec, _container_sha256, _parse_rust_test_summary, capture_source_identity,
+    _docker_exec, _container_sha256, ANSI_ESCAPE_RE, CARGO_SUMMARY_RE, capture_source_identity,
 )
 
 INTEGRATION = {
@@ -42,7 +42,19 @@ TARGETS = ("mtj_m1_1_saf_b1", "mtj_m2_1_b1_fem_saf")
 NATIVE = ("rkky_ab_cpu_numerical_qualification", "rkky_ab_cuda_numerical_qualification",
           "rkky_c_cpu_table_qualification", "rkky_c_cuda_table_qualification",
           "rkky_c03_cpu_map_qualification", "rkky_c03_cuda_map_qualification",
-          "rkky_c04_cpu_material_qualification", "rkky_c04_cuda_material_qualification")
+          "rkky_c04_cpu_material_qualification", "rkky_c04_cuda_material_qualification",
+          "rkky_c04_3d_cpu_qualification", "rkky_c04_3d_cuda_qualification")
+
+
+def single_target_summary(output: str) -> tuple[int, int, int]:
+    """One --lib target or one --exact test. A forked child is part of its parent."""
+    clean = ANSI_ESCAPE_RE.sub("", output)
+    summaries = CARGO_SUMMARY_RE.findall(clean)
+    if not summaries or re.search(r"test result:\s+FAILED", clean):
+        raise RuntimeError(f"missing or failed Rust harness summary: {clean[-800:]}")
+    if any(int(failed) or int(ignored) for _, failed, ignored in summaries):
+        raise RuntimeError("failed or ignored test in nested harness")
+    return tuple(map(int, summaries[-1]))
 
 
 def checked(*args: str) -> str:
@@ -106,11 +118,15 @@ def main() -> int:
     if args.source != "snapshot":
         if package_source["git_status_porcelain_v1"]:
             raise RuntimeError("a clean qualification requires a clean native package")
-        # Rust targets below are compiled at the requested revision. Reuse an
-        # older native package only when the FDM and FEM sources are identical.
-        checked("git", "diff", "--exit-code", "--quiet", package_sha, "HEAD", "--", "backends", "native/include")
+        if package_sha != source["git_sha"]:
+            raise RuntimeError("rebuild the native package at the clean qualification revision")
     c04 = root / "docs/validation/rkky/c04"
+    finite = c04.parent / "c04_3d"
     receipt = {
+        "c04_3d_protocol_sha256": hashlib.sha256((finite / "protocol.json").read_bytes()).hexdigest(),
+        "c04_inputs_sha256": {name: hashlib.sha256((c04 / name).read_bytes()).hexdigest()
+                              for name in ("protocol.json", "../ru-py-2007.json", "co_bloemen.csv",
+                                           "co_ru_fig3.csv", "fig1a_easy_axis.csv", "fig2b_vna_fmr.csv")},
         "c04_training_sha256": hashlib.sha256((c04 / "training.json").read_bytes()).hexdigest(),
         "schema": "fullmag.rkky.development.v1", "suite": args.suite,
         "source": identity, "project": project, "backend_image": inspect["Image"], "case": args.case,
@@ -145,7 +161,9 @@ def main() -> int:
         started = time.monotonic()
         print(f"RUN {label}", flush=True)
         output = invoke(cmd, test=True)
-        passed, failed, ignored = _parse_rust_test_summary(output)
+        passed, failed, ignored = single_target_summary(output)
+        if "--exact" in cmd and passed != 1:
+            raise RuntimeError(f"{label} expected exactly one outer test, got {passed}")
         if passed == 0 or failed or ignored or re.search(r"\bskipping\b", output, re.I):
             raise RuntimeError(f"{label} failed, skipped or did not run\n{output[-1400:]}")
         elapsed = round(time.monotonic() - started, 3)
@@ -157,6 +175,44 @@ def main() -> int:
             print(line, flush=True)
         receipt["tests"].append({"name": label, "passed": passed, "elapsed_s": elapsed,
                                  "observations": observations})
+
+    def cli_matrix(script: str, prefix: str, expected: int) -> None:
+        started = time.monotonic()
+        label = "cli/" + script
+        print(f"RUN {label}", flush=True)
+        output = invoke(["python3", "-B", f"docs/validation/rkky/{script}.py"], test=True)
+        records, = [json.loads(s.removeprefix(prefix)) for s in output.splitlines()
+                    if s.startswith(prefix)]
+        if len(records) != expected:
+            raise RuntimeError(f"incomplete public CLI IEC matrix in {script}")
+        receipt["tests"].append({
+            "name": label, "passed": 1, "observations": records,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "binary_sha256": _container_sha256(service, "/opt/fullmag/package/bin/fullmag-bin"),
+        })
+        print(f"PASS {label}: {len(records)} measurements", flush=True)
+
+    def native_newell_test() -> None:
+        test = "newell_anisotropic_contract"
+        started = time.monotonic()
+        print(f"RUN native/{test}", flush=True)
+        binary = env["CARGO_TARGET_DIR"] + "/" + test
+        capability = checked("docker", "exec", service, "nvidia-smi", "--id=0",
+                             "--query-gpu=compute_cap", "--format=csv,noheader")
+        if not re.fullmatch(r"[1-9][0-9]*\.[0-9]", capability):
+            raise RuntimeError(f"unknown CUDA compute capability {capability}")
+        arch = "sm_" + capability.replace(".", "")
+        invoke(["nvcc", "-std=c++17", "-arch=" + arch, f"backends/fdm/tests/{test}.cu", "-o", binary])
+        line = invoke([binary], test=True).strip()
+        if line != "Newell CUDA FP64+FP32: 24 components passed":
+            raise RuntimeError(f"unverified {test}: {line[-800:]}")
+        receipt["tests"].append({
+            "name": "native/" + test, "passed": 1, "arch": arch,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "binary_sha256": _container_sha256(service, binary),
+            "observations": [line],
+        })
+        print("PASS native/" + test, flush=True)
 
     def native_fem_tests() -> None:
         # Compile just the upstream tests against the managed package under
@@ -194,6 +250,8 @@ def main() -> int:
     report = output_dir / f"{args.suite}-{time.time_ns()}.json"
     try:
         if args.suite in ("all", "plan"):
+            execute("Newell cubature", cargo + ["-p", "fullmag-fdm-demag",
+                                               "--test", "shifted_newell_oracle"])
             execute("mtj planner", cargo + ["-p", "fullmag-plan", "--lib", "mtj::"])
             execute("legacy rkky", cargo + ["-p", "fullmag-plan", "--lib", "rkky_unsupported"])
             execute("NM/FM transport marker", cargo + [
@@ -202,6 +260,11 @@ def main() -> int:
             ])
             execute("IEC scene", cargo + ["-p", "fullmag-authoring", "--lib", "rkky_iec_"])
             execute("energy gradient", cargo + ["-p", "fullmag-engine", "--lib", "mtj_multilayer_energy_gradient"])
+            execute("IEC field scale", cargo + ["-p", "fullmag-plan", "--lib",
+                    "constant_interlayer_field_scale_matches_table_with_biquadratic_exchange"])
+            runner = cargo + ["-p", "fullmag-runner", "--lib", "--features", "cuda,fem-gpu"]
+            execute("IEC density", runner + ["iec_density"])
+            execute("IEC native guard", runner + ["native_mechanical_multilayer_rejects_unwired_interfaces"])
         if args.suite != "plan":
             print("Preparing native FDM and FEM tests with required CUDA", flush=True)
             targets = () if args.suite == "integration" else TARGETS
@@ -234,7 +297,10 @@ def main() -> int:
                         continue
                     execute(target + "/" + name, [binary, name, "--exact", "--nocapture"])
         if not args.case and args.suite in ("all", "regression"):
+            native_newell_test()
             native_fem_tests()
+            cli_matrix("check_cli_c03", "PARITY_C03 ", 22)
+            cli_matrix("check_cli_box", "PARITY_BOX ", 8)
         if not receipt["tests"]:
             raise RuntimeError("no tests selected")
         if capture_source_identity(root)["source_snapshot_id"] != identity["source_snapshot_id"]:
@@ -247,6 +313,9 @@ def main() -> int:
         if receipt["passed"] and args.suite == "all" and args.source != "snapshot":
             subprocess.run([sys.executable, "-B", str(c04 / "assess.py"), str(report),
                             "--out", str(report.with_suffix(".c04"))], check=True)
+            subprocess.run([sys.executable, "-B", str(finite / "assess_3d.py"), str(report),
+                            "--out", str(report.with_suffix(".c04_3d")),
+                            "--require-quantitative"], check=True)
 
 
 if __name__ == "__main__":

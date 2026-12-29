@@ -1994,7 +1994,7 @@ QuantityTensorDescriptor = TypedDict(
     total=False,
 )
 
-RelaxationAlgorithm = Literal['llg_overdamped', 'projected_gradient_bb', 'nonlinear_cg', 'tangent_plane_implicit']
+RelaxationAlgorithm = Literal['llg_overdamped', 'projected_gradient_bb', 'nonlinear_cg', 'tangent_plane_implicit', 'tangent_newton']
 
 RequestedThreadsSchema = Union['ThreadAutoSchema', 'PositiveThreadCountSchema']
 

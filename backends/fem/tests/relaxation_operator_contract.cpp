@@ -3,6 +3,10 @@
 #include "src/relaxation_numerics.hpp"
 #include "src/relaxation_operator_units.hpp"
 #include "context.hpp"
+#include "core/fem_field_buffers.hpp"
+#include "core/fem_mesh.hpp"
+#include "cpu/mfem/interactions/zeeman.hpp"
+#include "cpu/mfem/relaxation/projected_gradient_bb.hpp"
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
 #include "cpu/mfem/relaxation/tangent_plane_implicit.hpp"
 #include "cpu/mfem/runtime/mfem_context.hpp"
@@ -263,6 +267,145 @@ void populate_tet4_cube_context(
         ctx.zeeman.h_ext_xyz[base + 2u] = ctx.zeeman.external_field_am[2];
     }
     ctx.state.m_xyz = m_xyz;
+}
+
+void curved_exchange_zeeman_step_and_projection()
+{
+    constexpr double h = 20.e-9, cell_volume = .2*h*h*h;
+    constexpr double mu0 = 4.e-7 * 3.14159265358979323846;
+    constexpr double ms = 8.e5;
+    for (unsigned order : {1u, 2u}) {
+        fullmag::fem::Context ctx;
+        ctx.base_plan.fe_order = order;
+        ctx.mfem_device.device_string_override = "cpu";
+        ctx.material_fields.material.saturation_magnetisation = ms;
+        ctx.material_fields.material.exchange_stiffness = 1.3e-11;
+        ctx.material_fields.material.damping = .5;
+        ctx.material_fields.material.gyromagnetic_ratio = 2.211e5;
+        ctx.exchange.enabled = true;
+        ctx.exchange.mfem.use_consistent_mass = false;
+        ctx.zeeman.has_external_field = true;
+        ctx.zeeman.external_field_am = {2.e4, 8.e4, 0.};
+        auto &mesh = ctx.mesh;
+        mesh.n_nodes = 4;
+        mesh.n_elements = 1;
+        mesh.nodes_xyz = {0,0,0, h,0,0, 0,h,0, 0,0,h};
+        mesh.cell_types = {FULLMAG_FEM_CELL_TET4};
+        mesh.cell_offsets = {0,4};
+        mesh.cell_nodes = {0,1,2,3};
+        mesh.cell_markers = {7};
+        mesh.geometry_edges = {0,1, 0,2, 0,3, 1,2, 1,3, 2,3};
+        mesh.geometry_points_m = {
+            .5*h,0,0, 0,.5*h,0, 0,0,.5*h, .7*h,.5*h,0, .5*h,0,.5*h, 0,.5*h,.5*h};
+        std::string error;
+        check_result(fullmag::fem::validate_quadratic_geometry(mesh, error), error,
+                     "curved step fixture geometry");
+        fullmag::fem::initialize_magnetic_masks(ctx);
+        fullmag::fem::PreparedMfemMagnetization prepared;
+        if (order == 2) {
+            check_result(fullmag::fem::prepare_quadratic_magnetization(ctx, prepared, error),
+                         error, "curved step P2 controls");
+        } else {
+            check_result(fullmag::fem::compute_node_volumes(ctx, &error), error,
+                         "curved step startup volumes");
+        }
+        const unsigned n = order == 2 ? 10 : 4;
+        check(mesh.magnetization_dof_count() == n, "curved step control count");
+        ctx.state.m_xyz.assign(3*n, 0.);
+        for (unsigned i = 0; i < n; ++i) ctx.state.m_xyz[3*i] = 1.;
+        // Nonuniform state requires both the exchange and applied-field terms.
+        ctx.state.m_xyz[0] = std::cos(.1);
+        ctx.state.m_xyz[1] = std::sin(.1);
+        fullmag::fem::initialize_uniform_zeeman_field(ctx);
+        fullmag::fem::initialize_context_field_buffers(ctx);
+        check_result(fullmag::fem::context_initialize_mfem(
+            ctx, error, order == 2 ? &prepared : nullptr), error, "curved step MFEM setup");
+        const auto &v = ctx.integration_weights.mfem_lumped_mass;
+        check(v.size() == n && mesh.node_volumes == v, "same curved weights in every field");
+        fullmag_fem_step_stats initial{}, accepted{};
+        check_result(fullmag::fem::context_snapshot_stats_mfem(ctx, initial, error),
+                     error, "curved initial field");
+        const double v0 = (1. + .8/(order+4.))*h*h*h/(6.*n);
+        const double expected = -mu0*ms*(2.e4*cell_volume +
+            v0*(2.e4*(std::cos(.1)-1.) + 8.e4*std::sin(.1)));
+        check(std::abs(initial.external_energy_joules/expected - 1.) < 2.e-12 &&
+              initial.exchange_energy_joules > 0., "actual exchange and mapped Zeeman energy");
+        ctx.relaxation.step_size = 1.e-8;
+        check_result(fullmag::fem::run_projected_gradient_bb_step(ctx, accepted, error) ==
+                     FULLMAG_FEM_OK, error, "curved exchange/Zeeman PG-BB step");
+        const auto &proof = ctx.relaxation.accepted_energy_proof;
+        check(accepted.step == 1 && accepted.total_energy_joules < initial.total_energy_joules &&
+              proof.available && proof.delta_upper_j <= proof.armijo_rhs_j && proof.armijo_rhs_j < 0.,
+              "mapped PG-BB requires strict Armijo descent");
+        for (unsigned i = 0; i < n; ++i) {
+            const double *m = ctx.state.m_xyz.data() + 3*i;
+            check(std::abs(std::hypot(m[0],m[1],m[2])-1.) < 1.e-12,
+                  "accepted controls are unit vectors");
+        }
+
+        // Test the local projection without changing stage admission rules.
+        ctx.zeeman.regional_drives.emplace_back();
+        auto &drive = ctx.zeeman.regional_drives.back();
+        drive.target_kind = FULLMAG_FEM_FIELD_TARGET_ELEMENT_MARKERS;
+        drive.target_element_markers = {7};
+        drive.amplitude_b_t = mu0;
+        drive.direction = {1., 0., 0.};
+        check_result(fullmag::fem::project_regional_field_drive_bases(ctx, error),
+                     error, "mapped full marker");
+        for (unsigned i = 0; i < n; ++i) {
+            check(std::abs(drive.basis_h_xyz[3*i] - 1.) < 1.e-12,
+                  "uniform marker covers vertex and edge controls");
+        }
+        drive.spatial_profile_kind = FULLMAG_FEM_SPATIAL_PROFILE_GEOMETRY_MASK;
+        fullmag_fem_geometry_mask_node box{};
+        box.kind = FULLMAG_FEM_GEOMETRY_BOX;
+        box.center_m[1] = .25*h;
+        box.size_m[0] = box.size_m[2] = 4*h;
+        box.size_m[1] = .5*h;
+        drive.geometry_nodes = {box};
+        check_result(fullmag::fem::project_regional_field_drive_bases(ctx, error),
+                     error, "mapped clipped marker");
+        double integral = 0.;
+        for (unsigned i = 0; i < n; ++i) integral += v[i] * drive.basis_h_xyz[3*i];
+        check(std::abs(integral/(h*h*h) - 27./160.) < 1.e-12, "curved clipped volume");
+
+        // N=5 and N=7 both miss this tip at the root. Rejecting only
+        // all-zero samples would incorrectly accept the full volume.
+        constexpr double d = 1./32.;
+        auto tip = box;
+        tip.center_m[1] = (1.-.5*d)*h;
+        tip.size_m[1] = d*h;
+        box.center_m[1] = 0.;
+        box.size_m[1] = 4.*h;
+        fullmag_fem_geometry_mask_node cut{};
+        cut.kind = FULLMAG_FEM_GEOMETRY_DIFFERENCE;
+        cut.child_a = 0;
+        cut.child_b = 1;
+        drive.geometry_nodes = {box, tip, cut};
+        drive.geometry_root_index = 2;
+        check_result(fullmag::fem::project_regional_field_drive_bases(ctx, error),
+                     error, "mapped excluded tip");
+        integral = 0.;
+        for (unsigned i = 0; i < n; ++i) integral += v[i] * drive.basis_h_xyz[3*i];
+        const double tip_volume = (.3-.1*d)*d*d*d;
+        check(std::abs(integral/(h*h*h) - (.2-tip_volume)) < 1.e-12,
+              "a thin excluded region reduces the projected field");
+
+        drive.spatial_profile_kind = FULLMAG_FEM_SPATIAL_PROFILE_SINC;
+        drive.sinc_axis = {1.,0.,0.};
+        drive.sinc_period_m = h;
+        check_result(fullmag::fem::project_regional_field_drive_bases(ctx, error),
+                     error, "mapped sinc");
+        integral = 0.;
+        for (unsigned i = 0; i < n; ++i) integral += v[i] * drive.basis_h_xyz[3*i];
+        check(std::abs(integral/(h*h*h) - 0.16486567861973185483) < 1.e-10, "physical sinc moment");
+
+        drive.spatial_profile_kind = FULLMAG_FEM_SPATIAL_PROFILE_PREPROJECTED_NODAL;
+        drive.preprojected_h_xyz.assign(3*n-1, 0.);
+        check(!fullmag::fem::project_regional_field_drive_bases(ctx, error),
+              "a truncated preprojection is never accepted");
+        fullmag::fem::context_destroy_mfem(ctx);
+    }
 }
 
 void lumped_preconditioner_uses_the_energy_metric_on_the_right()
@@ -562,6 +705,7 @@ int main()
 {
     exchange_hessian_uses_si_field_scale();
     local_field_curvature_uses_heterogeneous_ms_weight();
+    curved_exchange_zeeman_step_and_projection();
     lumped_preconditioner_uses_the_energy_metric_on_the_right();
     cached_exchange_mass_updates_in_place_and_hypre_identity_safe();
     tangent_plane_implicit_warm_starts_from_previous_direction();

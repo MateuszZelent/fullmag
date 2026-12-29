@@ -5266,6 +5266,64 @@ async fn from_script_embeds_script_provenance_and_survives_open_and_authoring() 
 }
 
 #[tokio::test]
+async fn consistent_p2_project_retains_the_basis_in_saved_scene_and_editable_python() {
+    let source = r#"import fullmag as fm
+study = fm.study("consistent-p2")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.fem_magnetization_order(2)
+study.fem_p2_formulation("lagrange_consistent")
+study.universe(mode="manual", size=(90e-9, 90e-9, 50e-9))
+study.universe.mesh(maximum_element_size=30e-9)
+body = study.geometry(fm.Box(30e-9, 30e-9, 10e-9), name="Ni")
+body.Ms = 490e3
+body.Aex = 9e-12
+body.alpha = 0.02
+body.m = fm.texture.uniform(1, 0, 0)
+body.mesh(maximum_element_size=5e-9, order=1)
+study.exchange()
+study.b_ext(0.1, 0, 0)
+study.demag(realization="poisson_dirichlet")
+study.stages.add_relax(stage_id="relax", algorithm="tangent_newton", tolA=0.001, max_steps=10)
+study.stages.add_frequency_response(
+    frequencies_hz=[14.263e9], include_demag=True, excitation_field_au_per_m=(0., 0., 1.),
+    damping_policy="include", equilibrium_source="relax", bc="free",
+    solver_method="lagrange_direct_fp32", solver_preconditioner_workspace_bytes=30064771072,
+)
+"#;
+    let (app, root) = from_script_test_app();
+    let (status, project) = post_from_script(&app, serde_json::json!({
+        "source": {"name": "consistent-p2.py", "text": source},
+        "consent": {"executed_by_user": true}
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let (envelope, _) = open_archive_documents(project["archive_base64"].as_str().unwrap());
+    let scene = envelope.definition.scene.value();
+    assert_eq!(scene["study"]["fem_p2_formulation"], "lagrange_consistent");
+    let response = app.oneshot(Request::builder()
+        .method("POST").uri("/v2/persistence/projects/authoring")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({
+            "display_name": "consistent-p2.fms",
+            "archive_base64": project["archive_base64"],
+            "expected_project_id": project["project_id"],
+            "expected_revision": project["revision"],
+            "scene_document": scene,
+        }).to_string())).unwrap()).await.unwrap();
+    let status = response.status();
+    let authored = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{authored}");
+    let (reopened, _) = open_archive_documents(authored["archive_base64"].as_str().unwrap());
+    let saved = reopened.definition.scene.value();
+    assert_eq!(saved["study"]["fem_p2_formulation"], "lagrange_consistent");
+    let script = std::str::from_utf8(reopened.source.as_ref().unwrap().bytes()).unwrap();
+    assert_eq!(script.matches("study.fem_p2_formulation(").count(), 1);
+    assert!(script.contains("lagrange_consistent") && script.contains("tangent_newton"));
+    assert!(script.contains("lagrange_direct_fp32") && script.contains("30064771072"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn canonical_nonmagnetic_antenna_script_archive_has_lossless_cold_open_projection() {
     use base64::Engine as _;
     use fullmag_application::{FileProjectRepository, RawJsonEnvelope};

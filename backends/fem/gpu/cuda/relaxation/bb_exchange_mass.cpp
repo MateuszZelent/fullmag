@@ -114,13 +114,14 @@ GpuBbCsr device_csr(const mfem::SparseMatrix &matrix)
 
 struct GpuBbHostReadbackStaging {
     GpuBbPcgResult last{};
-    double direction_dot_gradient = 0.0;
+    double descent_and_maxima[3] = {};
 };
 }
 
 struct GpuBbExchangeMassWorkspace {
     mfem::SparseMatrix mass, stiffness, regularized_mass;
     GpuBbPcgDevice device{};
+    bool lumped_load = false;
     FemGpuComponentField direction{};
     cudaEvent_t uploaded = nullptr;
     const mfem::SparseMatrix *source_mass = nullptr;
@@ -310,7 +311,8 @@ bool gpu_bb_exchange_mass_solve_and_project(
     void *compute_stream,
     TransferAudit &audit,
     double &out_direction_dot_gradient,
-    std::string &error)
+    std::string &error,
+    double *pgbb_angle_maxima)
 {
     out_direction_dot_gradient = 0.0;
     const int n = w.mass.Height();
@@ -333,8 +335,13 @@ bool gpu_bb_exchange_mass_solve_and_project(
             relaxation::kDirectMinimizerPreconditionerMinimumStepMPerA,
             relaxation::kDirectMinimizerPreconditionerMaximumStepMPerA));
     const auto &z = w.direction;
+    auto device = w.device;
+    if (w.lumped_load) {
+        device.load_ms = ms;
+        device.load_volume = lumped_mass;
+    }
     if (!checked(cudaStreamWaitEvent(stream, w.uploaded, 0), "order immutable BB CSR upload", error) ||
-        !checked(gpu_bb_pcg_launch(w.device, gradient, z, n, w.blocks, weight, stream),
+        !checked(gpu_bb_pcg_launch(device, gradient, z, n, w.blocks, weight, stream),
                  "launch cooperative BB device PCG", error)) {
         return false;
     }
@@ -360,17 +367,29 @@ bool gpu_bb_exchange_mass_solve_and_project(
         reduction_temp_storage,
         reduce_bytes,
         stream);
+    if (pgbb_angle_maxima != nullptr &&
+        !checked(fullmag_cuda_relax_pgbb_angle_maxima(
+            m_backup.x, m_backup.y, m_backup.z, z.x, z.y, z.z,
+            active_node_mask, scalar_result_slot + 1, n, stream),
+            "reduce preconditioned BB angular step bounds", error)) {
+        return false;
+    }
+    const size_t result_bytes = (pgbb_angle_maxima ? 3u : 1u) * sizeof(double);
     if (!checked(cudaPeekAtLastError(), "reduce BB direction descent", error) ||
         !checked(cudaMemcpyAsync(&w.host_readback->last, w.device.result, sizeof(w.last),
             cudaMemcpyDeviceToHost, stream), "read BB final residual certificate", error) ||
-        !checked(cudaMemcpyAsync(&w.host_readback->direction_dot_gradient, scalar_result_slot,
-            sizeof(double), cudaMemcpyDeviceToHost, stream), "read BB direction descent", error) ||
+        !checked(cudaMemcpyAsync(w.host_readback->descent_and_maxima, scalar_result_slot,
+            result_bytes, cudaMemcpyDeviceToHost, stream), "read BB direction descent", error) ||
         !checked(cudaStreamSynchronize(stream), "complete fused BB solve and descent read", error)) {
         return false;
     }
     w.last = w.host_readback->last;
-    const double dot = w.host_readback->direction_dot_gradient;
-    record_device_control_scalar_to_host(audit, sizeof(w.last) + sizeof(double));
+    const double dot = w.host_readback->descent_and_maxima[0];
+    record_device_control_scalar_to_host(audit, sizeof(w.last) + result_bytes);
+    if (pgbb_angle_maxima != nullptr && dot > 0.0) {
+        pgbb_angle_maxima[0] = w.host_readback->descent_and_maxima[1];
+        pgbb_angle_maxima[1] = w.host_readback->descent_and_maxima[2];
+    }
     if (w.last.status != 1) {
         error = "cooperative FEM GPU BB PCG failed: status=" + std::to_string(w.last.status) +
             " iterations=" + std::to_string(w.last.iterations);
@@ -412,6 +431,7 @@ bool gpu_bb_exchange_mass_prepare(Context &ctx, std::string &error)
         state.bb_exchange_mass->source_mass == &mass->SpMat() &&
         state.bb_exchange_mass->source_stiffness == &stiffness->SpMat() &&
         state.bb_exchange_mass->source_key == ctx.exchange.mfem.operator_lifecycle.active_key) {
+        state.bb_exchange_mass->lumped_load = !ctx.exchange.mfem.use_consistent_mass;
         state.bb_preconditioner_cache_hits += 1;
         return true;
     }
@@ -420,6 +440,7 @@ bool gpu_bb_exchange_mass_prepare(Context &ctx, std::string &error)
     if (!gpu_bb_exchange_mass_create(mass->SpMat(), stiffness->SpMat(),
             state.bb_exchange_mass, ctx.transfer_audit.audit, error)) { return false; }
     state.bb_exchange_mass->source_key = ctx.exchange.mfem.operator_lifecycle.active_key;
+    state.bb_exchange_mass->lumped_load = !ctx.exchange.mfem.use_consistent_mass;
     auto &bytes = ctx.gpu_state.device.lifecycle.device_bytes;
     bytes = bytes >= previous_bytes ? bytes - previous_bytes : 0;
     bytes += state.bb_exchange_mass->device_bytes;

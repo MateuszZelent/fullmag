@@ -268,8 +268,8 @@ void test_abi_and_fail_closed_validation()
 {
     check(sizeof(fullmag_fem_vdw_thermo_llb_ext_v1) == 200u,
           "fullmag_fem_vdw_thermo_llb_ext_v1 must be exactly 200 bytes");
-    check(sizeof(fullmag_fem_plan_desc_v6) == 1704u,
-          "fullmag_fem_plan_desc_v6 must be exactly 1704 bytes");
+    check(sizeof(fullmag_fem_plan_desc_v6) == 1736u,
+          "fullmag_fem_plan_desc_v6 must be exactly 1736 bytes");
 
     const OwnedTetBox box = make_tet_box(2, 2, 2, 20e-9, 20e-9, 20e-9);
     std::vector<double> m0(static_cast<size_t>(box.n_nodes) * 3u, 0.0);

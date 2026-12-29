@@ -121,9 +121,31 @@ Fullmag pokazuje przyczynę i nie zamawia zastępczego zadania.
 
 W trybie **Hybrid** pierwszy odcinek kontynuacji musi trafić na wybrany
 runner. Etapy zdalne korzystają z jednego przydziału. Wejście stanowi
-utrwalony, samodzielny opis sceny w trybie `strict`, z liniowym przebiegiem
-etapów, do 2 MiB. Runner nie przyjmuje dowolnych skryptów użytkownika
-ani odwołań do plików lokalnych. Limit przesyłanej magnetyzacji to 128 MiB.
+utrwalony opis sceny w trybie `strict` do 2 MiB. Całe badanie może obejmować
+różne rodzaje obliczeń, w tym mody własne, odpowiedź częstotliwościową,
+histerezę i analizę nieliniową. Grupy rozwijają się w kolejności wykonania.
+Wyłączone węzły są pomijane. Do identyfikatorów obliczeń nie wlicza się
+operacji konfigurujących pole, prąd ani próbkowanie. Dostępność konkretnej
+metody zależy od renderera sceny, solvera oraz kwalifikacji obrazu.
+
+Pliki siatki FEM zapisz obok modelu lub w jego podkatalogu. Fullmag kopiuje
+je przed wysłaniem i sprawdza SHA-256 przy wznowieniu. Obsługiwane formaty
+to .fullmag-mesh, .mesh.json, .npz, .msh i .mphtxt. Dwa ostatnie wymagają
+sąsiedniego pliku z przyrostkiem .fullmag.json. Geometria importowana może
+też zawierać powierzchnię .stl. Jeżeli projekt zapisał skrót powierzchni,
+Fullmag sprawdza go przed wysłaniem. Łączny limit wynosi 32 pliki
+i 128 MiB. Poprzedni stan magnetyzacji ma oddzielny limit 128 MiB.
+
+Dla archiwum .fullmag-mesh o potwierdzonej sumie SHA-256 zmiana lokalizacji
+źródła geometrii jest dozwolona, jeśli zgadza się też SHA-256 tego źródła.
+Pozostałe parametry modelu nadal muszą odpowiadać danym zapisanym w siatce.
+Archiwum trafia do wyników bez zmian i może zawierać pierwotne ścieżki
+w metadanych pochodzenia.
+
+Runner nie przyjmuje kodu użytkownika, dowolnych ścieżek, zmiany urządzenia
+w trakcie badania ani dyrektyw zapisu, odczytu stanu i eksportu.
+Makra wymagają rozwinięcia do etapów, a pętle parametryczne obsługuje
+osobny mechanizm Study Sweep DAG.
 
 Odpowiedź `GET /v2/platform/microlab/runners/readiness` z
 `can_reserve=true` zawiera `release` i `sif_sha256`. Dla nowego żądania
@@ -344,3 +366,31 @@ API i procesu kolejki MicroLaba, bramy oraz szablonu Slurma. Wykonaj
 próbę na oddzielnym przydziale CPU. Sprawdź scenariusz przerwy w
 pobieraniu, zgodność wyników lokalnych oraz zawartość katalogu próby
 po potwierdzeniu odbioru. Osobno sprawdź rzeczywiste wykonanie na GPU.
+
+### Przygotowanie samodzielnych operacji w kliencie Python
+
+Przed obliczeniem skrótu wejścia i wywołaniem `POST /steps` klient Python
+rozwija scenę przez `fullmag.live.prepare_shared_study(scene)`. Każdy zwrócony
+`SharedPoint` ma oddzielną scenę. Klient zapisuje operację, indeks i wartość
+parametru obok identyfikatora wykonania. Ponowienie tego samego punktu
+korzysta z zapisanego UUID żądania.
+
+- `mesh` inicjalizuje siatkę modelu magnetycznego wraz z pomiarem w chwili
+  początkowej. Przy eksporcie FEM sprawdź obecność topologii w wynikach.
+- `compute_fields` wykonuje pomiar bez kroku LLG. Dostępne są średnie
+  objętościowe `H_eff`, `H_ex`, `H_demag` i `H_ext` w A/m. Wyboru dokonuje
+  pole `quantity`. Pomiar nie zapewnia pełnej mapy przestrzennej.
+- `compute_energies` używa statystyk początkowych i dodaje energię całkowitą
+  do tabeli. Składowe energii znajdują się w wierszu zerowym `scalars.csv`.
+- `parameter_sweep` przyjmuje od 1 do 128 wartości `values` parametru
+  `alpha`, `Ms`, `Aex`, `Dind` albo `Dbulk`. Przy wielu materiałach podaj
+  `material_id`. Pole `stage` określa niezależną operację statyczną, Run lub
+  Relax. Domyślną operacją jest pomiar energii. Każdy punkt zaczyna od
+  oryginalnego stanu i dostaje osobny katalog wynikowy. Nie łącz punktów
+  przez `predecessor`.
+
+Po sprawdzeniu identyfikatorów klienta i dostawy pobierz pliki do prywatnego
+katalogu. Przed ACK wywołaj `fullmag.live.verify_shared_delivery(directory,
+snapshot=snapshot, step=step, manifest=manifest)`. Użyj własnej zapisanej
+kopii wejścia. Wyjątek wstrzymuje potwierdzenie. Funkcja weryfikuje transport
+i pochodzenie danych. Ocenę wyników fizycznych wykonuje odbiorca.

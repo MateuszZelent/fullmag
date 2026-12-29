@@ -248,7 +248,6 @@ pub(crate) fn publish(
 ///
 /// Members are written into a unique private sibling directory and published
 /// without replacement. The v2 current pointer is atomically replaced last.
-/// This additive API is not yet used by the production artifact writer.
 /// It does not claim power-loss durability for every filesystem/platform.
 pub fn publish_immutable(
     root: &Path,
@@ -260,7 +259,7 @@ pub fn publish_immutable(
 
     validate_publication_root(root)?;
     let lease = PublicationLease::acquire(root)?;
-    publish_immutable_prepared(root, payloads, commit, &lease)
+    publish_immutable_prepared(root, payloads, commit, &lease, fullmag_session::result_access::publish)
 }
 
 /// Publish with a lease already acquired by the caller for this canonical root.
@@ -273,7 +272,7 @@ pub(crate) fn publish_immutable_with_lease(
 ) -> io::Result<GenerationCommit> {
     lease.validate_for(root)?;
     let (payloads, commit) = prepare_immutable_publication(producer, member_bytes)?;
-    publish_immutable_prepared(root, payloads, commit, lease)
+    publish_immutable_prepared(root, payloads, commit, lease, fullmag_session::result_access::publish)
 }
 
 fn prepare_immutable_publication(
@@ -326,6 +325,7 @@ fn publish_immutable_prepared(
     payloads: BTreeMap<String, Vec<u8>>,
     commit: GenerationCommit,
     lease: &PublicationLease,
+    admit: impl FnOnce(&fs::File) -> io::Result<()>,
 ) -> io::Result<GenerationCommit> {
     let root = lease.validate_for(root)?;
     if marker_path_if_present(&root, IMMUTABLE_COMMIT_PATH)?.is_some() {
@@ -343,13 +343,12 @@ fn publish_immutable_prepared(
     let destination = generations_directory.join(generation_name);
     let generation_relative = format!("{GENERATION_DIRECTORY}/{generation_name}");
 
-    match fs::symlink_metadata(&destination) {
+    let identity = match fs::symlink_metadata(&destination) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || is_reparse_point(&metadata) || !metadata.is_dir() {
                 return Err(invalid("immutable generation destination is not a regular directory"));
             }
-            let existing = checked_directory(&root, &generation_relative)?;
-            verify_members_at_directory(&existing, &commit.content.members)?;
+            metadata
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             lease.validate_for(&root)?;
@@ -364,6 +363,7 @@ fn publish_immutable_prepared(
                 write_member_bytes(&staging, relative, bytes)?;
             }
             verify_members_at_directory(&staging, &commit.content.members)?;
+            let staged = fs::symlink_metadata(&staging)?;
 
             lease.validate_for(&root)?;
             fullmag_session::publish_directory(&staging, &destination).map_err(|error| {
@@ -375,14 +375,33 @@ fn publish_immutable_prepared(
                     },
                 }
             })?;
-
-            // Revalidate after the no-replace rename. Any failure leaves the
-            // published directory as an orphan and the current pointer intact.
-            let published = checked_directory(&root, &generation_relative)?;
-            verify_members_at_directory(&published, &commit.content.members)?;
+            staged
         }
         Err(error) => return Err(error),
+    };
+
+    // A rename preserves the private staging mask. Restore managed access only
+    // on the verified generation, also when retrying an orphan, before making
+    // it current. An admission failure must leave the previous pointer intact.
+    let published = checked_directory(&root, &generation_relative)?;
+    verify_members_at_directory(&published, &commit.content.members)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&published)?;
+        let current = directory.metadata()?;
+        if (current.dev(), current.ino()) != (identity.dev(), identity.ino()) {
+            return Err(invalid("immutable generation directory changed before publication"));
+        }
+        lease.validate_for(&root)?;
+        admit(&directory)?;
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (identity, admit);
 
     #[cfg(test)]
     if fail_v2_before_marker() {
@@ -575,6 +594,48 @@ mod tests {
         ).is_err());
         assert_eq!(fs::read(member).unwrap(), b"tampered");
         assert_eq!(fs::read(tmp.0.join(IMMUTABLE_COMMIT_PATH)).unwrap(), pointer);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_access_failure_preserves_the_pointer_and_retry_admits_the_same_directory() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = Temp::new();
+        let marker = tmp.0.join(IMMUTABLE_COMMIT_PATH);
+        let member = "eigen/result.json";
+        publish_immutable(&tmp.0, None, [(member.into(), b"old".to_vec())]).unwrap();
+        let previous = fs::read(&marker).unwrap();
+        let (payloads, commit) =
+            prepare_immutable_publication(None, [(member.into(), b"new".to_vec())]).unwrap();
+        let name = commit.generation_id.strip_prefix("sha256:").unwrap();
+        let published = tmp.0.join(GENERATION_DIRECTORY).join(name);
+        let lease = PublicationLease::acquire(&tmp.0).unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let attempt = |allow: bool| {
+            publish_immutable_prepared(&tmp.0, payloads.clone(), commit.clone(), &lease, |dir| {
+                attempts.set(attempts.get() + 1);
+                let meta = dir.metadata()?;
+                assert!(meta.is_dir());
+                assert_eq!(meta.ino(), fs::metadata(&published)?.ino());
+                assert_eq!(meta.mode() & 0o077, 0);
+                assert_eq!(fs::read(published.join(member))?, b"new");
+                assert_eq!(fs::read(&marker)?, previous);
+                if allow {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            })
+        };
+
+        assert_eq!(attempt(false).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&marker).unwrap(), previous);
+        let orphan = fs::metadata(&published).unwrap().ino();
+        assert_eq!(attempt(true).unwrap().generation_id, commit.generation_id);
+        assert_eq!(fs::metadata(&published).unwrap().ino(), orphan);
+        assert_eq!(attempts.get(), 2);
+        assert_ne!(fs::read(marker).unwrap(), previous);
     }
 
     #[test]

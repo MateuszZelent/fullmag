@@ -2033,6 +2033,7 @@ mod tests {
         // Build a matching 4-node FEM mesh + mode metadata + Zarr chunk + Fourier spectrum
         // so both FMVP v5 field vector, FMMT v2 mesh, Fourier, and spectrum endpoints serve end-to-end.
         let fem_mesh = fullmag_runner::FemMeshPayload {
+            quadratic_geometry: None,
             mesh_name: "cas-modal-mesh".into(),
             mesh_id: "mesh:cas-modal-mesh".into(),
             nodes: vec![

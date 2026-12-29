@@ -71,6 +71,8 @@ fn build_fr_plan(
     frequencies_hz: Vec<f64>,
 ) -> FemFrequencyResponsePlanIR {
     FemFrequencyResponsePlanIR {
+        dg0_material: None,
+        mapped_uniform_handoff_sha256: None,
         mesh_name: mesh.mesh_name.clone(),
         mesh_source: None,
         mesh,

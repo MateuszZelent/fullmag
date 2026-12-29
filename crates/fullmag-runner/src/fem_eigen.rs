@@ -65,6 +65,11 @@ pub fn validate_fem_relaxation_producer_source_scope(
 ) -> Result<(), crate::types::RunError> {
     // Modal replay needs an independently recomputed field bundle. Keep the
     // material and boundary signatures available to the driven P2 path.
+    if plan.is_lagrange_consistent() {
+        return Err(crate::types::RunError {
+            message: "P2 Lagrange equilibrium has no modal certificate. Use the signed driven-response state.".into(),
+        });
+    }
     if plan.is_p2_magnetization() {
         return Err(crate::types::RunError {
             message: "P2 Bernstein equilibrium has no modal certificate. Use the signed driven-response state.".into(),

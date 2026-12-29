@@ -1,20 +1,20 @@
 {
   "document": {
     "path": "public_docs/site/python-api/discretization/fem.md",
-    "reviewed_revision": "3cb09932dc2d57e6988fda83b07b6972ca1ad8c1"
+    "reviewed_revision": "980bdf2192229d0ddd293bbd383d98d996fbb17e"
   },
   "backend_matrix": [
     {
       "solver": "FEM",
       "device": "CPU",
       "status": "source-backed",
-      "reason": "Shared-domain Gmsh generation, native extraction, and CPU FEM consumers (including pure_prism_p2) are source-backed. P2 magnetization is a restricted double-precision Tet4 request pending numerical qualification."
+      "reason": "Shared-domain Gmsh generation, native extraction, and CPU FEM consumers (including pure_prism_p2) are source-backed. P2 magnetization is a restricted double-precision Tet4 request pending numerical qualification. Curved geometry has separate operator checks."
     },
     {
       "solver": "FEM",
       "device": "GPU",
       "status": "partial",
-      "reason": "The mesh asset is shared with the GPU lane (with qualified exchange_mass BB preconditioning, cg_amg/cudss Poisson, and pure_prism_p2), while element-family, order, and auxiliary-operator coverage remain capability-gated. This lane accepts P1 magnetization only."
+      "reason": "The mesh asset is shared with the GPU lane (with qualified exchange_mass BB preconditioning, cg_amg/cudss Poisson, and pure_prism_p2), while element-family, order, and auxiliary-operator coverage remain capability-gated. This lane accepts P1 magnetization only. Curved Solve on GPU is unavailable."
     },
     {
       "solver": "FDM",
@@ -88,7 +88,7 @@
       "id": "accepted_response_source",
       "path": "crates/fullmag-ir/src/plan.rs",
       "symbol": "supports_accepted_equilibrium",
-      "responsibility": "P1 accepts provided or relaxed input. P2 requires provided vertex and edge coefficients."
+      "responsibility": "Check provided or relaxed P1, provided Bernstein P2 and relaxed Lagrange P2 inputs."
     },
     {
       "id": "scripted_response_input",
@@ -160,7 +160,7 @@
       "id": "magnetic_order",
       "path": "packages/fullmag-py/src/fullmag/world.py",
       "symbol": "_resolve_flat_fem_hint",
-      "responsibility": "Validate the study-wide choice and keep linear mesh geometry independent."
+      "responsibility": "Validate the study-wide choice independently of the coordinate map."
     },
     {
       "id": "magnetic_order_ui",
@@ -181,6 +181,12 @@
       "responsibility": "Exercise script, scene, stage and mesh identity round trips."
     },
     {
+      "id": "consistent_p2",
+      "path": "crates/fullmag-plan/src/fem/p2.rs",
+      "symbol": "validate_lagrange_request",
+      "responsibility": "Require one CPU material, tangent Newton and the matching driven solver for consistent P2."
+    },
+    {
       "id": "positive_space",
       "path": "backends/fem/cpu/mfem/runtime/mfem_context.cpp",
       "symbol": "prepare_quadratic_magnetization",
@@ -191,6 +197,30 @@
       "path": "backends/fem/cpu/mfem/runtime/mfem_mesh_builder.cpp",
       "symbol": "verify_mfem_magnetization_ordering",
       "responsibility": "Check the vertex and edge layout and the Bernstein shape values at the tetrahedron centroid."
+    },
+    {
+      "id": "geometry_order",
+      "path": "packages/fullmag-py/src/fullmag/model/discretization.py",
+      "symbol": "validate_fem_geometry_order",
+      "responsibility": "Validate the three coordinate map choices."
+    },
+    {
+      "id": "geometry_cad",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_quadratic.py",
+      "symbol": "curved_occ_entities",
+      "responsibility": "Identify curved CAD entities across the final volumes."
+    },
+    {
+      "id": "geometry_ui",
+      "path": "apps/control-room/src/modules/inspector/inspectors/study/StudyExecutionModelAndSolver.tsx",
+      "symbol": "buildExecutionDeviceRows",
+      "responsibility": "Author the coordinate map separately from the magnetic order."
+    },
+    {
+      "id": "geometry_tests",
+      "path": "packages/fullmag-py/tests/test_fem_geometry_order.py",
+      "symbol": "class FemGeometryOrderTest",
+      "responsibility": "Check the scene, script, cache key and ProblemIR for both magnetic orders."
     }
   ],
   "public_api": {
@@ -210,7 +240,7 @@
         "type": "`Literal[1, 2] | None`",
         "default": "`None`",
         "si_unit": "$1$",
-        "validation": "`1` or `2` on linear geometry. Omit for legacy settings.",
+        "validation": "`1` or `2` with Tet4 connectivity. Omit for legacy settings.",
         "meaning": "Polynomial order of reduced magnetization.",
         "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
         "problem_ir": "`backend_policy.discretization_hints.fem.order`"
@@ -224,6 +254,46 @@
         "meaning": "Global magnetization order across the study. Omission retains P1 on linear meshes.",
         "backend_support": "P1 on FEM CPU and GPU. P2 on FEM CPU double with Tet4.",
         "problem_ir": "`backend_policy.discretization_hints.fem.order`"
+      },
+      {
+        "python": "FEM.p2_formulation",
+        "type": "`FemP2Formulation | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`.",
+        "meaning": "Omission preserves lumped Bernstein P2. Consistent P2 uses Lagrange nodal values, full mass and a quadrature multiplier.",
+        "backend_support": "FEM CPU double on Tet4 with air.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`"
+      },
+      {
+        "python": "StudyBuilder.fem_p2_formulation.formulation",
+        "type": "`FemP2Formulation`",
+        "default": "required when called",
+        "si_unit": "$1$",
+        "validation": "Requires explicit magnetic order 2. Choose `bernstein_lumped` or `lagrange_consistent`. Set it before any stage.",
+        "meaning": "Select the formulation for relaxation and driven response across the study.",
+        "backend_support": "FEM CPU double on Tet4 with air.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.p2_formulation`"
+      },
+      {
+        "python": "FEM.geometry_order",
+        "type": "`Literal[\"auto\", \"linear\", \"quadratic\"] | None`",
+        "default": "`None`",
+        "si_unit": "$1$",
+        "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1.",
+        "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
+        "backend_support": "FEM Build. Curved Solve requires explicit operator and device support.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`"
+      },
+      {
+        "python": "StudyBuilder.fem_geometry_order.order",
+        "type": "`Literal[\"auto\", \"linear\", \"quadratic\"]`",
+        "default": "required when called",
+        "si_unit": "$1$",
+        "validation": "Exact lowercase value. Select FEM before the first stage. Use connectivity order 1.",
+        "meaning": "Coordinate map for materials and air. Omission preserves the previous recipe.",
+        "backend_support": "FEM Build. Curved Solve requires explicit operator and device support.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.geometry_order`"
       },
       {
         "python": "FEM.maximum_element_size",
@@ -334,6 +404,16 @@
         "meaning": "native linear-solver diagnostic verbosity level",
         "backend_support": "FEM CPU/GPU demag lanes",
         "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.print_level`"
+      },
+      {
+        "python": "FemLinearSolverPolicy.newton_workspace_bytes",
+        "type": "`int | None`",
+        "default": "`None`",
+        "si_unit": "B",
+        "validation": "Integer from 1 to 68719476736 for `lagrange_consistent` only.",
+        "meaning": "Workspace limit for the coupled Newton and Poisson solve. The default is 5 GiB. The RF stage has a separate limit.",
+        "backend_support": "FEM CPU double, tangent Newton.",
+        "problem_ir": "`backend_policy.discretization_hints.fem.demag_solver_policy.newton_workspace_bytes`"
       },
       {
         "python": "FemLinearSolverPolicy.gpu_strategy",

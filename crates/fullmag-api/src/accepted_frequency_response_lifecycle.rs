@@ -314,17 +314,21 @@ pub(crate) fn execute(
     )?;
     let execution: Result<AcceptedRunnerExecution> = (|| {
         let native_root = (|| {
-            let root = storage.as_ref()
-                .context("driven response requires canonical project output storage")?
-                .data_root();
-            adapter::validate_native_output_path(root, prepared.frequency_plan().frequencies_hz.values_hz.len())?;
-            Ok::<_, anyhow::Error>(root)
+            let storage = storage.as_ref()
+                .context("driven response requires canonical project output storage")?;
+            adapter::validate_response_output_paths(
+                storage.data_root(),
+                &storage.resolved().output_dir,
+                &attempt,
+                prepared.frequency_plan().frequencies_hz.values_hz.len(),
+            )?;
+            Ok::<_, anyhow::Error>(storage.data_root())
         })().map_err(|error| {
             let failure = WorkerPrelaunchFailedReceipt {
                 identity: identity.clone(), error: error.to_string(),
             };
             match write_immutable_attempt_receipt(&attempt, WORKER_PRELAUNCH_FAILED_RECEIPT, &failure) {
-                Ok(()) => error.context("native path preflight failed before the solver was launched"),
+                Ok(()) => error.context("response path preflight failed before the solver was launched"),
                 Err(receipt_error) => receipt_error.context(format!("could not record prelaunch failure: {error:#}")),
             }
         })?;
