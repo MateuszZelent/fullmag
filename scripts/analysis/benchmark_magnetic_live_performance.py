@@ -15,6 +15,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from export_magnetic_texture_project import monitor_declarations
+from verify_magnetic_array_session import matching_monitor
+from verify_magnetic_texture_session import release_prepared_run
 
 LIVE = "/sessions/current/analysis/textures"
 STATUS = "/sessions/current/simulation/solver/status"
@@ -32,11 +34,11 @@ def write_new(path: Path, data: str) -> None:
         out.write(data)
 
 
-def require_held_cpu_model(source: bytes) -> None:
+def require_held_model(source: bytes) -> str:
+    """Return the explicitly requested FDM device after checking the held model."""
     tree = ast.parse(source.decode("utf-8"))
-    expected = {"study.engine": ["fdm"], "study.device": ["cpu"],
-                "study.mode": ["strict"], "study.wait_for_solve": [True]}
-    found = {name: [] for name in expected}
+    expected = {"study.engine": ["fdm"], "study.mode": ["strict"], "study.wait_for_solve": [True]}
+    found = {name: [] for name in (*expected, "study.device")}
     for node in tree.body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
             call = node.value
@@ -47,9 +49,53 @@ def require_held_cpu_model(source: bytes) -> None:
     for name, args in expected.items():
         if len(found[name]) != 1 or [ast.literal_eval(a) for a in found[name][0].args] != args:
             raise ValueError(f"Expected one explicit {name}{tuple(args)}")
+    if len(found["study.device"]) != 1:
+        raise ValueError("Expected one explicit study.device")
     device = found["study.device"][0]
-    if [(kw.arg, ast.literal_eval(kw.value)) for kw in device.keywords] != [("precision", "double")]:
-        raise ValueError("The benchmark requires explicit double precision")
+    args = [ast.literal_eval(a) for a in device.args]
+    if args not in (["cpu"], ["gpu"]) or [(kw.arg, ast.literal_eval(kw.value)) for kw in device.keywords] != [("precision", "double")]:
+        raise ValueError("The benchmark requires explicit CPU or GPU double precision")
+    return args[0]
+
+
+def workload_contract(source: bytes) -> dict | None:
+    """Optional declared workload bounds for the 512-cell qualification model."""
+    tree = ast.parse(source.decode("utf-8"))
+    names = {"BENCHMARK_GRID_SHAPE", "EXPECTED_CORES"}
+    values = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name in names:
+                if name in values:
+                    raise ValueError("Duplicate benchmark workload declaration")
+                values[name] = ast.literal_eval(node.value)
+    if not values:
+        return None
+    if set(values) != names:
+        raise ValueError("Incomplete benchmark workload declaration")
+    shape, cores = values["BENCHMARK_GRID_SHAPE"], values["EXPECTED_CORES"]
+    if (not isinstance(shape, (tuple, list)) or len(shape) != 3
+            or any(type(n) is not int or n < 1 for n in shape)
+            or type(cores) is not int or cores < 1):
+        raise ValueError("Invalid benchmark workload declaration")
+    return {"grid_shape": list(shape), "expected_cores": cores}
+
+
+def check_workload_schedule(source: bytes, steps: int, sample_steps: int) -> dict | None:
+    workload = workload_contract(source)
+    if workload:
+        if steps < sample_steps or sample_steps < 1 or steps % sample_steps:
+            raise ValueError("Invalid workload sample schedule")
+        frames = steps // sample_steps + 1
+        raw_bytes = math.prod(workload["grid_shape"]) * 24 * frames
+        # Count both the live spool and the independently saved magnetization.
+        # This is a raw-payload estimate, excluding metadata and temporary files.
+        if frames > 9 or 2 * raw_bytes > 100_000_000:
+            raise ValueError("Workload exceeds the 100 MB combined raw field estimate")
+        workload.update(expected_frames=frames, raw_spool_bytes=raw_bytes,
+                        raw_spool_and_saved_m_bytes=2 * raw_bytes)
+    return workload
 
 
 def render(source: bytes, variant: str, server_dir: str, steps: int, sample_steps: int) -> str:
@@ -58,7 +104,8 @@ def render(source: bytes, variant: str, server_dir: str, steps: int, sample_step
     root = PurePosixPath(server_dir)
     if not root.is_absolute() or ".." in root.parts or not root.is_relative_to("/opt/fullmag/script-output"):
         raise ValueError("Server output must be under /opt/fullmag/script-output")
-    require_held_cpu_model(source)
+    require_held_model(source)
+    check_workload_schedule(source, steps, sample_steps)
     text = source.decode("utf-8")
     tree = ast.parse(text)
     lines = source.splitlines(keepends=True)
@@ -136,6 +183,8 @@ def prepare(source: Path, output: Path, server_dir: str, steps: int, sample_step
                     variants={v: dict(file=files[v].name, sha256=digest(variants[v].encode()),
                                       output=str(PurePosixPath(server_dir) / f"magnetic_live_{v}.zarr"))
                               for v in VARIANTS})
+    manifest["requested_device"] = require_held_model(raw)
+    manifest["workload"] = check_workload_schedule(raw, steps, sample_steps)
     for v in VARIANTS:
         write_new(files[v], variants[v])
     write_new(manifest_path, json.dumps(manifest, indent=2, allow_nan=False) + "\n")
@@ -171,7 +220,14 @@ class SessionAPI:
                 return json.loads(raw), len(raw)
         except HTTPError as exc:
             detail = exc.read(2048).decode(errors="replace")
-            raise ApiError(exc.code, f"{method} {path}: {detail}") from exc
+            error = ApiError(exc.code, f"{method} {path}: {detail}")
+            try:
+                payload = json.loads(detail)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                error.api_code = payload.get("code")
+            raise error from exc
         except URLError as exc:
             raise RuntimeError(f"{method} {path}: {exc}") from exc
 
@@ -195,7 +251,7 @@ def percentiles(values):
     return {"count": len(values), "p50_ms": percentile(.5), "p95_ms": percentile(.95)}
 
 
-def checked_frame(frame, monitor, owner, session, sequence, previous):
+def checked_frame(frame, monitor, owner, session, sequence, previous, device="cpu"):
     if (frame.get("session_id") != session["session_id"]
             or frame.get("session_epoch") != owner["session_epoch"]
             or frame.get("monitor_id") != monitor["monitor_id"]
@@ -208,13 +264,36 @@ def checked_frame(frame, monitor, owner, session, sequence, previous):
     if previous and (t <= previous["time_s"] or step <= previous["step"]):
         raise ValueError("Nonmonotonic frame clock")
     execution = (frame.get("provenance") or {}).get("resolved_execution") or {}
-    if (execution.get("backend"), execution.get("device"), execution.get("lossy_fallback_used")) != ("fdm", "cpu", False):
+    if (execution.get("backend"), execution.get("device"), execution.get("lossy_fallback_used")) != ("fdm", device, False):
         raise ValueError(f"Unexpected execution: {execution}")
+    if execution.get("precision") not in (None, "double") or execution.get("mode") not in (None, "strict"):
+        raise ValueError(f"Unexpected precision or mode: {execution}")
     return {"time_s": t, "step": step}
 
 
+def handoff_latency(frame):
+    """Milliseconds on the common host clock, or None when unavailable or invalid."""
+    start, end = frame.get("handoff_unix_ms"), frame.get("published_at_unix_ms")
+    return end - start if type(start) is int and type(end) is int and 0 < start <= end else None
+
+
+def source_rate(frames):
+    """Source-time rate over observed handoffs, excluding an unmeasurable interval."""
+    if len(frames) < 2:
+        return None
+    first, last = frames[0], frames[-1]
+    a, b = first.get("handoff_unix_ms"), last.get("handoff_unix_ms")
+    if type(a) is not int or type(b) is not int or a <= 0 or b <= a:
+        return None
+    elapsed = (b - a) / 1000
+    return {"wall_s": elapsed, "physical_ps_per_wall_s": (last["time_s"] - first["time_s"]) * 1e12 / elapsed,
+            "source_steps_per_wall_s": (last["step"] - first["step"]) / elapsed,
+            "handoff_frames_per_wall_s": (len(frames) - 1) / elapsed}
+
+
 def measure(api, source: bytes, variant: str, timeout: float, poll: float, telemetry: bool,
-            clock=time.monotonic, sleep=time.sleep, report=None, expected_steps=None, sample_steps=None):
+            clock=time.monotonic, sleep=time.sleep, report=None, expected_steps=None, sample_steps=None,
+            *, script_path: Path, result_dir=None):
     if variant not in VARIANTS or not all(math.isfinite(x) and x > 0 for x in (timeout, poll)):
         raise ValueError("Invalid measurement parameters")
     if (expected_steps is None) != (sample_steps is None) or (
@@ -227,7 +306,11 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
     declared = monitor_declarations(source)
     if (variant == "off" and declared) or (variant != "off" and len(declared) != 1):
         raise ValueError("Variant does not match the source monitor declaration")
-    require_held_cpu_model(source)
+    device = require_held_model(source)
+    workload = (check_workload_schedule(source, expected_steps, sample_steps)
+                if expected_steps is not None else workload_contract(source))
+    result["requested_device"] = device
+    result["workload"] = workload
     monitor = None
     if declared:
         d = declared[0]
@@ -249,6 +332,7 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
     status = api.request(STATUS)[0]
     if status.get("is_busy") or not status.get("can_accept_commands") or status.get("step_index", 0) not in (0, None):
         raise ValueError("The active model must be waiting for its first Solve")
+    initial_run_id = status.get("run_id")
     live = api.request(LIVE)[0]
     if live.get("session_id") != session["session_id"] or type(live.get("session_epoch")) is not int:
         raise ValueError("Invalid live owner")
@@ -256,7 +340,7 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
         raise ValueError("Existing subscriptions would contaminate the benchmark")
     owner = {k: live[k] for k in ("session_id", "session_epoch")}
     sub = None
-    request_times, discovery_times = [], []
+    request_times, discovery_times, handoff_times = [], [], []
     last_frame = None
     busy_seen = False
     run_id = None
@@ -276,11 +360,11 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
         if api.identity() != session:
             raise ValueError("Session changed before Solve")
         started = clock()
-        command, _ = api.request(COMMAND, "POST", {
-            "client_intent_id": "magnetic-live-performance-" + uuid4().hex, "kind": "solve",
-            "requested_at_unix_ms": int(time.time() * 1000), "reason": "magnetic_live_performance",
-            "target": {"kind": "study"},
-        })
+        def request(*args):
+            return api.request(*args)[0]
+
+        command = release_prepared_run(request, api.identity, session, initial_run_id, script_path,
+                                       digest(source), time.monotonic() + timeout)
         result["command"] = command
         if not command.get("accepted"):
             raise RuntimeError(f"Solve rejected: {command}")
@@ -291,6 +375,19 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
                 raise ValueError("Session changed during measurement")
             status = api.request(STATUS)[0]
             current_run = status.get("run_id")
+            if (device == "gpu" and not busy_seen and not status.get("is_busy")
+                    and current_run and (current_run != initial_run_id
+                        or (status.get("runtime_state") in ("completed", "awaiting_command")
+                            and command.get("command_id")))):
+                # A short GPU solve can finish between two polls. Require the
+                # new run's terminal record before treating it as observed.
+                record = api.request("/sessions/current/simulation/runs/" + quote(current_run, safe=""))[0]
+                if (record.get("run_id") == current_run and record.get("session_id") == session["session_id"]
+                        and record.get("status") == "completed" and type(record.get("total_steps")) is int
+                        and record["total_steps"] > 0):
+                    busy_seen, run_id = True, current_run
+                    # The run resource counts authored stages. Accepted solver steps
+                    # must come from the stage telemetry or the worker's step clock.
             if status.get("is_busy"):
                 if not current_run:
                     raise ValueError("Busy solver has no run identity")
@@ -317,8 +414,7 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
                 discovered = clock()
                 if any(live.get(k) != v for k, v in owner.items()):
                     raise ValueError("Live owner changed")
-                current = next((m for m in live.get("monitors", [])
-                                if m.get("monitor_id") == monitor["monitor_id"]), None)
+                current = matching_monitor(live.get("monitors", []), monitor)
                 if current:
                     if current.get("warnings"):
                         result["monitor_warnings"].extend(current["warnings"])
@@ -342,7 +438,7 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
                             result["missing_sequences"].append(seq)
                             continue
                         response_received = clock()
-                        clock_info = checked_frame(frame, monitor, owner, session, seq, last_frame)
+                        clock_info = checked_frame(frame, monitor, owner, session, seq, last_frame, device)
                         # Recheck the session fence before accepting a fetched frame.
                         if api.identity() != session:
                             raise ValueError("Session changed while fetching frames")
@@ -350,7 +446,15 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
                         last_frame = clock_info
                         request_times.append((response_received - before) * 1000)
                         discovery_times.append((after - discovered) * 1000)
+                        latency = handoff_latency(frame)
+                        if latency is not None:
+                            handoff_times.append(latency)
+                        detections = frame.get("detections")
+                        count = len(detections) if isinstance(detections, list) else None
                         result["frames"].append(dict(sequence=seq, **clock_info, json_bytes=size,
+                            handoff_unix_ms=frame.get("handoff_unix_ms"),
+                            published_at_unix_ms=frame.get("published_at_unix_ms"),
+                            handoff_to_publication_ms=latency, detected_cores=count,
                             request_ms=request_times[-1], discovery_to_response_ms=discovery_times[-1]))
                     result["next_sequence"] = latest + 1
             if busy_seen and not status.get("is_busy"):
@@ -363,6 +467,22 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
                 drained = (not monitor or expected_steps is None or
                            (last_frame is not None and last_frame["step"] >= expected_steps - 1))
                 if drained:
+                    if device == "gpu":
+                        actual = api.request("/sessions/current/simulation/runs/" + quote(run_id, safe=""))[0]
+                        if (actual.get("run_id") != run_id or actual.get("session_id") != session["session_id"]
+                                or actual.get("status") != "completed" or type(actual.get("total_steps")) is not int):
+                            raise ValueError("Completed run record is unavailable or belongs to another session")
+                        if workload and result_dir is not None:
+                            from prepare_magnetic_waveguide_smoke import resolve_run
+                            store = resolve_run(result_dir, {"run_id": run_id})
+                            result["saved_workload"] = verify_saved_workload(
+                                store.parent, workload, source_sha256=digest(source))
+                            max_step = result["saved_workload"]["accepted_steps"]
+                        else:
+                            perf = api.request("/sessions/current/diagnostics/performance")[0]
+                            if perf.get("run_id") != run_id or type(perf.get("step_index")) is not int:
+                                raise ValueError("Solver step telemetry belongs to another run or is unavailable")
+                            max_step = perf["step_index"]
                     result["elapsed_wall_s"] = solver_finished - started
                     result["drain_wall_s"] = clock() - solver_finished
                     result["run_id"] = run_id
@@ -381,10 +501,24 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
                         missing_steps = [step for step in range(0, expected_steps + 1, sample_steps)
                                          if not any(abs(actual - step) <= 1 for actual in observed)]
                     result["missing_expected_sample_steps"] = missing_steps
+                    if workload and monitor:
+                        result["core_count_mismatches"] = [
+                            {"sequence": f["sequence"], "detected": f["detected_cores"]}
+                            for f in result["frames"] if f["detected_cores"] != workload["expected_cores"]
+                        ]
                     result["coverage_complete"] = (not result["missing_sequences"] and not missing_steps
+                        and not result.get("core_count_mismatches")
+                        and (not workload or not monitor or len(handoff_times) == len(result["frames"]))
                         and not result["monitor_warnings"] and not result.get("reported_gaps", 0)
                         and not result.get("reported_dropped_frames", 0))
                     result["status"] = "complete" if result["coverage_complete"] else "partial"
+                    if device == "gpu":
+                        lane = {k: actual.get(k) for k in ("resolved_backend", "resolved_device",
+                                "resolved_precision", "resolved_mode", "resolved_fallback")}
+                        result["resolved_execution"] = lane
+                        if (lane["resolved_backend"], lane["resolved_device"], lane["resolved_precision"],
+                            lane["resolved_mode"], lane["resolved_fallback"]) != ("fdm", "gpu", "double", "strict", None):
+                            raise ValueError(f"GPU execution not proven: {lane}")
                     try:
                         performance, _ = api.request("/sessions/current/diagnostics/performance")
                         if performance.get("run_id") != run_id:
@@ -411,6 +545,9 @@ def measure(api, source: bytes, variant: str, timeout: float, poll: float, telem
                     result["cleanup_warning"] = "Session changed; subscription was not deleted"
             except (RuntimeError, ValueError) as exc:
                 result["cleanup_warning"] = str(exc)
+        result["handoff_to_publication_latency"] = percentiles(handoff_times)
+        result["frames_without_handoff_latency"] = len(result["frames"]) - len(handoff_times)
+        result["observed_source_rate"] = source_rate(result["frames"])
         result["frame_request_latency"] = percentiles(request_times)
         result["discovery_to_response_latency"] = percentiles(discovery_times)
         result["frame_json_bytes"] = sum(f["json_bytes"] for f in result["frames"])
@@ -425,6 +562,87 @@ def directory_bytes(path: Path) -> int:
         if not item.is_symlink() and item.is_file():
             total += item.stat().st_size
     return total
+
+
+def check_result_target(script: Path, directory: Path, output: str) -> None:
+    """Bind the host path to the sibling archive generated by this variant."""
+    expected = script.with_suffix(".zarr")
+    target = PurePosixPath(output)
+    if (directory.is_symlink() or directory.resolve() != expected.resolve()
+            or target.name != expected.name or ".." in target.parts
+            or not target.is_relative_to("/opt/fullmag/script-output")):
+        raise ValueError("The result must be the prepared script's sibling Zarr archive")
+    if directory.exists():
+        raise ValueError("Result directory already exists. Prepare a new run instead.")
+
+
+def verify_saved_workload(path: Path, workload: dict, *, source_sha256=None) -> dict:
+    """Check the actual saved FDM grid and frame count using only Zarr metadata."""
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError("Result directory must be a real directory")
+    stage = path / "main.zarr/stages/stage_0000_propagate"
+    def read_metadata(file):
+        if file.is_symlink() or not file.is_file() or file.stat().st_size > 16 * 1024**2:
+            raise ValueError(f"Missing or oversized result metadata: {file}")
+        return json.loads(file.read_bytes())
+    manifest = read_metadata(stage / "manifest.json")
+    layout = (manifest.get("provenance") or {}).get("layout") or {}
+    if (manifest.get("complete") is not True or layout.get("backend") != "fdm"
+            or layout.get("grid_cells") != workload["grid_shape"]):
+        raise ValueError("Saved stage is incomplete or its FDM grid differs from the workload")
+    array = read_metadata(stage / "fields/m/.zarray")
+    # Stage autosave Zarr stores each sample as one flattened component-major row.
+    expected = [workload["expected_frames"], 3 * math.prod(workload["grid_shape"])]
+    if array.get("shape") != expected or array.get("dtype") not in ("<f8", "=f8"):
+        raise ValueError(f"Unexpected saved magnetization layout: {array.get('shape')}, {array.get('dtype')}")
+    observed = {"grid_shape": layout["grid_cells"], "magnetization_shape": array["shape"], "dtype": array["dtype"]}
+    if source_sha256 is not None:
+        provenance = manifest["provenance"]
+        counters = provenance.get("fdm_gpu_step_transaction_telemetry") or {}
+        steps = counters.get("accepted_step_index")
+        if (provenance.get("source_hash") != source_sha256
+                or provenance.get("execution_engine") not in ("fdm_cuda", "cuda_fdm")
+                or counters.get("accounting_valid") is not True
+                or type(steps) is not int or steps < 1):
+            raise ValueError("Missing or mismatched GPU script and accepted step counters")
+        observed.update(accepted_steps=steps, transfer_counts=(
+            provenance.get("fdm_gpu_execution_receipt") or {}).get("transfer_counts"))
+    return observed
+
+
+def compare_reports(reports):
+    """Compare completed, distinct runs from the same prepared workload, offline."""
+    if set(reports) != set(VARIANTS):
+        raise ValueError("Provide one report per variant")
+    base = reports["off"]
+    for variant, report in reports.items():
+        if (report.get("schema") != SCHEMA or report.get("variant") != variant
+                or report.get("status") != "complete" or not report.get("run_id")
+                or report.get("manifest") != base.get("manifest")
+                or report.get("requested_device") != base.get("requested_device")
+                or report.get("workload") != base.get("workload")
+                or report.get("expected_steps") != base.get("expected_steps")
+                or report.get("sample_steps") != base.get("sample_steps")):
+            raise ValueError("Reports must be complete, distinct runs of the same manifest")
+    if len({r["run_id"] for r in reports.values()}) != len(VARIANTS):
+        raise ValueError("Reports reuse a run identity")
+    baseline = base.get("worker_observed_steps_per_s")
+    if not isinstance(baseline, (int, float)) or baseline <= 0:
+        raise ValueError("Baseline worker throughput is unavailable")
+    comparison = {}
+    for variant in VARIANTS:
+        report = reports[variant]
+        rate = report.get("worker_observed_steps_per_s")
+        if not isinstance(rate, (int, float)) or rate <= 0:
+            raise ValueError(f"{variant} worker throughput is unavailable")
+        comparison[variant] = {
+            "worker_observed_steps_per_s": rate,
+            "time_overhead_percent_at_equal_steps": (baseline / rate - 1) * 100,
+            "handoff_to_publication_latency": report.get("handoff_to_publication_latency"),
+            "observed_source_rate": report.get("observed_source_rate"),
+            "result_directory_bytes": report.get("result_directory_bytes"),
+        }
+    return comparison
 
 
 def main():
@@ -445,7 +663,14 @@ def main():
     r.add_argument("--poll", type=float, default=.1)
     r.add_argument("--telemetry", action="store_true")
     r.add_argument("--result-dir", type=Path, help="Optional host-visible result directory for byte count")
+    c = commands.add_parser("compare", help="Compare three completed reports offline")
+    for variant in VARIANTS:
+        c.add_argument("--" + variant, type=Path, required=True)
     args = parser.parse_args()
+    if args.action == "compare":
+        reports = {v: json.loads(getattr(args, v).read_bytes()) for v in VARIANTS}
+        print(json.dumps(compare_reports(reports), indent=2, allow_nan=False))
+        return 0
     if args.action == "prepare":
         prepare(args.source, args.output_dir, args.server_output_dir, args.steps, args.sample_steps)
         return 0
@@ -460,13 +685,20 @@ def main():
     source = (args.manifest.parent / item["file"]).read_bytes()
     if digest(source) != item["sha256"]:
         parser.error("Prepared source has changed")
+    if workload_contract(source) and not args.result_dir:
+        parser.error("The bounded workload requires --result-dir to verify the saved grid")
+    if args.result_dir:
+        check_result_target(args.manifest.parent / item["file"], args.result_dir, item["output"])
     result = {"manifest": str(args.manifest), "expected_steps": manifest["steps"],
               "sample_steps": manifest["sample_steps"], "server_output": item["output"]}
     try:
         measure(SessionAPI(args.port), source, args.variant, args.timeout, args.poll, args.telemetry,
-                report=result, expected_steps=manifest["steps"], sample_steps=manifest["sample_steps"])
+                report=result, expected_steps=manifest["steps"], sample_steps=manifest["sample_steps"],
+                script_path=args.manifest.parent / item["file"], result_dir=args.result_dir)
         if args.result_dir:
             result["result_directory_bytes"] = directory_bytes(args.result_dir)
+            if result.get("workload") and not result.get("saved_workload"):
+                raise ValueError("No matching completed stage archive was verified")
     except (RuntimeError, ValueError, TimeoutError, OSError) as exc:
         result["status"] = "failed"
         result["error"] = str(exc)
@@ -474,7 +706,9 @@ def main():
     print(json.dumps({key: result.get(key) for key in (
         "status", "variant", "observed_max_step", "end_to_end_steps_per_s",
         "elapsed_wall_s", "drain_wall_s", "worker_observed_steps_per_s", "frame_request_latency",
-        "discovery_to_response_latency", "missing_sequences", "missing_expected_sample_steps",
+        "discovery_to_response_latency", "handoff_to_publication_latency", "frames_without_handoff_latency",
+        "observed_source_rate", "core_count_mismatches", "resolved_execution",
+        "missing_sequences", "missing_expected_sample_steps",
         "frame_json_bytes", "result_directory_bytes")}, allow_nan=False))
     print("Report:", args.report)
     return 0 if result["status"] == "complete" else 1

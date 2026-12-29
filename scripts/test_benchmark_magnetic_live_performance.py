@@ -54,6 +54,7 @@ class FakeAPI:
             monitors = []
             if self.started and self.variant != "off":
                 monitors = [dict(monitor_id="two-cores-cpu-live-textures",
+                                 stage_id="drive_opposing", object_id="nanotrack",
                                  latest_sequence=min(self.polls - 1, 2), warnings=[])]
             return dict(session_id="test", session_epoch=9, subscriptions=[], monitors=monitors), 50
         if path == bench.LIVE + "/subscriptions" and method == "POST":
@@ -114,7 +115,7 @@ class PerformanceTests(unittest.TestCase):
             with self.subTest(variant=variant):
                 clock = Clock()
                 api = FakeAPI(self.source(variant), clock, variant)
-                result = bench.measure(api, self.source(variant), variant, 5, .1, True, clock, clock.sleep)
+                result = bench.measure(api, self.source(variant), variant, 5, .1, True, clock, clock.sleep, script_path=Path(__file__))
                 self.assertEqual(result["status"], "complete")
                 self.assertEqual(result["observed_max_step"], 600)
                 self.assertGreater(result["end_to_end_steps_per_s"], 0)
@@ -141,7 +142,7 @@ class PerformanceTests(unittest.TestCase):
         clock = Clock()
         api = DelayedAPI(self.source("tracks"), clock, "tracks")
         result = bench.measure(api, self.source("tracks"), "tracks", 5, .1, False, clock, clock.sleep,
-                               expected_steps=200, sample_steps=100)
+                               expected_steps=200, sample_steps=100, script_path=Path(__file__))
         self.assertEqual([f["sequence"] for f in result["frames"]], [0, 1, 2])
         self.assertGreater(result["drain_wall_s"], 0)
         self.assertEqual(result["observed_max_step"], 200)
@@ -149,7 +150,7 @@ class PerformanceTests(unittest.TestCase):
     def test_expired_frame_is_reported_without_inventing_data(self):
         clock = Clock()
         api = FakeAPI(self.source("tracks"), clock, "tracks", missing=1)
-        result = bench.measure(api, self.source("tracks"), "tracks", 5, .1, False, clock, clock.sleep)
+        result = bench.measure(api, self.source("tracks"), "tracks", 5, .1, False, clock, clock.sleep, script_path=Path(__file__))
         self.assertEqual(result["missing_sequences"], [1])
         self.assertEqual([x["sequence"] for x in result["frames"]], [0, 2])
 
@@ -157,7 +158,7 @@ class PerformanceTests(unittest.TestCase):
         clock = Clock()
         api = FakeAPI(self.source("tracks"), clock, "tracks", bad=True)
         with self.assertRaisesRegex(ValueError, "identity"):
-            bench.measure(api, self.source("tracks"), "tracks", 5, .1, False, clock, clock.sleep)
+            bench.measure(api, self.source("tracks"), "tracks", 5, .1, False, clock, clock.sleep, script_path=Path(__file__))
         self.assertEqual(sum(m == "DELETE" for m, _ in api.calls), 1)
 
     def test_percentiles_empty_single_and_interpolated(self):
