@@ -1692,7 +1692,7 @@ assert.throws(() => cylinderSamples(bytes.subarray(0,-24), 3));
             initial = qa._woodpile_source_sha256(root)
             self.assertEqual(set(initial), {
                 "runner", "loopback_proxy", "inspector", "stage_recovery", "request_budget",
-                "microlab_fixture", "session_errors", "commit_trace",
+                "microlab_fixture", "session_errors", "commit_trace", "workspace_navigation",
             })
             path = root / "apps/control-room/scripts/lib/stage-recovery-browser.mjs"
             path.write_bytes(b"edited")

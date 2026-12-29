@@ -80,6 +80,7 @@ WOODPILE_SOURCES = {
     "stage_recovery": "apps/control-room/scripts/lib/stage-recovery-browser.mjs",
     "request_budget": "apps/control-room/scripts/lib/inspector-request-budget.mjs",
     "microlab_fixture": "apps/control-room/scripts/lib/microlab-device-fixture.mjs",
+    "workspace_navigation": "apps/control-room/scripts/lib/workspace-navigation-browser.mjs",
     "session_errors": "apps/control-room/scripts/lib/session-error-history-fixture.mjs",
     "commit_trace": "apps/control-room/scripts/lib/inspector-commit-trace.mjs",
     "loopback_proxy": "apps/control-room/scripts/lib/browser-qa-loopback-proxy.mjs",

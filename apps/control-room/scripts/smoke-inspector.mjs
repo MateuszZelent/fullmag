@@ -5,6 +5,7 @@ import { PerspectiveCamera, Vector3 } from "three";
 import { resolve } from "node:path";
 import { startBrowserQaLoopbackProxy } from "./lib/browser-qa-loopback-proxy.mjs";
 import { installInspectorCommitTrace } from "./lib/inspector-commit-trace.mjs";
+import { verifyPendingMeshHistory, verifyReadOnlyNavigation } from "./lib/workspace-navigation-browser.mjs";
 
 import {
   countInspectorActionRequests,
@@ -1174,62 +1175,38 @@ try {
   const visualizationStabilityObservations = await qualifyVisualizationMutationStability(page, inspector, fixture);
   const planarLayerStabilityObservations = await qualifyPlanarLayerListStability(page, inspector, fixture);
 
-  await reloadInspectorDocument(page, fixture, {
-    waitUntil: "domcontentloaded",
-    timeout: 60_000,
-  }, "mesh-policy-reset");
-  await inspector.waitFor({ state: "visible" });
-  await expandInspectorNode(page, "model:objects", fixture);
-  await expandInspectorNode(page, "model:object:film", fixture);
-  const objectMeshNode = page.locator('[data-node-id="model:object:film:mesh"]').first();
+  const pendingHistory = await verifyReadOnlyNavigation(page, () =>
+    verifyPendingMeshHistory(page, inspector, selectInspectorNode, () =>
+      reloadInspectorDocument(page, fixture, {
+        waitUntil: "domcontentloaded",
+        timeout: 60_000,
+      }, "mesh-policy-reset"),
+    ),
+  );
   const geometryNode = page.locator('[data-node-id="model:object:film:geometry"]').first();
-  if (await objectMeshNode.count()) {
-    await selectInspectorNode(page, inspector, "model:object:film:mesh", {
-      owner: "object-mesh-policy",
-      label: "Film Mesh",
-    });
-    const customPolicyOption = inspector.getByRole("radio", {
-      name: "Custom object policy",
-      exact: true,
-    });
-    await customPolicyOption.click();
-    await page.waitForTimeout(150);
-    const stagedApplyBtn = inspector
-      .locator('[data-slot="commit-bar-staged-actions"] button')
-      .last();
-    assert(
-      !(await stagedApplyBtn.isDisabled()),
-      "A valid object-mesh draft did not enable Apply.",
-    );
-    assert(
-      !(await inspector.getByRole("button", { name: "Revert", exact: true }).isDisabled()),
-      "A dirty object-mesh draft did not enable Revert.",
-    );
+  await geometryNode.click();
+  const dirtyDialog = page.locator('[role="alertdialog"], [role="dialog"]').filter({
+    hasText: /Unapplied Inspector changes/,
+  });
+  await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
+  assert(
+    (await inspector.getAttribute("data-inspector-owner")) === "object-mesh-policy",
+    "Dirty selection changed before the user decided what to do.",
+  );
+  const keepEditingBtn = dirtyDialog.getByRole("button", {
+    name: /^(?:Keep editing|Cancel)$/,
+  });
+  await keepEditingBtn.click();
+  await dirtyDialog.waitFor({ state: "hidden", timeout: 5_000 });
 
-    await geometryNode.click();
-    const dirtyDialog = page.locator('[role="alertdialog"], [role="dialog"]').filter({
-      hasText: /Unapplied Inspector changes/,
-    });
-    await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
-    assert(
-      (await inspector.getAttribute("data-inspector-owner")) === "object-mesh-policy",
-      "Dirty selection changed before the user decided what to do.",
-    );
-    const keepEditingBtn = dirtyDialog.getByRole("button", {
-      name: /^(?:Keep editing|Cancel)$/,
-    });
-    await keepEditingBtn.click();
-    await dirtyDialog.waitFor({ state: "hidden", timeout: 5_000 });
-
-    await geometryNode.click();
-    await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
-    await dirtyDialog.getByRole("button", { name: /^Discard\b/ }).click();
-    await page.waitForFunction(
-      () => document.querySelector(".fm-inspector")?.getAttribute("data-inspector-owner") === "geometry-object",
-      undefined,
-      { timeout: 5_000 },
-    );
-  }
+  await geometryNode.click();
+  await dirtyDialog.waitFor({ state: "visible", timeout: 5_000 });
+  await dirtyDialog.getByRole("button", { name: /^Discard\b/ }).click();
+  await page.waitForFunction(
+    () => document.querySelector(".fm-inspector")?.getAttribute("data-inspector-owner") === "geometry-object",
+    undefined,
+    { timeout: 5_000 },
+  );
 
   const webglPreFinal = await assertHealthyViewportCanvas(page, "pre-physics-guard");
   objectMoveProof.objectAndAirboxStability =
@@ -1251,6 +1228,7 @@ try {
         visualizationStabilityObservations,
         planarLayerStabilityObservations,
         dirtySelectionGuard: "verified",
+        pendingHistory,
         webglHealth: webglPreFinal,
       },
       null,
@@ -1334,6 +1312,7 @@ try {
         optionalResponseAbsenceProof,
         objectMoveGesture: objectMoveProof,
         dirtySelectionGuard: "verified",
+        pendingHistory,
         inspectorPanelToggle: "verified; header icon and ribbon restore",
         previewRequests: previewRequests.length,
         physicsScopeExclusivity: "verified; both directions blocked before mutation",
