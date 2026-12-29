@@ -831,6 +831,21 @@ fn read_index(dir: &Path, id: &TextureStreamIdentity) -> Result<Option<ReadIndex
     }
 }
 
+/// Resolve the authored alias only after validating the durable stream owner.
+/// Legacy indexes without an alias retain their exact execution identity.
+pub(crate) fn stream_authored_stage_id(
+    dir: &Path,
+    id: &TextureStreamIdentity,
+) -> Result<Option<String>> {
+    let index = read_index(dir, id)?.context("accepted texture index disappeared")?;
+    if id.space_fingerprint.as_ref().is_some_and(|expected| {
+        index.space_fingerprint.as_ref().is_some_and(|actual| actual != expected)
+    }) {
+        bail!("accepted texture index geometry mismatch");
+    }
+    Ok(index.authored_stage_id)
+}
+
 /// Match a requested authored stage without weakening the durable attempt owner
 /// check. The alias is taken only from the checksummed, owner-validated index.
 pub(crate) fn stream_targets_stage(
@@ -1090,11 +1105,13 @@ mod tests {
         writer.record(&reference(dir.path(), 0)).unwrap();
         let mut id = identity();
         id.stage_id = execution;
+        assert_eq!(stream_authored_stage_id(dir.path(), &id).unwrap().as_deref(), Some("dynamics"));
         assert!(stream_targets_stage(dir.path(), &id, "dynamics").unwrap());
         assert!(stream_targets_stage(dir.path(), &id, &id.stage_id).unwrap());
         assert!(!stream_targets_stage(dir.path(), &id, "relax").unwrap());
         id.ownership_epoch = 2;
         assert!(stream_targets_stage(dir.path(), &id, "dynamics").is_err());
+        assert!(stream_authored_stage_id(dir.path(), &id).is_err());
     }
 
     #[test]
