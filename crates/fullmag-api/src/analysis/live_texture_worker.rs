@@ -192,6 +192,7 @@ fn texture_plan_readiness(
 struct AcceptedTextureCursor {
     committed: Option<(String, u64)>,
     failed_attempt: Option<String>,
+    drain_ready: bool,
 }
 
 impl AcceptedTextureCursor {
@@ -202,7 +203,14 @@ impl AcceptedTextureCursor {
     fn acknowledge(&mut self, pending: Option<(String, u64)>) {
         if let Some(pending) = pending {
             self.committed = Some(pending);
+            // There may be another retained sample. Poll it immediately,
+            // keeping publication and checkpoint updates strictly ordered.
+            self.drain_ready = true;
         }
+    }
+
+    fn take_drain_ready(&mut self) -> bool {
+        std::mem::take(&mut self.drain_ready)
     }
 }
 
@@ -307,7 +315,11 @@ pub(crate) fn start_subscription(
         let mut ticker = tokio::time::interval(Duration::from_millis(50));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
+            // The timer is for idle discovery, not a rate limit on an
+            // existing backlog. Acknowledgements permit one immediate read.
+            if !cursor.take_drain_ready() {
+                ticker.tick().await;
+            }
             if !state
                 .live_textures
                 .subscription_is_active(&sub.subscription_id)
@@ -812,6 +824,21 @@ mod accepted_texture_cursor_tests {
         assert_eq!(grid, [1, 1, 1]);
         assert_eq!(step, 0);
         assert!(crate::live_authored_initial_state::current_publication(&current).is_some());
+    }
+
+    #[test]
+    fn acknowledged_samples_drain_once_and_idle_reads_wait() {
+        let mut cursor = AcceptedTextureCursor::default();
+        assert!(!cursor.take_drain_ready());
+        cursor.acknowledge(Some(("run:attempt".into(), 0)));
+        assert!(cursor.take_drain_ready());
+        // No sample was available on the immediate read.
+        assert!(!cursor.take_drain_ready());
+        cursor.acknowledge(Some(("run:attempt".into(), 1)));
+        assert!(cursor.take_drain_ready());
+        cursor.acknowledge(None);
+        assert!(!cursor.take_drain_ready());
+        assert_eq!(cursor.committed, Some(("run:attempt".into(), 1)));
     }
 
     #[test]
