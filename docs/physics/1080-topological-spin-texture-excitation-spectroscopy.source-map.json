@@ -76,7 +76,8 @@
     }
 ,
     {"id": "eq-1080-3ms-spatial-overlap", "symbols": ["eta_3ms", "w_3ms", "u_3ms", "v_3ms"], "sources": ["src-py-bicoherence"]},
-    {"id": "eq-1080-3ms-reciprocal", "symbols": ["kp_3ms", "k1_3ms", "k2_3ms", "G_3ms", "dk_3ms"], "sources": ["src-py-bicoherence"]}
+    {"id": "eq-1080-3ms-reciprocal", "symbols": ["kp_3ms", "k1_3ms", "k2_3ms", "G_3ms", "dk_3ms"], "sources": ["src-py-bicoherence"]},
+    {"id": "eq-1080-recorded-fdm-phasors", "symbols": ["m_rt", "r_vec", "t", "c0", "jtone", "Jtones", "mj", "fj", "t0", "aj", "bj"], "sources": ["src-recorded-fdm-modes"]}
   ],
   "symbols": [
     {"id": "m_0", "latex": "$\\mathbf{m}_0$", "meaning": "Statyczny znormalizowany wektor magnetyzacji równowagi", "si_unit": "$1$"},
@@ -176,7 +177,16 @@
     {"id": "k1_3ms", "latex": "$\\mathbf{k}_1$", "meaning": "Wektor falowy modu 1", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
     {"id": "k2_3ms", "latex": "$\\mathbf{k}_2$", "meaning": "Wektor falowy modu 2", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
     {"id": "G_3ms", "latex": "$\\mathbf{G}$", "meaning": "Wektor sieci odwrotnej", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
-    {"id": "dk_3ms", "latex": "$\\delta_k$", "meaning": "Tolerancja wektora falowego", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"}
+    {"id": "dk_3ms", "latex": "$\\delta_k$", "meaning": "Tolerancja wektora falowego", "si_unit": "$\\mathrm{rad\\,m^{-1}}$"},
+    {"id": "m_rt", "latex": "$\\mathbf{m}(\\mathbf{r},t)$", "meaning": "Zapisana bezwymiarowa magnetyzacja zależna od położenia i czasu", "si_unit": "$1$"},
+    {"id": "c0", "latex": "$\\mathbf{c}_0$", "meaning": "Stała składowa dopasowania czasowego", "si_unit": "$1$"},
+    {"id": "aj", "latex": "$\\mathbf{a}_j$", "meaning": "Współczynnik kosinusowy tonu", "si_unit": "$1$"},
+    {"id": "bj", "latex": "$\\mathbf{b}_j$", "meaning": "Współczynnik sinusowy tonu", "si_unit": "$1$"},
+    {"id": "mj", "latex": "$\\tilde{\\mathbf{m}}_j$", "meaning": "Zespolony fazor tonu o amplitudzie szczytowej", "si_unit": "$1$"},
+    {"id": "fj", "latex": "$f_j$", "meaning": "Częstotliwość tonu rekonstrukcji", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "t0", "latex": "$t_0$", "meaning": "Czas pierwszej zapisanej klatki", "si_unit": "$\\mathrm{s}$"},
+    {"id": "Jtones", "latex": "$J$", "meaning": "Liczba tonów wspólnego dopasowania", "si_unit": "$1$"},
+    {"id": "jtone", "latex": "$j$", "meaning": "Indeks tonu rekonstrukcji", "si_unit": "$1$"}
   ],
   "sources": [
     {"id": "src-vortex", "path": "packages/fullmag-py/src/fullmag/analysis/vortex.py", "symbol": "extract_vortex_core_state", "responsibility": "Ekstrakcja (x_m, y_m, P, C, r_core) bez uprzedzenia znaku +m_z."},
@@ -208,7 +218,8 @@
     {"id": "src-api-submit-job", "path": "crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs", "symbol": "submit_texture_analysis_job", "responsibility": "Endpoint OpenAPI v2 asynchronicznych zadan analizy tekstur (202 Accepted).", "evidence_status": "implemented"},
     {"id": "src-api-pptx", "path": "crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs", "symbol": "export_topological_pptx_report", "responsibility": "Endpoint OpenAPI v2 atomowej generacji i weryfikacji raportu .pptx.", "evidence_status": "implemented"},
     {"id": "src-ui-polar-modes", "path": "apps/control-room/src/shared/domain/analysis/topologicalModes.ts", "symbol": "function classifyTopologicalModeSlice", "responsibility": "Interaktywna projekcja biegunowa (r, phi) i klasyfikacja harmonicznych w Control Room.", "evidence_status": "implemented"},
-    {"id": "src-ui-plugin", "path": "apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx", "symbol": "magneticTexturesPlugin", "responsibility": "Osmy modul core analysis.magnetic-textures (order 58) w Analyze Studio.", "evidence_status": "implemented"}
+    {"id": "src-ui-plugin", "path": "apps/control-room/src/modules/analysis-magnetic-textures/MagneticTexturesPlugin.tsx", "symbol": "magneticTexturesPlugin", "responsibility": "Osmy modul core analysis.magnetic-textures (order 58) w Analyze Studio.", "evidence_status": "implemented"},
+    {"id": "src-recorded-fdm-modes", "path": "packages/fullmag-py/src/fullmag/analysis/textures/recorded_fdm_modes.py", "symbol": "reconstruct_recorded_fdm_modes", "responsibility": "Wspolne dopasowanie kwadratur i kontrola historii FDM.", "evidence_status": "implemented"}
   ],
   "public_api": {
     "parameters": [

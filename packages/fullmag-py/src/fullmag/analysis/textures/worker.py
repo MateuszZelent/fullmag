@@ -822,9 +822,10 @@ def _hilbert_analysis(params: Mapping[str, Any], ts: np.ndarray, signal: np.ndar
     return asdict(compute_hilbert_instantaneous_frequency(ts, signal, **kwargs))
 
 
-def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: str, cache_key: str) -> dict[str, Any] | None:
+def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: str, cache_key: str,
+                    recorded: Any = None) -> dict[str, Any] | None:
     from fullmag.analysis.topological_modes import TopologicalModeConfig, TopologicalModeInput, classify_topological_modes
-    if "equilibrium" not in params or not params.get("modes"):
+    if recorded is None and ("equilibrium" not in params or not params.get("modes")):
         return None
     raw_config = params.get("classifier_config") or {}
     if not isinstance(raw_config, Mapping):
@@ -854,23 +855,38 @@ def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: 
             center = matched[0].wrapped_m or matched[0].unwrapped_m
     settings["center_xy_m"] = center
     cfg = TopologicalModeConfig(**settings)
+    if recorded is not None and any(recorded.provenance["periodic_axes"]):
+        # The cylindrical interpolator does not wrap across periodic seams.
+        if cfg.center_xy_m is None or cfg.r_max_m is None:
+            raise ValueError("Periodic recorded modes require an explicit center and r_max_m inside the grid")
+        cx, cy = cfg.center_xy_m
+        margin = min(cx - recorded.x_coords_m[0], recorded.x_coords_m[-1] - cx,
+                     cy - recorded.y_coords_m[0], recorded.y_coords_m[-1] - cy)
+        if cfg.r_max_m > margin:
+            raise ValueError("Periodic recorded mode annulus crosses the grid boundary")
     modes = []
     mode_ids = set()
-    for m in params["modes"]:
-        source_kind = m.get("source_kind")
-        if source_kind not in ("modal_eigen", "driven_response", "spatial_fft", "phase_reconstruction"):
-            raise ValueError("Each mode requires an explicit valid source_kind")
-        mode_id, frequency = str(m["mode_id"]), float(m["frequency_hz"])
-        if not mode_id or mode_id in mode_ids or not math.isfinite(frequency) or frequency <= 0:
-            raise ValueError("Mode IDs must be unique and frequencies finite and positive")
-        mode_ids.add(mode_id)
-        modes.append(TopologicalModeInput(mode_id=mode_id, frequency_hz=frequency,
-            mode_field=_complex_array(m, "mode"), source_kind=source_kind))
-    cls = classify_topological_modes(modes, equilibrium=np.asarray(params["equilibrium"], dtype=np.float64),
-                                     x_coords_m=np.asarray(params["x_coords_m"], dtype=np.float64),
-                                     y_coords_m=np.asarray(params["y_coords_m"], dtype=np.float64),
-                                     active_mask=np.asarray(params["active_mask"], dtype=bool)
-                                     if params.get("active_mask") is not None else None, config=cfg)
+    if recorded is not None:
+        modes = recorded.modes
+        equilibrium, x_coords, y_coords, mask = (recorded.equilibrium, recorded.x_coords_m,
+                                                  recorded.y_coords_m, recorded.active_mask)
+    else:
+        for m in params["modes"]:
+            source_kind = m.get("source_kind")
+            if source_kind not in ("modal_eigen", "driven_response", "spatial_fft", "phase_reconstruction"):
+                raise ValueError("Each mode requires an explicit valid source_kind")
+            mode_id, frequency = str(m["mode_id"]), float(m["frequency_hz"])
+            if not mode_id or mode_id in mode_ids or not math.isfinite(frequency) or frequency <= 0:
+                raise ValueError("Mode IDs must be unique and frequencies finite and positive")
+            mode_ids.add(mode_id)
+            modes.append(TopologicalModeInput(mode_id=mode_id, frequency_hz=frequency,
+                mode_field=_complex_array(m, "mode"), source_kind=source_kind))
+        equilibrium = np.asarray(params["equilibrium"], dtype=np.float64)
+        x_coords = np.asarray(params["x_coords_m"], dtype=np.float64)
+        y_coords = np.asarray(params["y_coords_m"], dtype=np.float64)
+        mask = np.asarray(params["active_mask"], dtype=bool) if params.get("active_mask") is not None else None
+    cls = classify_topological_modes(modes, equilibrium=equilibrium, x_coords_m=x_coords,
+                                     y_coords_m=y_coords, active_mask=mask, config=cfg)
     inv = cls.texture_invariants
     return {
         "schema_version": "topological_modes.v1", "cache_key": cache_key, "phasor_convention": phasor,
@@ -887,8 +903,11 @@ def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: 
                    "top_harmonics": [{"m": h.m, "weight": h.weight} for h in m.top_harmonics],
                    "radial_nodes_m": m.radial_nodes_m} for m in cls.modes],
         "doublets": [{"n_r": d.n_r, "abs_m": d.abs_m, "mode_plus_id": d.mode_plus_id,
-                      "mode_minus_id": d.mode_minus_id, "splitting_hz": d.splitting_hz} for d in cls.doublets],
-        "circular_dichroism": None, "warnings": cls.warnings,
+                      "mode_minus_id": d.mode_minus_id, "splitting_hz": d.splitting_hz}
+                     for d in (() if recorded is not None else cls.doublets)],
+        "circular_dichroism": None,
+        "warnings": [*cls.warnings, *(["Recorded phase responses do not establish eigenmode splitting."]
+                                    if recorded is not None else [])],
     }
 
 
@@ -1307,13 +1326,32 @@ def execute_texture_analysis_job(spec: Mapping[str, Any]) -> dict[str, Any]:
     if op == "classify_modes":
         from .domain_diagnostics import branch_diagnostics
         branch_diagnostics(base, spec, params, phasor)
-        classification = _classify_modes(params, tex_res, phasor, cache_key)
+        recorded = None
+        mode_params = dict(params)
+        if params.get("recorded_modes") is not None:
+            from .recorded_fdm_modes import reconstruct_recorded_fdm_modes
+            if any(params.get(k) is not None for k in ("modes", "equilibrium", "x_coords_m", "y_coords_m",
+                                                        "active_mask", "rf_diagnostics")):
+                raise ValueError("recorded_modes cannot be combined with manual fields or RF diagnostics")
+            if not isinstance(src_input, Path) or tex_res.source.source_kind == "saved_study":
+                raise ValueError("ERR_CODE:recorded_modes_unavailable: a full native field history is required")
+            mode_stream = open_texture_source(src_input, stage_id=stage_id, dataset=dataset_id, **source_kwargs)
+            recorded = reconstruct_recorded_fdm_modes(params["recorded_modes"], tex_res, mode_stream,
+                                                       phasor_convention=phasor)
+            if mode_params.get("frame_id") not in (None, recorded.equilibrium_frame_id):
+                raise ValueError("Selected frame_id must match the recorded equilibrium frame")
+            if (mode_params.get("classifier_config") or {}).get("center_mode", "auto_core") == "auto_core":
+                _, selected = _selected_track(tex_res, mode_params)
+                if not any(s.frame_id == recorded.equilibrium_frame_id for s in selected):
+                    raise ValueError("Selected track is absent in the recorded equilibrium frame")
+                mode_params["frame_id"] = recorded.equilibrium_frame_id
+            base["summary"]["recorded_modes"] = recorded.provenance
+        classification = _classify_modes(mode_params, tex_res, phasor, cache_key, recorded=recorded)
         if classification is None and params.get("branch_tracking") is None:
             base["warnings"].append("insufficient_reference: complex spatial modes and equilibrium are required")
         else:
             base["mode_classification"] = classification
         # Retain the original direct tensor form as well as paired measured drives.
-        mode_params = dict(params)
         if params.get("susceptibility_tensor") is not None:
             if params.get("driven_response") is not None:
                 raise ValueError("Select susceptibility_tensor or driven_response, not both")

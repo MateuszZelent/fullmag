@@ -88,6 +88,26 @@ w_m = \frac{\int_{R_{\min}}^{R_{\max}} \lvert c_m(r)\rvert^2\,r\,\mathrm{d}r}{\s
 
 Wartość $\mathbf{1}_{\mathrm{st}} \in \{0, 1\}$ wynosi $1$ dla fali stojącej ($|\mathcal{A}_{\mathrm{rot}}| < \tau_{\mathrm{st}}$), gdy mod jest superpozycją $\pm |m|$. W kanonicznej konwencji czasowej $\exp(+\mathrm{i}\omega t)$ (nota `0700`) fala $\operatorname{Re}[c_m \mathrm{e}^{\mathrm{i}(m\varphi + \omega t)}]$ ma stałą fazę dla $\mathrm{d}\varphi/\mathrm{d}t = -\omega/m$, dlatego (patrząc z $+z$): $m < 0$ odpowiada fali biegnącej przeciwnie do ruchu wskazówek zegara (`CCW`, $\mathcal{A}_{\mathrm{rot}} \to +1$), a $m > 0$ fali zgodnej z ruchem wskazówek zegara (`CW`, $\mathcal{A}_{\mathrm{rot}} \to -1$). Dla danych zapisanych w odwrotnej konwencji $\exp(-\mathrm{i}\omega t)$ (domyślnej w części funkcji `modeDiagnostics.ts`) znak $\mathcal{A}_{\mathrm{rot}}$ jest jawnie odwracany przez jawnie przekazywany parametr `phasorConvention`. Liczba kwantowa $n_r$ jest zliczana jako liczba istotnych zmian znaku / minimów węzłowych funkcji $c_{m^*}(r)$ w $(R_{\min}, R_{\max})$ powyżej domyślnego progu względnego $0.05\max|c_{m^*}(r)|$, a indeks grubościowy $n_z$ odpowiada dominującej kosinusowej składowej $\cos(n_z \pi z / L_z)$.
 
+### 2.3.1. Rekonstrukcja fazowa z zapisanej historii FDM
+
+Zarejestrowana odpowiedź czasowa pozwala wyznaczyć zespolony profil przestrzenny przy wskazanych częstotliwościach. Wspólny model najmniejszych kwadratów zawiera stałą i obie kwadratury każdego tonu. Czas odniesienia jest czasem pierwszej zapisanej klatki. Dla konwencji dodatniego wykładnika obowiązuje
+
+```{math}
+:label: eq-1080-recorded-fdm-phasors
+\mathbf{m}(\mathbf{r},t) \simeq \mathbf{c}_0(\mathbf{r}) +
+\sum_{j=1}^{J} \Re\left[\tilde{\mathbf{m}}_j(\mathbf{r})
+ e^{\mathrm{i}2\pi f_j(t-t_0)}\right],\qquad
+\tilde{\mathbf{m}}_j=\mathbf{a}_j-\mathrm{i}\mathbf{b}_j.
+```
+
+Dla konwencji ujemnego wykładnika fazor zastępuje się jego sprzężeniem zespolonym. Magnetyzacja jest bezwymiarowa, a fazor ma amplitudę szczytową. Nie jest normalizowany do jednostkowej normy przestrzennej. Klasyfikator wyznacza względne wagi harmonicznych z energii profilu. Wybrana klatka dostarcza pola odniesienia i położenia rdzenia, lecz sama nie potwierdza stanu równowagi. Wynik ma źródło `phase_reconstruction`. Odpowiedź wymuszona nie potwierdza istnienia modu własnego ani rozszczepienia dubletu.
+
+Operacja `classify_modes` przyjmuje `parameters.recorded_modes` z polami `frequencies_hz` i `equilibrium_frame_index`. Pierwsze pole zawiera od 1 do 8 unikalnych dodatnich częstotliwości w Hz. Drugie jest indeksem klatki od zera. Przy automatycznym środku `track_id` musi wskazywać rdzeń obecny w tej klatce, a podany `frame_id` musi być zgodny z jej identyfikatorem. Ręczne pole i `rf_diagnostics` nie mogą być łączone z rekonstrukcją. Źródło musi zawierać pełną historię natywnego FDM z potwierdzonymi maską, właścicielem i okresowością. Obsługiwana jest płaszczyzna xy z dodatnią orientacją. Zapisany stan końcowy bez historii nie wystarcza.
+
+Wymagane są fizyczne, rosnące i równomierne znaczniki czasu, co najmniej pięć próbek na okres najwyższej częstotliwości oraz cztery okresy najniższej. Odstęp częstotliwości musi wynosić co najmniej dwukrotność odwrotności długości okna. Sprawdzane są uwarunkowanie, energia sygnału, reszta dopasowania i szacowana moc szumu dla każdego tonu. Oszacowanie szumu zakłada niezależne próbki i nie stanowi testu istotności dla szumu skorelowanego. Limit wynosi 20 000 klatek i 512 MiB szacowanej pamięci roboczej. Dla okresowego FDM wymagany jest jawny pierścień całkowicie wewnątrz siatki, ponieważ interpolator nie zawija współrzędnych przez szew.
+
+Wynik `summary.recorded_modes` przechowuje identyfikatory źródła i klatki, początek czasu, długość okna, rozdzielczość, uwarunkowanie, udział wyjaśnionej zmienności oraz jakości poszczególnych fazorów. Profile nie są przesyłane w JSON. FDM CPU i GPU dostarczają dane w tym samym formacie źródłowym. Ta ścieżka nie rekonstruuje profili FEM.
+
 ### 2.4. Rozszczepienie żyroskopowe dubletów i częstotliwość modu translacyjnego
 
 Hybrydyzacja między żyroskopowym ruchem rdzenia a falami spinowymi azymutalnymi znosi degenerację par przeciwnie krążących modów $(n_r, +|m|)$ i $(n_r, -|m|)$ (Ivanov–Zaspel 2005; Guslienko–Slavin 2008). Definiujemy mierzalne rozszczepienie dubletu $\Delta f_{n_r, m}$ oraz analityczną granicę modu translacyjnego $f_{G_0}$ dla sztywności pułapkującej $\kappa$ i składowej żyrowektora $G_z$:
@@ -210,6 +230,15 @@ wymaga zerowego zarejestrowanego sygnału i identyfikatora źródła.
 
 | Symbol | Znaczenie | Jednostka SI |
 |---|---|---|
+| $\mathbf{m}(\mathbf{r},t)$ | Zapisana bezwymiarowa magnetyzacja zależna od położenia i czasu | $1$ |
+| $\mathbf{c}_0$ | Stała składowa dopasowania czasowego | $1$ |
+| $\mathbf{a}_j$ | Współczynnik kosinusowy tonu | $1$ |
+| $\mathbf{b}_j$ | Współczynnik sinusowy tonu | $1$ |
+| $\tilde{\mathbf{m}}_j$ | Zespolony fazor tonu o amplitudzie szczytowej | $1$ |
+| $f_j$ | Częstotliwość tonu rekonstrukcji | $\mathrm{Hz}$ |
+| $t_0$ | Czas pierwszej zapisanej klatki | $\mathrm{s}$ |
+| $J$ | Liczba tonów wspólnego dopasowania | $1$ |
+| $j$ | Indeks tonu rekonstrukcji | $1$ |
 | $\mathbf{m}_0$ | Statyczny znormalizowany wektor magnetyzacji równowagi | $1$ |
 | $\mathbf{r}$ | Trójwymiarowy wektor położenia | $\mathrm{m}$ |
 | $x$ | Współrzędna kartezjańska w płaszczyźnie próbki | $\mathrm{m}$ |
@@ -539,6 +568,7 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 | `apps/control-room/src/shared/domain/analysis/modeDiagnostics.ts` | `function computeSymplecticInnerProduct` | Iloczyn symplektyczny Kreina dla modów LLG | Istnieje |
 | `apps/control-room/src/modules/analysis-eigensolve/eigensolveModel.ts` | `function resolveEigenSpectrumContext` | Klasyfikacja kontekstu widma własnego (`k=0`, dyspersja, fixed $k$) | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/topological_modes.py` | `build_local_tangent_basis` | Ciągła sferyczno-stereograficzna baza styczna z maskowaniem biegunów $\theta_0 \in \{0, \pi\}$ | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_fdm_modes.py` | `reconstruct_recorded_fdm_modes` | Wspólna rekonstrukcja fazowa z natywnej historii FDM | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/topological_modes.py` | `classify_topological_modes` | Klasyfikator harmonicznych cylindrycznych $(n_r, m, n_z)$, czystości $\Pi_m$ i dubletów | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures_driven.py` | `compute_circular_dichroism_spectrum` | Dekompozycja helikalna $\chi_\pm''(\omega)$ i magnetyczny dychroizm kołowy $\mathcal{D}_{\mathrm{CD}}(\omega)$ | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/thiele.py` | `fit_thiele_trajectory` | Odwrotne dopasowanie równania Thielego z bramką identyfikowalności skali siły | Zaimplementowane |
