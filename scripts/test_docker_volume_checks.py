@@ -7,6 +7,44 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import docker_volume_checks as checks
 
 
+class FemLagrangeCpuScopeTests(unittest.TestCase):
+    def test_scope_requires_native_feature_and_both_exact_passing_tests(self):
+        import subprocess
+        from unittest import mock
+        import docker_authoring_contract_checks as authoring
+
+        scope = authoring.FEM_LAGRANGE_CPU_SCOPE
+        # The managed command is captured from the operation receipt below.
+        cases = authoring.FEM_LAGRANGE_CPU_TESTS
+        backend = {'Image': 'test', 'State': {'Health': {'Status': 'healthy'}, 'StartedAt': 'same'},
+                   'Mounts': [{'Destination': path, 'Type': 'volume', 'Name': 'control'}
+                              for path in ('/build', '/opt/fullmag/control')]}
+        for missing in (None, cases[0], cases[1]):
+            with self.subTest(missing=missing):
+                output = ''.join(f'test {case} ... ok\n' for case in cases if case != missing)
+                count = len(cases) - (missing is not None)
+                output += f'test result: ok. {count} passed; 0 failed; 0 ignored;\n'
+                result = subprocess.CompletedProcess([], 0, stdout=output.encode(), stderr=b'')
+                control = mock.MagicMock(project='selected', volume='control')
+                receipt = {}
+                control.operation.return_value.__enter__.return_value = {'root': 'trial', 'receipt': receipt}
+                with mock.patch.object(authoring.codegen, '_running_service', return_value=('backend', backend)), \
+                        mock.patch.object(authoring, '_source_hashes', return_value={}), \
+                        mock.patch.object(authoring, '_fdm_cuda_build', return_value={}) as package, \
+                        mock.patch.object(authoring, 'docker_capture', return_value=result) as execute, \
+                        mock.patch('builtins.print'):
+                    self.assertEqual(authoring.run(control, Path('.'), {}, scope=scope), int(missing is not None))
+                command = execute.call_args.args
+                self.assertIn('fem-native', command)
+                self.assertNotIn('fem-gpu', command)
+                self.assertNotIn('cuda', command)
+                self.assertEqual(command[-len(cases):], cases)
+                self.assertIn('--exact', command)
+                self.assertEqual(package.call_count, 2)
+                self.assertEqual(receipt['exit_code'], int(missing is not None))
+                self.assertEqual(receipt['runtime_qualification'] == 'NOT VERIFIED', missing is not None)
+
+
 class FdmCudaPackageBindingTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "the backend uses Linux flock")
     def test_authoring_verification_reports_a_busy_backend_without_running_the_command(self):

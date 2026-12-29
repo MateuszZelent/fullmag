@@ -418,7 +418,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fem-gpu")]
+    #[cfg(feature = "fem-native")]
     #[test]
     fn partial_sweep_cannot_publish_or_overwrite_a_completed_point() {
         use fullmag_ir::BackendPlanIR;

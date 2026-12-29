@@ -12,6 +12,12 @@ from fullmag_storage import git
 from docker_build_control import BuildControlError, docker_capture
 import docker_dev_codegen as codegen
 
+FEM_LAGRANGE_CPU_SCOPE = 'fem-lagrange-cpu-sweep-contracts'
+FEM_LAGRANGE_CPU_TESTS = (
+    'frequency_response::p2_tests::lagrange_cpu_sweep_matches_separate_fields_and_honors_stop',
+    'frequency_response::lagrange_artifacts::tests::partial_sweep_cannot_publish_or_overwrite_a_completed_point',
+)
+
 COMMAND = ('/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
            '-p', 'fullmag-authoring', '--lib')
 
@@ -583,7 +589,7 @@ def _check_timeout(scope, command):
     # The private test target must compile the API and both native solver
     # paths. A cold link can outlive a short source-test observation.
     if (scope in ('static-field-probes', 'woodpile-rust-contracts', 'woodpile-ledger-contracts',
-                  'woodpile-quadratic-geometry-rust') and '/root/.cargo/bin/cargo' in command):
+                  'woodpile-quadratic-geometry-rust', FEM_LAGRANGE_CPU_SCOPE) and '/root/.cargo/bin/cargo' in command):
         return 2 * 60 * 60
     return 30 * 60
 
@@ -855,6 +861,13 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
              '-p', 'fullmag-api', '--bin', 'fullmag-api-accepted-fem-preparer',
              'accepted_fem_preparer::tests'),
         ),
+        FEM_LAGRANGE_CPU_SCOPE: (
+            ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
+             'FULLMAG_FDM_LIB_DIR=/opt/fullmag/package/lib', 'FULLMAG_FEM_LIB_DIR=/opt/fullmag/package/lib',
+             '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
+             '-p', 'fullmag-runner', '--features', 'fem-native', '--lib', '--',
+             '--test-threads=1', '--exact', '--nocapture', *FEM_LAGRANGE_CPU_TESTS),
+        ),
         "fem-response-input-contracts": (
             ('/usr/bin/env', 'CARGO_INCREMENTAL=0', 'CARGO_PROFILE_BACKEND_DEV_DEBUG=0',
              '/root/.cargo/bin/cargo', 'test', '--locked', '--profile', 'backend-dev',
@@ -942,9 +955,11 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
     requires_fem = (probes or scope in ('magnetoelastic-native-contracts', 'woodpile-relaxation-contracts')
                     or scope == 'woodpile-quadratic-geometry-rust'
                     or scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3)
-    native_checks = requires_fem or scope == 'fdm-cuda-single-layer'
+    cpu_lagrange = scope == FEM_LAGRANGE_CPU_SCOPE
+    native_checks = requires_fem or scope == 'fdm-cuda-single-layer' or cpu_lagrange
+    package_key = 'native_cpu_package' if cpu_lagrange else 'fdm_cuda_package'
     if native_checks:
-        inputs['fdm_cuda_package'] = _fdm_cuda_build(backend, selected, include_fem=requires_fem)
+        inputs[package_key] = _fdm_cuda_build(backend, selected, include_fem=requires_fem or cpu_lagrange)
     if scope == 'woodpile-relaxation-contracts':
         receipt, _, receipt_sha, _ = codegen._backend_documents(backend)
         package = inputs['fdm_cuda_package']
@@ -961,6 +976,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             'magnetoelastic-native-contracts': 'Mechanical clocks, output cadence and FEM absorber descriptors with the matching native package',
             'static-field-probes': 'static field observations on native FDM and FEM',
             'woodpile-relaxation-contracts': 'Isolated checks of FEM relaxation, energy, operators, magnetic spaces and stage completion',
+            FEM_LAGRANGE_CPU_SCOPE: 'Native CPU Lagrange P2 sweep and partial publication contracts',
         }.get(scope, 'source tests only')
         if scope in WOODPILE_TRIALS:
             qualification = 'Gmsh mesh measurements only, no solver execution'
@@ -1063,8 +1079,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
             raise BuildControlError('Backend identity changed during authoring tests')
         if diagnostic is not None and admit_diagnostic_source_checks(backend, after, control.volume) != diagnostic:
             raise BuildControlError('Diagnostic source-check authority changed during tests')
-        if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem) != inputs['fdm_cuda_package']:
-            raise BuildControlError('Native solver package changed during the device regressions')
+        if native_checks and _fdm_cuda_build(backend, selected, include_fem=requires_fem or cpu_lagrange) != inputs[package_key]:
+            raise BuildControlError('Native solver package changed during the regressions')
         if _source_hashes(selected, **source_options) != before:
             raise BuildControlError('Authoring inputs changed during tests')
         for stdout, stderr in outputs:
@@ -1077,6 +1093,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
         if scope == 'fdm-cuda-single-layer' and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'single-layer FDM CUDA field, energy and preview residency'
         if (scope in WOODPILE_CONVERGENCE or scope in WOODPILE_R3) and exit_code == 0:
+            operation['receipt']['runtime_qualification'] = qualification
+        if cpu_lagrange and exit_code == 0:
             operation['receipt']['runtime_qualification'] = qualification
         if probes and exit_code == 0:
             operation['receipt']['runtime_qualification'] = 'FDM cube field and FEM two-tetrahedron observation on CPU and GPU'

@@ -534,7 +534,7 @@ fn p2_rf_exchange_native_p1_and_p2_follow_the_complex_uniform_mode() {
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn dg0_pg_bb_control() -> fullmag_ir::RelaxationControlIR {
     fullmag_ir::RelaxationControlIR {
         algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
@@ -547,7 +547,7 @@ fn dg0_pg_bb_control() -> fullmag_ir::RelaxationControlIR {
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 struct Dg0Reference {
     target: fullmag_ir::ExecutionPlanIR,
     source_layout: serde_json::Value,
@@ -561,7 +561,7 @@ struct Dg0Reference {
 // dense assembly with 14-point Duffy rules solved tangent Newton followed
 // by the 10x10 / 28x28 complex Gilbert system at 14.26 GHz, phase 0.37.
 // Rows are physical vertices 3..7 then 34,35,37,45,46,47,56,57,67.
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn dg0_reference(order: u32) -> Dg0Reference {
     use fullmag_ir::{BackendPlanIR, FemFacetRoleIR, FemFrequencyResponseDg0IR, FemRegionMaterialIR};
     let (reference, chi, power) = match order {
@@ -718,7 +718,7 @@ fn dg0_reference(order: u32) -> Dg0Reference {
     Dg0Reference { target, source_layout, m0, expected_by_full_index, chi, power }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 fn uniform_handoff(order: u32) -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::ExecutionPlanIR) {
     use fullmag_ir::{BackendPlanIR, FemFacetConnectivityIR, FemFacetRoleIR, ResolvedFemDemagIR};
     let mut target = dg0_reference(order).target;
@@ -753,7 +753,7 @@ fn uniform_handoff(order: u32) -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::Exec
     (source, target)
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 pub(super) fn lagrange_handoff() -> (fullmag_ir::ExecutionPlanIR, fullmag_ir::ExecutionPlanIR, serde_json::Value) {
     use fullmag_ir::{BackendPlanIR, EquilibriumSourceIR, FrequencyResponseSolverMethodIR};
     let (mut source, mut target) = uniform_handoff(2);
@@ -849,7 +849,7 @@ fn lagrange_cpu_newton_publishes_one_verified_driven_point() {
     assert_eq!(preflight["p2_formulation"], "lagrange_consistent");
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(feature = "fem-native")]
 #[test]
 fn lagrange_cpu_sweep_matches_separate_fields_and_honors_stop() {
     use crate::types::{FemStageExecutionContext, RunStatus, StageFemMeshAsset, StepAction};
