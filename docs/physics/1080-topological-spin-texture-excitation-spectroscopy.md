@@ -232,6 +232,23 @@ fałszywe. `source_binding_verified` dotyczy odczytu danych, a
 tylko jednym kanałem wymuszenia. Inne mechanizmy i przyczynowość wymagają
 niezależnej kontroli.
 
+Opcja `parameters.recorded_readout` wiąże dowolny liniowy odczyt próbki
+z tym samym natywnym archiwum FDM. Wymaga wyłącznie `cell_indices_yx`
+(1–256 unikatowych par indeksów aktywnej warstwy) i `readout_weights`
+(skończone, bezwymiarowe wagi wektorowe [N,3], przynajmniej jedna niezerowa).
+Odczyt jest sumą iloczynów skalarnych magnetyzacji i wag. Obowiązują te same
+ograniczenia liczby wartości, zgodności właściciela, maski, źródła, pełnego
+toru i fizycznego zegara oraz kontroli zapisanego `H_drive` co dla
+`recorded_3ms`. Wybór komórek nie musi być osiowosymetryczny. Rozmiary komórek w osiach
+x i y mogą być różne. Worker nie
+sprawdza kształtów modów ani reguły kątowej i nie wyznacza symetrii próbki.
+Odczyt nie może być łączony z ręcznym sygnałem, dowodami lub `recorded_3ms`.
+Wynik pozostaje kandydatem, a `confirmed_3ms` jest fałszywe.
+`summary.bicoherence_evidence.signal_kind` wskazuje źródło sygnału jako
+`track_x`, `track_y`, `supplied_signal`, `recorded_readout` albo
+`recorded_3ms`. Dla odczytów z archiwum `recorded_source` zawiera
+identyfikator i skrót treści źródła, wybór komórek i dane napędu.
+
 Flaga `confirmed_3ms` oznacza kandydata z potwierdzoną zgodnością
 widmową, przestrzenną i kontrolą napędu. Nie dowodzi przyczynowego
 sprzężenia nieliniowego. Wymaga zgodnych kształtów modów i zmierzonego
@@ -660,6 +677,9 @@ Przebieg wymuszony nie jest obliczeniem wartości własnych.
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `solve_conservative_orbit` | Referencyjny korektor okresowych orbit nieliniowych | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Detekcja zmian znaku wykładników Floqueta | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `validate_floquet_stability_data` | Wspólna kontrola certyfikatów widma i przejść | Postprocessing |
+| `packages/fullmag-py/tests/test_texture_recorded_3ms_readout.py` | `test_recorded_readout_uses_selected_cells_without_symmetry_claim` | Regresja odczytu bez deklaracji symetrii | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `recorded_readout_evidence` | Odczyt liniowy bez kontroli symetrii i kształtów modów | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `_recorded_fields` | Wspólna kontrola źródła, toru, maski i zegara pól | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `recorded_3ms_evidence` | Powiązanie sygnału i napędu z natywnym archiwum FDM | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `_read_drive` | Kontrola zapisanego napędu i jego zegara | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/textures/recorded_3ms.py` | `_sampled_symmetry` | Kontrola symetrii próbki i maski | Postprocessing |

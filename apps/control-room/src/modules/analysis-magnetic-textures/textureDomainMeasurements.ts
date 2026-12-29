@@ -54,6 +54,72 @@ export function bicoherenceEvidenceParameters(text: string): Record<string, unkn
   return values;
 }
 
+export type BicoherenceSource = "track_x" | "track_y" | "recorded_readout" | "recorded_3ms";
+
+function requireKeys(input: Record<string, unknown>, keys: readonly string[]): void {
+  for (const key of Object.keys(input)) if (!keys.includes(key)) throw new Error(`Unsupported field: ${key}.`);
+}
+
+function validateCartesianRows(value: unknown, count: number, label: string): boolean {
+  if (!Array.isArray(value) || value.length !== count || value.some(row =>
+    !Array.isArray(row) || row.length !== 3 || row.some(x => !Number.isFinite(x)))) {
+    throw new Error(`${label} requires one finite [x, y, z] vector per cell.`);
+  }
+  return value.some(row => row.some((x: number) => x !== 0));
+}
+
+export function bicoherenceSourceParameters(source: BicoherenceSource, text: string): Record<string, unknown> {
+  if (source === "track_x" || source === "track_y") {
+    return {coordinate:source === "track_y" ? "y" : "x", ...bicoherenceEvidenceParameters(text)};
+  }
+  const input = parseTextureMeasurementObject(text, "Field readout");
+  const angular = source === "recorded_3ms";
+  const required = angular ? ["equilibrium_frame_index", "helicity", "modes"] : [];
+  requireKeys(input, ["cell_indices_yx", "readout_weights", ...required]);
+  const cells = input.cell_indices_yx;
+  const min = angular ? 4 : 1;
+  if (!Array.isArray(cells) || cells.length < min || cells.length > 256 ||
+      cells.some(row => !Array.isArray(row) || row.length !== 2 ||
+        row.some(i => !Number.isSafeInteger(i) || i < 0)) ||
+      new Set(cells.map(row => row.join(","))).size !== cells.length) {
+    throw new Error(`Provide ${min} to 256 unique cell indices [y, x] starting at zero.`);
+  }
+  if (!validateCartesianRows(input.readout_weights, cells.length, "readout_weights"))
+    throw new Error("readout_weights cannot all be zero.");
+  if (angular) {
+    const eq = input.equilibrium_frame_index;
+    if (typeof eq !== "number" || !Number.isSafeInteger(eq) || eq < 0) throw new Error("Select a reference frame index.");
+    if (input.helicity !== 1 && input.helicity !== -1) throw new Error("Set helicity to +1 or -1.");
+    if (!Array.isArray(input.modes) || !input.modes.length || input.modes.length > 16)
+      throw new Error("Provide 1 to 16 spatial hypotheses.");
+    const frequencies = new Set<number>();
+    for (const mode of input.modes) {
+      if (!isRecord(mode)) throw new Error("Provide a spatial hypothesis object.");
+      requireKeys(mode, ["frequency_hz", "m", "real", "imag"]);
+      const f = mode.frequency_hz;
+      if (typeof f !== "number" || !Number.isFinite(f) || f <= 0 || frequencies.has(f) ||
+          typeof mode.m !== "number" || !Number.isInteger(mode.m) || Math.abs(mode.m) > 8)
+        throw new Error("Each hypothesis requires a unique positive frequency_hz and integer m from −8 to 8.");
+      frequencies.add(f);
+      const real = validateCartesianRows(mode.real, cells.length, "real");
+      const imag = validateCartesianRows(mode.imag, cells.length, "imag");
+      if (!real && !imag) throw new Error("Each spatial hypothesis needs a nonzero shape.");
+    }
+  }
+  return {[source]:input};
+}
+
+export function bicoherenceSignalLabel(kind: unknown): string {
+  switch (kind) {
+    case "track_x": return "Track x (m)";
+    case "track_y": return "Track y (m)";
+    case "recorded_readout": return "Recorded magnetization · fixed cells";
+    case "recorded_3ms": return "Spatial hypotheses · recorded magnetization";
+    case "supplied_signal": return "Operator signal";
+    default: return "Signal source unavailable";
+  }
+}
+
 /** Read explicit wave vectors in SI units. Empty input leaves spectra disabled. */
 export function parseTextureWavevectors(text: string): readonly (readonly [number, number])[] {
   if (!text.trim()) return [];

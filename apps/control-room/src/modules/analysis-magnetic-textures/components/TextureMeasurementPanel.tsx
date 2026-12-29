@@ -6,14 +6,17 @@ import { KernelContext } from "@/kernel/KernelContext";
 import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
 import {
-  bicoherenceEvidenceParameters, branchMeasurementParameters, collectiveMeasurementParameters, coreEnergyMeasurementParameters,
+  type BicoherenceSource, bicoherenceSignalLabel, bicoherenceSourceParameters,
+  branchMeasurementParameters, collectiveMeasurementParameters, coreEnergyMeasurementParameters,
   deltaMMeasurementParameters,
   measurementNumber, measurementRecord, type TextureMeasurementDescriptor,
   type TextureMeasurementKind, type TextureMeasurementResult,
 } from "../textureDomainMeasurements";
 
+type SignalChoice = BicoherenceSource | "fixed_cell";
+
 const TITLES: Record<TextureMeasurementKind, string> = {
-  bicoherence:"Three-magnon evidence",
+  bicoherence:"Bicoherence and three-magnon screening",
   collective:"Mean-square displacement and orbit phases",
   branches:"Mode branches and avoided crossings",
   energy_polarity:"Core energy and polarity switches",
@@ -27,13 +30,14 @@ export function TextureQualificationTable({ result }: { readonly result: Texture
   const triple = (v: unknown) => Array.isArray(v) ? v.map(measurementNumber).join(" / ") : "Unavailable";
   return <>
     <p className="fm-magtex-card__subtitle">
-      Drive source {String(measurementRecord(evidence.drive_evidence).source_id ?? "Unavailable")}
+      Signal {bicoherenceSignalLabel(evidence.signal_kind)}
+      {" · "}Drive source {String(measurementRecord(evidence.drive_evidence).source_id ?? "Unavailable")}
       {" · "}Spatial source {String(measurementRecord(evidence.spatial_evidence).source_id ?? "Unavailable")}
       {" · "}Drive qualified {flag(evidence.drive_qualified)}
     </p>
     <div className="fm-magtex-table-wrap" role="region" aria-label="Three-magnon candidate qualifications" tabIndex={0}>
       <table className="fm-magtex-table">
-        <caption>Candidate screening. Confirmation does not establish causal coupling.</caption>
+        <caption>Phase-coupled candidates require independent checks of scattering and symmetry. Confirmation does not establish causal coupling.</caption>
         <thead><tr>
           <th>Pump / daughters (Hz)</th><th>Mode overlap</th><th>Angular purity</th>
           <th>Spatial rule</th><th>Drive qualified</th><th>Direct drive</th><th>Confirmed</th>
@@ -396,6 +400,11 @@ export function TextureMeasurementPanel({ kind }: { readonly kind: TextureMeasur
   const focusedTrackId = useMagneticTexturesSelector(s => s.focusedTrackId);
   const objectId = useMagneticTexturesSelector(s => s.spatialSupport?.object_id ?? null);
   const [evidence, setEvidence] = useState("");
+  const [signal, setSignal] = useState<SignalChoice>("track_x");
+  const [cellX, setCellX] = useState("");
+  const [cellY, setCellY] = useState("");
+  const [component, setComponent] = useState("x");
+  const [fieldInputs, setFieldInputs] = useState({recorded_3ms:"", recorded_readout:""});
   const [gate, setGate] = useState("");
   const [method, setMethod] = useState("drift");
   const [lag, setLag] = useState("0.25");
@@ -419,7 +428,18 @@ export function TextureMeasurementPanel({ kind }: { readonly kind: TextureMeasur
     setBusy(true);
     try {
       if (kind === "bicoherence") {
-        await magneticTexturesStore.computeBicoherence(kernel.api, bicoherenceEvidenceParameters(evidence));
+        let parameters: Record<string, unknown>;
+        if (signal === "fixed_cell") {
+          if (!cellX.trim() || !cellY.trim()) throw new Error("Specify both cell indices.");
+          parameters = bicoherenceSourceParameters("recorded_readout", JSON.stringify({
+            cell_indices_yx:[[Number(cellY), Number(cellX)]],
+            readout_weights:[["x", "y", "z"].map(axis => Number(axis === component))],
+          }));
+        } else {
+          const input = signal === "track_x" || signal === "track_y" ? evidence : fieldInputs[signal];
+          parameters = bicoherenceSourceParameters(signal, input);
+        }
+        await magneticTexturesStore.computeBicoherence(kernel.api, {...parameters, ...(objectId ? {object_id:objectId} : {})});
       } else if (kind === "collective") {
         await magneticTexturesStore.runAnalysis(kernel.api, "collective",
           {...collectiveMeasurementParameters(method, Number(lag), evidence, gate, wavevectors, primitive),
@@ -442,11 +462,38 @@ export function TextureMeasurementPanel({ kind }: { readonly kind: TextureMeasur
 
   return <section className="fm-magtex-card" aria-label={TITLES[kind]}>
     <h3 className="fm-magtex-card__title">{TITLES[kind]}</h3>
-    {kind === "bicoherence" && <label>Measured evidence (optional JSON)
-      <textarea value={evidence} onChange={e => setEvidence(e.target.value)}
-        placeholder="mode_evidence, drive_evidence, drive_signal, drive_frequencies_hz, axisymmetric_symmetry_verified" />
-      <span className="fm-magtex-card__subtitle">Provide source and mesh IDs with spatial modes, and a recorded drive with its source ID. Assert symmetry only after independent verification.</span>
-    </label>}
+    {kind === "bicoherence" && <>
+      <label>Signal for bicoherence
+        <select value={signal} onChange={e => setSignal(e.target.value as SignalChoice)}>
+          <option value="track_x">Track x (m)</option>
+          <option value="track_y">Track y (m)</option>
+          <option value="fixed_cell">Magnetization at one cell</option>
+          <option value="recorded_readout">Weighted magnetization</option>
+          <option value="recorded_3ms">Magnetization with spatial hypotheses</option>
+        </select>
+      </label>
+      {signal === "track_x" || signal === "track_y" ? <label>Additional evidence for this trajectory (optional JSON)
+        <textarea value={evidence} onChange={e => setEvidence(e.target.value)}
+          placeholder="mode_evidence, drive_evidence, drive_signal, drive_frequencies_hz" />
+        <span className="fm-magtex-card__subtitle">Screens motion of the selected core. Phase coupling in a trajectory cannot establish magnon scattering.</span>
+      </label> : <>
+        <p className="fm-magtex-card__subtitle">Uses m and H_drive from the same native FDM history as the selected track. Cell indices start at zero and stay fixed in the lab.</p>
+        {signal === "fixed_cell" ? <>
+          <label>Cell x <input type="number" step={1} min={0} required value={cellX} onChange={e => setCellX(e.target.value)} /></label>
+          <label>Cell y <input type="number" step={1} min={0} required value={cellY} onChange={e => setCellY(e.target.value)} /></label>
+          <label>Component
+            <select value={component} onChange={e => setComponent(e.target.value)}>
+              {["x","y","z"].map(axis => <option value={axis} key={axis}>m_{axis}</option>)}
+            </select>
+          </label>
+        </> : <label>{signal === "recorded_3ms" ? "Readout and mode hypotheses (JSON)" : "Cell indices and weights (JSON)"}
+          <textarea value={fieldInputs[signal]} onChange={e => setFieldInputs({...fieldInputs, [signal]:e.target.value})}
+            placeholder={'{"cell_indices_yx":[[20,99]], "readout_weights":[[1,0,0]]}'} />
+          <span className="fm-magtex-card__subtitle">Use [y, x] indices and one [x, y, z] weight vector per cell.
+            {signal === "recorded_3ms" && " Use at least 4 cells on an axisymmetric sample. Add equilibrium_frame_index, helicity (±1) and modes with frequency_hz, m, real and imag vectors per cell."}</span>
+        </label>}
+      </>}
+    </>}
     {kind === "collective" && <>
       <label>Remove collective motion
         <select value={method} onChange={e => setMethod(e.target.value)}>

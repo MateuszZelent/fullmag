@@ -230,7 +230,7 @@ function DynamicsRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
         </label>
 
         <div className="fm-magtex-field-row">
-          <label htmlFor="magtex-welch-len">Welch 3MS segment length</label>
+          <label htmlFor="magtex-welch-len">Welch segment length</label>
           <select
             id="magtex-welch-len"
             className="fm-magtex-select"
@@ -265,7 +265,7 @@ function DynamicsRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
               void magneticTexturesStore.computeBicoherence(kernel?.api);
             }}
           >
-            Compute 3MS
+            Analyze track x
           </button>
         </div>
       </section>

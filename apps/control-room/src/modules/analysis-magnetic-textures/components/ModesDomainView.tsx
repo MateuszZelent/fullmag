@@ -1,6 +1,7 @@
 "use client";
 
 import { TextureMeasurementPanel } from "./TextureMeasurementPanel";
+import { bicoherenceSignalLabel, measurementRecord } from "../textureDomainMeasurements";
 import { RecordedTextureModesPanel } from "./RecordedTextureModesPanel";
 
 import {
@@ -181,6 +182,8 @@ export function ModesDomainView(): JSX.Element {
   const modesRegimeTab = useMagneticTexturesSelector((s) => s.modesRegimeTab);
   const antennaFilter = useMagneticTexturesSelector((s) => s.antennaFilter);
   const spectroscopy = useMagneticTexturesSelector((s) => s.spectroscopy);
+  const measuredSignal = useMagneticTexturesSelector((s) =>
+    measurementRecord(s.measurementResults.bicoherence?.summary.bicoherence_evidence).signal_kind);
   const invariants = useMagneticTexturesSelector((s) => s.invariants);
 
   const phaseClock = kernel?.analysisFieldOverlay?.phaseClock ?? null;
@@ -888,7 +891,7 @@ export function ModesDomainView(): JSX.Element {
               <div className="fm-magtex-card">
                 <div className="fm-magtex-card__header">
                   <h4 className="fm-magtex-card__title">
-                    Welch 3-Magnon Bicoherence b²(f₁, f₂)
+                    Welch bicoherence b²(f₁, f₂)
                   </h4>
                 </div>
                 <div className="fm-magtex-canvas-box">
@@ -901,14 +904,14 @@ export function ModesDomainView(): JSX.Element {
                   />
                 </div>
                 <p className="fm-magtex-card__subtitle">
-                  K = {spectroscopy.bicoherence.segment_count} segments · 95% null threshold ={" "}
+                  {bicoherenceSignalLabel(measuredSignal)} · K = {spectroscopy.bicoherence.segment_count} segments · 95% null threshold ={" "}
                   {spectroscopy.bicoherence.significance_threshold_95.toFixed(3)}
                 </p>
               </div>
 
               <div className="fm-magtex-card">
                 <h4 className="fm-magtex-card__title">
-                  Whispering-Gallery 3MS Decay Channels (m₀ = m₁ + m₂)
+                  Phase-coupled frequency triplets
                 </h4>
                 <div
                   className="fm-magtex-table-wrap"

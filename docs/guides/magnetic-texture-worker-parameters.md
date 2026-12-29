@@ -73,10 +73,55 @@ lista `floquet_overlay.points` bez widma jest odrzucana.
 Dopuszczalne wartości `source_kind` to `modal_eigen`,
 `driven_response`, `spatial_fft` i `phase_reconstruction`. Każdy mod
 wymaga jawnego rodzaju źródła. Pary przeciwbieżne są tworzone w obrębie
-tego samego rodzaju. Flaga `confirmed_3ms` wymaga kontroli przestrzennej, napędu i surogatów.
-Oznacza zgodność kandydata z tymi kryteriami. Nie dowodzi przyczynowego
-sprzężenia nieliniowego. Same indeksy `mode_m_by_frequency_hz` i flaga
-symetrii nie wystarczą.
+tego samego rodzaju.
+
+### Który sygnał trafia do bikoherencji
+
+W Analyze Studio wybierz Nonlinear i źródło w polu **Signal for bicoherence**.
+Domyślnie analizowana jest współrzędna x wybranego rdzenia w metrach.
+Możesz wskazać y, magnetyzację w jednej komórce, ważoną sumę magnetyzacji
+albo zestaw hipotez przestrzennych. Opis wykresu wynika z odpowiedzi
+serwera. Zmiana formularza nie zmienia opisu wcześniejszego pomiaru.
+
+Przykład dla W4, siatki 200 × 40 × 1 i etapu `propagate` wykorzystuje
+składową x w stałej komórce o środku (−2, 2) nm. Wybierz **Magnetization
+at one cell**, ustaw x na 99, y na 20 i wybierz m_x. Dla tej samej
+obserwacji w API wyślij w `parameters` operacji `bicoherence_3ms` poniższe
+pola i dodaj `track_id` z analizy tego biegu.
+
+```json
+{
+  "recorded_readout": {
+    "cell_indices_yx": [[20, 99]],
+    "readout_weights": [[1, 0, 0]]
+  },
+  "segment_samples": 128,
+  "overlap_fraction": 0.5
+}
+```
+
+Kolejność indeksów w JSON to y, x. Indeksy zaczynają się od zera.
+Wpisz 1–256 różnych aktywnych komórek, każdej przypisz trzy skończone
+wagi x, y, z. Dla każdej chwili serwer sumuje iloczyny skalarne wektorów
+magnetyzacji i wag. Sygnał w układzie laboratorium obejmuje również
+zmianę położenia tekstury. Napęd pochodzi z `H_drive` na tym samym zegarze
+co `m`. Brak zapisu pola napędu nie oznacza zerowego wymuszenia.
+
+W trybie **Magnetization with spatial hypotheses** podaj w polu JSON wnętrze
+obiektu `recorded_3ms`. Wskaż 4–256 komórek, odpowiadające im wagi, indeks
+`equilibrium_frame_index`, znak `helicity` równy −1 lub 1 i listę `modes`.
+Każda hipoteza ma dodatnią `frequency_hz`, całkowite `m` od −8 do 8 oraz
+tablice `real` i `imag` z trzema składowymi na komórkę. Wymagania symetrii
+tego trybu wykluczają prostokątny falowód W4.
+
+Obie opcje odczytu pola są rozłączne i nie przyjmują zewnętrznych szeregów
+ani deklaracji symetrii. Serwer odróżnia pomiary w `signal_kind`.
+`conditional_criteria_satisfied` opisuje wynik testów warunkowych.
+Wynik zadania pozostawia `confirmed_3ms` wyłączone. Zgodność faz,
+surogatów, profili i napędu wymaga nadal niezależnego sprawdzenia
+symetrii układu i mechanizmu sprzężenia.
+
+### Dodatkowe dane do testów warunkowych
 
 Opcjonalne `mode_evidence` zawiera `source_id`, `mesh_id`, `symmetry`
 równe `axisymmetric` lub `periodic`, rzeczywiste `spatial_signal` o wymiarach

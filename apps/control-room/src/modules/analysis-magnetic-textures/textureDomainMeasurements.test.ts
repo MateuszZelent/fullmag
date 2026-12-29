@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  bicoherenceEvidenceParameters, branchMeasurementParameters, collectiveMeasurementParameters,
+  bicoherenceEvidenceParameters, bicoherenceSourceParameters, branchMeasurementParameters, collectiveMeasurementParameters,
   coreEnergyMeasurementParameters, deltaMMeasurementParameters, measurementNumber, parseTextureWavevectors,
 } from "./textureDomainMeasurements";
 
@@ -15,6 +15,37 @@ describe("source-bound texture measurement controls", () => {
     expect(() => bicoherenceEvidenceParameters('{"drive_evidence":{"source_id":"d","kind":"measured"}}')).toThrow("drive_signal");
     expect(() => bicoherenceEvidenceParameters('{"axisymmetric_symmetry_verified":"true"}')).toThrow("boolean");
     expect(() => bicoherenceEvidenceParameters('{"source_path":"/tmp/data"}')).toThrow("Unsupported");
+  });
+
+  it("distinguishes a selected coordinate from samples of the measured field", () => {
+    expect(bicoherenceSourceParameters("track_y", "")).toEqual({coordinate:"y"});
+    const sample = {cell_indices_yx:[[16,63]], readout_weights:[[1,0,0]]};
+    const request = JSON.stringify(sample);
+    expect(bicoherenceSourceParameters("recorded_readout", request)).toEqual({recorded_readout:sample});
+    expect(() => bicoherenceSourceParameters("track_x", request)).toThrow("Unsupported");
+    expect(() => bicoherenceSourceParameters("recorded_3ms", request)).toThrow("4");
+    expect(() => bicoherenceSourceParameters("recorded_readout", JSON.stringify({...sample, drive_signal:[0]})))
+      .toThrow("Unsupported");
+    for (const cell_indices_yx of [[[-1,0]], [[0,0.5]], [[0,0],[0,0]], [[0,"0"]]]) {
+      expect(() => bicoherenceSourceParameters("recorded_readout", JSON.stringify({...sample, cell_indices_yx})))
+        .toThrow("cell");
+    }
+    for (const readout_weights of [[[0,0,0]], [[1,0]], [[true,0,0]], [[1,0,0],[0,0,0]]]) {
+      expect(() => bicoherenceSourceParameters("recorded_readout", JSON.stringify({...sample, readout_weights})))
+        .toThrow("readout_weights");
+    }
+  });
+
+  it("keeps angular templates separate from evidence supplied for a trajectory", () => {
+    const real = [[1,0,0],[0,1,0],[-1,0,0],[0,-1,0]];
+    const mode = {frequency_hz:1e9, m:-1, real, imag:real.map(() => [0,0,0])};
+    const request = {cell_indices_yx:[[1,2],[2,1],[1,0],[0,1]], readout_weights:real,
+      equilibrium_frame_index:2, helicity:-1, modes:[mode]};
+    expect(bicoherenceSourceParameters("recorded_3ms", JSON.stringify(request))).toEqual({recorded_3ms:request});
+    for (const change of [{axisymmetric_symmetry_verified:true}, {helicity:0}, {equilibrium_frame_index:-1},
+      {modes:[]}, {modes:[mode,mode]}, {modes:[{...mode,m:9}]}, {modes:[{...mode,imag:[]}]}]) {
+      expect(() => bicoherenceSourceParameters("recorded_3ms", JSON.stringify({...request,...change}))).toThrow();
+    }
   });
 
   it("keeps diffusion qualification and orbit evidence explicit", () => {

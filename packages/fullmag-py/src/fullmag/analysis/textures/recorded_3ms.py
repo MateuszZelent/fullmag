@@ -28,15 +28,17 @@ class Recorded3ms:
     provenance: dict[str, Any]
 
 
-def _indices(raw: Any, shape: tuple[int, int], mask: np.ndarray) -> np.ndarray:
-    if not isinstance(raw, (list, tuple)) or not 4 <= len(raw) <= MAX_CELLS:
-        raise ValueError("recorded_3ms requires 4 to 256 cell_indices_yx")
+def _indices(raw: Any, shape: tuple[int, int], mask: np.ndarray, *, min_cells: int = 4) -> np.ndarray:
+    if not isinstance(raw, (list, tuple)) or not min_cells <= len(raw) <= MAX_CELLS:
+        raise ValueError(f"Recorded readout requires {min_cells} to 256 cell_indices_yx")
     if any(not isinstance(p, (list, tuple)) or len(p) != 2 or
            any(type(i) is not int for i in p) for p in raw):
         raise ValueError("cell_indices_yx must contain integer [y,x] pairs")
+    if (len(set(map(tuple, raw))) != len(raw)
+            or any(not 0 <= p[0] < shape[0] or not 0 <= p[1] < shape[1] for p in raw)):
+        raise ValueError("Selected cells must be unique and inside the active source mask")
     ij = np.asarray(raw, dtype=np.int64)
-    if (len(set(map(tuple, raw))) != len(raw) or np.any(ij < 0)
-            or np.any(ij >= np.asarray(shape)) or not np.all(mask[ij[:, 0], ij[:, 1]])):
+    if not np.all(mask[ij[:, 0], ij[:, 1]]):
         raise ValueError("Selected cells must be unique and inside the active source mask")
     return ij
 
@@ -136,14 +138,30 @@ def _read_drive(stream: Any, times: np.ndarray, mask: np.ndarray) -> tuple[np.nd
         close()
 
 
-def recorded_3ms_evidence(options: Mapping[str, Any], result: Any, stream: Any, track: list[Any]) -> Recorded3ms:
-    """Read source-bound samples; operator mode shapes remain hypotheses."""
-    required = {"cell_indices_yx", "readout_weights", "modes", "helicity", "equilibrium_frame_index"}
-    if not isinstance(options, Mapping) or set(options) != required:
-        raise ValueError("recorded_3ms requires cell_indices_yx, readout_weights, modes, helicity and equilibrium_frame_index")
+def _readout_weights(raw: Any, count: int) -> np.ndarray:
+    if (not isinstance(raw, (list, tuple)) or len(raw) != count or any(
+        not isinstance(row, (list, tuple)) or len(row) != 3
+        or any(type(value) not in (int, float) for value in row) for row in raw
+    )):
+        raise ValueError("readout_weights must be finite nonzero [N,3]")
+    try:
+        weights = np.asarray(raw, dtype=float)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("readout_weights must be finite nonzero [N,3]") from exc
+    if weights.shape != (count, 3) or not np.all(np.isfinite(weights)) or not np.any(weights):
+        raise ValueError("readout_weights must be finite nonzero [N,3]")
+    return weights
+
+
+def _recorded_fields(options: Mapping[str, Any], result: Any, stream: Any, track: list[Any],
+                     *, min_cells: int, require_square_cells: bool = True) -> tuple:
+    """Validate the source, complete track, physical clock and active FDM support."""
     if result.source.source_kind not in ("zarr", "zarr_zip"):
         raise ValueError("ERR_CODE:recorded_3ms_unavailable: native Zarr FDM history is required")
-    if (stream.source.source_id != result.source.source_id or stream.source.content_hash != result.source.content_hash
+    source_hash = stream.source.content_hash
+    if (not isinstance(source_hash, str) or len(source_hash) != 64
+            or any(c not in "0123456789abcdef" for c in source_hash)
+            or stream.source.source_id != result.source.source_id or source_hash != result.source.content_hash
             or stream.support.space_fingerprint() != result.support.space_fingerprint()):
         raise ValueError("ERR_CODE:source_mismatch: history differs from the tracked source")
     support = stream.support
@@ -159,12 +177,14 @@ def recorded_3ms_evidence(options: Mapping[str, Any], result: Any, stream: Any, 
     nx, ny = support.grid_shape_uv
     dx, dy = support.cell_size_uv_m
     if (nx*ny > MAX_GRID_CELLS or min(nx, ny) < 3 or not math.isfinite(dx) or not math.isfinite(dy)
-            or dx <= 0 or dy <= 0 or not math.isclose(dx, dy, rel_tol=1e-8)):
+            or dx <= 0 or dy <= 0):
+        raise ValueError("Recorded readout requires a bounded grid with positive cell sizes")
+    if require_square_cells and not math.isclose(dx, dy, rel_tol=1e-8):
         raise ValueError("recorded_3ms requires a bounded square-cell grid")
     mask = np.ones((ny, nx), dtype=bool) if support.active_mask is None else np.asarray(support.active_mask, dtype=bool)
     if mask.shape != (ny, nx) or not np.any(mask):
         raise ValueError("Invalid active FDM mask")
-    ij = _indices(options["cell_indices_yx"], (ny, nx), mask)
+    ij = _indices(options["cell_indices_yx"], (ny, nx), mask, min_cells=min_cells)
     n = len(result.frame_summaries)
     if (not result.complete or result.gaps or n < 128 or n > 20_000 or n*len(ij)*3 > MAX_VALUES
             or stream.frame_count != n or len(track) != n):
@@ -173,37 +193,26 @@ def recorded_3ms_evidence(options: Mapping[str, Any], result: Any, stream: Any, 
     if any(s.sequence != i or s.quality != "ok" or s.object_id != support.object_id for i, s in enumerate(summaries)):
         raise ValueError("Unqualified source frames")
     if any(t.sequence != i or t.frame_id != summaries[i].frame_id or t.quality != "ok"
-           or t.object_id != support.object_id or t.time_s != summaries[i].time_s for i, t in enumerate(track)):
+           or t.object_id != support.object_id or t.time_s != summaries[i].time_s
+           or t.track_id != track[0].track_id or t.wrapped_m is None
+           or np.asarray(t.wrapped_m).shape != (2,) or not np.all(np.isfinite(t.wrapped_m))
+           for i, t in enumerate(track)):
         raise ValueError("Selected track must cover the same physical frames without gaps")
     times = validate_physical_time_axis([s.time_s for s in summaries],
         time_kinds=[s.time_kind for s in summaries], purpose="recorded 3MS", require_uniform=True)
-    eq = options["equilibrium_frame_index"]
-    if type(eq) is not int or not 0 <= eq < n or track[eq].wrapped_m is None:
-        raise ValueError("equilibrium_frame_index must identify a tracked reference frame")
-    center = np.asarray(track[eq].wrapped_m, dtype=float)
-    origin = np.asarray(support.origin_m[:2], dtype=float)
-    if center.shape != (2,) or not np.all(np.isfinite(center)):
-        raise ValueError("Invalid tracked reference center")
-    # Snap to the closest half-cell center and reject larger displacements.
-    snapped = origin + (np.rint(2*((center-origin)/dx-0.5))/2+0.5)*dx
-    if np.linalg.norm(snapped-center) > 0.5*dx:
-        raise ValueError("Tracked center is not sufficiently close to a grid symmetry center")
-    if type(options["helicity"]) is not int or options["helicity"] not in (-1, 1):
-        raise ValueError("helicity must be -1 or +1")
-    raw_readout = options["readout_weights"]
-    if not isinstance(raw_readout, (list, tuple)) or len(raw_readout) != len(ij) or any(
-        not isinstance(row, (list, tuple)) or len(row) != 3 for row in raw_readout
-    ):
-        raise ValueError("readout_weights must be finite nonzero [N,3]")
-    readout = np.asarray(raw_readout, dtype=float)
-    if readout.shape != (len(ij), 3) or not np.all(np.isfinite(readout)) or not np.any(readout):
-        raise ValueError("readout_weights must be finite nonzero [N,3]")
-    raw_modes = options["modes"]
-    if not isinstance(raw_modes, (list, tuple)) or not 1 <= len(raw_modes) <= MAX_MODES:
-        raise ValueError("recorded_3ms requires 1 to 16 mode hypotheses")
+    readout = _readout_weights(options["readout_weights"], len(ij))
+    return support, mask, ij, readout, times, summaries
+
+
+def _read_fields(stream: Any, support: Any, mask: np.ndarray, ij: np.ndarray,
+                 times: np.ndarray, summaries: list[Any], reference_index: int | None):
+    n = len(times)
+    nx, ny = support.grid_shape_uv
     fields = np.empty((n, len(ij), 3), dtype=float)
     reference = None
+    count = 0
     for i, frame in enumerate(stream):
+        count += 1
         if (i >= n or frame.sequence != i or frame.frame_id != summaries[i].frame_id
                 or frame.source_id != stream.source.source_id or frame.source_time_s != times[i]
                 or frame.time_kind != "physical_s" or frame.quality != "ok"
@@ -216,10 +225,79 @@ def recorded_3ms_evidence(options: Mapping[str, Any], result: Any, stream: Any, 
         if not np.all(np.isfinite(active)) or np.any(np.abs(np.linalg.norm(active, axis=1)-1) > 0.05):
             raise ValueError("Active magnetization must be finite and normalized")
         fields[i] = m[ij[:, 0], ij[:, 1]]
-        if i == eq:
+        if i == reference_index:
             reference = m.copy()
-    if reference is None or i+1 != n:
+    if (reference_index is not None and reference is None) or count != n:
         raise ValueError("Field history ended before the tracked result")
+    return fields, reference
+
+
+def _finish_readout(fields: np.ndarray, readout: np.ndarray, stream: Any,
+                    times: np.ndarray, mask: np.ndarray) -> tuple:
+    with np.errstate(over="ignore", invalid="ignore"):
+        signal = np.einsum("tnc,nc->t", fields, readout)
+    if not np.all(np.isfinite(signal)) or not np.any(signal != signal[0]):
+        raise ValueError("ERR_CODE:insufficient_signal: recorded readout is nonfinite or constant")
+    drive, drive_meta = _read_drive(stream, times, mask)
+    if np.any(drive != 0) and not np.any(drive != drive[0]):
+        raise ValueError("Constant nonzero H_drive cannot qualify as an off or measured AC drive")
+    drive_evidence = {"kind": "measured" if np.any(drive != drive[0]) else "verified_off",
+                      "source_id": stream.source.source_id}
+    return signal, drive, drive_evidence, drive_meta
+
+
+@dataclass
+class RecordedReadout:
+    signal: np.ndarray
+    drive: np.ndarray
+    drive_evidence: dict[str, str]
+    provenance: dict[str, Any]
+
+
+def recorded_readout_evidence(options: Mapping[str, Any], result: Any, stream: Any,
+                              track: list[Any]) -> RecordedReadout:
+    """Read an arbitrary weighted laboratory signal without a symmetry or mode claim."""
+    if not isinstance(options, Mapping) or set(options) != {"cell_indices_yx", "readout_weights"}:
+        raise ValueError("recorded_readout requires cell_indices_yx and readout_weights")
+    support, mask, ij, readout, times, summaries = _recorded_fields(
+        options, result, stream, track, min_cells=1, require_square_cells=False)
+    fields, _ = _read_fields(stream, support, mask, ij, times, summaries, None)
+    signal, drive, drive_evidence, drive_meta = _finish_readout(fields, readout, stream, times, mask)
+    provenance = {"source_id": stream.source.source_id, "source_content_hash": stream.source.content_hash,
+        "support_id": support.support_id, "object_id": support.object_id, "track_id": track[0].track_id,
+        "cell_indices_yx": ij.tolist(), "readout_weights": readout.tolist(), "sample_count": len(times),
+        "drive": drive_meta, "physical_symmetry_verified": False,
+        "limitations": "A fixed laboratory readout does not establish spatial modes, symmetry or causality. "
+                       "H_drive is the recorded field channel only."}
+    return RecordedReadout(signal, drive, drive_evidence, provenance)
+
+
+def recorded_3ms_evidence(options: Mapping[str, Any], result: Any, stream: Any, track: list[Any]) -> Recorded3ms:
+    """Read source-bound samples; operator mode shapes remain hypotheses."""
+    required = {"cell_indices_yx", "readout_weights", "modes", "helicity", "equilibrium_frame_index"}
+    if not isinstance(options, Mapping) or set(options) != required:
+        raise ValueError("recorded_3ms requires cell_indices_yx, readout_weights, modes, helicity and equilibrium_frame_index")
+    eq = options["equilibrium_frame_index"]
+    if type(eq) is not int or not 0 <= eq < len(result.frame_summaries):
+        raise ValueError("equilibrium_frame_index must identify a tracked reference frame")
+    support, mask, ij, readout, times, summaries = _recorded_fields(options, result, stream, track, min_cells=4)
+    n = len(summaries)
+    ny, nx = mask.shape
+    dx = support.cell_size_uv_m[0]
+    fields, reference = _read_fields(stream, support, mask, ij, times, summaries, eq)
+    center = np.asarray(track[eq].wrapped_m, dtype=float)
+    origin = np.asarray(support.origin_m[:2], dtype=float)
+    if center.shape != (2,) or not np.all(np.isfinite(center)):
+        raise ValueError("Invalid tracked reference center")
+    # Snap to the closest half-cell center and reject larger displacements.
+    snapped = origin + (np.rint(2*((center-origin)/dx-0.5))/2+0.5)*dx
+    if np.linalg.norm(snapped-center) > 0.5*dx:
+        raise ValueError("Tracked center is not sufficiently close to a grid symmetry center")
+    if type(options["helicity"]) is not int or options["helicity"] not in (-1, 1):
+        raise ValueError("helicity must be -1 or +1")
+    raw_modes = options["modes"]
+    if not isinstance(raw_modes, (list, tuple)) or not 1 <= len(raw_modes) <= MAX_MODES:
+        raise ValueError("recorded_3ms requires 1 to 16 mode hypotheses")
     _, _, twice, symmetry_error = _sampled_symmetry(mask, reference, snapped, origin, dx)
     cy, cx = twice / 2
     cy0, cy1, cx0, cx1 = int(math.floor(cy)), int(math.ceil(cy)), int(math.floor(cx)), int(math.ceil(cx))
@@ -270,12 +348,7 @@ def recorded_3ms_evidence(options: Mapping[str, Any], result: Any, stream: Any, 
         if power == 0 or np.linalg.norm(shape - projection.conj()*local[:, None]) > 0.1*power:
             raise ValueError("Mode shape is inconsistent with the selected tangent helicity")
         modes.append({"frequency_hz": float(f), "real": real, "imag": imag, "m": az})
-    signal = np.einsum("tnc,nc->t", fields, readout)
-    if not np.all(np.isfinite(signal)) or not np.any(signal != signal[0]):
-        raise ValueError("ERR_CODE:insufficient_signal: recorded readout is constant")
-    drive, drive_meta = _read_drive(stream, times, mask)
-    if np.any(drive != 0) and not np.any(drive != drive[0]):
-        raise ValueError("Constant nonzero H_drive cannot qualify as an off or measured AC drive")
+    signal, drive, drive_evidence, drive_meta = _finish_readout(fields, readout, stream, times, mask)
     evidence_modes = {"source_id": stream.source.source_id, "mesh_id": support.support_id,
         "symmetry": "axisymmetric", "spatial_signal": fields, "readout_weights": readout,
         "modes": modes, "azimuth_rad": phi, "angular_ring_ids": rings,
@@ -286,11 +359,10 @@ def recorded_3ms_evidence(options: Mapping[str, Any], result: Any, stream: Any, 
         "core_polarity": int(polarity), "core_mz": core_mz,
         "center_xy_m": snapped.tolist(), "center_snap_distance_m": float(np.linalg.norm(snapped-center)),
         "reference_radial_rms": symmetry_error, "helicity": options["helicity"],
-        "cell_indices_yx": ij.tolist(), "sample_count": n, "drive": drive_meta,
+        "cell_indices_yx": ij.tolist(), "readout_weights": readout.tolist(), "sample_count": n, "drive": drive_meta,
         "physical_symmetry_verified": False,
         "limitations": "Mode shapes are operator hypotheses. The mask and reference field pass a sampled "
                        "symmetry screen, which cannot establish Hamiltonian symmetry or causality. "
                        "H_drive is the recorded field channel only."}
     return Recorded3ms(signal, drive, evidence_modes,
-        {"kind": "measured" if np.any(drive != drive[0]) else "verified_off", "source_id": stream.source.source_id},
-        provenance)
+        drive_evidence, provenance)

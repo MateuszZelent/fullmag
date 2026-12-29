@@ -480,8 +480,8 @@ export const magneticTexturesPlugin: AnalyzeModulePlugin = {
     },
     {
       id: COMPUTE_BICOHERENCE_COMMAND,
-      title: "Compute Welch 3-Magnon Scattering Bicoherence",
-      shortTitle: "3MS Bicoherence",
+      title: "Compute Welch Bicoherence of Track X",
+      shortTitle: "Track X Bicoherence",
       group: "analysis.magnetic-textures",
       category: "Analyze",
       scope: "workspace",

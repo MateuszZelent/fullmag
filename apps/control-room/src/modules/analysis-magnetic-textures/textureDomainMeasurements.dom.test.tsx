@@ -34,6 +34,16 @@ describe("measurement evidence presentation", () => {
     expect(html).toContain("D (m²/s)");
   });
 
+  it("labels the data used in this result even if the input selection has changed", () => {
+    for (const [signal_kind, label] of [["track_x","Track x (m)"], ["track_y","Track y (m)"],
+      ["recorded_readout","Recorded magnetization"], ["recorded_3ms","Spatial hypotheses"],
+      ["supplied_signal","Operator signal"], [undefined,"Signal source unavailable"]]) {
+      const html = renderToStaticMarkup(<TextureQualificationTable
+        result={result({bicoherence_evidence:{signal_kind}})} />);
+      expect(html).toContain(label);
+    }
+  });
+
   it("labels measured crossing gaps and energy switches with their units", () => {
     const html = renderToStaticMarkup(<TextureSummaryTable result={result({
       branch_tracking:{parameter_name:"field", parameter_units:"T", anticrossings:[{
