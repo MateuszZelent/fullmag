@@ -42,8 +42,8 @@ def json_member(archive: zipfile.ZipFile, name: str) -> dict:
     return value
 
 
-def inspect_archive(raw: bytes, *, compact: bool) -> tuple[bytes, dict]:
-    """Inspect bounded ZIP data, including the source hash and compact payload."""
+def inspect_project(raw: bytes) -> tuple[bytes, dict, dict]:
+    """Accept only a bounded, portable project document with no solver payloads."""
     if len(raw) > MAX_ARCHIVE:
         raise ValueError("Archive exceeds the size limit")
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -58,40 +58,27 @@ def inspect_archive(raw: bytes, *, compact: bool) -> tuple[bytes, dict]:
                 raise ValueError("Unsafe or oversized archive member")
         if archive.testzip() is not None:
             raise ValueError("Corrupt archive member")
-        if compact:
-            required = {"manifest/session.json", "manifest/workspace.json", "manifest/export_profile.json",
-                        "project/main.py", "project/current_live_snapshot.json"}
-            if not required.issubset(names):
-                raise ValueError("Compact session archive is missing required documents")
-            session = json_member(archive, "manifest/session.json")
-            profile = json_member(archive, "manifest/export_profile.json")
-            workspace = json_member(archive, "manifest/workspace.json")
-            if (session.get("profile") != "compact" or profile.get("profile") != "compact"
-                or profile.get("include_fields") != "none" or profile.get("include_artifacts") != "none"):
-                raise ValueError("Archive is not a compact, result-free export")
-            if workspace.get("script_ref") != "project/main.py":
-                raise ValueError("Unexpected source reference")
-            if any(name.startswith(("objects/sha256/", "solutions/")) or
-                   (name.startswith("runs/") and any(part in name for part in
-                    ("/artifacts/", "/fields/", "/checkpoints/"))) for name in names):
-                raise ValueError("Archive contains solver result payloads")
-            # Opening embedded STL assets can materialize files in the server workspace.
-            if any(name.startswith("project/assets/") for name in names):
-                raise ValueError("Embedded assets require a separately reviewed project open")
-            snapshot = json_member(archive, "project/current_live_snapshot.json")
-            if (snapshot.get("live_state") is not None or snapshot.get("latest_fields") or
-                snapshot.get("field_publication_bundles") or snapshot.get("scalar_rows") or
-                snapshot.get("artifacts")):
-                raise ValueError("Compact snapshot still contains solver results")
-            script = archive.read("project/main.py")
-            if workspace.get("script_sha256") != hashlib.sha256(script).hexdigest():
-                raise ValueError("Script hash differs from the workspace manifest")
-            return script, {"session_id": session.get("session_id"), "profile": "compact"}
         manifest = json_member(archive, "manifest/project.json")
-        source_path = manifest.get("source")
-        if not isinstance(source_path, str) or source_path not in names:
-            raise ValueError("Opened project has no preserved Python source")
-        return archive.read(source_path), {"project_format": manifest.get("format")}
+        if manifest.get("format") != "fullmag.project.archive.v1":
+            raise ValueError("Unsupported project archive format")
+        source_path, scene_path = manifest.get("source"), manifest.get("scene")
+        definition = manifest.get("definition")
+        if (not isinstance(source_path, str) or not isinstance(scene_path, str)
+            or not isinstance(definition, str) or not {source_path, scene_path, definition}.issubset(names)):
+            raise ValueError("Project is missing its source, scene or definition")
+        if manifest.get("assets"):
+            raise ValueError("Embedded assets require a separately reviewed project open")
+        opaque = manifest.get("opaque_documents", [])
+        if not isinstance(opaque, list) or any(not isinstance(n, str) or
+                n != "project/provenance.json" for n in opaque):
+            raise ValueError("Unexpected opaque project documents")
+        allowed = {"manifest/project.json", source_path, scene_path, definition, *opaque}
+        if names != allowed or any(n.startswith(("objects/", "runs/", "solutions/")) for n in names):
+            raise ValueError("Project contains unexpected or solver result payloads")
+        scene = json_member(archive, scene_path)
+        if scene.get("version") != "scene.v2":
+            raise ValueError("Project does not contain a current scene document")
+        return archive.read(source_path), scene, manifest
 
 
 def literal(node: ast.AST, constants: dict) -> object:
@@ -140,7 +127,8 @@ def monitor_declarations(source: bytes) -> list[dict]:
             continue
         if node.args or any(k.arg is None for k in node.keywords):
             raise ValueError("Texture monitor must use explicit keyword arguments")
-        relevant = {"monitor_id", "stage_id", "support", "every_s", "storage", "config"}
+        relevant = {"monitor_id", "name", "stage_id", "object_id", "support", "every_s", "storage",
+                    "config", "texture_family", "analysis_device"}
         values = {k.arg: literal(k.value, constants) for k in node.keywords if k.arg in relevant}
         if not isinstance(values.get("monitor_id"), str):
             raise ValueError("Texture monitor must have a literal monitor_id")
@@ -148,21 +136,41 @@ def monitor_declarations(source: bytes) -> list[dict]:
     return monitors
 
 
-def verify_monitors(source: bytes, live: list[dict], required: set[str]) -> list[str]:
+def scene_monitors(scene: dict) -> list[dict]:
+    monitors = (scene.get("monitors") or {}).get("textures") or []
+    if not isinstance(monitors, list) or any(not isinstance(m, dict) for m in monitors):
+        raise ValueError("Invalid scene texture monitors")
+    result = []
+    for monitor in monitors:
+        support = dict(monitor.get("support") or {})
+        object_id = monitor.get("object_id") or support.pop("object_id", None)
+        support.pop("object_id", None)
+        config = monitor.get("config") or {}
+        result.append({**monitor, "support": support, "object_id": object_id, "config": config,
+                       "texture_family": monitor.get("texture_family") or config.get("texture_family", "auto")})
+    return result
+
+
+def verify_monitors(source: bytes, monitors: list[dict], required: set[str], *, subset: bool = False) -> list[str]:
     declared = monitor_declarations(source)
-    if not live or not declared:
-        raise ValueError("No verifiable live or archived texture monitors")
-    live_ids = {m["monitor_id"] for m in live}
-    if not required.issubset(live_ids):
-        raise ValueError(f"Required live monitors missing: {sorted(required - live_ids)}")
-    if len(declared) != len(live):
-        raise ValueError("Archived and live monitor counts differ")
-    for item in live:
+    if not declared or not monitors:
+        raise ValueError("No verifiable authored texture monitors")
+    ids = {m["monitor_id"] for m in monitors}
+    if len(ids) != len(monitors) or not required.issubset(ids):
+        raise ValueError(f"Duplicate or missing required monitors: {sorted(required - ids)}")
+    if not subset and len(declared) != len(monitors):
+        raise ValueError("Source and scene monitor counts differ")
+    for item in monitors:
         matches = [d for d in declared if d["monitor_id"] == item["monitor_id"]
                    and d.get("stage_id") == item.get("stage_id")]
         if len(matches) != 1:
-            raise ValueError(f"Monitor {item['monitor_id']!r} is missing or ambiguous in archived source")
+            raise ValueError(f"Monitor {item['monitor_id']!r} is missing or ambiguous in source")
         declaration = matches[0]
+        # A subscription can have a presentation name different from the authored name.
+        for key in (("analysis_device",) if subset else ("name", "analysis_device")):
+            actual = item.get(key, item.get("requested_analysis_device"))
+            if key in declaration and actual is not None and declaration[key] != actual:
+                raise ValueError(f"Monitor {key} differs")
         if "every_s" in declaration and not math.isclose(
             float(declaration["every_s"]), float(item["every_s"]), rel_tol=1e-10, abs_tol=0,
         ):
@@ -171,15 +179,101 @@ def verify_monitors(source: bytes, live: list[dict], required: set[str]) -> list
             raise ValueError("Monitor storage policy differs")
         support = declaration.get("support") or {}
         if not isinstance(support, dict):
-            raise ValueError("Invalid archived monitor support")
+            raise ValueError("Invalid source monitor support")
+        object_id = declaration.get("object_id") or support.get("object_id")
+        if object_id is not None and object_id != item.get("object_id"):
+            raise ValueError("Monitor object differs")
         for key, value in support.items():
-            actual = item.get("object_id") if key == "object_id" else item.get("support", {}).get(key)
+            actual = item.get("object_id") if key == "object_id" else (item.get("support") or {}).get(key)
             if value is not None and value != actual:
                 raise ValueError(f"Monitor support differs for {key}")
-        family = (declaration.get("config") or {}).get("texture_family")
+        config = declaration.get("config") or {}
+        if not isinstance(config, dict):
+            raise ValueError("Invalid source monitor configuration")
+        family = declaration.get("texture_family") or config.get("texture_family")
         if family is not None and family != item.get("texture_family"):
             raise ValueError("Monitor texture family differs")
-    return sorted(live_ids)
+        if item.get("config") is not None:
+            for key, value in config.items():
+                if key in item["config"] and item["config"][key] != value:
+                    raise ValueError(f"Monitor configuration differs for {key}")
+    return sorted(ids)
+
+
+def portable_scene(scene: dict) -> dict:
+    """Copy authoring data only and remove machine-specific output locations."""
+    result = json.loads(json.dumps(scene, allow_nan=False))
+    result.pop("scene_revision", None)
+    if result.get("version") != "scene.v2" or not isinstance(result.get("study"), dict):
+        raise ValueError("Current scene is not an editable scene.v2 document")
+    assets = result.get("magnetization_assets") or []
+    if not isinstance(assets, list):
+        raise ValueError("Invalid authored magnetization assets")
+    for asset in assets:
+        if not isinstance(asset, dict) or asset.get("kind") not in {"uniform", "random", "preset_texture"}:
+            raise ValueError("External or sampled magnetization assets cannot be exported portably")
+        if any(asset.get(key) is not None for key in ("source_path", "source_format", "dataset", "sample_index")):
+            raise ValueError("Magnetization assets must not reference external samples")
+        if asset["kind"] == "preset_texture" and (
+            not isinstance(asset.get("preset_kind"), str) or not isinstance(asset.get("preset_params"), dict)
+        ):
+            raise ValueError("A preset texture must contain its authored parameters")
+        if asset["kind"] == "uniform" and (
+            not isinstance(asset.get("value"), list) or len(asset["value"]) != 3 or
+            not all(isinstance(v, (int, float)) and math.isfinite(v) for v in asset["value"])
+        ):
+            raise ValueError("Uniform magnetization must be an authored three-vector")
+    if result.get("solved_antenna_drives"):
+        raise ValueError("Solved antenna payloads require a separately reviewed export")
+
+    def reject_external(value):
+        if isinstance(value, dict):
+            if any(key in value for key in ("source_path", "source_asset")):
+                if any(value.get(key) for key in ("source_path", "source_asset")):
+                    raise ValueError("External source assets cannot be exported portably")
+            for child in value.values():
+                reject_external(child)
+        elif isinstance(value, list):
+            for child in value:
+                reject_external(child)
+
+    # Output and scratch paths belong to the old execution, so replace them first.
+    result["study"]["output_storage"] = {
+        "output_dir": "magnetic_textures.zarr", "data_format": "zarr",
+        "cleanup": "on_success", "existing_output": "timestamp",
+    }
+    result["study"]["wait_for_solve"] = True
+    reject_external(result)
+    return result
+
+
+def verify_portable_source(source: bytes) -> None:
+    text = source.decode("utf-8")
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            value = node.value
+            if (value.startswith(("/", "\\")) or
+                (len(value) > 2 and value[1] == ":" and value[2] in "/\\")):
+                raise ValueError("Generated source still contains an absolute path")
+    if b"/opt/fullmag/script-output" in source:
+        raise ValueError("Generated source contains a managed runtime path")
+    # The canonical renderer may emit the workspace wait flag more than once.
+    # Only direct calls on the study set its final workspace intent. Stage calls
+    # and metadata must not be mistaken for that intent.
+    calls = [stmt.value for stmt in tree.body if isinstance(stmt, ast.Expr)
+             and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute)
+             and isinstance(stmt.value.func.value, ast.Name) and stmt.value.func.value.id == "study"]
+    storage = [node for node in calls if node.func.attr == "storage"]
+    wait = [node for node in calls if node.func.attr == "wait_for_solve"]
+    if len(storage) != 1 or not wait or any(len(node.args) != 1 or node.keywords for node in wait):
+        raise ValueError("Generated source lacks an unambiguous storage or solve intent")
+    settings = {kw.arg: literal(kw.value, {}) for kw in storage[0].keywords if kw.arg}
+    if (storage[0].args or any(kw.arg is None for kw in storage[0].keywords)
+        or settings.get("output_dir") != "magnetic_textures.zarr"
+        or literal(wait[-1].args[0], {}) is not True):
+        raise ValueError("Generated source does not preserve portable output and Solve intent")
+
 
 
 class LoopbackAPI:
@@ -260,26 +354,46 @@ def export_project(api: LoopbackAPI, output: Path, required: set[str]) -> dict:
     source = script["source"].encode("utf-8")
     if script.get("source_sha256") != hashlib.sha256(source).hexdigest():
         raise ValueError("Current script hash is missing or invalid")
-    verify_monitors(source, live, required)
-    exported = api.request("/sessions/current/persistence/exports", body={"profile": "compact"}, scope=scope)
-    if exported.get("session_id") != session["session_id"] or exported.get("profile") != "compact":
-        raise ValueError("Export identity or profile differs")
-    raw = decode_archive(exported["fms_base64"])
-    archived_source, manifest = inspect_archive(raw, compact=True)
-    if manifest["session_id"] != session["session_id"]:
-        raise ValueError("Archive session identity differs")
-    monitors = verify_monitors(archived_source, live, required)
-    if archived_source != source:
-        raise ValueError("Exported Python differs from the active canonical script; no file was published")
+    scene = api.request("/sessions/current/model/scene", scope=scope)
+    if scene.get("revision") != revision:
+        raise ValueError("Scene revision differs from monitor snapshot")
+    authored = scene_monitors(scene)
+    monitors = verify_monitors(source, authored, required)
+    live_ids = verify_monitors(source, live, set(), subset=True) if live else []
+    if live and not set(live_ids).issubset(monitors):
+        raise ValueError("Live monitors are not present in the authored scene")
+    portable = portable_scene(scene)
+    # These bytes belong to a new, memory-only project. No session export is requested.
+    created = api.request("/persistence/projects", body={"name": "Magnetic texture tutorial"})
+    updated = api.request("/persistence/projects/authoring", body={
+        "display_name": output.name,
+        "archive_base64": created["archive_base64"],
+        "expected_project_id": created["project_id"],
+        "expected_revision": created["revision"],
+        "scene_document": portable,
+    })
+    if updated.get("project_id") != created["project_id"]:
+        raise ValueError("Project authoring changed its identity")
+    raw = decode_archive(updated["archive_base64"])
+    generated, archived_scene, _ = inspect_project(raw)
+    verify_portable_source(generated)
+    verify_monitors(generated, scene_monitors(archived_scene), set(monitors))
+    if (archived_scene.get("study") or {}).get("output_storage") != portable["study"]["output_storage"] or not (
+            archived_scene.get("study") or {}).get("wait_for_solve"):
+        raise ValueError("Portable study settings were not preserved")
+    if archived_scene != portable:
+        raise ValueError("Project authoring changed the scene document")
     opened = api.request("/persistence/projects/open", body={
         "display_name": output.name, "archive_base64": base64.b64encode(raw).decode("ascii"),
     })
+    if opened.get("project_id") != created["project_id"] or (opened.get("mode") or {}).get("kind") != "read_write":
+        raise ValueError("Opened project identity or write mode differs")
+    if not isinstance(opened.get("authoring_scene_document"), dict):
+        raise ValueError("Opened project is not eligible for editable authoring")
     opened_raw = decode_archive(opened["archive_base64"])
-    with zipfile.ZipFile(io.BytesIO(opened_raw)) as archive:
-        is_project = "manifest/project.json" in archive.namelist()
-    reopened_source, _ = inspect_archive(opened_raw, compact=not is_project)
-    if reopened_source != archived_source:
-        raise ValueError("Opening the project changed its Python source")
+    reopened_source, reopened_scene, _ = inspect_project(opened_raw)
+    if reopened_source != generated or reopened_scene != archived_scene:
+        raise ValueError("Opening the project changed its source or scene")
     after_session = identity(api)
     after_fence, after_revision, after_live = monitor_snapshot(api, after_session, scope_header(after_session))
     after_script = api.request("/sessions/current/model/script", scope=scope_header(after_session))
@@ -291,15 +405,17 @@ def export_project(api: LoopbackAPI, output: Path, required: set[str]) -> dict:
     write_new_file(output, raw)
     return {"path": str(output), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
             "session_id": session["session_id"], "scene_revision": revision,
-            "monitor_ids": monitors, "opened_project_id": opened.get("project_id"),
-            "profile": "compact", "active_session_preserved": True}
+            "monitor_ids": monitors, "live_monitor_ids": live_ids,
+            "live_verified": bool(live), "verification": "authored_scene_and_source",
+            "opened_project_id": opened.get("project_id"), "profile": "authoring",
+            "active_session_preserved": True}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True, help="Local managed API port")
     parser.add_argument("--output", type=Path, required=True, help="New absolute .fms path on WSL")
-    parser.add_argument("--monitor-id", action="append", required=True, help="Required authored monitor ID, repeatable")
+    parser.add_argument("--monitor-id", action="append", default=[], help="Required authored monitor ID, repeatable")
     args = parser.parse_args()
     if os.name != "posix":
         parser.error("Run this utility on WSL to write the archive to the host filesystem")
