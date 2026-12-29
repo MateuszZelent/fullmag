@@ -784,43 +784,74 @@ def _driven_frc_analysis(params: Mapping[str, Any], result: TextureResultV1) -> 
     from fullmag.analysis.nonlinear_spectroscopy import (
         analyze_driven_frc_backbone, FloquetPointOverlay, FloquetStabilityOverlay,
     )
+    from fullmag.analysis.parametric_stability import validate_floquet_stability_data, _digest
     if data.get("floquet_path") is not None:
-        raise ValueError("Floquet paths are not accepted; supply authorized Floquet points with provenance")
+        raise ValueError("Floquet paths are not accepted; supply the validated artifact data")
+    if data.get("floquet_overlay") is not None:
+        raise ValueError("Uncertified Floquet overlay points are not accepted; supply floquet_artifact and orbit_identity")
     overlay = None
-    raw_overlay = data.get("floquet_overlay")
-    if raw_overlay is not None:
-        if not isinstance(raw_overlay, Mapping):
-            raise ValueError("floquet_overlay must contain source identity and points")
-        stage = raw_overlay.get("source_orbit_stage_id")
-        digest = raw_overlay.get("source_physics_sha256")
-        if (not result.source.stage_id or not result.source.manifest_meta.get("physics_sha256") or
-            stage != result.source.stage_id or digest != result.source.manifest_meta["physics_sha256"]):
-            raise ValueError("Floquet overlay does not match source stage and physics provenance")
-        freqs = np.asarray(data["frequencies_hz"], dtype=np.float64)
-        points = []
-        seen = set()
-        for raw in raw_overlay["points"]:
-            index = raw["point_index"]
-            growth = float(raw["max_growth_per_s"])
-            resolution = float(raw["growth_sign_resolution_per_s"])
-            freq = float(raw["pump_frequency_hz"])
-            if (isinstance(index, bool) or not isinstance(index, int) or index < 0 or index >= len(freqs)
-                or index in seen or not all(math.isfinite(v) for v in (growth, resolution, freq))
-                or resolution <= 0 or not np.isclose(freqs[index], freq, rtol=1e-8, atol=1e-3)):
-                raise ValueError("Floquet points must match unique continuation indices and frequencies with positive resolution")
-            seen.add(index)
-            stability = "unresolved_within_band" if abs(growth) <= resolution else ("unstable" if growth > 0 else "stable")
-            points.append(FloquetPointOverlay(index, freq, growth, resolution, stability))
-        if not points:
-            raise ValueError("Floquet overlay requires at least one measured point")
-        overlay = FloquetStabilityOverlay(stage, digest, tuple(points), ())
+    raw = data.get("floquet_artifact")
+    if raw is not None:
+        orbit = data.get("orbit_identity")
+        if (not isinstance(raw, Mapping) or set(raw) != {"manifest", "spectra"}
+                or not isinstance(orbit, Mapping) or set(orbit) != {"source_orbit_manifest_sha256", "points"}):
+            raise ValueError("Floquet artifact requires manifest, spectra and orbit_identity")
+        manifest, spectra = raw["manifest"], raw["spectra"]
+        if not isinstance(manifest, dict) or not isinstance(spectra, list) or not spectra:
+            raise ValueError("Floquet artifact requires a manifest and nonempty spectra")
+        if (not result.source.stage_id or not result.source.manifest_meta.get("physics_sha256")
+                or manifest.get("source_orbit_stage_id") != result.source.stage_id
+                or manifest.get("source_physics_sha256") != result.source.manifest_meta["physics_sha256"]):
+            raise ValueError("Floquet artifact does not match source stage and physics provenance")
+        if manifest.get("source_orbit_kind") != "driven_frc":
+            raise ValueError("Driven-FRC stability requires a driven_frc orbit artifact")
+        orbit_digest = _digest(orbit["source_orbit_manifest_sha256"])
+        if _digest(manifest["source_orbit_manifest_sha256"]) != orbit_digest:
+            raise ValueError("Floquet source orbit manifest revision differs")
+        frequencies = np.asarray(data["frequencies_hz"], dtype=np.float64)
+        points = orbit["points"]
+        if (frequencies.ndim != 1 or not np.all(np.isfinite(frequencies)) or np.any(frequencies <= 0)
+                or not isinstance(points, list) or not points):
+            raise ValueError("Orbit identity requires positive frequencies and point certificates")
+        identities = {}
+        for point in points:
+            if not isinstance(point, Mapping) or set(point) != {
+                    "point_index", "frequency_hz", "point_certificate_sha256", "phase_samples_sha256"}:
+                raise ValueError("Invalid orbit point identity")
+            i = point["point_index"]
+            f = point["frequency_hz"]
+            if (type(i) is not int or i < 0 or i >= len(frequencies) or i in identities
+                    or isinstance(f, bool) or not isinstance(f, (int, float)) or not math.isfinite(f)
+                    or not math.isclose(f, float(frequencies[i]), rel_tol=1e-8, abs_tol=1e-3)):
+                raise ValueError("Orbit point identity differs from continuation frequency")
+            identities[i] = (_digest(point["point_certificate_sha256"]), _digest(point["phase_samples_sha256"]))
+        sectors, crossings = validate_floquet_stability_data(manifest, spectra)
+        # A scalar driven-FRC overlay describes the uniform perturbation only.
+        if set(sectors) != {(0.0, 0.0, 0.0)}:
+            raise ValueError("Driven-FRC overlay requires the single Q=0 sector")
+        samples = sectors[(0.0, 0.0, 0.0)]
+        if samples.keys() != identities.keys():
+            raise ValueError("Floquet spectra and orbit point identities differ")
+        overlay_points = []
+        for i, sample in sorted(samples.items()):
+            if (identities[i] != (sample.point_certificate_sha256, sample.phase_samples_sha256)
+                    or not math.isclose(sample.pump_angular_frequency_rad_s / (2 * math.pi),
+                                        float(frequencies[i]), rel_tol=1e-8, abs_tol=1e-3)):
+                raise ValueError("Floquet point certificate, phase samples or period differs from orbit")
+            stability = {"negative": "stable", "positive": "unstable",
+                         "near_neutral": "unresolved_within_band"}[sample.leading_exponent_sign]
+            overlay_points.append(FloquetPointOverlay(i, float(frequencies[i]), sample.max_growth_per_s,
+                                                     sample.growth_sign_resolution_per_s, stability))
+        overlay = FloquetStabilityOverlay(result.source.stage_id, manifest["source_physics_sha256"],
+                                         tuple(overlay_points), crossings)
     curve = analyze_driven_frc_backbone(frequencies_hz=data["frequencies_hz"], power_p=data["power_p"],
                                        power_definition=data["power_definition"], floquet_overlay=overlay)
     out = asdict(curve)
     out["floquet_provenance"] = None if overlay is None else {
         "source_orbit_stage_id": overlay.source_orbit_stage_id,
         "source_physics_sha256": overlay.source_physics_sha256,
-        "qualification": "user_supplied_matching_provenance",
+        "source_orbit_manifest_sha256": orbit_digest,
+        "qualification": "spectral_certificates_validated_user_supplied_orbit_binding",
         "points": [asdict(point) for point in overlay.points],
         "crossings": [asdict(c) for c in overlay.crossings],
     }

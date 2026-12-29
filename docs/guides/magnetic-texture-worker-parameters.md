@@ -60,12 +60,15 @@ takie jak `alpha`, `q_top`, `antenna_profile` i `weights`.
 
 `driven_frc` wymaga `frequencies_hz`, `power_p` i jawnego
 `power_definition`. Bez danych Floqueta stabilność pozostaje niezweryfikowana.
-Opcjonalny `floquet_overlay` zawiera `source_orbit_stage_id`,
-`source_physics_sha256` i `points` z indeksem, częstotliwością,
-maksymalnym tempem wzrostu oraz rozdzielczością jego znaku. Identyfikator
-etapu, hash i częstotliwości muszą odpowiadać źródłu. Dane przekazane w
-żądaniu zachowują oznaczenie pochodzenia i nie stanowią samodzielnego
-certyfikatu wykonania obliczeń Floqueta.
+Dla obliczonej stabilności przekaż `floquet_artifact` z manifestem
+i widmami `spectra` oraz `orbit_identity` z polem
+`source_orbit_manifest_sha256` i listą `points`. Każdy punkt zawiera
+`point_index`, `frequency_hz`, `point_certificate_sha256` oraz
+`phase_samples_sha256`. Analiza wymaga zgodności etapu, fizyki, okresu,
+próbek fazowych i certyfikatów z widmami. Dla tej odpowiedzi obsługiwany
+jest sektor Q = 0. Identyfikację orbity deklaruje operator. Worker sprawdza
+zgodność dostarczonych artefaktów i zaznacza pochodzenie w wyniku. Sama
+lista `floquet_overlay.points` bez widma jest odrzucana.
 
 Dopuszczalne wartości `source_kind` to `modal_eigen`,
 `driven_response`, `spatial_fft` i `phase_reconstruction`. Każdy mod

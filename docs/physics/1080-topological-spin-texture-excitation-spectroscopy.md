@@ -196,6 +196,23 @@ sprzężenia nieliniowego. Wymaga zgodnych kształtów modów i zmierzonego
 pola przestrzennego, udokumentowanego napędu oraz kontroli surogatowej.
 Zadeklarowane indeksy i zerowy sygnał napędu bez pochodzenia nie wystarczają.
 
+Nakładka stabilności Driven-FRC wymaga zakończonego artefaktu
+`fullmag.floquet_stability.v1` z manifestem i rekordami widma.
+`validate_floquet_stability_data` stosuje tę samą kontrolę mnożników,
+wykładników, błędów i rozdzielczości co `floquet_stability_crossings`.
+Publiczny worker przyjmuje dane w `driven_frc.floquet_artifact` jako
+`manifest` i listę `spectra`. Pole `orbit_identity` wskazuje SHA manifestu
+orbity oraz indeks, częstotliwość, SHA certyfikatu punktu i SHA próbek fazowych
+każdego dopasowanego punktu. Worker sprawdza zgodność z manifestem widma,
+źródłowym etapem i skrótem fizyki. Powiązanie z manifestem orbity i jej
+punktami deklaruje operator. Worker nie odczytuje niezależnie manifestu orbity.
+Dla tej nakładki obsługiwany jest jeden sektor $\mathbf{q}=0$.
+Znak w granicach rozdzielczości pozostaje nierozstrzygnięty. Przejście jest
+przedziałem między kolejnymi rozstrzygniętymi znakami w kolejności kontynuacji.
+Bez artefaktu punkty pozostają niezweryfikowane. Same wartości wzrostu
+w dawnym polu `floquet_overlay` są odrzucane.
+
+
 Dla ważonych próbek przestrzennych obliczamy udział energii projekcji na
 dostarczony mod. Sumowanie obejmuje zaakceptowane segmenty tego samego
 pomiaru, a sygnał skalarny musi odpowiadać wskazanemu odczytowi pola.
@@ -555,6 +572,8 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 | `packages/fullmag-py/src/fullmag/analysis/spatial_fft.py` | `compute_core_local_energy` | Całka lokalnej energii w ruchomej aperturze rdzenia | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_eigenmodes.py` | `solve_conservative_orbit` | Referencyjny korektor okresowych orbit nieliniowych | Istnieje |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `floquet_stability_crossings` | Detekcja zmian znaku wykładników Floqueta | Istnieje |
+| `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `validate_floquet_stability_data` | Wspólna kontrola certyfikatów widma i przejść | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `_driven_frc_analysis` | Powiązanie punktów Driven-FRC z widmem Floqueta | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/parametric_stability.py` | `suhl_pair_threshold` | Próg parametryczny par 3- i 4-magnonowych | Istnieje |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_eigenmodes` | Publiczny etap liniowej analizy modalnej | Istnieje |
 | `packages/fullmag-py/src/fullmag/world.py` | `add_frequency_response` | Publiczny etap wymuszonej odpowiedzi częstotliwościowej | Istnieje |

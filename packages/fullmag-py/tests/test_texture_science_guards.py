@@ -81,23 +81,90 @@ def test_worker_hilbert_and_driven_frc_are_real_and_strict_json() -> None:
     assert set(result["summary"]["driven_frc"]["point_stability"]) == {"unverified_no_floquet"}
 
 
-def test_floquet_overlay_requires_matching_source_and_frequency() -> None:
+def _floquet_frc():
+    import hashlib
+    import math
+    def sha(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+    manifest = {"schema_version": "fullmag.floquet_stability.v1", "state": "completed",
+        "spectra": "spectra.jsonl", "source_orbit_stage_id": "orbit",
+        "source_orbit_manifest_sha256": "b" * 64, "source_physics_sha256": "a" * 64,
+        "source_orbit_kind": "driven_frc", "sample_count": 3,
+        "requested_device": "cpu", "resolved_device": "cpu",
+        "parameters": {"modulation_q_grid": [[0., 0., 0.]], "num_exponents": 2},
+        "source_orbit_parameters": {"llg_residual_rtol": 1e-4}}
+    spectra, points = [], []
+    for i, factor in enumerate((-5., .3, 6.)):
+        omega = 2 * math.pi * (i + 1) * 1e9
+        resolution = omega * (1e-7 + 1e-8)
+        g = factor * resolution
+        exponents = [[g, 0.], [-10 * resolution, .1 * omega]]
+        multipliers = [[math.exp(2 * math.pi * x / omega) * math.cos(2 * math.pi * y / omega),
+                        math.exp(2 * math.pi * x / omega) * math.sin(2 * math.pi * y / omega)]
+                       for x, y in exponents]
+        cert, phase = sha(f"cert{i}"), sha(f"phase{i}")
+        points.append({"point_index": i, "frequency_hz": (i + 1) * 1e9,
+                       "point_certificate_sha256": cert, "phase_samples_sha256": phase})
+        spectra.append({"source_point_index": i, "source_point_certificate_sha256": cert,
+            "source_phase_samples_sha256": phase, "pump_angular_frequency_rad_s": omega,
+            "modulation_q_rad_per_m": [0., 0., 0.],
+            "analysis": {"active_node_count": 4, "exponents_per_s": exponents, "multipliers": multipliers,
+                "max_growth_per_s": g, "growth_sign_resolution_per_s": resolution,
+                "leading_exponent_sign": "negative" if factor < -1 else "positive" if factor > 1 else "near_neutral",
+                "max_backward_error": 1e-9, "orbit_relative_gilbert_residual": 2e-9,
+                "spectrum_refinement_relative_error": 1e-7, "maximum_outer_harmonic_fraction": 1e-5,
+                "replica_shift_relative_error": 1e-7}})
+    return {"frequencies_hz": [1e9, 2e9, 3e9, 4e9, 5e9], "power_p": [1, 2, 3, 4, 5],
+            "power_definition": "normalized orbit area",
+            "orbit_identity": {"source_orbit_manifest_sha256": "b" * 64, "points": points},
+            "floquet_artifact": {"manifest": manifest, "spectra": spectra}}
+
+
+def test_floquet_artifact_checks_certificates_period_revision_and_crossings() -> None:
+    from copy import deepcopy
     source = SimpleNamespace(source=SimpleNamespace(stage_id="orbit", manifest_meta={"physics_sha256": "a" * 64}))
-    frc = {"frequencies_hz": [1e9, 2e9, 3e9, 4e9, 5e9], "power_p": [1, 2, 3, 4, 5],
-           "power_definition": "normalized orbit area",
-           "floquet_overlay": {"source_orbit_stage_id": "orbit", "source_physics_sha256": "a" * 64,
-                               "points": [{"point_index": 1, "pump_frequency_hz": 2e9,
-                                           "max_growth_per_s": -10, "growth_sign_resolution_per_s": 1}]}}
+    frc = _floquet_frc()
     result = _driven_frc_analysis({"driven_frc": frc}, source)
-    assert result["point_stability"][1] == "stable"
-    assert result["point_stability"][0] == "unverified_no_floquet"
-    assert result["floquet_provenance"]["qualification"] == "user_supplied_matching_provenance"
-    frc["floquet_overlay"]["points"][0]["pump_frequency_hz"] = 3e9
-    with pytest.raises(ValueError, match="frequencies"):
-        _driven_frc_analysis({"driven_frc": frc}, source)
-    frc["floquet_overlay"]["source_orbit_stage_id"] = "other"
-    with pytest.raises(ValueError, match="provenance"):
-        _driven_frc_analysis({"driven_frc": frc}, source)
+    assert list(result["point_stability"]) == ["stable", "unresolved_within_band", "unstable",
+                                               "unverified_no_floquet", "unverified_no_floquet"]
+    assert len(result["floquet_provenance"]["crossings"]) == 1
+    assert result["floquet_provenance"]["crossings"][0]["after"]["point_index"] == 2
+    for change in (
+        lambda f: f["orbit_identity"].update(source_orbit_manifest_sha256="c" * 64),
+        lambda f: f["orbit_identity"]["points"][0].update(phase_samples_sha256="c" * 64),
+        lambda f: f["floquet_artifact"]["spectra"][0].update(pump_angular_frequency_rad_s=1.),
+        lambda f: f["floquet_artifact"]["spectra"][0]["analysis"].update(growth_sign_resolution_per_s=1.),
+        lambda f: f["floquet_artifact"]["manifest"].update(source_orbit_stage_id="other"),
+        lambda f: f["floquet_artifact"]["manifest"].update(source_physics_sha256="c" * 64),
+    ):
+        bad = deepcopy(frc)
+        change(bad)
+        with pytest.raises(ValueError):
+            _driven_frc_analysis({"driven_frc": bad}, source)
+    bad = deepcopy(frc)
+    bad["floquet_overlay"] = {"points": [{"max_growth_per_s": -1}]}
+    with pytest.raises(ValueError, match="Uncertified"):
+        _driven_frc_analysis({"driven_frc": bad}, source)
+
+
+def test_public_worker_validates_floquet_artifact(monkeypatch) -> None:
+    from fullmag.analysis.textures import sources
+    original = sources.import_skyrmion_v1_report
+    def with_identity(*args, **kwargs):
+        result = original(*args, **kwargs)
+        return replace(result, source=replace(result.source, stage_id="orbit",
+                       manifest_meta={"physics_sha256": "a" * 64}))
+    monkeypatch.setattr(sources, "import_skyrmion_v1_report", with_identity)
+    job = {"operation": "bicoherence_3ms", "inline_payload": dict(_trajectory(), schema="fullmag.skyrmion.v1",
+                   source="synthetic orbit", layer=0, samples=[dict(x, status="ok") for x in _trajectory()["samples"]]),
+           "parameters": {"compute_bicoherence": False, "driven_frc": _floquet_frc()}}
+    result = execute_texture_analysis_job(job)
+    assert result["summary"]["driven_frc"]["point_stability"][1] == "unresolved_within_band"
+    assert len(result["summary"]["floquet_overlay"]["crossings"]) == 1
+    json.dumps(result, allow_nan=False)
+    job["parameters"]["driven_frc"]["floquet_artifact"]["spectra"][0]["analysis"]["max_growth_per_s"] = 0.
+    with pytest.raises(ValueError):
+        execute_texture_analysis_job(job)
 
 
 def test_missing_track_coordinates_are_gaps_not_zero_samples() -> None:
