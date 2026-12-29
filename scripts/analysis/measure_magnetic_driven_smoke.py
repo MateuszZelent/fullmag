@@ -14,7 +14,7 @@ import re
 
 import numpy as np
 
-from prepare_magnetic_driven_smoke import CASES, MS_A_PER_M, render
+from prepare_magnetic_driven_smoke import CASES, DMI_INPUTS, MS_A_PER_M, render
 from prepare_magnetic_waveguide_smoke import read_activation
 from verify_magnetic_texture_modes import store_sha256
 from fullmag.analysis.textures.sources import _unpack_fdm_mask
@@ -24,7 +24,8 @@ BAND_HZ = (3e9, 20e9)
 
 def resolve_store(local_root, server_root, models, activations, label):
     script = (models / (label + ".py")).read_bytes()
-    if script != render(label, server_root).encode("utf-8"):
+    strengths = [d for d in DMI_INPUTS if script == render(label, server_root, dmi_mj_m2=d).encode()]
+    if len(strengths) != 1:
         raise ValueError(f"{label}: script differs from the authored model")
     receipt = read_activation(activations, label)
     if hashlib.sha256(script).hexdigest() != receipt["source_sha256"]:
@@ -65,7 +66,8 @@ def resolve_store(local_root, server_root, models, activations, label):
     if len(matches) != 1:
         raise ValueError(f"{label}: expected one completed strict GPU response for the activated run, found {len(matches)}")
     main, stage, run_id = matches[0]
-    return main, stage, {"activation": receipt, "output_run_id": run_id, "store_sha256": store_sha256(main)}
+    return main, stage, {"activation": receipt, "output_run_id": run_id,
+                         "Dind_J_per_m2": strengths[0] * 1e-3, "store_sha256": store_sha256(main)}
 
 
 def field_series(group, quantity, unit, expected_layout=None):
@@ -294,6 +296,8 @@ def main():
                                                        args.models_dir, args.activation_dir, label)
             report["sources"][label] = identity
             cases[label] = load_case(main_store, stage, label)
+        if len({s["Dind_J_per_m2"] for s in report["sources"].values()}) != 1:
+            raise ValueError("Control and drive inputs have different DMI")
         report["topology"] = topology_check(cases)
         if not report["topology"]["qualified_at_sampled_times"]:
             report["status"] = "no_qualified_frequencies"

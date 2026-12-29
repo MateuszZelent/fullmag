@@ -591,6 +591,14 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 (validation)=
 ## 10. Strategia walidacji numerycznej i testów
 
+W diagnostyce odpowiedzi na słaby impuls w warstwie 96 × 96 × 3 nm
+porównujemy kontrolę bez napędu i wymuszenia wzdłuż $x$ oraz $y$. Wszystkie
+trzy przebiegi muszą mieć ten sam współczynnik międzyfazowego DMI. Pierwsza
+kontrola przy $D = 3{,}0$ mJ/m² utraciła skyrmion, więc nie wyznaczamy z niej
+podatności. Oddzielny zestaw przy $D = 3{,}65$ mJ/m² podlega tym samym testom
+ładunku, dryfu tła, uwarunkowania macierzy wymuszeń i zaniku odpowiedzi.
+Przebieg wymuszony nie jest obliczeniem wartości własnych.
+
 1. **Testy analityczne syntetycznych tekstur:** weryfikacja dokładnych wartości $(Q, W, P, C, \gamma_{\mathrm{hel}})$ dla vorteksu ($P=\pm 1, C=\pm 1$), skyrmionu Néela ($\gamma_{\mathrm{hel}}=0, \pi$), skyrmionu Blocha ($\gamma_{\mathrm{hel}}=\pm\pi/2$), antyskyrmionu ($W=-1$) oraz skyrmionium ($Q \approx 0$).
 2. **Testy czystości i ortogonalności klasyfikatora $(n_r, m, n_z)$:** syntetyczne mody Bessela $J_m(\alpha_{m, n_r} r / R)\mathrm{e}^{\mathrm{i}m\varphi}\cos(n_z \pi z / L_z)$ na regularnej siatce FDM oraz niestrukturalnej siatce dysku FEM (oczekiwana czystość $\Pi_m > 0.99$, dokładne rozpoznanie `CCW`, `CW` oraz fali stojącej przy $|\mathcal{A}_{\mathrm{rot}}| < 0.05$).
 3. **Test hybrydyzacji:** równa superpozycja modów $m=1$ i $m=2$ musi zostać oznaczona statusem `hybrid_unclassified` z jawnym udziałem $w_1 \approx 0.5, w_2 \approx 0.5$.

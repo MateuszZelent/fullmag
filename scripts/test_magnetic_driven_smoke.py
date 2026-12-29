@@ -36,6 +36,16 @@ def synthetic_cases():
 
 
 class DrivenSmokeTests(unittest.TestCase):
+    def test_dmi_variants_are_explicit_and_preserve_the_original_control(self):
+        server = Path("/opt/fullmag/script-output/magnetic_textures/driven")
+        for label in prepare.CASES:
+            default = prepare.render(label, server)
+            original = prepare.render(label, server, dmi_mj_m2=3.0)
+            self.assertIn("film.Dind = 3.65e-3", default)
+            self.assertEqual(default.replace("3.65e-3", "3e-3"), original)
+        with self.assertRaisesRegex(ValueError, "DMI"):
+            prepare.render("control", server, dmi_mj_m2=42.0)
+
     def test_authored_models_lower_to_strict_gpu_ir(self):
         server = Path("/opt/fullmag/script-output/magnetic_textures/driven")
         code = '''

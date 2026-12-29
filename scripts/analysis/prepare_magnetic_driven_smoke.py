@@ -17,9 +17,13 @@ MS_A_PER_M = 580_000.0
 DURATION_S = 2e-9
 SAMPLE_S = 2e-12
 AMPLITUDE_B_T = 1e-3
+# Keep the original unstable control reproducible, including its exact source bytes.
+DMI_INPUTS = {3.0: "3e-3", 3.65: "3.65e-3"}
 
 
-def render(label: str, server_root: Path) -> str:
+def render(label: str, server_root: Path, *, dmi_mj_m2: float = 3.65) -> str:
+    if dmi_mj_m2 not in DMI_INPUTS:
+        raise ValueError("Unknown driven control DMI")
     if label not in CASES:
         raise ValueError(f"Unknown control {label}")
     if not server_root.is_absolute() or ".." in server_root.parts:
@@ -63,7 +67,7 @@ film.Aex = 15e-12
 film.alpha = 0.10
 film.Ku1 = 0.80e6
 film.anisU = (0.0, 0.0, 1.0)
-film.Dind = 3e-3
+film.Dind = {DMI_INPUTS[dmi_mj_m2]}
 film.m = fm.texture.neel_skyrmion(radius=13e-9, wall_width=4e-9, chirality=1,
                                   core_polarity=-1).with_mapping(space="world", projection="object_local")
 study.demag()
@@ -86,12 +90,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True, type=Path, help="Host directory for generated scripts")
     parser.add_argument("--results-dir", required=True, type=Path, help="Absolute solver-visible output root")
+    parser.add_argument("--dmi-mj-m2", type=float, choices=tuple(DMI_INPUTS), default=3.65)
     args = parser.parse_args()
-    files = {args.output_dir / (label + ".py"): render(label, args.results_dir) for label in CASES}
+    files = {args.output_dir / (label + ".py"): render(label, args.results_dir, dmi_mj_m2=args.dmi_mj_m2)
+             for label in CASES}
     files[args.output_dir / "models.json"] = json.dumps({
         "schema": "fullmag.magnetic_driven_smoke_models.v1",
         "device": "fdm_gpu", "precision": "double", "mode": "strict",
-        "Ms_A_per_m": MS_A_PER_M, "sample_s": SAMPLE_S, "duration_s": DURATION_S,
+        "Dind_J_per_m2": args.dmi_mj_m2 * 1e-3, "Ms_A_per_m": MS_A_PER_M, "sample_s": SAMPLE_S, "duration_s": DURATION_S,
         "source_sha256": {label: hashlib.sha256(files[args.output_dir / (label + ".py")].encode()).hexdigest()
                           for label in CASES},
     }, indent=2, allow_nan=False) + "\n"
