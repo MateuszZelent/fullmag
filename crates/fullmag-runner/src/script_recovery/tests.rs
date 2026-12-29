@@ -84,27 +84,30 @@ fn replay_zarr_frames_across_chunks_ignore_tail_and_reject_corruption() {
     fs::write(field.join("0.0"), bytes.repeat(2)).unwrap();
     // Only the first row in this partially updated chunk belongs to the prefix.
     fs::write(field.join("1.0"), [&bytes[..], &[42u8; 48]].concat()).unwrap();
-    let verify = || -> Result<(), String> {
+    let replay = || -> Result<Vec<Vec<f64>>, String> {
         let mut reader = FrameReader::new(&control, &prefix, 2)?;
+        let mut frames = Vec::new();
         for step in 0..=4 {
             let frame = reader.at(step, row(step).time)?;
             assert_eq!(frame.is_some(), step % 2 == 0);
             if let Some(frame) = frame {
-                assert_eq!(frame.values, [1., 3., 5., 2., 4., 6.]);
+                frames.push(frame.values);
             }
         }
-        reader.finish()
+        reader.finish()?;
+        Ok(frames)
     };
-    verify().unwrap();
+    for values in replay().unwrap() {
+        assert_eq!(values, [1., 3., 5., 2., 4., 6.]);
+    }
     FrameReader::new(&control, &prefix, 2)
         .unwrap()
         .verify()
         .unwrap();
     fs::write(field.join("0.0"), vec![0u8; 96]).unwrap();
-    assert!(FrameReader::new(&control, &prefix, 2)
-        .unwrap()
-        .verify()
-        .is_err());
-    assert!(verify().is_err());
+    let error = message("missing or changed magnetization frames");
+    let reader = FrameReader::new(&control, &prefix, 2).unwrap();
+    assert_eq!(reader.verify().unwrap_err(), error);
+    assert_eq!(replay().unwrap_err(), error);
     assert!(FrameReader::new(&control, &prefix, 3).is_err());
 }
