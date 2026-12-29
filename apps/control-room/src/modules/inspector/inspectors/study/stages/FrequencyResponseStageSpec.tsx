@@ -31,6 +31,9 @@ import {
 } from "../../../panels/frequencyDomainInspectorModel";
 import type { StudyStageModel } from "../../../panels/StudyInspectorPanelModel";
 import {
+  FREQUENCY_PRECONDITIONERS,
+  frequencyWorkspaceError,
+  usesCoupledPoissonWorkspace,
   isFloquetSpinWaveBc,
   isPeriodicSpinWaveBc,
   readStageTextureAssignments,
@@ -734,6 +737,25 @@ function FrequencyResponseStageInspectorPanelView({
                 { value: "gpu_operator_host_krylov", label: "GPU operator + host GMRES" },
                 { value: "dense_reference", label: "Dense reference (unavailable)" },
               ],
+            },
+            {
+              key: "solverPreconditioner",
+              label: "Preconditioner",
+              type: "select",
+              structural: true,
+              options: [{ value: "", label: "Solver default" }, ...FREQUENCY_PRECONDITIONERS],
+              hint: "Bernstein requires FEM CPU double, quadratic geometry, P2 magnetization, an open Poisson airbox and one frequency. Choose Auto as solver method. FP32 applies only to the factorization and its solves. GMRES and residuals stay in FP64.",
+            },
+            {
+              key: "solverPreconditionerWorkspaceBytes",
+              label: "Workspace limit (bytes)",
+              type: "text",
+              mono: true,
+              placeholder: "Default 5368709120 (5 GiB)",
+              hint: "Optional budget for the coupled preconditioner, up to 64 GiB. Krylov storage is separate. This does not raise the process memory limit.",
+              showWhen: (d) => usesCoupledPoissonWorkspace(d.solverPreconditioner) ||
+                Boolean(d.solverPreconditionerWorkspaceBytes?.trim()),
+              validate: (value, d) => frequencyWorkspaceError(d.solverPreconditioner, value),
             },
             {
               key: "includeDemag",

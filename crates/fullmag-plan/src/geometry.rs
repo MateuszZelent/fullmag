@@ -138,6 +138,7 @@ pub(crate) enum GeometryShape {
         c13_over_c33: f64,
         z0: f64,
     },
+    Woodpile(fullmag_ir::WoodpileSpecIR),
     Imported {
         source: String,
         format: String,
@@ -271,6 +272,10 @@ pub(crate) fn ir_to_shape(entry: &GeometryEntryIR) -> Result<GeometryShape, Stri
                 c13_over_c33: *c13_over_c33,
                 z0: *z0,
             })
+        }
+        GeometryEntryIR::Woodpile { spec, .. } => {
+            spec.validate_topology()?;
+            Ok(GeometryShape::Woodpile(*spec))
         }
         GeometryEntryIR::ImportedGeometry { source, format, .. } => Ok(GeometryShape::Imported {
             source: source.clone(),
@@ -414,6 +419,7 @@ pub(crate) fn extract_multilayer_geometry(
             }
             Ok(placed)
         }
+        GeometryEntryIR::Woodpile { .. } => Err("Woodpile requires FEM, not a multilayer FDM grid".into()),
         GeometryEntryIR::Box { .. }
         | GeometryEntryIR::Cylinder { .. }
         | GeometryEntryIR::Sphere { .. }
@@ -446,6 +452,16 @@ pub(crate) fn extract_multilayer_geometry(
     }
 }
 
+/// Support of the axial segment plus the perpendicular disk (note 0550).
+/// The axis is normalized by ir_to_shape. Use the other two components
+/// for the radial projection to avoid cancellation near a coordinate axis.
+fn cylinder_half_extents(radius: f64, height: f64, axis: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|i| {
+        let radial = axis[(i + 1) % 3].hypot(axis[(i + 2) % 3]);
+        0.5 * height * axis[i].abs() + radius * radial
+    })
+}
+
 pub(crate) fn shape_local_bounds(shape: &GeometryShape) -> Option<([f64; 3], [f64; 3])> {
     match shape {
         GeometryShape::Box { size } => Some((
@@ -457,13 +473,7 @@ pub(crate) fn shape_local_bounds(shape: &GeometryShape) -> Option<([f64; 3], [f6
             height,
             axis,
         } => {
-            let half_height = *height * 0.5;
-            let extents = [0, 1, 2].map(|index| {
-                let axial = axis[index];
-                ((*radius * *radius * (1.0 - axial * axial))
-                    + (half_height * half_height * axial * axial))
-                    .sqrt()
-            });
+            let extents = cylinder_half_extents(*radius, *height, *axis);
             Some(([-extents[0], -extents[1], -extents[2]], extents))
         }
         GeometryShape::Sphere { radius } => Some(([-*radius; 3], [*radius; 3])),
@@ -562,6 +572,7 @@ pub(crate) fn shape_local_bounds(shape: &GeometryShape) -> Option<([f64; 3], [f6
             let compiled = compile_wrinkle_profile(profile_expr).ok()?;
             Some(wrinkle_shell_bounds(&compiled, *width, *period_y, *thickness, *z0))
         }
+        GeometryShape::Woodpile(spec) => spec.bounds(),
         GeometryShape::Difference { base, .. } => shape_local_bounds(base),
         GeometryShape::Union { a, b } | GeometryShape::Xor { left: a, right: b } => {
             let (a_min, a_max) = shape_local_bounds(a)?;
@@ -777,6 +788,10 @@ impl GeometryShape {
                 membrane_strain: *membrane_strain,
                 c13_over_c33: *c13_over_c33,
                 z0: *z0,
+            },
+            Self::Woodpile(spec) => GeometryEntryIR::Woodpile {
+                name: "woodpile".into(),
+                spec: *spec,
             },
             Self::Imported { source, format } => GeometryEntryIR::ImportedGeometry {
                 name: "fdm-imported-geometry".to_string(),
@@ -2113,13 +2128,7 @@ pub(crate) fn voxelize_shape(
             height,
             axis,
         } => {
-            let half_height = *height * 0.5;
-            let extents = [0, 1, 2].map(|index| {
-                let axial = axis[index];
-                ((*radius * *radius * (1.0 - axial * axial))
-                    + (half_height * half_height * axial * axial))
-                    .sqrt()
-            });
+            let extents = cylinder_half_extents(*radius, *height, *axis);
             let bbox = [2.0 * extents[0], 2.0 * extents[1], 2.0 * extents[2]];
             let nx = (bbox[0] / cell_size[0]).round().max(1.0) as u32;
             let ny = (bbox[1] / cell_size[1]).round().max(1.0) as u32;
@@ -2369,6 +2378,10 @@ pub(crate) fn voxelize_shape(
                 }
             }
             (bbox, Some(mask), [nx, ny, nz], origin)
+        }
+        GeometryShape::Woodpile(_) => {
+            errors.push("Woodpile requires an OCC FEM domain and cannot be voxelized for FDM".into());
+            ([1.0, 1.0, 1.0], None, [1, 1, 1], [-0.5, -0.5, -0.5])
         }
         GeometryShape::Imported { source, format } => {
             errors.push(format!(

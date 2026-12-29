@@ -192,14 +192,19 @@
   :root {
     --product-gutter: 4vw;
   }
+}
+@media (max-width: 1600px) {
   .fm-product-header .source-link span {
     display: none;
   }
   .fm-product-header .header-inner {
-    gap: 18px;
+    gap: 14px;
+  }
+  .fm-product-header #navigation {
+    gap: 12px;
   }
 }
-@media (max-width: 1120px) {
+@media (max-width: 1260px) {
   .fm-product-header .header-inner {
     min-height: 68px;
   }
@@ -280,7 +285,7 @@
     display: block;
   }
 }
-@media (scripting: none) and (max-width: 1120px) {
+@media (scripting: none) and (max-width: 1260px) {
   .fm-product-header {
     position: static;
   }

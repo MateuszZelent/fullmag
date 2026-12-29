@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronRight, Cpu } from "lucide-react";
-import { useRef, useState } from "react";
+import { useRef } from "react";
 import { Button } from "@/shared/ui/Button";
 import {
   Dialog,
@@ -16,9 +16,15 @@ import {
   type ComputeEnvironmentWidgetProps,
 } from "./ComputeEnvironmentWidget";
 
-export function ComputeDock(props: ComputeEnvironmentWidgetProps) {
+export function ComputeDock({
+  open,
+  onOpenChange: setOpen,
+  ...props
+}: ComputeEnvironmentWidgetProps & {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+}) {
   const { compute, error, stale, onConfigure } = props;
-  const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const gpu = compute?.gpus[0];
   const hasMemory =

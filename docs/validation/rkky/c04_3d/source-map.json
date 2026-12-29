@@ -1,0 +1,167 @@
+{
+  "source_commit": "1a698836be40a942828628a4fafae7fc2139eee4",
+  "base_commit": "66a3b49071eb86d293d9a3d7631dc90a7c6f6749",
+  "sources": [
+    {
+      "path": "crates/fullmag-runner/tests/rkky_ab/finite.rs",
+      "symbol": "fn summary(",
+      "line": 10,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-runner/tests/rkky_ab/finite.rs#L10",
+      "sha256": "9354d316c0185d6571afd0b98f82b4c43f182a091d7f4cd0cef98c391dd866da"
+    },
+    {
+      "path": "crates/fullmag-runner/tests/rkky_ab/finite.rs",
+      "symbol": "fn surface(",
+      "line": 52,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-runner/tests/rkky_ab/finite.rs#L52",
+      "sha256": "9354d316c0185d6571afd0b98f82b4c43f182a091d7f4cd0cef98c391dd866da"
+    },
+    {
+      "path": "crates/fullmag-runner/tests/rkky_ab/finite.rs",
+      "symbol": "fn run(",
+      "line": 120,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-runner/tests/rkky_ab/finite.rs#L120",
+      "sha256": "9354d316c0185d6571afd0b98f82b4c43f182a091d7f4cd0cef98c391dd866da"
+    },
+    {
+      "path": "crates/fullmag-runner/tests/rkky_ab/terrace_fdm.rs",
+      "symbol": "pub(super) fn build(",
+      "line": 5,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-runner/tests/rkky_ab/terrace_fdm.rs#L5",
+      "sha256": "145ecba5ef89b6a015d00099cf55cdaf7b706049d462cb3a655d469441914740"
+    },
+    {
+      "path": "crates/fullmag-runner/tests/rkky_ab/terrace_fem.rs",
+      "symbol": "pub(super) fn build(",
+      "line": 86,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-runner/tests/rkky_ab/terrace_fem.rs#L86",
+      "sha256": "83d4d17dd6306c7318e241dee5f67114417dc97e3dd9f756f550d92e9711a077"
+    },
+    {
+      "path": "crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs",
+      "symbol": "fn rkky_c04_3d_cpu_qualification(",
+      "line": 890,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs#L890",
+      "sha256": "a136aa1275fefba0e23cf7dbb35422f8037ae11f7eb011494e1324fd473db65e"
+    },
+    {
+      "path": "crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs",
+      "symbol": "fn rkky_c04_3d_cuda_qualification(",
+      "line": 896,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs#L896",
+      "sha256": "a136aa1275fefba0e23cf7dbb35422f8037ae11f7eb011494e1324fd473db65e"
+    },
+    {
+      "path": "crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs",
+      "symbol": "fn rkky_c04_3d_cpu_qualification(",
+      "line": 1598,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs#L1598",
+      "sha256": "fac1ed516ed6d1c6e7ec9e635c5b7fbb397f6b30836ebee444b9b0f4a3a6354d"
+    },
+    {
+      "path": "crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs",
+      "symbol": "fn rkky_c04_3d_cuda_qualification(",
+      "line": 1604,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs#L1604",
+      "sha256": "fac1ed516ed6d1c6e7ec9e635c5b7fbb397f6b30836ebee444b9b0f4a3a6354d"
+    },
+    {
+      "path": "crates/fullmag-fdm-demag/src/newell.rs",
+      "symbol": "pub fn compute_newell_kernels_with_fft_shape(",
+      "line": 687,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-fdm-demag/src/newell.rs#L687",
+      "sha256": "2c90b6764211800845eb8e22c68e3763ffde2b48d04916e8da88af3aef557619"
+    },
+    {
+      "path": "backends/fdm/gpu/cuda/demag/newell_tensor_fp64.cuh",
+      "symbol": "__device__ __noinline__ double newell_direct_component(",
+      "line": 186,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/backends/fdm/gpu/cuda/demag/newell_tensor_fp64.cuh#L186",
+      "sha256": "2810009a6c6a4b386cab8e2947948ed6dab23633d24c5ba76b21e6af09768cb6"
+    },
+    {
+      "path": "backends/fdm/gpu/cuda/demag/newell_tensor_fp64.cuh",
+      "symbol": "__global__ void newell_stencil_and_place_kernel(",
+      "line": 217,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/backends/fdm/gpu/cuda/demag/newell_tensor_fp64.cuh#L217",
+      "sha256": "2810009a6c6a4b386cab8e2947948ed6dab23633d24c5ba76b21e6af09768cb6"
+    },
+    {
+      "path": "backends/fdm/tests/newell_anisotropic_contract.cu",
+      "symbol": "bool probe()",
+      "line": 16,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/backends/fdm/tests/newell_anisotropic_contract.cu#L16",
+      "sha256": "09fe024d0c8a2075c04181bdfb8976654e0123a871c6c4dbd278d90683b8565a"
+    },
+    {
+      "path": "crates/fullmag-fdm-demag/tests/shifted_newell_oracle.rs",
+      "symbol": "fn self_field_uses_physical_distance_for_anisotropic_3d_cells(",
+      "line": 371,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-fdm-demag/tests/shifted_newell_oracle.rs#L371",
+      "sha256": "bad1eae169ccf480400e7f91fdcff2da7e9b18290e71554a070480db4db68600"
+    },
+    {
+      "path": "crates/fullmag-fdm-demag/tests/shifted_newell_oracle.rs",
+      "symbol": "fn self_field_switches_to_the_dipole_at_the_physical_radius(",
+      "line": 393,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/crates/fullmag-fdm-demag/tests/shifted_newell_oracle.rs#L393",
+      "sha256": "bad1eae169ccf480400e7f91fdcff2da7e9b18290e71554a070480db4db68600"
+    },
+    {
+      "path": "docs/validation/rkky/c04_3d/reference.py",
+      "symbol": "def factor(",
+      "line": 54,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/docs/validation/rkky/c04_3d/reference.py#L54",
+      "sha256": "2b36823ccc2fc868ba79cccc9c056d195ca317a1680056657e2bd0b0b09a3d75"
+    },
+    {
+      "path": "docs/validation/rkky/c04_3d/reference.py",
+      "symbol": "def initial_slopes(",
+      "line": 112,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/docs/validation/rkky/c04_3d/reference.py#L112",
+      "sha256": "2b36823ccc2fc868ba79cccc9c056d195ca317a1680056657e2bd0b0b09a3d75"
+    },
+    {
+      "path": "docs/validation/rkky/c04_3d/protocol.json",
+      "symbol": "\"schema\": \"fullmag.rkky.c04.3d.v1\"",
+      "line": 2,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/docs/validation/rkky/c04_3d/protocol.json#L2",
+      "sha256": "d7c825e41ff2be88574b62e24a5923398b9841372c53111913c931de70e5898f"
+    },
+    {
+      "path": "docs/validation/rkky/c04_3d/assess_3d.py",
+      "symbol": "def physics(",
+      "line": 58,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/docs/validation/rkky/c04_3d/assess_3d.py#L58",
+      "sha256": "d195416fc2e24698ab532e34d3693a70e53f982099cd21e11d591d962ab79a6f"
+    },
+    {
+      "path": "docs/validation/rkky/c04_3d/assess_3d.py",
+      "symbol": "def assess_runs(",
+      "line": 390,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/docs/validation/rkky/c04_3d/assess_3d.py#L390",
+      "sha256": "d195416fc2e24698ab532e34d3693a70e53f982099cd21e11d591d962ab79a6f"
+    },
+    {
+      "path": "docs/validation/rkky/c04_3d/assess_3d.py",
+      "symbol": "def score(",
+      "line": 571,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/docs/validation/rkky/c04_3d/assess_3d.py#L571",
+      "sha256": "d195416fc2e24698ab532e34d3693a70e53f982099cd21e11d591d962ab79a6f"
+    },
+    {
+      "path": "scripts/run_rkky_qualification.py",
+      "symbol": "def native_newell_test(",
+      "line": 195,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/scripts/run_rkky_qualification.py#L195",
+      "sha256": "37249d7b134cd755b5bd8365f3efeeb58474e696e3f88f3b2f03164178c766e0"
+    },
+    {
+      "path": "docs/validation/rkky/c04/assess.py",
+      "symbol": "def check_backend(",
+      "line": 66,
+      "link": "https://github.com/MateuszZelent/fullmag/blob/1a698836be40a942828628a4fafae7fc2139eee4/docs/validation/rkky/c04/assess.py#L66",
+      "sha256": "dc51710ab21ec214cbef1000473b5b1ddee4dc503239acbff3b0129e0e8f833b"
+    }
+  ]
+}

@@ -1200,7 +1200,9 @@ bool gpu_state_upload_exchange_legacy_sparse(
     uint64_t periodic_reduced_node_len,
     const uint32_t *periodic_representative_nodes,
     uint64_t periodic_representative_nodes_len,
-    uint64_t periodic_reduced_node_count)
+    uint64_t periodic_reduced_node_count,
+    const double *lumped_moment,
+    uint64_t lumped_moment_len)
 {
     gpu_relax_invalidate_accepted_evaluation(state.relaxation);
     const bool uploaded = gpu_exchange_upload_legacy_sparse(
@@ -1225,7 +1227,9 @@ bool gpu_state_upload_exchange_legacy_sparse(
         periodic_reduced_node_len,
         periodic_representative_nodes,
         periodic_representative_nodes_len,
-        periodic_reduced_node_count);
+        periodic_reduced_node_count,
+        lumped_moment,
+        lumped_moment_len);
     if (uploaded) {
         state.rk.fsal_valid = false;
         invalidate_rk_endpoint(state);

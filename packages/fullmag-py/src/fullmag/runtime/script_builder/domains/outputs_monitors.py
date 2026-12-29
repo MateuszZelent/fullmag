@@ -65,6 +65,11 @@ try:
         SaveSpectrum,
         Snapshot,
     )
+    from fullmag.model.texture_monitor import (
+        TextureMonitor,
+        TextureMonitorConfig,
+        TextureSupportSpec,
+    )
     from fullmag.model.study import (
         DEFAULT_TABLE_AUTOSAVE_QUANTITIES,
         Eigenmodes,
@@ -80,6 +85,9 @@ except ModuleNotFoundError:
     AUTO_SINC_NYQUIST_GUARD_FACTOR = 4.0
     DEFAULT_TABLE_AUTOSAVE_QUANTITIES = ("t", "m_avg", "E_total")
     OutputStorage = None  # type: ignore[assignment]
+    TextureMonitor = None  # type: ignore[assignment]
+    TextureMonitorConfig = None  # type: ignore[assignment]
+    TextureSupportSpec = None  # type: ignore[assignment]
 
     def _normalize_mapping(value: object) -> dict[str, object]:
         return dict(value) if isinstance(value, Mapping) else {}
@@ -263,6 +271,36 @@ def _render_scene_relax_table_autosave_suffix(
     return f".tableautosave({', '.join(parts)})"
 
 
+def _render_texture_monitor_call(payload: Mapping[str, object]) -> str:
+    support = _normalize_mapping(payload.get("support"))
+    config = _normalize_mapping(payload.get("config"))
+    if "texture_family" not in config and payload.get("texture_family") is not None:
+        config["texture_family"] = payload["texture_family"]
+    if "object_id" not in support and payload.get("object_id") is not None:
+        support["object_id"] = payload["object_id"]
+
+    kwargs: list[str] = []
+    mon_id = payload.get("monitor_id", payload.get("id"))
+    if isinstance(mon_id, str) and mon_id.strip():
+        kwargs.append(f"monitor_id={_py_repr(mon_id)}")
+    kwargs.append(f"name={_py_repr(str(payload.get('name', '')))}")
+    if payload.get("stage_id") is not None:
+        kwargs.append(f"stage_id={_py_repr(str(payload['stage_id']))}")
+    else:
+        kwargs.append("stage_id=None")
+    kwargs.append(f"support={_py_literal(support)}")
+    every_val = payload.get("every_s")
+    if isinstance(every_val, (int, float)) and not isinstance(every_val, bool):
+        kwargs.append(f"every_s={_py_number(float(every_val))}")
+    storage_policy = str(payload.get("storage_policy", payload.get("storage", "replayable")))
+    kwargs.append(f"storage={_py_repr(storage_policy)}")
+    if config:
+        kwargs.append(f"config={_py_literal(config)}")
+    device = str(payload.get("analysis_device", "cpu"))
+    kwargs.append(f"analysis_device={_py_repr(device)}")
+    return f"study.monitors.add_textures({', '.join(kwargs)})"
+
+
 def _render_planar_monitors(
     problem: Problem,
     *,
@@ -278,22 +316,50 @@ def _render_planar_monitors(
         ]
     else:
         payloads = [monitor.to_ir() for monitor in problem.monitors]
-    if not payloads:
+
+    tex_override = overrides.get("texture_monitors")
+    if isinstance(tex_override, list):
+        texture_payloads = [
+            _normalize_mapping(item)
+            for item in tex_override
+            if isinstance(item, Mapping)
+        ]
+    else:
+        raw_meta_tex = (
+            problem.runtime_metadata.get("texture_monitors")
+            if isinstance(problem.runtime_metadata, Mapping)
+            else None
+        )
+        texture_payloads = (
+            [_normalize_mapping(item) for item in raw_meta_tex if isinstance(item, Mapping)]
+            if isinstance(raw_meta_tex, list)
+            else []
+        )
+
+    if not payloads and not texture_payloads:
         return []
     if surface != "study":
         raise ValueError("canonical planar monitor rewrite requires the study API surface")
 
-    lines = ["# Planar monitors"]
-    for payload in payloads:
-        lines.append(
-            "study.monitors.add_planar("
-            f"monitor_id={_py_repr(str(payload.get('id', '')))}, "
-            f"name={_py_repr(str(payload.get('name', '')))}, "
-            f"target={_render_monitor_target(payload.get('target'))}, "
-            f"frame={_render_planar_frame(payload.get('frame'))}, "
-            f"operator={_render_planar_operator(payload.get('operator'))}"
-            ")"
-        )
+    lines: list[str] = []
+    if payloads:
+        lines.append("# Planar monitors")
+        for payload in payloads:
+            lines.append(
+                "study.monitors.add_planar("
+                f"monitor_id={_py_repr(str(payload.get('id', '')))}, "
+                f"name={_py_repr(str(payload.get('name', '')))}, "
+                f"target={_render_monitor_target(payload.get('target'))}, "
+                f"frame={_render_planar_frame(payload.get('frame'))}, "
+                f"operator={_render_planar_operator(payload.get('operator'))}"
+                ")"
+            )
+    if texture_payloads:
+        if lines:
+            lines.append("")
+        lines.append("# Texture monitors")
+        for tex_payload in texture_payloads:
+            lines.append(_render_texture_monitor_call(tex_payload))
     return lines
 
 
@@ -444,7 +510,26 @@ def _render_scene_sampling_outputs(value: object, magnet_vars: dict[str, str]) -
         fields = {"kind", "name", "every_seconds", "sample_period_policy", "resolved_sample_period_s", "requested_policy"}
         if kind == "snapshot":
             fields = {"kind", "field", "component", "layer", "every_seconds"}
+        elif kind == "texture_monitor":
+            fields = {
+                "kind",
+                "monitor_id",
+                "name",
+                "stage_id",
+                "object_id",
+                "support",
+                "every_s",
+                "storage_policy",
+                "texture_family",
+                "analysis_device",
+                "config",
+            }
         _reject_unrendered_scene_nested_fields(raw, context="run_sampling_output", rendered_fields=fields)
+        if kind == "texture_monitor":
+            if TextureMonitor is None:
+                raise ValueError("TextureMonitor model unavailable")
+            outputs.append(TextureMonitor.from_ir(raw))
+            continue
         every = _requested_sampling_period_from_ir(raw, "every_seconds")
         if every is None:
             raise ValueError("SceneDocument run sampling output requires cadence")
@@ -462,10 +547,114 @@ def _render_scene_sampling_outputs(value: object, magnet_vars: dict[str, str]) -
     return ["study.clear_outputs()", *_render_output_specs(outputs, magnet_vars, surface="study"), *table_lines]
 
 
+def _emit_scene_sampling_outputs(
+    value: object,
+    magnet_vars: Mapping[str, str],
+    *,
+    stage_kind: str,
+    meta: StatementMeta,
+) -> list[StatementNode]:
+    """Emit typed builder calls for stage-local sampling before the stage is captured."""
+    if value is None:
+        return []
+    if not isinstance(value, Mapping):
+        raise ValueError(f"SceneDocument {stage_kind} sampling must be an object")
+
+    # Keep one validator for the string and StatementIR renderers so unknown fields
+    # or unsupported policies cannot be accepted by only one path.
+    _render_scene_sampling_outputs(value, dict(magnet_vars))
+    statements: list[StatementNode] = [
+        CallStmt(callee="study.clear_outputs", meta=meta),
+    ]
+    raw_outputs = value.get("outputs", [])
+    for raw in raw_outputs:
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"SceneDocument {stage_kind} sampling outputs must contain objects")
+        output_kind = raw.get("kind")
+        if output_kind == "texture_monitor":
+            monitor_id = raw.get("monitor_id", raw.get("id"))
+            kwargs: list[tuple[str, object]] = []
+            if isinstance(monitor_id, str) and monitor_id.strip():
+                kwargs.append(("monitor_id", monitor_id))
+            kwargs.append(("name", str(raw.get("name", ""))))
+            kwargs.append(("stage_id", raw.get("stage_id")))
+            kwargs.append(("support", _normalize_mapping(raw.get("support"))))
+            if isinstance(raw.get("every_s"), (int, float)) and not isinstance(raw.get("every_s"), bool):
+                kwargs.append(("every_s", raw["every_s"]))
+            kwargs.append(("storage", str(raw.get("storage_policy", raw.get("storage", "replayable")))))
+            config = _normalize_mapping(raw.get("config"))
+            if config:
+                kwargs.append(("config", config))
+            kwargs.append(("analysis_device", str(raw.get("analysis_device", "cpu"))))
+            statements.append(
+                CallStmt(callee="study.monitors.add_textures", kwargs=tuple(kwargs), meta=meta)
+            )
+            continue
+        every = _requested_sampling_period_from_ir(raw, "every_seconds")
+        if every is None:
+            raise ValueError(f"SceneDocument {stage_kind} sampling output requires cadence")
+        if output_kind in {"field", "field_auto", "field_resolved_auto", "scalar", "scalar_auto", "scalar_resolved_auto"}:
+            name = _text_value(raw.get("name"))
+            if not name:
+                raise ValueError(f"SceneDocument {stage_kind} sampling output requires name")
+            statements.append(
+                CallStmt(
+                    callee="study.save",
+                    args=(name,),
+                    kwargs=(("every", every),),
+                    meta=meta,
+                )
+            )
+        elif output_kind == "snapshot":
+            field_name = str(raw.get("field") or "m")
+            component = raw.get("component")
+            quantity = f"{field_name}_{component}" if component else field_name
+            layer = raw.get("layer")
+            if layer is not None and str(layer) not in magnet_vars:
+                raise ValueError(f"SceneDocument {stage_kind} snapshot references an unknown layer")
+            args: tuple[object, ...] = (
+                (RawExpr(str(magnet_vars[str(layer)])), quantity)
+                if layer is not None
+                else (quantity,)
+            )
+            statements.append(
+                CallStmt(
+                    callee="study.snapshot",
+                    args=args,
+                    kwargs=(("every", every),),
+                    meta=meta,
+                )
+            )
+        else:
+            raise ValueError(
+                f"SceneDocument {stage_kind} sampling output kind {output_kind!r} is unsupported"
+            )
+
+    raw_table = value.get("table_autosave")
+    if raw_table is None:
+        statements.append(
+            CallStmt(callee="study.tableautosave", kwargs=(("enabled", False),), meta=meta)
+        )
+    else:
+        if not isinstance(raw_table, Mapping):
+            raise ValueError(f"SceneDocument {stage_kind} table_autosave must be an object")
+        statements.extend(_emit_table_autosave_from_mapping(raw_table, surface="study"))
+    return statements
+
+
 def _render_outputs(problem: Problem, magnet_vars: dict[str, str], *, surface: str) -> list[str]:
     if problem.study is None:
         return []
-    return _render_output_specs(_study_outputs(problem.study), magnet_vars, surface=surface)
+    has_top_texture_monitors = bool(
+        isinstance(problem.runtime_metadata, Mapping)
+        and problem.runtime_metadata.get("texture_monitors")
+    )
+    filtered_outputs = [
+        output
+        for output in _study_outputs(problem.study)
+        if not (has_top_texture_monitors and TextureMonitor is not None and isinstance(output, TextureMonitor))
+    ]
+    return _render_output_specs(filtered_outputs, magnet_vars, surface=surface)
 
 
 def _render_output_specs(outputs: Sequence[object], magnet_vars: dict[str, str], *, surface: str) -> list[str]:
@@ -610,6 +799,9 @@ def _render_output_statements(
                 f"{_surface_call(surface, 'save_response')}({_py_repr(output.observable)})"
             )
             continue
+        if TextureMonitor is not None and isinstance(output, TextureMonitor):
+            lines.append(_render_texture_monitor_call(output.to_ir()))
+            continue
         raise ValueError(f"unsupported output type: {type(output).__name__}")
     return lines
 
@@ -650,7 +842,11 @@ def _sync_stage_output_snapshot(
     if not families:
         return [], list(active_outputs)
 
-    desired = list(_study_outputs(study))
+    desired = [
+        output
+        for output in _study_outputs(study)
+        if _output_family(output) in families
+    ]
     active = list(active_outputs)
     current = [output for output in active if _output_family(output) in families]
     is_prefix = len(current) <= len(desired) and current == desired[: len(current)]
@@ -1351,6 +1547,77 @@ def emit_outputs_monitors(
                             domain="outputs_monitors",
                             entity_id=str(monitor.get("id") or "") or None,
                             field_path="outputs.monitors",
+                            surface=surface,
+                        ),
+                    )
+                )
+
+    raw_texture_monitors = out.get("texture_monitors")
+    if isinstance(out.get("monitors"), Mapping) and raw_texture_monitors is None:
+        raw_texture_monitors = out["monitors"].get("textures")  # type: ignore[index]
+    if isinstance(raw_texture_monitors, Sequence) and not isinstance(
+        raw_texture_monitors, (str, bytes)
+    ):
+        tex_monitors = [dict(m) for m in raw_texture_monitors if isinstance(m, Mapping)]
+        if tex_monitors:
+            if surface != "study":
+                raise ValueError(
+                    "canonical texture monitor rewrite requires the study API surface"
+                )
+            tex_meta = StatementMeta(
+                domain="outputs_monitors",
+                field_path="outputs.texture_monitors",
+                surface=surface,
+            )
+            statements.append(
+                CommentBanner(text="Texture monitors", blank_before=True, meta=tex_meta)
+            )
+            for tex_mon in tex_monitors:
+                support_map = _normalize_mapping(tex_mon.get("support"))
+                if "object_id" not in support_map and tex_mon.get("object_id") is not None:
+                    support_map["object_id"] = tex_mon["object_id"]
+                config_map = _normalize_mapping(tex_mon.get("config"))
+                if (
+                    "texture_family" not in config_map
+                    and tex_mon.get("texture_family") is not None
+                ):
+                    config_map["texture_family"] = tex_mon["texture_family"]
+                mon_id = tex_mon.get("monitor_id", tex_mon.get("id"))
+                tex_kwargs: list[tuple[str, object]] = []
+                if isinstance(mon_id, str) and mon_id.strip():
+                    tex_kwargs.append(("monitor_id", mon_id))
+                raw_every_ir = (
+                    tex_mon.get("every_s")
+                    if tex_mon.get("every_s") is not None
+                    else tex_mon.get("every_seconds", 1e-12)
+                )
+                tex_kwargs.extend(
+                    [
+                        ("name", str(tex_mon.get("name", ""))),
+                        ("stage_id", tex_mon.get("stage_id")),
+                        ("support", support_map),
+                        ("every_s", float(raw_every_ir)),
+                        (
+                            "storage",
+                            str(
+                                tex_mon.get(
+                                    "storage_policy",
+                                    tex_mon.get("storage", "replayable"),
+                                )
+                            ),
+                        ),
+                        ("config", config_map),
+                        ("analysis_device", str(tex_mon.get("analysis_device", "cpu"))),
+                    ]
+                )
+                statements.append(
+                    CallStmt(
+                        callee="study.monitors.add_textures",
+                        kwargs=tuple(tex_kwargs),
+                        meta=StatementMeta(
+                            domain="outputs_monitors",
+                            entity_id=str(mon_id or "") or None,
+                            field_path="outputs.texture_monitors",
                             surface=surface,
                         ),
                     )

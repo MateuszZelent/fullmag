@@ -49,7 +49,7 @@ constexpr size_t kDirectActiveStateChangeTailSlot = 10;
 constexpr size_t kDirectRepresentableChordTailSlot = 11;
 constexpr size_t kDirectEnergyTailSlots = 12;
 static_assert(
-    kGpuFinalScalarSlots + kDirectEnergyTailSlots <= FEM_GPU_SCALAR_RESULT_SLOTS,
+    kGpuFinalScalarSlots + kDirectEnergyTailSlots <= kGpuMtjIecEnergySlot,
     "GPU direct energy batch must fit in the shared scalar result buffer");
 
 bool cuda_ok(cudaError_t rc, const char *operation, std::string &reason)
@@ -598,16 +598,41 @@ bool compute_fresh_snapshot(
 
 } // namespace
 
+bool gpu_check_variational_relaxation(const Context &ctx, const char *method, std::string &error)
+{
+    if (ctx.interfacial_anisotropy.enabled &&
+        ctx.interfacial_anisotropy.m_dependent_nonvariational) {
+        error =
+            std::string(method) + " relaxation refuses m-dependent non-variational BarrierVoltageView";
+        return false;
+    }
+    if (ctx.tunnel_transport.enabled &&
+        (ctx.tunnel_transport.interface_stt_enabled ||
+         ctx.tunnel_transport.oersted_enabled ||
+         ctx.tunnel_transport.circuit_enabled ||
+         ctx.tunnel_transport.vcma_bound)) {
+        error =
+            std::string(method) + " relaxation refuses non-variational MTJ tunnel transport terms";
+        return false;
+    }
+    if (ctx.tier2_spin_transport.enabled && ctx.tier2_spin_transport.apply_torque_in_rk) {
+        error =
+            std::string(method) + " relaxation refuses non-variational Tier-2 Valet-Fert spin torque";
+        return false;
+    }
+    return true;
+}
+
 bool gpu_unpack_direct_energy_snapshot(
     const Context &ctx,
-    const double *energy_terms,
+    const std::array<double, FEM_GPU_SCALAR_RESULT_SLOTS> &energy_terms,
     GpuDirectEnergySnapshot &snapshot,
     std::string &reason)
 {
     return unpack_energy_snapshot(
         ctx,
-        energy_terms,
-        false,
+        energy_terms.data(),
+        gpu_mtj_any_variational_active(ctx),
         snapshot,
         "GPU direct minimizer produced non-finite snapshot energy",
         reason);
@@ -870,6 +895,8 @@ bool gpu_unpack_pgbb_current_metrics(
         packed_scalars[kGpuPgbbCurrentFiniteFlagsSlot + 1u] != 0.0;
     metrics.projected_gradient_norm_finite =
         packed_scalars[kGpuPgbbCurrentFiniteFlagsSlot + 2u] != 0.0;
+    metrics.max_speed_sq = packed_scalars[kGpuPgbbCurrentSpeedSqSlot];
+    metrics.max_inward = packed_scalars[kGpuPgbbCurrentSpeedSqSlot + 1u];
     metrics.gradient_norm_sq =
         packed_scalars[kGpuPgbbCurrentGradientNormSlot];
     metrics.projected_gradient_norm_sq =

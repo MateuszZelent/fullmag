@@ -154,7 +154,7 @@ __global__ void exchange_mass_pcg(
     // Use a separate reduction buffer, never reinterpret the struct layout.
     double *reduced = w.block_sums + 6 * gridDim.x;
 
-    // Pass 0a: symmetric diagonal scaling D^{-1/2}, RHS b_c = M_Ms * g_c,
+    // Pass 0a: symmetric diagonal scaling D^{-1/2}, RHS b_c = W * g_c,
     // sigma_c = max_i |b_{c,i}|, and collective validity check (never bypass grid.sync).
     double pass0_max[4] = {0.0, 0.0, 0.0, 0.0};
     if (!isfinite(weight) || weight < 0.0) {
@@ -178,7 +178,11 @@ __global__ void exchange_mass_pcg(
     }
     for (int index = rank; index < 3 * n; index += stride) {
         const int c = index / n, row = index % n;
-        const double b = action(w.mass, row, component(gradient, c));
+        // The inverse uses the consistent mass on both paths. For lumped
+        // controls the load must use the same moment weights as <z,g>.
+        const double b = w.load_ms != nullptr
+            ? w.load_ms[row] * w.load_volume[row] * component(gradient, c)[row]
+            : action(w.mass, row, component(gradient, c));
         if (!isfinite(b)) {
             pass0_max[3] = 1.0;
             component(w.rhs, c)[row] = 0.0;

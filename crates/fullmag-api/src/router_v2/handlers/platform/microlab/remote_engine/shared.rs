@@ -1,4 +1,4 @@
-//! A runner belongs to one MicroLab account and PCSS project. Local live
+//! A runner belongs to one MicroLab account and may have a PCSS project. Local live
 //! sessions have independent bindings, snapshots and verified output roots.
 use super::super::runners::{invalid_reply, Client};
 use super::*;
@@ -8,6 +8,8 @@ mod binding;
 mod delivery;
 mod frozen;
 mod journal;
+mod mesh;
+pub(super) use mesh::MeshCapture;
 mod submit;
 
 pub(super) use binding::{validate_policy, State};

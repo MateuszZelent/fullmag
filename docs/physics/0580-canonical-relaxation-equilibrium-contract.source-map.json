@@ -9,6 +9,15 @@
     {"solver": "FDM", "device": "GPU", "status": "documented"}
   ],
   "equations": [
+    {"id": "fem-cpu-pgbb-sphere-chord", "symbols": ["m_sphere", "t_sphere", "w_sphere", "q_sphere", "C_sphere", "L_sphere", "D_sphere", "B_sphere", "D_ambient", "N_sphere", "gamma_sphere", "p", "lambda", "s_fp", "Delta_E_lin_chord", "H_eff", "Ms", "V_i", "mu0", "c_1"], "sources": ["cpuPgbbStep", "cpuPgbbSphere", "cpuPgbbPair", "cpuPgbbPairTest", "cpuSphereSum", "cpuSphereExchange", "cpuSphereDemag", "cpuSphereZeeman", "cpuSphereNcg", "cpuSphereRetract"]},
+    {"id": "fem-cpu-poisson-work-bound", "symbols": ["B_poisson", "rho_poisson", "r_poisson", "D_poisson", "Lambda_poisson", "eta_poisson", "R_poisson", "beta_poisson", "c_poisson", "K_poisson", "z_sphere", "s_fp", "m_sphere", "t_sphere", "V_i", "Ms", "mu0"], "sources": ["cpuPoissonWeights", "cpuPoissonNorm", "cpuPoissonCharge", "cpuPgbbPairTest"]},
+    {
+      "id": "fem-cpu-pgbb-raw-restart",
+      "symbols": ["p", "g", "lambda", "lambda_0", "turn_step"],
+      "sources": ["cpuPgbbStep", "cpuPgbbRestart", "cpuPgbbDirection", "cpuPgbbAngle", "cpuPgbbRestartTest"]
+    },
+    {"id": "fem-cpu-pgbb-angle", "symbols": ["turn_state", "turn_search", "turn_speed", "turn_inward", "turn_tangent", "turn_eps", "turn_limit", "turn_step", "lambda", "lambda_0"], "sources": ["cpuPgbbAngle", "cpuPgbbRetraction", "cpuPgbbStep", "cpuPgbbRestart", "cpuPgbbRestartTest"]},
+    {"id": "fem-cpu-pgbb-well", "symbols": ["turn_polar", "turn_Hsw", "turn_Ku", "turn_M", "turn_reduced", "mu0"], "sources": ["cpuPgbbRestartTest", "cpuPgbbAngle", "cpuPgbbStep"]},
     {
       "id": "fdm-cuda-fp32-armijo-budget",
       "symbols": ["epsilon_E_single", "epsilon_f32", "E"],
@@ -26,6 +35,44 @@
     }
   ],
   "symbols": [
+    {"id": "m_sphere", "latex": "m_i", "meaning": "stored base magnetization control", "si_unit": "1"},
+    {"id": "t_sphere", "latex": "t_i", "meaning": "stored trial magnetization control", "si_unit": "1"},
+    {"id": "w_sphere", "latex": "w_i", "meaning": "lumped magnetic moment times vacuum permeability", "si_unit": "\\mathrm{J\\,m\\,A^{-1}}"},
+    {"id": "q_sphere", "latex": "q_i", "meaning": "frozen longitudinal field coefficient", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "C_sphere", "latex": "C", "meaning": "polarized nodal constraint increment", "si_unit": "\\mathrm{J}"},
+    {"id": "L_sphere", "latex": "L_*", "meaning": "constrained linear chord model", "si_unit": "\\mathrm{J}"},
+    {"id": "D_sphere", "latex": "\\Delta E_*", "meaning": "constrained direct energy increment", "si_unit": "\\mathrm{J}"},
+    {"id": "B_sphere", "latex": "B_*", "meaning": "arithmetic and field-solve error estimate used in the constrained decision", "si_unit": "\\mathrm{J}"},
+    {"id": "D_ambient", "latex": "\\Delta E", "meaning": "term-complete ambient energy increment", "si_unit": "\\mathrm{J}"},
+    {"id": "N_sphere", "latex": "N", "meaning": "number of magnetization controls including inactive controls", "si_unit": "1"},
+    {"id": "gamma_sphere", "latex": "\\gamma_k", "meaning": "reduction bound $k\\epsilon/(1-k\\epsilon)$ for operation count $k$ and binary64 machine epsilon $\\epsilon$", "si_unit": "1"},
+    {"id": "B_poisson", "latex": "B_{\\rm P}", "meaning": "work error bound of the inexact Poisson solves", "si_unit": "\\mathrm{J}"},
+    {"id": "rho_poisson", "latex": "\\rho", "meaning": "weighted residual norm of one Poisson solve", "si_unit": "\\mathrm{A\\,m^{1/2}}"},
+    {"id": "r_poisson", "latex": "r_j", "meaning": "Poisson residual at one potential coefficient", "si_unit": "\\mathrm{A\\,m}"},
+    {"id": "D_poisson", "latex": "D_j", "meaning": "diagonal lower bound of the assembled Poisson operator", "si_unit": "\\mathrm{m}"},
+    {"id": "Lambda_poisson", "latex": "\\Lambda", "meaning": "coercivity constant of the airbox operator", "si_unit": "\\mathrm{m^{-2}}"},
+    {"id": "eta_poisson", "latex": "\\eta", "meaning": "radial comparison coefficient", "si_unit": "\\mathrm{m^{-2}}"},
+    {"id": "R_poisson", "latex": "R_\\Omega", "meaning": "largest vertex distance from the centre of the domain bounding box", "si_unit": "\\mathrm{m}"},
+    {"id": "beta_poisson", "latex": "\\beta", "meaning": "constant Robin coefficient", "si_unit": "\\mathrm{m^{-1}}"},
+    {"id": "c_poisson", "latex": "c_p", "meaning": "lower bound of the scaled tetrahedral mass spectrum", "si_unit": "1"},
+    {"id": "K_poisson", "latex": "\\lvert K\\rvert", "meaning": "tetrahedron volume", "si_unit": "\\mathrm{m^3}"},
+    {"id": "z_sphere", "latex": "z_i", "meaning": "longitudinal displacement of the frozen constraint", "si_unit": "1"},
+    {"id": "p", "latex": "\\mathbf p", "meaning": "direct-minimizer search direction", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "g", "latex": "\\mathbf g", "meaning": "tangent field gradient", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "lambda_0", "latex": "\\lambda_0", "meaning": "bounded initial PG-BB step of the current iteration", "si_unit": "\\mathrm{m\\,A^{-1}}"},
+    {"id": "turn_state", "latex": "\\mathbf m_i", "meaning": "stored direction at a free magnetic control", "si_unit": "1"},
+    {"id": "turn_search", "latex": "\\mathbf p_i", "meaning": "search direction at that control", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_speed", "latex": "D_{\\rm p}", "meaning": "maximum relative direction norm", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_inward", "latex": "B_{\\rm in}", "meaning": "maximum inward radial rate", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_tangent", "latex": "T_{\\rm cap}", "meaning": "tangent of the guarded angular limit", "si_unit": "1"},
+    {"id": "turn_eps", "latex": "\\varepsilon_{64}", "meaning": "binary64 machine epsilon", "si_unit": "1"},
+    {"id": "turn_limit", "latex": "\\theta_{\\max}", "meaning": "maximum trial rotation per free control", "si_unit": "\\mathrm{rad}"},
+    {"id": "turn_step", "latex": "\\lambda_{\\rm cap}", "meaning": "direction-specific upper bound on the trial step", "si_unit": "\\mathrm{m\\,A^{-1}}"},
+    {"id": "turn_polar", "latex": "\\theta", "meaning": "signed planar angle from the positive easy axis", "si_unit": "\\mathrm{rad}"},
+    {"id": "turn_Hsw", "latex": "H_{\\rm sw}", "meaning": "easy-axis switching field magnitude", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_Ku", "latex": "K_u", "meaning": "first-order uniaxial anisotropy constant", "si_unit": "\\mathrm{J\\,m^{-3}}"},
+    {"id": "turn_M", "latex": "M_s", "meaning": "uniform saturation magnetization", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "turn_reduced", "latex": "e(\\theta)", "meaning": "energy density divided by the switching field energy density", "si_unit": "1"},
     {"id": "epsilon_E_single", "latex": "\\varepsilon_{E,\\mathrm{single}}", "meaning": "FP32 CUDA absolute energy roundoff budget", "si_unit": "\\mathrm{J}"},
     {"id": "epsilon_f32", "latex": "\\varepsilon_{\\mathrm{f32}}", "meaning": "float32 machine epsilon", "si_unit": "1"},
     {"id": "E", "latex": "E", "meaning": "total conservative energy", "si_unit": "\\mathrm{J}"},
@@ -42,6 +89,45 @@
     {"id": "Delta_E_lin_chord", "latex": "\\Delta E_{\\mathrm{lin,chord}}", "meaning": "first-order energy increment along the stored trial chord", "si_unit": "\\mathrm{J}"}
   ],
   "sources": [
+    {"id": "cpuSphereRetract", "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp", "symbol": "retracted_step", "responsibility": "Preserves a rounded zero update per active control."},
+    {"id": "cpuSphereSum", "path": "backends/fem/cpu/mfem/relaxation/compensated_increment.hpp", "symbol": "class CompensatedIncrement", "responsibility": "Accumulates signed terms and the discarded addition residuals."},
+    {"id": "cpuSphereExchange", "path": "backends/fem/cpu/mfem/interactions/exchange_energy_difference.cpp", "symbol": "exchange_energy_difference", "responsibility": "Accounts for the polarized sparse row arithmetic."},
+    {"id": "cpuSphereDemag", "path": "backends/fem/cpu/mfem/interactions/demag_poisson_energy.cpp", "symbol": "demag_poisson_energy_difference_from_endpoint_fields", "responsibility": "Reduces the polarized field work."},
+    {"id": "cpuSphereZeeman", "path": "backends/fem/cpu/mfem/interactions/zeeman_energy.cpp", "symbol": "zeeman_energy_difference_from_field", "responsibility": "Reduces the applied-field work."},
+    {"id": "cpuSphereNcg", "path": "backends/fem/cpu/mfem/relaxation/nonlinear_cg.cpp", "symbol": "run_nonlinear_cg_step", "responsibility": "Uses the same chord model on all supported CPU NCG directions."},
+    {"id": "cpuPgbbSphere", "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp", "symbol": "unit_sphere_chord_correction", "responsibility": "Forms the polarized constraint and its scale from active controls."},
+    {"id": "cpuPgbbPair", "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp", "symbol": "direct_minimizer_armijo_evaluate", "responsibility": "Pairs the constrained slope and direct increment before the strict decision."},
+    {"id": "cpuPgbbPairTest", "path": "backends/fem/tests/pgbb_sphere_chord_contract.cpp", "symbol": "main", "responsibility": "Checks both sides against normalized Zeeman and quadratic energy oracles."},
+    {"id": "cpuPoissonWeights", "path": "backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.cpp", "symbol": "build_demag_poisson_error_weights", "responsibility": "Checks the geometry and builds the diagonal operator bound."},
+    {"id": "cpuPoissonNorm", "path": "backends/fem/cpu/mfem/interactions/demag_poisson_error_bound.hpp", "symbol": "poisson_residual_dual_norm", "responsibility": "Evaluates the weighted residual norm of one solve."},
+    {"id": "cpuPoissonCharge", "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp", "symbol": "poisson_increment_error", "responsibility": "Converts the residual norms into the work error charged to a trial."},
+    {"id": "cpuChordChoice", "path": "backends/fem/cpu/mfem/relaxation/direct_energy_increment.cpp", "symbol": "cpu_minimizer_chord", "responsibility": "Selects the chord model once per line search."},
+    {
+      "id": "cpuPgbbStep",
+      "path": "backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp",
+      "symbol": "run_projected_gradient_bb_step",
+      "responsibility": "Runs both directions against the same accepted CPU state and Armijo proof."
+    },
+    {
+      "id": "cpuPgbbRestart",
+      "path": "backends/fem/cpu/mfem/relaxation/projected_gradient_bb.cpp",
+      "symbol": "try_raw_gradient_restart",
+      "responsibility": "Checks eligibility, changes direction once and resets the step."
+    },
+    {
+      "id": "cpuPgbbDirection",
+      "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp",
+      "symbol": "exchange_mass_preconditioned_gradient",
+      "responsibility": "Identifies an actual exchange-mass solve or a raw direction."
+    },
+    {"id": "cpuPgbbAngle", "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.cpp", "symbol": "pgbb_angle_limited_step", "responsibility": "Limits both CPU PG-BB searches by the largest free-control rotation."},
+    {"id": "cpuPgbbRetraction", "path": "backends/fem/cpu/mfem/relaxation/relaxation_math.hpp", "symbol": "retracted_step_into", "responsibility": "Declares the normalized affine trial used by both minimizers."},
+    {
+      "id": "cpuPgbbRestartTest",
+      "path": "backends/fem/tests/relaxation_energy_derivative_contract.cpp",
+      "symbol": "main",
+      "responsibility": "Tests restart and angular bounds for both orders, plus the P1 Stoner–Wohlfarth well."
+    },
     {
       "id": "adaptive-timestep-authoring",
       "path": "packages/fullmag-py/src/fullmag/model/dynamics.py",
@@ -107,6 +193,36 @@
       "path": "crates/fullmag-runner/src/relaxation/direct_minimizer.rs",
       "symbol": "representable_chord_energy_linear_increment",
       "responsibility": "Compute the Joule-valued Armijo increment from the actual normalized floating-point trial chord and current effective field."
+    },
+    {
+      "id": "femArmijoFailure",
+      "path": "backends/fem/src/armijo_failure.hpp",
+      "symbol": "armijo_failure_summary",
+      "responsibility": "Explain a rejected FEM trial without changing the acceptance rule."
+    },
+    {
+      "id": "relaxProducerScope",
+      "path": "crates/fullmag-runner/src/fem_eigen.rs",
+      "symbol": "validate_fem_relaxation_producer_source_scope",
+      "responsibility": "Decide whether an endpoint can supply a modal equilibrium certificate."
+    },
+    {
+      "id": "relaxMarkerWriter",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "fem_relaxation_producer_provenance_artifact",
+      "responsibility": "Validate the exact marker against the accepted endpoint and exclude conflicting modal artifacts."
+    },
+    {
+      "id": "relaxP2PublicationTest",
+      "path": "crates/fullmag-runner/src/artifacts.rs",
+      "symbol": "p2_magnetization_relaxation_export_requires_exact_nonmodal_marker",
+      "responsibility": "Check producer-bound P1 and P2 publication with positive and negative controls."
+    },
+    {
+      "id": "stationaryFemCpuEndpoint",
+      "path": "crates/fullmag-api/src/accepted_fem_study_worker.rs",
+      "symbol": "cpu_endpoint_snapshot",
+      "responsibility": "Validate the stationary initial FEM CPU Relax endpoint at publication and recovery."
     },
     {
       "id": "representableChordRegression",

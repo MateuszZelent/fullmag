@@ -2,11 +2,13 @@ import type { PcssEngineDefaults, ReservedEngineLease } from "@/kernel/api/apiTy
 
 import { type RemoteTarget, validateGpuPartitionChoice } from "./computeEngineModel";
 import type { useEngineProjects } from "./useEngineProjects";
+import { PCSS_MINIMUM_MEMORY_GB, PCSS_MINIMUM_NUM_CPUS } from "@/shared/compute/pcssResourceLimits";
 
 type Projects = ReturnType<typeof useEngineProjects>;
 
 export function allocationProblem(
   data: PcssEngineDefaults, target: RemoteTarget, catalog: Projects,
+  hasMatchingReservation = false,
 ): string | null {
   if (catalog.loading) return "Loading your projects…";
   if (catalog.error) return catalog.error;
@@ -20,11 +22,17 @@ export function allocationProblem(
   }
   const problem = validateGpuPartitionChoice(data.requested_device, data.partition);
   if (problem) return problem;
-  if (!Number.isInteger(data.num_cpus) || data.num_cpus < 4 || data.num_cpus > 128) {
-    return "Allocate 4 to 128 CPU cores.";
+  if (!Number.isInteger(data.num_cpus) || data.num_cpus < 1 || data.num_cpus > 128) {
+    return "Allocate 1 to 128 CPU cores.";
   }
   if (!Number.isInteger(data.memory_gb) || data.memory_gb < 1 || data.memory_gb > 1024) {
     return "Choose 1 to 1024 GB of memory.";
+  }
+  if (!hasMatchingReservation && data.num_cpus < PCSS_MINIMUM_NUM_CPUS) {
+    return `New PCSS allocations require at least ${PCSS_MINIMUM_NUM_CPUS} CPU cores.`;
+  }
+  if (!hasMatchingReservation && data.memory_gb < PCSS_MINIMUM_MEMORY_GB) {
+    return `New PCSS allocations require at least ${PCSS_MINIMUM_MEMORY_GB} GB RAM.`;
   }
   if (target === "pcss_reserved") {
     if (!Number.isInteger(data.reserved_duration_minutes) || data.reserved_duration_minutes < 30 ||

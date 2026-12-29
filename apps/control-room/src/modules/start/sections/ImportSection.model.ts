@@ -60,7 +60,7 @@ export async function inspectArchive(file: File): Promise<ArchiveSummary | null>
     if (/^runs\/[^/]+\/run_manifest\.json$/.test(name)) runs.add(name);
     cursor = next;
   }
-  const manifest = (["project", "workspace", "session"] as const)
+  const manifest = (["project", "session", "workspace"] as const)
     .find((kind) => manifests.has("manifest/" + kind + ".json"));
   return manifest ? { manifest, runs: runs.size } : null;
 }

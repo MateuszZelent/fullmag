@@ -179,6 +179,16 @@ fn segments(
         }
         if !segment.study.stages.is_empty() {
             segment.study.stages = segment.study.stages[start..end].to_vec();
+            if steps[start].target == EngineTarget::PcssRunner {
+                // A sliced flat study keeps the original scene indices even when
+                // the segment begins with a stage carrying an explicit ID.
+                for (stage, step) in segment.study.stages.iter_mut().zip(&steps[start..end]) {
+                    stage
+                        .extra
+                        .entry("stage_id".to_string())
+                        .or_insert_with(|| serde_json::Value::String(step.id.clone()));
+                }
+            }
         }
         let mut first = steps[start].clone();
         first.label = steps[start..end]
@@ -216,9 +226,23 @@ pub(super) async fn capture(
     }
     let repo = app.repo_root.clone();
     let workspace = app.current_workspace_root.clone();
-    let stages = tokio::task::spawn_blocking(move || export(&repo, &workspace, &scene, &policy))
-        .await
-        .map_err(|_| ApiError::internal("Study export was interrupted"))??;
+    let mesh_root = {
+        let current = bound.current_live_state.read().await;
+        let snapshot = current.as_ref().ok_or_else(stale)?;
+        let epoch = bound
+            .current_live_session_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        crate::ensure_current_live_request_context(snapshot, &context, epoch)?;
+        let folder = crate::router_v2::handlers::fs::snapshot_session_dir(snapshot);
+        crate::imported_geometry_sources::script_asset_root(
+            &snapshot.session.script_path,
+            folder.as_deref().unwrap_or(&workspace),
+        )
+    };
+    let stages =
+        tokio::task::spawn_blocking(move || export(&repo, &workspace, &mesh_root, &scene, &policy))
+            .await
+            .map_err(|_| ApiError::internal("Study export was interrupted"))??;
     if !app
         .get_live_session(&study.session_id)
         .is_some_and(|live| Arc::ptr_eq(&live, &session))
@@ -235,16 +259,19 @@ pub(super) async fn capture(
 pub(super) fn export(
     repo: &Path,
     workspace: &Path,
+    mesh_root: &Path,
     scene: &SceneDocument,
     policy: &RemoteEnginePolicy,
 ) -> Result<Vec<HybridStageRunInput>, ApiError> {
+    let mut capture = shared::MeshCapture::default();
     segments(scene, policy)?
         .into_iter()
         .map(|(step, scene)| {
-            let (script_source, scene) = if step.target == EngineTarget::PcssRunner {
+            let (script_source, scene, mesh_bytes) = if step.target == EngineTarget::PcssRunner {
                 let value = serde_json::to_value(&scene)
                     .map_err(|_| invalid("Cannot freeze the study for the shared runner."))?;
-                (String::new(), Some(shared::Segment::new(value, &step.id)?))
+                let (segment, bytes) = capture.freeze(mesh_root, value, &step.id)?;
+                (String::new(), Some(segment), bytes)
             } else {
                 let generated =
                     crate::script::render_accepted_scene_source_bounded(repo, workspace, &scene)?;
@@ -253,10 +280,11 @@ pub(super) fn export(
                 if sha256_hex(source.as_bytes()) != generated.source_sha256 {
                     return Err(invalid("The canonical study script changed during export."));
                 }
-                (source, None)
+                (source, None, Vec::new())
             };
             Ok(HybridStageRunInput {
                 scene,
+                mesh_bytes,
                 stage_id: step.id,
                 label: step.label,
                 stage_kind: step.kind,

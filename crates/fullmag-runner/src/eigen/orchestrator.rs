@@ -499,6 +499,7 @@ mod tests {
 
     fn minimal_plan(k_sampling: Option<KSamplingIR>) -> FemEigenPlanIR {
         let mesh = MeshIR {
+            quadratic_geometry: None,
             mesh_name: "unit-tet".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],

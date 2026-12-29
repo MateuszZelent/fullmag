@@ -9,6 +9,35 @@
 - Niezmienny ledger dowodowy: `evidence-ledger.jsonl` (`SHA-256 = 971ed7679046186f75b807a795471cb44465d421e686511d4639f05dcb4d460f`)
 - Zasada: obecność źródła, wykonanie i kwalifikacja produkcyjna są odrębnymi osiami (`FULLMAG_REQUIRE_CUDA_TESTS=1`, `fallback_count=0`, `tests_ignored=0`)
 
+## Constant IEC with an optional nonmagnetic volume
+
+[Scoped A/B verification](rkky/README.md) covers the explicit bilinear alias,
+bilinear and biquadratic surface energy, nonmagnetic conductor geometry and
+the existing B1 regressions. Use `just verify-rkky-ab <full-commit>` in a
+managed GPU worktree. This development check neither replaces nor updates
+the MTJ release ledger. The [original audit and analytic references](Fullmag-RKKY.md)
+retain their original revision.
+
+## Zależność sprzężenia od grubości Ru
+
+[Etap C](rkky/README.md) obejmuje jednorodną grubość Ru i statyczną
+[mapę lokalną C03](rkky/README.md#etap-c03-lokalna-grubość-ru).
+Polecenie `just verify-rkky-c03 <full-commit>` sprawdza FDM i FEM
+na CPU i GPU w FP64. Obejmuje przeciwne lokalne momenty, energię,
+regresje A/B i prawo jednorodne. Osobne skrypty CLI porównują pełne
+wektory i częstotliwości. Zobacz [macierz C03](rkky/Macierz-C03.csv).
+
+[Etap C04](rkky/README.md#etap-c04-walidacja-na-odłożonych-grubościach)
+sprawdza bloki grubości z trzech serii. Porównuje obie gałęzie pętli z historią
+pola i dwa mody Py/Ru/Py z odczytami doświadczalnymi. Protokół v2 obejmuje
+kontrolę stabilności kątowej, rozdzielczości w z i odpowiedzi LLG w dwóch
+oknach czasowych. [Wyniki przeglądu](rkky/README.md#weryfikacja-uwag-z-przeglądu-rkky)
+opisują ograniczenia m.in. dla Tet4, transportu i mechaniki wielowarstwowej.
+Polecenie `just verify-rkky-c04 <full-commit>` uruchamia również regresje
+A–C03. [Macierz C04](rkky/c04/matrix.csv) rozdziela błędy względem pomiaru
+i różnice CPU–GPU. [Ocena materiałowa](rkky/c04/results.json) pozostaje
+`not_qualified`. Statusy wydawnicze w poniższej macierzy pozostają bez zmian.
+
 ## Statusy
 
 | Oś | Dozwolone wartości | Znaczenie |

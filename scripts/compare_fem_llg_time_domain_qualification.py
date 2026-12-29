@@ -20,6 +20,7 @@ GPU_OPERATOR_BITS = {
     "rk_stepper": 1 << 7,
     "reductions": 1 << 8,
     "preconditioner": 1 << 9,
+    "direct_solve": 1 << 12,
 }
 
 GPU_EXECUTION_RECEIPT_SCHEMA = (
@@ -221,6 +222,19 @@ def validate_gpu_execution_receipt(gpu: dict[str, Any]) -> dict[str, Any]:
         and receipt["hot_loop_compute_host_sync_count"] == 0,
         "GPU execution receipt observed strict compute transfer or host synchronization",
     )
+    # The v1 receipt comes from execute_relax_to_run_once: constant Zeeman
+    # field and exchange, plus the Robin airbox. The GPU can use a
+    # guarded direct factorization in place of GMRES/Jacobi (note 0997).
+    for name in ("exchange", "local_fields", "llg_rhs", "rk_stepper", "reductions",
+                 "demag_rhs", "demag_solve", "demag_recovery"):
+        require(required_mask & GPU_OPERATOR_BITS[name] != 0,
+                f"GPU execution receipt missing required operator {name}")
+    preconditioned = bool(required_mask & GPU_OPERATOR_BITS["preconditioner"])
+    direct = bool(required_mask & GPU_OPERATOR_BITS["direct_solve"])
+    require(preconditioned or direct,
+            "GPU execution receipt missing preconditioner or direct_solve")
+    require(not (preconditioned and direct),
+            "GPU execution receipt claims both preconditioner and direct_solve")
     operator_ids = receipt.get("operator_ids")
     expected_operator_ids = {
         operator_id

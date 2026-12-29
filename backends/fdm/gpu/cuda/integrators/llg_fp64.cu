@@ -517,6 +517,10 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     }
     if (ctx.enable_demag) {
         launch_demag_field_fp64(ctx);
+        if (!ctx.last_error.empty()) {
+            restore_m_from_tmp(ctx);
+            return;
+        }
     }
     // --- Step 2: Compute k1 = RHS(m, H_eff) ---
     if (!compute_heun_stage_rhs_fp64(
@@ -576,6 +580,10 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     }
     if (ctx.enable_demag) {
         launch_demag_field_fp64(ctx);
+        if (!ctx.last_error.empty()) {
+            restore_m_from_tmp(ctx);
+            return;
+        }
     }
     // --- Step 5: Compute k2 = RHS(m_pred, H_eff_pred) ---
     // Store k2 in h_ex (reuse buffer after H_eff has been formed in work)
@@ -678,6 +686,10 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     }
     if (ctx.enable_demag) {
         launch_demag_field_fp64(ctx);
+        if (!ctx.last_error.empty()) {
+            restore_m_from_tmp(ctx);
+            return;
+        }
     }
     launch_effective_field_fp64(ctx, context_step_end_time(ctx, step_start_time, dt));
 

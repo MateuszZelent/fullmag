@@ -371,6 +371,7 @@ fn max_scalar_amplitude(values: &[f64]) -> f64 {
 }
 
 fn certify_native_linearization_recompute(
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     accepted: &NativeEquilibriumEvaluation,
     recomputed: &NativeEquilibriumEvaluation,
@@ -530,8 +531,10 @@ fn certify_native_linearization_recompute(
         });
     }
 
-    let mesh = crate::types::FemMeshPayload::from(plan);
-    let mesh_topology_sha256 = crate::types::fem_mesh_topology_fingerprint(&mesh);
+    let mesh_topology_sha256 =
+        crate::fem::eigen_equilibrium_contract::certified_source_mesh_topology_sha256(
+            source_plan, plan,
+        )?;
     let identity =
         crate::fem::equilibrium_identity::EquilibriumIdentitySignaturesV1::from_relax_plan(plan)?;
     let (schema_version, recompute_provider) = if has_mtj_surface {
@@ -577,9 +580,30 @@ fn certify_native_linearization_recompute(
     Ok(certificate)
 }
 
+/// Bind a nonmodal endpoint to the accepted scalar row used by the artifact writer.
+pub(crate) fn certification_unavailable_artifact(
+    reason: Option<&str>,
+    endpoint: &StepStats,
+) -> Result<AuxiliaryArtifact, RunError> {
+    Ok(AuxiliaryArtifact {
+        relative_path: "equilibrium/certification_unavailable.v1.json".into(),
+        bytes: serde_json::to_vec(&serde_json::json!({
+            "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
+            "reason": reason,
+            "accepted_step": endpoint.step,
+            "time_seconds": endpoint.time,
+            "state_role": "time_domain_observation_only",
+        }))
+        .map_err(|error| RunError {
+            message: format!("encode FEM certification availability: {error}"),
+        })?,
+    })
+}
+
 pub(crate) fn finalize_native_fem_relaxation(
     backend: &mut NativeFemBackend,
     engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
@@ -593,6 +617,7 @@ pub(crate) fn finalize_native_fem_relaxation(
     finalize_native_fem_relaxation_with_vortex(
         backend,
         engine,
+        source_plan,
         plan,
         fem_mesh_generation_id,
         node_count,
@@ -611,6 +636,7 @@ pub(crate) fn finalize_native_fem_relaxation(
 pub(crate) fn finalize_native_fem_relaxation_with_vortex(
     backend: &mut NativeFemBackend,
     engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
@@ -626,6 +652,7 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
     finalize_native_fem_relaxation_with_vortex_and_options(
         backend,
         engine,
+        source_plan,
         plan,
         fem_mesh_generation_id,
         node_count,
@@ -645,6 +672,7 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex(
 pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
     backend: &mut NativeFemBackend,
     engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     fem_mesh_generation_id: &Option<String>,
     node_count: usize,
@@ -663,12 +691,8 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
     // legal driven/current/thermal run must still publish its accepted state.
     let certification_unavailable = if skip_m_download {
         Some("device-resident hysteresis supervisor candidate solve".into())
-    } else if plan.time_stage.static_field_probe.is_some() {
-        // A single prescribed-state measurement supplies no independent
-        // equilibrium recomputation and cannot certify a modal source.
-        Some("static field observation without equilibrium certification".into())
     } else {
-        crate::fem::equilibrium_identity::validate_supported_relax_source(plan)
+        crate::validate_fem_relaxation_producer_source_scope(plan)
             .err().map(|error| error.message)
     };
     let mut artifacts = artifacts;
@@ -1151,7 +1175,16 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
             continue;
         }
         let copy_start = std::time::Instant::now();
-        if engine == FemEngine::CpuNative
+        if let Some(snapshot) = super::snapshots::energy_snapshot(
+            backend, node_count, &schedule.name, &final_stats,
+        )? {
+            if copy_diagnostic {
+                diagnostic_field_snapshots.push(snapshot.clone());
+            }
+            if enqueue_payload {
+                artifacts.record_field_sample(snapshot, targets)?;
+            }
+        } else if engine == FemEngine::CpuNative
             && super::snapshots::is_antenna_field_snapshot(&schedule.name)
         {
             if enqueue_payload {
@@ -1237,7 +1270,9 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
         let (final_magnetization, final_representation) =
             if let Some(accepted) = accepted_native_equilibrium {
                 let recomputed = copy_native_equilibrium_evaluation(backend, node_count, plan)?;
-                let certificate = certify_native_linearization_recompute(plan, &accepted, &recomputed)?;
+                let certificate = certify_native_linearization_recompute(
+                    source_plan, plan, &accepted, &recomputed,
+                )?;
                 let accepted_path = CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
                     &plan.material,
                     plan.mtj_interfaces.as_ref(),
@@ -1260,18 +1295,10 @@ pub(crate) fn finalize_native_fem_relaxation_with_vortex_and_options(
                 }
                 (recomputed.magnetization, recomputed.representation)
             } else {
-                equilibrium_artifacts.push(AuxiliaryArtifact {
-                    relative_path: "equilibrium/certification_unavailable.v1.json".into(),
-                    bytes: serde_json::to_vec(&serde_json::json!({
-                        "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
-                        "reason": certification_unavailable,
-                        "accepted_step": final_stats.step, "time_seconds": final_stats.time,
-                        "state_role": "time_domain_observation_only",
-                    }))
-                    .map_err(|error| RunError {
-                        message: format!("encode FEM certification availability: {error}"),
-                    })?,
-                });
+                equilibrium_artifacts.push(certification_unavailable_artifact(
+                    certification_unavailable.as_deref(),
+                    &final_stats,
+                )?);
                 (
                     copy_native_fem_field_snapshot(backend, "m", node_count)?,
                     backend.representation_receipt()?,

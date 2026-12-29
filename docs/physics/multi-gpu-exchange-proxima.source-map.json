@@ -1,0 +1,459 @@
+{
+  "document": {
+    "path": "docs/physics/multi-gpu-exchange-proxima.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "CPU only supplies a test oracle for the isolated GPU probe."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The public planner rejects distributed solves. Private tests cover exchange, the FP64 demag field and fixed-step 2D Heun with a distributed demag plan."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "CPU only supplies a test oracle for the isolated GPU probe."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "The public planner rejects distributed solves. The probe tests the exchange operator only."
+    }
+  ],
+  "sources": [
+    {
+      "id": "gpu",
+      "path": "packages/fullmag-py/src/fullmag/model/compute_resources.py",
+      "symbol": "class GpuResources",
+      "responsibility": "Selekcja GPU i budżet kart"
+    },
+    {
+      "id": "mpi",
+      "path": "packages/fullmag-py/src/fullmag/model/compute_resources.py",
+      "symbol": "class DistributedResources",
+      "responsibility": "Topologia rang"
+    },
+    {
+      "id": "resources",
+      "path": "packages/fullmag-py/src/fullmag/model/compute_resources.py",
+      "symbol": "class ComputeResources",
+      "responsibility": "Spójność budżetu i round-trip"
+    },
+    {
+      "id": "runtime",
+      "path": "packages/fullmag-py/src/fullmag/model/problem.py",
+      "symbol": "class RuntimeSelection",
+      "responsibility": "Odrzucenie gpu_count powyżej jednego"
+    },
+    {
+      "id": "ir",
+      "path": "crates/fullmag-ir/src/compute_resources.rs",
+      "symbol": "ComputeResourcesIR",
+      "responsibility": "Żądanie w IR"
+    },
+    {
+      "id": "plan",
+      "path": "crates/fullmag-plan/src/compute_resources.rs",
+      "symbol": "validate_current_runtime_support",
+      "responsibility": "Blokada wykonania rozproszonego"
+    },
+    {
+      "id": "fdm",
+      "path": "backends/fdm/gpu/cuda/interactions/exchange_fp64.cu",
+      "symbol": "exchange_field_fp64_kernel",
+      "responsibility": "Pole wymiany FDM GPU"
+    },
+    {
+      "id": "fft",
+      "path": "backends/fdm/gpu/cuda/interactions/demag_fp64.cu",
+      "symbol": "tensor_convolution_fp64_kernel",
+      "responsibility": "Mnożenie widm FDM GPU"
+    },
+    {
+      "id": "demag-partition",
+      "path": "backends/fdm/gpu/cuda/demag/distributed_fft.cu",
+      "symbol": "measure_demag_fft_2d",
+      "responsibility": "Natywny pomiar globalnego pola FFT na częściach jednej siatki"
+    },
+    {
+      "id": "demag-runtime",
+      "path": "backends/fdm/tests/distributed_demag_fft_runtime.cpp",
+      "symbol": "main",
+      "responsibility": "Porównanie pola z bazowym planem jednej karty"
+    },
+    {
+      "id": "heun-partition",
+      "path": "backends/fdm/gpu/cuda/demag/distributed_fft.cu",
+      "symbol": "enable_distributed_heun_2d",
+      "responsibility": "Przygotowanie stałego planu demag dla kroków Heuna"
+    },
+    {
+      "id": "heun-stages",
+      "path": "backends/fdm/gpu/cuda/integrators/llg_fp64.cu",
+      "symbol": "launch_heun_step_fp64",
+      "responsibility": "Dwie oceny pola dla predyktora i korektora"
+    },
+    {
+      "id": "heun-runtime",
+      "path": "backends/fdm/tests/distributed_heun_runtime.cpp",
+      "symbol": "run_distributed_heun",
+      "responsibility": "Końcowe pola i energia względem trajektorii na jednej karcie"
+    },
+    {
+      "id": "heun-matrix",
+      "path": "tools/multigpu_llg/runner.py",
+      "symbol": "validate_result",
+      "responsibility": "Kontrola liczby kart i poprawności przed porównaniem czasów"
+    },
+    {
+      "id": "fem",
+      "path": "backends/fem/gpu/cuda/exchange/exchange_operator.cpp",
+      "symbol": "build_gpu_exchange_off_diagonal_csr",
+      "responsibility": "Postać pozadiagonalna CSR w FEM GPU"
+    },
+    {
+      "id": "comm",
+      "path": "backends/fem/cpu/mfem/runtime/mpi_init.hpp",
+      "symbol": "fullmag_serial_comm",
+      "responsibility": "Szeregowy adapter hypre"
+    },
+    {
+      "id": "test",
+      "path": "packages/fullmag-py/tests/test_compute_resources.py",
+      "symbol": "test_compute_resources_rejects_distributed_shape_conflicts",
+      "responsibility": "Test sprzecznych budżetów"
+    },
+    {
+      "id": "design",
+      "path": "docs/physics/multi-gpu-exchange-proxima.md",
+      "symbol": "DOC-ANCHOR:mg-discrete-realization",
+      "responsibility": "Projekt rozkładu wierszy i połączeń",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "fdm-fixture",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "film",
+      "responsibility": "Połączenia filmu FDM"
+    },
+    {
+      "id": "p1-fixture",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "p1_pair",
+      "responsibility": "Analityczne wagi pary czworościanów P1"
+    },
+    {
+      "id": "split",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "partition",
+      "responsibility": "Własność wierszy i ciągłe zakresy halo"
+    },
+    {
+      "id": "oracle",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "reference",
+      "responsibility": "Niezależna suma po parach na CPU"
+    },
+    {
+      "id": "energy",
+      "path": "tools/multigpu_exchange/operator_plan.py",
+      "symbol": "check_result",
+      "responsibility": "Porównanie pól i energii"
+    },
+    {
+      "id": "cuda",
+      "path": "tools/multigpu_exchange/cuda.py",
+      "symbol": "class Exchange",
+      "responsibility": "Wymiana buforów i cuSPARSE FP64"
+    },
+    {
+      "id": "fft-pair",
+      "path": "tools/multigpu_exchange/fft.py",
+      "symbol": "benchmark",
+      "responsibility": "Mediany czasów i porównanie urządzeń"
+    },
+    {
+      "id": "test-p1",
+      "path": "scripts/test_multigpu_exchange.py",
+      "symbol": "test_p1_shared_face",
+      "responsibility": "Test pola i energii przy zmianie jednego wierzchołka"
+    },
+    {
+      "id": "test-derivative",
+      "path": "scripts/test_multigpu_exchange.py",
+      "symbol": "test_energy_directional_derivative_across_cut",
+      "responsibility": "Test zgodności pochodnej energii z polem"
+    },
+    {
+      "id": "test-roundtrip",
+      "path": "packages/fullmag-py/tests/test_compute_resources.py",
+      "symbol": "test_compute_resources_survives_builder_scene_ir_and_script_round_trip",
+      "responsibility": "Test opisu 2 i 4 rang przez scenę oraz skrypt"
+    },
+    {
+      "id": "airbox",
+      "path": "backends/fem/gpu/cuda/demag_poisson/hypre_device_solver.cpp",
+      "symbol": "initialize_demag_poisson_hypre_device_solver",
+      "responsibility": "Pełny zakres wierszy Poissona"
+    },
+    {
+      "id": "graph",
+      "path": "backends/fem/gpu/cuda/demag_poisson/hypre_pcg_graph_solver.cpp",
+      "symbol": "try_create_demag_hypre_pcg_graph_solver",
+      "responsibility": "Warunek pojedynczej rangi dla grafu PCG"
+    }
+  ],
+  "symbols": [
+    {
+      "id": "i",
+      "latex": "i",
+      "meaning": "indeks komórki lub węzła",
+      "si_unit": "1"
+    },
+    {
+      "id": "j",
+      "latex": "j",
+      "meaning": "indeks sąsiada",
+      "si_unit": "1"
+    },
+    {
+      "id": "g",
+      "latex": "g_{ij}",
+      "meaning": "symetryczna waga połączenia",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "v",
+      "latex": "V_i",
+      "meaning": "objętość komórki lub masa skupiona P1 bez gęstości",
+      "si_unit": "\\mathrm{m^3}"
+    },
+    {
+      "id": "mu",
+      "latex": "\\mu_0",
+      "meaning": "przenikalność magnetyczna próżni",
+      "si_unit": "\\mathrm{H\\,m^{-1}}"
+    },
+    {
+      "id": "ms",
+      "latex": "M_s",
+      "meaning": "magnetyzacja nasycenia",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "m",
+      "latex": "\\mathbf m_i",
+      "meaning": "wektor magnetyzacji zredukowanej",
+      "si_unit": "1"
+    },
+    {
+      "id": "mj",
+      "latex": "\\mathbf m_j",
+      "meaning": "magnetyzacja zredukowana sąsiada",
+      "si_unit": "1"
+    },
+    {
+      "id": "h",
+      "latex": "\\mathbf H_i",
+      "meaning": "pole wymiany",
+      "si_unit": "\\mathrm{A\\,m^{-1}}"
+    },
+    {
+      "id": "e",
+      "latex": "E",
+      "meaning": "energia wymiany",
+      "si_unit": "\\mathrm{J}"
+    },
+    {
+      "id": "a",
+      "latex": "A",
+      "meaning": "stała wymiany",
+      "si_unit": "\\mathrm{J\\,m^{-1}}"
+    },
+    {
+      "id": "d",
+      "latex": "d_{ij}",
+      "meaning": "rozstaw środków komórek wzdłuż osi połączenia",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "k",
+      "latex": "K_{ij}",
+      "meaning": "wyraz macierzy sztywności P1 bez stałej wymiany",
+      "si_unit": "\\mathrm m"
+    },
+    {
+      "id": "sum",
+      "latex": "\\sum",
+      "meaning": "suma po wskazanych indeksach",
+      "si_unit": "1"
+    },
+    {
+      "id": "norm",
+      "latex": "\\lVert\\cdot\\rVert",
+      "meaning": "norma euklidesowa magnetyzacji zredukowanej",
+      "si_unit": "1"
+    }
+  ],
+  "equations": [
+    {
+      "id": "mg-field",
+      "symbols": [
+        "i",
+        "j",
+        "g",
+        "v",
+        "mu",
+        "ms",
+        "m",
+        "mj",
+        "h",
+        "sum"
+      ],
+      "sources": [
+        "fdm",
+        "fem",
+        "design",
+        "split",
+        "oracle",
+        "cuda",
+        "test-derivative"
+      ]
+    },
+    {
+      "id": "mg-energy",
+      "symbols": [
+        "e",
+        "i",
+        "j",
+        "g",
+        "m",
+        "mj",
+        "sum",
+        "norm"
+      ],
+      "sources": [
+        "fdm",
+        "fem",
+        "design",
+        "energy",
+        "oracle",
+        "test-p1"
+      ]
+    },
+    {
+      "id": "mg-face",
+      "symbols": [
+        "i",
+        "j",
+        "g",
+        "a",
+        "v",
+        "d"
+      ],
+      "sources": [
+        "fdm",
+        "design",
+        "fdm-fixture"
+      ]
+    },
+    {
+      "id": "mg-p1",
+      "symbols": [
+        "i",
+        "j",
+        "g",
+        "a",
+        "k"
+      ],
+      "sources": [
+        "fem",
+        "design",
+        "p1-fixture",
+        "test-p1"
+      ]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "ComputeResources.gpu",
+        "type": "GpuResources lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "zgodny budżet GPU",
+        "meaning": "żądanie GPU",
+        "backend_support": "FDM/FEM, tylko opis",
+        "problem_ir": "compute_resources.gpu"
+      },
+      {
+        "python": "ComputeResources.parallelism",
+        "type": "DistributedResources lub None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "iloczyn rang i GPU na rangę równy budżetowi",
+        "meaning": "topologia obliczeń",
+        "backend_support": "FDM/FEM, tylko opis",
+        "problem_ir": "compute_resources.parallelism"
+      },
+      {
+        "python": "GpuResources.devices_per_task",
+        "type": "int",
+        "default": "1",
+        "si_unit": "1",
+        "validation": "1…2³²−1, dla single_process tylko 1",
+        "meaning": "liczba kart na zadanie",
+        "backend_support": "FDM/FEM, tylko opis",
+        "problem_ir": "compute_resources.gpu.devices_per_task"
+      },
+      {
+        "python": "DistributedResources.ranks",
+        "type": "int",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "1…2³²−1",
+        "meaning": "liczba rang",
+        "backend_support": "FDM/FEM, tylko opis",
+        "problem_ir": "compute_resources.parallelism.ranks"
+      },
+      {
+        "python": "DistributedResources.threads_per_rank",
+        "type": "int",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "1…2³²−1, zgodne z jawnym CPU threads",
+        "meaning": "wątki na rangę",
+        "backend_support": "FDM/FEM, tylko opis",
+        "problem_ir": "compute_resources.parallelism.threads_per_rank"
+      },
+      {
+        "python": "DistributedResources.ranks_per_node",
+        "type": "int",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "1…ranks",
+        "meaning": "rangi na węzeł",
+        "backend_support": "FDM/FEM, tylko opis",
+        "problem_ir": "compute_resources.parallelism.ranks_per_node"
+      },
+      {
+        "python": "DistributedResources.gpus_per_rank",
+        "type": "int",
+        "default": "0",
+        "si_unit": "1",
+        "validation": "0…2³²−1, iloczyn z ranks mieści się w u32",
+        "meaning": "karty na rangę",
+        "backend_support": "FDM/FEM, tylko opis",
+        "problem_ir": "compute_resources.parallelism.gpus_per_rank"
+      }
+    ]
+  }
+}

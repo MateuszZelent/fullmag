@@ -601,7 +601,7 @@ bool ensure_multilayer_thermal_noise_fp64(
         const uint64_t layer_seed =
             thermal_interval_key(ctx.thermal_seed, static_cast<uint64_t>(li));
         const uint64_t step_seed =
-            thermal_interval_key(layer_seed, ctx.accepted_step_index);
+            thermal_interval_key(layer_seed, ctx.thermal_interval_offset + ctx.accepted_step_index);
         generate_multilayer_thermal_noise_fp64_kernel<<<grid, BLOCK_SIZE, 0, stream>>>(
             static_cast<double *>(layer.thermal_noise.x),
             static_cast<double *>(layer.thermal_noise.y),

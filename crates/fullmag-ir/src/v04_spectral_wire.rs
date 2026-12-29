@@ -162,6 +162,26 @@ enum OutputV04Wire {
         #[serde(default)]
         component: Option<String>,
     },
+    TextureMonitor {
+        monitor_id: String,
+        name: String,
+        #[serde(default)]
+        stage_id: Option<String>,
+        #[serde(default)]
+        object_id: Option<String>,
+        #[serde(default)]
+        support: crate::TextureMonitorSupportIR,
+        #[serde(alias = "every_seconds")]
+        every_s: f64,
+        #[serde(default)]
+        storage_policy: crate::TextureStoragePolicyIR,
+        #[serde(default)]
+        texture_family: crate::TextureFamilyIR,
+        #[serde(default)]
+        analysis_device: crate::TextureAnalysisDeviceIR,
+        #[serde(default)]
+        config: Option<serde_json::Map<String, serde_json::Value>>,
+    },
 }
 
 impl From<OutputV04Wire> for OutputIR {
@@ -272,6 +292,29 @@ impl From<OutputV04Wire> for OutputIR {
                 reduction,
                 component,
             },
+            OutputV04Wire::TextureMonitor {
+                monitor_id,
+                name,
+                stage_id,
+                object_id,
+                support,
+                every_s,
+                storage_policy,
+                texture_family,
+                analysis_device,
+                config,
+            } => Self::TextureMonitor(crate::TextureMonitorIR {
+                monitor_id,
+                name,
+                stage_id,
+                object_id,
+                support,
+                every_s,
+                storage_policy,
+                texture_family,
+                analysis_device,
+                config,
+            }),
         }
     }
 }

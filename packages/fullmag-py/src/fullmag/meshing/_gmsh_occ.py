@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace as _dc_replace
 import itertools
 import math
+from pathlib import Path
 
 from fullmag.model.geometry import (
     ANTENNA_LAYOUT_TYPES,
@@ -30,10 +31,14 @@ from fullmag.model.geometry import (
     Transform,
     Translate,
     Union,
+    Woodpile,
     WrinkleShell,
     Xor,
 )
 from ._gmsh_types import MeshData, SharedDomainMeshResult
+from ._gmsh_adaptive import generate_certified_occ_mesh
+from ._gmsh_quadratic import CAD_SUFFIXES, GeometryOrder, geometry_order_options
+from ._region_geometry import world_region_shape
 from ._gmsh_infra import _quality_volumes_in_si
 from ._airbox_feature_fields import add_airbox_feature_fields
 from ._airbox_grading import (
@@ -128,10 +133,18 @@ def _entity_bounds(
 AUTOMATIC_AIR_OWNER = "__fullmag_airbox__"
 
 
-def is_occ_compatible(geometries: list[Geometry]) -> bool:
+def is_occ_compatible(
+    geometries: list[Geometry], *, allow_cad_imports: bool = False,
+) -> bool:
     """Check if all geometries are standard shapes compatible with native OCC pipeline."""
+    def compatible(children: list[Geometry]) -> bool:
+        return is_occ_compatible(children, allow_cad_imports=allow_cad_imports)
+
     for geometry in geometries:
         if isinstance(geometry, ImportedGeometry):
+            if (allow_cad_imports and geometry.volume == "full"
+                    and Path(geometry.source).suffix.lower() in CAD_SUFFIXES):
+                continue
             return False
         if isinstance(geometry, Cylinder):
             continue
@@ -146,43 +159,95 @@ def is_occ_compatible(geometries: list[Geometry]) -> bool:
                 PolygonPrism,
                 ArchWaveguide,
                 SinWaveguide,
+                Woodpile,
                 WrinkleShell,
                 *ANTENNA_LAYOUT_TYPES,
             ),
         ):
             continue
         if isinstance(geometry, Translate):
-            if not is_occ_compatible([geometry.geometry]):
+            if not compatible([geometry.geometry]):
                 return False
             continue
         if isinstance(geometry, (Transform, SlicePlane)):
-            if not is_occ_compatible([geometry.child]):
+            if not compatible([geometry.child]):
                 return False
             continue
         if isinstance(geometry, Array3D):
             if geometry.total_instances > MAX_ARRAY_INSTANCES_FEM_OCC:
                 return False
-            if not is_occ_compatible([geometry.child]):
+            if not compatible([geometry.child]):
                 return False
             continue
         if isinstance(geometry, Difference):
-            if not is_occ_compatible([geometry.base, geometry.tool]):
+            if not compatible([geometry.base, geometry.tool]):
                 return False
             continue
         if isinstance(geometry, Union):
-            if not is_occ_compatible([geometry.a, geometry.b]):
+            if not compatible([geometry.a, geometry.b]):
                 return False
             continue
         if isinstance(geometry, Intersection):
-            if not is_occ_compatible([geometry.a, geometry.b]):
+            if not compatible([geometry.a, geometry.b]):
                 return False
             continue
         if isinstance(geometry, Xor):
-            if not is_occ_compatible([geometry.left, geometry.right]):
+            if not compatible([geometry.left, geometry.right]):
                 return False
             continue
         return False
     return True
+
+
+def _requires_rod_provenance(geometry: Geometry) -> bool:
+    """Only transforms keep the rod IDs and the original OCC volume handles."""
+    if isinstance(geometry, Woodpile):
+        return geometry.mode in ("partition", "separate")
+    if isinstance(geometry, Translate):
+        return _requires_rod_provenance(geometry.geometry)
+    if isinstance(geometry, Transform):
+        return _requires_rod_provenance(geometry.child)
+    if isinstance(geometry, (SlicePlane, Array3D)):
+        children = (geometry.child,)
+    elif isinstance(geometry, (Intersection, Union)):
+        children = (geometry.a, geometry.b)
+    elif isinstance(geometry, Difference):
+        children = (geometry.base, geometry.tool)
+    elif isinstance(geometry, Xor):
+        children = (geometry.left, geometry.right)
+    else:
+        return False
+    if any(_requires_rod_provenance(child) for child in children):
+        raise ValueError("woodpile rod ownership cannot be preserved through nested CSG or arrays")
+    return False
+
+
+def _woodpile_descendants(name, inputs, owners, children):
+    """Propagate the magnetic operand map through the shared Airbox fragment."""
+    if len(inputs) != len(children) or set(owners) != {tag for dim, tag in inputs if dim == 3}:
+        raise ValueError(f"woodpile '{name}' lost OCC fragment ownership")
+    descendants = {}
+    for (_, source), group in zip(inputs, children, strict=True):
+        volumes = {int(tag) for dim, tag in group if dim == 3}
+        if not volumes:
+            raise ValueError(f"woodpile '{name}' lost volume {source} in Airbox fragmentation")
+        for volume in volumes:
+            if volume in descendants:
+                raise ValueError(f"woodpile '{name}' has ambiguous ownership of volume {volume}")
+            descendants[volume] = (name, owners[source])
+    return descendants
+
+
+def _woodpile_fragment_rows(owners, volume_cell_ranges):
+    """Link one OCC fragment to its stable ordinal range, independent of solver packing."""
+    rows = []
+    for volume, (name, rod_id) in sorted(owners.items()):
+        start, count, marker = volume_cell_ranges.get(volume, (0, 0, 0))
+        if count <= 0 or marker <= 0:
+            raise ValueError(f"woodpile '{name}' rod {rod_id} has no magnetic cells in volume {volume}")
+        rows.append(dict(kind="woodpile_fragment", geometry_name=name, rod_id=rod_id,
+                         volume_tag=volume, marker=marker, global_ordinal_start=start, cell_count=count))
+    return rows
 
 
 def _contains_boolean_csg(geometry: Geometry) -> bool:
@@ -195,15 +260,6 @@ def _contains_boolean_csg(geometry: Geometry) -> bool:
     return False
 
 
-def _geometry_translation(geometry: Geometry) -> tuple[float, float, float]:
-    if isinstance(geometry, Translate):
-        nested = _geometry_translation(geometry.geometry)
-        return (
-            nested[0] + geometry.offset[0],
-            nested[1] + geometry.offset[1],
-            nested[2] + geometry.offset[2],
-        )
-    return (0.0, 0.0, 0.0)
 
 
 def _dimtags_bounding_box(
@@ -479,25 +535,11 @@ def _add_conformal_region_to_occ(
     *,
     scale: float,
 ) -> tuple[int, int]:
-    shape = region.get("shape")
-    if not isinstance(shape, dict):
-        raise ValueError("conformal object region requires a shape mapping")
-    center_value = shape.get("center", [0.0, 0.0, 0.0])
-    if not isinstance(center_value, (list, tuple)) or len(center_value) != 3:
-        raise ValueError("conformal object region shape.center must contain three values")
-    center = tuple(float(value) for value in center_value)
-    if region.get("frame", "object") == "object":
-        translation = _geometry_translation(owner_geometry)
-        center = tuple(center[index] + translation[index] for index in range(3))
-    center_scaled = tuple(value * scale for value in center)
+    shape = world_region_shape(region, owner_geometry)
+    center_scaled = tuple(value * scale for value in shape["center"])
     kind = shape.get("kind")
     if kind == "box":
-        size_value = shape.get("size")
-        if not isinstance(size_value, (list, tuple)) or len(size_value) != 3:
-            raise ValueError("conformal box region requires shape.size with three values")
-        size = tuple(float(value) * scale for value in size_value)
-        if min(size) <= 0.0:
-            raise ValueError("conformal box region dimensions must be positive")
+        size = tuple(value * scale for value in shape["size"])
         tag = gmsh.model.occ.addBox(  # type: ignore[attr-defined]
             center_scaled[0] - size[0] / 2.0,
             center_scaled[1] - size[1] / 2.0,
@@ -508,18 +550,9 @@ def _add_conformal_region_to_occ(
         )
         return (3, int(tag))
     if kind == "cylinder":
-        radius = float(shape.get("radius", 0.0)) * scale
-        height = float(shape.get("height", 0.0)) * scale
-        axis_value = shape.get("axis", [0.0, 0.0, 1.0])
-        if not isinstance(axis_value, (list, tuple)) or len(axis_value) != 3:
-            raise ValueError("conformal cylinder region axis must contain three values")
-        axis = tuple(float(value) for value in axis_value)
-        axis_norm = math.sqrt(sum(value * value for value in axis))
-        if radius <= 0.0 or height <= 0.0 or axis_norm <= 0.0:
-            raise ValueError(
-                "conformal cylinder region requires positive radius/height and non-zero axis"
-            )
-        unit = tuple(value / axis_norm for value in axis)
+        radius = shape["radius"] * scale
+        height = shape["height"] * scale
+        unit = shape["axis"]
         base = tuple(
             center_scaled[index] - 0.5 * height * unit[index]
             for index in range(3)
@@ -545,14 +578,20 @@ def generate_shared_domain_mesh_via_occ(
     *,
     hmax: float,
     order: int = 1,
+    geometry_order: GeometryOrder = "linear",
     airbox: AirboxOptions | None = None,
     options: MeshOptions | None = None,
     object_regions: list[dict[str, object]] | None = None,
-) -> SharedDomainMeshResult:
+    cad_object_ids: dict[str, str] | None = None,
+    cad_materials: dict[str, str] | None = None,
+    cad_targets: dict | None = None,
+    catalog_request: dict | None = None,
+) -> SharedDomainMeshResult | dict:
     """Generate a conformal shared-domain mesh with native OCC fragment."""
     if not geometries:
         raise ValueError("at least one geometry is required")
 
+    geometry_order_options(geometry_order)
     gmsh = _import_gmsh()
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
@@ -589,8 +628,15 @@ def generate_shared_domain_mesh_via_occ(
         magnetic_tags: list[tuple[int, int]] = []
         magnetic_tags_by_geometry: dict[str, list[tuple[int, int]]] = {}
 
+        rod_inputs: dict[str, dict[int, str]] = {}
         for geom in geometries:
-            comp_tags = _add_geometry_to_occ(gmsh, geom, scale=SCALE)
+            if _requires_rod_provenance(geom):
+                rod_inputs[geom.geometry_name] = {}
+                comp_tags = _add_geometry_to_occ(
+                    gmsh, geom, scale=SCALE, woodpile_owners=rod_inputs[geom.geometry_name],
+                )
+            else:
+                comp_tags = _add_geometry_to_occ(gmsh, geom, scale=SCALE)
             comp_volume_tags = [(dim, tag) for dim, tag in comp_tags if dim == 3]
             if not comp_volume_tags:
                 raise RuntimeError(
@@ -690,6 +736,8 @@ def generate_shared_domain_mesh_via_occ(
             outer_dimtags,
             magnetic_tags + region_input_tags,
         )
+        from ._local_rules import prepare_ball_centers
+        ball_centers = prepare_ball_centers(gmsh.model.occ, opts.size_fields, SCALE)
         gmsh.model.occ.synchronize()
 
         if not result_map:
@@ -700,8 +748,10 @@ def generate_shared_domain_mesh_via_occ(
         all_magnetic_vols: list[int] = []
         result_map_index = len(outer_dimtags)
 
+        rod_fragments: dict[int, tuple[str, str]] = {}
         for geom in geometries:
             comp_vols: list[int] = []
+            input_start = result_map_index
             for _dimtag in magnetic_tags_by_geometry[geom.geometry_name]:
                 if result_map_index >= len(result_map):
                     raise RuntimeError("OCC fragment returned an incomplete input map")
@@ -714,6 +764,14 @@ def generate_shared_domain_mesh_via_occ(
                 raise RuntimeError(
                     f"OCC fragment produced no magnetic volumes for '{geom.geometry_name}'"
                 )
+            if geom.geometry_name in rod_inputs:
+                descendants = _woodpile_descendants(
+                    geom.geometry_name, magnetic_tags_by_geometry[geom.geometry_name],
+                    rod_inputs[geom.geometry_name], result_map[input_start:result_map_index],
+                )
+                if descendants.keys() & rod_fragments.keys():
+                    raise ValueError("woodpile volume is shared between magnetic owners")
+                rod_fragments.update(descendants)
             component_volume_tags[geom.geometry_name] = comp_vols
             all_magnetic_vols.extend(comp_vols)
 
@@ -755,6 +813,10 @@ def generate_shared_domain_mesh_via_occ(
                     )
 
         magnetic_volume_set = set(all_magnetic_vols)
+        if rod_fragments:
+            for name, volumes in component_volume_tags.items():
+                if any(tag in rod_fragments and rod_fragments[tag][0] != name for tag in volumes):
+                    raise ValueError("woodpile fragment is shared between magnetic owners")
         air_vols = sorted(
             {
                 tag
@@ -770,6 +832,18 @@ def generate_shared_domain_mesh_via_occ(
             raise RuntimeError(
                 "OCC fragment produced no air volumes - check airbox padding/size"
             )
+
+        cad_fields = [f for f in opts.size_fields if f.get("kind") == "CadSelection"]
+        if catalog_request is not None or cad_fields:
+            from ._cad_entities import collect_entities, preview_catalog
+
+            entities = collect_entities(
+                gmsh, geometries, component_volume_tags, air_vols,
+                cad_object_ids or {}, cad_materials or {}, SCALE,
+                region_volume_tags, conformal_regions,
+            )
+            if catalog_request is not None:
+                return preview_catalog(gmsh, entities, catalog_request, SCALE)
 
         # 5 - Establish Physical Groups (stable markers for MeshIR)
         component_marker_tags: dict[str, int] = {}
@@ -984,9 +1058,23 @@ def generate_shared_domain_mesh_via_occ(
             preexisting.extend(clamp_max_fields)
             airbox_lower_bound_field_ids.extend(clamp_min_fields)
         size_field_volumes = component_volume_tags
+        if cad_fields:
+            from ._cad_fields import apply_cad_fields
+
+            for field in cad_fields:
+                field.pop("_cad_hits", None)
+            upper, lower, hits = apply_cad_fields(
+                gmsh.model, cad_fields, entities, opts, cad_object_ids or {}, cad_targets or {},
+                hmax, airbox or AirboxOptions(), SCALE,
+            )
+            preexisting.extend(upper)
+            airbox_lower_bound_field_ids.extend(lower)
+            opts = _dc_replace(opts, size_fields=[f for f in opts.size_fields if f["kind"] != "CadSelection"])
         if any(
-            field.get("automatic") is True
-            and field.get("params", {}).get("GeometryName") == AUTOMATIC_AIR_OWNER
+            field.get("restriction") == AUTOMATIC_AIR_OWNER or (
+                field.get("automatic") is True
+                and field.get("params", {}).get("GeometryName") == AUTOMATIC_AIR_OWNER
+            )
             for field in opts.size_fields
         ):
             if not air_vols or AUTOMATIC_AIR_OWNER in component_volume_tags:
@@ -1001,6 +1089,7 @@ def generate_shared_domain_mesh_via_occ(
             preexisting_field_ids=preexisting,
             preexisting_lower_bound_field_ids=airbox_lower_bound_field_ids,
             component_volume_tags=size_field_volumes,
+            ball_centers=ball_centers,
             component_surface_tags=component_surface_tags,
             airbox_maximum_element_size=(
                 airbox_scaled.maximum_element_size
@@ -1041,42 +1130,72 @@ def generate_shared_domain_mesh_via_occ(
 
         from ._gmsh_generators import collect_orphan_entity_diagnostics
         orphan_entities = collect_orphan_entity_diagnostics(gmsh)
+        if ball_centers:
+            auxiliary = {tag for group in {v[0]: v for v in ball_centers.values()}.values()
+                         for tag in group}
+            orphan_entities = [entry for entry in orphan_entities
+                               if entry["dimension"] != 0 or entry["tag"] not in auxiliary]
 
-        # 8 - Generate 3D mesh
-        with _GmshProgressLogger(gmsh):
-            gmsh.model.mesh.generate(3)
+        # Rebuild ranges and measurements from the accepted partition only.
+        volume_cell_ranges: dict[int, tuple[int, int, int]] = {}
+        staged_hits = []
 
-        _apply_post_mesh_options(gmsh, opts)
+        def generate_linear() -> MeshData:
+            with _GmshProgressLogger(gmsh):
+                gmsh.model.mesh.generate(3)
 
-        # 9 - Extract MeshData and scale back to SI meters
-        quality, _pdq = (
-            _extract_quality_metrics(gmsh, opts)
-            if opts.compute_quality
-            else (None, None)
+            _apply_post_mesh_options(gmsh, opts)
+
+            # 9 - Extract MeshData and scale back to SI meters
+            quality, _pdq = (
+                _extract_quality_metrics(gmsh, opts)
+                if opts.compute_quality
+                else (None, None)
+            )
+            volume_cell_ranges.clear()
+            mesh = _extract_mesh_data(
+                gmsh,
+                **({"volume_cell_ranges": volume_cell_ranges} if rod_fragments or cad_fields else {}),
+                quality=quality,
+                has_physical_groups=True,
+                per_domain_quality=_pdq,
+                periodic_pair_specs=periodic_pair_specs,
+            )
+
+            scaled_mesh = _dc_replace(
+                mesh,
+                nodes=mesh.nodes / SCALE,
+                quality=_quality_volumes_in_si(mesh.quality, SCALE),
+                per_domain_quality=(
+                    {marker: _quality_volumes_in_si(report, SCALE)
+                     for marker, report in mesh.per_domain_quality.items()}
+                    if mesh.per_domain_quality is not None else None
+                ),
+                periodic_boundary_pairs=_scale_periodic_boundary_pairs(
+                    mesh.periodic_boundary_pairs,
+                    scale=SCALE,
+                ),
+            )
+
+            if cad_fields:
+                from ._cad_fields import measure_cad_hits
+
+                # CAD measurements need the linear Line2/Tri3 blocks before
+                # elevation. Do not append rejected trials to the Build report.
+                staged_hits[:] = [
+                    ({}, row, allowed, dict(hit)) for _, row, allowed, hit in hits
+                ]
+                measure_cad_hits(gmsh.model, staged_hits, scaled_mesh, volume_cell_ranges, SCALE)
+            return scaled_mesh
+
+        scaled_mesh = generate_certified_occ_mesh(
+            gmsh, generate_linear, geometry_order=geometry_order,
+            scale_to_m=1.0 / SCALE, sizing=report,
         )
-        mesh = _extract_mesh_data(
-            gmsh,
-            quality=quality,
-            has_physical_groups=True,
-            per_domain_quality=_pdq,
-            periodic_pair_specs=periodic_pair_specs,
-        )
-
-        scaled_mesh = _dc_replace(
-            mesh,
-            nodes=mesh.nodes / SCALE,
-            quality=_quality_volumes_in_si(mesh.quality, SCALE),
-            per_domain_quality=(
-                {marker: _quality_volumes_in_si(report, SCALE)
-                 for marker, report in mesh.per_domain_quality.items()}
-                if mesh.per_domain_quality is not None else None
-            ),
-            periodic_boundary_pairs=_scale_periodic_boundary_pairs(
-                mesh.periodic_boundary_pairs,
-                scale=SCALE,
-            ),
-        )
-
+        if cad_fields:
+            for (field, _, _, _), (_, _, _, hit) in zip(hits, staged_hits, strict=True):
+                field.setdefault("_cad_hits", []).append(hit)
+                field["_gmsh_status"] = "applied"
         return SharedDomainMeshResult(
             mesh=scaled_mesh,
             component_marker_tags=component_marker_tags,
@@ -1085,7 +1204,10 @@ def generate_shared_domain_mesh_via_occ(
             interface_surface_tags=interface_list,
             outer_boundary_surface_tags=gamma_out,
             object_region_marker_tags=object_region_marker_tags,
-            selector_resolution=report.selector_resolution,
+            selector_resolution=[
+                *report.selector_resolution,
+                *_woodpile_fragment_rows(rod_fragments, volume_cell_ranges),
+            ],
             boundary_layer_result=report.boundary_layer_result,
             orphan_entities=orphan_entities,
             algorithm_3d_requested=report.algorithm_3d_requested,

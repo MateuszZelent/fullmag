@@ -46,6 +46,30 @@ double euclidean_residual(
     return residual.Norml2();
 }
 
+// Same stopping rule as the Krylov solver, applied to the true residual of the
+// initial guess. A zero RHS stays with the solver.
+bool initial_guess_is_converged(
+    const Context &ctx,
+    const mfem::SparseMatrix &op,
+    const mfem::Vector &guess,
+    const mfem::Vector &rhs,
+    double &relative_residual)
+{
+    const double rhs_norm = rhs.Norml2();
+    if (guess.Size() != rhs.Size() || !(rhs_norm > 0.0)) {
+        return false;
+    }
+    const double absolute_residual = euclidean_residual(op, guess, rhs);
+    const double relative_bound = kCertificationSolverToleranceFactor *
+        ctx.demag.solver.relative_tolerance * rhs_norm;
+    const double absolute_bound = ctx.demag.solver.has_absolute_tolerance
+        ? ctx.demag.solver.absolute_tolerance
+        : 0.0;
+    relative_residual = absolute_residual / rhs_norm;
+    return std::isfinite(absolute_residual) &&
+        absolute_residual <= std::max(relative_bound, absolute_bound);
+}
+
 } // namespace
 
 #ifdef MFEM_USE_MPI
@@ -229,10 +253,20 @@ bool solve_demag_fem_bem_sparse_system(
     int &iterations,
     double &residual,
     FemBemHypreCache *&cache,
-    std::string &error)
+    std::string &error,
+    bool accept_converged_initial_guess)
 {
     iterations = 0;
     residual = 0.0;
+    // HYPRE PCG iterates at least once even from a converged guess, and the MFEM
+    // CG tolerance is relative to the initial residual. A refresh at an unchanged
+    // state would therefore replace one valid solution with another.
+    if (accept_converged_initial_guess) {
+        const bool converged = initial_guess_is_converged(ctx, op, solution, rhs, residual);
+        if (converged) {
+            return true;
+        }
+    }
 #ifdef MFEM_USE_MPI
     if (!fem_bem_forced_serial_solver()) {
         ensure_mpi_initialized();
@@ -308,8 +342,15 @@ bool solve_demag_fem_bem_sparse_system(
             // By default HYPRE PCG stops on <C r, r> / <C b, b> with the
             // preconditioner C. The result is certified in the Euclidean norm,
             // so the solver has to stop in that norm as well.
-            if (HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(*pcg), 1) != 0) {
-                error = "HYPRE_PCGSetTwoNorm failed for the CPU FEM/BEM demag PCG solver";
+            const auto hypre_solver = static_cast<HYPRE_Solver>(*pcg);
+            HYPRE_PCGSetTwoNorm(hypre_solver, 1);
+            // Hypre returns sticky error flags even for a successful setter.
+            // Verify the option without clearing errors owned by other calls.
+            HYPRE_Int two_norm = 0;
+            HYPRE_PCGGetTwoNorm(hypre_solver, &two_norm);
+            if (two_norm != 1) {
+                error = "FEM/BEM demag setup failed: solver_kind=fem_bem_hypre/cg, "
+                        "Euclidean stopping norm was not configured";
                 return false;
             }
             cache->solver = std::move(pcg);

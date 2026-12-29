@@ -6,7 +6,7 @@ use fullmag_plan::{capture_study_input_references, StudyProblemCatalog, StudyPro
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use crate::{ImmutableAssetReference, RunSpecification, ScriptPipelineNodeKind};
-use crate::script_source_capture::{PACKED_CAPTURE_SCHEMA, RUNTIME_BUNDLE_PREFIX, ScriptRuntimeBundle, UNPACKED_CAPTURE_SCHEMA};
+use crate::script_source_capture::{PACKED_CAPTURE_SCHEMA, RUNTIME_BUNDLE_PREFIX, ScriptRuntimeBundle, SOURCE_ONLY_CAPTURE_SCHEMA, UNPACKED_CAPTURE_SCHEMA};
 use crate::script_stage_contract::{ResolvedScriptStageAction, ScriptExecutionConfig, ScriptMagnetizationAssignment};
 use crate::script_stage_materialization::StageOutputPolicy;
 
@@ -344,6 +344,105 @@ pub fn bind_scene_study_physical_state_flow(
         }
         assignments
     };
+    // A requested RF equilibrium needs the predecessor in either order.
+    // Preserve the established P2 Provided flow and standalone P1 Provided
+    // input. Explicit graph edges always take precedence.
+    let enabled: Vec<_> = study.steps.iter().enumerate()
+        .filter(|(_, s)| s.enabled && !matches!(&s.kind, StudyStepKind::Group { .. }))
+        .map(|(i, _)| i).collect();
+    if inputs.iter().any(|input| input.problem.requests_lagrange_consistent()) {
+        // V+E has the same size for both bases. Check even explicitly wired
+        // graphs before planning so a legacy state cannot enter Newton RF.
+        let by_id: BTreeMap<_, _> = inputs.iter().map(|i| (i.step_id.as_str(), &i.problem)).collect();
+        if by_id.len() != inputs.len() {
+            bail!("duplicate materialized input for Lagrange P2");
+        }
+        for (position, &index) in enabled.iter().enumerate() {
+            let step = &study.steps[index];
+            if !matches!(&step.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::FrequencyResponse }) {
+                continue;
+            }
+            let target = by_id.get(step.step_id.as_str()).copied().context("missing driven response")?;
+            if !target.requests_lagrange_consistent() {
+                continue;
+            }
+            let previous = position.checked_sub(1).map(|p| &study.steps[enabled[p]])
+                .context("lagrange_consistent RF requires an immediately preceding tangent_newton relaxation")?;
+            let source = by_id.get(previous.step_id.as_str()).copied().context("missing tangent_newton predecessor")?;
+            if !matches!(&previous.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
+                || !source.requests_lagrange_consistent()
+                || !source.requests_p2_magnetization()
+                || !matches!(&source.study, fullmag_ir::StudyIR::Relaxation {
+                    algorithm: fullmag_ir::RelaxationAlgorithmIR::TangentNewton, mechanics: None, ..
+                })
+                || !matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::RelaxedInitialState, include_mechanics: false, ..
+                })
+                || step.initial_state_overlay.is_some()
+                || step.inputs.iter().any(|input| !matches!(&input.source,
+                    StudyInputSource::StepOutput { step_id, port, .. }
+                        if step_id == &previous.step_id && port == "final_state"))
+            {
+                bail!("lagrange_consistent RF requires the unmodified final_state of the preceding tangent_newton relaxation");
+            }
+            validate_physical_state_predecessor(Some(source), target)?;
+        }
+    }
+    if let &[first, last] = enabled.as_slice() {
+        let start = &study.steps[first];
+        let end = &study.steps[last];
+        if assignments.is_empty()
+            && matches!(&start.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::Relax })
+            && matches!(&end.kind, StudyStepKind::Primitive { stage_kind: StudyPrimitiveStageKind::FrequencyResponse })
+            && end.inputs.is_empty() && end.initial_state_overlay.is_none()
+        {
+            let by_id: BTreeMap<_, _> = inputs.iter()
+                .map(|i| (i.step_id.as_str(), &i.problem)).collect();
+            if by_id.len() != inputs.len() {
+                bail!("duplicate materialized input for relaxation and driven response");
+            }
+            let source = by_id.get(start.step_id.as_str()).copied()
+                .context("relaxation has no materialized input")?;
+            let target = by_id.get(end.step_id.as_str()).copied()
+                .context("driven response has no materialized input")?;
+            let provided_p2 = source.requests_p2_magnetization()
+                && target.requests_p2_magnetization()
+                && matches!(&source.study, fullmag_ir::StudyIR::Relaxation { .. })
+                && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::Provided, ..
+                });
+            let relaxed = source.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && source.requests_p2_magnetization() == target.requests_p2_magnetization()
+                && matches!(&source.study, fullmag_ir::StudyIR::Relaxation {
+                    algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                        | fullmag_ir::RelaxationAlgorithmIR::TangentNewton, mechanics: None, ..
+                })
+                && matches!(&target.study, fullmag_ir::StudyIR::FrequencyResponse {
+                    equilibrium: fullmag_ir::EquilibriumSourceIR::RelaxedInitialState, include_mechanics: false, ..
+                });
+            if target.backend_policy.requested_backend == fullmag_ir::BackendTarget::Fem
+                && (provided_p2 || relaxed)
+            {
+                validate_physical_state_predecessor(Some(source), target)?;
+                let prior = start.step_id.clone();
+                let (ports, overlay) = physical_state_input(target, Some(&prior), &[])?;
+                if !start.outputs.iter().any(|p| p.port_id == "final_state") {
+                    study.steps[first].outputs.push(StudyOutputPort {
+                        port_id: "final_state".into(), data_kind: StudyPortDataKind::State,
+                    });
+                }
+                let response = &mut study.steps[last];
+                response.inputs = ports;
+                response.initial_state_overlay = overlay;
+                if !response.completion_dependencies.contains(&prior) {
+                    response.completion_dependencies.push(prior);
+                }
+                study.schema_version = fullmag_authoring::STUDY_PLAN_SCHEMA_VERSION.into();
+                study.validate()?;
+                return Ok(());
+            }
+        }
+    }
     if !study.steps.iter().filter(|step| step.enabled).all(|step| {
         is_physical(step) || matches!(&step.kind, StudyStepKind::Group { .. })
     }) {
@@ -668,9 +767,10 @@ fn safe_relative(value:&str)->bool {
 }
 fn digest(value:&str)->bool { value.len()==64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
 fn validate_capture_shape(capture:&Value)->Result<u64> {
-    let packed = match capture["schema_version"].as_str() {
-        Some(UNPACKED_CAPTURE_SCHEMA) => false,
-        Some(PACKED_CAPTURE_SCHEMA) => true,
+    let (packed, source_only) = match capture["schema_version"].as_str() {
+        Some(UNPACKED_CAPTURE_SCHEMA) => (false, false),
+        Some(PACKED_CAPTURE_SCHEMA) => (true, false),
+        Some(SOURCE_ONLY_CAPTURE_SCHEMA) => (false, true),
         _ => bail!("unsupported script capture schema"),
     };
     let mut required = vec!["schema_version", "entry_relative_path", "runtime", "records", "observed_reads", "inventory_sha256"];
@@ -696,7 +796,7 @@ fn validate_capture_shape(capture:&Value)->Result<u64> {
         if size>32*1024*1024 { bail!("capture individual file limit"); }
         match file["role"].as_str() {
             Some("source") if path.starts_with("source/") => { source_total=source_total.checked_add(size).context("source capture overflow")?; },
-            Some("runtime") if ["fullmag/","stdlib/","numpy/","numpy-libs/","numpy-dist-info/","interpreter/"].iter().any(|prefix|path.starts_with(prefix)) => {
+            Some("runtime") if !source_only && ["fullmag/","stdlib/","numpy/","numpy-libs/","numpy-dist-info/","interpreter/"].iter().any(|prefix|path.starts_with(prefix)) => {
                 runtime_total=runtime_total.checked_add(size).context("runtime capture overflow")?;
                 interpreter|=path.starts_with("interpreter/") && file["sha256"]==runtime["executable_sha256"];
                 if path.starts_with("fullmag/") { fullmag.push(json!({"relative_path":path,"sha256":sha,"byte_count":size})); }
@@ -706,7 +806,11 @@ fn validate_capture_shape(capture:&Value)->Result<u64> {
         found_entry |= path==entry && file["role"]=="source";
     }
     fullmag.sort_by(|a,b|a["relative_path"].as_str().cmp(&b["relative_path"].as_str()));
-    if !found_entry || !interpreter || fullmag.is_empty() || source_total>8*1024*1024 || runtime_total>128*1024*1024 || runtime["runtime_bytes"]!=runtime_total || runtime["source_bytes"].as_u64().is_none_or(|preflight|preflight<source_total || preflight>8*1024*1024) || fullmag_ir::canonical_ir_json_sha256(&json!(fullmag))?!=runtime["fullmag_source_tree_sha256"] { bail!("capture entry/runtime identity or aggregate budget"); }
+    if !found_entry || source_total>8*1024*1024 || runtime["source_bytes"].as_u64().is_none_or(|preflight|preflight<source_total || preflight>8*1024*1024) { bail!("capture entry/runtime identity or aggregate budget"); }
+    if source_only {
+        // The runtime stays installed on the system; only its identity is recorded.
+        if runtime["runtime_bytes"].as_u64().is_none_or(|bytes| bytes==0 || bytes>128*1024*1024) { bail!("capture entry/runtime identity or aggregate budget"); }
+    } else if !interpreter || fullmag.is_empty() || runtime_total>128*1024*1024 || runtime["runtime_bytes"]!=runtime_total || fullmag_ir::canonical_ir_json_sha256(&json!(fullmag))?!=runtime["fullmag_source_tree_sha256"] { bail!("capture entry/runtime identity or aggregate budget"); }
     let reads=capture["observed_reads"].as_array().context("capture reads missing")?;
     if reads.iter().any(|path|!path.as_str().is_some_and(|path|paths.contains(&path.to_ascii_lowercase()))) { bail!("observed read missing from capture"); }
     if packed { validate_runtime_bundles(capture, files)?; }
@@ -714,7 +818,7 @@ fn validate_capture_shape(capture:&Value)->Result<u64> {
 }
 
 fn capture_runtime_bundles(capture: &Value) -> Result<Vec<ScriptRuntimeBundle>> {
-    if capture["schema_version"] == UNPACKED_CAPTURE_SCHEMA {
+    if capture["schema_version"] != PACKED_CAPTURE_SCHEMA {
         return Ok(Vec::new());
     }
     Ok(serde_json::from_value(capture["runtime_bundles"].clone())?)
@@ -1152,6 +1256,43 @@ mod tests {
         let mut invalid = manifest;
         invalid["runtime_bundles"][0]["files"][0] = json!("source/main.py");
         assert!(validate_capture_shape(&invalid).is_err());
+    }
+
+    #[test]
+    fn script_source_capture_retains_sources_and_only_identifies_the_runtime() {
+        use crate::script_source_capture::retain_authored_sources;
+
+        let mut manifest = capture();
+        manifest["observed_reads"] = json!(["fullmag/__init__.py", "source/main.py"]);
+        let mut files = BTreeMap::from([
+            ("source/main.py".to_owned(), b"pass".to_vec()),
+            ("fullmag/__init__.py".to_owned(), b"fullmag".to_vec()),
+            ("interpreter/python".to_owned(), b"python".to_vec()),
+        ]);
+        let runtime = manifest["runtime"].clone();
+        retain_authored_sources(&mut manifest, &mut files).unwrap();
+        assert_eq!(files, BTreeMap::from([("source/main.py".to_owned(), b"pass".to_vec())]));
+        assert_eq!(manifest["schema_version"], "fullmag.script-source-capture.v3");
+        assert_eq!(manifest["runtime"], runtime);
+        assert_eq!(manifest["observed_reads"], json!(["source/main.py"]));
+        assert_eq!(manifest["records"].as_array().unwrap().len(), 1);
+
+        let id = manifest["records"][0]["asset_id"].as_str().unwrap().to_owned();
+        let assets = BTreeMap::from([(id, crate::study_artifact_content_sha256(b"pass"))]);
+        let source = json!({"capture": manifest.clone()});
+        assert_eq!(validate_script_source_asset_bytes(&assets, &source, |_, _| Ok(b"pass".to_vec())).unwrap(), 4);
+        assert!(validate_script_source_asset_bytes(&assets, &source, |_, _| Ok(b"fail".to_vec())).is_err());
+
+        let mut with_runtime = manifest.clone();
+        with_runtime["records"].as_array_mut().unwrap().push(capture()["records"][1].clone());
+        assert!(validate_capture_shape(&with_runtime).is_err());
+        for (field, value) in [("executable_sha256", json!("short")), ("python_version", Value::Null),
+            ("runtime_bytes", json!(0))] {
+            let mut invalid = manifest.clone();
+            invalid["runtime"][field] = value;
+            assert!(validate_capture_shape(&invalid).is_err(), "{field}");
+        }
+        assert!(retain_authored_sources(&mut manifest, &mut files).is_err());
     }
 
     fn physical_config() -> ScriptExecutionConfig {

@@ -9,6 +9,15 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+if __package__:
+    from .validate_llg_rk45_algebra_bundle import (SCHEMA as ALGEBRA_BUNDLE_SCHEMA, validate_bundle, validate_entry as validate_algebra_entry, strict_json)
+    from .compare_fem_llg_time_domain_qualification import validate_gpu_execution_receipt
+    from .validate_fem_llg_time_domain_qualification import validate as validate_fem
+else:
+    from validate_llg_rk45_algebra_bundle import (SCHEMA as ALGEBRA_BUNDLE_SCHEMA, validate_bundle, validate_entry as validate_algebra_entry, strict_json)
+    from compare_fem_llg_time_domain_qualification import validate_gpu_execution_receipt
+    from validate_fem_llg_time_domain_qualification import validate as validate_fem
+
 
 REGISTRY_SCHEMA = "fullmag.llg_timestep_qualification_registry.v1"
 VALIDATOR_SCHEMA = "fullmag.llg_timestep_qualification.validator.v1"
@@ -95,7 +104,7 @@ def required_gates(state: str) -> set[str]:
     }[state]
 
 
-def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path) -> None:
+def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path, validated_bundles: set[str] | None = None) -> bool | None:
     key = entry["key"]
     state = entry["validation_state"]
     require(
@@ -105,16 +114,27 @@ def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path) -> None:
     artifact = validated_artifact_path(entry, repo_root)
     expected_artifact_hash = entry.get("artifact_sha256")
     require(is_sha256(expected_artifact_hash), "promoted entry artifact_sha256 is invalid")
-    actual_artifact_hash = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    payload = artifact.read_bytes()
+    actual_artifact_hash = hashlib.sha256(payload).hexdigest()
     require(
         actual_artifact_hash == expected_artifact_hash,
         "artifact_sha256 does not match the qualification artifact",
     )
     try:
-        artifact_document = json.loads(artifact.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        artifact_document = strict_json(payload)
+    except (OSError, UnicodeError, ValueError, RuntimeError) as error:
         raise RegistryError(f"qualification artifact is not valid JSON: {error}") from error
     require(isinstance(artifact_document, dict), "qualification artifact root must be an object")
+    if artifact_document.get("schema_version") == ALGEBRA_BUNDLE_SCHEMA:
+        try:
+            validate_algebra_entry(entry, artifact_document)
+            if validated_bundles is None or expected_artifact_hash not in validated_bundles:
+                validate_bundle(artifact_document, repo_root, for_promotion=False)
+                if validated_bundles is not None:
+                    validated_bundles.add(expected_artifact_hash)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+            raise RegistryError(f"RK45 algebra evidence failed: {error}") from error
+        return True
     require(
         artifact_document.get("schema_version") == QUALIFICATION_ARTIFACT_SCHEMA,
         "qualification artifact schema is unsupported",
@@ -165,11 +185,47 @@ def validate_promoted_entry(entry: Mapping[str, Any], repo_root: Path) -> None:
         "promoted entry validator_schema is unsupported",
     )
     gates = entry.get("completed_gates")
-    require(isinstance(gates, list), "completed_gates must be an array")
+    require(isinstance(gates, list) and all(isinstance(gate, str) for gate in gates)
+            and len(gates) == len(set(gates)), "completed_gates must be unique strings")
     require(
-        required_gates(state).issubset(set(gates)),
+        required_gates(state) == set(gates),
         f"{state} is missing a prerequisite promotion gate",
     )
+    # A self-declared gate does not demonstrate that a fixture ran. This v1
+    # format contains algebra and physics evidence only, never production evidence.
+    require(key["backend"] == "fem" and key["integrator"] == "rk45",
+            "no artifact validator for the requested backend or integrator")
+    require(state != "production_qualified", "production requires independent release evidence")
+    source = artifact_document.get("source_identity")
+    require(isinstance(source, dict) and is_sha256(source.get("source_snapshot_sha256")),
+            "qualification source snapshot is missing")
+    require(source.get("runtime_source_inputs_sha256") == entry["runtime_source_inputs_sha256"],
+            "artifact runtime source identity does not match the registry")
+    try:
+        validate_fem(artifact_document, key["device"])
+        if key["device"] == "gpu":
+            validate_gpu_execution_receipt(artifact_document)
+    except RuntimeError as error:
+        raise RegistryError(f"qualification evidence failed: {error}") from error
+
+    balance = artifact_document["energy_balance"]
+    fixtures = scope.get("fixtures")
+    # The v1 producer measures energy and device execution in adaptive Relax → Run.
+    # The separate fixed-step exchange convergence study cannot borrow those results.
+    require(key["timestep_policy"] == "adaptive",
+            "the v1 energy fixture qualifies only the adaptive policy")
+    require(set(timestep_policies) == {"fixed", "adaptive"},
+            "the FEM v1 convergence study and energy fixture require both timestep policies")
+    required_fixtures = {"macrospin_constant_field", "fast_mode", "relax_to_run"}
+    require(isinstance(fixtures, list) and all(isinstance(item, str) for item in fixtures)
+            and len(fixtures) == len(required_fixtures) and set(fixtures) == required_fixtures,
+            "qualification fixtures do not cover the exact FEM v1 scope")
+    require(set(scope) == {"fixtures", "energy_balance_kind", "energy_balance_validator",
+                           "power_balance_observables_complete"}
+            and scope["energy_balance_kind"] == balance["energy_balance_kind"]
+            and scope["energy_balance_validator"] == balance["energy_balance_validator"]
+            and scope["power_balance_observables_complete"] is True,
+            "validated_scope does not match the checked energy balance")
 
 
 def validate_registry(document: Any, repo_root: Path) -> None:
@@ -178,6 +234,8 @@ def validate_registry(document: Any, repo_root: Path) -> None:
     entries = document.get("entries")
     require(isinstance(entries, list), "registry entries must be an array")
     seen: set[str] = set()
+    validated_bundles: set[str] = set()
+    algebra_groups: dict[tuple[str, str], set[str]] = {}
     for index, entry in enumerate(entries):
         require(isinstance(entry, dict), f"entries[{index}] must be an object")
         require(
@@ -226,9 +284,11 @@ def validate_registry(document: Any, repo_root: Path) -> None:
         require(canonical_key not in seen, f"duplicate registry key at entries[{index}]")
         seen.add(canonical_key)
         state = entry.get("validation_state")
-        require(state in STATES, f"entries[{index}].validation_state is unknown")
+        require(isinstance(state, str) and state in STATES, f"entries[{index}].validation_state is unknown")
         if state != "unvalidated":
-            validate_promoted_entry(entry, repo_root)
+            if validate_promoted_entry(entry, repo_root, validated_bundles):
+                group = (entry["artifact_path"], entry["artifact_sha256"])
+                algebra_groups.setdefault(group, set()).add(key["qualification_id"])
         else:
             require(
                 all(
@@ -251,6 +311,10 @@ def validate_registry(document: Any, repo_root: Path) -> None:
                 isinstance(entry.get("reason"), str) and entry["reason"],
                 f"entries[{index}] unvalidated entries require a reason",
             )
+
+    for group, ids in algebra_groups.items():
+        require(ids == set(QUALIFICATION_LANES),
+                f"RK45 algebra bundle must qualify all ten registry lanes together: {group[0]}")
 
 
 def resolve_validation_state(

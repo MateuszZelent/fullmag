@@ -950,3 +950,11 @@ class SaveQuantity:
         if self.component is not None:
             d["component"] = self.component
         return d
+
+
+from fullmag.model.texture_monitor import (  # noqa: E402
+    TextureMonitor,
+    TextureMonitorConfig,
+    TextureSupportSpec,
+)
+

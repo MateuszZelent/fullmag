@@ -67,6 +67,9 @@ static int solve_conservative_orbit_impl(
     uint64_t out_m_len,
     fullmag_fem_conservative_orbit_certificate_v1 *certificate,
     fullmag_fem_nonlinear_gpu_receipt_v1 *receipt) {
+    if (fullmag::fem::reject_unqualified_mapped_operation(handle, __func__)) {
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
     if (handle == nullptr) {
         fullmag_fem_set_global_error("Conservative FEM orbit requires a backend handle");
         return FULLMAG_FEM_ERR_INVALID;

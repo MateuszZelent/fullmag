@@ -62,14 +62,19 @@ pub fn prepare_fem_mesh_space(
             "native FEM mesh-space producer returned mismatched mesh or FE identity".into(),
         );
     }
+    let expected_dofs = match fe_order {
+        1 => mesh.nodes.len(),
+        2 => mesh.p2_tet4_dof_count()?,
+        _ => return Err("native FEM mesh preparation requires H1 order 1 or 2".into()),
+    } as u64;
     if evidence.node_count != mesh.nodes.len() as u64
         || evidence.cell_count != mesh.cells.types.len() as u64
         || evidence.boundary_element_count == 0
         || evidence.local_dof_count == 0
         || evidence.true_dof_count == 0
         || evidence.true_dof_count > evidence.local_dof_count
-        || evidence.local_dof_count != evidence.node_count
-        || evidence.true_dof_count != evidence.node_count
+        || evidence.local_dof_count != expected_dofs
+        || evidence.true_dof_count != expected_dofs
     {
         return Err(
             "native FEM mesh-space producer returned inconsistent mesh or DOF counts".into(),
@@ -198,6 +203,44 @@ mod tests {
     }
 
     #[test]
+    fn runner_preparation_tracks_geometry_independently_of_field_order() {
+        let mut mesh = tetrahedron_mesh();
+        let linear = prepare_fem_mesh_space(&mesh, 1).unwrap();
+        mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+            points_m: vec![
+                [0.5, 0.0, -0.0],
+                [0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.5],
+                [0.7, 0.5, 0.0],
+                [0.5, 0.0, 0.5],
+                [0.0, 0.5, 0.5],
+            ],
+        });
+        let p1 = prepare_fem_mesh_space(&mesh, 1).unwrap();
+        let p2 = prepare_fem_mesh_space(&mesh, 2).unwrap();
+        assert_eq!((p1.true_dof_count, p2.true_dof_count), (4, 10));
+        assert_eq!(p1.topology_fingerprint, p2.topology_fingerprint);
+        assert_eq!(p1.quality_fingerprint, p2.quality_fingerprint);
+        assert_ne!(p1.space_fingerprint, p2.space_fingerprint);
+        assert_ne!(p1.topology_fingerprint, linear.topology_fingerprint);
+        assert_eq!(p1.marker_map_fingerprint, linear.marker_map_fingerprint);
+        // x -> x + .8xy makes det J = 1 + .8y on the reference tetrahedron.
+        assert!(p1.min_jacobian_determinant > 1.0);
+        assert!(p1.max_jacobian_determinant > p1.min_jacobian_determinant);
+        assert!(p1.max_jacobian_determinant < 1.8);
+        mesh.quadratic_geometry.as_mut().unwrap().points_m[3][0] = 0.6;
+        let moved = prepare_fem_mesh_space(&mesh, 1).unwrap();
+        assert_ne!(moved.topology_fingerprint, p1.topology_fingerprint);
+        assert_ne!(moved.quality_fingerprint, p1.quality_fingerprint);
+        mesh.quadratic_geometry.as_mut().unwrap().points_m[0][0] = 0.751;
+        assert!(prepare_fem_mesh_space(&mesh, 1)
+            .err()
+            .expect("fold between quadrature points must be rejected")
+            .contains("Jacobian"));
+    }
+
+    #[test]
     fn runner_preparation_exercises_native_mesh_space_abi() {
         let mesh = tetrahedron_mesh();
         let evidence = prepare_fem_mesh_space(&mesh, 1)
@@ -229,8 +272,14 @@ mod tests {
             assert_eq!(fingerprint.len(), 71);
         }
 
-        let error = prepare_fem_mesh_space(&mesh, 2)
-            .expect_err("native producer must reject unsupported H1 P2");
+        let quadratic = prepare_fem_mesh_space(&mesh, 2).unwrap();
+        assert_eq!(quadratic.node_count, 4);
+        assert_eq!(quadratic.local_dof_count, 10);
+        assert_eq!(quadratic.true_dof_count, 10);
+        assert_eq!(quadratic.topology_fingerprint, evidence.topology_fingerprint);
+        assert_ne!(quadratic.space_fingerprint, evidence.space_fingerprint);
+        let error = prepare_fem_mesh_space(&mesh, 3)
+            .expect_err("native producer must reject unsupported H1 P3");
         assert!(error.contains("native FEM mesh-space producer failed"));
     }
 }
@@ -283,19 +332,21 @@ fn packed_u64(values: impl IntoIterator<Item = u64>) -> Vec<u8> {
     values.into_iter().flat_map(u64::to_be_bytes).collect()
 }
 
+fn packed_positions(positions: &[[f64; 3]]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(positions.len() * 24);
+    for &coordinate in positions.iter().flatten() {
+        let value = if coordinate == 0.0 { 0.0 } else { coordinate };
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes
+}
+
 fn topology_fingerprint(mesh: &fullmag_ir::MeshIR) -> Result<String, String> {
     let mut digest = CanonicalDigest::new(TOPOLOGY_DIGEST_SCHEMA);
     digest.add_u64("node_count", mesh.nodes.len() as u64);
     digest.add_u64("cell_count", mesh.cells.types.len() as u64);
     digest.add_u64("facet_count", mesh.facets.types.len() as u64);
-    let mut nodes = Vec::with_capacity(mesh.nodes.len() * 24);
-    for node in &mesh.nodes {
-        for coordinate in node {
-            let value = if *coordinate == 0.0 { 0.0 } else { *coordinate };
-            nodes.extend_from_slice(&value.to_bits().to_be_bytes());
-        }
-    }
-    digest.add_bytes("nodes_xyz_be", &nodes);
+    digest.add_bytes("nodes_xyz_be", &packed_positions(&mesh.nodes));
     let cell_types = mesh.cells.types.iter().map(|kind| match kind {
         fullmag_ir::FemCellTypeIR::Tet4 => ffi::FULLMAG_FEM_CELL_TET4,
         fullmag_ir::FemCellTypeIR::Prism6 => ffi::FULLMAG_FEM_CELL_PRISM6,
@@ -348,6 +399,13 @@ fn topology_fingerprint(mesh: &fullmag_ir::MeshIR) -> Result<String, String> {
                 .flat_map(|pair| [pair.node_a, pair.node_b]),
         ),
     );
+    if let Some(geometry) = &mesh.quadratic_geometry {
+        digest.add_bytes(
+            "geometry_edges_be",
+            &packed_u32(geometry.edges.iter().flatten().copied()),
+        );
+        digest.add_bytes("geometry_points_m_be", &packed_positions(&geometry.points_m));
+    }
     Ok(digest.finish())
 }
 

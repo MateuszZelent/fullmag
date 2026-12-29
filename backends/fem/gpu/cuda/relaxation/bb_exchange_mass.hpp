@@ -51,7 +51,9 @@ bool gpu_bb_exchange_mass_solve(
 
 // Fused hot-loop variant: runs cooperative PCG, optional periodic projection,
 // tangent projection with active-node mask, and <z, g>_{Ms M_lumped} reduction
-// on compute_stream with a single terminal host sync.
+// on compute_stream with a single terminal host sync. For PG-BB the caller
+// provides three device result slots and two host maxima. Only update those
+// maxima when the preconditioned direction is chosen (positive descent dot).
 bool gpu_bb_exchange_mass_solve_and_project(
     GpuBbExchangeMassWorkspace &workspace,
     const FemGpuComponentField &m_backup,
@@ -70,7 +72,8 @@ bool gpu_bb_exchange_mass_solve_and_project(
     void *compute_stream,
     TransferAudit &audit,
     double &out_direction_dot_gradient,
-    std::string &error);
+    std::string &error,
+    double *pgbb_angle_maxima = nullptr);
 
 double gpu_bb_exchange_mass_last_relative_residual(
     const GpuBbExchangeMassWorkspace &workspace);

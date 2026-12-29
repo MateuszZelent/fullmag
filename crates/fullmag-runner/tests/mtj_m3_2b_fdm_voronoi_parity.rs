@@ -480,6 +480,7 @@ fn multilayer_mtj_base_ir(dt_s: f64, ku1_uniform: Option<f64>) -> ProblemIR {
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -0.65e-3,
             j2: Some(-0.08e-3),
         },

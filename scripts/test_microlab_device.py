@@ -104,6 +104,43 @@ class DeviceLoginTest(unittest.TestCase):
                 device._grant(SimpleNamespace(source_root=Path.cwd()), self.token)
             self.assertEqual(run.call_count, 1)
 
+    def test_automatic_profile_requires_a_verified_running_pair_after_a_failed_start(self):
+        from docker_dev_up import DockerDevUpError
+
+        original = {"state": "failed-confirmed"}
+        group = SimpleNamespace(
+            backend_healthy=True, frontend_running=True, terminal=original,
+            backend_id="a" * 64, frontend_id="b" * 64, attempt="c" * 32,
+            source_root=Path.cwd(), backend={"Image": "sha256:" + "d" * 64},
+            config_sha256="e" * 64, control=object(),
+        )
+        linked = {"state": "succeeded", "backend_container": group.backend_id,
+                  "frontend_container": group.frontend_id}
+        args = SimpleNamespace(source_root=Path.cwd())
+        with mock.patch.object(device, "_local_docker", return_value=True), \
+                mock.patch("docker_dev_up._discover_group", return_value=group), \
+                mock.patch("docker_volume_activate._linked_runtime_terminals") as verified, \
+                mock.patch("microlab_profile_bridge.connect") as connect:
+            verified.return_value = [linked]
+            self.assertIs(device._connect_profile(args), group)
+            verified.assert_called_once_with(
+                group.control, group.attempt, original, source_root=str(group.source_root),
+                image=group.backend["Image"], config_sha256=group.config_sha256)
+            connect.assert_called_once_with(group, device._powershell())
+            connect.reset_mock()
+            for receipts in ([], [{**linked, "frontend_container": "f" * 64}],
+                             [{**linked, "backend_container": "f" * 64}]):
+                verified.return_value = receipts
+                with self.assertRaises((DockerDevUpError, device.DeviceError)):
+                    device._connect_profile(args)
+            verified.return_value = [linked]
+            with self.assertRaises(device.DeviceError):
+                device._connect_profile(SimpleNamespace(source_root=Path.cwd().parent))
+            group.terminal = {"state": "starting-services"}
+            with self.assertRaises((DockerDevUpError, device.DeviceError)):
+                device._connect_profile(args)
+            connect.assert_not_called()
+
     def test_refuses_remote_docker_before_secret_handoff(self):
         with mock.patch.dict(os.environ, {"DOCKER_HOST": "ssh://example.invalid"}), \
              mock.patch.object(subprocess, "run") as run:

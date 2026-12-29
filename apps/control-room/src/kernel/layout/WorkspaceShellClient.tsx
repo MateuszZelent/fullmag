@@ -253,7 +253,7 @@ export function WorkspaceShellClient() {
       // speculative Home overlay opened before the collection answered,
       // unless a standalone Analyze workspace already owns the shell.
       if (startOwnsPage || previous !== null) {
-        homeView.closeForActiveSession();
+        homeView.closeForActiveSession(identity?.sessionId);
       }
       return;
     }
@@ -266,15 +266,15 @@ export function WorkspaceShellClient() {
         initialDiscoverySettled.current = true;
         return;
       }
-      homeView.closeForActiveSession();
+      homeView.closeForActiveSession(identity?.sessionId);
       return;
     }
 
     if (previous !== sessionScopeKey) {
       initialDiscoverySettled.current = true;
-      homeView.closeForActiveSession();
+      homeView.closeForActiveSession(identity?.sessionId);
     }
-  }, [sessionScopeKey, sessionState, startOwnsPage]);
+  }, [identity?.sessionId, sessionScopeKey, sessionState, startOwnsPage]);
 
   // If a live session connects while the user was in empty-session Analyze, clear the empty flag.
   useEffect(() => {
@@ -409,7 +409,12 @@ function LiveSimulationStartupOverlayHost({
   if (recoverySessionKey !== nextRecoverySessionKey) {
     setRecoverySessionKey(nextRecoverySessionKey);
   }
-  const stageRecovery = useStageRecoveryResource(sessionIdentity, recoveryEnabled);
+  const failureRevision = hasFailedStage && stageExecution.data
+    ? JSON.stringify(["execution", stageExecution.data.run_id, stageExecution.data.revision])
+    : hasPreparationFailure && startupState.preparation
+      ? JSON.stringify(["preparation", startupState.preparation.preparation_id, startupState.preparation.revision])
+      : null;
+  const stageRecovery = useStageRecoveryResource(sessionIdentity, recoveryEnabled, failureRevision);
   useEffect(() => {
     onStageRecoveryChange?.(stageRecovery);
   }, [onStageRecoveryChange, stageRecovery]);

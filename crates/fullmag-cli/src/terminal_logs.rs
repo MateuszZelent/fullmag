@@ -125,8 +125,7 @@ fn verbose_api_sync_terminal_logs() -> bool {
 fn should_emit_child_terminal_line(source: TerminalLogSource, line: &str) -> bool {
     match source {
         TerminalLogSource::Api if !verbose_api_sync_terminal_logs() => {
-            !(line.starts_with("[fullmag-api] sync -> live ")
-                || line.starts_with("[fullmag-api] PERF: internal live "))
+            !line.starts_with("[fullmag-api] PERF: internal live ")
         }
         _ => true,
     }

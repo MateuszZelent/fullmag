@@ -75,6 +75,20 @@ przygotowaniem runu.
    jawny błąd z instrukcją „ustaw padding lub tryb Manual”; nie wymyślamy
    domyślnego paddingu.
 
+## Rozszerzenie z 18 grudnia 2026
+
+Przy budowaniu siatki uwzględniamy także regiony, polityki interfejsów oraz
+reguły lokalne. Selekcja obiektu wskazuje edytowaną politykę. Zakres budowy
+obejmuje wszystkie uczestniczące bryły i powietrze. Auto zachowuje jawne pola.
+Odrzuca przypadki, w których pilot nie umie rozróżnić materiału podregionu.
+
+Akcja korekty najgorszego elementu weryfikuje tożsamość bieżącej siatki i
+centroid, zapisuje regułę w układzie świata i przekazuje zmienioną scenę
+do budowy. Po błędzie lub anulowaniu zachowujemy ostatnią opublikowaną
+siatkę i pokazujemy jej nieaktualność względem zapisanych parametrów.
+Powtórne użycie prostej siatki w Compute wymaga potwierdzenia tożsamości
+wejść. Dla złożonych selekcji wymagana jest pełna ścieżka realizacji.
+
 ## Konsekwencje
 
 - Scenariusz z audytu nie wymaga fizyki do zbudowania i oceny siatki,

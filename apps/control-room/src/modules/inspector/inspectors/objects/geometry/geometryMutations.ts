@@ -23,6 +23,8 @@ import { publishCommittedSceneResource } from "@/kernel/resources/geometryLifecy
 import { sessionRequestScopeKey } from "@/kernel/resources/sessionResourceIdentity";
 import type { KernelApi } from "@/kernel/types";
 
+import { validateWoodpile } from "@/shared/domain/geometry/woodpile";
+
 import type { InspectorPanelProps } from "../../../inspectorTypes";
 import { isPrimitiveDraftRevisionConflict } from "../../../panels/geometryObjectPanelModel";
 import { buildObjectSelection } from "../../../panels/model-roots/SpecInspectorHost";
@@ -79,6 +81,10 @@ export async function applyGeometryDraftMutation({
   onCommittedSuccess,
   onRevisionConflict,
 }: ApplyGeometryDraftParams): Promise<boolean> {
+  if (draft.primitiveKind === "Woodpile" && !draft.compositeSummary) {
+    const error = validateWoodpile(draft.woodpile);
+    if (error) throw new Error(error);
+  }
   const geometry = serializeGeometryPayload(draft);
   const committedObject =
     draft.mode === "committed"

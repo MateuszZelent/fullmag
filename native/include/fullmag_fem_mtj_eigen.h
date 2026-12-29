@@ -98,6 +98,14 @@ typedef uint64_t fullmag_mtj_feature_bits_v1;
 #define FULLMAG_FEM_MODAL_MTJ_FLAG_NON_HERMITIAN           (1u << 4)
 #define FULLMAG_FEM_MODAL_MTJ_FLAG_REQUIRE_CUDSS_GENERAL   (1u << 5)
 #define FULLMAG_FEM_MODAL_MTJ_FLAG_LUMPED_MASS             (1u << 6)
+/*
+ * RKKY carrier contains six consecutive records per physical facet, each
+ * with the same nodes and area and the J1/J2 for one Dunavant point.
+ * Order matches fullmag_fem_mtj_configure_interfaces_v2. Scalar facets
+ * in a mixed map are broadcast across the six records.
+ */
+#define FULLMAG_FEM_MODAL_MTJ_FLAG_IEC_QUADRATURE          (1u << 7)
+#define FULLMAG_FEM_MODAL_MTJ_IEC_QUADRATURE_COUNT 6u
 
 #define FULLMAG_FEM_MODAL_MTJ_EXECUTION_AUTO 0
 #define FULLMAG_FEM_MODAL_MTJ_EXECUTION_CPU  1

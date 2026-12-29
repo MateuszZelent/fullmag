@@ -89,12 +89,13 @@ def validate_other_cache_consumers(profile, rows, backend_id):
         [row for row in rows if row['Id'] != backend_id])
 
 
-def validate_claimed_build_snapshot(pin, ledger, observed):
+def validate_claimed_build_snapshot(pin, ledger, observed, *, observed_exit=False):
     """Build-only authority: one dead consumed claim, never a release proof."""
     required = {'schema_version', 'identity', 'consumed_launch_token', 'catalog_revision',
                 'expected_task', 'files'}
     require(isinstance(pin, dict) and set(pin) == required
-            and pin['schema_version'] == 'fullmag.claimed-interruption-build-pin.v1',
+            and pin['schema_version'] == ('fullmag.observed-worker-build-pin.v1' if observed_exit
+                                          else 'fullmag.claimed-interruption-build-pin.v1'),
             'Claimed build pin schema differs')
     identity = pin['identity']
     ids = {'store_id', 'host_id', 'run_id', 'task_id', 'attempt_id', 'ownership_epoch',
@@ -119,6 +120,8 @@ def validate_claimed_build_snapshot(pin, ledger, observed):
             and pin['consumed_launch_token'] != '00000000-0000-0000-0000-000000000000',
             'Claimed build requires the exact consumed token')
     roles = {'catalog', 'lease', 'started', 'inbox', 'supervisor_slot', 'launch'}
+    if observed_exit:
+        roles |= {'worker_identity', 'observation', 'cleanup'}
     require(isinstance(pin['files'], dict) and set(pin['files']) == roles
             and set(observed) == roles, 'Claimed build evidence roles differ')
     values = {}
@@ -184,7 +187,8 @@ def validate_claimed_build_snapshot(pin, ledger, observed):
             and values['inbox'].get('payload_sha256') == sha(inbox),
             'Claimed build Started/inbox identity differs')
     slot = values['supervisor_slot']
-    require(slot.get('schema_version') == 'fullmag.accepted_worker_supervisor_slot.v3'
+    require(slot.get('schema_version') == ('fullmag.accepted_worker_supervisor_slot.v4' if observed_exit
+                                           else 'fullmag.accepted_worker_supervisor_slot.v3')
             and type(slot.get('process_id')) is int and slot['process_id'] > 0
             and isinstance(slot.get('process_start_token'), str) and bool(slot['process_start_token'])
             and type(slot.get('max_concurrency')) is int and slot['max_concurrency'] == 1
@@ -194,6 +198,51 @@ def validate_claimed_build_snapshot(pin, ledger, observed):
             and values['launch'].get('state') == 'ready'
             and type(values['launch'].get('pid')) is int and values['launch']['pid'] > 0,
             'Claimed build original service launch differs')
+    if observed_exit:
+        wait, cleanup, worker = values['observation'], values['cleanup'], values['worker_identity']
+        owner_sha = pin['files']['supervisor_slot']['sha256']
+        require(wait.get('schema_version') == 'fullmag.accepted_worker_exit_observation.v1'
+                and cleanup.get('schema_version') == 'fullmag.accepted_worker_tree_cleanup.v1'
+                and worker.get('schema_version') == 'fullmag.accepted_worker_process_identity.v1'
+                and cleanup.get('raw_sha256') == pin['files']['observation']['sha256']
+                and cleanup.get('owner_sha256') == wait.get('owner_sha256') == owner_sha,
+                'Worker observation, cleanup or owner digest differs')
+        common = {'owner_sha256', 'supervisor_process_id', 'supervisor_start_token', 'boot_id',
+                  'pid_namespace', 'cgroup_namespace', 'mount_namespace', 'slot_device', 'slot_inode',
+                  'claim', 'lease', 'process_id', 'process_start_token', 'worker_cgroup_path',
+                  'worker_cgroup_identity', 'worker_cgroup_root_path', 'worker_cgroup_root_identity'}
+        base = common | {'schema_version', 'observed_at'}
+        require(set(worker) == base and set(wait) == base | {
+                    'unix_wait_status', 'timed_out', 'stop_requested', 'control_failure_reason'}
+                and all(worker[key] == wait[key] for key in common)
+                and all(type(wait[key]) is int and wait[key] > 0 and wait[key] == cleanup.get(key)
+                        for key in ('slot_device', 'slot_inode'))
+                and wait['supervisor_process_id'] == slot['process_id']
+                and wait['supervisor_start_token'] == slot['process_start_token']
+                and type(wait['process_id']) is int and wait['process_id'] > 0
+                and wait['process_id'] != slot['process_id']
+                and isinstance(wait['process_start_token'], str) and wait['process_start_token']
+                and task['lifecycle'] == 'running' and wait['claim'] == started_claim,
+                'Observed worker, supervisor, claim or slot identity differs')
+        initial = wait['lease']
+        require(isinstance(lease.get('host_launch_binding'), dict)
+                and lease['host_launch_binding'].get('runtime_generation_sha256') == identity['runtime_generation_sha256']
+                and type(lease.get('heartbeat_sequence')) is int and lease['heartbeat_sequence'] >= 0
+                and isinstance(initial, dict) and initial.get('heartbeat_sequence') == 0
+                and dict(initial, heartbeat_sequence=lease['heartbeat_sequence'],
+                         heartbeat_at=lease.get('heartbeat_at')) == lease,
+                'Observed lease differs beyond confirmed heartbeats')
+        status = wait['unix_wait_status']
+        require(type(status) is int and 0 < status <= 0xff00 and status & 0xff == 0
+                and wait['timed_out'] is False and wait['stop_requested'] is False
+                and wait['control_failure_reason'] is None,
+                'Observed worker must have exited normally with a nonzero exit code')
+        applied = inbox.get('applied')
+        require(isinstance(applied, list) and all(isinstance(item, dict) and item.get('claim') == claim_id
+                and item.get('command', {}).get('kind') in ('prepare', 'start', 'heartbeat') for item in applied)
+                and [item.get('sequence') for item in applied if item['command']['kind'] == 'start']
+                    == [started['start_sequence']],
+                'Observed exit needs one matching applied Start without cancellation or retry')
     return values
 
 
@@ -295,7 +344,7 @@ def claimed_build_locks(request, paths):
         yield
 
 
-def claimed_build_evidence(pin, paths, ledger, owner):
+def claimed_build_evidence(pin, paths, ledger, owner, observed_exit=False):
     if pin.get('schema_version')=='fullmag.pending-admission-build-pin.v1':
         return pending_build_evidence(pin, paths, ledger, owner)
     require(isinstance(pin, dict) and isinstance(pin.get('identity'), dict),
@@ -315,6 +364,13 @@ def claimed_build_evidence(pin, paths, ledger, owner):
              'started': epoch/'worker_execution_started.v1.json',
              'supervisor_slot': slot,
              'launch': runtime.runtime_services_root(paths)/'LAUNCH.json'}
+    if observed_exit:
+        # Never reinterpret a missing wait or cleanup as a supervisor interruption.
+        fixed.update(observation=slot.parent/'worker-exit-observation.v1.json',
+                     worker_identity=slot.parent/'worker-process-identity.v1.json',
+                     cleanup=slot.parent/'worker-tree-cleanup.v1.json')
+        require(set(slot.parent.iterdir()) == {path for path in fixed.values() if path.parent == slot.parent},
+                'Observed exit requires the complete, exclusive v4 slot')
     files = pin.get('files')
     require(isinstance(files, dict) and set(files) == set(fixed) | {'inbox'},
             'Claimed build file roles differ')
@@ -328,7 +384,23 @@ def claimed_build_evidence(pin, paths, ledger, owner):
                 'Claimed build evidence path differs: '+role)
         observed[role] = read(path)
         hashes[str(path)] = hashlib.sha256(observed[role]).hexdigest()
-    values = validate_claimed_build_snapshot(pin, ledger, observed)
+    values = validate_claimed_build_snapshot(pin, ledger, observed, observed_exit=observed_exit)
+    if observed_exit:
+        wait = values['observation']
+        metadata = slot.parent.stat()
+        root = Path(os.environ['FULLMAG_WORKER_CGROUP_ROOT'])
+        backend._assert_no_links(root, 'observed worker cgroup root')
+        cgroup = root.stat()
+        leaf = Path(wait['worker_cgroup_path'])
+        require(wait['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                and all(wait[field] == os.readlink('/proc/self/ns/'+name) for field, name in (
+                    ('pid_namespace', 'pid'), ('mount_namespace', 'mnt'), ('cgroup_namespace', 'cgroup')))
+                and (wait['slot_device'], wait['slot_inode']) == (metadata.st_dev, metadata.st_ino)
+                and wait['worker_cgroup_root_path'] == str(root)
+                and wait['worker_cgroup_root_identity'] == [cgroup.st_dev, cgroup.st_ino]
+                and leaf.parent == root and re.fullmatch(r'fullmag-worker-[0-9a-f-]{36}', leaf.name)
+                and not os.path.lexists(leaf) and not Path('/proc', str(wait['process_id'])).exists(),
+                'Observed exit must stay in the original namespace with the worker and its cgroup gone')
     require(values['launch']['pid'] == owner['pid'], 'Claimed build launch belongs to another owner')
     require(not Path('/proc', str(values['supervisor_slot']['process_id'])).exists(),
             'Claimed build supervisor is still present')
@@ -658,10 +730,15 @@ def diagnostic_api_evidence(process, owner, paths, claimed_pin=None, request=Non
     reservations = json.loads(ledger_raw).get('reservations')
     require(isinstance(reservations, list) and all(isinstance(row, dict) for row in reservations), 'Invalid host reservations')
     extra = {}
-    if owner['state']=='failed':
+    observed_exit = request.get('observed_exit') is True
+    if observed_exit:
+        require(owner['state'] == 'failed' and isinstance(claimed_pin, dict)
+                and claimed_pin.get('schema_version') == 'fullmag.observed-worker-build-pin.v1',
+                'Observed exit needs its own pin and a terminal Failed owner')
+    elif owner['state']=='failed':
         require(isinstance(claimed_pin,dict) and claimed_pin.get('schema_version')=='fullmag.pending-admission-build-pin.v1', 'Failed diagnostic build requires an exact unused admission pin')
     if claimed_pin is not None:
-        extra = claimed_build_evidence(claimed_pin, paths, json.loads(ledger_raw), owner)
+        extra = claimed_build_evidence(claimed_pin, paths, json.loads(ledger_raw), owner, observed_exit)
     elif request.get('succeeded_worker_proof'):
         extra = succeeded_worker_build_evidence(request, paths, reservations)
     else:
@@ -1298,6 +1375,8 @@ def run(args):
                 'Claimed build immutable control pin differs')
         claimed_pin = json.loads(claimed_raw)
         require(isinstance(claimed_pin, dict), 'Claimed build pin must be an object')
+        if claimed_pin.get('schema_version') == 'fullmag.observed-worker-build-pin.v1':
+            inputs['observed_exit'] = True
         inputs.update(claimed_build_pin=claimed_relative, claimed_build_pin_sha256=claimed_sha,
                       claimed_interruption_build=claimed_pin)
     if succeeded_path:

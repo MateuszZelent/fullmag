@@ -15,6 +15,51 @@ capture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(capture)
 
 class SourceCaptureTests(unittest.TestCase):
+    def test_capture_wire_keeps_small_responses_byte_identical(self):
+        import json
+        authoring = {"config": {"ir": {"material_field_assets": [{"values": [0.0]}]},
+                                 "stages": [{"ir": {"material_field_assets": [{"values": [0.0]}]}}]}}
+        pins = {"id": "test"}
+        expected = json.dumps({**authoring, "capture": pins}, separators=(",", ":"))
+        self.assertEqual(capture.serialize_capture_response(authoring, pins), expected)
+
+    def test_capture_wire_compacts_only_over_response_limit(self):
+        import json
+        authoring = {"config": {"ir": {"material_field_assets": [{"values": [0.0]}]},
+                                 "stages": [{"ir": {"material_field_assets": [{"values": [0.0]}]}}]}}
+        with patch.object(capture, "RUN_CONFIG_RESPONSE_LIMIT", 32):
+            result = json.loads(capture.serialize_capture_response(authoring, {}))
+        self.assertEqual(result["shared_material_field_asset_stages"], [0])
+        self.assertEqual(result["config"]["stages"][0]["ir"]["material_field_assets"], [])
+        self.assertEqual(authoring["config"]["stages"][0]["ir"]["material_field_assets"], [{"values": [0.0]}])
+
+    def test_capture_shares_only_identical_material_assets_without_mutating_config(self):
+        import copy
+        assets = [{"asset_id": "ku", "values": [0.0, 1.0]}]
+        config = {"ir": {"material_field_assets": assets}, "stages": [
+            {"ir": {"material_field_assets": copy.deepcopy(assets), "other": 1}},
+            {"ir": {"material_field_assets": [{"asset_id": "ku", "values": [-0.0, 1.0]}]}},
+            {"ir": {"material_field_assets": copy.deepcopy(assets)}},
+            {"ir": {}},
+        ]}
+        original = copy.deepcopy(config)
+        compact, indices = capture.compact_material_field_assets_for_capture(config)
+        self.assertEqual(indices, [0, 2])
+        self.assertEqual(compact["stages"][0]["ir"]["material_field_assets"], [])
+        self.assertEqual(compact["stages"][0]["ir"]["other"], 1)
+        self.assertEqual(compact["stages"][1], config["stages"][1])
+        self.assertEqual(config, original)
+        self.assertEqual(compact["ir"], config["ir"])
+
+    def test_capture_does_not_share_empty_or_nonidentical_material_assets(self):
+        for config in ({}, {"ir": {"material_field_assets": []}, "stages": [
+                {"ir": {"material_field_assets": []}}]},
+                {"ir": {"material_field_assets": [{"values": [1]}]}, "stages": [
+                {"ir": {"material_field_assets": [{"values": [True]}]}}]}):
+            compact, indices = capture.compact_material_field_assets_for_capture(config)
+            self.assertEqual(indices, [])
+            self.assertEqual(compact, config)
+
     def test_material_snapshot_input_is_bounded_and_must_be_an_array(self):
         self.assertEqual(capture.read_material_catalog(BytesIO(b'[{"source": {}}]')), [{"source": {}}])
         self.assertIsNone(capture.read_material_catalog(BytesIO(b'{"unavailable":true}')))

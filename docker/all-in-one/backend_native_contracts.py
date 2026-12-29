@@ -22,18 +22,24 @@ SCHEMA = "fullmag.backend-native-contracts.v1"
 CONTRACT_REVISION = 1
 FEM_DEMAG_POISSON = "fem-demag-poisson"
 FEM_CUDA_ACTIVITY_TRACE = "fem-cuda-activity-trace"
+FEM_CUDA_MAPPED_EXCHANGE = "fem-cuda-mapped-exchange"
 FEM_K0_MODAL_GPU_ADAPTER_SCALE = "fem-k0-modal-gpu-adapter-scale"
 FEM_CUDA_OERSTED_VECTOR_POTENTIAL = "fem-cuda-oersted-vector-potential"
 FEM_CUDSS_POISSON_BUDGET = "fem-cudss-poisson-budget"
+FDM_DISTRIBUTED_DEMAG_FFT = "fdm-distributed-demag-fft"
 CONTRACT_TARGETS = {
+    FDM_DISTRIBUTED_DEMAG_FFT: "fdm_distributed_demag_fft_runtime",
     FEM_CUDSS_POISSON_BUDGET: "fem_cudss_poisson_budget_contract",
     FEM_CUDA_OERSTED_VECTOR_POTENTIAL: "fem_oersted_vector_potential_contract",
     FEM_K0_MODAL_GPU_ADAPTER_SCALE: "fem_gpu_k0_modal_petsc_slepc_contract",
     "fem-cuda-bb-exchange-mass": "fem_cuda_bb_exchange_mass_contract",
+    FEM_CUDA_MAPPED_EXCHANGE: "fem_cuda_mapped_exchange_contract",
     FEM_DEMAG_POISSON: "fem_demag_poisson_contract",
     FEM_CUDA_ACTIVITY_TRACE: "fem_cuda_activity_trace_contract",
     "fem-cuda-pgbb-reuse": "fem_cuda_pgbb_reuse_contract",
     "fem-cuda-rk-guard": "fem_cuda_rk_guard_contract",
+    # The LLG suite runs its Rust and native checks in install-cli-dev first.
+    "llg-cpu-cuda": "fem_cuda_rk_guard_contract",
     "fem-cpu-pgbb-reuse": "fem_pgbb_accepted_cache_contract",
     "fem-cuda-object-average": "fem_cuda_object_average_contract",
     "fem-cpu-threads": "fem_cpu_threads_contract",
@@ -92,8 +98,24 @@ def normalize_contracts(requested: Sequence[str] | None) -> tuple[str, ...]:
     return tuple(normalized)
 
 
+def _backend(contract_id: str) -> str:
+    return "fdm" if contract_id == FDM_DISTRIBUTED_DEMAG_FFT else "fem"
+
+
+def native_root_key(contract_id: str) -> str:
+    return f"FULLMAG_{_backend(contract_id).upper()}_NATIVE_BUILD_ROOT"
+
+
+def package_library_path(contract_id: str) -> str:
+    return f"lib/libfullmag_{_backend(contract_id)}.so"
+
+
+def _build_library_path(contract_id: str) -> Path:
+    return Path("backends") / _backend(contract_id) / Path(package_library_path(contract_id)).name
+
+
 def _test_binary_path(contract_id: str) -> Path:
-    return Path("backends/fem") / CONTRACT_TARGETS[contract_id]
+    return _build_library_path(contract_id).parent / CONTRACT_TARGETS[contract_id]
 
 
 def _valid_sha256(value: Any) -> bool:
@@ -144,7 +166,7 @@ def _expected_test_argv(argv: Any, contract_id: str = FEM_DEMAG_POISSON) -> bool
     return (
         path.is_absolute()
         and path.name == _test_binary_path(contract_id).name
-        and path.parent.name == "fem"
+        and path.parent.name == _backend(contract_id)
         and path.parent.parent.name == "backends"
     )
 
@@ -217,46 +239,47 @@ def _require_directory(path: Path, name: str) -> None:
         raise NativeContractError(f"{name} must be a regular directory: {path}")
 
 
-def _build_library_sha256(native_root: Path) -> str:
-    library = native_root / BUILD_LIBRARY_RELATIVE_PATH
+def _build_library_sha256(native_root: Path, contract_id: str) -> str:
+    library = native_root / _build_library_path(contract_id)
     try:
         resolved_root = native_root.resolve(strict=True)
         resolved_library = library.resolve(strict=True)
         resolved_library.relative_to(resolved_root)
     except (OSError, ValueError) as error:
         raise NativeContractError(
-            "built FEM library is missing or resolves outside the native build root"
+            "built library is missing or resolves outside the native build root"
         ) from error
     digest = _hash_regular_file(resolved_library)
     _require_soname_matches(library, native_root, digest)
     return digest
 
 
-def _package_library_sha256(package_root: Path) -> str:
-    library = package_root / PACKAGE_LIBRARY_ARTIFACT_PATH
+def _package_library_sha256(package_root: Path, contract_id: str) -> str:
+    library = package_root / package_library_path(contract_id)
     return _hash_regular_file(library)
 
 
 def _require_soname_matches(library: Path, root: Path, digest: str) -> None:
     # CMake declares SOVERSION 0: the ELF loader follows .so.0, not .so.
-    alias = library.with_name("libfullmag_fem.so.0")
+    alias = library.with_name(library.name + ".0")
     try:
         resolved = alias.resolve(strict=True)
         resolved.relative_to(root.resolve(strict=True))
     except (OSError, ValueError) as error:
-        raise NativeContractError("FEM SONAME library is missing or escapes its root") from error
+        raise NativeContractError("native SONAME library is missing or escapes its root") from error
     if _hash_regular_file(resolved) != digest:
-        raise NativeContractError("FEM SONAME library differs from the attested library")
+        raise NativeContractError("native SONAME library differs from the attested library")
 
 
-def _require_cmake_snapshot(native_root: Path, snapshot: str) -> None:
+def _require_cmake_snapshot(native_root: Path, snapshot: str, contract_id: str) -> None:
     cache = native_root / "CMakeCache.txt"
     before = _hash_regular_file(cache)
     with cache.open("rb") as source:
         payload = source.read(1024 * 1024 + 1)
     if len(payload) > 1024 * 1024 or hashlib.sha256(payload).hexdigest() != before:
         raise NativeContractError("CMake snapshot cache changed or exceeds its size limit")
-    values = re.findall(rb"^FULLMAG_FEM_SOURCE_SNAPSHOT_SHA256:[^=\r\n]+=([^\r\n]*)$", payload, re.MULTILINE)
+    backend = _backend(contract_id).upper().encode("ascii")
+    values = re.findall(rb"^FULLMAG_" + backend + rb"_SOURCE_SNAPSHOT_SHA256:[^=\r\n]+=([^\r\n]*)$", payload, re.MULTILINE)
     if values != [snapshot.encode("ascii")]:
         raise NativeContractError("CMake snapshot does not match the requested source snapshot")
 
@@ -506,7 +529,7 @@ def prepare_contracts(
     *, requested: Sequence[str], native_build_root: Path, evidence_root: Path,
     source_snapshot_sha256: str, environment: Mapping[str, str], jobs: int,
 ) -> dict[str, Any]:
-    """Compile before Make copies the FEM library; this is not a test pass."""
+    """Compile before Make copies the selected library; this is not a test pass."""
     contract_ids = normalize_contracts(requested)
     if len(contract_ids) != 1:
         raise NativeContractError("native preparation requires the allowlisted contract")
@@ -523,7 +546,7 @@ def prepare_contracts(
             raise NativeContractError("native contract parallel job count must be a positive integer")
         native_root = Path(native_build_root).absolute()
         _require_directory(native_root, "native build root")
-        _require_cmake_snapshot(native_root, source_snapshot_sha256)
+        _require_cmake_snapshot(native_root, source_snapshot_sha256, contract_id)
         compile_argv = [environment.get("FULLMAG_CMAKE", "cmake"), "--build", str(native_root),
                         "--target", CONTRACT_TARGETS[contract_id], "--parallel", str(jobs)]
         if not _expected_compile_argv(compile_argv, contract_id):
@@ -534,8 +557,8 @@ def prepare_contracts(
                                             environment=environment, log_file=log_file)
         if not _command_succeeded(contract["compile"], kind="compile", contract_id=contract_id):
             raise NativeContractError("native contract preparation compile failed")
-        _require_cmake_snapshot(native_root, source_snapshot_sha256)
-        contract["library_sha256"] = _build_library_sha256(native_root)
+        _require_cmake_snapshot(native_root, source_snapshot_sha256, contract_id)
+        contract["library_sha256"] = _build_library_sha256(native_root, contract_id)
         contract["test_binary_sha256"] = _hash_regular_file(native_root / _test_binary_path(contract_id))
         contract["state"] = "compiled"
         report["state"] = "compiled"
@@ -609,18 +632,56 @@ def _read_preparation(root: Path, native_root: Path, snapshot: str, jobs: int,
     if not _preparation_matches(report, snapshot, contract_id) or attempt.name != "attempt-" + report["attempt_id"]:
         raise NativeContractError("native preparation does not match this contract and snapshot")
     contract = report["contracts"][contract_id]
-    _require_cmake_snapshot(native_root, snapshot)
+    _require_cmake_snapshot(native_root, snapshot, contract_id)
     argv = contract["compile"]["argv"]
     log_path = attempt / "native-contract.log"
     if (
         argv[2] != str(native_root) or argv[6] != str(jobs)
         or _hash_regular_file(log_path) != report["evidence"]["log_sha256"]
         or log_path.stat().st_size != report["evidence"]["log_size_bytes"]
-        or _build_library_sha256(native_root) != contract["library_sha256"]
+        or _build_library_sha256(native_root, contract_id) != contract["library_sha256"]
         or _hash_regular_file(native_root / _test_binary_path(contract_id)) != contract["test_binary_sha256"]
     ):
         raise NativeContractError("native preparation inputs, command or log changed")
     return report
+
+
+def _valid_mapped_cuda_device(device: Any) -> bool:
+    return (
+        isinstance(device, Mapping)
+        and type(device.get("ordinal")) is int and 0 <= device["ordinal"] < 1000000
+        and isinstance(device.get("uuid"), str)
+        and re.fullmatch(r"[a-f0-9]{32}", device["uuid"]) is not None
+        and device["uuid"] != "0" * 32
+        and isinstance(device.get("target"), str)
+        and re.fullmatch(r"[1-9][0-9]{1,2}-real", device["target"]) is not None
+    )
+
+
+def _mapped_cuda_device(log_file: Any, start: int, expected_target: str) -> dict[str, Any]:
+    # Read only the test section of this bounded, still-open private log.
+    # Preparation/compiler output must never qualify as execution evidence.
+    end = log_file.tell()
+    device = None
+    try:
+        log_file.seek(start)
+        for line in log_file:
+            if not line.startswith(b"FULLMAG_MAPPED_CUDA_V1"):
+                continue
+            match = re.fullmatch(
+                rb"FULLMAG_MAPPED_CUDA_V1 ([0-9]{1,6}) ([0-9a-f]{32}) ([1-9][0-9]{1,2}-real)\n",
+                line,
+            )
+            if device is not None or not match:
+                raise NativeContractError("ambiguous or malformed mapped CUDA device evidence")
+            ordinal, uuid_hex, target = match.groups()
+            device = {"ordinal": int(ordinal), "uuid": uuid_hex.decode("ascii"),
+                      "target": target.decode("ascii")}
+    finally:
+        log_file.seek(end)
+    if not _valid_mapped_cuda_device(device) or device["target"] != expected_target:
+        raise NativeContractError("missing mapped CUDA device evidence or wrong compilation target")
+    return device
 
 
 def run_contracts(
@@ -680,7 +741,7 @@ def run_contracts(
     report["state"] = "failed"
     log_path = attempt / "native-contract.log"
     try:
-        log_file = log_path.open("xb")
+        log_file = log_path.open("x+b" if contract_ids == (FEM_CUDA_MAPPED_EXCHANGE,) else "xb")
     except OSError as error:
         raise NativeContractError(f"cannot create exclusive native contract log: {log_path}", report=report) from error
     if not stat.S_ISREG(os.fstat(log_file.fileno()).st_mode):
@@ -706,13 +767,13 @@ def run_contracts(
         _require_directory(native_root, "native build root")
         _require_directory(package, "native package root")
         build_backends = native_root / "backends"
-        build_fem = build_backends / "fem"
+        contract_id = contract_ids[0]
+        backend_dir = build_backends / _backend(contract_id)
         _require_directory(build_backends, "native build backends directory")
-        _require_directory(build_fem, "native FEM build directory")
+        _require_directory(backend_dir, "native backend build directory")
         package_lib_dir = package / "lib"
         _require_directory(package_lib_dir, "native package library directory")
 
-        contract_id = contract_ids[0]
         compile_argv = [
             "cmake",
             "--build",
@@ -724,7 +785,7 @@ def run_contracts(
         ]
         test_binary = native_root / _test_binary_path(contract_id)
         test_argv = [str(test_binary)]
-        build_lib_dir = native_root / BUILD_LIBRARY_RELATIVE_PATH.parent
+        build_lib_dir = native_root / _build_library_path(contract_id).parent
         command_environment = dict(environment)
         if contract_id == FEM_K0_MODAL_GPU_ADAPTER_SCALE:
             command_environment["FULLMAG_GPU_PRODUCTION_SCALE_FOCUSED"] = "1"
@@ -759,18 +820,18 @@ def run_contracts(
             },
             "libraries": {
                 "build": {
-                    "path": BUILD_LIBRARY_RELATIVE_PATH.as_posix(),
+                    "path": _build_library_path(contract_id).as_posix(),
                     "sha256": None,
                 },
                 "package": {
-                    "path": PACKAGE_LIBRARY_ARTIFACT_PATH,
+                    "path": package_library_path(contract_id),
                     "sha256": None,
                 },
             },
         }
         report["contracts"][contract_id] = contract
 
-        package_hash_before = _package_library_sha256(package)
+        package_hash_before = _package_library_sha256(package, contract_id)
         if preparation_root is None:
             contract["compile"] = _run_command(
                 compile_argv, cwd=native_root,
@@ -789,17 +850,17 @@ def run_contracts(
             reason = contract["compile"].get("reason", "compile_failed")
             raise NativeContractError(f"native contract compile failed: {reason}")
 
-        build_library_hash = _build_library_sha256(native_root)
-        package_library_hash = _package_library_sha256(package)
+        build_library_hash = _build_library_sha256(native_root, contract_id)
+        package_library_hash = _package_library_sha256(package, contract_id)
         if package_hash_before != package_library_hash:
-            raise NativeContractError("packaged FEM library changed during native contract compilation")
+            raise NativeContractError(f"packaged {_backend(contract_id).upper()} library changed during native contract compilation")
         if build_library_hash != package_library_hash:
-            raise NativeContractError("built FEM library does not match the installed package library")
+            raise NativeContractError(f"built {_backend(contract_id).upper()} library does not match the installed package library")
         contract["libraries"]["build"]["sha256"] = build_library_hash
         contract["libraries"]["package"]["sha256"] = package_library_hash
 
         contract["test_binary"]["sha256_before"] = _hash_regular_file(test_binary)
-        _require_soname_matches(package / PACKAGE_LIBRARY_ARTIFACT_PATH, package, package_library_hash)
+        _require_soname_matches(package / package_library_path(contract_id), package, package_library_hash)
         if preparation_root is not None:
             prepared_contract = report["preparation"]["contracts"][contract_id]
             if (
@@ -807,6 +868,7 @@ def run_contracts(
                 or build_library_hash != prepared_contract["library_sha256"]
             ):
                 raise NativeContractError("prepared binary or library changed before test execution")
+        test_start = log_file.tell()
         contract["test"] = _run_command(
             test_argv,
             cwd=native_root,
@@ -814,18 +876,22 @@ def run_contracts(
             log_file=log_file,
         )
         contract["test_binary"]["sha256_after"] = _hash_regular_file(test_binary)
-        build_library_hash_after = _build_library_sha256(native_root)
-        package_library_hash_after = _package_library_sha256(package)
+        build_library_hash_after = _build_library_sha256(native_root, contract_id)
+        package_library_hash_after = _package_library_sha256(package, contract_id)
         if contract["test_binary"]["sha256_before"] != contract["test_binary"]["sha256_after"]:
             raise NativeContractError("native contract test binary changed while it was executing")
         if build_library_hash_after != build_library_hash:
-            raise NativeContractError("built FEM library changed while the native contract was executing")
+            raise NativeContractError(f"built {_backend(contract_id).upper()} library changed while the native contract was executing")
         if package_library_hash_after != package_library_hash:
-            raise NativeContractError("packaged FEM library changed while the native contract was executing")
-        _require_soname_matches(package / PACKAGE_LIBRARY_ARTIFACT_PATH, package, package_library_hash_after)
+            raise NativeContractError(f"packaged {_backend(contract_id).upper()} library changed while the native contract was executing")
+        _require_soname_matches(package / package_library_path(contract_id), package, package_library_hash_after)
         if contract["test"]["state"] != "succeeded":
             reason = contract["test"].get("reason", "test_failed")
             raise NativeContractError(f"native contract test failed: {reason}")
+        if contract_id == FEM_CUDA_MAPPED_EXCHANGE:
+            contract["cuda_device"] = _mapped_cuda_device(
+                log_file, test_start, command_environment.get("FULLMAG_CUDA_ARCHITECTURES", ""),
+            )
         contract["state"] = "passed"
         report["state"] = "succeeded"
     except Exception as error:
@@ -871,7 +937,7 @@ def receipt_satisfies(
 ) -> bool:
     """Check an attestation, optionally against a restored package directory.
 
-    When ``package_root`` is absent, the caller must supply the FEM library hash
+    When ``package_root`` is absent, the caller must supply the selected library hash
     from an already-verified build receipt artifact table. This binds producer
     receipts before a shared-package restore has materialized the candidate.
     """
@@ -908,6 +974,8 @@ def receipt_satisfies(
             type(contract.get("contract_revision")) is not int
             or contract.get("contract_revision") != CONTRACT_REVISION
             or contract.get("state") != "passed"
+            or (contract_id == FEM_CUDA_MAPPED_EXCHANGE
+                and not _valid_mapped_cuda_device(contract.get("cuda_device")))
             or not _command_succeeded(contract.get("compile"), kind="compile", contract_id=contract_id)
             or not _command_succeeded(contract.get("test"), kind="test", contract_id=contract_id)
         ):
@@ -931,10 +999,10 @@ def receipt_satisfies(
         package_library = libraries.get("package")
         if (
             not isinstance(build_library, Mapping)
-            or build_library.get("path") != BUILD_LIBRARY_RELATIVE_PATH.as_posix()
+            or build_library.get("path") != _build_library_path(contract_id).as_posix()
             or not _valid_sha256(build_library.get("sha256"))
             or not isinstance(package_library, Mapping)
-            or package_library.get("path") != PACKAGE_LIBRARY_ARTIFACT_PATH
+            or package_library.get("path") != package_library_path(contract_id)
             or not _valid_sha256(package_library.get("sha256"))
             or build_library["sha256"] != package_library["sha256"]
         ):
@@ -964,8 +1032,8 @@ def receipt_satisfies(
             package = Path(package_root)
             try:
                 _require_directory(package, "native package root")
-                actual_package_hash = _package_library_sha256(package)
-                _require_soname_matches(package / PACKAGE_LIBRARY_ARTIFACT_PATH, package, actual_package_hash)
+                actual_package_hash = _package_library_sha256(package, contract_id)
+                _require_soname_matches(package / package_library_path(contract_id), package, actual_package_hash)
             except (OSError, NativeContractError):
                 return False
             if actual_package_hash != report_package_hash:
@@ -1004,7 +1072,8 @@ def _main(argv: Sequence[str]) -> int:
     try:
         if os.environ.get("FULLMAG_DIRECT_COMPOSE") != "1":
             raise NativeContractError("native preparation requires managed direct Compose")
-        native_root = Path(os.environ["FULLMAG_FEM_NATIVE_BUILD_ROOT"])
+        contract_id = os.environ["FULLMAG_INTERNAL_NATIVE_CONTRACTS"]
+        native_root = Path(os.environ[native_root_key(contract_id)])
         evidence_root = Path(os.environ["FULLMAG_INTERNAL_NATIVE_CONTRACT_PREPARATION_ROOT"])
         if not native_root.is_absolute() or not evidence_root.is_absolute():
             raise NativeContractError("native preparation paths must be absolute")

@@ -2,7 +2,7 @@ use super::*;
 use fullmag_application::{
     DurableWorkerCoordinator, ProjectId, ProjectSnapshot, RequestedExecution, ResourceBudget,
     ResourceKind, ResourceLease, RunSpecification, ScientificAssessment, StudyId, StudyReference,
-    TaskId, TaskRecord, WorkerCommand, WorkerCoordinator, WorkerEventEnvelope,
+    TaskId, TaskRecord, WorkerCommand, WorkerCommandEnvelope, WorkerCoordinator, WorkerEventEnvelope,
     WORKER_PROTOCOL_SCHEMA,
 };
 use fullmag_authoring::{StudyPlan, STUDY_PLAN_SCHEMA_VERSION};
@@ -346,6 +346,28 @@ fn exact_completed_attempt_remains_ready_after_producer_lease_is_released() {
 }
 
 #[test]
+fn shared_frontier_rechecks_completion_after_the_producer_finishes() {
+    let mut fixture = fixture_with_consumer_preparation_pending(true);
+    let frontier = |fixture: &Fixture| {
+        crate::accepted_run_step_is_preparation_frontier_from_snapshot(
+            &fixture.store, &fixture.accepted.run.specification.run_id, "consumer",
+            &fixture.accepted,
+        ).unwrap()
+    };
+    let peer = SessionStore::open_existing(fixture.store.root()).unwrap();
+    let shared = peer.read_transaction().unwrap();
+    assert!(!frontier(&fixture));
+    drop(shared);
+    finish(&mut fixture);
+    fixture.store.release_resource_lease(&fixture.lease).unwrap();
+    let shared = peer.read_transaction().unwrap();
+    assert!(frontier(&fixture));
+    drop(shared);
+    let _writer = fixture.store.write_transaction().unwrap();
+    assert!(frontier(&fixture));
+}
+
+#[test]
 fn succeeded_projection_without_recovered_completed_is_corrupt_not_not_ready() {
     let fixture = fixture();
     mutate_task(&fixture, |task| {
@@ -375,6 +397,13 @@ fn stale_successful_attempt_or_epoch_cannot_authorize_new_consumer() {
         }
         std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
         assert!(dependencies_ready(&fixture.store, &fixture.accepted, consumer(&fixture)).is_err());
+        let _shared = fixture.store.read_transaction().unwrap();
+        let error = crate::accepted_run_step_is_preparation_frontier_from_snapshot(
+            &fixture.store, &fixture.accepted.run.specification.run_id, "consumer",
+            &fixture.accepted,
+        ).expect_err("the observer must reject an unrelated attempt or epoch");
+        assert!(!error.chain().any(|cause| cause.is::<fullmag_session::StoreWriterBusy>()),
+            "an attempted lock upgrade is not evidence of a stale producer: {error:#}");
     }
 }
 
@@ -480,8 +509,7 @@ fn existing_store_writer_excludes_foreign_handle_during_dependency_gate() {
     assert!(other.write_transaction().is_err());
 }
 
-#[test]
-fn prepare_and_start_rehydration_refuse_completion_changed_after_publication() {
+fn started_consumer() -> (Fixture, WorkerCommandEnvelope, WorkerCommandEnvelope) {
     let mut fixture = fixture_with_consumer_preparation_pending(true);
     finish(&mut fixture);
     let task = new_task(&fixture.accepted, "consumer");
@@ -549,19 +577,65 @@ fn prepare_and_start_rehydration_refuse_completion_changed_after_publication() {
         )
         .unwrap();
     let start = crate::publish_accepted_task_start(&fixture.store, &mut coordinator).unwrap();
-    // A second shared reader can reconstruct the same Start even when
-    // acquiring a writer would fail. Observation must not repair the journal.
-    let expected = crate::load_accepted_worker_step_for_start_from_snapshot(
+    (fixture, prepare, start)
+}
+
+#[test]
+fn prepare_and_start_rehydration_share_readers_and_pin_owned_writer_without_heartbeat() {
+    let (fixture, prepare, start) = started_consumer();
+    let peer = SessionStore::open_existing(fixture.store.root()).unwrap();
+    let owner = fixture.store.root().join("WRITER.owner.json");
+    let shared = peer.read_transaction().unwrap();
+    let expected = crate::load_accepted_worker_step_for_observation(
+        &fixture.store, &fixture.accepted, &start, std::time::Duration::ZERO,
+    ).unwrap();
+    let check = || {
+        let before = std::fs::read(&owner).unwrap();
+        let prepared = crate::study::load_accepted_worker_step_from_snapshot(
+            &fixture.store, &fixture.accepted, &prepare,
+        ).unwrap();
+        let started = crate::study::rehydrate_worker_start(
+            &fixture.store, &fixture.accepted, &start, std::time::Duration::ZERO,
+        ).unwrap();
+        assert_eq!(prepared, expected);
+        assert_eq!(started, expected);
+        assert_eq!(std::fs::read(&owner).unwrap(), before);
+    };
+    check();
+    drop(shared);
+    let _writer = fixture.store.write_transaction().unwrap();
+    check();
+    assert!(peer.read_transaction().is_err());
+}
+
+#[test]
+fn prepare_and_start_rehydration_preserve_busy_and_bounded_wait_under_foreign_writer() {
+    use std::time::{Duration, Instant};
+    let (fixture, prepare, start) = started_consumer();
+    let peer = SessionStore::open_existing(fixture.store.root()).unwrap();
+    let writer = peer.write_transaction().unwrap();
+    let error = crate::study::load_accepted_worker_step_from_snapshot(
+        &fixture.store, &fixture.accepted, &prepare,
+    ).unwrap_err();
+    assert!(error.is::<fullmag_session::StoreWriterBusy>(), "{error:#}");
+    let wait = Duration::from_millis(25);
+    let before = Instant::now();
+    let error = crate::study::rehydrate_worker_start(
+        &fixture.store, &fixture.accepted, &start, wait,
+    ).unwrap_err();
+    let elapsed = before.elapsed();
+    assert!(error.is::<fullmag_session::StoreWriterBusy>(), "{error:#}");
+    assert!(elapsed >= wait && elapsed < Duration::from_secs(2), "{elapsed:?}");
+    drop(writer);
+    crate::load_accepted_worker_step_for_start_from_snapshot(
         &fixture.store, &fixture.accepted, &start,
     ).unwrap();
-    let shared = fixture.store.read_transaction().unwrap();
-    assert_eq!(
-        crate::load_accepted_worker_step_for_observation(
-            &fixture.store, &fixture.accepted, &start, std::time::Duration::ZERO,
-        ).unwrap(),
-        expected,
-    );
-    drop(shared);
+}
+
+#[test]
+fn prepare_and_start_rehydration_refuse_completion_changed_after_publication() {
+    let (fixture, prepare, start) = started_consumer();
+    let claim = &start.claim;
     let artifacts = fixture
         .store
         .read_artifact_catalog(claim.run_id.as_str())

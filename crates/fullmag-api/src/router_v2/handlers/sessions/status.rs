@@ -30,7 +30,10 @@ const RELAXATION_ALGORITHMS_AVAILABLE: [&str; 4] = [
 const CONNECTIVITY_DEGRADED_AFTER_MS: u64 = 15_000;
 const CONNECTIVITY_DISCONNECTED_AFTER_MS: u64 = 45_000;
 
-fn relaxation_algorithms_available() -> Vec<String> {
+fn relaxation_algorithms_available(consistent_p2: bool) -> Vec<String> {
+    if consistent_p2 {
+        return vec![RelaxationAlgorithm::TangentNewton.as_str().to_string()];
+    }
     RELAXATION_ALGORITHMS_AVAILABLE
         .iter()
         .map(|algorithm| (*algorithm).to_string())
@@ -96,14 +99,36 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Result<Json<LiveS
         command_completion_revision,
         connectivity,
     );
-    response.gpu_reservation =
-        crate::router_v2::handlers::sessions::gpu_reservation::session_gpu_reservation_summary(
-            &state,
-            &snapshot.session.session_id,
-            snapshot.scene_document.as_ref(),
-        );
+    let scene_revision = snapshot.scene_document.as_ref().map(|doc| doc.revision);
+    let authored_gpu = snapshot
+        .scene_document
+        .as_ref()
+        .and_then(|doc| doc.study.compute_resources.as_ref())
+        .and_then(|res| res.gpu.clone());
     drop(guard);
-    crate::validate_current_live_request_context(&state, &request_context).await?;
+
+    // Registry I/O must never hold a session snapshot read lock. A concurrent
+    // scene edit can invalidate the optional GPU summary without replacing the run.
+    let summary = super::gpu_reservation::session_gpu_reservation_summary(
+        &state,
+        &request_context.session_id,
+        &request_context.request_scope_epoch,
+        scene_revision.is_some(),
+        authored_gpu.as_ref(),
+    )
+    .await;
+    let guard = state.current_live_state.read().await;
+    let current = guard
+        .as_ref()
+        .ok_or_else(crate::missing_current_live_workspace_error)?;
+    crate::ensure_current_live_request_context(
+        current,
+        &request_context,
+        state.current_live_session_epoch.load(Ordering::Acquire),
+    )?;
+    if current.scene_document.as_ref().map(|doc| doc.revision) == scene_revision {
+        response.gpu_reservation = summary;
+    }
     Ok(Json(response))
 }
 
@@ -404,7 +429,8 @@ pub(crate) fn build_live_status(
         gpu_telemetry: true,
         preview_2d: true,
         preview_3d: true,
-        algorithms_available: relaxation_algorithms_available(),
+        algorithms_available: relaxation_algorithms_available(snapshot.scene_document.as_ref()
+            .is_some_and(|scene| scene.study.fem_p2_formulation == Some(fullmag_ir::FemP2FormulationIR::LagrangeConsistent))),
         field_state_import_formats: vec![
             "field_state_json".to_string(),
             "ovf".to_string(),
@@ -2107,8 +2133,9 @@ mod tests {
 
     #[test]
     fn session_status_advertises_production_relaxation_algorithms() {
+        assert_eq!(relaxation_algorithms_available(true), vec!["tangent_newton".to_string()]);
         assert_eq!(
-            relaxation_algorithms_available(),
+            relaxation_algorithms_available(false),
             vec![
                 "llg_overdamped".to_string(),
                 "projected_gradient_bb".to_string(),

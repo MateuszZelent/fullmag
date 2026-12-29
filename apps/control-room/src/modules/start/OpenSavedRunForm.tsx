@@ -1,11 +1,12 @@
 "use client";
 
 import { ChartSpline, ChevronDown, FolderOpen, Folders, Plus, X } from "lucide-react";
-import { useId, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useId, useRef, useState, type FormEvent } from "react";
 
 import { ANALYZE_VIEWPORT_MODULE_ID, type AnalysisSource } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
 import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
+import { readReport } from "@/kernel/persistence/skyrmionWorkspace";
 import { homeView } from "@/kernel/layout/homeView";
 import type { KernelApi } from "@/kernel/types";
 import type { TrajectoryFormat } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
@@ -19,6 +20,11 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shar
 
 import { metaString, type ApiWorkspaceItem } from "./model/workspaceApiTypes";
 import { AnalyzeResults } from "./sections/AnalyzeSectionResults";
+
+const SkyrmionReportPanel = lazy(async () => {
+  const postprocess = await import("@/modules/analysis-postprocess/public");
+  return { default: postprocess.SkyrmionReportPanel };
+});
 
 function inferStandaloneTrajectoryFormat(path: string): TrajectoryFormat | null {
   const lower = path.trim().replace(/[\\/]+$/, "").toLowerCase();
@@ -104,6 +110,7 @@ const SOURCE_MODES = [
   { label: "Trajectory or folder", value: "path" },
   { label: "Sweep", value: "sweep" },
   { label: "Run ID", value: "id" },
+  { label: "Skyrmion report", value: "skyrmion" },
 ] as const;
 type SourceMode = typeof SOURCE_MODES[number]["value"];
 
@@ -150,7 +157,10 @@ export function OpenSavedRunForm({
 }: OpenSavedRunFormProps) {
   const id = useId();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [selectedMode, setMode] = useState<SourceMode>("path");
+  const sessionId = kernel.api?.getActiveSessionId?.() ?? null;
+  const [selectedMode, setMode] = useState<SourceMode>(() =>
+    sessionId && readReport(sessionId)?.open ? "skyrmion" : "path",
+  );
   const mode = selectedMode === "id" && !kernel.savedRun ? "path" : selectedMode;
   const [path, setPath] = useState("");
   const [project, setProject] = useState("");
@@ -256,109 +266,128 @@ export function OpenSavedRunForm({
               setInvalidPath(false);
               setError(null);
             }}
-            options={kernel.savedRun ? SOURCE_MODES : SOURCE_MODES.slice(0, 2)}
+            columns={kernel.savedRun ? 4 : 3}
+            options={SOURCE_MODES.filter((option) => option.value !== "id" || Boolean(kernel.savedRun))}
             pending={pending}
             value={mode}
           />
         </div>
-        <form
-          aria-label={byId ? "Open saved run" : "Open folder, sweep batch, or trajectory in Analyze Studio"}
-          className="fm-data-load"
-          data-start-open-analyze-path={!byId || undefined}
-          onSubmit={(event) => void submit(event)}
-        >
-          {byId ? (
-            <>
-              <div>
-                <label htmlFor={id + "-project"}>Project ID</label>
-                <Input {...textOptions} disabled={pending} id={id + "-project"} name="project" onChange={(event) => {
-                  setError(null);
-                  setProject(event.target.value);
-                }} placeholder="proj_…" value={project} />
+        {mode === "skyrmion" ? (
+          <Suspense fallback={<p role="status">Loading Skyrmion report viewer…</p>}>
+            <SkyrmionReportPanel defaultOpen key={sessionId} sessionId={sessionId} />
+            {sessionId && (
+              <div className="flex flex-wrap gap-fm-2">
+                <Button type="button" onClick={() => void kernel.commands.execute("study.export-state", createCommandContext("menu", kernel))}>
+                  Save Workspace with Results…
+                </Button>
+                <Button type="button" onClick={() => void kernel.commands.execute("study.export-without-results", createCommandContext("menu", kernel))}>
+                  Save without Results…
+                </Button>
               </div>
-              <div>
-                <label htmlFor={id + "-run"}>Run ID</label>
-                <Input {...textOptions} disabled={pending} id={id + "-run"} name="run" onChange={(event) => {
-                  setError(null);
-                  setRun(event.target.value);
-                }} placeholder="run-…" value={run} />
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="fm-data-path">
-                <div className="fm-data-row fm-data-spread">
-                  <label htmlFor={id + "-path"}>{sweep ? "Sweep folder path" : "Trajectory or run folder path"}</label>
-                  {detected ? <Badge data-detected-format={detected.label} variant={detected.variant}>{detected.label}</Badge> : null}
-                </div>
-                <InputGroup className="fm-authoring-input-group">
-                  <InputGroupInput
-                    {...textOptions}
-                    aria-describedby={id + "-hint" + (invalidPath && error ? " " + id + "-error" : "")}
-                    aria-invalid={invalidPath}
-                    disabled={pending}
-                    id={id + "-path"}
-                    name="path"
-                    onChange={(event) => changePath(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-                      if (event.key === "Escape" && path) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        changePath("");
-                      }
-                    }}
-                    placeholder={sweep ? "/path/to/sweep_folder" : "/path/to/run_dir or /path/to/m_t.zarr"}
-                    ref={inputRef}
-                    value={path}
-                  />
-                  {path ? (
-                    <InputGroupAddon align="inline-end">
-                      <TooltipProvider><Tooltip>
-                        <TooltipTrigger asChild>
-                          <InputGroupButton aria-label="Clear path" className="fm-start-search-clear" disabled={pending}
-                            onClick={() => { changePath(""); inputRef.current?.focus(); }}>
-                            <X aria-hidden="true" data-icon="inline-start" size={14} />
-                          </InputGroupButton>
-                        </TooltipTrigger>
-                        <TooltipContent>Clear path</TooltipContent>
-                      </Tooltip></TooltipProvider>
-                    </InputGroupAddon>
-                  ) : null}
-                </InputGroup>
-              </div>
-              {kernel.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser ? (
-                sweep ? (
-                  <Button disabled={pending} onClick={() => void browse(true)} type="button">
-                    <FolderOpen aria-hidden="true" data-icon="inline-start" size={15} />Browse…
-                  </Button>
-                ) : (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button disabled={pending} type="button">
+            )}
+          </Suspense>
+        ) : (
+          <>
+            <form
+              aria-label={byId ? "Open saved run" : "Open folder, sweep batch, or trajectory in Analyze Studio"}
+              className="fm-data-load"
+              data-start-open-analyze-path={!byId || undefined}
+              onSubmit={(event) => void submit(event)}
+            >
+              {byId ? (
+                <>
+                  <div>
+                    <label htmlFor={id + "-project"}>Project ID</label>
+                    <Input {...textOptions} disabled={pending} id={id + "-project"} name="project" onChange={(event) => {
+                      setError(null);
+                      setProject(event.target.value);
+                    }} placeholder="proj_…" value={project} />
+                  </div>
+                  <div>
+                    <label htmlFor={id + "-run"}>Run ID</label>
+                    <Input {...textOptions} disabled={pending} id={id + "-run"} name="run" onChange={(event) => {
+                      setError(null);
+                      setRun(event.target.value);
+                    }} placeholder="run-…" value={run} />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="fm-data-path">
+                    <div className="fm-data-row fm-data-spread">
+                      <label htmlFor={id + "-path"}>{sweep ? "Sweep folder path" : "Trajectory or run folder path"}</label>
+                      {detected ? <Badge data-detected-format={detected.label} variant={detected.variant}>{detected.label}</Badge> : null}
+                    </div>
+                    <InputGroup className="fm-authoring-input-group">
+                      <InputGroupInput
+                        {...textOptions}
+                        aria-describedby={id + "-hint" + (invalidPath && error ? " " + id + "-error" : "")}
+                        aria-invalid={invalidPath}
+                        disabled={pending}
+                        id={id + "-path"}
+                        name="path"
+                        onChange={(event) => changePath(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                          if (event.key === "Escape" && path) {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            changePath("");
+                          }
+                        }}
+                        placeholder={sweep ? "/path/to/sweep_folder" : "/path/to/run_dir or /path/to/m_t.zarr"}
+                        ref={inputRef}
+                        value={path}
+                      />
+                      {path ? (
+                        <InputGroupAddon align="inline-end">
+                          <TooltipProvider><Tooltip>
+                            <TooltipTrigger asChild>
+                              <InputGroupButton aria-label="Clear path" className="fm-start-search-clear" disabled={pending}
+                                onClick={() => { changePath(""); inputRef.current?.focus(); }}>
+                                <X aria-hidden="true" data-icon="inline-start" size={14} />
+                              </InputGroupButton>
+                            </TooltipTrigger>
+                            <TooltipContent>Clear path</TooltipContent>
+                          </Tooltip></TooltipProvider>
+                        </InputGroupAddon>
+                      ) : null}
+                    </InputGroup>
+                  </div>
+                  {kernel.hasServerFileBrowserHost?.() && kernel.requestServerFileBrowser ? (
+                    sweep ? (
+                      <Button disabled={pending} onClick={() => void browse(true)} type="button">
                         <FolderOpen aria-hidden="true" data-icon="inline-start" size={15} />Browse…
-                        <ChevronDown aria-hidden="true" data-icon="inline-end" size={13} />
                       </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem onSelect={() => void browse(false)}>Trajectory file…</DropdownMenuItem>
-                      <DropdownMenuItem onSelect={() => void browse(true)}>Run or Zarr folder…</DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                )
-              ) : null}
-            </>
-          )}
-          <Button disabled={pending || Boolean(disabledReason)} disabledReason={disabledReason} type="submit" variant="primary">
-            {sweep ? <Folders aria-hidden="true" data-icon="inline-start" size={16} /> :
-              <ChartSpline aria-hidden="true" data-icon="inline-start" size={16} />}
-            {pending && byId ? "Checking saved run…" : byId ? "Open saved run" : sweep ? "Open sweep" : "Open in Analyze"}
-          </Button>
-          {error ? <p id={id + "-error"} role="alert">{error}</p> : null}
-        </form>
-        <p id={id + "-hint"}>{byId ? "Enter both IDs from the same saved result." : sweep ?
-          "A sweep collects multiple runs in a folder. Select the parent directory." :
-          "Zarr folder, .zarr.zip, .h5, .hdf5 or a single run directory."}</p>
+                    ) : (
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button disabled={pending} type="button">
+                            <FolderOpen aria-hidden="true" data-icon="inline-start" size={15} />Browse…
+                            <ChevronDown aria-hidden="true" data-icon="inline-end" size={13} />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem onSelect={() => void browse(false)}>Trajectory file…</DropdownMenuItem>
+                          <DropdownMenuItem onSelect={() => void browse(true)}>Run or Zarr folder…</DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    )
+                  ) : null}
+                </>
+              )}
+              <Button disabled={pending || Boolean(disabledReason)} disabledReason={disabledReason} type="submit" variant="primary">
+                {sweep ? <Folders aria-hidden="true" data-icon="inline-start" size={16} /> :
+                  <ChartSpline aria-hidden="true" data-icon="inline-start" size={16} />}
+                {pending && byId ? "Checking saved run…" : byId ? "Open saved run" : sweep ? "Open sweep" : "Open in Analyze"}
+              </Button>
+              {error ? <p id={id + "-error"} role="alert">{error}</p> : null}
+            </form>
+            <p id={id + "-hint"}>{byId ? "Enter both IDs from the same saved result." : sweep ?
+              "A sweep collects multiple runs in a folder. Select the parent directory." :
+              "Zarr folder, .zarr.zip, .h5, .hdf5 or a single run directory."}</p>
+          </>
+        )}
       </section>
     </div>
   );

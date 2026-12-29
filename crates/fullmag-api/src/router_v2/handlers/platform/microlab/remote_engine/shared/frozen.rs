@@ -20,10 +20,12 @@ pub(in super::super) struct Segment {
     pub(super) scene: Value,
     pub(super) stage_ids: Vec<String>,
     pub(super) execution: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) meshes: Vec<mesh::Mesh>,
 }
 
 fn linear() -> ApiError {
-    invalid("Shared runners support a self-contained, enabled sequence of Relax and Run stages. Remove groups and external resources.")
+    invalid("Use a self-contained study with supported compute stages. Check stage identities, commands and external resources.")
 }
 
 fn inspect(value: &Value, depth: usize) -> Result<(), ApiError> {
@@ -33,6 +35,18 @@ fn inspect(value: &Value, depth: usize) -> Result<(), ApiError> {
     match value {
         Value::Object(object) => {
             for (key, value) in object {
+                // G:0,0,0 is a labelled reciprocal-space point, not a drive letter.
+                if key == "eigen_k_path" && !value.is_null() {
+                    let path = value.as_str().ok_or_else(linear)?;
+                    if path.len() > 8192
+                        || path.contains(['/', '\\', '~'])
+                        || path.contains("..")
+                        || path.chars().any(|c| c < ' ')
+                    {
+                        return Err(linear());
+                    }
+                    continue;
+                }
                 if key.is_empty()
                     || key.len() > 128
                     || !key
@@ -89,8 +103,42 @@ fn inspect(value: &Value, depth: usize) -> Result<(), ApiError> {
     Ok(())
 }
 
+// Only declarative input operations that leave the grant and output paths intact.
+fn input_operation(kind: &str) -> bool {
+    matches!(
+        kind,
+        "set_field"
+            | "set_current"
+            | "set_transport_current"
+            | "set_spin_torque_enabled"
+            | "add_field_drive"
+            | "add_mask_field_drive"
+            | "update_mask_field_drive"
+            | "remove_field_drive"
+            | "table_autosave"
+            | "autosave"
+    )
+}
+
+fn compatible_entrypoint(stage: &Value, kind: &str, entry: &Value) -> bool {
+    entry == kind
+        || entry == &format!("flat_{kind}")
+        || (input_operation(kind) && entry == &format!("study_pipeline_{kind}"))
+        || (kind == "nonlinear_dispersion"
+            && matches!(
+                (stage["regime"].as_str(), entry.as_str()),
+                (
+                    Some("driven_frc"),
+                    Some("flat_nonlinear_frequency_response")
+                ) | (
+                    Some("auto_oscillator"),
+                    Some("flat_nonlinear_auto_oscillator")
+                )
+            ))
+}
+
 fn scrub_stage(stage: &mut Value, id: &str, kind: &str, intent: &Value) -> Result<(), ApiError> {
-    if !matches!(kind, "run" | "relax")
+    if (!input_operation(kind) && find_catalog_stage(kind).is_none())
         || !safe_id(id)
         || stage.get("enabled").is_some_and(|v| v != true)
         || stage.get("children").is_some()
@@ -98,10 +146,15 @@ fn scrub_stage(stage: &mut Value, id: &str, kind: &str, intent: &Value) -> Resul
         || stage.get("stage_id").is_some_and(|v| v != id)
         || stage
             .get("entrypoint_kind")
-            .is_some_and(|v| v != kind && v != &format!("flat_{kind}"))
-        || ["stages", "study_pipeline", "shared_domain_mesh_source"]
-            .iter()
-            .any(|k| stage.get(*k).is_some_and(|v| !v.is_null()))
+            .is_some_and(|v| !compatible_entrypoint(stage, kind, v))
+        || [
+            "stages",
+            "study_pipeline",
+            "shared_domain_mesh_source",
+            "fem_domain_mesh",
+        ]
+        .iter()
+        .any(|k| stage.get(*k).is_some_and(|v| !v.is_null()))
     {
         return Err(linear());
     }
@@ -128,6 +181,45 @@ fn scrub_stage(stage: &mut Value, id: &str, kind: &str, intent: &Value) -> Resul
     Ok(())
 }
 
+// Group nodes only organize the editor. Send their enabled children in execution
+// order so disabled operations never become active after a renderer round trip.
+fn flatten(nodes: Vec<Value>, out: &mut Vec<Value>, depth: usize) -> Result<(), ApiError> {
+    if depth >= 48 {
+        return Err(linear());
+    }
+    for mut node in nodes {
+        if node.get("enabled") == Some(&Value::Bool(false)) {
+            continue;
+        }
+        match node["node_kind"].as_str() {
+            Some("group") => {
+                if let Some(children) = node.get_mut("children") {
+                    flatten(
+                        std::mem::take(children.as_array_mut().ok_or_else(linear)?),
+                        out,
+                        depth + 1,
+                    )?;
+                }
+            }
+            Some("primitive" | "stage") => out.push(node),
+            _ => return Err(linear()),
+        }
+    }
+    Ok(())
+}
+
+fn compute_nodes(nodes: &[(String, String)]) -> Vec<(String, String)> {
+    nodes
+        .iter()
+        .filter(|(_, kind)| !input_operation(kind))
+        .cloned()
+        .collect()
+}
+
+fn distinct(nodes: &[(String, String)]) -> bool {
+    nodes.iter().map(|(id, _)| id).collect::<HashSet<_>>().len() == nodes.len()
+}
+
 impl Segment {
     pub(in super::super) fn new(mut scene: Value, first: &str) -> Result<Self, ApiError> {
         let study = &mut scene["study"];
@@ -139,7 +231,6 @@ impl Segment {
             || !matches!(execution["method"].as_str(), Some("fdm" | "fem"))
             || !matches!(execution["precision"].as_str(), Some("single" | "double"))
             || study.get("requested_mode").is_some_and(|v| v != "strict")
-            || !study["shared_domain_mesh_source"].is_null()
         {
             return Err(invalid(
                 "Use strict execution with an explicit method and precision on the shared runner.",
@@ -147,63 +238,77 @@ impl Segment {
         }
         let mut pipeline = Vec::new();
         if !study["study_pipeline"].is_null() {
-            if study["study_pipeline"]["version"] != "study_pipeline.v1" {
+            if !matches!(
+                study["study_pipeline"]["version"].as_str(),
+                Some("study_pipeline.v1" | "study_pipeline.v2" | "study_pipeline.v3")
+            ) {
                 return Err(linear());
             }
-            for node in study["study_pipeline"]["nodes"]
+            let nodes = study["study_pipeline"]["nodes"]
                 .as_array_mut()
-                .ok_or_else(linear)?
-            {
-                if !matches!(node["node_kind"].as_str(), Some("primitive" | "stage")) {
-                    return Err(linear());
-                }
+                .ok_or_else(linear)?;
+            flatten(std::mem::take(nodes), nodes, 0)?;
+            for node in nodes {
                 let id = node["id"].as_str().ok_or_else(linear)?.to_owned();
-                let kind = node["stage_kind"].as_str().ok_or_else(linear)?.to_owned();
+                let kind = normalize_stage_kind(node["stage_kind"].as_str().ok_or_else(linear)?);
+                node["stage_kind"] = json!(kind);
                 scrub_stage(node, &id, &kind, &execution)?;
-                if let Some(payload) = node.get_mut("payload") {
-                    scrub_stage(payload, &id, &kind, &execution)?;
+                if node.get("payload").is_none() {
+                    node["payload"] = json!({});
                 }
+                scrub_stage(&mut node["payload"], &id, &kind, &execution)?;
                 pipeline.push((id, kind));
             }
-            if pipeline.is_empty() {
+            if pipeline.is_empty() || !distinct(&pipeline) {
                 return Err(linear());
             }
         }
+        let compute = compute_nodes(&pipeline);
         let mut flat = Vec::new();
         if let Some(stages) = study.get_mut("stages") {
-            for (i, stage) in stages
-                .as_array_mut()
-                .ok_or_else(linear)?
-                .iter_mut()
-                .enumerate()
-            {
-                let default = first
-                    .strip_prefix("scene-stage-")
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .and_then(|base| base.checked_add(i))
-                    .unwrap_or(i);
+            let stages = stages.as_array_mut().ok_or_else(linear)?;
+            let mut active = Vec::new();
+            for (i, mut stage) in std::mem::take(stages).into_iter().enumerate() {
+                if stage.get("enabled") == Some(&Value::Bool(false)) {
+                    continue;
+                }
+                let kind = normalize_stage_kind(stage["kind"].as_str().ok_or_else(linear)?);
+                stage["kind"] = json!(kind);
                 let id = stage["stage_id"]
                     .as_str()
                     .map(str::to_owned)
-                    .or_else(|| pipeline.get(i).map(|p| p.0.clone()))
-                    .unwrap_or_else(|| format!("scene-stage-{default}"));
-                let kind = stage["kind"].as_str().ok_or_else(linear)?.to_owned();
-                scrub_stage(stage, &id, &kind, &execution)?;
+                    .or_else(|| {
+                        pipeline
+                            .get(flat.len())
+                            .filter(|p| p.1 == kind)
+                            .map(|p| p.0.clone())
+                    })
+                    .or_else(|| {
+                        compute
+                            .get(flat.len())
+                            .filter(|p| p.1 == kind)
+                            .map(|p| p.0.clone())
+                    })
+                    .unwrap_or_else(|| format!("scene-stage-{i}"));
+                scrub_stage(&mut stage, &id, &kind, &execution)?;
                 stage["stage_id"] = json!(id);
                 flat.push((id, kind));
+                active.push(stage);
             }
+            *stages = active;
         }
-        if !pipeline.is_empty() && !flat.is_empty() && pipeline != flat {
+        if !distinct(&flat)
+            || (!pipeline.is_empty() && !flat.is_empty() && flat != pipeline && flat != compute)
+        {
             return Err(linear());
         }
-        let stage_ids: Vec<_> = if pipeline.is_empty() { flat } else { pipeline }
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        if stage_ids.first().map(String::as_str) != Some(first)
-            || stage_ids.len() > 128
-            || stage_ids.iter().collect::<HashSet<_>>().len() != stage_ids.len()
-        {
+        let ordered = if pipeline.is_empty() {
+            compute_nodes(&flat)
+        } else {
+            compute
+        };
+        let stage_ids: Vec<_> = ordered.into_iter().map(|(id, _)| id).collect();
+        if stage_ids.first().map(String::as_str) != Some(first) || stage_ids.len() > 128 {
             return Err(linear());
         }
         inspect(&scene, 0)?;
@@ -216,11 +321,15 @@ impl Segment {
             scene,
             stage_ids,
             execution,
+            meshes: Vec::new(),
         })
     }
 
     pub(in super::super) fn digest(&self) -> String {
-        sha256_hex(self.scene.to_string().as_bytes())
+        if self.meshes.is_empty() {
+            return sha256_hex(self.scene.to_string().as_bytes());
+        }
+        sha256_hex(json!([self.scene, self.meshes]).to_string().as_bytes())
     }
 
     pub(super) fn resolved_device(&self, binding: &Binding) -> Result<String, ApiError> {
@@ -273,6 +382,43 @@ mod tests {
             "study":{"requested_backend":"fdm","requested_device":"auto","requested_precision":"double",
                 "stages":[{"kind":"relax","stage_id":"s","wait_for_solve":true,"output_storage":{"path":"/private"}}]}})
     }
+    #[test]
+    fn routes_the_compute_catalog_and_keeps_only_enabled_group_operations() {
+        let mut flat = scene();
+        flat["study"]["stages"] =
+            json!([{"kind":"set_field"}, {"kind":"run"}, {"kind":"eigenmodes"}]);
+        let ids = Segment::new(flat, "scene-stage-1").unwrap().stage_ids;
+        assert_eq!(ids, vec!["scene-stage-1", "scene-stage-2"]);
+        for entry in canonical_stage_catalog().compute_stages {
+            let mut input = scene();
+            input["study"]["stages"][0]["kind"] = json!(entry.stage_kind);
+            Segment::new(input, "s").unwrap();
+        }
+        let mut input = scene();
+        input["study"]["stages"] = json!([]);
+        input["study"]["study_pipeline"] = json!({"version":"study_pipeline.v3","nodes":[
+            {"node_kind":"primitive","id":"skip","stage_kind":"change_device","enabled":false},
+            {"node_kind":"group","id":"g","children":[
+                {"node_kind":"primitive","id":"field","stage_kind":"set_field"},
+                {"node_kind":"primitive","id":"modes","stage_kind":"eigenmodes",
+                    "payload":{"entrypoint_kind":"flat_eigenmodes","eigen_k_path":"G:0,0,0 X:1,0,0"}},
+                {"node_kind":"primitive","id":"drive","stage_kind":"nonlinear_dispersion",
+                    "payload":{"regime":"driven_frc","entrypoint_kind":"flat_nonlinear_frequency_response"}}
+            ]}
+        ]});
+        let segment = Segment::new(input.clone(), "modes").unwrap();
+        assert_eq!(segment.stage_ids, vec!["modes", "drive"]);
+        let nodes = &segment.scene["study"]["study_pipeline"]["nodes"];
+        assert_eq!(nodes.as_array().unwrap().len(), 3);
+        assert_eq!(nodes[0]["payload"], json!({}));
+        let mut bad = input.clone();
+        bad["study"]["study_pipeline"]["nodes"][1]["children"][1]["payload"]["eigen_k_path"] =
+            json!("/private");
+        assert!(Segment::new(bad, "modes").is_err());
+        input["study"]["study_pipeline"]["nodes"][0]["enabled"] = json!(true);
+        assert!(Segment::new(input, "modes").is_err());
+    }
+
     #[test]
     fn isolates_remote_input_and_checks_the_execution_profile() {
         let segment = Segment::new(scene(), "s").unwrap();

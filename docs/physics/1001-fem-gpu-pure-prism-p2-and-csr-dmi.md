@@ -232,10 +232,16 @@ positive Jacobian orientation.
   regional field drives, uniform or nodal-P1 uniaxial and cubic anisotropy, and
   interfacial, rotated interfacial, and bulk DMI across relaxation (`PGBB`, `NCG`,
   `LLG overdamped`) and explicit dynamics (`Heun`, `RK4`, `RK23`, `RK45`).
+- The topology gate recognizes `cpu`, `cuda`, and the exact Compose CUDA
+  configuration `ceed-cuda:/gpu/cuda/shared`. The latter retains CUDA
+  restrictions on adaptive thermal integration and consistent mass with
+  element-DG0 `Ms`. Other device strings remain unqualified.
 - Non-qualified extensions remain strictly fail-closed (`fallback=none`):
   Fredkin-Koehler FEM/BEM, periodic `pure_prism_p2`, Zhang-Li STT (which stays
-  the sole consumer of flat tetrahedral `gpu.mesh_geometry`), Oersted, thermal
-  Brown, magnetoelastic, and element-DG0 `Ms`.
+  the sole consumer of flat tetrahedral `gpu.mesh_geometry`), Oersted and
+  magnetoelastic. Brown thermal noise requires a certified split-body or
+  material-interface mesh, nonzero seed and enabled precession. CUDA supports
+  fixed-step thermal integration.
 - Legacy `dmi_kernels.{hpp,cu}` symbols remain intact solely for standalone `tet4`
   oracle unit tests (`relaxation_energy_derivative_contract.cpp`); all GPU
   runtime RK and relaxation paths execute unified CSR DMI.
@@ -327,8 +333,9 @@ study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", tolT
   `hex` combined with `transition="pure_prism"` raise explicit fail-closed
   validation errors before native execution.
 - **Unsupported combinations:** Fredkin-Koehler FEM/BEM, periodic `pure_prism_p2`,
-  Zhang-Li STT, Oersted, thermal Brown, magnetoelastic, element-DG0 `Ms`, or
-  `pure_prism` metadata attached to a `tet4` mesh fail closed with `fallback=none`
+  Zhang-Li STT, Oersted, magnetoelastic, unsupported thermal or element-DG0
+  combinations, or `pure_prism` metadata attached to a `tet4` mesh fail
+  closed with `fallback=none`
   and never silently fall back from GPU to CPU or from `pure_prism_p2` to `mixed_p1`.
 
 (discrete-realization)=
@@ -378,6 +385,9 @@ study.stages.add_relax(stage_id="relax", algorithm="projected_gradient_bb", tolT
 Full managed Docker DEV verification and RTX 4080 SUPER A/B benchmarks are
 archived in `docs/audits/2026-11-26-fem-prism-p2-gpu-ab.md`:
 
+- The source-level device gate regression covers the Compose CUDA spelling,
+  unsupported device strings, adaptive thermal rejection and DG0 consistent
+  mass rejection. Runtime qualification of this spelling is pending.
 - **Native C++/CUDA, Rust, Python, and static gates (Docker DEV, `c401f28b90`):**
   - Non-MFEM CI profile (`-DFULLMAG_USE_MFEM_STACK=OFF -DFULLMAG_ENABLE_CUDA=OFF`):
     **8/8 PASS** (`0.07 s`).
@@ -475,6 +485,7 @@ archived in `docs/audits/2026-11-26-fem-prism-p2-gpu-ab.md`:
 | RK final DMI energy (`rk-dmi-energy`) | `backends/fem/gpu/cuda/integrators/rk/rk_dmi_energy_reductions.cu` | `gpu_rk_reduce_final_dmi_energy_terms` | Final step CSR GPU DMI energy reduction via CUB |
 | Direct minimizer increment (`direct-energy-increment`) | `backends/fem/gpu/cuda/relaxation/direct_energy_increment.cpp` | `direct_difference` | Compensated double-double CSR DMI chord increment and roundoff scale for Armijo |
 | Native FEM topology gate (`fem-mesh-gate`) | `backends/fem/core/fem_mesh.cpp` | `validate_supported_physics_topology` | Admits `pure_prism_p2` and `mixed_p1` on CPU/CUDA with CSR DMI; keeps Zhang-Li/FEM-BEM fail-closed |
+| Native FEM topology contract (`fem-mesh-contract`) | `backends/fem/tests/fem_mesh_contract.cpp` | `main` → `native_physics_gate_accepts_bounded_cpu_pure_prism_p2_shared_domain` | Checks the explicit Compose CUDA spelling and the same fail-closed restrictions as native CUDA |
 | Rust IR certificate validator (`ir-pure-prism-certificate`) | `crates/fullmag-ir/src/mixed_certificate.rs` | `validate_pure_prism_topology_certificate_against_mesh` | Re-verifies `v3` fingerprint, `prism6` parts, planes, volumes, Jacobians, and conformity |
 | CSR DMI CUDA contract (`csr-dmi-contract-test`) | `backends/fem/tests/cuda_csr_dmi_prism_contract.cpp` | `make_multilayer_prism6_mesh` | Machine-precision GPU vs CPU parity across `tet4`, `prism6`, `mixed`, and periodic meshes |
 | Pure-prism P2 GPU E2E contract (`pure-prism-gpu-contract-test`) | `backends/fem/tests/fem_pure_prism_p2_gpu_contract.cpp` | `build_conforming_pure_prism_shared_domain` | End-to-end `pure_prism_p2` GPU RK4 & PGBB parity vs CPU under `CG+AMG` and `cuDSS` |

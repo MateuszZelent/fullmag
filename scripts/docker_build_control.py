@@ -211,6 +211,10 @@ class ControlOutcomeUnknown(BuildControlError):
     """The client observation ended without proving a daemon-side outcome."""
 
 
+class ControlHelperExited(BuildControlError):
+    """The lease helper ended without the acknowledgement it owed."""
+
+
 class DockerObservationBudgetExceeded(ControlOutcomeUnknown):
     """A Docker client observation did not finish within its bounded budget."""
 
@@ -844,15 +848,27 @@ class BuildControl:
                   f"mv -T -- \"$t\" '{path}'; sync '{parent}'")
         cache_record = (relative == "backend/group-storage.json"
                         or re.fullmatch(r"development/attempts/[0-9a-f]{32}/backend-cache\.json", relative) is not None)
-        operation = self._active_operation if cache_record else None
-        leased_cache = operation is not None and operation["receipt"].get("phase") == "development"
-        if leased_cache:
+        service_record = re.fullmatch(r"development/attempts/[0-9a-f]{32}/(compose|receipt)\.json", relative)
+        verification_log = re.fullmatch(r"verification/attempts/[0-9a-f]{32}/(stdout|stderr)\.log", relative)
+        operation = self._active_operation if cache_record or service_record or verification_log else None
+        if verification_log and operation is None:
+            raise ControlOutcomeUnknown("Verification logs require their original operation lease")
+        starting = service_record and operation is not None and operation["receipt"].get("state") == "starting-services"
+        phase = "verification" if verification_log else "development"
+        # Log publication is synchronous with the original lease. A separate docker run
+        # can outlive a disconnected client and write after a failure was recorded.
+        leased_write = verification_log is not None or (
+            operation is not None and operation["receipt"].get("phase") == "development" and (cache_record or starting)
+        )
+        if leased_write:
             identifier = self._assert_live_operation_helper(operation)
             token = operation["receipt"].get("attempt")
             if (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token)
-                    or operation.get("root") != "development/attempts/" + token
-                    or relative not in ("backend/group-storage.json", operation["root"] + "/backend-cache.json")):
-                raise ControlOutcomeUnknown("Development cache publication differs from its lease; resources retained")
+                    or operation["receipt"].get("phase") != phase
+                    or operation.get("root") != phase + "/attempts/" + token
+                    or ((starting or verification_log) and relative.rsplit("/", 1)[0] != operation["root"])
+                    or (cache_record and relative not in ("backend/group-storage.json", operation["root"] + "/backend-cache.json"))):
+                raise ControlOutcomeUnknown(f"{phase.capitalize()} publication differs from its lease; resources retained")
             attempt_path = self.path(operation["root"])
             active = shlex.quote(self.path("active"))
             terminal = shlex.quote(attempt_path + "/terminal.json")
@@ -864,10 +880,10 @@ class BuildControl:
         else:
             command = self.helper_args(script)
         result = bounded_capture(command, data=data, timeout=90)
-        if leased_cache:
+        if leased_write:
             self._assert_live_operation_helper(operation)
             if result.returncode:
-                raise ControlOutcomeUnknown("Development cache publication was not acknowledged; resources retained: "
+                raise ControlOutcomeUnknown(f"{phase.capitalize()} publication was not acknowledged; resources retained: "
                                             + result.stderr.decode("utf-8", "replace")[-1024:])
         if result.returncode:
             raise BuildControlError(result.stderr.decode("utf-8", "replace"))
@@ -906,7 +922,7 @@ class BuildControl:
         except queue.Empty as error:
             raise BuildControlError("Control helper outcome unknown; named resources retained") from error
         if not line:
-            raise BuildControlError("Control helper exited before acknowledging its durable lease")
+            raise ControlHelperExited("Control helper exited before acknowledging its durable lease")
         return line.decode("utf-8", "replace").strip()
 
     def operation_script(self, phase, token):
@@ -1002,7 +1018,20 @@ class BuildControl:
                            namespace_registry_sha256=self.namespace_registry_sha256)
         operation = {"receipt": receipt, "root": root, "logger": logger, "daemon_pending": False, "lease_ready": False}
         try:
-            first = self._line(logger)
+            try:
+                first = self._line(logger)
+            except ControlHelperExited as error:
+                # Recoveries authenticate a live helper by its exact command,
+                # so explain the refusal here instead of changing that script.
+                from docker_orphaned_lease import active_lease_error
+                try:
+                    logger.wait(timeout=30)  # The refused helper is not a remaining consumer.
+                except subprocess.TimeoutExpired:
+                    pass
+                conflict = active_lease_error(self)
+                if conflict is None:
+                    raise
+                raise conflict from error
             if first != "READY":
                 raise BuildControlError("Control helper admission failed: " + first)
             operation["lease_ready"] = True

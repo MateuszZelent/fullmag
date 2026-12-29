@@ -326,13 +326,47 @@ pub(crate) fn flatten_current_field_values(
             )));
         }
     }
-    reader.read_values()
+    let mut values = reader.read_values()?;
+    values.truncate(binary_display_count(raw, values.len())?);
+    Ok(values)
 }
+
+/// Validate the full coefficient count before displaying V samples. The
+/// payload, reference and digest always describe the complete V+E array.
+fn binary_display_count(raw: &serde_json::Value, total: usize) -> Result<usize, ApiError> {
+    let Some(layout) = raw.get("layout").filter(|l| l.get("p2_magnetization").is_some()) else {
+        return Ok(total);
+    };
+    let components = raw["n_comp"].as_u64().and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0 && total % n == 0)
+        .ok_or_else(|| ApiError::conflict("invalid P2 binary field shape"))?;
+    let (vertices, _) = crate::live_accepted_projection::display_trace(layout, total / components)?;
+    Ok(vertices * components)
+}
+
+#[test]
+fn p2_display_trace_uses_only_vertices_of_binary_fields() {
+    let mut raw = serde_json::json!({"n_comp": 3, "layout": {
+        "backend": "fem", "fe_order": 2, "geometry_node_count": 4, "n_nodes": 10,
+        "p2_magnetization": {"ordering": "vertices_then_mfem_edges", "basis": "bernstein",
+            "vertex_count": 4, "edge_count": 6}
+    }});
+    assert_eq!(binary_display_count(&raw, 30).unwrap(), 12);
+    assert!(binary_display_count(&raw, 12).is_err());
+    assert!(binary_display_count(&raw, 31).is_err());
+    raw["n_comp"] = serde_json::json!(1);
+    assert_eq!(binary_display_count(&raw, 10).unwrap(), 4);
+    raw["layout"]["p2_magnetization"]["ordering"] = serde_json::json!("unverified");
+    assert!(binary_display_count(&raw, 10).is_err());
+    raw["layout"] = serde_json::json!({"sampling":"tet4_vertex_trace"});
+    assert_eq!(binary_display_count(&raw, 4).unwrap(), 4);
+}
+
 
 pub(crate) fn json_field_value_count(raw: &serde_json::Value) -> usize {
     if raw.get("accepted_binary_field").is_some() {
         return crate::accepted_field_binary::binary_field_ref_from_metadata(raw)
-            .map(|reference| reference.value_count)
+            .and_then(|reference| binary_display_count(raw, reference.value_count).ok())
             .unwrap_or(0);
     }
     visit_json_field_values(raw, |_| {})
@@ -357,7 +391,7 @@ pub(crate) fn json_field_payload_signature(raw: &serde_json::Value) -> (usize, u
             return (0, 0);
         };
         let payload_hash = u64::from_str_radix(&reference.values_sha256[..16], 16).unwrap_or(0);
-        return (reference.value_count, payload_hash);
+        return (binary_display_count(raw, reference.value_count).unwrap_or(0), payload_hash);
     }
     let mut hash = 1469598103934665603_u64;
     let count = visit_json_field_values(raw, |value| hash = hash_field_value(hash, value));

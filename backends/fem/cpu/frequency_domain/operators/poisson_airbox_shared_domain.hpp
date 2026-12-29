@@ -293,9 +293,9 @@ FrequencyDomainStatus validate_modal_shared_domain_payload_contract(
     ModalSharedDomainValidationResult *out_validation,
     char error_message[256]) noexcept;
 
-/* Internal modal adapter over the canonical Context mesh admission contract.
- * It preserves the typed mesh order and derived periodic classes without
- * maintaining a second, weaker mesh validator in the frequency-domain path. */
+/* Shared canonical mesh import for solver-independent P2 DOF and gradient
+ * adapters. Linear descriptors keep their derived periodic classes. Modal
+ * solver admission is checked separately before dispatching its payload. */
 bool import_modal_shared_domain_mesh(
     const fullmag_fem_mesh_desc &mesh,
     fullmag::fem::FemMeshRuntimeState &out_mesh,

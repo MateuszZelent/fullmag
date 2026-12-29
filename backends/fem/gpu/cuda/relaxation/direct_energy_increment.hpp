@@ -66,8 +66,10 @@ static constexpr size_t kGpuPgbbCurrentProjectedGradientNormSlot =
     kGpuPgbbCurrentGradientNormSlot + 1u;
 static constexpr size_t kGpuPgbbCurrentFiniteFlagsSlot =
     kGpuPgbbCurrentProjectedGradientNormSlot + 1u;
-static constexpr size_t kGpuPgbbCurrentPackedScalarCount =
+static constexpr size_t kGpuPgbbCurrentSpeedSqSlot =
     kGpuPgbbCurrentFiniteFlagsSlot + 3u;
+static constexpr size_t kGpuPgbbCurrentPackedScalarCount =
+    kGpuPgbbCurrentSpeedSqSlot + 2u;
 static_assert(
     kGpuPgbbCurrentPackedScalarCount <= FEM_GPU_SCALAR_RESULT_SLOTS,
     "GPU PG-BB packed current metrics must fit in the shared scalar result buffer");
@@ -76,6 +78,8 @@ struct GpuPgbbCurrentMetrics {
     GpuDirectEnergySnapshot energy_snapshot{};
     double gradient_norm_sq = 0.0;
     double projected_gradient_norm_sq = 0.0;
+    double max_speed_sq = 0.0;
+    double max_inward = 0.0;
     bool energy_snapshot_finite = false;
     bool gradient_norm_finite = false;
     bool projected_gradient_norm_finite = false;
@@ -121,9 +125,11 @@ bool gpu_direct_energy_snapshot(
     GpuDirectEnergySnapshot &snapshot,
     std::string &reason);
 
+bool gpu_check_variational_relaxation(const Context &ctx, const char *method, std::string &error);
+
 bool gpu_unpack_direct_energy_snapshot(
     const Context &ctx,
-    const double *energy_terms,
+    const std::array<double, FEM_GPU_SCALAR_RESULT_SLOTS> &energy_terms,
     GpuDirectEnergySnapshot &snapshot,
     std::string &reason);
 

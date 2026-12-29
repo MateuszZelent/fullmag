@@ -292,11 +292,10 @@ fn step_is_ready(
     }
     let authored_state_ready =
         crate::study::validate_accepted_authored_initial_state(accepted, study_step)?;
-    // Retry the short writer transaction, not the expensive immutable Study
-    // load. Re-read task ownership under that writer after every wait so a
-    // concurrent cancellation or claim cannot leave a stale ready frontier.
-    retry_store_writer_busy(|| {
-        let _writer = store.write_transaction()?;
+    // Retry only the observation. Recheck the accepted identity, catalog and
+    // dependency attempts under the same fence after every wait.
+    let observe = |read: Option<&fullmag_session::ReadTransaction>| {
+        crate::study::require_current_accepted_study_intent(store, accepted)?;
         let task_id = fullmag_session::task_id_for_study_step(run_id.as_str(), &study_step.step_id)?;
         let Some(catalog) = store.read_run_catalog(run_id.as_str())? else {
             return Ok(false);
@@ -324,7 +323,7 @@ fn step_is_ready(
             return Ok(false);
         }
         let dependencies_ready =
-            crate::study_completion::dependencies_ready_locked(store, accepted, study_step)?;
+            crate::study_completion::dependencies_ready_fenced(store, accepted, study_step, read)?;
         Ok(dependencies_ready
             && inputs_are_automatically_resolvable(
                 store,
@@ -333,7 +332,8 @@ fn step_is_ready(
                 &catalog,
                 authored_state_ready,
             )?)
-    })
+    };
+    retry_store_writer_busy(|| store.with_read_transaction(&observe))
 }
 
 fn task_has_scheduler_eligible_catalog_state(
@@ -2613,6 +2613,38 @@ mod accepted_start_tests {
             ).unwrap(), prepared);
             assert!(!fixture.store.accepted_run_start_permitted(fixture.run_id.as_str()).unwrap());
             assert_eq!(before, fixture.store.read_run_catalog(fixture.run_id.as_str()).unwrap());
+        }
+    }
+
+    #[test]
+    fn readiness_shares_readers_and_reuses_the_callers_writer_without_heartbeats() {
+        for prepared in [false, true] {
+            let fixture = fixture(prepared);
+            let store = &fixture.store;
+            let accepted = crate::load_accepted_study_snapshot(
+                store, &fixture.run_id, &fixture.project_id,
+            ).unwrap();
+            let owner = store.root().join("WRITER.owner.json");
+            let check = || {
+                let before = std::fs::read(&owner).unwrap();
+                assert!(super::accepted_run_step_is_preparation_frontier_from_snapshot(
+                    store, &fixture.run_id, "step:run", &accepted,
+                ).unwrap());
+                assert_eq!(super::accepted_run_step_is_scheduler_ready_from_snapshot(
+                    store, &fixture.run_id, "step:run", &accepted,
+                ).unwrap(), prepared);
+                assert_eq!(std::fs::read(&owner).unwrap(), before);
+            };
+            check();
+            let peer = SessionStore::open_existing(store.root()).unwrap();
+            let shared = peer.read_transaction().unwrap();
+            check();
+            drop(shared);
+            let writer = store.write_transaction().unwrap();
+            check();
+            assert!(peer.write_transaction().is_err(), "the caller still owns EX");
+            drop(writer);
+            assert!(peer.write_transaction().is_ok());
         }
     }
 

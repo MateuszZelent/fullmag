@@ -33,6 +33,90 @@
   ],
   "sources": [
     {
+      "id": "test-paused-fdm-cuda-adaptive",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fdm_cuda_adaptive_resume_preserves_next_dt_and_error",
+      "responsibility": "Preserve the accepted adaptive CUDA timestep after pause.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-paused-fdm-cuda-thermal",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fdm_cuda_thermal_resume_preserves_stream",
+      "responsibility": "Preserve the CUDA thermal stream across a pause.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-paused-fem-adaptive",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fem_adaptive_resume_preserves_next_dt_and_error",
+      "responsibility": "Check that both native FEM engines resume the accepted proposal.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-brown-statistics-cpu",
+      "path": "backends/fem/tests/thermal_brown_contract_statistics.cpp",
+      "symbol": "main",
+      "responsibility": "Check the actual FEM CPU Brown-field sampler.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "multilayer-step-offset",
+      "path": "crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs",
+      "symbol": "MultilayerThermalStepGuard",
+      "responsibility": "Use the accepted interval offset in every thermal layer on CPU.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "test-paused-fem-thermal-resume",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fem_thermal_resume_preserves_stream",
+      "responsibility": "Compares retained native FEM CPU and GPU thermal streams across a pause with continuous execution.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fdm-brown-statistics",
+      "path": "backends/fdm/tests/thermal_brown_contract_statistics.cpp",
+      "symbol": "main",
+      "responsibility": "Checks finite sample statistics of realized FDM Brown fields.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-fem-brown-statistics",
+      "path": "backends/fem/tests/thermal_brown_contract_statistics.cpp",
+      "symbol": "main",
+      "responsibility": "Checks finite sample statistics of realized native FEM Brown fields on CPU and GPU.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-rust-brown-statistics",
+      "path": "crates/fullmag-engine/tests/thermal_brown_statistics.rs",
+      "symbol": "thermal_brown_fdt_and_correlations",
+      "responsibility": "Checks FDM CPU Brown field scaling and sample correlations.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "runner-interactive-pause-continuation",
+      "path": "crates/fullmag-runner/src/interactive/runtime.rs",
+      "symbol": "resume_paused_stage",
+      "responsibility": "Explicitly arms continuation of the retained solver after a UI pause; a new stage uses its initial timestep.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "test-paused-fdm-adaptive-resume",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fdm_adaptive_resume_preserves_next_dt_and_error",
+      "responsibility": "Compares adaptive FDM execution across an in-process pause with continuous execution.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-paused-fdm-thermal-resume",
+      "path": "crates/fullmag-runner/src/interactive_runtime.rs",
+      "symbol": "paused_fdm_thermal_resume_preserves_stream",
+      "responsibility": "Checks that a retained thermal stream continues across a pause without consuming an extra interval.",
+      "evidence_status": "contract_test"
+    },
+    {
       "id": "py-thermal-noise",
       "path": "packages/fullmag-py/src/fullmag/model/energy.py",
       "symbol": "class ThermalNoise",
@@ -183,7 +267,7 @@
       "id": "fem-cpu-thermal-sampler",
       "path": "backends/fem/cpu/mfem/interactions/thermal_brown_sampler.cpp",
       "symbol": "refresh_thermal_brown_field",
-      "responsibility": "FEM CPU mt19937_64 nodal/DG0 sampler with accepted-interval raw-draw reuse.",
+      "responsibility": "FEM CPU mt19937_64 ordered seed/interval v2, cached nodal moments and accepted-interval raw-draw reuse.",
       "evidence_status": "source_implemented"
     },
     {
@@ -205,6 +289,13 @@
       "path": "backends/fem/gpu/cuda/integrators/rk/rk_thermal_field.cu",
       "symbol": "gpu_rk_compute_thermal_field_contribution",
       "responsibility": "FEM GPU RK device-resident thermal cache, validation, and kernel dispatch.",
+      "evidence_status": "contract_test"
+    },
+    {
+      "id": "test-m33b-multilayer-continuation",
+      "path": "crates/fullmag-runner/tests/mtj_m3_3b_multilayer_fdm_thermal.rs",
+      "symbol": "m3_3b_multilayer_thermal_preserves_stream_between_runs",
+      "responsibility": "Check FDM CPU and CUDA variable-thickness MTJ interval continuity across materialized Run stages.",
       "evidence_status": "contract_test"
     },
     {

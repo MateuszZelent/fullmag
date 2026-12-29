@@ -240,11 +240,12 @@ __global__ void iec_field_csr_gather_kernel(
 
         const uint32_t u0 = m0[pair], u1 = m1[pair], u2 = m2[pair];
         const uint32_t v0 = p0[pair], v1 = p1[pair], v2 = p2[pair];
-        const double j1 = j1_arr[pair];
-        const double j2 = j2_arr[pair];
         const double area = area_arr[pair];
 
         for (int q = 0; q < 6; ++q) {
+            const size_t coefficient_index = static_cast<size_t>(pair) * 6u + static_cast<size_t>(q);
+            const double j1 = j1_arr[coefficient_index];
+            const double j2 = j2_arr[coefficient_index];
             double l0 = 0.0, l1 = 0.0, l2 = 0.0, wt = 0.0;
             dunavant6_bary(q, l0, l1, l2, wt);
             const double wq = area * wt;
@@ -303,10 +304,11 @@ __global__ void iec_energy_blocks_kernel(
     if (pair < pair_count) {
         const uint32_t u0 = m0[pair], u1 = m1[pair], u2 = m2[pair];
         const uint32_t v0 = p0[pair], v1 = p1[pair], v2 = p2[pair];
-        const double j1 = j1_arr[pair];
-        const double j2 = j2_arr[pair];
         const double area = area_arr[pair];
         for (int q = 0; q < 6; ++q) {
+            const size_t coefficient_index = static_cast<size_t>(pair) * 6u + static_cast<size_t>(q);
+            const double j1 = j1_arr[coefficient_index];
+            const double j2 = j2_arr[coefficient_index];
             double l0 = 0.0, l1 = 0.0, l2 = 0.0, wt = 0.0;
             dunavant6_bary(q, l0, l1, l2, wt);
             const double wq = area * wt;
@@ -356,11 +358,12 @@ __global__ void iec_direct_diff_blocks_kernel(
     if (pair < pair_count) {
         const uint32_t u0 = m0[pair], u1 = m1[pair], u2 = m2[pair];
         const uint32_t v0 = p0[pair], v1 = p1[pair], v2 = p2[pair];
-        const double j1 = j1_arr[pair];
-        const double j2 = j2_arr[pair];
         const double area = area_arr[pair];
 
         for (int q = 0; q < 6; ++q) {
+            const size_t coefficient_index = static_cast<size_t>(pair) * 6u + static_cast<size_t>(q);
+            const double j1 = j1_arr[coefficient_index];
+            const double j2 = j2_arr[coefficient_index];
             double l0 = 0.0, l1 = 0.0, l2 = 0.0, wt = 0.0;
             dunavant6_bary(q, l0, l1, l2, wt);
             const double wq = area * wt;
@@ -457,6 +460,7 @@ __global__ void finalize_mtj_variational_energy_kernel(
     bool iec_enabled,
     bool eb_enabled,
     bool ipma_variational_enabled,
+    double *__restrict__ scalar_result_iec_slot,
     double *__restrict__ scalar_result_mtj_slot)
 {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -465,6 +469,9 @@ __global__ void finalize_mtj_variational_energy_kernel(
         const double e_ipma_var = ipma_variational_enabled ? mtj_scalars[2] : 0.0;
         const double e_var = e_iec + e_eb + e_ipma_var;
         mtj_scalars[3] = e_var;
+        if (scalar_result_iec_slot != nullptr) {
+            *scalar_result_iec_slot = e_iec;
+        }
         if (scalar_result_mtj_slot != nullptr) {
             *scalar_result_mtj_slot = e_var;
         }
@@ -838,6 +845,12 @@ bool gpu_mtj_upload_interfaces(Context &ctx, std::string &error)
     const size_t node_blocks = std::max<size_t>(1u, (n_nodes + kBlockSize - 1u) / kBlockSize);
     const size_t iec_count =
         ctx.interlayer_exchange.enabled ? ctx.interlayer_exchange.facet_pairs.size() : 0u;
+    // CSR offsets count six node entries per pair and kernels use signed pair indices.
+    if (iec_count > static_cast<size_t>(std::numeric_limits<uint32_t>::max() / 6u) ||
+        iec_count > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        error = "GPU MTJ IEC pair count exceeds CUDA CSR index range";
+        return false;
+    }
     const size_t eb_count =
         ctx.exchange_bias.enabled ? ctx.exchange_bias.facets.size() : 0u;
     const size_t ipma_count =
@@ -868,7 +881,7 @@ bool gpu_mtj_upload_interfaces(Context &ctx, std::string &error)
         res->iec_pair_count = static_cast<int>(iec_count);
         std::vector<uint32_t> m0(iec_count), m1(iec_count), m2(iec_count);
         std::vector<uint32_t> p0(iec_count), p1(iec_count), p2(iec_count);
-        std::vector<double> j1(iec_count), j2(iec_count), area(iec_count);
+        std::vector<double> j1(iec_count * 6u), j2(iec_count * 6u), area(iec_count);
         std::vector<uint32_t> offsets(n_nodes + 1u, 0u);
         for (size_t idx = 0; idx < iec_count; ++idx) {
             const auto &pair = ctx.interlayer_exchange.facet_pairs[idx];
@@ -878,8 +891,10 @@ bool gpu_mtj_upload_interfaces(Context &ctx, std::string &error)
             p0[idx] = pair.plus_nodes[0];
             p1[idx] = pair.plus_nodes[1];
             p2[idx] = pair.plus_nodes[2];
-            j1[idx] = pair.j1_j_per_m2;
-            j2[idx] = pair.j2_j_per_m2;
+            for (size_t q = 0; q < 6u; ++q) {
+                j1[idx * 6u + q] = pair.j1_j_per_m2[q];
+                j2[idx * 6u + q] = pair.j2_j_per_m2[q];
+            }
             area[idx] = pair.area_m2;
             for (size_t c = 0; c < 3u; ++c) {
                 offsets[static_cast<size_t>(pair.minus_nodes[c]) + 1u] += 1u;
@@ -1248,6 +1263,7 @@ bool gpu_mtj_reduce_energies(
         ctx.interlayer_exchange.enabled,
         ctx.exchange_bias.enabled,
         ctx.interfacial_anisotropy.enabled && !ctx.interfacial_anisotropy.m_dependent_nonvariational,
+        gpu.reductions.scalar_result != nullptr ? gpu.reductions.scalar_result + kGpuMtjIecEnergySlot : nullptr,
         slot31);
     return cuda_ok(cudaPeekAtLastError(), "launch GPU MTJ finalize variational energy kernel", reason);
 }
@@ -1479,6 +1495,7 @@ bool gpu_mtj_copy_transaction_scalars(
             ctx.exchange_bias.enabled,
             ctx.interfacial_anisotropy.enabled &&
                 !ctx.interfacial_anisotropy.m_dependent_nonvariational,
+            ctx.gpu_state.device.reductions.scalar_result + kGpuMtjIecEnergySlot,
             slot31);
         if (!cuda_ok(
                 cudaPeekAtLastError(),

@@ -48,7 +48,7 @@
     <script defer src="main.js"></script>
   </head>
   <body id="top">
-    <div id="fm-intro" data-act="build" role="region" aria-labelledby="fm-intro-title">
+    <div id="fm-intro" data-act="build" role="region" aria-label="FullMag intro animation">
       <div class="fm-intro__curtain" aria-hidden="true"></div>
       <div class="fm-intro__bar">
         <div class="fm-intro__brand">
@@ -56,10 +56,10 @@
           <span>FullMag</span>
         </div>
         <button type="button" class="fm-intro__skip fm-intro__play-full" id="fm-intro-play-full" hidden>
-          Play animation
+          Play full animation
         </button>
         <button type="button" class="fm-intro__skip" id="fm-intro-skip">
-          Skip intro
+          Close intro
           <svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24">
             <path d="M4 12h16m-7-7 7 7-7 7" />
           </svg>
@@ -87,15 +87,6 @@
           </g>
           <path d="M311 180h18M320 171v18M90 173v14m460-14v14M313 83h14m-14 194h14" stroke-width="1.5" />
         </svg>
-        <div class="fm-intro__hud" aria-hidden="true">
-          <span>
-            <svg class="icon" viewBox="0 0 24 24">
-              <path d="m12 2 10 5-10 5L2 7l10-5Zm0 10 10-5m-10 5L2 7m10 5v10m10-10-10 5-10-5" />
-            </svg>
-            FDM | FEM · Mirrored vortex
-          </span>
-          <span id="fm-intro-phase">Reference frame</span>
-        </div>
         <div class="fm-intro__controls" role="group" aria-label="Intro model controls">
           <button
             type="button"
@@ -136,45 +127,18 @@
           </button>
         </div>
       </div>
-      <div class="fm-intro__copy" role="status" aria-live="polite">
-        <p class="fm-intro__title" id="fm-intro-title">Finite differences or finite elements</p>
-        <p class="fm-intro__detail" id="fm-intro-detail">
-          Discretize the same device on a Cartesian FDM grid or a conforming FEM mesh.
-        </p>
+      <div class="fm-intro__copy fm-intro__method-labels" aria-label="Schematic discretizations">
+        <span>FDM · Cartesian grid</span>
+        <span>FEM · Conforming mesh</span>
       </div>
       <div class="fm-intro__milestones">
         <div class="fm-intro__meter" id="fm-intro-meter" data-percent="0">
           <progress id="fm-intro-progress" max="100" value="0" aria-label="Intro progress"></progress>
         </div>
-        <ol class="fm-intro__steps" aria-label="FullMag highlights">
-          <li data-intro-step="active" aria-current="step"><span aria-hidden="true">1</span>FDM or FEM</li>
-          <li data-intro-step="pending"><span aria-hidden="true">2</span>One environment</li>
-          <li data-intro-step="pending"><span aria-hidden="true">3</span>GPU &amp; MPI</li>
-          <li data-intro-step="pending"><span aria-hidden="true">4</span>Compare solvers</li>
-        </ol>
       </div>
       <div class="fm-intro__premiere" id="fm-intro-premiere" aria-hidden="true">
-        <div class="fm-intro__premiere-logo">
-          <img src="assets/logo-mark.svg" width="164" height="164" alt="" />
-        </div>
-        <p class="fm-intro__premiere-eyebrow">We are pleased to introduce</p>
-        <p class="fm-intro__premiere-brand" id="fm-intro-premiere-brand">FullMag</p>
-        <p class="fm-intro__premiere-tagline">
-          Finite-Difference &amp; Finite-Element GPU Micromagnetics
-        </p>
-        <div class="fm-intro__credits">
-          <span class="fm-intro__credits-rule" aria-hidden="true"></span>
-          <p class="fm-intro__credits-kicker">Developed by</p>
-          <ul class="fm-intro__authors" aria-label="FullMag authors">
-            <li>Mateusz Zelent</li>
-            <li>Mateusz Gołębiewski</li>
-            <li>Uladzislau Makartsou</li>
-            <li>Philipp Pirro</li>
-          </ul>
-          <ul class="fm-intro__affiliations" aria-label="Research institutions">
-            <li>RPTU Kaiserslautern-Landau · Landesforschungszentrum OPTIMAS</li>
-            <li>Adam Mickiewicz University, Poznań · Faculty of Physics and Astronomy</li>
-          </ul>
+        <div class="fm-intro__premiere-logo" id="fm-intro-premiere-brand">
+          <img src="assets/logo-mark.svg" width="164" height="164" alt="FullMag" />
         </div>
       </div>
     </div>
@@ -183,34 +147,20 @@
       <section class="hero" aria-labelledby="hero-title">
         <div class="shell hero-grid">
           <div class="hero-copy">
-            <div class="eyebrow">
-              <svg class="icon wave" aria-hidden="true">
-                <use href="#icon-wave"></use>
-              </svg>
-              Open-source simulation software
-            </div>
             <h1 id="hero-title">
-              GPU-accelerated<br /><span>micromagnetics</span>
+              Open-source micromagnetics <span>with FDM and FEM</span>
             </h1>
             <p>
-              Model magnetic switching, spin waves and spintronic devices with
-              finite elements or finite differences. Build a simulation in
-              Control Room or script it in Python.
+              Simulate magnetization dynamics, spin waves and resonant modes in
+              Control Room or with the Python API.
             </p>
             <div class="actions">
-              <a class="button" href="#get-started"
-                >Get FullMag
-                <svg class="icon arrow" aria-hidden="true">
-                  <use href="#icon-arrow"></use></svg
-              ></a>
-              <a class="button secondary" href="#workspace" id="tour-launch"
-                ><svg class="icon play" aria-hidden="true">
-                  <use href="#icon-play"></use>
-                </svg>
-                Product tour</a
-              >
+              <a class="button" href="#get-started">Install FullMag</a>
+              <a class="button secondary" href="#validation">See the validation data</a>
             </div>
             <div class="hero-meta">
+              <button type="button" class="footer-intro-button" data-intro-replay hidden>Play intro</button>
+              <a href="#workspace" id="tour-launch">Product tour</a>
               <a href="@@DOCS_BASE@@/tutorials/index.html"
                 >Browse examples
                 <svg class="icon up" aria-hidden="true">
@@ -291,64 +241,27 @@
               <a
                 id="sample"
                 href="@@DOCS_BASE@@/tutorials/vortex-mtj-inl-vpw34.html"
-                >Vortex MTJ
+                >See a simulated vortex MTJ
                 <svg class="icon up" aria-hidden="true">
                   <use href="#icon-up"></use></svg
               ></a>
               <span id="field-mode">Gyrotropic mode</span>
               <span
                 title="Layer spacing and playback time are schematic. Hue shows direction in the plane. White and black indicate positive and negative out-of-plane magnetization."
-                >Analytical illustration</span
+                >Illustrative texture · not solver output</span
               >
             </figcaption>
           </figure>
         </div>
       </section>
-      <div class="rail">
-        <div class="shell">
-          <a href="#engines"
-            ><svg class="icon mesh" aria-hidden="true">
-              <use href="#icon-mesh"></use>
-            </svg>
-            <div>
-              <strong>Finite elements</strong><span>Conforming 3D meshes</span>
-            </div></a
-          >
-          <a href="#engines"
-            ><svg class="icon grid" aria-hidden="true">
-              <use href="#icon-grid"></use>
-            </svg>
-            <div>
-              <strong>Finite differences</strong
-              ><span>FFT-based demagnetization</span>
-            </div></a
-          >
-          <a href="#validation"
-            ><svg class="icon chip" aria-hidden="true">
-              <use href="#icon-chip"></use>
-            </svg>
-            <div>
-              <strong>CPU and GPU</strong><span>CUDA for both methods</span>
-            </div></a
-          >
-          <a href="#python"
-            ><svg class="icon code" aria-hidden="true">
-              <use href="#icon-code"></use>
-            </svg>
-            <div>
-              <strong>Python API</strong><span>Reproducible studies</span>
-            </div></a
-          >
-        </div>
-      </div>
       <section class="section shell workflow" id="workspace">
         <div class="intro">
           <div class="eyebrow">Control Room</div>
-          <h2>From geometry to resonance</h2>
+          <h2>FMR in a periodic Permalloy antidot lattice</h2>
           <p>
-            Follow a magnonic crystal through FullMag’s visual environment. This
-            study combines time-domain FEM on a GPU with an eigenmode
-            calculation on a CPU.
+            Compute the driven ferromagnetic resonance (FMR) spectrum with
+            time-domain FEM on a GPU, then inspect an eigenmode from a
+            separate CPU FEM calculation.
           </p>
           <a
             class="text-link"
@@ -365,7 +278,7 @@
             aria-pressed="true"
             data-step="0"
           >
-            <span>01</span> Mesh the device
+            <span>01</span> Build the unit cell
           </button>
           <button
             type="button"
@@ -373,7 +286,7 @@
             aria-pressed="false"
             data-step="1"
           >
-            <span>02</span> Measure the response
+            <span>02</span> Compute the driven spectrum
           </button>
           <button
             type="button"
@@ -381,7 +294,7 @@
             aria-pressed="false"
             data-step="2"
           >
-            <span>03</span> Identify the mode
+            <span>03</span> Inspect a Γ-point eigenmode
           </button>
         </div>
         <div class="frames">
@@ -390,7 +303,7 @@
               class="enlarge-view"
               disabled
               type="button"
-              aria-label="Enlarge view — Mesh the device"
+              aria-label="Enlarge view — Build the unit cell"
             >
               <img
                 width="1920"
@@ -403,9 +316,9 @@
               </svg>
             </button>
             <figcaption>
-              Place a 400 nm hole in a 20 nm Permalloy film. Fit tetrahedra to
-              the circular edge and include the surrounding air to solve for the
-              magnetic potential.
+              Mesh a 1 × 1 µm cell of a 20 nm Permalloy film with a 400 nm diameter
+              hole. Repeat the cell in both in-plane directions and include air
+              above and below it for the magnetostatic solve.
             </figcaption>
           </figure>
           <figure id="view-spectrum" hidden>
@@ -413,7 +326,7 @@
               class="enlarge-view"
               disabled
               type="button"
-              aria-label="Enlarge view — Measure the response"
+              aria-label="Enlarge view — Compute the driven spectrum"
             >
               <img
                 width="1920"
@@ -426,9 +339,9 @@
               </svg>
             </button>
             <figcaption>
-              Relax the magnetization in a 100 mT field, then apply a short
-              broadband pulse. Fourier transform the response to find the
-              resonances excited by this field.
+              Relax in a 100 mT bias field, apply a broadband pulse and Fourier
+              transform the time-dependent response. The incoherent GPU FEM
+              spectrum has a peak at 8.83 GHz.
             </figcaption>
           </figure>
           <figure id="view-workspace" hidden>
@@ -436,7 +349,7 @@
               class="enlarge-view"
               disabled
               type="button"
-              aria-label="Enlarge view — Identify the mode"
+              aria-label="Enlarge view — Inspect a Γ-point eigenmode"
             >
               <img
                 width="1920"
@@ -449,10 +362,10 @@
               </svg>
             </button>
             <figcaption>
-              Compare the spectrum with the linear eigenmodes at zero wave
-              vector. At 100 mT, the 8.86 GHz mode extends across the film.
-              Other modes can be weak in the averaged signal because different
-              regions oscillate out of phase.
+              The CPU FEM calculation gives an extended mode at 8.86 GHz, at
+              zero wave vector (Γ). Compare spatial profiles as well as
+              frequencies: regions oscillating out of phase can cancel in
+              the spatially averaged signal.
             </figcaption>
           </figure>
         </div>
@@ -523,9 +436,8 @@
                   </svg>
                 </h3>
                 <p>
-                  Launch a pulse in a 2 µm waveguide. Transform the
-                  magnetization in space and time, then compare the dispersion
-                  branches with finite-width theory.
+                  Extract dispersion from a pulse in a 2 µm-long, 200 nm-wide
+                  Permalloy strip and compare it with a finite-width model.
                 </p>
               </a>
             </article>
@@ -545,9 +457,9 @@
                   </svg>
                 </h3>
                 <p>
-                  Linearize the Landau–Lifshitz–Gilbert equation about
-                  equilibrium. Inspect the frequency and spatial profile of each
-                  mode, including modes a uniform drive can miss.
+                  Linearize the Landau–Lifshitz–Gilbert equation about a relaxed
+                  state. Inspect eigenfrequencies and mode profiles, including
+                  modes that couple weakly to a uniform drive.
                 </p>
               </a>
             </article>
@@ -567,9 +479,9 @@
                   </svg>
                 </h3>
                 <p>
-                  Sweep the field in both directions and relax at each step.
-                  Compare the branches of the hysteresis loop and inspect the
-                  texture at reversal.
+                  Compute ascending and descending hysteresis branches and
+                  inspect the magnetization at reversal. Check the relaxation
+                  stop reason at each field.
                 </p>
               </a>
             </article>
@@ -584,9 +496,8 @@
                   </svg>
                 </h3>
                 <p>
-                  Build a 300 nm magnetic tunnel junction with a vortex in its
-                  free layer. Vary field, bias and radio-frequency drive to
-                  study the electrical response.
+                  Simulate the electrical response of a 300 nm magnetic tunnel
+                  junction with a vortex free layer under DC bias and RF drive.
                 </p></a
               >
             </article>
@@ -600,8 +511,8 @@
                   </svg>
                 </h3>
                 <p>
-                  Compare a clamped YIG film with a stress-free one. Resolve the
-                  gap where a spin wave couples to a transverse acoustic mode.
+                  Compute the avoided crossing of a spin wave and a transverse
+                  acoustic mode in YIG.
                 </p></a
               >
             </article>
@@ -614,9 +525,8 @@
                   </svg>
                 </h3>
                 <p>
-                  Track a periodic magnetization orbit under radio-frequency
-                  excitation and use Floquet multipliers to test its stability
-                  against small perturbations.
+                  Compute RF-driven periodic orbits and test their stability
+                  with Floquet multipliers on supported FEM configurations.
                 </p></a
               >
             </article>
@@ -626,11 +536,10 @@
       <section class="technology" id="engines">
         <div class="shell section">
           <div class="eyebrow">Numerical methods</div>
-          <h2>Two ways to resolve a boundary</h2>
+          <h2>When to use FDM or FEM</h2>
           <p>
-            Both solvers run on CPUs and support NVIDIA GPUs for selected
-            studies. In a perforated film, the choice of mesh changes how the
-            calculation resolves the field near each hole.
+            Choose a discretization that fits the geometry. Both methods have CPU
+            and NVIDIA CUDA backends; device support depends on the study.
           </p>
           <div class="methods">
             <article>
@@ -643,10 +552,9 @@
               />
               <h3>Finite differences <span>FDM</span></h3>
               <p>
-                Use a regular grid for films, multilayers and waveguides. The
-                GPU solver uses cuFFT to evaluate the demagnetizing field by
-                convolution. Refine the cell size to check how steps along a
-                curved edge affect the result.
+                Use a Cartesian grid for films, multilayers and waveguides. At
+                curved edges, check how the observable changes as you reduce
+                the cell size. A finer grid costs more memory and compute.
               </p>
               <a
                 class="text-link"
@@ -667,9 +575,8 @@
               <h3>Finite elements <span>FEM</span></h3>
               <p>
                 Fit tetrahedra to curved interfaces and refine the mesh locally.
-                For magnetostatics, the C++ backend uses MFEM to solve for the
-                scalar potential. GPU options include direct factorization with
-                cuDSS and iterative CG with AMG.
+                For magnetostatics, also check sensitivity to the air domain
+                and its boundary conditions.
               </p>
               <a
                 class="text-link"
@@ -703,26 +610,99 @@
           </div>
         </div>
       </section>
+      <section id="capabilities" class="shell section" aria-labelledby="capabilities-title">
+        <h2 id="capabilities-title">Micromagnetic research examples</h2>
+        <div class="evidence-cases">
+          <article class="evidence-case evidence-case--two-figures" id="antidot-case">
+            <div class="evidence-copy">
+              <p class="evidence-meta">Permalloy antidot lattice · 100 mT bias</p>
+              <h3>Which modes does a microwave pulse miss?</h3>
+              <p>Compare a broadband pulse on an FDM grid and a conforming FEM mesh with a direct FEM eigensolve at <i>k</i> = 0. The sample is a 1 µm × 1 µm × 20 nm periodic cell with a 400 nm hole.</p>
+              <p>The main extended resonance lies at <strong>8.827–8.887 GHz</strong> across the three workflows. The rim-mode assignments differ by up to 2.22 GHz on these discretizations. The eigensolve returns 28 modes, including modes with weak coupling to the drive.</p>
+              <div class="notes">
+                <a class="text-link" href="@@DOCS_BASE@@/tutorials/control-room-magnonic-crystal-fmr.html">Open model and interactive results</a>
+                <a class="text-link" href="assets/antidot-data.json" download>Download spectra and mode data</a>
+              </div>
+            </div>
+            <figure class="evidence-figure">
+              <a href="research-figures/antidot-spectrum.png">
+                <img src="research-figures/antidot-spectrum.png" width="1092" height="630" loading="lazy" alt="Normalized spectra of FDM and FEM pulse simulations. Distinct markers below show bright and dark FEM eigenmodes at zero wave vector.">
+              </a>
+              <figcaption>Each pulse spectrum is normalized separately. The lower panel marks the FEM eigenfrequencies and their coupling to the drive. Displayed range 2–14 GHz.</figcaption>
+            </figure>
+            <figure class="evidence-figure evidence-mode-figure">
+              <a href="research-figures/antidot-modes.png">
+                <img src="research-figures/antidot-modes.png" width="1008" height="504" loading="lazy" alt="FEM mode maps showing localized oscillation on two sides of the hole at 5.272 GHz and extended oscillation at 8.859 GHz.">
+              </a>
+              <figcaption>FEM eigenmodes projected onto the mid-plane. The colour scale shows the out-of-plane oscillation amplitude, normalized separately for each mode.</figcaption>
+            </figure>
+          </article>
+          <article class="evidence-case" id="yig-case">
+            <div class="evidence-copy">
+              <p class="evidence-meta">Bulk YIG · magnon–phonon coupling</p>
+              <h3>Resolve the gap at an acoustic crossing</h3>
+              <p>At the 5 GHz crossing in the YIG reference problem, the co-rotating shear mode hybridizes with the spin wave. The opposite circular polarization stays nearly acoustic.</p>
+              <p>The FDM and FEM spectral probes give a gap of <strong>112.6135 and 112.6177 MHz</strong>, respectively. The analytical gap is 112.6155 MHz. A separate 40 ns FDM GPU run gives 112.3327 MHz by FFT.</p>
+              <div class="notes">
+                <a class="text-link" href="@@DOCS_BASE@@/examples/magnetoelastic/coupled-magnon-polarons/index.html">Read the material parameters and checks</a>
+                <a class="text-link" href="https://github.com/MateuszZelent/fullmag/blob/0b8100bad3c8d57db2d380ed0e0ffd66cf8aa1a5/examples/validation/magnetoelastic_g5_yig_magnon_polaron_anticrossing.py">Open the verification script</a>
+              </div>
+            </div>
+            <figure class="evidence-figure">
+              <a href="research-figures/yig-gap.png">
+                <img src="research-figures/yig-gap.png" width="882" height="448" loading="lazy" alt="The gap from FDM CPU and GPU is 2.0 kHz below the analytical value. The gap from FEM CPU and GPU is 2.2 kHz above it.">
+              </a>
+              <figcaption>Gap error relative to the analytical solution for this bulk case. The four markers are from the spectral probes.</figcaption>
+            </figure>
+          </article>
+          <article class="evidence-case" id="fege-case">
+            <div class="evidence-copy">
+              <p class="evidence-meta">FeGe track · FDM CUDA · FP64</p>
+              <h3>Track a skyrmion after the current switches off</h3>
+              <p>Apply a 5 ns current pulse to a skyrmion in a 100 nm wide track and follow the core for another 10 ns. In the 5 nm pilot grid, the middle-layer core travels 36.30 nm along the electron flow during the pulse and reaches 68.23 nm at the last sample.</p>
+              <div class="notes">
+                <a class="text-link" href="@@DOCS_BASE@@/tutorials/skyrmion-fege.html">Download the model and inspect the trajectory</a>
+              </div>
+            </div>
+            <figure class="evidence-figure">
+              <a href="assets/fege-trajectory.png">
+                <img src="assets/fege-trajectory.png" width="1092" height="679" loading="lazy" alt="FullMag Analyze Studio plot of the simulated skyrmion core turning as the current pulse ends.">
+              </a>
+              <figcaption>Core trajectory from the published simulation pilot. The linked study gives the separate comparison with experiment.</figcaption>
+            </figure>
+          </article>
+        </div>
+        <nav class="evidence-index" aria-label="More research models">
+          <a href="https://github.com/MateuszZelent/fullmag/blob/0b8100bad3c8d57db2d380ed0e0ffd66cf8aa1a5/examples/validation/fdm_bloch_slab_eigen.py">FDM Bloch slab eigensolve</a>
+          <a href="https://github.com/MateuszZelent/fullmag/blob/0b8100bad3c8d57db2d380ed0e0ffd66cf8aa1a5/examples/validation/bdmm_stripes.py">BDMM stripe dispersion</a>
+          <a href="@@DOCS_BASE@@/numerical-methods/eigensolvers/floquet-stability.html">Nonlinear orbit stability</a>
+          <a href="@@DOCS_BASE@@/physics/curvilinear-geometries.html">Curved films and shells</a>
+          <a href="@@DOCS_BASE@@/architecture/planner-and-capabilities.html">Solver and device support</a>
+        </nav>
+      </section>
       <section id="validation" class="shell section validation">
         <div>
           <div class="eyebrow">Validation · µMAG Standard Problem #4</div>
-          <h2>When does the magnetization reverse?</h2>
+          <h2>µMAG #4: field-driven switching</h2>
           <p>
             Start from the relaxed S-state of a 500 × 125 × 3 nm Permalloy
-            strip. For each of the two applied fields, measure the first time
-            the volume average of <i>m</i><sub>x</sub> crosses zero.
+            strip. Apply one of the two <a href="https://www.ctcms.nist.gov/~rdm/std4/spec4.html">NIST fields</a>
+            and record the first zero crossing of the volume-averaged
+            longitudinal magnetization.
           </p>
           <p>
-            For field 1, the two GPU results differ by 0.32 ps. For field 2, the
-            FEM result falls just below the 136.22–138.24 ps range reported for
+            For Field 1, the two GPU results differ by 0.32 ps. For Field 2, FEM
+            gives 136.10 ps versus 136.68 ps in OOMMF, and falls just below
+            the 136.22–138.24 ps range reported for
             <a href="https://www.ctcms.nist.gov/~rdm/std4/Albuquerque.html"
               >two reference meshes</a
-            >. The timing discrepancy remains open.
+            >. The timing discrepancy remains open; this table compares one
+            observable, not the full reversal trajectory.
           </p>
           <a
             class="text-link"
             href="@@DOCS_BASE@@/validation/mumag-sp4-fem-fdm-study.html"
-            >Inspect the data and meshes
+            >View trajectories, meshes and solver settings
             <svg class="icon up" aria-hidden="true">
               <use href="#icon-up"></use></svg
           ></a>
@@ -770,56 +750,101 @@
             </tbody>
           </table>
           <p>
-            Physical time after field application. Both FullMag runs used double
+            Field vectors (µ₀<i>H</i> in mT): Field 1 (−24.6, +4.3, 0),
+            Field 2 (−35.5, −6.3, 0). Both FullMag runs used double
             precision on an NVIDIA RTX 4080 SUPER.
           </p>
+        </div>
+      </section>
+      <section id="benchmarks" class="benchmark-section" aria-labelledby="benchmarks-title">
+        <div class="shell section">
+          <h2 id="benchmarks-title">Measured solver performance</h2>
+          <div class="measured-grid">
+            <article class="measured-case" id="fdm-performance">
+              <p class="evidence-meta">RTX 3080 · fixed 34 fs step</p>
+              <h3>FDM scaling with grid size</h3>
+              <p>100 timed steps per case, single-layer films, 4 nm cubic cells. The harnesses synchronize GPU work and time it within each process.</p>
+              <figure class="evidence-figure">
+                <a href="research-figures/fdm-scaling.png">
+                  <img src="research-figures/fdm-scaling.png" width="924" height="574" loading="lazy" alt="Log-scale comparison of FullMag FP32 and FP64 and MuMax3 FP32 step times from 32 squared to 4096 squared grid cells.">
+                </a>
+              </figure>
+              <p>At 2048² cells, FullMag and MuMax3 3.10 take <strong>13.74 and 13.98 ms/step</strong> in FP32. At 4096², the archived FullMag FP32 case ran out of pinned host memory and the FP64 case exceeded the GPU workspace budget. MuMax3 completed in 61.60 ms/step.</p>
+              <div class="notes">
+                <a class="text-link" href="assets/fdm-benchmark.csv" download>Download timing CSV</a>
+                <a class="text-link" href="https://github.com/MateuszZelent/fullmag/tree/0b8100bad3c8d57db2d380ed0e0ffd66cf8aa1a5/benchmarks/mumax3-fdm-fem">Hardware, build and run records</a>
+              </div>
+            </article>
+            <article class="measured-case" id="fem-performance">
+              <p class="evidence-meta">RTX 4080 SUPER · FP64 · GPU cuDSS</p>
+              <h3>FEM driven-response scaling</h3>
+              <p>25 frequencies from 1 to 25 GHz on a P₂ open airbox with a Robin boundary. cuDSS reuses symbolic analysis and refactorizes at each frequency.</p>
+              <figure class="evidence-figure">
+                <a href="research-figures/fem-rf-scaling.png">
+                  <img src="research-figures/fem-rf-scaling.png" width="924" height="574" loading="lazy" alt="Three FEM sweeps grow from 7,987 to 42,907 complex degrees of freedom. Elapsed time rises from 0.97 to 6.08 seconds, and peak device memory from 63.6 to 449.6 MiB.">
+                </a>
+              </figure>
+              <p>The 42,907-unknown case takes <strong>6.08 s and 449.6 MiB</strong>. In two periodic-airbox cases on the same GPU, cuDSS ran 4.22× and 2.89× faster than GPU GMRES at 1,690 and 4,410 complex unknowns, respectively. Relative differences in the complex response were below 3.1 × 10<sup>−11</sup>.</p>
+              <div class="notes">
+                <a class="text-link" href="@@DOCS_BASE@@/numerical-methods/performance/fem-spectral-multiphysics-and-platform.html">Timing methodology and residual checks</a>
+              </div>
+            </article>
+          </div>
+          <div class="evidence-timing">
+            <div>
+              <h3>Antidot crystal workflow time</h3>
+              <p>The pulse runs record 481 frames for spectral analysis. The FEM eigensolve returns 28 modes on the same FEM mesh. Total time is measured for each workflow on its reported device.</p>
+              <a class="text-link" href="@@DOCS_BASE@@/tutorials/control-room-magnonic-crystal-fmr.html">Mesh sizes, degrees of freedom and run details</a>
+            </div>
+            <div class="results">
+              <table>
+                <caption>Double-precision study timings</caption>
+                <thead><tr><th scope="col">Workflow</th><th scope="col">Main solve</th><th scope="col">Total study</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">FDM pulse <small>RTX 4080 SUPER</small></th><td>141.00 s</td><td>193.42 s</td></tr>
+                  <tr><th scope="row">FEM pulse <small>RTX 4080 SUPER</small></th><td>456.81 s</td><td>513.38 s</td></tr>
+                  <tr><th scope="row">FEM eigensolve <small>CPU · SLEPc/MUMPS</small></th><td>97.99 s</td><td>233.29 s</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <details class="evidence-hpc">
+            <summary>Repeat the benchmarks on an HPC cluster</summary>
+            <ol>
+              <li>Pin the FullMag revision and case inputs. Request the same CPU cores, GPU model, memory and wall time through the scheduler for every repeat.</li>
+              <li>Check the physical output and the resolved device before timing. Use the same mesh, precision, tolerances and saved outputs on each comparable run.</li>
+              <li>Measure queue wait, input transfer, initialization, solve and output separately. After one warm-up, record the median and range from five repeats, with peak RAM or VRAM.</li>
+            </ol>
+            <a class="text-link" href="@@DOCS_BASE@@/python-api/runtime/runtime-selection.html">Runtime and device selection</a>
+          </details>
         </div>
       </section>
       <section class="code-section" id="python">
         <div class="shell section code-grid">
           <div>
-            <div class="eyebrow">Python API and architecture</div>
-            <h2>One study, from script to solver</h2>
+            <div class="eyebrow">Python API</div>
+            <h2>Define a study without running the solver</h2>
             <p>
-              Define a Permalloy film in SI units, set its initial magnetization
-              and add a relaxation stage. This Python example builds the study
-              and prints its type. Running the relaxation requires the native
-              solver.
+              Define a Permalloy film and its relaxation settings in SI units.
+              This script only builds the model. The first FDM tutorial shows
+              how to run it with the native solver and inspect the result.
             </p>
-            <ol class="pipeline">
-              <li>
-                <h3>Describe the model</h3>
-                <p>
-                  Python and Control Room share <code>ProblemIR</code>, a
-                  representation of geometry, materials, interactions and
-                  stages. Export an editable Python script to repeat or vary a
-                  study.
-                </p>
-              </li>
-              <li>
-                <h3>Choose the execution path</h3>
-                <p>
-                  The Rust planner checks the method, device and precision for
-                  each stage. A forced GPU request fails if the requested
-                  calculation is unavailable on CUDA.
-                </p>
-              </li>
-              <li>
-                <h3>Keep the run settings</h3>
-                <p>
-                  Save the field arrays in Zarr. When using automatic selection,
-                  compare the requested and resolved solver settings alongside
-                  the mesh and stopping criteria.
-                </p>
-              </li>
-            </ol>
+            <p>
+              Edit studies in Control Room or Python, then inspect the method,
+              device, precision, mesh and stopping criteria used for the run.
+            </p>
             <div class="notes">
-              <a class="text-link" href="@@DOCS_BASE@@/python-api/index.html"
-                >Python API
+              <a class="text-link" href="@@DOCS_BASE@@/getting-started/first-fdm-simulation.html"
+                >Run the first FDM tutorial
                 <svg class="icon up" aria-hidden="true">
                   <use href="#icon-up"></use></svg></a
               ><a
                 class="text-link"
+                href="@@DOCS_BASE@@/python-api/index.html"
+                >Python API reference
+                <svg class="icon up" aria-hidden="true">
+                  <use href="#icon-up"></use></svg></a
+              ><a
                 href="@@DOCS_BASE@@/architecture/provenance.html"
                 >Run metadata
                 <svg class="icon up" aria-hidden="true">
@@ -840,7 +865,7 @@
                 Copy code
               </button>
             </div>
-            <pre><code id="python-example"><span class="syntax-comment"># A Permalloy film, ready for relaxation</span>
+            <pre><code id="python-example"><span class="syntax-comment"># Define a Permalloy film and its relaxation settings</span>
 <span class="syntax-keyword">import</span> fullmag <span class="syntax-keyword">as</span> fm
 
 study = fm.study(<span class="syntax-string">"film"</span>)
@@ -865,7 +890,7 @@ study.stages.add_relax(
 )
 print(study.to_ir()[<span class="syntax-string">"study"</span>][<span class="syntax-string">"kind"</span>])</code></pre>
 
-            <div class="code-caption">FDM · CPU · double precision</div>
+            <div class="code-caption">Study definition · no solver run</div>
           </div>
         </div>
       </section>
@@ -897,8 +922,8 @@ print(study.to_ir()[<span class="syntax-string">"study"</span>][<span class="syn
         <div class="start-actions">
           <h3>Already have a running solver?</h3>
           <p>
-            Install the Python client to define studies and connect to an
-            existing instance. The package requires Python 3.10 or later.
+            Install the Python client to connect to an existing FullMag instance.
+            This does not install a solver. Requires Python 3.10 or later.
           </p>
           <div class="install-command">
             <code id="install-command">python -m pip install fullmag</code

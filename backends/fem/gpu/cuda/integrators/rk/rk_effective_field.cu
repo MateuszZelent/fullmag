@@ -49,7 +49,8 @@ bool gpu_rk_accumulate_effective_field(
     int n,
     double evaluation_time_s,
     const char *base_label,
-    std::string &reason)
+    std::string &reason,
+    bool incoming)
 {
     auto &gpu = ctx.gpu_state.device;
     // The resolved plan, not buffer allocation, owns whether the uniform
@@ -57,7 +58,7 @@ bool gpu_rk_accumulate_effective_field(
     // separately below (lazy zeroed when inactive) and summed in the fused pass.
     const bool has_external_field = ctx.zeeman.has_external_field;
     if (!gpu_regional_field_drive_materialize_and_accumulate(
-            ctx, stream, n, evaluation_time_s, false, reason)) {
+            ctx, stream, n, evaluation_time_s, false, reason, incoming)) {
         return false;
     }
 

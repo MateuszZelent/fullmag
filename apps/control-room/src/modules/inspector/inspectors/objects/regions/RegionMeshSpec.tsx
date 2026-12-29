@@ -68,6 +68,11 @@ interface RegionMeshPolicyDraft {
   order: number;
 }
 
+function isAllowedConnectivityOrder(order: number, storedOrder: number): boolean {
+  // Keep the legacy connectivity until the user explicitly chooses order 1.
+  return order === 1 || order === storedOrder;
+}
+
 export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProps) {
   const kernel = useKernel();
   const scene = useSceneResource();
@@ -209,6 +214,9 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
 
   const applyMeshDraft = useCallback(
     async (draft: RegionMeshPolicyDraft): Promise<boolean> => {
+      if (draft.enableMeshPolicy && !isAllowedConnectivityOrder(draft.order, baseline.order)) {
+        return false;
+      }
       const regionPatch: SceneObjectRegionPatch = {
         realization_policy: draft.realizationMode,
         mesh_policy: draft.enableMeshPolicy
@@ -216,7 +224,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
               maximum_element_size: draft.maxElementSize,
               minimum_element_size: draft.minElementSize,
               transition_distance: draft.transitionDistance,
-              order: Math.max(1, Math.round(draft.order)),
+              order: draft.order,
             }
           : null,
       };
@@ -238,7 +246,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       });
       return true;
     },
-    [kernel, objectId, regionId, scene.data, sessionScopeKey],
+    [baseline.order, kernel, objectId, regionId, scene.data, sessionScopeKey],
   );
 
   const handleBuildRegionMesh = useCallback(
@@ -247,7 +255,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       setBuildPending(true);
       try {
         if (JSON.stringify(draft) !== JSON.stringify(baseline)) {
-          await applyMeshDraft(draft);
+          if (!(await applyMeshDraft(draft))) return;
         }
         await kernel.commands.execute(
           "mesh.build-shared-domain",
@@ -544,15 +552,20 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
             {
               key: "order",
               type: "number",
-              label: "Element order",
+              label: "Connectivity order",
+              hint: baseline.order === 1
+                ? "Set geometry and magnetization orders separately in Study → Execution."
+                : "Keep this region’s saved connectivity order or enter 1. Choose geometry order in Study → Execution.",
+              disabledReason: () => baseline.order === 1 ? "Region connectivity is fixed at order 1." : null,
               integer: true,
               min: 1,
+              max: baseline.order,
               step: 1,
               showWhen: (d) => d.enableMeshPolicy,
               validate: (v) =>
-                Number.isInteger(v) && v >= 1
+                isAllowedConnectivityOrder(v, baseline.order)
                   ? null
-                  : "Element order must be a positive integer.",
+                  : "Keep the stored connectivity order or enter 1.",
             },
             ...(femLane
               ? [
@@ -713,6 +726,7 @@ export function ObjectRegionMeshInspectorPanel({ selection }: InspectorPanelProp
       applyMeshDraft,
       baseline.exists,
       baseline.objectName,
+      baseline.order,
       baseline.regionName,
       buildPending,
       fdmLane,

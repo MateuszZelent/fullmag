@@ -12,6 +12,7 @@ from fullmag.runtime.static_field_probe import stage_probe_quantity
 from fullmag.runtime.script_builder.bloch_basis import render_bloch_basis
 from fullmag.runtime.script_builder.authoring_doc import (
     AuthoringDoc,
+    frequency_workspace_bytes,
     normalize_adaptive_timestep_fields,
     normalize_region_vars_mapping,
 )
@@ -41,6 +42,7 @@ from fullmag.runtime.script_builder.domains.mechanics import (
 )
 from fullmag.runtime.script_builder.domains.outputs_monitors import (
     _apply_autosave_output_action,
+    _emit_scene_sampling_outputs,
     _has_scene_stage_content,
     _py_sampling_period,
     _reject_unrendered_scene_nested_fields,
@@ -612,6 +614,8 @@ def _render_stages(
             lines.append(reset_solver_call)
         lines.append(target_call)
         active_solver_call = target_call
+
+    active_response: dict[str, object] | None = None
     for index, stage in enumerate(stages):
         stage_override = normalize_stage_mechanics_fields(
             _stage_override_for(stage_overrides, index=index, stage=stage)
@@ -916,6 +920,7 @@ def _render_stages(
                     call_parts.append("enabled=False")
                 if stage.stage_id is not None:
                     call_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
+                active_response = _run_spin_wave_response(stage.action.get("request"))
                 lines.append(f"study.stages.fft_response({', '.join(call_parts)})")
                 continue
             continue
@@ -928,22 +933,34 @@ def _render_stages(
         if isinstance(study, IvSweep):
             if not is_study_surface:
                 raise ValueError("canonical iv_sweep rewrite requires the study API surface")
+            stage_ir = study.to_ir()
+            lines.extend(_render_scene_sampling_outputs(
+                stage_override.get("sampling", stage_ir.get("sampling")), magnet_vars
+            ))
             lines.append(
-                f"study.stages.add_iv_sweep({', '.join(_render_iv_sweep_payload_args(study.to_ir(), stage_id=stage.stage_id))})"
+                f"study.stages.add_iv_sweep({', '.join(_render_iv_sweep_payload_args(stage_ir, stage_id=stage.stage_id))})"
             )
             continue
         if isinstance(study, BiasCurrentSweep):
             if not is_study_surface:
                 raise ValueError("canonical bias_current_sweep rewrite requires the study API surface")
+            stage_ir = study.to_ir()
+            lines.extend(_render_scene_sampling_outputs(
+                stage_override.get("sampling", stage_ir.get("sampling")), magnet_vars
+            ))
             lines.append(
-                f"study.stages.add_bias_current_sweep({', '.join(_render_bias_current_sweep_payload_args(study.to_ir(), stage_id=stage.stage_id))})"
+                f"study.stages.add_bias_current_sweep({', '.join(_render_bias_current_sweep_payload_args(stage_ir, stage_id=stage.stage_id))})"
             )
             continue
         if isinstance(study, RfFrequencySweep):
             if not is_study_surface:
                 raise ValueError("canonical rf_frequency_sweep rewrite requires the study API surface")
+            stage_ir = study.to_ir()
+            lines.extend(_render_scene_sampling_outputs(
+                stage_override.get("sampling", stage_ir.get("sampling")), magnet_vars
+            ))
             lines.append(
-                f"study.stages.add_rf_frequency_sweep({', '.join(_render_rf_frequency_sweep_payload_args(study.to_ir(), stage_id=stage.stage_id))})"
+                f"study.stages.add_rf_frequency_sweep({', '.join(_render_rf_frequency_sweep_payload_args(stage_ir, stage_id=stage.stage_id))})"
             )
             continue
         if isinstance(study, (FieldOnly, AntennaFieldSolve)):
@@ -1083,6 +1100,7 @@ def _render_stages(
         if isinstance(study, Hysteresis):
             if not is_study_surface:
                 raise ValueError("canonical hysteresis rewrite requires the study API surface")
+            sampling = study.to_ir().get("sampling")
             if stage_override and stage_override.get("kind") in (None, "hysteresis"):
                 merged_payload: dict[str, object] = dict(study.to_ir())
                 for ov_key, ov_val in stage_override.items():
@@ -1092,11 +1110,15 @@ def _render_stages(
                         merged_payload.pop(ov_key, None)
                     else:
                         merged_payload[ov_key] = ov_val
+                sampling = merged_payload.get("sampling")
                 h_args = _render_hysteresis_payload_args(
                     _normalize_hysteresis_stage_torque_tolerance(merged_payload)
                 )
             else:
                 h_args = _render_hysteresis_stage_args(study)
+            if stage.stage_id is not None:
+                h_args.insert(0, f"stage_id={_py_repr(stage.stage_id)}")
+            lines.extend(_render_scene_sampling_outputs(sampling, magnet_vars))
             lines.append(f"study.stages.add_hysteresis_sweep({', '.join(h_args)})")
             continue
 
@@ -1769,6 +1791,10 @@ def _render_stages(
                     call_parts.append(
                         f"solver_preconditioner={_py_repr(study.solver_policy.preconditioner)}"
                     )
+                if study.solver_policy.preconditioner_workspace_bytes is not None:
+                    call_parts.append(
+                        f"solver_preconditioner_workspace_bytes={study.solver_policy.preconditioner_workspace_bytes}"
+                    )
                 if study.solver_policy.max_iterations is not None:
                     call_parts.append(
                         f"solver_max_iterations={study.solver_policy.max_iterations}"
@@ -2039,6 +2065,11 @@ def _render_stages(
             method = "stages.add_static_probe" if stage.stage_id is not None else "static_probe"
             lines.append(f"study.{method}({', '.join(probe_parts)})")
             continue
+        response = _run_spin_wave_response(stage.problem.runtime_metadata.get("spin_wave_response"))
+        if response is not None and response != active_response:
+            call = _surface_call(surface, "runtime_metadata")
+            lines.append(f"{call}('spin_wave_response', {_python_literal(response)})")
+            active_response = response
         # Reproduce non-action sampling changes between Runs without inserting
         # configuration stages into the authored pipeline.
         stage_table = _study_table_autosave(study)
@@ -4871,6 +4902,14 @@ def emit_stages(
                 raise ValueError("canonical hysteresis rewrite requires the study API surface")
             stage_for_emit = _normalize_hysteresis_stage_torque_tolerance(stage)
             h_args = _render_hysteresis_payload_args(stage_for_emit)
+            statements.extend(
+                _emit_scene_sampling_outputs(
+                    stage.get("sampling"),
+                    magnet_vars,
+                    stage_kind=kind,
+                    meta=meta,
+                )
+            )
             statements.append(
                 CallStmt(
                     callee="study.stages.add_hysteresis_sweep",
@@ -4882,6 +4921,14 @@ def emit_stages(
         if kind == "iv_sweep":
             if not is_study:
                 raise ValueError("canonical iv_sweep rewrite requires the study API surface")
+            statements.extend(
+                _emit_scene_sampling_outputs(
+                    stage.get("sampling"),
+                    magnet_vars,
+                    stage_kind=kind,
+                    meta=meta,
+                )
+            )
             statements.append(
                 CallStmt(
                     callee="study.stages.add_iv_sweep",
@@ -4893,6 +4940,14 @@ def emit_stages(
         if kind == "bias_current_sweep":
             if not is_study:
                 raise ValueError("canonical bias_current_sweep rewrite requires the study API surface")
+            statements.extend(
+                _emit_scene_sampling_outputs(
+                    stage.get("sampling"),
+                    magnet_vars,
+                    stage_kind=kind,
+                    meta=meta,
+                )
+            )
             statements.append(
                 CallStmt(
                     callee="study.stages.add_bias_current_sweep",
@@ -4904,6 +4959,14 @@ def emit_stages(
         if kind == "rf_frequency_sweep":
             if not is_study:
                 raise ValueError("canonical rf_frequency_sweep rewrite requires the study API surface")
+            statements.extend(
+                _emit_scene_sampling_outputs(
+                    stage.get("sampling"),
+                    magnet_vars,
+                    stage_kind=kind,
+                    meta=meta,
+                )
+            )
             statements.append(
                 CallStmt(
                     callee="study.stages.add_rf_frequency_sweep",
@@ -5066,6 +5129,9 @@ def emit_stages(
                 val = stage.get(key) if stage.get(key) not in (None, "") else stage.get(alias)
                 if val not in (None, ""):
                     fr_kwargs.append((key, str(val)))
+            workspace = frequency_workspace_bytes(stage)
+            if workspace is not None:
+                fr_kwargs.append(("solver_preconditioner_workspace_bytes", workspace))
             fr_rtol_raw = (
                 stage.get("solver_rtol")
                 if stage.get("solver_rtol") not in (None, "")
@@ -5310,6 +5376,13 @@ def emit_stages(
             continue
 
         # Default: run (time evolution)
+        response = _run_spin_wave_response(stage.get("spin_wave_response"))
+        if response is not None:
+            statements.append(CallStmt(
+                callee="study.runtime_metadata" if is_study else "fm.runtime_metadata",
+                args=("spin_wave_response", response),
+                meta=meta,
+            ))
         until = _number_or_none(stage.get("until_seconds", stage.get("until")))
         if until is None:
             raise ValueError("run stage requires finite until_seconds")
@@ -5423,6 +5496,29 @@ class _RawExpression:
 
     def __repr__(self) -> str:
         return self._source
+
+
+def _run_spin_wave_response(raw: object) -> dict[str, object] | None:
+    """A Run may carry FFT settings even without an explicit FFT action."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("Run spin_wave_response must be an object")
+    from fullmag.model.study import FiniteKResponseAnalysis, GammaResponseAnalysis
+
+    args = dict(raw)
+    schema = "spin_wave_response.request.v1"
+    if args.pop("schema_version", schema) != schema:
+        raise ValueError("Unsupported Run spin_wave_response schema_version")
+    analysis = args.pop("analysis", "gamma")
+    try:
+        if analysis == "gamma":
+            return GammaResponseAnalysis(**args).to_runtime_metadata()
+        if analysis == "finite_k":
+            return FiniteKResponseAnalysis(**args).to_runtime_metadata()
+    except TypeError as exc:
+        raise ValueError("Invalid Run spin_wave_response fields") from exc
+    raise ValueError(f"Unsupported Run spin_wave_response analysis '{analysis}'")
 
 
 def _reject_unrendered_scene_stage_fields(
@@ -5774,6 +5870,7 @@ def _render_scene_stage_bootstrap(
             rendered_fields={
                 "until_seconds", "integrator", "fixed_timestep", "adaptive_timestep",
                 "dt_initial", "dt_min", "dt_max", "max_err", "demag_interval_s",
+                "spin_wave_response",
                 "gamma", "g", "autosave", "sampling", "mechanics",
                 "mechanical_scheme", "mechanical_solver", "mechanical_layout", "rho_inf", "elastic_rtol", "mechanical_dt",
                 "kinematics", "newton_max_iterations", "newton_rtol", "newton_atol", "load_steps",
@@ -5823,6 +5920,9 @@ def _render_scene_stage_bootstrap(
         run_lsteps = _positive_int(stage.get("load_steps"))
         if run_lsteps is not None:
             kwargs["load_steps"] = run_lsteps
+        response = _run_spin_wave_response(stage.get("spin_wave_response"))
+        if response is not None:
+            solver_lines.append(f"study.runtime_metadata('spin_wave_response', {_python_literal(response)})")
         run_call = f"study.stages.add_run({_python_keyword_args(kwargs)})"
         run_call += _render_scene_stage_autosave_suffix(stage.get("autosave"))
         return [
@@ -6006,6 +6106,7 @@ def _render_scene_stage_bootstrap(
                 "frequency_magnetostatic_bc", "magnetostatic_bc",
                 "frequency_solver_method", "solver_method",
                 "frequency_solver_preconditioner", "solver_preconditioner",
+                "frequency_solver_preconditioner_workspace_bytes", "solver_preconditioner_workspace_bytes",
                 "frequency_solver_max_iterations", "solver_max_iterations",
                 "frequency_solver_restart_iterations", "solver_restart_iterations",
                 "frequency_k_vector", "k_vector",
@@ -6087,6 +6188,9 @@ def _render_scene_stage_bootstrap(
             kwargs["equilibrium_mechanics"] = _RawExpression(
                 _render_equilibrium_mechanics_expr(freq_eq_mech)
             )
+        workspace = frequency_workspace_bytes(stage)
+        if workspace is not None:
+            kwargs["solver_preconditioner_workspace_bytes"] = workspace
         max_iterations = _positive_int(
             stage.get("frequency_solver_max_iterations")
             if stage.get("frequency_solver_max_iterations") not in (None, "")
@@ -6183,7 +6287,7 @@ def _render_scene_stage_bootstrap(
                 "auto_field_schedule",
                 "minor_loops", "record_electrical", "per_layer_magnetization",
                 "dc_bias_current", "circuit_id", "bias_field_mT",
-                "supervisor",
+                "supervisor", "sampling",
                 "torque_tolerance", "hysteresis_torque_tolerance",
             },
         )
@@ -6229,13 +6333,12 @@ def _render_scene_stage_bootstrap(
         hysteresis_args = _python_keyword_args(kwargs)
         if any(stage_for_render.get(key) not in (None, "", [], {}) for key in unsupported):
             hysteresis_args = ", ".join(_render_hysteresis_payload_args(stage_for_render))
-        if stage_id is not None and not stage_id.startswith("hysteresis-"):
-            raise ValueError(
-                "SceneDocument hysteresis stage IDs must use the public generated form"
-            )
+        if stage_id is not None:
+            hysteresis_args = f"stage_id={_python_literal(stage_id)}, {hysteresis_args}"
         solver_call = _render_scene_solver_call(stage_for_render)
         return [
             *([solver_call] if solver_call is not None else []),
+            *_render_scene_sampling_outputs(stage.get("sampling"), magnet_vars),
             f"study.stages.add_hysteresis_sweep({hysteresis_args})",
         ]
 
@@ -6253,6 +6356,7 @@ def _render_scene_stage_bootstrap(
         iv_args = ", ".join(_render_iv_sweep_payload_args(stage, stage_id=stage_id))
         return [
             *([solver_call] if solver_call is not None else []),
+            *_render_scene_sampling_outputs(stage.get("sampling"), magnet_vars),
             f"study.stages.add_iv_sweep({iv_args})",
         ]
 
@@ -6270,6 +6374,7 @@ def _render_scene_stage_bootstrap(
         bc_args = ", ".join(_render_bias_current_sweep_payload_args(stage, stage_id=stage_id))
         return [
             *([solver_call] if solver_call is not None else []),
+            *_render_scene_sampling_outputs(stage.get("sampling"), magnet_vars),
             f"study.stages.add_bias_current_sweep({bc_args})",
         ]
 
@@ -6288,6 +6393,7 @@ def _render_scene_stage_bootstrap(
         rf_args = ", ".join(_render_rf_frequency_sweep_payload_args(stage, stage_id=stage_id))
         return [
             *([solver_call] if solver_call is not None else []),
+            *_render_scene_sampling_outputs(stage.get("sampling"), magnet_vars),
             f"study.stages.add_rf_frequency_sweep({rf_args})",
         ]
 

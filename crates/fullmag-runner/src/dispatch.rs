@@ -536,6 +536,15 @@ pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec
         });
     }
 
+    if plan.mesh.quadratic_geometry.is_some()
+        && (plan.ms_element_field.is_some() || plan.a_element_field.is_some())
+    {
+        // Keep the material markers used by the PG-BB and RF geometry binding.
+        fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(plan)
+            .map_err(|message| RunError { message })?;
+        return Ok(markers.clone());
+    }
+
     // Preserve distinct FM and NM solid body markers for multi-material bidirectional mechanics
     // (e.g., conforming FM/NM bilayers such as Ni/Al or YIG/GGG).
     let preserve_mech_body_markers = plan.mechanics.as_ref().is_some_and(|m| {
@@ -648,7 +657,21 @@ pub(crate) fn normalized_fem_plan_for_runtime(plan: &FemPlanIR) -> Result<FemPla
     let normalized_markers = normalized_runtime_element_markers(plan)?;
     let mut normalized = plan.clone();
     normalized.mesh.element_markers = normalized_markers;
-    if normalized.gpu_device_index.is_none() {
+    if normalized.is_p2_magnetization() {
+        if !non_magnetic_solid_element_markers(plan).is_empty()
+            || plan.mesh.element_markers.len() != normalized.mesh.element_markers.len()
+            || plan.mesh.element_markers.iter().zip(&normalized.mesh.element_markers)
+                .any(|(&raw, &resolved)| (raw == 0) != (resolved == 0))
+        {
+            return Err(RunError {
+                message: "P2 magnetization requires explicit magnetic markers and marker zero for air".into(),
+            });
+        }
+        let space = crate::p2_magnetization_space(&normalized.mesh)?;
+        normalized.initial_magnetization = space.expand_initial(&normalized.initial_magnetization)?;
+        return Ok(normalized);
+    }
+    if normalized.gpu_device_index.is_none() && normalized.mesh.quadratic_geometry.is_none() {
         normalized.gpu_device_index =
             crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
                 .and_then(|index| i32::try_from(index).ok());
@@ -2017,6 +2040,13 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     preview_enabled: bool,
 ) -> Result<FemPlanEngineResolution, RunError> {
     let requested_device = effective_fem_device_request_for_plan(problem, plan);
+    if plan.mesh.quadratic_geometry.is_some()
+        && (requested_device != "cpu" || fem_gpu_execution_forced() || strict_fem_gpu_requested(problem))
+    {
+        return Err(RunError {
+            message: "Mapped magnetic FEM requires explicit CPU execution. fallback=none".into(),
+        });
+    }
     let bidirectional_mechanics = plan
         .mechanics
         .as_ref()
@@ -2540,7 +2570,7 @@ fn snapshot_native_fem_preview(
     let mut backend = NativeFemBackend::create(plan)?;
     // Compute effective fields (exchange, demag, H_eff, …) so that
     // copy_live_preview_field finds populated vectors for every observable.
-    let node_count = plan.mesh.nodes.len();
+    let node_count = backend.magnetic_dof_count();
     let _ = backend.snapshot_step_stats(node_count)?;
     backend.copy_live_preview_field(request, node_count)
 }
@@ -2553,7 +2583,7 @@ fn snapshot_native_fem_vector_fields(
 ) -> Result<Vec<crate::LivePreviewField>, RunError> {
     let mut backend = NativeFemBackend::create(plan)?;
     // Compute effective fields so that non-magnetization observables are available.
-    let node_count = plan.mesh.nodes.len();
+    let node_count = backend.magnetic_dof_count();
     let _ = backend.snapshot_step_stats(node_count)?;
     let mut cached = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -2567,7 +2597,7 @@ fn snapshot_native_fem_vector_fields(
         }
         let mut preview_request = request.clone();
         preview_request.quantity = quantity.to_string();
-        cached.push(backend.copy_live_preview_field(&preview_request, plan.mesh.nodes.len())?);
+        cached.push(backend.copy_live_preview_field(&preview_request, node_count)?);
     }
 
     Ok(cached)
@@ -3138,7 +3168,30 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             message: "nonlinear_dispersion must use the dedicated periodic LLG orbit runner".into(),
         });
     }
+    if plan.mesh.quadratic_geometry.is_some() && !plan.is_lagrange_consistent()
+        && (engine != FemEngine::CpuNative
+            || !plan.relaxation.as_ref().is_some_and(|control|
+                control.algorithm == RelaxationAlgorithmIR::ProjectedGradientBb))
+    {
+        return Err(RunError {
+            message: "Mapped FEM time-domain execution requires native CPU PG-BB. fallback=none".into(),
+        });
+    }
+    if plan.is_p2_magnetization() && engine != FemEngine::CpuNative {
+        return Err(RunError { message: "P2 magnetization requires the native FEM CPU engine".into() });
+    }
     let normalized_plan = normalized_fem_plan_for_runtime(plan)?;
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    if normalized_plan.is_lagrange_consistent() {
+        return crate::fem::relax::lagrange::execute(
+            &normalized_plan, stage_context, live, artifact_writer,
+        );
+    }
+    if normalized_plan.relaxation.as_ref().is_some_and(|r| r.algorithm == RelaxationAlgorithmIR::TangentNewton)
+        || (normalized_plan.is_p2_magnetization() && normalized_plan.use_consistent_mass == Some(true))
+    {
+        return Err(RunError { message: "Tangent Newton and consistent P2 require the dedicated FEM CPU backend".into() });
+    }
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     if normalized_plan.is_elastic_only() {
         let _ = (stage_context, physics_execution_context, execution_mode);
@@ -3342,6 +3395,7 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             let cpu_plan = fem_plan_for_cpu_native(&normalized_plan);
             execute_native_fem(
                 FemEngine::CpuNative,
+                plan,
                 &cpu_plan,
                 stage_context,
                 until_seconds,
@@ -3356,6 +3410,7 @@ pub(crate) fn execute_fem_with_context_in_mode_and_vortex<'a>(
             let gpu_plan = fem_plan_for_native_gpu(&normalized_plan);
             execute_native_fem(
                 FemEngine::NativeGpu,
+                plan,
                 &gpu_plan,
                 stage_context,
                 until_seconds,
@@ -4280,6 +4335,7 @@ fn record_native_fem_initial_field_snapshots(
 #[allow(clippy::too_many_arguments)]
 fn execute_native_fem(
     engine: FemEngine,
+    source_plan: &FemPlanIR,
     plan: &FemPlanIR,
     stage_context: &FemStageExecutionContext,
     until_seconds: f64,
@@ -4492,7 +4548,7 @@ fn execute_native_fem(
         );
         runtime_log_once(level, &message);
     }
-    let node_count = plan.mesh.nodes.len();
+    let node_count = backend.magnetic_dof_count();
     let initial_magnetization = backend.copy_m(node_count)?;
     let timestep_policy =
         if static_probe || crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref()).is_some() {
@@ -4800,6 +4856,7 @@ fn execute_native_fem(
     let mut executed = crate::fem::relax::finalize::finalize_native_fem_relaxation_with_vortex(
         &mut backend,
         engine,
+        source_plan,
         plan,
         &fem_mesh_generation_id,
         node_count,
@@ -4830,6 +4887,9 @@ fn execute_native_fem(
     )?;
     if let Some(observation) = observation {
         executed.auxiliary_artifacts.push(observation);
+        executed.auxiliary_artifacts.push(crate::static_field_probe::mesh_artifact(
+            plan, fem_mesh_generation_id.unwrap_or_else(|| crate::types::fem_plan_mesh_generation_id(plan)),
+        )?);
     }
     if let Some(capture) = thermal_spectrum.filter(|_| executed.result.status == crate::types::RunStatus::Completed) {
         executed.auxiliary_artifacts.push(capture.artifact()?);
@@ -4934,6 +4994,7 @@ pub(crate) fn fem_poisson_demag_provenance(
 #[allow(clippy::too_many_arguments)]
 fn execute_native_fem(
     _engine: FemEngine,
+    _source_plan: &FemPlanIR,
     _plan: &FemPlanIR,
     _stage_context: &FemStageExecutionContext,
     _until_seconds: f64,
@@ -5240,8 +5301,13 @@ mod tests {
         let expected_current_source_id = plan.spin_transport_plans[0].current_source_id.clone();
         let executed = execute_fdm(FdmEngine::CudaFdm, &plan, 1.0e-13, &[], None, None)
             .expect("public GPU M1 plan must execute solved charge/spin torque in LLG");
-        assert_eq!(executed.result.steps.len(), 1);
-        assert_eq!(executed.result.steps[0].step, 1);
+        // The default scalar trace includes the initial state and the terminal
+        // state. Exactly one interval is accepted between these records.
+        assert_eq!(executed.result.steps.len(), 2);
+        let origin = &executed.result.steps[0];
+        let terminal = &executed.result.steps[1];
+        assert_eq!((origin.step, origin.time), (0, 0.0));
+        assert_eq!((terminal.step, terminal.time, terminal.dt), (1, 1.0e-13, 1.0e-13));
         assert_eq!(executed.provenance.execution_engine, "cuda_fdm");
         assert_eq!(executed.provenance.transport_modules.len(), 1);
         let transport = &executed.provenance.transport_modules[0];
@@ -5544,6 +5610,16 @@ mod tests {
             .expect("FEM plan normalization must propagate thread-local gpu_device_index");
         assert_eq!(normalized.gpu_device_index, Some(2));
 
+        let mut mapped = tiny_fem_plan();
+        mapped.mesh.quadratic_geometry = Some(fullmag_ir::QuadraticGeometryIR {
+            edges: vec![[0,1], [0,2], [0,3], [1,2], [1,3], [2,3]],
+            points_m: vec![
+                [0.5,0.,0.], [0.,0.5,0.], [0.,0.,0.5],
+                [0.7,0.5,0.], [0.5,0.,0.5], [0.,0.5,0.5],
+            ],
+        });
+        assert!(normalized_fem_plan_for_runtime(&mapped).unwrap().gpu_device_index.is_none());
+
         let mut explicit_plan = plan.clone();
         explicit_plan.gpu_device_index = Some(1);
         let normalized_explicit = normalized_fem_plan_for_runtime(&explicit_plan)
@@ -5811,6 +5887,8 @@ mod tests {
                 projection_policy: None,
             }),
             fem: Some(FemHintsIR {
+                p2_formulation: None,
+                geometry_order: None,
                 gpu_bb_preconditioner: None,
                 order: 1,
                 hmax: 2e-9,
@@ -5830,12 +5908,27 @@ mod tests {
         problem
     }
 
+    #[test]
+    fn static_probe_mesh_artifact_preserves_resolved_topology_and_generation() {
+        let plan = tiny_fem_plan();
+        let generation = crate::types::fem_plan_mesh_generation_id(&plan);
+        let artifact = crate::static_field_probe::mesh_artifact(&plan, generation.clone()).unwrap();
+        assert_eq!(artifact.relative_path, "mesh/fem_mesh.json");
+        let mesh: crate::types::FemMeshPayload = serde_json::from_slice(&artifact.bytes).unwrap();
+        assert_eq!(mesh.generation_id.as_deref(), Some(generation.as_str()));
+        assert_eq!(mesh.nodes, plan.mesh.nodes);
+        assert_eq!(serde_json::to_value(&mesh.cells).unwrap(), serde_json::to_value(&plan.mesh.cells).unwrap());
+        assert_eq!(serde_json::to_value(&mesh.facets).unwrap(), serde_json::to_value(&plan.mesh.facets).unwrap());
+        assert_eq!(mesh.element_markers, crate::types::FemMeshPayload::from(&plan).element_markers);
+    }
+
     pub(crate) fn tiny_fem_plan() -> FemPlanIR {
         FemPlanIR {
             gpu_bb_preconditioner: None,
             mesh_name: "unit_tet".to_string(),
             mesh_source: None,
             mesh: MeshIR {
+                quadratic_geometry: None,
                 mesh_name: "unit_tet".to_string(),
                 nodes: vec![
                     [0.0, 0.0, 0.0],
@@ -5964,6 +6057,29 @@ mod tests {
             allow_zero_ms: false,
             llb: None,
         }
+    }
+
+    #[cfg(any(feature = "fem-native", feature = "fem-gpu"))]
+    #[test]
+    fn p2_magnetization_native_state_has_ten_coefficients_and_four_geometry_nodes() {
+        let mut plan = tiny_fem_plan();
+        plan.fe_order = 2;
+        plan.mfem_device_string = Some("cpu".into());
+        plan.use_consistent_mass = Some(false);
+        plan.enable_demag = false;
+        plan.external_field = None;
+        let mut normalized = normalized_fem_plan_for_runtime(&plan).unwrap();
+        assert_eq!(normalized.mesh.nodes.len(), 4);
+        assert_eq!(normalized.initial_magnetization, vec![[1., 0., 0.]; 10]);
+        let backend = NativeFemBackend::create_cpu_with_initial_effective_field(&normalized, true).unwrap();
+        assert_eq!(backend.magnetic_dof_count(), 10);
+        assert_eq!(backend.copy_m(10).unwrap(), normalized.initial_magnetization);
+        assert!(backend.copy_h_ex(10).unwrap().iter().flatten().all(|v| v.abs() < 1e-8));
+        normalized.initial_magnetization[7] = [0., 1., 0.];
+        let restarted = normalized_fem_plan_for_runtime(&normalized).unwrap();
+        assert_eq!(restarted.initial_magnetization, normalized.initial_magnetization);
+        normalized.initial_magnetization.pop();
+        assert!(normalized_fem_plan_for_runtime(&normalized).is_err());
     }
 
     fn stt_only_fem_plan() -> FemPlanIR {
@@ -10695,6 +10811,37 @@ mod tests {
         assert_eq!(fallback.fallback_engine, "fem_cpu_native");
     }
 
+    /// Applies the plan constraints to a native GPU resolution with
+    /// `FULLMAG_FEM_GPU_MIN_NODES` pinned to the plan's node count, so the
+    /// small-mesh policy admits the plan whatever value parallel tests set.
+    fn constrain_native_gpu_plan_at_min_nodes(
+        plan: &FemPlanIR,
+        forced_gpu: bool,
+    ) -> Result<FemPlanEngineResolution, RunError> {
+        let _guard = env_lock().lock().expect("env mutex");
+        let previous_threshold = std::env::var_os("FULLMAG_FEM_GPU_MIN_NODES");
+        let threshold = plan.mesh.nodes.len().to_string();
+        unsafe {
+            std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", threshold);
+        }
+        let resolution = apply_fem_gpu_plan_constraints(
+            plan,
+            EngineResolution {
+                engine: FemEngine::NativeGpu,
+                fallback: None,
+            },
+            forced_gpu,
+            None,
+        );
+        unsafe {
+            match previous_threshold {
+                Some(value) => std::env::set_var("FULLMAG_FEM_GPU_MIN_NODES", value),
+                None => std::env::remove_var("FULLMAG_FEM_GPU_MIN_NODES"),
+            }
+        }
+        resolution
+    }
+
     #[test]
     fn auto_fem_stt_only_plan_falls_back_to_cpu_with_gpu_rk_reason() {
         let resolution = apply_fem_gpu_plan_constraints(
@@ -10716,14 +10863,9 @@ mod tests {
 
     #[test]
     fn auto_fem_canonical_slonczewski_v2_remains_gpu_eligible() {
-        let resolution = apply_fem_gpu_plan_constraints(
+        let resolution = constrain_native_gpu_plan_at_min_nodes(
             &canonical_stt_fem_plan("slonczewski.fullmag.v2"),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
             false,
-            None,
         )
         .expect("canonical Slonczewski v2 should reach native GPU runtime prerequisites");
 
@@ -10734,14 +10876,9 @@ mod tests {
     #[test]
     fn auto_fem_canonical_zhang_li_remains_gpu_eligible() {
         for formula_version in ["zhang_li.fullmag.v1", "zhang_li.fullmag.v2"] {
-            let resolution = apply_fem_gpu_plan_constraints(
+            let resolution = constrain_native_gpu_plan_at_min_nodes(
                 &canonical_stt_fem_plan(formula_version),
-                EngineResolution {
-                    engine: FemEngine::NativeGpu,
-                    fallback: None,
-                },
                 false,
-                None,
             )
             .expect("auto FEM must keep canonical Zhang-Li on the native GPU lane");
 
@@ -10810,16 +10947,8 @@ mod tests {
 
     #[test]
     fn auto_fem_oersted_only_plan_admits_gpu_rk() {
-        let resolution = apply_fem_gpu_plan_constraints(
-            &oersted_only_fem_plan(),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("Oersted-only GPU plan with disabled exchange is now device-resident GPU-RK eligible");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&oersted_only_fem_plan(), false)
+            .expect("Oersted-only GPU plan with disabled exchange is now device-resident GPU-RK eligible");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -10905,16 +11034,8 @@ mod tests {
 
     #[test]
     fn strict_fem_oersted_only_gpu_plan_admits_gpu_rk() {
-        let resolution = apply_fem_gpu_plan_constraints(
-            &oersted_only_fem_plan(),
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            true,
-            None,
-        )
-        .expect("strict Oersted-only GPU plan with disabled exchange is device-resident GPU-RK eligible");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&oersted_only_fem_plan(), true)
+            .expect("strict Oersted-only GPU plan with disabled exchange is device-resident GPU-RK eligible");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -11213,16 +11334,8 @@ mod tests {
         let mut plan = tiny_fem_plan();
         plan.relaxation = Some(relaxation_control(RelaxationAlgorithmIR::LlgOverdamped));
 
-        let resolution = apply_fem_gpu_plan_constraints(
-            &plan,
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("LLG overdamped is supported on native FEM GPU");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&plan, false)
+            .expect("LLG overdamped is supported on native FEM GPU");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -11236,16 +11349,8 @@ mod tests {
             RelaxationAlgorithmIR::ProjectedGradientBb,
         ));
 
-        let resolution = apply_fem_gpu_plan_constraints(
-            &plan,
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("projected-gradient BB is supported on native FEM GPU");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&plan, false)
+            .expect("projected-gradient BB is supported on native FEM GPU");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());
@@ -11257,16 +11362,8 @@ mod tests {
         let mut plan = tiny_fem_plan();
         plan.relaxation = Some(relaxation_control(RelaxationAlgorithmIR::NonlinearCg));
 
-        let resolution = apply_fem_gpu_plan_constraints(
-            &plan,
-            EngineResolution {
-                engine: FemEngine::NativeGpu,
-                fallback: None,
-            },
-            false,
-            None,
-        )
-        .expect("nonlinear-CG is supported on native FEM GPU");
+        let resolution = constrain_native_gpu_plan_at_min_nodes(&plan, false)
+            .expect("nonlinear-CG is supported on native FEM GPU");
 
         assert_eq!(resolution.engine, FemEngine::NativeGpu);
         assert!(resolution.fallback.is_none());

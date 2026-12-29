@@ -12,6 +12,11 @@
 
 namespace fullmag::fem {
 
+cudaError_t fullmag_cuda_relax_pgbb_angle_maxima(
+    const double *mx, const double *my, const double *mz,
+    const double *gx, const double *gy, const double *gz,
+    const uint8_t *mask, double *maxima, int n, cudaStream_t stream);
+
 void fullmag_cuda_relax_project_tangent_field(
     const double *mx, const double *my, const double *mz,
     double *x, double *y, double *z, const uint8_t *mask,

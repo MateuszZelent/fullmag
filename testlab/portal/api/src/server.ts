@@ -3732,6 +3732,7 @@ export function createPortalServer(options: PortalServerOptions): http.Server {
 
             const { run, reused, dedup_status } = store.enqueueRun({
               ...body,
+              requested_node_id: body.requested_node_id ?? body.target_node_id,
               ...resolvedFields,
               requested_by: effectiveRequestedBy,
               triggered_by_user_id: effectiveUserId,

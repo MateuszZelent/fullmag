@@ -1,0 +1,42 @@
+{
+  "backends/fdm/gpu/cuda/interactions/multilayer_interlayer_exchange.cu": {
+    "qualified": "296cd22b07426adb084f98618f1beb345c1a0674",
+    "local": "296cd22b07426adb084f98618f1beb345c1a0674",
+    "same": true
+  },
+  "backends/fem/cpu/mfem/interactions/interlayer_exchange.cpp": {
+    "qualified": "ba68667dd0a147b1a3e6252af5b3c5bdc97971db",
+    "local": "ba68667dd0a147b1a3e6252af5b3c5bdc97971db",
+    "same": true
+  },
+  "backends/fem/gpu/cuda/interactions/mtj/interlayer_exchange_kernels.cu": {
+    "qualified": "ccd49c64ba31b46945e808adea5560c008205a81",
+    "local": "ccd49c64ba31b46945e808adea5560c008205a81",
+    "same": true
+  },
+  "crates/fullmag-engine/src/multilayer_mtj.rs": {
+    "qualified": "e3e27cfe7b7ea26a557df7eaf6e5e03210a8a114",
+    "local": "e3e27cfe7b7ea26a557df7eaf6e5e03210a8a114",
+    "same": true
+  },
+  "crates/fullmag-plan/src/mtj.rs": {
+    "qualified": "1e5b1facd8dd5c98f0bece15c81ef6ae38265b3a",
+    "local": "66acfd9e2248d7c06546c0cc883cdd9d76362478",
+    "same": false
+  },
+  "crates/fullmag-runner/tests/mtj_m1_1_saf_b1.rs": {
+    "qualified": "be3b0e22610339ffd212133083cd1596be7745d8",
+    "local": "01d7ac9765189723691bd426f468afebb1ab7409",
+    "same": false
+  },
+  "crates/fullmag-runner/tests/mtj_m2_1_b1_fem_saf.rs": {
+    "qualified": "7985260db4fe6188a03b89fcb60684d272d3f944",
+    "local": "fd30bcfdd458a08a3a5629de5be7014f92054723",
+    "same": false
+  },
+  "packages/fullmag-py/src/fullmag/model/couplings.py": {
+    "qualified": "f17d22511489d8d9795d7ae17782543e47eaa3ca",
+    "local": "f17d22511489d8d9795d7ae17782543e47eaa3ca",
+    "same": true
+  }
+}

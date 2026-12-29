@@ -432,7 +432,7 @@ __global__ void multilayer_layer_scalars_kernel(
             continue;
         }
         const double ms_i =
-            (sizeof(Scalar) == sizeof(double) && l.ms_field != nullptr)
+            (l.ms_field != nullptr)
                 ? l.ms_field[i]
                 : ms_scalar;
         const double w = MU0 * ms_i * vol;
@@ -493,7 +493,7 @@ __global__ void multilayer_layer_scalars_kernel(
         }
 
         const bool weight_by_ms =
-            (sizeof(Scalar) == sizeof(double) && l.ms_field != nullptr);
+            (l.ms_field != nullptr);
         const double m_cell_w = weight_by_ms ? (vol * ms_i) : 1.0;
         v[6] += m_cell_w * m.x;
         v[7] += m_cell_w * m.y;
@@ -748,7 +748,7 @@ __global__ void single_grid_region_scalars_kernel(
         }
 
         const bool weight_by_ms =
-            (sizeof(Scalar) == sizeof(double) && ms_field != nullptr);
+            (ms_field != nullptr);
         const double m_cell_w = weight_by_ms ? (vol_i * ms_i) : 1.0;
         v[6] += m_cell_w * m.x;
         v[7] += m_cell_w * m.y;

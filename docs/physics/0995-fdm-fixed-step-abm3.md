@@ -99,17 +99,22 @@ $\mathbf f(t_{n+1},\mathbf m_{n+1}^{p})$.
 ## Assumptions and validity
 
 - Every interval represented by a ready ABM history has the same finite,
-  positive $h$ within the implementation tolerance.
+  positive $h$ within the relative tolerance $10^{-12}$. A larger change
+  restarts the three Heun startup steps before the next predictor.
 - The history belongs to one physics revision $r_h$. Changes to the frozen-spin
   mask, material/operator configuration, dynamic source contract, or restored
   state invalidate it before another multistep formula is evaluated.
-- Two startup steps use Heun and store the RHS at each accepted corrected
+- Three startup steps use Heun and store the RHS at each accepted corrected
   endpoint. Startup is part of the requested ABM3 realization, not a fallback
   to another public integrator.
 - Trial state and trial RHS never mutate accepted magnetization, time, or
   history before all checks succeed.
 - Variable-step ABM, adaptive ABM, discontinuous regional field drives, and
-  unqualified staged-multilayer execution remain outside this contract.
+  unqualified staged-multilayer execution remain outside this contract. The CUDA
+  ABI rejects regional drives, time-dependent Slonczewski expressions and
+  nonconstant Oersted cylinder currents for ABM3. A pulse inside a step can
+  otherwise leave both endpoint values unchanged. Select a supported integrator
+  and split the physical interval at source events.
 
 (python-api)=
 ## Python API
@@ -185,7 +190,7 @@ rejected; silently reconstructing a supposedly ready history is forbidden.
 | Solver | Device | Status | Scope and qualification |
 |---|---|---|---|
 | FDM | CPU | reference executable; managed qualification pending | AoS, buffer-SoA, and persistent-SoA reference paths with source tests for order, accepted history, restart, checkpoint, and fault handling |
-| FDM | GPU | not qualified by this note | no device result is inferred from CPU source tests |
+| FDM | GPU | source-mapped, device qualification pending | single-grid FP32/FP64 CUDA restart on step or source revision changes; no device result is inferred from CPU source tests |
 | FEM | CPU | separate reference contract | shared integrator name does not promote the native FEM lane |
 | FEM | GPU | unsupported for ABM3 | native ABI rejects the method; no fallback is permitted |
 
@@ -273,6 +278,8 @@ symbols. The document and source map must validate together before publication.
 
 | Claim | Path | Symbol | Responsibility | Lane | Evidence status |
 |---|---|---|---|---|---|
+| CUDA FP64 startup and recurrence | `backends/fdm/gpu/cuda/integrators/llg_abm3_fp64.cu` | `launch_abm3_step_fp64` |
+| CUDA FP32 startup and recurrence | `backends/fdm/gpu/cuda/integrators/llg_abm3_fp32.cu` | `launch_abm3_step_fp32` |
 | fixed-step history | `crates/fullmag-engine/src/fdm/cpu/state.rs` | `AbmHistory` | owns accepted RHS history and restart predicate | FDM CPU | source-qualified; managed receipt pending |
 | AoS recurrence | `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `abm3_step_buf` | transactional AoS startup and predictor/corrector | FDM CPU | accepted-history regression passes |
 | buffer-SoA recurrence | `crates/fullmag-engine/src/fdm/cpu/integrators.rs` | `abm3_step_soa_buf` | transactional buffer-SoA recurrence | FDM CPU | accepted-history regression passes |
@@ -281,6 +288,6 @@ symbols. The document and source map must validate together before publication.
 | versioned engine checkpoint | `crates/fullmag-engine/src/fdm/cpu/state.rs` | `FdmCpuSolverCheckpointV1` | validates and restores complete accepted solver state | FDM CPU | JSON round-trip and fail-closed tests pass |
 | runner checkpoint | `crates/fullmag-runner/src/fdm/cpu/reference.rs` | `FdmAbm3RunnerCheckpointV1` | binds continuation state to exact plan and runtime counters | FDM CPU | bitwise resume E2E passes |
 | adaptive-policy validation | `crates/fullmag-ir/src/validation.rs` | `validate_adaptive_timestep` | rejects adaptive ABM3 | public IR | unit test exists |
-| planner capability gates | `crates/fullmag-plan/src/fdm.rs` | `plan_fdm` | rejects regional drives, Brown thermal noise, Frozen Spins, and multilayer ABM3 | FDM | planner regressions pass |
+| planner capability gates | `crates/fullmag-plan/src/fdm.rs` | `plan_fdm` | checks regional drives, Brown thermal noise and multilayer restrictions for ABM3 | FDM | planner regressions pass |
 | Python authoring | `packages/fullmag-py/src/fullmag/world.py` | `class StudyBuilder` | validates and stores solver policy through `StudyBuilder.solver` | public API | round-trip regression passes |
 | public resume | `crates/fullmag-runner/src/lib.rs` | `resume_reference_fdm_from_abm3_checkpoint` | exposes fail-closed checkpoint continuation | public runner | runner E2E passes |

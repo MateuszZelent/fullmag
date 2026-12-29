@@ -1,5 +1,20 @@
 import { asRecord } from "../MeshResourceView";
 
+/** Only the realized, revision-pinned mesh identifies Tet10. A requested
+ * "auto" or "quadratic" study preference is insufficient. */
+export function quadraticQualityNotice(
+  data: unknown, currentMeshRevision: unknown, ready: boolean,
+): string | null {
+  const resource = asRecord(data);
+  const gates = asRecord(resource?.gates);
+  if (gates?.geometry_order !== 2) return null;
+  if (!ready || currentMeshRevision == null || resource?.revision == null ||
+      String(currentMeshRevision) !== String(resource.revision)) {
+    return "Waiting for quality data for the current mesh revision.";
+  }
+  return "Per-cell Tet10 Jacobian bounds are unavailable. SICN and gamma use corner tetrahedra. Edge lengths are chords.";
+}
+
 export type FamilyGateStatus = "pass" | "warn" | "failed";
 
 export interface MixedCertificateFamilyGate {

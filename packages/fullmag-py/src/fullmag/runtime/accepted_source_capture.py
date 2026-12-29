@@ -16,6 +16,8 @@ RUNTIME_LIMIT = 128 * 1024 * 1024
 FILE_LIMIT = 32 * 1024 * 1024
 FILE_COUNT_LIMIT = 8192
 MATERIAL_CATALOG_LIMIT = 8 * 1024 * 1024
+# Matches the Rust run-config response bound. Smaller responses retain their legacy wire.
+RUN_CONFIG_RESPONSE_LIMIT = 16 * 1024 * 1024
 MISSING_MATERIAL_VERSION_STATUS = 27
 
 
@@ -380,6 +382,46 @@ def exported_config(script: Path, options: dict, pins: dict, captured_code: dict
     return authoring
 
 
+def compact_material_field_assets_for_capture(config):
+    """Share identical stage assets with the base IR in the capture wire only."""
+    base_ir = config.get("ir")
+    stages = config.get("stages")
+    base = base_ir.get("material_field_assets") if isinstance(base_ir, dict) else None
+    if not isinstance(base, list) or not base or not isinstance(stages, list):
+        return config, []
+    base_bytes = None
+    compact_stages = list(stages)
+    indices = []
+    for index, stage in enumerate(stages):
+        ir = stage.get("ir") if isinstance(stage, dict) else None
+        assets = ir.get("material_field_assets") if isinstance(ir, dict) else None
+        if not isinstance(assets, list) or not assets or assets != base:
+            continue
+        # JSON spelling distinguishes booleans, integer/float values and signed zero.
+        # A false negative merely retains the original full stage payload.
+        if base_bytes is None:
+            base_bytes = json.dumps(base, separators=(",", ":"), sort_keys=True, allow_nan=False)
+        if json.dumps(assets, separators=(",", ":"), sort_keys=True, allow_nan=False) != base_bytes:
+            continue
+        compact_stages[index] = {**stage, "ir": {**ir, "material_field_assets": []}}
+        indices.append(index)
+    return ({**config, "stages": compact_stages}, indices) if indices else (config, [])
+
+
+def serialize_capture_response(authoring, pins):
+    """Preserve the legacy wire unless the run configuration exceeds the bound."""
+    payload = {**authoring, "capture": pins}
+    encoded = json.dumps(payload, separators=(",", ":"))
+    # Default JSON escaping makes the encoded string ASCII. Include print's newline.
+    if len(encoded) + 1 <= RUN_CONFIG_RESPONSE_LIMIT or not isinstance(authoring.get("config"), dict):
+        return encoded
+    del encoded
+    config, shared = compact_material_field_assets_for_capture(authoring["config"])
+    if shared:
+        payload = {**payload, "config": config, "shared_material_field_asset_stages": shared}
+    return json.dumps(payload, separators=(",", ":"))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--phase", choices=["inventory", "export"], required=True)
@@ -406,7 +448,7 @@ def main() -> None:
                                       "mode": args.mode, "precision": args.precision, "scene_only": args.scene_only,
                                       "include_run_config": args.include_run_config,
                                       "material_catalog": material_catalog}, pins, captured_code)
-    print(json.dumps({**authoring, "capture": pins}, separators=(",", ":")))
+    print(serialize_capture_response(authoring, pins))
 
 
 if __name__ == "__main__":

@@ -777,18 +777,28 @@ class TestDirectProblemStaticAndStdlib(unittest.TestCase):
         self.assertTrue(applied_cell)
         self.assertEqual(calls, [("call", {"cell_size": (5e-9, 5e-9, 5e-9)})])
 
-        # 4. Pinned domain mesh preserves algorithm_3d=1 while still stripping other editor defaults
+        # 4. Legacy pinned meshes preserve algorithm_3d even without a custom mode.
         calls.clear()
         applied_pinned = dp._apply_mesh_workflow(
             _FakeMeshHandle(),
-            {"mode": "custom", **editor_defaults},
+            dict(editor_defaults),
             source_root=Path("/tmp"),
             has_pinned_domain_mesh=True,
         )
         self.assertTrue(applied_pinned)
         self.assertEqual(calls, [("call", {"algorithm_3d": 1})])
 
-        # 5. Pure FDM skips FEM workflow controls even when mode="custom"
+        # 5. Explicit custom FEM overrides survive even when equal to editor defaults.
+        calls.clear()
+        applied_custom = dp._apply_mesh_workflow(
+            _FakeMeshHandle(),
+            {"mode": "custom", **editor_defaults},
+            source_root=Path("/tmp"),
+        )
+        self.assertTrue(applied_custom)
+        self.assertEqual(calls, [("call", editor_defaults)])
+
+        # 6. Pure FDM skips FEM workflow controls even when mode="custom"
         calls.clear()
         applied_pure_fdm = dp._apply_mesh_workflow(
             _FakeMeshHandle(),
@@ -799,7 +809,7 @@ class TestDirectProblemStaticAndStdlib(unittest.TestCase):
         self.assertFalse(applied_pure_fdm)
         self.assertEqual(calls, [])
 
-        # 6. mode="inherit" with build_requested=True calls build() without forwarding stale kwargs
+        # 7. mode="inherit" with build_requested=True calls build() without forwarding stale kwargs
         calls.clear()
         applied_inherit_build = dp._apply_mesh_workflow(
             _FakeMeshHandle(),
@@ -808,6 +818,42 @@ class TestDirectProblemStaticAndStdlib(unittest.TestCase):
         )
         self.assertTrue(applied_inherit_build)
         self.assertEqual(calls, [("build", {})])
+
+    def test_flat_mesh_neutral_options_do_not_change_shared_fem_or_fdm_resolution(self) -> None:
+        import fullmag as fm
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.py"
+            for backend, mesh in (
+                ("fem", "b.mesh(maximum_element_size=5e-9, order=2, algorithm_3d=4)"),
+                ("fdm", "a.mesh(cell_size=(4e-9,) * 3)\nb.mesh(cell_size=(4e-9,) * 3)"),
+                ("auto", ""),
+            ):
+                with self.subTest(backend=backend):
+                    path.write_text(f"""
+import fullmag as fm
+fm.reset()
+fm.engine({backend!r})
+a = fm.geometry(fm.Box(20e-9, 20e-9, 10e-9), name="A")
+b = fm.geometry(fm.Box(20e-9, 20e-9, 10e-9).translate((30e-9, 0, 0)), name="B")
+for body in (a, b):
+    body.Ms = 800e3
+    body.Aex = 13e-12
+    body.m = fm.texture.uniform(1, 0, 0)
+a.mesh(size_factor=1, size_from_curvature=0, narrow_regions=0,
+       smoothing_steps=1, optimize_iterations=1)
+{mesh}
+fm.exchange()
+fm.relax()
+""", encoding="utf-8")
+                    loaded = fm.load_problem_from_script(path, lightweight_assets=True)
+                    problem = loaded.problem
+                    fem = problem.discretization.fem if problem.discretization is not None else None
+                    if backend == "fem":
+                        self.assertEqual(fem.order, 2)
+                        self.assertEqual(problem.runtime_metadata["mesh_workflow"]["mesh_options"]["algorithm_3d"], 4)
+                    else:
+                        self.assertIsNone(fem)
 
     def test_global_mesh_defaults_extracts_full_filtered_kwargs_and_coexists_with_fdm_cell(
         self,

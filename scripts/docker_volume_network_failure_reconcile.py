@@ -16,6 +16,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import time
+import uuid
 
 from docker_build_control import (
     BuildControl,
@@ -36,6 +37,7 @@ from docker_volume_reconcile import digest, fingerprint, read_raw, require
 SCHEMA = "fullmag.docker-development-network-failure-reconciliation.v1"
 NVML_PRESTART_SCHEMA = "fullmag.docker-development-nvml-prestart.v1"
 PUBLICATION_TIMEOUT_SCHEMA = "fullmag.docker-development-publication-timeout.v1"
+RECREATED_WRITE_SCHEMA = "fullmag.docker-development-recreated-service-pin-timeout.v1"
 TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 MAX_CONTAINERS = 4096
@@ -426,6 +428,10 @@ def _observe(control: BuildControl, identity: dict[str, str], args: argparse.Nam
             "Original unknown receipt archive is absent or differs from its immutable pin")
     absent = dict(publications)
     absent.pop(root + "/unknown-receipt.json")
+    if getattr(args, "container_recovery_id", None):
+        for path in ("runtime-control/runtime-services/LAUNCH.json",
+                     "runtime-control/runtime-service/docker-all.json"):
+            absent[path] = read_raw(control, path, optional=True)
     attempts_result = bounded_capture(control.helper_args(_attempt_inventory_script(control)), data=b"", timeout=60)
     require(attempts_result.returncode == 0, "Development attempt inventory could not be read")
     try:
@@ -441,6 +447,13 @@ def _observe(control: BuildControl, identity: dict[str, str], args: argparse.Nam
             control, recreation_attempt=args.recreation_attempt,
             recreation_sha256=args.recreation_sha256, failed_attempt=args.attempt,
             original=original, publications=absent, attempts=attempts,
+        )
+    elif getattr(args, "container_recovery_id", None):
+        from docker_volume_container_network_history import validate_container_recovery_history
+        retained_history = validate_container_recovery_history(
+            control, request_id=args.container_recovery_id, failed_attempt=args.attempt,
+            original=original, publications=absent, attempts=attempts, engine_id=args.engine_id,
+            compose=compose, network_name=network_name,
         )
     else:
         validate_absent_publications(absent, args.attempt)
@@ -485,7 +498,9 @@ def _observe(control: BuildControl, identity: dict[str, str], args: argparse.Nam
         **absent_evidence,
         "container_inventory": inventory,
         "development_attempts": attempts,
-        "admission_scope": ("recreated-failure-only-group-local" if retained_history
+        "admission_scope": ("container-recovery-failure-only-group-local"
+                            if getattr(args, "container_recovery_id", None)
+                            else "recreated-failure-only-group-local" if retained_history
                             else "initial-failure-only-group-local"),
         **({"retained_history": retained_history} if retained_history else {}),
     }
@@ -547,7 +562,7 @@ def _publication_paths(attempt: str, recovery_id: str | None = None, *, schema=S
                 "Recovery identity must be a complete lowercase token")
         root += "/recoveries/" + recovery_id
     names = {SCHEMA: "network-failure", PUBLICATION_TIMEOUT_SCHEMA: "publication-timeout",
-             NVML_PRESTART_SCHEMA: "nvml-prestart"}
+             NVML_PRESTART_SCHEMA: "nvml-prestart", RECREATED_WRITE_SCHEMA: "recreated-service-pin-timeout"}
     require(schema in names, "Unknown failure publication")
     name = names[schema]
     return {"proof": root + "/" + name + "-proof.json",
@@ -658,6 +673,9 @@ def _cas_script(control: BuildControl, attempt: str, original_sha: str, compose_
     terminal = root + "/terminal.json"
     archive = root + "/unknown-receipt.json"
     compose = root + "/compose.json"
+    if schema == RECREATED_WRITE_SCHEMA:
+        require(not recover_absent_helper and recovery is None and retained_records is not None
+                and prepared_documents is not None, "Recreated startup needs the original helper and prior pointers")
     if schema in (PUBLICATION_TIMEOUT_SCHEMA, NVML_PRESTART_SCHEMA):
         require(not recover_absent_helper and recovery is None and retained_records is None
                 and prepared_documents is not None, "Initial startup recovery requires the original live helper")
@@ -825,6 +843,17 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
     require(isinstance(args.engine_id, str) and args.engine_id and len(args.engine_id) <= 256
             and "\x00" not in args.engine_id,
             "engine-id is not a bounded Docker engine identity")
+    container_recovery_id = getattr(args, "container_recovery_id", None)
+    if container_recovery_id is not None:
+        try:
+            canonical_id = str(uuid.UUID(container_recovery_id))
+        except (ValueError, TypeError, AttributeError) as error:
+            raise BuildControlError("Invalid container recovery UUID") from error
+        require(container_recovery_id == canonical_id, "Container recovery UUID is not canonical")
+        require(not any(getattr(args, key, None) for key in (
+            "recreation_attempt", "recreation_sha256", "recover_absent_helper",
+            "resume_prepared_sha256", "recovery_id")),
+            "Container recovery cannot combine with other recovery modes")
     recreated = getattr(args, "recreation_attempt", None)
     recreated_sha = getattr(args, "recreation_sha256", None)
     require(bool(recreated) == bool(recreated_sha), "Recreated recovery requires paired receipt pins")
@@ -870,7 +899,7 @@ def reconcile(args: argparse.Namespace) -> dict[str, object]:
     return publish_failure(
         control, identity, args, second, original_raw, proof_raw, result_raw,
         observe=lambda: _observe(control, identity, args, allowed_archive=original_raw if recovery else None),
-        schema=SCHEMA, recovery=recovery, recreated=recreated,
+        schema=SCHEMA, recovery=recovery, recreated=bool(recreated or container_recovery_id),
     )
 
 
@@ -977,6 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recovery-id")
     parser.add_argument("--recreation-attempt", help="Exact successful fresh-state recreation operation")
     parser.add_argument("--recreation-sha256", help="SHA-256 of its raw terminal receipt")
+    parser.add_argument("--container-recovery-id", help="Exact same-store container recovery UUID")
     parser.add_argument("--apply", action="store_true", help="publish failure-only terminal after full re-observation")
     args = parser.parse_args(argv)
     try:

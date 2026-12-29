@@ -361,3 +361,13 @@ HORIZON-MSCA-2024-PF-01, Marie Skłodowska-Curie Grant Agreement No. **101208951
 > the European Research Executive Agency (REA). Neither the European Union nor the granting
 > authority can be held responsible for them. See also the public
 > [Acknowledgements page](https://docs.fullmag.mzelent.pl/acknowledgements/index.html).
+
+## Support for FullMag development
+
+Mateusz Zelent thanks OpenAI for
+[ChatGPT for Academic Researchers](https://openai.com/index/expanding-chatgpt-for-academic-researchers/),
+Anthropic for the
+[Claude team plan for scientists](https://www.anthropic.com/news/expanding-support-for-scientists),
+and Google for access to Google Antigravity through
+[Gemini for Science](https://ai.google/gemini-for-science/).
+These tools helped him develop FullMag.

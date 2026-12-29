@@ -300,6 +300,10 @@ bool export_demag_poisson_sparse_blocks(
     error.clear();
 
     try {
+        if (ctx.base_plan.fe_order == 2u) {
+            error = "P2 magnetization requires the CPU demag tangent, GPU sparse blocks are unavailable";
+            return false;
+        }
         if (!ctx.demag.enabled) {
             error = "demag Poisson sparse block export requires enabled demagnetization";
             return false;

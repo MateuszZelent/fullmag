@@ -1962,6 +1962,29 @@ bool configure_tier2_spin_transport(
     return true;
 }
 
+bool clone_tier2_spin_transport_for_snapshot(
+    const Tier2SpinTransportRuntimeState &source,
+    Tier2SpinTransportRuntimeState &snapshot,
+    std::string &error)
+{
+    if (!source.enabled) {
+        snapshot = source;
+        return true;
+    }
+    if (source.resolved_on_gpu || source.gpu != nullptr || source.session == nullptr) {
+        error = "tier2 CPU snapshot requires an initialized CPU session";
+        return false;
+    }
+    snapshot = source;
+    // The precomputed arrays own their storage. The new session owns independent
+    // assembly buffers and the previous solution used by the live solver.
+    Tier2PrecomputedData data = source.session->data;
+    auto session = std::make_shared<Tier2SpinTransportSession>(std::move(data));
+    session->solution = source.session->solution;
+    snapshot.session = std::move(session);
+    return true;
+}
+
 bool evaluate_tier2_spin_transport_stage(
     Context &ctx,
     const std::vector<double> &m_xyz,
@@ -2168,6 +2191,19 @@ bool configure_tier2_spin_transport(
     }
     error = "FEM Tier-2 spin transport requires FULLMAG_USE_MFEM_STACK=ON";
     return false;
+}
+
+bool clone_tier2_spin_transport_for_snapshot(
+    const Tier2SpinTransportRuntimeState &source,
+    Tier2SpinTransportRuntimeState &snapshot,
+    std::string &error)
+{
+    if (source.enabled) {
+        error = "FEM Tier-2 spin transport requires FULLMAG_USE_MFEM_STACK=ON";
+        return false;
+    }
+    snapshot = source;
+    return true;
 }
 
 bool evaluate_tier2_spin_transport_stage(

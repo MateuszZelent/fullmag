@@ -80,7 +80,7 @@ async fn packaged_study_roundtrips_final_magnetization_and_erases_only_acknowled
         "name":"handoff","workspace_project_id":"local",
         "current_study":{"session_id":"local","request_id":Uuid::new_v4(),"scene_revision":scene.revision},
     })).unwrap();
-    request.stages = study::export(root, temp.path(), &scene, &policy).unwrap();
+    request.stages = study::export(root, temp.path(), temp.path(), &scene, &policy).unwrap();
     assert_eq!(request.stages.len(), 3);
     // Exercise both proxy limits (32 MiB requests and 64 MiB responses),
     // including the final short part, using the worker's verified input mirror.

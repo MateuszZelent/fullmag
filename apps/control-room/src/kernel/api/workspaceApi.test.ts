@@ -106,6 +106,18 @@ describe("ControlRoomApi.workspace", () => {
     ]);
   });
 
+  it("lists, discards and restores drafts by their encoded id", async () => {
+    const { api, calls } = clientWith(() => ok({ drafts: [] }));
+    await api.workspace.drafts();
+    await api.workspace.discardDraft("draft/1");
+    await api.workspace.restoreDraft("draft/1");
+    expect(calls.map((call) => `${call.method} ${new URL(call.url).pathname}`)).toEqual([
+      "GET /v2/workspace/drafts",
+      "DELETE /v2/workspace/drafts/draft%2F1",
+      "POST /v2/workspace/drafts/draft%2F1/restore",
+    ]);
+  });
+
   it("reads one item by its encoded id", async () => {
     const { api, calls } = clientWith(() => ok({ item: {} }));
     await api.workspace.item("wi/1");

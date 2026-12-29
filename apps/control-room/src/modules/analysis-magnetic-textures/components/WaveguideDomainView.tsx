@@ -1,0 +1,338 @@
+"use client";
+
+import { useCallback, type JSX } from "react";
+import type { EChartsOption } from "echarts";
+
+import {
+  ScientificEChart,
+  type ResolvedChartThemePalette,
+  type ScientificEChartPointSelectParams,
+} from "@/shared/charts/ScientificEChart";
+
+import { magneticTexturesStore, useMagneticTexturesSelector } from "../magneticTexturesStore";
+
+export function WaveguideDomainView(): JSX.Element {
+  const waveguide = useMagneticTexturesSelector((s) => s.waveguide);
+  const cursorIdx = useMagneticTexturesSelector((s) => s.waveguideCursorIndex);
+
+  const clampedIdx = Math.max(0, Math.min(waveguide.timeS.length - 1, cursorIdx));
+  const activeTimeNs = (waveguide.timeS[clampedIdx] ?? 0) * 1e9;
+  const activeS_Nm = (waveguide.sCurvilinearM[clampedIdx] ?? 0) * 1e9;
+  const activeU_Nm = (waveguide.uTransverseM[clampedIdx] ?? 0) * 1e9;
+  const activeClearanceNm = (waveguide.edgeClearanceM[clampedIdx] ?? 0) * 1e9;
+
+  const trajectoryOptionBuilder = useCallback(
+    (palette: ResolvedChartThemePalette): EChartsOption => ({
+      animation: false,
+      backgroundColor: "transparent",
+      legend: { top: 0, textStyle: { color: palette.textSecondary, fontSize: 10 } },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: palette.tooltipBackground,
+        borderColor: palette.borderControl,
+        textStyle: { color: palette.textPrimary, fontFamily: palette.monoFontFamily, fontSize: 10 },
+      },
+      grid: { left: 56, right: 16, top: 34, bottom: 38 },
+      xAxis: {
+        type: "value",
+        name: "Time t (ns)",
+        nameLocation: "middle",
+        nameGap: 24,
+        axisLine: { lineStyle: { color: palette.borderControl } },
+        splitLine: { lineStyle: { color: palette.borderSubtle } },
+        axisLabel: { color: palette.textSecondary, fontFamily: palette.monoFontFamily, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        name: "Waveguide coordinate / clearance (nm)",
+        nameLocation: "middle",
+        nameGap: 42,
+        axisLine: { lineStyle: { color: palette.borderControl } },
+        splitLine: { lineStyle: { color: palette.borderSubtle } },
+        axisLabel: { color: palette.textSecondary, fontFamily: palette.monoFontFamily, fontSize: 10 },
+      },
+      series: [
+        {
+          name: "Longitudinal s(t)",
+          type: "line",
+          showSymbol: false,
+          lineStyle: { color: palette.accent, width: 2.2 },
+          data: waveguide.timeS.map((t, i) => [t * 1e9, (waveguide.sCurvilinearM[i] ?? 0) * 1e9]),
+        },
+        {
+          name: "Transverse u(t)",
+          type: "line",
+          showSymbol: false,
+          lineStyle: { color: palette.series[4] ?? palette.live, width: 1.8 },
+          data: waveguide.timeS.map((t, i) => [t * 1e9, (waveguide.uTransverseM[i] ?? 0) * 1e9]),
+        },
+        {
+          name: "Edge clearance d_edge(t)",
+          type: "line",
+          showSymbol: false,
+          lineStyle: { color: palette.warning, width: 1.5, type: "dashed" },
+          data: waveguide.timeS.map((t, i) => [t * 1e9, (waveguide.edgeClearanceM[i] ?? 0) * 1e9]),
+        },
+      ],
+    }),
+    [waveguide],
+  );
+
+  const probeTimeOptionBuilder = useCallback(
+    (palette: ResolvedChartThemePalette): EChartsOption => ({
+      animation: false,
+      backgroundColor: "transparent",
+      legend: { top: 0, textStyle: { color: palette.textSecondary, fontSize: 10 } },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: palette.tooltipBackground,
+        borderColor: palette.borderControl,
+        textStyle: { color: palette.textPrimary, fontFamily: palette.monoFontFamily, fontSize: 10 },
+      },
+      grid: { left: 56, right: 16, top: 34, bottom: 38 },
+      xAxis: {
+        type: "value",
+        name: "Time t (ns)",
+        nameLocation: "middle",
+        nameGap: 24,
+        axisLine: { lineStyle: { color: palette.borderControl } },
+        splitLine: { lineStyle: { color: palette.borderSubtle } },
+        axisLabel: { color: palette.textSecondary, fontFamily: palette.monoFontFamily, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        name: "Probe wave amplitude (1)",
+        nameLocation: "middle",
+        nameGap: 42,
+        axisLine: { lineStyle: { color: palette.borderControl } },
+        splitLine: { lineStyle: { color: palette.borderSubtle } },
+        axisLabel: { color: palette.textSecondary, fontFamily: palette.monoFontFamily, fontSize: 10 },
+      },
+      series: [
+        {
+          name: "Upstream probe ψ_up(t)",
+          type: "line",
+          showSymbol: false,
+          lineStyle: { color: palette.info, width: 1.8 },
+          data: waveguide.timeS.map((t, i) => [t * 1e9, waveguide.probeUpstreamSignal[i] ?? 0]),
+        },
+        {
+          name: "Downstream probe ψ_down(t)",
+          type: "line",
+          showSymbol: false,
+          lineStyle: { color: palette.success, width: 2 },
+          data: waveguide.timeS.map((t, i) => [t * 1e9, waveguide.probeDownstreamSignal[i] ?? 0]),
+        },
+      ],
+    }),
+    [waveguide],
+  );
+
+  const scatteringOptionBuilder = useCallback(
+    (palette: ResolvedChartThemePalette): EChartsOption => ({
+      animation: false,
+      backgroundColor: "transparent",
+      legend: { top: 0, textStyle: { color: palette.textSecondary, fontSize: 10 } },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: palette.tooltipBackground,
+        borderColor: palette.borderControl,
+        textStyle: { color: palette.textPrimary, fontFamily: palette.monoFontFamily, fontSize: 10 },
+      },
+      grid: { left: 56, right: 16, top: 34, bottom: 38 },
+      xAxis: {
+        type: "value",
+        name: "Spin-wave frequency f (GHz)",
+        nameLocation: "middle",
+        nameGap: 24,
+        axisLine: { lineStyle: { color: palette.borderControl } },
+        splitLine: { lineStyle: { color: palette.borderSubtle } },
+        axisLabel: { color: palette.textSecondary, fontFamily: palette.monoFontFamily, fontSize: 10 },
+      },
+      yAxis: {
+        type: "value",
+        min: 0,
+        max: 1.05,
+        name: waveguide.fluxNormalized ? "Flux ratio T, R, 1−T−R" : "Amplitude ratio |t(f)|",
+        nameLocation: "middle",
+        nameGap: 42,
+        axisLine: { lineStyle: { color: palette.borderControl } },
+        splitLine: { lineStyle: { color: palette.borderSubtle } },
+        axisLabel: { color: palette.textSecondary, fontFamily: palette.monoFontFamily, fontSize: 10 },
+      },
+      series:
+        waveguide.fluxNormalized &&
+        waveguide.transmissionPowerT &&
+        waveguide.reflectionPowerR &&
+        waveguide.balanceResidual
+          ? [
+              {
+                name: "Transmission T(f)",
+                type: "line",
+                showSymbol: false,
+                lineStyle: { color: palette.success, width: 2.2 },
+                data: waveguide.frequenciesHz.map((f, i) => [
+                  f * 1e-9,
+                  waveguide.transmissionPowerT?.[i] ?? 0,
+                ]),
+              },
+              {
+                name: "Reflection R(f)",
+                type: "line",
+                showSymbol: false,
+                lineStyle: { color: palette.danger, width: 2 },
+                data: waveguide.frequenciesHz.map((f, i) => [
+                  f * 1e-9,
+                  waveguide.reflectionPowerR?.[i] ?? 0,
+                ]),
+              },
+              {
+                name: "Loss / internal 1−T−R",
+                type: "line",
+                showSymbol: false,
+                lineStyle: { color: palette.warning, width: 1.5, type: "dashed" },
+                data: waveguide.frequenciesHz.map((f, i) => [
+                  f * 1e-9,
+                  waveguide.balanceResidual?.[i] ?? 0,
+                ]),
+              },
+            ]
+          : [
+              {
+                name: "Amplitude ratio |t(f)|",
+                type: "line",
+                showSymbol: false,
+                lineStyle: { color: palette.accent, width: 2.2 },
+                data: waveguide.frequenciesHz.map((f, i) => [
+                  f * 1e-9,
+                  waveguide.amplitudeRatioTransmitted[i] ?? 0,
+                ]),
+              },
+            ],
+    }),
+    [waveguide],
+  );
+
+  const handleTimeCursorSelect = useCallback((params: ScientificEChartPointSelectParams) => {
+    magneticTexturesStore.setWaveguideCursorIndex(params.dataIndex);
+  }, []);
+
+  const activeProtocolMeta =
+    waveguide.protocols.find((p) => p.id === waveguide.activeProtocol) ?? waveguide.protocols[0];
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-3)" }}>
+      <section className="fm-magtex-card" aria-label="Waveguide Hall angle and W0-W5 protocol">
+        <div className="fm-magtex-card__header">
+          <div>
+            <h3 className="fm-magtex-card__title">
+              Waveguide Curvilinear Transport, Spin-Wave Scattering &amp; W0–W5 Backaction
+            </h3>
+            <p className="fm-magtex-card__subtitle">{waveguide.glsGateSummary}</p>
+          </div>
+          <span
+            className={
+              waveguide.glsQualified
+                ? "fm-magtex-pill fm-magtex-pill--qualified"
+                : "fm-magtex-pill fm-magtex-pill--diagnostic"
+            }
+            data-testid="magtex-waveguide-gls-pill"
+          >
+            {waveguide.glsQualified && waveguide.glsHallAngleDeg !== null
+              ? `Qualified θ_SkH = ${waveguide.glsHallAngleDeg.toFixed(1)}° ± ${(waveguide.glsHallAngleStdDeg ?? 0).toFixed(1)}°`
+              : `Diagnostic θ_kin = ${(waveguide.kinematicAngleDeg ?? 0).toFixed(1)}°`}
+          </span>
+        </div>
+
+        <div className="fm-magtex-choice-grid" role="radiogroup" aria-label="W0 to W5 control protocols">
+          {waveguide.protocols.map((prot) => (
+            <label key={prot.id} className="fm-magtex-choice-card">
+              <input
+                type="radio"
+                name="magtex-waveguide-protocol"
+                checked={waveguide.activeProtocol === prot.id}
+                onChange={() => magneticTexturesStore.setWaveguideProtocol(prot.id)}
+              />
+              <span style={{ fontWeight: "var(--fm-font-weight-semibold)" }}>{prot.title}</span>
+              <span className="fm-magtex-card__subtitle">{prot.summary}</span>
+            </label>
+          ))}
+        </div>
+
+        <div className="fm-magtex-field-row">
+          <label htmlFor="magtex-waveguide-cursor">
+            Synchronized Cursor:{" "}
+            <span className="fm-magtex-mono">
+              t = {activeTimeNs.toFixed(2)} ns · s = {activeS_Nm.toFixed(1)} nm · u ={" "}
+              {activeU_Nm.toFixed(1)} nm · d_edge = {activeClearanceNm.toFixed(1)} nm
+            </span>
+          </label>
+          <input
+            id="magtex-waveguide-cursor"
+            type="range"
+            min={0}
+            max={Math.max(0, waveguide.timeS.length - 1)}
+            value={clampedIdx}
+            aria-label="Synchronized waveguide time cursor"
+            onChange={(e) => magneticTexturesStore.setWaveguideCursorIndex(Number(e.target.value))}
+          />
+        </div>
+      </section>
+
+      <div className="fm-magtex-grid-2">
+        <section
+          className="fm-magtex-card fm-magtex-region"
+          aria-label="Curvilinear s and u trajectory and edge clearance"
+        >
+          <h3 className="fm-magtex-card__title">Curvilinear (s, u) Trajectory &amp; Clearance</h3>
+          <ScientificEChart
+            ariaLabel="Waveguide curvilinear s and u trajectory"
+            height={240}
+            optionBuilder={trajectoryOptionBuilder}
+            onPointSelect={handleTimeCursorSelect}
+          />
+        </section>
+
+        <section
+          className="fm-magtex-card fm-magtex-region"
+          aria-label="Upstream and downstream probe packets"
+        >
+          <h3 className="fm-magtex-card__title">Directional Probe Wavepackets</h3>
+          <ScientificEChart
+            ariaLabel="Waveguide upstream and downstream probe wavepackets"
+            height={240}
+            optionBuilder={probeTimeOptionBuilder}
+            onPointSelect={handleTimeCursorSelect}
+          />
+        </section>
+      </div>
+
+      <section
+        className="fm-magtex-card fm-magtex-region"
+        aria-label="Directional spin-wave transmission and reflection"
+      >
+        <div className="fm-magtex-card__header">
+          <h3 className="fm-magtex-card__title">
+            Directional Scattering T(f), R(f) &amp; Conservation Residual
+          </h3>
+          <span
+            className={
+              activeProtocolMeta?.stationaryValid
+                ? "fm-magtex-pill fm-magtex-pill--qualified"
+                : "fm-magtex-pill fm-magtex-pill--diagnostic"
+            }
+          >
+            {activeProtocolMeta?.stationaryValid
+              ? "Stationary target (T + R ≤ 1 valid)"
+              : "Moving target (Doppler & recoil backaction active)"}
+          </span>
+        </div>
+        <ScientificEChart
+          ariaLabel="Waveguide spin-wave transmission and reflection spectrum"
+          height={250}
+          optionBuilder={scatteringOptionBuilder}
+        />
+      </section>
+    </div>
+  );
+}

@@ -4558,6 +4558,205 @@ async fn project_document_transport_creates_and_reopens_without_runtime_mutation
 }
 
 #[tokio::test]
+async fn woodpile_project_fms_reopens_edited_geometry_and_distinct_local_rules() {
+    use base64::Engine as _;
+    use serde_json::{json, Value};
+    use std::io::Read as _;
+
+    // Each cold open has a fresh runtime, policy and workspace database. Only
+    // the archive in this test's private directory crosses the boundary.
+    fn app(root: &Path) -> axum::Router {
+        let mut state = test_app_state();
+        let config = Arc::get_mut(&mut state).unwrap();
+        config.repo_root = crate::script::repo_root();
+        config.current_workspace_root = root.to_path_buf();
+        config.workspace_db_path_override = Some(root.join(format!("{}.db", uuid_v4_hex())));
+        config.data_root_policy =
+            Arc::new(crate::data_root::DataRootPolicy::local_for_workspace(root));
+        build_v2_router().with_state(state)
+    }
+
+    async fn post(router: &axum::Router, suffix: &str, body: Value, expected: StatusCode) -> Value {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v2/persistence/projects{suffix}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let resource = body_json(response).await;
+        assert_eq!(status, expected, "POST projects{suffix}: {resource}");
+        resource
+    }
+
+    fn export_scene(root: &Path, source: &[u8]) -> Value {
+        let logical = root.join("woodpile.py");
+        fs::write(&logical, source).unwrap();
+        let exported = crate::script::export_scene_document_from_source_snapshot(
+            &crate::script::repo_root(),
+            root,
+            &logical,
+            source,
+        )
+        .expect("lightweight scene export of the trusted coupon");
+        serde_json::to_value(exported.scene_document).unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("woodpile.fms");
+    let mut scene = export_scene(
+        root,
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/fem_woodpile_mesh_qa.py"
+        )),
+    );
+    assert_eq!(scene["objects"][0]["id"], "woodpile-coupon");
+    assert_eq!(scene["objects"][0]["geometry"]["geometry_kind"], "Woodpile");
+    scene["study"]["fem_magnetization_order"] = json!(2);
+    let rule = |id: &str, hmax: f64| json!({
+        "kind": "LocalRule", "params": {
+            "id": id, "name": id, "frame": "object", "enabled": true,
+            "target": {"kind": "layers", "layer": 0, "state": "overlap", "radius": 20e-9},
+            "hmax": hmax, "transition": 10e-9,
+            "exclude": ["L0:R0/L1:R0"], "overrides": {"L0:R2/L1:R2": 1e-9}
+        }
+    });
+    let fields = json!([
+        rule("contact-a", 2e-9), rule("contact-b", 1.5e-9),
+        {"kind":"LocalRule", "params":{
+            "id":"curves", "name":"All curves", "frame":"object", "enabled":true,
+            "hmax":2e-9, "transition":4e-9, "target":{
+                "kind":"cad", "level":"edge", "mode":"all", "include":[], "exclude":[],
+                "scope":"material", "hmin":1e-9, "thickness":3e-9, "angle_deg":35.0, "growth":1.25
+            }
+        }}
+    ]);
+    let object = &mut scene["objects"][0];
+    object["object_mesh"]["size_fields"] = fields.clone();
+    object["mesh_override"] = object["object_mesh"].clone();
+
+    let mut project = post(
+        &app(root),
+        "",
+        json!({"name": "Woodpile QA"}),
+        StatusCode::CREATED,
+    )
+    .await;
+    let project_id = project["project_id"].clone();
+    let mut previous_hash = None;
+    for (index, pitch) in [90e-9, 94e-9].into_iter().enumerate() {
+        if index != 0 {
+            // Edit only the geometry loaded from disk. No rule is reattached.
+            scene = project["authoring_scene_document"].clone();
+            scene["objects"][0]["geometry"]["geometry_params"]["pitch"] = json!(pitch);
+            scene["revision"] = json!(scene["revision"].as_u64().unwrap() + 1);
+        }
+        let authored = post(
+            &app(root),
+            "/authoring",
+            json!({
+                "display_name": "woodpile.fms", "archive_base64": project["archive_base64"],
+                "expected_project_id": project_id, "expected_revision": project["revision"],
+                "scene_document": scene
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        let archive = &authored["archive_base64"];
+        let detached = post(
+            &app(root),
+            "/open",
+            json!({"display_name": "woodpile.fms", "archive_base64": archive}),
+            StatusCode::OK,
+        )
+        .await;
+        let submitted = base64::engine::general_purpose::STANDARD
+            .decode(archive.as_str().unwrap())
+            .unwrap();
+        assert_eq!(detached["source_hash"], format!("{:x}", Sha256::digest(submitted)));
+        assert_eq!(detached["project_id"], project_id);
+        assert_eq!(detached["revision"], authored["revision"]);
+        assert_eq!(detached["authoring_scene_document"], scene);
+        let receipt = post(
+            &app(root),
+            "/save",
+            json!({
+                "target_path": path, "archive_base64": archive,
+                "expected_project_id": project_id, "expected_revision": project["revision"]
+            }),
+            if index == 0 {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+        )
+        .await;
+        assert!(receipt["revision"].as_u64().unwrap() > project["revision"].as_u64().unwrap());
+        assert_eq!(receipt["project_id"], project_id);
+        assert_eq!(receipt["durability"]["kind"], "filesystem_synced");
+        assert_eq!(receipt["durability"]["data_file_synced"], true);
+        let bytes = fs::read(&path).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(receipt["source_hash"], digest);
+        assert_ne!(previous_hash.as_ref(), Some(&digest));
+        previous_hash = Some(digest);
+
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert!(zip.by_name("manifest/session.json").is_err());
+        assert!(zip.by_name("manifest/workspace.json").is_err());
+        let manifest: Value =
+            serde_json::from_reader(zip.by_name("manifest/project.json").unwrap()).unwrap();
+        assert_eq!(manifest["format"], "fullmag.project.archive.v1");
+        assert_eq!(
+            manifest["project_schema"],
+            fullmag_application::CURRENT_PROJECT_SCHEMA
+        );
+        assert_eq!(manifest["scene_schema"], "scene.v2");
+        assert_eq!(manifest["source"], "project/source.py");
+        let mut source = String::new();
+        zip.by_name("project/source.py")
+            .unwrap()
+            .read_to_string(&mut source)
+            .unwrap();
+        assert!(source.contains("fm.Woodpile("));
+        assert!(source.contains("study.fem_magnetization_order(2)"));
+        assert_eq!(source.matches(".mesh.local_rule(").count(), 3);
+
+        project = post(
+            &app(root),
+            "/open-path",
+            json!({"path": path, "include_archive_base64": true}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(project["revision"], receipt["revision"]);
+        assert_eq!(project["project_id"], project_id);
+        assert_eq!(project["persisted_revision"], receipt["revision"]);
+        assert_eq!(project["source_hash"], receipt["source_hash"]);
+        assert_eq!(project["authoring_scene_document"], scene);
+        let recovered = export_scene(root, source.as_bytes());
+        for actual in [&project["authoring_scene_document"], &recovered] {
+            assert_eq!(actual["study"]["fem_magnetization_order"], 2);
+            let body = &actual["objects"][0];
+            assert_eq!(body["object_mesh"]["order"], 1);
+            assert_eq!(body["id"], "woodpile-coupon");
+            assert_eq!(body["geometry"]["geometry_kind"], "Woodpile");
+            assert_eq!(body["geometry"]["geometry_params"]["pitch"], json!(pitch));
+            assert_eq!(body["object_mesh"]["size_fields"], fields);
+            assert_eq!(body["mesh_override"]["size_fields"], fields);
+        }
+    }
+}
+
+#[tokio::test]
 async fn project_document_transport_rejects_invalid_archive_before_application_open() {
     let app = test_router();
     let response = app
@@ -5063,6 +5262,64 @@ async fn from_script_embeds_script_provenance_and_survives_open_and_authoring() 
         })
         .count();
     assert_eq!(leftovers, 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn consistent_p2_project_retains_the_basis_in_saved_scene_and_editable_python() {
+    let source = r#"import fullmag as fm
+study = fm.study("consistent-p2")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.fem_magnetization_order(2)
+study.fem_p2_formulation("lagrange_consistent")
+study.universe(mode="manual", size=(90e-9, 90e-9, 50e-9))
+study.universe.mesh(maximum_element_size=30e-9)
+body = study.geometry(fm.Box(30e-9, 30e-9, 10e-9), name="Ni")
+body.Ms = 490e3
+body.Aex = 9e-12
+body.alpha = 0.02
+body.m = fm.texture.uniform(1, 0, 0)
+body.mesh(maximum_element_size=5e-9, order=1)
+study.exchange()
+study.b_ext(0.1, 0, 0)
+study.demag(realization="poisson_dirichlet")
+study.stages.add_relax(stage_id="relax", algorithm="tangent_newton", tolA=0.001, max_steps=10)
+study.stages.add_frequency_response(
+    frequencies_hz=[14.263e9], include_demag=True, excitation_field_au_per_m=(0., 0., 1.),
+    damping_policy="include", equilibrium_source="relax", bc="free",
+    solver_method="lagrange_direct_fp32", solver_preconditioner_workspace_bytes=30064771072,
+)
+"#;
+    let (app, root) = from_script_test_app();
+    let (status, project) = post_from_script(&app, serde_json::json!({
+        "source": {"name": "consistent-p2.py", "text": source},
+        "consent": {"executed_by_user": true}
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    let (envelope, _) = open_archive_documents(project["archive_base64"].as_str().unwrap());
+    let scene = envelope.definition.scene.value();
+    assert_eq!(scene["study"]["fem_p2_formulation"], "lagrange_consistent");
+    let response = app.oneshot(Request::builder()
+        .method("POST").uri("/v2/persistence/projects/authoring")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({
+            "display_name": "consistent-p2.fms",
+            "archive_base64": project["archive_base64"],
+            "expected_project_id": project["project_id"],
+            "expected_revision": project["revision"],
+            "scene_document": scene,
+        }).to_string())).unwrap()).await.unwrap();
+    let status = response.status();
+    let authored = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{authored}");
+    let (reopened, _) = open_archive_documents(authored["archive_base64"].as_str().unwrap());
+    let saved = reopened.definition.scene.value();
+    assert_eq!(saved["study"]["fem_p2_formulation"], "lagrange_consistent");
+    let script = std::str::from_utf8(reopened.source.as_ref().unwrap().bytes()).unwrap();
+    assert_eq!(script.matches("study.fem_p2_formulation(").count(), 1);
+    assert!(script.contains("lagrange_consistent") && script.contains("tangent_newton"));
+    assert!(script.contains("lagrange_direct_fp32") && script.contains("30064771072"));
     let _ = fs::remove_dir_all(root);
 }
 

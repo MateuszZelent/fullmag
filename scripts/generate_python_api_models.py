@@ -56,6 +56,8 @@ OPERATION_IDS: tuple[str, ...] = (
     "simulation_post_sessions_current_simulation_commands",
     "simulation_get_sessions_current_simulation_commands_command_id",
     "simulation_get_sessions_current_simulation_runs_current",
+    "simulation_get_sessions_current_simulation_solver_status",
+    "simulation_get_sessions_current_simulation_stage_recovery",
     "simulation_get_sessions_current_simulation_stages_execution",
     "data_get_sessions_current_data_quantities",
     "data_get_sessions_current_data_fields",

@@ -130,6 +130,19 @@ class LinuxNativeReadmissionTests(unittest.TestCase):
             base64.b64decode(plan["planned_new_evidence"]["owner_marker"]["base64"], validate=True),
         )
 
+    def test_canonical_control_record_preserves_planned_host_bytes(self):
+        plan = json.loads(json.dumps(self._prepare(), sort_keys=True))
+        self._revalidate(plan)
+        with patch.object(readmission, "local_volume", return_value=self.volume):
+            self.assertEqual(readmission.classify_pair(plan), "old/old")
+            original = self.certificate_path.read_bytes()
+            try:
+                self.certificate_path.write_bytes(base64.b64decode(
+                    plan["planned_new_evidence"]["certificate"]["base64"], validate=True))
+                self.assertEqual(readmission.classify_pair(plan), "new/old")
+            finally:
+                self.certificate_path.write_bytes(original)
+
     def test_classify_pair_accepts_only_the_four_exact_old_new_byte_pairs(self):
         plan = self._prepare()
         new_raw = base64.b64decode(plan["planned_new_evidence"]["certificate"]["base64"], validate=True)

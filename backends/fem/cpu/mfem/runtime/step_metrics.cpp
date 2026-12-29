@@ -284,13 +284,14 @@ void fill_common_step_metrics(
     stats.dmi_energy_joules = ctx.dmi.energy_joules;
     stats.magnetoelastic_energy_joules = ctx.magnetoelastic.energy_joules;
 
+    // Report IEC with exchange. The total below already includes this sum.
+    if (ctx.interlayer_exchange.enabled) {
+        stats.exchange_energy_joules += ctx.interlayer_exchange.energy_joules;
+    }
     double total_energy =
         stats.exchange_energy_joules + stats.demag_energy_joules +
         stats.external_energy_joules + stats.drive_energy_joules + stats.anisotropy_energy_joules +
         stats.dmi_energy_joules + stats.magnetoelastic_energy_joules;
-    if (ctx.interlayer_exchange.enabled) {
-        total_energy += ctx.interlayer_exchange.energy_joules;
-    }
     if (ctx.exchange_bias.enabled) {
         total_energy += ctx.exchange_bias.energy_joules;
     }

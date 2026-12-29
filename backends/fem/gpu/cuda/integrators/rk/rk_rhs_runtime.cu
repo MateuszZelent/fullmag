@@ -116,7 +116,9 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
     std::string &reason,
     bool fresh_demag_initial_guess = false,
     bool pass_rk_stage_time = false,
-    bool compensated_exchange = true)
+    bool compensated_exchange = true,
+    bool incoming = false,
+    bool accept_converged_demag_guess = false)
 {
     gpu_relax_invalidate_accepted_evaluation(ctx.gpu_state.device.relaxation);
     auto &timings = ctx.gpu_state.rk_phase_timings;
@@ -203,7 +205,8 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
                      stream,
                      evaluation_time_s,
                      ctx.gpu_state.device.rk.active_step_dt_s,
-                     reason)
+                     reason,
+                     accept_converged_demag_guess)
                : gpu_rk_compute_demag_for_device_stage(ctx, m, stream, reason));
     if (!demag_ok) {
         return false;
@@ -216,7 +219,7 @@ bool gpu_rk_accumulate_effective_field_for_magnetization(
         gpu_execution_receipt_note_device(
             ctx.gpu_state.execution_receipt, FEM_GPU_OPERATOR_LOCAL_FIELDS);
     }
-    if (!gpu_rk_accumulate_effective_field(ctx, stream, n, evaluation_time_s, label, reason)) {
+    if (!gpu_rk_accumulate_effective_field(ctx, stream, n, evaluation_time_s, label, reason, incoming)) {
         return false;
     }
     if (ctx.llb.enabled) {
@@ -281,10 +284,13 @@ bool gpu_rk_compute_rhs_for_magnetization(
     double evaluation_time_s,
     const char *label,
     std::string &reason,
-    bool compute_metric)
+    bool compute_metric,
+    bool incoming,
+    bool accept_converged_demag_guess)
 {
     if (!gpu_rk_accumulate_effective_field_for_magnetization(
-            ctx, m, stream, n, evaluation_time_s, label, reason, false, true, false)) {
+            ctx, m, stream, n, evaluation_time_s, label, reason, false, true, false, incoming,
+            accept_converged_demag_guess)) {
         return false;
     }
 
@@ -313,7 +319,7 @@ bool gpu_rk_compute_rhs_for_magnetization(
         gpu_execution_receipt_note_device(
             ctx.gpu_state.execution_receipt, FEM_GPU_OPERATOR_LLG_RHS);
     }
-    if (!gpu_rk_add_direct_torques(ctx, m, rhs, stream, n, evaluation_time_s, reason)) {
+    if (!gpu_rk_add_direct_torques(ctx, m, rhs, stream, n, evaluation_time_s, reason, incoming)) {
         return false;
     }
     if (gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt) &&

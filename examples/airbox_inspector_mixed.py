@@ -13,8 +13,11 @@ import fullmag as fm
 
 
 fm.reset()
-probe = Path(__file__).resolve().parents[1] / "examples" / "fem_disconnected_mixed_p1_operator_probe.py"
-study = runpy.run_path(str(probe))["study"]
+probe_path = Path(__file__).resolve().with_name("fem_disconnected_mixed_p1_operator_probe.py")
+probe = runpy.run_path(str(probe_path))
+study = probe["study"]
+# The interactive Build admission checks the unswept ring against its thickness.
+study.objects.mesh.by_id(probe["RING_OBJECT_ID"])(maximum_element_size=probe["RING_THICKNESS_M"])
 study.name("airbox_inspector_mixed")
 study.interactive(True)
 study.wait_for_solve(True)

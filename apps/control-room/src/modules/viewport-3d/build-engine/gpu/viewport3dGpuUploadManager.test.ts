@@ -1,10 +1,21 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   createDiagnosticRecordFromViewport3DGpuUploadDiagnostic,
   subscribeViewport3DGpuUploadDiagnostics,
 } from "./viewport3dGpuUploadDiagnostics";
-import { createViewport3DGpuUploadManager } from "./viewport3dGpuUploadManager";
+import {
+  createViewport3DGpuUploadManager,
+  type Viewport3DGpuUploadManagerOptions,
+} from "./viewport3dGpuUploadManager";
+
+function createTestUploadManager(options: Viewport3DGpuUploadManagerOptions) {
+  // Manual frames only spend time when the test advances its clock.
+  const manager = createViewport3DGpuUploadManager({ now: () => 0, ...options });
+  // Release the shared coordinator even if an assertion stops a frame sequence.
+  onTestFinished(manager.dispose);
+  return manager;
+}
 
 describe("viewport3dGpuUploadManager", () => {
   it("exports max per-frame upload time rather than ticket wall time", () => {
@@ -46,7 +57,7 @@ describe("viewport3dGpuUploadManager", () => {
     const uploaded: number[] = [];
     const adopted: string[] = [];
     const diagnostics: unknown[] = [];
-    const manager = createViewport3DGpuUploadManager({
+    const manager = createTestUploadManager({
       now: () => nowMs,
       onDiagnosticRecord: (record) => diagnostics.push(record),
       policy: {
@@ -111,7 +122,7 @@ describe("viewport3dGpuUploadManager", () => {
     const uploaded: string[] = [];
     const adopted: string[] = [];
     const createManager = () =>
-      createViewport3DGpuUploadManager({
+      createTestUploadManager({
         now: () => nowMs,
         policy: {
           maxBytesPerSlice: 1024,
@@ -179,7 +190,7 @@ describe("viewport3dGpuUploadManager", () => {
     const scheduled: Array<() => void> = [];
     const diagnostics: unknown[] = [];
     const createManager = () =>
-      createViewport3DGpuUploadManager({
+      createTestUploadManager({
         now: () => nowMs,
         onDiagnosticRecord: (record) => diagnostics.push(record),
         policy: {
@@ -252,7 +263,7 @@ describe("viewport3dGpuUploadManager", () => {
     const adopted: string[] = [];
     const diagnostics: unknown[] = [];
     const abortController = new AbortController();
-    const manager = createViewport3DGpuUploadManager({
+    const manager = createTestUploadManager({
       onDiagnosticRecord: (record) => diagnostics.push(record),
       scheduleFrame: (callback) => {
         scheduled.push(callback);
@@ -297,7 +308,7 @@ describe("viewport3dGpuUploadManager", () => {
     const uploaded: number[] = [];
     const adopted: string[] = [];
     const diagnostics: unknown[] = [];
-    const manager = createViewport3DGpuUploadManager({
+    const manager = createTestUploadManager({
       now: () => nowMs,
       onDiagnosticRecord: (record) => diagnostics.push(record),
       policy: {
@@ -354,7 +365,7 @@ describe("viewport3dGpuUploadManager", () => {
     const diagnostics: unknown[] = [];
     const rolledBack: string[] = [];
     const uploaded: string[] = [];
-    const firstManager = createViewport3DGpuUploadManager({
+    const firstManager = createTestUploadManager({
       onDiagnosticRecord: (record) => diagnostics.push(record),
       scheduleFrame: (callback) => {
         scheduled.push(callback);
@@ -362,7 +373,7 @@ describe("viewport3dGpuUploadManager", () => {
       },
       cancelFrame: () => {},
     });
-    const secondManager = createViewport3DGpuUploadManager({
+    const secondManager = createTestUploadManager({
       scheduleFrame: (callback) => {
         scheduled.push(callback);
         return scheduled.length;
@@ -439,7 +450,7 @@ describe("viewport3dGpuUploadManager", () => {
     const diagnostics: unknown[] = [];
     const rolledBack: string[] = [];
     const visible: string[] = [];
-    const manager = createViewport3DGpuUploadManager({
+    const manager = createTestUploadManager({
       onDiagnosticRecord: (record) => diagnostics.push(record),
       scheduleFrame: (callback) => {
         scheduled.push(callback);
@@ -506,7 +517,8 @@ describe("viewport3dGpuUploadManager", () => {
         published.push(record);
       }
     });
-    const manager = createViewport3DGpuUploadManager({
+    onTestFinished(unsubscribe);
+    const manager = createTestUploadManager({
       onDiagnosticRecord: () => {
         throw new Error("local diagnostics failed");
       },
@@ -535,7 +547,6 @@ describe("viewport3dGpuUploadManager", () => {
     });
 
     scheduled.shift()?.();
-    unsubscribe();
 
     expect(published).toEqual([
       expect.objectContaining({

@@ -110,6 +110,7 @@ fn build_two_column_split_mesh() -> TwoColumnSplitTestFixture {
     }
 
     let mesh = MeshIR {
+        quadratic_geometry: None,
         mesh_name: "fem-m22a-two-column-split".to_string(),
         nodes,
         cells,

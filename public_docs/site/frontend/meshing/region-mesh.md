@@ -10,9 +10,23 @@ owner: fullmag-public-docs
 # FEM Region Mesh Panel
 
 To refine just part of an FEM object, save a region on that object,
-select its **Mesh** panel and enable the local override. Set the maximum
-and minimum element size, transition distance and element order.
-Choose **Apply** to save or **Revert** to discard the draft.
+select its **Mesh** panel and enable **Override regional FEM mesh
+sizing**. Set the maximum and minimum element size, transition distance
+and element order. Check **Interface realization** separately. Choose
+**Apply** to save or **Revert** to discard the draft. **Apply & Build
+Mesh** saves pending edits and starts the shared-domain build.
+
+You can also select a saved box, sphere or cylinder region as the target
+of a {doc}`local size rule <local-rules>` on its owner. This lets you
+compare sizing changes while keeping the region definition fixed.
+
+In the object frame, rigid geometry transforms move the center and
+rotate the cylinder axis. The specified height limits the cylinder even
+when the transition is zero. In the world frame the coordinates stay
+fixed. For a regional box policy, keep the faces parallel to the world
+axes after rotation. A scaled local frame or an oblique regional box
+requires a new selection. Check the center and both end planes in
+section after editing the geometry.
 
 Build the mesh and check which elements belong to the region. The
 transition to a coarser mesh can also refine neighbouring elements,

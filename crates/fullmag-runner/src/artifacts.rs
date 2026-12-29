@@ -183,6 +183,37 @@ struct MetadataExecutionProvenance<'a> {
     spin_torque: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     voronoi_realizations: Option<&'a [fullmag_ir::VoronoiRealizationProvenanceIR]>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    iec_tables: std::collections::BTreeMap<&'a str, &'a fullmag_ir::ResolvedIecSpacerIR>,
+}
+
+/// Record the physical spacer even for a constant law. Table and spatial
+/// provenance remain optional. No per-cell or per-facet arrays are copied.
+fn plan_iec_tables(
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> std::collections::BTreeMap<&str, &fullmag_ir::ResolvedIecSpacerIR> {
+    let mut tables = std::collections::BTreeMap::new();
+    let fem = match &plan.backend_plan {
+        BackendPlanIR::FdmMultilayer(ml) => {
+            for c in &ml.interlayer_couplings {
+                if let Some(spacer) = c.spacer.as_ref() {
+                    tables.insert(c.coupling_id.as_str(), spacer);
+                }
+            }
+            None
+        }
+        BackendPlanIR::Fem(fem) => fem.mtj_interfaces.as_ref(),
+        BackendPlanIR::FemEigen(fem) => fem.mtj_interfaces.as_ref(),
+        _ => None,
+    };
+    if let Some(mtj) = fem {
+        for c in &mtj.interlayer_couplings {
+            if let Some(spacer) = c.spacer.as_ref() {
+                tables.insert(c.coupling_id.as_str(), spacer);
+            }
+        }
+    }
+    tables
 }
 
 fn plan_voronoi_realizations(
@@ -453,9 +484,7 @@ fn fem_relaxation_producer_provenance_artifact(
         Ok(artifact.bytes.as_slice())
     };
     const UNAVAILABLE_PATH: &str = "equilibrium/certification_unavailable.v1.json";
-    if let Err(unavailable) =
-        crate::fem::equilibrium_identity::validate_supported_relax_source(source_plan)
-    {
+    if let Err(unavailable) = crate::validate_fem_relaxation_producer_source_scope(source_plan) {
         // Ordinary accepted-state publication has a wider physics scope than
         // certified modal replay. Preserve that explicit distinction instead
         // of requiring nonexistent modal certificates for a legal endpoint.
@@ -709,6 +738,7 @@ fn validate_direct_minimizer_realization(
         fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
             | fullmag_ir::RelaxationAlgorithmIR::NonlinearCg
             | fullmag_ir::RelaxationAlgorithmIR::TangentPlaneImplicit
+            | fullmag_ir::RelaxationAlgorithmIR::TangentNewton
     ) {
         return Ok(());
     }
@@ -1143,23 +1173,59 @@ fn thermal_execution_provenance(
     steps: &[StepStats],
     provenance: &crate::types::ExecutionProvenance,
 ) -> Option<serde_json::Value> {
-    let seed = match &plan.backend_plan {
-        BackendPlanIR::Fem(fem) => fem.thermal_seed_config.as_ref()?,
-        BackendPlanIR::Fdm(fdm) => fdm.thermal_seed_config.as_ref()?,
-        BackendPlanIR::FdmMultilayer(ml) => ml.thermal_seed_config.as_ref()?,
+    if let BackendPlanIR::FdmMultilayer(ml) = &plan.backend_plan {
+        let seed = ml.thermal_seed_config.as_ref()?;
+        let resolved_seed = provenance.random_seed.or_else(|| seed.resolved_seed());
+        let resolved_policy = if resolved_seed.is_some() {
+            fullmag_ir::SeedPolicy::Fixed
+        } else {
+            seed.policy
+        };
+        return Some(serde_json::json!({
+            "requested_seed_policy": seed.policy,
+            "resolved_seed_policy": resolved_policy,
+            "resolved_seed": resolved_seed,
+            "accepted_interval_index": seed.interval_offset().checked_add(steps.last().map_or(0, |step| step.step)),
+            "generator_version": if provenance.execution_engine.contains("cuda") {
+                "fdm-multilayer-cuda-philox4x32-10-v1"
+            } else {
+                "fdm-multilayer-splitmix64-box-muller-v1"
+            },
+        }));
+    }
+    let (temperature, seed) = match &plan.backend_plan {
+        BackendPlanIR::Fem(fem) => (fem.temperature?, fem.thermal_seed_config.as_ref()?),
+        BackendPlanIR::Fdm(fdm) => (fdm.temperature?, fdm.thermal_seed_config.as_ref()?),
         _ => return None,
     };
-    let resolved_seed = provenance.random_seed.or(seed.seed);
+    if !(temperature > 0.0) {
+        return None;
+    }
+    let resolved_seed = provenance.random_seed.or_else(|| seed.resolved_seed());
     let resolved_policy = if resolved_seed.is_some() {
         fullmag_ir::SeedPolicy::Fixed
     } else {
         seed.policy
     };
+    let local_or_global_interval = provenance.fdm_cpu_step_transaction_telemetry.as_ref()
+        .map(|telemetry| telemetry.thermal_interval_index)
+        .or_else(|| provenance.fdm_gpu_step_transaction_telemetry.as_ref()
+            .and_then(|telemetry| seed.interval_offset().checked_add(telemetry.accepted_step_index)))
+        .or_else(|| seed.interval_offset().checked_add(steps.last().map_or(0, |step| step.step)));
+    let generator_version = match &plan.backend_plan {
+        BackendPlanIR::Fem(_) if provenance.execution_engine.contains("gpu") =>
+            "fem-cuda-splitmix64-box-muller-v1",
+        BackendPlanIR::Fem(_) => "fem-cpu-mt19937-64-ordered-seed-v2",
+        BackendPlanIR::Fdm(_) if provenance.execution_engine.contains("cuda") =>
+            "fdm-cuda-philox4x32-10-v1",
+        _ => "fdm-splitmix64-box-muller-v1",
+    };
     Some(serde_json::json!({
+        "generator_version": generator_version,
         "requested_seed_policy": seed.policy,
         "resolved_seed_policy": resolved_policy,
         "resolved_seed": resolved_seed,
-        "accepted_interval_index": steps.len(),
+        "accepted_interval_index": local_or_global_interval,
     }))
 }
 
@@ -1609,6 +1675,24 @@ fn fem_cpu_relaxation_algorithm_policy_metadata(
                 gpu_status,
             })
         }
+        fullmag_ir::RelaxationAlgorithmIR::TangentNewton => {
+            Some(FemCpuRelaxationAlgorithmPolicyMetadata {
+                realization: provenance.energy_minimizer_realization.clone(),
+                time_integrator: None,
+                precession_policy: None,
+                rhs_policy: Some("lagrange_p2_quadrature_multiplier".into()),
+                metric: Some("consistent_tangent_mass".into()),
+                gradient_metric: None, gradient_units: None, search_direction_units: None,
+                line_search_step_units: None, armijo_slope_units: None,
+                armijo_decrement_units: None, armijo_derivative_units: None, line_search: None,
+                preconditioner: Some("coupled_poisson_fp32".into()),
+                linear_solver_policy: Some("fp64_true_residual_refinement".into()),
+                tangent_operator: Some("frozen_quadrature_multiplier".into()),
+                direction_update: None,
+                step_update: Some("lagrange_nodal_retraction".into()),
+                gpu_status,
+            })
+        }
         fullmag_ir::RelaxationAlgorithmIR::TangentPlaneImplicit => {
             Some(FemCpuRelaxationAlgorithmPolicyMetadata {
                 realization: provenance.energy_minimizer_realization.clone(),
@@ -1943,6 +2027,10 @@ pub(crate) fn solver_mesh_signature(mesh: &fullmag_ir::MeshIR) -> String {
     });
     let encoded = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(encoded);
+    let digest = match &mesh.quadratic_geometry {
+        Some(geometry) => geometry.topology_digest(digest),
+        None => digest,
+    };
     digest.iter().map(|byte| format!("{:02x}", byte)).collect()
 }
 
@@ -2104,6 +2192,10 @@ pub(crate) fn fem_frequency_response_equilibrium_field_semantics(
     // output layout or borrowing its native response-node map.
     let mut support_plan = fullmag_ir::FemPlanIR::default();
     support_plan.mesh = response.mesh.clone();
+    if let Some(data) = &response.dg0_material {
+        data.cell_fields(&response.mesh, response.material.damping)?;
+        support_plan.region_materials = data.regions.clone();
+    }
     support_plan.mesh_build_report = response.mesh_build_report.clone();
     support_plan.object_segments = response.object_segments.clone();
     support_plan.mesh_parts = response.mesh_parts.clone();
@@ -3104,6 +3196,33 @@ pub(crate) fn write_artifacts_with_modal_identity(
     streamed: Option<&ArtifactPipelineSummary>,
     modal_identity: Option<&crate::eigen::FrequencyDomainArtifactIdentity>,
 ) -> std::io::Result<()> {
+    write_artifacts_with_modal_identity_and_thermal_state(
+        output_dir, problem, plan, executed, streamed, modal_identity, None,
+    )
+}
+
+pub(crate) fn write_artifacts_with_thermal_state(
+    output_dir: &Path,
+    problem: &fullmag_ir::ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    executed: &ExecutedRun,
+    streamed: Option<&ArtifactPipelineSummary>,
+    thermal_state: Option<fullmag_ir::ThermalStreamState>,
+) -> std::io::Result<()> {
+    write_artifacts_with_modal_identity_and_thermal_state(
+        output_dir, problem, plan, executed, streamed, None, thermal_state,
+    )
+}
+
+fn write_artifacts_with_modal_identity_and_thermal_state(
+    output_dir: &Path,
+    problem: &fullmag_ir::ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    executed: &ExecutedRun,
+    streamed: Option<&ArtifactPipelineSummary>,
+    modal_identity: Option<&crate::eigen::FrequencyDomainArtifactIdentity>,
+    thermal_state: Option<fullmag_ir::ThermalStreamState>,
+) -> std::io::Result<()> {
     // Under multi-rank MPI execution (OpenMPI/PMIx/PMI), ONLY rank 0 writes
     // shared output-directory artifacts (metadata.json, scalars.csv, Zarr, fields/*)
     // so concurrent ranks never clobber or race on shared files.
@@ -3217,7 +3336,13 @@ pub(crate) fn write_artifacts_with_modal_identity(
             })
         })
         .transpose()?;
-    let thermal = thermal_execution_provenance(plan, accepted_steps, &execution_provenance);
+    let mut thermal = thermal_execution_provenance(plan, accepted_steps, &execution_provenance);
+    if let (Some(value), Some(stream)) = (thermal.as_mut(), thermal_state) {
+        // Interactive rows use a segment-local clock; the backend owns the
+        // accepted thermal cursor across pauses and output schedules.
+        value["resolved_seed"] = serde_json::json!(stream.resolved_seed);
+        value["accepted_interval_index"] = serde_json::json!(stream.next_interval);
+    }
     let spin_torque_provenance = fem_spin_torque_provenance(problem, plan, &execution_provenance);
     let fdm_multilayer_transfer = fdm_multilayer_transfer_realization(plan, &execution_provenance);
     let metadata_execution_provenance = MetadataExecutionProvenance {
@@ -3228,6 +3353,7 @@ pub(crate) fn write_artifacts_with_modal_identity(
         thermal: thermal.as_ref(),
         spin_torque: spin_torque_provenance.as_ref(),
         voronoi_realizations: plan_voronoi_realizations(plan),
+        iec_tables: plan_iec_tables(plan),
     };
     let artifact_pipeline = streamed.map_or(serde_json::Value::Null, |summary| {
         serde_json::json!({
@@ -3578,6 +3704,7 @@ fn should_write_solver_diagnostics(
                     fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
                         | fullmag_ir::RelaxationAlgorithmIR::NonlinearCg
                         | fullmag_ir::RelaxationAlgorithmIR::TangentPlaneImplicit
+                        | fullmag_ir::RelaxationAlgorithmIR::TangentNewton
                 ))
         )
 }
@@ -6402,6 +6529,23 @@ fn write_field_file_with_native_snapshot(
     node_map: Option<&fullmag_quantities::fem_local_node_map::FemLocalNodeIndexMap>,
 ) -> std::io::Result<()> {
     let mut layout = context.layout.clone();
+    if let Some(error) = layout.get("layout_error") {
+        return Err(Error::new(ErrorKind::InvalidData, format!("invalid field layout: {error}")));
+    }
+    if observable == "m" && layout.get("p2_magnetization").is_some() {
+        let mask = layout["p2_magnetization"]["active_node_mask"].as_array()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "P2 support mask missing"))?;
+        if mask.len() != values.len() || values.iter().zip(mask).any(|(m, active)| {
+            let norm = m.iter().map(|x| x * x).sum::<f64>().sqrt();
+            !norm.is_finite() || match active.as_bool() {
+                Some(true) => (norm - 1.0).abs() > 1e-8,
+                Some(false) => *m != [0.0; 3],
+                None => true,
+            }
+        }) {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid P2 magnetization coefficients or support"));
+        }
+    }
     if observable == "m" {
         let semantics = context
             .magnetization_field_semantics
@@ -6532,13 +6676,20 @@ fn write_field_file_with_native_snapshot(
                 }),
             );
     }
+    let magnetic_p2 = field_json["layout"].get("p2_magnetization").is_some();
     if node_map.is_some() {
-        validate_mapped_state_byte_budget(
-            &field_json,
-            fullmag_quantities::fem_local_node_map::MAX_FEM_MAPPED_STATE_JSON_BYTES,
-        )?;
+        let max_bytes = if magnetic_p2 {
+            fullmag_quantities::fem_local_node_map::MAX_FEM_P2_MAPPED_STATE_JSON_BYTES
+        } else {
+            fullmag_quantities::fem_local_node_map::MAX_FEM_MAPPED_STATE_JSON_BYTES
+        };
+        validate_mapped_state_byte_budget(&field_json, max_bytes)?;
     }
-    fs::write(path, serde_json::to_string_pretty(&field_json).unwrap())
+    if magnetic_p2 {
+        fs::write(path, serde_json::to_vec(&field_json)?)
+    } else {
+        fs::write(path, serde_json::to_string_pretty(&field_json).unwrap())
+    }
 }
 
 fn validate_mapped_state_byte_budget(
@@ -6564,8 +6715,12 @@ fn validate_mapped_state_byte_budget(
             Ok(())
         }
     }
-    serde_json::to_writer_pretty(Budget { used: 0, max_bytes }, value)
-        .map_err(|error| Error::new(ErrorKind::InvalidData, error))
+    let budget = Budget { used: 0, max_bytes };
+    if value["layout"].get("p2_magnetization").is_some() {
+        serde_json::to_writer(budget, value)
+    } else {
+        serde_json::to_writer_pretty(budget, value)
+    }.map_err(|error| Error::new(ErrorKind::InvalidData, error))
 }
 
 #[derive(Debug, Clone)]
@@ -7048,6 +7203,121 @@ fn retained_field_layout(
     })
 }
 
+/// Canonical static or equilibrium layout constructed from the producer's native MFEM map.
+pub fn p2_magnetization_layout(
+    mesh: &fullmag_ir::MeshIR,
+    mesh_source: &Option<String>,
+    hmax: f64,
+) -> Result<serde_json::Value, crate::types::RunError> {
+    p2_layout_for_basis(mesh, mesh_source, hmax, false)
+}
+
+pub(crate) fn p2_layout_for_basis(
+    mesh: &fullmag_ir::MeshIR,
+    mesh_source: &Option<String>,
+    hmax: f64,
+    lagrange: bool,
+) -> Result<serde_json::Value, crate::types::RunError> {
+    let space = crate::p2_magnetization_space(mesh)?;
+    let metadata = if lagrange { space.lagrange_layout_metadata() } else { space.layout_metadata() };
+    Ok(serde_json::json!({
+        "backend": "fem",
+        "mesh_name": mesh.mesh_name,
+        "mesh_source": mesh_source,
+        "fe_order": 2,
+        "hmax": hmax,
+        "topology_fingerprint": mesh.topology_fingerprint_v6(),
+        "geometry_node_count": space.vertex_count,
+        "n_nodes": space.active.len(),
+        "n_elements": mesh.cell_count(),
+        "p2_magnetization": metadata,
+    }))
+}
+
+/// Bind both sides of the study handoff. Matching topology and vector
+/// length alone cannot establish that the equilibrium solves this material.
+pub(crate) fn bind_mapped_equilibrium_layout(
+    plan: &BackendPlanIR,
+    layout: &mut serde_json::Value,
+) -> Result<(), crate::types::RunError> {
+    let invalid = |message| crate::types::RunError { message };
+    let lagrange = match plan {
+        BackendPlanIR::Fem(fem) => fem.is_lagrange_consistent(),
+        BackendPlanIR::FemFrequencyResponse(rf) => rf.is_lagrange_consistent(),
+        _ => false,
+    };
+    let uniform = match plan {
+        BackendPlanIR::FemFrequencyResponse(rf)
+            if (lagrange || rf.mesh.quadratic_geometry.is_some()) && rf.dg0_material.is_none() =>
+            Some((&rf.material, rf.external_field, &rf.demag_realization,
+                  &rf.air_box_config, &rf.exchange_bc, rf.enable_exchange, rf.enable_demag)),
+        BackendPlanIR::Fem(fem) if (lagrange || fem.mesh.quadratic_geometry.is_some())
+            && fem.ms_element_field.is_none() && fem.a_element_field.is_none() => {
+            if (!lagrange && fem.relaxation.as_ref().is_none_or(|control|
+                control.algorithm != fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb))
+                || fem.mfem_device_string.as_deref() != Some("cpu")
+                || fem.precision != fullmag_ir::ExecutionPrecision::Double
+            {
+                return Err(invalid("Mapped RF requires a double-precision CPU PG-BB producer or Lagrange tangent Newton".into()));
+            }
+            Some((&fem.material, fem.external_field, &fem.demag_realization,
+                  &fem.air_box_config, &fem.exchange_bc, fem.enable_exchange, fem.enable_demag))
+        }
+        _ => None,
+    };
+    if let Some((material, field, demag, air, exchange, use_exchange, use_demag)) = uniform {
+        if !use_exchange || !use_demag || !demag.is_some_and(|d| d.is_poisson())
+            || field.is_none_or(|h| h.iter().any(|v| !v.is_finite()))
+            || ![material.saturation_magnetisation, material.exchange_stiffness]
+                .iter().all(|v| v.is_finite() && *v > 0.)
+        {
+            return Err(invalid("Mapped RF requires positive Ms and A, finite field and Poisson demagnetization".into()));
+        }
+        layout["mapped_uniform_equilibrium"] = serde_json::json!({
+            "producer": if lagrange { "fem_cpu_lagrange_tangent_newton_v1" } else { "fem_cpu_pg_bb_v1" },
+            "saturation_magnetisation": material.saturation_magnetisation,
+            "exchange_stiffness": material.exchange_stiffness,
+            "external_field": field,
+            "demag_realization": demag,
+            "air_box_config": air,
+            "exchange_bc": exchange,
+        });
+        return Ok(());
+    }
+    let (identity, field, demag, air, exchange) = match plan {
+        BackendPlanIR::FemFrequencyResponse(rf) => {
+            let Some(data) = &rf.dg0_material else { return Ok(()) };
+            data.cell_fields(&rf.mesh, rf.material.damping).map_err(invalid)?;
+            (data.material_fingerprint.clone(), rf.external_field, &rf.demag_realization,
+             &rf.air_box_config, &rf.exchange_bc)
+        }
+        BackendPlanIR::Fem(fem) if fem.mesh.quadratic_geometry.is_some()
+            && (fem.ms_element_field.is_some() || fem.a_element_field.is_some()) => {
+            if fem.relaxation.as_ref().is_none_or(|control|
+                control.algorithm != fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb)
+                || fem.mfem_device_string.as_deref() != Some("cpu")
+                || fem.precision != fullmag_ir::ExecutionPrecision::Double
+            {
+                return Err(invalid("Mapped DG0 handoff requires a double-precision CPU PG-BB producer".into()));
+            }
+            let data = fullmag_ir::FemFrequencyResponseDg0IR::from_mapped_fem_plan(fem)
+                .map_err(invalid)?;
+            (data.material_fingerprint, fem.external_field, &fem.demag_realization,
+             &fem.air_box_config, &fem.exchange_bc)
+        }
+        _ => return Ok(()),
+    };
+    layout["mapped_dg0_equilibrium"] = serde_json::json!({
+        "producer": "fem_cpu_pg_bb_v1",
+        "material_fingerprint": identity,
+        "external_field": field,
+        "demag_realization": demag,
+        "air_box_config": air,
+        "exchange_bc": exchange,
+    });
+    Ok(())
+}
+
 pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Value {
     match &plan.backend_plan {
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(inspection) => {
@@ -7203,16 +7473,29 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             }
             layout
         }
-        BackendPlanIR::Fem(fem) => serde_json::json!({
-            "backend": "fem",
-            "mesh_name": fem.mesh.mesh_name,
-            "mesh_source": fem.mesh_source,
-            "fe_order": fem.fe_order,
-            "hmax": fem.hmax,
-            "topology_fingerprint": fem.mesh.topology_fingerprint_v6(),
-            "n_nodes": fem.mesh.nodes.len(),
-            "n_elements": fem.mesh.cell_count(),
-        }),
+        BackendPlanIR::Fem(fem) => {
+            let mut layout = if fem.is_p2_magnetization() {
+                p2_layout_for_basis(&fem.mesh, &fem.mesh_source, fem.hmax, fem.is_lagrange_consistent())
+                    .unwrap_or_else(|error| serde_json::json!({
+                        "backend": "fem", "fe_order": 2, "layout_error": error.message
+                    }))
+            } else {
+                serde_json::json!({
+                    "backend": "fem",
+                    "mesh_name": fem.mesh.mesh_name,
+                    "mesh_source": fem.mesh_source,
+                    "fe_order": fem.fe_order,
+                    "hmax": fem.hmax,
+                    "topology_fingerprint": fem.mesh.topology_fingerprint_v6(),
+                    "n_nodes": fem.mesh.nodes.len(),
+                    "n_elements": fem.mesh.cell_count(),
+                })
+            };
+            if let Err(error) = bind_mapped_equilibrium_layout(&plan.backend_plan, &mut layout) {
+                layout["layout_error"] = serde_json::json!(error.message);
+            }
+            layout
+        }
         BackendPlanIR::FemEigen(fem) => serde_json::json!({
             "backend": "fem_eigen",
             "mesh_name": fem.mesh.mesh_name,
@@ -7238,6 +7521,20 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             "signed_wave_number_rad_per_m": plan.wave_number_rad_per_m,
             "coordinate": "orbital_phase",
         }),
+        BackendPlanIR::FemFrequencyResponse(fem) if fem.fe_order == 2 && !fem.include_mechanics => {
+            let mut layout = p2_layout_for_basis(&fem.mesh, &fem.mesh_source, fem.hmax, fem.is_lagrange_consistent())
+                .unwrap_or_else(|error| serde_json::json!({
+                    "fe_order": 2, "layout_error": error.message
+                }));
+            layout["backend"] = serde_json::json!("fem_frequency_response");
+            layout["frequency_count"] = serde_json::json!(fem.frequencies_hz.values_hz.len());
+            layout["operator"] = serde_json::json!(fem.operator);
+            if let Some(mask) = layout["p2_magnetization"]["active_node_mask"].as_array() {
+                let active = mask.iter().filter(|value| value.as_bool() == Some(true)).count();
+                layout["n_magnetic_nodes"] = serde_json::json!(active);
+            }
+            layout
+        }
         BackendPlanIR::FemFrequencyResponse(fem) => serde_json::json!({
             "backend": "fem_frequency_response",
             "mesh_name": fem.mesh.mesh_name,
@@ -9785,6 +10082,7 @@ mod tests {
                 mesh_name: "unit_tet".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "unit_tet".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -9945,6 +10243,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn p2_magnetization_relaxation_export_requires_exact_nonmodal_marker() {
+        let mut problem = fem_execution_problem("cpu", ExecutionMode::Strict);
+        for (key, value) in [
+            ("producer_run_id", "run-p2"),
+            ("producer_stage_id", "stage-001"),
+            ("producer_stage_kind", "relaxation"),
+        ] {
+            problem.problem_meta.runtime_metadata.insert(key.into(), serde_json::json!(value));
+        }
+        let mut plan = test_fem_execution_plan();
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else { unreachable!() };
+        fem.relaxation = Some(fullmag_ir::RelaxationControlIR {
+            algorithm: fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb,
+            stop: fullmag_ir::RelaxStopIR {
+                torque_tolerance_apm: Some(0.003),
+                energy_tolerance_j: None,
+                max_steps: Some(500),
+                max_relaxation_time_s: None,
+            },
+        });
+        let mut run = final_execution_test_run(ExecutionProvenance::default());
+        let marker = serde_json::json!({
+            "schema_version": "fullmag.fem_equilibrium_certification_unavailable.v1",
+            "reason": "P2 Bernstein equilibrium has no modal certificate. Use the signed driven-response state.",
+            "accepted_step": 1,
+            "time_seconds": 0.0,
+            "state_role": "time_domain_observation_only",
+        });
+        let path = "equilibrium/certification_unavailable.v1.json";
+        let encode = |value: &serde_json::Value| crate::types::AuxiliaryArtifact {
+            relative_path: path.into(),
+            bytes: serde_json::to_vec(value).unwrap(),
+        };
+        let check = |plan: &ExecutionPlanIR, run: &ExecutedRun| {
+            fem_relaxation_producer_provenance_artifact(&problem, plan, run)
+        };
+        // A passive P1 relaxation still needs its modal certificates.
+        crate::validate_fem_relaxation_producer_source_scope(fem).unwrap();
+        run.auxiliary_artifacts.push(encode(&marker));
+        assert!(check(&plan, &run).is_err());
+
+        let BackendPlanIR::Fem(fem) = &mut plan.backend_plan else { unreachable!() };
+        fem.fe_order = 2;
+        let controls = fem.mesh.p2_tet4_dof_count().unwrap();
+        assert_eq!(controls, 10);
+        run.initial_magnetization.resize(controls, [1.0, 0.0, 0.0]);
+        run.result.final_magnetization = run.initial_magnetization.clone();
+        let reason = crate::validate_fem_relaxation_producer_source_scope(fem).unwrap_err();
+        assert_eq!(marker["reason"], reason.message);
+        // Static identity is also used by the signed driven response.
+        crate::fem_relax_equilibrium_identity_signatures(fem).unwrap();
+        let accepted = crate::types::CertifiedFemEquilibriumFields::accepted_artifact_path_for_plan(
+            &fem.material, fem.mtj_interfaces.as_ref(),
+        );
+        assert!(check(&plan, &run).unwrap().is_none());
+        for (field, wrong) in [
+            ("accepted_step", serde_json::json!(2)),
+            ("time_seconds", serde_json::json!(1.0e-12)),
+            ("reason", serde_json::json!("unrelated")),
+            ("state_role", serde_json::json!("modal")),
+        ] {
+            let mut bad = marker.clone();
+            bad[field] = wrong;
+            run.auxiliary_artifacts = vec![encode(&bad)];
+            assert!(check(&plan, &run).is_err(), "accepted invalid {field}");
+        }
+        run.auxiliary_artifacts.clear();
+        assert!(check(&plan, &run).is_err());
+        run.auxiliary_artifacts = vec![encode(&marker), encode(&marker)];
+        assert!(check(&plan, &run).is_err());
+        run.auxiliary_artifacts[1].relative_path = accepted.into();
+        assert!(check(&plan, &run).is_err());
+    }
+
     fn test_fem_eigen_execution_plan() -> ExecutionPlanIR {
         ExecutionPlanIR {
             common: CommonPlanMeta {
@@ -9968,6 +10341,7 @@ mod tests {
                 mesh_name: "unit_tet".to_string(),
                 mesh_source: Some("meshes/unit_tet.msh".to_string()),
                 mesh: MeshIR {
+                    quadratic_geometry: None,
                     mesh_name: "unit_tet".to_string(),
                     nodes: vec![
                         [0.0, 0.0, 0.0],
@@ -11953,13 +12327,21 @@ mod tests {
         let qualification: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("qualification.json")).unwrap()).unwrap();
         let identity = &qualification["timestep_qualification"];
-        assert_eq!(identity["validation_state"], "unvalidated");
         assert_eq!(
             identity["qualification_registry_version"],
             "fullmag.llg_timestep_qualification_registry.v1"
         );
-        assert!(identity.get("qualification_artifact_sha256").is_none());
-        assert!(identity.get("validated_scope").is_none());
+        if let Some((inputs, artifact)) = crate::timestep_qualification::compiled_binding() {
+            assert_eq!(identity["validation_state"], "algebra_validated");
+            assert_eq!(identity["qualification_artifact_sha256"], artifact);
+            assert_eq!(identity["runtime_source_inputs_sha256"], inputs);
+            assert_eq!(identity["validated_scope"]["algebra_scope"],
+                "rk45_macrospin_tableau_and_observed_order.v1");
+        } else {
+            assert_eq!(identity["validation_state"], "unvalidated");
+            assert!(identity.get("qualification_artifact_sha256").is_none());
+            assert!(identity.get("validated_scope").is_none());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -12617,6 +12999,7 @@ mod tests {
                 max_iterations: 77,
                 print_level: 2,
                 gpu_strategy: "auto".to_string(),
+                newton_workspace_bytes: None,
             });
         }
         let mut provenance = ExecutionProvenance::default();
@@ -14164,6 +14547,7 @@ mod tests {
     #[test]
     fn periodic_certificate_identity_rejects_stale_topology_fingerprint() {
         let mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "identity-test".to_string(),
             nodes: Vec::new(),
             cells: fullmag_ir::FemConnectivityIR::from_tet4(Vec::new()),
@@ -14402,6 +14786,8 @@ mod tests {
             common,
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
+                    dg0_material: None,
+                    mapped_uniform_handoff_sha256: None,
                     mesh_build_report: None,
                     mesh_name: fem.mesh_name,
                     mesh_source: fem.mesh_source,
@@ -14556,6 +14942,8 @@ mod tests {
             common,
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
+                    dg0_material: None,
+                    mapped_uniform_handoff_sha256: None,
                     mesh_build_report: None,
                     mesh_name: fem.mesh_name,
                     mesh_source: fem.mesh_source,
@@ -15598,6 +15986,7 @@ mod tests {
         };
 
         let mut mesh = fullmag_ir::MeshIR {
+            quadratic_geometry: None,
             mesh_name: "yig_ggg_bilayer_test".to_string(),
             nodes: vec![
                 [0.0, 0.0, 0.0],
@@ -15815,6 +16204,8 @@ mod tests {
             common,
             backend_plan: BackendPlanIR::FemFrequencyResponse(
                 fullmag_ir::FemFrequencyResponsePlanIR {
+                    dg0_material: None,
+                    mapped_uniform_handoff_sha256: None,
                     mesh_build_report: None,
                     mesh_name: mesh.mesh_name.clone(),
                     mesh_source: None,
@@ -15890,6 +16281,7 @@ mod tests {
         if let BackendPlanIR::Fem(fem_plan) = &mut exec_plan.backend_plan {
             fem_plan.temperature = Some(300.0);
             fem_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::SystemEntropy,
                 seed: None,
             });
@@ -15906,11 +16298,40 @@ mod tests {
     }
 
     #[test]
+    fn cuda_thermal_provenance_uses_accepted_intervals_not_output_rows() {
+        let mut plan = test_execution_plan(None);
+        let BackendPlanIR::Fdm(fdm) = &mut plan.backend_plan else { panic!("FDM plan") };
+        fdm.temperature = Some(300.0);
+        fdm.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig::default());
+        let mut provenance = crate::types::ExecutionProvenance {
+            execution_engine: "cuda_fdm".into(),
+            random_seed: Some(777),
+            fdm_gpu_step_transaction_telemetry: Some(crate::types::FdmGpuStepTransactionTelemetry {
+                accounting_valid: true, capture_count: 100, rollback_count: 0,
+                capture_d2d_bytes: 0, rollback_d2d_bytes: 0,
+                rollback_latency_total_ns: 0, rollback_latency_max_ns: 0,
+                accepted_step_index: 100, attempt_generation: 100,
+                thermal_rng_draws: 100, stale_publication_count: 0,
+            }),
+            ..Default::default()
+        };
+        let sparse = thermal_execution_provenance(&plan, &[], &provenance).unwrap();
+        assert_eq!(sparse["accepted_interval_index"], 100);
+        assert_eq!(sparse["resolved_seed"], 777);
+        assert_eq!(sparse["requested_seed_policy"], "system_entropy");
+        provenance.random_seed = Some(777);
+        let dense = thermal_execution_provenance(&plan, &[StepStats::default()], &provenance).unwrap();
+        assert_eq!(dense["accepted_interval_index"], sparse["accepted_interval_index"]);
+        assert_eq!(dense["generator_version"], "fdm-cuda-philox4x32-10-v1");
+    }
+
+    #[test]
     fn thermal_execution_provenance_records_fdm_multilayer_system_entropy_resolved_seed() {
         let mut exec_plan = test_multilayer_execution_plan();
         if let BackendPlanIR::FdmMultilayer(ml_plan) = &mut exec_plan.backend_plan {
             ml_plan.temperature = Some(300.0);
             ml_plan.thermal_seed_config = Some(fullmag_ir::ThermalSeedConfig {
+                runtime_stream: None,
                 policy: fullmag_ir::SeedPolicy::SystemEntropy,
                 seed: None,
             });

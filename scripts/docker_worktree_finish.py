@@ -161,6 +161,22 @@ def _has_no_docker_state(identity, layout):
     return True
 
 
+def control_helper_image(identity, helper_image=None):
+    """Select the immutable control helper without pulling or building it."""
+    if helper_image is None:
+        configured = toolchain_configuration(Path(identity['source_root']), identity)
+        return configured['services']['fem-gpu-toolchain']['build']['args']['FULLMAG_CUDA_BASE_IMAGE']
+    # A source-only historical checkout need not contain today's Compose
+    # files. This selects only an installed control helper; target identity,
+    # leases, inventory and namespace retirement remain unchanged.
+    if (not isinstance(helper_image, str)
+            or re.fullmatch(r'sha256:[a-f0-9]{64}', helper_image) is None):
+        raise BuildControlError('Retirement helper requires a full immutable local image ID')
+    if not _exact_local_image_id(helper_image, helper_image):
+        raise BuildControlError('Retirement helper image is not installed locally; no pull or build is allowed')
+    return helper_image
+
+
 def finish(layout, task_id, owner, *, resume=None, helper_image=None):
     """Called under storage's worktree lock after exact registry owner validation."""
     from docker_backend_volume_cache import _safe_project_id
@@ -177,18 +193,7 @@ def finish(layout, task_id, owner, *, resume=None, helper_image=None):
             'receipt': None,
         }
     selected = Path(identity['source_root'])
-    if helper_image is not None:
-        # A source-only historical checkout need not contain today's Compose
-        # files. This selects only an installed control helper; target identity,
-        # leases, inventory and namespace retirement remain unchanged.
-        if (not isinstance(helper_image, str)
-                or re.fullmatch(r'sha256:[a-f0-9]{64}', helper_image) is None):
-            raise BuildControlError('Retirement helper requires a full immutable local image ID')
-        if not _exact_local_image_id(helper_image, helper_image):
-            raise BuildControlError('Retirement helper image is not installed locally; no pull or build is allowed')
-    else:
-        configured = toolchain_configuration(selected, identity)
-        helper_image = configured['services']['fem-gpu-toolchain']['build']['args']['FULLMAG_CUDA_BASE_IMAGE']
+    helper_image = control_helper_image(identity, helper_image)
     control = BuildControl(identity, helper_image)
     control.prepare(minimum_free_bytes=MIN_FREE_CONTROL_BYTES)
     cache_project_id = _safe_project_id(layout)

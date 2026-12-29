@@ -38,8 +38,8 @@ pub(crate) struct PreparationRecovery {
 }
 
 /// Observe one exact finalized preparation failure among dependency-ready
-/// accepted Study steps. The caller holds the store writer transaction, which
-/// fences the catalog and retry-history reads as one recovery observation.
+/// accepted Study steps. The caller holds a shared store transaction across
+/// the catalog, frontier and retry-history reads.
 pub(crate) fn find_preparation_recovery(
     store: &SessionStore,
     run_id: &str,

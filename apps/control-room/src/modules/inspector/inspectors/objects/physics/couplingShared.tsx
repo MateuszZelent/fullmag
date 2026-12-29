@@ -52,10 +52,6 @@ export function hydrateCouplingBaseline(input: {
       matchedSceneRecord?.coupling_kind ??
       "rkky",
   );
-  const kind: CouplingSpecDraft["kind"] =
-    rawKind === "interlayer_exchange" || rawKind === "exchange"
-      ? rawKind
-      : "rkky";
 
   const params =
     asJsonRecord(
@@ -66,6 +62,13 @@ export function hydrateCouplingBaseline(input: {
         matchedResourceRecord ??
         matchedSceneRecord,
     ) ?? {};
+
+  const binding = asJsonRecord(params.binding);
+  const isVersionedRkky =
+    rawKind === "interlayer_exchange" && binding?.requested_kind === "rkky";
+  const kind: CouplingSpecDraft["kind"] =
+    isVersionedRkky ? "rkky" :
+    rawKind === "interlayer_exchange" || rawKind === "exchange" ? rawKind : "rkky";
 
   const rawPolicy =
     matchedSceneRecord?.capability_policy ??
@@ -105,20 +108,22 @@ export function hydrateCouplingBaseline(input: {
     enabled: (matchedResourceRecord ?? matchedSceneRecord)?.enabled !== false,
     kind,
     capabilityPolicy,
-    endpointAKey: encodedA.key,
-    endpointASurfaceSelector: encodedA.surfaceSelector,
-    endpointBKey: encodedB.key,
-    endpointBSurfaceSelector: encodedB.surfaceSelector,
-    jRkky:
-      typeof params.j1 === "number" && kind === "rkky"
-        ? params.j1
-        : typeof params.j_rkky === "number"
-          ? params.j_rkky
-          : typeof params.sigma === "number"
-            ? params.sigma
+    endpointAKey: exists ? encodedA.key : (endpointOptions.find((o) => o.value.startsWith("surface::"))?.value ?? encodedA.key),
+    endpointASurfaceSelector: exists && encodedA.key.startsWith("surface::") ? encodedA.surfaceSelector : "auto_facing",
+    endpointBKey: exists ? encodedB.key : (endpointOptions.filter((o) => o.value.startsWith("surface::"))[1]?.value ?? encodedB.key),
+    endpointBSurfaceSelector: exists && encodedB.key.startsWith("surface::") ? encodedB.surfaceSelector : "auto_facing",
+    iecBinding: binding as CouplingSpecDraft["iecBinding"],
+    legacyRkky: exists && rawKind === "rkky",
+    table:
+      params.kind === "interlayer_exchange_table"
+        ? (params as CouplingSpecDraft["table"])
+        : null,
+    j1:
+      typeof params.j1 === "number" ? params.j1
+        : typeof params.j_rkky === "number" ? params.j_rkky
+          : typeof params.sigma === "number" ? params.sigma
             : -1.0e-3,
-    j1: typeof params.j1 === "number" ? params.j1 : -1.0e-3,
-    j2: typeof params.j2 === "number" ? params.j2 : -0.2e-3,
+    j2: typeof params.j2 === "number" ? params.j2 : 0.0,
     exchangeMode:
       params.mode === "explicit" || params.mode === "disabled"
         ? params.mode
@@ -142,7 +147,7 @@ export const COUPLING_PARAMETERS_SECTION: InspectorSectionSpec<CouplingSpecDraft
     defaultOpen: true,
     rows: [
       {
-        key: "jRkky",
+        key: "j1",
         type: "quantity",
         label: "RKKY bilinear constant",
         symbol: (
@@ -166,7 +171,7 @@ export const COUPLING_PARAMETERS_SECTION: InspectorSectionSpec<CouplingSpecDraft
         ),
         units: INTERLAYER_UNITS,
         defaultDisplayUnit: "mJ/m\u00b2",
-        showWhen: (d) => d.kind === "interlayer_exchange",
+        showWhen: (d) => d.kind === "interlayer_exchange" && !d.table,
       },
       {
         key: "j2",
@@ -179,7 +184,9 @@ export const COUPLING_PARAMETERS_SECTION: InspectorSectionSpec<CouplingSpecDraft
         ),
         units: INTERLAYER_UNITS,
         defaultDisplayUnit: "mJ/m\u00b2",
-        showWhen: (d) => d.kind === "interlayer_exchange",
+        showWhen: (d) => (d.kind === "interlayer_exchange" && !d.table) ||
+          (d.kind === "rkky" && !d.legacyRkky && d.j2 !== 0),
+        validate: (v, d) => d.kind === "rkky" && v !== 0 ? "Versioned RKKY requires J2 = 0." : null,
       },
       {
         key: "exchangeMode",

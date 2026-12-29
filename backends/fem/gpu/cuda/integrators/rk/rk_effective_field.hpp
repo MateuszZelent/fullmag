@@ -21,7 +21,8 @@ bool gpu_rk_accumulate_effective_field(
     int n,
     double evaluation_time_s,
     const char *base_label,
-    std::string &reason);
+    std::string &reason,
+    bool incoming = false);
 
 } // namespace fullmag::fem
 #endif

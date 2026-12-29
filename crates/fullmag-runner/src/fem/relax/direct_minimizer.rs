@@ -301,7 +301,11 @@ pub(crate) fn execute_direct_minimizer_with_vortex(
         let artifact_metrics = artifacts.record_scalar(&accepted_stats)?;
         apply_artifact_enqueue_metrics(&mut accepted_stats, artifact_metrics);
         for name in artifacts.due_accepted_step_fields(accepted_stats.step, false) {
-            let artifact_metrics = if engine == FemEngine::CpuNative
+            let artifact_metrics = if let Some(snapshot) = super::snapshots::energy_snapshot(
+                backend, node_count, &name, &accepted_stats,
+            )? {
+                artifacts.record_field_snapshot(snapshot)?
+            } else if engine == FemEngine::CpuNative
                 && super::snapshots::is_antenna_field_snapshot(&name)
             {
                 artifacts.record_field_snapshot(super::snapshots::build_antenna_field_snapshot(

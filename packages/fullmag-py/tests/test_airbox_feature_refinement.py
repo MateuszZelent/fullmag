@@ -76,6 +76,36 @@ def _universe_ir(**mesh_kwargs: object) -> dict[str, object]:
     ]
 
 
+class GapCoverageTests(unittest.TestCase):
+    def test_grouped_distances_cover_every_distinct_wall_pair(self):
+        from fullmag.meshing._airbox_feature_fields import _wall_partitions
+        from itertools import combinations
+
+        for n in (2, 3, 32, 33, 257):
+            walls = [[2*i, 2*i+1] for i in range(n)]
+            parts = list(_wall_partitions(walls))
+            self.assertEqual(len(parts), (n-1).bit_length())
+            seen = set()
+            for left, right in parts:
+                self.assertFalse(set(left).intersection(right))
+                self.assertEqual(sorted(left + right), list(range(2*n)))
+                self.assertTrue(all((a in left) == (b in left) for a, b in walls))
+                seen.update(tuple(sorted((a//2,b//2))) for a in left for b in right)
+            self.assertEqual(seen, set(combinations(range(n), 2)))
+
+    def test_gap_generation_uses_logarithmic_distance_fields_above_32(self):
+        from fullmag.meshing._airbox_feature_fields import _add_air_gap_field
+        from unittest.mock import MagicMock
+        gmsh = MagicMock()
+        gmsh.model.mesh.field.add.side_effect = iter(range(1, 200))
+        _, report = _add_air_gap_field(gmsh, narrow_region_resolution=0.5,
+            walls=[[i] for i in range(1, 258)], air_volume_tags=[300], size_min=1., size_max=10.)
+        self.assertEqual(report["wall_count"], 257)
+        self.assertEqual(report["covered_pairs"], 32896)
+        adds = gmsh.model.mesh.field.add.call_args_list
+        self.assertEqual(sum(call.args == ("Distance",) for call in adds), 18)
+
+
 class PublicApiTests(unittest.TestCase):
     def test_controls_reach_study_universe_ir(self) -> None:
         universe = _universe_ir(
@@ -237,6 +267,40 @@ class GmshRealizationTests(unittest.TestCase):
             import gmsh  # noqa: F401
         except ImportError:
             self.skipTest("gmsh is not installed")
+
+    def test_real_conformal_airbox_covers_33_walls(self) -> None:
+        from fullmag.meshing.asset_pipeline import realize_fem_domain_mesh_asset_from_components_with_report
+        from fullmag.meshing import _airbox_feature_fields as fields
+
+        spheres = [
+            fm.Sphere(10 * NM, name=f"sphere-{i}").translate(
+                (((i % 8) - 3.5) * 40 * NM, ((i // 8) - 1.5) * 40 * NM, 0.)
+            )
+            for i in range(32)
+        ]
+        with patch.object(fields, "emit_progress_event", wraps=fields.emit_progress_event) as events:
+            mesh, markers, report = realize_fem_domain_mesh_asset_from_components_with_report(
+                spheres, fm.FEM(order=1, maximum_element_size=7 * NM),
+                study_universe={
+                    "mode": "manual", "size": [400 * NM, 240 * NM, 120 * NM],
+                    "center": [0., 0., 0.], "airbox_hmax": 35 * NM,
+                    "airbox_narrow_region_resolution": 1.,
+                },
+                mesh_workflow={"mesh_options": {"compute_quality": False, "per_element_quality": False},
+                               "per_geometry": []},
+            )
+        self.assertEqual(report.build_mode, "conformal_occ")
+        actual = {int(entry["marker"]) for entry in markers}
+        self.assertEqual(len(actual), 32)
+        self.assertNotIn(0, actual)
+        self.assertSetEqual(set(np.unique(mesh.element_markers)), {0, *actual})
+        gaps = [call.args[0]["narrow_gap"] for call in events.call_args_list
+                if call.args[0].get("kind") == "airbox_feature_refinement"]
+        self.assertEqual(len(gaps), 1)
+        self.assertEqual(gaps[0]["status"], "active")
+        self.assertEqual(gaps[0]["wall_count"], 33)
+        self.assertEqual(gaps[0]["covered_pairs"], 528)
+        self.assertEqual(gaps[0]["distance_queries"], 12)
 
     def test_narrow_gap_control_refines_air_between_spheres(self) -> None:
         def gap_cells(extra):

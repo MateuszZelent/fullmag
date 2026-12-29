@@ -285,6 +285,7 @@ fn build_nonperiodic_structured_box_tet_mesh(box_size_m: [f64; 3], cells: [usize
     let element_count = elements.len();
     let boundary_face_count = boundary_faces.len();
     MeshIR {
+        quadratic_geometry: None,
         mesh_name: format!("nonperiodic_structured_box_{}_{}_{}", nx, ny, nz),
         nodes,
         cells: fullmag_ir::FemConnectivityIR::from_tet4(elements),

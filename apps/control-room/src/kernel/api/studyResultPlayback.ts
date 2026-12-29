@@ -133,6 +133,46 @@ export function verifyStudyResultBinary(headers: Headers, state: StudyResultStat
   }
 }
 
+export interface StudyResultDisplay {
+  /** Canonical vertex or FDM samples for existing consumers. */
+  readonly samples: Float64Array;
+  /** Separate negotiated support, never a restart vector. */
+  readonly trace?: DecodedFieldVector & { dtype: "float64" };
+}
+
+export function validateStudyResultDisplay(
+  field: DecodedFieldVector, state: StudyResultStateResource,
+): StudyResultDisplay {
+  if (field.scopeKind !== "bernstein_p2_midpoints_v1") {
+    return { samples: validateStudyResultMagnetization(field, state) };
+  }
+  const ids = field.nodeIndices;
+  if (state.geometry.kind !== "fem" || field.formatVersion !== 3 ||
+      field.dtype !== "float64" || field.quantityId !== "m" || field.nComp !== 3 ||
+      field.indexing !== "explicit_node_indices" || !ids || ids.length !== field.pointCount ||
+      field.pointCount * 3 !== field.values.length || field.grid[0] !== field.pointCount ||
+      field.grid[1] !== 1 || field.grid[2] !== 1 ||
+      field.domainGenerationId !== state.domain_generation_id ||
+      digest(field.meshTopologyHash ?? "") !== digest(state.topology_fingerprint) ||
+      !/^sha256:[0-9a-f]{64}$/.test(field.scopeId ?? "") ||
+      state.sample_count > MAX_STUDY_RESULT_BYTES / 24 ||
+      field.values.some(value => !Number.isFinite(value))) {
+    throw new Error("Saved P2 display differs from its pinned Study layout.");
+  }
+  const samples = new Float64Array(state.sample_count * 3);
+  let previous = -1;
+  for (let row = 0; row < ids.length; row++) {
+    const id = ids[row];
+    if (!Number.isSafeInteger(id) || id <= previous) throw new Error("Invalid P2 Study sample order.");
+    previous = id;
+    if (id < state.sample_count) {
+      for (let k = 0; k < 3; k++) samples[3 * id + k] = field.values[3 * row + k];
+    }
+  }
+  if (previous < state.sample_count) throw new Error("Missing P2 Study edge samples.");
+  return { samples, trace: field };
+}
+
 export function validateStudyResultMagnetization(field: DecodedFieldVector, state: StudyResultStateResource): Float64Array {
   const expectedGrid = state.geometry.kind === "fdm" ? state.geometry.grid_cells : [state.sample_count, 1, 1];
   if (field.formatVersion !== 3 || field.dtype !== "float64" || field.quantityId !== "m" ||

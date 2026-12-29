@@ -269,6 +269,7 @@ fn b2_vortex_mtj_problem(
         },
         enabled: true,
         parameters: CouplingParametersIR::InterlayerExchange {
+            binding: None,
             j1: -3.2e-3,
             j2: Some(-0.1e-3),
         },
