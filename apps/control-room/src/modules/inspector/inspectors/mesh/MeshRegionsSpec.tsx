@@ -62,11 +62,18 @@ export function MeshRegionsInspectorSpecPanel({
     const list = Array.isArray(rec?.mesh_parts) ? rec.mesh_parts : [];
     return list.map((entry, idx) => {
       const p = asRecord(entry) ?? {};
+      const assignment = meshPartAssignment(p);
+      const elementCount = asNumber(p.element_count) ?? 0;
+      const faces = (Array.isArray(p.boundary_face_indices) && p.boundary_face_indices.length)
+        || asNumber(p.boundary_face_count);
       return {
-        elementCount: asNumber(p.element_count) ?? 0,
+        elementCount,
+        elementsText: assignment.surface
+          ? faces ? `${faces.toLocaleString("en-US")} faces` : "—"
+          : elementCount.toLocaleString("en-US"),
         id: asString(p.part_id) ?? asString(p.id) ?? `part-${idx}`,
         label: asString(p.label) ?? asString(p.name) ?? `Part ${idx + 1}`,
-        ...meshPartAssignment(p),
+        ...assignment,
         regionId: asString(p.region_id),
       };
     });
@@ -143,10 +150,10 @@ export function MeshRegionsInspectorSpecPanel({
       for (const part of objParts) {
         rows.push({
           depth: 2,
-          elementsText: part.elementCount.toLocaleString("en-US"),
+          elementsText: part.elementsText,
           id: `part:${part.id}`,
           jumpSelection: null,
-          kindLabel: "Mesh part",
+          kindLabel: part.surface ?? "Mesh part",
           label: `  ↳ ${part.label}`,
         });
       }
@@ -156,10 +163,18 @@ export function MeshRegionsInspectorSpecPanel({
     for (const part of exteriorParts) {
       rows.push({
         depth: 0,
-        elementsText: part.elementCount.toLocaleString("en-US"),
+        elementsText: part.elementsText,
         id: `ext:${part.id}`,
-        jumpSelection:
-          part.air
+        jumpSelection: part.surface === "Outer boundary"
+          ? {
+              kind: "boundary-faces.root",
+              label: "Boundary Faces",
+              nodeId: "model:boundary-faces",
+              objectId: null,
+              ref: null,
+            }
+          : part.surface ? null
+          : part.air
             ? {
                 kind: "airbox.mesh",
                 label: "Airbox Mesh",
@@ -174,7 +189,7 @@ export function MeshRegionsInspectorSpecPanel({
                 objectId: null,
                 ref: null,
               },
-        kindLabel: part.air ? "Airbox" : "Unassigned part",
+        kindLabel: part.surface ?? (part.air ? "Airbox" : "Unassigned part"),
         label: part.label,
       });
     }

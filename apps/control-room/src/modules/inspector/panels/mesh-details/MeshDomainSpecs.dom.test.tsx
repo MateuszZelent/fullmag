@@ -355,6 +355,11 @@ vi.mock(
             label: "External air",
             role: "air",
           },
+          { id: "outer", role: "outer_boundary", label: "Outer shell", boundary_face_count: 17 },
+          {
+            id: "contact", role: "interface", label: "Contact", object_id: "wg-1",
+            element_count: 0, boundary_face_indices: [0, 3, 5],
+          },
           {
             element_count: 420,
             id: "orphan-cad-1",
@@ -1520,6 +1525,8 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("Waveguide Part");
     expect(harness.container.textContent).toContain("12,000");
     expect(harness.container.textContent).toContain("External air");
+    expect(harness.container.textContent).toContain("17 faces");
+    expect(harness.container.textContent).toContain("3 faces");
     expect(harness.container.textContent?.match(/Unassigned part/g)).toHaveLength(1);
 
     await act(async () => {
@@ -1543,6 +1550,7 @@ describe("Task 18 MeshDomainSpecs, l_ex guard, FemMeshReadinessGuide and FDM tre
     expect(harness.container.textContent).toContain("Imported Bracket");
     expect(harness.container.textContent).not.toContain("Waveguide Part");
     expect(harness.container.textContent).not.toContain("External air");
+    expect(harness.container.textContent).not.toContain("Outer shell");
 
     await act(async () => {
       harness.root.render(

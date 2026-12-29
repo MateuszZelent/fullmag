@@ -6,6 +6,7 @@ import {
   resolveSessionDiscretization,
 } from "@/kernel/resources/sessionDiscretization";
 import * as sessionStatusHooks from "@/kernel/resources/useSessionStatus";
+import { isUniverseOuterBoundaryCarrier } from "@/kernel/selection/semanticRenderTargetCatalog";
 import { isVisualizationAirboxIdentity } from "@/kernel/selection/selectionTypes";
 import { resolveMeshEditorCapabilities } from "@/shared/domain/mesh/meshEditorCapabilityModel";
 
@@ -85,7 +86,11 @@ export function meshPartAssignment(part: JsonRecord) {
     object_id: ownerId,
     role: asString(part.role),
   });
-  return { air, ownerId: air ? null : ownerId };
+  const role = asString(part.role);
+  const surface = isUniverseOuterBoundaryCarrier({ role })
+    ? "Outer boundary"
+    : role === "interface" ? "Interface" : null;
+  return { air, ownerId: air ? null : ownerId, surface };
 }
 
 export function formatLengthSmart(meters: number | null | undefined): string | null {

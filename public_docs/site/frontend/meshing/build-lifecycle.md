@@ -53,10 +53,15 @@ bind the file again.
 1. Choose **Mesh → Build All**. The build reads the saved cells, material
    markers and any quadratic edge points. It does not need a body
    `h_max` or start a solve.
-2. Open **Mesh → Statistics** and check the counts. Inspect the material
-   and air in **Mesh → 3D View**. For a thin coating, check a section
-   through the side as well as a section through a rounded end.
-3. If the file changes, repeat Build and open **Mesh file SHA-256** in
+2. Open **Mesh → Statistics → Open mesh overview** and check the counts.
+   **Mesh → Regions And Mesh Parts** lists cells per object and for the
+   air domain. Interfaces and the outer boundary are surfaces. Their
+   face counts are separate from the volume element total.
+3. In **Objects → Visualization** switch to **Shaded + Wireframe**.
+   For a uniformly magnetized object select **Surface Coloring → Color
+   source → Solid (plain material)** to make the shape easier to see.
+   For a thin coating, inspect a section through a side and a rounded end.
+4. If the file changes, repeat Build and open **Mesh file SHA-256** in
    **Build History** to compare the two file digests. An invalid archive, a marker mismatch or a
    conflicting geometry order stops the import.
 

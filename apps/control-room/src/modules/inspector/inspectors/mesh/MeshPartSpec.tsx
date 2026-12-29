@@ -47,8 +47,8 @@ export function MeshUnassignedInspectorSpecPanel({
       .map(asRecord)
       .filter((p) => {
         if (!p) return false;
-        const { air, ownerId } = meshPartAssignment(p);
-        return !air && !ownerId;
+        const { air, ownerId, surface } = meshPartAssignment(p);
+        return !air && !ownerId && !surface;
       })
       .map((p, idx) => ({
         elements: asNumber(p?.element_count) ?? 0,
