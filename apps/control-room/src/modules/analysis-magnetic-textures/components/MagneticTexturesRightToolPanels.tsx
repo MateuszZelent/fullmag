@@ -26,6 +26,7 @@ function parseFiniteNumber(raw: string, fallback: number): number {
 }
 
 function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const kernel = useContext(KernelContext);
   const analysisContext = useAnalysisContextStore();
   const cfg = useMagneticTexturesSelector((s) => s.classifierConfig);
 
@@ -175,7 +176,10 @@ function ClassifierRightToolPanel(_props: AnalyzeModulePanelProps): JSX.Element 
         <button
           type="button"
           className="fm-magtex-btn fm-magtex-btn--primary"
-          onClick={() => magneticTexturesStore.reclassifyLoadedModesSync(undefined, analysisContext)}
+          onClick={() => {
+            if (kernel?.api) void magneticTexturesStore.reclassifyModes(kernel.api, analysisContext)
+              .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Classification failed."}));
+          }}
         >
           Reclassify Loaded Modes
         </button>

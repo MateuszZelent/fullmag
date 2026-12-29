@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, type CSSProperties, type JSX } from "react";
+import { useCallback, useContext, useState, type CSSProperties, type JSX } from "react";
 import { AlertCircle, Download } from "lucide-react";
 
 import { useAnalysisContextStore } from "@/kernel/analysis";
+import { KernelContext } from "@/kernel/KernelContext";
 import {
   ScientificEChart,
   type ResolvedChartThemePalette,
@@ -59,6 +60,9 @@ const EVENT_TABLE_LABELS = {
 
 export function CoreDomainView(): JSX.Element {
   const analysisContext = useAnalysisContextStore();
+  const kernel = useContext(KernelContext);
+  const [overrideReason, setOverrideReason] = useState("");
+  const [pendingLinks, setPendingLinks] = useState<Record<string,string>>({});
   const coreSubView = useMagneticTexturesSelector((s) => s.coreSubView);
   const coreSeriesView = useMagneticTexturesSelector((s) => s.coreSeriesView);
   const tracks = useMagneticTexturesSelector((s) => s.tracks);
@@ -89,7 +93,7 @@ export function CoreDomainView(): JSX.Element {
         focusedTrack?.trackId ??
         null;
       magneticTexturesStore.selectTrackAndFrame(
-        { trackId: matchedTrack, frameIndex: params.dataIndex },
+        { trackId: matchedTrack, frameIndex: tracks.find(t=>t.trackId === matchedTrack)?.points[params.dataIndex]?.sampleIndex ?? params.dataIndex },
         analysisContext,
       );
     },
@@ -169,10 +173,8 @@ export function CoreDomainView(): JSX.Element {
           <div style={{ display: "flex", alignItems: "center", gap: "var(--fm-space-2)" }}>
             <AlertCircle size={15} />
             <span>
-              <strong>Magnetization field frame unavailable</strong> — portable{" "}
-              <span className="fm-magtex-mono">fullmag.skyrmion.v1</span> scalar report loaded.
-              Trajectory, topological charge, and null-safe velocity diagnostics are active without
-              synthesizing missing field vectors.
+              <strong>Magnetization field frame unavailable</strong> — load measured spatial modes
+              to inspect field vectors. Available scalar measurements remain accessible.
             </span>
           </div>
         </div>
@@ -201,12 +203,14 @@ export function CoreDomainView(): JSX.Element {
           </div>
         </div>
 
+        <div data-testid="magtex-core-chart">
         <ScientificEChart
           ariaLabel="Magnetic texture core dynamics chart"
           height={270}
           optionBuilder={optionBuilder}
           onPointSelect={handleChartPointSelect}
         />
+        </div>
       </section>
 
       {(coreSubView === "overview" || coreSubView === "tracking") && (
@@ -215,6 +219,11 @@ export function CoreDomainView(): JSX.Element {
             <h3 className="fm-magtex-card__title">Topological Event Journal</h3>
             <span className="fm-magtex-pill">{events.length} events</span>
           </div>
+          <label>Override explanation <input value={overrideReason} onChange={e=>setOverrideReason(e.target.value)} /></label>
+          {kernel?.api && <button type="button" className="fm-magtex-btn" onClick={() => {
+            if (kernel?.api) void magneticTexturesStore.clearEventOverrides(kernel.api)
+              .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Could not restore assignments."}));
+          }}>Restore original assignments</button>}
           <div
             className="fm-magtex-table-wrap"
             tabIndex={0}
@@ -261,24 +270,21 @@ export function CoreDomainView(): JSX.Element {
                         [{evt.before_ids.join(", ") || "∅"}] → [{evt.after_ids.join(", ") || "∅"}]
                       </td>
                       <td className="fm-magtex-mono">
-                        {((evt.confidence ?? 0) * 100).toFixed(0)}%
+                        {evt.confidence == null ? "—" : (evt.confidence * 100).toFixed(0) + "%"}
                       </td>
                       <td>
-                        <select
-                          className="fm-magtex-select"
-                          aria-label={`Override track link for ${evt.event_id}`}
-                          value={overrideVal}
-                          onChange={(e) =>
-                            magneticTexturesStore.overrideEventLink(evt.event_id, e.target.value)
-                          }
-                        >
-                          <option value="">Auto link</option>
-                          {tracks.map((t) => (
-                            <option key={t.trackId} value={t.trackId}>
-                              Link → {t.trackId}
-                            </option>
-                          ))}
+                        <select className="fm-magtex-select" aria-label={`Override track link for ${evt.event_id}`}
+                          value={pendingLinks[evt.event_id] ?? overrideVal}
+                          onChange={e=>setPendingLinks(p=>({...p,[evt.event_id]:e.target.value}))}>
+                          <option value="">Select destination</option>
+                          {tracks.map(t=><option key={t.trackId} value={t.trackId}>{t.trackId}</option>)}
                         </select>
+                        <button type="button" className="fm-magtex-btn" disabled={!kernel?.api || !overrideReason.trim() || !(pendingLinks[evt.event_id] ?? overrideVal)}
+                          onClick={() => {
+                            if (!kernel?.api) return;
+                            void magneticTexturesStore.overrideEventLink(kernel.api, evt.event_id, pendingLinks[evt.event_id] ?? overrideVal, overrideReason)
+                              .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Override failed."}));
+                          }}>Apply</button>
                       </td>
                     </tr>
                   );

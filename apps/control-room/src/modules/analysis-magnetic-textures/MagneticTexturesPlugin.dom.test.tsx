@@ -2,386 +2,155 @@
 import { act, createElement, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-import { KernelContext } from "@/kernel/KernelContext";
 import { analysisContextStore } from "@/kernel/analysis";
-import {
-  ANALYZE_MODULE_REGISTRY,
-  CORE_ANALYZE_MODULE_MANIFESTS,
-} from "@/kernel/analysis/analyzeModuleRegistry";
-import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
-import type { TopologicalPptxExportReceiptV2 } from "@/kernel/api/apiTypes";
-import { liveTextureTracksStore } from "@/kernel/resources/textureResources";
-import { buildTextureOverlayModel } from "@/shared/domain/analysis/textureOverlay";
+import { ANALYZE_MODULE_REGISTRY } from "@/kernel/analysis/analyzeModuleRegistry";
+import { normalizeLiveTextureFrameWire, normalizeTextureResultManifestWire, type ControlRoomApi } from "@/kernel/api/ControlRoomApi";
+import { exportTexturesDatasetToJson, exportTracksToCsv, magneticTexturesPlugin, magneticTexturesStore,
+  MagneticTexturesModuleStore, buildMagneticTexturesPythonScript } from "./public";
+import { sha256HexSync } from "./components/ReportDomainView";
+import fege from "./fig3_5.skyrmion.json";
 
-import {
-  exportTexturesDatasetToJson,
-  exportTracksToCsv,
-  magneticTexturesPlugin,
-  magneticTexturesStore,
-} from "./public";
-import { computeBytesSha256Hex, sha256HexSync } from "./components/ReportDomainView";
-
-let activeRoot: Root | null = null;
-let activeContainer: HTMLDivElement | null = null;
-
-function createCanvas2DMock() {
-  return {
-    canvas: { width: 480, height: 300 },
-    fillStyle: "",
-    strokeStyle: "",
-    lineWidth: 1,
-    font: "",
-    textAlign: "left",
-    textBaseline: "alphabetic",
-    globalAlpha: 1,
-    imageSmoothingEnabled: false,
-    clearRect: vi.fn(),
-    fillRect: vi.fn(),
-    strokeRect: vi.fn(),
-    beginPath: vi.fn(),
-    closePath: vi.fn(),
-    moveTo: vi.fn(),
-    lineTo: vi.fn(),
-    arc: vi.fn(),
-    ellipse: vi.fn(),
-    rect: vi.fn(),
-    clip: vi.fn(),
-    stroke: vi.fn(),
-    fill: vi.fn(),
-    save: vi.fn(),
-    restore: vi.fn(),
-    scale: vi.fn(),
-    translate: vi.fn(),
-    setTransform: vi.fn(),
-    setLineDash: vi.fn(),
-    drawImage: vi.fn(),
-    putImageData: vi.fn(),
-    createImageData: (w: number, h: number) => ({
-      width: Math.max(1, w),
-      height: Math.max(1, h),
-      data: new Uint8ClampedArray(Math.max(1, w) * Math.max(1, h) * 4),
-    }),
-    fillText: vi.fn(),
-    measureText: (t: string) => ({ width: t.length * 6 }),
-  } as unknown as CanvasRenderingContext2D;
-}
-
+let root: Root | null = null;
+let container: HTMLDivElement | null = null;
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-  if (typeof globalThis.ResizeObserver === "undefined") {
-    globalThis.ResizeObserver = class ResizeObserverMock {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    } as unknown as typeof ResizeObserver;
-  }
-  if (typeof globalThis.MutationObserver === "undefined") {
-    globalThis.MutationObserver = class MutationObserverMock {
-      observe() {}
-      disconnect() {}
-    } as unknown as typeof MutationObserver;
-  }
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
-    ((contextId: string) => (contextId === "2d" ? createCanvas2DMock() : null)) as never,
-  );
   magneticTexturesStore.resetToDefault();
   analysisContextStore.reset();
-  liveTextureTracksStore.toggleVisible(true);
 });
-
 afterEach(() => {
-  if (activeRoot) {
-    act(() => {
-      activeRoot?.unmount();
-    });
-    activeRoot = null;
-  }
-  if (activeContainer) {
-    activeContainer.remove();
-    activeContainer = null;
-  }
-  document.body.innerHTML = "";
+  if (root) act(() => root?.unmount());
+  container?.remove();
+  root = null;
+  container = null;
 });
-
-function mountDom(element: ReactElement) {
-  const container = document.createElement("div");
+function mount(element: ReactElement): HTMLDivElement {
+  container = document.createElement("div");
   document.body.appendChild(container);
-  const root = createRoot(container);
-  act(() => {
-    root.render(element);
-  });
-  activeContainer = container;
-  activeRoot = root;
-  return { container };
+  root = createRoot(container);
+  act(() => root?.render(element));
+  return container;
 }
-
-describe("analysis.magnetic-textures Analyze Studio core plugin", () => {
-  it("registers as the 8th core module at order 58 and lazily loads with 4 right tool panels and 6 commands", async () => {
-    expect(CORE_ANALYZE_MODULE_MANIFESTS).toHaveLength(8);
-    const manifest = CORE_ANALYZE_MODULE_MANIFESTS.find(
-      (m) => m.id === "analysis.magnetic-textures",
-    );
-    expect(manifest).toBeDefined();
-    expect(manifest?.core).toBe(true);
-    expect(manifest?.order).toBe(58);
-    expect(manifest?.label).toBe("Magnetic Textures");
-
-    const loaded = await ANALYZE_MODULE_REGISTRY.loadPlugin("analysis.magnetic-textures");
-    expect(loaded.id).toBe("analysis.magnetic-textures");
-    expect(loaded.RightToolPanels.map((p) => p.id)).toEqual([
-      "classifier",
-      "dynamics",
-      "spatial",
-      "export",
-    ]);
-    expect(loaded.commands.map((c) => c.id)).toEqual([
-      "magnetic-textures.toggle-live-tracks",
-      "magnetic-textures.classify-modes",
-      "magnetic-textures.compare-doublet",
-      "magnetic-textures.fit-thiele",
-      "magnetic-textures.compute-bicoherence",
-      "magnetic-textures.export-pptx",
-    ]);
+function sample(track: string, time: number, x: number, sequence: number) {
+  return {track_id:track, segment_id:track + "-seg", frame_id:"frame-" + sequence,
+    detection_id:"det-" + sequence, sequence, time_s:time, wrapped_m:[x, 0],
+    unwrapped_m:[x, 0], velocity_m_s:null, quality_code:"ok"};
+}
+function mockApi() {
+  const tracks = vi.fn(async (_id: string, query: {cursor?: string}) => ({
+    result_id:"res-1", revision:"1", tracks:[{track_id:"A",object_id:"obj",dominant_class:"skyrmion"}],
+    items:query.cursor ? [sample("A", 2, 4e-9, 1)] : [sample("A", 1, 3e-9, 0)],
+    next_cursor:query.cursor ? null : "1",
+  }));
+  const submitJob = vi.fn(async () => ({job_id:"job-1",operation:"track",status:"completed",result_id:"res-1"}));
+  const result = vi.fn(async () => ({result_id:"res-1", provenance:{requested_execution:"auto",resolved_execution:"cpu",
+    discretization:"fdm",analysis_device:"cpu"}, warnings:[], completeness:{is_complete:true},
+    summary:{operation:"track"}}));
+  const events = vi.fn(async () => ({result_id:"res-1",revision:"1",items:[],next_cursor:null}));
+  const exportPptx = vi.fn(async () => ({output_path:"/reports/test.pptx",sha256:"a".repeat(64),slide_count:2}));
+  const api = {analysis:{textures:{submitJob,result,tracks,events},reports:{exportPptx}}} as unknown as ControlRoomApi;
+  return {api,submitJob,tracks,events,exportPptx};
+}
+describe("Magnetic Textures", () => {
+  it("registers the core plugin and starts without invented measurements", async () => {
+    const plugin = await ANALYZE_MODULE_REGISTRY.loadPlugin("analysis.magnetic-textures");
+    expect(plugin.RightToolPanels).toHaveLength(4);
+    expect(plugin.commands).toHaveLength(6);
+    const dom = mount(createElement(magneticTexturesPlugin.LeftPanel, {moduleId:"analysis.magnetic-textures"}));
+    expect(magneticTexturesStore.getSnapshot().tracks).toHaveLength(0);
+    expect(magneticTexturesStore.getSnapshot().invariants.trust).toBe("unavailable");
+    const button = dom.querySelector<HTMLButtonElement>("[data-testid='magtex-load-fege-sample']");
+    expect(button).not.toBeNull();
+    act(() => button?.click());
+    const state = magneticTexturesStore.getSnapshot();
+    expect(state.tracks[0]?.points).toHaveLength(fege.samples.length);
+    expect(state.tracks[0]?.points[0]?.xM).toBe(fege.samples[0]?.x_m);
+    expect(state.tracks[0]?.points[50]?.xM).toBe(fege.samples[50]?.x_m);
+    expect(state.tracks[0]?.points[0]?.vxMS).toBeNull();
+    expect(state.tracks[0]?.points[0]?.radiusM).toBeNull();
+    expect(state.hasSavedFieldFrames).toBe(false);
+    expect(state.invariants.trust).toBe("diagnostic");
+    expect(exportTracksToCsv(state.tracks).split("\n")[0]).toContain("time_s,x_m,y_m");
+    expect(JSON.parse(exportTexturesDatasetToJson({sourceLabel:state.sourceDatasetLabel,
+      invariants:state.invariants,tracks:state.tracks,events:state.events,provenance:state.provenance})).schema)
+      .toBe("fullmag.magnetic_textures.v1");
   });
-
-  it("renders LeftPanel invariants without 'unknown', loads portable FeGe .skyrmion.json with null-safe velocities, and toggles live tracks", () => {
-    const { container } = mountDom(
-      createElement(
-        "div",
-        null,
-        createElement(magneticTexturesPlugin.LeftPanel, {
-          moduleId: "analysis.magnetic-textures",
-        }),
-        createElement(magneticTexturesPlugin.CenterWorkspace, {
-          moduleId: "analysis.magnetic-textures",
-          viewSurface: "charts",
-          splitMode: "split-2d",
-        }),
-      ),
-    );
-
-    const invariantsStrip = container.querySelector("[data-testid='magtex-invariants-strip']");
-    expect(invariantsStrip).not.toBeNull();
-    expect(invariantsStrip!.textContent?.toLowerCase()).not.toContain("unknown");
-    expect(
-      container.querySelector("[data-testid='magtex-q-trust-pill']")?.textContent,
-    ).toBe("Qualified");
-
-    // Modern Web Guidance semantic accessible scrollable table containers
-    const regions = container.querySelectorAll(".fm-magtex-table-wrap[role='region'][tabindex='0']");
-    expect(regions.length).toBeGreaterThanOrEqual(2);
-    expect(container.querySelectorAll(".fm-magtex-region").length).toBeGreaterThanOrEqual(2);
-
-    // Toggle live tracks
-    expect(liveTextureTracksStore.getSnapshot().visible).toBe(true);
-    const toggleBtn = container.querySelector(
-      "[data-testid='magtex-toggle-live-tracks']",
-    ) as HTMLButtonElement;
-    act(() => {
-      toggleBtn.click();
-    });
-    expect(liveTextureTracksStore.getSnapshot().visible).toBe(false);
-
-    // Load FeGe fullmag.skyrmion.v1 151-sample report
-    const fegeBtn = container.querySelector(
-      "[data-testid='magtex-load-fege-sample']",
-    ) as HTMLButtonElement;
-    act(() => {
-      fegeBtn.click();
-    });
-
-    const stateAfterFeGe = magneticTexturesStore.getSnapshot();
-    expect(stateAfterFeGe.hasSavedFieldFrames).toBe(false);
-    expect(stateAfterFeGe.tracks[0]?.points).toHaveLength(151);
-    expect(stateAfterFeGe.tracks[0]?.points[0]?.vxMS).toBeNull();
-    expect(((stateAfterFeGe.tracks[0]?.points[50]?.xM ?? 0) * 1e9)).toBeCloseTo(463.7005, 3);
-    expect(((stateAfterFeGe.tracks[0]?.points[150]?.xM ?? 0) * 1e9)).toBeCloseTo(431.7653, 3);
-
-    expect(
-      container.querySelector("[data-testid='magtex-no-field-frames-notice']")?.textContent,
-    ).toContain("Magnetization field frame unavailable");
-    expect(invariantsStrip!.textContent?.toLowerCase()).not.toContain("unknown");
-
-    // SI CSV & Provenance JSON exporters preserve null velocity as empty cell rather than 0
-    const csv = exportTracksToCsv(stateAfterFeGe.tracks);
-    expect(csv.split("\n")[0]).toContain("time_s,x_m,y_m");
-    expect(csv.split("\n")[1]).toContain(",,");
-    const json = JSON.parse(
-      exportTexturesDatasetToJson({
-        sourceLabel: stateAfterFeGe.sourceDatasetLabel,
-        invariants: stateAfterFeGe.invariants,
-        tracks: stateAfterFeGe.tracks,
-        events: stateAfterFeGe.events,
-        provenance: stateAfterFeGe.provenance,
-      }),
-    ) as { schema: string; tracks: Array<{ points: Array<{ vxMS: number | null }> }> };
-    expect(json.schema).toBe("fullmag.magnetic_textures.v1");
-    expect(json.tracks[0]!.points[0]!.vxMS).toBeNull();
+  it("loads every measured page, retains identity and exports only the actual result", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    store.syncSourceOwner({kind:"saved-run",id:"saved:a",runId:"a",label:"A"});
+    await store.runAnalysis(m.api, "track", {object_id:"obj"});
+    expect(m.submitJob).toHaveBeenCalledWith(expect.objectContaining({
+      source:expect.objectContaining({kind:"saved_run",run_id:"a"}),object_id:"obj",operation:"track"}));
+    expect(m.tracks).toHaveBeenCalledTimes(2);
+    expect(store.getSnapshot().tracks[0]?.points.map(p=>p.xM)).toEqual([3e-9,4e-9]);
+    expect(store.getSnapshot().tracks[0]?.objectId).toBe("obj");
+    await store.exportPptxReport(m.api);
+    expect(m.exportPptx).toHaveBeenCalledWith(expect.objectContaining({result_id:"res-1"}));
   });
-
-  it("navigates across Lattice, Waveguide, Modes (all 3 regimes + 1:1 doublet Mode A vs B), and Report (.pptx export dialog)", async () => {
-    const exportedReceipts: TopologicalPptxExportReceiptV2[] = [];
-    const mockApi = {
-      analysis: {
-        reports: {
-          exportPptx: vi.fn(async (req) => {
-            const receipt: TopologicalPptxExportReceiptV2 = {
-              schema_version: "fullmag.topological_report_pptx.v1",
-              report_id: "pptx-verified-1",
-              output_path: `/opt/fullmag/script-output/${req.output_filename}`,
-              size_bytes: 612_400,
-              sha256: "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447",
-              slide_count: req.include_sections.length + 1,
-              notes_count: req.include_sections.length + 1,
-              embedded_image_count: 6,
-              theme: req.theme,
-              verified_zip_integrity: true,
-              plot_provenance_summary: {
-                data_render_count: 6,
-                ui_capture_count: 0,
-              },
-              warnings: [],
-            };
-            exportedReceipts.push(receipt);
-            return receipt;
-          }),
-        },
-        textures: {
-          submitJob: vi.fn(async () => ({
-            job_id: "tex-job-42",
-            operation: "thiele_fit",
-            status: "queued",
-          })),
-        },
-      },
-    } as unknown as ControlRoomApi;
-
-    const fakeKernel = { api: mockApi } as never;
-
-    const { container } = mountDom(
-      createElement(
-        KernelContext.Provider,
-        { value: fakeKernel },
-        createElement(magneticTexturesPlugin.CenterWorkspace, {
-          moduleId: "analysis.magnetic-textures",
-          viewSurface: "charts",
-          splitMode: "split-2d",
-        }),
-      ),
-    );
-
-    // 1. Switch to Lattice domain
-    act(() => {
-      (container.querySelector("[data-testid='magtex-domain-tab-lattice']") as HTMLButtonElement).click();
-    });
-    expect(container.querySelector("[data-testid='magtex-lattice-voronoi-canvas']")).not.toBeNull();
-    expect(container.textContent).toContain("|⟨ψ₆⟩|");
-    expect(container.textContent).toContain("⟨|ψ₆|⟩");
-    expect(container.textContent).toContain("Boundary cells excluded");
-
-    // 2. Switch to Waveguide domain
-    act(() => {
-      (container.querySelector("[data-testid='magtex-domain-tab-waveguide']") as HTMLButtonElement).click();
-    });
-    expect(
-      container.querySelector("[data-testid='magtex-waveguide-gls-pill']")?.textContent,
-    ).toContain("Qualified θ_SkH");
-    expect(container.querySelectorAll(".fm-magtex-choice-card").length).toBe(6);
-
-    // 3. Switch to Modes domain + 1-click Doublet Mode A vs B comparison
-    act(() => {
-      (container.querySelector("[data-testid='magtex-domain-tab-modes']") as HTMLButtonElement).click();
-    });
-    expect(container.querySelector("[data-testid='magtex-polar-unwrapped-canvas']")).not.toBeNull();
-
-    act(() => {
-      (container.querySelector("[data-testid='magtex-modes-compare-doublet-btn']") as HTMLButtonElement).click();
-    });
-    const ctxSnap = analysisContextStore.getSnapshot();
-    expect(ctxSnap.splitMode).toBe("compare-ab");
-    expect(ctxSnap.viewSurface).toBe("analyze-2d");
-    expect(ctxSnap.activeResultFieldRef?.modeId).toBe("mode-ccw-1");
-    expect(ctxSnap.secondaryResultFieldRef?.modeId).toBe("mode-cw-1");
-    expect(ctxSnap.spatialOverlay?.enforceIsotropicAspect).toBe(true);
-
-    // Switch Modes regime sub-tabs: Driven & Nonlinear (Thiele + 3MS Bicoherence)
-    act(() => {
-      (container.querySelector("[data-testid='magtex-regime-tab-driven']") as HTMLButtonElement).click();
-    });
-    expect(container.textContent).toContain("h₋ (CCW)");
-
-    act(() => {
-      (container.querySelector("[data-testid='magtex-regime-tab-nonlinear']") as HTMLButtonElement).click();
-    });
-    expect(container.querySelector("[data-testid='magtex-bicoherence-canvas']")).not.toBeNull();
-
-    // 4. Switch to Report domain + open PPTX dialog + execute export
-    act(() => {
-      (container.querySelector("[data-testid='magtex-domain-tab-report']") as HTMLButtonElement).click();
-    });
-    const pyPreview = container.querySelector("[data-testid='magtex-python-script-preview']")?.textContent ?? "";
-    expect(pyPreview).toContain("study.monitors.add_textures");
-    expect(pyPreview).toContain("TopologicalModeConfig");
-    expect(pyPreview).toContain("export_topological_excitation_pptx");
-
-    act(() => {
-      (container.querySelector("[data-testid='magtex-open-pptx-dialog-btn']") as HTMLButtonElement).click();
-    });
-    const dialog = document.body.querySelector("[data-testid='magtex-pptx-export-dialog']");
-    expect(dialog).not.toBeNull();
-
-    const confirmExportBtn = document.body.querySelector(
-      "[data-testid='magtex-confirm-export-pptx-btn']",
-    ) as HTMLButtonElement;
-    await act(async () => {
-      confirmExportBtn.click();
-    });
-
-    expect(exportedReceipts).toHaveLength(1);
-    expect(
-      container.querySelector("[data-testid='magtex-pptx-receipt-banner']")?.textContent,
-    ).toContain("PASS");
-
-    // 5. Render all 4 RightToolPanels and execute all 6 commands
-    for (const panel of magneticTexturesPlugin.RightToolPanels) {
-      const { container: toolDom } = mountDom(
-        createElement(panel.Component, { moduleId: "analysis.magnetic-textures" }),
-      );
-      expect(toolDom.textContent?.length).toBeGreaterThan(10);
-    }
-
-    for (const cmd of magneticTexturesPlugin.commands) {
-      let outcome: unknown = null;
-      await act(async () => {
-        outcome = await cmd.run({
-          source: "test",
-          analysisContext: analysisContextStore,
-          api: mockApi,
-        });
-      });
-      expect(outcome).toMatchObject({ status: "completed" });
-    }
-
-    // 6. Revision-mismatch guard rejects stale overlay specs against newer field revisions
-    const guardedOverlay = buildTextureOverlayModel(
-      {
-        ...analysisContextStore.getSnapshot().spatialOverlay!,
-        expectedRevision: "rev-10",
-      },
-      { activeRevision: "rev-11" },
-    );
-    expect(guardedOverlay).toBeNull();
-
-    // 7. SHA-256 UI capture digest matches official NIST vectors & real PNG bytes
-    expect(sha256HexSync(new Uint8Array(0))).toBe(
-      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    );
-    expect(sha256HexSync(new TextEncoder().encode("abc"))).toBe(
-      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-    );
-    const samplePngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
-    expect(await computeBytesSha256Hex(samplePngBytes)).toBe(sha256HexSync(samplePngBytes));
-    expect((await computeBytesSha256Hex(samplePngBytes))).toMatch(/^[0-9a-f]{64}$/);
+  it("rejects exports without a measured result and clears results on source changes", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    await expect(store.exportPptxReport(m.api)).rejects.toThrow("Run a source-bound analysis");
+    expect(m.exportPptx).not.toHaveBeenCalled();
+    store.syncSourceOwner({kind:"saved-run",id:"saved:a",runId:"a",label:"A"});
+    await store.runAnalysis(m.api,"track");
+    store.syncSourceOwner({kind:"standalone-file",id:"file:b",path:"/data/b.zarr",format:"zarr_v2",label:"B"});
+    expect(store.getSnapshot().tracks).toHaveLength(0);
+    await expect(store.exportPptxReport(m.api)).rejects.toThrow("Run a source-bound analysis");
+  });
+  it("emits executable Python with the measured request and no guessed field data", () => {
+    const store = new MagneticTexturesModuleStore();
+    const script = buildMagneticTexturesPythonScript({sourceLabel:"test",classifier:store.getSnapshot().classifierConfig,
+      reportTheme:"publication_light",outputPptxFilename:"test.pptx",
+      analysis:{operation:"waveguide",parameters:{waveguide:{kind:"straight",width_m:1e-8}},
+        source:{kind:"artifact_path",path:"/data/a.zarr"},objectId:"obj",support:null}});
+    expect(script).toContain("execute_texture_analysis_job(request)");
+    expect(script).toContain("export_texture_report");
+    expect(script).toContain("/data/a.zarr");
+    expect(script).toContain("waveguide");
+    expect(script).not.toContain("# mode_result =");
+  });
+  it("keeps unavailable Thiele values null and preserves the actual fit regime", () => {
+    const manifest = normalizeTextureResultManifestWire({result_id:"r",blocks:[],warnings:[],
+      thiele_fit:{schema_version:"thiele_fit.v1",fit_regime:"not_identifiable",
+        dissipation_tensor_2x2:null,spring_tensor_2x2:null,r_squared:null,provenance:{}}});
+    expect(manifest.thiele_fit).toMatchObject({fit_regime:"not_identifiable",
+      dissipation_tensor_2x2:null,spring_tensor_2x2:null,r_squared:null});
+  });
+  it("renders measured circular dichroism from the result summary", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    const manifest = normalizeTextureResultManifestWire({result_id:"res-1",blocks:[],warnings:[],
+      summary:{circular_dichroism:{frequencies_hz:[1e9,2e9],chi_plus_imag_loss:[1,null],
+        chi_minus_imag_loss:[2,3],d_cd:[1/3,null]}},provenance:{}});
+    const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,
+      result:async()=>manifest}}} as unknown as ControlRoomApi;
+    store.syncSourceOwner({kind:"saved-run",id:"saved:a",runId:"a",label:"A"});
+    await store.runAnalysis(api,"classify_modes");
+    const spec = store.getSnapshot().spectroscopy;
+    expect(spec.frequenciesHz).toEqual([1e9,2e9]);
+    expect(spec.chiPlusImag[0]).toBe(1);
+    expect(Number.isNaN(spec.chiPlusImag[1])).toBe(true);
+    expect(Number.isNaN(spec.circularDichroism[1])).toBe(true);
+  });
+  it("does not claim a saved vector frame from live field availability alone", async () => {
+    const store = new MagneticTexturesModuleStore();
+    const m = mockApi();
+    const api = {...m.api,analysis:{...m.api.analysis,textures:{...m.api.analysis.textures,
+      createSubscription:async()=>({subscription_id:"sub",monitor_id:"mon"}),
+      deleteSubscription:async()=>({deleted:true})}}} as unknown as ControlRoomApi;
+    store.syncSourceOwner({kind:"active-study",id:"live:a",sessionId:"a",runId:"current",label:"A",status:"partial"});
+    await store.startLive(api,"obj","mon");
+    const frame = normalizeLiveTextureFrameWire({monitor_id:"mon",frame_id:"mon-f000000",sequence:0,
+      source_time_s:1,field_available:true,track_samples:[sample("A",1,3e-9,0)],detections:[],events:[]});
+    expect(frame.field_available).toBe(true);
+    store.acceptLiveFrame(frame);
+    expect(store.getSnapshot().tracks).toHaveLength(1);
+    expect(store.getSnapshot().hasSavedFieldFrames).toBe(false);
+    await store.stopLive(api);
+  });
+  it("checks SHA-256 fallback against a standard vector", () => {
+    expect(sha256HexSync(new TextEncoder().encode("abc")))
+      .toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   });
 });

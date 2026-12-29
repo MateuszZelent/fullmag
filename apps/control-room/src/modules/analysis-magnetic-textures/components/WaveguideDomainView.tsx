@@ -114,14 +114,14 @@ export function WaveguideDomainView(): JSX.Element {
           type: "line",
           showSymbol: false,
           lineStyle: { color: palette.info, width: 1.8 },
-          data: waveguide.timeS.map((t, i) => [t * 1e9, waveguide.probeUpstreamSignal[i] ?? 0]),
+          data: waveguide.probeTimeS.map((t, i) => [t * 1e9, waveguide.probeUpstreamSignal[i] ?? "-"]),
         },
         {
           name: "Downstream probe ψ_down(t)",
           type: "line",
           showSymbol: false,
           lineStyle: { color: palette.success, width: 2 },
-          data: waveguide.timeS.map((t, i) => [t * 1e9, waveguide.probeDownstreamSignal[i] ?? 0]),
+          data: waveguide.probeDownstreamSignal.length ? waveguide.probeTimeS.map((t, i) => [t * 1e9, waveguide.probeDownstreamSignal[i] ?? "-"]) : [],
         },
       ],
     }),
@@ -239,8 +239,9 @@ export function WaveguideDomainView(): JSX.Element {
             data-testid="magtex-waveguide-gls-pill"
           >
             {waveguide.glsQualified && waveguide.glsHallAngleDeg !== null
-              ? `Qualified θ_SkH = ${waveguide.glsHallAngleDeg.toFixed(1)}° ± ${(waveguide.glsHallAngleStdDeg ?? 0).toFixed(1)}°`
-              : `Diagnostic θ_kin = ${(waveguide.kinematicAngleDeg ?? 0).toFixed(1)}°`}
+              ? "Qualified θ_SkH = " + waveguide.glsHallAngleDeg.toFixed(1) + "°"
+                + (waveguide.glsHallAngleStdDeg == null ? "" : " ± " + waveguide.glsHallAngleStdDeg.toFixed(1) + "°")
+              : waveguide.kinematicAngleDeg == null ? "Hall angle unavailable" : "Diagnostic θ_kin = " + waveguide.kinematicAngleDeg.toFixed(1) + "°"}
           </span>
         </div>
 
@@ -279,6 +280,13 @@ export function WaveguideDomainView(): JSX.Element {
         </div>
       </section>
 
+      {waveguide.netWaveDisplacementSM.length > 0 && <section className="fm-magtex-card">
+        <h3 className="fm-magtex-card__title">Wave-induced motion</h3>
+        <p>Measured longitudinal displacement {(waveguide.netWaveDisplacementSM.at(-1)! * 1e9).toFixed(2)} nm
+          {waveguide.netWaveDisplacementUM.length ? " · transverse " + (waveguide.netWaveDisplacementUM.at(-1)! * 1e9).toFixed(2) + " nm" : ""}
+        </p>
+        <p>{waveguide.controlWarnings.join(" · ") || "No control warnings reported."}</p>
+      </section>}
       <div className="fm-magtex-grid-2">
         <section
           className="fm-magtex-card fm-magtex-region"
@@ -324,9 +332,13 @@ export function WaveguideDomainView(): JSX.Element {
           >
             {activeProtocolMeta?.stationaryValid
               ? "Stationary target (T + R ≤ 1 valid)"
-              : "Moving target (Doppler & recoil backaction active)"}
+              : "Power balance requires qualified flux normalization"}
           </span>
         </div>
+        {waveguide.movingScattering && <p>
+          {waveguide.movingScattering.stationary ? "Stationary window" : "Nonstationary scattering"} ·
+          {" " }{waveguide.movingScattering.reason ?? "No reason code"} · sideband ratio {waveguide.movingScattering.sidebandRatio ?? "unavailable"}
+        </p>}
         <ScientificEChart
           ariaLabel="Waveguide spin-wave transmission and reflection spectrum"
           height={250}

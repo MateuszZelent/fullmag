@@ -146,6 +146,10 @@ function sampleColormapBytes(
   ];
 }
 
+function formatMeasured(value: number | null | undefined, digits: number): string {
+  return typeof value === "number" && Number.isFinite(value) ? value.toExponential(digits) : "—";
+}
+
 export function ModesDomainView(): JSX.Element {
   const kernel = useContext(KernelContext);
   const analysisContext = useAnalysisContextStore();
@@ -581,7 +585,10 @@ export function ModesDomainView(): JSX.Element {
             <button
               type="button"
               className="fm-magtex-btn"
-              onClick={() => magneticTexturesStore.reclassifyLoadedModesSync(undefined, analysisContext)}
+              onClick={() => {
+                if (kernel?.api) void magneticTexturesStore.reclassifyModes(kernel.api, analysisContext)
+                  .catch(e=>magneticTexturesStore.patchState({statusMessage:e instanceof Error ? e.message : "Classification failed."}));
+              }}
             >
               <RefreshCw size={11} />
               Reclassify
@@ -742,9 +749,9 @@ export function ModesDomainView(): JSX.Element {
               <p className="fm-magtex-card__subtitle">
                 Selected mode <span className="fm-magtex-mono">{selectedMode?.modeId ?? "—"}</span>:{" "}
                 <span className="fm-magtex-mono">
-                  η_x = {(selectedMode?.rfCoupling.etaX ?? 0).toExponential(2)}, η_y ={" "}
-                  {(selectedMode?.rfCoupling.etaY ?? 0).toExponential(2)}, η_z ={" "}
-                  {(selectedMode?.rfCoupling.etaZ ?? 0).toExponential(2)}
+                  η_x = {formatMeasured(selectedMode?.rfCoupling.etaX, 2)}, η_y ={" "}
+                  {formatMeasured(selectedMode?.rfCoupling.etaY, 2)}, η_z ={" "}
+                  {formatMeasured(selectedMode?.rfCoupling.etaZ, 2)}
                 </span>
                 .
               </p>
@@ -809,7 +816,7 @@ export function ModesDomainView(): JSX.Element {
                   <span className="fm-magtex-invariant-item">
                     <span className="fm-magtex-sym">G_z</span>
                     <span className="fm-magtex-num">
-                      {spectroscopy.thieleFit.gyromagnetic_z !== null
+                      {spectroscopy.hasThieleFit && spectroscopy.thieleFit.gyromagnetic_z !== null
                         ? `${spectroscopy.thieleFit.gyromagnetic_z.toExponential(2)} N·s/m`
                         : "—"}
                     </span>
@@ -817,28 +824,30 @@ export function ModesDomainView(): JSX.Element {
                   <span className="fm-magtex-invariant-item">
                     <span className="fm-magtex-sym">M</span>
                     <span className="fm-magtex-num">
-                      {spectroscopy.thieleFit.mass_kg !== null
+                      {spectroscopy.hasThieleFit && spectroscopy.thieleFit.mass_kg !== null
                         ? `${spectroscopy.thieleFit.mass_kg.toExponential(2)} kg`
-                        : "Massless"}
+                        : spectroscopy.hasThieleFit ? "Massless" : "—"}
                     </span>
                   </span>
                   <span className="fm-magtex-invariant-item">
                     <span className="fm-magtex-sym">D_xx</span>
                     <span className="fm-magtex-num">
-                      {spectroscopy.thieleFit.dissipation_tensor_2x2[0][0].toExponential(2)} N·s/m
+                      {spectroscopy.hasThieleFit && spectroscopy.thieleFit.dissipation_tensor_2x2 != null
+                        ? `${spectroscopy.thieleFit.dissipation_tensor_2x2[0][0].toExponential(2)} N·s/m` : "—"}
                     </span>
                   </span>
                   <span className="fm-magtex-invariant-item">
                     <span className="fm-magtex-sym">R²</span>
                     <span className="fm-magtex-num">
-                      {spectroscopy.thieleFit.r_squared.toFixed(4)}
+                      {spectroscopy.hasThieleFit && spectroscopy.thieleFit.r_squared != null
+                        ? spectroscopy.thieleFit.r_squared.toFixed(4) : "—"}
                     </span>
                   </span>
                 </div>
                 <p className="fm-magtex-card__subtitle">
-                  {spectroscopy.thieleFit.hall_angle_gate_reason} (cond ={" "}
-                  {(spectroscopy.thieleFit.condition_number ?? 0).toFixed(1)}, Floquet growth floor{" "}
-                  {(spectroscopy.floquetGrowthResolutionPerS * 1e-6).toFixed(1)} μs⁻¹).
+                  {spectroscopy.hasThieleFit ? spectroscopy.thieleFit.hall_angle_gate_reason ?? "Fit available." : "No trajectory fit loaded."}
+                  {Number.isFinite(spectroscopy.floquetGrowthResolutionPerS)
+                    ? ` Floquet growth floor ${(spectroscopy.floquetGrowthResolutionPerS * 1e-6).toFixed(1)} μs⁻¹.` : ""}
                 </p>
               </div>
 
@@ -1010,7 +1019,7 @@ export function ModesDomainView(): JSX.Element {
                     <td className="fm-magtex-mono">{mode.rotaryAsymmetry.toFixed(3)}</td>
                     <td className="fm-magtex-mono">{mode.rotarySense.toUpperCase()}</td>
                     <td className="fm-magtex-mono">
-                      {mode.rfCoupling.etaX.toExponential(1)} / {mode.rfCoupling.etaZ.toExponential(1)}
+                      {formatMeasured(mode.rfCoupling.etaX, 1)} / {formatMeasured(mode.rfCoupling.etaZ, 1)}
                     </td>
                     <td>
                       <span

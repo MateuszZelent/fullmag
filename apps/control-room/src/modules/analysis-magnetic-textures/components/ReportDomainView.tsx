@@ -137,7 +137,7 @@ export async function computeBytesSha256Hex(bytes: Uint8Array): Promise<string> 
   return sha256HexSync(bytes);
 }
 
-async function captureWorkspaceCanvasBase64(): Promise<readonly PptxUiCaptureAttachmentV2[]> {
+export async function captureWorkspaceCanvasBase64(): Promise<readonly PptxUiCaptureAttachmentV2[]> {
   if (typeof document === "undefined") return [];
   const canvas = document.querySelector<HTMLCanvasElement>(
     "[data-testid='magtex-polar-unwrapped-canvas'], [data-testid='magtex-lattice-voronoi-canvas']",
@@ -176,6 +176,7 @@ export function ReportDomainView(): JSX.Element {
   const sourceDatasetLabel = useMagneticTexturesSelector((s) => s.sourceDatasetLabel);
   const classifierConfig = useMagneticTexturesSelector((s) => s.classifierConfig);
   const reportConfig = useMagneticTexturesSelector((s) => s.reportConfig);
+  const reportResults = useMagneticTexturesSelector((s) => s.reportResults);
   const provenance = useMagneticTexturesSelector((s) => s.provenance);
   const [copiedScript, setCopiedScript] = useState(false);
 
@@ -184,6 +185,9 @@ export function ReportDomainView(): JSX.Element {
     classifier: classifierConfig,
     reportTheme: reportConfig.theme,
     outputPptxFilename: reportConfig.outputFilename,
+    analysis: magneticTexturesStore.getLastAnalysis(),
+    selectedModeIds: magneticTexturesStore.getSnapshot().selectedModeId ? [magneticTexturesStore.getSnapshot().selectedModeId!] : [],
+    sections: reportConfig.includeSections,
   });
 
   const handleCopyPython = async () => {
@@ -210,13 +214,21 @@ export function ReportDomainView(): JSX.Element {
   };
 
   const handleExecuteExport = async () => {
-    const captures = reportConfig.attachUiCapture ? await captureWorkspaceCanvasBase64() : [];
-    await magneticTexturesStore.exportPptxReport(kernel?.api, captures);
+    try {
+      const captures = reportConfig.attachUiCapture ? magneticTexturesStore.getUiCaptures() : [];
+      await magneticTexturesStore.exportPptxReport(kernel?.api, captures);
+    } catch {
+      // The store exposes the error in the export dialog.
+    }
   };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "var(--fm-space-3)" }}>
       <section className="fm-magtex-card" aria-label="Presentation export and provenance summary">
+        <label>Measured result <select value={reportConfig.resultId ?? ""} onChange={e=>magneticTexturesStore.selectReportResult(e.target.value)}>
+          <option value="" disabled>Select a result</option>
+          {reportResults.map(r=><option key={r.id} value={r.id}>{r.operation} · {r.id}{r.complete ? "" : " · incomplete"}</option>)}
+        </select></label>
         <div className="fm-magtex-card__header">
           <div>
             <h3 className="fm-magtex-card__title">

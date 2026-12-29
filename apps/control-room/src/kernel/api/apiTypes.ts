@@ -2554,14 +2554,17 @@ export type TextureStoragePolicyV2 = "tracks" | "replayable" | "transient_buffer
 export interface TextureExecutionProvenanceV2 {
   readonly requested_execution: string;
   readonly resolved_execution: string;
-  readonly discretization: "fdm" | "fem";
-  readonly analysis_device: "cpu" | "gpu";
+  readonly discretization: "fdm" | "fem" | "unknown";
+  readonly analysis_device: "cpu" | "gpu" | "unknown";
   readonly field_revision?: string | number | null;
   readonly mesh_revision?: string | number | null;
   readonly python_script?: string | null;
 }
 
 export interface TextureMonitorSummaryV2 {
+  readonly support?: Readonly<Record<string, unknown>> | null;
+  readonly texture_family?: "auto" | "vortex" | "skyrmion" | "lattice";
+  readonly requested_analysis_device?: "cpu" | "gpu" | "auto";
   readonly monitor_id: string;
   readonly name: string;
   readonly stage_id?: string | null;
@@ -2615,6 +2618,9 @@ export type TextureJobSourceSpecV2 =
     };
 
 export interface TextureLiveSubscriptionRequestV2 {
+  readonly storage_policy?: "preview" | "tracks" | "replayable";
+  readonly stage_id?: string | null;
+  readonly config?: Readonly<Record<string, unknown>> | null;
   readonly monitor_id?: string | null;
   readonly object_id?: string | null;
   readonly plane?: "xy" | "xz" | "yz";
@@ -2720,6 +2726,7 @@ export interface TextureLiveFrameResourceV2 {
   readonly track_samples: readonly TextureTrackSampleWireV2[];
   readonly events: readonly TextureEventWireV2[];
   readonly overlay_block_id?: string | null;
+  readonly field_available: boolean;
 }
 
 export type TextureAnalysisJobOperationV2 =
@@ -2881,15 +2888,15 @@ export interface ThieleTrajectoryFitResourceV2 {
   readonly schema_version: "thiele_fit.v1";
   readonly gyromagnetic_z: number | null;
   readonly mass_kg: number | null;
-  readonly dissipation_tensor_2x2: readonly [readonly [number, number], readonly [number, number]];
-  readonly spring_tensor_2x2: readonly [readonly [number, number], readonly [number, number]];
+  readonly dissipation_tensor_2x2: readonly [readonly [number, number], readonly [number, number]] | null;
+  readonly spring_tensor_2x2: readonly [readonly [number, number], readonly [number, number]] | null;
   readonly skyrmion_hall_angle_rad: number | null;
   readonly hall_angle_qualified: boolean;
   readonly hall_angle_gate_reason?: string | null;
   readonly std_errors: Readonly<Record<string, number | null>>;
-  readonly r_squared: number;
+  readonly r_squared: number | null;
   readonly residual_rms_n: number | null;
-  readonly fit_regime: "massless_steady" | "massive_gyrotropic" | "ratio_only_uncalibrated";
+  readonly fit_regime: string;
   readonly condition_number?: number | null;
   readonly provenance: TextureExecutionProvenanceV2;
 }
@@ -2919,11 +2926,16 @@ export interface ThreeMagnonBicoherenceResourceV2 {
     readonly m_2: number | null;
     readonly selection_rule_residual_hz: number;
     readonly common_drive_rejected?: boolean;
+    readonly confirmed_3ms?: boolean;
+    readonly channel_kind?: string;
+    readonly angular_momentum_conserved?: boolean | null;
   }[];
   readonly provenance: TextureExecutionProvenanceV2;
 }
 
 export interface TextureResultManifestResourceV2 {
+  readonly summary: Readonly<Record<string, unknown>>;
+  readonly completeness?: Readonly<Record<string, unknown>>;
   readonly schema_version: "fullmag.magnetic_textures.v1";
   readonly result_id: string;
   readonly revision: string;
@@ -2957,9 +2969,11 @@ export interface TextureTrackPageQueryV2 {
   readonly t_max_s?: number;
   readonly limit?: number;
   readonly cursor?: string;
+  readonly offset?: number;
 }
 
 export interface TextureTrackPageResourceV2 {
+  readonly tracks?: readonly { readonly track_id: string; readonly object_id: string; readonly dominant_class: string }[];
   readonly result_id: string;
   readonly revision: string;
   readonly items: readonly TextureTrackSampleWireV2[];

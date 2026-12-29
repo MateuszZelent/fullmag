@@ -331,14 +331,14 @@ export function LatticeDomainView(): JSX.Element {
             <span className="fm-magtex-sym">⟨|ψ₆|⟩</span>
             <span className="fm-magtex-num">{lattice.meanLocalPsi6Abs.toFixed(3)}</span>
           </span>
-          <span className="fm-magtex-invariant-item" title="Global tetragonal orientational order |⟨ψ₄⟩|">
-            <span className="fm-magtex-sym">|⟨ψ₄⟩|</span>
-            <span className="fm-magtex-num">{lattice.globalPsi4Abs.toFixed(3)}</span>
+          <span className="fm-magtex-invariant-item" title="Population mean of local tetragonal magnitudes ⟨|ψ₄|⟩">
+            <span className="fm-magtex-sym">⟨|ψ₄|⟩</span>
+            <span className="fm-magtex-num">{Number.isFinite(lattice.meanLocalPsi4Abs) ? lattice.meanLocalPsi4Abs.toFixed(3) : "—"}</span>
           </span>
           <span className="fm-magtex-invariant-item" title="Mean nearest-neighbor lattice constant a₀">
             <span className="fm-magtex-sym">a₀</span>
             <span className="fm-magtex-num">
-              {(lattice.latticeConstantMeanM * 1e9).toFixed(1)} nm
+              {Number.isFinite(lattice.latticeConstantMeanM) ? (lattice.latticeConstantMeanM * 1e9).toFixed(1) : "—"} nm
             </span>
           </span>
           <span className="fm-magtex-invariant-item" title="Interior 5-fold and 7-fold disclinations">

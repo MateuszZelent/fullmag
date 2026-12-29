@@ -1446,6 +1446,8 @@ export function normalizePptxExportRequestWire(
     theme: request.theme,
     overwrite: request.overwrite,
     include_sections: [...request.include_sections],
+    ...(request.selected_mode_ids ? { selected_mode_ids: [...request.selected_mode_ids] } : {}),
+    ...(request.compare_run_ids ? { compare_run_ids: [...request.compare_run_ids] } : {}),
     ui_capture_attachments: (request.ui_capture_attachments ?? []).map((att) => ({
       slot_id: att.slot_id,
       png_base64: att.png_base64,
@@ -1466,12 +1468,12 @@ function normalizeTextureProvenanceWire(raw: unknown): import("./apiTypes").Text
     }
     return fallback;
   };
-  const disc = rec.discretization === "fem" ? "fem" : "fdm";
-  const dev =
-    rec.analysis_device === "gpu" || rec.resolved_analysis_device === "gpu" ? "gpu" : "cpu";
+  const disc = rec.discretization === "fem" || rec.discretization === "fdm" ? rec.discretization : "unknown";
+  const rawDevice = rec.resolved_analysis_device ?? rec.analysis_device;
+  const dev = rawDevice === "gpu" || rawDevice === "cpu" ? rawDevice : "unknown";
   return {
-    requested_execution: formatLane(rec.requested_execution, "auto"),
-    resolved_execution: formatLane(rec.resolved_execution, `${disc}:${dev}`),
+    requested_execution: formatLane(rec.requested_execution, "unknown"),
+    resolved_execution: formatLane(rec.resolved_execution, "unknown"),
     discretization: disc,
     analysis_device: dev,
     field_revision: (rec.field_revision as string | number | null | undefined) ?? null,
@@ -1584,6 +1586,11 @@ export function normalizeLiveTextureStatusWire(raw: unknown): TextureLiveStatusR
         rawPlane === "xz" || rawPlane === "yz" ? rawPlane : "xy";
       return {
         monitor_id: String(m.monitor_id ?? ""),
+        support: Object.keys(sup).length ? sup : null,
+        texture_family: ["auto","vortex","skyrmion","lattice"].includes(String(m.texture_family))
+          ? m.texture_family as "auto" | "vortex" | "skyrmion" | "lattice" : undefined,
+        requested_analysis_device: ["cpu","gpu","auto"].includes(String(m.requested_analysis_device))
+          ? m.requested_analysis_device as "cpu" | "gpu" | "auto" : undefined,
         name: String(m.name ?? m.monitor_id ?? ""),
         stage_id: typeof m.stage_id === "string" ? m.stage_id : null,
         object_id: typeof m.object_id === "string" ? m.object_id : null,
@@ -1657,6 +1664,7 @@ export function normalizeLiveTextureFrameWire(raw: unknown): TextureLiveFrameRes
     }),
     events: eventsRaw as import("./apiTypes").TextureEventWireV2[],
     overlay_block_id: typeof rec.overlay_block_id === "string" ? rec.overlay_block_id : null,
+    field_available: rec.field_available === true,
   };
 }
 
@@ -1723,25 +1731,11 @@ export function normalizeTextureResultManifestWire(
   let thieleNorm: import("./apiTypes").ThieleTrajectoryFitResourceV2 | null = null;
   if (rawThiele && typeof rawThiele === "object") {
     const tRec = asWireRecord(rawThiele);
-    const regime =
-      tRec.fit_regime === "massless_steady" || tRec.fit_regime === "ratio_only_uncalibrated"
-        ? tRec.fit_regime
-        : "massive_gyrotropic";
-    const to2x2 = (
-      val: unknown,
-    ): readonly [readonly [number, number], readonly [number, number]] => {
-      if (Array.isArray(val) && Array.isArray(val[0]) && Array.isArray(val[1])) {
-        const r0 = val[0] as unknown[];
-        const r1 = val[1] as unknown[];
-        return [
-          [Number(r0[0] ?? 0), Number(r0[1] ?? 0)],
-          [Number(r1[0] ?? 0), Number(r1[1] ?? 0)],
-        ];
-      }
-      return [
-        [0, 0],
-        [0, 0],
-      ];
+    const regime = typeof tRec.fit_regime === "string" ? tRec.fit_regime : "unknown";
+    const to2x2 = (val: unknown): readonly [readonly [number, number], readonly [number, number]] | null => {
+      if (!Array.isArray(val) || val.length !== 2 || !val.every(row => Array.isArray(row) &&
+          row.length === 2 && row.every(v => typeof v === "number" && Number.isFinite(v)))) return null;
+      return [[val[0][0], val[0][1]], [val[1][0], val[1][1]]];
     };
     thieleNorm = {
       schema_version: "thiele_fit.v1",
@@ -1759,7 +1753,7 @@ export function normalizeTextureResultManifestWire(
       std_errors: (typeof tRec.std_errors === "object" && tRec.std_errors !== null
         ? tRec.std_errors
         : {}) as Readonly<Record<string, number | null>>,
-      r_squared: Number(tRec.r_squared ?? 0),
+      r_squared: typeof tRec.r_squared === "number" && Number.isFinite(tRec.r_squared) ? tRec.r_squared : null,
       residual_rms_n: typeof tRec.residual_rms_n === "number" ? tRec.residual_rms_n : null,
       fit_regime: regime,
       condition_number: typeof tRec.condition_number === "number" ? tRec.condition_number : null,
@@ -1772,6 +1766,8 @@ export function normalizeTextureResultManifestWire(
     result_id: String(rec.result_id ?? ""),
     revision: String(rec.revision ?? rec.cache_key ?? rec.result_id ?? "0"),
     source_id: String(rec.source_id ?? srcRec.source_id ?? ""),
+    summary: asWireRecord(rec.summary),
+    completeness: compRec,
     support: normalizeTextureSupportWire(rec.support),
     frame_count: Number(rec.frame_count ?? compRec.recorded_sample_count ?? 0),
     track_count: Number(rec.track_count ?? 0),
@@ -1807,6 +1803,7 @@ export function normalizeTextureTracksPageWire(raw: unknown): TextureTrackPageRe
       ? rec.samples
       : [];
   return {
+    tracks: Array.isArray(rec.tracks) ? rec.tracks as import("./apiTypes").TextureTrackPageResourceV2["tracks"] : [],
     result_id: String(rec.result_id ?? ""),
     revision: String(rec.revision ?? rec.result_id ?? "0"),
     items: rawList.map((item) => {
@@ -1816,7 +1813,9 @@ export function normalizeTextureTracksPageWire(raw: unknown): TextureTrackPageRe
         time_s: Number(s.time_s ?? s.source_time_s ?? 0),
       };
     }),
-    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor : null,
+    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor
+      : typeof rec.total_samples === "number" && Number(rec.offset ?? 0) + rawList.length < rec.total_samples && rawList.length > 0
+        ? String(Number(rec.offset ?? 0) + rawList.length) : null,
   };
 }
 
@@ -1831,7 +1830,9 @@ export function normalizeTextureEventsPageWire(raw: unknown): TextureEventPageRe
     result_id: String(rec.result_id ?? ""),
     revision: String(rec.revision ?? rec.result_id ?? "0"),
     items: rawList as import("./apiTypes").TextureEventWireV2[],
-    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor : null,
+    next_cursor: typeof rec.next_cursor === "string" ? rec.next_cursor
+      : typeof rec.total_events === "number" && Number(rec.offset ?? 0) + rawList.length < rec.total_events && rawList.length > 0
+        ? String(Number(rec.offset ?? 0) + rawList.length) : null,
   };
 }
 
@@ -4263,7 +4264,10 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
         options?: RequestOptions,
       ) => {
         const wireBody = {
+          ...(request.storage_policy != null ? { storage_policy: request.storage_policy } : {}),
           ...(request.monitor_id != null ? { monitor_id: request.monitor_id } : {}),
+          ...(request.stage_id != null ? { stage_id: request.stage_id } : {}),
+          ...(request.config ? {config:request.config} : {}),
           object_id: request.object_id ?? "default",
           support: request.support ?? {
             plane: request.plane ?? "xy",
@@ -4353,7 +4357,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           await this.requestJson<unknown>(
             ANALYSIS_TEXTURES_RESULT_TRACKS_PATH,
             options,
-            { path: { result_id: resultId }, query },
+            { path: { result_id: resultId }, query: { ...query, ...(query.cursor ? { offset: Number(query.cursor), cursor: undefined } : {}) } },
           ),
         ),
       events: async (
@@ -4365,7 +4369,7 @@ export class ControlRoomApi implements AuthenticatedBinaryFetchClient {
           await this.requestJson<unknown>(
             ANALYSIS_TEXTURES_RESULT_EVENTS_PATH,
             options,
-            { path: { result_id: resultId }, query },
+            { path: { result_id: resultId }, query: { ...query, ...(query.cursor ? { offset: Number(query.cursor), cursor: undefined } : {}) } },
           ),
         ),
       block: (

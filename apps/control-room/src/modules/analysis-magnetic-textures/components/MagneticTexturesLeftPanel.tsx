@@ -60,8 +60,8 @@ export function MagneticTexturesLeftPanel(_props: AnalyzeModulePanelProps): JSX.
   const sourceDatasetLabel = useMagneticTexturesSelector((s) => s.sourceDatasetLabel);
   const liveTracksVisible = useLiveTextureTracksPresentation().visible;
 
-  const maxFrameIdx = Math.max(0, (tracks[0]?.points.length ?? 1) - 1);
-  const activeTimeS = tracks[0]?.points[inspectedFrameIndex]?.timeS ?? null;
+  const maxFrameIdx = Math.max(0, ...tracks.flatMap(t => t.points.map(p => p.sampleIndex)));
+  const activeTimeS = tracks.flatMap(t => t.points).find(p => p.sampleIndex === inspectedFrameIndex)?.timeS ?? null;
   const trustBadge = formatTrustBadge(invariants.trust);
 
   const filteredTracks = tracks.filter((t) => {
@@ -96,6 +96,7 @@ export function MagneticTexturesLeftPanel(_props: AnalyzeModulePanelProps): JSX.
     }
     try {
       const text = await file.text();
+      if (kernel?.api) await magneticTexturesStore.stopLive(kernel.api);
       magneticTexturesStore.loadSkyrmionReportText(text, analysisContext);
     } catch (err) {
       magneticTexturesStore.patchState({
@@ -118,10 +119,11 @@ export function MagneticTexturesLeftPanel(_props: AnalyzeModulePanelProps): JSX.
             type="button"
             className="fm-magtex-btn"
             onClick={() => {
+              if (kernel?.api) void magneticTexturesStore.stopLive(kernel.api).catch(()=>undefined);
               magneticTexturesStore.resetToDefault();
               magneticTexturesStore.publishSpatialContext(analysisContext);
             }}
-            title="Restore default skyrmion + 2-core workspace"
+            title="Clear the current analysis measurements"
           >
             <RotateCcw size={12} />
             Reset
@@ -135,7 +137,10 @@ export function MagneticTexturesLeftPanel(_props: AnalyzeModulePanelProps): JSX.
             type="button"
             className="fm-magtex-btn"
             data-testid="magtex-load-fege-sample"
-            onClick={() => magneticTexturesStore.loadReferenceFeGeSkyrmionSample(analysisContext)}
+            onClick={() => {
+              if (kernel?.api) void magneticTexturesStore.stopLive(kernel.api).catch(()=>undefined);
+              magneticTexturesStore.loadReferenceFeGeSkyrmionSample(analysisContext);
+            }}
           >
             <Orbit size={12} />
             Load FeGe (.skyrmion.json)
