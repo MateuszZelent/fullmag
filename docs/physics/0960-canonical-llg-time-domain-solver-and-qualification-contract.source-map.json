@@ -276,6 +276,18 @@
       "responsibility": "Assemble the FEM GPU effective field for an RK magnetization state."
     },
     {
+      "id": "fem-fixed-clock",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_fixed_event_dt",
+      "responsibility": "Reconstruct the physical time grid for fixed FEM steps."
+    },
+    {
+      "id": "fem-output-step",
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_next_dt",
+      "responsibility": "Retain the proposal after an accepted output cut without a retry."
+    },
+    {
       "id": "adaptive-norm",
       "path": "backends/fem/cpu/mfem/integrators/adaptive_dt.cpp",
       "symbol": "compute_adaptive_error_norm",
@@ -366,6 +378,16 @@
       "path": "backends/fem/tests/adaptive_dt_contract.cpp",
       "symbol": "adaptive_error_norm_uses_nodewise_vector_l2_scale",
       "scope": "Nodewise normalized embedded-error calculation."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "fixed_fem_clock_hits_output_ticks_without_roundoff_steps",
+      "scope": "Fixed FEM steps at zero and nonzero stage origins."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "adaptive_fem_resumes_only_after_an_accepted_output_cut",
+      "scope": "Output cuts, controller reductions, retries, drive edges and stage ends."
     },
     {
       "path": "backends/fem/tests/adaptive_dt_contract.cpp",

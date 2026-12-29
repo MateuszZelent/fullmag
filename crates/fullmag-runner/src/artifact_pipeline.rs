@@ -1566,22 +1566,14 @@ impl StageAutosaveRuntime {
     }
 
     fn finish(mut self) -> Result<(), String> {
-        if self.relaxation_clock {
-            if let (Some(table), Some(stats)) = (self.table.as_mut(), self.last_stats.as_ref()) {
-                if table.append_final_if_needed(stats)? {
-                    let values = table
-                        .last_row()
-                        .expect("final append created a row")
-                        .values
-                        .clone();
-                    self.state.append_table_row(
-                        &mut self.writer,
-                        StageSampleCoordinate::AcceptedStep {
-                            accepted_step: stats.step,
-                        },
-                        &values,
-                    )?;
-                }
+        if let (Some(table), Some(stats)) = (self.table.as_mut(), self.last_stats.as_ref()) {
+            if table.append_final_if_needed(stats)? {
+                let row = table.last_row().expect("final append created a row");
+                self.state.append_table_row(
+                    &mut self.writer,
+                    coordinate(self.relaxation_clock, stats),
+                    &row.values,
+                )?;
             }
         }
         self.state.finish_stage(&mut self.writer).map(|_| ())
@@ -5031,6 +5023,49 @@ mod tests {
                     every_steps: None,
                 }],
             },
+        }
+    }
+
+    #[test]
+    fn physical_table_includes_the_last_accepted_time_once() {
+        let period = 60e-12;
+        for off_cadence in [false, true] {
+            let output = tempfile::tempdir().unwrap();
+            let mut config = physical_field_autosave_config(period);
+            config.policy.fields.clear();
+            config.policy.table = Some(fullmag_ir::TableAutosaveIR {
+                kind: "table_autosave".into(),
+                table_id: "default".into(),
+                sample_period_s: Some(period),
+                sample_period_policy: None,
+                resolved_sample_period_s: None,
+                every_steps: None,
+                quantities: vec!["step".into()],
+                expressions: Vec::new(),
+            });
+            let mut runtime = StageAutosaveRuntime::new(output.path(), config).unwrap();
+            let mut expected: Vec<_> = (0..=66).map(|k| k as f64 * period).collect();
+            if off_cadence {
+                expected.push(4e-9);
+            }
+            for (step, &time) in expected.iter().enumerate() {
+                runtime.append_scalar(&StepStats {
+                    step: step as u64,
+                    time,
+                    ..StepStats::default()
+                }).unwrap();
+            }
+            runtime.finish().unwrap();
+            let index = crate::autosave_zarr::read_logical_index(
+                &output.path().join("state.zarr"),
+            ).unwrap();
+            assert_eq!(index.len(), expected.len());
+            for (row, time) in index.iter().zip(expected) {
+                let StageSampleCoordinate::PhysicalTime { time_s } = row.coordinate else {
+                    panic!("expected physical time, got {:?}", row.coordinate);
+                };
+                assert!(crate::time_events::same_physical_time(time_s, time));
+            }
         }
     }
 

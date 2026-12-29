@@ -305,6 +305,33 @@ very short interval. If the driver requested exactly the difference
 between a scheduled event and the current time, the event itself remains
 the timestamp even when re-addition rounds to an adjacent float.
 
+For fixed FEM steps, use the most recent physical event as the time origin.
+Count the full nominal steps from that origin to the current accepted time.
+If the reconstructed time agrees within two units in the last place (ULPs),
+compute the next target from the origin and the next step number. Request the
+difference between that target and the current time. For a state off this
+grid, keep the nominal proposal. Clip the proposal to the next event with the
+same two-ULP comparison. This avoids cumulative rounding and keeps a real
+partial interval at a drive edge or the end of a stage.
+
+The solver still integrates the requested interval. Checkpoint recovery
+reconstructs the grid from the same event list and accepted time. Removing
+a spurious short step also removes its thermal noise sample. The subsequent
+random sequence can therefore differ from that of an older run.
+
+For deterministic adaptive FEM time evolution, an interior output time can
+shorten a proposal. If the first attempt reaches that output with the exact
+requested step and the controller does not request a reduction, the runner
+uses the larger of the original proposal and the controller suggestion for
+the next step. It enforces the upper bound and clips the next step to its
+own events. At the lower bound a suggestion equal to the step can hide a
+reduction, so it remains in force. A retry, an intermediate step to respect
+the lower bound, a drive edge or a stage end keeps the controller suggestion.
+
+The recorded attempt, error, controller suggestion and PI history still
+describe the actual accepted step. The next proposal is a scheduling choice.
+The rule excludes relaxation, thermal sampling and coupled mechanics.
+
 The host comparison of an accepted CUDA decision must use the same
 interval classification as the solver. The ordinary comparison rejects
 steps below the configured lower bound. Only a verified first attempt of
@@ -1047,6 +1074,8 @@ increment, while each relaxation must independently hold a strict certificate.
 
 | Repository path | Symbol | Responsibility |
 |---|---|---|
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_fixed_event_dt` | Recover the fixed FEM grid and clip each interval to the next event. |
+| `crates/fullmag-runner/src/time_events.rs` | `native_fem_next_dt` | Select the next proposal after an adaptive FEM output step. |
 | `backends/fem/cpu/mfem/integrators/rk_stage_rhs.cpp` | `evaluate_rk_stage_rhs` | Compose FEM CPU effective fields, LLG contribution, and enabled direct-torque terms for an RK stage. |
 | `backends/fem/gpu/cuda/integrators/rk/rk_rhs_runtime.cu` | `gpu_rk_compute_rhs_for_magnetization` | Compose the FEM GPU effective-field, LLG, and direct-torque RHS for an RK stage. |
 | `backends/fem/cpu/mfem/interactions/effective_field.cpp` | `compute_effective_fields_for_magnetization` | Assemble the FEM CPU effective field consumed by the time integrator. |

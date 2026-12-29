@@ -239,6 +239,12 @@ pub(crate) fn same_physical_time(a: f64, b: f64) -> bool {
     a == b || (a.is_finite() && b.is_finite() && a.min(b).next_up().next_up() >= a.max(b))
 }
 
+/// A positive stage must take its first step even when it spans only one ULP.
+#[cfg(any(feature = "fem-native", test))]
+pub(crate) fn at_fem_stage_end(start_s: f64, current_s: f64, end_s: f64) -> bool {
+    current_s > start_s && same_physical_time(current_s, end_s)
+}
+
 /// Direct energy minimizers advance in accepted minimization steps, not in
 /// physical time. Building sub-picosecond output events across their synthetic
 /// `until_seconds` horizon can therefore allocate an unbounded vector that the
@@ -275,6 +281,79 @@ pub(crate) fn build_native_fem_stage_event_schedule(
         });
         schedule
     })
+}
+
+/// Derive each fixed endpoint from the last event instead of adding dt repeatedly.
+/// A restored accepted time identifies the same grid without a saved step counter.
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+pub(crate) fn native_fem_fixed_event_dt(
+    current_s: f64,
+    fixed_dt_s: f64,
+    events: &[f64],
+) -> Result<f64, String> {
+    let next = events.partition_point(|&t| t <= current_s || same_physical_time(t, current_s));
+    let mut proposed = fixed_dt_s;
+    if let Some(&origin) = events[..next].last() {
+        let count = ((current_s - origin) / fixed_dt_s).round();
+        let target = origin + (count + 1.0) * fixed_dt_s;
+        if same_physical_time(current_s, origin + count * fixed_dt_s)
+            && target.is_finite()
+            && target > current_s
+        {
+            proposed = target - current_s;
+        }
+    }
+    native_fem_physical_event_dt(current_s, proposed, &events[next..], None)
+}
+
+#[cfg(feature = "fem-native")]
+pub(crate) fn native_fem_output_resume_bounds(plan: &fullmag_ir::FemPlanIR) -> Option<(f64, f64)> {
+    let policy = plan.adaptive_timestep.as_ref()?;
+    if plan.relaxation.is_some()
+        || plan.temperature.is_some_and(|t| t > 0.0)
+        || plan.mechanics.is_some()
+        || plan.magnetoelastic.is_some()
+    {
+        return None;
+    }
+    Some((policy.dt_min, policy.dt_max?))
+}
+
+/// Keep the native decision and PI history. Only the next proposal can recover
+/// the length lost to an output event on the first accepted attempt.
+#[cfg(any(feature = "fem-native", test))]
+pub(crate) fn native_fem_next_dt(
+    current_s: f64,
+    proposed_s: f64,
+    requested_s: f64,
+    accepted: &crate::types::StepStats,
+    events: &[f64],
+    drive_edges: &[f64],
+    resume_bounds: Option<(f64, f64)>,
+) -> Option<f64> {
+    let next = accepted.dt_suggested?;
+    let Some((min, max)) = resume_bounds else {
+        return Some(next);
+    };
+    if requested_s >= proposed_s
+        || accepted.dt != requested_s
+        || accepted.rejected_attempts != 0
+        || next < requested_s
+        || next == min
+        || !next.is_finite()
+    {
+        return Some(next);
+    }
+    let index = events.partition_point(|&t| t <= current_s || same_physical_time(t, current_s));
+    // A cut can also leave room for dt_min without reaching the event.
+    if index + 1 >= events.len()
+        || events[index] - current_s != requested_s
+        || !same_physical_time(accepted.time, events[index])
+        || drive_edges.iter().any(|&t| same_physical_time(t, events[index]))
+    {
+        return Some(next);
+    }
+    Some(next.max(proposed_s).min(max))
 }
 
 /// Select the duration of a real native step ending at or before the next physical event.
@@ -499,6 +578,92 @@ mod tests {
         DriveActivationIR, FieldDriveKindIR, FieldSpatialProfileIR, FieldTargetIR,
         FieldTimeOriginIR, RegionalFieldDriveIR, StudyKindIR, TimeDependenceIR,
     };
+
+    #[test]
+    fn fixed_fem_clock_hits_output_ticks_without_roundoff_steps() {
+        for (start, dt, period, steps_per_tick, ticks) in [
+            (0.0, 0.5e-12, 20e-12, 40, 100),
+            (20e-12, 0.5e-12, 20e-12, 40, 1),
+            (0.0, 2.5e-12, 100e-12, 40, 10),
+            (1e-6, 2.5e-12, 180e-12, 72, 100),
+        ] {
+            let events: Vec<_> = (0..=ticks).map(|k| start + k as f64 * period).collect();
+            let mut now = start;
+            for &tick in &events[1..] {
+                for _ in 0..steps_per_tick {
+                    let requested = native_fem_fixed_event_dt(now, dt, &events).unwrap();
+                    assert!((requested / dt - 1.0).abs() < 1e-8);
+                    now += requested;
+                }
+                assert_eq!(now, tick);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_fem_clock_keeps_real_edges_partial_steps_and_a_restored_cursor() {
+        let start = 20e-12_f64;
+        let dt = 0.5e-12;
+        let edge = start + 2.3 * dt;
+        let next = edge.next_up().next_up().next_up();
+        let end = next + 1.25 * dt;
+        let events = [start, edge, next, end];
+        let mut now = start;
+        for expected in [start + dt, start + 2.0 * dt, edge, next, next + dt, end] {
+            now += native_fem_fixed_event_dt(now, dt, &events).unwrap();
+            assert_eq!(now, expected);
+        }
+        let restored = start + dt;
+        assert_eq!(
+            restored + native_fem_fixed_event_dt(restored, dt, &events).unwrap(),
+            start + 2.0 * dt,
+        );
+        let off_grid = start + 0.25 * dt;
+        assert_eq!(native_fem_fixed_event_dt(off_grid, dt, &events).unwrap(), dt);
+    }
+
+    #[test]
+    fn adaptive_fem_resumes_only_after_an_accepted_output_cut() {
+        let mut stats = crate::types::StepStats {
+            time: 4.0,
+            dt: 2.0,
+            dt_suggested: Some(3.0),
+            ..Default::default()
+        };
+        let ticks = [0.0, 4.0, 10.0];
+        let bounds = Some((1.0, 8.0));
+        let next = |step: &crate::types::StepStats, events: &[f64], drives: &[f64]| {
+            native_fem_next_dt(2.0, 6.0, 2.0, step, events, drives, bounds)
+        };
+        assert_eq!(next(&stats, &ticks, &[]), Some(6.0));
+        assert_eq!(stats.dt_suggested, Some(3.0));
+        assert_eq!(next(&stats, &ticks, &[4.0_f64.next_up()]), Some(3.0));
+        assert_eq!(next(&stats, &ticks[..2], &[]), Some(3.0));
+        assert_eq!(next(&stats, &[0.0, 6.0, 10.0], &[]), Some(3.0));
+        assert_eq!(native_fem_next_dt(2.0, 6.0, 2.0, &stats, &ticks, &[], None), Some(3.0));
+        assert_eq!(native_fem_next_dt(2.0, 9.0, 2.0, &stats, &ticks, &[], bounds), Some(8.0));
+        stats.rejected_attempts = 1;
+        assert_eq!(next(&stats, &ticks, &[]), Some(3.0));
+        stats.rejected_attempts = 0;
+        stats.time = 3.9;
+        assert_eq!(next(&stats, &ticks, &[]), Some(3.0));
+        stats.time = 4.0;
+        stats.dt = 1.5;
+        assert_eq!(next(&stats, &ticks, &[]), Some(3.0));
+        stats.dt = 2.0;
+        stats.dt_suggested = Some(1.8);
+        assert_eq!(next(&stats, &ticks, &[]), Some(1.8));
+        stats.dt_suggested = Some(2.0);
+        assert_eq!(next(&stats, &ticks, &[]), Some(6.0));
+        assert_eq!(
+            native_fem_next_dt(2.0, 6.0, 2.0, &stats, &ticks, &[], Some((2.0, 8.0))),
+            Some(2.0),
+        );
+        stats.dt_suggested = Some(7.0);
+        assert_eq!(next(&stats, &ticks, &[]), Some(7.0));
+        stats.dt_suggested = None;
+        assert_eq!(next(&stats, &ticks, &[]), None);
+    }
 
     #[test]
     fn terminal_rk45_may_finish_with_a_subminimum_step() {

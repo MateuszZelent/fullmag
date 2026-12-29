@@ -6392,7 +6392,10 @@ fn write_table_autosave_artifacts(
             .append_if_due(step)
             .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
     }
-    if matches!(problem.study, fullmag_ir::StudyIR::Relaxation { .. }) {
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::Relaxation { .. } | fullmag_ir::StudyIR::TimeEvolution { .. }
+    ) {
         if let Some(final_step) = steps.last() {
             store
                 .append_final_if_needed(final_step)

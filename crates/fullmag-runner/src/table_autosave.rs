@@ -141,6 +141,7 @@ pub struct TableStore {
     config: TableAutosaveConfig,
     rows: Vec<TableRow>,
     last_sampled_step: Option<u64>,
+    last_physical_time: Option<f64>,
     next_sample_t: Option<f64>,
     schema_revision: u64,
 }
@@ -151,6 +152,7 @@ impl TableStore {
             config,
             rows: Vec::new(),
             last_sampled_step: None,
+            last_physical_time: None,
             next_sample_t: Some(0.0),
             schema_revision: 1,
         }
@@ -221,10 +223,13 @@ impl TableStore {
         self.append(stats, sample_policy)
     }
 
-    /// Append the terminal accepted relaxation state once, even if it is not
-    /// divisible by the accepted-step cadence.
+    /// Include the last accepted state even if it falls between samples.
     pub fn append_final_if_needed(&mut self, stats: &StepStats) -> Result<bool, String> {
-        if self.last_sampled_step == Some(stats.step) {
+        if self.last_sampled_step == Some(stats.step)
+            || self.last_physical_time.is_some_and(|time| {
+                crate::time_events::same_physical_time(time, stats.time)
+            })
+        {
             return Ok(false);
         }
         self.append(stats, Some("final_accepted_state".to_string()))
@@ -244,6 +249,9 @@ impl TableStore {
             sample_policy,
         });
         self.last_sampled_step = Some(stats.step);
+        if matches!(self.config.cadence, TableAutosaveCadence::SimulationTime { .. }) {
+            self.last_physical_time = Some(stats.time);
+        }
         Ok(true)
     }
 
@@ -928,6 +936,21 @@ mod tests {
             window.rows[1].sample_policy.as_deref(),
             Some("coalesced_to_step")
         );
+    }
+
+    #[test]
+    fn final_time_skips_repeated_samples_and_keeps_short_mechanical_intervals() {
+        let origin = 3.25e-22;
+        let dt = 1e-22;
+        let mut store = TableStore::new(config(2.0 * dt));
+        let clock = FieldScheduleClock::Mechanics(origin);
+        assert!(store.append_if_due_on_clock(&stats(10, origin), clock).unwrap());
+        assert!(!store.append_final_if_needed(&stats(10, origin + dt)).unwrap());
+        assert!(!store.append_final_if_needed(&stats(11, origin.next_up())).unwrap());
+        assert!(!store.append_if_due_on_clock(&stats(11, origin + dt), clock).unwrap());
+        assert!(store.append_final_if_needed(&stats(11, origin + dt)).unwrap());
+        assert!(!store.append_final_if_needed(&stats(11, origin + dt)).unwrap());
+        assert_eq!(store.revision(), 2);
     }
 
     #[test]

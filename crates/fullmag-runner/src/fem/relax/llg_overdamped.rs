@@ -190,10 +190,11 @@ fn validate_accepted_fem_clock(
     fixed_dt: f64,
     accepted_time_s: f64,
     accepted_dt: f64,
+    events: &[f64],
 ) -> Result<(), RunError> {
-    // Landing on a physical event can round the endpoint by up to two ULPs
-    // of the absolute clock, even when its delta exceeds the nominal dt.
-    let nominal_endpoint = (accepted_time_s - accepted_dt) + fixed_dt;
+    // A grid correction and an event snap can round in the same direction.
+    // Beyond two ULPs the schedule must reproduce the delta exactly.
+    let previous = accepted_time_s - accepted_dt;
     if !accepted_time_s.is_finite()
         || accepted_time_s <= start
         || (accepted_time_s > horizon
@@ -201,7 +202,9 @@ fn validate_accepted_fem_clock(
         || !accepted_dt.is_finite()
         || accepted_dt <= 0.0
         || (accepted_dt > fixed_dt
-            && !crate::time_events::same_physical_time(accepted_time_s, nominal_endpoint))
+            && !crate::time_events::same_physical_time(accepted_time_s, previous + fixed_dt)
+            && crate::time_events::native_fem_fixed_event_dt(previous, fixed_dt, events).ok()
+                != Some(accepted_dt))
     {
         return Err(RunError {
             message: "FEM LLG checkpoint has an invalid measured time or accepted timestep".into(),
@@ -211,6 +214,7 @@ fn validate_accepted_fem_clock(
 }
 
 #[cfg(feature = "fem-native")]
+#[allow(clippy::too_many_arguments)]
 fn validate_fem_llg_recovery_metadata(
     metadata: &FemLlgRecoveryMetadataV2,
     plan: &FemPlanIR,
@@ -219,6 +223,7 @@ fn validate_fem_llg_recovery_metadata(
     until_time_s: f64,
     field_schedules: &[OutputSchedule],
     accepted_time_s: f64,
+    events: &[f64],
 ) -> Result<(), RunError> {
     let expected = fem_llg_recovery_metadata(
         plan,
@@ -234,6 +239,7 @@ fn validate_fem_llg_recovery_metadata(
         f64::from_bits(expected.fixed_timestep_bits),
         accepted_time_s,
         f64::from_bits(metadata.accepted_dt_bits),
+        events,
     )?;
     let compatible = metadata.schema_version == FEM_LLG_RECOVERY_SCHEMA_V2
         && saved.engine == expected.engine
@@ -548,12 +554,15 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
     let separate_field_schedules = artifacts.separates_fem_llg_field_schedules(plan);
     let mut current_time = plan.time_stage.start_time_s;
     let recovery = artifacts.solver_recovery();
-    // A Run without interior physical events retains its original timestep policy.
-    let has_physical_events = time_event_schedule_s
-        .iter()
-        .any(|&time| time > plan.time_stage.start_time_s && time < until_seconds);
+    // A fixed run also needs the grid for a stage with only its final output.
+    let fixed_grid = dt_is_fixed && until_seconds.is_finite();
+    let has_physical_events = fixed_grid
+        || time_event_schedule_s
+            .iter()
+            .any(|&time| time > plan.time_stage.start_time_s && time < until_seconds);
     let at_physical_end = |time| {
-        has_physical_events && crate::time_events::same_physical_time(time, until_seconds)
+        has_physical_events
+            && crate::time_events::at_fem_stage_end(plan.time_stage.start_time_s, time, until_seconds)
     };
     let at_step_limit = |step| {
         plan.relaxation
@@ -582,6 +591,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             until_seconds,
             field_schedules,
             accepted_time_s,
+            time_event_schedule_s,
         )?;
         let magnetization = decode_fem_llg_magnetization(&payload, node_count)?;
         backend.restore_accepted_state(
@@ -677,6 +687,11 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
         .adaptive_timestep
         .as_ref()
         .and_then(|policy| policy.dt_max.map(|max| (policy.dt_min, max)));
+    let resume_bounds = if thermal_spectrum.is_none() {
+        crate::time_events::native_fem_output_resume_bounds(plan)
+    } else {
+        None
+    };
     let drive_discontinuities =
         crate::time_events::resolved_stage_drive_discontinuities_with_origin(
             &plan.field_drives,
@@ -911,7 +926,11 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             backend.invalidate_fsal()?;
         }
         let proposed_dt = dt.min(until_seconds - current_time);
-        let dt_step = if has_physical_events {
+        let dt_step = if fixed_grid {
+            crate::time_events::native_fem_fixed_event_dt(current_time, dt, time_event_schedule_s)
+                .map_err(|message| RunError { message })?
+                .min(until_seconds - current_time)
+        } else if has_physical_events {
             crate::time_events::native_fem_physical_event_dt_with_terminal(
                 current_time,
                 proposed_dt,
@@ -965,6 +984,7 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             }
             validate_accepted_fem_clock(
                 plan.time_stage.start_time_s, until_seconds, dt, stats.time, stats.dt,
+                time_event_schedule_s,
             )?;
         }
         if has_physical_events
@@ -984,14 +1004,17 @@ pub(crate) fn execute_llg_overdamped_with_vortex(
             .wall_time_ns
             .saturating_add(preview_schedule_fence_wall_time_ns);
         ensure_fem_object_scalars(&mut stats, plan);
-        current_time = stats.time;
         if !dt_is_fixed {
-            if let Some(s) = stats.dt_suggested {
-                dt = s;
+            if let Some(next) = crate::time_events::native_fem_next_dt(
+                current_time, proposed_dt, dt_step, &stats,
+                time_event_schedule_s, &drive_discontinuities, resume_bounds,
+            ) {
+                dt = next;
             } else if stats.dt > 0.0 {
                 dt = stats.dt;
             }
         }
+        current_time = stats.time;
         latest_stats = Some(stats.clone());
         current_stats = stats.clone();
         // Strict GPU publication needs a real device step in the new attempt.
@@ -1435,6 +1458,18 @@ mod tests {
         }
 
         #[test]
+        fn recovery_checks_the_fixed_grid_when_the_last_step_lands_on_an_event() {
+            let dt = 0.5e-12_f64;
+            let previous = 5.0 * dt;
+            let end = (6.0 * dt).next_up().next_up();
+            let accepted = end - previous;
+            assert!(!crate::time_events::same_physical_time(previous + dt, end));
+            assert!(validate_accepted_fem_clock(0.0, end, dt, end, accepted, &[0.0, end]).is_ok());
+            assert!(validate_accepted_fem_clock(0.0, end, dt, end, accepted, &[]).is_err());
+            assert!(validate_accepted_fem_clock(0.0, end, dt, end, 2.0 * dt, &[0.0, end]).is_err());
+        }
+
+        #[test]
         fn recovery_requires_a_complete_v2_checkpoint_and_a_bounded_or_step_limited_horizon() {
             let engine = FemEngine::CpuNative;
             let ordinary = plan(engine, None);
@@ -1445,8 +1480,8 @@ mod tests {
             assert!(fem_llg_recovery_metadata(&plan(engine, Some(0)), engine, 4, f64::INFINITY, &[]).is_err());
             let descriptor = fem_llg_recovery_metadata(&limited, engine, 4, f64::INFINITY, &[]).unwrap();
             for measured in [0.0, -DT, f64::INFINITY, f64::NAN] {
-                assert!(validate_accepted_fem_clock(0.0, f64::INFINITY, DT, measured, DT).is_err());
-                assert!(validate_accepted_fem_clock(0.0, f64::INFINITY, DT, DT, measured).is_err());
+                assert!(validate_accepted_fem_clock(0.0, f64::INFINITY, DT, measured, DT, &[]).is_err());
+                assert!(validate_accepted_fem_clock(0.0, f64::INFINITY, DT, DT, measured, &[]).is_err());
             }
             let mut old = serde_json::to_value(&descriptor).unwrap();
             old["schema_version"] = 1.into();

@@ -106,6 +106,14 @@ their accepted-step sampling contract. The origin event described here applies
 to a fresh stage at physical time zero. Native CPU/GPU output qualification
 for this emission path is pending.
 
+When a time-evolution table closes, include the last accepted state even if
+the stage ends between sample times. Use its physical time in seconds.
+Skip the final row if the table already contains that step or physical time.
+Compare physical times within two units in the last place. Keep distinct
+short intervals, including those on a mechanical clock. If a stage stops
+early, use the last state that the solver supplied to the table. Do not
+extrapolate to the planned end. An empty table stays empty.
+
 Relaxation uses an explicit accepted-step cadence:
 
 ```{math}
@@ -724,7 +732,8 @@ kwalifikacji pełnego biegu na urządzeniu.
 | `crates/fullmag-ir/src/study.rs` | `TableAutosaveIR` | Store the canonical cadence and selected table quantities. |
 | `crates/fullmag-runner/src/scalar_metrics.rs` | `moment_weighted_average_magnetization` | Compute the magnetic-moment-weighted global magnetization components. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `append_if_due` | Apply physical-time or accepted-step cadence to solver-state samples. |
-| `crates/fullmag-runner/src/table_autosave.rs` | `append_final_if_needed` | Append the terminal accepted relaxation state once. |
+| `crates/fullmag-runner/src/table_autosave.rs` | `append_final_if_needed` | Append the last accepted state once on the selected clock. |
+| `crates/fullmag-runner/src/artifact_pipeline.rs` | `physical_table_includes_the_last_accepted_time_once` | Check terminal Zarr table coordinates on and off cadence. |
 | `crates/fullmag-runner/src/artifact_pipeline.rs` | `append_scalar` | Append StageAutosave rows when the artifact pipeline receives scalar stats. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_persists_averaged_components_from_accepted_direct_step` | Verify scalar magnetization values are taken from the accepted state. |
 | `crates/fullmag-runner/src/table_autosave.rs` | `table_store_appends_on_simulation_time_cadence` | Verify initial sampling and coalesced physical-time cadence. |

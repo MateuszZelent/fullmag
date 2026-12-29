@@ -631,7 +631,7 @@
       "id": "table-final-step",
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "append_final_if_needed",
-      "responsibility": "Append the terminal accepted relaxation state once when it is off cadence."
+      "responsibility": "Append the last accepted state once on the selected clock."
     },
     {
       "id": "stage-autosave-append",
@@ -910,7 +910,7 @@
       "id": "append-final",
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "append_final_if_needed",
-      "responsibility": "Append the terminal accepted state unless its step was already sampled.",
+      "responsibility": "Skip a duplicate last step or a repeated physical time.",
       "evidence_status": "source_inspected"
     },
     {
@@ -1110,6 +1110,11 @@
       "path": "crates/fullmag-runner/src/table_autosave.rs",
       "symbol": "table_store_appends_on_simulation_time_cadence",
       "scope": "TableStore physical-time due checks, including step-zero stats."
+    },
+    {
+      "path": "crates/fullmag-runner/src/artifact_pipeline.rs",
+      "symbol": "physical_table_includes_the_last_accepted_time_once",
+      "scope": "Check the last time in the Zarr table index on and off cadence."
     },
     {
       "path": "crates/fullmag-runner/src/table_autosave.rs",
