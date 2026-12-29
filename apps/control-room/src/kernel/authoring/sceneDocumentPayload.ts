@@ -32,7 +32,7 @@ export function sceneWithCurrentAnalysis(target: JsonObject, current: SceneResou
   if (definitions !== undefined && !Array.isArray(definitions)) {
     throw new Error("The current scene analysis registry is invalid. History restore was stopped.");
   }
-  return { ...target, analysis: JSON.parse(JSON.stringify(analysis)) } as JsonObject;
+  return { ...target, analysis: structuredClone(analysis) } as JsonObject;
 }
 
 /** Compare complete scene resources while excluding the independently edited registry. */
