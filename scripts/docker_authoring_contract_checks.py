@@ -824,6 +824,7 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                  'llg_initial_texture_capture_does_not_require_display_fields', 'fixed_fem_clock_',
                  'llg_texture_capture_uses_physical_time_and_synchronous_magnetization'),
                 ('-p', 'fullmag-application', '--lib', 'texture_monitor'),
+                ('-p', 'fullmag-session', '--lib', 'snapshot'),
                 ('-p', 'fullmag-authoring', '--lib', 'texture_monitors_survive_scene_and_builder_overrides'),
                 ('-p', 'fullmag-ir', '--lib', 'texture_monitor'),
                 ('-p', 'fullmag-plan', '--test', 'texture_monitor'),
