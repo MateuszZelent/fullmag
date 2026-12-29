@@ -1,8 +1,11 @@
 """Causal live texture analysis using the same detector and tracker as replay."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 from typing import Any, Mapping
 
@@ -94,10 +97,83 @@ def process_live_frame(
     }
 
 
+_MAGNETIZATION_SCHEMA = "fullmag.live_texture_magnetization.v1"
+_MAX_MAGNETIZATION_BYTES = 512 * 1024 * 1024
+
+
+def _decode_live_magnetization(directory: Path, request: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode a bounded, authenticated frame from the fixed private IPC path.
+
+    Legacy requests without a descriptor keep their original JSON decoding.
+    No path is accepted from the request and a frame may have only one source.
+    """
+    snapshot = request.get("snapshot")
+    if not isinstance(snapshot, dict):
+        raise ValueError("Live texture request requires a snapshot")
+    if "magnetization_binary" not in request:
+        return snapshot
+    descriptor = request["magnetization_binary"]
+    if not isinstance(descriptor, dict) or set(descriptor) != {
+        "schema", "dtype", "count", "byte_length", "sha256"
+    }:
+        raise ValueError("Invalid live magnetization descriptor")
+    if descriptor["schema"] != _MAGNETIZATION_SCHEMA or descriptor["dtype"] != "f64_le":
+        raise ValueError("Unsupported live magnetization format")
+    count, size, digest = descriptor["count"], descriptor["byte_length"], descriptor["sha256"]
+    if (type(count) is not int or count <= 0 or count % 3 or type(size) is not int
+            or size != count * 8 or size > _MAX_MAGNETIZATION_BYTES):
+        raise ValueError("Invalid live magnetization size")
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError("Invalid live magnetization checksum")
+    if "latest_magnetization" in snapshot or "magnetization" in snapshot:
+        raise ValueError("Ambiguous live magnetization sources")
+    kind = snapshot.get("kind")
+    if kind == "active_session_snapshot":
+        grid = snapshot.get("grid")
+        dims = [grid.get(k) for k in ("nx", "ny", "nz")] if isinstance(grid, dict) else []
+        if len(dims) != 3 or any(type(n) is not int or n <= 0 for n in dims):
+            raise ValueError("Invalid live FDM grid")
+        expected = 3 * dims[0] * dims[1] * dims[2]
+        key = "latest_magnetization"
+    elif kind == "active_fem_snapshot":
+        nodes = snapshot.get("nodes_world_m")
+        if not isinstance(nodes, list) or not nodes:
+            raise ValueError("Invalid live FEM nodes")
+        expected = 3 * len(nodes)
+        key = "magnetization"
+    else:
+        raise ValueError("Binary magnetization requires an active FDM or FEM snapshot")
+    if count != expected:
+        raise ValueError("Live magnetization count does not match snapshot geometry")
+
+    import numpy as np
+
+    # Read once into NumPy storage and verify the bytes actually passed onward.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(directory / "magnetization.f64le", flags)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError("Live magnetization file size mismatch")
+        values = np.fromfile(file, dtype="<f8", count=count)
+        if values.size != count or os.fstat(file.fileno()).st_size != size:
+            raise ValueError("Live magnetization file size changed")
+    if hashlib.sha256(memoryview(values).cast("B")).hexdigest() != digest:
+        raise ValueError("Live magnetization checksum mismatch")
+    if any(not np.isfinite(chunk).all() for chunk in
+           (values[i:i + 65536] for i in range(0, count, 65536))):
+        raise ValueError("Live magnetization contains non-finite values")
+    snapshot = dict(snapshot)
+    snapshot[key] = values.reshape((-1, 3)) if key == "magnetization" else values
+    return snapshot
+
+
 def _process_file(request_path: Path, output_path: Path) -> None:
     request = json.loads(request_path.read_text(encoding="utf-8"))
+    snapshot = _decode_live_magnetization(request_path.parent, request)
     result = process_live_frame(
-        request["snapshot"], request.get("state"),
+        snapshot, request.get("state"),
         analysis_id=request["analysis_id"], sequence=int(request["sequence"]),
     )
     output_path.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")

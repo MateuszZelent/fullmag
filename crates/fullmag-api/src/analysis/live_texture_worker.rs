@@ -3,14 +3,14 @@
 
 use std::{
     sync::{atomic::Ordering, Arc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{json, Value};
 
 use crate::{
     analysis::{
-        live_texture_input::resolve_live_texture_input, live_texture_process::LiveTextureProcess,
+        live_texture_input::resolve_live_texture_metadata, live_texture_process::LiveTextureProcess,
     },
     router_v2::handlers::{
         data::field_resolution::is_fdm_snapshot,
@@ -19,6 +19,18 @@ use crate::{
     schemas::magnetic_textures::*,
     types::{AppState, SessionStateResponse},
 };
+
+fn texture_execution_projected(snapshot: &SessionStateResponse) -> bool {
+    let s = &snapshot.session;
+    [
+        &s.resolved_backend,
+        &s.resolved_device,
+        &s.resolved_precision,
+        &s.resolved_mode,
+    ]
+    .iter()
+    .all(|field| field.as_deref().is_some_and(|value| !value.trim().is_empty()))
+}
 
 fn lane(snapshot: &SessionStateResponse) -> Result<TextureExecutionProvenanceV2, String> {
     let s = &snapshot.session;
@@ -69,15 +81,11 @@ fn make_frame(
         .ok_or("Missing live state")?
         .latest_step;
     let support = &output["support"];
-    let plane = support["plane"].as_str().ok_or("Missing support plane")?;
     let axes: [bool; 2] =
         serde_json::from_value(support["periodic_axes"].clone()).map_err(|e| e.to_string())?;
-    let periodic_axes = match plane {
-        "xy" => [axes[0], axes[1], false],
-        "xz" => [axes[0], false, axes[1]],
-        "yz" => [false, axes[0], axes[1]],
-        _ => return Err("Invalid support plane".into()),
-    };
+    let u_axis = serde_json::from_value(support["u_axis"].clone()).map_err(|e| e.to_string())?;
+    let v_axis = serde_json::from_value(support["v_axis"].clone()).map_err(|e| e.to_string())?;
+    let periodic_axes = super::texture_support::texture_periodic_axes(u_axis, v_axis, axes);
     let support = TextureSupportSummaryV2 {
         object_id: sub.object_id.clone(),
         plane: serde_json::from_value(support["plane"].clone()).map_err(|e| e.to_string())?,
@@ -86,8 +94,11 @@ fn make_frame(
         layer_index: support["layer_index"]
             .as_u64()
             .and_then(|v| u32::try_from(v).ok()),
-        u_axis: serde_json::from_value(support["u_axis"].clone()).map_err(|e| e.to_string())?,
-        v_axis: serde_json::from_value(support["v_axis"].clone()).map_err(|e| e.to_string())?,
+        u_axis,
+        v_axis,
+        origin_m: serde_json::from_value(support["origin_m"].clone()).map_err(|e| e.to_string())?,
+        cell_size_m: serde_json::from_value(support["cell_size_uv_m"].clone()).map_err(|e| e.to_string())?,
+        periodic_bounds_uv_m: super::texture_support::texture_periodic_bounds(support),
         normal: serde_json::from_value(support["normal_axis"].clone())
             .map_err(|e| e.to_string())?,
         discretization: support["discretization"]
@@ -141,6 +152,111 @@ fn make_frame(
     })
 }
 
+// The accepted spool can become visible before its execution plan is
+// projected into the session. Bound this wait so a broken projection is
+// reported instead of silently leaving the monitor idle forever.
+const TEXTURE_PLAN_WAIT_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TexturePlanReadiness {
+    Ready,
+    Waiting,
+    Invalid,
+    RunFailed,
+    TimedOut,
+}
+
+fn texture_plan_readiness(
+    present: bool,
+    decoded: bool,
+    runtime_status: &str,
+    elapsed: Duration,
+) -> TexturePlanReadiness {
+    if decoded {
+        TexturePlanReadiness::Ready
+    } else if present {
+        TexturePlanReadiness::Invalid
+    } else if matches!(runtime_status, "failed" | "cancelled" | "closed" | "closing") {
+        TexturePlanReadiness::RunFailed
+    } else if elapsed >= TEXTURE_PLAN_WAIT_LIMIT {
+        TexturePlanReadiness::TimedOut
+    } else {
+        TexturePlanReadiness::Waiting
+    }
+}
+
+#[derive(Clone, Default)]
+struct AcceptedTextureCursor {
+    committed: Option<(String, u64)>,
+    failed_attempt: Option<String>,
+}
+
+impl AcceptedTextureCursor {
+    fn is_blocked(&self, attempt: &str) -> bool {
+        self.failed_attempt.as_deref() == Some(attempt)
+    }
+
+    fn acknowledge(&mut self, pending: Option<(String, u64)>) {
+        if let Some(pending) = pending {
+            self.committed = Some(pending);
+        }
+    }
+}
+
+// A managed sample is acknowledged only after publication or an intentional
+// cadence skip. A failed sample blocks its attempt until a new subscription.
+fn report_texture_frame_fault(
+    state: &AppState,
+    subscription_id: &str,
+    failed_attempt: &mut Option<String>,
+    attempt: Option<&str>,
+    message: String,
+) {
+    if let Some(attempt) = attempt {
+        *failed_attempt = Some(attempt.to_owned());
+        state.live_textures.record_live_fault(
+            subscription_id,
+            format!("{message}; resubscribe to replay the accepted texture stream"),
+        );
+    } else {
+        state.live_textures.record_live_fault(subscription_id, message);
+    }
+}
+
+// This snapshot is a private clone. The checksum-verified accepted spool,
+// not the prepared visual publication, is the authority for this field.
+fn install_accepted_texture_step(
+    snapshot: &mut SessionStateResponse,
+    source_step: u64,
+    time_s: f64,
+    grid: [u32; 3],
+    values: Vec<f64>,
+) -> Result<(), String> {
+    if snapshot.live_state.is_none() {
+        let restored = serde_json::from_value(serde_json::json!({
+            "status": "completed", "updated_at_unix_ms": 0,
+            "latest_step": {
+                "kind": "physical_observation", "step": source_step,
+                "time": time_s, "dt": 0.0, "e_ex": 0.0, "e_demag": 0.0,
+                "e_ext": 0.0, "e_total": 0.0, "max_dm_dt": 0.0, "max_h_eff": 0.0,
+                "wall_time_ns": 0, "grid": grid, "finished": false
+            }
+        })).map_err(|error| format!("Cannot restore accepted texture frame: {error}"))?;
+        snapshot.live_state = Some(restored);
+    }
+    let live = snapshot.live_state.as_mut().ok_or("Missing accepted texture state")?;
+    live.latest_step.grid = grid;
+    live.latest_step.step = source_step;
+    live.latest_step.time = time_s;
+    live.latest_step.kind = fullmag_quantities::StepDataKind::PhysicalObservation;
+    live.latest_step.solver_progress = None;
+    live.latest_step.magnetization = Some(values);
+    // A prepared-state marker would cause qualified_live_magnetization to
+    // reject this accepted frame. Do not modify the shared session snapshot.
+    snapshot.authored_initial_state = None;
+    Ok(())
+}
+
 /// Keep each subscription's checkpoint private and stop it at the session fence.
 pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscriptionResourceV2) {
     tokio::spawn(async move {
@@ -151,7 +267,12 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
         let mut last_time: Option<f64> = None;
         let mut next_due: Option<f64> = None;
         let mut last_domain: Option<String> = None;
-        let mut native_cursor: Option<(String, u64)> = None;
+        let mut cursor = AcceptedTextureCursor::default();
+        let mut failed_run: Option<String> = None;
+        let mut failed_demand_run: Option<String> = None;
+        // The fault is sticky for this attempt. A fresh subscription can
+        // replay retained samples after the projection has been repaired.
+        let mut pending_plan: Option<(String, Instant, bool)> = None;
         let mut demand_run: Option<String> = None;
         let mut ticker = tokio::time::interval(Duration::from_millis(50));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -174,13 +295,16 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
             };
 
             let mut authored_config = None;
+            let mut accepted_cursor: Option<(String, u64)> = None;
             // Managed runs use the accepted-worker spool, never the coalesced
             // viewport field. A local imported snapshot has no worker stream.
             if state.submit_store_root.is_some() {
                 let root = state.submit_store_root.clone().unwrap();
                 // Compute may allocate a new run after the subscription was
                 // created. Reattach demand when that run directory appears.
-                if demand_run.as_deref() != Some(snapshot.session.run_id.as_str()) {
+                if demand_run.as_deref() != Some(snapshot.session.run_id.as_str())
+                    && failed_demand_run.as_deref() != Some(snapshot.session.run_id.as_str())
+                {
                     let current_run = snapshot.session.run_id.clone();
                     let previous = demand_run.take();
                     let demand = state
@@ -202,22 +326,30 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                     match written {
                         Ok(Ok(true)) => demand_run = Some(current_run),
                         Ok(Ok(false)) => {}
-                        Ok(Err(error)) => state.live_textures.record_live_fault(
-                            &sub.subscription_id,
-                            format!("Publish texture demand: {error:#}"),
-                        ),
-                        Err(error) => state
-                            .live_textures
-                            .record_live_fault(&sub.subscription_id, error.to_string()),
+                        Ok(Err(error)) => {
+                            failed_demand_run = Some(current_run);
+                            state.live_textures.record_live_fault(&sub.subscription_id,
+                                format!("Publish texture demand: {error:#}; resubscribe to retry"));
+                        }
+                        Err(error) => {
+                            failed_demand_run = Some(current_run);
+                            state.live_textures.record_live_fault(&sub.subscription_id,
+                                format!("Publish texture demand: {error}; resubscribe to retry"));
+                        }
                     }
                 }
                 let run_id = snapshot.session.run_id.clone();
+                if failed_run.as_deref() == Some(run_id.as_str()) {
+                    continue;
+                }
+                let read_run = run_id.clone();
+                let blocked_cursor = cursor.clone();
                 let monitor = sub.monitor_id.clone();
                 let stage = sub.stage_id.clone();
                 let registered = state
                     .live_textures
                     .accepted_stream(&sub.session_id, sub.session_epoch);
-                let after_cursor = native_cursor.clone();
+                let after_cursor = cursor.committed.clone();
                 let not_before = sub.start_source_time_s;
                 let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                     let authored = crate::accepted_texture_spool::authored_streams(&root, &run_id)?;
@@ -251,44 +383,90 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                         return Ok(None);
                     };
                     let attempt =
-                        format!("{}:{}:{}", id.task_id, id.attempt_id, id.ownership_epoch);
+                        format!("{}:{}:{}:{}", id.run_id, id.task_id, id.attempt_id, id.ownership_epoch);
+                    if blocked_cursor.is_blocked(&attempt) {
+                        return Ok(None);
+                    }
                     let after = after_cursor
                         .as_ref()
                         .filter(|(id, _)| id == &attempt)
                         .map(|(_, seq)| *seq);
-                    let (sample, fault) = crate::accepted_texture_spool::read_next_sample(
+                    // Keep the attempt identity on a failed field read. A new
+                    // attempt may succeed while the broken one stays blocked.
+                    let sample_read = crate::accepted_texture_spool::read_next_sample(
                         &dir, &id, &monitor, after, not_before,
-                    )?;
-                    Ok(Some((attempt, id, sample, fault, monitor_config)))
+                    );
+                    Ok(Some((attempt, id, sample_read, monitor_config)))
                 })
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.map_err(|e| format!("{e:#}")));
-                let (attempt, identity, sample, fault, monitor_config) = match read {
+                let (attempt, identity, sample_read, monitor_config) = match read {
                     Ok(Some(value)) => value,
                     Ok(None) => continue,
                     Err(error) => {
-                        state
-                            .live_textures
-                            .record_live_fault(&sub.subscription_id, error);
+                        failed_run = Some(read_run);
+                        report_texture_frame_fault(&state, &sub.subscription_id,
+                            &mut cursor.failed_attempt, None, format!("{error}; resubscribe to retry"));
+                        continue;
+                    }
+                };
+                let (sample, fault) = match sample_read {
+                    Ok(value) => value,
+                    Err(error) => {
+                        report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
+                            Some(&attempt), format!("Read accepted texture sample: {error:#}"));
                         continue;
                     }
                 };
                 authored_config = monitor_config;
                 let Some((reference, values)) = sample else {
                     if let Some(error) = fault {
-                        state
-                            .live_textures
-                            .record_live_fault(&sub.subscription_id, error);
+                        report_texture_frame_fault(&state, &sub.subscription_id,
+                            &mut cursor.failed_attempt, Some(&attempt), error);
                     }
                     continue;
                 };
-                let gap = native_cursor.as_ref().and_then(|(id, seq)| {
+                if pending_plan.as_ref().is_some_and(|(id, _, faulted)| id == &attempt && *faulted) {
+                    continue;
+                }
+                // Do not advance the spool cursor until the matching
+                // execution plan and the actual engine have both been projected.
+                // The worker can commit t=0 before the runtime capabilities
+                // arrive. Never infer the resolved lane from requested intent.
+                let plan = snapshot.metadata.as_ref().and_then(|m| m.execution_plan());
+                let projected = texture_execution_projected(&snapshot);
+                if plan.is_none() || !projected {
+                    let present = snapshot.metadata.as_ref()
+                        .and_then(|m| m.get("execution_plan"))
+                        .is_some_and(|value| !value.is_null());
+                    let waiting = pending_plan.get_or_insert_with(|| (attempt.clone(), Instant::now(), false));
+                    if waiting.0 != attempt {
+                        *waiting = (attempt.clone(), Instant::now(), false);
+                    }
+                    let status = crate::session::effective_runtime_status_code(&snapshot);
+                    let readiness = texture_plan_readiness(present && plan.is_none(), false, &status, waiting.1.elapsed());
+                    let error = match readiness {
+                        TexturePlanReadiness::Waiting => continue,
+                        TexturePlanReadiness::Invalid => "Accepted texture execution plan is invalid",
+                        TexturePlanReadiness::RunFailed => "Run failed or closed before the texture execution plan became available",
+                        TexturePlanReadiness::TimedOut if plan.is_some() => "Timed out waiting for the resolved texture execution backend, device, precision and mode; resubscribe after the runtime is projected",
+                        TexturePlanReadiness::TimedOut => "Timed out waiting for the accepted texture execution plan; resubscribe after preparation succeeds",
+                        TexturePlanReadiness::Ready => unreachable!(),
+                    };
+                    waiting.2 = true;
+                    report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
+                        Some(&attempt), error.into());
+                    continue;
+                }
+                pending_plan = None;
+                let plan = plan.expect("execution plan checked above");
+                let gap = cursor.committed.as_ref().and_then(|(id, seq)| {
                     (id == &attempt && reference.sequence > seq.saturating_add(1))
                         .then(|| reference.sequence - seq - 1)
                 });
-                let new_attempt = native_cursor.as_ref().is_some_and(|(id, _)| id != &attempt);
-                native_cursor = Some((attempt, reference.sequence));
+                let new_attempt = cursor.committed.as_ref().is_some_and(|(id, _)| id != &attempt);
+                accepted_cursor = Some((attempt.clone(), reference.sequence));
                 if gap.is_some() || new_attempt {
                     checkpoint = None;
                     segment += 1;
@@ -302,24 +480,13 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                             .record_live_gap(&sub.subscription_id, count);
                     }
                 }
-                // Reopened completed runs must use the exact same physical
-                // layout as the worker that recorded the samples.
-                let Some(plan) = snapshot.metadata.as_ref().and_then(|m| m.execution_plan()) else {
-                    state.live_textures.record_live_fault(
-                        &sub.subscription_id,
-                        "Accepted texture execution plan is unavailable".into(),
-                    );
-                    continue;
-                };
                 if identity.space_fingerprint.as_ref().is_some_and(|fp| {
                     crate::accepted_study_worker::accepted_texture_layout_fingerprint(&plan)
                         .as_ref()
                         != Some(fp)
                 }) {
-                    state.live_textures.record_live_fault(
-                        &sub.subscription_id,
-                        "Accepted texture layout differs from the current plan".into(),
-                    );
+                    report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
+                        Some(&attempt), "Accepted texture layout differs from the current plan".into());
                     continue;
                 }
                 let grid = match &plan.backend_plan {
@@ -328,53 +495,45 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                         [u32::try_from(fem.mesh.nodes.len()).unwrap_or(0), 1, 1]
                     }
                     _ => {
-                        state.live_textures.record_live_fault(
-                            &sub.subscription_id,
-                            "Unsupported accepted texture layout".into(),
-                        );
+                        report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
+                            Some(&attempt), "Unsupported accepted texture layout".into());
                         continue;
                     }
                 };
-                if snapshot.live_state.is_none() {
-                    let restored = serde_json::from_value(serde_json::json!({
-                        "status": "completed", "updated_at_unix_ms": 0,
-                        "latest_step": {
-                            "kind": "physical_observation", "step": reference.source_step,
-                            "time": reference.time_s, "dt": 0.0, "e_ex": 0.0, "e_demag": 0.0,
-                            "e_ext": 0.0, "e_total": 0.0, "max_dm_dt": 0.0, "max_h_eff": 0.0,
-                            "wall_time_ns": 0, "grid": grid, "finished": false
-                        }
-                    }));
-                    let Ok(live) = restored else {
-                        state.live_textures.record_live_fault(
-                            &sub.subscription_id,
-                            "Cannot restore accepted texture frame".into(),
-                        );
-                        continue;
-                    };
-                    snapshot.live_state = Some(live);
-                }
-                let Some(live) = snapshot.live_state.as_mut() else {
+                if let Err(error) = install_accepted_texture_step(
+                    &mut snapshot, reference.source_step, reference.time_s, grid, values,
+                ) {
+                    report_texture_frame_fault(&state, &sub.subscription_id,
+                        &mut cursor.failed_attempt, Some(&attempt), error);
                     continue;
-                };
-                live.latest_step.grid = grid;
-                live.latest_step.step = reference.source_step;
-                live.latest_step.time = reference.time_s;
-                live.latest_step.kind = fullmag_quantities::StepDataKind::PhysicalObservation;
-                live.latest_step.solver_progress = None;
-                live.latest_step.magnetization = Some(values);
+                }
             }
+            let snapshot = Arc::new(snapshot);
             let Some(step) = snapshot.live_state.as_ref().map(|s| &s.latest_step) else {
+                if let Some((attempt, _)) = accepted_cursor.as_ref() {
+                    report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
+                        Some(attempt), "Missing accepted texture state".into());
+                }
                 continue;
             };
             if !step.is_physical_observation() || !step.time.is_finite() || step.time < 0.0 {
+                if let Some((attempt, _)) = accepted_cursor.as_ref() {
+                    report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
+                        Some(attempt), "Invalid accepted texture physical clock".into());
+                }
                 continue;
             }
             let tolerance = (sub.every_s * 1.0e-6).min(1.0e-18);
             if next_due.is_some_and(|t| step.time + tolerance < t) {
+                // A different monitor's cadence can admit a spool sample.
+                cursor.acknowledge(accepted_cursor);
                 continue;
             }
             if crate::session::qualified_live_magnetization(&snapshot).is_none() {
+                if let Some((attempt, _)) = accepted_cursor.as_ref() {
+                    report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
+                        Some(attempt), "Accepted texture magnetization failed qualification".into());
+                }
                 continue;
             }
             let domain = domain_generation_id(&snapshot).to_string();
@@ -385,12 +544,12 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                 segment += 1;
             }
             let mut input =
-                match resolve_live_texture_input(&snapshot, &sub.object_id, &sub.support) {
+                match resolve_live_texture_metadata(&snapshot, &sub.object_id, &sub.support) {
                     Ok(input) => input,
                     Err(error) => {
-                        state
-                            .live_textures
-                            .record_live_fault(&sub.subscription_id, error.to_string());
+                        report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
+                            accepted_cursor.as_ref().map(|(attempt, _)| attempt.as_str()),
+                            error.to_string());
                         last_time = Some(step.time);
                         continue;
                     }
@@ -415,13 +574,17 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
             let cancel_state = state.clone();
             let cancel_sub = sub.subscription_id.clone();
             let cancel_epoch = sub.session_epoch;
+            let process_snapshot = Arc::clone(&snapshot);
             let result = tokio::task::spawn_blocking(move || {
                 let result = (|| {
+                    let (magnetization, _, _) = crate::session::qualified_live_magnetization(&process_snapshot)
+                        .ok_or("Live magnetization is no longer qualified")?;
                     if process.is_none() {
                         process = Some(LiveTextureProcess::spawn(&root)?);
                     }
-                    process.as_mut().expect("worker initialized").run(
+                    process.as_mut().expect("worker initialized").run_binary(
                         input,
+                        magnetization,
                         saved,
                         &analysis_id,
                         sequence,
@@ -478,13 +641,16 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                         .publish_frame(&sub.subscription_id, frame);
                     sequence += 1;
                     last_domain = Some(domain);
+                    cursor.acknowledge(accepted_cursor);
                 }
                 Err(error) => {
                     checkpoint = None;
                     segment += 1;
-                    state
-                        .live_textures
-                        .record_live_fault(&sub.subscription_id, error);
+                    report_texture_frame_fault(&state, &sub.subscription_id, &mut cursor.failed_attempt,
+                        accepted_cursor.as_ref().map(|(attempt, _)| attempt.as_str()), error);
+                    if accepted_cursor.is_some() {
+                        continue;
+                    }
                 }
             }
             let due = next_due.unwrap_or(step.time);
@@ -527,4 +693,89 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
             }
         }
     });
+}
+
+#[cfg(test)]
+mod texture_plan_readiness_tests {
+    use super::*;
+
+    #[test]
+    fn texture_monitor_waits_for_resolved_execution_after_the_plan_is_ready() {
+        let request: crate::types::CurrentLiveSnapshotRequest =
+            serde_json::from_value(json!({"session_id": "test-session"})).unwrap();
+        let mut current = crate::session::default_current_live_state(&request);
+        current.session.requested_backend = "fdm".into();
+        current.session.requested_device = "auto".into();
+        current.session.resolved_backend = None;
+        current.session.resolved_device = None;
+        current.session.resolved_precision = None;
+        current.session.resolved_mode = None;
+        assert!(!texture_execution_projected(&current));
+        current.session.resolved_backend = Some("fdm".into());
+        current.session.resolved_device = Some("gpu".into());
+        assert!(!texture_execution_projected(&current));
+        current.session.resolved_precision = Some("double".into());
+        current.session.resolved_mode = Some(" ".into());
+        assert!(!texture_execution_projected(&current));
+        current.session.resolved_mode = Some("strict".into());
+        assert!(texture_execution_projected(&current));
+        let provenance = lane(&current).unwrap();
+        assert_eq!(provenance.requested_execution.device, "auto");
+        assert_eq!(provenance.resolved_execution.device, "gpu");
+    }
+
+    #[test]
+    fn missing_projection_waits_but_invalid_failed_and_timed_out_plans_are_reported() {
+        let early = Duration::from_millis(10);
+        assert_eq!(texture_plan_readiness(false, false, "running", early), TexturePlanReadiness::Waiting);
+        assert_eq!(texture_plan_readiness(false, false, "completed", early), TexturePlanReadiness::Waiting);
+        assert_eq!(texture_plan_readiness(true, false, "running", early), TexturePlanReadiness::Invalid);
+        assert_eq!(texture_plan_readiness(false, false, "failed", early), TexturePlanReadiness::RunFailed);
+        assert_eq!(texture_plan_readiness(false, false, "cancelled", early), TexturePlanReadiness::RunFailed);
+        assert_eq!(texture_plan_readiness(false, false, "running", TEXTURE_PLAN_WAIT_LIMIT), TexturePlanReadiness::TimedOut);
+        assert_eq!(texture_plan_readiness(true, true, "completed", TEXTURE_PLAN_WAIT_LIMIT), TexturePlanReadiness::Ready);
+    }
+}
+
+#[cfg(test)]
+mod accepted_texture_cursor_tests {
+    use super::*;
+
+    #[test]
+    fn accepted_frame_supersedes_prepared_marker_only_in_private_snapshot() {
+        let request: crate::types::CurrentLiveSnapshotRequest =
+            serde_json::from_value(json!({"session_id": "test-session"})).unwrap();
+        let mut current = crate::session::default_current_live_state(&request);
+        current.session.requested_backend = "fdm".into();
+        let origin = crate::schemas::common::AuthoredInitialStateOrigin {
+            preparation_id: "prepare".into(),
+            plan_fingerprint: "plan".into(),
+            scene_revision: current.scene_document.as_ref().map(|scene| scene.revision).unwrap_or(0),
+            initial_state_revision: 1,
+            values_sha256: "prepared".into(),
+        };
+        current.authored_initial_state = Some(
+            crate::live_authored_initial_state::AuthoredInitialStatePublication::new(&current, origin, 0.0),
+        );
+        assert!(crate::live_authored_initial_state::current_publication(&current).is_some());
+        assert!(crate::session::qualified_live_magnetization(&current).is_none());
+        let mut detached = current.clone();
+        install_accepted_texture_step(&mut detached, 0, 0.0, [1, 1, 1], vec![0.0, 0.0, 1.0]).unwrap();
+        let (values, grid, step) = crate::session::qualified_live_magnetization(&detached).unwrap();
+        assert_eq!(values, &[0.0, 0.0, 1.0]);
+        assert_eq!(grid, [1, 1, 1]);
+        assert_eq!(step, 0);
+        assert!(crate::live_authored_initial_state::current_publication(&current).is_some());
+    }
+
+    #[test]
+    fn failed_middle_sample_is_not_acknowledged_or_retried_until_resubscribe() {
+        let mut cursor = AcceptedTextureCursor::default();
+        cursor.acknowledge(Some(("run:attempt".into(), 0)));
+        cursor.failed_attempt = Some("run:attempt".into());
+        assert!(cursor.is_blocked("run:attempt"));
+        assert_eq!(cursor.committed, Some(("run:attempt".into(), 0)));
+        assert!(!cursor.is_blocked("run:next-attempt"));
+        assert!(!AcceptedTextureCursor::default().is_blocked("run:attempt"));
+    }
 }

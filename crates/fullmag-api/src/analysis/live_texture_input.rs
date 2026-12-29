@@ -65,6 +65,25 @@ pub(crate) fn resolve_live_texture_input(
     object_id: &str,
     support: &TextureSupportRequestV2,
 ) -> Result<Value, ApiError> {
+    resolve_live_texture_input_impl(snapshot, object_id, support, true)
+}
+
+/// Geometry and provenance only. Magnetization is supplied separately from
+/// the same qualified snapshot as a borrowed binary view.
+pub(crate) fn resolve_live_texture_metadata(
+    snapshot: &SessionStateResponse,
+    object_id: &str,
+    support: &TextureSupportRequestV2,
+) -> Result<Value, ApiError> {
+    resolve_live_texture_input_impl(snapshot, object_id, support, false)
+}
+
+fn resolve_live_texture_input_impl(
+    snapshot: &SessionStateResponse,
+    object_id: &str,
+    support: &TextureSupportRequestV2,
+    include_magnetization: bool,
+) -> Result<Value, ApiError> {
     let (values, grid, _) = crate::session::qualified_live_magnetization(snapshot)
         .ok_or_else(|| invalid("No qualified physical magnetization frame is available"))?;
     if values.iter().any(|v| !v.is_finite()) {
@@ -94,12 +113,14 @@ pub(crate) fn resolve_live_texture_input(
         "roi_bounds_uv_m": support.roi_bounds_m.map(|b| [b.u_min_m, b.u_max_m, b.v_min_m, b.v_max_m]),
         "slice_coordinate_m": support.slice_coordinate_m, "time_s": step.time,
         "time_kind": "physical_s", "field_revision": crate::router_v2::handlers::sessions::status::field_quantity_revision(snapshot, "m").max(1),
-        "latest_magnetization": values,
     });
     let mut result = common
         .as_object()
         .cloned()
         .ok_or_else(|| invalid("Invalid live frame"))?;
+    if include_magnetization {
+        result.insert("latest_magnetization".into(), json!(values));
+    }
     if crate::router_v2::handlers::data::field_resolution::is_fdm_snapshot(snapshot) {
         let plan = snapshot
             .metadata
@@ -251,13 +272,15 @@ pub(crate) fn resolve_live_texture_input(
         result.insert("nodes_world_m".into(), json!(mesh.nodes));
         result.insert("elements".into(), json!(elements));
         result.insert("element_object_ids".into(), json!(owners));
-        result.insert(
-            "magnetization".into(),
-            json!(values
-                .chunks_exact(3)
-                .map(|v| [v[0], v[1], v[2]])
-                .collect::<Vec<_>>()),
-        );
+        if include_magnetization {
+            result.insert(
+                "magnetization".into(),
+                json!(values
+                    .chunks_exact(3)
+                    .map(|v| [v[0], v[1], v[2]])
+                    .collect::<Vec<_>>()),
+            );
+        }
         let (u, v, normal) = match plane_name {
             "xy" => (0usize, 1usize, 2usize),
             "xz" => (0, 2, 1),

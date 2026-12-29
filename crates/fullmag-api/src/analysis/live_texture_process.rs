@@ -2,7 +2,7 @@
 //! Private files carry large frames. A bounded acknowledgement controls reuse.
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
@@ -10,6 +10,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::texture_jobs::TextureJobSupervisorPolicy;
 
@@ -24,6 +25,40 @@ main()
 "#;
 const OK: &str = "FULLMAG_TEXTURE_WORKER_OK";
 const ERROR: &str = "FULLMAG_TEXTURE_WORKER_ERROR";
+const MAGNETIZATION_SCHEMA: &str = "fullmag.live_texture_magnetization.v1";
+const MAX_MAGNETIZATION_BYTES: usize = 512 * 1024 * 1024;
+
+/// Write the little-endian wire representation without allocating a second
+/// frame. The fixed filename is private to this supervised process.
+fn write_magnetization(path: &Path, values: &[f64]) -> Result<Value, String> {
+    let byte_length = values
+        .len()
+        .checked_mul(8)
+        .ok_or("Magnetization size overflow")?;
+    if values.is_empty() || values.len() % 3 != 0 || byte_length > MAX_MAGNETIZATION_BYTES {
+        return Err("Invalid live magnetization size".into());
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err("Live magnetization contains non-finite values".into());
+    }
+    let mut file = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    for chunk in values.chunks(buffer.len() / 8) {
+        let bytes = &mut buffer[..chunk.len() * 8];
+        for (value, dst) in chunk.iter().zip(bytes.chunks_exact_mut(8)) {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+        hash.update(&*bytes);
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    Ok(json!({
+        "schema": MAGNETIZATION_SCHEMA, "dtype": "f64_le",
+        "count": values.len(), "byte_length": byte_length,
+        "sha256": format!("{:x}", hash.finalize()),
+    }))
+}
 
 pub(crate) struct LiveTextureProcess {
     child: Child,
@@ -102,6 +137,7 @@ impl LiveTextureProcess {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn run(
         &mut self,
         input: Value,
@@ -110,6 +146,50 @@ impl LiveTextureProcess {
         sequence: u64,
         cancelled: impl Fn() -> bool,
     ) -> Result<Value, String> {
+        self.run_request(input, None, checkpoint, analysis_id, sequence, cancelled)
+    }
+
+    pub(crate) fn run_binary(
+        &mut self,
+        input: Value,
+        magnetization: &[f64],
+        checkpoint: Option<Value>,
+        analysis_id: &str,
+        sequence: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value, String> {
+        self.run_request(
+            input,
+            Some(magnetization),
+            checkpoint,
+            analysis_id,
+            sequence,
+            cancelled,
+        )
+    }
+
+    fn run_request(
+        &mut self,
+        input: Value,
+        magnetization: Option<&[f64]>,
+        checkpoint: Option<Value>,
+        analysis_id: &str,
+        sequence: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value, String> {
+        if cancelled() {
+            return Err(self.failure("Live texture subscription cancelled"));
+        }
+        if magnetization.is_some()
+            && (input.get("latest_magnetization").is_some()
+                || input.get("magnetization").is_some()
+                || !matches!(
+                    input.get("kind").and_then(Value::as_str),
+                    Some("active_session_snapshot" | "active_fem_snapshot")
+                ))
+        {
+            return Err("Binary magnetization requires metadata-only active snapshot".into());
+        }
         let dir = self.directory.path();
         let request_path = dir.join("request.json");
         let output_path = dir.join("output.json");
@@ -121,10 +201,17 @@ impl LiveTextureProcess {
                 Err(e) => return Err(e.to_string()),
             }
         }
-        let request = File::create(request_path).map_err(|e| e.to_string())?;
-        serde_json::to_writer(request, &json!({
+        let descriptor = magnetization
+            .map(|values| write_magnetization(&dir.join("magnetization.f64le"), values))
+            .transpose()?;
+        let mut request_data = json!({
             "snapshot": input, "state": checkpoint, "analysis_id": analysis_id, "sequence": sequence
-        })).map_err(|e| e.to_string())?;
+        });
+        if let Some(descriptor) = descriptor {
+            request_data["magnetization_binary"] = descriptor;
+        }
+        let request = File::create(request_path).map_err(|e| e.to_string())?;
+        serde_json::to_writer(request, &request_data).map_err(|e| e.to_string())?;
         if cancelled() {
             return Err(self.failure("Live texture subscription cancelled"));
         }
@@ -178,5 +265,41 @@ impl Drop for LiveTextureProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magnetization_wire_format_matches_python_fixture() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("magnetization.f64le");
+        let descriptor = write_magnetization(&path, &[0.0, -1.0, 2.0, 3.5, 0.0, 1.0]).unwrap();
+        assert_eq!(descriptor["schema"], MAGNETIZATION_SCHEMA);
+        assert_eq!(descriptor["dtype"], "f64_le");
+        assert_eq!(descriptor["count"], 6);
+        assert_eq!(descriptor["byte_length"], 48);
+        assert_eq!(
+            descriptor["sha256"],
+            "1cef371f5d4781a23649947c87fa3f3dc22885a99e8cc898449d0ae73d661eba"
+        );
+        let expected: Vec<u8> = [0.0f64, -1.0, 2.0, 3.5, 0.0, 1.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(fs::read(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn invalid_magnetization_does_not_replace_existing_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("magnetization.f64le");
+        fs::write(&path, b"previous").unwrap();
+        for values in [&[0.0, 1.0][..], &[0.0, f64::NAN, 1.0][..], &[][..]] {
+            assert!(write_magnetization(&path, values).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"previous");
+        }
     }
 }
