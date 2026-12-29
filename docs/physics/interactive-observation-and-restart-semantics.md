@@ -260,6 +260,12 @@ The storage setting belongs to `problem_meta.runtime_metadata.output_storage`.
 It does not add a time event. The checkpoint, output cursors and predecessor
 identity belong to the run. The two attempts use separate result directories.
 
+If the first launch fails before it saves any state, the user can correct
+the inputs and start a new attempt at the same output path. Check the
+original owner and both attempts before starting over. A completed result,
+a relaxation receipt or a saved step still requires the original request.
+A damaged checkpoint without a valid generation blocks the retry.
+
 For {eq}`eq-resume-trajectory`, the state includes the FP64 reduced
 magnetization at each P1 node, the accepted step number, absolute time in
 seconds, and the waveform origin in seconds. A prescribed drive uses the same

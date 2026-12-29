@@ -7390,11 +7390,25 @@ pub fn validate_script_recovery_plan(
         if fem::relax::supports_script_recovery(fem, &outputs) {
             return Ok(());
         }
+        let requested = plan
+            .provenance
+            .integrator_resolution
+            .as_ref()
+            .and_then(|r| r.requested_integrator)
+            .map(|method| method.as_str())
+            .unwrap_or("unspecified");
+        let resolved = fem.integrator.map(integrator_choice_name).unwrap_or("none");
+        return Err(RunError {
+            message: format!(
+                "the selected FEM plan cannot resume a script (requested {requested}, resolved {resolved}). \
+                 Use heun or rk4 with fix_dt, or adaptive rk23 with dt_max. \
+                 Use double precision. For demagnetization, use Robin or Dirichlet Poisson without demag_interval_s. \
+                 Thermal noise requires fix_dt and a fixed seed."
+            ),
+        });
     }
     Err(RunError {
-        message:
-            "the selected FEM plan cannot resume a script. Check the solver and active physics."
-                .into(),
+        message: "script continuation requires native FEM support".into(),
     })
 }
 

@@ -122,11 +122,17 @@ a crash, the runner uses a verified checkpoint. It can repeat work after
 that step. If no checkpoint exists yet, it starts again. It reuses a
 verified completed relaxation.
 
+If the CLI refuses the first launch before it saves a checkpoint or a
+completed relaxation, correct the inputs and use the same output path.
+The next launch starts in a new sibling directory. The CLI keeps the
+previous files. It checks both the latest attempt and its fallback for
+saved state before it accepts a different request.
+
 Keep the original directory, its hidden recovery files and its sibling
 attempts together. A retry writes a new sibling. The CLI prints its path.
-A completed result returns without another solve. Keep the same build,
-solver, mesh, physical inputs, sampling, end time and device, including
-the GPU UUID. To extend the run, select a new output and supply an explicit
+A completed result returns without another solve. To reuse saved state,
+keep the same build, solver, mesh, physical inputs, sampling, end time and
+device, including the GPU UUID. To extend the run, select a new output and supply an explicit
 initial state. A live writer, incompatible inputs or damaged required
 data stop the retry.
 

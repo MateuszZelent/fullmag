@@ -253,10 +253,11 @@ impl ScriptRecovery {
         let mut previous = None;
         let mut source = None;
         let mut lock = None;
-        if fresh {
+        let (first_id, epoch) = if fresh {
             // If another launcher creates this result now, lose the reservation
             // instead of silently starting an unrelated continuation.
             reservation.existing_output = ExistingOutputIR::Error;
+            (run_id.to_owned(), 1)
         } else {
             lock = Some(lock_writer(&control, false)?);
             let index_path = control.join(INDEX);
@@ -266,8 +267,8 @@ impl ScriptRecovery {
                     index_path.display()
                 )
             })?;
-            index.request.verify(&request)?;
             if index.completed {
+                index.request.verify(&request)?;
                 let output = index.latest.output(&root)?;
                 #[derive(Deserialize)]
                 struct Status {
@@ -295,42 +296,53 @@ impl ScriptRecovery {
                     "invalid script checkpoint lineage"
                 );
             }
+            // A refused first plan can leave an index without any saved state.
+            // Inspect the old attempts with their own request before comparing inputs.
             for attempt in std::iter::once(&index.latest).chain(index.fallback.as_ref()) {
-                if let Some(found) = attempt.source(&root, &request)? {
+                if let Some(found) = attempt.source(&root, &index.request)? {
                     source = Some(found);
                     previous = Some(attempt.clone());
                     break;
                 }
-                if previous.is_none()
-                    && attempt
+                if previous.is_none() {
+                    let receipt = attempt
                         .output(&root)?
                         .join(DIRECTORY)
-                        .join(relaxation::RECEIPT)
-                        .try_exists()?
-                {
-                    previous = Some(attempt.clone());
+                        .join(relaxation::RECEIPT);
+                    ensure_no_reparse_ancestors(&receipt).map_err(anyhow::Error::msg)?;
+                    if receipt.try_exists()? {
+                        previous = Some(attempt.clone());
+                    }
                 }
             }
-            if previous.is_none() {
-                eprintln!(
-                    "- stopped before the first checkpoint in {}. Start in a new result.",
-                    root.display()
-                );
-                previous = Some(index.latest);
-            } else {
-                let prior = previous
-                    .as_ref()
-                    .context("missing checkpoint owner")?
-                    .output(&root)?;
+            let parent = if let Some(saved) = &previous {
+                index.request.verify(&request)?;
+                let prior = saved.output(&root)?;
                 let replay = tree_bytes(&prior)?;
                 let available = fullmag_session::available_storage_bytes(&root)?;
                 ensure!(
                     available >= replay,
                     "output replay needs {replay} bytes, only {available} are available"
                 );
-            }
+                eprintln!("- resume source: {}", prior.display());
+                saved
+            } else {
+                eprintln!(
+                    "- stopped before the first checkpoint in {}. Start in a new result.",
+                    root.display()
+                );
+                &index.latest
+            };
             reservation.existing_output = ExistingOutputIR::Timestamp;
-        }
+            (
+                parent.owner.run_id.clone(),
+                parent
+                    .owner
+                    .ownership_epoch
+                    .checked_add(1)
+                    .context("script attempt counter exhausted")?,
+            )
+        };
         let lease = ProjectStorageLease::prepare(&reservation, default, script_dir, run_id)
             .map_err(anyhow::Error::msg)?;
         let output = &lease.resolved().output_dir;
@@ -339,19 +351,6 @@ impl ScriptRecovery {
         let lock = match lock {
             Some(lock) => lock,
             None => lock_writer(&control, true)?,
-        };
-        let (first_id, epoch) = if let Some(prior) = &previous {
-            eprintln!("- resume source: {}", prior.output(&root)?.display());
-            (
-                prior.owner.run_id.clone(),
-                prior
-                    .owner
-                    .ownership_epoch
-                    .checked_add(1)
-                    .context("script attempt counter exhausted")?,
-            )
-        } else {
-            (run_id.to_owned(), 1)
         };
         eprintln!("- script result: {}", output.display());
         let latest = Attempt {

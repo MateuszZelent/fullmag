@@ -55,6 +55,79 @@ fn fresh_run_owns_the_lock_and_a_stale_lease_is_not_a_live_writer() {
 }
 
 #[test]
+fn corrected_inputs_start_a_new_attempt_only_when_no_state_was_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive.zarr");
+    let start = |id, request| {
+        ScriptRecovery::prepare(&settings(), &path, dir.path(), id, request, None)
+    };
+    let (mut lease, first) = start("first", key()).unwrap().unwrap();
+    lease.finish(false).unwrap();
+    drop(first);
+
+    let corrected = || Request {
+        input_sha256: "c".repeat(64),
+        ..key()
+    };
+    let (mut lease, second) = start("second", corrected()).unwrap().unwrap();
+    assert_eq!(
+        lease.resolved().output_dir,
+        dir.path().join("drive-second-0.zarr")
+    );
+    assert_eq!(second.state.request, corrected());
+    assert_eq!(second.state.latest.owner.ownership_epoch, 2);
+    assert_eq!(second.state.latest.owner.run_id, "first");
+    assert!(second.source.is_none() && second.state.fallback.is_none());
+    lease.finish(false).unwrap();
+    drop(second);
+
+    let (mut lease, third) = start("third", corrected()).unwrap().unwrap();
+    assert_eq!(third.state.latest.owner.ownership_epoch, 3);
+    assert!(third.source.is_none() && third.state.fallback.is_none());
+    let control = third.directory.clone();
+    lease.finish(false).unwrap();
+    drop(third);
+
+    let index = path.join(DIRECTORY).join(INDEX);
+    let before = fs::read(&index).unwrap();
+    fs::write(control.join("solver-step-a.v1.bin"), b"torn").unwrap();
+    let error = start("fourth", key()).err().unwrap().to_string();
+    assert!(error.contains("damaged"), "{error}");
+    assert_eq!(fs::read(index).unwrap(), before);
+    assert!(!dir.path().join("drive-fourth-0.zarr").exists());
+}
+
+#[test]
+fn a_relaxation_in_the_fallback_still_requires_the_original_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drive.zarr");
+    let start = |id, request| {
+        ScriptRecovery::prepare(&settings(), &path, dir.path(), id, request, None)
+    };
+    let two_stages = || Request {
+        horizons: vec![None, Some(1e-9f64.to_bits())],
+        ..key()
+    };
+    let (mut lease, first) = start("first", two_stages()).unwrap().unwrap();
+    fs::write(first.directory.join(relaxation::RECEIPT), b"{}").unwrap();
+    lease.finish(false).unwrap();
+    drop(first);
+    let (mut lease, retry) = start("second", two_stages()).unwrap().unwrap();
+    assert!(retry.state.fallback.is_some());
+    lease.finish(false).unwrap();
+    drop(retry);
+
+    let mut changed = two_stages();
+    changed.input_sha256 = "c".repeat(64);
+    let index = path.join(DIRECTORY).join(INDEX);
+    let before = fs::read(&index).unwrap();
+    let error = start("third", changed).err().unwrap().to_string();
+    assert!(error.contains("inputs changed"), "{error}");
+    assert_eq!(fs::read(index).unwrap(), before);
+    assert!(!dir.path().join("drive-third-0.zarr").exists());
+}
+
+#[test]
 fn a_missing_index_preserves_the_prior_result_and_reports_the_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("drive.zarr");
