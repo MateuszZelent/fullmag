@@ -211,6 +211,10 @@ def _serve(directory: Path, memory_limit: int) -> None:
     _, hard = resource.getrlimit(resource.RLIMIT_AS)
     limit = memory_limit if hard == resource.RLIM_INFINITY else min(memory_limit, hard)
     resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+    # Every tracking step needs SciPy. Import it before waiting so a
+    # prewarmed worker does not pay its import cost on the first frame.
+    from .tracking import _require_scipy_linear_sum_assignment
+    _require_scipy_linear_sum_assignment()
     tracker_cache = _LiveTrackerCache()
     for command in sys.stdin:
         if command.strip() != "process":

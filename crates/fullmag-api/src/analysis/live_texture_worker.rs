@@ -2,9 +2,10 @@
 //! active execution plan and the same Python tracker is used for replay.
 
 use std::{
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, OnceLock},
     time::{Duration, Instant},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use serde_json::{json, Value};
 
@@ -19,6 +20,56 @@ use crate::{
     schemas::magnetic_textures::*,
     types::{AppState, SessionStateResponse},
 };
+
+// Only idle prewarming is limited here. A worker that starts processing
+// releases its warmup slot and follows the existing supervisor lifecycle.
+const TEXTURE_WARMUP_SLOTS: usize = 2;
+const TEXTURE_WARMUP_TTL: Duration = Duration::from_secs(10);
+
+fn texture_warmup_slots() -> &'static Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(Semaphore::new(TEXTURE_WARMUP_SLOTS)))
+}
+
+#[derive(Default)]
+struct TextureWarmup {
+    attempted: Option<(String, bool)>,
+    slot: Option<(OwnedSemaphorePermit, Instant)>,
+    processing_started: bool,
+}
+
+impl TextureWarmup {
+    fn reserve(&mut self, slots: &Arc<Semaphore>, run: &str, busy: bool, now: Instant) -> bool {
+        if self.processing_started || self.slot.is_some()
+            || self.attempted.as_ref().is_some_and(|(id, was_busy)| id == run && *was_busy == busy)
+        {
+            return false;
+        }
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            return false;
+        };
+        self.attempted = Some((run.to_owned(), busy));
+        self.slot = Some((slot, now + TEXTURE_WARMUP_TTL));
+        true
+    }
+
+    fn expire(&mut self, now: Instant) -> bool {
+        if self.slot.as_ref().is_some_and(|(_, deadline)| now >= *deadline) {
+            self.slot = None;
+            return true;
+        }
+        false
+    }
+
+    fn release(&mut self) {
+        self.slot = None;
+    }
+
+    fn start_processing(&mut self) {
+        self.processing_started = true;
+        self.release();
+    }
+}
 
 fn texture_execution_projected(snapshot: &SessionStateResponse) -> bool {
     let s = &snapshot.session;
@@ -302,6 +353,7 @@ pub(crate) fn start_subscription(
         let mut segment = 1u64;
         let mut checkpoint = None;
         let mut python_worker: Option<LiveTextureProcess> = None;
+        let mut warmup = TextureWarmup::default();
         let mut last_time: Option<f64> = None;
         let mut next_due: Option<f64> = None;
         let mut last_domain: Option<String> = None;
@@ -332,9 +384,33 @@ pub(crate) fn start_subscription(
             if context.session_id != sub.session_id || context.session_epoch != sub.session_epoch {
                 break;
             }
+            if warmup.expire(Instant::now()) {
+                python_worker = None;
+            }
             let Some(mut snapshot) = state.current_live_state.read().await.clone() else {
                 continue;
             };
+            // Do not start a child for a superseded owner. Warmup sends no
+            // field data; normal frame qualification and fencing still apply.
+            if snapshot.session.session_id != sub.session_id {
+                break;
+            }
+            if python_worker.is_none()
+                && warmup.reserve(texture_warmup_slots(), &snapshot.session.run_id,
+                    snapshot.runtime_status.is_busy, Instant::now())
+            {
+                let root = state.repo_root.clone();
+                let spawned = tokio::task::spawn_blocking(move || LiveTextureProcess::spawn(&root)).await;
+                if !state.live_textures.subscription_is_active(&sub.subscription_id)
+                    || state.current_live_session_epoch.load(Ordering::Acquire) != sub.session_epoch
+                {
+                    break;
+                }
+                match spawned {
+                    Ok(Ok(process)) => python_worker = Some(process),
+                    _ => warmup.release(), // On-demand startup remains available.
+                }
+            }
 
             let mut authored_config = None;
             let mut accepted_cursor: Option<(String, u64)> = None;
@@ -627,6 +703,8 @@ pub(crate) fn start_subscription(
             let root = state.repo_root.clone();
             let saved = checkpoint.clone();
             let analysis_id = sub.subscription_id.clone();
+            // Reuse the same child, releasing only its idle warmup slot.
+            warmup.start_processing();
             let mut process = python_worker.take();
             let cancel_state = state.clone();
             let cancel_sub = sub.subscription_id.clone();
@@ -751,6 +829,40 @@ pub(crate) fn start_subscription(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod texture_warmup_tests {
+    use super::*;
+
+    #[test]
+    fn idle_workers_are_bounded_expire_and_do_not_restart_until_transition() {
+        let slots = Arc::new(Semaphore::new(1));
+        let now = Instant::now();
+        let mut first = TextureWarmup::default();
+        let mut second = TextureWarmup::default();
+        assert!(first.reserve(&slots, "run-a", false, now));
+        assert!(!second.reserve(&slots, "run-b", false, now));
+        assert!(!first.expire(now + TEXTURE_WARMUP_TTL - Duration::from_millis(1)));
+        assert!(first.expire(now + TEXTURE_WARMUP_TTL));
+        assert!(!first.reserve(&slots, "run-a", false, now + TEXTURE_WARMUP_TTL));
+        assert!(second.reserve(&slots, "run-b", false, now + TEXTURE_WARMUP_TTL));
+        second.start_processing();
+        assert!(!second.reserve(&slots, "run-c", true, now + TEXTURE_WARMUP_TTL));
+        assert!(first.reserve(&slots, "run-a", true, now + TEXTURE_WARMUP_TTL));
+    }
+
+    #[test]
+    fn failed_warmup_releases_slot_without_retrying_same_phase() {
+        let slots = Arc::new(Semaphore::new(1));
+        let mut warmup = TextureWarmup::default();
+        let now = Instant::now();
+        assert!(warmup.reserve(&slots, "run", false, now));
+        warmup.release();
+        assert_eq!(slots.available_permits(), 1);
+        assert!(!warmup.reserve(&slots, "run", false, now));
+        assert!(warmup.reserve(&slots, "next-run", false, now));
+    }
 }
 
 #[cfg(test)]
