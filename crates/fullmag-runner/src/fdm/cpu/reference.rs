@@ -2669,7 +2669,124 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
                 )
             })
             .unwrap_or_default();
+        // The initial observation is independent of whether the integrator
+        // advances. Fully frozen stages may skip the stepping loop entirely.
+        if live.as_ref().and_then(|consumer| consumer.interrupt_requested)
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            cancelled = true;
+        }
+        if !cancelled && !recovery_stop_after_step && step_count == 0
+            && live
+                .as_ref()
+                .is_some_and(|consumer| consumer.initial_snapshot)
+        {
+            if let Some(live) = live.as_mut() {
+                let live_materialization_started = Instant::now();
+                let display_selection = live.display_selection.map(|get| get());
+                let preview_due = display_selection
+                    .as_ref()
+                    .map(|selection| {
+                        display_refresh_due(
+                            last_preview_revision,
+                            selection,
+                            current_stats.step,
+                        )
+                    })
+                    .unwrap_or(false);
+                let preview_targets_global_scalar = display_selection
+                    .as_ref()
+                    .is_some_and(display_is_global_scalar);
+                let preview_field = if preview_due && !preview_targets_global_scalar {
+                    let selection = display_selection.as_ref().expect("checked preview_due");
+                    let request = selection.preview_request();
+                    if let Some(field) = build_direct_preview_field_if_available(
+                        &problem,
+                        &state,
+                        &request,
+                        live.grid,
+                        plan.active_mask.as_deref(),
+                    )? {
+                        Some(field)
+                    } else {
+                        if current_observables_stale || current_observables.is_none() {
+                            current_observables = Some(observe_state_with_antenna_field(
+                                &problem,
+                                &state,
+                                Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
+                            )?);
+                            current_observables_stale = false;
+                        }
+                        let current_observables = current_observables
+                            .as_ref()
+                            .expect("current observables should be initialized");
+                        Some(build_grid_preview_field(
+                            &request,
+                            select_observables(current_observables, &request.quantity)?,
+                            live.grid,
+                            plan.active_mask.as_deref(),
+                        ))
+                    }
+                } else {
+                    None
+                };
+                let magnetization = Some(flatten_vectors(state.magnetization()));
+                let mut live_copy_metrics = FieldCopyMetrics::default();
+                if let Some(values) = magnetization.as_deref() {
+                    live_copy_metrics.add_f64_payload(values);
+                }
+                if let Some(field) = preview_field.as_ref() {
+                    live_copy_metrics.add_f64_payload(&field.vector_field_values);
+                }
+                if live_copy_metrics.payload_count > 0 {
+                    live_copy_metrics.wall_time_ns =
+                        live_materialization_started.elapsed().as_nanos() as u64;
+                }
+                live_field_snapshot_metrics.add(live_copy_metrics);
+                apply_step_field_copy_metrics(&mut current_stats, live_copy_metrics);
+                let action = (live.on_step)(StepUpdate {
+                    coupled_checkpoint: final_abm3_checkpoint
+                        .clone()
+                        .or_else(|| final_frozen_checkpoint.clone()),
+                    stats: current_stats.clone(),
+                    scalar_row_due: preview_due && preview_targets_global_scalar,
+                    grid: live.grid,
+                    fem_mesh_generation_id: None,
+                    magnetization,
+                    preview_field,
+                    cached_preview_fields: None,
+                    hysteresis_field_m_t: None,
+                    hysteresis_point_index: None,
+                    hysteresis_settle_step_index: None,
+                    hysteresis_settle_step_kind: None,
+                    hysteresis_settle_step_method: None,
+                    terminal_field_snapshot: false,
+                    finished: false,
+                    magnetization_carrier: None,
+                });
+                if preview_due {
+                    last_preview_revision = Some(
+                        display_selection
+                            .as_ref()
+                            .expect("checked preview_due")
+                            .revision,
+                    );
+                }
+                match action {
+                    StepAction::Continue => {}
+                    StepAction::Stop => {
+                        cancelled = true;
+                    }
+                    StepAction::Pause => {
+                        paused = true;
+                    }
+                }
+            }
+        }
+
         while !skip_frozen_dynamics
+            && !cancelled
+            && !paused
             && !recovery_stop_after_step
             && if spin_transport.is_some() || mechanical_clock {
                 state.time_seconds < stage_end_time_s
@@ -2689,116 +2806,6 @@ pub(crate) fn execute_reference_fdm_with_terminal_context_and_vortex(
             {
                 cancelled = true;
                 break;
-            }
-
-            if step_count == 0
-                && live
-                    .as_ref()
-                    .is_some_and(|consumer| consumer.initial_snapshot)
-            {
-                if let Some(live) = live.as_mut() {
-                    let live_materialization_started = Instant::now();
-                    let display_selection = live.display_selection.map(|get| get());
-                    let preview_due = display_selection
-                        .as_ref()
-                        .map(|selection| {
-                            display_refresh_due(
-                                last_preview_revision,
-                                selection,
-                                current_stats.step,
-                            )
-                        })
-                        .unwrap_or(false);
-                    let preview_targets_global_scalar = display_selection
-                        .as_ref()
-                        .is_some_and(display_is_global_scalar);
-                    let preview_field = if preview_due && !preview_targets_global_scalar {
-                        let selection = display_selection.as_ref().expect("checked preview_due");
-                        let request = selection.preview_request();
-                        if let Some(field) = build_direct_preview_field_if_available(
-                            &problem,
-                            &state,
-                            &request,
-                            live.grid,
-                            plan.active_mask.as_deref(),
-                        )? {
-                            Some(field)
-                        } else {
-                            if current_observables_stale || current_observables.is_none() {
-                                current_observables = Some(observe_state_with_antenna_field(
-                                    &problem,
-                                    &state,
-                                    Some(resolved_antenna_zeeman_field(plan, state.time_seconds)),
-                                )?);
-                                current_observables_stale = false;
-                            }
-                            let current_observables = current_observables
-                                .as_ref()
-                                .expect("current observables should be initialized");
-                            Some(build_grid_preview_field(
-                                &request,
-                                select_observables(current_observables, &request.quantity)?,
-                                live.grid,
-                                plan.active_mask.as_deref(),
-                            ))
-                        }
-                    } else {
-                        None
-                    };
-                    let magnetization = Some(flatten_vectors(state.magnetization()));
-                    let mut live_copy_metrics = FieldCopyMetrics::default();
-                    if let Some(values) = magnetization.as_deref() {
-                        live_copy_metrics.add_f64_payload(values);
-                    }
-                    if let Some(field) = preview_field.as_ref() {
-                        live_copy_metrics.add_f64_payload(&field.vector_field_values);
-                    }
-                    if live_copy_metrics.payload_count > 0 {
-                        live_copy_metrics.wall_time_ns =
-                            live_materialization_started.elapsed().as_nanos() as u64;
-                    }
-                    live_field_snapshot_metrics.add(live_copy_metrics);
-                    apply_step_field_copy_metrics(&mut current_stats, live_copy_metrics);
-                    let action = (live.on_step)(StepUpdate {
-                        coupled_checkpoint: final_abm3_checkpoint
-                            .clone()
-                            .or_else(|| final_frozen_checkpoint.clone()),
-                        stats: current_stats.clone(),
-                        scalar_row_due: preview_due && preview_targets_global_scalar,
-                        grid: live.grid,
-                        fem_mesh_generation_id: None,
-                        magnetization,
-                        preview_field,
-                        cached_preview_fields: None,
-                        hysteresis_field_m_t: None,
-                        hysteresis_point_index: None,
-                        hysteresis_settle_step_index: None,
-                        hysteresis_settle_step_kind: None,
-                        hysteresis_settle_step_method: None,
-                        terminal_field_snapshot: false,
-                        finished: false,
-                        magnetization_carrier: None,
-                    });
-                    if preview_due {
-                        last_preview_revision = Some(
-                            display_selection
-                                .as_ref()
-                                .expect("checked preview_due")
-                                .revision,
-                        );
-                    }
-                    match action {
-                        StepAction::Continue => {}
-                        StepAction::Stop => {
-                            cancelled = true;
-                            break;
-                        }
-                        StepAction::Pause => {
-                            paused = true;
-                            break;
-                        }
-                    }
-                }
             }
 
             let remaining = stage_end_time_s - state.time_seconds;
@@ -6939,6 +6946,36 @@ mod tests {
             executed.result.steps.last().map(|step| step.time),
             Some(endpoint)
         );
+    }
+
+    #[test]
+    fn fully_frozen_time_evolution_still_publishes_the_initial_live_state() {
+        let mut plan = make_test_plan();
+        plan.frozen_spins = Some(resolved_frozen_spins_test_plan(vec![true; 16]));
+        let display = crate::DisplaySelectionState::default;
+        let mut updates = Vec::new();
+        let mut observer = |update: StepUpdate| {
+            updates.push(update);
+            StepAction::Continue
+        };
+        let executed = execute_reference_fdm(
+            &plan, 5.0e-14, &[],
+            Some(LiveStepConsumer {
+                grid: plan.grid.cells,
+                field_cadence: crate::LiveFieldCadence::every_n_steps(u64::MAX),
+                initial_snapshot: true,
+                display_selection: Some(&display),
+                interrupt_requested: None,
+                on_step: &mut observer,
+            }),
+            None,
+        ).expect("fully frozen time evolution");
+        let initial = updates.first().expect("initial live observation");
+        assert_eq!(initial.stats.step, 0);
+        assert_eq!(initial.stats.time, 0.0);
+        assert_eq!(initial.magnetization.as_ref().map(Vec::len), Some(48));
+        assert_eq!(executed.result.completion.unwrap().metric_name.as_deref(),
+            Some("all_active_dofs_frozen_time_advance"));
     }
 
     #[test]
