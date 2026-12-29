@@ -413,15 +413,11 @@ impl ScriptRecovery {
             stage,
             self.relaxation_digest()?,
         ))?);
-        // Reserve both generations and an in-flight replacement. The payload
-        // has one FP64 vector per mesh node and a bounded control record.
-        let payload = (fem.mesh.nodes.len() as u64)
-            .checked_mul(24)
-            .and_then(|n| n.checked_add(8 * 1024 * 1024))
-            .context("checkpoint size overflow")?;
-        let budget = payload
-            .checked_mul(3)
-            .context("checkpoint budget overflow")?;
+        let budget = checkpoint_budget(
+            fem.mesh.nodes.len() as u64,
+            fem.enable_demag,
+            fem.integrator,
+        )?;
         let available = fullmag_session::available_storage_bytes(&self.directory)?;
         ensure!(
             available >= budget,
@@ -441,6 +437,28 @@ impl ScriptRecovery {
         self.state.completed = true;
         self.state.write(&self.control)
     }
+}
+
+// Allow for CPU execution before the runner binds the device. A P1 node
+// needs m, one Poisson value and, for RK23, up to three derivative values.
+fn checkpoint_budget(
+    nodes: u64,
+    demag: bool,
+    integrator: Option<fullmag_ir::IntegratorChoice>,
+) -> Result<u64> {
+    let bytes_per_node = if !demag {
+        24
+    } else if integrator == Some(fullmag_ir::IntegratorChoice::Rk23) {
+        56
+    } else {
+        32
+    };
+    // Two generations and one in-flight replacement. Each has a control record.
+    nodes
+        .checked_mul(bytes_per_node)
+        .and_then(|n| n.checked_add(8 * 1024 * 1024))
+        .and_then(|n| n.checked_mul(3))
+        .context("checkpoint budget overflow")
 }
 
 fn tree_bytes(root: &Path) -> Result<u64> {

@@ -139,6 +139,11 @@ The trace includes that cost. For CPU Robin and Dirichlet solves, each
 checkpoint also stores the full scalar potential and a reusable RK23
 derivative when available. Budget one FP64 value per potential degree
 of freedom and up to three more per magnetization node.
+Before the runner selects the device, the CLI checks space for two slots
+and a temporary replacement. Each slot allows 8 MiB for control data and
+24 bytes per P1 node without demagnetization. With Poisson, allow 32 bytes
+per node for Heun or RK4 and 56 bytes for RK23. Keep extra space for the
+new result and the replay of the saved data.
 
 ### Zapis tylko magnetyzacji z wybranego etapu
 

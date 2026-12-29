@@ -149,3 +149,22 @@ fn only_a_direct_sibling_from_the_same_run_can_supply_a_checkpoint() {
         assert!(first.state.latest.output(&path).is_err());
     }
 }
+
+#[test]
+fn checkpoint_budget_includes_the_poisson_iterate_and_reusable_derivative() {
+    use fullmag_ir::IntegratorChoice::{Heun, Rk23, Rk4};
+
+    let nodes = 670_801;
+    for (demag, solver, words) in [
+        (false, Rk23, 3),
+        (true, Heun, 4),
+        (true, Rk4, 4),
+        (true, Rk23, 7),
+    ] {
+        let slot = checkpoint_budget(nodes, demag, Some(solver)).unwrap() / 3;
+        assert!(slot >= nodes * words * 8 + 8 * 1024 * 1024);
+    }
+    assert!(checkpoint_budget(u64::MAX, true, Some(Rk23)).is_err());
+    assert!(checkpoint_budget(u64::MAX / 56, true, Some(Rk23)).is_err());
+    assert!(checkpoint_budget(u64::MAX / 112, true, Some(Rk23)).is_err());
+}
