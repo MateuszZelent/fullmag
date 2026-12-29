@@ -9,7 +9,9 @@ import json
 from pathlib import Path, PurePosixPath
 
 from prepare_magnetic_waveguide_dispersion import render as render_dispersion
-from prepare_magnetic_waveguide_smoke import CASES, EXTRA_CASES, render as render_wave
+from prepare_magnetic_waveguide_smoke import (
+    CASES, EXTRA_CASES, render as render_wave, validate_recipe, verify_dispersion_evidence,
+)
 
 DISPERSION = ("dispersion_pulse", "dispersion_baseline")
 OUTPUT_ROOT = PurePosixPath("/opt/fullmag/script-output")
@@ -41,8 +43,12 @@ def validate_standalone(content: str, expected_output: PurePosixPath) -> None:
 
 
 def stage_models(*, repo_root: Path, models_dir: Path, launch_dir: Path, results_dir: PurePosixPath,
-                 device: str, kind: str, labels: list[str], dry_run: bool = False) -> list[dict]:
+                 device: str, kind: str, labels: list[str], dry_run: bool = False, recipe=None) -> list[dict]:
     """Copy only exact generated scripts, leaving all source and result trees untouched."""
+    if recipe is not None:
+        if kind != "waves":
+            raise ValueError("A qualification recipe applies only to waves")
+        recipe = validate_recipe(recipe)
     if device not in ("cpu", "gpu") or kind not in ("waves", "dispersion"):
         raise ValueError("Invalid device or model kind")
     if (not results_dir.is_absolute() or ".." in results_dir.parts
@@ -66,7 +72,7 @@ def stage_models(*, repo_root: Path, models_dir: Path, launch_dir: Path, results
         if destination.parent.exists() or destination.parent.is_symlink():
             raise FileExistsError(f"Launch directory already exists: {destination.parent}")
         content = source.read_bytes()
-        expected = (render_wave(wave_template, label, Path(str(results_dir)), device) if kind == "waves"
+        expected = (render_wave(wave_template, label, Path(str(results_dir)), device, recipe) if kind == "waves"
                     else render_dispersion(templates, label, Path(str(results_dir)), device))
         if content != expected.encode("utf-8"):
             raise ValueError(f"{label}: source differs from the current generated qualification model")
@@ -93,11 +99,18 @@ def main():
     parser.add_argument("--device", choices=("cpu", "gpu"), required=True)
     parser.add_argument("--kind", choices=("waves", "dispersion"), required=True)
     parser.add_argument("--labels", nargs="+", required=True)
+    parser.add_argument("--recipe", type=Path, help="Frozen qualification recipe for a non-default wave series")
+    parser.add_argument("--dispersion-evidence", type=Path, help="Exact report bound to the recipe")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if bool(args.recipe) != bool(args.dispersion_evidence):
+        parser.error("--recipe and --dispersion-evidence must be supplied together")
+    recipe = validate_recipe(json.loads(args.recipe.read_text())) if args.recipe else None
+    if recipe is not None:
+        verify_dispersion_evidence(recipe, args.dispersion_evidence)
     records = stage_models(repo_root=args.repo_root, models_dir=args.models_dir, launch_dir=args.launch_dir,
                            results_dir=args.results_dir, device=args.device, kind=args.kind, labels=args.labels,
-                           dry_run=args.dry_run)
+                           dry_run=args.dry_run, recipe=recipe)
     print(json.dumps({"dry_run": args.dry_run, "models": records}, indent=2))
 
 

@@ -96,5 +96,48 @@ class ReverseIncidentControlTests(unittest.TestCase):
             self.assertNotIn("incident_equilibrium_frame_index", req["w3_vs_w1_trap"]["parameters"]["waveguide_probes"])
 
 
+class QualificationRecipeTests(unittest.TestCase):
+    def recipe(self, evidence_hash="a" * 64):
+        return {"schema": MODULE.RECIPE_SCHEMA, "drive_frequency_hz": 62.5e9, "probe_spacing_m": 8e-9,
+                "sample_period_s": 1e-12, "duration_s": .8e-9, "max_abs_k_rad_m": .08e9,
+                "dispersion_evidence_sha256": evidence_hash}
+
+    def test_recipe_models_and_api_share_digest_and_legacy_is_unchanged(self):
+        recipe = self.recipe()
+        template = MODULE.TEMPLATE.read_text()
+        root = Path("/opt/fullmag/script-output/qualification/new")
+        digest = MODULE.recipe_sha256(recipe)
+        for label in (*MODULE.CASES, *MODULE.EXTRA_CASES):
+            model = MODULE.render(template, label, root, "gpu", recipe)
+            self.assertIn(digest, model)
+            self.assertIn("DRIVE_FREQ_HZ = 62500000000.0", model)
+            self.assertIn("PROBE_SAMPLE_DT_S = 1e-12", model)
+            self.assertIn("PROPAGATE_UNTIL_S = 8e-10", model)
+            ast.parse(model)
+        requests = MODULE.requests(root, False, recipe=recipe, incident_controls=True)
+        for req in requests["requests"].values():
+            self.assertEqual(req["parameters"]["protocol"]["qualification_recipe_sha256"], digest)
+            for actual, expected in zip(req["parameters"]["waveguide_probes"]["left_s_m"], [250, 258, 266]):
+                self.assertAlmostEqual(actual / 1e-9, expected)
+        self.assertIn("DRIVE_FREQ_HZ = 18.0e9", MODULE.render(template, "w1", root))
+
+    def test_evidence_digest_and_resolution_and_alias_rejected(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            report.write_text(json.dumps({"schema": "fullmag.empty_guide_dispersion_probe.v1",
+                "frequency_resolution_hz": 2.5e9, "frequencies": [
+                {"frequency_hz": 62.34e9, "k_rad_m": .057e9, "candidate": True}]}))
+            recipe = self.recipe(hashlib.sha256(report.read_bytes()).hexdigest())
+            MODULE.verify_dispersion_evidence(recipe, report)
+            with self.assertRaisesRegex(ValueError, "alias"):
+                MODULE.validate_recipe({**recipe, "max_abs_k_rad_m": 1e9})
+            with self.assertRaisesRegex(ValueError, "samples"):
+                MODULE.validate_recipe({**recipe, "sample_period_s": 10e-12})
+            report.write_text(report.read_text() + " ")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                MODULE.verify_dispersion_evidence(recipe, report)
+
+
 if __name__ == "__main__":
     unittest.main()

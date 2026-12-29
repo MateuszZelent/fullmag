@@ -243,5 +243,64 @@ class ReverseIncidentValidationTests(unittest.TestCase):
                 verify.validate_requests(doc, server, local)
 
 
+class RecipePhaseTests(unittest.TestCase):
+    def recipe(self):
+        return {"schema": prepare.RECIPE_SCHEMA, "drive_frequency_hz": 62.5e9, "probe_spacing_m": 8e-9,
+                "sample_period_s": 1e-12, "duration_s": .8e-9, "max_abs_k_rad_m": .08e9,
+                "dispersion_evidence_sha256": "a" * 64}
+
+    def test_signed_phase_below_one_sample_and_alias_rejection(self):
+        t = np.arange(801) * 1e-12
+        x = np.arange(3) * 8e-9
+        r = self.recipe()
+        f = r["drive_frequency_hz"]
+        forward = 1e-7 * np.cos(2*np.pi*f*t[:, None] - .03e9*x)
+        measured = verify.direction_measurement(t, x, forward, recipe=r)
+        self.assertTrue(measured["drive_band_verified"])
+        self.assertTrue(measured["consistent_positive_delays"])
+        self.assertLess(measured["pairs"][0]["lag_s"], 1e-12)
+        backward = 1e-7 * np.cos(2*np.pi*f*t[:, None] + .03e9*x)
+        self.assertFalse(verify.direction_measurement(t, x, backward, recipe=r)["consistent_positive_delays"])
+        self.assertTrue(verify.direction_measurement(t, x, backward, reverse=True, recipe=r)["consistent_positive_delays"])
+        alias = 1e-7 * np.cos(2*np.pi*f*t[:, None] - .5e9*x)
+        self.assertFalse(verify.direction_measurement(t, x, alias, recipe=r)["consistent_positive_delays"])
+        noise = np.random.default_rng(42).normal(size=forward.shape) * 1e-7
+        self.assertFalse(verify.direction_measurement(t, x, noise, recipe=r)["drive_band_verified"])
+        with self.assertRaisesRegex(ValueError, "clock"):
+            verify.direction_measurement(t[::2], x, forward[::2], recipe=r)
+
+    def test_resolved_request_rejects_mixed_recipe_and_probe_geometry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp)
+            for label in (*prepare.CASES, *prepare.EXTRA_CASES):
+                (local / (label + ".zarr/main.zarr/stages")).mkdir(parents=True)
+            server = Path("/opt/fullmag/script-output/results")
+            doc = prepare.requests(server, True, local_root=local, incident_controls=True, recipe=self.recipe())
+            verify.validate_requests(doc, server, local)
+            req = doc["requests"]["w1_vs_w0"]["parameters"]
+            req["protocol"]["qualification_recipe_sha256"] = "b" * 64
+            with self.assertRaisesRegex(ValueError, "recipe identity"):
+                verify.validate_requests(doc, server, local)
+            req["protocol"]["qualification_recipe_sha256"] = prepare.recipe_sha256(self.recipe())
+            req["waveguide_probes"]["left_s_m"] = [250e-9, 280e-9, 310e-9]
+            with self.assertRaisesRegex(ValueError, "recipe identity"):
+                verify.validate_requests(doc, server, local)
+
+    def test_api_worker_spec_must_match_recipe_and_sources(self):
+        import base64
+        r = self.recipe()
+        request = prepare.requests(Path("/opt/fullmag/script-output/new"), False, recipe=r)["requests"]["w1_vs_w0"]
+        spec = {"parameters": request["parameters"], "source_path": request["source"]["path"],
+                "reference_path": request["reference_source"]["path"], "operation": "waveguide"}
+        def response(payload):
+            data = base64.b64encode(json.dumps(payload).encode()).decode()
+            script = ("import json, base64\nfrom fullmag.analysis.textures.worker import execute_texture_analysis_job\n"
+                      f"spec = json.loads(base64.b64decode('{data}'))\nresult = execute_texture_analysis_job(spec)\n")
+            return {"job": {"cache_key": "cache"}, "manifest": {"cache_key": "cache", "provenance": {"python_script": script}}}
+        verify.validate_job_recipe(response(spec), request, r)
+        with self.assertRaisesRegex(ValueError, "differs"):
+            verify.validate_job_recipe(response({**spec, "reference_path": "/wrong"}), request, r)
+
+
 if __name__ == "__main__":
     unittest.main()

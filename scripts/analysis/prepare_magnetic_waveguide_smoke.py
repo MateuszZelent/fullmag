@@ -21,13 +21,87 @@ CASES = {
 EXTRA_CASES = {"w1_reverse": ("W1", False)}
 
 
+RECIPE_SCHEMA = "fullmag.waveguide_qualification_recipe.v1"
+RECIPE_FIELDS = {"schema", "drive_frequency_hz", "probe_spacing_m", "sample_period_s",
+                 "duration_s", "max_abs_k_rad_m", "dispersion_evidence_sha256"}
+
+
+def validate_recipe(value: dict) -> dict:
+    """Normalize an explicit, independently calibrated qualification recipe."""
+    if not isinstance(value, dict) or set(value) != RECIPE_FIELDS or value["schema"] != RECIPE_SCHEMA:
+        raise ValueError("Invalid waveguide qualification recipe fields or schema")
+    import math
+    normalized = {"schema": RECIPE_SCHEMA}
+    for key in ("drive_frequency_hz", "probe_spacing_m", "sample_period_s", "duration_s", "max_abs_k_rad_m"):
+        number = value[key]
+        if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number) or number <= 0:
+            raise ValueError(f"{key} must be finite and positive")
+        normalized[key] = float(number)
+    digest = value["dispersion_evidence_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("A SHA-256 of the independent dispersion evidence is required")
+    normalized["dispersion_evidence_sha256"] = digest
+    f, dt, ds, duration, k = (normalized[k] for k in ("drive_frequency_hz", "sample_period_s",
+                                    "probe_spacing_m", "duration_s", "max_abs_k_rad_m"))
+    if f * dt > 0.2 or duration * f < 4:
+        raise ValueError("Recipe requires at least five samples per period and four recorded periods")
+    if k * ds >= 0.8 * math.pi:
+        raise ValueError("Spatial alias risk: max_abs_k_rad_m * probe_spacing_m must be below 0.8 pi")
+    if (ds > 60e-9 or abs(duration / dt - round(duration / dt)) > 1e-6
+            or abs(dt / 1e-13 - round(dt / 1e-13)) > 1e-6
+            or dt < 1e-13):
+        raise ValueError("Probe span or sample clock is invalid for the fixed 0.1 ps solver step")
+    return normalized
+
+
+def recipe_sha256(recipe: dict) -> str:
+    import hashlib
+    canonical = json.dumps(validate_recipe(recipe), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def verify_dispersion_evidence(recipe: dict, path: Path) -> None:
+    """Require the exact independent measurement and an accepted nearby frequency."""
+    import hashlib
+    recipe = validate_recipe(recipe)
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != recipe["dispersion_evidence_sha256"]:
+        raise ValueError("Dispersion evidence digest differs from the frozen recipe")
+    report = json.loads(raw)
+    if report.get("schema") != "fullmag.empty_guide_dispersion_probe.v1":
+        raise ValueError("Unsupported dispersion evidence schema")
+    resolution = report.get("frequency_resolution_hz")
+    if not isinstance(resolution, (int, float)) or not 0 < resolution <= recipe["drive_frequency_hz"] / 4:
+        raise ValueError("Dispersion evidence has insufficient frequency resolution")
+    matches = [r for r in report.get("frequencies", []) if r.get("candidate") is True
+               and isinstance(r.get("frequency_hz"), (int, float))
+               and abs(r["frequency_hz"] - recipe["drive_frequency_hz"]) <= resolution / 2
+               and isinstance(r.get("k_rad_m"), (int, float))
+               and 0 < r["k_rad_m"] <= recipe["max_abs_k_rad_m"]]
+    if not matches:
+        raise ValueError("No accepted dispersion bin supports the selected frequency and k bound")
+
+
+def probe_settings(recipe: dict | None = None) -> dict:
+    if recipe is None:
+        left, right = [250e-9, 280e-9, 310e-9], [490e-9, 520e-9, 550e-9]
+    else:
+        recipe = validate_recipe(recipe)
+        ds = recipe["probe_spacing_m"]
+        left = [250e-9, 250e-9 + ds, 250e-9 + 2 * ds]
+        right = [550e-9 - 2 * ds, 550e-9 - ds, 550e-9]
+    return {"left_s_m": left, "right_s_m": right, "transverse_samples": 40,
+            "equilibrium_frame_index": 0, "reference_equilibrium_frame_index": 0,
+            "component": "x", "full_grid_is_waveguide": True}
+
+
 def replace_once(text: str, old: str, new: str) -> str:
     if text.count(old) != 1:
         raise ValueError(f"Waveguide template changed at {old!r}")
     return text.replace(old, new, 1)
 
 
-def render(template: str, label: str, output_root: Path, device: str = "cpu") -> str:
+def render(template: str, label: str, output_root: Path, device: str = "cpu", recipe: dict | None = None) -> str:
     if device not in ("cpu", "gpu"):
         raise ValueError("Device must be cpu or gpu")
     case, trap = (CASES | EXTRA_CASES)[label]
@@ -75,6 +149,20 @@ CELL_M = (4.0e-9, 4.0e-9, 2.0e-9)
         text = replace_once(text,
                             '"downstream_probes_s_m": [90.0e-9, 120.0e-9, 150.0e-9]',
                             '"downstream_probes_s_m": [-150.0e-9, -120.0e-9, -90.0e-9]')
+    if recipe is not None:
+        recipe = validate_recipe(recipe)
+        text = replace_once(text, "DRIVE_FREQ_HZ = 18.0e9", f"DRIVE_FREQ_HZ = {recipe['drive_frequency_hz']!r}")
+        text = replace_once(text, "PROPAGATE_UNTIL_S = 0.4e-9", f"PROPAGATE_UNTIL_S = {recipe['duration_s']!r}")
+        text = replace_once(text, "PROBE_SAMPLE_DT_S = 2.0e-12", f"PROBE_SAMPLE_DT_S = {recipe['sample_period_s']!r}")
+        ds = recipe["probe_spacing_m"]
+        left = [float(v - 400e-9) for v in probe_settings(recipe)["left_s_m"]]
+        right = [float(v - 400e-9) for v in probe_settings(recipe)["right_s_m"]]
+        # Replace physical x coordinates in the authored runtime metadata.
+        text = replace_once(text, "[-150.0e-9, -120.0e-9, -90.0e-9]" if label in ("w5", "w1_reverse")
+                            else "[-150.0e-9, -120.0e-9, -90.0e-9]", repr(left))
+        text = replace_once(text, "[90.0e-9, 120.0e-9, 150.0e-9]", repr(right))
+        text = replace_once(text, '"protocol_case": CASE,',
+                            f'"protocol_case": CASE,\n        "qualification_recipe_sha256": {recipe_sha256(recipe)!r},')
     ast.parse(text, filename=f"{label}.py")
     return text
 
@@ -163,11 +251,11 @@ def source_for(root: Path, label: str, resolve: bool, activation_dir: Path | Non
 
 
 def requests(root: Path, resolve: bool, *, local_root: Path | None = None,
-             activation_dir: Path | None = None, incident_controls: bool = False) -> dict:
+             activation_dir: Path | None = None, incident_controls: bool = False,
+             recipe: dict | None = None) -> dict:
     # s is measured from the left edge, x = s - 400 nm.
-    probes = {"left_s_m": [250e-9, 280e-9, 310e-9], "right_s_m": [490e-9, 520e-9, 550e-9],
-              "transverse_samples": 40, "equilibrium_frame_index": 0, "reference_equilibrium_frame_index": 0,
-              "component": "x", "full_grid_is_waveguide": True}
+    recipe = validate_recipe(recipe) if recipe is not None else None
+    probes = probe_settings(recipe)
     guide = {"kind": "straight", "origin_m": [-400e-9, 0], "direction": [1, 0],
              "length_m": 800e-9, "width_m": 160e-9}
 
@@ -201,6 +289,10 @@ def requests(root: Path, resolve: bool, *, local_root: Path | None = None,
             "w4_vs_w2": pair("w4", "w2", "W4", "W2", False),
         },
     }
+    if recipe is not None:
+        result["recipe"] = recipe
+        for request in result["requests"].values():
+            request["parameters"]["protocol"]["qualification_recipe_sha256"] = recipe_sha256(recipe)
     if incident_controls:
         for key, direction, incident_label in (("w4_vs_w2", 1, "w1"), ("w5_vs_w2", -1, "w1_reverse")):
             params = result["requests"][key]["parameters"]
@@ -217,6 +309,8 @@ def main() -> None:
     parser.add_argument("--results-dir", required=True, type=Path, help="Absolute result root visible to the solver and API")
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu",
                         help="Explicit solver device in the generated scripts")
+    parser.add_argument("--recipe", type=Path, help="Frozen qualification recipe JSON for an additional series")
+    parser.add_argument("--dispersion-evidence", type=Path, help="Exact independent dispersion report used by the recipe")
     parser.add_argument("--only", choices=tuple(EXTRA_CASES), help="Generate only an additional standalone model")
     parser.add_argument("--with-incident-controls", action="store_true", help="Resolve W1/W0 controls, including reversed W1")
     parser.add_argument("--resolve-results", action="store_true", help="Write requests using existing stores without generating scripts")
@@ -225,6 +319,11 @@ def main() -> None:
     parser.add_argument("--activation-dir", type=Path,
                         help="Terminal DEV activation JSON files named <label>.json")
     args = parser.parse_args()
+    if bool(args.recipe) != bool(args.dispersion_evidence):
+        parser.error("--recipe and --dispersion-evidence must be supplied together")
+    recipe = validate_recipe(json.loads(args.recipe.read_text())) if args.recipe else None
+    if recipe is not None:
+        verify_dispersion_evidence(recipe, args.dispersion_evidence)
     if args.only and (args.resolve_results or args.with_incident_controls):
         parser.error("--only cannot be combined with request resolution")
     if args.with_incident_controls and not args.resolve_results:
@@ -239,12 +338,12 @@ def main() -> None:
     files = {}
     if not args.resolve_results:
         template = TEMPLATE.read_text(encoding="utf-8")
-        files.update({output_dir / f"{label}.py": render(template, label, results_dir, args.device)
+        files.update({output_dir / f"{label}.py": render(template, label, results_dir, args.device, recipe)
                       for label in ((args.only,) if args.only else CASES)})
     if not args.only:
         request_file = output_dir / ("analysis-requests.resolved.json" if args.resolve_results else "analysis-requests.json")
         files[request_file] = json.dumps(requests(results_dir, args.resolve_results, local_root=args.local_results_dir,
-            activation_dir=args.activation_dir, incident_controls=args.with_incident_controls), indent=2, allow_nan=False) + "\n"
+            activation_dir=args.activation_dir, incident_controls=args.with_incident_controls, recipe=recipe), indent=2, allow_nan=False) + "\n"
     if any(path.exists() for path in files):
         parser.error("An output file already exists. Choose a new output directory.")
     for path, content in files.items():

@@ -71,6 +71,30 @@ P_{\mathrm{sw},a}^\pm(\omega) = \left\lvert v_{g,a}(\omega)\right\rvert \mathcal
 
 Przypisanie fali „padającej” ($+$) i „odbitej” ($-$) opiera się **zawsze na znaku prędkości grupowej $v_{g,a}(\omega) = \partial\omega/\partial k_a$ (kierunku strumienia energii)**, a nie na samym znaku wektora falowego $k_a$ — co zapobiega zamianie transmisji z odbiciem w reżimie magnetostatycznych fal wstecznych (BVMSW, gdzie $v_{g,a} \cdot k_a < 0$). Częstotliwości, dla których odstęp sond trafia w osobliwość półfalową $\sin(k_a \Delta s_p) \approx 0$ (liczba uwarunkowania macierzy Vandermonde'a powyżej progu $\kappa_{V,\max}$) lub leżące poniżej odcięcia propagacji (mody zanikające), są jawnie maskowane.
 
+#### Pomiar zakresu propagacji w pustym torze
+
+Dla identycznych czasów i przekrojów odejmujemy przebieg bez wymuszenia od
+przebiegu z impulsem. W każdym dodatnim prążku dopasowujemy obie składowe
+równania kierunkowego, z tłumieniem przestrzennym wzdłuż drogi propagacji.
+Wykładniki mają postać $(-\alpha_k-\mathrm{i}k)\Delta s$ i
+$(\alpha_k+\mathrm{i}k)\Delta s$, gdzie $\alpha_k$ ma jednostkę m⁻¹.
+Kandydat na falę biegnącą musi przekroczyć próg amplitudy i pięciokrotne
+tło. W tej próbie względna norma reszty nie może przekraczać 0,25, a stosunek
+amplitudy wstecznej do padającej 0,30. Brak monotoniczności na trzech
+sąsiednich zaakceptowanych prążkach wyklucza oszacowanie prędkości grupowej.
+
+Dla niezależnego pomiaru harmonicznego dopasowujemy na każdym przekroju
+cosinus, sinus i stałą. Przy zespolonym współczynniku $c_p=A_p-\mathrm{i}B_p$
+opóźnienie fazy między kolejnymi sondami w zadanym kierunku wynosi
+$-\arg(c_{p+1}c_p^*)$. Dzieląc ten kąt przez częstość kołową, uzyskujemy
+opóźnienie fazowe w sekundach. Odróżniamy je od opóźnienia grupowego.
+Wymagamy czterech okresów, co najmniej pięciu próbek na okres, sygnału
+ponad progiem i co najmniej połowy wyjaśnionej wariancji na każdej sondzie.
+Weryfikacja obejmuje znak wobec niepewności oszacowanej z reszty i warunek
+$|k|_{\max}\Delta s < \pi$. Ograniczenie liczby falowej pochodzi z osobnej
+próby. Jego zastosowanie przy odwrotnym kierunku pozostaje założeniem do
+sprawdzenia. Dopasowanie nie wyznacza normalizacji strumienia ani siły.
+
 ### 2.4. Macierz rozpraszania, opóźnienie grupowe i domknięcie bilansu mocy
 
 Porównując zespolone elementy macierzy rozpraszania $S_{ba}(\omega)$ z biegiem referencyjnym pustego falowodu `W1` o amplitudach $S_{ba}^{(0)}(\omega)$ (kompensującym tłumienie Gilberta na odcinku propagacji między sondami), wyznaczamy wtrącone przesunięcie fazowe $\Delta\phi_{ba}(\omega)$, opóźnienie grupowe $\tau_{g,ba}(\omega)$ w spójnym paśmie fazowym, znormalizowane strumieniem energii współczynniki mocy transmisji $T_{ba}(\omega)$ i odbicia $R_{ba}(\omega)$ (wraz z konwersją międzygałęziową $b \neq a$) oraz resztę bilansu mocy $\mathcal{E}_{\mathrm{bal},a}(\omega)$:
@@ -418,6 +442,8 @@ Wymuszenia falowe (`RegionalFieldDrive` / `MaskFieldDrive`), regiony tłumiące 
 | `packages/fullmag-py/src/fullmag/analysis/textures/transport.py` | `project_trajectory_to_waveguide` | Rzut krzywoliniowy Freneta $(s, u)$, kinematyka łukowa $(1 - \kappa_{\mathrm{wg}} u)\dot{s}$ i prześwit brzegowy | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/scattering.py` | `decompose_directional_waves` | Wielopłaszczyznowy rozkład kierunkowy $\pm k_a$ ze znakiem strumienia energii $v_{g,a}$ i kontrolą uwarunkowania | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/scattering.py` | `analyze_waveguide_scattering` | Macierz rozpraszania $T_{ba}(\omega), R_{ba}(\omega)$, przesunięcie fazy, opóźnienie grupowe i bilans mocy | Zaimplementowane |
+| `scripts/analysis/measure_magnetic_waveguide_dispersion.py` | `fit_dispersion` | Pomiar dyspersji w pustym torze po odjęciu tła | Zaimplementowane |
+| `scripts/analysis/verify_magnetic_waveguide_series.py` | `phase_direction_measurement` | Pomiar opóźnienia fazowego w paśmie wymuszenia | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/worker.py` | `_protocol_from_sources` | Wybór strony wejściowej i tych samych sond dla pomiaru i kontroli | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/backaction.py` | `align_waveguide_control_protocol` | Wyrównanie przyczynowego protokołu `W0`–`W5` względem czasu dotarcia pakietu fali spinowej | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures/backaction.py` | `decompose_comoving_core_field` | Dekompozycja deformacji $\delta\mathbf{m}_{\mathrm{def}}$ w układzie współporuszającym się bez pozornego *breathing* | Zaimplementowane |

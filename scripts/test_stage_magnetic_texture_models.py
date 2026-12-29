@@ -64,6 +64,26 @@ class StageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 stage.validate_standalone(original + "\nfrom local_helper import thing\n", RESULTS / "w1.zarr")
 
+    def test_frozen_recipe_requires_matching_generated_model(self):
+        from prepare_magnetic_waveguide_smoke import RECIPE_SCHEMA
+        recipe = {"schema": RECIPE_SCHEMA, "drive_frequency_hz": 62.5e9, "probe_spacing_m": 8e-9,
+                  "sample_period_s": 1e-12, "duration_s": .8e-9, "max_abs_k_rad_m": .08e9,
+                  "dispersion_evidence_sha256": "a" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models = root / "models"
+            models.mkdir()
+            template = (ROOT / "examples/magnetic_textures/waveguide_controls.py").read_text()
+            (models / "w1.py").write_text(render_wave(template, "w1", Path(str(RESULTS)), "gpu", recipe))
+            kwargs = dict(repo_root=ROOT, models_dir=models, launch_dir=root / "launch",
+                          results_dir=RESULTS, device="gpu", kind="waves", labels=["w1"])
+            with self.assertRaisesRegex(ValueError, "differs"):
+                stage.stage_models(**kwargs)
+            staged = stage.stage_models(**kwargs, recipe=recipe)
+            self.assertEqual(staged[0]["results"], str(RESULTS / "w1.zarr"))
+            self.assertEqual((root / "launch/w1/w1.py").read_bytes(), (models / "w1.py").read_bytes())
+
+
     def test_dispersion_dry_run_and_path_guards(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

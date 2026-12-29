@@ -8,6 +8,8 @@ signals and motion from unverified force, flux, and equilibrium claims.
 from __future__ import annotations
 
 import argparse
+import base64
+import re
 import hashlib
 import json
 import math
@@ -108,6 +110,9 @@ def validate_requests(document: dict, server_root: Path, local_root: Path) -> tu
     requests = document.get("requests")
     if not isinstance(requests, dict) or set(requests) != set(PAIRS):
         raise ValueError("Requests must contain exactly the four W0–W5 control pairs")
+    from prepare_magnetic_waveguide_smoke import probe_settings, recipe_sha256, validate_recipe
+    recipe = validate_recipe(document["recipe"]) if "recipe" in document else None
+    expected_probes = probe_settings(recipe)
     sources = {}
     common_geometry = None
     for key, (src, ref, sc, rc, trap) in PAIRS.items():
@@ -122,6 +127,9 @@ def validate_requests(document: dict, server_root: Path, local_root: Path) -> tu
         probes = params.get("waveguide_probes") or {}
         common_probes = {k: v for k, v in probes.items() if k not in (
             "incident_equilibrium_frame_index", "incident_baseline_equilibrium_frame_index")}
+        expected_digest = recipe_sha256(recipe) if recipe is not None else None
+        if protocol.get("qualification_recipe_sha256") != expected_digest or common_probes != expected_probes:
+            raise ValueError(f"{key}: probe configuration or recipe identity differs")
         geometry = (req.get("support"), params.get("waveguide"), common_probes)
         if common_geometry is None:
             common_geometry = geometry
@@ -179,8 +187,31 @@ def validate_requests(document: dict, server_root: Path, local_root: Path) -> tu
     return requests, sources
 
 
+def validate_job_recipe(result, request, recipe):
+    """Check the API's reproducible worker specification against the frozen request."""
+    from prepare_magnetic_waveguide_smoke import recipe_sha256
+    manifest, job = result["manifest"], result["job"]
+    if not job.get("cache_key") or manifest.get("cache_key") != job["cache_key"]:
+        raise ValueError("API job and result cache identities differ")
+    script = (manifest.get("provenance") or {}).get("python_script") or ""
+    match = re.fullmatch(
+        r"import json, base64\nfrom fullmag\.analysis\.textures\.worker import execute_texture_analysis_job\n"
+        r"spec = json\.loads\(base64\.b64decode\('([A-Za-z0-9+/=]+)'\)\)\n"
+        r"result = execute_texture_analysis_job\(spec\)\n", script)
+    if not match:
+        raise ValueError("API result lacks the reproducible worker specification")
+    spec = json.loads(base64.b64decode(match.group(1), validate=True))
+    expected = dict(request["parameters"])
+    expected.pop("incident_sources", None)
+    if (spec.get("parameters") != expected or spec.get("source_path") != request["source"]["path"]
+            or spec.get("reference_path") != request["reference_source"]["path"]
+            or spec.get("operation") != request["operation"]
+            or spec.get("parameters", {}).get("protocol", {}).get("qualification_recipe_sha256") != recipe_sha256(recipe)):
+        raise ValueError("API worker specification differs from the frozen recipe or sources")
+
+
 def model_evidence(sources, models_dir: Path, server_root: Path, local_root: Path,
-                   activation_dir: Path, device: str = "cpu") -> dict:
+                   activation_dir: Path, device: str = "cpu", recipe=None) -> dict:
     """Bind the model to the completed run through its terminal DEV receipt."""
     from prepare_magnetic_waveguide_smoke import TEMPLATE, read_activation, render, resolve_run
     if device not in ("cpu", "gpu"):
@@ -190,7 +221,7 @@ def model_evidence(sources, models_dir: Path, server_root: Path, local_root: Pat
     for name, source in sources.items():
         script = models_dir / (name + ".py")
         content = script.read_bytes()
-        if content != render(template, name, server_root, device).encode("utf-8"):
+        if content != render(template, name, server_root, device, recipe).encode("utf-8"):
             raise ValueError(f"{name}: model differs from the current authored generator")
         digest = hashlib.sha256(content).hexdigest()
         activation = read_activation(activation_dir, name)
@@ -260,7 +291,76 @@ def rms(values):
     return float(np.sqrt(np.mean(np.asarray(values, dtype=float) ** 2)))
 
 
-def direction_measurement(times, positions, signals, reverse=False, floor=1e-10):
+def phase_direction_measurement(times, positions, signals, *, recipe, reverse=False, floor=1e-10):
+    """Estimate signed sub-sample phase delay at the frozen drive frequency.
+
+    Positive delay indicates phase advance in the selected propagation
+    direction. It does not by itself establish the group velocity direction.
+    """
+    from prepare_magnetic_waveguide_smoke import validate_recipe
+    recipe = validate_recipe(recipe)
+    t, x, a = (finite_array(v, n) for v, n in ((times, "times"), (positions, "positions"), (signals, "signals")))
+    if t.ndim != 1 or x.ndim != 1 or len(t) < 4 or len(x) < 3 or a.shape != (len(t), len(x)):
+        raise ValueError("Invalid probe signal shape or clock")
+    dt = float(np.median(np.diff(t)))
+    if dt <= 0 or not np.allclose(np.diff(t), dt, rtol=1e-5, atol=0):
+        raise ValueError("Phase measurement requires a uniform measured clock")
+    if not math.isclose(dt, recipe["sample_period_s"], rel_tol=1e-5):
+        raise ValueError("Measured clock differs from the frozen recipe")
+    if not math.isclose(float(t[-1] - t[0]), recipe["duration_s"], rel_tol=1e-5, abs_tol=2*dt):
+        raise ValueError("Measured duration differs from the frozen recipe")
+    if reverse:
+        x, a = x[::-1], a[:, ::-1]
+    dx = np.abs(np.diff(x))
+    if (not np.allclose(dx, recipe["probe_spacing_m"], rtol=1e-5, atol=0)
+            or not (np.all(np.diff(x) > 0) or np.all(np.diff(x) < 0))):
+        raise ValueError("Measured probe spacing differs from the frozen recipe")
+    f = recipe["drive_frequency_hz"]
+    phase = 2*np.pi*f*(t-t[0])
+    design = np.column_stack((np.cos(phase), np.sin(phase), np.ones(len(t))))
+    if np.linalg.matrix_rank(design) != 3:
+        raise ValueError("Harmonic fit is under-resolved")
+    coefficients = np.linalg.lstsq(design, a, rcond=None)[0]
+    c = coefficients[0] - 1j * coefficients[1]
+    fitted = design @ coefficients
+    centered = a - np.mean(a, axis=0)
+    residual = a - fitted
+    total = np.sum(centered**2, axis=0)
+    fraction = np.divide(1 - np.sum(residual**2, axis=0) / np.where(total > 0, total, 1),
+                         np.ones_like(total))
+    fraction[total <= 0] = 0
+    harmonic_rms = np.abs(c) / np.sqrt(2)
+    verified = bool((t[-1]-t[0])*f >= 4 and f*dt <= .2
+                    and np.all(harmonic_rms > floor) and np.all(fraction >= .5))
+    pairs = []
+    for i, spacing in enumerate(dx):
+        # Avoid producing a phase for an absent or unqualified signal.
+        phase_step, sigma, alias_safe, positive = None, None, False, False
+        if verified:
+            phase_step = float(-np.angle(c[i+1] * np.conj(c[i])))
+            # Conservative random-noise estimate. Systematic errors require
+            # independent calibration and a finer-grid repeat.
+            sigma = float(3*np.sqrt(2/len(t)) * np.sqrt(sum(
+                (rms(residual[:, j]) / abs(c[j]))**2 for j in (i, i+1))))
+            alias_safe = bool(abs(phase_step) + sigma < .8*np.pi
+                              and abs(phase_step) <= recipe["max_abs_k_rad_m"] * spacing + sigma)
+            positive = bool(alias_safe and phase_step > max(.1, sigma))
+        pairs.append({"from_s_m": float(x[i]), "to_s_m": float(x[i+1]),
+                      "phase_delay_rad": phase_step, "phase_uncertainty_rad": sigma,
+                      "lag_s": None if phase_step is None else phase_step/(2*np.pi*f), "alias_safe": alias_safe,
+                      "rms_from": rms(centered[:, i]), "rms_to": rms(centered[:, i+1]),
+                      "positive_delay": positive})
+    return {"probe_rms": [rms(centered[:, i]) for i in range(len(x))],
+            "drive_frequency_hz": f, "frequency_resolution_hz": 1/(len(t)*dt),
+            "recorded_drive_cycles": float((t[-1]-t[0])*f),
+            "drive_band_rms": harmonic_rms.tolist(), "drive_band_power_fraction": fraction.tolist(),
+            "drive_band_verified": verified, "pairs": pairs, "measurement_kind": "harmonic_phase_delay",
+            "consistent_positive_delays": bool(pairs and all(p["positive_delay"] for p in pairs))}
+
+
+def direction_measurement(times, positions, signals, reverse=False, floor=1e-10, recipe=None):
+    if recipe is not None:
+        return phase_direction_measurement(times, positions, signals, reverse=reverse, floor=floor, recipe=recipe)
     """Measure propagation between successive probes with a bounded lag search."""
     t = finite_array(times, "times")
     x = finite_array(positions, "positions")
@@ -331,7 +431,7 @@ def sections_for(source, request):
     return read_waveguide_sections(stream.source, stream.support, guide, params["waveguide_probes"])
 
 
-def measured_protocol(sections: dict, summaries: dict, floor: float) -> dict:
+def measured_protocol(sections: dict, summaries: dict, floor: float, recipe=None) -> dict:
     """Calculate differences on identical recorded clocks and geometries."""
     base = sections["w0"]
     for name, section in sections.items():
@@ -377,10 +477,10 @@ def measured_protocol(sections: dict, summaries: dict, floor: float) -> dict:
     return {
         "time_begin_s": float(t[0]), "time_end_s": float(t[-1]), "frame_count": len(t),
         "branch_signal_units": "sqrt(m)", "signal_floor_sqrt_m": floor,
-        "incident_w1_minus_w0": direction_measurement(t, left, incident["left"], floor=floor),
-        "reverse_w5_minus_w2": direction_measurement(t, right, reverse["right"], reverse=True, floor=floor),
+        "incident_w1_minus_w0": direction_measurement(t, left, incident["left"], floor=floor, recipe=recipe),
+        "reverse_w5_minus_w2": direction_measurement(t, right, reverse["right"], reverse=True, floor=floor, recipe=recipe),
         "reverse_incident_w1_minus_w0": (direction_measurement(t, right, reverse_incident["right"],
-            reverse=True, floor=floor) if reverse_incident is not None else None),
+            reverse=True, floor=floor, recipe=recipe) if reverse_incident is not None else None),
         "pinned_w3_minus_w1_trap_rms": {s: [rms(v[:, i]) for i in range(v.shape[1])]
                                          for s, v in pinned.items()},
         "wave_response_factorial_w4_w2_w1_w0_rms": {
@@ -414,6 +514,7 @@ def main():
     parser.add_argument("--activation-dir", type=Path, required=True,
                         help="Terminal DEV activation JSON files named <label>.json")
     parser.add_argument("--output", type=Path, required=True, help="New evidence JSON")
+    parser.add_argument("--dispersion-evidence", type=Path, help="Exact report bound to a non-default recipe")
     parser.add_argument("--timeout", type=float, default=600, help="Maximum seconds per analysis job")
     parser.add_argument("--signal-floor", type=float, default=1e-10,
                         help="Minimum projected branch amplitude in sqrt(m)")
@@ -421,9 +522,15 @@ def main():
     if args.output.exists() or not all(math.isfinite(x) and x > 0 for x in (args.timeout, args.signal_floor)):
         parser.error("Use a new output file and finite positive timeout and signal floor")
     document = json.loads(args.requests.read_text(encoding="utf-8"))
+    from prepare_magnetic_waveguide_smoke import recipe_sha256, validate_recipe, verify_dispersion_evidence
+    recipe = validate_recipe(document["recipe"]) if "recipe" in document else None
+    if bool(recipe) != bool(args.dispersion_evidence):
+        parser.error("--dispersion-evidence is required exactly when the requests contain a recipe")
+    if recipe is not None:
+        verify_dispersion_evidence(recipe, args.dispersion_evidence)
     requests, sources = validate_requests(document, args.server_results_dir, args.local_results_dir)
     models = model_evidence(sources, args.models_dir, args.server_results_dir,
-                            args.local_results_dir, args.activation_dir, args.device)
+                            args.local_results_dir, args.activation_dir, args.device, recipe)
     hashes = {name: fingerprint(source["local"]) for name, source in sources.items()}
     api = API(args.port)
     session = api.identity()
@@ -432,7 +539,8 @@ def main():
                 "requests_sha256": hashlib.sha256(args.requests.read_bytes()).hexdigest(),
                 "sources": {name: {"path": s["api"]["path"], "local_sha256": hashes[name]}
                             for name, s in sources.items()},
-                "models": models, "jobs": {}, "reference_identity_jobs": {}, "measurements": None, "errors": []}
+                "models": models, "jobs": {}, "reference_identity_jobs": {}, "measurements": None, "errors": [],
+                "qualification_recipe_sha256": recipe_sha256(recipe) if recipe is not None else None}
     summaries = {}
     # Three references never appear as primary sources. A single-frame detect
     # job exposes their API-side content hashes without tracking entire series.
@@ -452,6 +560,8 @@ def main():
             result = run_job(api, session, request, args.timeout)
             evidence["jobs"][key] = result
             manifest = result["manifest"]
+            if recipe is not None:
+                validate_job_recipe(result, request, recipe)
             if manifest["source"]["content_sha256"] != hashes[src]:
                 raise ValueError(f"{src}: API and host content fingerprints differ")
             if not manifest["completeness"]["is_complete"]:
@@ -474,7 +584,7 @@ def main():
                 for name in names:
                     if name not in sections:
                         sections[name] = sections_for(sources[name], request)
-            evidence["measurements"] = measured_protocol(sections, summaries, args.signal_floor)
+            evidence["measurements"] = measured_protocol(sections, summaries, args.signal_floor, recipe)
             if any(fingerprint(s["local"]) != hashes[name] for name, s in sources.items()):
                 raise ValueError("A local source changed during qualification")
         except (ValueError, KeyError, RuntimeError, OSError) as exc:
