@@ -1,8 +1,8 @@
-"""Audit the three FeGe runs at 38 GA/m² on a common 0–40 ns window.
+"""Audit the four FeGe runs at 38 GA/m² on a common 0–40 ns window.
 
 These formulas use the 2 nm spacing, field, sign convention and material
 parameters of the S8b trials. Only x is periodic. All positions are relative
-to the independently relaxed state on each map.
+to each starting field. The first run on map 2955 hit its step limit.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 
-VARIANTS = {"s8b": (2954, 2), "smaller": (2954, 1), "relocated": (2955, 2)}
+VARIANTS = {"s8b": (2954, 2), "smaller": (2954, 1), "relocated": (2955, 2), "extended": (2955, 2)}
 COLUMNS = ("exchange_J", "dmi_J", "zeeman_J", "pin_J")
 
 
@@ -116,8 +116,13 @@ def read_study(folder: Path):
     points = ref[ref[:, 0] <= 40]
     data = checked(study / "defects.csv", controls["csv_sha256"])
     rows = list(csv.DictReader(data.decode("utf-8").splitlines()))
-    if len(rows) != 27:
-        raise ValueError("Expected 27 energy and trajectory records")
+    if len(rows) != 9 * len(VARIANTS):
+        raise ValueError("Expected nine records per trajectory")
+    first = controls["runs"]["relocated"]
+    repeat = controls["runs"]["extended"]
+    if (first["mask_sha256"] != repeat["mask_sha256"]
+            or not first["max_relax_steps"] < repeat["relax_steps"] < repeat["max_relax_steps"]):
+        raise ValueError("The relaxation control must keep the same map and exceed the first step limit")
     series, results = {}, {}
     for key, (seed, shell) in VARIANTS.items():
         run = original["runs"][key] if key == "s8b" else controls["runs"][key]
@@ -200,15 +205,14 @@ def plot(series, points, output):
         ax.set_xlim(0, 40.7)
     a.set_title("A   Displacement along the track", loc="left", color=ink, weight="bold")
     b.set_title("B   Change in defect energy since switch-on", loc="left", color=ink, weight="bold")
-    for (key, (seed, shell)), colour, marker in zip(VARIANTS.items(),
-                                                  ("#08786f", "#b74721", "#6a51a3"), "os^"):
+    # Keep the step-limited trace in the table for diagnosing preparation bias.
+    for key, colour, marker in (("s8b", "#08786f", "o"), ("smaller", "#b74721", "s"),
+                                ("extended", "#6a51a3", "^")):
+        seed, shell = VARIANTS[key]
         rows = series[key]
         t, d, pin = np.array([[r[k] for k in ("t_ns", "dx_nm", "pin_J")] for r in rows], dtype=float).T
         style = dict(marker=marker, markersize=4, color=colour, lw=2, clip_on=False)
         label = f"{seed} · {7 if shell == 1 else 19} cells"
-        if key == "relocated":
-            label += " (step limit)"
-            style["ls"] = "--"
         a.plot(t, d, label=label, **style)
         b.plot(t, (pin - pin[0]) * 1e21, **style)
     a.scatter(*points.T, marker="D", s=32, facecolors="white", edgecolors=ink,
@@ -237,7 +241,7 @@ if __name__ == "__main__":
         checks["s8b"] = json.loads((study / "runs.json").read_bytes())["runs"]["s8b"]
         key = next((k for k, v in checks.items() if v["name"] == args.zarr.stem), None)
         if key is None:
-            parser.error("Choose the S8b run or one of its two 40 ns controls")
+            parser.error("Choose the S8b run or one of its three 40 ns controls")
         fresh = check_zarr(args.zarr, key, checks[key]["script_sha256"])
         identical = sum(a["field_sha256"] == b["field_sha256"] for a, b in zip(fresh, traces[key]))
         print(f"{key}: {identical}/9 fields match the published bytes")

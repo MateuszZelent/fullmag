@@ -135,10 +135,80 @@
       "K_J_m3": 20000.0,
       "sites": 19000,
       "mask_sha256": "9b7ed3184e9496c7fbae7c36a814a980f62edf4f06f89addbcb91e6de55e80be"
+    },
+    "extended": {
+      "name": "j380_map2955_r2_k20000_x435_t40_relax8000000",
+      "run_id": "run-live-dcfccdc81a22b510eb2fda810ab623428a6cb701bd8191b96d9cd7511a71a2bb-1",
+      "commit": "9370aa7518568bd8c4ff569f0a504f112efabbcc",
+      "source_snapshot_sha256": "4b677856e4a32df1da4ea9743533bc71a9dcc6a7f4d0e529ebb0d68e045a2652",
+      "version": "0.1.0-dev.20261227.g9370aa751856.dirty.s4b677856e4a3+9857",
+      "requested": {
+        "backend": "fdm",
+        "device": "gpu",
+        "minimum_resources": {
+          "cpu_millis": 1000,
+          "gpu_memory_bytes": 1,
+          "memory_bytes": 1,
+          "storage_bytes": 1
+        },
+        "mode": "strict",
+        "precision": "double"
+      },
+      "resolved": {
+        "backend": "fdm",
+        "device": "gpu",
+        "mode": "strict",
+        "precision": "double"
+      },
+      "script_sha256": "1660c611b3d2e84d1999e96fe4ce2f9ff3f0865596d79acafec94080bf7a22ef",
+      "report_sha256": "aece3f529e52fb2f9c4c1b66e4bcd755cedc33a4e9c4b47422d8beba7b5b65e8",
+      "observations": 9,
+      "initial_max_torque_T": 9.999992199271684e-06,
+      "stages": [
+        {
+          "status": "completed",
+          "started_at": "2026-12-27T11:07:18.252Z",
+          "finished_at": "2026-12-27T21:58:59.552Z",
+          "run_spec_sha256": "e41a3bbbea3ddff6095114aa57d03d873e69ca627b86a9890849f616d86054d5",
+          "manifest_sha256": "a6d4985a9c3f4d5d743d942a1d4632095bf65aef44cde58eb26fa0ecaa4586ab",
+          "stage": "relax"
+        },
+        {
+          "status": "completed",
+          "started_at": "2026-12-27T22:00:57.688Z",
+          "finished_at": "2026-12-27T22:14:07.970Z",
+          "run_spec_sha256": "e41a3bbbea3ddff6095114aa57d03d873e69ca627b86a9890849f616d86054d5",
+          "manifest_sha256": "8b4f96db60ff2eae07a558cdb7a88918ec0cffa241fc1f4d135c3c0415b1a3b6",
+          "stage": "pulse"
+        },
+        {
+          "status": "completed",
+          "started_at": "2026-12-27T22:16:07.101Z",
+          "finished_at": "2026-12-27T23:21:53.129Z",
+          "run_spec_sha256": "e41a3bbbea3ddff6095114aa57d03d873e69ca627b86a9890849f616d86054d5",
+          "manifest_sha256": "2e4d46d59ca4222bc7fbf9a4dd072896f5a589f55c974c935fe7d674c9b3e53f",
+          "stage": "free"
+        }
+      ],
+      "relaxed": true,
+      "torque_tolerance_T": 1e-05,
+      "max_relax_steps": 8000000,
+      "starting_condition": "torque_converged",
+      "field_sha256": {
+        "initial": "93621af5396c406e7f7fe8378ea01f46f3c48fc53ec21839c59fc0501dddbc85",
+        "switch": "7d56579a2839115b4a2d4780ce95cb9fc91e1195009bfe4904ea8340eed5dd15",
+        "final": "df5aa4a22f311a17b575c7c994a84197e15f45d8aa61533a91ac97f5a000ef2c"
+      },
+      "current_A_m2": 38000000000.0,
+      "K_J_m3": 20000.0,
+      "sites": 19000,
+      "relax_steps": 4421792,
+      "relax_time_s": 3.537433600341121e-07,
+      "mask_sha256": "9b7ed3184e9496c7fbae7c36a814a980f62edf4f06f89addbcb91e6de55e80be"
     }
   },
   "baseline": "s8b",
-  "csv_sha256": "dc977512fdcc65c95e15f78bd2ca82dda32d21e934738c4acfcb6d4b796a8974",
+  "csv_sha256": "8d8a199ebc532c68f56cdf432285bc43460a8df364bbc420cd116d4816a92adc",
   "window_ns": [
     0,
     40

@@ -734,17 +734,26 @@ map’s own starting field. One zeptojoule (zJ) is $10^{-21}$ J.
 |---|---:|---:|---:|---:|
 | 2954 | 19 | 26.05 | 37.14 | 9.99 |
 | 2954 | 7 | 26.15 | 79.18 | 23.85 |
+| 2955 | 19 | 26.03 | 100.03 | 36.37 |
 | 2955, step limit | 19 | 25.93 | 99.77 | 36.10 |
 
 S8b gives 42.4 nm at 40 ns. The error here uses the seven readings
 from 10 to 40 ns. The 6.21 nm error above uses all 29 readings to 150 ns.
 
-**Check the starting field before interpreting the dashed curve.**
-Changing the random seed to 2955 keeps 19 cells per defect and moves
-the centres. The {download}`first run on map 2955 <../_static/tutorials/skyrmion-fege/two-nm/relocated.skyrmion.json>`
-reached the relaxation limit of two million steps. Its maximum
+**Move the defects.** Open the {download}`relaxed map 2955 report <../_static/tutorials/skyrmion-fege/two-nm/extended.skyrmion.json>`.
+Keep 19 cells per defect and compare with map 2954. Changing the centres
+alters the distance by only 0.02 nm at switch-off, then by **62.89 nm**
+at 40 ns. For these two maps the difference develops mainly after the
+pulse. It does not tell us where the defects were in the sample.
+
+**Check the starting field.** The {download}`first run on map 2955 <../_static/tutorials/skyrmion-fege/two-nm/relocated.skyrmion.json>`
+stopped at two million relaxation steps (160 ns). Its maximum
 $|\mathbf m\times\mathbf B_\mathrm{eff}|$ was 16.15 µT, above the 10 µT target.
-The result includes the effect of this residual torque.
+We kept this run in the last row only. Raising the step limit to eight
+million let the same map reach 9.999992 µT after 4,421,792 steps
+(353.74 ns). The starting position shifted by 1.54 nm. Measure the
+distance from each run’s own starting position. The two distances differ
+by at most 0.73 nm in the saved frames and by 0.25 nm at 40 ns.
 
 From the extracted {download}`validation ZIP <../_static/tutorials/skyrmion-fege/fege-validation.zip>`,
 run the following with NumPy and Matplotlib. The
@@ -756,13 +765,14 @@ against the tracking reports and prints the initial torque for each run.
 python3 fege_defects.py reports --plot defects.png
 ```
 
-To generate the two controls in your checkout, use the commands below.
+To generate the three controls in your checkout, use the commands below.
 Run each resulting script as in the 57 GA/m² example. Keep the 150 mT
-field, the 5 ns pulse and the same anisotropy in all three studies.
+field, the 5 ns pulse and the same anisotropy in all four studies.
 
 ```bash
 python3 examples/prepare_fege_2nm.py --current-ga 38 --seed 2954 --shell 1 --k 20000 --shift 435 --end-ns 40
 python3 examples/prepare_fege_2nm.py --current-ga 38 --seed 2955 --shell 2 --k 20000 --shift 435 --end-ns 40
+python3 examples/prepare_fege_2nm.py --current-ga 38 --seed 2955 --shell 2 --k 20000 --shift 435 --end-ns 40 --relax-steps 8000000
 ```
 
 With Fullmag and Zarr installed, add `--zarr path/to/study.zarr` to

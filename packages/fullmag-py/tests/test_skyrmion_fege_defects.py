@@ -86,7 +86,7 @@ def test_field_check_binds_the_input_script_before_reading_any_arrays(tmp_path, 
         check(root, "s8b", "0" * 64)
 
 
-def test_public_reports_reproduce_two_masks_and_two_controls(tmp_path, monkeypatch):
+def test_public_reports_reproduce_two_maps_and_relaxation_control(tmp_path, monkeypatch):
     import hashlib
     import json
     from zipfile import ZipFile
@@ -106,7 +106,8 @@ def test_public_reports_reproduce_two_masks_and_two_controls(tmp_path, monkeypat
     traces, stats, points = audit["read_study"](STUDY)
     assert points[-1].tolist() == [40., 42.4]
     masks = {}
-    for key, seed, shell in (("s8b", 2954, 2), ("smaller", 2954, 1), ("relocated", 2955, 2)):
+    for key, seed, shell in (("s8b", 2954, 2), ("smaller", 2954, 1), ("relocated", 2955, 2),
+                            ("extended", 2955, 2)):
         record = original if key == "s8b" else controls["runs"][key]
         sites = generator["indices"](generator["centres"](seed), shell, 435)
         masks[key] = set(sites)
@@ -122,19 +123,27 @@ def test_public_reports_reproduce_two_masks_and_two_controls(tmp_path, monkeypat
         assert [r["stage"] for r in record["stages"]] == ["relax", "pulse", "free"]
         assert all(r["status"] == "completed" for r in record["stages"])
         if key != "s8b":
+            budget = 8_000_000 if key == "extended" else 2_000_000
             script = generator["prepare"](tmp_path, current_ga=38., seed=seed, shell=shell,
-                                          k=20000, shift=435, end_ns=40)
+                                          k=20000, shift=435, end_ns=40, relax_steps=budget)
             assert hashlib.sha256(script.read_bytes()).hexdigest() == record["script_sha256"]
             assert record["sites"] == len(sites)
             assert record["observations"] == 9
             assert record["relaxed"] is stats[key]["relaxed"]
             assert record["starting_condition"] == ("torque_converged" if stats[key]["relaxed"] else "step_limit")
-            assert record["max_relax_steps"] == 2_000_000 and record["torque_tolerance_T"] == 1.e-5
+            assert record["max_relax_steps"] == budget and record["torque_tolerance_T"] == 1.e-5
             assert record["K_J_m3"] == 20000 and record["current_A_m2"] == 38e9
         assert stats[key]["max_energy_residual_J"] < 1e-28
         assert stats[key]["max_abs_Q_plus_one"] < .05
         assert len({r["field_sha256"] for r in traces[key]}) == 9
         assert stats[key]["drop_after_pulse_zJ"] > 0
+    assert masks["extended"] == masks["relocated"]
+    assert controls["runs"]["extended"]["relax_steps"] == 4421792
+    assert stats["extended"]["mae_nm"] == pytest.approx(36.37168, abs=1e-4)
+    assert stats["extended"]["dx40_nm"] - stats["s8b"]["dx40_nm"] == pytest.approx(62.88845, abs=1e-4)
+    assert stats["extended"]["dx5_nm"] == pytest.approx(26.03064, abs=1e-4)
+    assert stats["extended"]["dx40_nm"] == pytest.approx(100.026545, abs=1e-4)
+    assert stats["extended"]["dx40_nm"] - stats["relocated"]["dx40_nm"] == pytest.approx(.25385, abs=1e-4)
     assert len(masks["smaller"]) == 7000 and masks["smaller"] < masks["s8b"]
     assert len(masks["s8b"]) == len(masks["relocated"]) == 19000
     assert len(masks["s8b"] & masks["relocated"]) == controls["overlap_cells"] == 216
@@ -146,7 +155,8 @@ def test_public_reports_reproduce_two_masks_and_two_controls(tmp_path, monkeypat
     assert float(traces["smaller"][7]["force_h_pN"]) == pytest.approx(.366, abs=.001)
     with ZipFile(STUDY / "fege-validation.zip") as archive:
         assert archive.read("fege_defects.py") == (EXAMPLES / "fege_defects.py").read_bytes()
-        for filename in ("defects.json", "defects.csv", "smaller.skyrmion.json", "relocated.skyrmion.json"):
+        for filename in ("defects.json", "defects.csv", "smaller.skyrmion.json",
+                         "relocated.skyrmion.json", "extended.skyrmion.json"):
             assert archive.read("reports/two-nm/" + filename) == (study / filename).read_bytes()
 
 

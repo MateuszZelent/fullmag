@@ -145,6 +145,7 @@ W próbach 38 GA/m² zachowano parametry z S8b, w tym 150 mT, 5 ns impulsu i $K=
 |---|---:|---:|---:|---:|---:|
 | 2954 | 19 | 26,054 | 37,138 | 9,986 | 5,588 |
 | 2954 | 7 | 26,151 | 79,180 | 23,849 | 6,818 |
+| 2955, próg momentu | 19 | 26,031 | 100,027 | 36,372 | 13,276 |
 | 2955, limit kroków | 19 | 25,934 | 99,773 | 36,101 | 13,374 |
 
 Zmniejszenie objętości zwiększyło drogę w 5 ns o 0,097 nm, a w 40 ns o 42,042 nm. Większość różnicy narasta bez prądu. W [tabeli składowych](../../public_docs/site/_static/tutorials/skyrmion-fege/two-nm/defects.csv) porównujemy zmiany energii wewnątrz danego przebiegu, bo objętość defektów wpływa na wartość tła. Nieznana mapa w pracy Song i in. ogranicza zakres wniosków z pojedynczych realizacji.
@@ -156,9 +157,13 @@ U(\delta)=K h^3 \sum_{i\in S} m_z(x_i+\delta,y_i,z_i)^2,
 \qquad F_d(a)=\frac{U(-a)-U(a)}{2a}.
 $$
 
-Współrzędna $d$ rośnie ku malejącym x, stąd znak przesunięcia w argumencie $m_z$. Różnica przy $a=h$ lub $2h$ przybliża składową siły od defektów przy sztywnym przesunięciu. Nie uwzględnia odkształcenia, wpływu brzegów ani członu żyroskopowego. W 35 ns dla mapy 2954 i 19 komórek otrzymano −1,171 i −0,958 pN. Po zmniejszeniu objętości znak odwrócił się do +0,366 i +0,319 pN. W 27 klatkach suma wymiany, DMI, energii Zeemana i $U(0)$ zgadza się z energią całkowitą do $7{,}89\cdot10^{-31}$ J. Po wyłączeniu prądu energia całkowita maleje we wszystkich trzech próbach, a $|Q+1|<0{,}00012$. Sprawdzono skróty SHA-256 pól na styku etapów i odczyt każdego pola z archiwum.
+Współrzędna $d$ rośnie ku malejącym x, stąd znak przesunięcia w argumencie $m_z$. Różnica przy $a=h$ lub $2h$ przybliża składową siły od defektów przy sztywnym przesunięciu. Nie uwzględnia odkształcenia, wpływu brzegów ani członu żyroskopowego. W 35 ns dla mapy 2954 i 19 komórek otrzymano −1,171 i −0,958 pN. Po zmniejszeniu objętości znak odwrócił się do +0,366 i +0,319 pN. W 36 klatkach suma wymiany, DMI, energii Zeemana i $U(0)$ zgadza się z energią całkowitą do $7{,}89\cdot10^{-31}$ J. Po wyłączeniu prądu energia całkowita maleje we wszystkich czterech próbach, a $|Q+1|<0{,}00012$. Sprawdzono skróty SHA-256 pól na styku etapów i odczyt każdego pola z archiwum.
 
 **Ograniczenie pierwszej próby 2955.** W stanie po 160 ns [kryterium relaksacji](../../crates/fullmag-runner/src/relaxation/convergence.rs) nie zostało spełnione. Osiągnięcie 2 mln kroków może zakończyć etap ze znacznikiem `converged = false`. Obowiązująca tu [polityka przyjęcia kroku](../../crates/fullmag-application/src/script_pipeline_acceptance.rs) dopuszcza dalszą dynamikę. Z pełnego pola obliczono $\max|\mathbf m\times\mathbf B_\mathrm{eff}|=16{,}155$ µT wobec 10 µT. Początkowa prędkość poprzeczna bez prądu wyznaczona z prawej strony równania Gilberta i różniczkowania środka ładunku wynosiła 0,0209 m/s, a po włączeniu prądu 0,5437 m/s. Wpływu tego dryfu na późniejszy ruch nie wyznacza sama wartość w chwili początkowej. Model sztywnego rdzenia przewidywał 100,938 nm w 40 ns, przy MAE 0,749 nm względem ośmiu klatek GPU po starcie. Jest to test prognozy względem tej symulacji.
+
+**Powtórzenie przy tym samym układzie defektów.** Po zwiększeniu limitu do 8 mln kroków [powtórzenie 2955](../../public_docs/site/_static/tutorials/skyrmion-fege/two-nm/extended.skyrmion.json) osiągnęło 9,999992 µT po 4 421 792 krokach (353,74336 ns). Zachowano maskę defektów, teksturę startową, krok 0,08 ps i kryterium relaksacji. Zmiana początkowej pozycji po relaksacji wyniosła −1,540 nm w osi x. Różnica przemieszczeń liczonych od własnych pozycji początkowych sięga 0,726 nm po 15 ns i wynosi 0,254 nm po 40 ns. MAE tej samej prognozy względem ośmiu klatek powtórzenia to 0,524 nm.
+
+Przy 19 komórkach na defekt obie mapy spełniające próg momentu różnią się drogą o 0,023 nm po 5 ns i 62,888 nm po 40 ns. Dla tej pary map zmiana rozmieszczenia defektów ma znacznie większy wpływ na końcowe przesunięcie niż wydłużenie relaksacji mapy 2955. Różnica narasta przede wszystkim po impulsie. Dwie realizacje nie wystarczają do wyznaczenia rozkładu przesunięć ani do rozpoznania układu defektów w próbce eksperymentalnej.
 
 ## Porównanie FDM i FEM przy otwartych końcach
 
