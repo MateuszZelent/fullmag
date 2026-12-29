@@ -10,7 +10,7 @@
     {"id": "eq-observation-functional", "symbols": ["q_i", "F_i", "m", "t", "P", "Pi", "D", "C_i"], "sources": ["planned-observation-functional"]},
     {"id": "eq-accepted-state-id", "symbols": ["I_acc", "R", "U", "n", "t", "dt", "d_Gamma", "d_S", "d_D", "d_Pi", "Gamma"], "sources": ["planned-accepted-state"]},
     {"id": "eq-quantity-availability", "symbols": ["A", "Q"], "sources": ["planned-quantity-availability"]},
-    {"id": "eq-resume-trajectory", "symbols": ["S_n", "K_n", "Phi"], "sources": ["planned-resume-trajectory", "script-policy", "script-attempt", "script-prefix", "script-llg", "script-native", "script-controller", "script-thermal", "script-thermal-gpu"]}
+    {"id": "eq-resume-trajectory", "symbols": ["S_n", "K_n", "Phi"], "sources": ["planned-resume-trajectory", "script-policy", "script-attempt", "script-prefix", "script-gate", "script-llg", "script-native", "script-controller", "script-thermal", "script-thermal-gpu"]}
   ],
   "symbols": [
     {"id": "q_i", "latex": "q_i", "meaning": "kanoniczne pole albo skalar o identyfikatorze $i$", "si_unit": "\\text{quantity-dependent}"},
@@ -44,6 +44,7 @@
     {"id": "script-policy", "path": "packages/fullmag-py/src/fullmag/model/output_storage.py", "symbol": "class OutputStorage", "responsibility": "Select opt-in script recovery and validate the output format."},
     {"id": "script-attempt", "path": "crates/fullmag-cli/src/script_recovery.rs", "symbol": "ScriptRecovery", "responsibility": "Check the owner and require the original request when an attempt saved state."},
     {"id": "script-prefix", "path": "crates/fullmag-runner/src/script_recovery.rs", "symbol": "OutputPrefix", "responsibility": "Replay the recorded solver sequence and Zarr samples."},
+    {"id": "script-gate", "path": "crates/fullmag-runner/src/fem/relax/mod.rs", "symbol": "supports_recovery", "responsibility": "Check whether the solver can restore the state."},
     {"id": "script-llg", "path": "crates/fullmag-runner/src/fem/relax/llg_overdamped.rs", "symbol": "save_fem_llg_checkpoint", "responsibility": "Bind the accepted clock, next proposal and field cursors."},
     {"id": "script-native", "path": "backends/fem/cpu/mfem/runtime/state_io.cpp", "symbol": "int context_restore_accepted_state_v2", "responsibility": "Validate the accepted state and invalidate field caches."},
     {"id": "script-poisson", "path": "backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp", "symbol": "accepted_poisson_solution", "responsibility": "Access the full CPU Poisson iterate."},

@@ -111,9 +111,10 @@ mount. The `--output-group` option reserves a fresh directory and sets
 `--existing-output error`. The UI, the Python execution helper and
 `--checkpoint-only` do not start a continuation.
 
-Use one P1 FP64 time stage with physical-time Zarr tables or magnetization
-fields. A completed uncoupled FEM relaxation can precede it. Use separate
-targets for the two stages. See [the state and solver limits](../physics/interactive-observation-and-restart-semantics.md).
+Use one P1 FP64 LLG time stage with physical-time Zarr tables or magnetization
+fields. LLB does not support continuation. A completed uncoupled FEM
+relaxation can precede the LLG stage. Use separate targets for the two
+stages. See [the state and solver limits](../physics/interactive-observation-and-restart-semantics.md).
 
 The runner saves the first nonterminal accepted step and then checks for
 a new checkpoint every 60 seconds of wall time. A managed stop request

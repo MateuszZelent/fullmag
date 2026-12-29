@@ -280,12 +280,15 @@ validity flag, the controller bounds and the rejection counter. See
 An output event can shorten the accepted step without changing the next
 proposal. Replacing the proposal with the measured step changes the trajectory.
 
-The initial scope is fixed Heun or RK4 and deterministic adaptive RK23 on
-FEM CPU or GPU. Thermal recovery requires a fixed step and an explicit
-positive seed. The demagnetizing field must be fresh. A completed relaxation
-can supply the initial state through its own verified Zarr target. Reject
-held fields, coupled stages and incomplete output schedules. The FDM and
-accepted worker contracts are unchanged.
+For FEM LLG on CPU or GPU, use fixed Heun, fixed RK4 or deterministic
+adaptive RK23. The checkpoint requires unit magnetization at active nodes.
+LLB evolves its magnitude, so neither the script nor the worker can use
+this checkpoint for LLB. Thermal recovery requires a fixed step and an
+explicit positive seed. The demagnetizing field must be fresh. A completed
+relaxation can supply the initial state through its own verified Zarr target. Reject
+held fields, coupled stages and incomplete output schedules. A new FEM
+worker job without recovery support runs without step checkpoints. The
+FDM contract is unchanged.
 
 A truncated iterative Poisson solve depends on its initial guess. For CPU
 Robin and Dirichlet demagnetization, save the last scalar potential in A
@@ -460,6 +463,7 @@ checkpoint can cover only records flushed through its accepted state.
 | script-policy | `packages/fullmag-py/src/fullmag/model/output_storage.py` | `class OutputStorage` | Select opt-in script recovery and validate the output format. | FEM | source, runtime qualification pending |
 | script-attempt | `crates/fullmag-cli/src/script_recovery.rs` | `ScriptRecovery` | Bind the storage owner, build, plan and prior result. | FEM | source, runtime qualification pending |
 | script-prefix | `crates/fullmag-runner/src/script_recovery.rs` | `OutputPrefix` | Replay the recorded solver sequence and Zarr samples. | FEM | source, runtime qualification pending |
+| script-gate | `crates/fullmag-runner/src/fem/relax/mod.rs` | `supports_recovery` | Check whether the solver can restore the state. | FEM | source, runtime qualification pending |
 | script-llg | `crates/fullmag-runner/src/fem/relax/llg_overdamped.rs` | `save_fem_llg_checkpoint` | Bind the accepted clock, next proposal and field cursors. | FEM | source, runtime qualification pending |
 | script-native | `backends/fem/cpu/mfem/runtime/state_io.cpp` | `int context_restore_accepted_state_v2` | Validate the accepted state and invalidate field caches. | FEM | source, runtime qualification pending |
 | script-poisson | `backends/fem/cpu/mfem/interactions/demag_poisson_hypre.cpp` | `accepted_poisson_solution` | Access the full CPU Poisson iterate. | FEM CPU | source, runtime qualification pending |

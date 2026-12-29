@@ -75,6 +75,12 @@
       "path": "crates/fullmag-cli/src/orchestrator.rs",
       "symbol": "run_script_mode",
       "responsibility": "Keep the antenna equilibrium with the attempt that ran the relaxation."
+    },
+    {
+      "id": "source-9",
+      "path": "crates/fullmag-runner/src/fem/relax/mod.rs",
+      "symbol": "supports_recovery",
+      "responsibility": "Check whether the solver can restore the state."
     }
   ],
   "public_api": {

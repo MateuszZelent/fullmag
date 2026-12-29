@@ -7398,6 +7398,14 @@ pub fn validate_script_recovery_plan(
             .map(|method| method.as_str())
             .unwrap_or("unspecified");
         let resolved = fem.integrator.map(integrator_choice_name).unwrap_or("none");
+        if fem.llb.is_some() {
+            return Err(RunError {
+                message: format!(
+                    "FEM LLB does not support script continuation (requested {requested}, resolved {resolved}). \
+                     The LLG checkpoint requires unit magnetization at active nodes."
+                ),
+            });
+        }
         return Err(RunError {
             message: format!(
                 "the selected FEM plan cannot resume a script (requested {requested}, resolved {resolved}). \

@@ -97,8 +97,9 @@ Keep the original result, its hidden files and all sibling attempts. Each
 retry writes a new sibling and prints its path. Allow disk space for the
 checkpoints and another copy of the saved data.
 
-Use one native CPU or GPU FEM time stage with P1 elements, double precision
-and a single rank. A completed uncoupled relaxation can precede this stage.
+Use one native FEM LLG time stage on CPU or GPU with P1 elements,
+double precision and a single rank. LLB does not support continuation.
+A completed uncoupled relaxation can precede the LLG stage.
 Use fixed-step Heun or RK4, or adaptive RK23 with an upper timestep limit.
 Thermal noise requires a fixed seed and a fixed step. Use physical-time
 Zarr tables or magnetization fields. If you enable demagnetization, use
@@ -198,7 +199,8 @@ Anchors: `packages/fullmag-py/src/fullmag/runtime/simulation.py` (`class Result`
 `save_magnetization`, `save_magnetization_from_f64le_stream`, `load_field_state`, `save_field_state`,
 `infer_magnetization_state_format`), `packages/fullmag-py/src/fullmag/init/zarr_layouts.py`
 (`read_structured_zarr_state`), and `packages/fullmag-py/src/fullmag/model/output_storage.py`
-(`class OutputStorage`).
+(`class OutputStorage`). The runner checks recovery support in
+`crates/fullmag-runner/src/fem/relax/mod.rs` (`supports_recovery`).
 
 (python-api-runtime-artifacts-validation)=
 ## Validation

@@ -122,6 +122,7 @@ fn supports_recovery(plan: &FemPlanIR, outputs: &[OutputIR], script: bool) -> bo
     });
 
     plan.precision == fullmag_ir::ExecutionPrecision::Double
+        && plan.llb.is_none()
         && (fixed || adaptive)
         && supported_relaxation
         && demag
@@ -239,6 +240,28 @@ mod step_recovery_tests {
         let mut dynamic_field = fixed_llg_plan();
         dynamic_field.oersted_time_dep_freq = 1.0e9;
         assert!(!supports_step_recovery(&dynamic_field, &[]));
+    }
+
+    #[test]
+    fn llb_cannot_restore_an_llg_checkpoint_in_a_worker_or_script() {
+        let mut plan = fixed_llg_plan();
+        plan.relaxation = None;
+        assert!(supports_step_recovery(&plan, &[]));
+        assert!(supports_script_recovery(&plan, &[]));
+
+        plan.llb = Some(fullmag_ir::ResolvedLlbPlanIR {
+            temperature_k: 50.0,
+            spin_s: 1.5,
+            lambda_damp: 0.02,
+            mu_at: 2.78e-23,
+            stochastic: false,
+            thermal_seed: None,
+            m_reg: 1.0e-12,
+            curie_temperature_k: 560.0,
+            curie_temperature_field: None,
+        });
+        assert!(!supports_step_recovery(&plan, &[]));
+        assert!(!supports_script_recovery(&plan, &[]));
     }
 
     #[test]
