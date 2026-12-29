@@ -831,6 +831,8 @@ def run(control, selected: Path, identity, *, scope="authoring-contracts") -> in
                 ('-p', 'fullmag-runtime-control', '--lib', 'closes_portable_solution_after_transient'),
                 ('-p', 'fullmag-runtime-control', '--lib', 'missing_gpu_sample_does_not_change'),
                 ('-p', 'fullmag-session', '--lib', 'durable_prestart_stop_fences'),
+                ('-p', 'fullmag-session', '--lib', 'runtime_service::retained_'),
+                ('-p', 'fullmag-session', '--lib', 'repository_path::tests::bounded_metadata_reader'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api-accepted-scheduler',
                  'transient_pre_spawn_read_releases_slot'),
                 ('-p', 'fullmag-api', '--bin', 'fullmag-api-accepted-worker', 'gpu_launch_'),

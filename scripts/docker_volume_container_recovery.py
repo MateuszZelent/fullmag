@@ -1244,9 +1244,9 @@ CAS_READ_CHUNK_BYTES=1024*1024
 def cas_identity(metadata):
     return (metadata.st_dev,metadata.st_ino,stat.S_IFMT(metadata.st_mode),metadata.st_size,metadata.st_mtime_ns,metadata.st_ctime_ns)
 
-def hash_cas_object(path, expected, remaining_budget):
+def hash_cas_object(path, expected, remaining_budget, object_limit=MAX_CAS_OBJECT_BYTES):
     path=os.fspath(path)
-    maximum=min(MAX_CAS_OBJECT_BYTES,remaining_budget)
+    maximum=min(object_limit,remaining_budget)
     flags=os.O_RDONLY|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0)|getattr(os,'O_CLOEXEC',0)
     fd=os.open(path,flags)
     try:
@@ -1555,6 +1555,8 @@ if observation.get('terminal_mode') or v4:
             checkpoint=json.loads(regular(path,'scheduler checkpoint'))
             if any(run_id not in expected for run_id in checkpoint.get('run_ids',[])) or (checkpoint.get('next_run_id') is not None and checkpoint['next_run_id'] not in expected): raise RuntimeError('scheduler references unknown work')
     referenced=set()
+    final_states=set()
+    field_payloads=set()
     # Shared by all terminal runs, including each final metadata reread.
     # Separate from the CAS object-byte allowance checked below.
     prepared_record_read_budget=[1024*1024*1024]
@@ -1625,6 +1627,8 @@ if observation.get('terminal_mode') or v4:
                             if key in solver_leases: raise RuntimeError('duplicate retained solver lease identity')
                             solver_leases[key]=lease
         seen_admissions=set()
+        stage_inputs=[]
+        published_states={}
         admissions=runs/run_id/'task_admissions'
         if admissions.exists():
             if admissions.is_symlink() or not admissions.is_dir(): raise RuntimeError('invalid task admission directory')
@@ -1636,6 +1640,37 @@ if observation.get('terminal_mode') or v4:
                     if not isinstance(task,dict) or not isinstance(lease,dict): raise RuntimeError('retained task admission has no task and lease')
                     current_attempt(task,'retained task admission task')
                     current_attempt(lease,'retained task admission lease')
+                    resolved=admission.get('resolved_inputs_snapshot')
+                    if not v4 and resolved is not None:
+                        if not isinstance(resolved,dict) or not isinstance(resolved.get('inputs'),dict):
+                            raise RuntimeError('invalid retained admission inputs')
+                        inputs=resolved['inputs']
+                        context=resolved.get('frozen_stage_context')
+                        if context is not None:
+                            if not isinstance(context,dict): raise RuntimeError('invalid frozen input context')
+                            source=context.get('source_manifest')
+                            context_refs=[context.get('context_object_ref')]
+                            if source is not None:
+                                if not isinstance(source,dict): raise RuntimeError('invalid frozen input source')
+                                context_refs.append(source.get('object_ref'))
+                            for digest in context_refs:
+                                if not isinstance(digest,str) or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest):
+                                    raise RuntimeError('invalid frozen input reference')
+                                referenced.add(digest)
+                        for descriptor in inputs.values():
+                            if not isinstance(descriptor,dict): raise RuntimeError('invalid resolved input descriptor')
+                            artifact=descriptor.get('study_artifact')
+                            if artifact is None: continue
+                            digest=artifact.get('object_ref') if isinstance(artifact,dict) else None
+                            if not isinstance(digest,str) or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest):
+                                raise RuntimeError('invalid resolved input reference')
+                            source=artifact.get('artifact_id')
+                            if (context is None and set(inputs)=={'initial_state'} and isinstance(source,str)
+                                    and descriptor.get('source')==source and descriptor.get('content_sha256')==digest
+                                    and artifact.get('data_kind')=='state'):
+                                stage_inputs.append((task['task_id'],source,digest))
+                            else:
+                                referenced.add(digest)
                     parts=path.relative_to(admissions).parts
                     if len(parts)!=2 or parts[0]!=task.get('task_id') or parts[1]!=task.get('attempt_id')+'.json': raise RuntimeError('unsupported historical retry: retained task admission path differs from current terminal attempt')
                     if run_id in history_by_run:
@@ -1742,7 +1777,16 @@ if observation.get('terminal_mode') or v4:
                 if entry.get('status')=='published':
                     if not isinstance(object_ref,str) or len(object_ref)!=64 or any(c not in '0123456789abcdef' for c in object_ref) or object_ref!=content_sha:
                         raise RuntimeError('published retained artifact has no matching CAS object reference')
-                    referenced.add(object_ref)
+                    output=entry.get('study_output')
+                    if (not v4 and observation.get('terminal_mode') and entry.get('artifact_type')=='state'
+                            and isinstance(output,dict) and output.get('port_id')=='final_state'):
+                        final_states.add(object_ref)
+                        published_states[artifact_id]=(task_id,object_ref)
+                    elif (not v4 and observation.get('terminal_mode')
+                            and entry.get('artifact_type')=='accepted_quantity_payload'):
+                        field_payloads.add(object_ref)
+                    else:
+                        referenced.add(object_ref)
                 elif entry.get('status') in {'unavailable','failed'}:
                     if object_ref is not None:
                         raise RuntimeError('unpublished retained artifact unexpectedly references CAS content')
@@ -1753,6 +1797,10 @@ if observation.get('terminal_mode') or v4:
                 declared=task.get('artifact_ids',[])
                 if not isinstance(declared,list) or len(set(declared))!=len(declared) or set(declared)!=artifact_ids_by_task.get(task_id,set()):
                     raise RuntimeError('terminal task artifact references differ from its pinned catalog')
+        for consumer,source,digest in stage_inputs:
+            producer=published_states.get(source)
+            if producer is None or producer[0]==consumer or producer[1]!=digest:
+                referenced.add(digest)
     if v4:
         allowed_exact={'run_intent.json','run_catalog.json','preparation_receipt.json'}
         allowed_dirs={'preparation_resource_leases','preparation_process_launches','preparation_process_exit_receipts','task_preparation_receipts','accepted_stage_preparation_receipts','task_prepared_observations'}
@@ -1894,13 +1942,21 @@ if observation.get('terminal_mode') or v4:
     for path in pin_root.iterdir():
         pin=json.loads(regular(path,'retained input CAS pin',4096))
         ref=path.name.removesuffix('.json')
-        if path.suffix!='.json' or set(pin)!={'schema','object_ref'} or pin['schema']!='fullmag.cas-pin.v1' or pin['object_ref']!=ref or ref not in referenced: raise RuntimeError('retained input CAS pin is not referenced by the retained intents')
+        if path.suffix!='.json' or set(pin)!={'schema','object_ref'} or pin['schema']!='fullmag.cas-pin.v1' or pin['object_ref']!=ref or (ref not in referenced and ref not in final_states and ref not in field_payloads): raise RuntimeError('retained input CAS pin is not referenced by the retained intents')
     total=0
     # Prepared terminal observations share v4's bounded aggregate I/O allowance;
     # cancelled/default paths and the 128 MiB per-object bound stay unchanged.
     cas_budget=1024*1024*1024 if observation.get('terminal_mode') or v4 else 128*1024*1024
     for ref in sorted(referenced):
         total+=hash_cas_object(store/'objects/sha256'/ref,ref,cas_budget-total)
+    # V3 only. Shared input/output references always use the stricter input budget.
+    # One verified run contributes 2 GiB to the shared streaming budget.
+    # run_records is the exact unique on-disk inventory, never a request count.
+    remaining_outputs=min(4,len(run_records))*2*1024*1024*1024
+    for ref in sorted(field_payloads-referenced):
+        remaining_outputs-=hash_cas_object(store/'objects/sha256'/ref,ref,remaining_outputs)
+    for ref in sorted(final_states-referenced-field_payloads):
+        remaining_outputs-=hash_cas_object(store/'objects/sha256'/ref,ref,remaining_outputs,256*1024*1024)
 
 # This binds the discovery pins; native recovery validates command/ACK semantics
 # and the ledger proof again under its transaction lock before mutation.
@@ -2170,10 +2226,12 @@ def _posix_paths_overlap(left, right):
 
 
 def _read_foreign_docker_consumers(excluded):
+    from docker_bind_overlap_probe import missing_inspect_ids
+
     # Short-lived helpers can disappear between ps and bulk inspect. Restart
     # the entire read only when the inventory actually changed; never accept
     # a partial inspect or reinterpret an unchanged permission/daemon failure.
-    for observation in range(3):
+    for observation in range(8):
         listed = docker_capture("ps", "-aq", "--no-trunc", timeout=60).stdout.decode().split()
         if len(listed) != len(set(listed)):
             _fail("Docker consumer inventory contains duplicate IDs")
@@ -2186,9 +2244,12 @@ def _read_foreign_docker_consumers(excluded):
             _require_container(identifier, "foreign Docker consumer ID")
         try:
             raw = docker_capture("inspect", *foreign, timeout=90).stdout
-        except BuildControlError:
+        except BuildControlError as error:
+            missing = missing_inspect_ids(error)
+            if not missing or not missing.issubset(foreign) or observation == 7:
+                raise
             after = docker_capture("ps", "-aq", "--no-trunc", timeout=60).stdout.decode().split()
-            if observation == 2 or set(after) == set(listed):
+            if len(after) != len(set(after)) or missing.intersection(after):
                 raise
             continue
         records = json.loads(raw)
@@ -2295,7 +2356,11 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
     if missing_owner_reconciliation is not None:
         from docker_volume_missing_owner_failure import authenticated_control_helpers
         own.update(authenticated_control_helpers(control, missing_owner_reconciliation))
+    from docker_bind_overlap_probe import ForeignConsumerDisappeared
+    from threading import Lock
     records = _read_foreign_docker_consumers(own)
+    missing = set()
+    missing_lock = Lock()
 
     def qualify(item):
         alias_mapping = None
@@ -2400,6 +2465,14 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
                     from docker_bind_overlap_probe import validate_foreign_alias_disjoint_proof
                     validate_foreign_alias_disjoint_proof(
                         proof, alias=alias, container_id=item.get("Id"))
+                except ForeignConsumerDisappeared as error:
+                    if error.identifier != item["Id"]:
+                        _fail("missing foreign consumer does not match the inspected ID")
+                    from docker_volume_cancelled_recovery import _absence_observation
+                    _absence_observation(_require_container(error.identifier, "missing foreign consumer ID"))
+                    with missing_lock:
+                        missing.add(error.identifier)
+                    return
                 except Exception as error:
                     _fail("foreign Docker Desktop bind alias has unresolved storage identity: "
                           + str(item.get("Id")) + " " + str(mount.get("Destination")) + ": " + str(error))
@@ -2420,22 +2493,26 @@ def _assert_no_foreign_storage_consumers(control, backend, frontend, compose=Non
     else:
         for item in records:
             qualify(item)
-    if prepared_reference is not None:
+    worktree = getattr(control, "identity", {}).get("checkout_kind") == "worktree"
+    if prepared_reference is not None or missing or worktree:
         from docker_windows_bind_isolation import _container_pin as consumer_pin
 
-        # A scan may take minutes when Windows hosts many junctions. Reprove
-        # only consumers whose full critical pin changed. Each round still
-        # checks a complete inventory and the authenticated removed pair.
+        # A physical proof can outlive an unrelated short-lived helper.
+        # Compare full critical pins, including new clients and restarts, in
+        # fresh complete inventories. Never infer absence from a probe error.
         observed = {item["Id"]: (consumer_pin(item), item.get("RestartCount")) for item in records}
         for round_index in range(4):
-            prepared_reference.revalidate()
+            if prepared_reference is not None:
+                prepared_reference.revalidate()
             current = _read_foreign_docker_consumers(own)
+            if any(item["Id"] in missing for item in current):
+                _fail("foreign Docker consumer reappeared after a confirmed absence")
             pins = {item["Id"]: (consumer_pin(item), item.get("RestartCount")) for item in current}
             changed = [item for item in current if pins[item["Id"]] != observed.get(item["Id"])]
             if not changed:
                 return
             if round_index == 3:
-                _fail("prepared recovery Docker consumer inventory did not stabilize after fresh proofs: "
+                _fail("recovery Docker consumer inventory did not stabilize after fresh proofs: "
                       + ", ".join(item["Id"] for item in changed[:8]))
             for item in changed:
                 qualify(item)

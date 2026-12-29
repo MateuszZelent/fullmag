@@ -22,3 +22,31 @@
 - Próba `pinned2` w 234 mT, 2 nm miała 153,51 µT przed impulsem. Obserwacja d(245 ns) = 257,48 nm pozostaje diagnostyczna. Do kontroli wybrano `projected_gradient_bb` z tym samym progiem 10 µT, kontrolą zerowego prądu przez 15 ns i osobnym impulsem. Przy małej ilości wolnego miejsca kolejne klatki po końcu impulsu zapisywane są co 15 ns. Weryfikator odbudował raporty i sumy ze wszystkich dziesięciu ukończonych wtedy przebiegów.
 - `38b004dafc1d05a431f1c1799b1f72a9e3ad3341` dodał kontrolę relaksacji, eksport i punkty S8. Interfejs GPU odrzucił BB dla pojedynczej siatki przed uruchomieniem. Zastosowano `prepared2` z LLG, limitem 2 000 000 kroków i pozycją startową przy najbliższym minimum energii K. Dryf bez prądu przez 15 ns wyniósł 0,246 nm. Po 245 ns od początku impulsu odległość 273,18 nm nadal zmieniała się o 11,90% przez ostatnie 60 ns. Wszystkie 46 manifestów 15 prób mają stan `completed`, dwie próby nie spełniają progu relaksacji. Zapisano surowe pola, skrypty i raporty w `results/fege-reproduction-20261223`. Testy Python 54 + 6 podtestów zaliczone. [Raport ilościowy i ograniczenia](../../validation/fege-skyrmion-motion.md).
 - `d55f4779d3ed451537bc26d2d7b9ba992155254a` zawiera dane i raport ilościowy. `7c0685a9f4e3a35eed4c45f83df13c7e75f0ad3e` włączył poradnik Control Room z master. Weryfikacja archiwów potwierdziła zgodność trzech plików pilota oraz identyczność bajtową trzech wykresów odtworzonych z nowego ZIP. Dodatkowy test zawartości obu paczek przeszedł.
+
+## Uzupełnienie z 25–27 grudnia 2026. Siatka 2 nm i porównanie metod
+
+Ten etap przenosi do repozytorium kryteria zapisane przed obliczeniami w `plan.md` i `plan-porownania.md` serii FeGe. Nie zmieniamy modelu materiałowego, żeby wyrównać wyniki solverów.
+
+1. Porównać FDM GPU FP64 na periodycznym torze 1000 × 100 × 150 nm z S8a, S8b i rys. 3c. Użyć punktów z poprzedniego odczytu. Krzywa przechodzi kryterium liczbowe, gdy MAE i moduł błędu na końcu nie przekraczają po 10 nm. Osobno sprawdzić amplitudę, okres i czas maksimum. Wskazać, które dane służyły do wyboru mapy defektów.
+2. Przy 38 GA/m² zostawić te same 1000 środków i zmniejszyć objętość defektu ze 152 do 56 nm³. W innej próbie zachować 152 nm³ i zmienić rozmieszczenie. Utrzymać K = 20 kJ/m³. Porównać dziewięć klatek do 40 ns i siedem odczytów S8b w tym przedziale. Sprawdzić stan po relaksacji, ciągłość pola, Q oraz energię po wyłączeniu prądu.
+3. Porównać FDM i FEM GPU FP64 na czystym odcinku z otwartymi końcami przy 57 GA/m², od początku impulsu do 15 ns. Próg dla składowej podłużnej w każdej klatce wynosi max(1 nm, 5% modułu przesunięcia FDM). Sprawdzić |Q+1| < 0,05. Podać wyniki z całej płaszczyzny oraz pomocniczo z dysku o promieniu 32 nm. Dla kontroli kroku zmniejszyć tylko limit kroku dynamiki FDM z 0,16 do 0,08 ps i sprawdzić identyczność pola początkowego.
+4. Uzupełnić tutorial o pomiary z obydwu solverów, pliki wejściowe i porównanie klatek. Zweryfikować skróty SHA-256, odtworzenie z ZIP, wyświetlanie na telefonie, obsługę klawiaturą oraz działanie bez skryptów. Przed usunięciem lokalnej kopii pól odczytać z archiwum na E: każdy plik i porównać z oryginałem.
+5. Oddzielnie od tych prób ocenić porównywalność z pomiarem wieloimpulsowym przy 234 mT. Nie zastępować takiego pomiaru jedną trajektorią z symulacji autorów.
+
+### Stan po odzyskaniu sesji
+
+Zapis danych i testów porównania w `907df7249c6ddb3c338d12b47f768a5f2a8782d8` obejmuje pięć przebiegów, dwa zestawy CSV i wykres. Weryfikacja obejmowała dziewięć testów porównania oraz odtworzenie czterech wykresów z ZIP. Na tym samym porcie i w tym samym środowisku zachowano siedem oryginalnych przebiegów. Nie powtarzamy zakończonych obliczeń. Tylko trzy kontrole z punktów 2 i 3 wymagają nowych zadań.
+
+## Kontrola długości serii impulsów przy 234 mT
+
+Dla rys. 2a porównać wszystkie 17 położeń po 0–16 impulsach przy 84,7 GA/m². Zachować wcześniej wybrane $K_\mathrm{eff}=10$ kJ/m³, mapy 3200–3209 oraz wszystkie parametry i sposób inicjalizacji wcześniejszej serii 15 impulsów. Pokazać odległość od pierwszej pozycji i nachylenie prostej z wyrazem wolnym względem sumy czasów włączenia. Nie zmieniać przesunięcia ani skali osi, aby zmniejszyć błąd. Sprawdzić również 86,9 GA/m² jako orientacyjny punkt z tekstu. Dla rys. 2b zachować 15 impulsów i 39 odczytów, w tym 21 użytych do wyboru K oraz 18 przy J ≥ 70 GA/m². Liczyć błąd dla poszczególnych odczytów, także powtarzających się przy tym samym J.
+
+Kryteria numeryczne są niezależne od stopnia dopasowania. Sprawdzić zgodność 15 wcześniejszych przemieszczeń do $10^{-6}$ nm, identyczność końcowych studni przy zmniejszeniu obu kroków o połowę, zerowy ruch dla J = 0 i pełną kontrolę barier. W raporcie podać błąd nachylenia, pozycji końcowej, MAE i rozrzut między mapami. Wyniki opisują model zredukowany zasilany polem Fullmag. Nie są nowym przebiegiem 3D LLG ani niezależnym wyznaczeniem wartości K.
+
+## Kontrola limitu relaksacji na mapie 2955
+
+Przy 38 GA/m² pierwsza próba osiągnęła limit 2 000 000 kroków bez spełnienia warunku $\max |\mathbf m\times\mathbf B_\mathrm{eff}|\le 10$ µT. Niezależne przeliczenie w stanie końcowym po 160 ns daje 16,155 µT. Status zakończenia i osiągnięcie równowagi sprawdzamy osobno. Zachować ślad z tego stanu jako diagnostyczny, bez przypisywania całej zmiany drogi samemu rozmieszczeniu defektów.
+
+W dodatkowej kontroli zmienić tylko limit relaksacji do 8 000 000 kroków. Wygenerować oddzielną nazwę i sprawdzić, że po zastąpieniu nazwy i limitu skrypty są identyczne bajtowo. Nie zmieniać ziarna, przesunięcia, interwału próbkowania ani parametrów LLG. Jawny start ze wspólnej tekstury pozwala porównać obie trajektorie również wtedy, gdy import stanu nie jest dostępny. Stosować ten sam port i GPU. Przed startem sprawdzić miejsce na wyniki. Zmierzyć moment w polu początkowym, identyczność pola przy przełączeniu i różnice d w 5 i 40 ns. W razie przekroczenia progu oznaczyć brak rozstrzygnięcia.
+
+Sprawdzić również prognozę modelu sztywnego rdzenia, zapisaną przed impulsem. Dla rozmieszczenia 2955 wynosi ona 25,887 nm w 5 ns i 100,938 nm w 40 ns. Wykorzystać wszystkie osiem par klatek po starcie, a przy porównaniu z S8b siedem punktów od 10 do 40 ns.
