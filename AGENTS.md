@@ -21,9 +21,9 @@ Instrukcje dotyczą wszystkich agentów pracujących w tym repozytorium (w szcze
 
 ### Konsultacje Codexa z Google Antigravity
 
-- Codex sam korzysta ze skilla `agy-consult` przy trudniejszych problemach (np. gdy dowody są sprzeczne lub kolejne próby zawodzą) oraz przy audytach pomysłów, planów i raportów. Stała zgoda użytkownika na takie konsultacje obejmuje tylko jego zadania i konto w tym projekcie. W tym zakresie nie pytaj ponownie o zgodę. Respektuj polecenia „tylko lokalnie” i „bez agy”.
-- Wysyłaj do Google krótkie pytanie z niezbędnym, niepoufnym opisem lub przykładem syntetycznym. Zgoda nie obejmuje przekazywania kodu, raportów ani wyników projektu. Nie wysyłaj sekretów, danych osobowych, treści poufnych ani historii rozmowy z Codexem.
-- Przestrzegaj aktualnych zasad OpenAI i Google Antigravity, uprawnień hosta oraz limitów skilla. Poczekaj na odpowiedź, a jeśli dopytujesz, wznów tę samą sesję. Zweryfikuj opinię w źródłach lub testach. Jeśli nie możesz bezpiecznie przeprowadzić konsultacji, kontynuuj lokalnie.
+- Codex korzysta z `agy-consult` wyłącznie na wyraźną prośbę użytkownika o konsultację z agy lub Google Antigravity. Trudność problemu, samo zlecenie audytu i wcześniejsza zgoda nie wystarczają. Nie wysyłaj kolejnych pytań z własnej inicjatywy. Na prośbę o kontynuację wznów tę samą sesję.
+- Korzystaj wyłącznie z limitu w ramach subskrypcji. Zakazane są wszelkie kredyty, dopłaty, płatne dodatki i rozliczenia za użycie API. Jeśli nie możesz potwierdzić dostępności limitu lub limit się wyczerpał, zakończ konsultację i kontynuuj lokalnie.
+- W zleconej konsultacji kodu uruchom agy w bieżącym katalogu projektu Codexa. Udostępnij tylko niezbędne, niepoufne pliki źródłowe do odczytu. Nie przekazuj sekretów, danych osobowych, raportów, wyników ani historii rozmowy z Codexem. Przestrzegaj zasad OpenAI i Google Antigravity oraz uprawnień hosta. Zweryfikuj odpowiedź w źródłach lub testach.
 
 ## Obowiązkowy cykl pracy w worktree (Antigravity + Codex)
 
