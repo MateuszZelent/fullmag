@@ -258,7 +258,34 @@ fn install_accepted_texture_step(
 }
 
 /// Keep each subscription's checkpoint private and stop it at the session fence.
-pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscriptionResourceV2) {
+// A time fence belongs to the stream that was active at subscription time.
+// A later run or attempt may restart its physical clock at zero.
+fn subscription_time_bound(
+    initial: Option<&crate::accepted_texture_spool::TextureStreamIdentity>,
+    current: &crate::accepted_texture_spool::TextureStreamIdentity,
+    start_time: Option<f64>,
+    every_s: f64,
+) -> Option<f64> {
+    let initial = initial?;
+    let same_stream = initial.run_id == current.run_id
+        && initial.task_id == current.task_id
+        && initial.attempt_id == current.attempt_id
+        && initial.ownership_epoch == current.ownership_epoch
+        && initial.stage_id == current.stage_id;
+    if !same_stream {
+        return None;
+    }
+    start_time.filter(|t| t.is_finite() && *t >= 0.0).map(|t| {
+        let tolerance = (every_s * 1.0e-6).min(1.0e-18);
+        (t - tolerance).max(0.0)
+    })
+}
+
+pub(crate) fn start_subscription(
+    state: Arc<AppState>,
+    sub: LiveTextureSubscriptionResourceV2,
+    initial_stream: Option<crate::accepted_texture_spool::TextureStreamIdentity>,
+) {
     tokio::spawn(async move {
         let mut sequence = 0u64;
         let mut segment = 1u64;
@@ -350,7 +377,9 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                     .live_textures
                     .accepted_stream(&sub.session_id, sub.session_epoch);
                 let after_cursor = cursor.committed.clone();
-                let not_before = sub.start_source_time_s;
+                let initial_stream = initial_stream.clone();
+                let start_time = sub.start_source_time_s;
+                let every_s = sub.every_s;
                 let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                     let authored = crate::accepted_texture_spool::authored_streams(&root, &run_id)?;
                     let mut matches = Vec::new();
@@ -401,6 +430,9 @@ pub(crate) fn start_subscription(state: Arc<AppState>, sub: LiveTextureSubscript
                         .map(|(_, seq)| *seq);
                     // Keep the attempt identity on a failed field read. A new
                     // attempt may succeed while the broken one stays blocked.
+                    let not_before = subscription_time_bound(
+                        initial_stream.as_ref(), &id, start_time, every_s,
+                    );
                     let sample_read = crate::accepted_texture_spool::read_next_sample(
                         &dir, &id, &monitor, after, not_before,
                     );
@@ -785,5 +817,44 @@ mod accepted_texture_cursor_tests {
         assert_eq!(cursor.committed, Some(("run:attempt".into(), 0)));
         assert!(!cursor.is_blocked("run:next-attempt"));
         assert!(!AcceptedTextureCursor::default().is_blocked("run:attempt"));
+    }
+}
+
+#[cfg(test)]
+mod subscription_time_bound_tests {
+    use super::*;
+    use crate::accepted_texture_spool::TextureStreamIdentity;
+
+    fn stream() -> TextureStreamIdentity {
+        TextureStreamIdentity {
+            run_id: "run-a".into(),
+            task_id: "task-a".into(),
+            attempt_id: "attempt-a".into(),
+            ownership_epoch: 1,
+            stage_id: "dynamics".into(),
+            space_fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn fence_applies_only_to_the_original_stream() {
+        let initial = stream();
+        let same = stream();
+        let t = 2.0e-11;
+        let bound = subscription_time_bound(Some(&initial), &same, Some(t), 1.0e-12).unwrap();
+        assert!(bound <= t);
+        assert!(bound > 0.0);
+        for changed in [
+            TextureStreamIdentity { run_id: "run-b".into(), ..stream() },
+            TextureStreamIdentity { task_id: "task-b".into(), ..stream() },
+            TextureStreamIdentity { attempt_id: "attempt-b".into(), ..stream() },
+            TextureStreamIdentity { ownership_epoch: 2, ..stream() },
+            TextureStreamIdentity { stage_id: "next".into(), ..stream() },
+        ] {
+            assert_eq!(subscription_time_bound(Some(&initial), &changed, Some(t), 1.0e-12), None);
+        }
+        assert_eq!(subscription_time_bound(None, &same, Some(t), 1.0e-12), None);
+        assert_eq!(subscription_time_bound(Some(&initial), &same, Some(f64::NAN), 1.0e-12), None);
+        assert_eq!(subscription_time_bound(Some(&initial), &same, Some(0.0), 1.0e-12), Some(0.0));
     }
 }

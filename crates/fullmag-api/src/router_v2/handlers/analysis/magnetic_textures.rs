@@ -314,9 +314,14 @@ pub async fn create_live_texture_subscription(
             }
         }
         crate::analysis::live_texture_realtime::start(state.clone());
+        let initial_stream = state.live_textures
+            .accepted_stream(&req_ctx.session_id, req_ctx.session_epoch)
+            .filter(|(_, header)| header.run_id == snapshot.session.run_id)
+            .map(|(_, header)| crate::accepted_texture_spool::TextureStreamIdentity::from_header(&header));
         crate::analysis::live_texture_worker::start_subscription(
             state.clone(),
             subscription.clone(),
+            initial_stream,
         );
     }
 
