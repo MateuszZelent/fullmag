@@ -135,9 +135,10 @@ Rozważone warianty:
    Sesja, run i WebSocket realtime działają dalej. Po powrocie widok
    nadrabia zmiany z zapisanych żądań, bez pełnej resynchronizacji.
 
-   Lista otwartych zakładek jest wygodą przeglądającego:
-   trzymana w `localStorage` originu strony, odczyt i zapis w `try/catch`,
-   bez wpływu na poprawność przy braku magazynu. Zakładka instancji, której
+   Od 29.12.2026 każda karta przeglądarki zachowuje własną listę portów w
+   `sessionStorage`. Przeładowanie przywraca listę bez aktywowania portu ani
+   montowania ramek. Dawny wspólny wpis pozostaje nietknięty. Brak dostępu
+   do pamięci nie blokuje pracy. Zakładka instancji, której
    wykrywanie nie zwraca, pokazuje stan „niedostępna” i nie znika sama.
 
 6. **Home.** Home pokazuje sesje własnej instancji (ADR 0068) oraz sekcję
@@ -219,7 +220,7 @@ on tylko tę instancję; sekcja innych instancji jest tam ukryta.
   brakowało. Uruchamia je krok „Run instance discovery contracts
   (ADR 0069)” w `.github/workflows/bootstrap.yml`.
 - Testy vitest: magazyn zakładek (otwieranie, zamykanie, aktywacja, LRU
-  ramek, rozpoznanie ramki po nazwie, odporność na brak `localStorage`),
+  ramek, rozpoznanie ramki po nazwie, odporność na brak `sessionStorage`),
   etykiety paska, sekcja Home, lista originów CSP.
 - Testy vitest wstrzymania ramki (`instanceTabVisibility.test.tsx`,
   `hiddenInstanceTabResourcePolicy.test.ts`,
