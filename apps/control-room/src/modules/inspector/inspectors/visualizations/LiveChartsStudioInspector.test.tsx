@@ -585,8 +585,9 @@ describe("LiveChartsStudioInspector & InspectorContexts integration", () => {
       });
       expect(container.textContent).toContain("pane_settings = {");
       const series = findElement(container,
-        (el) => el.getAttribute("role") === "tab" && Boolean(el.textContent?.includes("Series")));
-      await act(async () => { series!.click(); });
+        (el) => el.getAttribute("role") === "tab" && Boolean(el.textContent?.includes("Series")),
+        "Series tab in the linked Live Charts inspector");
+      await act(async () => { series.click(); });
       expect(nav.getSnapshot().panels.chartInspector?.tab).toBe("series");
       expect(nav.getSnapshot().inspector.tab).toBeNull();
 
