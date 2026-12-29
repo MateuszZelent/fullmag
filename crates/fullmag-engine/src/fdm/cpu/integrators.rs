@@ -259,6 +259,71 @@ mod adaptive_decision_tests {
     }
 
     #[test]
+    fn spatial_damping_only_heun_layout_profile() {
+        // Invoke the two production kernels directly to keep the same material,
+        // physical state, output cadence and allocations on both sides.
+        const SIDE: usize = 256;
+        const DT: f64 = 8.881_784_197_001_252e-16;
+        const STEPS: usize = 4;
+        let problem = crate::ExchangeLlgProblem::with_terms(
+            crate::GridShape::new(SIDE, SIDE, 1).unwrap(),
+            crate::CellSize::new(5e-9, 5e-9, 5e-9).unwrap(),
+            crate::MaterialParameters::new(8e5, 1.3e-11, 0.1).unwrap(),
+            crate::LlgConfig::new(2.211e5, crate::TimeIntegrator::Heun).unwrap(),
+            crate::EffectiveFieldTerms {
+                exchange: true,
+                demag: false,
+                external_field: Some([0.0, 0.0, 2e5]),
+                ..Default::default()
+            },
+        ).with_spatial_fields(None, None, Some((0..SIDE * SIDE)
+            .map(|i| 0.05 + 0.15 * (i % SIDE) as f64 / SIDE as f64).collect())).unwrap();
+        assert!(problem.soa_fast_path_supported());
+        let mut aos = problem.uniform_state([1.0, 0.0, 0.0]).unwrap();
+        let mut soa = aos.to_soa();
+        let mut aos_ws = problem.create_workspace();
+        let mut soa_ws = problem.create_workspace();
+        let mut aos_buf = problem.create_integrator_buffers();
+        let mut soa_buf = problem.create_integrator_buffers();
+        for pair in 0..=5 {
+            let mut measure = |use_soa: bool| {
+                let start = std::time::Instant::now();
+                for _ in 0..STEPS {
+                    let report = if use_soa {
+                        problem.heun_step_soa_state_buf(
+                            &mut soa, DT, &mut soa_ws, &mut soa_buf, crate::EvaluationRequest::Minimal,
+                        )
+                    } else {
+                        problem.heun_step_buf(
+                            &mut aos, DT, &mut aos_ws, &mut aos_buf, crate::EvaluationRequest::Minimal,
+                        )
+                    }.unwrap();
+                    assert!(!report.step_rejected && report.dt_used == DT);
+                }
+                start.elapsed().as_nanos()
+            };
+            let (aos_ns, soa_ns) = if pair % 2 == 0 {
+                (measure(false), measure(true))
+            } else {
+                let fast = measure(true);
+                (measure(false), fast)
+            };
+            assert_eq!(aos.time_seconds, soa.time_seconds);
+            let actual = soa.to_aos();
+            let mut max_error = 0.0_f64;
+            for (a, b) in aos.magnetization.iter().flatten().zip(actual.magnetization.iter().flatten()) {
+                let diff = (a - b).abs();
+                assert!(diff <= 1.0e-11, "Heun AoS/SoA mismatch: {a} versus {b}");
+                max_error = max_error.max(diff);
+            }
+            assert!(aos.magnetization[0][1].abs() > 1e-8);
+            if pair > 0 {
+                eprintln!("O5_FDM_CPU cells={} pair={pair} steps={STEPS} aos_ns={aos_ns} soa_ns={soa_ns} max_abs={max_error:e}", SIDE * SIDE);
+            }
+        }
+    }
+
+    #[test]
     fn llg_regional_pulse_uses_incoming_endpoint_and_restarts_history() {
         let h = 1.0e-12;
         for integrator in [
