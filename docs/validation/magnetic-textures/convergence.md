@@ -1,4 +1,4 @@
-# Zbieżność analizy tekstur na polu analitycznym
+# Zbieżność analizy tekstur i porównanie dyskretyzacji FDM
 
 ## Zakres
 
@@ -6,8 +6,7 @@ Kontrola dotyczy próbkowania, detekcji i przyczynowego pomiaru prędkości.
 Porównuje pole analityczne na środkach komórek FDM z polem zapisanym w
 węzłach Tet4 i przeciętym płaszczyzną P1. Oba warianty mają ten sam obszar
 fizyczny i te same parametry tekstury. Test nie uruchamia solvera LLG ani
-GPU. Zbieżność rozwiązania solvera i wydajność pełnej ścieżki pozostają
-`NOT VERIFIED`.
+GPU. Ostatnia sekcja opisuje oddzielną serię rzeczywistych symulacji FDM CPU.
 
 ## Pole odniesienia
 
@@ -102,3 +101,44 @@ Detekcję i prędkość wyznaczają odpowiednio
 `packages/fullmag-py/src/fullmag/analysis/textures/detectors.py:detect_textures`
 oraz `packages/fullmag-py/src/fullmag/analysis/textures/pipeline.py:track_textures`.
 Regresje są w `scripts/test_verify_magnetic_texture_convergence.py`.
+
+## Dwa rdzenie w obliczeniach FDM CPU z 29 grudnia 2026
+
+W czterech dodatkowych biegach rozwiązaliśmy równanie LLG algorytmem RK4
+z podwójną precyzją. Wszystkie użyły tej samej wersji solvera
+`6443287da50fb923be1ef5f5baf439b8d4e7dd74`. Dla każdego sprawdzono skrypt,
+identyfikator biegu i potwierdzenie zakończenia. Poniżej zestawiamy
+11 wspólnych czasów od 0 do 20 ps co 2 ps. Nie interpolujemy położeń.
+
+| Parametr zmieniany | Parametr stały | RMS odległości [nm] | Maks. odległość [nm] | Maks. różnica lokalnego Q | Maks. różnica całkowitego Q |
+|---|---|---:|---:|---:|---:|
+| Komórka 4 → 2 nm | Krok 25 fs | 0,31425 | 0,40454 | 0,009227 | 0,018454 |
+| Komórka 2 → 1 nm | Krok 25 fs | 0,21723 | 0,26870 | 0,005896 | 0,011792 |
+| Krok 50 → 25 fs | Komórka 2 nm | 0,00000186 | 0,00000454 | 8,36 × 10⁻⁸ | 1,67 × 10⁻⁷ |
+
+Największą zmianę położeń powoduje rozdzielczość przestrzenna. Przy zmianie
+siatki zmienia się też maska obszarów napędu. Pole części wspólnej podzielone
+przez pole sumy rośnie z 0,8919 do 0,9547. Dla tej serii pozorny rząd
+zbieżności RMS wynosi 0,53. Dwa kroki czasowe nie pozwalają ocenić rzędu
+czasowego. Wcześniejszy bieg z krokiem 100 fs ma tylko dwa wspólne czasy,
+więc nie uwzględniamy go w tabeli. Wynik dotyczy krótkiego ruchu przejściowego
+i nie wyznacza błędu bezwzględnego ani prędkości ustalonej.
+
+| Wariant | Identyfikator biegu |
+|---|---|
+| 4 nm, 25 fs | `run-live-29f1dbb67d81ad45f3119f99b3e192020d9a9f07a997e8ab28dd947d32152b5e` |
+| 2 nm, 25 fs | `run-live-602cd92af64e2d7074ccaa84f92ac303f268f1f24e3cd732033289ae63b53ed6` |
+| 1 nm, 25 fs | `run-live-287b73bc1cc3965379bafe4c1abfcf90343108d70cf2a1d4b9d8a83bbad946f5` |
+| 2 nm, 50 fs | `run-live-75db9fd2a93bdd8f33ee1a5bc265000e43a9051d788258c4a531763cac3719cc` |
+
+Do odtworzenia służą [generator serii](../../../scripts/analysis/prepare_magnetic_two_core_convergence.py)
+i [porównanie zapisanych pól](../../../scripts/analysis/measure_magnetic_two_core_convergence.py).
+Po wykonaniu każdego skryptu przez zarządzany launcher należy zachować jego
+końcowe potwierdzenie w `activations/<wariant>.json`. Dla katalogu serii
+w zmiennej `Q` pełną kontrolę uruchamia poniższe polecenie.
+
+```bash
+PYTHONPATH=packages/fullmag-py/src python3 -B scripts/analysis/measure_magnetic_two_core_convergence.py \
+  --series-dir "$Q" --results-dir "$Q" --activation-dir "$Q/activations" \
+  --output "$Q/convergence-measurement.json"
+```
