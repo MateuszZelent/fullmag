@@ -185,7 +185,8 @@ function MeasuredPlot({ x, ys, labels, xLabel, unit }: { readonly x:readonly num
     });
     flush(); return segments;
   });
-  const colors = ["#2684d9", "#d97706", "#16a34a", "#9333ea", "#dc2626"];
+  const colors = ["var(--fm-chart-blue)", "var(--fm-chart-peach)", "var(--fm-chart-green)",
+    "var(--fm-chart-mauve)", "var(--fm-chart-red)"];
   return <>
     <svg viewBox="0 0 500 180" role="img" aria-label={`Measured ${labels.join(", ")} (${unit}) versus ${xLabel}`}
       style={{width:"100%", maxWidth:650, color:"var(--fm-text-muted, currentColor)"}}>

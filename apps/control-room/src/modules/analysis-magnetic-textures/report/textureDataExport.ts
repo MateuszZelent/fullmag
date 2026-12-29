@@ -1,3 +1,4 @@
+import { texturePlotColors } from "@/design/styles/texturePlotTokens";
 import type { TextureEventWireV2 } from "@/kernel/api/apiTypes";
 
 import type { MagneticTextureTrackPoint, MagneticTextureTrackSeries } from "../magneticTexturesTypes";
@@ -91,10 +92,7 @@ export function buildTextureVectorPlot(
     }
   }
   const dark = theme === "presentation_dark";
-  const bg = dark ? "#171b24" : "#ffffff", fg = dark ? "#f3f5fa" : "#19212b";
-  const grid = dark ? "#384253" : "#dce2e9";
-  const colors = dark ? ["#75bbff","#ffad73","#70d9aa","#e3a8ff","#ffe082"] :
-    ["#1764aa","#b54a16","#16805c","#7938a5","#946300"];
+  const { bg, fg, grid, colors } = texturePlotColors[theme];
   const left = 95, right = 865, top = 60, bottom = 460;
   const px = (x: number) => left + (x - xmin) / (xmax - xmin) * (right - left);
   const py = (y: number) => bottom - (y - ymin) / (ymax - ymin) * (bottom - top);

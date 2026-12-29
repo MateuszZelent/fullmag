@@ -998,6 +998,14 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                       'src/modules/viewport-3d/layers/TextureTracksLayer.test.ts',
                       'src/modules/start/sections/AnalyzeSection.usePreview.ts',
                       'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx')
+    texture_files += ('src/design/styles/texturePlotTokens.ts',)
+    texture_overlay_tests = (
+        'src/kernel/analysis/analyzeModuleRegistry.architecture.test.ts',
+        'src/modules/analysis-plots/components/SpatialModeViewerPane.phase.dom.test.tsx',
+        'src/modules/analysis-plots/components/SpatialModeViewerPane.test.ts',
+        'src/modules/field-map/renderer/PlanarOverlaySurface.test.tsx',
+        'src/modules/viewport-3d/layers/MtjViewportOverlays.test.ts',
+    )
     texture_history_tests = tuple('src/kernel/authoring/' + name + '.test.ts' for name in (
         'sceneDocumentPayload', 'AuthoringHistoryController', 'ScriptSyncGuardsAndHistory',
         'authoringHistoryMutation'))
@@ -1008,6 +1016,8 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                      'scripts/lib/texture-overlay-presentation.mjs',
                      'scripts/lib/texture-overlay-presentation.node-test.mjs')
     texture_commands = (*FRONTEND_COMMANDS[:2],
+        ('architecture', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:architecture-hygiene')),
+        ('api-hygiene', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'run', 'check:api-hygiene')),
         ('texture-dom-proof', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec',
                                'node', '--test', texture_tests[1], texture_tests[3])),
         ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
@@ -1018,7 +1028,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                     'src/kernel/resources/textureInteraction.test.ts',
                     'src/modules/viewport-3d/layers/TextureTracksLayer.test.ts',
                     'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx',
-                    *texture_history_tests, '--pool=threads', '--maxWorkers=1')),
+                    *texture_history_tests, *texture_overlay_tests, '--pool=threads', '--maxWorkers=1')),
         ('eslint', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'eslint',
                     *(name for name in texture_files if not name.endswith('.json')), '--max-warnings=0')))
     if scope not in ('frontend-woodpile', 'frontend-materials', 'frontend-materials-full', 'frontend-microlab-profile', 'frontend-stl', 'frontend-bdmm', 'frontend-import', 'frontend-magnetic-textures', 'frontend-antenna', 'frontend-field-map', FIELD_MAP_SOURCE_SCOPE, 'frontend-airbox', 'frontend-camera', 'frontend-visualization', 'frontend-telemetry', 'frontend-telemetry-focused', 'frontend-telemetry-source', 'frontend-performance-source', 'frontend-performance'):
@@ -1031,7 +1041,7 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
         'frontend-microlab-profile': (MICROLAB_PROFILE_FILES, MICROLAB_PROFILE_COMMANDS),
         'frontend-stl': (STL_FILES, STL_COMMANDS),
         'frontend-import': (IMPORT_FILES, FRONTEND_COMMANDS),
-        'frontend-magnetic-textures': ((*texture_files, *texture_tests), texture_commands),
+        'frontend-magnetic-textures': ((*texture_files, *texture_tests, *texture_overlay_tests), texture_commands),
         'frontend-antenna': (ANTENNA_FILES, ANTENNA_COMMANDS),
         'frontend-field-map': (FIELD_MAP_FILES, FIELD_MAP_COMMANDS),
         FIELD_MAP_SOURCE_SCOPE: (FIELD_MAP_FILES, FIELD_MAP_COMMANDS),
