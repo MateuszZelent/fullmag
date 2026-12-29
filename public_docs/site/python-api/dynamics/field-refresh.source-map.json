@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/dynamics/field-refresh.md",
-    "reviewed_revision": "85717d235dce94ec13e98191a893cce3e0516111"
+    "reviewed_revision": "f200ee8f1936d4b41987f508a114db00f4ba798e"
   },
   "backend_matrix": [
     {"solver": "FEM", "device": "CPU", "status": "documented"},
