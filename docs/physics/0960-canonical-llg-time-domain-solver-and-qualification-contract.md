@@ -311,6 +311,11 @@ If the adaptive upper bound would stop the solver just before this edge,
 take two legal steps to reach it. A nearby output time must not move the
 field transition. Preserve the start and end of the stage.
 
+For two output ticks within two ULPs, target the later tick. A step that
+ends two ULPs before this target is due for both outputs. Group earlier
+ticks against this target so that successive comparisons do not extend
+the tolerance. Stage boundaries and drive edges still take priority.
+
 For fixed FEM steps, use the most recent physical event as the time origin.
 Count the full nominal steps from that origin to the current accepted time.
 If the reconstructed time agrees within two units in the last place (ULPs),

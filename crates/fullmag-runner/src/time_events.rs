@@ -286,17 +286,20 @@ pub(crate) fn build_native_fem_stage_event_schedule(
 pub(crate) fn coalesce_native_fem_events(
     times: &mut Vec<f64>, start: f64, end: f64, drive_edges: &[f64],
 ) {
-    let is_edge = |time: &f64| drive_edges.binary_search_by(|t| t.total_cmp(time)).is_ok();
-    times.dedup_by(|later, earlier| {
+    // Work back from the latest tick. An accepted time two ULPs before it is due for both.
+    times.reverse();
+    times.dedup_by(|earlier, later| {
         if !same_physical_time(*earlier, *later) || (*earlier == start && *later == end) {
             return false;
         }
-        // A sample can use the state at a nearby edge. The field cannot switch at the sample.
-        if *later == end || (*earlier != start && is_edge(later) && !is_edge(earlier)) {
-            *earlier = *later;
+        if *earlier == start || *earlier == end
+            || (*later != end && drive_edges.binary_search_by(|t| t.total_cmp(earlier)).is_ok())
+        {
+            *later = *earlier;
         }
         true
     });
+    times.reverse();
 }
 
 /// Derive each fixed endpoint from the last event instead of adding dt repeatedly.
@@ -689,6 +692,30 @@ mod tests {
         assert_eq!(next(&stats, &ticks, &[]), Some(7.0));
         stats.dt_suggested = None;
         assert_eq!(next(&stats, &ticks, &[]), None);
+    }
+
+    #[test]
+    fn native_fem_targets_the_last_tick_of_each_output_group() {
+        let periods = [10e-12, 100e-12];
+        let outputs = periods.map(|every_seconds| OutputIR::Scalar {
+            name: "mx".into(), every_seconds,
+        });
+        let events = build_native_fem_stage_event_schedule(
+            &[], &[], &TimeStageContextIR::default(), 450e-12, &outputs, true,
+        ).unwrap().times_s;
+        assert!(10.0 * periods[0] < periods[1]);
+        assert_eq!(events[10], periods[1]);
+        assert_eq!(events[20], 2.0 * periods[1]);
+
+        let a = periods[1];
+        let b = physical_time_upper_bound(a);
+        let c = physical_time_upper_bound(b);
+        let mut ticks = vec![a, b, c];
+        coalesce_native_fem_events(&mut ticks, 0.0, 2.0 * a, &[]);
+        assert_eq!(ticks, [a, c]);
+        let mut at_edge = vec![a, b, c];
+        coalesce_native_fem_events(&mut at_edge, 0.0, 2.0 * a, &[b]);
+        assert_eq!(at_edge, [b]);
     }
 
     #[test]

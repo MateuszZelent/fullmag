@@ -285,7 +285,7 @@
       "id": "fem-drive-time",
       "path": "crates/fullmag-runner/src/time_events.rs",
       "symbol": "coalesce_native_fem_events",
-      "responsibility": "Keep the exact time of a drive event when a sample rounds to a nearby time."
+      "responsibility": "Keep drive edges exact. Use the latest tick when two output clocks coincide."
     },
     {
       "id": "fem-adaptive-events",
@@ -401,6 +401,11 @@
       "path": "crates/fullmag-runner/src/time_events.rs",
       "symbol": "fixed_fem_clock_hits_output_ticks_without_roundoff_steps",
       "scope": "Fixed FEM steps at zero and nonzero stage origins."
+    },
+    {
+      "path": "crates/fullmag-runner/src/time_events.rs",
+      "symbol": "native_fem_targets_the_last_tick_of_each_output_group",
+      "scope": "Check paired sample periods and a sequence of ticks that spans more than two ULPs."
     },
     {
       "path": "crates/fullmag-runner/src/time_events.rs",
