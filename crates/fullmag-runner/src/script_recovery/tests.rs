@@ -24,6 +24,7 @@ fn read_only_the_committed_solver_prefix_before_and_after_publication() {
     trace.append(&row(3)).unwrap();
     let pending = trace.finish().unwrap().unwrap();
     let check = |prefix: &TracePrefix| {
+        prefix.verify(&control).unwrap();
         let mut steps = Vec::new();
         prefix
             .read(&control, |s| {
@@ -48,8 +49,10 @@ fn read_only_the_committed_solver_prefix_before_and_after_publication() {
     let pos = bytes.windows(8).position(|w| w == b"\"step\":1").unwrap();
     bytes[pos + 7] = b'9';
     fs::write(&path, &bytes).unwrap();
+    assert!(prefix.verify(&control).is_err());
     assert!(prefix.read(&control, |_| Ok(())).is_err());
     fs::write(&path, &bytes[..10]).unwrap();
+    assert!(prefix.verify(&control).is_err());
     assert!(prefix.read(&control, |_| Ok(())).is_err());
 }
 
@@ -93,7 +96,15 @@ fn replay_zarr_frames_across_chunks_ignore_tail_and_reject_corruption() {
         reader.finish()
     };
     verify().unwrap();
+    FrameReader::new(&control, &prefix, 2)
+        .unwrap()
+        .verify()
+        .unwrap();
     fs::write(field.join("0.0"), vec![0u8; 96]).unwrap();
+    assert!(FrameReader::new(&control, &prefix, 2)
+        .unwrap()
+        .verify()
+        .is_err());
     assert!(verify().is_err());
     assert!(FrameReader::new(&control, &prefix, 3).is_err());
 }

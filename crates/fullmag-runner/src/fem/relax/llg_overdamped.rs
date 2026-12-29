@@ -97,6 +97,31 @@ struct FemLlgRecoveryPlan {
 }
 
 #[cfg(feature = "fem-native")]
+pub(crate) fn verify_script_outputs(
+    control: &std::path::Path,
+    reader: impl std::io::Read,
+    binary_bytes: u64,
+) -> Result<(), RunError> {
+    let saved: FemLlgRecoveryMetadataV2 =
+        serde_json::from_reader(reader).map_err(|e| RunError {
+            message: format!("invalid script checkpoint metadata: {e}"),
+        })?;
+    let script = saved.script.ok_or_else(|| RunError {
+        message: "the checkpoint does not contain script outputs".into(),
+    })?;
+    let nodes = saved.plan.node_count;
+    if nodes == 0 || (nodes as u64).checked_mul(24) != Some(binary_bytes) {
+        return Err(RunError {
+            message: "the checkpoint magnetization length changed".into(),
+        });
+    }
+    script
+        .outputs
+        .verify(control, nodes)
+        .map_err(|message| RunError { message })
+}
+
+#[cfg(feature = "fem-native")]
 fn fem_llg_engine_tag(engine: FemEngine) -> &'static str {
     match engine {
         FemEngine::CpuNative => "fem_native_cpu",

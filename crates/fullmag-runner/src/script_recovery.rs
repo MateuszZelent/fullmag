@@ -144,20 +144,37 @@ impl Read for PrefixReader {
 }
 
 impl TracePrefix {
-    fn read(
-        &self,
-        control: &Path,
-        consume: impl FnMut(StepStats) -> Result<(), String>,
-    ) -> Result<(), String> {
+    fn open(&self, control: &Path) -> Result<PrefixReader, String> {
         let file = if control.join(TRACE).try_exists().map_err(message)? {
             open_verified_artifact(control, Path::new(TRACE))?
         } else {
             artifact(control, &self.published)?
         };
-        let mut bytes = PrefixReader {
+        Ok(PrefixReader {
             file: file.take(self.bytes),
             hash: Sha256::new(),
-        };
+        })
+    }
+
+    fn finish(&self, bytes: PrefixReader) -> Result<(), String> {
+        if bytes.file.limit() != 0 || <[u8; 32]>::from(bytes.hash.finalize()) != self.sha256 {
+            return Err(message("missing or changed solver steps"));
+        }
+        Ok(())
+    }
+
+    fn verify(&self, control: &Path) -> Result<(), String> {
+        let mut bytes = self.open(control)?;
+        io::copy(&mut bytes, &mut io::sink()).map_err(message)?;
+        self.finish(bytes)
+    }
+
+    fn read(
+        &self,
+        control: &Path,
+        consume: impl FnMut(StepStats) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut bytes = self.open(control)?;
         let mut input = BufReader::new(&mut bytes);
         let header = format!("{{\"schema_version\":\"{SOLVER_TRACE_SCHEMA}\",\"steps\":");
         let mut found = vec![0; header.len()];
@@ -169,10 +186,7 @@ impl TracePrefix {
         let mut json = serde_json::Deserializer::from_reader(input.chain(&b"]"[..]));
         json.deserialize_seq(Rows(consume)).map_err(message)?;
         json.end().map_err(message)?;
-        if bytes.file.limit() != 0 || <[u8; 32]>::from(bytes.hash.finalize()) != self.sha256 {
-            return Err(message("missing or changed solver steps"));
-        }
-        Ok(())
+        self.finish(bytes)
     }
 }
 
@@ -298,6 +312,34 @@ impl<'a> FrameReader<'a> {
         Ok(())
     }
 
+    fn read_row(&mut self, buffer: &mut [u8]) -> Result<(), String> {
+        if self.row % self.chunk_rows == 0 {
+            let path = self
+                .prefix
+                .field
+                .join(format!("{}.0", self.row / self.chunk_rows));
+            self.chunk = Some(artifact(self.control, &path)?);
+        }
+        let chunk = self.chunk.as_mut().expect("opened the field chunk");
+        let mut left = self.nodes.checked_mul(24).ok_or("invalid field size")?;
+        while left > 0 {
+            let count = left.min(buffer.len());
+            chunk.read_exact(&mut buffer[..count]).map_err(message)?;
+            self.hash.update(&buffer[..count]);
+            left -= count;
+        }
+        self.row += 1;
+        self.advance()
+    }
+
+    fn verify(mut self) -> Result<(), String> {
+        let mut buffer = [0; 65536];
+        while self.next.is_some() {
+            self.read_row(&mut buffer)?;
+        }
+        self.finish()
+    }
+
     fn at(&mut self, step: u64, time: f64) -> Result<Option<FieldSnapshot>, String> {
         let Some([next, t, dt]) = self.next else {
             return Ok(None);
@@ -310,27 +352,13 @@ impl<'a> FrameReader<'a> {
                 "the magnetization frame clock differs from the solver clock",
             ));
         }
-        if self.row % self.chunk_rows == 0 {
-            let path = self
-                .prefix
-                .field
-                .join(format!("{}.0", self.row / self.chunk_rows));
-            self.chunk = Some(artifact(self.control, &path)?);
-        }
         let mut bytes = vec![0u8; self.nodes.checked_mul(24).ok_or("invalid field size")?];
-        self.chunk
-            .as_mut()
-            .expect("opened the field chunk")
-            .read_exact(&mut bytes)
-            .map_err(message)?;
-        self.hash.update(&bytes);
+        self.read_row(&mut bytes)?;
         let mut values = vec![0.0; self.nodes * 3];
         for (i, word) in bytes.chunks_exact(8).enumerate() {
             values[(i % self.nodes) * 3 + i / self.nodes] =
                 f64::from_le_bytes(word.try_into().expect("f64 width"));
         }
-        self.row += 1;
-        self.advance()?;
         Ok(Some(FieldSnapshot {
             name: "m".into(),
             step,
@@ -364,6 +392,16 @@ pub(crate) struct OutputPrefix {
 }
 
 impl OutputPrefix {
+    // Refuse a damaged prefix before claiming a new result. Replay checks
+    // the bytes again to catch changes between preflight and consumption.
+    pub(crate) fn verify(&self, control: &Path, nodes: usize) -> Result<(), String> {
+        self.trace.verify(control)?;
+        if let Some(prefix) = self.frames.as_ref() {
+            FrameReader::new(control, prefix, nodes)?.verify()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn replay(
         &self,
         control: &Path,

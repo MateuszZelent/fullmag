@@ -283,6 +283,35 @@ fn verified_slot(
     })
 }
 
+fn latest_verified(dir: &Path, owner: &CheckpointOwner, storage_bytes: u64) -> Option<Verified> {
+    (0..SLOTS.len())
+        .filter_map(|slot| verified_slot(dir, owner, slot, storage_bytes / 3).ok())
+        .max_by_key(|record| record.header.step)
+}
+
+impl Verified {
+    fn saved_step(self) -> SavedStep {
+        SavedStep {
+            step: self.header.step,
+            time_s: self.header.time_s,
+            sha256: self.sha256,
+        }
+    }
+
+    #[cfg(feature = "fem-native")]
+    fn verify_script_outputs(&mut self, dir: &Path) -> Result<(), RunError> {
+        self.file
+            .seek(SeekFrom::Start(self.payload_offset))
+            .map_err(error)?;
+        let json = BufReader::new((&mut self.file).take(self.json_bytes));
+        crate::fem::relax::llg_overdamped::verify_script_outputs(
+            dir,
+            json,
+            self.header.binary_bytes,
+        )
+    }
+}
+
 /// Verify both generations independently. A torn newer write cannot hide
 /// the last complete, correctly scoped generation.
 pub fn latest_with_budget(
@@ -290,23 +319,7 @@ pub fn latest_with_budget(
     owner: &CheckpointOwner,
     storage_bytes: u64,
 ) -> Result<Option<SavedStep>, RunError> {
-    let mut current = None;
-    for i in 0..SLOTS.len() {
-        let Ok(record) = verified_slot(dir, owner, i, storage_bytes / 3) else {
-            continue;
-        };
-        if current
-            .as_ref()
-            .is_none_or(|prior: &SavedStep| prior.step < record.header.step)
-        {
-            current = Some(SavedStep {
-                step: record.header.step,
-                time_s: record.header.time_s,
-                sha256: record.sha256,
-            });
-        }
-    }
-    Ok(current)
+    Ok(latest_verified(dir, owner, storage_bytes).map(Verified::saved_step))
 }
 
 /// Only a script stopped before its first published checkpoint may start over.
@@ -314,26 +327,32 @@ pub fn latest_script_step(
     dir: &Path,
     owner: &CheckpointOwner,
 ) -> Result<Option<SavedStep>, RunError> {
-    let latest = latest_with_budget(dir, owner, u64::MAX)?;
-    if latest.is_none() {
-        if !dir.is_dir() {
-            return Err(error(format!(
-                "missing checkpoint directory {}",
+    if let Some(record) = latest_verified(dir, owner, u64::MAX) {
+        #[cfg(feature = "fem-native")]
+        let record = {
+            let mut record = record;
+            record.verify_script_outputs(dir)?;
+            record
+        };
+        return Ok(Some(record.saved_step()));
+    }
+    if !dir.is_dir() {
+        return Err(error(format!(
+            "missing checkpoint directory {}",
+            dir.display()
+        )));
+    }
+    for name in SLOTS {
+        match fs::symlink_metadata(dir.join(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(error(e)),
+            Ok(_) => return Err(error(format!(
+                "damaged checkpoint in {}. Keep the prior result and select a new output directory.",
                 dir.display()
-            )));
-        }
-        for name in SLOTS {
-            match fs::symlink_metadata(dir.join(name)) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(error(e)),
-                Ok(_) => return Err(error(format!(
-                    "damaged checkpoint in {}. Keep the prior result and select a new output directory.",
-                    dir.display()
-                ))),
-            }
+            ))),
         }
     }
-    Ok(latest)
+    Ok(None)
 }
 
 #[cfg(test)]
