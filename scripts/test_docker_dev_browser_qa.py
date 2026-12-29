@@ -1388,6 +1388,14 @@ class DockerDevBrowserQaContractTests(unittest.TestCase):
                 with self.assertRaises(qa.BuildControlError):
                     qa._validate_planar_airbox_observation(invalid, session)
 
+    def test_inspector_ack_pins_the_offline_microlab_device_fixture(self):
+        fixture = ROOT / "apps/control-room/scripts/lib/microlab-device-fixture.mjs"
+        pins = self.qa._inspector_ack_source_sha256(ROOT)
+        self.assertEqual(pins.get("microlab_fixture"), hashlib.sha256(fixture.read_bytes()).hexdigest())
+        del pins["microlab_fixture"]
+        with self.assertRaises(self.qa.BuildControlError):
+            self.qa._validate_inspector_ack_hashes(pins)
+
     def test_inspector_ack_compose_is_standalone_and_attests_its_exact_command_and_sources(self):
         qa = self.qa
         identity = {"project_name": "fullmag-worktree-fixture", "network_name": "fullmag-worktree-fixture_fullmag",
