@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/python-api/runtime/artifacts.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a"
+    "reviewed_revision": "d47fc3970202f15e2192f8d9ecb0126a3d44dee9"
   },
   "backend_matrix": [
     {
@@ -63,6 +63,12 @@
       "path": "packages/fullmag-py/src/fullmag/model/output_storage.py",
       "symbol": "class OutputStorage",
       "responsibility": "Output directory, scratch, data format, cleanup, and collision policies."
+    },
+    {
+      "id": "source-7",
+      "path": "crates/fullmag-cli/src/script_recovery.rs",
+      "symbol": "ScriptRecovery",
+      "responsibility": "Lock the result and select a verified checkpoint."
     }
   ],
   "public_api": {
@@ -252,9 +258,9 @@
         "type": "`str`",
         "default": "`\"timestamp\"`",
         "si_unit": "$1$",
-        "validation": "`\"timestamp\"`, `\"overwrite\"`, or `\"fail\"`",
+        "validation": "`\"timestamp\"`, `\"error\"`, or `\"continue\"`",
         "meaning": "Policy when `output_dir` already exists",
-        "backend_support": "FEM/FDM CPU/GPU authoring and runtime",
+        "backend_support": "FEM/FDM CPU/GPU. Only headless FEM scripts with Zarr support `\"continue\"`.",
         "problem_ir": "`output_storage.existing_output`"
       }
     ]
