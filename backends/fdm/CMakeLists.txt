@@ -777,6 +777,15 @@ add_test(NAME fdm_inactive_torque_mask_contract COMMAND inactive_torque_mask_con
 add_executable(thermal_brown_contract tests/thermal_brown_contract.cpp)
 add_test(NAME fdm_thermal_brown_contract COMMAND thermal_brown_contract)
 
+if(FULLMAG_ENABLE_CUDA)
+    add_executable(fdm_thermal_brown_statistics tests/thermal_brown_contract_statistics.cpp)
+    target_include_directories(fdm_thermal_brown_statistics PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(fdm_thermal_brown_statistics PRIVATE FULLMAG_HAS_CUDA=1)
+    target_link_libraries(fdm_thermal_brown_statistics PRIVATE fullmag_fdm CUDA::cudart)
+    add_test(NAME fdm_thermal_brown_statistics COMMAND fdm_thermal_brown_statistics)
+endif()
+
 add_executable(sot_rhs_contract tests/sot_rhs_contract.cpp)
 add_test(NAME fdm_sot_rhs_contract COMMAND sot_rhs_contract)
 
@@ -798,6 +807,13 @@ else()
     target_compile_definitions(fdm_llg_time_policy_contract PRIVATE FULLMAG_FDM_CONTRACT_HAS_CUDA=0)
 endif()
 add_test(NAME fdm_llg_time_policy_contract COMMAND fdm_llg_time_policy_contract)
+
+if(FULLMAG_ENABLE_CUDA)
+    add_executable(fdm_adaptive_endpoint_contract tests/adaptive_endpoint_contract.cpp)
+    target_include_directories(fdm_adaptive_endpoint_contract PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(fdm_adaptive_endpoint_contract PRIVATE fullmag_fdm)
+    add_test(NAME fdm_adaptive_endpoint_contract COMMAND fdm_adaptive_endpoint_contract)
+endif()
 
 add_executable(fdm_fsal_retry_transaction_contract
     tests/fsal_retry_transaction_contract.cpp)
@@ -1299,6 +1315,10 @@ if(FULLMAG_ENABLE_CUDA)
         FULLMAG_HAS_CUDA=1)
     add_test(NAME fdm_local_pipeline_fusion_cuda_contract
         COMMAND local_pipeline_fusion_cuda_contract)
+
+    add_executable(fdm_abm3_history_copy_benchmark
+        tests/abm3_history_copy_benchmark.cu)
+    target_link_libraries(fdm_abm3_history_copy_benchmark PRIVATE CUDA::cudart)
 
     add_executable(local_pipeline_fusion_cuda_benchmark
         tests/local_pipeline_fusion_cuda_benchmark.cu)

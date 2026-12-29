@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import shlex
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -243,6 +246,30 @@ class RepositoryContractTests(unittest.TestCase):
         result = audit_repository_contract(repository_root)
 
         self.assertEqual(result["recipes"], list(GOOD_RECIPE_NAMES))
+
+    @unittest.skipUnless(shutil.which("perl"), "requires the image's Perl interpreter")
+    def test_oneapi_index_keeps_every_field_and_only_removes_empty_stanzas(self) -> None:
+        recipe = (Path(__file__).resolve().parents[1] / "docker/fem-cpu/Dockerfile").read_text()
+        block = recipe.split(" > /tmp/fullmag-oneapi.list;", 1)[1].split(
+            "rm -rf /tmp/fullmag-oneapi.list", 1
+        )[0].replace("\\\n", " ")
+        steps = [s.strip() for s in block.split(";") if s.strip()]
+        self.assertIn("-o pkgCacheFile::Generate=false", steps[0])
+        self.assertIn("-o APT::Update::Error-Mode=any update", steps[0])
+        self.assertIn("-o Acquire::GzipIndexes=false", steps[0])
+        self.assertIn("-o Acquire::GzipIndexes=false", steps[-1])
+        self.assertIn('"intel-oneapi-mkl-devel=${FULLMAG_ONEMKL_DEBIAN_VERSION}"', steps[-1])
+        cleanup = shlex.split(steps[1])
+        self.assertEqual(cleanup[0], "perl")
+        self.assertEqual(cleanup[-1], "/var/lib/apt/lists/apt.repos.intel.com_oneapi_dists_all_main_binary-*_Packages")
+        first = b"Package: one\nDescription: lines\n .\n second line\nSHA256: abc"
+        second = b"Filename: pool/two.deb\nPackage: two\nSHA256: def\n\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            index = Path(tmp) / "Packages"
+            for separator in (b"\n\n", b"\n\n\n\n"):
+                index.write_bytes(first + separator + second)
+                subprocess.run([*cleanup[:-1], str(index)], check=True)
+                self.assertEqual(index.read_bytes(), first + b"\n\n" + second)
 
     def test_ci_runs_cpu_only_repository_guard_without_building_container(self) -> None:
         repository_root = Path(__file__).resolve().parents[1]

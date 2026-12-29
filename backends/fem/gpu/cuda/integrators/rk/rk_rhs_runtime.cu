@@ -319,7 +319,7 @@ bool gpu_rk_compute_rhs_for_magnetization(
         gpu_execution_receipt_note_device(
             ctx.gpu_state.execution_receipt, FEM_GPU_OPERATOR_LLG_RHS);
     }
-    if (!gpu_rk_add_direct_torques(ctx, m, rhs, stream, n, evaluation_time_s, reason)) {
+    if (!gpu_rk_add_direct_torques(ctx, m, rhs, stream, n, evaluation_time_s, reason, incoming)) {
         return false;
     }
     if (gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt) &&

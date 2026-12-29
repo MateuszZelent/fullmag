@@ -570,7 +570,9 @@ void rk_rhs_passes_explicit_stage_and_endpoint_times() {
         stage_time.find("c == 1.0 && dt > 0.0") != std::string::npos &&
             stage_time.find("dt == on - start) return on") != std::string::npos &&
             stage_time.find("dt == off - start) return off") != std::string::npos &&
-            stage_time.find("return start + c * dt") != std::string::npos,
+            stage_time.find("dt == sot_event - start") != std::string::npos &&
+            stage_time.find("const double evaluation = start + c * dt") != std::string::npos &&
+            stage_time.find("return evaluation;") != std::string::npos,
         "RK stage times must preserve exact pulse endpoints and ordinary tableau times");
     check(
         cpu_effective.find("double evaluation_time_s") != std::string::npos,
@@ -2069,6 +2071,85 @@ void cpu_rk_failure_injection_rolls_back_complete_published_state() {
     }
 }
 
+void cpu_sot_pulse_endpoint_contract() {
+    for (const auto integrator : {
+             FULLMAG_FEM_INTEGRATOR_HEUN,
+             FULLMAG_FEM_INTEGRATOR_RK4,
+             FULLMAG_FEM_INTEGRATOR_RK23_BS,
+             FULLMAG_FEM_INTEGRATOR_RK45_DP54,
+         }) {
+        for (const auto origin_kind : {FULLMAG_FEM_TIME_ABSOLUTE, FULLMAG_FEM_TIME_STAGE_LOCAL}) {
+            fullmag::fem::Context pulse;
+            fullmag::fem::Context reference;
+            const double origin = origin_kind == FULLMAG_FEM_TIME_STAGE_LOCAL ? 1.0e-12 : 0.0;
+            const auto configure = [&](fullmag::fem::Context &ctx) {
+                configure_oersted_only_rk_context(ctx, integrator);
+                ctx.oersted = {};
+                ctx.state.current_time = origin;
+                ctx.state.step_count = 0;
+                ctx.zeeman.stage_start_time_s = origin;
+                ctx.adaptive_dt.enabled = false;
+                ctx.material_fields.material.gyromagnetic_ratio = 2.211e5;
+                ctx.material_fields.material.saturation_magnetisation = 8.0e5;
+                ctx.sot.enabled = true;
+                ctx.sot.formula_version = FULLMAG_FEM_SOT_FORMULA_PRESCRIBED_V1;
+                ctx.sot.current_density_am2 = 1.0e11;
+                ctx.sot.xi_dl = 0.12;
+                ctx.sot.xi_fl = -0.02;
+                ctx.sot.thickness = 1.5e-9;
+                ctx.sot.sigma = {0.0, 1.0, 0.0};
+            };
+            configure(pulse);
+            configure(reference);
+            pulse.sot.envelope_kind = FULLMAG_FEM_TIME_PULSE;
+            pulse.sot.envelope_time_origin = origin_kind;
+            pulse.sot.envelope_amplitude = 1.0;
+            pulse.sot.envelope_t_on_s = 1.0e-13;
+            pulse.sot.envelope_t_off_s = 2.0e-13;
+            reference.sot.envelope_kind = FULLMAG_FEM_TIME_CONSTANT;
+            reference.sot.envelope_value = 0.0;
+            const auto initial_m = pulse.state.m_xyz;
+            const double on = origin + 1.0e-13;
+            const double off = origin + 2.0e-13;
+            fullmag_fem_step_stats pulse_stats{};
+            fullmag_fem_step_stats ref_stats{};
+            std::string error;
+            check(fullmag::fem::run_backend_step(pulse, 3.0e-13, pulse_stats, error) == FULLMAG_FEM_OK,
+                  error.c_str());
+            check(pulse.state.current_time == on, "CPU SOT step must end exactly at onset");
+            check(fullmag::fem::run_backend_step(reference, pulse_stats.dt_seconds, ref_stats, error) == FULLMAG_FEM_OK,
+                  error.c_str());
+            check_vector_near(pulse.state.m_xyz, initial_m, 2e-14, "CPU SOT before onset is zero");
+            check_vector_near(pulse.state.m_xyz, reference.state.m_xyz, 2e-14,
+                              "CPU SOT onset agrees with zero-drive step");
+
+            reference.sot.envelope_value = 1.0;
+            reference.stepper.workspace.fsal_valid = false;
+            check(fullmag::fem::run_backend_step(pulse, 3.0e-13, pulse_stats, error) == FULLMAG_FEM_OK,
+                  error.c_str());
+            check(pulse.state.current_time == off, "CPU SOT step must end exactly at offset");
+            check(pulse_stats.fsal_reused == 0u, "CPU SOT pulse must not reuse outgoing FSAL");
+            check(fullmag::fem::run_backend_step(reference, pulse_stats.dt_seconds, ref_stats, error) == FULLMAG_FEM_OK,
+                  error.c_str());
+            check_vector_near(pulse.state.m_xyz, reference.state.m_xyz, 2e-14,
+                              "CPU SOT interval agrees with constant-drive step");
+            check(std::abs(pulse.state.m_xyz[1] - initial_m[1]) > 1e-8,
+                  "CPU SOT pulse must produce a nonzero torque");
+
+            reference.sot.envelope_value = 0.0;
+            reference.stepper.workspace.fsal_valid = false;
+            const auto at_off = pulse.state.m_xyz;
+            check(fullmag::fem::run_backend_step(pulse, 3.0e-13, pulse_stats, error) == FULLMAG_FEM_OK,
+                  error.c_str());
+            check(fullmag::fem::run_backend_step(reference, pulse_stats.dt_seconds, ref_stats, error) == FULLMAG_FEM_OK,
+                  error.c_str());
+            check_vector_near(pulse.state.m_xyz, at_off, 2e-14, "CPU SOT after offset is zero");
+            check_vector_near(pulse.state.m_xyz, reference.state.m_xyz, 2e-14,
+                              "CPU SOT post-offset agrees with zero-drive step");
+        }
+    }
+}
+
 void cpu_sot_pulse_failure_rollback_preserves_event_knot() {
     fullmag::fem::Context ctx;
     configure_oersted_only_rk_context(ctx, FULLMAG_FEM_INTEGRATOR_HEUN);
@@ -2340,11 +2421,11 @@ void gpu_rk_call_path_uses_each_tableau_time_and_invalidates_rejected_fsal() {
         setup.find("rk_stage_time(ctx, active_dt, is_heun ? 1.0 : (is_rk45 ? 0.2 : 0.5))") !=
             std::string::npos,
         "GPU Heun/RK4/RK23/RK45 common stage 1 must use its exact c_1");
-    check(rk4.find("ctx.state.current_time + 0.5 * active_dt") != std::string::npos,
+    check(rk4.find("rk_stage_time(ctx, active_dt, 0.5)") != std::string::npos,
           "GPU RK4 stage 2 must use c=1/2");
     check(rk4.find("rk_stage_time(ctx, active_dt)") != std::string::npos,
           "GPU RK4 stage 3 must use c=1");
-    check(rk23.find("ctx.state.current_time + 0.75 * active_dt") != std::string::npos,
+    check(rk23.find("rk_stage_time(ctx, active_dt, 0.75)") != std::string::npos,
           "GPU RK23 stage 2 must use c=3/4");
     check(
         attempt_loop.find("ctx.adaptive_dt.current_dt = active_dt") != std::string::npos &&
@@ -2352,9 +2433,9 @@ void gpu_rk_call_path_uses_each_tableau_time_and_invalidates_rejected_fsal() {
                 std::string::npos,
         "GPU adaptive RK23 endpoint/error stage must use the active retry endpoint");
     for (const char *time_expression : {
-             "ctx.state.current_time + 0.3 * active_dt",
-             "ctx.state.current_time + 0.8 * active_dt",
-             "ctx.state.current_time + (8.0 / 9.0) * active_dt",
+             "rk_stage_time(ctx, active_dt, 0.3)",
+             "rk_stage_time(ctx, active_dt, 0.8)",
+             "rk_stage_time(ctx, active_dt, 8.0 / 9.0)",
          }) {
         check(rk45.find(time_expression) != std::string::npos,
               "GPU RK45 internal stage must use its exact tableau abscissa");
@@ -2438,6 +2519,7 @@ int main() {
     rejected_cpu_retry_rolls_back_and_reports_only_accepted_attempt_fsal();
     cpu_rk_guard_failures_preserve_committed_state();
     cpu_rk_failure_injection_rolls_back_complete_published_state();
+    cpu_sot_pulse_endpoint_contract();
     cpu_sot_pulse_failure_rollback_preserves_event_knot();
     cpu_sot_pulse_energy_rejection_rolls_back_at_event_knot();
     cpu_rk_success_commits_state_and_completion_once();
