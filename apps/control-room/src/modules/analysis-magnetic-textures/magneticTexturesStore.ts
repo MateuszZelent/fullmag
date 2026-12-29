@@ -42,7 +42,7 @@ import {
   type EquilibriumSlice2D,
   type PolarUnwrappedMap,
 } from "@/shared/domain/analysis/topologicalModes";
-import { textureWireToTracks, modeWireToView, measuredModeSlices } from "./magneticTexturesData";
+import { textureWireToTracks, modeWireToView, measuredModeSlices, hydrateRecordedModeProfiles } from "./magneticTexturesData";
 import type { TrajectoryModeSlice2D } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 
 import {
@@ -1287,6 +1287,13 @@ export class MagneticTexturesModuleStore {
         });
         manifest = {...manifest, summary};
       }
+      const recordedProfiles = operation === "classify_modes" && manifest.summary.mode_profiles
+        ? await hydrateRecordedModeProfiles(manifest.summary, manifest.blocks,
+            manifest.mode_classification?.modes.map(m=>m.mode_id) ?? [], async id => {
+              const block = await api.analysis.textures.block(resultId!, id);
+              if (block.status !== "ready") throw new Error(`Mode profile block ${id} is unavailable.`);
+              return block.data;
+            }) : null;
       const samples: TextureTrackSampleWireV2[] = [];
       let metadata: NonNullable<import("@/kernel/api/apiTypes").TextureTrackPageResourceV2["tracks"]> = [];
       const events: import("@/kernel/api/apiTypes").TextureEventWireV2[] = [];
@@ -1342,8 +1349,14 @@ export class MagneticTexturesModuleStore {
             });
           }
         }
+        if (recordedProfiles) Object.assign(maps, recordedProfiles.maps);
         this.polarMapsById = maps;
-        this.patchState({polarMap:this.snapshot.selectedModeId ? maps[this.snapshot.selectedModeId] ?? null : null,
+        this.patchState({
+          ...(recordedProfiles ? {classifiedModes:this.snapshot.classifiedModes.map(m => {
+            const profile = recordedProfiles.radial[m.modeId];
+            return profile ? {...m, dominantProfile:profile, profilesByM:[profile]} : m;
+          })} : {}),
+          polarMap:this.snapshot.selectedModeId ? maps[this.snapshot.selectedModeId] ?? null : null,
           hasSavedFieldFrames:Object.keys(measured.slices).length > 0});
       }
       if (options?.recordHistory !== false) {

@@ -141,3 +141,42 @@ def test_incomplete_history_is_not_a_mode_source():
     with pytest.raises(ValueError, match="incomplete"):
         reconstruct_recorded_fdm_modes({"frequencies_hz": f, "equilibrium_frame_index": 0},
             replace(result, complete=False), stream, phasor_convention="exp_plus_i_omega_t")
+
+
+def test_recorded_worker_emits_bound_polar_and_radial_blocks(monkeypatch, tmp_path):
+    from fullmag.analysis.textures import worker
+    stream, result, frequencies, *_ = fixture_history()
+    monkeypatch.setattr(worker, "open_textures", lambda *args, **kwargs: result)
+    monkeypatch.setattr(worker, "open_texture_source", lambda *args, **kwargs: stream)
+    spec = {"operation": "classify_modes", "source_path": str(tmp_path / "source.zarr"),
+            "phasor_convention": "exp_plus_i_omega_t",
+            "parameters": {"track_id": "core", "recorded_modes": {
+                "frequencies_hz": frequencies, "equilibrium_frame_index": 0},
+                "classifier_config": {"n_r": 32, "n_phi": 64, "m_max": 3}}}
+    out = worker.execute_texture_analysis_job(spec)
+    meta = out["summary"]["mode_profiles"]
+    assert meta["schema"] == "recorded_mode_profiles.v1"
+    assert meta["phasor_convention"] == "exp_plus_i_omega_t"
+    assert len(meta["r_m"]) == 32 and len(meta["phi_rad"]) == 64
+    blocks = {b["block_id"]: b for b in out["raw_blocks"]}
+    mask = blocks[meta["coverage_block"]]
+    assert mask["shape"] == [64, 32] and set(mask["values"]) <= {0., 1.}
+    assert [m["mode_id"] for m in meta["modes"]] == ["recorded_0", "recorded_1"]
+    for entry in meta["modes"]:
+        assert blocks[entry["polar_block"]]["shape"] == [64, 32, 3]
+        assert blocks[entry["radial_block"]]["shape"] == [32, 2]
+        assert np.all(np.isfinite(blocks[entry["polar_block"]]["values"]))
+    spec["parameters"]["classifier_config"]["include_profiles"] = False
+    assert "mode_profiles" not in worker.execute_texture_analysis_job(spec)["summary"]
+
+
+def test_recorded_profile_payload_limit(monkeypatch, tmp_path):
+    from fullmag.analysis.textures import worker
+    stream, result, frequencies, *_ = fixture_history()
+    monkeypatch.setattr(worker, "open_textures", lambda *args, **kwargs: result)
+    monkeypatch.setattr(worker, "open_texture_source", lambda *args, **kwargs: stream)
+    with pytest.raises(ValueError, match="mode_profile_limit"):
+        worker.execute_texture_analysis_job({"operation": "classify_modes", "source_path": str(tmp_path/"x.zarr"),
+            "parameters": {"track_id": "core", "recorded_modes": {
+                "frequencies_hz": frequencies, "equilibrium_frame_index": 0},
+                "classifier_config": {"n_r": 512, "n_phi": 1024, "m_max": 3}}})

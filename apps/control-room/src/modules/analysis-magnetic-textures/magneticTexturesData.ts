@@ -108,3 +108,88 @@ export function threeMagnonChannelLabel(
   if (channel.channel_kind === "phase_coupled_candidate") return "Phase-coupled candidate";
   return "Unverified candidate";
 }
+
+type ModeProfileDescriptor = import("@/kernel/api/apiTypes").TextureResultManifestResourceV2["blocks"][number];
+type ModeProfileBlock = import("@/kernel/api/apiTypes").DecodedTextureBlockPayload;
+type PolarMap = import("@/shared/domain/analysis/topologicalModes").PolarUnwrappedMap;
+type RadialProfile = import("@/shared/domain/analysis/topologicalModes").CylindricalRadialProfile;
+
+/** Restore source-bound classifier profiles from bounded, dimension-checked FMTB blocks. */
+export async function hydrateRecordedModeProfiles(
+  summary: Readonly<Record<string, unknown>>, descriptors: readonly ModeProfileDescriptor[],
+  expectedModeIds: readonly string[], load: (id: string) => Promise<ModeProfileBlock>,
+): Promise<{maps: Record<string, PolarMap>; radial: Record<string, RadialProfile>} | null> {
+  const p = summary.mode_profiles;
+  if (!p) return null;
+  if (typeof p !== "object" || Array.isArray(p)) throw new Error("Invalid mode profile metadata.");
+  const meta = p as Record<string, unknown>;
+  const numbers = (v: unknown, min: number, max: number): number[] => {
+    if (!Array.isArray(v) || v.length < min || v.length > max ||
+        !v.every(x => typeof x === "number" && Number.isFinite(x))) throw new Error("Invalid mode profile axis.");
+    return v as number[];
+  };
+  if (meta.schema !== "recorded_mode_profiles.v1" || !["exp_plus_i_omega_t", "exp_minus_i_omega_t"].includes(String(meta.phasor_convention)) ||
+      !Array.isArray(meta.polar_columns) || meta.polar_columns.join(",") !== "psi_real,psi_imag,vector_amplitude") {
+    throw new Error("Unsupported mode profile schema.");
+  }
+  const r = numbers(meta.r_m, 16, 512), phi = numbers(meta.phi_rad, 32, 1024);
+  const center = numbers(meta.center_xy_m, 2, 2);
+  if (r[0] < 0 || r.some((v,i)=>i>0 && v <= r[i-1]) ||
+      phi.some((v,i)=>i>0 && v <= phi[i-1]) || phi[0] < -Math.PI-1e-8 || phi[phi.length-1] > Math.PI+1e-8 ||
+      !Array.isArray(meta.modes) || !meta.modes.length || meta.modes.length > 8 ||
+      r.length * phi.length * meta.modes.length > 262144) throw new Error("Invalid mode profile dimensions.");
+  if (typeof meta.min_ring_coverage !== "number" || !Number.isFinite(meta.min_ring_coverage) ||
+      meta.min_ring_coverage <= 0 || meta.min_ring_coverage > 1) throw new Error("Invalid ring coverage threshold.");
+  const minRingCoverage = meta.min_ring_coverage;
+  const byId = new Map(descriptors.map(d=>[d.block_id,d]));
+  const read = async (id: unknown, shape: number[]): Promise<Float64Array> => {
+    if (typeof id !== "string") throw new Error("Missing mode profile block.");
+    const d = byId.get(id);
+    if (!d || d.shape.length !== shape.length || d.shape.some((n,i)=>n !== shape[i]))
+      throw new Error("Invalid mode profile block dimensions.");
+    const b = await load(id);
+    if (b.dtype !== "f64" || !(b.values instanceof Float64Array) || b.shape.length !== shape.length || b.shape.some((n,i)=>n !== shape[i]) ||
+        b.values.length !== shape.reduce((a,n)=>a*n,1)) throw new Error("Mode profile block dimensions changed.");
+    return b.values;
+  };
+  const maskValues = await read(meta.coverage_block, [phi.length, r.length]);
+  if (maskValues.some(v=>v !== 0 && v !== 1)) throw new Error("Invalid mode profile coverage mask.");
+  const mask = Uint8Array.from(maskValues);
+  const ringCoverage = new Float64Array(r.length);
+  for (let ip=0; ip<phi.length; ip++) for (let ir=0; ir<r.length; ir++)
+    ringCoverage[ir] += mask[ip*r.length+ir] / phi.length;
+  const maps: Record<string, PolarMap> = {}, radial: Record<string, RadialProfile> = {};
+  const used = new Set<string>();
+  for (const raw of meta.modes) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid mode profile entry.");
+    const entry = raw as Record<string, unknown>, id = entry.mode_id;
+    if (typeof id !== "string" || !expectedModeIds.includes(id) || used.has(id) ||
+        typeof entry.radial_m !== "number" || !Number.isSafeInteger(entry.radial_m)) throw new Error("Invalid mode profile identity.");
+    used.add(id);
+    const [polar, rad] = await Promise.all([read(entry.polar_block, [phi.length, r.length, 3]),
+      read(entry.radial_block, [r.length, 2])]);
+    if (polar.some(v=>!Number.isFinite(v)) || rad.some(v=>!Number.isFinite(v))) throw new Error("Nonfinite mode profile.");
+    const count = mask.length, re = new Float64Array(count), im = new Float64Array(count), amp = new Float64Array(count);
+    let maxPsiAmplitude = 0, maxVectorAmplitude = 0;
+    for (let i=0;i<count;i++) {
+      re[i]=polar[3*i]; im[i]=polar[3*i+1]; amp[i]=polar[3*i+2];
+      if (amp[i] < 0) throw new Error("Invalid mode vector amplitude.");
+      if (mask[i]) {
+        maxPsiAmplitude=Math.max(maxPsiAmplitude,Math.hypot(re[i],im[i]));
+        maxVectorAmplitude=Math.max(maxVectorAmplitude,amp[i]);
+      }
+    }
+    const rr = new Float64Array(r.length), ri = new Float64Array(r.length), abs = new Float64Array(r.length);
+    for (let i=0;i<r.length;i++) {
+      rr[i]=ringCoverage[i] >= minRingCoverage ? rad[2*i] : NaN;
+      ri[i]=ringCoverage[i] >= minRingCoverage ? rad[2*i+1] : NaN;
+      abs[i]=Math.hypot(rr[i],ri[i]);
+    }
+    maps[id] = {centerXyM:[center[0],center[1]],rMinM:r[0],rMaxM:r[r.length-1],nR:r.length,nPhi:phi.length,
+      radiiM:Float64Array.from(r),phiRad:Float64Array.from(phi),psiRe:re,psiIm:im,vectorAmplitude:amp,
+      stokesS3:new Float64Array(count).fill(NaN),sampleMask:mask,ringCoverage,poleContinuationFraction:NaN,
+      maxVectorAmplitude,maxPsiAmplitude};
+    radial[id] = {m:entry.radial_m,radiiM:Float64Array.from(r),re:rr,im:ri,abs};
+  }
+  return {maps, radial};
+}

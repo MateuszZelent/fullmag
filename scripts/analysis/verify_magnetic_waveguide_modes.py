@@ -20,7 +20,9 @@ import numpy as np
 
 from verify_magnetic_waveguide_series import API, RESULTS, fingerprint, run_job
 
+# The drive and the observed dominant texture component are distinct.
 FREQUENCY_HZ = 62.5e9
+FIT_FREQUENCY_HZ = 7.5e9
 DT_S = 1e-12
 FRAME_COUNT = 801
 GUIDE = {"kind": "straight", "origin_m": [-400e-9, 0.0], "direction": [1.0, 0.0],
@@ -255,12 +257,30 @@ def map_spectra(times, measured, valid, win, hop):
     return np.fft.rfftfreq(win, d=float(dt[0])), np.stack(powers), np.stack(masks), windows
 
 
-def independent_fields(stream, times, positions):
+def independent_fields(stream, times, positions, *, frequency_hz=FREQUENCY_HZ,
+                       require_qualified=True, dft_report=None):
     """Read each native frame once. Fit by QR, independently of the worker's normal equations."""
+    times = np.asarray(times, dtype=float)
+    dt = np.diff(times)
+    if (times.ndim != 1 or len(dt) < 3 or not np.isfinite(times).all() or np.any(dt <= 0)
+            or not np.allclose(dt, dt[0], rtol=1e-6, atol=abs(dt[0])*1e-9)
+            or not math.isfinite(frequency_hz) or not 0 < frequency_hz * dt[0] <= 0.2
+            or frequency_hz * (times[-1] - times[0]) < 4):
+        raise ValueError("Invalid clock or unresolved harmonic frequency")
     support = stream.support
     geometry = sample_geometry(support, positions, MAP["transverse_samples"])
     mask = geometry[2]
-    phase = 2 * np.pi * FREQUENCY_HZ * (times - times[0])
+    phase = 2 * np.pi * frequency_hz * (times - times[0])
+    # A separate 800-sample DFT excludes the duplicated endpoint. It is
+    # diagnostic evidence for this bin, independent of the 801-frame fit.
+    dft_n = len(times) - 1
+    dft_cycles = frequency_hz * float(times[-1] - times[0])
+    dft_sum = np.zeros((int(mask.sum()), 3), dtype=complex) if dft_report is not None else None
+    dft_delta_sum = np.zeros((int(mask.sum()), 3)) if dft_report is not None else None
+    dft_sq = 0.0
+    if dft_report is not None and (dft_n < 4 or not math.isclose(dft_cycles, round(dft_cycles), abs_tol=1e-8)
+                                   or not 0 < dft_cycles < dft_n / 2):
+        raise ValueError("DFT comparison requires a resolved interior integer frequency bin")
     design = np.column_stack((np.ones(len(times)), np.cos(phase), np.sin(phase)))
     q, r = np.linalg.qr(design, mode="reduced")
     if np.linalg.cond(r) > 100:
@@ -285,6 +305,10 @@ def independent_fields(stream, times, positions):
             first, reference = active.copy(), np.zeros_like(field)
             reference[mask] = first
         delta = active - first
+        if dft_sum is not None and i < dft_n:
+            dft_sum += delta * np.exp(-1j * phase[i])
+            dft_delta_sum += delta
+            dft_sq += float(np.sum(delta * delta))
         qty += q[i, :, None, None] * delta[None, :, :]
         total_sq += float(np.sum(delta * delta))
         row, good = sample_component(field, geometry)
@@ -295,15 +319,28 @@ def independent_fields(stream, times, positions):
         raise ValueError("Native field count differs from API clock")
     coeff = np.linalg.solve(r, qty.reshape(3, -1)).reshape(qty.shape)
     residual = max(0., total_sq - float(np.sum(qty * qty)))
-    mean_term = np.sum((qty[0] / math.sqrt(len(times)))**2)
+    # q[:, 0] is the normalized constant vector, so its squared
+    # coefficient already equals the energy of the fitted mean.
+    mean_term = np.sum(qty[0]**2)
     dynamic = max(0., total_sq - float(mean_term))
     if dynamic <= 1e-14 * mask.sum() * len(times):
         raise ValueError("Insufficient independent dynamic signal")
     complex_field = np.zeros_like(reference, dtype=complex)
     complex_field[mask] = coeff[1] - 1j * coeff[2]
+    explained = max(0., 1 - residual / dynamic)
+    if dft_report is not None:
+        dft_dynamic = max(0., dft_sq - float(np.sum(dft_delta_sum**2)) / dft_n)
+        if dft_dynamic <= 0:
+            raise ValueError("No dynamic signal for independent DFT")
+        dft_report.update({"frequency_hz": frequency_hz, "sample_count": dft_n,
+                           "bin_index": round(dft_cycles),
+                           "dynamic_power_fraction": float(2 * np.sum(abs(dft_sum)**2) / (dft_n * dft_dynamic))})
+    if require_qualified and explained < 0.5:
+        raise ValueError(f"Independent harmonic fit explains only {explained:.6g} of dynamic signal; "
+                         "recorded mode is unqualified")
     return (np.asarray(values), np.asarray(valid), reference, mask, complex_field,
             math.sqrt(float(np.sum(abs(complex_field[mask])**2)) / int(mask.sum())),
-            max(0., 1 - residual / dynamic))
+            explained)
 
 
 def close_array(actual, expected, label, *, atol=1e-14, rtol=1e-8):
@@ -329,6 +366,106 @@ def validate_manifest(result, digest, op):
     return m
 
 
+def fetch_profile_block(api, result_id, descriptor, block_id, shape):
+    """Fetch only a named, bounded, dimension-checked profile block."""
+    if (descriptor.get("block_id") != block_id or descriptor.get("kind") != block_id
+            or descriptor.get("shape") != list(shape)):
+        raise ValueError(f"Unexpected profile descriptor for {block_id}")
+    length = 48 + 8 * len(shape) + 8 * math.prod(shape)
+    if length > MAX_BLOCK or descriptor.get("byte_length") != length:
+        raise ValueError("Profile block exceeds transfer budget or has invalid length")
+    path = RESULTS + quote(result_id, safe="") + "/blocks/" + quote(block_id, safe="")
+    headers = {"Accept": "application/octet-stream", "Cache-Control": "no-store"}
+    if api.scope:
+        headers["x-fullmag-session-scope"] = api.scope
+    with api.opener.open(Request(api.base + path, headers=headers), timeout=30) as response:
+        blob = response.read(MAX_BLOCK + 1)
+        received_headers = response.headers
+    return decode_block(blob, received_headers, descriptor, block_id, "1")
+
+
+def validate_mode_profiles(api, manifest, offline, convention, rms):
+    """Compare API FMTB profiles to the independently fitted field's classification.
+
+    Values outside the tangent projection's coverage are not measurements. Radial
+    values are compared only on rings accepted by the classifier.
+    """
+    meta = manifest.get("summary", {}).get("mode_profiles")
+    if not isinstance(meta, dict) or meta.get("schema") != "recorded_mode_profiles.v1":
+        raise ValueError("Missing or unsupported recorded mode profiles")
+    if (meta.get("phasor_convention") != convention or meta.get("projection") != "tangent_psi"
+            or meta.get("polar_columns") != ["psi_real", "psi_imag", "vector_amplitude"]
+            or meta.get("chirality_available") is not False
+            or not math.isclose(meta.get("min_ring_coverage", -1), 0.75, rel_tol=0, abs_tol=1e-12)):
+        raise ValueError("Profile convention, projection or coverage threshold differs")
+    if len(offline.modes) != 1:
+        raise ValueError("Expected one independently classified mode")
+    mode = offline.modes[0]
+    polar, radial = mode.polar_map, mode.radial_profile
+    if polar is None or radial is None:
+        raise ValueError("Independent classifier did not produce profiles")
+    close_array(meta.get("center_xy_m"), offline.texture_invariants.center_xy_m,
+                "Profile center", atol=1e-20)
+    close_array(meta.get("r_m"), polar.r_m, "Profile radial axis", atol=1e-20)
+    close_array(meta.get("phi_rad"), polar.varphi_rad, "Profile angular axis", atol=1e-13)
+    entries = meta.get("modes")
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+        raise ValueError("Unexpected profile mode count")
+    entry = entries[0]
+    if (entry.get("mode_id") != mode.mode_id or type(entry.get("radial_m")) is not int
+            or entry["radial_m"] != mode.m or meta.get("coverage_block") != "mode_profile_coverage"
+            or entry.get("polar_block") != "mode_profile_0_polar"
+            or entry.get("radial_block") != "mode_profile_0_radial"):
+        raise ValueError("Profile mode identity or angular index differs")
+    descriptors = manifest.get("blocks", [])
+    by_id = {d["block_id"]: d for d in descriptors}
+    if len(by_id) != len(descriptors):
+        raise ValueError("Duplicate profile block descriptor")
+    nphi, nr = np.asarray(polar.coverage_mask).shape
+    specs = [("mode_profile_coverage", (nphi, nr)),
+             ("mode_profile_0_polar", (nphi, nr, 3)),
+             ("mode_profile_0_radial", (nr, 2))]
+    if sum(48 + 8 * len(shape) + 8 * math.prod(shape) for _, shape in specs) > MAX_TOTAL:
+        raise ValueError("Profile transfer exceeds total budget")
+    arrays = {}
+    for block_id, shape in specs:
+        if block_id not in by_id:
+            raise ValueError(f"Missing profile block {block_id}")
+        arrays[block_id] = fetch_profile_block(api, manifest["result_id"], by_id[block_id], block_id, shape)
+    coverage = arrays["mode_profile_coverage"]
+    expected_mask = np.asarray(polar.coverage_mask, dtype=bool)
+    close_array(coverage, expected_mask.astype(float), "Profile coverage", atol=0, rtol=0)
+    if not expected_mask.any():
+        raise ValueError("No covered polar samples")
+    expected_psi = np.asarray(polar.psi_complex)
+    expected_radial = np.asarray(radial.re) + 1j * np.asarray(radial.im)
+    # The classifier internally uses the canonical +i convention. The wire
+    # representation is converted back to the requested playback convention.
+    if convention == "exp_minus_i_omega_t":
+        expected_psi, expected_radial = expected_psi.conjugate(), expected_radial.conjugate()
+    values = arrays["mode_profile_0_polar"]
+    observed_psi = values[..., 0] + 1j * values[..., 1]
+    observed_radial = arrays["mode_profile_0_radial"][:, 0] + 1j * arrays["mode_profile_0_radial"][:, 1]
+    accepted_rings = expected_mask.mean(axis=0) >= meta["min_ring_coverage"]
+    if not accepted_rings.any():
+        raise ValueError("No adequately covered radial rings")
+    # Use the independent RMS to scale the absolute floor for weak signals.
+    atol = max(1e-14, float(rms) * 1e-8)
+    close_array(observed_psi[expected_mask], expected_psi[expected_mask], "Polar complex profile",
+                atol=atol, rtol=1e-6)
+    close_array(values[..., 2][expected_mask], np.asarray(polar.amplitude)[expected_mask],
+                "Polar vector amplitude", atol=atol, rtol=1e-6)
+    close_array(observed_radial[accepted_rings], expected_radial[accepted_rings],
+                "Radial complex profile", atol=atol, rtol=1e-6)
+    return {"schema": meta["schema"], "mode_id": mode.mode_id, "radial_m": mode.m,
+            "polar_shape": [nphi, nr], "covered_samples": int(expected_mask.sum()),
+            "accepted_rings": int(accepted_rings.sum()), "absolute_tolerance": atol,
+            "relative_tolerance": 1e-6,
+            "max_polar_psi_error": float(np.max(abs(observed_psi[expected_mask] - expected_psi[expected_mask]))),
+            "max_radial_error": float(np.max(abs(observed_radial[accepted_rings] - expected_radial[accepted_rings]))),
+            "block_sha256": {block_id: by_id[block_id]["sha256"] for block_id, _ in specs}}
+
+
 def validate_classification(manifest, track, frame, meta_source_id, rms, explained, field,
                             reference, mask, support, convention):
     from fullmag.analysis.topological_modes import (
@@ -344,7 +481,7 @@ def validate_classification(manifest, track, frame, meta_source_id, rms, explain
             or meta.get("periodic_axes") != list(support.periodic_axes)):
         raise ValueError("Recorded-mode provenance differs from the selected source or frame")
     modes = meta.get("modes", [])
-    if len(modes) != 1 or modes[0].get("mode_id") != "recorded_0" or modes[0].get("frequency_hz") != FREQUENCY_HZ:
+    if len(modes) != 1 or modes[0].get("mode_id") != "recorded_0" or modes[0].get("frequency_hz") != FIT_FREQUENCY_HZ:
         raise ValueError("Unexpected recorded mode")
     if not math.isclose(modes[0]["phasor_rms"], rms, rel_tol=1e-7, abs_tol=1e-13):
         raise ValueError("Independent phasor RMS differs")
@@ -363,7 +500,7 @@ def validate_classification(manifest, track, frame, meta_source_id, rms, explain
     x, y = x0 + (np.arange(nx) + .5)*dx, y0 + (np.arange(ny) + .5)*dy
     cfg = TopologicalModeConfig(center_xy_m=tuple(center), phasor_convention=convention)
     offline = classify_topological_modes(
-        [TopologicalModeInput("recorded_0", FREQUENCY_HZ, field, "phase_reconstruction")],
+        [TopologicalModeInput("recorded_0", FIT_FREQUENCY_HZ, field, "phase_reconstruction")],
         equilibrium=reference, x_coords_m=x, y_coords_m=y, active_mask=mask, config=cfg)
     if len(cls["modes"]) != 1 or len(offline.modes) != 1:
         raise ValueError("Unexpected classified mode count")
@@ -375,6 +512,7 @@ def validate_classification(manifest, track, frame, meta_source_id, rms, explain
     for name in ("purity", "rotary_asymmetry"):
         if not math.isclose(observed[name], getattr(expected, name), rel_tol=1e-6, abs_tol=1e-8):
             raise ValueError(f"Independent phasor classification differs for {name}")
+    return offline
 
 
 def main():
@@ -437,7 +575,15 @@ def main():
     times, positions, frequencies = (blocks[k] for k in ("times_block_id", "s_block_id", "frequencies_block_id"))
     close_array(times, candidate_times, "Physical time axis", atol=1e-22)
     close_array(positions, np.linspace(*MAP["s_range_m"], MAP["s_samples"]), "Position axis", atol=1e-20)
-    measured, valid, reference, mask, field, rms, explained = independent_fields(stream, times, positions)
+    measured, valid, reference, mask, drive_field, drive_rms, drive_explained = independent_fields(
+        stream, times, positions, frequency_hz=FREQUENCY_HZ, require_qualified=False)
+    if drive_explained >= 0.5:
+        raise ValueError("W4 drive-frequency negative control unexpectedly qualifies")
+    dft = {}
+    _, _, _, _, field, rms, explained = independent_fields(
+        stream, times, positions, frequency_hz=FIT_FREQUENCY_HZ, dft_report=dft)
+    if not math.isclose(dft["dynamic_power_fraction"], explained, rel_tol=0.02, abs_tol=0.005):
+        raise ValueError("Dominant-component DFT and harmonic fit disagree")
     if not np.any(valid[0]):
         raise ValueError("No valid native waveguide sections")
     valid &= valid[0].copy()[None, :]
@@ -459,21 +605,26 @@ def main():
     for convention in ("exp_plus_i_omega_t", "exp_minus_i_omega_t"):
         result = run_job(api, session, {**base, "operation": "classify_modes", "phasor_convention": convention,
                           "parameters": {"config": {"max_cores": 8}, **selection, "frame_id": rows[0]["frame_id"],
-                                         "recorded_modes": {"frequencies_hz": [FREQUENCY_HZ],
+                                         "recorded_modes": {"frequencies_hz": [FIT_FREQUENCY_HZ],
                                                             "equilibrium_frame_index": 0}}}, args.timeout)
         cm = validate_manifest(result, digest, "classify_modes")
         complex_field = field if convention == "exp_plus_i_omega_t" else field.conjugate()
-        validate_classification(cm, selection, rows[0], meta["source_id"], rms, explained, complex_field,
-                                reference, mask, support, convention)
+        offline = validate_classification(cm, selection, rows[0], meta["source_id"], rms, explained, complex_field,
+                                          reference, mask, support, convention)
+        profiles = validate_mode_profiles(api, cm, offline, convention, rms)
         classified[convention] = {"result_id": cm["result_id"], "mode": cm["mode_classification"]["modes"][0],
-                                  "recorded_modes": cm["summary"]["recorded_modes"]}
+                                  "recorded_modes": cm["summary"]["recorded_modes"], "profiles": profiles}
     if api.identity() != session or fingerprint(local) != digest:
         raise ValueError("Session or source changed during verification")
     report = {"schema": "fullmag.waveguide_w4_e2e.v1", "session": session, "source_sha256": digest,
               "server_source": str(server), "stage_id": "propagate", "activation": activation, "track_result_id": tm["result_id"],
               "waveguide_result_id": mm["result_id"], "selection": selection,
               "equilibrium_frame_id": rows[0]["frame_id"], "frames": len(rows),
-              "frequency_hz": FREQUENCY_HZ, "phasor_rms": rms, "explained_dynamic_fraction": explained,
+              "drive_frequency_hz": FREQUENCY_HZ,
+              "drive_fit": {"phasor_rms": drive_rms, "explained_dynamic_fraction": drive_explained,
+                            "qualified": False},
+              "fit_frequency_hz": FIT_FREQUENCY_HZ, "fit_dft": dft,
+              "phasor_rms": rms, "explained_dynamic_fraction": explained,
               "map_shape": list(measured.shape), "spectra_shape": list(spectra.shape),
               "valid_sections": int(valid.sum()), "classification": classified,
               "limits": ["The selected reference frame is not proven to be an equilibrium.",
@@ -482,7 +633,7 @@ def main():
     with args.evidence.open("x", encoding="utf-8") as out:
         json.dump(report, out, indent=2, allow_nan=False)
         out.write("\n")
-    print(f"Verified W4 map and both phasor conventions. Evidence: {args.evidence}")
+    print(f"Verified W4 map and 7.5 GHz profiles in both phasor conventions. Evidence: {args.evidence}")
 
 
 if __name__ == "__main__":

@@ -173,6 +173,9 @@ export function ModesDomainView(): JSX.Element {
 
   const polarMap = useMagneticTexturesSelector((s) => s.polarMap);
   const polarRepresentation = useMagneticTexturesSelector((s) => s.polarRepresentation);
+  const chiralityAvailable = !!polarMap && polarMap.stokesS3.some(Number.isFinite);
+  const visiblePolarRepresentation = polarRepresentation === "chirality" && !chiralityAvailable
+    ? "phase" : polarRepresentation;
   const classifiedModes = useMagneticTexturesSelector((s) => s.classifiedModes);
   const selectedModeId = useMagneticTexturesSelector((s) => s.selectedModeId);
   const filterNr = useMagneticTexturesSelector((s) => s.filterNr);
@@ -227,7 +230,7 @@ export function ModesDomainView(): JSX.Element {
     const palette = resolveScientificChartPalette(canvas);
     const evaluated = evaluatePolarCanvasScalarGrid(
       polarMap,
-      polarRepresentation,
+      visiblePolarRepresentation,
       effectivePhaseRad,
       classifierConfig.phasorConvention,
     );
@@ -307,7 +310,7 @@ export function ModesDomainView(): JSX.Element {
     effectivePhaseRad,
     invariants.coreRadiusM,
     polarMap,
-    polarRepresentation,
+    visiblePolarRepresentation,
     selectedMode,
     themeRevision,
   ]);
@@ -559,7 +562,9 @@ export function ModesDomainView(): JSX.Element {
                 key={rep.id}
                 type="button"
                 className="fm-magtex-nav-btn"
-                aria-pressed={polarRepresentation === rep.id}
+                aria-pressed={visiblePolarRepresentation === rep.id}
+                disabled={rep.id === "chirality" && !chiralityAvailable}
+                title={rep.id === "chirality" && !chiralityAvailable ? "Local Stokes data are unavailable for this profile." : undefined}
                 onClick={() => magneticTexturesStore.setPolarRepresentation(rep.id)}
               >
                 {rep.label}
@@ -567,7 +572,7 @@ export function ModesDomainView(): JSX.Element {
             ))}
           </div>
 
-          {polarRepresentation === "phasor" ? (
+          {visiblePolarRepresentation === "phasor" ? (
             <div className="fm-magtex-field-row">
               <label htmlFor="magtex-polar-phase">
                 Phase <span className="fm-magtex-mono">τ = {effectivePhaseRad.toFixed(2)} rad</span>

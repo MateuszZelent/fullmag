@@ -871,8 +871,52 @@ def _hilbert_analysis(params: Mapping[str, Any], ts: np.ndarray, signal: np.ndar
     return asdict(compute_hilbert_instantaneous_frequency(ts, signal, **kwargs))
 
 
+def _recorded_mode_profile_blocks(output: dict[str, Any], classification: Any,
+                                  phasor: str, projection: str, min_ring_coverage: float) -> None:
+    """Publish the classifier's actual polar projection and coverage as bounded FMTB blocks."""
+    def block(name: str, values: Any) -> None:
+        arr = np.asarray(values, dtype=np.float64)
+        output["raw_blocks"].append({"block_id": name, "kind": name, "units": "1",
+                                     "shape": list(arr.shape), "values": arr.ravel().tolist()})
+
+    available = [m for m in classification.modes if m.polar_map is not None and m.radial_profile is not None]
+    if not available:
+        return
+    first = available[0].polar_map
+    center = classification.texture_invariants.center_xy_m
+    mask = np.asarray(first.coverage_mask, dtype=bool)
+    nr, nphi = len(first.r_m), len(first.varphi_rad)
+    block("mode_profile_coverage", mask)
+    entries = []
+    for index, mode in enumerate(available):
+        polar, radial = mode.polar_map, mode.radial_profile
+        if (not np.array_equal(polar.r_m, first.r_m) or not np.array_equal(polar.varphi_rad, first.varphi_rad)
+                or not np.array_equal(polar.coverage_mask, mask)
+                or not np.array_equal(radial.r_m, first.r_m)):
+            raise ValueError("Mode profile axes or coverage differ")
+        psi = np.asarray(polar.psi_complex)
+        r_complex = np.asarray(radial.re) + 1j*np.asarray(radial.im)
+        # The classifier computes canonical exp(+i omega t) projections.
+        # Return the requested convention for playback and radial phase.
+        if phasor == "exp_minus_i_omega_t":
+            psi, r_complex = np.conj(psi), np.conj(r_complex)
+        polar_id, radial_id = f"mode_profile_{index}_polar", f"mode_profile_{index}_radial"
+        block(polar_id, np.stack((psi.real, psi.imag, polar.amplitude), axis=-1))
+        block(radial_id, np.stack((r_complex.real, r_complex.imag), axis=-1))
+        entries.append({"mode_id": mode.mode_id, "polar_block": polar_id, "radial_block": radial_id,
+                        "radial_m": int(mode.m)})
+    output["summary"]["mode_profiles"] = {
+        "schema": "recorded_mode_profiles.v1", "center_xy_m": list(center),
+        "r_m": first.r_m.tolist(), "phi_rad": first.varphi_rad.tolist(),
+        "coverage_block": "mode_profile_coverage", "projection": projection,
+        "phasor_convention": phasor, "modes": entries, "min_ring_coverage": min_ring_coverage,
+        "polar_columns": ["psi_real", "psi_imag", "vector_amplitude"],
+        "chirality_available": False,
+    }
+
+
 def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: str, cache_key: str,
-                    recorded: Any = None) -> dict[str, Any] | None:
+                    recorded: Any = None, profile_output: dict[str, Any] | None = None) -> dict[str, Any] | None:
     from fullmag.analysis.topological_modes import TopologicalModeConfig, TopologicalModeInput, classify_topological_modes
     if recorded is None and ("equilibrium" not in params or not params.get("modes")):
         return None
@@ -934,9 +978,15 @@ def _classify_modes(params: Mapping[str, Any], result: TextureResultV1, phasor: 
         x_coords = np.asarray(params["x_coords_m"], dtype=np.float64)
         y_coords = np.asarray(params["y_coords_m"], dtype=np.float64)
         mask = np.asarray(params["active_mask"], dtype=bool) if params.get("active_mask") is not None else None
+    # FMTB payloads are encoded by the API from JSON numerical blocks. Bound
+    # their total size before constructing the polar arrays or serializing.
+    if recorded is not None and cfg.include_profiles and len(modes) * cfg.n_r * cfg.n_phi > 262144:
+        raise ValueError("ERR_CODE:mode_profile_limit: reduce mode count or polar sampling")
     cls = classify_topological_modes(modes, equilibrium=equilibrium, x_coords_m=x_coords,
                                      y_coords_m=y_coords, active_mask=mask, config=cfg)
     inv = cls.texture_invariants
+    if profile_output is not None and recorded is not None and cfg.include_profiles:
+        _recorded_mode_profile_blocks(profile_output, cls, phasor, cfg.projection, cfg.min_ring_coverage)
     return {
         "schema_version": "topological_modes.v1", "cache_key": cache_key, "phasor_convention": phasor,
         "texture_invariants": {"q": inv.Q, "trust": inv.trust, "polarity": inv.P, "circulation": inv.C,
@@ -1406,7 +1456,8 @@ def execute_texture_analysis_job(spec: Mapping[str, Any], *, binary_output_path:
                     raise ValueError("Selected track is absent in the recorded equilibrium frame")
                 mode_params["frame_id"] = recorded.equilibrium_frame_id
             base["summary"]["recorded_modes"] = recorded.provenance
-        classification = _classify_modes(mode_params, tex_res, phasor, cache_key, recorded=recorded)
+        classification = _classify_modes(mode_params, tex_res, phasor, cache_key, recorded=recorded,
+                                         profile_output=base if recorded is not None else None)
         if classification is None and params.get("branch_tracking") is None:
             base["warnings"].append("insufficient_reference: complex spatial modes and equilibrium are required")
         else:

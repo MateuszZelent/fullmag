@@ -66,7 +66,7 @@ class SyntheticStream:
                                        grid_shape_uv=(200, 40), cell_size_uv_m=(4e-9, 4e-9),
                                        origin_m=(-400e-9, -80e-9, -1e-9), active_mask=mask,
                                        roi_bounds_uv_m=None)
-        self.frame_count = 64
+        self.frame_count = 65
         self.source = SimpleNamespace(source_id="synthetic")
         self.support.object_id = "waveguide"
 
@@ -139,3 +139,152 @@ def test_mask_rejects_entire_section_when_stencil_crosses_hole():
     stream.support.active_mask[2, :] = False
     _, valid, _ = v.sample_geometry(stream.support, pos, 8)
     assert not valid.any()
+
+
+def profile_fixture(convention="exp_plus_i_omega_t"):
+    from io import BytesIO
+
+    nr, nphi = 16, 32
+    r = np.linspace(0, 20e-9, nr)
+    phi = np.linspace(-np.pi, np.pi, nphi, endpoint=False)
+    mask = np.ones((nphi, nr), dtype=bool)
+    mask[:12, 0] = False  # Rejected radial ring, not an observed zero.
+    psi = (.01 + .02j) * np.exp(1j * phi[:, None]) * (1 + r[None, :] / 20e-9)
+    amplitude = np.abs(psi)
+    radial = np.linspace(.01, .02, nr) + 1j * np.linspace(.02, .03, nr)
+    polar = SimpleNamespace(r_m=r, varphi_rad=phi, psi_complex=psi, amplitude=amplitude, coverage_mask=mask)
+    radial_profile = SimpleNamespace(re=radial.real, im=radial.imag)
+    mode = SimpleNamespace(mode_id="recorded_0", m=1, polar_map=polar, radial_profile=radial_profile)
+    offline = SimpleNamespace(modes=[mode], texture_invariants=SimpleNamespace(center_xy_m=(0., 0.)))
+    p = psi.conjugate() if convention == "exp_minus_i_omega_t" else psi
+    q = radial.conjugate() if convention == "exp_minus_i_omega_t" else radial
+    arrays = {"mode_profile_coverage": mask.astype(float),
+              "mode_profile_0_polar": np.stack((p.real, p.imag, amplitude), axis=-1),
+              "mode_profile_0_radial": np.stack((q.real, q.imag), axis=-1)}
+    meta = {"schema": "recorded_mode_profiles.v1", "center_xy_m": [0., 0.], "r_m": r.tolist(),
+            "phi_rad": phi.tolist(), "coverage_block": "mode_profile_coverage",
+            "projection": "tangent_psi", "phasor_convention": convention,
+            "polar_columns": ["psi_real", "psi_imag", "vector_amplitude"], "min_ring_coverage": .75,
+            "chirality_available": False,
+            "modes": [{"mode_id": "recorded_0", "radial_m": 1, "polar_block": "mode_profile_0_polar",
+                       "radial_block": "mode_profile_0_radial"}]}
+    manifest = {"result_id": "test", "summary": {"mode_profiles": meta}, "blocks": []}
+
+    def refresh():
+        blobs = {}
+        manifest["blocks"] = []
+        for name, array in arrays.items():
+            data, headers, desc = encoded(array)
+            desc.update(block_id=name, kind=name)
+            manifest["blocks"].append(desc)
+            blobs[name] = (data, headers)
+        class Response(BytesIO):
+            def __init__(self, data, headers):
+                super().__init__(data)
+                self.headers = headers
+        class Opener:
+            def open(self, request, timeout):
+                name = request.full_url.rsplit("/", 1)[-1]
+                return Response(*blobs[name])
+        return SimpleNamespace(base="http://test", scope=None, opener=Opener())
+
+    return offline, manifest, arrays, refresh
+
+
+@pytest.mark.parametrize("convention", ["exp_plus_i_omega_t", "exp_minus_i_omega_t"])
+def test_profile_wire_matches_independent_classifier(convention):
+    offline, manifest, arrays, refresh = profile_fixture(convention)
+    report = v.validate_mode_profiles(refresh(), manifest, offline, convention, .02)
+    assert report["mode_id"] == "recorded_0" and report["radial_m"] == 1
+    assert report["covered_samples"] == 32 * 16 - 12 and report["accepted_rings"] == 15
+    assert len(report["block_sha256"]) == 3
+    # Values outside a valid tangent projection are not physically compared.
+    arrays["mode_profile_0_polar"][0, 0] = [100., 100., 100.]
+    arrays["mode_profile_0_radial"][0] = [100., 100.]
+    v.validate_mode_profiles(refresh(), manifest, offline, convention, .02)
+    arrays["mode_profile_0_polar"][15, 2, 1] += .1
+    with pytest.raises(ValueError, match="Polar complex"):
+        v.validate_mode_profiles(refresh(), manifest, offline, convention, .02)
+
+
+def test_profile_rejects_wrong_mask_mode_axis_and_convention():
+    offline, manifest, arrays, refresh = profile_fixture()
+    meta = manifest["summary"]["mode_profiles"]
+    meta["modes"][0]["radial_m"] = None
+    with pytest.raises(ValueError, match="identity"):
+        v.validate_mode_profiles(refresh(), manifest, offline, "exp_plus_i_omega_t", .02)
+    meta["modes"][0]["radial_m"] = 1
+    meta["phi_rad"][2] += .01
+    with pytest.raises(ValueError, match="angular axis"):
+        v.validate_mode_profiles(refresh(), manifest, offline, "exp_plus_i_omega_t", .02)
+    meta["phi_rad"][2] -= .01
+    arrays["mode_profile_coverage"][0, 0] = 1
+    with pytest.raises(ValueError, match="coverage"):
+        v.validate_mode_profiles(refresh(), manifest, offline, "exp_plus_i_omega_t", .02)
+    with pytest.raises(ValueError, match="convention"):
+        v.validate_mode_profiles(refresh(), manifest, offline, "exp_minus_i_omega_t", .02)
+
+
+def test_profile_rejects_unknown_labels_and_wrong_block_shape():
+    offline, manifest, arrays, refresh = profile_fixture()
+    meta = manifest["summary"]["mode_profiles"]
+    meta["modes"][0]["mode_id"] = "unrecognized"
+    with pytest.raises(ValueError, match="identity"):
+        v.validate_mode_profiles(refresh(), manifest, offline, "exp_plus_i_omega_t", .02)
+    meta["modes"][0]["mode_id"] = "recorded_0"
+    arrays["mode_profile_0_polar"] = arrays["mode_profile_0_polar"].reshape(32, 48)
+    with pytest.raises(ValueError, match="descriptor"):
+        v.validate_mode_profiles(refresh(), manifest, offline, "exp_plus_i_omega_t", .02)
+
+
+def test_independent_fit_does_not_count_the_mean_as_dynamic_signal():
+    stream = SyntheticStream()
+    original_iter = SyntheticStream.__iter__
+    class DriftStream(SyntheticStream):
+        def __iter__(self):
+            for frame in original_iter(self):
+                # A nonperiodic ramp dominates the requested harmonic.
+                t = frame.sequence / (self.frame_count - 1)
+                mx = np.full(frame.magnetization.shape[:2], .4 * t)
+                frame.magnetization = np.stack((mx, np.zeros_like(mx), np.sqrt(1-mx*mx)), axis=-1)
+                yield frame
+    stream = DriftStream()
+    times = np.arange(stream.frame_count) * v.DT_S
+    positions = np.linspace(*v.MAP["s_range_m"], v.MAP["s_samples"])
+    with pytest.raises(ValueError, match="unqualified"):
+        v.independent_fields(stream, times, positions)
+
+
+def test_coherent_dft_excludes_endpoint_and_subtracts_mean():
+    class CoherentStream(SyntheticStream):
+        frame_count = 65
+        def __iter__(self):
+            for i in range(self.frame_count):
+                phase = 2*np.pi*5*i/64
+                mx = np.full((40, 200), .15 + .02*np.cos(phase))
+                my = np.full_like(mx, .01*np.sin(phase))
+                yield SimpleNamespace(sequence=i, source_time_s=i*v.DT_S, time_kind="physical_s",
+                    quality="ok", units="unit_direction", magnetization=np.stack(
+                        (mx, my, np.sqrt(1-mx*mx-my*my)), axis=-1))
+    stream = CoherentStream()
+    times = np.arange(stream.frame_count)*v.DT_S
+    positions = np.linspace(*v.MAP["s_range_m"], v.MAP["s_samples"])
+    dft = {}
+    _, _, _, _, _, _, explained = v.independent_fields(stream, times, positions,
+        frequency_hz=5/(64*v.DT_S), dft_report=dft)
+    assert dft["sample_count"] == 64 and dft["bin_index"] == 5
+    assert .999 < dft["dynamic_power_fraction"] <= 1
+    assert explained > .999
+    with pytest.raises(ValueError, match="integer frequency bin"):
+        v.independent_fields(stream, times, positions, frequency_hz=5.2/(64*v.DT_S), dft_report={})
+
+
+def test_rejects_nonuniform_or_aliased_clock_before_reading():
+    stream = SyntheticStream()
+    times = np.arange(stream.frame_count)*v.DT_S
+    positions = np.linspace(*v.MAP["s_range_m"], v.MAP["s_samples"])
+    times[10] += v.DT_S / 4
+    with pytest.raises(ValueError, match="clock"):
+        v.independent_fields(stream, times, positions)
+    with pytest.raises(ValueError, match="unresolved"):
+        v.independent_fields(stream, np.arange(stream.frame_count)*v.DT_S, positions, frequency_hz=300e9)
