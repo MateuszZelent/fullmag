@@ -458,6 +458,80 @@ pub(crate) struct PlannedStudyControls {
     pub(crate) field_refresh: Option<FieldRefreshPolicyIR>,
 }
 
+// On a weakly damped guide the stability limit can dominate the error limit.
+// On a plain bar RK23 can take more field solves than RK45 at the same tolerance.
+fn prefer_rk23_for_fem_waveguide(problem: &ProblemIR) -> bool {
+    use fullmag_ir::{
+        AbsorbingBoundaryFrameIR::Object, AbsorbingBoundaryIR, EnergyTermIR,
+        MaterialParameterNameIR::Alpha, SpatialAbsorbingGeometryIR,
+    };
+
+    let dynamics = problem.study.dynamics();
+    if dynamics.adaptive_timestep().is_none()
+        || dynamics.fixed_timestep().is_some()
+        || dynamics
+            .field_refresh()
+            .and_then(|p| p.demag_interval_s)
+            .is_some()
+        || problem.study.mechanics().is_some()
+        || crate::mechanics::problem_has_any_mechanics(problem)
+        || problem.couplings.iter().any(|c| c.enabled)
+        || problem.temperature.is_some_and(|t| t > 0.0)
+        || !problem.spin_torque_modules.is_empty()
+        || !problem.spin_transport_modules.is_empty()
+        || problem.current_density.is_some()
+        || problem.stt_degree.is_some()
+        || problem.stt_spin_polarization.is_some()
+    {
+        return false;
+    }
+
+    let mut exchange = false;
+    let mut demag = false;
+    for term in &problem.energy_terms {
+        match term {
+            EnergyTermIR::Exchange => exchange = true,
+            EnergyTermIR::Demag { .. } => demag = true,
+            EnergyTermIR::ThermalNoise { .. } => return false,
+            _ => {}
+        }
+    }
+    if !exchange || !demag || problem.materials.is_empty() || problem.magnets.is_empty() {
+        return false;
+    }
+
+    if !problem.materials.iter().all(|material| {
+        material.damping > 0.0 && material.damping <= 0.01 && material.alpha_field.is_none()
+    }) || problem
+        .material_parameter_fields
+        .iter()
+        .any(|a| a.parameter == Alpha)
+        || problem.object_regions.iter().any(|region| {
+            region.enabled
+                && region
+                    .material_overrides
+                    .iter()
+                    .any(|a| a.parameter == Alpha)
+        })
+    {
+        return false;
+    }
+
+    problem
+        .magnets
+        .iter()
+        .all(|magnet| match &magnet.absorbing_boundary {
+            Some(AbsorbingBoundaryIR::Legacy(layer)) => layer.frame == Object,
+            Some(AbsorbingBoundaryIR::Layers(config)) => config.layers.iter().any(|layer| {
+                layer.enabled
+                    && layer.frame == Object
+                    && layer.region_id.is_none()
+                    && matches!(layer.geometry, SpatialAbsorbingGeometryIR::Faces { .. })
+            }),
+            None => false,
+        })
+}
+
 pub(crate) fn planned_study_controls(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
@@ -489,8 +563,6 @@ pub(crate) fn planned_study_controls(
     );
     let dynamics = problem.study.optional_dynamics();
 
-    // Parse user-specified integrator string → Option<IntegratorChoice>.
-    // "auto" resolves to None, which triggers per-study-kind default selection.
     let requested_integrator = if uses_time_integrator {
         match dynamics.expect("validated time-integrating study must define dynamics") {
             fullmag_ir::DynamicsIR::Llg { integrator, .. } => match integrator.as_str() {
@@ -540,9 +612,6 @@ pub(crate) fn planned_study_controls(
         }),
     });
 
-    // Resolve "auto" to the physics-optimal default per study kind.
-    // TimeEvolution → RK45 (mumax3's default: Dormand-Prince, 5th-order adaptive).
-    // Relaxation    → algorithm.default_integrator() (e.g. LlgOverdamped→RK23).
     let uses_coupled_imex_ark2 = dynamics.is_some_and(|dynamics| match dynamics {
         fullmag_ir::DynamicsIR::Llg { integrator, .. } => integrator == "coupled_imex_ark2",
         fullmag_ir::DynamicsIR::Llb { .. } => false,
@@ -552,6 +621,10 @@ pub(crate) fn planned_study_controls(
         user_integrator.or_else(|| match &problem.study {
             fullmag_ir::StudyIR::TimeEvolution { .. } => Some(if is_llb {
                 IntegratorChoice::Heun
+            } else if resolved_backend == BackendTarget::Fem
+                && prefer_rk23_for_fem_waveguide(problem)
+            {
+                IntegratorChoice::Rk23
             } else {
                 IntegratorChoice::Rk45
             }),
