@@ -999,10 +999,12 @@ def frontend_import_checks(control, selected, identity, *, scope='frontend-impor
                       'src/modules/start/sections/AnalyzeSection.usePreview.ts',
                       'src/modules/start/sections/AnalyzeSection.usePreview.test.tsx')
     texture_tests = ('scripts/lib/texture-detached-dom-proof.mjs',
-                     'scripts/lib/texture-detached-dom-proof.node-test.mjs')
+                     'scripts/lib/texture-detached-dom-proof.node-test.mjs',
+                     'scripts/lib/texture-overlay-presentation.mjs',
+                     'scripts/lib/texture-overlay-presentation.node-test.mjs')
     texture_commands = (*FRONTEND_COMMANDS[:2],
         ('texture-dom-proof', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec',
-                               'node', '--test', texture_tests[1])),
+                               'node', '--test', texture_tests[1], texture_tests[3])),
         ('vitest', ('/usr/local/bin/pnpm', '--dir', FRONTEND_APP, 'exec', 'vitest', 'run',
                     'src/modules/analysis-magnetic-textures', 'src/kernel/resources/textureResources.test.ts',
                     'src/kernel/realtime/RealtimeInvalidationBridge.test.ts',
