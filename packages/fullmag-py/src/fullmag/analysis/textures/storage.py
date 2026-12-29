@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+from uuid import uuid4
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -66,7 +67,8 @@ def resolve_textures_output_path(
         out_resolved = (src_resolved.parent / f"{stem}.textures.zarr").resolve()
 
     if src_resolved is not None:
-        if out_resolved == src_resolved or src_resolved in out_resolved.parents:
+        if (out_resolved == src_resolved or src_resolved in out_resolved.parents
+                or out_resolved in src_resolved.parents):
             raise ValueError(
                 f"Refusing to write texture analysis inside source archive {src_resolved}"
             )
@@ -146,14 +148,18 @@ class IncrementalTextureStore:
         self.config = config
         self.provenance = dict(provenance or {})
 
-        # Protect any pre-existing completed result from partial/failed overwrites!
+        # Never replace an unrelated file or directory, even with an explicit output path.
         has_existing_complete = False
         if self.final_path.exists():
+            if not self.final_path.is_dir():
+                raise ValueError(f"Refusing to replace non-result path {self.final_path}")
             try:
                 existing_grp = _require_zarr().open_group(str(self.final_path), mode="r")
+                if existing_grp.attrs.get("schema") != TEXTURE_SCHEMA_V1:
+                    raise ValueError("not a magnetic texture result")
                 has_existing_complete = bool(existing_grp.attrs.get("complete") is True)
-            except Exception:
-                has_existing_complete = False
+            except Exception as exc:
+                raise ValueError(f"Refusing to replace non-result directory {self.final_path}") from exc
 
         self.frame_summaries: list[TextureFrameResultV1] = []
         self.detections: list[TextureDetectionV1] = []
@@ -162,15 +168,19 @@ class IncrementalTextureStore:
         self.gaps: list[dict[str, Any]] = []
         self.resumed_state: TextureTrackerState | None = None
 
-        if resume and self.final_path.exists() and not has_existing_complete:
-            self._work_path = self.final_path
-            self._using_staging = False
-            self._load_checkpoint()
+        self._work_path = self.final_path.parent / f".{self.final_path.name}.staging.{uuid4().hex}"
+        self._using_staging = True
+        if resume:
+            if not self.final_path.exists() or has_existing_complete:
+                raise ValueError("Resume requires an existing incomplete texture result")
+            # Resume into a private copy so a crash cannot damage the published checkpoint.
+            shutil.copytree(self.final_path, self._work_path)
+            try:
+                self._load_checkpoint()
+            except Exception:
+                self.abort_staging()
+                raise
         else:
-            self._work_path = self.final_path.parent / f".{self.final_path.name}.staging.{os.getpid()}"
-            self._using_staging = True
-            if self._work_path.exists():
-                shutil.rmtree(self._work_path)
             self._init_store()
 
     def _init_store(self) -> None:
@@ -203,6 +213,13 @@ class IncrementalTextureStore:
         root = _require_zarr().open_group(str(self._work_path), mode="r")
         if root.attrs.get("schema") != TEXTURE_SCHEMA_V1:
             raise ValueError(f"Invalid checkpoint store schema in {self._work_path}")
+        if root.attrs.get("algorithm_version") != ALGORITHM_VERSION_V1:
+            raise ValueError("Algorithm version changed; refusing stale checkpoint")
+        if TextureConfigV1.from_dict(root.attrs.get("config")).config_hash() != self.config.config_hash():
+            raise ValueError("Texture configuration changed; refusing stale checkpoint")
+        stored_support = _read_store_records(root, store_path=self._work_path).support
+        if stored_support.space_fingerprint() != self.support.space_fingerprint():
+            raise ValueError("Texture support changed; refusing stale checkpoint")
         stored_src = TextureSourceV1.from_dict(root.attrs["source"])
         if (
             self.source.ownership_epoch is not None
@@ -222,6 +239,8 @@ class IncrementalTextureStore:
         ckpt_raw = _read_verified_bytes_dataset(ckpt_grp, "state_json", label=str(self._work_path))
         ckpt_obj = json.loads(ckpt_raw.decode("utf-8"))
         self.resumed_state = TextureTrackerState.from_dict(ckpt_obj["tracker_state"])
+        # Preserve the identity of the in-progress analysis while accepting verified appended frames.
+        self.analysis_id = self.resumed_state.analysis_id
 
         partial_res = _read_store_records(root, store_path=self._work_path)
         self.frame_summaries = list(partial_res.frame_summaries)
@@ -248,42 +267,46 @@ class IncrementalTextureStore:
         self.gaps.extend(dict(g) for g in gaps)
         self._flush_tables(tracker_state=tracker_state, complete=False)
 
-    def finalize(self, *, tracker_state: TextureTrackerState | None = None) -> TextureResultV1:
-        """Write final manifest + checksums and atomically publish ``<stem>.textures.zarr``."""
-        result = self._flush_tables(tracker_state=tracker_state, complete=True)
+    def _publish_staging(self) -> None:
+        """Publish the new directory, restoring the old result if the rename fails."""
+        backup = self.final_path.parent / f".{self.final_path.name}.old.{uuid4().hex}"
+        moved_old = False
+        if self.final_path.exists():
+            os.replace(self.final_path, backup)
+            moved_old = True
+        try:
+            os.replace(self._work_path, self.final_path)
+        except BaseException:
+            if moved_old:
+                # A failed restore leaves the backup intact for recovery.
+                os.replace(backup, self.final_path)
+            raise
+        self._using_staging = False
+        self._work_path = self.final_path
+        if moved_old:
+            shutil.rmtree(backup)
+
+    def finalize(self, *, tracker_state: TextureTrackerState | None = None, complete: bool = True) -> TextureResultV1:
+        """Write the final manifest and publish without losing the previous result on failure."""
+        result = self._flush_tables(tracker_state=tracker_state, complete=complete)
         if self._using_staging:
-            backup_path = self.final_path.parent / f".{self.final_path.name}.old.{os.getpid()}"
-            if backup_path.exists():
-                shutil.rmtree(backup_path)
-            if self.final_path.exists():
-                os.replace(self.final_path, backup_path)
-            try:
-                os.replace(self._work_path, self.final_path)
-            finally:
-                if backup_path.exists():
-                    shutil.rmtree(backup_path)
-            self._using_staging = False
-            self._work_path = self.final_path
+            self._publish_staging()
         return result.with_store_path(self.final_path)
 
     def abort_staging(self) -> None:
-        """Clean up uncommitted staging directory on failure without touching any completed result."""
+        """Remove only this writer's private staging directory."""
         if self._using_staging and self._work_path.exists():
             shutil.rmtree(self._work_path, ignore_errors=True)
 
     def persist_checkpoint_for_resume(self) -> Path:
-        """Publish an incomplete checkpoint store when no completed result exists (for resume tests/jobs)."""
+        """Publish an incomplete checkpoint without replacing a completed result."""
         if self._using_staging:
             if self.final_path.exists():
                 existing = _require_zarr().open_group(str(self.final_path), mode="r")
                 if existing.attrs.get("complete") is True:
-                    # Never overwrite an already completed result with a partial checkpoint!
                     self.abort_staging()
                     return self.final_path
-                shutil.rmtree(self.final_path)
-            os.replace(self._work_path, self.final_path)
-            self._using_staging = False
-            self._work_path = self.final_path
+            self._publish_staging()
         return self.final_path
 
     def _flush_tables(
@@ -581,7 +604,7 @@ def save_texture_result(
         writer.tracks = list(result.tracks)
         writer.events = list(result.events)
         writer.gaps = list(result.gaps)
-        writer.finalize()
+        writer.finalize(complete=result.complete)
     except Exception:
         writer.abort_staging()
         raise

@@ -72,6 +72,8 @@ Dla wspólnego zbioru zidentyfikowanych trajektorii względem położeń odniesi
 
 Zarówno sygnał w układzie laboratoryjnym $\mathbf{u}_j(t)$, jak i sygnał współporuszający się $\tilde{\mathbf{u}}_j(t)$ są zachowywane równolegle, tak aby odjęcie dryfu nie wyzerowało badanego jednorodnego modu translacyjnego $\mathbf{q} = \mathbf{0}$ całej sieci (np. modów obrotowych SkX wzbudzanych jednorodnym polem RF, Mochizuki 2012).
 
+Dopasowanie odkształcenia odnosi położenia do wspólnej konfiguracji odniesienia. W okresowej komórce skośnej stosowany jest najbliższy obraz euklidesowy względem tej konfiguracji. Przy dużych przemieszczeniach względem odniesienia wybór obrazu może być niejednoznaczny. W łańcuchu periodycznym odstępy obejmują również parę łączącą ostatni węzeł z pierwszym obrazem. Dla jednego kierunku okresowego odległość obrazu jest wyznaczana przez rzut na wektor okresu.
+
 ### 2.4. Średnie przemieszczenie kwadratowe (MSD) i bramka kwalifikacji dyfuzji
 
 W układzie współporuszającym się (po odjęciu dryfu populacji) średnie przemieszczenie kwadratowe $\mathrm{MSD}_{\mathrm{com}}(\tau)$ dla opóźnienia czasowego $\tau$ obliczamy po parach próbek $N_{\mathrm{val}}(\tau)$ należących do nieprzerwanych segmentów `track_id`. Efektywny współczynnik dyfuzji $D_{\mathrm{eff}}$ w wymiarze $d_{\mathrm{eff}} \in \{1, 2\}$ jest wyznaczany z nachylenia liniowego reżimu dyfuzyjnego:
@@ -95,6 +97,8 @@ Dla $N_{\mathrm{com}}$ wspólnie śledzonych rdzeni na równomiernej siatce czas
 \qquad
 r_{\mathrm{sync}}(t) = \frac{1}{N_{\mathrm{com}}}\left\lvert \sum_{j=1}^{N_{\mathrm{com}}} \mathrm{e}^{\mathrm{i}\Phi_j(t)}\right\rvert.
 ```
+
+Kanał wektorowych fluktuacji magnetyzacji zachowuje osobne składowe podczas transformacji i rekonstrukcji amplitudy. Rekonstrukcja sygnału skalarnego zwraca jedną wartość na węzeł, a sygnału wektorowego trzy składowe. Suma mocy składowych służy do prezentacji widma i nie zastępuje amplitud potrzebnych do rekonstrukcji.
 
 W układach periodycznych wektory $\mathbf{q}$ leżą na dyskretnej siatce odwrotnej strefy Brillouina kryształu tekstur; w układach skończonych bez PBC gęstość widmowa $\lvert\tilde{u}_\lambda(\mathbf{q}, \omega)\rvert^2$ jest oznaczana jawnie jako skończone widmo odpowiedzi przestrzennej.
 

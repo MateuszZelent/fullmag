@@ -99,6 +99,9 @@ B_{\mathrm{bow},i} = \max_{z} \left\lVert \mathbf{R}_i(z) - \mathbf{R}_{\mathrm{
 
 Lokalny zanik detekcji pomiędzy dwiema płaszczyznami $z$ raportuje przerwę ciągłości przekroju, lecz nie jest automatycznie klasyfikowany jako fizyczny punkt Blocha bez pełnej trójwymiarowej weryfikacji objętościowej.
 
+Dla periodycznego przekroju FEM krawędzie na przeciwległych ścianach są łączone tylko wtedy, gdy ich końce pokrywają się po przesunięciu o zadany wektor okresu i zgadzają się wartości magnetyzacji. Niezgodny szew wymaga poprawienia siatki lub danych. Nie jest traktowany jako połączenie materiału. Cięcie i wykrywanie granic zachowują identyfikator obiektu.
+
+
 ### 2.5. Szycie szwów periodycznych (PBC), śledzenie 1-do-1, margines niejednoznaczności i prędkość przyczynowa
 
 Gdy metadane modelu deklarują periodyczność wzdłuż wektorów sieci $(\mathbf{L}_1, \mathbf{L}_2)$, graf sąsiedztwa segmentacji łączy komórki lub krawędzie przez szew periodyczny **przed** obliczeniem środka $\mathbf{R}_i$, eliminując sztuczne rozbicie jednego rdzenia na dwie połówki po przeciwnych stronach domeny. W kolejnych zaakceptowanych chwilach $t_{n-1} < t_n$ położenie rozwinięte $\mathbf{R}_i^{\mathrm{unw}}(t_n)$ akumuluje całkowite przesunięcia obrazu okresowego $(n_{1,i}, n_{2,i}) \in \mathbb{Z}^2$, a prędkość przyczynowa $\mathbf{v}_i(t_n)$ używa różnicy wstecznej (z wartością pustą `null` dla pierwszej próbki po luce `missing_frame`). Powiązanie aktywnych śladów $i$ z nowymi detekcjami $j$ minimalizuje macierz kosztu $C_{ij}$ metodą przypisania liniowego (algorytm węgierski) w obrębie bramki kinematycznej $\sigma_{\mathrm{gate}}$, z kontrolą marginesu niejednoznaczności $\Delta C_{\mathrm{amb},i}$ pomiędzy drugim najlepszym kosztem $C_{i,(2)}$ a kosztem wybranym $C_{i,(1)}$:
@@ -113,6 +116,8 @@ C_{ij} = \frac{\left\lVert \mathbf{R}_j^{\mathrm{cand}} - \hat{\mathbf{R}}_i\rig
 \qquad
 \Delta C_{\mathrm{amb},i} = C_{i,(2)} - C_{i,(1)}.
 ```
+
+Dla skośnej komórki okresowej wybierany jest obraz o najmniejszej odległości euklidesowej w bazie okresów. Zaokrąglenie każdej współrzędnej ułamkowej niezależnie może wskazać inny obraz. Remis najbliższych obrazów jest oznaczany jako niejednoznaczny. Gdy przemieszczenie pomiędzy zapisami przekracza zakres rozróżnialny przez PBC, sam wybór najbliższego obrazu nie pozwala odzyskać rzeczywistej liczby przejść przez domenę.
 
 Jeżeli $\Delta C_{\mathrm{amb},i} \le \tau_{\mathrm{amb}}$ (remis dwóch identycznych rdzeni po zbyt dużej przerwie czasowej), algorytm **nie wymusza** zachowania `track_id`, lecz zamyka bieżący segment z kodem `ambiguous`, rozpoczyna nowe segmenty i rejestruje zdarzenie w dzienniku (`birth`, `exit_roi`, `edge_escape`, `annihilation_candidate`, `polarity_switch`, `pair_creation`, `pair_annihilation`, `merged_detection`, `lost`). Potwierdzenie mechanizmu przełączenia rdzenia za pośrednictwem pary wir–antywir ($V\text{–}AV$, Van Waeyenberge et al. 2006; Gliga et al. 2010) wymaga czasowo rozdzielonej kreacji pary o zgodnych lokalnych wirowościach $W = +1, -1$ i sumarycznie zachowanym ładunku lokalnym przed anihilacją.
 
@@ -387,6 +392,9 @@ Włączenie analizy na istniejącym pliku `.zarr`/`.h5` lub włączenie nakładk
 
 (limitations)=
 ## 11. Ograniczenia
+
+- Wznowienie sprawdza konfigurację, geometrię i identyfikatory wszystkich zapisanych klatek. Zmiana zapisanej klatki wymaga nowej analizy. Publikacja wyniku zachowuje poprzedni poprawny zapis, jeśli zastąpienie się nie powiedzie.
+- Dane bez jawnego czasu fizycznego nie dostarczają prędkości w m/s. Wartości brakującego ładunku pozostają niedostępne. Korekta ręczna zachowuje detekcje i zapisuje historię; przy nakładających się śladach wymienia ich dalsze przypisania i przelicza prędkości. Zdarzenia objęte zmianą wymagają ponownej oceny.
 
 - W wersji v1 obliczenia detekcji, segmentacji i śledzenia wykonują się wyłącznie na CPU FP64 (`analysis_device = "cpu"`); żądanie `analysis_device = "gpu"` jest jawnie odrzucane bez cichego fallbacku.
 - Cięcie siatek niestrukturalnych jest zakwalifikowane na poziomie kontraktu dla elementów `Tet4` P1; elementy krzywoliniowe wyższego rzędu (`P2`) oraz automatyczna detekcja trójwymiarowych punktów Blocha wewnątrz objętości (poza przekrojami płaskimi) wymagają odrębnego kontraktu objętościowego.

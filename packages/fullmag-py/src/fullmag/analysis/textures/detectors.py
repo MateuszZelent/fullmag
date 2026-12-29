@@ -35,7 +35,7 @@ from .support import (
     SupportTriangulation,
     UnsupportedGeometryError,
     build_fdm_support_triangulation,
-    qualify_support_topology,
+    build_fem_support_triangulation,
 )
 from .periodic import PeriodicDomain2D
 from .topology import (
@@ -86,42 +86,7 @@ def _triangulation_from_frame(frame: TextureFrameV1) -> tuple[SupportTriangulati
             raise UnsupportedGeometryError(
                 f"FEM P1 cut magnetization shape {mag.shape} does not match ({len(verts_uv)}, 3)"
             )
-        qual, b_edges, raw_adj = qualify_support_topology(len(verts_uv), tris)
-        if not qual.is_manifold:
-            raise UnsupportedGeometryError("FEM P1 cut support is non-manifold")
-        corners = verts_uv[tris]
-        areas = 0.5 * np.abs(
-            (corners[:, 1, 0] - corners[:, 0, 0]) * (corners[:, 2, 1] - corners[:, 0, 1])
-            - (corners[:, 1, 1] - corners[:, 0, 1]) * (corners[:, 2, 0] - corners[:, 0, 0])
-        )
-        centroids = np.mean(corners, axis=1)
-        b_vert_set = set(int(x) for x in b_edges.ravel()) if b_edges.size > 0 else set()
-        b_tri_mask = np.array(
-            [
-                (int(tris[t, 0]) in b_vert_set)
-                or (int(tris[t, 1]) in b_vert_set)
-                or (int(tris[t, 2]) in b_vert_set)
-                for t in range(len(tris))
-            ],
-            dtype=bool,
-        )
-        tri_neighbors = tuple(
-            tuple((nb, (0, 0)) for nb in raw_adj[t]) for t in range(len(tris))
-        )
-        triang = SupportTriangulation(
-            support=sup,
-            vertices_uv_m=verts_uv,
-            vertices_xyz_m=verts_xyz,
-            triangles=tris,
-            triangle_corners_uv_m=corners,
-            triangle_areas_m2=areas,
-            triangle_centroids_uv_m=centroids,
-            triangle_neighbors=tri_neighbors,
-            boundary_triangle_mask=b_tri_mask,
-            boundary_edges=b_edges,
-            qualification=qual,
-            periodic_domain=PeriodicDomain2D.from_support(sup),
-        )
+        triang = build_fem_support_triangulation(sup, mag)
         return triang, mag, None
 
     raise UnsupportedGeometryError(f"Unsupported discretization: {sup.discretization!r}")

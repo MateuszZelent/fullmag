@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import gzip
 import hashlib
 import json
@@ -709,9 +709,9 @@ def open_texture_frames_from_array(
         orientation_sign=orientation_sign,
     )
 
-    c_hash = canonical_sha256(source_label, vol_tzyxc.shape, array_sha256(vol_tzyxc[0]), t_list)
+    c_hash = canonical_sha256(source_label, vol_tzyxc.shape, array_sha256(vol_tzyxc), t_list)
     src = TextureSourceV1(
-        source_id=deterministic_id("src", "memory", source_label, c_hash, run_id, stage_id),
+        source_id=deterministic_id("src", "memory", source_label, array_sha256(vol_tzyxc[0]), run_id, stage_id),
         source_kind="memory",
         run_id=run_id,
         stage_id=stage_id,
@@ -856,6 +856,44 @@ def _open_zarr_root_and_closer(
 
     root = zarr.open(str(store_path), mode="r")
     return root, (lambda: None), source_kind
+
+
+def _source_manifest_meta(root: Any, dataset_path: str, *, layout: str, shape: Sequence[int]) -> dict[str, Any]:
+    """Read the selected dataset's declared physics identity, including stage attributes."""
+    meta: dict[str, Any] = {"layout": layout, "shape": list(shape)}
+    paths = [""]
+    parts = dataset_path.strip("/").split("/") if dataset_path else []
+    paths.extend("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    for path in paths:
+        node = root[path] if path else root
+        attrs = attrs_to_dict(getattr(node, "attrs", {}))
+        provenance = attrs.get("provenance")
+        if isinstance(provenance, str):
+            try:
+                provenance = json.loads(provenance)
+            except ValueError:
+                provenance = None
+        for values in (provenance, attrs):
+            if not isinstance(values, Mapping):
+                continue
+            digest = values.get("resolved_physics_sha256") or values.get("physics_sha256")
+            if isinstance(digest, str) and digest:
+                meta["physics_sha256"] = digest
+    return meta
+
+
+def _field_series_digest(
+    target: Any, *, array_attrs: Mapping[str, Any], store_attrs: Mapping[str, Any],
+    frame_count: int, label: str,
+) -> str:
+    """Hash every decoded sample without materializing the whole series."""
+    digest = hashlib.sha256()
+    for idx in range(frame_count):
+        decoded = read_structured_zarr_state(
+            target, array_attrs=array_attrs, store_attrs=store_attrs, sample=idx, label=label,
+        )
+        digest.update(array_sha256(np.asarray(decoded.values, dtype=np.float64)).encode("ascii"))
+    return digest.hexdigest()
 
 
 def open_texture_frames_from_zarr(
@@ -1013,7 +1051,8 @@ def open_texture_frames_from_zarr(
             str(resolved_path),
             ds_path,
             shape,
-            array_sha256(np.asarray(first_state.values, dtype=np.float64)),
+            _field_series_digest(target, array_attrs=array_attrs, store_attrs=store_attrs,
+                                 frame_count=frame_count, label=str(ds_path)),
             times_list,
         )
         src = TextureSourceV1.create_standalone(
@@ -1024,8 +1063,11 @@ def open_texture_frames_from_zarr(
             dataset_id=ds_path or "root",
             run_id=merged_attrs.get("run_id"),
             path=str(resolved_path),
-            manifest_meta={"layout": layout, "shape": list(shape)},
+            manifest_meta=_source_manifest_meta(root, ds_path, layout=layout, shape=shape),
         )
+        src = replace(src, source_id=deterministic_id(
+            "src", source_kind, str(resolved_path), ds_path, src.run_id, src.stage_id,
+        ))
     finally:
         closer()
 
@@ -1201,7 +1243,8 @@ def open_texture_frames_from_hdf5(
             str(resolved_path),
             ds_path,
             shape,
-            array_sha256(np.asarray(first_state.values, dtype=np.float64)),
+            _field_series_digest(dset, array_attrs=array_attrs, store_attrs=store_attrs,
+                                 frame_count=frame_count, label=str(ds_path)),
             times_list,
         )
         src = TextureSourceV1.create_standalone(
@@ -1212,8 +1255,11 @@ def open_texture_frames_from_hdf5(
             dataset_id=ds_path,
             run_id=merged_attrs.get("run_id"),
             path=str(resolved_path),
-            manifest_meta={"layout": layout, "shape": list(shape)},
+            manifest_meta=_source_manifest_meta(handle, ds_path, layout=layout, shape=shape),
         )
+        src = replace(src, source_id=deterministic_id(
+            "src", "hdf5", str(resolved_path), ds_path, src.run_id, src.stage_id,
+        ))
 
     def _iter() -> Iterator[TextureFrameV1]:
         with h5py.File(resolved_path, "r") as h5f:
@@ -1244,74 +1290,205 @@ def open_texture_frames_from_hdf5(
     return TextureFrameStream(source=src, support=support, frame_count=frame_count, _factory=_iter)
 
 
+def _snapshot_identity(snapshot: Mapping[str, Any], support: TextureSupportV1) -> TextureSourceV1:
+    """Identify a live stream by ownership and selection, and hash its actual sample."""
+    session_id = snapshot.get("session_id")
+    epoch = snapshot.get("session_epoch")
+    if not session_id or epoch is None:
+        raise ValueError("Active snapshot requires session_id and session_epoch")
+    selection = (session_id, epoch, snapshot.get("stage_id"), snapshot.get("monitor_id"),
+                 support.object_id, support.plane, support.layer_index, support.slice_coordinate_m)
+    content = canonical_sha256(dict(snapshot), support.space_fingerprint())
+    return TextureSourceV1(
+        source_id=deterministic_id("src", "live", *selection),
+        source_kind="live_session", stage_id=snapshot.get("stage_id"),
+        ownership_epoch=int(epoch), content_hash=content,
+        dataset_revision=snapshot.get("field_revision"),
+        manifest_meta={"session_id": session_id, "monitor_id": snapshot.get("monitor_id")},
+    )
+
+
 def _open_active_session_snapshot_frames(
-    snapshot: Mapping[str, Any],
-    **kwargs: Any,
+    snapshot: Mapping[str, Any], **kwargs: Any,
 ) -> TextureFrameStream:
-    """Build a ``TextureFrameStream`` from an API v2 ``active_session_snapshot`` mapping."""
+    """Read an FDM snapshot only with explicit geometry and object ownership."""
     raw_mag = snapshot.get("latest_magnetization")
     if raw_mag is None:
         raise ValueError("ERR_CODE:missing_frame:active_session_snapshot has no latest_magnetization")
-
     grid = snapshot.get("grid")
-    grid_map = dict(grid) if isinstance(grid, Mapping) else {}
-    nx = int(grid_map.get("nx", grid_map.get("Nx", 0)) or 0)
-    ny = int(grid_map.get("ny", grid_map.get("Ny", 0)) or 0)
-    nz = int(grid_map.get("nz", grid_map.get("Nz", 1)) or 1)
-    dx = float(grid_map.get("dx", 2.0e-9) or 2.0e-9)
-    dy = float(grid_map.get("dy", 2.0e-9) or 2.0e-9)
-    dz = float(grid_map.get("dz", 2.0e-9) or 2.0e-9)
-
-    mag_arr = np.asarray(raw_mag, dtype=np.float64)
-    if mag_arr.size == 0:
-        raise ValueError("ERR_CODE:missing_frame:active_session_snapshot latest_magnetization is empty")
-
-    if mag_arr.ndim == 1:
-        if mag_arr.size % 3 != 0:
-            raise ValueError(
-                f"active_session_snapshot flat magnetization length {mag_arr.size} is not divisible by 3"
+    if not isinstance(grid, Mapping):
+        raise ValueError("Active snapshot requires grid={nx,ny,nz}")
+    try:
+        raw_dims = tuple(grid[k] for k in ("nx", "ny", "nz"))
+    except KeyError as exc:
+        raise ValueError("Active snapshot requires grid={nx,ny,nz}") from exc
+    if not all(isinstance(n, int) and not isinstance(n, bool) for n in raw_dims):
+        raise ValueError("Active grid dimensions must be integers")
+    dims = raw_dims
+    if any(n <= 0 for n in dims):
+        raise ValueError("Active grid dimensions must be positive")
+    try:
+        cell = tuple(float(v) for v in snapshot["cell_size_m"])
+        origin = tuple(float(v) for v in snapshot["origin_m"])
+        axes = tuple(snapshot["periodic_axes"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Active snapshot requires cell_size_m, origin_m and periodic_axes") from exc
+    if (len(cell) != 3 or len(origin) != 3 or not all(math.isfinite(v) and v > 0 for v in cell)
+            or not all(math.isfinite(v) for v in origin) or len(axes) != 2
+            or not all(isinstance(v, bool) for v in axes)):
+        raise ValueError("Invalid active snapshot geometry")
+    mag = np.asarray(raw_mag, dtype=np.float64)
+    nx, ny, nz = dims
+    if mag.size != nx * ny * nz * 3 or not np.all(np.isfinite(mag)):
+        raise ValueError("Active magnetization does not match the grid")
+    mag = mag.reshape((1, nz, ny, nx, 3))
+    object_id = str(snapshot.get("object_id") or "")
+    if not object_id:
+        raise ValueError("Active snapshot requires object_id")
+    mask_raw = snapshot.get("active_mask")
+    if mask_raw is None and not snapshot.get("object_is_full_grid", False):
+        raise ValueError("Active snapshot requires active_mask or explicit object_is_full_grid")
+    mask = None if mask_raw is None else np.asarray(mask_raw, dtype=bool)
+    if mask is not None:
+        if mask.size == nx * ny * nz:
+            mask = mask.reshape((nz, ny, nx))
+        elif mask.ndim != 2:
+            raise ValueError("Active mask must cover the grid or selected plane")
+    plane = str(snapshot.get("plane", ""))
+    if plane not in ("xy", "xz", "yz"):
+        raise ValueError("Active snapshot requires plane=xy, xz or yz")
+    layer = snapshot.get("layer")
+    if not isinstance(layer, int) or isinstance(layer, bool):
+        raise ValueError("Active snapshot requires an explicit integer layer")
+    normal_n = {"xy": nz, "xz": ny, "yz": nx}[plane]
+    if not 0 <= int(layer) < normal_n:
+        raise ValueError("Active layer is outside the grid")
+    time = snapshot.get("time_s")
+    kind = snapshot.get("time_kind", "physical_s" if time is not None else "static")
+    if kind not in ("physical_s", "static", "relaxation_iteration", "assumed_1ps"):
+        raise ValueError("Invalid active snapshot time_kind")
+    if kind == "physical_s" and (time is None or not math.isfinite(float(time))):
+        raise ValueError("Physical active snapshot requires a finite time_s")
+    options = dict(kwargs)
+    for k in ("stage_id", "dataset"):
+        options.pop(k, None)
+    if options:
+        raise ValueError(f"Unexpected active snapshot overrides: {sorted(options)}")
+    pvecs_raw = snapshot.get("period_vectors_uv_m")
+    pvecs = (None, None) if pvecs_raw is None else tuple(
+        None if v is None else tuple(float(x) for x in v) for v in pvecs_raw
+    )
+    roi_raw = snapshot.get("roi_bounds_uv_m")
+    roi = None if roi_raw is None else tuple(float(v) for v in roi_raw)
+    if roi is not None and (len(roi) != 4 or not all(math.isfinite(v) for v in roi)
+                            or roi[0] >= roi[1] or roi[2] >= roi[3]):
+        raise ValueError("Invalid active ROI bounds")
+    flip = snapshot.get("flip_normal", False)
+    if not isinstance(flip, bool):
+        raise ValueError("flip_normal must be boolean")
+    opened = open_texture_frames_from_array(
+        mag, cell_size_m=cell, origin_m=origin, times_s=[time], time_kind=kind,
+        plane=plane, layer=int(layer), object_id=object_id, active_mask=mask,
+        periodic_axes=axes, period_vectors_uv_m=pvecs, roi_bounds_uv_m=roi,
+        orientation_sign=-1 if flip else 1,
+    )
+    requested_slice = snapshot.get("slice_coordinate_m")
+    if requested_slice is not None and not math.isclose(
+        float(requested_slice), opened.support.slice_coordinate_m, rel_tol=1e-10,
+        abs_tol=min(cell) * 1e-6,
+    ):
+        raise ValueError("Active slice_coordinate_m does not match selected grid layer")
+    if any(axes) and any(axes[i] and opened.support.period_vectors_uv_m[i] is None for i in range(2)):
+        raise ValueError("Periodic active snapshot requires physical period vectors")
+    src = _snapshot_identity(snapshot, opened.support)
+    def _iter() -> Iterator[TextureFrameV1]:
+        for f in opened:
+            yield TextureFrameV1.build(
+                sequence=int(snapshot.get("sequence", f.sequence)), magnetization=f.magnetization, support=f.support,
+                source_id=src.source_id, source_step=snapshot.get("step"),
+                source_time_s=f.source_time_s, time_kind=f.time_kind,
+                field_revision=snapshot.get("field_revision"), mesh_revision=snapshot.get("mesh_revision"),
             )
-        n_cells = mag_arr.size // 3
-        if nx > 0 and ny > 0 and nz > 0 and nx * ny * nz == n_cells:
-            mag_arr = mag_arr.reshape((1, nz, ny, nx, 3))
-        elif nx > 0 and ny > 0 and nx * ny == n_cells:
-            mag_arr = mag_arr.reshape((1, 1, ny, nx, 3))
-        else:
-            side = max(1, int(round(math.sqrt(n_cells))))
-            if side * side != n_cells:
-                raise ValueError(
-                    f"Cannot infer 2D/3D grid shape for {n_cells} cells without explicit grid nx/ny/nz"
-                )
-            mag_arr = mag_arr.reshape((1, 1, side, side, 3))
-    elif mag_arr.ndim == 2 and mag_arr.shape[1] == 3:
-        n_cells = mag_arr.shape[0]
-        if nx > 0 and ny > 0 and nz > 0 and nx * ny * nz == n_cells:
-            mag_arr = mag_arr.reshape((1, nz, ny, nx, 3))
-        elif nx > 0 and ny > 0 and nx * ny == n_cells:
-            mag_arr = mag_arr.reshape((1, 1, ny, nx, 3))
-        else:
-            raise ValueError(
-                f"Cannot reshape (N={n_cells}, 3) active_session_snapshot magnetization without matching grid"
-            )
+    return TextureFrameStream(source=src, support=opened.support, frame_count=1, _factory=_iter)
 
-    call_kwargs = dict(kwargs)
-    call_kwargs.setdefault("cell_size_m", (dx, dy, dz))
-    t_raw = snapshot.get("time_s")
-    t_kind_raw = snapshot.get("time_kind")
-    if t_raw is not None and "times_s" not in call_kwargs:
-        call_kwargs["times_s"] = [float(t_raw)]
-        call_kwargs.setdefault(
-            "time_kind",
-            str(t_kind_raw) if t_kind_raw in ("physical_s", "static", "relaxation_iteration", "assumed_1ps") else "physical_s",
+
+def _snapshot_period_vectors(snapshot: Mapping[str, Any]) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
+    raw = snapshot.get("period_vectors_uv_m") or (None, None)
+    if len(raw) != 2:
+        raise ValueError("Expected two physical period vectors")
+    vectors = tuple(None if v is None else tuple(float(x) for x in v) for v in raw)
+    axes = snapshot.get("periodic_axes") or (False, False)
+    if len(axes) != 2 or any(axes[i] and (vectors[i] is None or len(vectors[i]) != 2
+            or not all(math.isfinite(x) for x in vectors[i])
+            or math.hypot(*vectors[i]) == 0) for i in range(2)):
+        raise ValueError("Periodic FEM snapshot requires explicit finite period vectors")
+    if all(axes) and abs(float(np.linalg.det(np.asarray(vectors)))) <= 1e-30:
+        raise ValueError("Period vectors must be linearly independent")
+    return vectors  # type: ignore[return-value]
+
+
+def _open_active_fem_snapshot_frames(snapshot: Mapping[str, Any], **kwargs: Any) -> TextureFrameStream:
+    """Cut the selected object from an explicit Tet4 P1 field."""
+    from .support import build_fem_support_triangulation, cut_fem_p1_plane
+    for key in ("stage_id", "dataset"):
+        kwargs.pop(key, None)
+    if kwargs:
+        raise ValueError(f"Unexpected active FEM snapshot overrides: {sorted(kwargs)}")
+    axes = snapshot.get("periodic_axes")
+    if not isinstance(axes, (tuple, list)) or len(axes) != 2 or not all(isinstance(v, bool) for v in axes):
+        raise ValueError("Active FEM snapshot requires two boolean periodic_axes")
+    for key in ("nodes_world_m", "elements", "magnetization", "object_id", "plane", "periodic_axes"):
+        if key not in snapshot:
+            raise ValueError(f"Active FEM snapshot requires {key}")
+    if not isinstance(snapshot["object_id"], str) or not snapshot["object_id"].strip():
+        raise ValueError("Active FEM snapshot requires a non-empty object_id")
+    if snapshot["plane"] not in ("xy", "xz", "yz"):
+        raise ValueError("Active FEM snapshot requires an explicit plane")
+    if not isinstance(snapshot.get("flip_normal", False), bool):
+        raise ValueError("flip_normal must be boolean")
+    coord = snapshot.get("slice_coordinate_m")
+    if coord is not None and not math.isfinite(float(coord)):
+        raise ValueError("Active FEM slice_coordinate_m must be finite")
+    ids = snapshot.get("element_object_ids")
+    if ids is None and not snapshot.get("object_is_full_grid", False):
+        raise ValueError("Active FEM snapshot requires element_object_ids or explicit object_is_full_grid")
+    time = snapshot.get("time_s")
+    kind = snapshot.get("time_kind", "physical_s" if time is not None else "static")
+    if kind not in ("physical_s", "static", "relaxation_iteration", "assumed_1ps"):
+        raise ValueError("Invalid active FEM snapshot time_kind")
+    if kind == "physical_s" and (time is None or not math.isfinite(float(time))):
+        raise ValueError("Physical active FEM snapshot requires a finite time_s")
+    cut = cut_fem_p1_plane(
+        nodes_xyz_m=np.asarray(snapshot["nodes_world_m"], dtype=np.float64),
+        elements=np.asarray(snapshot["elements"]),
+        nodal_magnetization=np.asarray(snapshot["magnetization"], dtype=np.float64),
+        object_id=str(snapshot["object_id"]), element_object_ids=ids,
+        plane=str(snapshot["plane"]), slice_coordinate_m=snapshot.get("slice_coordinate_m"),
+        mesh_revision=snapshot.get("mesh_revision"), source_time_s=time, time_kind=kind,
+        orientation_sign=-1 if snapshot.get("flip_normal", False) else 1,
+    )
+    roi_raw = snapshot.get("roi_bounds_uv_m")
+    roi = None if roi_raw is None else tuple(float(v) for v in roi_raw)
+    if roi is not None and (len(roi) != 4 or not all(math.isfinite(v) for v in roi)
+                            or roi[0] >= roi[1] or roi[2] >= roi[3]):
+        raise ValueError("Invalid active ROI bounds")
+    if any(snapshot.get("periodic_axes") or ()) or roi is not None:
+        cut = replace(cut, support=replace(
+            cut.support, periodic_axes=tuple(snapshot["periodic_axes"]),
+            period_vectors_uv_m=_snapshot_period_vectors(snapshot), roi_bounds_uv_m=roi,
+        ))
+    if any(cut.support.periodic_axes):
+        build_fem_support_triangulation(cut.support, cut.frame.magnetization)
+    src = _snapshot_identity(snapshot, cut.support)
+    def _iter() -> Iterator[TextureFrameV1]:
+        yield TextureFrameV1.build(
+            sequence=int(snapshot.get("sequence", 0)), magnetization=cut.frame.magnetization, support=cut.support,
+            source_id=src.source_id, source_step=snapshot.get("step"),
+            source_time_s=time, time_kind=kind, field_revision=snapshot.get("field_revision"),
+            mesh_revision=snapshot.get("mesh_revision"), quality=cut.frame.quality,
+            reason_codes=cut.frame.reason_codes,
         )
-    elif t_kind_raw in ("physical_s", "static", "relaxation_iteration", "assumed_1ps"):
-        call_kwargs.setdefault("time_kind", str(t_kind_raw))
-    if snapshot.get("stage_id") is not None and call_kwargs.get("stage_id") is None:
-        call_kwargs.pop("stage_id", None)
-    else:
-        call_kwargs.pop("stage_id", None)
-    call_kwargs.pop("dataset", None)
-    return open_texture_frames_from_array(mag_arr, **call_kwargs)
+    return TextureFrameStream(source=src, support=cut.support, frame_count=1, _factory=_iter)
 
 
 def open_texture_source(
@@ -1324,6 +1501,8 @@ def open_texture_source(
     if isinstance(source, Mapping):
         if source.get("kind") == "active_session_snapshot":
             return _open_active_session_snapshot_frames(source, **kwargs)
+        if source.get("kind") == "active_fem_snapshot":
+            return _open_active_fem_snapshot_frames(source, **kwargs)
         raise ValueError(
             f"Unsupported mapping source kind {source.get('kind')!r} for frame stream; "
             "expected kind='active_session_snapshot'"
@@ -1393,6 +1572,9 @@ def import_skyrmion_v1_report(
     raw_samples = payload.get("samples")
     if not isinstance(raw_samples, list):
         raise ValueError("skyrmion.v1 'samples' must be a list")
+    time_kind = payload.get("time_kind", "physical_s")
+    if time_kind not in ("physical_s", "assumed_1ps"):
+        raise ValueError(f"Unsupported skyrmion.v1 time_kind: {time_kind!r}")
 
     src = TextureSourceV1.create_standalone(
         source_kind="skyrmion_v1",
@@ -1429,10 +1611,14 @@ def import_skyrmion_v1_report(
     prev_det_id: str | None = None
     was_active = False
 
+    previous_time: float | None = None
     for seq, row in enumerate(raw_samples):
+        if not isinstance(row, Mapping) or row.get("time_s") is None:
+            raise ValueError(f"Sample {seq} requires an explicit time_s")
         t_s = float(row["time_s"])
-        if not math.isfinite(t_s):
-            raise ValueError(f"Non-finite time_s at sample {seq}")
+        if not math.isfinite(t_s) or (previous_time is not None and t_s <= previous_time):
+            raise ValueError(f"time_s must be finite and strictly increasing at sample {seq}")
+        previous_time = t_s
         q_val = float(row["q"]) if row.get("q") is not None else None
         x_val = float(row["x_m"]) if row.get("x_m") is not None else None
         y_val = float(row["y_m"]) if row.get("y_m") is not None else None
@@ -1526,7 +1712,7 @@ def import_skyrmion_v1_report(
                 frame_id=frame_id,
                 sequence=seq,
                 time_s=t_s,
-                time_kind="physical_s",
+                time_kind=time_kind,
                 object_id=object_id,
                 scene_class="localized_textures" if has_pos else ("invalid" if status == "invalid" else "uniform"),
                 q_total=q_val,

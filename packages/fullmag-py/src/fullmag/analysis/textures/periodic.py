@@ -81,6 +81,26 @@ class PeriodicDomain2D:
             self._basis = np.eye(2, dtype=np.float64)
 
         self._inv_basis = np.linalg.inv(self._basis)
+        # A reduced basis makes the nearest-image search exact for oblique cells.
+        # Columns of the integer transform map reduced shifts to original images.
+        reduced = self._basis.copy()
+        transform = np.eye(2, dtype=np.int64)
+        if all(self.periodic_axes):
+            for _ in range(100):
+                if float(reduced[:, 1] @ reduced[:, 1]) < float(reduced[:, 0] @ reduced[:, 0]):
+                    reduced = reduced[:, [1, 0]]
+                    transform = transform[:, [1, 0]]
+                mu = int(np.rint(float(reduced[:, 0] @ reduced[:, 1]) /
+                                 float(reduced[:, 0] @ reduced[:, 0])))
+                if mu == 0:
+                    break
+                reduced[:, 1] -= mu * reduced[:, 0]
+                transform[:, 1] -= mu * transform[:, 0]
+            else:
+                raise ValueError("Periodic basis reduction did not converge")
+        self._image_basis = reduced
+        self._image_inverse = np.linalg.inv(reduced)
+        self._image_transform = transform
 
     @classmethod
     def from_support(cls, support: TextureSupportV1) -> "PeriodicDomain2D":
@@ -171,21 +191,19 @@ class PeriodicDomain2D:
             )
 
         raw_vec = np.array([raw_dx, raw_dy], dtype=np.float64)
-        frac = self._inv_basis @ raw_vec
+        frac = self._image_inverse @ raw_vec
         c0 = -int(round(float(frac[0]))) if self.periodic_axes[0] else 0
         c1 = -int(round(float(frac[1]))) if self.periodic_axes[1] else 0
-
         range0 = (c0 - 1, c0, c0 + 1) if self.periodic_axes[0] else (0,)
         range1 = (c1 - 1, c1, c1 + 1) if self.periodic_axes[1] else (0,)
-
         candidates: list[tuple[float, tuple[int, int], tuple[float, float]]] = []
         for s0 in range0:
             for s1 in range1:
-                sx, sy = self.shift_to_uv((s0, s1))
-                dx = raw_dx + sx
-                dy = raw_dy + sy
-                d = math.hypot(dx, dy)
-                candidates.append((d, (s0, s1), (dx, dy)))
+                orig = self._image_transform @ np.array([s0, s1], dtype=np.int64)
+                shift = (int(orig[0]), int(orig[1]))
+                sx, sy = self.shift_to_uv(shift)
+                dx, dy = raw_dx + sx, raw_dy + sy
+                candidates.append((math.hypot(dx, dy), shift, (dx, dy)))
 
         candidates.sort(key=lambda item: (item[0], abs(item[1][0]) + abs(item[1][1]), item[1]))
         best_d, best_shift, best_vec = candidates[0]
@@ -223,25 +241,15 @@ class PeriodicDomain2D:
 
         ref = np.array([float(reference_uv_m[0]), float(reference_uv_m[1])], dtype=np.float64)
         raw_delta = pts - ref[None, :]
-        frac = raw_delta @ self._inv_basis.T
-        c0 = -np.round(frac[:, 0]).astype(np.int64) if self.periodic_axes[0] else np.zeros(len(pts), dtype=np.int64)
-        c1 = -np.round(frac[:, 1]).astype(np.int64) if self.periodic_axes[1] else np.zeros(len(pts), dtype=np.int64)
-
-        range0 = (-1, 0, 1) if self.periodic_axes[0] else (0,)
-        range1 = (-1, 0, 1) if self.periodic_axes[1] else (0,)
-
+        frac = raw_delta @ self._image_inverse.T
+        c0 = -np.rint(frac[:, 0]).astype(np.int64) if self.periodic_axes[0] else np.zeros(len(pts), dtype=np.int64)
+        c1 = -np.rint(frac[:, 1]).astype(np.int64) if self.periodic_axes[1] else np.zeros(len(pts), dtype=np.int64)
         best_pts = pts.copy()
         best_dist2 = np.full(len(pts), np.inf, dtype=np.float64)
-        for d0 in range0:
-            for d1 in range1:
-                s0 = c0 + d0
-                s1 = c1 + d1
-                shift_uv = np.zeros_like(pts)
-                if self._v0 is not None:
-                    shift_uv += s0[:, None] * self._v0[None, :]
-                if self._v1 is not None:
-                    shift_uv += s1[:, None] * self._v1[None, :]
-                cand = pts + shift_uv
+        for d0 in ((-1, 0, 1) if self.periodic_axes[0] else (0,)):
+            for d1 in ((-1, 0, 1) if self.periodic_axes[1] else (0,)):
+                shifts = np.column_stack((c0 + d0, c1 + d1))
+                cand = pts + shifts @ self._image_basis.T
                 dist2 = np.sum((cand - ref[None, :]) ** 2, axis=1)
                 improved = dist2 < best_dist2
                 best_dist2[improved] = dist2[improved]

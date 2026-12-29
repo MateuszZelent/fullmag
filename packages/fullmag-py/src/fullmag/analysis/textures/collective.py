@@ -769,13 +769,15 @@ def analyze_collective_modes(
             dm_power = np.abs(spatial_exp @ dm_f.T) ** 2
         elif dm_sub.ndim == 3:
             dm_power = np.zeros((nk, nf), dtype=np.float64)
+            components = []
             for comp in range(dm_sub.shape[2]):
                 c_f = _time_transform_plus_iwt(
                     dm_sub[:, :, comp] - np.mean(dm_sub[:, :, comp], axis=0, keepdims=True)
                 )
-                if comp == 0:
-                    per_site_fft["delta_m"] = c_f
+                components.append(c_f)
                 dm_power += np.abs(spatial_exp @ c_f.T) ** 2
+            # Retain all components, matching the power summed above.
+            per_site_fft["delta_m"] = np.stack(components, axis=-1)
 
     recip_basis: NDArray[np.float64] | None = None
     spectrum_kind: Literal["periodic_crystal_dispersion", "finite_system_response"] = (

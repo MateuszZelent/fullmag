@@ -283,8 +283,10 @@ def track_textures(
         else deterministic_id(
             "ana",
             resolved_source.source_id,
-            resolved_support.support_id,
+            resolved_source.content_hash,
+            resolved_support.space_fingerprint(),
             cfg.config_hash(),
+            ALGORITHM_VERSION_V1,
         )
     )
     provenance: dict[str, Any] = {
@@ -327,6 +329,8 @@ def track_textures(
     mem_events: list[TextureEventV1] = list(writer.events) if writer is not None else []
     mem_gaps: list[dict[str, Any]] = list(writer.gaps) if writer is not None else []
 
+    committed_ids = {f.sequence: f.frame_id for f in mem_summaries} if skip_up_to_seq is not None else {}
+    seen_committed: set[int] = set()
     processed_new = 0
     try:
         for chunk in _chunked_iterator(_full_frames(), chunk_size):
@@ -339,6 +343,9 @@ def track_textures(
             interrupted = False
             for frm in chunk:
                 if skip_up_to_seq is not None and frm.sequence <= skip_up_to_seq:
+                    if committed_ids.get(frm.sequence) != frm.frame_id:
+                        raise ValueError(f"Source frame {frm.sequence} changed; refusing stale checkpoint")
+                    seen_committed.add(frm.sequence)
                     continue
                 if (
                     resolved_source.ownership_epoch is not None
@@ -391,6 +398,8 @@ def track_textures(
                     )
                 raise RuntimeError(f"Texture tracking interrupted after {processed_new} frames")
 
+        if skip_up_to_seq is not None and seen_committed != set(committed_ids):
+            raise ValueError("Source no longer contains all committed checkpoint frames")
         if writer is not None:
             return writer.finalize(tracker_state=curr_state)
     except Exception:
@@ -451,16 +460,15 @@ def _normalize_inline_skyrmion_mapping(payload: Mapping[str, Any]) -> dict[str, 
     for idx, item in enumerate(raw_samples):
         if not isinstance(item, Mapping):
             raise ValueError(f"Inline trajectory sample {idx} must be a mapping")
-        t_val = item.get("time_s", item.get("t_s", idx * 1.0e-10))
+        t_val = item.get("time_s", item.get("t_s"))
+        if t_val is None:
+            raise ValueError(f"Inline trajectory sample {idx} requires an explicit time_s")
         x_val = item.get("x_m", item.get("center_x_m"))
         y_val = item.get("y_m", item.get("center_y_m"))
-        q_val = item.get("q", item.get("topological_charge", -1.0))
-        status_raw = str(item.get("status", "ok"))
-        status = (
-            status_raw
-            if status_raw in ("ok", "topology_lost", "under_resolved", "invalid")
-            else "ok"
-        )
+        q_val = item.get("q", item.get("topological_charge"))
+        status = item.get("status", "ok" if x_val is not None and y_val is not None else "invalid")
+        if status not in ("ok", "topology_lost", "under_resolved", "invalid"):
+            raise ValueError(f"Unknown inline trajectory status at sample {idx}: {status!r}")
         norm_samples.append(
             {
                 "time_s": float(t_val),
@@ -474,12 +482,15 @@ def _normalize_inline_skyrmion_mapping(payload: Mapping[str, Any]) -> dict[str, 
             }
         )
     raw_layer = payload.get("layer", 0)
-    layer = int(raw_layer) if (isinstance(raw_layer, int) and not isinstance(raw_layer, bool) and raw_layer >= 0) else 0
+    if isinstance(raw_layer, bool) or not isinstance(raw_layer, int) or raw_layer < 0:
+        raise ValueError("Inline trajectory layer must be a non-negative integer")
+    layer = raw_layer
     src_name = str(payload.get("source") or "inline_trajectory")
     return {
         "schema": SKYRMION_SCHEMA_V1,
         "source": src_name,
         "layer": layer,
+        "time_kind": payload.get("time_kind", "physical_s"),
         "samples": norm_samples,
     }
 
@@ -500,7 +511,7 @@ def open_textures(
         open_kwargs["dataset"] = dataset_id
 
     if isinstance(source, Mapping):
-        if source.get("kind") == "active_session_snapshot":
+        if source.get("kind") in ("active_session_snapshot", "active_fem_snapshot"):
             snap_stream = open_texture_source(source, **open_kwargs)
             return track_textures(snap_stream, config=config)
         schema_tag = source.get("schema") or source.get("schema_version")
