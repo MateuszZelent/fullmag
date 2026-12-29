@@ -18,6 +18,7 @@ CASES = {
     "w0": ("W0", False), "w1": ("W1", False), "w1_trap": ("W1", True),
     "w2": ("W2", False), "w3": ("W3", True), "w4": ("W4", False), "w5": ("W5", False),
 }
+EXTRA_CASES = {"w1_reverse": ("W1", False)}
 
 
 def replace_once(text: str, old: str, new: str) -> str:
@@ -29,7 +30,7 @@ def replace_once(text: str, old: str, new: str) -> str:
 def render(template: str, label: str, output_root: Path, device: str = "cpu") -> str:
     if device not in ("cpu", "gpu"):
         raise ValueError("Device must be cpu or gpu")
-    case, trap = CASES[label]
+    case, trap = (CASES | EXTRA_CASES)[label]
     start = template.index("VALID_CASES =")
     end = template.index("study = fm.study(")
     settings = f"""CASE = {case!r}
@@ -37,7 +38,7 @@ LABEL = {label!r}
 HAS_SKYRMION = CASE in ("W2", "W3", "W4", "W5")
 HAS_WAVE = CASE in ("W1", "W3", "W4", "W5")
 HAS_PINNING_TRAP = {trap!r}
-SOURCE_SIGN = {1.0 if case == "W5" else -1.0}
+SOURCE_SIGN = {1.0 if label in ("w5", "w1_reverse") else -1.0}
 DRIVE_FREQ_HZ = 18.0e9
 DRIVE_AMP_T = 1.5e-3
 PROPAGATE_UNTIL_S = 0.4e-9
@@ -67,7 +68,7 @@ CELL_M = (4.0e-9, 4.0e-9, 2.0e-9)
     text = (chr(34) * 3 + f"Small FDM waveguide smoke control {label}. "
             + "Relaxation and scattering are not qualified by this short run."
             + chr(34) * 3 + text[doc_end:])
-    if case == "W5":
+    if label in ("w5", "w1_reverse"):
         text = replace_once(text,
                             '"upstream_probes_s_m": [-150.0e-9, -120.0e-9, -90.0e-9]',
                             '"upstream_probes_s_m": [90.0e-9, 120.0e-9, 150.0e-9]')
@@ -162,7 +163,7 @@ def source_for(root: Path, label: str, resolve: bool, activation_dir: Path | Non
 
 
 def requests(root: Path, resolve: bool, *, local_root: Path | None = None,
-             activation_dir: Path | None = None) -> dict:
+             activation_dir: Path | None = None, incident_controls: bool = False) -> dict:
     # s is measured from the left edge, x = s - 400 nm.
     probes = {"left_s_m": [250e-9, 280e-9, 310e-9], "right_s_m": [490e-9, 520e-9, 550e-9],
               "transverse_samples": 40, "equilibrium_frame_index": 0, "reference_equilibrium_frame_index": 0,
@@ -183,9 +184,9 @@ def requests(root: Path, resolve: bool, *, local_root: Path | None = None,
                 "parameters": {"waveguide": guide,
                                "protocol": {"source_case": source_case, "reference_case": reference_case,
                                             "reference_has_matching_pinning_trap": trap},
-                               "waveguide_probes": probes}}
+                               "waveguide_probes": dict(probes)}}
 
-    return {
+    result = {
         "notes": [
             "Submit each request separately to POST /v2/analysis/textures/jobs.",
             "W1_trap has the same trap as W3. W1 and W0 have no trap.",
@@ -200,6 +201,14 @@ def requests(root: Path, resolve: bool, *, local_root: Path | None = None,
             "w4_vs_w2": pair("w4", "w2", "W4", "W2", False),
         },
     }
+    if incident_controls:
+        for key, direction, incident_label in (("w4_vs_w2", 1, "w1"), ("w5_vs_w2", -1, "w1_reverse")):
+            params = result["requests"][key]["parameters"]
+            params["protocol"]["incident_drive_direction"] = direction
+            params["incident_sources"] = {"W1": selected_source(incident_label), "W0": selected_source("w0")}
+            params["waveguide_probes"]["incident_equilibrium_frame_index"] = 0
+            params["waveguide_probes"]["incident_baseline_equilibrium_frame_index"] = 0
+    return result
 
 
 def main() -> None:
@@ -208,12 +217,18 @@ def main() -> None:
     parser.add_argument("--results-dir", required=True, type=Path, help="Absolute result root visible to the solver and API")
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu",
                         help="Explicit solver device in the generated scripts")
+    parser.add_argument("--only", choices=tuple(EXTRA_CASES), help="Generate only an additional standalone model")
+    parser.add_argument("--with-incident-controls", action="store_true", help="Resolve W1/W0 controls, including reversed W1")
     parser.add_argument("--resolve-results", action="store_true", help="Write requests using existing stores without generating scripts")
     parser.add_argument("--local-results-dir", type=Path,
                         help="Host directory corresponding to --results-dir when resolving actual results")
     parser.add_argument("--activation-dir", type=Path,
                         help="Terminal DEV activation JSON files named <label>.json")
     args = parser.parse_args()
+    if args.only and (args.resolve_results or args.with_incident_controls):
+        parser.error("--only cannot be combined with request resolution")
+    if args.with_incident_controls and not args.resolve_results:
+        parser.error("--with-incident-controls requires --resolve-results")
     if (args.local_results_dir or args.activation_dir) and not args.resolve_results:
         parser.error("--local-results-dir and --activation-dir require --resolve-results")
     output_dir = args.output_dir.expanduser().absolute()
@@ -225,10 +240,11 @@ def main() -> None:
     if not args.resolve_results:
         template = TEMPLATE.read_text(encoding="utf-8")
         files.update({output_dir / f"{label}.py": render(template, label, results_dir, args.device)
-                      for label in CASES})
-    request_file = output_dir / ("analysis-requests.resolved.json" if args.resolve_results else "analysis-requests.json")
-    files[request_file] = json.dumps(requests(results_dir, args.resolve_results, local_root=args.local_results_dir,
-                                           activation_dir=args.activation_dir), indent=2, allow_nan=False) + "\n"
+                      for label in ((args.only,) if args.only else CASES)})
+    if not args.only:
+        request_file = output_dir / ("analysis-requests.resolved.json" if args.resolve_results else "analysis-requests.json")
+        files[request_file] = json.dumps(requests(results_dir, args.resolve_results, local_root=args.local_results_dir,
+            activation_dir=args.activation_dir, incident_controls=args.with_incident_controls), indent=2, allow_nan=False) + "\n"
     if any(path.exists() for path in files):
         parser.error("An output file already exists. Choose a new output directory.")
     for path, content in files.items():

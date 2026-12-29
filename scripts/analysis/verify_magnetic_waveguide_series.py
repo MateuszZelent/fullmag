@@ -118,7 +118,10 @@ def validate_requests(document: dict, server_root: Path, local_root: Path) -> tu
                  protocol.get("reference_has_matching_pinning_trap")) != (sc, rc, trap)):
             raise ValueError(f"{key}: unexpected operation, object, device or protocol")
         params = req["parameters"]
-        geometry = (req.get("support"), params.get("waveguide"), params.get("waveguide_probes"))
+        probes = params.get("waveguide_probes") or {}
+        common_probes = {k: v for k, v in probes.items() if k not in (
+            "incident_equilibrium_frame_index", "incident_baseline_equilibrium_frame_index")}
+        geometry = (req.get("support"), params.get("waveguide"), common_probes)
         if common_geometry is None:
             common_geometry = geometry
         if geometry != common_geometry or not all(geometry):
@@ -145,6 +148,31 @@ def validate_requests(document: dict, server_root: Path, local_root: Path) -> tu
             if label in sources and sources[label] != entry:
                 raise ValueError(f"{label}: inconsistent source selection")
             sources[label] = entry
+        incident = params.get("incident_sources")
+        if incident is not None:
+            if key not in ("w4_vs_w2", "w5_vs_w2") or set(incident) != {"W1", "W0"}:
+                raise ValueError(f"{key}: invalid incident controls")
+            direction = 1 if key == "w4_vs_w2" else -1
+            if protocol.get("incident_drive_direction") != direction:
+                raise ValueError(f"{key}: incident direction differs")
+            for case, label in (("W1", "w1" if direction == 1 else "w1_reverse"), ("W0", "w0")):
+                spec = incident[case]
+                path = Path(spec.get("path", ""))
+                if spec.get("kind") != "artifact_path" or not path.is_absolute() or ".." in path.parts:
+                    raise ValueError(f"{key}: invalid {case} source")
+                relative = path.relative_to(server_root)
+                if not relative.parts or relative.parts[0] != label + ".zarr" or spec.get("stage_id") != "propagate":
+                    raise ValueError(f"{key}: {case} does not select {label}")
+                local = (local_root / relative).resolve(strict=True)
+                if not local.is_relative_to(local_root):
+                    raise ValueError(f"{key}: incident source escapes local result root")
+                entry = {"api": spec, "local": local}
+                if label in sources and sources[label] != entry:
+                    raise ValueError(f"{label}: inconsistent source selection")
+                sources[label] = entry
+    controls = [requests[k]["parameters"].get("incident_sources") for k in ("w4_vs_w2", "w5_vs_w2")]
+    if any(c is not None for c in controls) and not all(c is not None for c in controls):
+        raise ValueError("Both directions require incident controls")
     if len({s["local"] for s in sources.values()}) != len(sources):
         raise ValueError("Each control must use a distinct saved field series")
     return requests, sources
@@ -306,6 +334,8 @@ def measured_protocol(sections: dict, summaries: dict, floor: float) -> dict:
 
     incident = {side: difference({"w1": 1, "w0": -1}, side) for side in ("left", "right")}
     reverse = {side: difference({"w5": 1, "w2": -1}, side) for side in ("left", "right")}
+    reverse_incident = ({side: difference({"w1_reverse": 1, "w0": -1}, side)
+                         for side in ("left", "right")} if "w1_reverse" in sections else None)
     back = {side: difference({"w4": 1, "w2": -1, "w1": -1, "w0": 1}, side)
             for side in ("left", "right")}
     pinned = {side: difference({"w3": 1, "w1_trap": -1}, side) for side in ("left", "right")}
@@ -328,6 +358,8 @@ def measured_protocol(sections: dict, summaries: dict, floor: float) -> dict:
         "branch_signal_units": "sqrt(m)", "signal_floor_sqrt_m": floor,
         "incident_w1_minus_w0": direction_measurement(t, left, incident["left"], floor=floor),
         "reverse_w5_minus_w2": direction_measurement(t, right, reverse["right"], reverse=True, floor=floor),
+        "reverse_incident_w1_minus_w0": (direction_measurement(t, right, reverse_incident["right"],
+            reverse=True, floor=floor) if reverse_incident is not None else None),
         "pinned_w3_minus_w1_trap_rms": {s: [rms(v[:, i]) for i in range(v.shape[1])]
                                          for s, v in pinned.items()},
         "wave_response_factorial_w4_w2_w1_w0_rms": {
@@ -341,7 +373,7 @@ def measured_protocol(sections: dict, summaries: dict, floor: float) -> dict:
         "limitations": [
             "The factorial field difference can contain intrinsic texture dynamics and nonlinear drive response.",
             "W3 versus W1_trap includes the static texture and relaxation after each frame-zero subtraction.",
-            "W5 lacks a reversed empty-guide control, so reverse reciprocity is unverified.",
+            "Reverse reciprocity requires a reversed empty-guide control and independent flux calibration.",
             "Probe correlations can alias by a cycle. The lag search is restricted to half a drive period.",
             "Nonzero displacement or field residual alone does not establish a causal force or convergence.",
         ],
@@ -383,7 +415,7 @@ def main():
     summaries = {}
     # Three references never appear as primary sources. A single-frame detect
     # job exposes their API-side content hashes without tracking entire series.
-    for name in ("w0", "w1_trap", "w2"):
+    for name in ("w0", "w1_trap", "w2", *(("w1_reverse",) if "w1_reverse" in sources else ())):
         request = {"operation": "detect", "source": sources[name]["api"], "object_id": "waveguide",
                    "analysis_device": "cpu", "support": {"plane": "xy", "slice_mode": "midplane"}}
         try:
@@ -415,7 +447,10 @@ def main():
             sections = {}
             for key, request in requests.items():
                 src, ref = PAIRS[key][:2]
-                for name in (src, ref):
+                names = [src, ref]
+                if key == "w5_vs_w2" and "w1_reverse" in sources:
+                    names.append("w1_reverse")
+                for name in names:
                     if name not in sections:
                         sections[name] = sections_for(sources[name], request)
             evidence["measurements"] = measured_protocol(sections, summaries, args.signal_floor)

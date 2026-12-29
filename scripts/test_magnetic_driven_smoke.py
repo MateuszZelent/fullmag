@@ -70,6 +70,38 @@ print(json.dumps({"runtime": ir["problem_meta"]["runtime_metadata"]["runtime_sel
         with self.assertRaises(ValueError):
             prepare.render("control", Path("relative"))
 
+    def test_field_series_accepts_explicit_unmasked_box_only(self):
+        class Field:
+            shape = (8, 3072)
+            def __init__(self):
+                self.attrs = {"quantity": "m", "unit": "dimensionless", "storage_layout": "soa_component_major",
+                    "component_count": 3, "component_order": "xyz", "dimension_order": ["sample", "value"],
+                    "scope": "full", "time_s": list(np.arange(8) * 2e-12),
+                    "provenance": {"layout": {"backend": "fdm", "grid_cells": [32, 32, 1],
+                        "magnetic_object_id": "film", "object_ids": ["film"], "grid_fingerprint": "test",
+                        "active_mask_lsb0": None}}}
+            def __getitem__(self, key):
+                return np.zeros(self.shape)
+        field = Field()
+        times, values, _ = measure.field_series(field, "m", "dimensionless")
+        self.assertEqual(values.shape, (8, 1024, 3))
+        layout = field.attrs["provenance"]["layout"]
+        del layout["active_mask_lsb0"]
+        with self.assertRaisesRegex(ValueError, "missing active-cell mask"):
+            measure.field_series(field, "m", "dimensionless")
+        def mask(byte):
+            raw = bytes([byte]) * 128
+            return {"encoding": "lsb0_hex_v1", "bytes_hex": raw.hex(), "cell_count": 1024,
+                    "sha256": hashlib.sha256(raw).hexdigest()}
+        layout["active_mask_lsb0"] = mask(0)
+        with self.assertRaisesRegex(ValueError, "incomplete magnetic support"):
+            measure.field_series(field, "m", "dimensionless")
+        layout["active_mask_lsb0"] = mask(255)
+        measure.field_series(field, "m", "dimensionless")
+        layout["active_mask_lsb0"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            measure.field_series(field, "m", "dimensionless")
+
     def test_measured_tensor_recovers_known_complex_response(self):
         cases, chi = synthetic_cases()
         result = measure.measure_series(cases, max_initial_error=1, max_tail_fraction=1)

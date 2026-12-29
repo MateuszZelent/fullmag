@@ -84,6 +84,37 @@ class MagneticLaneSmokePreparationTests(unittest.TestCase):
                 self.assertEqual(entry["slice_coordinate_m"], z)
                 self.assertEqual(entry["slice_bounds_uv_m"], [-film[0]/2, film[0]/2, -film[1]/2, film[1]/2])
 
+    def test_held_variants_preserve_each_lane_and_wait_for_solve(self):
+        root = Path("/tmp/magnetic-lane-test-results")
+        for lane in MODULE.LANES:
+            with self.subTest(lane=lane):
+                normal = MODULE.render(lane, root)
+                held = MODULE.render(lane, root, held=True)
+                self.assertNotIn(".wait_for_solve(True)", normal)
+                expected = 80 if MODULE.LANES[lane][0] == "fem" else 400
+                expected_source = normal.replace("STEPS = 8\nSAMPLE_STEPS = 2",
+                                                 f"STEPS = {expected}\nSAMPLE_STEPS = {expected // 4}")
+                self.assertTrue(held.startswith(expected_source))
+                self.assertTrue(held.endswith("study.interactive(True)\nstudy.wait_for_solve(True)\n"))
+                tree = ast.parse(held)
+                values = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body
+                          if isinstance(n, ast.Assign) and len(n.targets) == 1
+                          and isinstance(n.targets[0], ast.Name)
+                          and n.targets[0].id in ("STEPS", "SAMPLE_STEPS")}
+                self.assertEqual(values, {"STEPS": expected, "SAMPLE_STEPS": expected // 4})
+                lane_info = MODULE.manifest(root, held=True)["lanes"][lane]
+                self.assertEqual(lane_info["steps"], expected)
+                self.assertEqual(lane_info["sample_steps"], expected // 4)
+                self.assertEqual(lane_info["sample_period_s"], expected // 4 * MODULE.DT_S)
+        with tempfile.TemporaryDirectory(prefix="magnetic-lane-held-", dir="/tmp") as tmp:
+            root = Path(tmp)
+            subprocess.run([sys.executable, "-B", str(SCRIPT), "--held", "--output-dir", str(root / "scripts"),
+                            "--results-dir", str(root / "results")], check=True, capture_output=True)
+            data = json.loads((root / "scripts/magnetic-lanes.json").read_text())
+            self.assertTrue(data["held_for_solve"])
+            for lane in MODULE.LANES:
+                self.assertIn(".wait_for_solve(True)", (root / f"scripts/{lane}.py").read_text())
+
     def test_cli_writes_only_in_temporary_directory_and_refuses_overwrite(self):
         with tempfile.TemporaryDirectory(prefix="magnetic-lane-smoke-", dir="/tmp") as tmp:
             root = Path(tmp)

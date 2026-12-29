@@ -20,8 +20,10 @@ FEM_DOMAIN_SIZE_M = (120e-9, 120e-9, 18e-9)
 SLICE_Z_M = -1.5e-9
 
 
-def render(lane: str, results_dir: Path) -> str:
+def render(lane: str, results_dir: Path, *, held: bool = False) -> str:
     engine, device = LANES[lane]
+    steps = (80 if engine == "fem" else 400) if held else STEPS
+    sample_steps = steps // 4 if held else SAMPLE_STEPS
     mesh = (
         "film.mesh.thin_film(maximum_element_size=4e-9, layers=2, "
         'topology="tetrahedral", order=1)\n'
@@ -40,8 +42,8 @@ import fullmag as fm
 from fullmag.model.texture_monitor import TextureMonitorConfig, TextureSupportSpec
 
 DT_S = {DT_S!r}
-STEPS = {STEPS}
-SAMPLE_STEPS = {SAMPLE_STEPS}
+STEPS = {steps}
+SAMPLE_STEPS = {sample_steps}
 FILM_SIZE_M = {FILM_SIZE_M!r}
 DOMAIN_SIZE_M = {repr(FEM_DOMAIN_SIZE_M) if engine == "fem" else "FILM_SIZE_M"}
 SLICE_Z_M = {SLICE_Z_M!r}
@@ -99,12 +101,14 @@ study.stages.add_run(STEPS * DT_S, stage_id="dynamics").autosave(
     )
 )
 '''
+    if held:
+        source += "\n# Hold the solve until live subscriptions are ready.\nstudy.interactive(True)\nstudy.wait_for_solve(True)\n"
     ast.parse(source, filename=f"{lane}.py")
     return source
 
 
-def manifest(results_dir: Path) -> dict:
-    return {
+def manifest(results_dir: Path, *, held: bool = False) -> dict:
+    result = {
         "notes": [
             "Run each generated script through the managed Fullmag solver.",
             "The FEM domain is 120 x 120 x 18 nm around a 90 x 90 x 6 nm film, centered at the origin.",
@@ -130,19 +134,31 @@ def manifest(results_dir: Path) -> dict:
             for lane, (engine, device) in LANES.items()
         },
     }
+    if held:
+        result.pop("steps")
+        result.pop("sample_period_s")
+        result["held_for_solve"] = True
+        for lane, (engine, _) in LANES.items():
+            steps = 80 if engine == "fem" else 400
+            stride = steps // 4
+            result["lanes"][lane].update(steps=steps, sample_steps=stride,
+                                         sample_period_s=stride * DT_S, duration_s=steps * DT_S)
+    return result
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True, type=Path, help="Directory for generated scripts and manifest")
     parser.add_argument("--results-dir", required=True, type=Path, help="Result directory visible to the solver and API")
+    parser.add_argument("--held", action="store_true", help="Hold Solve until live subscriptions are ready")
     args = parser.parse_args()
     output_dir = args.output_dir.expanduser().absolute()
     results_dir = args.results_dir.expanduser().absolute()
     if ".." in output_dir.parts or ".." in results_dir.parts:
         parser.error("Paths must not contain '..'")
-    files = {output_dir / f"{lane}.py": render(lane, results_dir) for lane in LANES}
-    files[output_dir / "magnetic-lanes.json"] = json.dumps(manifest(results_dir), indent=2, allow_nan=False) + "\n"
+    files = {output_dir / f"{lane}.py": render(lane, results_dir, held=args.held) for lane in LANES}
+    metadata = manifest(results_dir, held=args.held)
+    files[output_dir / "magnetic-lanes.json"] = json.dumps(metadata, indent=2, allow_nan=False) + "\n"
     if any(path.exists() for path in files) or any((results_dir / (lane + ".zarr")).exists() for lane in LANES):
         parser.error("An output file or result directory already exists. Choose new directories.")
     output_dir.mkdir(parents=True, exist_ok=True)

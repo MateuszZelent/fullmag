@@ -208,5 +208,21 @@ class WaveguideQualificationTests(unittest.TestCase):
             verify.run_job(api, {"session_id": "other"}, {}, 5)
 
 
+
+class ReverseIncidentValidationTests(unittest.TestCase):
+    def test_rejects_forward_source_for_reverse_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local, server = Path(tmp), Path("/opt/fullmag/script-output/results")
+            for label in (*prepare.CASES, *prepare.EXTRA_CASES):
+                (local / (label + ".zarr/main.zarr/stages")).mkdir(parents=True)
+            doc = prepare.requests(server, True, local_root=local, incident_controls=True)
+            _, sources = verify.validate_requests(doc, server, local)
+            self.assertIn("w1_reverse", sources)
+            doc["requests"]["w5_vs_w2"]["parameters"]["incident_sources"]["W1"]["path"] = str(
+                server / "w1.zarr/main.zarr")
+            with self.assertRaisesRegex(ValueError, "does not select w1_reverse"):
+                verify.validate_requests(doc, server, local)
+
+
 if __name__ == "__main__":
     unittest.main()

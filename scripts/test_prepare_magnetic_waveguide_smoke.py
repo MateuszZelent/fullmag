@@ -66,5 +66,35 @@ class WaveguideSmokePreparationTests(unittest.TestCase):
             self.assertEqual(MODULE.source_for(root, "w3", True)["stage_id"], "propagate")
 
 
+
+class ReverseIncidentControlTests(unittest.TestCase):
+    def test_reverse_model_only_and_resolved_controls(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "models"
+            results = root / "results"
+            with patch("sys.argv", ["prepare", "--output-dir", str(out), "--results-dir", str(results),
+                                    "--only", "w1_reverse"]):
+                MODULE.main()
+            self.assertEqual([p.name for p in out.iterdir()], ["w1_reverse.py"])
+            source = (out / "w1_reverse.py").read_text()
+            self.assertIn("CASE = 'W1'", source)
+            self.assertIn("SOURCE_SIGN = 1.0", source)
+            self.assertIn(str(results / "w1_reverse.zarr"), source)
+            self.assertNotEqual(source, MODULE.render(MODULE.TEMPLATE.read_text(), "w1", results))
+            for label in (*MODULE.CASES, *MODULE.EXTRA_CASES):
+                (results / (label + ".zarr/main.zarr/stages")).mkdir(parents=True)
+            server = Path("/opt/fullmag/script-output/results")
+            req = MODULE.requests(server, True, local_root=results, incident_controls=True)["requests"]
+            self.assertEqual(req["w4_vs_w2"]["parameters"]["incident_sources"]["W1"]["path"],
+                             str(server / "w1.zarr/main.zarr"))
+            self.assertEqual(req["w5_vs_w2"]["parameters"]["incident_sources"]["W1"]["path"],
+                             str(server / "w1_reverse.zarr/main.zarr"))
+            self.assertEqual(req["w5_vs_w2"]["parameters"]["protocol"]["incident_drive_direction"], -1)
+            self.assertNotIn("incident_equilibrium_frame_index", req["w1_vs_w0"]["parameters"]["waveguide_probes"])
+            self.assertNotIn("incident_equilibrium_frame_index", req["w3_vs_w1_trap"]["parameters"]["waveguide_probes"])
+
+
 if __name__ == "__main__":
     unittest.main()

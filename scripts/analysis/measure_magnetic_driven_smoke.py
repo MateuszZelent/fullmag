@@ -17,6 +17,7 @@ import numpy as np
 from prepare_magnetic_driven_smoke import CASES, MS_A_PER_M, render
 from prepare_magnetic_waveguide_smoke import read_activation
 from verify_magnetic_texture_modes import store_sha256
+from fullmag.analysis.textures.sources import _unpack_fdm_mask
 
 BAND_HZ = (3e9, 20e9)
 
@@ -80,12 +81,15 @@ def field_series(group, quantity, unit, expected_layout=None):
             or layout.get("magnetic_object_id") != "film" or layout.get("object_ids") != ["film"]
             or not layout.get("grid_fingerprint")):
         raise ValueError(f"{quantity}: field does not identify the expected FDM film")
-    mask = (layout.get("active_mask_lsb0") or {}).get("bytes_hex")
-    if not isinstance(mask, str):
+    if "active_mask_lsb0" not in layout:
         raise ValueError(f"{quantity}: missing active-cell mask")
-    bits = np.unpackbits(np.frombuffer(bytes.fromhex(mask), dtype=np.uint8), bitorder="little")
-    if len(bits) < 1024 or not np.all(bits[:1024]):
-        raise ValueError(f"{quantity}: incomplete magnetic support")
+    packed = layout["active_mask_lsb0"]
+    # A null mask explicitly denotes an unmasked, fully magnetic FDM box.
+    # An absent mask has no such meaning and must not be inferred.
+    if packed is not None:
+        bits = _unpack_fdm_mask(packed, 1024)
+        if not np.all(bits):
+            raise ValueError(f"{quantity}: incomplete magnetic support")
     if expected_layout is not None and layout != expected_layout:
         raise ValueError(f"{quantity}: field geometry differs")
     if len(group.shape) != 2 or group.shape[1] != 3 * 1024 or not 8 <= group.shape[0] <= 4096:
