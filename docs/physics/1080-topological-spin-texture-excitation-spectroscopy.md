@@ -234,6 +234,32 @@ falowy modulo wektor sieci odwrotnej z jawną tolerancją w radianach na metr.
 \left|\mathbf{k}_p-\mathbf{k}_1-\mathbf{k}_2-\mathbf{G}\right|\leq \delta_k.
 ```
 
+Dla zadeklarowanego obszaru okresowego sprawdzamy fazę translacji na parach
+punktów o znanych położeniach. Pary muszą odpowiadać całkowitym okresom
+sieci i generować pełną sieć translacji, co wyklucza aliasy superkomórki.
+Sprawdzamy osobno zespolony profil
+modu i zmierzone współczynniki Fouriera pola. Konwencja czasowa współczynników
+jest dodatnia, a faza przestrzenna ma znak dodatni. Błąd jest maksimum
+względnego niedopasowania po parach. Dla pola sumowanie po segmentach
+poprzedza wyznaczenie błędu. Pary o zerowej amplitudzie nie potwierdzają fazy.
+
+```{math}
+:label: eq-1080-bloch-pair-error
+\epsilon_{\mathrm B} = \max_{(i,j)} \frac{\left\|\|\mathbf{u}_j -
+\mathrm{e}^{\mathrm{i}\mathbf{k}_{\mathrm B}\cdot\mathbf{R}_{ij}}\mathbf{u}_i\right\|\|}
+{\sqrt{(\|\|\mathbf{u}_i\|\|^2+\|\|\mathbf{u}_j\|\|^2)/2}}.
+```
+
+Wektory translacji są różnicami współrzędnych wskazanych punktów w metrach.
+`positions_m`, `translation_pairs` oraz `bloch_relative_tolerance` przekazuje
+się łącznie w `mode_evidence`. Tolerancja jest bezwymiarowa, dodatnia i nie
+większa niż 0,1. To kryterium zgodności numerycznej, bez interpretacji jako
+niepewność pomiarowa. `periodic_symmetry_verified` wymaga jawnego potwierdzenia
+okresowości badanego obszaru. Dla defektu lub niepełnego pokrycia nie wolno
+zakładać symetrii całej próbki. Bez tych danych wynik pozostaje kandydatem.
+`window` i `rng_seed` wybierają okno Welcha i ziarno kontroli surogatowej
+także w workerze.
+
 Wektory Blocha pochodzą z identyfikowanego rozwiązania modalnego. Zgodność
 wektorów i kształtów nie wyznacza elementu macierzowego oddziaływania.
 Brak danych o napędzie pozostawia pik kandydatem fazowym. Dane napędu
@@ -353,6 +379,11 @@ wymaga zerowego zarejestrowanego sygnału i identyfikatora źródła.
 | $\mathbf{k}_2$ | Wektor falowy modu 2 | $\mathrm{rad\,m^{-1}}$ |
 | $\mathbf{G}$ | Wektor sieci odwrotnej | $\mathrm{rad\,m^{-1}}$ |
 | $\delta_k$ | Tolerancja wektora falowego | $\mathrm{rad\,m^{-1}}$ |
+| $\epsilon_{\mathrm B}$ | Maksymalny względny błąd fazy translacji | $1$ |
+| $\mathbf{u}_i$ | Zespolony wektor w pierwszym punkcie pary | $1$ |
+| $\mathbf{u}_j$ | Zespolony wektor w drugim punkcie pary | $1$ |
+| $\mathbf{k}_{\mathrm B}$ | Wektor falowy Blocha | $\mathrm{rad\,m^{-1}}$ |
+| $\mathbf{R}_{ij}$ | Translacja między punktami pary | $\mathrm{m}$ |
 
 ---
 
@@ -591,6 +622,9 @@ Istniejące prymitywy w repozytorium służą jako bezpośrednia baza:
 | `packages/fullmag-py/src/fullmag/analysis/topological_modes.py` | `classify_topological_modes` | Klasyfikator harmonicznych cylindrycznych $(n_r, m, n_z)$, czystości $\Pi_m$ i dubletów | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/textures_driven.py` | `compute_circular_dichroism_spectrum` | Dekompozycja helikalna $\chi_\pm''(\omega)$ i magnetyczny dychroizm kołowy $\mathcal{D}_{\mathrm{CD}}(\omega)$ | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/thiele.py` | `fit_thiele_trajectory` | Odwrotne dopasowanie równania Thielego z bramką identyfikowalności skali siły | Zaimplementowane |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py` | `_three_magnon_spatial_evidence` | Kontrola geometrii i fazy zmierzonego pola | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py` | `_primitive_translation_coverage` | Kontrola generowania pełnej sieci translacji | Postprocessing |
+| `packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py` | `_bloch_pair_error` | Kontrola faz translacji profilu i pola | Postprocessing |
 | `packages/fullmag-py/src/fullmag/analysis/nonlinear_spectroscopy.py` | `compute_three_magnon_bicoherence` | Estymator bikoherencji trójmagnonowej 3MS $b^2(f_1, f_2)$ ze strażnikiem wspólnego napędu | Zaimplementowane |
 | `packages/fullmag-py/src/fullmag/analysis/pptx_report.py` | `export_topological_excitation_pptx` | Bez-zależnościowy generator prezentacji ECMA-376 OOXML `.pptx` 16:9 | Zaimplementowane |
 | `crates/fullmag-api/src/router_v2/handlers/analysis/magnetic_textures.rs` | `submit_texture_analysis_job` | Endpoint OpenAPI v2 asynchronicznych zadań analizy tekstur (`202 Accepted`) | Zaimplementowane |

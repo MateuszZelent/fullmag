@@ -322,3 +322,78 @@ def test_waveguide_uses_selected_segment_and_measured_contour(monkeypatch) -> No
     assert len(summary["contour_edge_clearance_m"]) == 25
     assert summary["contour_edge_clearance_m"][0] == pytest.approx(33e-9)
     json.dumps(output, allow_nan=False)
+
+
+def _periodic_triad():
+    n, dt, length = 2048, 1e-12, 100e-9
+    times = np.arange(n) * dt
+    x = np.array([0., length, .25 * length, 1.25 * length])
+    frequencies = np.array([8., 13., 21.]) / (256 * dt)
+    ks = np.array([.2, .3, .5]) * np.pi / length
+    fields = np.zeros((n, len(x), 3))
+    modes = []
+    for frequency, k in zip(frequencies, ks):
+        shape = np.zeros((len(x), 3), dtype=complex)
+        shape[:, 0] = np.exp(1j * k * x)
+        fields += np.real(np.exp(2j * np.pi * frequency * times)[:, None, None] * shape[None, :, :])
+        modes.append({"frequency_hz": float(frequency), "k_rad_m": [float(k)],
+                      "real": shape.real.tolist(), "imag": shape.imag.tolist()})
+    readout = np.zeros((len(x), 3))
+    readout[0, 0] = 1.
+    evidence = {"source_id": "measured-field", "mesh_id": "periodic-support",
+                "symmetry": "periodic", "spatial_signal": fields.tolist(),
+                "readout_weights": readout.tolist(), "modes": modes,
+                "reciprocal_basis_rad_m": [[2 * np.pi / length]], "k_tolerance_rad_m": 1.,
+                "positions_m": x[:, None].tolist(), "translation_pairs": [[0, 1], [2, 3]],
+                "bloch_relative_tolerance": .01, "periodic_symmetry_verified": True}
+    return times, fields[:, 0, 0], evidence
+
+
+def test_periodic_3ms_requires_measured_bloch_phase_and_declared_support() -> None:
+    from copy import deepcopy
+    t, signal, evidence = _periodic_triad()
+    cfg = BicoherenceConfig(segment_samples=256, min_segments=4, surrogate_trials=2, window="rectangular")
+    def analyze(e):
+        return compute_three_magnon_bicoherence(t, signal, config=cfg, mode_evidence=e,
+            drive_signal=np.zeros_like(t), drive_evidence={"kind": "verified_off", "source_id": "drive-log"})
+    assert any(c.confirmed_3ms for c in analyze(evidence).detected_channels)
+    no_geometry = deepcopy(evidence)
+    for k in ("positions_m", "translation_pairs", "bloch_relative_tolerance"):
+        del no_geometry[k]
+    assert not any(c.confirmed_3ms for c in analyze(no_geometry).detected_channels)
+    wrong = deepcopy(evidence)
+    for m in wrong["modes"]:
+        m["k_rad_m"][0] *= 2  # still conserves k algebraically
+    assert not any(c.confirmed_3ms for c in analyze(wrong).detected_channels)
+    field_mismatch = deepcopy(evidence)
+    for frame in field_mismatch["spatial_signal"]:
+        frame[1][0] *= 1.05
+    assert not any(c.confirmed_3ms for c in analyze(field_mismatch).detected_channels)
+    defect = deepcopy(evidence)
+    defect["periodic_symmetry_verified"] = False
+    assert not any(c.confirmed_3ms for c in analyze(defect).detected_channels)
+    invalid = deepcopy(evidence)
+    invalid["translation_pairs"] = [[0, 2]]
+    with pytest.raises(ValueError, match="lattice periods"):
+        analyze(invalid)
+
+
+def test_public_worker_preserves_bloch_qualification() -> None:
+    t, signal, evidence = _periodic_triad()
+    job = {"operation": "bicoherence_3ms", "inline_payload": _trajectory(len(t)),
+           "parameters": {"signal": signal.tolist(), "drive_signal": np.zeros_like(t).tolist(),
+               "drive_evidence": {"kind": "verified_off", "source_id": "drive-log"},
+               "mode_evidence": evidence, "segment_samples": 256, "surrogate_trials": 2, "window": "rectangular"}}
+    result = execute_texture_analysis_job(job)
+    assert any(c["confirmed_3ms"] for c in result["bicoherence_3ms"]["detected_channels"])
+    assert result["summary"]["bicoherence_evidence"]["spatial_evidence"]["bloch_geometry_complete"]
+    json.dumps(result, allow_nan=False)
+
+
+def test_bloch_sampling_rejects_supercell_aliases() -> None:
+    from fullmag.analysis.nonlinear_spectroscopy import _primitive_translation_coverage
+    assert not _primitive_translation_coverage([[2], [4]])
+    assert _primitive_translation_coverage([[2], [3]])
+    assert not _primitive_translation_coverage([[1, 0], [0, 2]])
+    assert _primitive_translation_coverage([[1, 1], [1, 0]])
+    assert not _primitive_translation_coverage([[1, 0], [2, 0]])

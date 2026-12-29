@@ -1555,7 +1555,7 @@ def execute_texture_analysis_job(spec: Mapping[str, Any], *, binary_output_path:
             mode_map = params.get("mode_m_by_frequency_hz")
             if mode_map is not None:
                 mode_map = {float(k): int(v) for k, v in mode_map.items()}
-            cfg_b = {k: params[k] for k in ("segment_samples", "overlap_fraction", "surrogate_trials") if k in params}
+            cfg_b = {k: params[k] for k in ("segment_samples", "overlap_fraction", "surrogate_trials", "window", "rng_seed") if k in params}
             if "segment_samples" not in cfg_b:
                 overlap = float(cfg_b.get("overlap_fraction", 0.5))
                 max_seg = int(len(ts) / (1 + 3 * (1 - overlap)))

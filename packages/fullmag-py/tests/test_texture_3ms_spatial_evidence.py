@@ -15,10 +15,19 @@ def evidence_case(symmetry="axisymmetric"):
     df = 1 / (segment * dt)
     frequencies = np.array([3, 7, 10]) * df
     phi = np.arange(16) * 2 * np.pi / 16
+    # Resolve each cell at four positions. The pump differs by one
+    # reciprocal vector from the sum of the two lower wave vectors.
+    period = 32e-9
+    positions = np.arange(len(phi)) * (period / 4)
+    reciprocal = 2 * np.pi / period
     modes, fields = [], np.zeros((n, len(phi), 3))
     for f, m, k in zip(frequencies, (1, 1, 2), (0.2, 0.3, 1.5)):
         shape = np.zeros((len(phi), 3), dtype=complex)
-        shape[:, 0] = np.exp(1j * m * phi)
+        if symmetry == "periodic":
+            k *= reciprocal
+            shape[:, 0] = np.exp(1j * k * positions)
+        else:
+            shape[:, 0] = np.exp(1j * m * phi)
         fields += np.real(np.exp(2j * np.pi * f * t[:, None, None]) * shape[None, :, :])
         modes.append({"frequency_hz": float(f), "real": shape.real.tolist(),
                       "imag": shape.imag.tolist(), "m": m, "k_rad_m": [k]})
@@ -32,7 +41,10 @@ def evidence_case(symmetry="axisymmetric"):
                 "angular_projection_real": projection.tolist(),
                 "angular_projection_imag": np.zeros_like(projection).tolist()}
     if symmetry == "periodic":
-        evidence.update(reciprocal_basis_rad_m=[[1.0]], k_tolerance_rad_m=1e-6)
+        evidence.update(reciprocal_basis_rad_m=[[reciprocal]], k_tolerance_rad_m=1e-6,
+                        periodic_symmetry_verified=True, positions_m=positions[:, None].tolist(),
+                        translation_pairs=[[i, i + 4] for i in range(len(phi) - 4)],
+                        bloch_relative_tolerance=0.01)
     signal = fields[:, 0, 0]
     drive = np.cos(2 * np.pi * frequencies[2] * t)
     return t, signal, drive, frequencies, evidence
@@ -65,7 +77,7 @@ def test_axisymmetric_mode_shape_and_drive_are_required():
 def test_periodic_selection_accepts_reciprocal_translation_only():
     t, signal, drive, f, evidence = evidence_case("periodic")
     assert target(t, signal, drive, f, evidence).confirmed_3ms
-    evidence["modes"][2]["k_rad_m"] = [1.4]
+    evidence["modes"][2]["k_rad_m"] = [1.4 * evidence["reciprocal_basis_rad_m"][0][0]]
     assert not target(t, signal, drive, f, evidence).confirmed_3ms
     evidence["reciprocal_basis_rad_m"] = [[0.0]]
     with pytest.raises(ValueError, match="reciprocal basis"):

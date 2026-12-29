@@ -587,6 +587,27 @@ def _eval_welch_b2_matrix(
     return b2
 
 
+def _primitive_translation_coverage(indices):
+    """Check that integer translations generate the full lattice, avoiding supercell aliases."""
+    rows = [[int(v) for v in row] for row in indices]
+    dimension = len(rows[0]) if rows else 0
+    if not dimension:
+        return False
+    pivots = []
+    for column in range(dimension):
+        pivot = len(pivots)
+        candidate = next((i for i in range(pivot, len(rows)) if rows[i][column]), None)
+        if candidate is None:
+            return False
+        rows[pivot], rows[candidate] = rows[candidate], rows[pivot]
+        for i in range(pivot + 1, len(rows)):
+            while rows[i][column]:
+                quotient = rows[pivot][column] // rows[i][column]
+                rows[pivot], rows[i] = rows[i], [a - quotient * b for a, b in zip(rows[pivot], rows[i])]
+        pivots.append(abs(rows[pivot][column]))
+    return math.prod(pivots) == 1
+
+
 def _three_magnon_spatial_evidence(
     evidence: Mapping[str, Any] | None,
     signal: NDArray[np.float64],
@@ -601,7 +622,8 @@ def _three_magnon_spatial_evidence(
         raise ValueError("mode_evidence must be an object")
     allowed = {"source_id", "mesh_id", "symmetry", "spatial_signal", "readout_weights",
                "modes", "spatial_weights", "reciprocal_basis_rad_m", "k_tolerance_rad_m",
-               "azimuth_rad", "angular_projection_real", "angular_projection_imag", "angular_ring_ids"}
+               "azimuth_rad", "angular_projection_real", "angular_projection_imag", "angular_ring_ids",
+               "positions_m", "translation_pairs", "bloch_relative_tolerance", "periodic_symmetry_verified"}
     if set(evidence) - allowed:
         raise ValueError("Unknown mode_evidence fields")
     if any(not isinstance(evidence.get(k), str) or not evidence[k].strip()
@@ -629,6 +651,10 @@ def _three_magnon_spatial_evidence(
         raise ValueError("mode_evidence requires 1 to 128 spatial modes")
     basis = None
     tolerance = None
+    pairs = translations = None
+    bloch_tolerance = None
+    periodic_verified = False
+    geometry_complete = False
     if symmetry == "periodic":
         basis = np.asarray(evidence.get("reciprocal_basis_rad_m"), dtype=np.float64)
         tolerance = float(evidence.get("k_tolerance_rad_m", float("nan")))
@@ -636,6 +662,37 @@ def _three_magnon_spatial_evidence(
                 or not np.all(np.isfinite(basis)) or np.linalg.cond(basis) > 1e6
                 or not math.isfinite(tolerance) or tolerance <= 0):
             raise ValueError("periodic evidence requires a well-conditioned reciprocal basis and positive k tolerance")
+        periodic_verified = evidence.get("periodic_symmetry_verified", False)
+        if not isinstance(periodic_verified, bool):
+            raise ValueError("periodic_symmetry_verified must be boolean")
+        geometry_keys = ("positions_m", "translation_pairs", "bloch_relative_tolerance")
+        if any(k in evidence for k in geometry_keys):
+            if not all(k in evidence for k in geometry_keys):
+                raise ValueError("Bloch verification requires positions, translation pairs and tolerance")
+            positions = np.asarray(evidence["positions_m"], dtype=np.float64)
+            pairs = np.asarray(evidence["translation_pairs"])
+            bloch_tolerance = float(evidence["bloch_relative_tolerance"])
+            if (positions.shape != (fields.shape[1], len(basis)) or not np.all(np.isfinite(positions))
+                    or pairs.ndim != 2 or pairs.shape[1] != 2 or not 1 <= len(pairs) <= 3 * fields.shape[1]
+                    or not np.issubdtype(pairs.dtype, np.integer)
+                    or np.any(pairs < 0) or np.any(pairs >= fields.shape[1])
+                    or np.any(pairs[:, 0] == pairs[:, 1])
+                    or not math.isfinite(bloch_tolerance) or not 0 < bloch_tolerance <= 0.1):
+                raise ValueError("Invalid sampled Bloch translations or relative tolerance")
+            if len({tuple(sorted(pair)) for pair in pairs.tolist()}) != len(pairs):
+                raise ValueError("Duplicate Bloch translation pairs")
+            translations = positions[pairs[:, 1]] - positions[pairs[:, 0]]
+            lattice_indices = translations @ basis.T / (2 * math.pi)
+            if not np.all(np.isfinite(lattice_indices)) or np.any(np.abs(lattice_indices) > 1e9):
+                raise ValueError("Bloch translation coordinates are outside the resolved lattice range")
+            integers = np.rint(lattice_indices)
+            if (np.any(np.linalg.norm(integers, axis=1) == 0)
+                    or np.any(np.abs(lattice_indices - integers) > 1e-6)):
+                raise ValueError("Translation pairs must span reciprocal-lattice periods")
+            geometry_complete = _primitive_translation_coverage(integers)
+    elif any(k in evidence for k in ("positions_m", "translation_pairs", "bloch_relative_tolerance",
+                                      "periodic_symmetry_verified")):
+        raise ValueError("Bloch evidence is only valid for periodic symmetry")
     azimuth = projection = rings = None
     if symmetry == "axisymmetric":
         azimuth = np.asarray(evidence.get("azimuth_rad"), dtype=np.float64)
@@ -686,6 +743,14 @@ def _three_magnon_spatial_evidence(
         shapes[index] = (shape, norm)
     projected = {i: 0.0 for i in records}
     total = {i: 0.0 for i in records}
+    bloch_error = {i: None for i in records}
+    bloch_num = {i: np.zeros(len(pairs)) for i in records} if pairs is not None else {}
+    bloch_den = {i: np.zeros(len(pairs)) for i in records} if pairs is not None else {}
+    if pairs is not None:
+        left, right = pairs[:, 0], pairs[:, 1]
+        phases = {i: np.exp(1j * (translations @ records[i]["k"])) for i in records}
+        for i, (shape, _) in shapes.items():
+            bloch_error[i] = {"mode": _bloch_pair_error(shape[left], shape[right], phases[i])}
     n = len(window)
     for start in starts:
         chunk = fields[start:start+n]
@@ -694,12 +759,37 @@ def _three_magnon_spatial_evidence(
             field_bin = spectrum[i]
             projected[i] += float(abs(np.sum(weights[:, None] * np.conj(shape) * field_bin)) ** 2 / norm)
             total[i] += float(np.sum(weights[:, None] * np.abs(field_bin) ** 2))
+            if pairs is not None:
+                a, b = field_bin[left], field_bin[right]
+                bloch_num[i] += np.sum(np.abs(b - phases[i][:, None] * a) ** 2, axis=1)
+                bloch_den[i] += 0.5 * np.sum(np.abs(a) ** 2 + np.abs(b) ** 2, axis=1)
     for i in records:
         records[i]["score"] = min(1.0, max(0.0, projected[i] / total[i])) if total[i] > 0 else 0.0
+        records[i]["bloch_verified"] = False
+        if pairs is not None:
+            # Empty pairs cannot establish a phase relation.
+            err = (float(np.sqrt(np.max(bloch_num[i] / bloch_den[i])))
+                   if np.all(bloch_den[i] > np.finfo(float).tiny) else None)
+            bloch_error[i]["measured_field"] = err
+            mode_error = bloch_error[i]["mode"]
+            records[i]["bloch_verified"] = bool(periodic_verified and geometry_complete and
+                mode_error is not None and err is not None and max(mode_error, err) <= bloch_tolerance)
+        records[i]["bloch_error"] = bloch_error[i]
     return records, {"source_id": evidence["source_id"], "mesh_id": evidence["mesh_id"],
                      "symmetry": symmetry, "basis": basis, "tolerance": tolerance,
                      "mode_overlap": {str(float(frequencies_hz[i])): r["score"] for i, r in records.items()},
-                     "angular_purity": {str(float(frequencies_hz[i])): r["angular_score"] for i, r in records.items()}}
+                     "angular_purity": {str(float(frequencies_hz[i])): r["angular_score"] for i, r in records.items()},
+                     "periodic_symmetry_verified": periodic_verified,
+                     "bloch_geometry_complete": bool(geometry_complete),
+                     "bloch_relative_tolerance": bloch_tolerance,
+                     "bloch_error": {str(float(frequencies_hz[i])): r["bloch_error"] for i, r in records.items()}}
+
+
+def _bloch_pair_error(left, right, phase):
+    """Maximum relative complex-vector mismatch over the sampled translation pairs."""
+    numerator = np.sum(np.abs(right - phase[:, None] * left) ** 2, axis=1)
+    denominator = 0.5 * np.sum(np.abs(left) ** 2 + np.abs(right) ** 2, axis=1)
+    return float(np.sqrt(np.max(numerator / denominator))) if np.all(denominator > np.finfo(float).tiny) else None
 
 
 def _three_magnon_angular_score(shape: NDArray[np.complex128], m: int, azimuth: NDArray[np.float64],
@@ -954,10 +1044,11 @@ def compute_three_magnon_bicoherence(
                     spatial_rule = (axisymmetric_symmetry_verified and ang_ok and
                                     all(spatial_modes[i]["angular_score"] >= 0.90 for i in mode_indices))
                 elif matched and spatial_provenance["symmetry"] == "periodic":
-                    spatial_rule = _three_magnon_k_conserved(
-                        *(spatial_modes[i]["k"] for i in mode_indices),
-                        spatial_provenance["basis"], spatial_provenance["tolerance"]
-                    )
+                    spatial_rule = (all(spatial_modes[i]["bloch_verified"] for i in mode_indices)
+                        and _three_magnon_k_conserved(
+                            *(spatial_modes[i]["k"] for i in mode_indices),
+                            spatial_provenance["basis"], spatial_provenance["tolerance"]
+                        ))
                     # Azimuthal selection is not applicable to a periodic lattice.
                     ang_ok = None
                 confirmed = (matched and spatial_rule and drive_qualified
@@ -968,6 +1059,7 @@ def compute_three_magnon_bicoherence(
                 "f_pump_hz": fp_hz, "f_1_hz": f1_hz, "f_2_hz": f2_hz,
                 "mode_overlap": [spatial_modes.get(i, {}).get("score") for i in mode_indices],
                 "angular_purity": [spatial_modes.get(i, {}).get("angular_score") for i in mode_indices],
+                "bloch_verified": [spatial_modes.get(i, {}).get("bloch_verified", False) for i in mode_indices],
                 "spatial_rule_satisfied": spatial_rule if matched and not any_daughter_driven else None,
                 "drive_qualified": drive_qualified, "direct_drive_detected": any_daughter_driven,
                 "confirmed_3ms": confirmed,

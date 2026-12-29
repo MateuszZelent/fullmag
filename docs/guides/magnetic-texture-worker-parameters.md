@@ -98,6 +98,13 @@ sprawdzeniu symetrii układu. Dla `periodic` każdy mod wymaga
 `k_rad_m` w wymiarze bazy, a obiekt `mode_evidence` wymaga kwadratowej
 `reciprocal_basis_rad_m` z wektorami bazowymi w wierszach oraz dodatniej
 `k_tolerance_rad_m`. Wektory Blocha muszą pochodzić z rozwiązania modalnego.
+Dla potwierdzenia podaj `positions_m` dla każdego punktu profilu,
+`translation_pairs` jako pary indeksów początku i końca translacji
+oraz `bloch_relative_tolerance` w przedziale (0, 0,1]. Pary muszą
+odtwarzać wszystkie okresy pierwotne. Dopiero po sprawdzeniu symetrii
+badanego obszaru ustaw `periodic_symmetry_verified` na `true`.
+Sprawdzana jest faza translacji kształtów modów i pól. Bez tego dowodu
+zgodność sumy wektorów falowych wystarcza do wskazania kandydata.
 
 `drive_evidence` zawiera `source_id` oraz `kind` równe `measured` albo
 `verified_off`. Przekaż również `drive_signal` na tych samych czasach.
